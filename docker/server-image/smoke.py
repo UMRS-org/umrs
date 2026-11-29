@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import os
 import sys
 import time
 from pathlib import Path
@@ -54,18 +55,18 @@ LIBRARIES = (
     "pypdf",
     "pptx",
     "rich",
-    # ADR-116 D-9 (umrs[kg-ingest]): Docling's converter and PDF pipeline
-    # options, and GLiNER. Both run on CPU torch, so the CPU variant imports
-    # them too. Their weights are bundled at build time (2026-11-13; see
-    # check_bundled_ingest_models) unless UMRS_BUNDLE_INGEST_MODELS=0.
+)
+# ADR-116 D-9 (umrs[kg-ingest]): Docling's converter and PDF pipeline options,
+# and GLiNER. Only the full image includes these optional modules.
+INGEST_LIBRARIES = (
     "docling",
     "docling.document_converter",
     "docling.datamodel.pipeline_options",
     "gliner",
-    # GLiNER staging converts the DeBERTa-v3 spm.model tokenizer, which needs
-    # protobuf; without it `ingest_models stage gliner` fails in the image.
     "google.protobuf",
 )
+if os.environ.get("UMRS_LEAN") != "1":
+    LIBRARIES += INGEST_LIBRARIES
 
 # umrs modules on the server's boot path and the embedding modality loader.
 UMRS_MODULES = (
