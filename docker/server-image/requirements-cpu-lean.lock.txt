@@ -99,12 +99,6 @@ confection==1.3.3 ; python_full_version >= '3.11.5'
     #   weasel
 cryptography==50.0.0 ; python_full_version >= '3.11.5'
     # via python-jose
-cuda-bindings==13.4.1 ; python_full_version >= '3.11.5' and python_full_version < '3.15' and sys_platform == 'linux'
-    # via torch
-cuda-pathfinder==1.8.1 ; python_full_version >= '3.11.5' and python_full_version < '3.15' and sys_platform == 'linux'
-    # via cuda-bindings
-cuda-toolkit==13.0.3.0 ; python_full_version >= '3.11.5' and sys_platform == 'linux'
-    # via torch
 cymem==2.0.16 ; python_full_version >= '3.11.5'
     # via
     #   preshed
@@ -293,49 +287,8 @@ numpy==2.5.0 ; python_full_version >= '3.12'
     #   thinc
     #   torchvision
     #   transformers
-nvidia-cublas==13.1.1.3 ; python_full_version >= '3.11.5' and sys_platform == 'linux'
-    # via
-    #   cuda-toolkit
-    #   nvidia-cudnn-cu13
-    #   nvidia-cusolver
-nvidia-cuda-cupti==13.0.85 ; (python_full_version >= '3.11.5' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.11.5' and platform_machine == 'x86_64' and sys_platform == 'linux')
-    # via cuda-toolkit
-nvidia-cuda-nvrtc==13.0.88 ; python_full_version >= '3.11.5' and sys_platform == 'linux'
-    # via
-    #   cuda-toolkit
-    #   nvidia-cublas
-nvidia-cuda-runtime==13.0.96 ; (python_full_version >= '3.11.5' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.11.5' and platform_machine == 'x86_64' and sys_platform == 'linux')
-    # via cuda-toolkit
-nvidia-cudnn-cu13==9.24.0.43 ; python_full_version >= '3.11.5' and sys_platform == 'linux'
-    # via torch
-nvidia-cufft==12.0.0.61 ; (python_full_version >= '3.11.5' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.11.5' and platform_machine == 'x86_64' and sys_platform == 'linux')
-    # via cuda-toolkit
-nvidia-cufile==1.15.1.6 ; (python_full_version >= '3.11.5' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.11.5' and platform_machine == 'x86_64' and sys_platform == 'linux')
-    # via cuda-toolkit
-nvidia-curand==10.4.0.35 ; (python_full_version >= '3.11.5' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.11.5' and platform_machine == 'x86_64' and sys_platform == 'linux')
-    # via cuda-toolkit
-nvidia-cusolver==12.0.4.66 ; (python_full_version >= '3.11.5' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.11.5' and platform_machine == 'x86_64' and sys_platform == 'linux')
-    # via cuda-toolkit
-nvidia-cusparse==12.6.3.3 ; (python_full_version >= '3.11.5' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.11.5' and platform_machine == 'x86_64' and sys_platform == 'linux')
-    # via
-    #   cuda-toolkit
-    #   nvidia-cusolver
-nvidia-cusparselt-cu13==0.8.1 ; python_full_version >= '3.11.5' and sys_platform == 'linux'
-    # via torch
 nvidia-ml-py==13.610.43 ; python_full_version >= '3.11.5'
     # via bentoml
-nvidia-nccl-cu13==2.30.7 ; python_full_version >= '3.11.5' and sys_platform == 'linux'
-    # via torch
-nvidia-nvjitlink==13.4.52 ; (python_full_version >= '3.11.5' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.11.5' and platform_machine == 'x86_64' and sys_platform == 'linux')
-    # via
-    #   cuda-toolkit
-    #   nvidia-cufft
-    #   nvidia-cusolver
-    #   nvidia-cusparse
-nvidia-nvshmem-cu13==3.4.5 ; python_full_version >= '3.11.5' and sys_platform == 'linux'
-    # via torch
-nvidia-nvtx==13.0.85 ; (python_full_version >= '3.11.5' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.11.5' and platform_machine == 'x86_64' and sys_platform == 'linux')
-    # via cuda-toolkit
 openai==2.54.0 ; python_full_version >= '3.11.5'
     # via langchain-openai
 opencv-python-headless==5.0.0.93 ; python_full_version >= '3.11.5'
@@ -598,13 +551,6 @@ tokenizers==0.23.2 ; python_full_version >= '3.11.5'
     #   transformers
 tomli-w==1.2.0 ; python_full_version >= '3.11.5'
     # via bentoml
-torch==2.14.0 ; python_full_version >= '3.11.5'
-    # via
-    #   sentence-transformers
-    #   torchvision
-    #   umrs
-torchvision==0.29.0 ; python_full_version >= '3.11.5'
-    # via umrs
 tornado==6.5.9 ; python_full_version >= '3.11.5'
     # via kantoku
 tqdm==4.68.3 ; python_full_version >= '3.11.5'
@@ -618,8 +564,6 @@ transformers==5.17.0 ; python_full_version >= '3.11.5'
     # via
     #   sentence-transformers
     #   umrs
-triton==3.8.0 ; python_full_version >= '3.11.5' and python_full_version < '3.15' and sys_platform == 'linux'
-    # via torch
 typer==0.27.2 ; python_full_version >= '3.11.5'
     # via
     #   spacy
