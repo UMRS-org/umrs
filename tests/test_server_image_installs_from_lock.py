@@ -139,7 +139,7 @@ def test_the_server_extra_excludes_the_known_bad_release():
 
 def test_the_build_runs_the_smoke_test_that_loads_the_model():
     text = DOCKERFILE.read_text()
-    assert "RUN python /opt/umrs/server-image-smoke.py" in text
+    assert 'RUN UMRS_LEAN="${UMRS_LEAN}" python /opt/umrs/server-image-smoke.py' in text
     smoke = SMOKE.read_text()
     assert 'SPACY_MODEL = "en_core_web_sm"' in smoke and "spacy.load(SPACY_MODEL" in smoke
 
