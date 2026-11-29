@@ -48,6 +48,9 @@ ARG UMRS_LEAN=0
 
 RUN if [ "${UMRS_LEAN}" = "1" ]; then \
         pip install --no-cache-dir --no-deps \
+            --index-url "${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}" \
+            -r /build/server-image/torch-cpu.lock.txt \
+        && pip install --no-cache-dir --no-deps \
             -r /build/server-image/requirements-cpu-lean.lock.txt; \
     elif [ -n "${TORCH_INDEX_URL}" ]; then \
         pip install --no-cache-dir --no-deps --index-url "${TORCH_INDEX_URL}" \

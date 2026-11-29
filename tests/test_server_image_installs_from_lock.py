@@ -137,6 +137,22 @@ def test_the_server_extra_excludes_the_known_bad_release():
     assert all(f'"{name}!={bad}"' in pyproject for name, bad in KNOWN_BAD.items())
 
 
+def test_the_lean_cpu_lock_excludes_ingest_and_cuda():
+    lean = _pins(LOCK_DIR / "requirements-cpu-lean.lock.txt")
+    excluded = {"docling", "gliner", "torch", "torchvision"}
+    assert excluded.isdisjoint(lean)
+    assert all(not name.startswith("nvidia-") or name == "nvidia-ml-py" for name in lean)
+    assert {"sentence-transformers", "spacy"} <= set(lean)
+
+
+def test_the_lean_image_installs_cpu_torch():
+    text = DOCKERFILE.read_text()
+    assert 'if [ "${UMRS_LEAN}" = "1" ]; then' in text
+    assert "${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}" in text
+    assert "requirements-cpu-lean.lock.txt" in text
+    assert "torch-cpu.lock.txt" in text
+
+
 def test_the_build_runs_the_smoke_test_that_loads_the_model():
     text = DOCKERFILE.read_text()
     assert 'RUN UMRS_LEAN="${UMRS_LEAN}" python /opt/umrs/server-image-smoke.py' in text
