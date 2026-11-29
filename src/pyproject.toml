@@ -57,8 +57,10 @@ client-full = [
     "charset-normalizer",
     "requests",
 ]
-# Server: full client transport plus the server runtime and ML stack.
-server = [
+# Server runtime without the optional Docling + GLiNER ingest family. The full
+# server below is unchanged; server-lean exists so a small stand-alone image can
+# use pypdf without carrying the ingest dependencies or their model bundles.
+server-core = [
     "umrs[client-full]",
     "psycopg2-binary",
     "tabulate",
@@ -89,8 +91,16 @@ server = [
     "sysv_ipc",
     "pypdf>=4.0",
     "python-pptx>=1.0",
+]
+# Full client transport plus the server runtime and ML stack.
+server = [
+    "umrs[server-core]",
     # ADR-116 D-9: Docling and GLiNER for the knowledge understand stage.
     "umrs[kg-ingest]",
+]
+# Smaller runtime used by STANDALONE_LEAN=1: same core, pypdf plus no pretagging.
+server-lean = [
+    "umrs[server-core]",
 ]
 # Knowledge ingest v2 (ADR-116 D-1/D-3): layout-aware PDF parsing (Docling)
 # and zero-shot entity tagging (GLiNER). Imports are lazy; the weights are

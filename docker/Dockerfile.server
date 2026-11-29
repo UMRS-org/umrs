@@ -42,8 +42,14 @@ COPY ./umrs/docker/server-image/*.lock.txt /build/server-image/
 # (requirements-cpu.lock.txt). --index-url, not --extra-index-url: pip would
 # otherwise still prefer PyPI's CUDA build.
 ARG TORCH_INDEX_URL=""
+# UMRS_LEAN=1 uses the same CPU core without Docling + GLiNER or their unique
+# transitive dependencies. The default remains the full production lock.
+ARG UMRS_LEAN=0
 
-RUN if [ -n "${TORCH_INDEX_URL}" ]; then \
+RUN if [ "${UMRS_LEAN}" = "1" ]; then \
+        pip install --no-cache-dir --no-deps \
+            -r /build/server-image/requirements-cpu-lean.lock.txt; \
+    elif [ -n "${TORCH_INDEX_URL}" ]; then \
         pip install --no-cache-dir --no-deps --index-url "${TORCH_INDEX_URL}" \
             -r /build/server-image/torch-cpu.lock.txt \
         && pip install --no-cache-dir --no-deps -r /build/server-image/requirements-cpu.lock.txt; \
@@ -70,11 +76,12 @@ RUN if [ -n "${TORCH_INDEX_URL}" ]; then \
 # image): the runtime then falls back to pypdf and no pre-tagging, with notes.
 FROM builder AS ingest-models
 ARG UMRS_BUNDLE_INGEST_MODELS=1
+ARG UMRS_LEAN=0
 COPY ./umrs/src/umrs/knowledge/ingest_models_stage.py /tmp/ingest/ingest_models_stage.py
 COPY ./umrs/docker/server-image/NOTICE-ingest-models.txt /tmp/ingest/NOTICE-ingest-models.txt
 WORKDIR /tmp/ingest
 RUN mkdir -p /opt/umrs/models \
-    && if [ "${UMRS_BUNDLE_INGEST_MODELS}" = "1" ]; then \
+    && if [ "${UMRS_LEAN}" != "1" ] && [ "${UMRS_BUNDLE_INGEST_MODELS}" = "1" ]; then \
         export HF_HOME=/tmp/hf HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 \
         && python ingest_models_stage.py stage docling --dest /opt/umrs/models/docling \
         && python ingest_models_stage.py stage gliner \
