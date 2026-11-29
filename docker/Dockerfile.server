@@ -144,6 +144,8 @@ RUN if [ "${UMRS_BUNDLE_TEXT_EMBEDDER}" = "1" ]; then \
 # directory empty). Before the source copy, like e5.
 COPY --from=ingest-models /opt/umrs/models/ /opt/umrs/models/
 
+COPY ./umrs/docker/server-image/NOTICE-multilingual-e5.txt /opt/umrs/models/NOTICE-multilingual-e5.txt
+
 # Copy source code. The build context is the ai4s-platform root (the
 # umrs-front compose file), so umrs-protocol comes from this repo's protocol/
 # through the pinned submodule and r4-contracts from its parent sibling.
