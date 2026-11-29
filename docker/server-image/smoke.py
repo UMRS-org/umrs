@@ -132,8 +132,11 @@ def check_protocol_alias() -> str:
 
 def check_multilingual_model() -> None:
     """The bundled Japanese model produces usefully ordered 768-d vectors."""
-    if os.environ.get("UMRS_BUNDLE_TEXT_EMBEDDER") == "0":
-        print("skip  multilingual-e5 (UMRS_BUNDLE_TEXT_EMBEDDER=0)", flush=True)
+    if (
+        os.environ.get("UMRS_BUNDLE_TEXT_EMBEDDER") == "0"
+        or not Path("/opt/umrs/models/me5b/model.safetensors").is_file()
+    ):
+        print("skip  multilingual-e5 (not bundled)", flush=True)
         return
     from sentence_transformers import SentenceTransformer
 
