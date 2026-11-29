@@ -130,12 +130,35 @@ def check_protocol_alias() -> str:
     return digest
 
 
+def check_multilingual_model() -> None:
+    """The bundled Japanese model produces usefully ordered 768-d vectors."""
+    if os.environ.get("UMRS_BUNDLE_TEXT_EMBEDDER") == "0":
+        print("skip  multilingual-e5 (UMRS_BUNDLE_TEXT_EMBEDDER=0)", flush=True)
+        return
+    from sentence_transformers import SentenceTransformer
+
+    texts = [
+        "query: 紀伊水道の下のモホ面の深さは?",
+        "passage: 私たちの参照モデルでは、モホ面の深さは 28 km です。",
+        "passage: 地殻が終わりマントルが始まるのは、地下約 28 km です。",
+        "passage: 震央距離 140 km より近い Pn の読み取りは棄却します。",
+        "passage: 昼休みは 12:30 から 101 号室で始まります。",
+    ]
+    model = SentenceTransformer("/opt/umrs/models/me5b")
+    vectors = model.encode(texts, normalize_embeddings=True)
+    assert vectors.shape == (5, 768), vectors.shape
+    scores = vectors[1:] @ vectors[0]
+    assert scores[0] > scores[-1] and scores[1] > scores[-1], scores
+    print("multilingual-e5 scores:", [round(float(x), 4) for x in scores], flush=True)
+
+
 def main() -> int:
     check_imports(LIBRARIES)
     check_imports(UMRS_MODULES)
     print(f"ok  umrs_protocol gate alias (sha256 {check_protocol_alias()})", flush=True)
     _timed(f"spacy.load({SPACY_MODEL!r}) + sentencizer", check_spacy_model)
     print(f"ok  ingest models: {check_bundled_ingest_models()}", flush=True)
+    _timed("multilingual-e5 Japanese retrieval", check_multilingual_model)
     print("server image smoke: PASS", flush=True)
     return 0
 

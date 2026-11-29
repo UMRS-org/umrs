@@ -123,9 +123,18 @@ COPY --from=builder /usr/local/bin /usr/local/bin
 # --build-arg UMRS_BUNDLE_TEXT_EMBEDDER=0 skips it; the site then points
 # UMRS_KNOWLEDGE_EMBED_MODEL at a model it stages itself.
 ARG UMRS_BUNDLE_TEXT_EMBEDDER=1
+# Multilingual-e5 is bundled beside e5 for Japanese-first standalone RAG (me5b).
+# Pin the hub commit: new audiences get the same vectors, even years later.
+ARG MULTILINGUAL_E5_REVISION=d128750597153bb5987e10b1c3493a34e5a4502a
 COPY ./umrs/src/umrs/knowledge/text_embedder.py /tmp/text_embedder.py
 RUN if [ "${UMRS_BUNDLE_TEXT_EMBEDDER}" = "1" ]; then \
-        HF_HOME=/tmp/hf python /tmp/text_embedder.py stage && rm -rf /tmp/hf; \
+        HF_HOME=/tmp/hf python /tmp/text_embedder.py stage \
+        && HF_HOME=/tmp/hf python /tmp/text_embedder.py stage \
+            --repo intfloat/multilingual-e5-base \
+            --revision "${MULTILINGUAL_E5_REVISION}" \
+            --dest /opt/umrs/models/me5b \
+        && chmod -R a+rX /opt/umrs/models/me5b \
+        && rm -rf /tmp/hf; \
     fi \
     && rm -f /tmp/text_embedder.py
 
