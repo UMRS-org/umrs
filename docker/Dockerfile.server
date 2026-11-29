@@ -161,7 +161,8 @@ RUN pip install --no-cache-dir --no-deps -e /app/umrs-protocol \
 # build, so start.sh never swaps in an image that cannot serve. Kept in the
 # image for operators: podman run --rm <image> python /opt/umrs/server-image-smoke.py
 COPY ./umrs/docker/server-image/smoke.py /opt/umrs/server-image-smoke.py
-RUN python /opt/umrs/server-image-smoke.py
+ARG UMRS_LEAN=0
+RUN UMRS_LEAN="${UMRS_LEAN}" python /opt/umrs/server-image-smoke.py
 
 # Create directories for runtime mounts
 RUN mkdir -p /etc/umrs /app/logs /run/umrs-ssh \
