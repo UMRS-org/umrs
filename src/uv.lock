@@ -7609,7 +7609,7 @@ wheels = [
 
 [[package]]
 name = "umrs"
-version = "0.2.0rc4"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "jsonschema", marker = "python_full_version >= '3.11.5'" },
@@ -7790,7 +7790,7 @@ provides-extras = ["client", "otel", "client-full", "server", "kg-ingest", "all"
 
 [[package]]
 name = "umrs-protocol"
-version = "0.2.0rc4"
+version = "0.3.0"
 source = { editable = "../protocol" }
 
 [package.metadata]
