@@ -20,6 +20,39 @@ class TestZMQSecurityConfig:
         assert config.auth_type == "none"
         assert config.enabled is False
 
+    def test_disabled_auth_does_not_read_curve_files(self, tmp_path):
+        from umrs.core.zmq_security import ZMQSecurityConfig
+
+        missing = str(tmp_path / "does-not-exist")
+        config = ZMQSecurityConfig.from_env(
+            {
+                "UMRS_ZMQ_AUTH_TYPE": "none",
+                "UMRS_ZMQ_CURVE_SERVER_PUBLIC_KEY_FILE": missing,
+                "UMRS_ZMQ_CURVE_SERVER_SECRET_KEY_FILE": missing,
+                "UMRS_ZMQ_CURVE_CLIENT_PUBLIC_KEY_FILE": missing,
+                "UMRS_ZMQ_CURVE_CLIENT_SECRET_KEY_FILE": missing,
+                "UMRS_ZMQ_CURVE_CLIENT_KEYS_DIR_FILE": missing,
+            }
+        )
+
+        assert config.enabled is False
+        assert config.server_public_key is None
+        assert config.server_secret_key is None
+        assert config.client_public_key is None
+        assert config.client_secret_key is None
+        assert config.client_keys_dir is None
+
+    def test_curve_auth_still_requires_configured_key_files(self, tmp_path):
+        from umrs.core.zmq_security import ZMQSecurityConfig
+
+        with pytest.raises(ValueError, match="Could not read"):
+            ZMQSecurityConfig.from_env(
+                {
+                    "UMRS_ZMQ_AUTH_TYPE": "curve",
+                    "UMRS_ZMQ_CURVE_SERVER_PUBLIC_KEY_FILE": str(tmp_path / "missing"),
+                }
+            )
+
     def test_curve_config_from_env(self):
         from umrs.core.zmq_security import ZMQSecurityConfig
 

@@ -96,6 +96,15 @@ class ZMQSecurityConfig:
     def from_env(cls, env: Mapping[str, str] | None = None) -> ZMQSecurityConfig:
         source = os.environ if env is None else env
         auth_type = source.get("UMRS_ZMQ_AUTH_TYPE", "none").strip().lower()
+        allow_any_client_key = _env_flag(
+            source,
+            "UMRS_ZMQ_CURVE_ALLOW_ANY_CLIENT_KEY",
+            False,
+        )
+        if auth_type not in ("curve", "session"):
+            # Disabled (or not-yet-validated) auth must not open key files.
+            # Socket setup still rejects unsupported types below, as before.
+            return cls(auth_type=auth_type, allow_any_client_key=allow_any_client_key)
         return cls(
             auth_type=auth_type,
             server_public_key=_env_value(source, "UMRS_ZMQ_CURVE_SERVER_PUBLIC_KEY"),
@@ -103,11 +112,7 @@ class ZMQSecurityConfig:
             client_public_key=_env_value(source, "UMRS_ZMQ_CURVE_CLIENT_PUBLIC_KEY"),
             client_secret_key=_env_value(source, "UMRS_ZMQ_CURVE_CLIENT_SECRET_KEY"),
             client_keys_dir=_env_value(source, "UMRS_ZMQ_CURVE_CLIENT_KEYS_DIR"),
-            allow_any_client_key=_env_flag(
-                source,
-                "UMRS_ZMQ_CURVE_ALLOW_ANY_CLIENT_KEY",
-                False,
-            ),
+            allow_any_client_key=allow_any_client_key,
         )
 
     @property
