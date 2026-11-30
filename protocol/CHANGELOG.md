@@ -3,7 +3,7 @@
 Error codes are append-only: a code is retired before it is removed, and
 removals happen only at a major version (see `errors.py`).
 
-## Unreleased (0.2.x)
+## 0.3.0 — 2026-11-30
 
 ### Retired
 
