@@ -813,7 +813,7 @@ def get_remote_slurm_node(
                 f"Could not parse remote job ID from sbatch output: {result.stdout!r}"
             )
         job_id = int(match.group(1))
-        logger.info("Remote job submitted with ID:", job_id)
+        logger.info("Remote job submitted with ID: %s", job_id)
         _cache_job(model_type_key, job_id, metadata=job_metadata)
         startup_timeout = get_rivault_startup_timeout_sec()
         if not wait_for_running(job_id, timeout=startup_timeout):

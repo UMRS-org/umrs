@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -165,7 +166,7 @@ def test_remote_sbatch_args_preserves_direct_legacy_behavior(rl):
     assert "UMRS_SRC_DIR" not in env
 
 
-def test_get_remote_slurm_node_applies_code_source_defaults(rl, monkeypatch):
+def test_get_remote_slurm_node_applies_code_source_defaults(rl, monkeypatch, caplog):
     command = ""
 
     def fake_run(_site, submitted, timeout=60):
@@ -176,9 +177,12 @@ def test_get_remote_slurm_node_applies_code_source_defaults(rl, monkeypatch):
     monkeypatch.setattr(rl, "_run_remote_slurm_command", fake_run)
     monkeypatch.setattr(rl, "_cache_job", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(rl, "wait_for_running", lambda *_args, **_kwargs: True)
+    caplog.set_level(logging.INFO, logger="umrs.server.rivault_launcher")
     rl.get_remote_slurm_node(_launcher_site(), "model", sbatch_env={})
     assert f"RIVAULT_DIR={RIVAULT_DIR}" in command
     assert f"UMRS_SRC_DIR={UMRS_SRC_DIR}" in command
+    assert "Remote job submitted with ID: 4242" in caplog.text
+    assert "TypeError" not in caplog.text
 
 
 def test_remote_sbatch_env_never_reinterprets_ai4s_sif(rl):
