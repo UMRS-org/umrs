@@ -103,6 +103,8 @@ class ServiceAccountAccess:
     ``personal`` says that login belongs to a person. ``consent_ref`` names the
     operator's written consent ("" = interim). While it is empty, user-work
     lanes run only for admins and ``allowed_projects`` ([] = admins only).
+    The reserved ``*`` entry admits every verified project; ``default`` still
+    needs its own entry for runs without a verified project.
     """
 
     login: str = ""

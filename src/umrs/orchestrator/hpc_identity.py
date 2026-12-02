@@ -161,11 +161,12 @@ def _service_identity(
 
 def _project_listed(project_id: str | None, listed: list[str]) -> bool:
     """A verified project in the list; a run without one (the default bucket)
-    only when the list names ``default`` explicitly."""
+    only when the list names ``default`` explicitly. The reserved ``*`` entry
+    admits every verified project, never the special default bucket by itself."""
     project = str(project_id or "").strip()
     if project in _UNVERIFIED_PROJECTS:
         return "default" in listed
-    return project in listed
+    return "*" in listed or project in listed
 
 
 def _project_verified(project_id: str | None) -> bool:

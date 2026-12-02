@@ -546,6 +546,8 @@ QUOTA_ERRORS = {
     "quota.tokens_per_day_exceeded": 429,
     "quota.rpm_exceeded": 429,
     "quota.concurrent_sessions_exceeded": 429,
+    # ADR-051: active owned projects per account (default five; 2026-12-02).
+    "quota.active_projects_exceeded": 429,
 }
 
 TOOLCACHE_ERRORS = {

@@ -26,7 +26,8 @@ class _Cursor:
         self._result = []
 
     def execute(self, sql, params=None):
-        self._conn._handle(sql, params, self)
+        if not self._conn._handle_metadata_query(sql, params, self):
+            self._conn._handle(sql, params, self)
 
     def fetchone(self):
         if not self._result:
@@ -68,6 +69,7 @@ class _Conn:
 
     def __init__(self):
         self.rows: dict[str, dict] = {}
+        self.account_aliases: dict[str, list[tuple[str, str]]] = {}
 
     def cursor(self):
         return _Cursor(self)
@@ -130,6 +132,18 @@ class _Conn:
             rows = [v for v in rows if v[2] == owner_filter]
         cur._result = [_project(sql, v) for v in rows]
 
+    def _handle_metadata_query(self, sql, params, cur: _Cursor) -> bool:
+        if "FROM users" in sql and "oidc_subject" in sql:
+            identity = params[0]
+            cur._result = list(self.account_aliases.get(identity, [(identity, "")]) or [])
+            return True
+        if "COUNT(*) FROM projects WHERE owner_id = ANY(%s)" in sql:
+            owners = params[0]
+            rows = [v for v in self.rows.values() if v[2] in owners and v[3] == "active"]
+            cur._result = [(len(rows),)]
+            return True
+        return False
+
     def _handle(self, sql, params, cur: _Cursor):
         verb = sql.lstrip().upper()
         if verb.startswith("INSERT"):
@@ -144,6 +158,9 @@ class _Conn:
             cur._result = []
 
     def commit(self):
+        pass
+
+    def rollback(self):
         pass
 
 

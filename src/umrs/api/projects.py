@@ -14,8 +14,10 @@ module (no imports from umrs.api).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
 from typing import Any, NamedTuple, NoReturn
 
 from fastapi import APIRouter, Depends, Request, status
@@ -29,6 +31,94 @@ logger = logging.getLogger(__name__)
 
 class ProjectNotFound(Exception):
     """Raised when a project id does not exist (never silent)."""
+
+
+# Two-key PostgreSQL advisory-lock class for project admission. The account key
+# beside it serializes count-and-insert across every front and uvicorn worker.
+PROJECT_ADMISSION_LOCK_CLASS = 0x50524A43  # "PRJC"
+
+
+def active_projects_per_user_max() -> int:
+    """Active projects an account may own platform-wide (0 = uncapped)."""
+    raw = os.environ.get("UMRS_ACTIVE_PROJECTS_PER_USER_MAX", "5")
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        logger.warning("invalid UMRS_ACTIVE_PROJECTS_PER_USER_MAX=%r; using 5", raw)
+        return 5
+    return value
+
+
+def _owner_ids_for_creation(conn: Any, owner_id: str) -> list[str]:
+    """Canonical aliases for one account across every venue's user registry.
+
+    Per-front JSON files are intentionally venue-local. The shared Postgres
+    users table is the only lookup that cannot turn one person's username and
+    OIDC subject into separate quota buckets or separate advisory locks when a
+    different front cannot resolve the alias locally.
+    """
+    cur = conn.cursor()
+    cur.execute(
+        "WITH RECURSIVE account_aliases(username, oidc_subject) AS ("
+        " SELECT username, oidc_subject FROM users"
+        " WHERE username = %s OR oidc_subject = %s"
+        " UNION"
+        " SELECT u.username, u.oidc_subject FROM users u"
+        " JOIN account_aliases a"
+        " ON u.username IN (a.username, a.oidc_subject)"
+        " OR u.oidc_subject IN (a.username, a.oidc_subject)"
+        ") SELECT DISTINCT username, oidc_subject FROM account_aliases",
+        (owner_id, owner_id),
+    )
+    rows = cur.fetchall()
+    if not rows:
+        raise_typed(
+            PlatformError.projects(
+                "unavailable", f"project owner account {owner_id!r} is not registered"
+            )
+        )
+    usernames = {str(row[0]).strip() for row in rows}
+    subjects = {str(row[1]).strip() for row in rows if str(row[1]).strip()}
+    if len(usernames) != 1 or len(subjects) > 1:
+        raise_typed(
+            PlatformError.projects(
+                "unavailable",
+                f"project owner account {owner_id!r} has conflicting identities",
+            )
+        )
+    return sorted(usernames | subjects)
+
+
+def _project_admission_lock_key(owners: list[str]) -> int:
+    canonical = "\x00".join(sorted(owners)).encode("utf-8")
+    digest = hashlib.sha256(canonical).digest()
+    return int.from_bytes(digest[:4], byteorder="big") & 0x7FFFFFFF
+
+
+def _check_active_project_quota(
+    cur: Any, owners: list[str], owner_id: str, limit: int
+) -> None:
+    if limit <= 0:
+        return
+    cur.execute(
+        "SELECT COUNT(*) FROM projects WHERE owner_id = ANY(%s) AND status = 'active'",
+        (owners,),
+    )
+    row = cur.fetchone()
+    current = int(row[0]) if row else 0
+    if current < limit:
+        return
+    raise_typed(
+        PlatformError.quota(
+            "active_projects_exceeded",
+            f"active project budget exceeded for {owner_id}: current={current} limit={limit}",
+            owner=owner_id,
+            current=current,
+            limit=limit,
+        )
+    )
 
 
 def _as_triggers(raw: Any) -> list[str]:
@@ -104,21 +194,39 @@ class ProjectStore:
             raise ValueError("project_id must be non-empty")
         existing = self._row(pid)
         if existing:
+            self._conn.rollback()
             return existing
         from umrs.shared.project_data_class import default_project_data_class
 
-        cur = self._conn.cursor()
-        cur.execute(
-            """INSERT INTO projects (project_id, name, owner_id, data_class)
-               VALUES (%s, %s, %s, %s)
-               ON CONFLICT (project_id) DO NOTHING""",
-            # ADR-062 amendment D-4: the deployment's default for NEW rows
-            # (stand-alone: non_sensitive). DO NOTHING + the ensuring-shape
-            # return mean an owner's later choice is never rewritten here.
-            (pid, name, owner_id, default_project_data_class()),
-        )
-        self._conn.commit()
-        row = self._row(pid)
+        try:
+            owners = _owner_ids_for_creation(self._conn, owner_id)
+            limit = active_projects_per_user_max()
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT pg_advisory_xact_lock(%s, %s)",
+                (PROJECT_ADMISSION_LOCK_CLASS, _project_admission_lock_key(owners)),
+            )
+            # A same-id request may have won while this one resolved its owner
+            # and waited for the account lock: re-registration stays idempotent.
+            existing = self._row(pid)
+            if existing:
+                self._conn.commit()
+                return existing
+            _check_active_project_quota(cur, owners, owner_id, limit)
+            cur.execute(
+                """INSERT INTO projects (project_id, name, owner_id, data_class)
+                   VALUES (%s, %s, %s, %s)
+                   ON CONFLICT (project_id) DO NOTHING""",
+                # ADR-062 amendment D-4: the deployment's default for NEW rows
+                # (stand-alone: non_sensitive). DO NOTHING + the ensuring-shape
+                # return mean an owner's later choice is never rewritten here.
+                (pid, name, owner_id, default_project_data_class()),
+            )
+            row = self._row(pid)
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
         if row is None:
             raise RuntimeError(f"project insert lost (project_id={pid})")
         return row
@@ -787,7 +895,9 @@ def put_project_budget(
     return {"status": "ok", "budget": budget}
 
 
-def _audit_budget_change(project_id: str, body: BudgetBody, identity: CallerIdentity) -> None:
+def _audit_budget_change(
+    project_id: str, body: BudgetBody, identity: CallerIdentity
+) -> None:
     """ADR-088 W0 ``admin.quota_changed`` for a project budget write: which
     fields were named and whether an admin wrote them (no values)."""
     from umrs.audit.security_events import emit_security
@@ -799,7 +909,8 @@ def _audit_budget_change(project_id: str, body: BudgetBody, identity: CallerIden
         scope="project",
         subject_kind="project",
         subject=project_id,
-        fields=sorted(body.model_fields_set) or ["max_gpu_hours", "max_wall_clock_hours"],
+        fields=sorted(body.model_fields_set)
+        or ["max_gpu_hours", "max_wall_clock_hours"],
         by_admin=bool(identity.is_admin),
     )
 
@@ -1218,14 +1329,20 @@ def get_project_hpc_usage(
     try:
         when = parse_since(since)
     except ValueError:
-        raise_typed(PlatformError.projects("bad_request", f"since: not an ISO date: {since!r}"))
+        raise_typed(
+            PlatformError.projects("bad_request", f"since: not an ISO date: {since!r}")
+        )
     try:
         ledger = get_usage_ledger()
     except LedgerUnavailable as exc:
         raise_typed(PlatformError.hpcaccess("ledger_unavailable", str(exc)), cause=exc)
     return project_usage(
-        ledger, project_id, caller=identity.user_id or "", role=_usage_role(row, identity),
-        since=when, venue=venue,
+        ledger,
+        project_id,
+        caller=identity.user_id or "",
+        role=_usage_role(row, identity),
+        since=when,
+        venue=venue,
     )
 
 

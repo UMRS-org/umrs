@@ -19,8 +19,9 @@ remote_enabled, the archive dir, helper and venue paths and image_digests, but
 no workdir_root: with the converge's verified image only the gated path opens
 (a person's own account, through their gate); the service-account helper lane
 stays unavailable, the reaper is the gated-only one (no helper sweep), and
-service-account user work stays admins only. rccs, ai4s and bdrt read the
-converge-written digests file.
+service-account user work is admitted for every project (2026-12-02), but
+that admission does not create the missing helper lane. rccs, ai4s and bdrt
+read the converge-written digests file.
 """
 
 from __future__ import annotations
@@ -459,12 +460,9 @@ def _uploaded(tmp_path: Path) -> tuple[dict, list, str]:
     return {"steps": steps}, steps, str(tmp_path)
 
 
-def test_bdrt_service_account_user_work_stays_admins_only_with_the_lane_open(bdrt_open):
-    from umrs.orchestrator.hpc_identity import HpcAccessRefused
-
-    with pytest.raises(HpcAccessRefused) as refused:
-        bdrt_open.resolve_user_work(user_id="bob", project_id="bdr-opossum", gated=True)
-    assert refused.value.reason == "project_not_allowed"
+def test_bdrt_service_account_admits_projects_but_personal_gate_still_wins(bdrt_open):
+    bob = bdrt_open.resolve_user_work(user_id="bob", project_id="bdr-opossum", gated=True)
+    assert (bob.mode, bob.login) == ("service_account", "mnagaso")
     admin = bdrt_open.resolve_user_work(user_id="root", project_id="bdr-opossum", gated=True)
     assert (admin.mode, admin.login) == ("service_account", "mnagaso")
     person = bdrt_open.resolve_user_work(user_id="alice", project_id="bdr-opossum", gated=True)
@@ -475,7 +473,7 @@ def test_bdrt_service_account_user_work_stays_admins_only_with_the_lane_open(bdr
     )
 
 
-def test_bdrt_runs_uploaded_code_only_under_a_persons_own_account(bdrt_open, tmp_path):
+def test_bdrt_only_the_personal_gate_has_a_lane_for_uploaded_code(bdrt_open, tmp_path):
     from umrs.server import workflow_runner as wr
 
     wf, steps, src = _uploaded(tmp_path)
@@ -486,9 +484,10 @@ def test_bdrt_runs_uploaded_code_only_under_a_persons_own_account(bdrt_open, tmp
         )
 
     assert lane("alice", True) == ("slurm", "")
-    name, refusal = lane("bob", False)  # a non-admin on the service account
-    assert name is None and "project_not_allowed" in refusal
-    assert lane("root", False) == (None, wr._NO_HPC_LANE)  # admin: no helper lane here
+    # Project admission was opened on 2026-12-02; it does not create the
+    # service-account helper lane, so non-admin service work still stops here.
+    assert lane("bob", False) == (None, wr._NO_HPC_LANE)
+    assert lane("root", False) == (None, wr._NO_HPC_LANE)
 
 
 def test_bdrt_publishes_a_gate_profile_naming_its_archive_dir():
@@ -556,14 +555,9 @@ def test_octopus_paths_are_on_the_octopus_home():
         assert path.startswith(OCTOPUS_HOME + "/"), path
 
 
-#: ADR-112 G-8: the maintainer's interim per-site lists ([] = admins only).
-DEMO_PROJECTS = ["bdr-opossum", "spring-8", "brc-mouse", "default"]  # default: 2026-11-09
-ALLOWED_PROJECTS = {
-    "rccs-front": DEMO_PROJECTS,
-    "ai4s-front": DEMO_PROJECTS,
-    "bdrt-front": [],
-    "octopus-front": [],
-}
+#: ADR-112 G-8 (2026-12-02): all personal-service-account fronts admit every
+#: verified project; the special default bucket remains an explicit second entry.
+ALLOWED_PROJECTS = {front: ["*", "default"] for front in FRONTS}
 RETIRED_SCHEDULER_KEYS = (
     "slurm_delegation",
     "service_pubkey_path",
