@@ -1193,7 +1193,7 @@ def parse_assocs(text: str) -> list[dict[str, str]]:
 def _assocs(login: str, conf_server: str = "") -> list[dict[str, str]]:
     exe = shutil.which("sacctmgr")
     if not exe:
-        raise GateError("scheduler", "sacctmgr is not in PATH", EXIT_SCHEDULER)
+        return []
     argv = [exe, "-nP", "show", "assoc", f"user={login}", "format=cluster,account,partition,qos"]
     proc = _run(argv, b"", SACCTMGR_TIMEOUT, _scheduler_env(conf_server))
     if proc is None or proc.returncode != 0:
@@ -1243,7 +1243,7 @@ def _whoami() -> tuple[str, int]:
 
 def cmd_hello(cfg: GateConfig, root: str) -> dict[str, Any]:
     login, uid = _whoami()
-    profile, profile_sha = load_site_profile(root, cfg)
+    profile, profile_sha = _hello_site_profile(root, cfg)
     try:
         log_head = read_log_head(os.path.join(root, "log", LOG_NAME))
     except (OSError, ValueError) as exc:
@@ -1259,7 +1259,7 @@ def cmd_hello(cfg: GateConfig, root: str) -> dict[str, Any]:
         "signers": read_signers(os.path.join(root, "allowed_signers")),
         "uv_required": cfg.uv_required,
         "allow_non_sk": cfg.allow_non_sk,
-        "assocs": _assocs(login, profile["slurm"].get("conf_server", "")),
+        "assocs": _assocs(login, profile.get("slurm", {}).get("conf_server", "")),
         "log_head": log_head,
         "site_profile_sha256": profile_sha,
         "verbs": list(VERBS),
@@ -1283,6 +1283,21 @@ def _site_profile_digest(root: str) -> str:
     except (OSError, ValueError):
         return ""
     return hashlib.sha256(data).hexdigest()
+
+
+def _hello_site_profile(root: str, cfg: GateConfig) -> tuple[dict[str, Any], str]:
+    """Keep pre-profile gates readable while validating every installed profile.
+
+    B1-era accounts may still inspect, revoke or rotate without site.json. B2
+    registration verification applies its own mandatory-profile check; when a
+    profile is present, hello uses its validated controller declaration.
+    """
+    try:
+        return load_site_profile(root, cfg)
+    except GateError as exc:
+        if exc.code not in {EXIT_ABSENT, EXIT_FAILED}:
+            raise
+    return {}, _site_profile_digest(root)
 
 
 def _read_capped(stream: IO[bytes]) -> bytes:

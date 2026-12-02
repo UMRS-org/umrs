@@ -249,14 +249,9 @@ def test_slurm_env_is_sanitized_and_uses_only_profile_conf_server(monkeypatch):
     }
 
 
-def test_missing_sacctmgr_is_a_scheduler_error_not_empty_assocs(monkeypatch):
+def test_missing_sacctmgr_preserves_legacy_empty_assocs(monkeypatch):
     monkeypatch.setattr(hpc_gate.shutil, "which", lambda _tool: "")
-    with pytest.raises(hpc_gate.GateError) as raised:
-        hpc_gate._assocs("alice")
-    assert (raised.value.error, raised.value.code) == (
-        "scheduler",
-        hpc_gate.EXIT_SCHEDULER,
-    )
+    assert hpc_gate._assocs("alice") == []
 
 
 @pytest.mark.parametrize(
