@@ -148,6 +148,11 @@ ENV_UMRS_SERVER_HOST="${UMRS_SERVER_HOST:-}"
 ENV_UMRS_ADVERTISE_HOST="${UMRS_ADVERTISE_HOST:-}"
 ENV_S3_ENDPOINT_URL="${S3_ENDPOINT_URL:-}"
 ENV_S3_BUCKET="${S3_BUCKET:-}"
+ENV_UMRS_FRONT_COMPOSE_FILE="${UMRS_FRONT_COMPOSE_FILE:-}"
+ENV_UMRS_RCCS_CONFIG_ROOT="${UMRS_RCCS_CONFIG_ROOT:-}"
+ENV_UMRS_AI4S_CONFIG_ROOT="${UMRS_AI4S_CONFIG_ROOT:-}"
+ENV_UMRS_BDRT_CONFIG_ROOT="${UMRS_BDRT_CONFIG_ROOT:-}"
+ENV_UMRS_OCTOPUS_CONFIG_ROOT="${UMRS_OCTOPUS_CONFIG_ROOT:-}"
 set -o allexport
 source .env
 set +o allexport
@@ -155,6 +160,15 @@ set +o allexport
 [[ -n "$ENV_UMRS_ADVERTISE_HOST" ]] && UMRS_ADVERTISE_HOST="$ENV_UMRS_ADVERTISE_HOST"
 [[ -n "$ENV_S3_ENDPOINT_URL" ]] && S3_ENDPOINT_URL="$ENV_S3_ENDPOINT_URL"
 [[ -n "$ENV_S3_BUCKET" ]] && S3_BUCKET="$ENV_S3_BUCKET"
+[[ -n "$ENV_UMRS_FRONT_COMPOSE_FILE" ]] && UMRS_FRONT_COMPOSE_FILE="$ENV_UMRS_FRONT_COMPOSE_FILE"
+[[ -n "$ENV_UMRS_RCCS_CONFIG_ROOT" ]] && UMRS_RCCS_CONFIG_ROOT="$ENV_UMRS_RCCS_CONFIG_ROOT"
+[[ -n "$ENV_UMRS_AI4S_CONFIG_ROOT" ]] && UMRS_AI4S_CONFIG_ROOT="$ENV_UMRS_AI4S_CONFIG_ROOT"
+[[ -n "$ENV_UMRS_BDRT_CONFIG_ROOT" ]] && UMRS_BDRT_CONFIG_ROOT="$ENV_UMRS_BDRT_CONFIG_ROOT"
+[[ -n "$ENV_UMRS_OCTOPUS_CONFIG_ROOT" ]] && UMRS_OCTOPUS_CONFIG_ROOT="$ENV_UMRS_OCTOPUS_CONFIG_ROOT"
+
+# The Compose file may live in r4-ops; relative paths still belong here.
+COMPOSE_FILE="${UMRS_FRONT_COMPOSE_FILE:-${SCRIPT_DIR}/docker-compose.yaml}"
+COMPOSE_ARGS=(--project-directory "$SCRIPT_DIR" -f "$COMPOSE_FILE")
 
 # ─── Object store settings (ADR-055: SeaweedFS; MINIO_* names accepted as legacy) ──
 # S3_ROOT_USER/S3_ROOT_PASSWORD bootstrap the SeaweedFS admin identity. Older
@@ -293,7 +307,7 @@ if [[ "$START_MODE" != "--server" ]]; then
         done
     done
 
-    podman compose -f "${SCRIPT_DIR}/docker-compose.yaml" up -d postgres seaweedfs
+    podman compose "${COMPOSE_ARGS[@]}" up -d postgres seaweedfs
 
     # Wait for postgres
     echo -n "  Waiting for postgres..."
@@ -378,7 +392,7 @@ echo "Ensuring UMRS server image is available..."
 if [[ "${UMRS_IMAGE_REBUILD:-false}" == "true" ]] || \
    ! podman image exists "$UMRS_IMAGE" 2>/dev/null; then
     echo "  Building UMRS server image..."
-    podman compose -f "${SCRIPT_DIR}/docker-compose.yaml" build umrs-server-rccs
+    podman compose "${COMPOSE_ARGS[@]}" build umrs-server-rccs
 fi
 
 # Helper: run a one-shot Python snippet inside the UMRS server image.
@@ -670,7 +684,7 @@ for cluster in ['rccs', 'ai4s', 'bdrt', 'octopus']:
 # ─── Stop existing UMRS server containers (or legacy native processes) ────────
 # Stop compose-managed UMRS containers (idempotent if not running)
 echo "Stopping existing UMRS server containers..."
-podman compose -f "${SCRIPT_DIR}/docker-compose.yaml" stop umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus 2>/dev/null || true
+podman compose "${COMPOSE_ARGS[@]}" stop umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus 2>/dev/null || true
 
 # Also clean up any legacy native PID-managed servers from before containerization
 for pidfile in "${SCRIPT_DIR}"/server-*.pid; do
@@ -939,7 +953,7 @@ fi
 DOCMODELS_ENABLED=false
 if [[ "${UMRS_FRONT_ENABLE_DOCMODELS:-true}" == "true" ]]; then
     echo "Starting the knowledge ingest model service (umrs-docmodels)..."
-    if podman compose -f "${SCRIPT_DIR}/docker-compose.yaml" up -d umrs-docmodels; then
+    if podman compose "${COMPOSE_ARGS[@]}" up -d umrs-docmodels; then
         DOCMODELS_ENABLED=true
     else
         echo "  WARNING: umrs-docmodels did not start; the servers fall back (job notes)"
@@ -954,10 +968,10 @@ fi
 
 echo ""
 echo "Starting UMRS server containers via podman compose..."
-echo "  RCCS site config: ../rccs-front/site.yaml"
-echo "  AI4S site config: ../ai4s-front/site.yaml"
-echo "  bdrt site config: ../bdrt-front/site.yaml"
-echo "  octopus site config: ../octopus-front/site.yaml"
+echo "  RCCS site config: ${UMRS_RCCS_CONFIG_ROOT:-..}/rccs-front/site.yaml"
+echo "  AI4S site config: ${UMRS_AI4S_CONFIG_ROOT:-..}/ai4s-front/site.yaml"
+echo "  bdrt site config: ${UMRS_BDRT_CONFIG_ROOT:-..}/bdrt-front/site.yaml"
+echo "  octopus site config: ${UMRS_OCTOPUS_CONFIG_ROOT:-..}/octopus-front/site.yaml"
 echo "  RCCS ZMQ port: ${UMRS_RCCS_ZMQ_PORT}, HTTP port: ${UMRS_RCCS_PORT:-8000}"
 echo "  AI4S ZMQ port: ${UMRS_AI4S_ZMQ_PORT}, HTTP port: ${UMRS_AI4S_PORT:-8002}"
 echo "  bdrt ZMQ port: ${UMRS_BDRT_ZMQ_PORT}, HTTP port: ${UMRS_BDRT_PORT:-8004}"
@@ -975,13 +989,13 @@ export VISION_S3_PRESIGN_ENDPOINT="${VISION_S3_PRESIGN_ENDPOINT:-http://minio-ho
 export UMRS_ADMIN_S3_CONFIGURATION_FILE="${UMRS_ADMIN_S3_CONFIGURATION_FILE:-/etc/umrs/s3cfg}"
 
 # Start UMRS server containers (image already built earlier)
-podman compose -f "${SCRIPT_DIR}/docker-compose.yaml" up -d \
+podman compose "${COMPOSE_ARGS[@]}" up -d \
     umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus
 
 # Start optional MCP Apps (when enabled)
 if [[ "${UMRS_FRONT_ENABLE_MCP:-false}" == "true" ]]; then
     echo "  Starting MCP Apps..."
-    podman compose -f "${SCRIPT_DIR}/docker-compose.yaml" up -d mcp-apps
+    podman compose "${COMPOSE_ARGS[@]}" up -d mcp-apps
 fi
 
 # Wait for RCCS server readiness
@@ -995,7 +1009,7 @@ for i in $(seq 1 90); do
         echo " failed (container exited)."
         echo "ERROR: RCCS server container exited. Check logs:"
         echo "  podman compose -f docker-compose.yaml logs umrs-server-rccs"
-        podman compose -f "${SCRIPT_DIR}/docker-compose.yaml" logs --tail=20 umrs-server-rccs 2>/dev/null || true
+        podman compose "${COMPOSE_ARGS[@]}" logs --tail=20 umrs-server-rccs 2>/dev/null || true
         exit 1
     fi
     echo -n "."
@@ -1014,7 +1028,7 @@ for i in $(seq 1 90); do
         echo " failed (container exited)."
         echo "ERROR: AI4S server container exited. Check logs:"
         echo "  podman compose -f docker-compose.yaml logs umrs-server-ai4s"
-        podman compose -f "${SCRIPT_DIR}/docker-compose.yaml" logs --tail=20 umrs-server-ai4s 2>/dev/null || true
+        podman compose "${COMPOSE_ARGS[@]}" logs --tail=20 umrs-server-ai4s 2>/dev/null || true
         exit 1
     fi
     echo -n "."
@@ -1033,7 +1047,7 @@ for i in $(seq 1 90); do
         echo " failed (container exited)."
         echo "ERROR: bdrt server container exited. Check logs:"
         echo "  podman compose -f docker-compose.yaml logs umrs-server-bdrt"
-        podman compose -f "${SCRIPT_DIR}/docker-compose.yaml" logs --tail=20 umrs-server-bdrt 2>/dev/null || true
+        podman compose "${COMPOSE_ARGS[@]}" logs --tail=20 umrs-server-bdrt 2>/dev/null || true
         exit 1
     fi
     echo -n "."
@@ -1052,7 +1066,7 @@ for i in $(seq 1 90); do
         echo " failed (container exited)."
         echo "ERROR: octopus server container exited. Check logs:"
         echo "  podman compose -f docker-compose.yaml logs umrs-server-octopus"
-        podman compose -f "${SCRIPT_DIR}/docker-compose.yaml" logs --tail=20 umrs-server-octopus 2>/dev/null || true
+        podman compose "${COMPOSE_ARGS[@]}" logs --tail=20 umrs-server-octopus 2>/dev/null || true
         exit 1
     fi
     echo -n "."
@@ -1167,7 +1181,7 @@ RCCS_STATUS="$(podman inspect -f '{{.State.Status}}' umrs-server-rccs 2>/dev/nul
 if [[ "$RCCS_STATUS" != "running" ]]; then
     echo ""
     echo "ERROR: RCCS server container not running (status: ${RCCS_STATUS})"
-    podman compose -f "${SCRIPT_DIR}/docker-compose.yaml" logs --tail=20 umrs-server-rccs 2>/dev/null || true
+    podman compose "${COMPOSE_ARGS[@]}" logs --tail=20 umrs-server-rccs 2>/dev/null || true
     FAIL=1
 fi
 
@@ -1175,7 +1189,7 @@ AI4S_STATUS="$(podman inspect -f '{{.State.Status}}' umrs-server-ai4s 2>/dev/nul
 if [[ "$AI4S_STATUS" != "running" ]]; then
     echo ""
     echo "ERROR: AI4S server container not running (status: ${AI4S_STATUS})"
-    podman compose -f "${SCRIPT_DIR}/docker-compose.yaml" logs --tail=20 umrs-server-ai4s 2>/dev/null || true
+    podman compose "${COMPOSE_ARGS[@]}" logs --tail=20 umrs-server-ai4s 2>/dev/null || true
     FAIL=1
 fi
 

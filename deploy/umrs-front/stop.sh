@@ -16,13 +16,24 @@ if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
     export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 fi
 
-COMPOSE_FILE="$(pwd)/docker-compose.yaml"
+SCRIPT_DIR="$(pwd)"
+if [[ -z "${UMRS_FRONT_COMPOSE_FILE:-}" && -f .env ]]; then
+    # Isolate .env: only the Compose path returns; stop.sh's other state stays unchanged.
+    UMRS_FRONT_COMPOSE_FILE="$(
+        set +u
+        # shellcheck source=/dev/null
+        source .env
+        printf '%s' "${UMRS_FRONT_COMPOSE_FILE:-}"
+    )"
+fi
+COMPOSE_FILE="${UMRS_FRONT_COMPOSE_FILE:-${SCRIPT_DIR}/docker-compose.yaml}"
+COMPOSE_ARGS=(--project-directory "$SCRIPT_DIR" -f "$COMPOSE_FILE")
 
 # ─── Stop UMRS server containers ────────────────────────────────────────────
 echo "Stopping UMRS server containers..."
 if [[ -f "$COMPOSE_FILE" ]]; then
-    podman compose -f "$COMPOSE_FILE" stop umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus 2>/dev/null || true
-    podman compose -f "$COMPOSE_FILE" rm -f umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus 2>/dev/null || true
+    podman compose "${COMPOSE_ARGS[@]}" stop umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus 2>/dev/null || true
+    podman compose "${COMPOSE_ARGS[@]}" rm -f umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus 2>/dev/null || true
 else
     # Fallback: direct container stop (compose file missing)
     podman stop umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus 2>/dev/null || true
@@ -89,7 +100,7 @@ case "${1:-}" in
     --all)
         echo "Stopping infrastructure containers..."
         if [[ -f "$COMPOSE_FILE" ]]; then
-            podman compose -f "$COMPOSE_FILE" down 2>/dev/null || true
+            podman compose "${COMPOSE_ARGS[@]}" down 2>/dev/null || true
         else
             podman stop umrs-postgres umrs-seaweedfs umrs-minio 2>/dev/null || true
         fi
@@ -112,7 +123,7 @@ case "${1:-}" in
             fi
         done
         if [[ -f "$COMPOSE_FILE" ]]; then
-            podman compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+            podman compose "${COMPOSE_ARGS[@]}" down -v 2>/dev/null || true
         else
             podman stop umrs-postgres umrs-seaweedfs umrs-minio 2>/dev/null || true
             podman rm -f umrs-postgres umrs-seaweedfs umrs-minio 2>/dev/null || true

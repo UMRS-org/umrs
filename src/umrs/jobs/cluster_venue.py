@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from umrs.jobs.models import Job, JobAttempt
+from umrs.orchestrator.site_config import apply_wrapper_code_source_defaults
 from umrs.shared import compat_names
 
 from .research_loop_backend import REF_PREFIX
@@ -98,15 +99,21 @@ def _require_loop_declarations() -> tuple[str, str]:
 def _cluster_deploy_dir() -> str:
     """Remote deploy dir for this site's wrapper stack.
 
-    Resolved the same way RemoteSlurmBackend resolves its job-info dir:
-    ``site.yaml`` ``extra.slurm_job_info_dir``'s parent — a path that exists
-    on the *remote* submit host, not inside the server container. Falls back
-    to the local repo path ``deploy/<this site's name>`` (unit tests /
-    in-proc submit seams; U3 S6e-2: no site name is hard-coded). An
-    unreadable site.yaml raises here instead of silently picking a path.
+    Prefer the declared wrapper's parent so an ops checkout can hold both
+    ``serve-model.slurm`` and ``loop-job.slurm`` while job state lives
+    elsewhere (ADR-107 O-2). Otherwise retain the historical
+    ``extra.slurm_job_info_dir`` parent. Both are paths on the *remote* submit
+    host, not inside the server container. Falls back to the local repo path
+    ``deploy/<this site's name>`` (unit tests / in-proc submit seams; U3 S6e-2:
+    no site name is hard-coded). An unreadable site.yaml raises here instead
+    of silently picking a path.
     """
     site = _loaded_site()
-    info_dir = (getattr(site, "extra", None) or {}).get("slurm_job_info_dir")
+    extra = getattr(site, "extra", None) or {}
+    wrapper_script = extra.get("slurm_wrapper_script")
+    if wrapper_script:
+        return str(Path(str(wrapper_script)).parent)
+    info_dir = extra.get("slurm_job_info_dir")
     if info_dir:
         return str(Path(str(info_dir)).parent)
     name = str(getattr(site, "name", "") or "")
@@ -206,6 +213,9 @@ class ClusterSlurmSubmitter:
             "UMRS_GATEWAY_HMAC_SECRET_HEX": _hmac_hex(_gateway_hmac_secret()),
             "RIVAULT_WRAPPER_DIR": deploy_dir,
         }
+        apply_wrapper_code_source_defaults(
+            env, getattr(_loaded_site(), "extra", {}) or {}, wrapper
+        )
         # WP-12 round 2: OTel trace-context propagation across the durable-job
         # boundary — only when the server-side boot is active; never fabricate.
         env.update(_otel_job_env())

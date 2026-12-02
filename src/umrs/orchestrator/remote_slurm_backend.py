@@ -41,6 +41,7 @@ from .base import (
     JobInfo,
     JobStatus,
 )
+from .site_config import apply_wrapper_code_source_defaults
 from .slurm_backend import SlurmBackend
 from .ssh_control import SSHControlConfig, SSHControlManager
 from .tunnel_pool import TunnelPool, TunnelPoolConfig
@@ -769,6 +770,12 @@ class RemoteSlurmBackend(SlurmBackend):
         env_overrides["VLLM_MODEL_PATH"] = model_path
         env_overrides.setdefault(
             "VLLM_SERVED_MODEL_NAME", env_overrides.get("MODEL_NAME", model_path)
+        )
+        apply_wrapper_code_source_defaults(
+            env_overrides,
+            getattr(getattr(self, "config", None), "extra", {})
+            or getattr(_site_or_none(), "extra", {}),
+            wrapper_script,
         )
         env_overrides.setdefault("RIVAULT_WRAPPER_DIR", os.path.dirname(wrapper_script))
         env_overrides.setdefault("JOB_INFO_DIR", output_dir)

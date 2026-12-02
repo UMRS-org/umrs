@@ -106,7 +106,7 @@ def _base_profile(site: Any, domain: str) -> dict[str, Any]:
     names = pc.split_partitions(se.partition) or (
         [se.partition] if se.partition else []
     )
-    return {
+    profile = {
         "v": 1,
         "site": str(site.name),
         "domain": domain,
@@ -134,6 +134,11 @@ def _base_profile(site: Any, domain: str) -> dict[str, Any]:
         "endpoint": _endpoint_caps(se),
         "watch_seconds": WATCH_SECONDS,
     }
+    remote_env = site.extra.get("ssh_remote_env", {})
+    conf_server = remote_env.get("SLURM_CONF_SERVER")
+    if conf_server:
+        profile["slurm"]["conf_server"] = conf_server
+    return profile
 
 
 def _override(profile: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
