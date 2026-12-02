@@ -700,6 +700,17 @@ def _remote_job_info_dir(site):
     return "/tmp"
 
 
+def _remote_sbatch_env(site, sbatch_env):
+    """Apply separated-wrapper code defaults at the low-complexity seam."""
+    env_overrides = dict(sbatch_env or {})
+    from umrs.orchestrator.site_config import apply_wrapper_code_source_defaults
+
+    apply_wrapper_code_source_defaults(
+        env_overrides, getattr(site, "extra", {}), _remote_wrapper_script(site)
+    )
+    return env_overrides
+
+
 def _remote_sbatch_args(site, sbatch_env, slurm_overrides=None):
     job_info_dir = _remote_job_info_dir(site)
     scheduler = site.scheduler
@@ -783,7 +794,10 @@ def get_remote_slurm_node(
         job_id = int(job_id_to_use)
     else:
         sbatch_args = _choose_remote_partition(
-            site, _remote_sbatch_args(site, sbatch_env, slurm_overrides)
+            site,
+            _remote_sbatch_args(
+                site, _remote_sbatch_env(site, sbatch_env), slurm_overrides
+            ),
         )
         command = shlex.join(sbatch_args)
         logger.info("[remote-slurm] %s", pc.redact_exports(sbatch_args))

@@ -79,10 +79,11 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import IO, Any
 
-GATE_VERSION = "3"
+# Gate v4 carries reviewed profile slurm.conf_server for configless Slurm.
+GATE_VERSION = "4"
 #: ``gate.json`` written by a B1 ("1") or B2 ("2") install keeps working after
 #: the upgrade (plan section 6 "C/D.0", K1).
-GATE_CONFIG_VERSIONS = ("1", "2", "3")
+GATE_CONFIG_VERSIONS = ("1", "2", "3", "4")
 
 NAMESPACE_INTENT = "umrs-intent-v1@{domain}"
 NAMESPACE_GRANT = "umrs-grant-v1@{domain}"
@@ -1138,11 +1139,14 @@ def _tool_env() -> dict[str, str]:
     return {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": os.environ.get("HOME", "/")}
 
 
-def _scheduler_env() -> dict[str, str]:
+def _scheduler_env(conf_server: str = "") -> dict[str, str]:
     """sacctmgr sees PATH, HOME and the C locale, never the rest of the
     session environment (what the SSH client sent through AcceptEnv)."""
     path = os.environ.get("PATH") or "/usr/bin:/bin"
-    return {"PATH": path, "LC_ALL": "C", "HOME": os.environ.get("HOME", "/")}
+    env = {"PATH": path, "LC_ALL": "C", "HOME": os.environ.get("HOME", "/")}
+    if conf_server:
+        env["SLURM_CONF_SERVER"] = conf_server
+    return env
 
 
 def ssh_keygen_verify(
@@ -1186,12 +1190,12 @@ def parse_assocs(text: str) -> list[dict[str, str]]:
     return rows
 
 
-def _assocs(login: str) -> list[dict[str, str]]:
+def _assocs(login: str, conf_server: str = "") -> list[dict[str, str]]:
     exe = shutil.which("sacctmgr")
     if not exe:
-        return []
+        raise GateError("scheduler", "sacctmgr is not in PATH", EXIT_SCHEDULER)
     argv = [exe, "-nP", "show", "assoc", f"user={login}", "format=cluster,account,partition,qos"]
-    proc = _run(argv, b"", SACCTMGR_TIMEOUT, _scheduler_env())
+    proc = _run(argv, b"", SACCTMGR_TIMEOUT, _scheduler_env(conf_server))
     if proc is None or proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", "replace").strip() if proc else "did not finish"
         raise GateError("scheduler", _clip(f"sacctmgr: {detail}"), EXIT_SCHEDULER)
@@ -1239,6 +1243,7 @@ def _whoami() -> tuple[str, int]:
 
 def cmd_hello(cfg: GateConfig, root: str) -> dict[str, Any]:
     login, uid = _whoami()
+    profile, profile_sha = load_site_profile(root, cfg)
     try:
         log_head = read_log_head(os.path.join(root, "log", LOG_NAME))
     except (OSError, ValueError) as exc:
@@ -1254,9 +1259,9 @@ def cmd_hello(cfg: GateConfig, root: str) -> dict[str, Any]:
         "signers": read_signers(os.path.join(root, "allowed_signers")),
         "uv_required": cfg.uv_required,
         "allow_non_sk": cfg.allow_non_sk,
-        "assocs": _assocs(login),
+        "assocs": _assocs(login, profile["slurm"].get("conf_server", "")),
         "log_head": log_head,
-        "site_profile_sha256": _site_profile_digest(root),
+        "site_profile_sha256": profile_sha,
         "verbs": list(VERBS),
         "checkpoint": checkpoint_text(cfg.site, login, log_head),
     }
@@ -2177,8 +2182,31 @@ def _is_slurm_path(value: Any) -> bool:
     return isinstance(value, str) and all(_is_abs_path(part) for part in value.split(":"))
 
 
+_CONF_SERVER_PORT_RE = re.compile(r"[0-9]{1,5}")
+
+
+def _is_conf_server_endpoint(item: str) -> bool:
+    host, sep, port = item.rpartition(":")
+    return (
+        bool(sep)
+        and _DOMAIN_RE.fullmatch(host) is not None
+        and _CONF_SERVER_PORT_RE.fullmatch(port) is not None
+        and 1 <= int(port) <= 65535
+    )
+
+
+def _is_conf_server(value: Any) -> bool:
+    """One or more DNS/IPv4 ``host:port`` endpoints, with no shell syntax."""
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 4096
+        and all(_is_conf_server_endpoint(item) for item in value.split(","))
+    )
+
+
 _PATH = _pred(_is_abs_path, "must be a plain absolute normalized path")
 _OPT_PATH = _pred(lambda v: v == "" or _is_abs_path(v), "must be empty or an absolute path")
+_CONF_SERVER = _pred(_is_conf_server, "must be a comma-separated host:port list")
 _PARTITION = _obj(
     {
         "arch": _one_of("x86_64", "aarch64"),
@@ -2203,7 +2231,9 @@ _PROFILE = _obj(
                 "owner_uids": _list_of(_UINT, 0, 64),
                 "queue_seconds": _UINT,
                 "grace_seconds": _UINT,
-            }
+                "conf_server": _CONF_SERVER,
+            },
+            optional=("conf_server",),
         ),
         "partitions": _map_of(_matching(_PARTITION_RE), _PARTITION, MAX_PARTITIONS),
         "gpu": _obj({"enabled": _BOOL, "form": _one_of("cdi", "rocm", "nvidia-devices")}),
@@ -4185,13 +4215,17 @@ def _slurm_env(s: _Session) -> dict[str, str]:
     """``env -i PATH=<slurm.path> HOME USER LOGNAME LC_ALL=C``: nothing else of
     the session reaches a Slurm command."""
     login = s.login
-    return {
+    env = {
         "PATH": s.profile["slurm"]["path"],
         "HOME": s.home,
         "USER": login,
         "LOGNAME": login,
         "LC_ALL": "C",
     }
+    conf_server = s.profile["slurm"].get("conf_server", "")
+    if conf_server:
+        env["SLURM_CONF_SERVER"] = conf_server
+    return env
 
 
 def _slurm(

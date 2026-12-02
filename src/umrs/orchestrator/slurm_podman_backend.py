@@ -40,7 +40,7 @@ from .base import (
     OrchestratorBackend,
     OrchestratorConfig,
 )
-from .site_config import SiteConfig, get_site_config
+from .site_config import SiteConfig, apply_wrapper_code_source_defaults, get_site_config
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +165,7 @@ class SlurmPodmanBackend(OrchestratorBackend):
         env = self.site.to_env()
         env.update(os.environ)
         env.update(overrides)  # explicit overrides win
+        apply_wrapper_code_source_defaults(env, self.site.extra, self.slurm_script)
         return env
 
     def _resolve_output_dir(self) -> Path:

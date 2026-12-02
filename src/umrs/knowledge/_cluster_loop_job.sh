@@ -51,7 +51,7 @@ if [[ -z "${LOOP_IMAGE}" ]]; then
 fi
 # END loop-job declarations
 
-_venue_sh="${RIVAULT_WRAPPER_DIR}/../../src/umrs/mini-rivault-llm/venue.sh"
+_venue_sh="${R4_DIR:-${RIVAULT_WRAPPER_DIR}/../../src/umrs}/mini-rivault-llm/venue.sh"
 [[ -f "${_venue_sh}" ]] || {
   echo "[loop-job] FATAL: venue.sh not found at ${_venue_sh}"
   exit 1

@@ -56,6 +56,37 @@ def _expand_env_refs(value: Any) -> Any:
     return value
 
 
+_WRAPPER_CODE_SOURCE_SCRIPTS = frozenset({"serve-model.slurm", "loop-job.slurm"})
+
+
+def wrapper_code_source_defaults(
+    extra: dict[str, Any], wrapper_script: str
+) -> dict[str, str]:
+    """Code-tree exports for an ops-hosted Podman/loop wrapper (ADR-107 O-2).
+
+    AI4S ``serve.slurm`` and ``serve-pd.slurm`` are deliberately excluded:
+    their ``RIVAULT_DIR`` names a SIF, not the mini-RiVault source directory.
+    """
+    raw_repo_dir = str((extra or {}).get("code_repo_dir") or "").strip()
+    wrapper_name = os.path.basename(str(wrapper_script or "").strip().rstrip("/"))
+    if not raw_repo_dir or wrapper_name not in _WRAPPER_CODE_SOURCE_SCRIPTS:
+        return {}
+    repo_dir = raw_repo_dir.rstrip("/") or "/"
+    src_dir = os.path.join(repo_dir, "src", "umrs")
+    return {
+        "RIVAULT_DIR": os.path.join(src_dir, "mini-rivault-llm"),
+        "UMRS_SRC_DIR": src_dir,
+    }
+
+
+def apply_wrapper_code_source_defaults(
+    env: dict[str, str], extra: dict[str, Any], wrapper_script: str
+) -> None:
+    """Add code-source defaults without replacing any explicit export."""
+    for name, value in wrapper_code_source_defaults(extra, wrapper_script).items():
+        env.setdefault(name, value)
+
+
 # ---------------------------------------------------------------------------
 # Dataclasses
 # ---------------------------------------------------------------------------
