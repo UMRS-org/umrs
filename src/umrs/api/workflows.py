@@ -231,8 +231,12 @@ class IntentProposalRequest(BaseModel):
         default=None, description="Project (strict uses the verified headers)"
     )
     version: str | None = Field(default=None, description="The version (ADR-113 D-3)")
-    params: dict[str, Any] = Field(default_factory=dict, description="Runtime parameters")
-    input_files: list[str] | None = Field(default=None, description="Optional input file keys")
+    params: dict[str, Any] = Field(
+        default_factory=dict, description="Runtime parameters"
+    )
+    input_files: list[str] | None = Field(
+        default=None, description="Optional input file keys"
+    )
     inputs: dict[str, list[dict[str, Any]]] | None = Field(
         default=None,
         description="Per step: objects you chose, {bucket, key, sha256, size} (listed)",
@@ -849,7 +853,6 @@ def require_verified_workflow_identity(
                 "Gateway-verified identity signature rejected",
             )
         )
-
 
 
 # Public since U3 S1 item 10; the private name stays for this module's routes.
@@ -2085,7 +2088,7 @@ def _load_extracted_workflow_json(dest: str) -> tuple[str, dict[str, Any]]:
     try:
         with open(workflow_json_path, encoding="utf-8") as handle:
             workflow_json = json.load(handle)
-    except Exception as exc:
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         raise_typed(
             PlatformError.workflows(
                 "failure", f"Failed to load extracted workflow.json: {exc}"
@@ -2340,7 +2343,9 @@ async def trigger_workflow(
     return _dispatch_trigger(resolved, x_r4_session_id)
 
 
-@router.post("/{workflow_name}/intent-proposal", operation_id="workflow_intent_proposal")
+@router.post(
+    "/{workflow_name}/intent-proposal", operation_id="workflow_intent_proposal"
+)
 def propose_workflow_intent(
     workflow_name: str,
     request: IntentProposalRequest,
@@ -2365,7 +2370,9 @@ def propose_workflow_intent(
     caller = _WorkflowHeaders(
         x_user_id, x_verified_project_id, x_verified_is_admin, x_verified_hmac
     )
-    resolved = _resolve_trigger(workflow_name, request.as_trigger(), caller, memberships)
+    resolved = _resolve_trigger(
+        workflow_name, request.as_trigger(), caller, memberships
+    )
     _refuse_unscoped_trigger(scope_request, resolved.name, resolved)
     return _proposal(workflow_name, resolved, request.inputs)
 
@@ -2382,12 +2389,14 @@ def _proposal(
         return _proposal_or_raise(workflow_name, resolved, inputs)
     except IntentInvalid as exc:
         raise_typed(
-            PlatformError.hpcaccess("intent_invalid", str(exc), reason=exc.reason), cause=exc
+            PlatformError.hpcaccess("intent_invalid", str(exc), reason=exc.reason),
+            cause=exc,
         )
     except (GateStale, SiteProfileUnavailable) as exc:
         reason = getattr(exc, "reason", "site_profile_unavailable")
         raise_typed(
-            PlatformError.hpcaccess("gate_version", f"{reason}: {exc}", reason=reason), cause=exc
+            PlatformError.hpcaccess("gate_version", f"{reason}: {exc}", reason=reason),
+            cause=exc,
         )
     except StepExecutionError as exc:
         raise_typed(_proposal_step_error(exc), cause=exc)
@@ -2421,7 +2430,9 @@ def _proposal_or_raise(
         raise_typed(PlatformError.workflows("not_found", str(exc)), cause=exc)
     identity = _refuse_hpc_user_work(workflow_json, source_path, resolved)
     if not is_user_account(identity):
-        raise IntentInvalid("not_user_account", "this run does not run under your own HPC account")
+        raise IntentInvalid(
+            "not_user_account", "this run does not run under your own HPC account"
+        )
     return propose(resolved, workflow_json, source_path, identity, inputs)
 
 
@@ -2684,6 +2695,15 @@ def _quote_resolved(workflow_name: str, resolved: _ResolvedTrigger) -> _Quoted:
         raise_typed(PlatformError.workflows("not_found", str(exc)), cause=exc)
     quote = quote_workflow(workflow_json, source_path)
     if quote.refusal:
+        from ..audit.step_events import LANE_UNAVAILABLE, emit_step_refusal
+
+        emit_step_refusal(
+            reason=LANE_UNAVAILABLE,
+            stage="plan",
+            actor=resolved.user_id,
+            project_id=resolved.verified_project,
+            workflow_name=resolved.name,
+        )
         _plan_refusal("lane_unavailable", 409, quote.refusal)
     identity = _refuse_hpc_user_work(workflow_json, source_path, resolved)
     from ..server.grant_admission import covering_grant_id
@@ -2691,7 +2711,11 @@ def _quote_resolved(workflow_name: str, resolved: _ResolvedTrigger) -> _Quoted:
 
     if not is_user_account(identity):
         return _Quoted(quote, False)
-    run = {"workflow": resolved.name, "version": resolved.version or "", "project": resolved.verified_project or ""}
+    run = {
+        "workflow": resolved.name,
+        "version": resolved.version or "",
+        "project": resolved.verified_project or "",
+    }
     return _Quoted(quote, True, covering_grant_id(identity, run))
 
 
@@ -2727,6 +2751,15 @@ def _refuse_hpc_user_work(
             project_id=resolved.verified_project,
         )
     except HpcAccessRefused as refused:
+        from ..audit.step_events import emit_step_refusal
+
+        emit_step_refusal(
+            reason=refused.reason,
+            stage="plan",
+            actor=resolved.user_id,
+            project_id=resolved.verified_project,
+            workflow_name=resolved.name,
+        )
         raise_typed(platform_error(refused), cause=refused)
 
 
@@ -3167,7 +3200,10 @@ def outputs_from_rows(pool: Any, job: Any) -> list[ExecutionOutput]:
     )
     return [
         ExecutionOutput(
-            step=str(row.step or ""), bucket=row.bucket, key=row.key, provenance=row.as_dict()
+            step=str(row.step or ""),
+            bucket=row.bucket,
+            key=row.key,
+            provenance=row.as_dict(),
         )
         for row in rows
     ]
@@ -3207,7 +3243,9 @@ async def get_execution_outputs(
             execution_id=execution_id,
             execution_status=_execution_payload_from_job(job)["status"],
             outputs_source="provenance",
-            outputs=await asyncio.to_thread(outputs_from_rows, _provenance_pool(request), job),
+            outputs=await asyncio.to_thread(
+                outputs_from_rows, _provenance_pool(request), job
+            ),
         )
     linked_job = _get_job_for_record(store, record) if job is None else job
     outputs = await asyncio.to_thread(

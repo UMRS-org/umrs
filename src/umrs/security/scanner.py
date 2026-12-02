@@ -60,11 +60,18 @@ _NETWORK_PATTERNS = [
 ]
 
 
-def _audit_findings(target_kind: str, result: ScanResult) -> None:
+def _audit_findings(
+    target_kind: str,
+    result: ScanResult,
+    *,
+    actor: str = "",
+    project_id: str = "",
+) -> None:
     """ADR-088 W0: one ``scanner.finding`` row when a scan found anything.
 
     Counts per severity and the finding categories only: never a message,
     a location's text, a command or a prompt (they quote the scanned input).
+    Optional actor/project context comes from the verified registration route.
     """
     if not result.findings:
         return
@@ -75,6 +82,8 @@ def _audit_findings(target_kind: str, result: ScanResult) -> None:
 
     emit_security(
         "scanner.finding",
+        actor=actor,
+        project_id=project_id,
         outcome="error" if result.has_errors else "success",
         target_kind=target_kind,
         target_name=result.target_name,
@@ -199,8 +208,11 @@ class SkillScanner:
         self,
         config: dict[str, Any],
         skill_md: str = "",
+        *,
+        actor: str = "",
+        project_id: str = "",
     ) -> ScanResult:
-        """Scan a skill config.json and SKILL.md."""
+        """Scan a skill config.json and SKILL.md, with optional audit context."""
         name = config.get("name", "<unknown>")
         result = ScanResult(target_name=name)
 
@@ -236,7 +248,7 @@ class SkillScanner:
                     )
                 )
 
-        _audit_findings("skill", result)
+        _audit_findings("skill", result, actor=actor, project_id=project_id)
         return result
 
     def _scan_mcp_config(self, mcp: dict[str, Any], result: ScanResult) -> None:

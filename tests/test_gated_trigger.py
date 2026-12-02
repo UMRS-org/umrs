@@ -131,6 +131,15 @@ def _b64(body: dict) -> str:
     return base64.b64encode(hpc_gate.canonical_bytes(body, json_values=True)).decode()
 
 
+def _audit_sink(monkeypatch):
+    from test_adr088_w0_step_refused import _AuditSink
+    from umrs.api import audit_events
+
+    sink = _AuditSink()
+    monkeypatch.setattr(audit_events, "_audit_store", sink)
+    return sink
+
+
 def _trigger(client, intent: str | None = None, params: dict | None = None, headers=None):
     payload: dict = {"parameters": {"steps": 3} if params is None else params}
     if intent is not None:
@@ -240,11 +249,19 @@ def test_the_proposal_refuses_a_run_that_is_not_the_persons(gated):
 # ── the trigger ──────────────────────────────────────────────────────────────
 
 
-def test_a_run_under_the_persons_account_needs_a_signature(gated):
+def test_a_run_under_the_persons_account_needs_a_signature(gated, monkeypatch):
+    sink = _audit_sink(monkeypatch)
     client, store, _tmp, _gate = gated
     r = _trigger(client)
     assert (r.status_code, r.headers[CODE]) == (428, "hpcaccess.signature_required")
     assert store.jobs == {}
+    (event,) = sink.events()
+    assert event["actor"] == "alice"
+    assert event["project_id"] == "proj-a"
+    assert event["details"]["workflow_name"] == "relax"
+    assert event["details"]["reason"] == "signature_required"
+    assert event["details"]["stage"] == "run"
+    assert "execution_id" not in event["details"]
 
 
 def test_a_signed_trigger_starts_the_intents_run_and_keeps_the_envelope(gated):
@@ -291,6 +308,20 @@ def test_an_intent_for_another_run_is_intent_invalid(gated, field, value):
     r = _trigger(client, _b64(body))
     assert (r.status_code, r.headers[CODE]) == (422, "hpcaccess.intent_invalid")
     assert store.jobs == {}
+
+
+def test_an_invalid_intent_emits_one_central_step_refusal(gated, monkeypatch):
+    sink = _audit_sink(monkeypatch)
+    client, store, _tmp, _gate = gated
+    body = {**_body(_propose(client)), "workflow": "other"}
+    r = _trigger(client, _b64(body))
+    assert (r.status_code, r.headers[CODE]) == (422, "hpcaccess.intent_invalid")
+    assert store.jobs == {}
+    (event,) = sink.events()
+    assert (event["actor"], event["project_id"]) == ("alice", "proj-a")
+    assert event["details"]["workflow_name"] == "relax"
+    assert event["details"]["reason"] == "intent_invalid"
+    assert event["details"]["stage"] == "run"
 
 
 def test_a_run_id_the_server_did_not_issue_is_refused(gated):
@@ -437,13 +468,47 @@ def _zmq(store, extra: dict) -> dict:
     return json.loads(raw)
 
 
-def test_the_zmq_run_needs_the_same_signature(gated):
+def test_the_zmq_run_needs_the_same_signature(gated, monkeypatch):
+    sink = _audit_sink(monkeypatch)
     client, store, _tmp, _gate = gated
     refused = _zmq(store, {})
     assert (refused["status"], refused["code"]) == ("error", "hpcaccess.signature_required")
+    (event,) = sink.events()
+    assert (event["actor"], event["project_id"]) == ("alice", "proj-a")
+    assert event["details"]["workflow_name"] == "relax"
+    assert event["details"]["reason"] == "signature_required"
     answer = _propose(client)
     ok = _zmq(store, {"intent": answer["intent_b64"], "signature": SIGNATURE})
     assert ok["status"] == "ok" and ok["execution_id"] == _body(answer)["run_id"]
+    assert len(sink.events()) == 1
+
+
+def test_audit_outage_leaves_http_and_direct_zmq_refusals_unchanged(gated, monkeypatch):
+    from umrs.api import audit_events
+
+    class BrokenStore:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def write(self, _record: dict) -> None:
+            self.calls += 1
+            raise RuntimeError("synthetic audit outage")
+
+    broken = BrokenStore()
+    monkeypatch.setattr(audit_events, "_audit_store", broken)
+    client, store, _tmp, _gate = gated
+    response = _trigger(client)
+    assert (response.status_code, response.headers[CODE]) == (
+        428,
+        "hpcaccess.signature_required",
+    )
+    refused = _zmq(store, {})
+    assert (refused["status"], refused["code"]) == (
+        "error",
+        "hpcaccess.signature_required",
+    )
+    assert broken.calls == 2
+    assert store.jobs == {}
 
 
 def test_the_runner_refuses_a_gated_run_without_its_intent(gated):

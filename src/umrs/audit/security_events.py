@@ -22,6 +22,7 @@ Families (``event`` column):
     zmq.session_revoked       a CURVE session ended before its TTL
     egress.denied             the egress policy refused a fetch
     mcp.invoke_refused        a tool call was refused at call time
+    step.refused              a workflow step was refused by lane/image/identity policy
     scanner.finding           the recipe/skill scanner reported findings
     export.requested          a knowledge bundle export was queued
     export.refused            an export request was refused
@@ -33,6 +34,7 @@ Families (``event`` column):
     security.incident         reserved for the watch (W1): one incident row
     security.action           reserved for the watch (W1/W3): a T1/T2 action
     security.watch_degraded   reserved for the watch: it runs degraded
+    security.model_call       W2 model metadata, scores and evidence ids only
 
 Data families (ADR-115 D-12 as amended 2026-11-24, DEC-A115-AUDIT; slice
 MB-S2a). Media and object access is audited on the same stream, not in a
@@ -45,9 +47,11 @@ security ones (:data:`DATA_FAMILIES`, written through :func:`emit_data`):
 Later ADR-115 slices add ``data.*`` names here (tree, stream, import,
 source bind/revoke, batch launch); none is emitted before its slice lands.
 
-The ``security.*`` names are the schema the watch writes from W1 on; nothing
-emits them yet. ``step.refused`` is deferred to a second tranche (its refusal
-sites live in modules another lane owns).
+The watch writes ``security.incident`` and shadow ``security.action`` through
+its W1 runner. ``step.refused`` is written by the W0 second tranche through
+``umrs.audit.step_events``, at actual refusal branches only. W2 model calls
+write only digests, numeric scores, model ids and evidence ids, never prompts,
+tool arguments, report prose or response bodies.
 
 The emitter lives in ``umrs.api``; its import is lazy and function-local so
 foundation callers (``umrs.core``, ``umrs.knowledge``, ``umrs.security``)
@@ -59,8 +63,9 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -82,7 +87,13 @@ _DENIED_SUFFIXES = frozenset({"failed", "denied", "invoke_refused", "refused"})
 
 # event -> {field: kind}. A field not named here never reaches the stream.
 SECURITY_FAMILIES: dict[str, dict[str, str]] = {
-    "auth.failed": {"surface": "code", "reason": "code", "route": "route"},
+    # ``count`` is present only on aggregated ZAP refusals; HTTP rows weigh 1.
+    "auth.failed": {
+        "surface": "code",
+        "reason": "code",
+        "route": "route",
+        "count": "int",
+    },
     "zmq.session_minted": {
         "session_id": "id",
         "kind": "code",
@@ -97,6 +108,14 @@ SECURITY_FAMILIES: dict[str, dict[str, str]] = {
         "tool": "id",
         "reason": "code",
         "trust_class": "code",
+    },
+    "step.refused": {
+        "execution_id": "id",
+        "job_id": "id",
+        "workflow_name": "id",
+        "step": "id",
+        "stage": "code",
+        "reason": "code",
     },
     "scanner.finding": {
         "target_kind": "code",
@@ -142,6 +161,19 @@ SECURITY_FAMILIES: dict[str, dict[str, str]] = {
         "mode": "code",
     },
     "security.watch_degraded": {"reason": "code"},
+    "security.model_call": {
+        "incident_id": "id",
+        "rule_id": "id",
+        "stage": "code",
+        "model_role": "id",
+        "model_id": "id",
+        "input_digest": "sha256",
+        "evidence_ids": "ids",
+        "scores": "scores",
+        "latency_ms": "int",
+        "error": "code",
+        "call_count": "int",
+    },
 }
 
 # event -> {field: kind} for data access (ADR-115 D-12, DEC-A115-AUDIT).
@@ -252,6 +284,33 @@ def _as_list(value: Any, item: Callable[[Any], Any]) -> list[Any]:
     return sorted({item(v) for v in list(value)[:_MAX_LIST]})
 
 
+def _score_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _score_map(value: Any, *, nested: bool = False) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        return {}
+    clean: dict[str, Any] = {}
+    for raw_key, item in list(value.items())[:_MAX_LIST]:
+        key = str(raw_key)
+        if not _CODE_RE.fullmatch(key):
+            continue
+        if isinstance(item, Mapping) and not nested:
+            clean[key] = _score_map(item, nested=True)
+            continue
+        number = _score_number(item)
+        if number is not None:
+            clean[key] = number
+    return clean
+
+
+def _as_scores(value: Any) -> dict[str, Any] | str:
+    return _score_map(value) if isinstance(value, Mapping) else REDACTED
+
+
 _KINDS: dict[str, Callable[[Any], Any]] = {
     "id": _as_id,
     "code": _as_code,
@@ -263,6 +322,7 @@ _KINDS: dict[str, Callable[[Any], Any]] = {
     "ids": lambda v: _as_list(v, _as_id),
     "key": _as_key,
     "sha256": _as_sha256,
+    "scores": _as_scores,
 }
 
 

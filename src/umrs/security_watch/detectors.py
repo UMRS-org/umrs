@@ -20,7 +20,8 @@ Read-only twice over:
 
 A hit carries ids and counts only: the rule id, the group value (an actor
 id, a project id, or the edge's ``ipfp:`` fingerprint, never an address),
-the row count, the time span and up to :data:`MAX_EVIDENCE` evidence ids.
+the weighted auth-refusal count (the row count for every other rule), the
+time span and up to :data:`MAX_EVIDENCE` evidence ids.
 """
 
 from __future__ import annotations
@@ -110,17 +111,30 @@ def _filters(table: _Table, rule: Rule, since: float) -> tuple[str, list[Any]]:
     return " AND ".join(clauses), params
 
 
+def _count_expr(rule: Rule) -> str:
+    """ZAP aggregate rows carry their weight; every other source row weighs 1.
+
+    This fixed expression is selected solely by the validated source/event,
+    never by rule text. HTTP auth rows and other event families have no
+    ``details.count`` and retain the legacy unit weight through ``COALESCE``.
+    """
+    if rule.source == "audit_events" and "auth.failed" in rule.events:
+        return "SUM(COALESCE((details->>'count')::int, 1))"
+    return "COUNT(*)"
+
+
 def build_query(rule: Rule, now: float) -> tuple[str, list[Any]]:
     """The rule's ``SELECT`` and its parameters (no rule text in the SQL)."""
     table = _TABLES[rule.source]
     group, group_params = _group_expr(table, rule.group_by)
     where, where_params = _filters(table, rule, now - rule.window_seconds)
+    count = _count_expr(rule)
     sql = (
-        f"SELECT {group} AS grp, COUNT(*) AS n, "
+        f"SELECT {group} AS grp, {count} AS n, "
         f"MIN({table.ts_epoch}) AS first_ts, MAX({table.ts_epoch}) AS last_ts, "
         f"(ARRAY_AGG({table.id_expr} ORDER BY {table.ts_col} DESC))[1:{MAX_EVIDENCE}] AS ids "
         f"FROM {table.name} WHERE {where} "
-        f"GROUP BY grp HAVING COUNT(*) >= %s "
+        f"GROUP BY grp HAVING {count} >= %s "
         f"ORDER BY n DESC, grp LIMIT {MAX_GROUPS}"
     )
     return sql, [*group_params, *where_params, rule.threshold]

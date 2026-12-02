@@ -32,6 +32,11 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from umrs.audit.step_events import (
+    IMAGE_NOT_ALLOWED,
+    LANE_UNAVAILABLE,
+    emit_step_refusal,
+)
 from umrs.metrics import METRICS
 from umrs.pipeline_sdk.dag import DAGScheduler, DAGValidationError
 from umrs.pipeline_sdk.step import (
@@ -1142,6 +1147,14 @@ def _require_gated_lane(executor: StepExecutor, record: ExecutionRecord) -> None
     from umrs.server.slurm_step_executor import SlurmStepExecutor
 
     if isinstance(executor, SlurmStepExecutor) and not _accepts_gated(executor):
+        emit_step_refusal(
+            reason="lane_not_gated",
+            stage="run",
+            actor=getattr(record, "user_id", ""),
+            execution_id=getattr(record, "execution_id", ""),
+            job_id=getattr(record, "durable_job_id", ""),
+            workflow_name=getattr(record, "workflow_name", ""),
+        )
         raise StepExecutionError(
             "setup",
             "this run carries your signed intent, but this step lane has no gated "
@@ -1320,6 +1333,16 @@ def _execute_step(
 
     image_err = step_image_refusal(image_hint, str(getattr(executor, "name", "")))
     if image_err is not None:
+        emit_step_refusal(
+            reason=IMAGE_NOT_ALLOWED,
+            stage="run",
+            actor=record.user_id,
+            project_id=verified_project,
+            execution_id=record.execution_id,
+            job_id=record.durable_job_id,
+            workflow_name=record.workflow_name,
+            step=step_name,
+        )
         record.set_step(
             step_name, status="failed", error=image_err, finished_at=time.time()
         )
@@ -1589,6 +1612,15 @@ def _settle_before_run(
         run_identity=(record.user_id, verified_project, _is_gated(record)),
     )
     if refusal:
+        emit_step_refusal(
+            reason=LANE_UNAVAILABLE if refusal == _NO_HPC_LANE else refusal,
+            stage="run",
+            actor=record.user_id,
+            project_id=verified_project,
+            execution_id=record.execution_id,
+            job_id=record.durable_job_id,
+            workflow_name=record.workflow_name,
+        )
         record.update(status="failed", error=refusal, finished_at=time.time())
         _emit_workflow_metric(record, executor, "failed")
         # A refused re-dispatch reconciles nothing, and a refusal is a kill

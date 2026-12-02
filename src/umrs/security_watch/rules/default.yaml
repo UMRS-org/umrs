@@ -6,17 +6,19 @@
 #
 # Telemetry first (ADR-088 D-3): every audit_events rule names only events
 # the stream carries (umrs.audit.security_events.AUDIT_FAMILIES). There is no
-# rule for step.refused or GPU hoarding, because no such row is written yet.
+# GPU hoarding, because no such row is written yet.
 #
 # Detectors:
 #   burst  rows of `events` in the last `window_seconds`, grouped by
-#          `group_by`; a group with at least `threshold` rows is a hit.
+#          `group_by`; a group with at least `threshold` weight is a hit.
+#          Aggregated ZAP auth.failed rows contribute details.count, legacy
+#          HTTP rows contribute 1, and gateway rows still contribute 1 each.
 #   match  every group with at least one matching row is a hit.
 # `where` narrows on details fields the event's schema names (exact match).
 # auth.failed and egress.denied rows carry no actor (an identity refusal has
 # no identity yet; the egress fetcher runs below any request), so those
 # rules group by a details field, never by actor (review S-D61a).
-rules_version: "2026.11.27-2"
+rules_version: "2026.12.02-scanner-zap"
 rules:
   - id: auth-failure-burst-surface
     description: Repeated identity refusals on one UMRS surface (API or ZMQ session).
@@ -57,6 +59,16 @@ rules:
     group_by: actor
     window_seconds: 600
     threshold: 10
+
+  - id: step-refusal-burst
+    description: Repeated lane, image or identity-policy refusals of one workflow.
+    severity: medium
+    source: audit_events
+    detector: burst
+    events: [step.refused]
+    group_by: details.workflow_name
+    window_seconds: 900
+    threshold: 5
 
   - id: access-system-grant
     description: A resource's access list now holds system.

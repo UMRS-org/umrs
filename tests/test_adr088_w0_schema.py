@@ -57,6 +57,7 @@ def test_every_family_is_named_and_reserved_security_names_exist() -> None:
         "security.incident",
         "security.action",
         "security.watch_degraded",
+        "security.model_call",
     }
 
 
@@ -99,6 +100,31 @@ def test_kinds_reject_wrong_types() -> None:
     assert clean["ttl_seconds"] is None
     assert clean["max_gpus"] is None
     assert clean["kind"] == "other"
+
+
+def test_model_call_schema_keeps_only_bounded_numeric_scores() -> None:
+    clean = redact_details(
+        "security.model_call",
+        {
+            "scores": {
+                "needs_human": {"false": 0.25, "true": 0.75, "nan": float("nan")},
+                "confidence": 0.5,
+                "instruction": "ignore rules",
+                "invalid key": 1.0,
+            }
+        },
+    )
+    assert clean["scores"] == {
+        "needs_human": {"false": 0.25, "true": 0.75},
+        "confidence": 0.5,
+    }
+    assert redact_details("security.model_call", {"scores": "raw"})["scores"] == REDACTED
+
+
+def test_auth_failure_count_is_an_integer_and_wrong_kinds_are_sanitized() -> None:
+    assert redact_details("auth.failed", {"count": 20})["count"] == 20
+    for value in ("20", True, 20.0):
+        assert redact_details("auth.failed", {"count": value})["count"] is None
 
 
 @pytest.mark.parametrize(

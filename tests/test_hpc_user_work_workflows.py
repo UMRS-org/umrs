@@ -80,12 +80,18 @@ def _trigger(client, headers):
 # ── HTTP trigger ──────────────────────────────────────────────────────────
 
 
-def test_trigger_refuses_an_unlisted_project_with_the_typed_code(hpc):
+def test_trigger_refuses_an_unlisted_project_with_the_typed_code(hpc, monkeypatch):
+    from test_gated_trigger import _audit_sink
+
+    sink = _audit_sink(monkeypatch)
     client, store, _ = hpc
     r = _trigger(client, _h())
     assert (r.status_code, r.headers[CODE]) == (403, NOT_ALLOWED)
     assert "proj-a" in r.json()["detail"]
     assert store.jobs == {}
+    (event,) = sink.events()
+    assert event["details"]["reason"] == "project_not_allowed"
+    assert event["details"]["workflow_name"] == "relax"
 
 
 def test_trigger_admits_a_listed_project_and_an_admin(hpc):
@@ -236,11 +242,19 @@ def _zmq(store, project, *, verified, admin=False, user="alice"):
     return json.loads(reply)
 
 
-def test_zmq_refuses_an_unlisted_verified_project_typed(hpc):
+def test_zmq_refuses_an_unlisted_verified_project_typed(hpc, monkeypatch):
+    from test_gated_trigger import _audit_sink
+
+    sink = _audit_sink(monkeypatch)
     _client, store, _ = hpc
     reply = _zmq(store, "proj-a", verified=True)
     assert (reply["status"], reply["code"]) == ("error", NOT_ALLOWED)
     assert store.jobs == {}
+    (event,) = sink.events()
+    assert (event["actor"], event["project_id"]) == ("alice", "proj-a")
+    assert event["details"]["workflow_name"] == "relax"
+    assert event["details"]["reason"] == "project_not_allowed"
+    assert event["details"]["stage"] == "run"
 
 
 def test_zmq_never_admits_an_unverified_claim_of_a_listed_project(hpc):
