@@ -252,8 +252,8 @@ services:
       UMRS_TRANSPORT_KEY_DIR: /var/lib/umrs/transport-keys
       PYTHONUNBUFFERED: "1"
     volumes:
-      - ${UMRS_RCCS_CONFIG_ROOT:-..}/rccs-front/site.yaml:/etc/umrs/site.yaml:ro,z
-      - ${UMRS_RCCS_CONFIG_ROOT:-..}/rccs/pool-rccs.yaml:/etc/umrs/pool-rccs.yaml:ro,z
+      - ${UMRS_FRONT_CONFIG_ROOT:-..}/rccs-front/site.yaml:/etc/umrs/site.yaml:ro,z
+      - ${UMRS_FRONT_CONFIG_ROOT:-..}/rccs/pool-rccs.yaml:/etc/umrs/pool-rccs.yaml:ro,z
       - ./conf_umrs_rccs.json:/etc/umrs/conf_umrs.json:z
       - ./user_files_rccs:/etc/umrs/user_files:z
       - ./workflow_state:/var/lib/umrs-workflows:z
@@ -457,8 +457,8 @@ services:
       UMRS_TRANSPORT_KEY_DIR: /var/lib/umrs/transport-keys
       PYTHONUNBUFFERED: "1"
     volumes:
-      - ${UMRS_AI4S_CONFIG_ROOT:-..}/ai4s-front/site.yaml:/etc/umrs/site.yaml:ro,z
-      - ${UMRS_AI4S_CONFIG_ROOT:-..}/ai4s/pool-ai4s.yaml:/etc/umrs/pool-ai4s.yaml:ro,z
+      - ${UMRS_FRONT_CONFIG_ROOT:-..}/ai4s-front/site.yaml:/etc/umrs/site.yaml:ro,z
+      - ${UMRS_FRONT_CONFIG_ROOT:-..}/ai4s/pool-ai4s.yaml:/etc/umrs/pool-ai4s.yaml:ro,z
       - ./conf_umrs_ai4s.json:/etc/umrs/conf_umrs.json:z
       - ./user_files_ai4s:/etc/umrs/user_files:z
       - ./workflow_state:/var/lib/umrs-workflows:z
@@ -635,9 +635,9 @@ services:
       UMRS_TRANSPORT_KEY_DIR: /var/lib/umrs/transport-keys
       PYTHONUNBUFFERED: "1"
     volumes:
-      - ${UMRS_BDRT_CONFIG_ROOT:-..}/bdrt-front/site.yaml:/etc/umrs/site.yaml:ro,z
+      - ${UMRS_FRONT_CONFIG_ROOT:-..}/bdrt-front/site.yaml:/etc/umrs/site.yaml:ro,z
       # Pool roster — sizing defaults for endpoint provisioning
-      - ${UMRS_BDRT_CONFIG_ROOT:-..}/bdrt/pool-bdrt-step.yaml:/etc/umrs/pool-bdrt-step.yaml:ro,z
+      - ${UMRS_FRONT_CONFIG_ROOT:-..}/bdrt/pool-bdrt-step.yaml:/etc/umrs/pool-bdrt-step.yaml:ro,z
       - ./conf_umrs_bdrt.json:/etc/umrs/conf_umrs.json:z
       - ./user_files_bdrt:/etc/umrs/user_files:z
       - ./workflow_state:/var/lib/umrs-workflows:z
@@ -810,7 +810,7 @@ services:
       UMRS_TRANSPORT_KEY_DIR: /var/lib/umrs/transport-keys
       PYTHONUNBUFFERED: "1"
     volumes:
-      - ${UMRS_OCTOPUS_CONFIG_ROOT:-..}/octopus-front/site.yaml:/etc/umrs/site.yaml:ro,z
+      - ${UMRS_FRONT_CONFIG_ROOT:-..}/octopus-front/site.yaml:/etc/umrs/site.yaml:ro,z
       - ./conf_umrs_octopus.json:/etc/umrs/conf_umrs.json:z
       - ./user_files_octopus:/etc/umrs/user_files:z
       - ./workflow_state:/var/lib/umrs-workflows:z
