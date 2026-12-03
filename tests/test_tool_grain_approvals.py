@@ -172,7 +172,10 @@ def test_restart_reads_recorded_decision_without_reasking(_durable_inbox):
     outcome: list[bool] = []
     thread = threading.Thread(target=lambda: outcome.append(gate(ACTION)), daemon=True)
     thread.start()
-    time.sleep(0.05)
+    deadline = time.monotonic() + 2.0
+    while "awaiting_approval" not in loop.metadata:
+        assert time.monotonic() < deadline, "approval marker was not registered"
+        time.sleep(0.005)
     approval_id = loop.metadata["awaiting_approval"]
     assert tool_approvals.get(approval_id)["status"] == "pending"
 
