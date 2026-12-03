@@ -58,14 +58,22 @@ def _owner_ids_for_creation(conn: Any, owner_id: str) -> list[str]:
     users table is the only lookup that cannot turn one person's username and
     OIDC subject into separate quota buckets or separate advisory locks when a
     different front cannot resolve the alias locally.
+
+    A blank ``oidc_subject`` is no alias (2026-12-03): accounts created
+    without an identity provider store ``''`` there, and matching that value
+    linked every such account to every other, so each of them was refused as
+    "conflicting identities". The query reads a blank subject as NULL, which
+    never matches.
     """
     cur = conn.cursor()
     cur.execute(
-        "WITH RECURSIVE account_aliases(username, oidc_subject) AS ("
-        " SELECT username, oidc_subject FROM users"
+        "WITH RECURSIVE known(username, oidc_subject) AS ("
+        " SELECT username, NULLIF(BTRIM(oidc_subject), '') FROM users"
+        "), account_aliases(username, oidc_subject) AS ("
+        " SELECT username, oidc_subject FROM known"
         " WHERE username = %s OR oidc_subject = %s"
         " UNION"
-        " SELECT u.username, u.oidc_subject FROM users u"
+        " SELECT u.username, u.oidc_subject FROM known u"
         " JOIN account_aliases a"
         " ON u.username IN (a.username, a.oidc_subject)"
         " OR u.oidc_subject IN (a.username, a.oidc_subject)"
@@ -80,7 +88,7 @@ def _owner_ids_for_creation(conn: Any, owner_id: str) -> list[str]:
             )
         )
     usernames = {str(row[0]).strip() for row in rows}
-    subjects = {str(row[1]).strip() for row in rows if str(row[1]).strip()}
+    subjects = {str(row[1] or "").strip() for row in rows} - {""}
     if len(usernames) != 1 or len(subjects) > 1:
         raise_typed(
             PlatformError.projects(
