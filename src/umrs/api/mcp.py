@@ -19,6 +19,7 @@ import ipaddress
 import logging
 import os
 import urllib.parse
+import uuid
 from typing import Any
 
 import aiohttp
@@ -428,6 +429,41 @@ def _record_registration_audit(server, req: ServerRegistrationRequest) -> None:
     )
 
 
+def _placement_kind(value: Any) -> str:
+    """Reduce placement to a closed class; never expose its host or address."""
+    if value in ("local", "frontend"):
+        return value
+    if isinstance(value, str):
+        for kind in ("cluster", "cpu", "trusted"):
+            if value.startswith(f"{kind}:"):
+                return kind
+    return "other"
+
+
+def _record_admission_shadow(request: Request, server) -> None:
+    """Best-effort W4a observation; no review, verdict or admission callback."""
+    try:
+        from umrs.audit.security_events import emit_security
+
+        caller = _caller_scope(request)
+        project = (caller.project_id or "").strip()
+        emit_security(
+            "admission.mcp_registered",
+            actor=caller.user_id or "",
+            project_id=project,
+            scope="project" if project else "system",
+            review_id=f"review-{uuid.uuid4().hex}",
+            server_id=server.server_id,
+            tool_count=len(server.tools),
+            trust_class=server.trust_class,
+            placement_kind=_placement_kind(server.placement),
+            severity="info",
+            mode="shadow",
+        )
+    except Exception:  # noqa: BLE001 — an observer never changes admission (D-2)
+        logger.warning("MCP admission telemetry not written")
+
+
 @router.post(
     "/servers", status_code=status.HTTP_201_CREATED, response_model=ServerResponse
 )
@@ -455,6 +491,7 @@ async def register_server(
     server = _store_register(_get_store(), req, _owner_guarded(request))
     logger.info("Registered MCP server: %s (id=%s)", server.name, server.server_id)
     _record_registration_audit(server, req)
+    _record_admission_shadow(request, server)
 
     return _server_to_response(server)
 
@@ -577,7 +614,9 @@ async def lookup_tool_server(
     return _server_to_response(server)
 
 
-def _visible_server_for_tool(request: Request, tool: str, server_name: str | None = None):
+def _visible_server_for_tool(
+    request: Request, tool: str, server_name: str | None = None
+):
     """The server providing ``tool`` when the caller may see it, else None.
 
     Lookup and call took no identity: any caller found any project's tool and
@@ -753,7 +792,9 @@ async def call_tool(
         )
 
 
-def _audit_invoke_refused(http_request: Request, server: Any, tool: str, reason: str) -> None:
+def _audit_invoke_refused(
+    http_request: Request, server: Any, tool: str, reason: str
+) -> None:
     """ADR-088 W0: one ``mcp.invoke_refused`` row (ids and codes only, never
     the call's arguments or metadata)."""
     from umrs.audit.security_events import emit_security

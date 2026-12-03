@@ -51,7 +51,12 @@ def captured(monkeypatch: pytest.MonkeyPatch) -> _Capture:
 def test_every_family_is_named_and_reserved_security_names_exist() -> None:
     for event in ("auth.failed", "zmq.session_minted", "zmq.session_revoked"):
         assert event in SECURITY_FAMILIES
-    for event in ("egress.denied", "mcp.invoke_refused", "scanner.finding"):
+    for event in (
+        "egress.denied",
+        "mcp.invoke_refused",
+        "admission.mcp_registered",
+        "scanner.finding",
+    ):
         assert event in SECURITY_FAMILIES
     assert {e for e in SECURITY_FAMILIES if e.startswith("security.")} == {
         "security.incident",
