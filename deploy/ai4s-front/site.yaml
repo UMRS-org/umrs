@@ -50,13 +50,32 @@ scheduler:
   # explicit. [] = admins only (ADR-112 G-8).
   hpc_access:
     operator: "R-CCS (RIKYU)"
-    modes_allowed: [service_account]
+    modes_allowed: [service_account, user_account]
     default_mode: service_account
     service_account:
       login: rku00126  # must equal extra.ssh_user
       personal: true
       consent_ref: ""
       allowed_projects: ["*", "default"]  # maintainer 2026-12-02: every verified project + the default bucket
+    # ADR-112 (maintainer decision 2026-12-03): a person registers their own
+    # login here (r4 hpc add <this site>; the gate's site name is ai4s) and
+    # the server verifies it through their gate. default_mode stays
+    # service_account: a person's work moves to their own account only for a
+    # project they linked (r4 hpc link). Any project they are a live member
+    # of can be linked, to an allocation the site lists for their login.
+    # Same values as bdrt-front.
+    user_account:
+      methods: [gated_key]
+      signing_domain: data0.ai.r-ccs.riken.jp
+      from_address: ""      # empty = no from= option on the authorized_keys line
+      uv_required: false
+      gate_min_version: 1
+      # The archive dir a person's gate reads <archive_sha256>.tar from:
+      # the converge stages the platform step image there and places its
+      # <archive_sha256>.tar name; a person's gate reads that file, so their
+      # login needs read access to this directory (maintainer leg).
+      profile:
+        image_archive_dir: /data1/rkp00101/rku00126/umrs_models/images
 
 runtime:
   kind: singularity                           # Apptainer on AI4S
@@ -137,8 +156,9 @@ step_executor:
   # server (mounted read-only from umrs_front_step_image_digests_dir/ai4s).
   # Only the platform step image is listed; the allow-listed images above are
   # not (no gated digests), so a gated proposal naming one refuses by name.
-  # user_account is not in modes_allowed here (that needs operator consent),
-  # so nothing proposes gated runs on this site yet.
+  # 2026-12-03: user_account is in modes_allowed (maintainer decision; this
+  # note said it was not), so a person with a verified account and a project
+  # link gets gated runs proposed here, for the platform step image only.
   image_digests: /etc/umrs/step-digests/image-digests.json
   helper_path: /data1/rkp00043/rku00126/ai4s-platform/umrs/deploy/_common/umrs_step_helper.py
   venue_script: /data1/rkp00043/rku00126/ai4s-platform/umrs/src/umrs/mini-rivault-llm/venue.sh

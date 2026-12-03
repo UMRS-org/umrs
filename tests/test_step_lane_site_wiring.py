@@ -504,8 +504,9 @@ def test_staging_fronts_read_the_converge_written_digests_file(front):
     # octopus stages nothing, so it names none (no_image_digests).
     want = "" if front == "octopus-front" else DIGESTS_IN_SERVER
     assert _step(front).image_digests == want
-    if front != "bdrt-front":  # user_account needs the operator's consent there
-        assert "user_account" not in _site(front).scheduler.hpc_access.modes_allowed
+    # 2026-12-03 (maintainer decision): every front offers user_account
+    # registration; this test used to pin bdrt as the only one.
+    assert "user_account" in _site(front).scheduler.hpc_access.modes_allowed
 
 
 #: Exactly what the converge writes (deploy/ansible/scripts/
@@ -566,7 +567,8 @@ RETIRED_SCHEDULER_KEYS = (
 )
 
 
-USER_ACCOUNT_MODES = {"bdrt-front": ["service_account", "user_account"]}
+#: 2026-12-03 (maintainer decision): every front, not bdrt alone.
+USER_ACCOUNT_MODES = {front: ["service_account", "user_account"] for front in FRONTS}
 
 
 @pytest.mark.parametrize("front", FRONTS)
@@ -577,8 +579,9 @@ def test_every_front_declares_its_personal_service_account(front):
     assert not set(RETIRED_SCHEDULER_KEYS) & set(raw["scheduler"]), front
     hpc = load_site_config(str(DEPLOY / front / "site.yaml")).scheduler.hpc_access
     assert hpc is not None and hpc.operator, front
-    # ADR-112 B1 (2026-11-08): bdrt also allows registration of user accounts;
-    # the default (who runs user work) stays the service account everywhere.
+    # ADR-112 B1 (2026-11-08) on bdrt, every front since 2026-12-03: a person
+    # may register their own account; the default (who runs user work) stays
+    # the service account everywhere.
     want = (USER_ACCOUNT_MODES.get(front, ["service_account"]), "service_account")
     assert (hpc.modes_allowed, hpc.default_mode) == want, front
     service = hpc.service_account
