@@ -64,7 +64,7 @@ def wrapper_code_source_defaults(
 ) -> dict[str, str]:
     """Code-tree exports for an ops-hosted Podman/loop wrapper (ADR-107 O-2).
 
-    AI4S ``serve.slurm`` and ``serve-pd.slurm`` are deliberately excluded:
+    Singularity ``serve.slurm`` and ``serve-pd.slurm`` are deliberately excluded:
     their ``RIVAULT_DIR`` names a SIF, not the mini-RiVault source directory.
     """
     raw_repo_dir = str((extra or {}).get("code_repo_dir") or "").strip()
