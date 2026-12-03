@@ -26,6 +26,7 @@ from umrs.shared.config import default_s3cfg_path
 from .http_admin import (
     ADMIN_JWT_ENV,
     add_http_admin_args,
+    add_security_parsers,
     add_session_parsers,
     umrs_api,
     umrs_base_url,
@@ -2744,6 +2745,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_http_admin_args(session_p)
     add_session_parsers(session_p.add_subparsers(dest="action", required=True))
+
+    security_p = sub.add_parser(
+        "security",
+        help="Read Security Watch incidents and shadow-only actions (requires running UMRS)",
+        description=(
+            "Admin-only incident inspection: list/show ids, counts, evidence and "
+            "shadow-action proposals. There is deliberately no containment or "
+            "execute verb (ADR-088 W3 is a separate owner-gated wave). Calls the "
+            f"running UMRS with the admin JWT from ${ADMIN_JWT_ENV} or --admin-jwt."
+        ),
+    )
+    add_http_admin_args(security_p)
+    add_security_parsers(security_p.add_subparsers(dest="action", required=True))
 
     policy_p = sub.add_parser(
         "policy",

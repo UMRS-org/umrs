@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -20,6 +21,7 @@ from umrs.skills import (
     is_pending_proposal,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/umrs/skills", tags=["skills"])
 
 _registry: SkillRegistry | None = SkillRegistry()
@@ -410,6 +412,22 @@ async def register_skill(
         project_id = None
 
     manifest = SkillManifest.from_dict(request.manifest)
+    # ADR-088 W0: telemetry only. Scan the raw request because the public DTO
+    # omits fields such as egress. No finding changes admission or persistence;
+    # scanner/audit failures are equally unable to block the registration.
+    from umrs.security.scanner import SkillScanner
+
+    try:
+        SkillScanner().scan_skill(
+            request.manifest,
+            request.skill_md,
+            actor=caller.user_id,
+            project_id=caller.project_id,
+        )
+    except Exception:
+        logger.warning(
+            "Skill security scan failed; registration continues", exc_info=True
+        )
     try:
         skill = _get_registry().register(
             manifest=manifest,

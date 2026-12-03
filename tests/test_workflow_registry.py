@@ -16,6 +16,7 @@ from umrs.core.TaskCmdStatus import TaskCmd
 from umrs.pipeline_sdk.workflow import StepSpec
 from umrs.server.workflow_registry_handler import (
     _handle_list_workflows,
+    _iso_utc,
     handle_workflow_command,
     register_workflow,
 )
@@ -243,3 +244,8 @@ class TestStepSpecExtends:
         d = {"name": "s1", "entrypoint": "mod:Cls", "config": {}}
         spec = StepSpec.from_dict(d)
         assert spec.extends is None
+
+
+def test_workflow_timestamp_format_is_naive_utc() -> None:
+    assert _iso_utc(0) == "1970-01-01T00:00:00"
+    assert "+" not in _iso_utc()

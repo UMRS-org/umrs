@@ -24,7 +24,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from umrs.server.workflow_catalog_versions import (
@@ -53,6 +53,17 @@ if TYPE_CHECKING:
     from umrs.server.job_tracking_handler import DurableJobCommandBackend
 
 logger = logging.getLogger(__name__)
+
+
+def _iso_utc(timestamp: float | None = None) -> str:
+    """Naive UTC ISO text, preserving this API's existing timestamp shape."""
+    value = (
+        datetime.now(UTC)
+        if timestamp is None
+        else datetime.fromtimestamp(timestamp, UTC)
+    )
+    return value.replace(tzinfo=None).isoformat()
+
 
 _CATALOG_LOCK = threading.Lock()
 
@@ -223,7 +234,7 @@ def _catalog_entry(
         "description": description or workflow_json.get("description", ""),
         "steps": steps_meta,
         "requirements": workflow_json.get("requirements", []),
-        "registered_at": datetime.now().isoformat(),
+        "registered_at": _iso_utc(),
     }
 
 
@@ -2031,6 +2042,32 @@ def _response_field(raw: str, field: str) -> Any:
     return body.get(field) if isinstance(body, dict) else None
 
 
+def _audit_run_refusal(
+    refused: str,
+    *,
+    target: _RunTarget,
+    client_id: str,
+    verified_project: str | None,
+) -> None:
+    """Audit a typed admission refusal at its final response boundary.
+
+    Direct ZMQ runs have no HTTP precheck. The HTTP identity precheck raises
+    before dispatch, so its event and this one cannot both describe a refusal.
+    """
+    from umrs.audit.step_events import HPC_REFUSAL_CODES, emit_step_refusal
+
+    code = _response_field(refused, "code")
+    if code not in HPC_REFUSAL_CODES:
+        return
+    emit_step_refusal(
+        reason=code,
+        stage="run",
+        actor=client_id,
+        project_id=verified_project or "",
+        workflow_name=str(target.entry.get("name") or ""),
+    )
+
+
 def _run_refusal(exc: ValueError) -> str:
     """A run refusal as JSON; a version refusal keeps its typed code."""
     body = {"status": "error", "message": str(exc)}
@@ -2125,6 +2162,12 @@ def _handle_run_workflow(
     if refused:
         # A different plan/project behind this key never changes the owner's
         # original budget error into a replay (or reveals the durable ids).
+        _audit_run_refusal(
+            refused,
+            target=target,
+            client_id=client_id,
+            verified_project=caller_project,
+        )
         return refused
 
     return _run_in_process(
@@ -2648,7 +2691,7 @@ def _handle_workflow_errors(client_id: str, payload_str: str) -> str:
         if isinstance(tail_val, int) and tail_val > 0:
             tail = tail_val
 
-    record, job, denied = _zmq_execution_access(client_id, payload, execution_id)
+    record, _job, denied = _zmq_execution_access(client_id, payload, execution_id)
     if denied is not None:
         return denied
     if record is None:
@@ -2666,9 +2709,7 @@ def _handle_workflow_errors(client_id: str, payload_str: str) -> str:
     if record.error:
         error_logs.append(
             {
-                "timestamp": datetime.fromtimestamp(
-                    record.finished_at or record.submitted_at
-                ).isoformat(),
+                "timestamp": _iso_utc(record.finished_at or record.submitted_at),
                 "level": "ERROR",
                 "source": "workflow",
                 "message": record.error,
@@ -2680,9 +2721,9 @@ def _handle_workflow_errors(client_id: str, payload_str: str) -> str:
         if step.status == "failed" and step.error:
             error_logs.append(
                 {
-                    "timestamp": datetime.fromtimestamp(
+                    "timestamp": _iso_utc(
                         step.finished_at or step.started_at or record.submitted_at
-                    ).isoformat(),
+                    ),
                     "level": "ERROR",
                     "source": f"step:{step_name}",
                     "message": step.error,
@@ -2754,7 +2795,7 @@ def _handle_workflow_logs(client_id: str, payload_str: str) -> str:
     # Workflow lifecycle
     log_entries.append(
         {
-            "timestamp": datetime.fromtimestamp(record.submitted_at).isoformat(),
+            "timestamp": _iso_utc(record.submitted_at),
             "level": "INFO",
             "source": "workflow",
             "message": f"Workflow '{record.workflow_name}' submitted",
@@ -2763,7 +2804,7 @@ def _handle_workflow_logs(client_id: str, payload_str: str) -> str:
     if record.started_at:
         log_entries.append(
             {
-                "timestamp": datetime.fromtimestamp(record.started_at).isoformat(),
+                "timestamp": _iso_utc(record.started_at),
                 "level": "INFO",
                 "source": "workflow",
                 "message": "Workflow execution started",
@@ -2772,7 +2813,7 @@ def _handle_workflow_logs(client_id: str, payload_str: str) -> str:
     if record.finished_at:
         log_entries.append(
             {
-                "timestamp": datetime.fromtimestamp(record.finished_at).isoformat(),
+                "timestamp": _iso_utc(record.finished_at),
                 "level": "INFO" if record.status == "succeeded" else "ERROR",
                 "source": "workflow",
                 "message": f"Workflow finished with status '{record.status}'",
@@ -2784,7 +2825,7 @@ def _handle_workflow_logs(client_id: str, payload_str: str) -> str:
         if step.started_at:
             log_entries.append(
                 {
-                    "timestamp": datetime.fromtimestamp(step.started_at).isoformat(),
+                    "timestamp": _iso_utc(step.started_at),
                     "level": "INFO",
                     "source": f"step:{step_name}",
                     "message": f"Step '{step_name}' started",
@@ -2794,7 +2835,7 @@ def _handle_workflow_logs(client_id: str, payload_str: str) -> str:
             level = "ERROR" if step.status == "failed" else "INFO"
             log_entries.append(
                 {
-                    "timestamp": datetime.fromtimestamp(step.finished_at).isoformat(),
+                    "timestamp": _iso_utc(step.finished_at),
                     "level": level,
                     "source": f"step:{step_name}",
                     "message": (

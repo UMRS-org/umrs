@@ -82,7 +82,7 @@ def test_import_linter_fences_the_watch() -> None:
 def test_default_pack_loads_with_no_site_file(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("UMRS_SECURITY_WATCH_RULES", raising=False)
     pack = load_rule_pack(site_rules_path())
-    assert pack.rules_version == "2026.11.27-2"
+    assert pack.rules_version == "2026.12.02-scanner-zap"
     assert pack.get("auth-failure-burst-surface") is not None
     assert {rule.origin for rule in pack.rules} == {"default"}
     assert len({rule.id for rule in pack.rules}) == len(pack.rules) >= 5
@@ -94,7 +94,7 @@ def test_default_pack_watches_only_events_the_stream_carries() -> None:
     }
     assert audit_events <= set(AUDIT_FAMILIES)
     assert not any(event.startswith("security.") for event in audit_events)
-    assert "step.refused" not in audit_events  # not emitted yet (ADR-088 W0 deferred)
+    assert "step.refused" in audit_events
 
 
 #: Families whose call sites write no actor: an identity refusal has no
@@ -108,7 +108,9 @@ def test_default_rules_never_group_actorless_events_by_actor() -> None:
     bad = [
         rule.id
         for rule in load_rule_pack().rules
-        if rule.source == "audit_events" and rule.group_by == "actor" and set(rule.events) & ACTORLESS
+        if rule.source == "audit_events"
+        and rule.group_by == "actor"
+        and set(rule.events) & ACTORLESS
     ]
     assert bad == []
 
@@ -146,7 +148,7 @@ def test_site_overlay_changes_a_rule_by_id_and_adds_one(tmp_path: Path) -> None:
         """,
     )
     pack = load_rule_pack(path)
-    assert pack.rules_version == "2026.11.27-2+site.s1"
+    assert pack.rules_version == "2026.12.02-scanner-zap+site.s1"
     auth = pack.get("auth-failure-burst-surface")
     # threshold from the site, the rest of the default stays
     assert (auth.threshold, auth.origin, auth.window_seconds) == (50, "site", 300)  # type: ignore[union-attr]
@@ -172,7 +174,7 @@ _BAD_RULES = {
     "unknown event": (
         "new-rule",
         "severity: low, source: audit_events, detector: match, "
-        "events: [step.refused], window_seconds: 600",
+        "events: [unknown.event], window_seconds: 600",
     ),
     "watch's own event": (
         "new-rule",
@@ -251,6 +253,27 @@ def test_query_binds_every_rule_value(tmp_path: Path) -> None:
     for value in ("job_id", "include_raw", "export.requested", "true"):
         assert value not in sql
     assert params == ["job_id", ["export.requested"], 10_000.0 - 900, "include_raw", "true", 1]
+
+
+def test_audit_auth_weighting_does_not_change_gateway_row_counting() -> None:
+    audit_rule = load_rule_pack().get("auth-failure-burst-surface")
+    edge_rule = load_rule_pack().get("edge-auth-failure-burst-client")
+    assert audit_rule is not None and edge_rule is not None
+    audit_sql, audit_params = build_query(audit_rule, now=10_000.0)
+    weighted = "SUM(COALESCE((details->>'count')::int, 1))"
+    assert (
+        f"{weighted} AS n" in audit_sql,
+        f"HAVING {weighted} >= %s" in audit_sql,
+        audit_params[-1],
+    ) == (True, True, 20)
+
+    edge_sql, edge_params = build_query(edge_rule, now=10_000.0)
+    assert (
+        "COUNT(*) AS n" in edge_sql,
+        "HAVING COUNT(*) >= %s" in edge_sql,
+        "SUM(" not in edge_sql,
+        edge_params[-1],
+    ) == (True, True, True, 30)
 
 
 def test_autocommit_connection_is_refused() -> None:
@@ -362,11 +385,11 @@ def _mine(hits: Any, tag: str) -> list[Any]:
     return [hit for hit in hits if hit.group.startswith(tag)]
 
 
-def test_auth_failure_burst_fires(pg: Any) -> None:
+def test_legacy_auth_failure_rows_each_weigh_one(pg: Any) -> None:
     owner, reader, tag = pg
     noisy, quiet = f"{tag}noisy", f"{tag}quiet"
-    # Rows shaped like the emitter's: no identity to name, so one actor
-    # value per row (the tag only keeps the rows purgeable); the surface groups.
+    # Rows shaped like the HTTP emitter's: no count, so each legacy row is 1.
+    # One actor value per row only keeps these test rows purgeable; surface groups.
     rows = [
         ("auth.failed", f"{tag}{i}", BASE_TS - i, {"surface": noisy, "reason": "bad_token"})
         for i in range(20)
@@ -379,6 +402,24 @@ def test_auth_failure_burst_fires(pg: Any) -> None:
     hits = _mine(run_rule(reader, rule, now=BASE_TS + 1), tag)
     assert [(h.group, h.count, h.severity) for h in hits] == [(noisy, 20, "medium")]
     assert len(hits[0].evidence_ids) == 20 and hits[0].last_ts == BASE_TS
+
+
+def test_zap_aggregate_auth_rows_are_summed(pg: Any) -> None:
+    owner, reader, tag = pg
+    noisy, quiet = f"{tag}zap-noisy", f"{tag}zap-quiet"
+    rows = [
+        ("auth.failed", f"{tag}a12", BASE_TS, {"surface": noisy, "count": 12}),
+        ("auth.failed", f"{tag}a8", BASE_TS - 1, {"surface": noisy, "count": 8}),
+        ("auth.failed", f"{tag}q12", BASE_TS, {"surface": quiet, "count": 12}),
+        ("auth.failed", f"{tag}q7", BASE_TS - 1, {"surface": quiet, "count": 7}),
+    ]
+    _audit_rows(owner, rows)
+    rule = load_rule_pack().get("auth-failure-burst-surface")
+    assert rule is not None
+    hits = _mine(run_rule(reader, rule, now=BASE_TS + 1), tag)
+    assert [(h.group, h.count) for h in hits] == [(noisy, 20)]
+    # Aggregation changes weight, not bounded evidence: two rows, two ids.
+    assert len(hits[0].evidence_ids) == 2
 
 
 def test_edge_burst_fires_on_the_client_fingerprint(pg: Any) -> None:

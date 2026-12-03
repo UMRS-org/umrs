@@ -777,6 +777,125 @@ def _upgrade_loop_store() -> None:
         logger.warning("loop store upgrade failed", exc_info=True)
 
 
+def _security_watch_notice_title(kind: str, row: dict[str, Any]) -> str:
+    if kind == "security.incident":
+        return f"Security Watch {row.get('rule_id', '')}: {row.get('incident_id', '')}"
+    if kind == "security.action":
+        return f"Security Watch shadow {row.get('action', '')}: {row.get('incident_id', '')}"
+    return "Security Watch degraded"
+
+
+def _security_watch_boot_degraded(reason: str) -> None:
+    """One ids/code-only boot notice; malformed config never stops the API."""
+    from umrs.audit.security_events import emit_security
+    from umrs.platform_notifications import notify
+
+    emit_security(
+        "security.watch_degraded",
+        actor="security-watch",
+        outcome="error",
+        reason=reason,
+    )
+    notify(
+        kind="security.watch_degraded",
+        title="Security Watch degraded",
+        detail={"reason": reason},
+    )
+
+
+def _security_watch_source_factories() -> dict[str, Any]:
+    """Dedicated reader DSNs only: never fall back to the UMRS owner pool."""
+    sources = {}
+    for source, variable, label in (
+        ("audit_events", "UMRS_SECURITY_WATCH_READER_DSN", "security-watch-reader"),
+        (
+            "gateway_audit_log",
+            "UMRS_SECURITY_WATCH_EDGE_READER_DSN",
+            "security-watch-edge-reader",
+        ),
+    ):
+        dsn = os.environ.get(variable, "").strip()
+        if not dsn:
+            continue
+
+        def connect(dsn: str = dsn, label: str = label):
+            import psycopg2
+
+            from umrs.shared.pg_settings import pg_connect_kwargs
+
+            return psycopg2.connect(dsn, **pg_connect_kwargs(label))
+
+        sources[source] = connect
+    return sources
+
+
+def _start_security_watch(application) -> Any:
+    """Start ADR-088 W1 in the background; never a request-path dependency."""
+    try:
+        from umrs.orchestrator.site_config import load_site_config
+        from umrs.security_watch.runner import (
+            SecurityWatchRunner,
+            WatchSettings,
+            parse_shadow_actions,
+            watch_settings,
+        )
+        from umrs.security_watch.sinks import build_external_sinks
+
+        site = load_site_config()
+        block = site.extra.get("security_watch") or {}
+        loaded = watch_settings(site.extra, os.environ)
+        if not loaded.enabled:
+            logger.info("Security Watch disabled (UMRS_SECURITY_WATCH/site config)")
+            return None
+        settings = WatchSettings(
+            venue=site.name,
+            enabled=True,
+            poll_seconds=loaded.poll_seconds,
+        )
+        from umrs.audit.security_events import emit_security
+        from umrs.platform_notifications import notify
+
+        def admin_notice(kind: str, row: dict[str, Any]) -> None:
+            notify(
+                kind=kind,
+                title=_security_watch_notice_title(kind, dict(row)),
+                detail=dict(row),
+            )
+
+        pool = getattr(application.state, "umrs_db_pool", None)
+        if pool is None:
+            _security_watch_boot_degraded("store_unavailable")
+            return None
+        from umrs.security_watch.incidents import IncidentStore
+        from umrs.security_watch.rules import load_rule_pack, site_rules_path
+        from umrs.server.security_watch_composition import build_enricher
+
+        store = IncidentStore(pool=pool)
+        pack = load_rule_pack(site_rules_path())
+
+        def audit(event: str, row: dict[str, Any]) -> None:
+            emit_security(event, actor="security-watch", scope="system", **dict(row))
+
+        runner = SecurityWatchRunner(
+            pack=pack,
+            store=store,
+            settings=settings,
+            source_factories=_security_watch_source_factories(),
+            sinks=build_external_sinks(block.get("sinks")),
+            shadow_actions=parse_shadow_actions(block.get("shadow_actions")),
+            admin_notice=admin_notice,
+            audit=audit,
+            enricher=build_enricher(store=store, pool=pool, block=block, audit=audit),
+        )
+        runner.start()
+        application.state.security_watch_runner = runner
+        return runner
+    except Exception:  # noqa: BLE001 — D-2: watch boot never blocks admission
+        logger.warning("Security Watch not started (config_invalid)")
+        _security_watch_boot_degraded("config_invalid")
+        return None
+
+
 def _start_account_sweep() -> AccountStandingSweep | None:
     """RS-0 S-2: the account standing sweep. Disabled accounts and, under
     ``UMRS_PROJECT_MEMBERSHIP=enforce``, ex-members lose their leases, open
@@ -1061,6 +1180,7 @@ def _create_app():
     from umrs.api.research_sessions import router as research_sessions_router
     from umrs.api.scientific_memory import router as scientific_memory_router
     from umrs.api.secret_broker import router as secret_broker_router
+    from umrs.api.security_incidents import router as security_incidents_router
     from umrs.api.skills import router as skills_router
     from umrs.api.source_grants import router as source_grants_router
     from umrs.api.traces import router as traces_router
@@ -1097,9 +1217,12 @@ def _create_app():
         account_sweep = _start_account_sweep()
         _start_ledger_sweep()
         hosts = _start_hosts()
+        security_watch = _start_security_watch(application)
         try:
             yield
         finally:
+            if security_watch is not None and security_watch.stop():
+                application.state.security_watch_runner = None
             if hosts is not None:
                 hosts.stop()
             if account_sweep is not None:
@@ -1177,6 +1300,7 @@ def _create_app():
     app.include_router(admin_session_policy_router)  # ADR-099 session policy rules
     # ADR-099 (RS-1 lane Q): remote-session token usage, admin only.
     app.include_router(admin_usage_router)
+    app.include_router(security_incidents_router)
     app.include_router(egress_audit_router)
     app.include_router(grants_router)
     app.include_router(endpoints_router)

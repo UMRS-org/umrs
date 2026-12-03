@@ -110,6 +110,79 @@ def add_http_admin_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+# ── Security Watch incidents (ADR-088 W1, S-D61b) ────────────────────────
+
+_SECURITY_COLS = ("INCIDENT", "RULE", "SEVERITY", "VENUE", "EVENTS", "OBSERVED", "TIER")
+
+
+def _incident_row(row: dict[str, Any]) -> tuple[str, ...]:
+    return tuple(
+        str(row.get(key, ""))
+        for key in (
+            "incident_id",
+            "rule_id",
+            "severity",
+            "venue",
+            "event_count",
+            "observation_count",
+            "tier",
+        )
+    )
+
+
+def _cmd_security_list(args: argparse.Namespace, _store: Any) -> int:
+    """List incidents; ids and counts only, never an execution verb."""
+    query = {
+        key: value
+        for key, value in (
+            ("venue", args.venue),
+            ("rule_id", args.rule_id),
+            ("severity", args.severity),
+            ("limit", args.limit),
+        )
+        if value
+    }
+    url = f"{umrs_base_url(args)}/umrs/admin/security/incidents"
+    data = umrs_api("GET", f"{url}?{urlencode(query)}" if query else url, args) or {}
+    rows = data.get("incidents", [])
+    if args.json:
+        print(json.dumps(rows, indent=2, default=str))
+    elif not rows:
+        print("(no security incidents)")
+    else:
+        _print_table(_SECURITY_COLS, [_incident_row(row) for row in rows])
+    return 0
+
+
+def _cmd_security_show(args: argparse.Namespace, _store: Any) -> int:
+    url = (
+        f"{umrs_base_url(args)}/umrs/admin/security/incidents/"
+        f"{quote(args.incident_id, safe='')}"
+    )
+    print(json.dumps(umrs_api("GET", url, args), indent=2, default=str))
+    return 0
+
+
+def add_security_parsers(security_sub: argparse._SubParsersAction) -> None:
+    list_p = security_sub.add_parser("list", help="List Security Watch incidents")
+    list_p.add_argument("--venue", default="", help="Only this site")
+    list_p.add_argument("--rule-id", default="", help="Only this rule id")
+    list_p.add_argument(
+        "--severity",
+        default="",
+        choices=["", "info", "low", "medium", "high", "critical"],
+    )
+    list_p.add_argument("--limit", type=int, default=100, help="At most N rows (1-500)")
+    list_p.add_argument("--json", action="store_true")
+    list_p.set_defaults(func=_cmd_security_list)
+
+    show_p = security_sub.add_parser(
+        "show", help="Show one incident and its shadow actions"
+    )
+    show_p.add_argument("incident_id")
+    show_p.set_defaults(func=_cmd_security_show)
+
+
 # ── admin session (C-1, remote-session plan RS-0) ──────────────────────────
 
 _SESSION_COLS = (
@@ -254,7 +327,15 @@ def add_session_parsers(session_sub: argparse._SubParsersAction) -> None:
     list_p.add_argument(
         "--state",
         default="",
-        choices=["", "provisioning", "running", "paused", "failed", "stopped", "host_lost"],
+        choices=[
+            "",
+            "provisioning",
+            "running",
+            "paused",
+            "failed",
+            "stopped",
+            "host_lost",
+        ],
         help="Only this state",
     )
     list_p.add_argument(

@@ -143,6 +143,9 @@ class SessionCredentialsProvider:
         self._lock = threading.RLock()
         self._sweep_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        # Reason -> refused handshake count. Only these two integer buckets:
+        # never a presented key, peer address, session id or user id.
+        self._zap_refusals = {"unknown_key": 0, "session_expired": 0}
         # D-03 live hook: account-records loader (callable -> list of
         # records with curve_public_key/disabled/curve_key_revoked_at).
         self._account_records_source = None
@@ -172,6 +175,7 @@ class SessionCredentialsProvider:
         with self._lock:
             entry = self._by_key.get(z85)
             if entry is None:
+                self._zap_refusals["unknown_key"] += 1
                 logger.debug("ZAP reject: unknown CURVE pubkey %.8s…", z85)
                 return False
             if entry.is_expired:
@@ -180,6 +184,7 @@ class SessionCredentialsProvider:
                     entry.session_id,
                     entry.user_id,
                 )
+                self._zap_refusals["session_expired"] += 1
                 self._remove_entry_unlocked(entry)
                 return False
             logger.debug(
@@ -347,7 +352,9 @@ class SessionCredentialsProvider:
             self._account_sync_failures = 0
         logger.debug("D-03 live account-keystore sync: %d account key(s)", count)
 
-    def revoke(self, session_id: str, *, actor: str = "", cause: str = "revoke") -> bool:
+    def revoke(
+        self, session_id: str, *, actor: str = "", cause: str = "revoke"
+    ) -> bool:
         """Revoke a single session by ID.
 
         Returns ``True`` if the session existed and was removed. ``actor``
@@ -601,22 +608,49 @@ class SessionCredentialsProvider:
         )
 
     def stop(self) -> None:
-        """Stop the background sweep thread."""
+        """Stop the background sweep thread and drain pending ZAP counters."""
         self._stop_event.set()
         if self._sweep_thread is not None:
             self._sweep_thread.join(timeout=5.0)
             self._sweep_thread = None
+        self._emit_zap_refusals()
         logger.info("Session CURVE provider stopped")
 
     def cleanup_expired(self) -> int:
-        """Remove all expired entries.  Returns count removed."""
+        """Remove expired entries and emit one row per non-empty ZAP bucket."""
         with self._lock:
             expired = [e for e in self._by_key.values() if e.is_expired]
             for entry in expired:
                 self._remove_entry_unlocked(entry)
         if expired:
             logger.info("Swept %d expired CURVE session(s)", len(expired))
+        self._emit_zap_refusals()
         return len(expired)
+
+    def _emit_zap_refusals(self) -> None:
+        """Atomically drain both buckets, then perform audit I/O unlocked.
+
+        ZAP runs on the handshake hot path. Callback only increments integers;
+        the periodic sweep (and ``stop``) writes bounded aggregate rows, never
+        one synchronous write per refused handshake. An empty drain is a no-op.
+        """
+        with self._lock:
+            pending = {
+                reason: count for reason, count in self._zap_refusals.items() if count
+            }
+            for reason in pending:
+                self._zap_refusals[reason] = 0
+        if not pending:
+            return
+        from umrs.audit.security_events import emit_security
+
+        for reason, count in pending.items():
+            emit_security(
+                "auth.failed",
+                surface="zap",
+                reason=reason,
+                count=count,
+            )
 
     # ------------------------------------------------------------------
     # Internals

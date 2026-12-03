@@ -14,6 +14,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from umrs.api import audit_events
+from umrs.core import session_curve_provider
 from umrs.core.session_curve_provider import SessionCredentialsProvider, SessionGrants
 
 JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJtYWxsb3J5In0.Zm9yZ2Vk"
@@ -129,6 +130,79 @@ def test_zmq_session_missing_header_writes_auth_failed(provider: Any, captured: 
     assert captured.of("auth.failed")[0]["details"]["reason"] == "missing_header"
 
 
+# -- auth.failed: batched ZAP handshake refusals ------------------------------
+
+
+def _reject_unknown_keys(
+    provider: SessionCredentialsProvider, keys: list[str], repetitions: int = 1
+) -> None:
+    assert all(
+        provider.callback("*", key.encode("ascii")) is False
+        for key in keys
+        for _ in range(repetitions)
+    )
+
+
+def test_zap_rejects_do_not_write_synchronously_then_drain_exact_counts(
+    captured: _Capture,
+) -> None:
+    provider = SessionCredentialsProvider()
+    keys = [f"{letter}" * 40 for letter in "ABCDEFGHIJKL"]
+    _reject_unknown_keys(provider, keys)
+    _reject_unknown_keys(provider, keys[:1], repetitions=8)
+    assert captured.of("auth.failed") == []  # no synchronous handshake writes
+
+    assert provider.cleanup_expired() == 0
+    (row,) = captured.of("auth.failed")
+    assert (
+        row["details"]["surface"],
+        row["details"]["reason"],
+        row["details"]["count"],
+    ) == ("zap", "unknown_key", 20)
+    assert all(key not in captured.text() for key in keys)
+
+    assert provider.cleanup_expired() == 0
+    assert len(captured.of("auth.failed")) == 1  # an empty drain writes nothing
+
+
+def test_zap_emission_runs_outside_the_provider_lock(
+    monkeypatch: pytest.MonkeyPatch, captured: _Capture
+) -> None:
+    provider = SessionCredentialsProvider()
+    key = "Z" * 40
+
+    def refuse_reentrant_write(record: dict[str, Any]) -> None:
+        assert not provider._lock._is_owned()  # type: ignore[attr-defined]
+        captured.rows.append(record)
+
+    monkeypatch.setattr(captured, "write", refuse_reentrant_write)
+    for _ in range(3):
+        assert provider.callback("*", key.encode("ascii")) is False
+    provider.stop()
+    (row,) = captured.of("auth.failed")
+    assert row["details"]["count"] == 3
+
+
+def test_zap_expired_reason_stop_drain_retains_no_key_or_session_id(
+    monkeypatch: pytest.MonkeyPatch, captured: _Capture
+) -> None:
+    provider = SessionCredentialsProvider()
+    session_id = "sensitive-session"
+    monkeypatch.setattr(session_curve_provider.time, "time", lambda: 1000.0)
+    provider.register(PUBKEY, "erin", 60, session_id=session_id)
+    monkeypatch.setattr(session_curve_provider.time, "time", lambda: 2000.0)
+    assert provider.callback("*", PUBKEY.encode("ascii")) is False
+    assert captured.of("auth.failed") == []
+
+    provider.stop()
+    (row,) = captured.of("auth.failed")
+    assert row["details"]["surface"] == "zap"
+    assert row["details"]["reason"] == "session_expired"
+    assert row["details"]["count"] == 1
+    serialized = json.dumps(row, default=str)
+    assert PUBKEY not in serialized and session_id not in serialized
+
+
 # -- zmq.session_minted / zmq.session_revoked --------------------------------
 
 
@@ -186,9 +260,7 @@ def test_account_sync_disable_writes_revoked_rows(captured: _Capture) -> None:
     assert "C" * 40 not in captured.text()
 
 
-def test_owner_delete_route_names_owner_cause(
-    provider: Any, captured: _Capture
-) -> None:
+def test_owner_delete_route_names_owner_cause(provider: Any, captured: _Capture) -> None:
     from umrs.api.zmq_sessions import _require_user_id
 
     entry = provider.register(PUBKEY, "hana", 600)
