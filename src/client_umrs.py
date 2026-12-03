@@ -7104,6 +7104,104 @@ def _force_refresh_curve_session(connection) -> bool:
         return False
 
 
+_KNOWN_ZMQ_AUTH_TYPES = frozenset({"none", "curve", "session"})
+
+
+def _effective_zmq_auth_type(connection) -> str:
+    """The ZMQ auth TYPE in use (profile, then environment); never key material."""
+    raw = getattr(connection, "zmq_auth_type", None) or os.environ.get(
+        "UMRS_ZMQ_AUTH_TYPE", ""
+    )
+    auth_type = raw.strip().lower() or "none"
+    return auth_type if auth_type in _KNOWN_ZMQ_AUTH_TYPES else "unrecognised"
+
+
+def _curve_refresh_label(attempted: bool, succeeded: bool) -> str:
+    if not attempted:
+        return "not applicable (no session-mode auth through a gateway)"
+    if succeeded:
+        return "fresh session established; the readiness retry still timed out"
+    return "attempted, but no fresh session was established"
+
+
+def _format_server_connection_timeout(
+    connection,
+    *,
+    curve_refresh_attempted: bool,
+    curve_refresh_succeeded: bool,
+) -> str:
+    """The message of a failed startup readiness check (UMRS-org/umrs#170).
+
+    Names where the client tried to connect and how, from a fixed list of
+    non-secret connection fields: no token, key, session id or exception
+    text is ever included. A timeout does not identify its cause, so the
+    last lines are hints, not a diagnosis.
+    """
+    profile = getattr(connection, "profile_name", None) or "(none)"
+    server = f"{connection.server_host}:{connection.control_port}"
+    tunnel = "on" if connection.tunnel_mode else "off"
+    refresh = _curve_refresh_label(curve_refresh_attempted, curve_refresh_succeeded)
+    return "\n".join(
+        [
+            f"{_red('✗')} Server connection timeout — cannot continue!",
+            (
+                f"  profile={profile}  server={server}"
+                f"  timeout={connection.health_check_timeout_ms} ms/attempt"
+            ),
+            f"  tunnel={tunnel}  zmq_auth={_effective_zmq_auth_type(connection)}",
+            f"  CURVE session refresh: {refresh}",
+            "  A timeout alone does not identify the cause. Hints:",
+            "    umrs ping   sends one request to the server, without this check",
+            "    umrs info   shows the active profile and probes the gateway and server",
+        ]
+    )
+
+
+def _open_control_queue(connection):
+    return MessageQueue(
+        role="client",
+        queue_type="control",
+        server_ip=connection.server_host,
+        port=connection.control_port,
+        tunnel_mode=connection.tunnel_mode,
+        prefer_env_server_host=False,
+    )
+
+
+def _ready_control_queue_or_exit(connection, control_mq, *, exit_without_refresh: bool):
+    """Startup readiness check; returns the control queue to go on with.
+
+    In session-mode CURVE auth a readiness failure is often a stale session:
+    the server restarted and dropped its in-memory session registry, so the
+    locally-cached (TTL-valid) session is rejected by ZAP and the handshake
+    times out silently. Force a fresh session registration and retry once on
+    a new queue. A refresh that succeeds only means a session was registered;
+    the retry decides whether the server answers.
+
+    ``exit_without_refresh=False`` is the ``experience`` path, which goes on
+    when no fresh session could be had (its subcommands may not need ZMQ).
+    """
+    timeout_ms = connection.health_check_timeout_ms
+    if control_mq.is_server_ready(timeout_ms=timeout_ms):
+        return control_mq
+    attempted = _is_session_mode(connection)
+    refreshed = _force_refresh_curve_session(connection)
+    if refreshed:
+        control_mq.close()
+        control_mq = _open_control_queue(connection)
+        if control_mq.is_server_ready(timeout_ms=timeout_ms):
+            return control_mq
+    elif not exit_without_refresh:
+        return control_mq
+    sys.exit(
+        _format_server_connection_timeout(
+            connection,
+            curve_refresh_attempted=attempted,
+            curve_refresh_succeeded=refreshed,
+        )
+    )
+
+
 class CurveSessionUnavailable(RuntimeError):
     """Session-mode ZMQ auth got no CURVE session; the client refuses plaintext."""
 
@@ -8066,36 +8164,13 @@ def main():
             )
             _maybe_bootstrap_curve_session(connection)
 
-            control_mq = MessageQueue(
-                role="client",
-                queue_type="control",
-                server_ip=connection.server_host,
-                port=connection.control_port,
-                tunnel_mode=connection.tunnel_mode,
-                prefer_env_server_host=False,
-            )
+            control_mq = _open_control_queue(connection)
 
-            # Check server readiness
-            if not args.no_check_server and not control_mq.is_server_ready(
-                timeout_ms=connection.health_check_timeout_ms
-            ):
-                # Try CURVE session refresh once
-                if _force_refresh_curve_session(connection):
-                    control_mq.close()
-                    control_mq = MessageQueue(
-                        role="client",
-                        queue_type="control",
-                        server_ip=connection.server_host,
-                        port=connection.control_port,
-                        tunnel_mode=connection.tunnel_mode,
-                        prefer_env_server_host=False,
-                    )
-                    if not control_mq.is_server_ready(
-                        timeout_ms=connection.health_check_timeout_ms
-                    ):
-                        sys.exit(
-                            f"{_red('✗')} Server connection timeout — cannot continue!"
-                        )
+            # Check server readiness (one CURVE session refresh and retry)
+            if not args.no_check_server:
+                control_mq = _ready_control_queue_or_exit(
+                    connection, control_mq, exit_without_refresh=False
+                )
 
             # Load user config
             config_state = resolve_loaded_config(
@@ -8226,42 +8301,12 @@ def main():
     # bootstrap the CURVE session first so the ZMQ connection is authenticated.
     _bootstrap_curve_session_or_exit(connection)
 
-    control_mq = MessageQueue(
-        role="client",
-        queue_type="control",
-        server_ip=connection.server_host,
-        port=connection.control_port,
-        tunnel_mode=connection.tunnel_mode,
-        prefer_env_server_host=False,
-    )
+    control_mq = _open_control_queue(connection)
 
-    if (
-        not args.no_check_server
-        and args.action != "ping"
-        and not control_mq.is_server_ready(
-            timeout_ms=connection.health_check_timeout_ms
+    if not args.no_check_server and args.action != "ping":
+        control_mq = _ready_control_queue_or_exit(
+            connection, control_mq, exit_without_refresh=True
         )
-    ):
-        # In session-mode CURVE auth a readiness failure is often a stale session:
-        # the server restarted and dropped its in-memory session registry, so the
-        # locally-cached (TTL-valid) session is rejected by ZAP and the handshake
-        # times out silently. Force a fresh session registration and retry once.
-        recovered = False
-        if _force_refresh_curve_session(connection):
-            control_mq.close()
-            control_mq = MessageQueue(
-                role="client",
-                queue_type="control",
-                server_ip=connection.server_host,
-                port=connection.control_port,
-                tunnel_mode=connection.tunnel_mode,
-                prefer_env_server_host=False,
-            )
-            recovered = control_mq.is_server_ready(
-                timeout_ms=connection.health_check_timeout_ms
-            )
-        if not recovered:
-            sys.exit(f"{_red('✗')} Server connection timeout — cannot continue!")
 
     if args.action != "ping":
         profile_name = getattr(connection, "profile_name", None)
