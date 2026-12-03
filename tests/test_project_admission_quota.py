@@ -286,3 +286,35 @@ def test_parallel_creation_never_exceeds_the_cap_or_leaves_locks(pg_pool, monkey
     finally:
         _delete_owner_projects(pool, owner, subject)
         _delete_accounts(pool, [owner])
+
+
+def _seed_subjectless_accounts(conn, owner: str, others: list[str]) -> None:
+    # What `umrs-server admin user add` writes with no identity provider:
+    # one row per front, the subject blank (the column is NOT NULL, so '').
+    _seed_account(conn, owner, "", "front-a")
+    _seed_account(conn, owner, "", "front-b")
+    _seed_account(conn, others[0], "", "front-a")
+    _seed_account(conn, others[1], " ", "front-b")
+
+
+@needs_pg
+def test_accounts_without_a_subject_are_not_aliases_of_each_other(pg_pool) -> None:
+    # 2026-12-03, live on every front: a blank oidc_subject matched every
+    # other blank one, so each token-authenticated account resolved to all of
+    # them and project creation answered "conflicting identities" (503).
+    from umrs.api.projects import _owner_ids_for_creation
+
+    suffix = uuid.uuid4().hex[:12]
+    owner = f"blank-a-{suffix}"
+    others = [f"blank-b-{suffix}", f"blank-c-{suffix}"]
+    conn = pg_pool.getconn()
+    try:
+        _seed_subjectless_accounts(conn, owner, others)
+        assert _owner_ids_for_creation(conn, owner) == [owner]
+        assert _owner_ids_for_creation(conn, others[1]) == [others[1]]
+        conn.rollback()
+        ProjectStore(conn).create(f"{owner}-p", owner_id=owner)
+    finally:
+        pg_pool.putconn(conn)
+        _delete_owner_projects(pg_pool, owner, owner)
+        _delete_accounts(pg_pool, [owner, *others])
