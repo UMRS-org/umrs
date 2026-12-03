@@ -80,14 +80,22 @@ def is_direct_compute(model, modality_name, task) -> bool:
     )
 
 
-def inference_batch_size() -> int:
+# Objects per model forward pass when neither the environment nor
+# ``umrs-server --batch-size`` says otherwise (UMRS-org/umrs#168).
+BATCH_SIZE_ENV = "UMRS_INFERENCE_BATCH_SIZE"
+DEFAULT_INFERENCE_BATCH_SIZE = 64
+
+
+def inference_batch_size(fallback: int = DEFAULT_INFERENCE_BATCH_SIZE) -> int:
     """``UMRS_INFERENCE_BATCH_SIZE``: max objects per model forward pass.
 
-    0 (the default) keeps the single forward pass over the whole batch.
-    A value that is not a non-negative integer falls back to 0 with a
-    warning (``env_knobs`` rule), so a typo never stops ingestion.
+    Precedence: a valid environment value, then *fallback* (the server
+    passes its ``--batch-size``), which defaults to 64. 0 is the explicit
+    "no limit": one forward pass over the whole batch. A value that is not
+    a non-negative integer falls back with a warning (``env_knobs`` rule),
+    so a typo never stops ingestion.
     """
-    return env_int("UMRS_INFERENCE_BATCH_SIZE", 0, lo=0)
+    return env_int(BATCH_SIZE_ENV, fallback, lo=0)
 
 
 def compute_embeddings_core(
