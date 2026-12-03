@@ -162,6 +162,13 @@ def test_a_claimed_project_only_counts_when_the_caller_passes_it_as_verified() -
     assert _refusal(_site(), None).reason == "project_not_allowed"
 
 
+@pytest.mark.parametrize("project", [None, "", "default"])
+def test_wildcard_does_not_implicitly_admit_default(project) -> None:
+    assert _user_work(_site(listed=["*"]), "future-project").login == "op1"
+    assert _refusal(_site(listed=["*"]), project).reason == "project_not_allowed"
+    assert _user_work(_site(listed=["*", "default"]), project).login == "op1"
+
+
 def test_consent_with_a_list_still_enforces_the_list() -> None:
     site = _site(consent_ref="LETTER-1")
     assert _user_work(site, "proj-a").declared
@@ -177,6 +184,14 @@ def test_consent_with_an_empty_list_allows_every_verified_project() -> None:
 def test_service_login_that_is_not_personal_says_so() -> None:
     exc = _refusal(_site(personal=False), "proj-z")
     assert "personal" not in exc.detail and "service account" in exc.detail
+
+
+@pytest.mark.parametrize("front", ["rccs-front", "ai4s-front", "bdrt-front", "octopus-front"])
+def test_every_personal_service_account_front_admits_future_projects(front) -> None:
+    # Maintainer decision 2026-12-02: no redeploy/list edit for each new project.
+    site = load_site_config(str(DEPLOY / front / "site.yaml"))
+    ident = _user_work(site, "project-created-after-the-last-deployment")
+    assert (ident.mode, ident.login) == ("service_account", site.extra["ssh_user"])
 
 
 # --- user work: undeclared and user_account ---------------------------------

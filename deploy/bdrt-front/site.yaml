@@ -43,9 +43,9 @@ scheduler:
   # ADR-112 D-1 (2026-11-08): the declared access mode. per_user_ssh and the
   # shared delegation key are retired. Every lane connects as extra.ssh_user,
   # a personal login, so user work (staged steps, hpc_script, cluster loops)
-  # runs only for admins and allowed_projects until the operator consents
-  # (consent_ref). allowed_projects: [] = admins only, the maintainer's
-  # interim choice (ADR-112 G-8).
+  # is admitted by allowed_projects. The reserved "*" entry admits every
+  # verified project (maintainer 2026-12-02); the default bucket remains
+  # explicit. [] = admins only (ADR-112 G-8).
   #
   # ADR-112 wave B1 (2026-11-08): bdrt also allows user_account, so a person
   # can register their own login here (r4 hpc add bdrt-front) and the server
@@ -61,7 +61,7 @@ scheduler:
       login: "mnagaso"  # must equal extra.ssh_user
       personal: true
       consent_ref: ""
-      allowed_projects: []
+      allowed_projects: ["*", "default"]  # maintainer 2026-12-02: every verified project + the default bucket
     user_account:
       methods: [gated_key]
       signing_domain: data0.ai.r-ccs.riken.jp
@@ -156,7 +156,8 @@ vllm:
 #   (gate verbs; no hourly helper sweep under the platform login). A
 #   service-account run of uploaded code says "no HPC lane"; a person's own
 #   account runs through the gate, which needs none of them. Service-account
-#   user work stays admins only (allowed_projects: []).
+#   user work is admitted for every project (2026-12-02), but that admission
+#   does not create the missing helper lane.
 step_executor:
   kind: inproc
   partition: spark-double
