@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 from umrs.security_watch.detectors import Hit
-from umrs.security_watch.incidents import IncidentStore
+from umrs.security_watch.incidents import IncidentStore, _json_list
 
 MIGRATION_DIR = Path(__file__).resolve().parents[1] / "src" / "umrs" / "migrations"
 MIGRATION = MIGRATION_DIR / "0153_security_incidents.sql"
@@ -38,6 +38,11 @@ def _hit(
         last_ts=last_ts,
         evidence_ids=evidence,
     )
+
+
+def test_native_jsonb_ids_and_json_text_have_the_same_tuple_shape() -> None:
+    assert _json_list(["event-1", "event-2"]) == ("event-1", "event-2")
+    assert _json_list('["event-1", "event-2"]') == ("event-1", "event-2")
 
 
 def test_migration_is_registered_and_incidents_hold_no_content_columns() -> None:

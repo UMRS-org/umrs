@@ -176,10 +176,10 @@ def _safe_id(value: Any) -> str:
     return str(redact_details("security.action", {"target_id": value})["target_id"])
 
 
-def _json_list(value: Any) -> list[str]:
+def _json_list(value: Any) -> tuple[str, ...]:
     if isinstance(value, str):
-        return [str(item) for item in json.loads(value or "[]")]
-    return [str(item) for item in (value or [])]
+        return tuple(str(item) for item in json.loads(value or "[]"))
+    return tuple(str(item) for item in (value or []))
 
 
 def _incident(row: Any) -> Incident:
