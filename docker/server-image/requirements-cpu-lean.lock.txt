@@ -293,7 +293,7 @@ openai==2.54.0 ; python_full_version >= '3.11.5'
     # via langchain-openai
 opencv-python-headless==5.0.0.93 ; python_full_version >= '3.11.5'
     # via umrs
-opentelemetry-api==1.44.0 ; python_full_version >= '3.11.5'
+opentelemetry-api==1.45.3 ; python_full_version >= '3.11.5'
     # via
     #   bentoml
     #   opentelemetry-instrumentation
@@ -301,25 +301,25 @@ opentelemetry-api==1.44.0 ; python_full_version >= '3.11.5'
     #   opentelemetry-instrumentation-asgi
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
-opentelemetry-instrumentation==0.65b0 ; python_full_version >= '3.11.5'
+opentelemetry-instrumentation==0.66b3 ; python_full_version >= '3.11.5'
     # via
     #   bentoml
     #   opentelemetry-instrumentation-aiohttp-client
     #   opentelemetry-instrumentation-asgi
-opentelemetry-instrumentation-aiohttp-client==0.65b0 ; python_full_version >= '3.11.5'
+opentelemetry-instrumentation-aiohttp-client==0.66b3 ; python_full_version >= '3.11.5'
     # via bentoml
-opentelemetry-instrumentation-asgi==0.65b0 ; python_full_version >= '3.11.5'
+opentelemetry-instrumentation-asgi==0.66b3 ; python_full_version >= '3.11.5'
     # via bentoml
-opentelemetry-sdk==1.44.0 ; python_full_version >= '3.11.5'
+opentelemetry-sdk==1.45.3 ; python_full_version >= '3.11.5'
     # via bentoml
-opentelemetry-semantic-conventions==0.65b0 ; python_full_version >= '3.11.5'
+opentelemetry-semantic-conventions==0.66b3 ; python_full_version >= '3.11.5'
     # via
     #   bentoml
     #   opentelemetry-instrumentation
     #   opentelemetry-instrumentation-aiohttp-client
     #   opentelemetry-instrumentation-asgi
     #   opentelemetry-sdk
-opentelemetry-util-http==0.65b0 ; python_full_version >= '3.11.5'
+opentelemetry-util-http==0.66b3 ; python_full_version >= '3.11.5'
     # via
     #   bentoml
     #   opentelemetry-instrumentation-aiohttp-client

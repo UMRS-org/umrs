@@ -550,17 +550,19 @@ constraints = [
     { name = "openai", marker = "python_full_version >= '3.11.5'", specifier = "==2.54.0" },
     { name = "opencv-python-headless", marker = "python_full_version >= '3.11.5'", specifier = "==5.0.0.93" },
     { name = "openpyxl", marker = "python_full_version >= '3.11.5'", specifier = "==3.1.5" },
-    { name = "opentelemetry-api", marker = "python_full_version >= '3.11.5'", specifier = "==1.44.0" },
-    { name = "opentelemetry-exporter-otlp-proto-common", marker = "python_full_version >= '3.11.5'", specifier = "==1.44.0" },
-    { name = "opentelemetry-exporter-otlp-proto-http", marker = "python_full_version >= '3.11.5'", specifier = "==1.44.0" },
-    { name = "opentelemetry-instrumentation", marker = "python_full_version >= '3.11.5'", specifier = "==0.65b0" },
-    { name = "opentelemetry-instrumentation-aiohttp-client", marker = "python_full_version >= '3.11.5'", specifier = "==0.65b0" },
-    { name = "opentelemetry-instrumentation-asgi", marker = "python_full_version >= '3.11.5'", specifier = "==0.65b0" },
-    { name = "opentelemetry-instrumentation-fastapi", marker = "python_full_version >= '3.11.5'", specifier = "==0.65b0" },
-    { name = "opentelemetry-proto", marker = "python_full_version >= '3.11.5'", specifier = "==1.44.0" },
-    { name = "opentelemetry-sdk", marker = "python_full_version >= '3.11.5'", specifier = "==1.44.0" },
-    { name = "opentelemetry-semantic-conventions", marker = "python_full_version >= '3.11.5'", specifier = "==0.65b0" },
-    { name = "opentelemetry-util-http", marker = "python_full_version >= '3.11.5'", specifier = "==0.65b0" },
+    { name = "opentelemetry-api", marker = "python_full_version >= '3.11.5'", specifier = "==1.45.3" },
+    { name = "opentelemetry-exporter-http-transport", marker = "python_full_version >= '3.11.5'", specifier = "==0.66b3" },
+    { name = "opentelemetry-exporter-otlp-common", marker = "python_full_version >= '3.11.5'", specifier = "==0.66b3" },
+    { name = "opentelemetry-exporter-otlp-proto-common", marker = "python_full_version >= '3.11.5'", specifier = "==1.45.3" },
+    { name = "opentelemetry-exporter-otlp-proto-http", marker = "python_full_version >= '3.11.5'", specifier = "==1.45.3" },
+    { name = "opentelemetry-instrumentation", marker = "python_full_version >= '3.11.5'", specifier = "==0.66b3" },
+    { name = "opentelemetry-instrumentation-aiohttp-client", marker = "python_full_version >= '3.11.5'", specifier = "==0.66b3" },
+    { name = "opentelemetry-instrumentation-asgi", marker = "python_full_version >= '3.11.5'", specifier = "==0.66b3" },
+    { name = "opentelemetry-instrumentation-fastapi", marker = "python_full_version >= '3.11.5'", specifier = "==0.66b3" },
+    { name = "opentelemetry-proto", marker = "python_full_version >= '3.11.5'", specifier = "==1.45.3" },
+    { name = "opentelemetry-sdk", marker = "python_full_version >= '3.11.5'", specifier = "==1.45.3" },
+    { name = "opentelemetry-semantic-conventions", marker = "python_full_version >= '3.11.5'", specifier = "==0.66b3" },
+    { name = "opentelemetry-util-http", marker = "python_full_version >= '3.11.5'", specifier = "==0.66b3" },
     { name = "orjson", marker = "python_full_version >= '3.11.5'", specifier = "==3.11.9" },
     { name = "ormsgpack", marker = "python_full_version >= '3.11.5'", specifier = "==1.12.2" },
     { name = "packaging", marker = "python_full_version >= '3.11.5'", specifier = "==26.3" },
@@ -4147,49 +4149,80 @@ wheels = [
 
 [[package]]
 name = "opentelemetry-api"
-version = "1.44.0"
+version = "1.45.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "typing-extensions", marker = "python_full_version >= '3.11.5'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ee/8b/aa9e2d8b8dfa7c946f7dec5d1f8f6ba8eca062f43509a06bdb5ce93d26c0/opentelemetry_api-1.44.0.tar.gz", hash = "sha256:67647e5e9566edcf421166fdf022b3537f818635daa852b289e34604dc6fb33a", size = 72406, upload-time = "2026-07-16T15:25:32.678Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c1/6f/232335085d0f5b1fd61fcbae1099a2d433ac4d0e5ab5f8423a1a9861a8d8/opentelemetry_api-1.45.3.tar.gz", hash = "sha256:3b8b2769fffe5118a310c93639da9c02cbbcfde488866c721b0e7bc0d67a4ab5", size = 73279, upload-time = "2026-12-01T09:38:28.314Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ca/6f/a04e900f465ff3221ccc395522503e2d10e79fa21f2723c8e177aae1e0d1/opentelemetry_api-1.44.0-py3-none-any.whl", hash = "sha256:94b98c893a91b88657eaac1e3ba89618cdb85be6918196705354f34728b2cdef", size = 60018, upload-time = "2026-07-16T15:25:11.657Z" },
+    { url = "https://files.pythonhosted.org/packages/47/20/9cae605f31522831fdda12161c543b011295177d5179dcf48b3f3d89913c/opentelemetry_api-1.45.3-py3-none-any.whl", hash = "sha256:7b9fcabfdfda5167446caa86641f085915fc1eb7ea9cbd23038c861f6a3c02bf", size = 60336, upload-time = "2026-12-01T09:38:07.013Z" },
+]
+
+[[package]]
+name = "opentelemetry-exporter-http-transport"
+version = "0.66b3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "opentelemetry-api", marker = "python_full_version >= '3.11.5'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/6d/82/be8b655d5eab8c0a221ec1d6609709b4805f731715b40a31ed408bad3725/opentelemetry_exporter_http_transport-0.66b3.tar.gz", hash = "sha256:1db30107f4d09d3bec11b00136f476123b4905ae4a7dc2aa2e20c1c30270c67f", size = 11693, upload-time = "2026-12-01T09:38:29.561Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4c/91/5c902f2f0bfa5e6027a16d008eb25e8eeb8cfde31a31405f7b8298842379/opentelemetry_exporter_http_transport-0.66b3-py3-none-any.whl", hash = "sha256:6816f65f30d5ea6e3d89ead9d17a5e3f7553cb45af2e820c42d16a19f6ec59ed", size = 12155, upload-time = "2026-12-01T09:38:08.842Z" },
+]
+
+[package.optional-dependencies]
+requests = [
+    { name = "requests", marker = "python_full_version >= '3.11.5'" },
+]
+
+[[package]]
+name = "opentelemetry-exporter-otlp-common"
+version = "0.66b3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "opentelemetry-sdk", marker = "python_full_version >= '3.11.5'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/84/90/20bf0798a0b94cd5d0d8a118708c13516062d8063a6ae1e6457cc53a5136/opentelemetry_exporter_otlp_common-0.66b3.tar.gz", hash = "sha256:c63d3f4a7721c7df7753437ff85d8ea17d30e3b3274e15292dee99caa70531b1", size = 14325, upload-time = "2026-12-01T09:38:31.099Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/65/04/27e18d9a8fbb60d166aec227efbcd32fd46f3bf4e0253de2639327540024/opentelemetry_exporter_otlp_common-0.66b3-py3-none-any.whl", hash = "sha256:3e0e1880e48b709352b0f902034d8c557ffb3258540f2337fb00e37281fbcac0", size = 12384, upload-time = "2026-12-01T09:38:11.208Z" },
 ]
 
 [[package]]
 name = "opentelemetry-exporter-otlp-proto-common"
-version = "1.44.0"
+version = "1.45.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "opentelemetry-proto", marker = "python_full_version >= '3.11.5'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/61/09/4d717852c1cf3f854b76c7110a5d00883bc3c99288b9b0dbcbeb9e306eb6/opentelemetry_exporter_otlp_proto_common-1.44.0.tar.gz", hash = "sha256:dc87a5a5bc58f149a56d1547e4691588fa12994cdc3bc039a694ccb3375862ac", size = 20202, upload-time = "2026-07-16T15:25:37.658Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/66/e2/27db5595d1592b44cca9d3390d8ff2f13623dafd1f5699280de65ab4a866/opentelemetry_exporter_otlp_proto_common-1.45.3.tar.gz", hash = "sha256:5ddb45dd134ed63078f04f687de87959d20f8933248530f607b5e2d6fc6530c7", size = 18873, upload-time = "2026-12-01T09:38:33.993Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5e/71/65fd9d54c10b860f87c045ccee1264cab7011268895d3528818a29c1172a/opentelemetry_exporter_otlp_proto_common-1.44.0-py3-none-any.whl", hash = "sha256:9a9fe61bba73d802904bc989f1d6b4a7b1ee40f06c40e98d6f85af65aaebb694", size = 17045, upload-time = "2026-07-16T15:25:18.201Z" },
+    { url = "https://files.pythonhosted.org/packages/3c/37/d2fcd62c565099c59eb767695787b579231760f249fec1b90424b91f43a9/opentelemetry_exporter_otlp_proto_common-1.45.3-py3-none-any.whl", hash = "sha256:6e063da136fe9a1df233eebcb528146c09c887d7e3a17df3c60c68d7d3dca3d3", size = 15393, upload-time = "2026-12-01T09:38:14.374Z" },
 ]
 
 [[package]]
 name = "opentelemetry-exporter-otlp-proto-http"
-version = "1.44.0"
+version = "1.45.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "googleapis-common-protos", marker = "python_full_version >= '3.11.5'" },
     { name = "opentelemetry-api", marker = "python_full_version >= '3.11.5'" },
+    { name = "opentelemetry-exporter-http-transport", extra = ["requests"], marker = "python_full_version >= '3.11.5'" },
+    { name = "opentelemetry-exporter-otlp-common", marker = "python_full_version >= '3.11.5'" },
     { name = "opentelemetry-exporter-otlp-proto-common", marker = "python_full_version >= '3.11.5'" },
     { name = "opentelemetry-proto", marker = "python_full_version >= '3.11.5'" },
     { name = "opentelemetry-sdk", marker = "python_full_version >= '3.11.5'" },
     { name = "requests", marker = "python_full_version >= '3.11.5'" },
     { name = "typing-extensions", marker = "python_full_version >= '3.11.5'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1a/87/95e2a5aaa795b4e2260d74e16df2d5541deb2ea9de010bcd615f4dee2654/opentelemetry_exporter_otlp_proto_http-1.44.0.tar.gz", hash = "sha256:c633d7270ad6b57cd4cfbe8b0007a9e2e7c0cb50bd6c50fe2a7b245f721a09d8", size = 25806, upload-time = "2026-07-16T15:25:39.162Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c5/b7/7faeef67a788520ff783ba10c02d405f84df4737fde3281ca35f3a08f364/opentelemetry_exporter_otlp_proto_http-1.45.3.tar.gz", hash = "sha256:d1d2a4eacd8c68de8c884ec90c6980e69c8dd206b9bf0c82356adee47e26f936", size = 28837, upload-time = "2026-12-01T09:38:35.115Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cd/d0/fdeb1a98d8d3a6205f5f297c51b4a9bfe65126ab60339669bbe3dd54c2e2/opentelemetry_exporter_otlp_proto_http-1.44.0-py3-none-any.whl", hash = "sha256:838592fce774c1c8bb7b9a0a7facbfa82e17be5a8a4e94cef10cb84ae026bae3", size = 21850, upload-time = "2026-07-16T15:25:20.006Z" },
+    { url = "https://files.pythonhosted.org/packages/2f/60/df19b4931b189a30ad7b5b81792d16f6c1341e7073b1197baf9b1b62e79c/opentelemetry_exporter_otlp_proto_http-1.45.3-py3-none-any.whl", hash = "sha256:47ab5cfa0957f9fb606c02700d32fb7d76c93a95ed2a4ed3acacb477ff5743d6", size = 22180, upload-time = "2026-12-01T09:38:16.146Z" },
 ]
 
 [[package]]
 name = "opentelemetry-instrumentation"
-version = "0.65b0"
+version = "0.66b3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "opentelemetry-api", marker = "python_full_version >= '3.11.5'" },
@@ -4197,14 +4230,14 @@ dependencies = [
     { name = "packaging", marker = "python_full_version >= '3.11.5'" },
     { name = "wrapt", marker = "python_full_version >= '3.11.5'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/13/91/3c58961cb0360cd60509064734f0be4275383c8681d73c580a40ca83ddce/opentelemetry_instrumentation-0.65b0.tar.gz", hash = "sha256:071d9d9eced9bd6460444ec3b0c77229870ed05a881c22c84fdede58e4eed09b", size = 42689, upload-time = "2026-07-16T15:25:50.275Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/51/15/87dd11c84ef825a5def064c13dcd1c33bfc17f63411c12183c939700b03e/opentelemetry_instrumentation-0.66b3.tar.gz", hash = "sha256:1b180c16b783b9ad0ffbe95f5a31867df3a2957d4b79b7128e152b6fd31fff87", size = 43311, upload-time = "2026-12-01T09:41:18.059Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/40/7b/85eab1215f72adf0e68d3dc4a679b9bff993fa679ff34cd8dd378e2659fd/opentelemetry_instrumentation-0.65b0-py3-none-any.whl", hash = "sha256:ea967a72b9939b5fcfdad572753b4306c59dcb99e3f382d95dae04286805e137", size = 36717, upload-time = "2026-07-16T15:24:51.424Z" },
+    { url = "https://files.pythonhosted.org/packages/8e/5b/7aab3526be04fe7f1a538dc945d92d8a5951dedca9a11f2868d854138d59/opentelemetry_instrumentation-0.66b3-py3-none-any.whl", hash = "sha256:fed05fca3f372e28ef6d66e0ae128c33cdd822b6926fd9d6ca2a24948b0d3447", size = 36902, upload-time = "2026-12-01T09:40:29.627Z" },
 ]
 
 [[package]]
 name = "opentelemetry-instrumentation-aiohttp-client"
-version = "0.65b0"
+version = "0.66b3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "opentelemetry-api", marker = "python_full_version >= '3.11.5'" },
@@ -4213,14 +4246,14 @@ dependencies = [
     { name = "opentelemetry-util-http", marker = "python_full_version >= '3.11.5'" },
     { name = "wrapt", marker = "python_full_version >= '3.11.5'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a9/33/3ff7230b035e8b696db6be54f5c52dfa409829d634d91431c076ad789820/opentelemetry_instrumentation_aiohttp_client-0.65b0.tar.gz", hash = "sha256:85906a2806ee5641756b5c33274e9aa75c3cc2441e3b830aa5804cf0e1fa9dd1", size = 19042, upload-time = "2026-07-16T15:25:51.632Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/91/c6/3dc5203c5bfd76c7711f82bb9b2ec17c74b10edef625b22c9fc2202e08ed/opentelemetry_instrumentation_aiohttp_client-0.66b3.tar.gz", hash = "sha256:c2d62e668ff9a50cd44608835e3e20ca246f5bf9a04d47234a3b7a629003c074", size = 18853, upload-time = "2026-12-01T09:41:19.15Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/71/f9/5c8459224f175829601cabbcffaeab0f9041903c086e4a0368f9971093a5/opentelemetry_instrumentation_aiohttp_client-0.65b0-py3-none-any.whl", hash = "sha256:3a060efa53fa44d02ba7372a7ed2b42cdfa6be6df81b089845067ad840e25729", size = 13677, upload-time = "2026-07-16T15:24:53.361Z" },
+    { url = "https://files.pythonhosted.org/packages/11/09/916d38878b337e30599989967eafd017a6bd68898de1ed18cddd633df67b/opentelemetry_instrumentation_aiohttp_client-0.66b3-py3-none-any.whl", hash = "sha256:49b9fbe5b3f29d72cfe1ca878a262ace32a4685b1f13c74a5bc67fb8e6ef1074", size = 13609, upload-time = "2026-12-01T09:40:31.618Z" },
 ]
 
 [[package]]
 name = "opentelemetry-instrumentation-asgi"
-version = "0.65b0"
+version = "0.66b3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "asgiref", marker = "python_full_version >= '3.11.5'" },
@@ -4229,14 +4262,14 @@ dependencies = [
     { name = "opentelemetry-semantic-conventions", marker = "python_full_version >= '3.11.5'" },
     { name = "opentelemetry-util-http", marker = "python_full_version >= '3.11.5'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/17/83/8e8e83b7ac285281687c7be2fd305213ccccbb8c0a2dd4fb45a8ccaf12c7/opentelemetry_instrumentation_asgi-0.65b0.tar.gz", hash = "sha256:892bca67c56522ffa85a8a83cf934d7b50b3be2132e45cbee705825f0a5ba426", size = 26140, upload-time = "2026-07-16T15:25:54.544Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f2/56/406660e0425fb5797ac1a337ebaaf2a66199b71ceb5ee1fd87c87fb69e54/opentelemetry_instrumentation_asgi-0.66b3.tar.gz", hash = "sha256:ebc0fcbbc51e2cc6946b68e2ea8fdd85d7aa439d3dca01aad34b997f362b4559", size = 26177, upload-time = "2026-12-01T09:41:21.203Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0b/9c/376962840b619d2d55fe8ee2285f8c70971c090e5fff614516fc654a6f3a/opentelemetry_instrumentation_asgi-0.65b0-py3-none-any.whl", hash = "sha256:3a845a8ebd1c4ef0d8263401e6545f5b219b2feee612090d50f578a87e71fd65", size = 15903, upload-time = "2026-07-16T15:24:57.198Z" },
+    { url = "https://files.pythonhosted.org/packages/53/96/31ada1399c19837cd585b1df10f53d7e9cae4cb1da338b714f78541e7cb8/opentelemetry_instrumentation_asgi-0.66b3-py3-none-any.whl", hash = "sha256:fdd1a1f84845b4d12114443b05c6e513468ab37f26aa9f16c1cabdcd5057a2a7", size = 15861, upload-time = "2026-12-01T09:40:35.436Z" },
 ]
 
 [[package]]
 name = "opentelemetry-instrumentation-fastapi"
-version = "0.65b0"
+version = "0.66b3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "opentelemetry-api", marker = "python_full_version >= '3.11.5'" },
@@ -4245,57 +4278,57 @@ dependencies = [
     { name = "opentelemetry-semantic-conventions", marker = "python_full_version >= '3.11.5'" },
     { name = "opentelemetry-util-http", marker = "python_full_version >= '3.11.5'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/30/23/b057f8196d06efdc1b50e3ff11fbc499a7d96b35c87f217eb7885542f4ea/opentelemetry_instrumentation_fastapi-0.65b0.tar.gz", hash = "sha256:10a3a95486036230413a58fe4fdf4a83fa6bba46918407e527476994bd92bd97", size = 26236, upload-time = "2026-07-16T15:26:05.954Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7d/47/8b21456983c24608c7b2c6b93657c912b986826e002f600b46ac1705058d/opentelemetry_instrumentation_fastapi-0.66b3.tar.gz", hash = "sha256:fed9b49f183a0f205475c3dcf8d3b516726e93153bf7f3eba562b1dd95b6c9c7", size = 26631, upload-time = "2026-12-01T09:41:29.677Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fa/b0/c9b0300d33349ecc3dfd2362516eaffc44877e90970e6a52178ff953fec3/opentelemetry_instrumentation_fastapi-0.65b0-py3-none-any.whl", hash = "sha256:cda2610a0ec1b22d19886f33e4d861e9f5dbb886aeaa3a1263b47aff82c36943", size = 13261, upload-time = "2026-07-16T15:25:12.429Z" },
+    { url = "https://files.pythonhosted.org/packages/45/63/d5b0a43f2c37ac06e9724dd02653de086620f42fa78cce08a9e8c6cca31b/opentelemetry_instrumentation_fastapi-0.66b3-py3-none-any.whl", hash = "sha256:ed3cc921b8f6aef6f74d505cf619c6cbb221d2a53ec655d60d0cb589190fd950", size = 14216, upload-time = "2026-12-01T09:40:47.751Z" },
 ]
 
 [[package]]
 name = "opentelemetry-proto"
-version = "1.44.0"
+version = "1.45.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "protobuf", marker = "python_full_version >= '3.11.5'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/64/01/40ac4ae9a149263cc52c2cee200ddd80cb6d8db1a4610abf8eabce0fe771/opentelemetry_proto-1.44.0.tar.gz", hash = "sha256:c547a79c2f8c0c515d31509154682e5921c7cfd5ca67b70e1f9266e2c3e103f3", size = 46488, upload-time = "2026-07-16T15:25:45.34Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/74/9c/f96bc1249dbdeaed15775ce793293b6849d46fe0b361ee100fae8e163eef/opentelemetry_proto-1.45.3.tar.gz", hash = "sha256:5dcb9235a521ad06cdcf0931aa4c2bd51e620967925b567311a92180b79c9b49", size = 46490, upload-time = "2026-12-01T09:38:40.407Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d1/7c/8be563d68e93bbefa5c8affb82ddcff91b3ad858ce49957ba7b16fd3e0ab/opentelemetry_proto-1.44.0-py3-none-any.whl", hash = "sha256:898b155a0e1557afd867478fb6158e8122a46329ca0bb8dc53cc55e98f017f56", size = 72483, upload-time = "2026-07-16T15:25:28.429Z" },
+    { url = "https://files.pythonhosted.org/packages/06/fa/f91904803b702fdc1c219fe0ca300a671aaafbbad328a56d77cbacb8c88d/opentelemetry_proto-1.45.3-py3-none-any.whl", hash = "sha256:2d73eba02afff4d353d07b6c185762cdbf7af8376dd9a6674296e32a9992e6d2", size = 72484, upload-time = "2026-12-01T09:38:23.481Z" },
 ]
 
 [[package]]
 name = "opentelemetry-sdk"
-version = "1.44.0"
+version = "1.45.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "opentelemetry-api", marker = "python_full_version >= '3.11.5'" },
     { name = "opentelemetry-semantic-conventions", marker = "python_full_version >= '3.11.5'" },
     { name = "typing-extensions", marker = "python_full_version >= '3.11.5'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5d/77/a6592cbc7c8d9bcc9d6757a9df45e04a7c585e3e6e7a13456da522b21109/opentelemetry_sdk-1.44.0.tar.gz", hash = "sha256:cebe7f65dc12f26ead75c6064de12fd2a9052e5060c0272d402cfa203aae123b", size = 208624, upload-time = "2026-07-16T15:25:46.078Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/66/32/64ec6a9efb1a4ddfc66b6029df2f88fd3801bd87cd0d8b2600575f8880fe/opentelemetry_sdk-1.45.3.tar.gz", hash = "sha256:59c446f0e5468b6b009abc6b256514a19fab8f1e57c876b21f7576392979c37e", size = 221701, upload-time = "2026-12-01T09:38:41.63Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e7/23/ff077e61886ee020a17ce9c8b6fa11c601c8d8345b09ea24f605445df62a/opentelemetry_sdk-1.44.0-py3-none-any.whl", hash = "sha256:df081c4c6bcfdb1211e3e86140376792643128a25f8d72d1d27675936e7e96ad", size = 137221, upload-time = "2026-07-16T15:25:29.534Z" },
+    { url = "https://files.pythonhosted.org/packages/d9/fd/d45ab29637b44757ff70e0d2fdef69e08fb356ad194b1021dfec7eee53f6/opentelemetry_sdk-1.45.3-py3-none-any.whl", hash = "sha256:0d6b4bbcdbc9ef2c1bda5dfcbdd7a57e9a7d2ed36318e31ac7df48bfb46f235d", size = 141757, upload-time = "2026-12-01T09:38:25.128Z" },
 ]
 
 [[package]]
 name = "opentelemetry-semantic-conventions"
-version = "0.65b0"
+version = "0.66b3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "opentelemetry-api", marker = "python_full_version >= '3.11.5'" },
     { name = "typing-extensions", marker = "python_full_version >= '3.11.5'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8f/73/0cbdebcb4cf545fdd328da14f5137e37d0770c3f26185e478b0d15d94f50/opentelemetry_semantic_conventions-0.65b0.tar.gz", hash = "sha256:f9b2b81e9d5b64f11bc952075e7e9c7fb0aab075c7fd1c46d597f1b919852d60", size = 148774, upload-time = "2026-07-16T15:25:46.902Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d2/ff/08876dfc061b409df59330f31bdb1e22d274d75507ef29f0b2c867297ba9/opentelemetry_semantic_conventions-0.66b3.tar.gz", hash = "sha256:4577d01d9310ac84eba75eee1a5d8ed8ba98c5381606b5eed8d463a095971fb1", size = 150247, upload-time = "2026-12-01T09:38:42.473Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a6/0e/49df70d9b81fb5cbae4bbf2a49d865b09bcbcbc4eb53f5851b1027738d78/opentelemetry_semantic_conventions-0.65b0-py3-none-any.whl", hash = "sha256:1cacde7b0ad306f84c5ef08c3dbe1bbaf20165bba6f8bff43b670e555a086bcb", size = 204645, upload-time = "2026-07-16T15:25:30.688Z" },
+    { url = "https://files.pythonhosted.org/packages/56/02/93ab0d1dafa60c7bb240cfe9db479e7052c189b191c8fdc70c247597485c/opentelemetry_semantic_conventions-0.66b3-py3-none-any.whl", hash = "sha256:49efda5c92de23ea4e4b52307ec920eebbcab5b77a1b036321371f5a6f75f005", size = 206280, upload-time = "2026-12-01T09:38:26.043Z" },
 ]
 
 [[package]]
 name = "opentelemetry-util-http"
-version = "0.65b0"
+version = "0.66b3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/32/a9/d7525a59fdd240e69b5af4a6338e78fafa1b4203394122cbd6701fb5f84a/opentelemetry_util_http-0.65b0.tar.gz", hash = "sha256:84f82d826978bba416ab453460ff6a7391cdc3534c93a786595e4068680016b7", size = 11243, upload-time = "2026-07-16T15:26:27.898Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4e/ef/5d5f6ba006c76853b38c4f64ae2aee8944895bdccd12407dde4e6e631757/opentelemetry_util_http-0.66b3.tar.gz", hash = "sha256:c5ae22cea7c05784cd903b2fabc51e8b2c7d7dea96dc5c1def8976e42d3d1326", size = 13483, upload-time = "2026-12-01T09:41:49.593Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/23/3f/ab8d29df207ce5f470a07fa96ebb48af4e95b7fab7e7635311b9a32f2fab/opentelemetry_util_http-0.65b0-py3-none-any.whl", hash = "sha256:7553b606f963097cb190536dc30556cce85090692e471a422fff30ca29b04348", size = 8245, upload-time = "2026-07-16T15:25:46.482Z" },
+    { url = "https://files.pythonhosted.org/packages/a9/ed/09c1a3d32413fb47a43dfbb756bc04eacdd0ac1caa84a9ce7bc33356a361/opentelemetry_util_http-0.66b3-py3-none-any.whl", hash = "sha256:cc8ac5b422e1f4d999b97818f5c3a7818735a6bc1010c53279cdc2bfd835a62c", size = 8851, upload-time = "2026-12-01T09:41:14.823Z" },
 ]
 
 [[package]]
@@ -7730,63 +7763,135 @@ server = [
     { name = "transformers", marker = "python_full_version >= '3.11.5'" },
     { name = "uvicorn", extra = ["standard"], marker = "python_full_version >= '3.11.5'" },
 ]
+server-core = [
+    { name = "asyncpg", marker = "python_full_version >= '3.11.5'" },
+    { name = "bentoml", marker = "python_full_version >= '3.11.5'" },
+    { name = "boto3", marker = "python_full_version >= '3.11.5'" },
+    { name = "charset-normalizer", marker = "python_full_version >= '3.11.5'" },
+    { name = "diskcache", marker = "python_full_version >= '3.11.5'" },
+    { name = "fastapi", marker = "python_full_version >= '3.11.5'" },
+    { name = "httpx", marker = "python_full_version >= '3.11.5'" },
+    { name = "langchain", marker = "python_full_version >= '3.11.5'" },
+    { name = "langchain-community", marker = "python_full_version >= '3.11.5'" },
+    { name = "langchain-openai", marker = "python_full_version >= '3.11.5'" },
+    { name = "opencv-python-headless", marker = "python_full_version >= '3.11.5'" },
+    { name = "pandas", marker = "python_full_version >= '3.11.5'" },
+    { name = "pillow", marker = "python_full_version >= '3.11.5'" },
+    { name = "preshed", marker = "python_full_version >= '3.11.5'" },
+    { name = "psycopg2-binary", marker = "python_full_version >= '3.11.5'" },
+    { name = "pypdf", marker = "python_full_version >= '3.11.5'" },
+    { name = "python-jose", extra = ["cryptography"], marker = "python_full_version >= '3.11.5'" },
+    { name = "python-multipart", marker = "python_full_version >= '3.11.5'" },
+    { name = "python-pptx", marker = "python_full_version >= '3.11.5'" },
+    { name = "pyyaml", marker = "python_full_version >= '3.11.5'" },
+    { name = "pyzmq", marker = "python_full_version >= '3.11.5'" },
+    { name = "requests", marker = "python_full_version >= '3.11.5'" },
+    { name = "rich", marker = "python_full_version >= '3.11.5'" },
+    { name = "scikit-learn", marker = "python_full_version >= '3.11.5'" },
+    { name = "sentence-transformers", marker = "python_full_version >= '3.11.5'" },
+    { name = "spacy", marker = "python_full_version >= '3.11.5'" },
+    { name = "sysv-ipc", marker = "python_full_version >= '3.11.5'" },
+    { name = "tabulate", marker = "python_full_version >= '3.11.5'" },
+    { name = "textual", marker = "python_full_version >= '3.11.5'" },
+    { name = "torch", marker = "python_full_version >= '3.11.5'" },
+    { name = "torchvision", marker = "python_full_version >= '3.11.5'" },
+    { name = "transformers", marker = "python_full_version >= '3.11.5'" },
+    { name = "uvicorn", extra = ["standard"], marker = "python_full_version >= '3.11.5'" },
+]
+server-lean = [
+    { name = "asyncpg", marker = "python_full_version >= '3.11.5'" },
+    { name = "bentoml", marker = "python_full_version >= '3.11.5'" },
+    { name = "boto3", marker = "python_full_version >= '3.11.5'" },
+    { name = "charset-normalizer", marker = "python_full_version >= '3.11.5'" },
+    { name = "diskcache", marker = "python_full_version >= '3.11.5'" },
+    { name = "fastapi", marker = "python_full_version >= '3.11.5'" },
+    { name = "httpx", marker = "python_full_version >= '3.11.5'" },
+    { name = "langchain", marker = "python_full_version >= '3.11.5'" },
+    { name = "langchain-community", marker = "python_full_version >= '3.11.5'" },
+    { name = "langchain-openai", marker = "python_full_version >= '3.11.5'" },
+    { name = "opencv-python-headless", marker = "python_full_version >= '3.11.5'" },
+    { name = "pandas", marker = "python_full_version >= '3.11.5'" },
+    { name = "pillow", marker = "python_full_version >= '3.11.5'" },
+    { name = "preshed", marker = "python_full_version >= '3.11.5'" },
+    { name = "psycopg2-binary", marker = "python_full_version >= '3.11.5'" },
+    { name = "pypdf", marker = "python_full_version >= '3.11.5'" },
+    { name = "python-jose", extra = ["cryptography"], marker = "python_full_version >= '3.11.5'" },
+    { name = "python-multipart", marker = "python_full_version >= '3.11.5'" },
+    { name = "python-pptx", marker = "python_full_version >= '3.11.5'" },
+    { name = "pyyaml", marker = "python_full_version >= '3.11.5'" },
+    { name = "pyzmq", marker = "python_full_version >= '3.11.5'" },
+    { name = "requests", marker = "python_full_version >= '3.11.5'" },
+    { name = "rich", marker = "python_full_version >= '3.11.5'" },
+    { name = "scikit-learn", marker = "python_full_version >= '3.11.5'" },
+    { name = "sentence-transformers", marker = "python_full_version >= '3.11.5'" },
+    { name = "spacy", marker = "python_full_version >= '3.11.5'" },
+    { name = "sysv-ipc", marker = "python_full_version >= '3.11.5'" },
+    { name = "tabulate", marker = "python_full_version >= '3.11.5'" },
+    { name = "textual", marker = "python_full_version >= '3.11.5'" },
+    { name = "torch", marker = "python_full_version >= '3.11.5'" },
+    { name = "torchvision", marker = "python_full_version >= '3.11.5'" },
+    { name = "transformers", marker = "python_full_version >= '3.11.5'" },
+    { name = "uvicorn", extra = ["standard"], marker = "python_full_version >= '3.11.5'" },
+]
 
 [package.metadata]
 requires-dist = [
-    { name = "asyncpg", marker = "extra == 'server'" },
-    { name = "bentoml", marker = "extra == 'server'", specifier = ">=1.3.0" },
+    { name = "asyncpg", marker = "extra == 'server-core'" },
+    { name = "bentoml", marker = "extra == 'server-core'", specifier = ">=1.3.0" },
     { name = "boto3", marker = "extra == 'api-test'" },
     { name = "boto3", marker = "extra == 'client'" },
     { name = "boto3", marker = "extra == 'client-full'" },
     { name = "charset-normalizer", marker = "extra == 'client-full'" },
-    { name = "diskcache", marker = "extra == 'server'" },
+    { name = "diskcache", marker = "extra == 'server-core'" },
     { name = "docling", marker = "extra == 'kg-ingest'", specifier = ">=2.150" },
     { name = "fastapi", marker = "extra == 'api-test'" },
-    { name = "fastapi", marker = "extra == 'server'" },
+    { name = "fastapi", marker = "extra == 'server-core'" },
     { name = "gliner", marker = "extra == 'kg-ingest'", specifier = ">=0.2.30" },
     { name = "httpx", marker = "extra == 'api-test'" },
     { name = "httpx", marker = "extra == 'client'" },
     { name = "jsonschema", specifier = ">=4.18" },
-    { name = "langchain", marker = "extra == 'server'" },
-    { name = "langchain-community", marker = "extra == 'server'" },
-    { name = "langchain-openai", marker = "extra == 'server'" },
-    { name = "opencv-python-headless", marker = "extra == 'server'" },
+    { name = "langchain", marker = "extra == 'server-core'" },
+    { name = "langchain-community", marker = "extra == 'server-core'" },
+    { name = "langchain-openai", marker = "extra == 'server-core'" },
+    { name = "opencv-python-headless", marker = "extra == 'server-core'" },
     { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'otel'", specifier = ">=1.27.0" },
     { name = "opentelemetry-instrumentation-fastapi", marker = "extra == 'otel'", specifier = ">=0.48b0" },
     { name = "opentelemetry-sdk", marker = "extra == 'otel'", specifier = ">=1.27.0" },
-    { name = "pandas", marker = "extra == 'server'" },
+    { name = "pandas", marker = "extra == 'server-core'" },
     { name = "pillow", marker = "extra == 'client-full'" },
-    { name = "preshed", marker = "extra == 'server'", specifier = "!=3.0.14" },
+    { name = "preshed", marker = "extra == 'server-core'", specifier = "!=3.0.14" },
     { name = "protobuf", marker = "extra == 'kg-ingest'", specifier = ">=4.25" },
     { name = "psycopg2-binary", marker = "extra == 'client'" },
-    { name = "psycopg2-binary", marker = "extra == 'server'" },
-    { name = "pypdf", marker = "extra == 'server'", specifier = ">=4.0" },
+    { name = "psycopg2-binary", marker = "extra == 'server-core'" },
+    { name = "pypdf", marker = "extra == 'server-core'", specifier = ">=4.0" },
     { name = "pytest", marker = "extra == 'api-test'", specifier = ">=7.0" },
-    { name = "python-jose", extras = ["cryptography"], marker = "extra == 'server'" },
+    { name = "python-jose", extras = ["cryptography"], marker = "extra == 'server-core'" },
     { name = "python-multipart", marker = "extra == 'api-test'" },
-    { name = "python-multipart", marker = "extra == 'server'" },
-    { name = "python-pptx", marker = "extra == 'server'", specifier = ">=1.0" },
+    { name = "python-multipart", marker = "extra == 'server-core'" },
+    { name = "python-pptx", marker = "extra == 'server-core'", specifier = ">=1.0" },
     { name = "pyyaml", marker = "extra == 'client'" },
     { name = "pyzmq", marker = "extra == 'client-full'" },
     { name = "requests", marker = "extra == 'client-full'" },
     { name = "rich", marker = "extra == 'client'", specifier = ">=13.0" },
-    { name = "scikit-learn", marker = "extra == 'server'" },
-    { name = "sentence-transformers", marker = "extra == 'server'" },
-    { name = "spacy", marker = "extra == 'server'" },
-    { name = "sysv-ipc", marker = "extra == 'server'" },
-    { name = "tabulate", marker = "extra == 'server'" },
+    { name = "scikit-learn", marker = "extra == 'server-core'" },
+    { name = "sentence-transformers", marker = "extra == 'server-core'" },
+    { name = "spacy", marker = "extra == 'server-core'" },
+    { name = "sysv-ipc", marker = "extra == 'server-core'" },
+    { name = "tabulate", marker = "extra == 'server-core'" },
     { name = "textual", marker = "extra == 'client'", specifier = ">=0.47" },
-    { name = "torch", marker = "extra == 'server'" },
-    { name = "torchvision", marker = "extra == 'server'" },
-    { name = "transformers", marker = "extra == 'server'" },
+    { name = "torch", marker = "extra == 'server-core'" },
+    { name = "torchvision", marker = "extra == 'server-core'" },
+    { name = "transformers", marker = "extra == 'server-core'" },
     { name = "umrs", extras = ["client"], marker = "extra == 'client-full'" },
-    { name = "umrs", extras = ["client-full"], marker = "extra == 'server'" },
+    { name = "umrs", extras = ["client-full"], marker = "extra == 'server-core'" },
     { name = "umrs", extras = ["kg-ingest"], marker = "extra == 'server'" },
     { name = "umrs", extras = ["server"], marker = "extra == 'all'" },
+    { name = "umrs", extras = ["server-core"], marker = "extra == 'server'" },
+    { name = "umrs", extras = ["server-core"], marker = "extra == 'server-lean'" },
     { name = "umrs-protocol", editable = "../protocol" },
-    { name = "uvicorn", extras = ["standard"], marker = "extra == 'server'" },
+    { name = "uvicorn", extras = ["standard"], marker = "extra == 'server-core'" },
 ]
-provides-extras = ["client", "otel", "client-full", "server", "kg-ingest", "all", "api-test"]
+provides-extras = ["client", "otel", "client-full", "server-core", "server", "server-lean", "kg-ingest", "all", "api-test"]
 
 [[package]]
 name = "umrs-protocol"
