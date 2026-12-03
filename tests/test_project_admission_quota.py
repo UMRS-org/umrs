@@ -1,6 +1,8 @@
 """Active-project admission quota (maintainer decision 2026-12-02).
 
-Every account may own at most five ACTIVE projects across the shared platform.
+Every account may own a limited number of ACTIVE projects across the shared
+platform: 30 by default (2026-12-04, was 5). The cases below pin the limit to
+five through the environment so they stay small; the default has its own cases.
 Retired projects and memberships do not count. Existing-id registration stays
 idempotent, including at the cap, and admin minting charges the target owner.
 """
@@ -18,6 +20,12 @@ from umrs.api.projects import ProjectStore
 
 LOCK_CLASS = 0x50524A43
 STARTS = 8
+LIMIT_KEY = "UMRS_ACTIVE_PROJECTS_PER_USER_MAX"
+
+
+@pytest.fixture(autouse=True)
+def _limit_of_five(monkeypatch) -> None:
+    monkeypatch.setenv(LIMIT_KEY, "5")
 
 
 def _assert_quota(exc: HTTPException, *, current: int = 5, limit: int = 5) -> None:
@@ -66,25 +74,36 @@ class TestActiveProjectQuota:
             store.create("p-over", owner_id="alice")
         _assert_quota(err.value)
 
-    def test_zero_is_uncapped_and_an_invalid_value_falls_back_to_five(self, monkeypatch) -> None:
+    def test_the_default_limit_is_thirty(self, monkeypatch) -> None:
+        monkeypatch.delenv(LIMIT_KEY)
+        store = ProjectStore(_Conn())
+        for index in range(30):
+            store.create(f"p-{index}", owner_id="alice")
+        with pytest.raises(HTTPException) as err:
+            store.create("p-over", owner_id="alice")
+        _assert_quota(err.value, current=30, limit=30)
+
+    def test_zero_is_uncapped_and_an_invalid_value_falls_back_to_the_default(
+        self, monkeypatch
+    ) -> None:
         monkeypatch.setenv("UMRS_ACTIVE_PROJECTS_PER_USER_MAX", "0")
         store = ProjectStore(_Conn())
-        for index in range(7):
+        for index in range(31):
             store.create(f"p-{index}", owner_id="alice")
 
         monkeypatch.setenv("UMRS_ACTIVE_PROJECTS_PER_USER_MAX", "not-a-number")
         with pytest.raises(HTTPException) as err:
             store.create("p-over", owner_id="alice")
-        _assert_quota(err.value, current=7, limit=5)
+        _assert_quota(err.value, current=31, limit=30)
 
-    def test_negative_limit_falls_back_to_five_not_uncapped(self, monkeypatch) -> None:
+    def test_negative_limit_falls_back_to_the_default_not_uncapped(self, monkeypatch) -> None:
         monkeypatch.setenv("UMRS_ACTIVE_PROJECTS_PER_USER_MAX", "-1")
         store = ProjectStore(_Conn())
-        for index in range(5):
+        for index in range(30):
             store.create(f"p-{index}", owner_id="alice")
         with pytest.raises(HTTPException) as err:
             store.create("p-over", owner_id="alice")
-        _assert_quota(err.value)
+        _assert_quota(err.value, current=30, limit=30)
 
     def test_admin_mint_charges_the_target_owner_not_the_admin(self) -> None:
         store = ProjectStore(_Conn())
