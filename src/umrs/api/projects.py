@@ -38,16 +38,23 @@ class ProjectNotFound(Exception):
 PROJECT_ADMISSION_LOCK_CLASS = 0x50524A43  # "PRJC"
 
 
+# Maintainer 2026-12-04: raised from 5 to 30.
+DEFAULT_ACTIVE_PROJECTS_PER_USER_MAX = 30
+
+
 def active_projects_per_user_max() -> int:
     """Active projects an account may own platform-wide (0 = uncapped)."""
-    raw = os.environ.get("UMRS_ACTIVE_PROJECTS_PER_USER_MAX", "5")
+    default = DEFAULT_ACTIVE_PROJECTS_PER_USER_MAX
+    raw = os.environ.get("UMRS_ACTIVE_PROJECTS_PER_USER_MAX", str(default))
     try:
         value = int(raw)
     except ValueError:
         value = -1
     if value < 0:
-        logger.warning("invalid UMRS_ACTIVE_PROJECTS_PER_USER_MAX=%r; using 5", raw)
-        return 5
+        logger.warning(
+            "invalid UMRS_ACTIVE_PROJECTS_PER_USER_MAX=%r; using %d", raw, default
+        )
+        return default
     return value
 
 
