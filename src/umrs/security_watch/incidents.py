@@ -294,7 +294,7 @@ def _created(venue: str, hit: Hit, rules_version: str, now: float) -> Incident:
 
 def _merged(old: Incident, hit: Hit, rules_version: str) -> Incident:
     severity = max((old.severity, hit.severity), key=lambda item: _SEVERITY[item])
-    evidence = sorted({*old.evidence_ids, *hit.evidence_ids})[:MAX_EVIDENCE]
+    evidence = tuple(sorted({*old.evidence_ids, *hit.evidence_ids})[:MAX_EVIDENCE])
     return Incident(
         **{
             **old.as_dict(),
