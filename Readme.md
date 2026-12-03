@@ -4,16 +4,22 @@ UMRS (Unified Multimodal Retrieval System) is the server half of the
 R4 + UMRS platform. One UMRS server runs on the front-end of an institution's
 cluster and is the single trusted backbone through which the R4 client
 reaches accounts, compute, models and storage without touching any of them
-directly. Design: [../docs/R4-UMRS-DESIGN.md](../docs/R4-UMRS-DESIGN.md)
+directly. Design: [R4-UMRS-DESIGN.md](https://github.com/R-CCS-HPBD/r4/blob/main/docs/R4-UMRS-DESIGN.md)
 (§"UMRS: the infrastructure backbone"). Where the code still differs from
 the design, the row is in
-[../docs/R4-UMRS-GAP-ANALYSIS-2026-09-22.md](../docs/R4-UMRS-GAP-ANALYSIS-2026-09-22.md).
+[R4-UMRS-GAP-ANALYSIS-2026-09-22.md](https://github.com/R-CCS-HPBD/r4/blob/main/docs/R4-UMRS-GAP-ANALYSIS-2026-09-22.md).
 
-> This branch (`ai4s-platform`) is consumed by the
-> [ai4s-platform](https://github.com/mnagaso/ai4s-platform) repository as a
-> git submodule. Boundary and branch policy:
-> [doc/AI4S_PLATFORM_BOUNDARY.md](doc/AI4S_PLATFORM_BOUNDARY.md); merge safety:
-> [MERGE_CONSTITUTION.md](MERGE_CONSTITUTION.md).
+> UMRS has one branch: `main` of
+> [UMRS-org/umrs](https://github.com/UMRS-org/umrs) (since 2026-11-21; the
+> former `ai4s-platform` branch is archived as the tag
+> `archive/ai4s-platform-final`). The R4 platform repository (`r4`, formerly
+> `ai4s-platform`) consumes it as a git submodule pinned to a `main` commit.
+> How the two repositories relate, and the contracts between them:
+> [doc/AI4S_PLATFORM_BOUNDARY.md](doc/AI4S_PLATFORM_BOUNDARY.md).
+>
+> Links to R4 documents on this page point at the public R4 repository,
+> [R-CCS-HPBD/r4](https://github.com/R-CCS-HPBD/r4), a reviewed export of the
+> development repository.
 
 ## Responsibilities (design → what ships, 2026-09-22)
 
@@ -38,6 +44,8 @@ not yet one object (D-39).
 ## Repository layout
 
 ```text
+protocol/                        umrs-protocol: stdlib-only wire protocol, handshake signing, error codes, HPC gate
+packages/umrs-r4/                the R4 extension (entry-point group `umrs.extensions`); core never imports it
 src/
   server_umrs.py                 server entrypoint (ZeroMQ server + HTTP sidecar)
   client_umrs.py                 CLI entrypoint (`umrs`)
@@ -62,7 +70,7 @@ src/
                                  user records, (experimental) tenants, trust allowlist, asset grants, EgressGuard + scanners, config/storage/auth helpers
     workflow/, pipeline_sdk/, plugins/, recipes/
                                  workflow model, persistence, step execution, user pipelines
-    migrations/                  0001–0100 SQL migrations (`umrs-server admin migrate`)
+    migrations/                  numbered SQL migrations (`umrs-server admin migrate`)
     tui/, tui_v2/, cli/          operator TUIs and CLI
 deploy/                          site deployment roots (umrs-front, rccs, rccs-front, ai4s, bdrt, bdrt-front, octopus, octopus-front, hpbd-atom, local, templates)
 docker/                          local standalone stack (server + Postgres + object store)
@@ -73,18 +81,30 @@ tests/                           5,1xx tests (2026-09-21)
 
 ## Quick start
 
-Package manager: [uv](https://docs.astral.sh/uv/). The submodule is a uv
-workspace member of the parent repo (light defaults; `server` extra).
+Package manager: [uv](https://docs.astral.sh/uv/) (`pip` takes the same
+arguments). This repository holds three distributions: `protocol/`
+(`umrs-protocol`, the stdlib-only wire contract), `src/` (`umrs`, with the
+extras `client`, `client-full`, `server`, …) and `packages/umrs-r4` (the R4
+extension). Inside the R4 repository this checkout is also a uv workspace
+member of the parent.
 
 ### Client only
 
 ```bash
 uv venv .venv && source .venv/bin/activate
-uv pip install -e src/
+uv pip install -e protocol/ -e "src[client-full]"
 umrs --help
 umrs ping                 # against a configured server profile (~/.config/umrs/)
 umrs info                 # profile, mode (must be `direct` for umrs-front clusters), ZeroMQ status
 ```
+
+`umrs` requires `umrs-protocol>=0.3.0`, which is not published (PyPI holds
+only a `0.0.0` name reservation), so install `protocol/` from this checkout
+in the same command: `uv pip install -e src/` alone cannot resolve it. The
+`client-full` extra adds the direct ZeroMQ transport and the S3 libraries
+that `umrs ping` and `umrs info` (and `umrs --help`) import; `src[client]` is
+the lighter set for gateway-only use. CI runs this exact command in a clean
+environment (the `source-install` job).
 
 Site setup scripts under `deploy/<site>/setup_client.sh` create the venv and
 the connection profile. Normal users do not use `umrs` directly — they use
@@ -120,28 +140,48 @@ never hand-edit a deployed checkout. Site roots: [deploy/umrs-front/](deploy/umr
 
 ## Development
 
+Changes land by pull request on `main`; the required check is `ci-success`
+([.github/workflows/ci.yml](.github/workflows/ci.yml): protocol tests, lint
+and complexity ratchets, import boundaries, the suite with and without the
+R4 extension against Postgres + SeaweedFS, a clean source install, the server
+image). The same checks from this checkout (CI installs CPU `torch` wheels
+first; see the workflow's install step):
+
 ```bash
-cd umrs && ../.venv/bin/python -m pytest tests -q
-bash ../scripts/ci-lint-local.sh --umrs-changed     # the gate on the submodule diff (ADR-052)
+pip install -r src/requirements.txt
+pip install -e protocol -e "src[server,client,otel]"
+pip install pytest pytest-asyncio pytest-xdist ruff==0.16.6
+python -m pytest tests -q -p no:cacheprovider -o asyncio_mode=auto
+python ratchets/lint_baseline.py check src tests          # no new lint finding
+python ratchets/complexity_baseline.py check src tests    # complexity <= 9; baselines only shrink
+PYTHONPATH=src lint-imports --no-cache                    # pip install import-linter==2.16
 ```
 
-Rules: [../CONSTITUTION.md](../CONSTITUTION.md) (foundation modules never
-import `umrs.api` / `umrs.server`; every router mounted or deleted; complexity
-≤ 9; baselines only shrink), [MERGE_CONSTITUTION.md](MERGE_CONSTITUTION.md),
+Tests that need Postgres or S3 skip without `UMRS_TEST_DB_URL` and the S3
+variables the workflow sets. From the R4 repository, where this checkout is
+`umrs/`, the parent's gate also applies to the submodule diff:
+`bash scripts/ci-lint-local.sh --umrs-changed`.
+
+Rules: [CONSTITUTION.md](https://github.com/R-CCS-HPBD/r4/blob/main/CONSTITUTION.md) of the R4 repository
+(foundation modules never import `umrs.api` / `umrs.server`; every router
+mounted or deleted; complexity ≤ 9; baselines only shrink),
 [.github/instructions/](.github/instructions/) (`claude.md`, `umrs-project`,
 `demo-execution`, harness rules).
+[MERGE_CONSTITUTION.md](MERGE_CONSTITUTION.md) is historical: it governed
+merges between the two former branches, and its runtime invariants (§2)
+still describe the code.
 
 ## Documentation map
 
 - [doc/umrs_overview.md](doc/umrs_overview.md) — runtime surfaces and packages
-- [doc/AI4S_PLATFORM_BOUNDARY.md](doc/AI4S_PLATFORM_BOUNDARY.md) — branch topology and contracts preserved for the parent
+- [doc/AI4S_PLATFORM_BOUNDARY.md](doc/AI4S_PLATFORM_BOUNDARY.md) — how this repository relates to the R4 repository, and the contracts between them
 - [DEVELOPMENT_OBJECTIVES.md](DEVELOPMENT_OBJECTIVES.md) — UMRS objectives and the design anchors referenced by docstrings
 - [doc/zmq_api_contract.md](doc/zmq_api_contract.md) — ZeroMQ control/data protocol (string commands; versioning is gap D-04)
 - [doc/admin_guide.md](doc/admin_guide.md), [doc/user_guide.md](doc/user_guide.md), [doc/onboarding.md](doc/onboarding.md), [doc/access_control.md](doc/access_control.md), [doc/multi_users.md](doc/multi_users.md), [deploy/](deploy/) site roots
 - [doc/rag_implementation.md](doc/rag_implementation.md), [doc/set-up_pgvector.md](doc/set-up_pgvector.md), [doc/design_user_defined_models.md](doc/design_user_defined_models.md), [doc/s3_requirements_for_admin.md](doc/s3_requirements_for_admin.md)
 - [src/umrs/mini-rivault-llm/README.md](src/umrs/mini-rivault-llm/README.md) — GPU runtime stack
 - [demos/README.md](demos/README.md) — canonical demos (`00_onboarding` … `32_backbone_durability`, plus `99_cleanup`) *(corrected 2026-10-19, C-4: it used to read `01_health_check` … `22_monitor`)*
-- Parent-side: [../docs/R4-UMRS-PLATFORM-OVERVIEW.md](../docs/R4-UMRS-PLATFORM-OVERVIEW.md) §3.3–3.8, ADRs under [../docs/adr/](../docs/adr/README.md)
+- R4 repository: [R4-UMRS-PLATFORM-OVERVIEW.md](https://github.com/R-CCS-HPBD/r4/blob/main/docs/R4-UMRS-PLATFORM-OVERVIEW.md) §3.3–3.8, ADRs under [docs/adr/](https://github.com/R-CCS-HPBD/r4/blob/main/docs/adr/README.md)
 
 Documents in `doc/` dated before 2026-09-22 describe the implementation as of
 their date; verify against the code before citing.

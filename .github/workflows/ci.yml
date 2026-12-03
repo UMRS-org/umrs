@@ -84,6 +84,24 @@ jobs:
       - name: Contracts (.importlinter)
         run: PYTHONPATH=src lint-imports --no-cache
 
+  source-install:
+    # UMRS-org/umrs#169: the README's source-install command, exactly as
+    # written, in a clean environment (fresh venv, its own HOME and uv
+    # cache). `umrs` needs the unpublished `umrs-protocol` from protocol/, so
+    # a command that forgets it only works where something else installed it.
+    name: Source install (README command, clean environment)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install uv
+        run: pip install uv==0.9.5
+      - name: README install, pip check, umrs --help, versions and import paths
+        run: bash scripts/check_source_install.sh
+
   test-core:
     # core: no R4-side module installed. r4-ext (U4-e): core + the umrs-r4
     # extension + r4-contracts; the r4 client and r4-mcp stay absent, so the
@@ -263,7 +281,7 @@ jobs:
   ci-success:
     name: ci-success
     if: always()
-    needs: [lint, imports, test-protocol, test-core, image]
+    needs: [lint, imports, test-protocol, source-install, test-core, image]
     runs-on: ubuntu-latest
     steps:
       - name: Every required job passed
@@ -271,5 +289,6 @@ jobs:
           test "${{ needs.lint.result }}" = success
           test "${{ needs.imports.result }}" = success
           test "${{ needs.test-protocol.result }}" = success
+          test "${{ needs.source-install.result }}" = success
           test "${{ needs.test-core.result }}" = success
           test "${{ needs.image.result }}" = success

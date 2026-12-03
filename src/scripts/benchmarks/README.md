@@ -2,10 +2,15 @@
 
 Load, latency and ingestion benchmarks for a running UMRS server, written by
 Emmanuel Jeannot on upstream `main` and ported into UMRS (plan U1 A8).
-Only the code is here. The logs and CSVs of the published runs, which these
-scripts and the R plots read from `log/`, stay on the archived upstream main
-under the tag `archive/main-pre-merge-2026-11` (plan M-U5). Fetch that tag's
-`src/scripts/benchmarks/log/` to re-plot them.
+The logs and CSVs of the published runs, which these scripts and the R plots
+read, are in `log/` next to this file (restored on `main`; they first lived
+on the pre-merge upstream `main`, kept as the tag
+`archive/main-pre-merge-2026-11`, which holds the same files). Nothing has to
+be fetched from the tag. Two inputs were never published, on either line:
+`log/knn_xp.csv` (read by `plot_knn.R`) and `log/h100_resnet.csv` (read by
+`plot_latency.R`). Those two scripts need a CSV from a run of your own (the
+`bench_*` scripts write one with `--csv`); check it has the columns the plot
+script reads.
 
 Run the Python scripts from `src/` with the UMRS environment active. Each one
 has `--help`. Nothing names a host, user or key: the server address comes

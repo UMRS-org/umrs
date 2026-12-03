@@ -15,8 +15,10 @@ registries, the knowledge spine. Design:
 [../../../docs/R4-UMRS-GAP-ANALYSIS-2026-09-22.md](../../../docs/R4-UMRS-GAP-ANALYSIS-2026-09-22.md)
 (rows D-01…D-24, D-42, D-47…D-56 are UMRS-side). Parent rules apply:
 [../../../CONSTITUTION.md](../../../CONSTITUTION.md), [../../../CLAUDE.md](../../../CLAUDE.md).
-Submodule-specific: [../../MERGE_CONSTITUTION.md](../../MERGE_CONSTITUTION.md),
-[../../doc/AI4S_PLATFORM_BOUNDARY.md](../../doc/AI4S_PLATFORM_BOUNDARY.md),
+Submodule-specific: [../../doc/AI4S_PLATFORM_BOUNDARY.md](../../doc/AI4S_PLATFORM_BOUNDARY.md)
+(one branch, `main`; contracts with the parent),
+[../../MERGE_CONSTITUTION.md](../../MERGE_CONSTITUTION.md) (historical since
+2026-11-21; its §2 runtime invariants still hold),
 [umrs-project.instructions.md](umrs-project.instructions.md) (runtime facts, gotchas).
 
 ## ABSOLUTE RULE: the client runs LOCALLY, never on the remote
@@ -53,7 +55,9 @@ or restarting a service by ad-hoc SSH is forbidden (ADR-019 amendment).
 - Tests never touch `sys.path`; E2E lanes opt in with `R4_RUN_E2E=1`.
 - Never git-operate on a sibling clone outside the parent repo; only this
   submodule.
-- After merging `main`: run MERGE_CONSTITUTION §5 in order.
+- There is one branch, `main`; changes land by PR with `ci-success` green.
+  MERGE_CONSTITUTION §2 lists invariants to keep (no constant shadowing,
+  both halves of session-CURVE wired); its merge procedure is historical.
 
 ## Workflow
 

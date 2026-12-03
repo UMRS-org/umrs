@@ -1,9 +1,24 @@
 # UMRS Merge-Safety Constitution
 
 > **Audience:** Human developers and AI coding agents working in the `umrs/` submodule
-> **Status:** CANONICAL — governs every merge from `main` into `ai4s-platform`
+> **Status:** HISTORICAL since 2026-11-21 — it governed every merge from `main` into `ai4s-platform`; there is no such merge any more
 > **Scope:** The `umrs/` git submodule only. The repo-root [CONSTITUTION.md](../CONSTITUTION.md) still governs the wider platform.
 > **Last updated:** 2026-09-22 (header + branch names; invariants unchanged since 2026-06-18)
+
+> **2026-12-03 note (UMRS-org/umrs#169).** UMRS has one branch since
+> 2026-11-21: `main` of `UMRS-org/umrs` (parent ADR-117). The two branches
+> this document describes were merged; the old lines are kept as the tags
+> `archive/main-pre-merge-2026-11` and `archive/ai4s-platform-final`. So the
+> merge procedure here (§1, §3, §4, §5 as a post-merge ritual, §6) no longer
+> applies: changes land on `main` by pull request, gated by the `ci-success`
+> check. The runtime invariants in §2 still describe the code and are worth
+> reading before touching config resolution, the session-CURVE wiring or the
+> ZeroMQ core; they are no longer enforced by a merge checklist but by the
+> tests and import contracts (`.importlinter`). Current repository relations:
+> [doc/AI4S_PLATFORM_BOUNDARY.md](doc/AI4S_PLATFORM_BOUNDARY.md). Links below
+> that start with `../` point into the parent R4 repository and only resolve
+> when this repository is checked out as its `umrs/` submodule. The text
+> below is unchanged from 2026-09-22.
 
 > **2026-09-22 note.** Branch graph per parent ADR-010: upstream `main`
 > (historically named `ejeannot/main` below) → `ai4s-platform` on

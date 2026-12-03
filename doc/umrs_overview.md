@@ -75,7 +75,7 @@ ZeroMQ channel — is decision D-01/D-02.
 ## Current docs
 
 - `Readme.md` — repository overview and quick start (rewritten 2026-09-22)
-- `doc/AI4S_PLATFORM_BOUNDARY.md` — branch topology and contracts preserved for the parent (rewritten 2026-09-22)
+- `doc/AI4S_PLATFORM_BOUNDARY.md` — the one-branch model, how the R4 repository pins this one, and the contracts between them (rewritten 2026-12-03)
 - `DEVELOPMENT_OBJECTIVES.md` — objectives and docstring design anchors (rewritten 2026-09-22)
 - `doc/admin_guide.md`, `doc/user_guide.md`, `doc/onboarding.md`, `doc/access_control.md`, `doc/multi_users.md` — operations (pre-design-reset dates)
 - `doc/zmq_api_contract.md` — ZeroMQ protocol
