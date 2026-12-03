@@ -22,6 +22,7 @@ Families (``event`` column):
     zmq.session_revoked       a CURVE session ended before its TTL
     egress.denied             the egress policy refused a fetch
     mcp.invoke_refused        a tool call was refused at call time
+    admission.mcp_registered  a completed MCP registration's shadow observation
     step.refused              a workflow step was refused by lane/image/identity policy
     scanner.finding           the recipe/skill scanner reported findings
     export.requested          a knowledge bundle export was queued
@@ -108,6 +109,15 @@ SECURITY_FAMILIES: dict[str, dict[str, str]] = {
         "tool": "id",
         "reason": "code",
         "trust_class": "code",
+    },
+    "admission.mcp_registered": {
+        "review_id": "id",
+        "server_id": "id",
+        "tool_count": "int",
+        "trust_class": "code",
+        "placement_kind": "code",
+        "severity": "code",
+        "mode": "code",
     },
     "step.refused": {
         "execution_id": "id",
