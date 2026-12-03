@@ -160,6 +160,47 @@ def _log_site_config_path():
     )
 
 
+def _nonnegative_int(raw: str) -> int:
+    """argparse type: an integer >= 0."""
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"{raw!r} is not an integer >= 0")
+    return value
+
+
+def _add_batch_size_argument(parser) -> None:
+    """``--batch-size``: the default lives beside the knob it falls back for."""
+    from umrs.inference.embeddings import BATCH_SIZE_ENV, DEFAULT_INFERENCE_BATCH_SIZE
+
+    parser.add_argument(
+        "--batch-size",
+        type=_nonnegative_int,
+        default=DEFAULT_INFERENCE_BATCH_SIZE,
+        help=(
+            "Max objects per local embedding forward pass; 0 = no limit. "
+            f"{BATCH_SIZE_ENV}, when set to a valid value, takes precedence."
+        ),
+    )
+
+
+def _apply_inference_batch_size(cli_value: int) -> int:
+    """Resolve the batch size once (environment, then CLI), publish and log it.
+
+    The resolved value is written back to the environment, the one place
+    the embedding path reads it from, so every later reader agrees with
+    this log line and an invalid value warns once, here.
+    """
+    from umrs.inference.embeddings import BATCH_SIZE_ENV, inference_batch_size
+
+    batch_size = inference_batch_size(cli_value)
+    os.environ[BATCH_SIZE_ENV] = str(batch_size)
+    logger.info("Inference batch_size=%d (0 = no limit)", batch_size)
+    return batch_size
+
+
 def perform_initial_config(configure_file, status_store, skip_create_users=False):
     if not os.path.exists(configure_file):
         sys.exit(f"Configuration file '{configure_file}' not found.")
@@ -728,6 +769,7 @@ def main():
         action="store_true",
         help="Disable S3 bucket/user provisioning checks to speed up server startup",
     )
+    _add_batch_size_argument(parser)
     args = parser.parse_args()
     configure_file = args.conf
 
@@ -737,6 +779,7 @@ def main():
 
     print(f"Starting UMRS server with configuration file: {configure_file}")
     _log_site_config_path()
+    _apply_inference_batch_size(args.batch_size)
     status_store = diskcache.Cache(
         f"{get_default_tmp_subdir()}/status_store", size_limit=500 * 1024 * 1024
     )

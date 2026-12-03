@@ -134,6 +134,7 @@ def _build_completion_parser():
     parser.add_argument("--pretty-print", action="store_true")
     parser.add_argument("--pool-max-workers")
     parser.add_argument("--pool-max-pending")
+    parser.add_argument("--batch-size")
     subcommands = parser.add_subparsers(dest="command")
     subcommands.add_parser("admin")
     subcommands.add_parser("completion")
@@ -246,6 +247,9 @@ def _print_toplevel_help():
         "               Max worker threads (default: 16)\n"
         "  --pool-max-pending N\n"
         "               Max pending tasks (default: 64)\n"
+        "  --batch-size N\n"
+        "               Max objects per embedding forward pass; 0 = no limit\n"
+        "               (default: 64; UMRS_INFERENCE_BATCH_SIZE takes precedence)\n"
         "\n"
         "Operator onboarding:\n"
         '  umrs-server admin user add <username> --fullname "Your Name" --role user\n'

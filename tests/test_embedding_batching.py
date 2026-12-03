@@ -121,22 +121,38 @@ def _expected_store(item):
     )
 
 
-def test_unset_knob_keeps_one_forward_pass(monkeypatch, loader):
-    monkeypatch.delenv("UMRS_INFERENCE_BATCH_SIZE", raising=False)
+def _forward_sizes(monkeypatch, raw):
+    """Forward-pass sizes for 65 objects spread over three items."""
+    if raw is None:
+        monkeypatch.delenv("UMRS_INFERENCE_BATCH_SIZE", raising=False)
+    else:
+        monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", raw)
     model, store = _FakeModel(), _Store()
-    items = [_item("a", 3, model), _item("b", 4, model)]
+    items = [_item("a", 30, model), _item("b", 30, model), _item("c", 5, model)]
+    results = embeddings.compute_and_store_embedding_batch(items, store_fn=store)
+    assert results == [True, True, True]
+    assert [_stored(c) for c in store.calls] == [_expected_store(i) for i in items]
+    return [len(call) for call in model.calls]
 
-    assert embeddings.compute_and_store_embedding_batch(items, store_fn=store) == [True, True]
-    assert len(model.calls) == 1
-    assert len(model.calls[0]) == 7
-    assert store.calls[1]["embeddings"] == [f"emb:b/k{i}" for i in range(4)]
+
+@pytest.mark.parametrize("raw", [None, "", "  "])
+def test_unset_knob_caps_at_the_default(monkeypatch, loader, raw):
+    """UMRS-org/umrs#168: several clients' requests are grouped by model, so
+    an unset (or blank) knob must not mean one unbounded forward pass."""
+    assert embeddings.DEFAULT_INFERENCE_BATCH_SIZE == 64
+    assert _forward_sizes(monkeypatch, raw) == [64, 1]
+
+
+def test_explicit_zero_keeps_one_forward_pass(monkeypatch, loader):
+    assert _forward_sizes(monkeypatch, "0") == [65]
 
 
 @pytest.mark.parametrize("raw", ["abc", "-3", "2.5"])
 def test_invalid_knob_falls_back_with_warning(monkeypatch, caplog, raw):
     monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", raw)
     with caplog.at_level(logging.WARNING, logger=embeddings.logger.name):
-        assert embeddings.inference_batch_size() == 0
+        assert embeddings.inference_batch_size() == 64
+        assert embeddings.inference_batch_size(32) == 32
     assert any("UMRS_INFERENCE_BATCH_SIZE" in r.getMessage() for r in caplog.records)
 
 
@@ -145,6 +161,17 @@ def test_valid_knob_values(monkeypatch):
     assert embeddings.inference_batch_size() == 64
     monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", "0")
     assert embeddings.inference_batch_size() == 0
+
+
+def test_environment_wins_over_the_fallback(monkeypatch):
+    """The server passes ``--batch-size`` as the fallback (#168)."""
+    monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", "7")
+    assert embeddings.inference_batch_size(32) == 7
+    monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", "0")
+    assert embeddings.inference_batch_size(32) == 0
+    monkeypatch.delenv("UMRS_INFERENCE_BATCH_SIZE")
+    assert embeddings.inference_batch_size(32) == 32
+    assert embeddings.inference_batch_size(0) == 0
 
 
 def test_backend_batches_by_the_knob(monkeypatch, loader):

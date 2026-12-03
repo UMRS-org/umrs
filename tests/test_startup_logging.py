@@ -5,11 +5,15 @@
   ``./site.yaml``, then the resolved UMRS config dir.
 * The server logs the ZMQ bind host, port, data-port range and auth type at
   startup, and the site config path it resolved, never key material.
+* ``--batch-size`` (UMRS-org/umrs#168): default 64, 0 = no limit, a valid
+  ``UMRS_INFERENCE_BATCH_SIZE`` wins, and the value in use is logged.
 """
 
 from __future__ import annotations
 
+import argparse
 import logging
+import os
 import types
 
 import pytest
@@ -139,3 +143,74 @@ class TestStartupLogLines:
         with caplog.at_level(logging.INFO, logger="server_umrs"):
             server_umrs._log_site_config_path()
         assert "none found (environment variables only)" in caplog.text
+
+
+BATCH_ENV = "UMRS_INFERENCE_BATCH_SIZE"
+
+
+def _batch_parser(server_umrs):
+    parser = argparse.ArgumentParser(prog="umrs-server")
+    server_umrs._add_batch_size_argument(parser)
+    return parser
+
+
+class TestBatchSizeOption:
+    def test_default_is_64(self, server_umrs):
+        assert _batch_parser(server_umrs).parse_args([]).batch_size == 64
+
+    @pytest.mark.parametrize(("raw", "expected"), [("32", 32), ("0", 0)])
+    def test_accepts_non_negative_integers(self, server_umrs, raw, expected):
+        args = _batch_parser(server_umrs).parse_args(["--batch-size", raw])
+        assert args.batch_size == expected
+
+    @pytest.mark.parametrize("raw", ["-1", "2.5", "many"])
+    def test_rejects_other_values(self, server_umrs, raw, capsys):
+        with pytest.raises(SystemExit) as exit_info:
+            _batch_parser(server_umrs).parse_args([f"--batch-size={raw}"])
+        assert exit_info.value.code == 2
+        assert "is not an integer >= 0" in capsys.readouterr().err
+
+    def test_completion_parser_knows_the_option(self):
+        from umrs.server.main import _build_completion_parser
+
+        args = _build_completion_parser().parse_args(["--batch-size", "8"])
+        assert args.batch_size == "8"
+
+
+class TestBatchSizeResolution:
+    """Environment, then ``--batch-size``; the result is published and logged."""
+
+    @pytest.mark.parametrize(
+        ("env", "cli", "expected"),
+        [
+            (None, 64, 64),
+            (None, 32, 32),
+            (None, 0, 0),
+            ("7", 32, 7),
+            ("0", 32, 0),
+            ("", 32, 32),
+            ("   ", 32, 32),
+            ("abc", 32, 32),
+            ("-3", 32, 32),
+        ],
+    )
+    def test_precedence(self, server_umrs, monkeypatch, caplog, env, cli, expected):
+        from umrs.inference.embeddings import inference_batch_size
+
+        monkeypatch.delenv(BATCH_ENV, raising=False)
+        if env is not None:
+            monkeypatch.setenv(BATCH_ENV, env)
+        with caplog.at_level(logging.INFO, logger="server_umrs"):
+            assert server_umrs._apply_inference_batch_size(cli) == expected
+        # Later readers (the embedding path) see the same value.
+        assert os.environ[BATCH_ENV] == str(expected)
+        assert inference_batch_size() == expected
+        assert f"Inference batch_size={expected} (0 = no limit)" in caplog.text
+
+    @pytest.mark.usefixtures("curve_env")
+    def test_startup_line_has_no_key_material(self, server_umrs, monkeypatch, caplog):
+        monkeypatch.setenv(BATCH_ENV, "16")
+        with caplog.at_level(logging.INFO):
+            server_umrs._apply_inference_batch_size(64)
+        assert "Inference batch_size=16" in caplog.text
+        assert SECRET not in caplog.text
