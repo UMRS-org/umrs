@@ -145,13 +145,31 @@ def _zmq_backend(site_name: str = OWN):
     return DurableJobCommandBackend(store), store
 
 
+@pytest.fixture
+def own_endpoint(monkeypatch):
+    """alice's endpoint ``job-0``: the cleanup the ZMQ payload names is hers to
+    queue (cleanup admission, tests/test_cleanup_job_ownership.py)."""
+    from umrs.orchestrator import endpoint_registry
+
+    registry = endpoint_registry.EndpointRegistry()
+    registry.register(
+        project_id="p",
+        model="m",
+        job_id="job-0",
+        host="node-1",
+        port=4000,
+        metadata={"owner_id": "alice"},
+    )
+    monkeypatch.setattr(endpoint_registry, "get_registry", lambda: registry)
+
+
 def _zmq_payload(venue: str) -> str:
     spec = {"target": "endpoint", "job_id": "job-0", "venue": venue}
     return json.dumps({"project_id": "p", "job_type": "cleanup", "spec": spec})
 
 
 @pytest.mark.parametrize("venue", FOREIGN)
-def test_zmq_refuses_a_foreign_venue(venue):
+def test_zmq_refuses_a_foreign_venue(venue, own_endpoint):
     backend, store = _zmq_backend()
     out = json.loads(backend.submit("alice", _zmq_payload(venue)))
     assert out["status"] == "error"
@@ -160,7 +178,7 @@ def test_zmq_refuses_a_foreign_venue(venue):
 
 
 @pytest.mark.parametrize("venue", ALLOWED)
-def test_zmq_accepts_own_site_and_empty_venue(venue):
+def test_zmq_accepts_own_site_and_empty_venue(venue, own_endpoint):
     backend, store = _zmq_backend()
     out = json.loads(backend.submit("alice", _zmq_payload(venue)))
     assert out["status"] == "ok", out

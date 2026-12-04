@@ -189,6 +189,18 @@
           "description": "DEPRECATED (ADR-112): the shared delegation proxy is retired."
         },
         "hpc_access": { "$ref": "#/$defs/hpc_access" },
+        "own_model_endpoints": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "ADR-122 D-4: the cap on widening an endpoint that serves its owner's own (user-scope) model.",
+          "properties": {
+            "widest_access": {
+              "type": "string",
+              "enum": ["owner", "project", "any"],
+              "description": "owner = nobody else; project = the owning project (default); any = no cap."
+            }
+          }
+        },
         "kind": { "type": "string" },
         "partition": { "type": "string" },
         "partition_choice": {

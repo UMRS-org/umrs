@@ -15,8 +15,11 @@ the run's user may use (own project, or shared with them: ADR-078):
   one owner of service lifetime (ADR-106 D-3);
 * any other registered model -> ``provision_endpoint`` as the triggering
   user, user tier, ``ttl_sec=0``, ``wait=False``, ``access:
-  [project:<run project>]``. The handler's own checks (model scope, quota,
-  user gate, failure cap, recipe policy) decide; nothing here widens them.
+  [project:<run project>]``; for the user's own user-scope model ``access:
+  []`` instead, so the endpoint stays owner-only (ADR-122 D-4: the run's
+  steps reach it as the triggering user, and only the owner widens). The
+  handler's own checks (model scope, quota, user gate, failure cap, recipe
+  policy) decide; nothing here widens them.
 
 Lifetime is unchanged: the endpoint ends on ``r4 endpoint down`` or its Slurm
 walltime, never with the run. ``metadata.started_by_run`` names the run that
@@ -129,6 +132,23 @@ def _tag_started_by_run(job_id: str | None, execution_id: str) -> None:
         registry.update_metadata(job_id, {STARTED_BY_RUN_KEY: execution_id})
 
 
+def _run_access(model: str, *, project_id: str, user_id: str) -> list[str]:
+    """The access list a run-started endpoint asks for.
+
+    ``[project:<run project>]`` restates the project base of a project or
+    system model. On the user's own user-scope model (owner base, ADR-122
+    D-4) that entry would open a private model to every member without the
+    owner asking, so the list is empty there: explicit, so no roster default
+    applies either. A name that resolves to no entry here (store error) also
+    gets the empty list: fail closed, never a widening on a guess.
+    """
+    from umrs.api.endpoints import _resolve_registered_model_entry
+
+    entry = _resolve_registered_model_entry(model, user_id, project_id) or {}
+    scope = str(entry.get("scope") or "")
+    return [f"project:{project_id}"] if scope in ("project", "system") else []
+
+
 async def _provision_user_tier(
     model: str, *, project_id: str, user_id: str
 ) -> dict[str, Any]:
@@ -142,7 +162,7 @@ async def _provision_user_tier(
         project_id=project_id,
         tier="user",
         ttl_sec=0,
-        access=[f"project:{project_id}"],
+        access=_run_access(model, project_id=project_id, user_id=user_id),
         wait=False,
     )
     result = await provision_endpoint(

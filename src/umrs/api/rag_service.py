@@ -28,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 # ADR-027 G5/P1b: executor-side canonical mint. Imported at module level but
 # every call path is best-effort (never fails an upload).
 from umrs.knowledge.rag_upload_mint import mint_rag_upload as _mint_canonical_upload
+from umrs.orchestrator.endpoint_access import project_base_rows
 from umrs.orchestrator.endpoint_registry import (
     EndpointStatus,
     RegisteredEndpoint,
@@ -825,7 +826,11 @@ def _build_llm_candidates() -> list[ResolvedLLMEndpoint]:
 
     try:
         registry = get_registry()
-        registry_endpoints = registry.list_all(project_id=desired_project)
+        # ADR-122 D-5: this service resolver has no caller; without a
+        # project it lists every row, and an owner-base one is never its.
+        registry_endpoints = project_base_rows(
+            registry.list_all(project_id=desired_project)
+        )
     except Exception:
         registry_endpoints = []
 

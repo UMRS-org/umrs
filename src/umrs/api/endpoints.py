@@ -16,7 +16,7 @@ Authentication:
 
 import logging
 import os
-from typing import Any
+from typing import Any, Literal, NamedTuple
 
 import httpx
 from fastapi import (
@@ -41,7 +41,15 @@ from ..orchestrator.caller_roots import (
     model_path_in_scope,
 )
 from ..orchestrator.co_serve import primary_job_id
-from ..orchestrator.endpoint_access import usable_endpoints
+from ..orchestrator.endpoint_access import (
+    CATALOG_REF_KEY,
+    catalog_ref,
+    endpoint_owner_id,
+    is_owner_base,
+    may_manage,
+    serves_catalog_ref,
+    usable_endpoints,
+)
 from ..orchestrator.endpoint_mounts import (
     egress_reasons,
     require_egress_proxy,
@@ -337,6 +345,30 @@ def _forbid_if_project_mismatch(
     project_id: str | None,
 ) -> None:
     if project_id is not None and endpoint.project_id != project_id:
+        raise_typed(
+            PlatformError.endpoints("not_found", "Endpoint not found"),
+        )
+
+
+def _forbid_unless_manager(
+    endpoint: RegisteredEndpoint,
+    project_id: str | None,
+    *,
+    user_id: Any,
+    is_admin: Any,
+) -> None:
+    """The project rule, then ADR-122 D-4: lifecycle and detail reads on an
+    owner-base row belong to its owner or an admin. Everyone else gets the
+    same ``not_found`` as a foreign project.
+
+    ``project_id`` is what the route already scopes by (None = unscoped). A
+    caller with no resolved project has no verified identity, so its user id
+    is not evidence of ownership. In-process callers that omit the identity
+    arguments (FastAPI ``Depends`` defaults) are neither owner nor admin.
+    """
+    _forbid_if_project_mismatch(endpoint, project_id)
+    owner = user_id if project_id is not None and isinstance(user_id, str) else None
+    if not may_manage(endpoint, user_id=owner, is_admin=is_admin is True):
         raise_typed(
             PlatformError.endpoints("not_found", "Endpoint not found"),
         )
@@ -931,6 +963,7 @@ class EndpointResponse(BaseModel):
     owner_type: str | None = None
     owner_id: str | None = None
     access: list[str] | None = None  # ADR-078 scopes beyond the owning project
+    access_base: str | None = None  # ADR-122: "owner" when not the project
     tier: str | None = None
     served_model_name: str | None = None
     model_type: str | None = None
@@ -1158,6 +1191,14 @@ class ProvisionRequest(BaseModel):
             "project:<id>, circle:<proj>/<id> (members only) or system (admin only). "
             "Omitted = the roster recipe's access when the caller may grant "
             "it, else the owning project only."
+        ),
+    )
+    access_base: Literal["owner", "project"] | None = Field(
+        None,
+        description=(
+            "ADR-122 access base: 'owner' = only the requesting user (plus the "
+            "access list), 'project' = the owning project (plus the access "
+            "list). Omitted = 'owner' for a user-scope model, else 'project'."
         ),
     )
     variant: str | None = Field(
@@ -1489,12 +1530,12 @@ def _pick_first_by_scope(matches: list[dict[str, Any]]) -> dict[str, Any] | None
     return matches[0]
 
 
-def _entry_from_store(model_name: str) -> dict[str, Any] | None:
+def _store_matches(model_name: str) -> list[dict[str, Any]]:
     from ..model_registry.store import AccessContext
     from .models import get_model_store
 
     store = get_model_store()
-    matches = [
+    return [
         entry.to_dict()
         for entry in store.list_models(
             AccessContext(user_id="", is_admin=True),
@@ -1502,7 +1543,55 @@ def _entry_from_store(model_name: str) -> dict[str, Any] | None:
         )
         if entry.name == model_name
     ]
-    return _pick_first_by_scope(matches)
+
+
+def _entry_from_store(model_name: str) -> dict[str, Any] | None:
+    return _pick_first_by_scope(_store_matches(model_name))
+
+
+def _callers_own_entry(
+    model_name: str, user_id: str | None, project_id: str | None
+) -> dict[str, Any] | None:
+    """The caller's own user-scope entry of this name, else their project's
+    project-scope entry (ADR-122 D-5); None when neither exists or no store
+    is configured. Never another user's or another project's entry."""
+    from .models import get_optional_model_store
+
+    if get_optional_model_store() is None:
+        return None
+    matches = _store_matches(model_name)
+    for scope in ("user", "project"):
+        for entry in matches:
+            if str(entry.get("scope")) == scope and _scope_matches(
+                entry, scope, user_id, project_id
+            ):
+                return entry
+    return None
+
+
+def _resolve_model_entry_for_caller(
+    model_name: str, *, user_id: str | None, project_id: str | None
+) -> dict[str, Any] | None:
+    """Name resolution for a known caller (ADR-122 D-5): their own user
+    model, then their project's, then the identity-less order (system
+    first). A same-named system model no longer shadows the caller's own,
+    and another user's entry is only ever what the scope check then refuses.
+    """
+    if user_id or project_id:
+        try:
+            own = _callers_own_entry(model_name, user_id, project_id)
+        except Exception as e:  # honest fail, as _resolve_registered_model_entry
+            logger.warning(
+                "Model store lookup failed for %s (caller-aware; authoritative "
+                "store error, NOT falling back): %s",
+                model_name,
+                e,
+                exc_info=True,
+            )
+            return None
+        if own is not None:
+            return own
+    return _resolve_registered_model_entry(model_name)
 
 
 def _entry_from_json_catalog(model_name: str) -> dict[str, Any] | None:
@@ -1520,8 +1609,20 @@ def _entry_from_json_catalog(model_name: str) -> dict[str, Any] | None:
     return None
 
 
-def _resolve_registered_model_entry(model_name: str) -> dict[str, Any] | None:
-    """Resolve a registered model entry from the authoritative UMRS catalog."""
+def _resolve_registered_model_entry(
+    model_name: str,
+    user_id: str | None = None,
+    project_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve a registered model entry from the authoritative UMRS catalog.
+
+    With a caller identity the lookup is caller-aware
+    (``_resolve_model_entry_for_caller``); without one, first by scope order.
+    """
+    if user_id or project_id:
+        return _resolve_model_entry_for_caller(
+            model_name, user_id=user_id, project_id=project_id
+        )
     try:
         return _entry_from_store(model_name)
     except ImportError:
@@ -2014,13 +2115,18 @@ async def list_endpoints(
     ),
     is_admin: bool = Depends(_caller_is_admin),
     registry: EndpointRegistry = Depends(get_registry),
+    requesting_user: str | None = Depends(_get_requesting_user),
 ) -> EndpointsListResponse:
     """List all endpoints, optionally filtered.
 
     F-012: READY/DEGRADED endpoints are verified against the backend and
     ghost entries are pruned, same as the ``/active`` route.  This ensures
     ``r4 endpoint list --all`` never shows stale READY rows.
+
+    ADR-122 D-4: an owner-base row is listed to its owner and to an admin,
+    not to the other members of its project.
     """
+    from ._endpoint_access import manageable_rows
 
     # Cross-project dump is admin-only: anonymous or non-admin callers
     # would otherwise enumerate every tenant's endpoints incl. host/port/
@@ -2037,7 +2143,13 @@ async def list_endpoints(
         )
 
     statuses = _parse_status_filter(status_filter)
-    endpoints = registry.list_all(project_id=project_id, status_filter=statuses)
+    endpoints = manageable_rows(
+        registry.list_all(
+            project_id=project_id, status_filter=statuses, include_owner_base=True
+        ),
+        user_id=requesting_user if isinstance(requesting_user, str) else None,
+        is_admin=is_admin is True,
+    )
 
     # F-012: Prune ghost READY/DEGRADED endpoints at list time so the
     # user-facing ``r4 endpoint list`` output is always honest.
@@ -2152,6 +2264,7 @@ async def refresh_endpoint(
     project_id: str = Depends(get_project_id),
     is_admin: bool = Depends(_caller_is_admin),
     registry: EndpointRegistry = Depends(get_registry),
+    requesting_user: str | None = Depends(_get_requesting_user),
 ) -> EndpointResponse:
     """Refresh a stuck endpoint (an admin: any project's)."""
     endpoint = registry.get_by_job_id(job_id)
@@ -2159,7 +2272,12 @@ async def refresh_endpoint(
         raise_typed(
             PlatformError.endpoints("not_found", f"Endpoint not found: {job_id}"),
         )
-    _forbid_if_project_mismatch(endpoint, None if is_admin else project_id)
+    _forbid_unless_manager(
+        endpoint,
+        None if is_admin else project_id,
+        user_id=requesting_user,
+        is_admin=is_admin,
+    )
 
     from ..orchestrator.service import get_orchestration_service
 
@@ -2221,6 +2339,8 @@ async def mark_endpoint_used(
     job_id: str,
     project_id: str | None = Depends(get_project_id_optional),
     registry: EndpointRegistry = Depends(get_registry),
+    is_admin: bool = Depends(_caller_is_admin),
+    requesting_user: str | None = Depends(_get_requesting_user),
 ) -> EndpointResponse:
     """Mark endpoint as used (update last_used_at)."""
 
@@ -2231,7 +2351,9 @@ async def mark_endpoint_used(
         raise_typed(
             PlatformError.endpoints("not_found", f"Endpoint not found: {job_id}"),
         )
-    _forbid_if_project_mismatch(existing, project_id)
+    _forbid_unless_manager(
+        existing, project_id, user_id=requesting_user, is_admin=is_admin
+    )
 
     endpoint = registry.mark_used(job_id)
     if not endpoint:
@@ -2282,6 +2404,7 @@ async def proxy_endpoint_metrics(
     project_id: str | None = Depends(_get_project_id_for_internal_scraper),
     is_admin: bool = Depends(_caller_is_admin),
     registry: EndpointRegistry = Depends(get_registry),
+    requesting_user: str | None = Depends(_get_requesting_user),
 ) -> Response:
     """Proxy /metrics from the backing endpoint.
 
@@ -2307,7 +2430,9 @@ async def proxy_endpoint_metrics(
         raise_typed(
             PlatformError.endpoints("not_found", f"Endpoint not found: {job_id}"),
         )
-    _forbid_if_project_mismatch(endpoint, project_id)
+    _forbid_unless_manager(
+        endpoint, project_id, user_id=requesting_user, is_admin=is_admin
+    )
 
     if endpoint.status not in {EndpointStatus.READY, EndpointStatus.DEGRADED}:
         raise_typed(
@@ -2406,7 +2531,7 @@ async def health_check(
         [
             _endpoint_health_info(ep)
             for ep in all_endpoints
-            if detail_project is None or ep.project_id == detail_project
+            if _health_detail_visible(ep, detail_project)
         ]
         if include_details
         else []
@@ -2426,6 +2551,13 @@ async def health_check(
         endpoints=endpoint_details,
         message=message,
     )
+
+
+def _health_detail_visible(ep: Any, detail_project: str | None) -> bool:
+    """A non-admin sees its project's rows, never an owner-base one (ADR-122)."""
+    if detail_project is None:
+        return True
+    return ep.project_id == detail_project and not is_owner_base(ep)
 
 
 def _health_detail_project(request: Request) -> str | None:
@@ -2526,6 +2658,7 @@ async def get_endpoint(
     project_id: str | None = Depends(get_project_id_optional),
     is_admin: bool = Depends(_caller_is_admin),
     registry: EndpointRegistry = Depends(get_registry),
+    requesting_user: str | None = Depends(_get_requesting_user),
 ) -> EndpointResponse:
     """Get endpoint details by job_id (an admin: any project's)."""
 
@@ -2534,7 +2667,12 @@ async def get_endpoint(
         raise_typed(
             PlatformError.endpoints("not_found", f"Endpoint not found: {job_id}"),
         )
-    _forbid_if_project_mismatch(endpoint, None if is_admin else project_id)
+    _forbid_unless_manager(
+        endpoint,
+        None if is_admin else project_id,
+        user_id=requesting_user,
+        is_admin=is_admin,
+    )
 
     endpoint = await _refresh_endpoint_readiness(registry, endpoint)
 
@@ -3092,8 +3230,12 @@ def _require_slurm_account(user_record, requesting_user: str) -> None:
     )
 
 
-async def _try_warm_reuse(registry, service, project_id: str, request):
-    """Prefer-warm short-circuit: ready endpoint with live backend or None."""
+async def _try_warm_reuse(registry, service, project_id: str, request, serves=None):
+    """Prefer-warm short-circuit: ready endpoint with live backend or None.
+
+    ``serves`` keeps only rows serving the catalog entry the request resolved
+    to (ADR-122 D-5): a same-named row of another entry is not this model.
+    """
     if not request.prefer_warm:
         return None
     existing = registry.get(
@@ -3102,6 +3244,7 @@ async def _try_warm_reuse(registry, service, project_id: str, request):
         prefer_warm=True,
         min_ttl_sec=60,
         variant=request.variant,
+        where=serves,
     )
     if not (existing and existing.is_usable):
         return None
@@ -3129,17 +3272,98 @@ async def _try_warm_reuse(registry, service, project_id: str, request):
 
 
 def _record_owner_and_access(
-    metadata: dict, requesting_user, access: list[str]
+    metadata: dict, requesting_user, access: list[str], access_base: str = "project"
 ) -> None:
-    """ADR-078: who owns the row and who else may use it."""
+    """ADR-078: who owns the row and who else may use it; ADR-122: its base."""
+    from ._endpoint_access import record_access_base
+
     if requesting_user:
         metadata.setdefault("owner_id", requesting_user)
     if access:
         metadata["access"] = access
+    record_access_base(metadata, access_base)
+
+
+def _entry_ref(model_entry: dict[str, Any] | None) -> str:
+    """``catalog_ref`` of a resolved catalog entry ("" = no entry)."""
+    if not model_entry:
+        return ""
+    return catalog_ref(
+        model_entry.get("scope"),
+        model_entry.get("owner_id"),
+        model_entry.get("project_id"),
+    )
+
+
+def _record_catalog_ref(metadata: dict, model_entry: dict[str, Any] | None) -> None:
+    """ADR-122 D-5: the row records which catalog entry it serves."""
+    ref = _entry_ref(model_entry)
+    if ref:
+        metadata[CATALOG_REF_KEY] = ref
+
+
+class _ResolvedModel(NamedTuple):
+    """The catalog entry a provision names, resolved for its caller, and the
+    scope refusal when the caller may not provision it (None = may)."""
+
+    entry: dict[str, Any] | None
+    refusal: HTTPException | None
+
+    def serves(self, endpoint: Any) -> bool:
+        """Does this row serve the resolved entry (not just its name)?"""
+        return serves_catalog_ref(endpoint, _entry_ref(self.entry))
+
+
+def _authorized_model_entry(request, requesting_user, project_id) -> _ResolvedModel:
+    """The catalog entry this caller's request names, scope-checked.
+
+    ADR-122 D-5: resolved for the caller (own model first) and checked
+    BEFORE any reuse: a caller who can only *name* someone else's user- or
+    project-scope model never gets a project-keyed warm or in-flight row
+    serving it. The 403 is carried, not raised here, because one reuse
+    stays open to such a caller: an endpoint whose access list admits them
+    (ADR-078 D-2; ``_access_and_warm_reuse`` decides and raises).
+    """
+    model_entry = _resolve_model_entry_for_caller(
+        request.model, user_id=requesting_user, project_id=project_id
+    )
+    try:
+        _authorize_model_entry_for_caller(
+            model_entry, user_id=requesting_user, project_id=project_id
+        )
+    except HTTPException as refusal:
+        return _ResolvedModel(model_entry, refusal)
+    return _ResolvedModel(model_entry, None)
+
+
+async def _shared_reuse_or_refuse(registry, caller, request, refusal):
+    """A caller the model scope refuses: only an endpoint that admits them.
+
+    ADR-078 D-2 with ADR-122 D-4: an endpoint of another project, or an
+    owner-base one, whose access list names the caller is theirs to reuse
+    (routing admits them already). The caller owns no entry of this name, so
+    any admitted row of the name answers. Nothing admitted: the scope 403.
+    A project-base row of the caller's own project is never offered here.
+    """
+    from ..orchestrator.service import get_orchestration_service
+
+    warm = None
+    if request.prefer_warm:
+        service = get_orchestration_service()
+        warm = await _try_shared_warm_reuse(registry, service, caller, request)
+    if warm is None:
+        raise refusal
+    return warm
 
 
 async def _access_and_warm_reuse(
-    registry, raw_request, request, requesting_user, project_id, is_admin
+    registry,
+    raw_request,
+    request,
+    requesting_user,
+    project_id,
+    is_admin,
+    resolved: _ResolvedModel | None = None,
 ):
     """(access list to record, warm ProvisionResponse or None)."""
     from ..orchestrator.service import get_orchestration_service
@@ -3148,24 +3372,32 @@ async def _access_and_warm_reuse(
     caller = caller_for(
         raw_request, user_id=requesting_user, project_id=project_id, is_admin=is_admin
     )
+    if resolved is not None and resolved.refusal is not None:
+        warm = await _shared_reuse_or_refuse(
+            registry, caller, request, resolved.refusal
+        )
+        return [], warm
+    serves = resolved.serves if resolved is not None else None
     access = provision_access(request, caller)
     service = get_orchestration_service()
-    warm = await _try_warm_reuse(registry, service, project_id, request)
+    warm = await _try_warm_reuse(registry, service, project_id, request, serves)
     if warm is None:
-        warm = await _try_shared_warm_reuse(registry, service, caller, request)
+        warm = await _try_shared_warm_reuse(registry, service, caller, request, serves)
     return access, warm
 
 
-async def _try_shared_warm_reuse(registry, service, caller, request):
-    """ADR-078: a READY endpoint another project shares with the caller.
+async def _try_shared_warm_reuse(registry, service, caller, request, serves=None):
+    """ADR-078: a READY endpoint another project shares with the caller, or
+    (ADR-122) an owner-base endpoint of the caller's own project that admits
+    the caller: the owner's own, or one widened to the caller.
 
     Same contract as the project warm path: only with ``prefer_warm``, and
-    only after the backend job is verified alive.
+    only after the backend job is verified alive. ``serves`` as there.
     """
     if not request.prefer_warm:
         return None
     shared = registry.select_shared_endpoint(
-        caller, request.model, variant=request.variant, min_ttl_sec=60
+        caller, request.model, variant=request.variant, min_ttl_sec=60, where=serves
     )
     if shared is None or not shared.is_usable:
         return None
@@ -3189,16 +3421,39 @@ _IN_FLIGHT_STATUSES = (
 )
 
 
-def _dedupe_in_flight(registry, project_id: str, request):
+def _in_flight_rows(registry, project_id: str, requesting_user) -> list:
+    """The project's in-flight rows this caller's request may be answered
+    with: project-base rows, and the caller's OWN owner-base rows (ADR-122:
+    never another member's, whose job id the caller could not even read)."""
+    rows = registry.list_all(
+        project_id=project_id,
+        status_filter=list(_IN_FLIGHT_STATUSES),
+        include_owner_base=True,
+    )
+    user = requesting_user if isinstance(requesting_user, str) else ""
+    return [
+        ep
+        for ep in rows
+        if not is_owner_base(ep) or (user and endpoint_owner_id(ep) == user)
+    ]
+
+
+def _same_deployment(ep, request, serves) -> bool:
+    """The in-flight row is this request's (model, variant) AND, when the
+    request resolved a catalog entry, serves that entry (ADR-122 D-5)."""
+    if ep.model != request.model or ep.variant != request.variant:
+        return False
+    return serves is None or serves(ep)
+
+
+def _dedupe_in_flight(
+    registry, project_id: str, request, requesting_user=None, serves=None
+):
     """202 + Retry-After when the same (model, variant) is already in flight."""
     from fastapi.responses import JSONResponse
 
-    provisioning = registry.list_all(
-        project_id=project_id,
-        status_filter=list(_IN_FLIGHT_STATUSES),
-    )
-    for ep in provisioning:
-        if ep.model == request.model and ep.variant == request.variant:
+    for ep in _in_flight_rows(registry, project_id, requesting_user):
+        if _same_deployment(ep, request, serves):
             response = ProvisionResponse(
                 status="provisioning",
                 job_id=ep.job_id,
@@ -3301,6 +3556,7 @@ async def provision_endpoint(
     from ..orchestrator.service import (
         get_orchestration_service,
     )
+    from ._endpoint_access import enforce_provision_cap, provision_access_base
 
     effective_project_id = _resolve_provision_project_id(request, project_id)
     _enforce_provision_authorization(request, is_admin=is_admin)
@@ -3351,11 +3607,35 @@ async def provision_endpoint(
     # 200/202 it should have failed with. Fail fast before ANY reuse return.
     _enforce_recipe_policy(is_admin, request)
 
+    # ADR-122 D-5: the model-scope check precedes every reuse return, and
+    # the name resolves for this caller (own user model, project's, system).
+    # A caller the scope refuses is answered only with an endpoint whose
+    # access list admits them, else the 403 (in _access_and_warm_reuse).
+    resolved = _authorized_model_entry(request, requesting_user, effective_project_id)
+    model_entry = resolved.entry
+    access_base = provision_access_base(request, model_entry, requesting_user)
+
     # Check for existing warm endpoint first — the caller's project, then
     # endpoints shared with it (ADR-078); the access list is decided (and
-    # refused) before any reuse.
+    # refused) before any reuse. Reuse is of rows serving the resolved
+    # catalog entry, not merely its name (ADR-122 D-5).
     access, warm = await _access_and_warm_reuse(
-        registry, raw_request, request, requesting_user, effective_project_id, is_admin
+        registry,
+        raw_request,
+        request,
+        requesting_user,
+        effective_project_id,
+        is_admin,
+        resolved,
+    )
+    # ADR-122 D-4: the site cap on widening an own-model endpoint.
+    enforce_provision_cap(
+        model_entry,
+        base=access_base,
+        access=access,
+        owner_id=requesting_user,
+        project_id=effective_project_id,
+        is_admin=is_admin,
     )
     if warm is not None:
         return warm
@@ -3364,7 +3644,9 @@ async def provision_endpoint(
     # project/model/variant combination. Multiple endpoints for the
     # same model are allowed when they have different variants, so
     # we only block on exact (model, variant) match.
-    dup = _dedupe_in_flight(registry, effective_project_id, request)
+    dup = _dedupe_in_flight(
+        registry, effective_project_id, request, requesting_user, resolved.serves
+    )
     if dup is not None:
         return dup
 
@@ -3379,12 +3661,6 @@ async def provision_endpoint(
 
     # Trigger new provisioning
     service = get_orchestration_service()
-    model_entry = _resolve_registered_model_entry(request.model)
-    _authorize_model_entry_for_caller(
-        model_entry,
-        user_id=requesting_user,
-        project_id=effective_project_id,
-    )
     resolved_model_path = _resolve_requested_model_path(
         request.model,
         request.model_path,
@@ -3527,7 +3803,8 @@ async def provision_endpoint(
 
     request_metadata.setdefault("owner_type", request.tier)
     request_metadata.setdefault("tier", request_metadata["owner_type"])
-    _record_owner_and_access(request_metadata, requesting_user, access)
+    _record_owner_and_access(request_metadata, requesting_user, access, access_base)
+    _record_catalog_ref(request_metadata, model_entry)
     _apply_served_name_env(request, model_entry, request_metadata, env_vars)
     # W5/U3 (2026-10-05): max_output_tokens / reasoning flags the LLM proxy's
     # /v1/models listing publishes per model (known values only).
@@ -3668,6 +3945,15 @@ def _surface_deprovision_outcome(
     return None
 
 
+def _apply_access_change(registry, job_id: str, change: dict[str, Any]):
+    """Write the access change to the row and to every co-served row of its
+    job (ADR-109 D-2): a serving never keeps a wider scope than its primary."""
+    updated = registry.update_metadata(job_id, change)
+    for row in registry.co_rows(job_id):
+        registry.update_metadata(row.job_id, change)
+    return updated
+
+
 class EndpointAccessUpdate(BaseModel):
     """ADR-078: the complete access list beyond the owning project."""
 
@@ -3675,6 +3961,13 @@ class EndpointAccessUpdate(BaseModel):
         default_factory=list,
         description=(
             "user:<id> | project:<id> | circle:<proj>/<id> | system; [] = owning project only"
+        ),
+    )
+    access_base: Literal["owner", "project"] | None = Field(
+        None,
+        description=(
+            "ADR-122: switch the access base (owner or admin only); omitted = keep. "
+            "'owner' = only the owner plus the list; 'project' = the owning project plus the list."
         ),
     )
 
@@ -3693,10 +3986,16 @@ async def set_endpoint_access(
     requesting_user: str | None = Depends(_get_requesting_user),
     registry: EndpointRegistry = Depends(get_registry),
 ) -> EndpointResponse:
-    """Replace the endpoint's access list (owning project or admin only).
+    """Replace the endpoint's access list (owning project or admin only; an
+    owner-base row: its owner or an admin, ADR-122 D-4), optionally its base.
     # auth: verified
     """
-    from ._endpoint_access import caller_for, checked_access
+    from ._endpoint_access import (
+        access_base_update,
+        caller_for,
+        checked_access,
+        enforce_update_cap,
+    )
 
     # Identity before the lookup: an anonymous strict caller gets 401 for
     # every job_id, never a 404 that tells it which ids exist (H-1, 2026-10-18).
@@ -3706,22 +4005,35 @@ async def set_endpoint_access(
         raise_typed(
             PlatformError.endpoints("not_found", f"Endpoint not found: {job_id}")
         )
-    if not is_admin:
-        _forbid_if_project_mismatch(endpoint, project_id)
+    _forbid_unless_manager(
+        endpoint,
+        None if is_admin else project_id,
+        user_id=requesting_user,
+        is_admin=is_admin,
+    )
+    # A co-served row is scoped through its primary (ADR-109 D-2): one place
+    # sets the access of every serving of the job.
+    _refuse_co_served(endpoint, "re-scope")
     caller = caller_for(
         raw_request,
         user_id=requesting_user,
         project_id=project_id or endpoint.project_id,
         is_admin=is_admin,
     )
-    access = checked_access(body.access, caller)
-    updated = registry.update_metadata(job_id, {"access": access})
+    change: dict[str, Any] = {"access": checked_access(body.access, caller)}
+    change.update(
+        access_base_update(
+            body.access_base, endpoint, user_id=requesting_user, is_admin=is_admin
+        )
+    )
+    enforce_update_cap(endpoint, change, is_admin=is_admin)
+    updated = _apply_access_change(registry, job_id, change)
     from .audit_events import emit_audit
 
     emit_audit(
         "endpoint.access_changed",
         project_id=endpoint.project_id,
-        details={"job_id": job_id, "access": access, "by": requesting_user or ""},
+        details={"job_id": job_id, **change, "by": requesting_user or ""},
     )
     return EndpointResponse(**(updated or endpoint).to_dict())
 
@@ -3737,6 +4049,8 @@ async def deprovision_endpoint(
     force: bool = Query(False, description="Force cleanup even if in use"),
     project_id: str | None = Depends(get_project_id_optional),
     registry: EndpointRegistry = Depends(get_registry),
+    is_admin: bool = Depends(_caller_is_admin),
+    requesting_user: str | None = Depends(_get_requesting_user),
 ) -> None:
     """Deprovision (stop and cleanup) an endpoint."""
     from ..orchestrator.service import get_orchestration_service
@@ -3748,7 +4062,9 @@ async def deprovision_endpoint(
         raise_typed(
             PlatformError.endpoints("not_found", f"Endpoint not found: {job_id}"),
         )
-    _forbid_if_project_mismatch(endpoint, project_id)
+    _forbid_unless_manager(
+        endpoint, project_id, user_id=requesting_user, is_admin=is_admin
+    )
     _refuse_co_served(endpoint, "stop")
 
     service = get_orchestration_service()
@@ -3915,7 +4231,9 @@ async def upgrade_endpoint(
         raise_typed(
             PlatformError.endpoints("not_found", f"Endpoint not found: {job_id}"),
         )
-    _forbid_if_project_mismatch(endpoint, project_id)
+    _forbid_unless_manager(
+        endpoint, project_id, user_id=requesting_user, is_admin=is_admin
+    )
     new_model_path = _upgrade_model_path(
         request.model_path,
         is_admin=is_admin,

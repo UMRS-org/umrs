@@ -43,6 +43,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
+from .endpoint_access import is_owner_base
 from .endpoint_registry import EndpointStatus, RegisteredEndpoint
 
 logger = logging.getLogger(__name__)
@@ -311,7 +312,9 @@ def _stale_degraded(ep: RegisteredEndpoint, now: datetime) -> bool:
 
 
 def _owned(policy: KeepAlivePolicy, ep: RegisteredEndpoint) -> bool:
-    if ep.project_id != policy.project_id:
+    # ADR-122: a user's owner-base row is never a replica of a service, even
+    # in the service's project under the service's model name.
+    if ep.project_id != policy.project_id or is_owner_base(ep):
         return False
     return (
         ep.model == policy.model or ep.metadata.get("served_model_name") == policy.model

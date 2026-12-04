@@ -37,7 +37,12 @@ from umrs.api.llm_usage import (
 from umrs.api.typed_errors import PlatformError, raise_typed
 from umrs.knowledge.llm_chat import resolve_service_key
 from umrs.metrics import METRICS
-from umrs.orchestrator.endpoint_access import EndpointCaller, usable_endpoints
+from umrs.orchestrator.endpoint_access import (
+    EndpointCaller,
+    endpoint_owner_id,
+    is_owner_base,
+    usable_endpoints,
+)
 from umrs.orchestrator.endpoint_registry import (
     EndpointRegistry,
     EndpointStatus,
@@ -232,7 +237,8 @@ def _routable_rows(
     """READY/DEGRADED rows serving one of ``models`` that the caller may use.
 
     With a caller, ADR-078 decides (own project, or shared with the caller);
-    without one, only the caller's project. DRAINING rows are never routable.
+    without one, only the caller's project (never an owner-base row,
+    ADR-122). DRAINING rows are never routable.
     """
     wanted = set(models)
     rows = [
@@ -242,7 +248,11 @@ def _routable_rows(
         and (ep.model in wanted or ep.metadata.get("served_model_name") in wanted)
     ]
     if caller is None:
-        return gate_rows([ep for ep in rows if ep.project_id == project_id], project_id)
+        # ADR-122 D-5: without a caller an owner-base row is never routable.
+        own = [
+            ep for ep in rows if ep.project_id == project_id and not is_owner_base(ep)
+        ]
+        return gate_rows(own, project_id)
     return gate_rows(usable_endpoints(rows, caller), project_id)
 
 
@@ -279,6 +289,31 @@ def _shared_fallback(
     ) or registry.select_shared_endpoint(caller, model)
 
 
+def _own_endpoint(
+    registry: EndpointRegistry,
+    caller: EndpointCaller | None,
+    model: str,
+    base_model: str,
+    variant: str | None,
+) -> RegisteredEndpoint | None:
+    """ADR-122 D-5: the caller's OWN owner-base endpoint of this name.
+
+    Name resolution prefers the caller's own model: tried before the
+    project-keyed strategies, or a same-named project row (a system model)
+    would take the owner's requests while their own endpoint runs.
+    """
+    user_id = caller.user_id if caller is not None else ""
+    if caller is None or not user_id:
+        return None
+
+    def own(ep: RegisteredEndpoint) -> bool:
+        return is_owner_base(ep) and endpoint_owner_id(ep) == user_id
+
+    return registry.select_shared_endpoint(
+        caller, base_model, variant=variant, where=own
+    ) or registry.select_shared_endpoint(caller, model, where=own)
+
+
 def _discover_endpoint(
     registry: EndpointRegistry,
     project_id: str,
@@ -288,7 +323,8 @@ def _discover_endpoint(
     """
     Discover a ready endpoint for (project_id, model).
 
-    Tried in order, first hit wins: least-connections selection with a
+    Tried in order, first hit wins: the caller's own owner-base endpoint of
+    the name (ADR-122 D-5), least-connections selection with a
     parsed variant suffix (e.g. "DeepSeek-V4-Pro-128k"), then the exact
     name, the variant-suffixed, served-name and pool-variant fallbacks, a
     role alias (ADR-106 D-1), and endpoints shared with the caller (ADR-078).
@@ -301,6 +337,7 @@ def _discover_endpoint(
     """
     base_model, variant = _parse_variant_from_model(model)
     strategies = (
+        lambda: _own_endpoint(registry, caller, model, base_model, variant),
         lambda: registry.select_endpoint(
             project_id, base_model, variant=variant, strategy="least_connections"
         ),

@@ -282,7 +282,14 @@ def row_metadata(
     """Registry metadata of a co-served row (ownership copied from the primary)."""
     inherited = {
         key: primary_metadata[key]
-        for key in ("owner_type", "tier", "owner_id", "access", "requesting_user")
+        for key in (
+            "owner_type",
+            "tier",
+            "owner_id",
+            "access",
+            "access_base",  # ADR-122: a co-served row keeps its primary's base
+            "requesting_user",
+        )
         if key in primary_metadata
     }
     return {

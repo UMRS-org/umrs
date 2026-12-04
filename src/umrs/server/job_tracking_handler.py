@@ -230,6 +230,20 @@ def _raise_for_spec_resources(
         raise ValueError(refusal)
 
 
+def _raise_for_cleanup_target(
+    job_type: JobType, spec: Any, caller: tuple[str, Any, bool], job_store: Any
+) -> None:
+    """The ZMQ seam's cleanup admission (ADR-122 D-4): the same
+    ``cleanup_target_refusal`` as POST /umrs/jobs, never two rules. A client
+    may queue the removal only of an endpoint it may manage; ``caller`` is the
+    verified (user_id, project_id, is_admin)."""
+    from umrs.jobs.cleanup_admission import cleanup_target_refusal
+
+    refusal = cleanup_target_refusal(job_type, spec, caller=caller, job_store=job_store)
+    if refusal:
+        raise ValueError(refusal)
+
+
 def _raise_for_spec_project(job_type: JobType, spec: Any, project_id: Any) -> None:
     refusal = spec_project_refusal(job_type, spec, str(project_id or ""))
     if refusal:
@@ -392,6 +406,14 @@ class DurableJobCommandBackend:
         return None
 
     def _submit_endpoint_cleanup(self, client_id: str, job) -> str:
+        """The server's own cleanup job for a completed provision job.
+
+        Internal path, on purpose outside the client admission
+        (``cleanup_target_refusal``): ``cancel`` reaches here only after
+        ``_owned_job`` (the job's own user, or an admin), the spec is built
+        here from that job, and the cleanup job is stored under the job's
+        user, not the caller.
+        """
         cleanup_spec = {
             "target": "endpoint",
             "job_id": job.job_id,
@@ -519,6 +541,9 @@ class DurableJobCommandBackend:
             if policy_err:
                 return json.dumps({"status": "error", "message": policy_err})
             _raise_for_spec_resources(job_type, spec, client_id, is_admin)
+            _raise_for_cleanup_target(
+                job_type, spec, (client_id, project_id, is_admin), self._job_store
+            )
             _raise_for_spec_project(job_type, spec, project_id)
             _raise_for_spec_save(job_type, spec)
             _raise_for_spec_venue(spec, self._job_store)

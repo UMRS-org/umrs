@@ -85,12 +85,41 @@ def _parse_backend_ref(backend_ref: str) -> dict[str, str]:
     return parsed
 
 
-def _resolve_model_entry(model_name: str) -> ModelEntry | None:
+_SCOPE_ORDER = {"system": 0, "project": 1, "user": 2}
+
+
+def _entry_rank(
+    owned: tuple[str, str | None, str | None],
+    user_id: str | None,
+    project_id: str | None,
+) -> int:
+    """Sort key of one catalog entry of a name, for the job's caller.
+
+    ADR-122 D-5, the same order as ``api.endpoints`` resolves at submit: the
+    caller's own user-scope entry, then their project's project-scope entry,
+    then the identity-less order (system, project, user). ``owned`` is the
+    entry's ``(scope, owner_id, project_id)``.
+    """
+    scope, owner_id, entry_project = owned
+    if scope == "user" and user_id and owner_id == user_id:
+        return -2
+    if scope == "project" and project_id and entry_project == project_id:
+        return -1
+    return _SCOPE_ORDER.get(scope, 99)
+
+
+def _resolve_model_entry(
+    model_name: str,
+    user_id: str | None = None,
+    project_id: str | None = None,
+) -> ModelEntry | None:
     """Resolve a model from the authoritative Postgres registry.
 
     Returns a full ModelEntry with runtime_config populated, or None
     if the model is not found.  The JSON catalog fallback is deprecated
-    and only used as a last resort with a loud warning.
+    and only used as a last resort with a loud warning. With the job's
+    ``user_id`` / ``project_id`` the caller's own entry of the name wins
+    (``_entry_rank``); the submit policy checked that same entry.
     """
     from umrs.model_registry.models import ModelEntry
     from umrs.model_registry.store import AccessContext, ModelStore, PathValidator
@@ -108,8 +137,11 @@ def _resolve_model_entry(model_name: str) -> ModelEntry | None:
             )
             matches = [e for e in entries if e.name == model_name]
             if matches:
-                scope_order = {"system": 0, "project": 1, "user": 2}
-                matches.sort(key=lambda e: scope_order.get(e.scope.value, 99))
+                matches.sort(
+                    key=lambda e: _entry_rank(
+                        (e.scope.value, e.owner_id, e.project_id), user_id, project_id
+                    )
+                )
                 entry = matches[0]
                 logger.info(
                     "Resolved model %s from durable store: family=%s storage_ref=%s runtime_config=%s",
@@ -141,9 +173,16 @@ def _resolve_model_entry(model_name: str) -> ModelEntry | None:
                 "Register it in the durable store via 'umrs-server model register'.",
                 model_name,
             )
-            scope_order = {"system": 0, "project": 1, "user": 2}
             matches.sort(
-                key=lambda entry: scope_order.get(str(entry.get("scope", "system")), 99)
+                key=lambda entry: _entry_rank(
+                    (
+                        str(entry.get("scope", "system")),
+                        entry.get("owner_id"),
+                        entry.get("project_id"),
+                    ),
+                    user_id,
+                    project_id,
+                )
             )
             # Convert dict to ModelEntry for compatibility
             return ModelEntry.from_dict(matches[0])
@@ -493,6 +532,7 @@ class EndpointProvisionBackend(OrchestratorBackend):
         # Lazy imports to avoid circular dependencies with orchestrator
         from umrs.model_registry.capabilities import endpoint_limit_metadata
         from umrs.orchestrator.deployment_spec import DeploymentSpec
+        from umrs.orchestrator.endpoint_access import served_entry_metadata
         from umrs.orchestrator.endpoint_mounts import build_mount_environment
         from umrs.orchestrator.preflight import PreflightValidator
         from umrs.orchestrator.site_config import load_site_config
@@ -538,7 +578,9 @@ class EndpointProvisionBackend(OrchestratorBackend):
         )
 
         # ── Resolve model from authoritative registry ────────────────────────
-        model_entry = _resolve_model_entry(model_name)
+        # ADR-122 D-5: for the job's caller (own user model, the project's,
+        # then system), the entry the submit policy scope-checked.
+        model_entry = _resolve_model_entry(model_name, job.user_id, str(project_id))
         if model_entry is None:
             raise RuntimeError(
                 f"Model '{model_name}' not found in registry. "
@@ -730,6 +772,12 @@ class EndpointProvisionBackend(OrchestratorBackend):
             # W5/U3 (2026-10-05): max_output_tokens / reasoning flags for the
             # LLM proxy's /v1/models listing, from the catalog entry.
             endpoint_metadata.update(endpoint_limit_metadata(model_entry.to_dict()))
+            # ADR-122 D-4: an endpoint serving a user-scope model starts
+            # owner-only, as on POST /umrs/endpoints/provision; D-5: the row
+            # records which catalog entry it serves.
+            endpoint_metadata.update(
+                served_entry_metadata(model_entry.to_dict(), job.user_id, tier)
+            )
             env_served_name = deployment_spec.huggingface_id
             if env_served_name and env_served_name != model_name:
                 endpoint_metadata["served_model_name"] = env_served_name

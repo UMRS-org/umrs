@@ -256,6 +256,27 @@ def _enforce_spec_resources(
         _deny_unless(refusal is None, refusal or "")
 
 
+def _enforce_cleanup_target(
+    job_type: "JobType",
+    spec: dict[str, Any],
+    caller: tuple[str, str, bool],
+    fan_out_jobs: list[dict[str, Any]] | None,
+    store: Any,
+) -> None:
+    """403 for a ``cleanup`` job (parent or fan-out child) whose endpoint the
+    caller may not manage (ADR-122 D-4; shared with the ZMQ submit,
+    ``jobs.cleanup_admission.cleanup_target_refusal``). ``caller`` is
+    (user_id, project_id, is_admin). The refusal is the same whether the
+    endpoint exists."""
+    from ..jobs.cleanup_admission import cleanup_target_refusal
+
+    for target_type, target_spec in _spec_targets(job_type, spec, fan_out_jobs):
+        refusal = cleanup_target_refusal(
+            target_type, target_spec, caller=caller, job_store=store
+        )
+        _deny_unless(refusal is None, refusal or "")
+
+
 def _enforce_spec_shape(
     job_type: "JobType",
     spec: dict[str, Any],
@@ -788,6 +809,9 @@ async def create_job(
         _enforce_spec_shape(job_type, spec, request.fan_out_jobs)
         _enforce_spec_resources(job_type, spec, user_id, is_admin, request.fan_out_jobs)
         _enforce_spec_project(job_type, spec, project_id, request.fan_out_jobs)
+        _enforce_cleanup_target(
+            job_type, spec, (user_id, project_id, is_admin), request.fan_out_jobs, store
+        )
         _enforce_endpoint_host_paths(
             job_type, spec, (user_id, project_id, is_admin), request.fan_out_jobs
         )

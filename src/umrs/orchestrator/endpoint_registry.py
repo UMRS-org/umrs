@@ -21,17 +21,23 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from .co_serve import CO_SERVED_BY_KEY
+from .endpoint_access import ACCESS_BASE_KEY, OWNER_BASE, is_owner_base
 
 if TYPE_CHECKING:
     from .registry_backend import RegistryBackend
 
 logger = logging.getLogger(__name__)
+
+
+#: A caller-given narrowing of the rows a selection considers.
+RowFilter = Callable[[Any], bool]
 
 
 def _default_owner_type(project_id: str) -> str:
@@ -50,6 +56,16 @@ def _serves(ep: Any, model: str, variant: str | None, min_ttl: float) -> bool:
     if variant is not None and ep.variant != variant:
         return False
     return ep.ttl_remaining_sec is None or ep.ttl_remaining_sec >= min_ttl
+
+
+def _in_project(ep: Any, project_id: str, include_owner_base: bool) -> bool:
+    """Is ``ep`` the project's row for project-keyed selection (ADR-122 D-5)?
+
+    Owner-base rows are left out unless the caller names them
+    (``include_owner_base``: lifecycle and operator code only), so a
+    project-keyed path nobody audited fails closed.
+    """
+    return ep.project_id == project_id and (include_owner_base or not is_owner_base(ep))
 
 
 def _positive_int(value: Any) -> int | None:
@@ -274,6 +290,9 @@ class RegisteredEndpoint:
         access = self.metadata.get("access")
         if isinstance(access, list):
             d["access"] = [str(a) for a in access]
+        # ADR-122 D-4: only the non-default base is named.
+        if is_owner_base(self):
+            d[ACCESS_BASE_KEY] = OWNER_BASE
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for API response."""
@@ -772,17 +791,39 @@ class EndpointRegistry:
                 metadata={"service_url": f"http://{host}:{row.port}"},
             )
 
-    def _find_candidate(self, project_id: str, model: str) -> RegisteredEndpoint | None:
+    def _project_rows(
+        self,
+        project_id: str,
+        *,
+        include_owner_base: bool = False,
+        where: RowFilter | None = None,
+    ) -> list[RegisteredEndpoint]:
+        """The project's rows for project-keyed selection (``_in_project``),
+        narrowed by ``where`` when the caller gives one."""
+        return [
+            ep
+            for ep in self._endpoints.values()
+            if _in_project(ep, project_id, include_owner_base)
+            and (where is None or where(ep))
+        ]
+
+    def _find_candidate(
+        self,
+        project_id: str,
+        model: str,
+        *,
+        include_owner_base: bool = False,
+        where: RowFilter | None = None,
+    ) -> RegisteredEndpoint | None:
         """Find an endpoint by (project_id, model) or served_model_name fallback."""
-        for candidate in self._endpoints.values():
-            if candidate.project_id != project_id:
-                continue
+        rows = self._project_rows(
+            project_id, include_owner_base=include_owner_base, where=where
+        )
+        for candidate in rows:
             if candidate.model == model:
                 return candidate
         # R-15: fall back to served_model_name index.
-        for candidate in self._endpoints.values():
-            if candidate.project_id != project_id:
-                continue
+        for candidate in rows:
             served = candidate.metadata.get("served_model_name")
             if served and served == model:
                 return candidate
@@ -794,6 +835,9 @@ class EndpointRegistry:
         model: str,
         variant: str | None = None,
         status_filter: list[EndpointStatus] | None = None,
+        *,
+        include_owner_base: bool = False,
+        where: RowFilter | None = None,
     ) -> list[RegisteredEndpoint]:
         """Find all endpoints matching (project_id, model[, variant]).
 
@@ -804,14 +848,16 @@ class EndpointRegistry:
                      If ``None``, return endpoints regardless of variant.
             status_filter: If provided, only return endpoints with one of
                            these statuses. Typical: ``[READY, DEGRADED]``.
+            include_owner_base: Also return owner-base rows (ADR-122 D-5;
+                           lifecycle code only, never routing).
 
         Returns:
             List of matching endpoints (may be empty).
         """
         results: list[RegisteredEndpoint] = []
-        for candidate in self._endpoints.values():
-            if candidate.project_id != project_id:
-                continue
+        for candidate in self._project_rows(
+            project_id, include_owner_base=include_owner_base, where=where
+        ):
             if candidate.model != model:
                 # R-15: also match by served_model_name in metadata
                 served = candidate.metadata.get("served_model_name")
@@ -824,6 +870,13 @@ class EndpointRegistry:
             results.append(candidate)
         return results
 
+    @staticmethod
+    def _warm_enough(ep: RegisteredEndpoint, prefer_warm: bool, min_ttl: float) -> bool:
+        if prefer_warm and not ep.is_usable:
+            return False
+        ttl_remaining = ep.ttl_remaining_sec
+        return ttl_remaining is None or ttl_remaining >= min_ttl
+
     def get(
         self,
         project_id: str,
@@ -831,6 +884,9 @@ class EndpointRegistry:
         prefer_warm: bool = True,
         min_ttl_sec: int | None = None,
         variant: str | None = None,
+        *,
+        include_owner_base: bool = False,
+        where: RowFilter | None = None,
     ) -> RegisteredEndpoint | None:
         """Get an endpoint for (project_id, model[, variant]).
 
@@ -838,6 +894,13 @@ class EndpointRegistry:
         When ``variant`` is specified, only considers endpoints with that
         variant. Otherwise returns the first ready, usable match regardless
         of variant (backwards compatible).
+
+        Owner-base rows (ADR-122 D-5) are never returned unless
+        ``include_owner_base`` is set — lifecycle code that then applies its
+        own owner check; routing reaches them through ``select_shared_endpoint``.
+        ``where`` narrows the rows considered (ADR-122 D-5: warm reuse asks
+        for the rows that serve the catalog entry it resolved, since a model
+        name is not unique across scopes and owners).
         """
         min_ttl = (
             min_ttl_sec if min_ttl_sec is not None else self._min_ttl_for_reuse_sec
@@ -845,25 +908,24 @@ class EndpointRegistry:
         with self._lock:
             if variant is not None:
                 # Variant-aware: search candidates directly
-                candidates = self._find_candidates(project_id, model, variant=variant)
+                candidates = self._find_candidates(
+                    project_id,
+                    model,
+                    variant=variant,
+                    include_owner_base=include_owner_base,
+                    where=where,
+                )
                 for ep in candidates:
-                    if prefer_warm and not ep.is_usable:
-                        continue
-                    ttl_remaining = ep.ttl_remaining_sec
-                    if ttl_remaining is not None and ttl_remaining < min_ttl:
-                        continue
-                    return ep
+                    if self._warm_enough(ep, prefer_warm, min_ttl):
+                        return ep
                 return None
             # Legacy path: first match (backwards compatible)
-            endpoint = self._find_candidate(project_id, model)
-            if not endpoint:
-                return None
-            if prefer_warm and not endpoint.is_usable:
-                return None
-            ttl_remaining = endpoint.ttl_remaining_sec
-            if ttl_remaining is not None and ttl_remaining < min_ttl:
-                return None
-            return endpoint
+            endpoint = self._find_candidate(
+                project_id, model, include_owner_base=include_owner_base, where=where
+            )
+            if endpoint and self._warm_enough(endpoint, prefer_warm, min_ttl):
+                return endpoint
+            return None
 
     def select_endpoint(
         self,
@@ -922,12 +984,16 @@ class EndpointRegistry:
         model: str,
         variant: str | None = None,
         min_ttl_sec: int | None = None,
+        *,
+        where: RowFilter | None = None,
     ) -> RegisteredEndpoint | None:
-        """Least-loaded endpoint of ANOTHER project shared with ``caller`` (ADR-078).
+        """Least-loaded endpoint shared with ``caller`` (ADR-078, ADR-122).
 
         The fallback after the caller's own project found nothing: matches
         the model by catalog or served name like ``_find_candidates``, keeps
-        only rows whose access list admits the caller (``endpoint_access``).
+        only rows whose access list admits the caller (``endpoint_access``):
+        rows of another project, and owner-base rows of the caller's own.
+        ``where`` narrows the rows considered, as in ``get``.
         """
         from .endpoint_access import is_shared_with
 
@@ -939,7 +1005,9 @@ class EndpointRegistry:
         shared = [
             ep
             for ep in rows
-            if _serves(ep, model, variant, min_ttl) and is_shared_with(ep, caller)
+            if _serves(ep, model, variant, min_ttl)
+            and (where is None or where(ep))
+            and is_shared_with(ep, caller)
         ]
         return min(shared, key=lambda e: e.active_requests) if shared else None
 
@@ -996,13 +1064,20 @@ class EndpointRegistry:
         self,
         project_id: str | None = None,
         status_filter: list[EndpointStatus] | None = None,
+        *,
+        include_owner_base: bool = False,
     ) -> list[RegisteredEndpoint]:
         """
         List all registered endpoints.
 
         Args:
-            project_id: Filter by project (None = all projects).
+            project_id: Filter by project (None = all projects). A project
+                filter leaves owner-base rows out (ADR-122 D-5).
             status_filter: Filter by status (None = all statuses).
+            include_owner_base: With ``project_id``, also return the
+                project's owner-base rows (lifecycle and operator code that
+                applies its own owner check). Without a project every row
+                is returned regardless.
 
         Returns:
             List of endpoints.
@@ -1013,7 +1088,9 @@ class EndpointRegistry:
             endpoints = list(self._endpoints.values())
 
         if project_id:
-            endpoints = [e for e in endpoints if e.project_id == project_id]
+            endpoints = [
+                e for e in endpoints if _in_project(e, project_id, include_owner_base)
+            ]
 
         if status_filter:
             endpoints = [e for e in endpoints if e.status in status_filter]

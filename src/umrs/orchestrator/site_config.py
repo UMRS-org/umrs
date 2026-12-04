@@ -152,6 +152,18 @@ class HpcAccessConfig:
 
 
 @dataclass
+class OwnModelEndpointsConfig:
+    """``scheduler.own_model_endpoints`` (ADR-122 D-4).
+
+    ``widest_access`` caps who the owner of an endpoint that serves their
+    own (user-scope) model may open it to: ``owner`` (nobody else),
+    ``project`` (the owning project, default) or ``any`` (no cap).
+    """
+
+    widest_access: str = "project"
+
+
+@dataclass
 class SchedulerConfig:
     """Cluster job scheduler settings."""
 
@@ -182,6 +194,12 @@ class SchedulerConfig:
     # Declared HPC access modes (ADR-112 D-1); None = undeclared. Parsed and
     # validated by _parse_hpc_access (the generic loader drops nested keys).
     hpc_access: HpcAccessConfig | None = None
+
+    # ADR-122 D-4: the cap on widening an own-model endpoint. Parsed and
+    # validated by _parse_own_model_endpoints (fail closed on a bad value).
+    own_model_endpoints: OwnModelEndpointsConfig = field(
+        default_factory=OwnModelEndpointsConfig
+    )
 
     # DEPRECATED by ADR-112 (2026-11-08): parsed so old site files still load,
     # ignored by the backend. A site that says per_user_ssh and declares no
@@ -1049,11 +1067,30 @@ def _parse_hpc_access(value: Any, extra: Any) -> HpcAccessConfig:
     return cfg
 
 
+_WIDEST_ACCESS = ("owner", "project", "any")
+
+
+def _parse_own_model_endpoints(value: Any) -> OwnModelEndpointsConfig:
+    """Parse ``scheduler.own_model_endpoints`` fail-closed (ADR-122 D-4)."""
+    where = "scheduler.own_model_endpoints"
+    data = _hpc_mapping(value, where, frozenset({"widest_access"}))
+    widest = str(data.get("widest_access") or "project").strip()
+    if widest not in _WIDEST_ACCESS:
+        raise ValueError(
+            f"site.yaml {where}.widest_access must be one of "
+            f"{', '.join(_WIDEST_ACCESS)} (got {widest!r})"
+        )
+    return OwnModelEndpointsConfig(widest_access=widest)
+
+
 def _parse_scheduler(raw_scheduler: Any, extra: Any) -> SchedulerConfig:
-    """SchedulerConfig with ``hpc_access`` parsed explicitly (never dropped)."""
+    """SchedulerConfig with its nested blocks parsed explicitly (never dropped)."""
     data = dict(raw_scheduler or {})
     hpc_raw = data.pop("hpc_access", None)
+    own_raw = data.pop("own_model_endpoints", None)
     scheduler = _dict_to_dataclass(SchedulerConfig, data)
+    if own_raw is not None:
+        scheduler.own_model_endpoints = _parse_own_model_endpoints(own_raw)
     if hpc_raw is not None:
         scheduler.hpc_access = _parse_hpc_access(hpc_raw, extra)
     _log_retired_delegation(scheduler)

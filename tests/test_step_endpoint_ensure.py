@@ -59,7 +59,10 @@ class _Store:
         self._entries = entries
 
     def list_models(self, *_args: Any, **_kwargs: Any) -> list[Any]:
-        return [types.SimpleNamespace(to_dict=lambda e=e: dict(e)) for e in self._entries]
+        return [
+            types.SimpleNamespace(name=e["name"], to_dict=lambda e=e: dict(e))
+            for e in self._entries
+        ]
 
 
 @pytest.fixture
@@ -83,7 +86,10 @@ def catalog(monkeypatch):
     """The model registry the router reads (as admin, as in production)."""
 
     def install(*entries: dict[str, Any]) -> None:
-        monkeypatch.setattr("umrs.api.models.get_model_store", lambda: _Store(list(entries)))
+        store = _Store(list(entries))
+        monkeypatch.setattr("umrs.api.models.get_model_store", lambda: store)
+        # The provision seam's caller-aware lookup (ADR-122 D-5) reads it too.
+        monkeypatch.setattr("umrs.api.models._model_store", store)
 
     install(VISION)
     return install
