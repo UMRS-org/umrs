@@ -1211,11 +1211,16 @@ def _endpoint_prelaunch(
     steps = list(workflow_json.get("steps") or [])
 
     def _prelaunch(record: Any) -> None:
+        from umrs.server.run_endpoint_lease import lease_run_interest
         from umrs.server.step_endpoint_ensure import (
             ensure_step_endpoints,
             run_overrides,
         )
 
+        # ADR-123 slice 2: the run's interest in every row it may use, before
+        # the ensure starts what is missing (a row an earlier run started
+        # must not be stopped under this one).
+        lease_run_interest(steps, router, project_id=verified_project, record=record)
         record.results[ENDPOINT_ENSURE_RESULTS_KEY] = ensure_step_endpoints(
             steps,
             router=router,
@@ -1223,6 +1228,8 @@ def _endpoint_prelaunch(
             user_id=client_id,
             execution_id=record.execution_id,
             overrides=run_overrides(params),
+            # ADR-123 slice 2: the dispatch's leases.
+            dispatch_token=str(getattr(record, "dispatch_token", "") or ""),
         )
 
     return _prelaunch

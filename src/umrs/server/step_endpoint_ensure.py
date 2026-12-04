@@ -60,14 +60,18 @@ from umrs_protocol.endpoint_policy import (
     parse_endpoint_policy,
 )
 
+from umrs.orchestrator.run_release_store import (
+    STARTED_BY_RUN_KEY as _STARTED_BY_RUN_KEY,
+)
 from umrs.pipeline_sdk.workflow import StepSpec
 from umrs.server.main_loop import run_on_main_loop
 from umrs.server.step_router import StepRouter
 
 logger = logging.getLogger(__name__)
 
-#: Endpoint metadata naming the run whose trigger started the endpoint.
-STARTED_BY_RUN_KEY = "started_by_run"
+#: Endpoint metadata naming the run whose trigger started the endpoint
+#: (re-exported; the run-release store owns the name).
+STARTED_BY_RUN_KEY = _STARTED_BY_RUN_KEY
 
 #: ``record.results`` key listing what the run's ensure started (or refused).
 ENSURE_RESULTS_KEY = "_endpoint_ensure"
@@ -126,6 +130,10 @@ def _routed_step(spec: dict[str, Any]) -> StepSpec | None:
     if step is None:
         return None
     return step if (step.requires or step.model_type or step.model) else None
+
+
+#: Public name (ADR-123 slice 2 interest leases use the same rule).
+routed_step = _routed_step
 
 
 def _step_without_block(spec: dict[str, Any]) -> StepSpec | None:
@@ -306,10 +314,56 @@ def _ours(result: Mapping[str, Any], row: Any, user_id: str, since: datetime) ->
     )
 
 
-def _tag_started_by_run(
-    result: Mapping[str, Any], *, user_id: str, execution_id: str, since: datetime
+def _record_run_release(
+    registry: Any, row: Any, keep: str, run: Mapping[str, str]
 ) -> None:
-    """Record the run on a row it started (never over an earlier record)."""
+    """ADR-123 slice 2: a ``keep: run`` row gets its release row (state
+    ``run``) and the run's lease on it, keyed by the physical job, in ONE
+    store call: a janitor pass between two calls would find a release row
+    with no lease and stop the row the run just started. The store, not the
+    ``started_by_run`` tag, is the authority to release; a store error
+    leaves the row unreleased (its finite window still ends it)."""
+    from umrs.orchestrator.run_release_store import physical_job_id
+
+    job = physical_job_id(row)
+    try:
+        registry.run_release.mark_run_started(
+            job,
+            run["execution_id"],
+            run["token"],
+            run["user_id"],
+            run["project_id"],
+            keep,
+            lease=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - never fail the run on bookkeeping
+        logger.warning("ensure: release state of %s not recorded: %s", job, exc)
+
+
+def _lease_answer_row(
+    registry: Any, row: Any, job_id: str, run: Mapping[str, str]
+) -> None:
+    """Lease a row the ensure answered with but did not start (a dedupe
+    answer: another run's in-flight row), so that run's end does not stop
+    the row this run waits for. ``untracked`` (no release row) writes
+    nothing; a store error is logged only."""
+    from umrs.orchestrator.run_release_store import physical_job_id
+
+    job = physical_job_id(row) if row is not None else str(job_id)
+    try:
+        registry.run_release.add_lease(
+            job, run["execution_id"], run["token"], run["project_id"]
+        )
+    except Exception as exc:  # noqa: BLE001 - never fail the run on bookkeeping
+        logger.warning("ensure: lease on %s not recorded: %s", job, exc)
+
+
+def _tag_started_by_run(
+    result: Mapping[str, Any], *, run: Mapping[str, str], since: datetime
+) -> None:
+    """Record the run on a row it started (never over an earlier record):
+    the display tag, and the release state its ``keep`` asks for. Any other
+    answered row gets this run's lease (a no-op where nothing releases it)."""
     job_id = result.get("job_id")
     if not job_id:
         return
@@ -317,10 +371,13 @@ def _tag_started_by_run(
 
     registry = get_registry()
     row = registry.get_by_job_id(job_id)
-    if _ours(result, row, user_id, since) and STARTED_BY_RUN_KEY not in (
+    if not _ours(result, row, run["user_id"], since) or STARTED_BY_RUN_KEY in (
         row.metadata or {}
     ):
-        registry.update_metadata(job_id, {STARTED_BY_RUN_KEY: execution_id})
+        _lease_answer_row(registry, row, job_id, run)
+        return
+    registry.update_metadata(job_id, {STARTED_BY_RUN_KEY: run["execution_id"]})
+    _record_run_release(registry, row, str(result.get("keep") or ""), run)
 
 
 #: Statuses of a row that holds (or is about to hold) GPUs.
@@ -507,7 +564,12 @@ def _refused(target: EnsureTarget, error: str) -> dict[str, Any]:
 
 
 def _run_one(
-    target: EnsureTarget, *, project_id: str, user_id: str, execution_id: str
+    target: EnsureTarget,
+    *,
+    project_id: str,
+    user_id: str,
+    execution_id: str,
+    dispatch_token: str = "",
 ) -> dict[str, Any]:
     if target.refusal:
         logger.warning("ensure: %s for steps %s refused", target.refusal, target.steps)
@@ -529,7 +591,13 @@ def _run_one(
             "ensure: %s for steps %s refused: %s", target.model, target.steps, exc
         )
         return _refused(target, str(exc))
-    _tag_started_by_run(result, user_id=user_id, execution_id=execution_id, since=since)
+    run = {
+        "project_id": project_id,
+        "user_id": user_id,
+        "execution_id": execution_id,
+        "token": dispatch_token,
+    }
+    _tag_started_by_run(result, run=run, since=since)
     return result
 
 
@@ -555,6 +623,7 @@ def ensure_step_endpoints(
     execution_id: str,
     policies: Mapping[Key, EndpointPolicy] | None = None,
     overrides: Mapping[str, Any] | None = None,
+    dispatch_token: str = "",
 ) -> list[dict[str, Any]]:
     """Start the endpoints these steps need; one result row per key.
 
@@ -562,7 +631,9 @@ def ensure_step_endpoints(
     for readiness: provisions submit and return. A row: ``steps``, ``model``,
     ``variant``, ``via``, ``outcome``, ``job_id``, ``error``, ``keep``,
     ``policy_applied`` and, for a user-tier start, ``serve_sec`` and
-    ``serve_note``.
+    ``serve_note``. A row the run provably started is tagged and, with
+    ``keep: run``, gets its release row and the run's lease (dispatch
+    *dispatch_token*) in the registry's run-release store.
     """
     steps = list(steps_spec)
     with _ENSURE_LOCK:
@@ -575,6 +646,7 @@ def ensure_step_endpoints(
                 project_id=project_id,
                 user_id=user_id,
                 execution_id=execution_id,
+                dispatch_token=dispatch_token,
             )
             for target in targets
         ]

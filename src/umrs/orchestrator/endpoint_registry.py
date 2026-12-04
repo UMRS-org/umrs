@@ -419,8 +419,32 @@ class EndpointRegistry:
         # in memory — and list_all re-reads it, so the reader's view is the
         # owners' current rows rather than its boot snapshot.
         self._read_only = getattr(backend, "read_only", False) is True
+        # ADR-123 slice 2: release/lease state of run-started rows, beside
+        # (never inside) the row metadata; built on first use.
+        self._run_release: Any = None
         if backend:
             self._load_from_backend()
+
+    @property
+    def run_release(self) -> Any:
+        """The release/lease store of run-started rows (ADR-123 slice 2),
+        on the same backend as the registry (Postgres or memory)."""
+        if self._run_release is None:
+            from .run_release_store import store_for_backend
+
+            with self._lock:
+                if self._run_release is None:
+                    self._run_release = store_for_backend(self._backend)
+        return self._run_release
+
+    def _forget_run_release(self, job_id: str) -> None:
+        """A removed row takes its release and lease rows with it."""
+        if self._read_only:
+            return
+        try:
+            self.run_release.forget(job_id)
+        except Exception as e:  # noqa: BLE001 - the row is gone either way
+            logger.error(f"Failed to forget run release of {job_id}: {e}")
 
     def _load_from_backend(self) -> None:
         """Load existing endpoints from persistent backend on startup."""
@@ -1073,6 +1097,7 @@ class EndpointRegistry:
                     del self._endpoints[key]
                 # Delete from backend
                 self._delete_from_backend(job_id)
+                self._forget_run_release(job_id)
                 logger.info(f"Removed endpoint: {job_id}")
             # ADR-109 D-2: the job's co-served rows go with it.
             for row in self.co_rows(job_id):

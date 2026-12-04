@@ -1142,3 +1142,127 @@ def test_model_only_step_runs_via_fallback_when_ensure_refused(probe, tmp_path, 
 
     assert record.status == "succeeded", record.error
     assert record.results["_routing"]["seg"]["api_base"] == "http://fallback"
+
+
+# ── ADR-123 slice 2: a keep=run row gets its release row and the run's lease ──
+
+
+def test_run_started_keep_run_row_gets_release_row_and_lease(
+    roster, catalog, provisions, registry, site
+):
+    """Before, the run only tagged the row: nothing could ever release it."""
+    ensure.ensure_step_endpoints(
+        [_vision_step()],
+        router=_router(),
+        project_id="project-special",
+        user_id="alice",
+        execution_id=RUN,
+        dispatch_token="tok-1",
+    )
+
+    store = registry.run_release
+    release = store.get("job-1")
+    assert release is not None
+    assert (release.state, release.started_by_run, release.dispatch_token) == ("run", RUN, "tok-1")
+    assert (release.owner_id, release.project_id) == ("alice", "project-special")
+    assert [(lease.execution_id, lease.dispatch_token) for lease in store.leases("job-1")] == [
+        (RUN, "tok-1")
+    ]
+
+
+def test_keep_window_row_gets_no_release_row(roster, catalog, provisions, registry, site):
+    _ensure([_vision_step(endpoint={"keep": "window"})])
+
+    assert ensure.STARTED_BY_RUN_KEY in registry.get_by_job_id("job-1").metadata
+    assert registry.run_release.get("job-1") is None
+    assert registry.run_release.leases("job-1") == []
+
+
+def test_untagged_rows_get_no_release_row(roster, catalog, registry, site, monkeypatch):
+    """A dedupe answer (a row the run did not start) is never released."""
+    _answering(monkeypatch, registry, reused=True)
+
+    _ensure([_vision_step()])
+
+    assert registry.run_release.get("in-flight") is None
+
+
+def test_service_replica_never_gets_a_release_row(roster, catalog, provisions, registry):
+    roster(SVC_ENTRY)
+    catalog(VISION, SAM3)
+
+    _ensure([_vision_step(model="svc-vision2")])
+
+    assert registry.run_release.get("job-1") is None
+
+
+def test_a_janitor_claim_right_after_mark_finds_the_starters_lease(
+    roster, catalog, provisions, registry, site, monkeypatch
+):
+    """Review 2026-12-05: the release row and the starter's lease were two
+    store calls; a janitor pass between them (the row is new: nothing in
+    flight, never used) claimed and stopped the row the run just started."""
+    store = registry.run_release
+    mark = store.mark_run_started
+    claims: list[bool] = []
+
+    def mark_then_janitor(job: str, *args: Any, **kwargs: Any) -> None:
+        mark(job, *args, **kwargs)
+        claims.append(store.claim(job))  # what the pass does on an idle row
+
+    monkeypatch.setattr(store, "mark_run_started", mark_then_janitor)
+
+    _ensure_with([_vision_step()], dispatch_token="tok-1")
+
+    assert claims == [False]
+    assert store.get("job-1").state == "run"
+
+
+def test_a_reused_answer_gets_this_runs_lease(roster, catalog, registry, site, monkeypatch):
+    """Review 2026-12-05: a dedupe answer (another run's in-flight row) got
+    no lease from this run, so the other run's end stopped the row this run
+    was waiting for."""
+    _answering(monkeypatch, registry, reused=True)  # registers the row
+    # The other run's release row (written once its own ensure returned).
+    registry.run_release.mark_run_started(
+        "in-flight", "wf-other", "tok-o", "alice", "project-special", "run"
+    )
+
+    (row,) = _ensure_with([_vision_step()], dispatch_token="tok-1")
+
+    assert (row["outcome"], row["job_id"]) == ("reused", "in-flight")
+    leases = registry.run_release.leases("in-flight")
+    assert [(x.execution_id, x.dispatch_token) for x in leases] == [(RUN, "tok-1")]
+    assert registry.run_release.claim("in-flight") is False
+
+
+def test_a_reused_untracked_answer_writes_no_lease(roster, catalog, registry, site, monkeypatch):
+    _answering(monkeypatch, registry, reused=True)
+
+    _ensure_with([_vision_step()], dispatch_token="tok-1")
+
+    assert registry.run_release.leases("in-flight") == []
+
+
+def test_a_store_error_does_not_fail_the_ensure(
+    roster, catalog, provisions, registry, site, monkeypatch
+):
+    class _Broken:
+        def mark_run_started(self, *_a: Any, **_k: Any) -> None:
+            raise RuntimeError("store down")
+
+    monkeypatch.setattr(registry, "_run_release", _Broken())
+
+    (row,) = _ensure([_vision_step()])
+
+    assert (row["outcome"], row["job_id"]) == ("provisioned", "job-1")
+    assert ensure.STARTED_BY_RUN_KEY in registry.get_by_job_id("job-1").metadata
+
+
+def test_prelaunch_passes_the_records_dispatch_token(roster, catalog, provisions, registry, site):
+    from umrs.server.workflow_registry_handler import _endpoint_prelaunch
+
+    record = types.SimpleNamespace(execution_id=RUN, results={}, dispatch_token="tok-9")
+    _endpoint_prelaunch({"steps": [_vision_step()]}, _router(), "alice", "project-special")(record)
+
+    assert registry.run_release.get("job-1").dispatch_token == "tok-9"

@@ -8,6 +8,9 @@ Responsibilities:
   registry after ``failed_retention_sec`` (2026-11-03)
 - Blank-partition moves: a pending provision moves to another of its
   candidate partitions once that one is blank (2026-11-04)
+- Run release (ADR-123 slice 2): an endpoint a workflow run started with
+  ``keep: run`` stops once no run of its project leases it
+  (``run_release_pass``)
 
 This runs as a background task in the UMRS service.
 """
@@ -17,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -34,6 +37,7 @@ from .endpoint_registry import (
 )
 from .factory import get_orchestrator, resolve_configured_backend_name
 from .provision_failure_cap import REAPED_STUCK_MARK, record_reaped_stuck
+from .run_release_pass import ReleaseHook, RunStateFn
 from .serve_window import is_hard_deadline
 
 logger = logging.getLogger(__name__)
@@ -152,6 +156,19 @@ def _cancel_durable_lineage(endpoint: Any) -> None:
         )
 
 
+def _cancel_release_lineage(endpoint: Any) -> None:
+    """A run release whose deprovision was unachieved ends the durable
+    lineage too (ADR-058 D-2), as the deprovision route does."""
+    durable_job_id = (getattr(endpoint, "metadata", None) or {}).get("durable_job_id")
+    if not durable_job_id:
+        return
+    from umrs.jobs.cancel_gateway import cancel_job_best_effort
+
+    cancel_job_best_effort(
+        durable_job_id, reason=f"endpoint_run_release:{endpoint.job_id}"
+    )
+
+
 def _degraded_metadata(
     endpoint: Any, failures: int, error: str | None, models: list[str], now: datetime
 ) -> dict[str, Any]:
@@ -242,6 +259,15 @@ class JanitorConfig:
     ttl_auto_extend_sec: int = 600  # extend by 10 minutes each cycle
     ttl_auto_extend_threshold_sec: int = 120  # extend when <2 min remain
 
+    # ADR-123 slice 2: stop an endpoint a workflow run started with
+    # ``endpoint.keep: run`` once no run of its project still leases it
+    # (``run_release_pass``). A row stays ``run_release_linger_sec`` after
+    # its last request; a lease whose run cannot be found is pruned after
+    # ``run_lease_unknown_grace_sec`` (at least the durable requeue window).
+    enable_run_release: bool = True
+    run_release_linger_sec: int = 300
+    run_lease_unknown_grace_sec: int = 1800
+
     @classmethod
     def from_env(cls) -> JanitorConfig:
         """Create config from environment variables."""
@@ -264,7 +290,9 @@ class JanitorConfig:
                 "JANITOR_ENABLE_FAILED_RETENTION", "true"
             ).lower()
             == "true",
-            failed_retention_sec=int(os.getenv("JANITOR_FAILED_RETENTION_SEC", "21600")),
+            failed_retention_sec=int(
+                os.getenv("JANITOR_FAILED_RETENTION_SEC", "21600")
+            ),
             enable_partition_move=os.getenv(
                 "JANITOR_ENABLE_PARTITION_MOVE", "true"
             ).lower()
@@ -290,6 +318,14 @@ class JanitorConfig:
             ttl_auto_extend_threshold_sec=int(
                 os.getenv("JANITOR_TTL_AUTO_EXTEND_THRESHOLD_SEC", "120")
             ),
+            enable_run_release=os.getenv("JANITOR_ENABLE_RUN_RELEASE", "true").lower()
+            == "true",
+            run_release_linger_sec=int(
+                os.getenv("JANITOR_RUN_RELEASE_LINGER_SEC", "300")
+            ),
+            run_lease_unknown_grace_sec=int(
+                os.getenv("JANITOR_RUN_LEASE_UNKNOWN_GRACE_SEC", "1800")
+            ),
         )
 
 
@@ -306,6 +342,7 @@ class CleanupResult:
     queued_moved: int = 0
     engines_degraded: int = 0
     engines_recovered: int = 0
+    runs_released: int = 0
     errors: list[str] = None
 
     def __post_init__(self):
@@ -335,6 +372,7 @@ class CleanupResult:
             "queued_moved": self.queued_moved,
             "engines_degraded": self.engines_degraded,
             "engines_recovered": self.engines_recovered,
+            "runs_released": self.runs_released,
             "total_cleaned": self.total_cleaned,
             "errors": self.errors,
         }
@@ -369,6 +407,14 @@ class Janitor:
         self._probe_failures: dict[str, int] = {}
         # Blank-partition moves: when each job was last offered (monotonic).
         self._move_offered: dict[str, float] = {}
+        # ADR-123 slice 2: the run-state oracle and the release hook (both
+        # server code, injected at sidecar boot), the stop path (None: the
+        # orchestration service's deprovision) and the jobs whose last
+        # release deprovision was unachieved.
+        self._run_state: RunStateFn | None = None
+        self._release_hook: ReleaseHook | None = None
+        self.deprovision_fn: Callable[[str], Awaitable[Any]] | None = None
+        self._release_retry: set[str] = set()
 
     @property
     def registry(self) -> EndpointRegistry:
@@ -399,6 +445,62 @@ class Janitor:
                 detection = detect_backend()
                 self._backend = get_orchestrator(detection.backend.value)
         return self._backend
+
+    def set_run_state(self, fn: RunStateFn | None) -> None:
+        """The run-state oracle of run-release leases (ADR-123 slice 2)."""
+        self._run_state = fn
+
+    def set_release_hook(self, fn: ReleaseHook | None) -> None:
+        """Called with ``(release row, outcome)`` when a run-started row is
+        released or its release is unachieved (audit, governance)."""
+        self._release_hook = fn
+
+    async def _deprovision(self, job_id: str) -> Any:
+        if self.deprovision_fn is not None:
+            return await self.deprovision_fn(job_id)
+        from .service import get_orchestration_service
+
+        return await get_orchestration_service().deprovision(job_id)
+
+    async def _job_status(self, job_id: str) -> Any:
+        return await self.backend.get_job_status(job_id)
+
+    async def _release_run_scoped(self) -> int:
+        """Stop the run-started rows no run needs any more (ADR-123 slice 2).
+
+        A read-only registry (a reader front) releases nothing: the owner
+        front's janitor does. A store failure skips the pass; the next one
+        tries again (rows stay bounded by their serving window)."""
+        from .run_release_pass import ReleaseSettings, RunReleasePass
+
+        if getattr(self.registry, "_read_only", False) is True:
+            return 0
+        release = RunReleasePass(
+            self.registry,
+            self.registry.run_release,
+            deprovision=self._deprovision,
+            job_status=self._job_status,
+            run_state=self._run_state,
+            on_release=self._release_hook,
+            cancel_lineage=_cancel_release_lineage,
+            settings=ReleaseSettings(
+                linger_sec=self.config.run_release_linger_sec,
+                unknown_grace_sec=self.config.run_lease_unknown_grace_sec,
+            ),
+            retry=self._release_retry,
+        )
+        try:
+            return await release.run()
+        except Exception as exc:  # noqa: BLE001 - never break the other passes
+            logger.warning("run release pass failed: %s", exc)
+            return 0
+
+    async def _expiry_passes(self, result: CleanupResult) -> None:
+        """The TTL and stuck passes (grouped to keep ``_cleanup`` small)."""
+        if self.config.enable_ttl_cleanup:
+            result.ttl_expired = await self._cleanup_ttl_expired()
+        if self.config.enable_stuck_cleanup:
+            result.stuck_cleaned = await self._cleanup_stuck()
 
     def add_cleanup_callback(self, callback: Callable[[str], None]):
         """Add callback to be called when an endpoint is cleaned up."""
@@ -459,13 +561,7 @@ class Janitor:
             extend_result = await self._auto_extend_ttl()
             result.ttl_extended = extend_result
 
-        if self.config.enable_ttl_cleanup:
-            ttl_result = await self._cleanup_ttl_expired()
-            result.ttl_expired = ttl_result
-
-        if self.config.enable_stuck_cleanup:
-            stuck_result = await self._cleanup_stuck()
-            result.stuck_cleaned = stuck_result
+        await self._expiry_passes(result)
 
         if self.config.enable_orphan_cleanup:
             orphan_result = await self._cleanup_orphans()
@@ -475,6 +571,9 @@ class Janitor:
             result.ended_pruned = self._cleanup_ended()
 
         result.queued_moved = await self._move_queued()
+
+        if self.config.enable_run_release:
+            result.runs_released = await self._release_run_scoped()
 
         return result
 
@@ -1014,7 +1113,9 @@ class Janitor:
         next_n = streak_map.get(backend_name, 0) + 1
         streak_map[backend_name] = next_n
         if next_n <= self._FAIL_ESCALATE_AT:
-            level = logging.ERROR if next_n == self._FAIL_ESCALATE_AT else logging.WARNING
+            level = (
+                logging.ERROR if next_n == self._FAIL_ESCALATE_AT else logging.WARNING
+            )
             logger.log(
                 level,
                 "Orphan cleanup failed (backend=%s, streak=%d): %s",
