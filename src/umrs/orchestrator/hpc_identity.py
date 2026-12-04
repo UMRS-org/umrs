@@ -24,6 +24,24 @@ an inactive link is ``allocation_not_linked``. Otherwise ``default_mode``
 decides. The enrolment is read before anything runs; it is never a
 fallback, and a refusal is never retried under another mode (I-1).
 
+**Listed projects on a ``user_account`` site (maintainer decision
+2026-12-04).** Under ``default_mode: user_account`` a person without a link
+for the verified project runs user work under the site's own platform login
+and the passed Slurm account only when that project is listed in
+``service_account.allowed_projects`` (``_project_listed`` semantics; no
+consent branch, no admin exception: an admin in an unlisted project is
+refused like anyone). The decision is taken by project listing before any
+refusal, so it is not a retry (I-1). An active link still wins (the person
+runs as themselves). A registered but inactive account stays
+``not_enrolled`` even for a listed project: a person whose own account is
+suspended never runs under the platform login. A person with an active
+account but no link for a listed project takes the listed-project path;
+unlisted, they are ``allocation_not_linked``, and a person with no account
+is ``not_enrolled``. The result is a ``service_account`` identity, so it
+covers every user-work lane (staged steps, ``hpc_script``, cluster loops),
+not only gated ones. RIKYU (``ai4s-front``) lists ``demo-commons`` so the
+shared demos run for ``demo_user``.
+
 ``project_id`` must be the **verified** project; callers never pass the
 claimed one. ``None``, ``""`` and ``"default"`` (no verified project: the
 default bucket) match a list only when it names ``default`` explicitly
@@ -283,15 +301,32 @@ def _user_account_identity(
     )
 
 
+def _listed_for_user_work(site: Any, project_id: str | None) -> bool:
+    """The listed-project rule of a ``user_account`` site (2026-12-04): the
+    verified project is in ``service_account.allowed_projects``. No consent
+    branch and no admin bit: only the list decides."""
+    service = getattr(_hpc_access(site), "service_account", None)
+    listed = list(getattr(service, "allowed_projects", None) or [])
+    return bool(listed) and _project_listed(project_id, listed)
+
+
 def _resolve_default_user_account(
-    site: Any, enrolment: Enrolment | None, project_id: str | None, user_id: str | None
+    site: Any,
+    enrolment: Enrolment | None,
+    project_id: str | None,
+    slurm_account: str | None,
 ) -> HpcIdentity:
-    """``default_mode: user_account`` for a person without a link here."""
+    """``default_mode: user_account`` for a person without a link here:
+    a registered but inactive account refuses first; then a listed project
+    runs on the site's service identity; else the person is refused."""
     name = _site_name(site)
-    if enrolment is None or enrolment.account is None:
-        raise _not_enrolled(name, "you have no account registered there")
-    if _status(enrolment.account) != _ACTIVE:
+    account = None if enrolment is None else enrolment.account
+    if account is not None and _status(account) != _ACTIVE:
         raise _not_enrolled(name, "your account there is not active")
+    if _listed_for_user_work(site, project_id):
+        return _service_identity(site, Lane.USER_WORK, slurm_account, declared=True)
+    if account is None:
+        raise _not_enrolled(name, "you have no account registered there")
     raise _not_linked(name, project_id, "no allocation is linked")
 
 
@@ -312,7 +347,7 @@ def _resolve_user_work(
     if mode == SERVICE_ACCOUNT:
         return _resolve_service_account(site, project_id, is_admin, slurm_account)
     if mode == USER_ACCOUNT:
-        return _resolve_default_user_account(site, enrolment, project_id, user_id)
+        return _resolve_default_user_account(site, enrolment, project_id, slurm_account)
     return _resolve_undeclared(site, is_admin, slurm_account)
 
 

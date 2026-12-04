@@ -133,7 +133,7 @@
             "allowed_projects": {
               "type": "array",
               "items": { "type": "string" },
-              "description": "Projects whose user work may run under this login while consent_ref is empty; [] = admins only. The reserved '*' entry admits every verified project; 'default' must still be explicit for the default bucket."
+              "description": "On a default_mode service_account site: projects whose user work may run under this login while consent_ref is empty; [] = admins only. On a default_mode user_account site: projects whose user work a person without a link there may run under this login; no admin exception; [] = personal accounts only. The reserved '*' entry admits every verified project; 'default' must still be explicit for the default bucket."
             }
           }
         },

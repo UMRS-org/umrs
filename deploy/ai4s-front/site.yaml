@@ -1,6 +1,8 @@
 # AI4S site as seen from the umrs-front executor (data0). Identical to
 # ../ai4s/site.yaml except model_cache_dir (production enablement 2026-09-25).
-# Keep the two in step when editing either.
+# Keep the two in step when editing either. Exception (2026-12-04):
+# scheduler.hpc_access differs on purpose (this front: user_account with
+# demo-commons listed; the legacy file: service_account with []).
 # yaml-language-server: $schema=../../src/umrs/orchestrator/site-config.schema.json
 # ─────────────────────────────────────────────────────────────
 # UMRS Site Configuration — AI4S Supercomputer (GB200 NVL4)
@@ -42,20 +44,30 @@ scheduler:
   gpus: 1                                     # --gpus-per-node=1 by default
   cpus: 32                                    # GB200 node has 144 cores; give model load + sparse-attn enough parallelism
   memory: "1400G"                            # AI4S rejects --mem=0; node RealMemory=1720000M (2026-11-08; 1562.5G was stale). 64G OOM-killed DeepSeek-V4 at 1M context (host KV/sparse-attn structures). Request near-full node RAM.
-  # ADR-112 D-1/D-2; maintainer decision 2026-12-04: AI4S user work has no
+  # ADR-112 D-1/D-2; maintainer decisions 2026-12-04: AI4S user work has no
   # shared-login or shared-allocation fallback. Everyone, including admins,
-  # needs an active personal HPC account and an active project-allocation link.
-  # Only the separate platform/model-serving lanes use the service identity.
+  # needs an active personal HPC account and an active project-allocation link,
+  # except in the projects listed in service_account.allowed_projects below.
+  # The platform/model-serving lanes always use the service identity.
   hpc_access:
     operator: "R-CCS (RIKYU)"
     modes_allowed: [user_account]
     default_mode: user_account
     service_account:
-      # Platform-lane identity only; this block admits no user work.
+      # Platform-lane identity, plus user work for the listed projects only.
+      # A person without a link for a listed project runs ALL their user work
+      # there (workflow steps, hpc_script shells, cluster research loops) as
+      # the platform login rku00126, charged to the account the lane passes
+      # (rkp00043 via scheduler.account / step_executor.account): RIKYU pays.
+      # Why: the shared demos (demo-commons) must complete for demo_user, who
+      # has no personal RIKYU account. So anyone in demo-commons gets a shell
+      # as rku00126: keep its membership to the demo token and admins. Every
+      # other project is personal-only, admins included; an active link still
+      # wins, and an inactive account is never served.
       login: rku00126  # must equal extra.ssh_user
       personal: true
       consent_ref: ""
-      allowed_projects: []
+      allowed_projects: [demo-commons]  # maintainer 2026-12-04: all user work of demo-commons members
     # A person registers their own login here (r4 hpc add ai4s; the gate's site
     # name is ai4s), and the server verifies it through their gate. Every user-
     # work run also needs r4 hpc link for its verified project, to an allocation
