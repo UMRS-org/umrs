@@ -202,7 +202,7 @@ def test_start_accepts_generic_roster_and_builds_its_first_service(tmp_path: Pat
     assert first_call.endswith(" build umrs-server-alpha")
 
 
-@pytest.mark.parametrize("name", ["model-mcp-test.py", "model-mcp-test2.py"])
+@pytest.mark.parametrize("name", ["model-mcp-test.py", "model-mcp-test2.py", "mcp-time-test.py"])
 def test_model_mcp_scripts_require_an_explicit_endpoint(tmp_path: Path, name: str) -> None:
     stub = tmp_path / "openai.py"
     stub.write_text("class OpenAI:\n    pass\n", encoding="utf-8")

@@ -98,8 +98,7 @@ class DeploymentSpec:
     """Immutable deployment plan for a single mini-RiVault endpoint.
 
     All fields are populated from the authoritative registry (ModelEntry),
-    roster defaults (pool-ai4s.yaml), and site config.  No field is derived
-    at runtime.
+    the external pool YAML, and site config. No field is derived at runtime.
     """
 
     # ── Identity ──
@@ -109,7 +108,7 @@ class DeploymentSpec:
     served_names: tuple[str, ...]  # ("Kimi-K2.7-Code", "moonshotai/Kimi-K2.7-Code")
 
     # ── Storage ──
-    storage_ref: str  # /work/hps0/.../umrs_models/Kimi-K2.7-Code
+    storage_ref: str  # /srv/models/example-code-model
 
     # ── Topology ──
     tp: int  # 4
