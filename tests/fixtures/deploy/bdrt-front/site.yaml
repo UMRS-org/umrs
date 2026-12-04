@@ -1,0 +1,47 @@
+extends: ../bdrt/site.yaml
+name: bdrt-front
+description: Synthetic service-default front with only the gated helper lane.
+scheduler:
+  kind: slurm-remote
+  partition: parallel,pair
+  hpc_access:
+    operator: Fixture Operator
+    modes_allowed: [service_account, user_account]
+    default_mode: service_account
+    service_account:
+      login: fixture-operator
+      personal: true
+      consent_ref: ""
+      allowed_projects: ["*", default]
+    user_account:
+      methods: [gated_key]
+      signing_domain: hpc.example.test
+      profile:
+        image_archive_dir: /srv/umrs-fixture/images
+extra:
+  ssh_target: login.example.test
+  ssh_user: fixture-operator
+  slurm_job_info_dir: /srv/umrs-ops/bdrt/jobs
+  slurm_wrapper_script: /srv/umrs-ops/bdrt/serve-model.slurm
+  knowledge_ingest:
+    # Quote every entry: an unquoted wildcard is a YAML alias.
+    allowed_domains: ["*"]
+    denied_networks: [11.22.33.0/24]
+step_executor:
+  kind: inproc
+  partition: pair
+  gpus: 0
+  cpus: 8
+  memory: ""
+  time_limit: "01:00:00"
+  account: ""
+  image: ""
+  gpu: false
+  gpu_form: cdi
+  remote_enabled: true
+  uploaded_code: refuse
+  image_archive_dir: /srv/umrs-fixture/images
+  image_digests: /etc/umrs-fixture/step-digests/image-digests.json
+  helper_path: /srv/umrs-fixture/code/umrs/deploy/_common/umrs_step_helper.py
+  venue_script: /srv/umrs-fixture/code/umrs/src/umrs/mini-rivault-llm/venue.sh
+  allowed_images: [registry.example.test/step:1.2.3]

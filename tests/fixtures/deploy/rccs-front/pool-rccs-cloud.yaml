@@ -1,0 +1,6 @@
+pool: fixture-front
+# One compact recipe is enough to cover typed/legacy resolver equivalence.
+endpoints:
+  - name: standard
+    model: fixture-org/calm-chat
+    max_model_len: 8192

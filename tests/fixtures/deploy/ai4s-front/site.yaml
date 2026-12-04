@@ -1,0 +1,77 @@
+name: ai4s
+description: Synthetic personal-only front with one explicitly listed project exception.
+scheduler:
+  kind: slurm-remote
+  partition: gpu
+  account: fixture-main-allocation
+  time_limit: "23:00:00"
+  gpus: 0
+  cpus: 8
+  memory: ""
+  hpc_access:
+    operator: Fixture Operator
+    modes_allowed: [user_account]
+    default_mode: user_account
+    service_account:
+      login: fixture-operator
+      personal: true
+      consent_ref: ""
+      # One named exception is exercised below; everything else is personal-only.
+      allowed_projects: [shared-demo]
+    user_account:
+      methods: [gated_key]
+      signing_domain: hpc.example.test
+      profile:
+        image_archive_dir: /srv/umrs-fixture/images
+runtime:
+  kind: podman-compose
+storage:
+  sam3_model_path: /srv/umrs-fixture/models/vision
+extra:
+  finetune_site: ai4s
+  finetune_wrapper: /srv/umrs-ops/ai4s/finetune-adapter.slurm
+  ssh_target: login.example.test
+  ssh_user: fixture-operator
+  slurm_job_info_dir: /srv/umrs-ops/ai4s/jobs
+  slurm_wrapper_script: /srv/umrs-ops/ai4s/serve.slurm
+  ssh_remote_env:
+    PATH: /opt/fixture/bin:/usr/bin
+    SLURM_CONF_SERVER: ctl-a.example.test:6817,ctl-b.example.test:6817
+    RIVAULT_VENUE_ROOT: /tmp/fixture-venue
+    RIVAULT_INIT_BINARY: /srv/umrs-fixture/bin/init
+  knowledge_ingest:
+    # Quote every entry: an unquoted wildcard is a YAML alias.
+    allowed_domains: ["*"]
+    denied_networks: [11.22.33.0/24]
+step_executor:
+  kind: inproc
+  partition: gpu
+  gpus: 1
+  gpu_flag: gpus
+  cpus: 32
+  memory: 240G
+  time_limit: "01:00:00"
+  account: fixture-main-allocation
+  project_accounts:
+    project-special: fixture-special-allocation
+  image: ""
+  gpu: true
+  gpu_form: nvidia-devices
+  cgroups: disabled
+  pids_limit: 0
+  nproc_limit: 4096
+  workdir_root: /srv/umrs-fixture/steps
+  image_archive_dir: /srv/umrs-fixture/images
+  image_digests: /etc/umrs-fixture/step-digests/image-digests.json
+  helper_path: /srv/umrs-fixture/code/umrs/deploy/_common/umrs_step_helper.py
+  venue_script: /srv/umrs-fixture/code/umrs/src/umrs/mini-rivault-llm/venue.sh
+  allowed_images: [registry.example.test/step:1.2.3]
+  remote_enabled: true
+  uploaded_code: refuse
+partition_profiles:
+  gpu:
+    arch: aarch64
+    gpu_vendor: nvidia
+    gpu_memory_gb: 96
+    gpus: 1
+    gpu_request: none

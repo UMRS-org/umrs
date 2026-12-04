@@ -124,11 +124,14 @@ See [docker/README.md](docker/README.md).
 
 ### Site deployments
 
-Deployment is by the parent repository's Ansible only
-(`deploy/ansible/bootstrap.sh --profile <umrs-front | rccs-cloud | bdrt | octopus | atom-k8s>`);
-never hand-edit a deployed checkout. Site roots: [deploy/umrs-front/](deploy/umrs-front/), [deploy/rccs/](deploy/rccs/)
-(the Ansible profile is still named `rccs-cloud`),
-[deploy/hpbd-atom/](deploy/hpbd-atom/); operator guide [doc/admin_guide.md](doc/admin_guide.md).
+Deployment is by the parent repository's Ansible only, with an explicitly
+supplied external inventory. Never hand-edit a deployed checkout. Generic
+lifecycle code and shims live under [deploy/_common/](deploy/_common/),
+[deploy/templates/](deploy/templates/) and [deploy/umrs-front/](deploy/umrs-front/).
+Real site profiles, rosters, inventories and the production Compose definition
+are operator-owned private configuration, not part of this public repository;
+see the parent's ADR-107. The reusable administration guide is
+[doc/admin_guide.md](doc/admin_guide.md).
 
 ## Inference paths
 

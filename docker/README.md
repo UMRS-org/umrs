@@ -94,9 +94,9 @@ the canonical in-container CLI invocation is still `python src/client_umrs.py`.
 - This stack is for local development; it is not the same runtime path as the
    site-specific Slurm+Podman deployments under `deploy/`.
 - The Docker image starts the server with `python src/server_umrs.py -c /root/conf_umrs.json`.
-- For site deployments, use the matching guide under `../deploy/` (for example
-   [../deploy/rccs-cloud/README.md](../deploy/rccs-cloud/README.md)) or the
-   admin guide instead of copying Docker commands.
+- For site deployments, use the generic guidance under `deploy/_common` and
+   `deploy/templates` with external site configuration, or the admin guide,
+   instead of copying Docker commands.
 
 ## See Also
 

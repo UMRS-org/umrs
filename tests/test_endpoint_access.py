@@ -13,6 +13,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from site_fixtures import roster_file
 from umrs.api import endpoints as endpoints_api
 from umrs.api import llm as llm_api
 from umrs.orchestrator.endpoint_access import (
@@ -270,7 +271,7 @@ def test_admin_opens_an_endpoint_to_everyone():
 
 
 def _request(**fields):
-    return endpoints_api.ProvisionRequest(model="Bespoke-Nimble-9B", **fields)
+    return endpoints_api.ProvisionRequest(model="fixture/keepalive", **fields)
 
 
 def test_roster_access_applies_only_when_the_caller_may_grant_it(monkeypatch):
@@ -291,19 +292,16 @@ def test_explicit_access_is_refused_loudly():
     assert glue.provision_access(_request(access=["user:alice"]), _caller()) == ["user:alice"]
 
 
-def test_rccs_roster_access_reaches_the_provision_unmocked(monkeypatch):
-    """Live regression 2026-10-01: the relay's Nimble endpoint came up with
-    no access list — the roster lookup read a key the defaults dict strips."""
-    from pathlib import Path
-
+def test_fixture_roster_access_reaches_the_provision_unmocked(monkeypatch):
+    """The roster lookup must not lose access through the legacy defaults."""
     from umrs.api import _endpoint_access as glue
     from umrs.orchestrator import provision_roster as pr
 
-    pool = Path(__file__).resolve().parents[1] / "deploy/rccs/pool-rccs.yaml"
+    pool = roster_file("rccs", "pool-rccs.yaml")
     monkeypatch.setenv(pr.ROSTER_ENV_VAR, str(pool))
     pr._cache.clear()
     try:
-        assert pr.resolve_model_recipe("Bespoke-Nimble-9B")["access"] == ["system"]
+        assert pr.resolve_model_recipe("fixture/keepalive")["access"] == ["system"]
         assert glue.provision_access(_request(), _caller(admin=True)) == ["system"]
     finally:
         pr._cache.clear()

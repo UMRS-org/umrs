@@ -16,8 +16,10 @@ from pathlib import Path
 import pytest
 
 UMRS_ROOT = Path(__file__).resolve().parents[1]
-SERVER_SCRIPTS = ("deploy/_common/setup_server.sh", "deploy/hpbd-atom/setup_server.sh")
-CLIENT_SCRIPTS = ("deploy/_common/setup_client.sh", "deploy/hpbd-atom/setup_client.sh")
+# Exercise the shared implementations only. Operator-owned site shims and their
+# byte-level forwarding checks are validated privately with the site config.
+SERVER_SCRIPTS = ("deploy/_common/setup_server.sh",)
+CLIENT_SCRIPTS = ("deploy/_common/setup_client.sh",)
 FRONT_SCRIPT = "deploy/umrs-front/setup.sh"
 
 

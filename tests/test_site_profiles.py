@@ -19,7 +19,8 @@ def test_shipped_site_profiles_are_discoverable():
     assert set(available_site_profiles()) >= EXPECTED_PROFILES
 
 
-def test_rccs_profile_expands_user_paths(monkeypatch):
+def test_legacy_profile_uses_home_relative_state_paths(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/test-operator")
     monkeypatch.setenv("USER", "test-operator")
 
     profile = load_site_profile("rccs-cloud")

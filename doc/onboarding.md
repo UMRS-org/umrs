@@ -70,7 +70,7 @@ chain as the daemon: **CWD → `$UMRS_CONFIG` → `~/.config/umrs`**. Run admin
 commands from the deploy directory and no `--config` flag is needed:
 
 ```bash
-cd /path/to/deploy/rccs-cloud   # conf_umrs.json lives here
+cd /path/to/external-ops-site  # the operator's conf_umrs.json lives here
 umrs-server admin user add alice ...
 ```
 

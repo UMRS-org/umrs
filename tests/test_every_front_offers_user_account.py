@@ -1,4 +1,4 @@
-"""Every live front offers ``user_account`` (maintainer decision 2026-12-03).
+"""Every synthetic front offers ``user_account`` (policy regression fixture).
 
 ``r4 hpc add <site>`` was refused with ``hpcaccess.mode_undeclared`` on
 rccs, ai4s and octopus: only bdrt listed ``user_account`` in
@@ -9,9 +9,14 @@ profile step. Project admission stays per person: any project they linked.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
+from site_fixtures import (
+    DEPLOY,
+    FRONTS,
+    GATE_DOMAIN,
+    SERVICE_DEFAULT_FRONTS,
+    USER_ONLY_FRONT,
+)
 from umrs.hpc_accounts.site_profile import build_site_profile
 from umrs.orchestrator.hpc_identity import (
     Enrolment,
@@ -21,8 +26,6 @@ from umrs.orchestrator.hpc_identity import (
 )
 from umrs.orchestrator.site_config import load_site_config
 
-DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
-FRONTS = ["rccs-front", "ai4s-front", "bdrt-front", "octopus-front"]
 STAGING_FRONTS = ["rccs-front", "ai4s-front"]
 
 
@@ -33,11 +36,11 @@ def _site(front: str):
 @pytest.mark.parametrize("front", FRONTS)
 def test_front_allows_user_account_and_uses_its_declared_default(front) -> None:
     access = _site(front).scheduler.hpc_access
-    expected_default = "user_account" if front == "ai4s-front" else "service_account"
+    expected_default = "user_account" if front == USER_ONLY_FRONT else "service_account"
     assert "user_account" in access.modes_allowed
     assert access.default_mode == expected_default
     assert access.user_account.methods == ["gated_key"]
-    assert access.user_account.signing_domain == "data0.ai.r-ccs.riken.jp"
+    assert access.user_account.signing_domain == GATE_DOMAIN
 
 
 @pytest.mark.parametrize("front", FRONTS)
@@ -76,7 +79,7 @@ def test_any_linked_project_runs_under_the_persons_own_account(front) -> None:
     )
 
 
-@pytest.mark.parametrize("front", ["rccs-front", "bdrt-front", "octopus-front"])
+@pytest.mark.parametrize("front", SERVICE_DEFAULT_FRONTS)
 def test_an_unlinked_project_stays_on_the_service_account(front) -> None:
     site = _site(front)
     ident = resolve_hpc_identity(
@@ -90,10 +93,10 @@ def test_an_unlinked_project_stays_on_the_service_account(front) -> None:
     assert (ident.mode, ident.login) == ("service_account", site.extra["ssh_user"])
 
 
-def test_an_unlinked_ai4s_project_is_refused_without_service_fallback() -> None:
+def test_an_unlinked_user_only_project_is_refused_without_service_fallback() -> None:
     with pytest.raises(HpcAccessRefused) as info:
         resolve_hpc_identity(
-            _site("ai4s-front"),
+            _site(USER_ONLY_FRONT),
             lane=Lane.USER_WORK,
             user_id="alice",
             project_id="some-project",

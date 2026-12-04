@@ -7,11 +7,9 @@ and no server mounts another front's (the private halves of people's keys).
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import yaml
+from site_fixtures import FRONT_COMPOSE as COMPOSE
 
-COMPOSE = Path(__file__).resolve().parents[1] / "deploy" / "umrs-front" / "docker-compose.yaml"
 KEY_DIR = "/var/lib/umrs/transport-keys"
 FRONTS = ("rccs", "ai4s", "bdrt", "octopus")
 

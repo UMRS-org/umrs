@@ -1,73 +1,110 @@
 #!/usr/bin/env bash
-# =============================================================================
-# up-all.sh — Launch endpoints on both RCCS Cloud and AI4S simultaneously
-# =============================================================================
-# Provisions:
-#   - RCCS Cloud: Bonsai (via rccs-front gateway on port 8000)
-#   - AI4S:       DeepSeek-V4-Pro, GLM-5.1, Kimi k2.5 (via ai4s gateway on port 8002)
-#
-# Prerequisites:
-#   1. rccs-front stack running: cd ../rccs-front && ./start.sh
-#   2. ai4s stack running:       cd ../ai4s && ./start.sh
-#   3. r4 CLI installed:         pip install -e ../../r4
-#
-# Usage:
-#   ./up-all.sh           # Launch all endpoints (parallel per cluster)
-#   ./up-all.sh --dry-run # Preview without submitting
-# =============================================================================
+# Provision an explicit set of rosters through their respective R4 gateways.
+# No site roster, gateway or account is built into this generic launcher.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RCCS_FRONT_DIR="${SCRIPT_DIR}/../rccs-front"
-AI4S_DIR="${SCRIPT_DIR}/../ai4s"
+SCRIPT_NAME="$(basename "$0")"
+DRY_RUN=false
+ROSTERS=()
 
-# Gateway URLs (default ports for co-located stacks on umrs-front)
-RCCS_GATEWAY="${RCCS_GATEWAY_URL:-http://localhost:8000}"
-AI4S_GATEWAY="${AI4S_GATEWAY_URL:-http://localhost:8002}"
+usage() {
+    cat <<EOF
+Usage:
+  ${SCRIPT_NAME} [--dry-run] --roster GATEWAY_URL=ROSTER_PATH [--roster ...]
+  ${SCRIPT_NAME} [--dry-run] [GATEWAY_URL=ROSTER_PATH ...]
 
-DRY_RUN=""
-if [[ "${1:-}" == "--dry-run" ]]; then
-    DRY_RUN="--dry-run"
+Environment:
+  UMRS_UP_ALL_ROSTERS  Newline-separated GATEWAY_URL=ROSTER_PATH entries.
+                       Command-line entries are added after these entries.
+
+Each roster is submitted as: R4_GATEWAY_URL=GATEWAY_URL r4 pool up ROSTER_PATH
+EOF
+}
+
+fail() {
+    echo "ERROR: $*" >&2
+    exit 2
+}
+
+if [[ -n "${UMRS_UP_ALL_ROSTERS:-}" ]]; then
+    while IFS= read -r entry || [[ -n "$entry" ]]; do
+        [[ -n "$entry" ]] && ROSTERS+=("$entry")
+    done <<<"${UMRS_UP_ALL_ROSTERS}"
 fi
 
-echo "╔══════════════════════════════════════════════════════════════╗"
-echo "║  Multi-Cluster Endpoint Provisioning                        ║"
-echo "╠══════════════════════════════════════════════════════════════╣"
-echo "║  RCCS Cloud: ${RCCS_GATEWAY}  (Bonsai)              ║"
-echo "║  AI4S:       ${AI4S_GATEWAY}  (DeepSeek, GLM, Kimi) ║"
-echo "╚══════════════════════════════════════════════════════════════╝"
-echo ""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dry-run)
+            DRY_RUN=true
+            shift
+            ;;
+        --roster)
+            [[ $# -ge 2 ]] || fail "--roster needs GATEWAY_URL=ROSTER_PATH"
+            ROSTERS+=("$2")
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            while [[ $# -gt 0 ]]; do
+                ROSTERS+=("$1")
+                shift
+            done
+            ;;
+        -*)
+            fail "unknown option '$1' (use --help)"
+            ;;
+        *)
+            ROSTERS+=("$1")
+            shift
+            ;;
+    esac
+done
 
-# --- RCCS Cloud ---
-echo "▶ [rccs-cloud] Provisioning Bonsai..."
-R4_GATEWAY_URL="${RCCS_GATEWAY}" r4 pool up "${RCCS_FRONT_DIR}/pool-rccs-cloud.yaml" ${DRY_RUN} &
-PID_RCCS=$!
+[[ ${#ROSTERS[@]} -gt 0 ]] || {
+    usage >&2
+    fail "at least one explicit roster is required"
+}
 
-# --- AI4S ---
-echo "▶ [ai4s] Provisioning DeepSeek-V4-Pro, GLM-5.1, Kimi k2.5..."
-R4_GATEWAY_URL="${AI4S_GATEWAY}" r4 pool up "${AI4S_DIR}/pool-ai4s.yaml" ${DRY_RUN} &
-PID_AI4S=$!
+GATEWAYS=()
+ROSTER_PATHS=()
+for spec in "${ROSTERS[@]}"; do
+    [[ "$spec" == *=* ]] || fail "invalid roster '$spec'; expected GATEWAY_URL=ROSTER_PATH"
+    gateway="${spec%%=*}"
+    roster="${spec#*=}"
+    [[ -n "$gateway" && -n "$roster" && "$roster" != "$spec" ]] \
+        || fail "invalid roster '$spec'; gateway and path are required"
+    [[ "$gateway" == http://* || "$gateway" == https://* ]] \
+        || fail "gateway must be an http(s) URL: '$gateway'"
+    [[ -f "$roster" ]] || fail "roster not found: $roster"
+    GATEWAYS+=("$gateway")
+    ROSTER_PATHS+=("$roster")
+done
 
-# Wait for both
-echo ""
-echo "⏳ Waiting for both clusters to complete provisioning..."
-echo ""
+PIDS=()
+LABELS=()
+R4_ARGS=(pool up)
+$DRY_RUN && R4_ARGS+=(--dry-run)
+for i in "${!ROSTER_PATHS[@]}"; do
+    roster="${ROSTER_PATHS[$i]}"
+    gateway="${GATEWAYS[$i]}"
+    echo "▶ [$(basename "$roster")] provisioning through $gateway"
+    R4_GATEWAY_URL="$gateway" r4 "${R4_ARGS[@]}" "$roster" &
+    PIDS+=("$!")
+    LABELS+=("$(basename "$roster")")
+done
 
-FAIL=0
-wait $PID_RCCS || { echo "✗ RCCS Cloud provisioning failed (exit=$?)"; FAIL=1; }
-wait $PID_AI4S || { echo "✗ AI4S provisioning failed (exit=$?)"; FAIL=1; }
-
-echo ""
-if [[ $FAIL -eq 0 ]]; then
-    echo "═══════════════════════════════════════════════════════════════"
-    echo "✓ All endpoints provisioned successfully"
-    echo ""
-    echo "  RCCS Cloud endpoints:  R4_GATEWAY_URL=${RCCS_GATEWAY} r4 endpoint list"
-    echo "  AI4S endpoints:        R4_GATEWAY_URL=${AI4S_GATEWAY} r4 endpoint list"
-    echo "═══════════════════════════════════════════════════════════════"
-else
-    echo "═══════════════════════════════════════════════════════════════"
-    echo "⚠ Some provisioning failed. Check logs above."
-    echo "═══════════════════════════════════════════════════════════════"
-    exit 1
-fi
+FAILED=0
+for i in "${!PIDS[@]}"; do
+    if wait "${PIDS[$i]}"; then
+        echo "✓ ${LABELS[$i]} provisioned"
+    else
+        status=$?
+        echo "✗ ${LABELS[$i]} failed (exit=$status)" >&2
+        FAILED=1
+    fi
+done
+[[ "$FAILED" -eq 0 ]] || exit 1

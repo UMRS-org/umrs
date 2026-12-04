@@ -1,49 +1,80 @@
 #!/usr/bin/env bash
-# =============================================================================
-# Stop UMRS services on umrs-front
-# =============================================================================
-# Usage:
-#   ./stop.sh              # Stop UMRS server containers + tunnels (infra stays)
-#   ./stop.sh --server     # Stop only UMRS server containers (infra + tunnels stay)
-#   ./stop.sh --all        # Stop everything (UMRS + infra containers + tunnels)
-#   ./stop.sh --clean      # Stop everything + remove containers and volumes
-# =============================================================================
+# Stop external-configured UMRS front-end services; infrastructure is optional.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# ─── Ensure rootless Podman socket is available ──────────────────────────────
-if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
-    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+usage() {
+    cat <<'EOF'
+Usage: ./stop.sh [--server|--all|--clean]
+Requires UMRS_FRONT_CLUSTERS=service-a,service-b,... and an explicit
+UMRS_FRONT_COMPOSE_FILE (usually both from .env).
+Container names are derived as umrs-server-<cluster>. No production inventory
+is embedded. --clean still refuses bind-backed persistent volumes.
+EOF
+}
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    usage
+    exit 0
 fi
+case "${1:-}" in ""|--server|--all|--clean) ;; *) usage >&2; exit 2 ;; esac
 
+if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
+    XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    export XDG_RUNTIME_DIR
+fi
 SCRIPT_DIR="$(pwd)"
-if [[ -z "${UMRS_FRONT_COMPOSE_FILE:-}" && -f .env ]]; then
-    # Isolate .env: only the Compose path returns; stop.sh's other state stays unchanged.
-    UMRS_FRONT_COMPOSE_FILE="$(
+if [[ -f .env && ( -z "${UMRS_FRONT_COMPOSE_FILE:-}" || -z "${UMRS_FRONT_CLUSTERS:-}" ) ]]; then
+    # Read only the two non-secret settings needed here; do not dump .env.
+    mapfile -t _front_config < <(
         set +u
         # shellcheck source=/dev/null
         source .env
-        printf '%s' "${UMRS_FRONT_COMPOSE_FILE:-}"
-    )"
+        printf '%s\n' "${UMRS_FRONT_COMPOSE_FILE:-}" "${UMRS_FRONT_CLUSTERS:-}" "end"
+    )
+    UMRS_FRONT_COMPOSE_FILE="${UMRS_FRONT_COMPOSE_FILE:-${_front_config[0]}}"
+    UMRS_FRONT_CLUSTERS="${UMRS_FRONT_CLUSTERS:-${_front_config[1]}}"
 fi
-COMPOSE_FILE="${UMRS_FRONT_COMPOSE_FILE:-${SCRIPT_DIR}/docker-compose.yaml}"
+COMPOSE_FILE="${UMRS_FRONT_COMPOSE_FILE:?set UMRS_FRONT_COMPOSE_FILE explicitly}"
 COMPOSE_ARGS=(--project-directory "$SCRIPT_DIR" -f "$COMPOSE_FILE")
 
-# ─── Stop UMRS server containers ────────────────────────────────────────────
+if [[ -z "${UMRS_FRONT_CLUSTERS:-}" ]]; then
+    echo "ERROR: set UMRS_FRONT_CLUSTERS to a comma-separated external cluster list" >&2
+    exit 2
+fi
+SERVER_CONTAINERS=()
+declare -A _seen_clusters=()
+IFS=',' read -r -a _clusters <<<"${UMRS_FRONT_CLUSTERS}"
+for cluster in "${_clusters[@]}"; do
+    [[ "$cluster" =~ ^[a-z][a-z0-9-]*$ ]] || {
+        echo "ERROR: invalid cluster service label '$cluster'" >&2
+        exit 2
+    }
+    [[ -z "${_seen_clusters[$cluster]+set}" ]] || {
+        echo "ERROR: duplicate cluster '$cluster' in UMRS_FRONT_CLUSTERS" >&2
+        exit 2
+    }
+    _seen_clusters[$cluster]=1
+    SERVER_CONTAINERS+=("umrs-server-${cluster}")
+done
+[[ ${#SERVER_CONTAINERS[@]} -gt 0 ]] || {
+    echo "ERROR: UMRS_FRONT_CLUSTERS is empty" >&2
+    exit 2
+}
+
 echo "Stopping UMRS server containers..."
 if [[ -f "$COMPOSE_FILE" ]]; then
-    podman compose "${COMPOSE_ARGS[@]}" stop umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus 2>/dev/null || true
-    podman compose "${COMPOSE_ARGS[@]}" rm -f umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus 2>/dev/null || true
+    podman compose "${COMPOSE_ARGS[@]}" stop "${SERVER_CONTAINERS[@]}" 2>/dev/null || true
+    podman compose "${COMPOSE_ARGS[@]}" rm -f "${SERVER_CONTAINERS[@]}" 2>/dev/null || true
 else
-    # Fallback: direct container stop (compose file missing)
-    podman stop umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus 2>/dev/null || true
-    podman rm -f umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus 2>/dev/null || true
+    podman stop "${SERVER_CONTAINERS[@]}" 2>/dev/null || true
+    podman rm -f "${SERVER_CONTAINERS[@]}" 2>/dev/null || true
 fi
 
-# Also clean up any legacy native PID-managed servers from before containerization
-for pidfile in server-*.pid; do
+# Stop legacy native PID-managed servers for declared clusters only.
+for cluster in "${_clusters[@]}"; do
+    pidfile="server-${cluster}.pid"
     [[ -f "$pidfile" ]] || continue
-    pid=$(cat "$pidfile")
+    pid="$(cat "$pidfile")"
     name="${pidfile%.pid}"
     if kill -0 "$pid" 2>/dev/null; then
         echo "  Stopping legacy $name (PID $pid)..."
@@ -54,17 +85,13 @@ for pidfile in server-*.pid; do
     rm -f "$pidfile"
 done
 
-# Stop RAG service container
-echo "  Stopping RAG container..."
-podman stop umrs-rag 2>/dev/null || true
-podman rm -f umrs-rag 2>/dev/null || true
-# Knowledge ingest model service (ADR-116 amendment): no data of its own.
-podman stop umrs-docmodels 2>/dev/null || true
-podman rm -f umrs-docmodels 2>/dev/null || true
-
-# Stop legacy native RAG (PID-managed, from before containerization)
+echo "  Stopping auxiliary containers..."
+for container in umrs-rag umrs-docmodels; do
+    podman stop "$container" 2>/dev/null || true
+    podman rm -f "$container" 2>/dev/null || true
+done
 if [[ -f "rag-service.pid" ]]; then
-    pid=$(cat "rag-service.pid")
+    pid="$(cat "rag-service.pid")"
     if kill -0 "$pid" 2>/dev/null; then
         echo "  Stopping legacy native rag-service (PID $pid)..."
         kill "$pid" 2>/dev/null || true
@@ -76,26 +103,26 @@ fi
 
 if [[ "${1:-}" == "--server" ]]; then
     echo "Server-only stop — infrastructure containers and tunnels left running."
-    echo "Done."
     exit 0
 fi
 
-# ─── Stop S3 reverse tunnels ────────────────────────────────────────────────
-echo "Stopping S3 reverse tunnels..."
-for pidfile in *-s3-reverse-tunnel.pid *-minio-reverse-tunnel.pid; do
-    [[ -f "$pidfile" ]] || continue
-    pid=$(cat "$pidfile")
-    name="${pidfile%.pid}"
-    if kill -0 "$pid" 2>/dev/null; then
-        echo "  Stopping $name (PID $pid)..."
-        kill "$pid" 2>/dev/null || true
-        sleep 1
-        kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
-    fi
-    rm -f "$pidfile"
+echo "Stopping reverse tunnels..."
+for cluster in "${_clusters[@]}"; do
+    for tunnel_kind in s3 minio; do
+        pidfile="${cluster}-${tunnel_kind}-reverse-tunnel.pid"
+        [[ -f "$pidfile" ]] || continue
+        pid="$(cat "$pidfile")"
+        name="${pidfile%.pid}"
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "  Stopping $name (PID $pid)..."
+            kill "$pid" 2>/dev/null || true
+            sleep 1
+            kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+        fi
+        rm -f "$pidfile"
+    done
 done
 
-# ─── Stop infrastructure ────────────────────────────────────────────────────
 case "${1:-}" in
     --all)
         echo "Stopping infrastructure containers..."
@@ -107,18 +134,12 @@ case "${1:-}" in
         ;;
     --clean)
         echo "Stopping all containers and removing volumes..."
-        # Refuse to destroy data that lives outside the podman graphroot.
-        # With UMRS_VOLUME_ROOT the database and object store are bind-backed
-        # on a separate filesystem (see start.sh). `--clean` exists to reset a
-        # scratch stack, not to wipe relocated production data, and podman's
-        # own `volume rm` gives no second chance.
-        for _vol in umrs_pg_data umrs_s3_data umrs_minio_data; do
-            _opts="$(podman volume inspect "$_vol" --format '{{.Options}}' 2>/dev/null || true)"
-            if [[ "$_opts" == *device:* ]]; then
-                echo "ERROR: volume '$_vol' is bind-backed outside the podman store:" >&2
-                echo "         $_opts" >&2
-                echo "       Refusing --clean. Use --all to stop the stack, or remove the" >&2
-                echo "       volume and its backing directory explicitly if that is intended." >&2
+        for volume in umrs_pg_data umrs_s3_data umrs_minio_data; do
+            options="$(podman volume inspect "$volume" --format '{{.Options}}' 2>/dev/null || true)"
+            if [[ "$options" == *device:* ]]; then
+                echo "ERROR: volume '$volume' is bind-backed outside the podman store:" >&2
+                echo "         $options" >&2
+                echo "       Refusing --clean. Use --all or explicitly remove the backing data." >&2
                 exit 1
             fi
         done
@@ -134,5 +155,4 @@ case "${1:-}" in
         echo "Infrastructure containers left running (use --all to stop them too)"
         ;;
 esac
-
 echo "Done."

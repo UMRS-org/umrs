@@ -158,9 +158,8 @@ def test_gitleaks_line_entries_are_single_line_anchored() -> None:
 # Every file the pinned gitleaks 8.30.1 flags on the HEAD tree (2026-11-24),
 # apart from the PEM fixture, which the second table covers.
 _TRIAGED_FILES = (
-    "deploy/bdrt/pool-bdrt-3models.yaml",
-    "deploy/octopus/pool-octopus-3models.yaml",
-    "deploy/rccs/dsv41/extract.py",
+    "tests/fixtures/gitleaks_false_positives/pool.yaml",
+    "tests/fixtures/gitleaks_false_positives/extract.py",
     "tests/test_c2_llm_bad_body.py",
     "tests/test_h10b_followups.py",
     "tests/test_h1_scope_guard.py",

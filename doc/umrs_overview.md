@@ -45,8 +45,8 @@ Details: [../../docs/architecture/runtime/RUNTIME_TOPOLOGY_REFERENCE.md](../../d
 
 | Mode | Use | Entry points |
 |---|---|---|
-| umrs-front (data0) | production front-end; one stack per cluster (rccs, ai4s; bdrt, octopus) | parent `deploy/ansible/bootstrap.sh --profile umrs-front`, `deploy/umrs-front/` |
-| rccs-cloud / login-direct | UMRS on a Slurm login node | `deploy/rccs/` (profile name `rccs-cloud`), `orchestrator/site_profiles/rccs-cloud.yaml` |
+| Operator-managed front | One externally configured stack for that operator's sites | Parent Ansible plus external inventory and `deploy/umrs-front/` lifecycle logic |
+| Login-direct | UMRS on a Slurm login node | External site directory, an `orchestrator/site_profiles/*.yaml` profile or an explicit `UMRS_SITE_CONFIG` |
 | Docker / Podman Compose | local development and service tests | `docker/`, parent `docker-compose.e2e.yaml` |
 | Kubernetes | cluster validation and cloud/server deployment | `docker/k8s/`, parent `helm/`, `tests/run_k8s_tests.sh` |
 
@@ -80,4 +80,4 @@ ZeroMQ channel — is decision D-01/D-02.
 - `doc/admin_guide.md`, `doc/user_guide.md`, `doc/onboarding.md`, `doc/access_control.md`, `doc/multi_users.md` — operations (pre-design-reset dates)
 - `doc/zmq_api_contract.md` — ZeroMQ protocol
 - `doc/rag_implementation.md`, `doc/set-up_pgvector.md`, `doc/design_user_defined_models.md`, `doc/s3_requirements_for_admin.md`
-- `deploy/rccs/`, `deploy/umrs-front/`, `demos/README.md`
+- `deploy/_common/`, `deploy/templates/`, `deploy/umrs-front/`, `demos/README.md`

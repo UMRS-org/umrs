@@ -1,0 +1,45 @@
+# Synthetic compose contract: no production addresses, rosters or secrets.
+services:
+  postgres:
+    image: registry.example.test/postgres:1
+  umrs-server-rccs:
+    environment: &rccs_env
+      UMRS_STEP_IMAGE: ${UMRS_RCCS_STEP_IMAGE:-}
+      UMRS_STEP_IMAGE_ARCHIVE_DIR: ${UMRS_RCCS_STEP_IMAGE_ARCHIVE_DIR:-}
+      UMRS_STEP_HELPER: ${UMRS_RCCS_STEP_HELPER:-}
+      UMRS_STEP_VENUE_SCRIPT: ${UMRS_RCCS_STEP_VENUE_SCRIPT:-}
+      UMRS_TRANSPORT_KEY_DIR: /var/lib/umrs/transport-keys
+    volumes:
+      - umrs_transport_keys_rccs:/var/lib/umrs/transport-keys
+  umrs-server-ai4s:
+    environment: &ai4s_env
+      UMRS_STEP_IMAGE: ${UMRS_AI4S_STEP_IMAGE:-}
+      UMRS_STEP_IMAGE_ARCHIVE_DIR: ${UMRS_AI4S_STEP_IMAGE_ARCHIVE_DIR:-}
+      UMRS_STEP_HELPER: ${UMRS_AI4S_STEP_HELPER:-}
+      UMRS_STEP_VENUE_SCRIPT: ${UMRS_AI4S_STEP_VENUE_SCRIPT:-}
+      UMRS_TRANSPORT_KEY_DIR: /var/lib/umrs/transport-keys
+    volumes:
+      - umrs_transport_keys_ai4s:/var/lib/umrs/transport-keys
+  umrs-server-bdrt:
+    environment: &bdrt_env
+      UMRS_STEP_IMAGE: ${UMRS_BDRT_STEP_IMAGE:-}
+      UMRS_STEP_IMAGE_ARCHIVE_DIR: ${UMRS_BDRT_STEP_IMAGE_ARCHIVE_DIR:-}
+      UMRS_STEP_HELPER: ${UMRS_BDRT_STEP_HELPER:-}
+      UMRS_STEP_VENUE_SCRIPT: ${UMRS_BDRT_STEP_VENUE_SCRIPT:-}
+      UMRS_TRANSPORT_KEY_DIR: /var/lib/umrs/transport-keys
+    volumes:
+      - umrs_transport_keys_bdrt:/var/lib/umrs/transport-keys
+  umrs-server-octopus:
+    environment: &octopus_env
+      UMRS_STEP_IMAGE: ${UMRS_OCTOPUS_STEP_IMAGE:-}
+      UMRS_STEP_IMAGE_ARCHIVE_DIR: ${UMRS_OCTOPUS_STEP_IMAGE_ARCHIVE_DIR:-}
+      UMRS_STEP_HELPER: ${UMRS_OCTOPUS_STEP_HELPER:-}
+      UMRS_STEP_VENUE_SCRIPT: ${UMRS_OCTOPUS_STEP_VENUE_SCRIPT:-}
+      UMRS_TRANSPORT_KEY_DIR: /var/lib/umrs/transport-keys
+    volumes:
+      - umrs_transport_keys_octopus:/var/lib/umrs/transport-keys
+volumes:
+  umrs_transport_keys_rccs:
+  umrs_transport_keys_ai4s:
+  umrs_transport_keys_bdrt:
+  umrs_transport_keys_octopus:

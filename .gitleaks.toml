@@ -42,7 +42,7 @@ regexes = [
   # not a character class: a token pasted under that key must still fire.
   '''^\s*VLLM_TOKENIZER:\s*"Qwen3\.6-35B-A3B-NVFP4"\s*$''',
   # deploy/rccs/dsv41/extract.py: a tuple of metric names ("prompt_tokens_p50").
-  '''^\s*for k in \("prompt_tokens_p50", "prefill_tok_s_p50", "ttft_p50_s"\)\s*$''',
+  '''^\s*for k in \("prompt_tokens_p50", "prefill_tok_s_p50", "ttft_p50_s"\):\s*$''',
   # test_h1_scope_guard: an import path with a keyword argument, no value.
   '''^\s*HMAC_KEYWORD = "umrs\.api\._identity:verify_hmac=True"\s*$''',
 ]

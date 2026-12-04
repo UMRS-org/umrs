@@ -125,13 +125,13 @@ of relying only on generic fallback values.
 - The deploy wrappers are expected to remain thin and site-specific.
 - The vision service source code itself lives under
      `src/umrs/vision_service/`.
-- Public deploy guidance lives under the site deployment docs in `deploy/`
-      (for example `deploy/rccs-cloud/README.md`) and in
-      `doc/admin_guide.md`.
+- Generic deploy guidance lives in `deploy/_common/README.md`,
+      `deploy/templates/` and `doc/admin_guide.md`; real site values belong to
+      the operator's external configuration.
 
 ## See Also
 
-- [../../../deploy/rccs-cloud/README.md](../../../deploy/rccs-cloud/README.md)
-- [../../../deploy/hpbd-atom/README.md](../../../deploy/hpbd-atom/README.md)
+- [../../../deploy/_common/README.md](../../../deploy/_common/README.md)
+- [../../../deploy/templates/README.md](../../../deploy/templates/README.md)
 - [../../../doc/admin_guide.md](../../../doc/admin_guide.md)
 - [../vision_service/service.py](../vision_service/service.py)

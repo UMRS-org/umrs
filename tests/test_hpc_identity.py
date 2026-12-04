@@ -9,9 +9,8 @@ listed projects may use the personal login (G-8). Refusals carry a typed
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
+from site_fixtures import DEPLOY, FRONTS, SERVICE_DEFAULT_FRONTS, USER_ONLY_FRONT
 from umrs.orchestrator.hpc_identity import (
     REFUSAL_REASONS,
     HpcAccessRefused,
@@ -29,7 +28,6 @@ from umrs.orchestrator.site_config import (
     load_site_config,
 )
 
-DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 LISTED = ["proj-a", "proj-b"]
 
 
@@ -95,7 +93,7 @@ def test_platform_lane_accepts_the_string_name() -> None:
     assert ident.lane is Lane.PLATFORM and ident.personal is True
 
 
-@pytest.mark.parametrize("front", ["rccs-front", "ai4s-front", "bdrt-front", "octopus-front"])
+@pytest.mark.parametrize("front", FRONTS)
 def test_platform_lane_on_every_front_is_its_ssh_user(front) -> None:
     site = load_site_config(str(DEPLOY / front / "site.yaml"))
     ident = resolve_hpc_identity(
@@ -186,8 +184,8 @@ def test_service_login_that_is_not_personal_says_so() -> None:
     assert "personal" not in exc.detail and "service account" in exc.detail
 
 
-@pytest.mark.parametrize("front", ["rccs-front", "bdrt-front", "octopus-front"])
-def test_service_account_fronts_other_than_ai4s_admit_future_projects(front) -> None:
+@pytest.mark.parametrize("front", SERVICE_DEFAULT_FRONTS)
+def test_service_account_fronts_admit_future_projects(front) -> None:
     # Maintainer decision 2026-12-02: no redeploy/list edit for each new project.
     site = load_site_config(str(DEPLOY / front / "site.yaml"))
     ident = _user_work(site, "project-created-after-the-last-deployment")
@@ -198,19 +196,17 @@ def test_service_account_fronts_other_than_ai4s_admit_future_projects(front) -> 
 @pytest.mark.parametrize(
     "project",
     [
-        "spring8-hatsui",
-        "kyoto-higo",
-        "hokkaido-zhang",
-        "sciencetokyo-hira",
-        "riken-rap-tani",
+        "project-a",
+        "project-b",
+        "project-special",
         "default",
         None,
     ],
 )
-def test_ai4s_user_work_requires_a_personal_enrolment_and_link(project, admin) -> None:
-    # Maintainer decision 2026-12-04: nobody, including an admin, falls back
-    # to AI4S's shared allocation for user work. Platform lanes stay separate.
-    site = load_site_config(str(DEPLOY / "ai4s-front" / "site.yaml"))
+def test_user_only_front_requires_a_personal_enrolment_and_link(project, admin) -> None:
+    # Nobody, including an admin, falls back to the shared allocation for user
+    # work. Platform lanes stay separate.
+    site = load_site_config(str(DEPLOY / USER_ONLY_FRONT / "site.yaml"))
     access = site.scheduler.hpc_access
     assert access is not None
     assert access.modes_allowed == ["user_account"]
@@ -220,22 +216,22 @@ def test_ai4s_user_work_requires_a_personal_enrolment_and_link(project, admin) -
 
 @pytest.mark.parametrize("admin", [True, False])
 def test_ai4s_demo_commons_runs_on_the_rikyu_platform_login(admin) -> None:
-    # Maintainer decision 2026-12-04: demos complete on RIKYU for demo_user,
+    # Maintainer decision 2026-12-04: demos complete on RIKYU for shared-demo-user,
     # who has no personal RIKYU account; RIKYU's login and account pay.
     site = load_site_config(str(DEPLOY / "ai4s-front" / "site.yaml"))
-    assert site.scheduler.hpc_access.service_account.allowed_projects == ["demo-commons"]
+    assert site.scheduler.hpc_access.service_account.allowed_projects == ["shared-demo"]
     ident = resolve_hpc_identity(
         site,
         lane=Lane.USER_WORK,
-        user_id="demo_user",
-        project_id="demo-commons",
+        user_id="shared-demo-user",
+        project_id="shared-demo",
         is_admin=admin,
         slurm_account=site.scheduler.account,
     )
     assert (ident.mode, ident.login, ident.slurm_account, ident.declared) == (
         "service_account",
-        "rku00126",
-        "rkp00043",
+        "fixture-operator",
+        "fixture-main-allocation",
         True,
     )
 

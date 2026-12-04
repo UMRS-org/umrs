@@ -1,0 +1,59 @@
+name: rccs
+description: Synthetic direct serving site used by parser and recipe tests.
+scheduler:
+  kind: slurm-remote
+  partition: single,pair-b,pair-c,pair-a,step,large
+  partition_choice: earliest_start
+  preferred_partitions: single
+  account: fixture-serving
+  time_limit: "23:00:00"
+  time_min: "03:00:00"
+  gpus: 0
+  cpus: 8
+  memory: ""
+runtime:
+  kind: podman-compose
+  repo_dir: /srv/umrs-fixture/code/umrs
+  rivault_dir: /srv/umrs-fixture/code/umrs/src/umrs/mini-rivault-llm
+  cgroup_manager: cgroupfs
+  image_archive_dir: /srv/${USER}/umrs-fixture/images
+  mcp_custom_image: registry.example.test/mcp:1
+  mcp_custom_command: python -m fixture_mcp.custom
+storage:
+  sam3_model_path: /srv/${USER}/umrs-fixture/models/vision
+  vision_tarball: /srv/${USER}/umrs-fixture/vision.tar
+network:
+  litellm_master_key: ""
+  egress_proxy_image: registry.example.test/mcp:1
+  egress_proxy_command: python -m fixture_mcp.egress
+  private_subnet_pool: 172.30.0.0/16
+step_executor:
+  kind: inproc
+  partition: step
+  gpus: 0
+  cpus: 8
+  memory: ""
+  image: ""
+  gpu: true
+partition_profiles:
+  single: &shared_gpu
+    arch: aarch64
+    gpu_vendor: nvidia
+    gpu_memory_gb: 128
+    oci_runtime: runc
+    userns_mode: host
+    gpu_request: none
+    gpu_mem_util_max: 0.78
+  pair-a: *shared_gpu
+  pair-b: *shared_gpu
+  pair-c: *shared_gpu
+  step: *shared_gpu
+  large:
+    arch: aarch64
+    gpu_vendor: nvidia
+    gpu_memory_gb: 96
+    gpus: 2
+    gpu_request: gres
+    gres: gpu:fixture-large:2
+    exclusive: true
+    gpu_mem_util_max: 0.78

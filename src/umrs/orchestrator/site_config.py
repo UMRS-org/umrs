@@ -2,8 +2,8 @@
 Site Configuration — declarative, per-site deployment settings.
 
 Replaces hardcoded paths, partition names, and GPU parameters with a single
-YAML file per deployment site (for example ``deploy/rccs/site.yaml`` or
-``deploy/hpbd-atom/site.yaml``).
+YAML file per deployment site (for example ``deploy/templates/login-node/site.yaml``
+or an operator-owned ``/srv/umrs-ops/example/site.yaml``).
 
 Loading order (first found wins):
   1. ``UMRS_SITE_CONFIG`` environment variable (absolute path)

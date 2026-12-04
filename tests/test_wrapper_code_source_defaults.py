@@ -293,7 +293,7 @@ def test_shell_shim_runs_from_ops_with_pinned_code(tmp_path, wrapper_name):
     code = tmp_path / "pinned" / "umrs"
     ops.mkdir(parents=True)
     (ops / "site.yaml").write_text("name: test\n", encoding="utf-8")
-    shutil.copyfile(UMRS / "deploy" / "rccs" / wrapper_name, ops / wrapper_name)
+    shutil.copyfile(UMRS / "deploy" / "templates" / wrapper_name, ops / wrapper_name)
     if wrapper_name == "serve-model.slurm":
         canonical = code / "src" / "umrs" / "mini-rivault-llm" / "serve-model.slurm"
     else:

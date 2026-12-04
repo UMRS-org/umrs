@@ -1,15 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
-# start.sh — Launch dual-cluster UMRS on umrs-front
+# start.sh — Launch the externally configured UMRS front-end stack
 # =============================================================================
-# Starts:
-#   - Postgres (podman container, port 5432)
-#   - SeaweedFS S3 object store (podman container, port 9000; ADR-055)
-#   - UMRS server for RCCS Cloud (ZMQ:50090, HTTP:8000)
-#   - UMRS server for AI4S (ZMQ:50100, HTTP:8002)
-#   - UMRS server for bdrt (ZMQ:50110, HTTP:8004)
-#   - UMRS server for octopus (ZMQ:50120, HTTP:8006)
-#   - umrs-docmodels, Docling + GLiNER for the four servers (127.0.0.1:8091)
+# Cluster names, service ports, databases, site roots and SSH targets are
+# required in the operator-owned .env. Generic lifecycle code carries no
+# production inventory or host identity defaults.
 #
 # Prerequisites:
 #   - Podman (rootless) with compose support
@@ -26,7 +21,6 @@ export PATH="$HOME/.local/bin:$PATH"
 export GOMAXPROCS="${GOMAXPROCS:-4}"
 
 SCRIPT_DIR="$(pwd)"
-REPO_ROOT="$(cd ../.. && pwd)"
 LOG_DIR="${SCRIPT_DIR}/logs"
 
 # Container image used for both UMRS servers and utility tasks (key gen, S3 bootstrap, etc.)
@@ -130,7 +124,8 @@ EOF_IAM
 # Podman user socket may not be running.  podman compose delegates to the
 # docker-compose plugin which requires the API socket.
 if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
-    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    export XDG_RUNTIME_DIR
 fi
 mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
 # `.Path` is always printed; `.Exists` says whether the socket is actually there.
@@ -150,10 +145,9 @@ ENV_S3_ENDPOINT_URL="${S3_ENDPOINT_URL:-}"
 ENV_S3_BUCKET="${S3_BUCKET:-}"
 ENV_UMRS_FRONT_COMPOSE_FILE="${UMRS_FRONT_COMPOSE_FILE:-}"
 ENV_UMRS_FRONT_CONFIG_ROOT="${UMRS_FRONT_CONFIG_ROOT:-}"
-ENV_UMRS_FRONT_CONFIG_ROOT="${UMRS_FRONT_CONFIG_ROOT:-}"
-ENV_UMRS_FRONT_CONFIG_ROOT="${UMRS_FRONT_CONFIG_ROOT:-}"
-ENV_UMRS_FRONT_CONFIG_ROOT="${UMRS_FRONT_CONFIG_ROOT:-}"
+ENV_UMRS_FRONT_CLUSTERS="${UMRS_FRONT_CLUSTERS:-}"
 set -o allexport
+# shellcheck source=/dev/null
 source .env
 set +o allexport
 [[ -n "$ENV_UMRS_SERVER_HOST" ]] && UMRS_SERVER_HOST="$ENV_UMRS_SERVER_HOST"
@@ -162,12 +156,167 @@ set +o allexport
 [[ -n "$ENV_S3_BUCKET" ]] && S3_BUCKET="$ENV_S3_BUCKET"
 [[ -n "$ENV_UMRS_FRONT_COMPOSE_FILE" ]] && UMRS_FRONT_COMPOSE_FILE="$ENV_UMRS_FRONT_COMPOSE_FILE"
 [[ -n "$ENV_UMRS_FRONT_CONFIG_ROOT" ]] && UMRS_FRONT_CONFIG_ROOT="$ENV_UMRS_FRONT_CONFIG_ROOT"
-[[ -n "$ENV_UMRS_FRONT_CONFIG_ROOT" ]] && UMRS_FRONT_CONFIG_ROOT="$ENV_UMRS_FRONT_CONFIG_ROOT"
-[[ -n "$ENV_UMRS_FRONT_CONFIG_ROOT" ]] && UMRS_FRONT_CONFIG_ROOT="$ENV_UMRS_FRONT_CONFIG_ROOT"
-[[ -n "$ENV_UMRS_FRONT_CONFIG_ROOT" ]] && UMRS_FRONT_CONFIG_ROOT="$ENV_UMRS_FRONT_CONFIG_ROOT"
+[[ -n "$ENV_UMRS_FRONT_CLUSTERS" ]] && UMRS_FRONT_CLUSTERS="$ENV_UMRS_FRONT_CLUSTERS"
 
-# The Compose file may live in r4-ops; relative paths still belong here.
-COMPOSE_FILE="${UMRS_FRONT_COMPOSE_FILE:-${SCRIPT_DIR}/docker-compose.yaml}"
+# ─── External roster and per-cluster validation ──────────────────────────────
+# For cluster "alpha-beta", the environment prefix is ALPHA_BETA. Every declared
+# cluster needs UMRS_<PREFIX>_{PORT,ZMQ_PORT,DATA_PORT_RANGE} and
+# POSTGRES_DB_<PREFIX>. Site files default to the explicit config-root layout
+# <root>/<cluster>-front/site.yaml; UMRS_<PREFIX>_SITE_CONFIG overrides that
+# path. Reverse tunnels are disabled unless <PREFIX>_S3_TUNNEL_ENABLED=true,
+# in which case <PREFIX>_SSH_TARGET and <PREFIX>_S3_REVERSE_SPEC are required.
+FRONT_CLUSTERS=()
+SERVER_SERVICES=()
+CLUSTER_DB_ENV_ARGS=(-e UMRS_FRONT_CLUSTERS)
+declare -A CLUSTER_PREFIX CLUSTER_HTTP_PORT CLUSTER_ZMQ_PORT CLUSTER_DB
+declare -A CLUSTER_SITE_CONFIG CLUSTER_VENUE CLUSTER_SSH_TARGET
+declare -A CLUSTER_REVERSE_SPEC CLUSTER_TUNNEL_ENABLED USED_PORTS
+
+_config_error() {
+    echo "ERROR: $*" >&2
+    exit 2
+}
+
+_cluster_prefix() {
+    local upper="${1^^}"
+    printf '%s' "${upper//-/_}"
+}
+
+_register_port() {
+    local cluster="$1" kind="$2" variable="$3" value="$4" previous normalized
+    [[ "$value" =~ ^[0-9]+$ ]] || _config_error "$variable must be a numeric TCP port"
+    ((10#$value >= 1 && 10#$value <= 65535)) || \
+        _config_error "$variable must be between 1 and 65535"
+    normalized=$((10#$value))
+    previous="${USED_PORTS[$normalized]:-}"
+    [[ -z "$previous" ]] || \
+        _config_error "$variable=$value duplicates $previous for cluster $cluster"
+    USED_PORTS[$normalized]="$kind ($variable)"
+}
+
+_validate_data_range() {
+    local variable="$1" range="$2" first last port previous
+    [[ "$range" =~ ^([0-9]+)-([0-9]+)$ ]] || \
+        _config_error "$variable must use FIRST-LAST numeric port-range syntax"
+    first=$((10#${BASH_REMATCH[1]}))
+    last=$((10#${BASH_REMATCH[2]}))
+    ((first >= 1 && last <= 65535 && first <= last)) || \
+        _config_error "$variable is outside 1-65535 or has reversed bounds"
+    for ((port = first; port <= last; port++)); do
+        previous="${USED_PORTS[$port]:-}"
+        [[ -z "$previous" ]] || \
+            _config_error "$variable includes $port, which duplicates $previous"
+        USED_PORTS[$port]="data port ($variable)"
+    done
+}
+
+_load_tunnel_config() {
+    local cluster="$1" prefix="$2" enabled_var legacy_enabled reverse_var
+    local legacy_reverse target_var enabled reverse
+    enabled_var="${prefix}_S3_TUNNEL_ENABLED"
+    legacy_enabled="${prefix}_MINIO_TUNNEL_ENABLED"
+    reverse_var="${prefix}_S3_REVERSE_SPEC"
+    legacy_reverse="${prefix}_MINIO_REVERSE_SPEC"
+    target_var="${prefix}_SSH_TARGET"
+    enabled="${!legacy_enabled:-false}"
+    [[ -z "${!enabled_var:-}" ]] || enabled="${!enabled_var}"
+    [[ "$enabled" == "true" || "$enabled" == "false" ]] || \
+        _config_error "$enabled_var must be explicitly true or false"
+    reverse="${!legacy_reverse:-}"
+    [[ -z "${!reverse_var:-}" ]] || reverse="${!reverse_var}"
+    CLUSTER_SSH_TARGET[$cluster]="${!target_var:-}"
+    CLUSTER_REVERSE_SPEC[$cluster]="$reverse"
+    CLUSTER_TUNNEL_ENABLED[$cluster]="$enabled"
+    if [[ "$enabled" == "true" ]]; then
+        [[ -n "${CLUSTER_SSH_TARGET[$cluster]}" ]] || \
+            _config_error "set ${prefix}_SSH_TARGET when $enabled_var=true"
+        [[ -n "$reverse" ]] || _config_error "set $reverse_var when $enabled_var=true"
+    fi
+}
+
+_load_cluster_values() {
+    local cluster="$1" prefix="$2" http_var zmq_var range_var db_var site_var venue_var
+    http_var="UMRS_${prefix}_PORT"
+    zmq_var="UMRS_${prefix}_ZMQ_PORT"
+    range_var="UMRS_${prefix}_DATA_PORT_RANGE"
+    db_var="POSTGRES_DB_${prefix}"
+    site_var="UMRS_${prefix}_SITE_CONFIG"
+    venue_var="UMRS_${prefix}_VENUE"
+    [[ -n "${!http_var:-}" ]] || _config_error "set $http_var for cluster $cluster"
+    [[ -n "${!zmq_var:-}" ]] || _config_error "set $zmq_var for cluster $cluster"
+    [[ -n "${!range_var:-}" ]] || _config_error "set $range_var for cluster $cluster"
+    [[ -n "${!db_var:-}" ]] || _config_error "set $db_var for cluster $cluster"
+    [[ "${!db_var}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || \
+        _config_error "$db_var must be a simple PostgreSQL identifier"
+    _register_port "$cluster" "HTTP" "$http_var" "${!http_var}"
+    _register_port "$cluster" "ZMQ" "$zmq_var" "${!zmq_var}"
+    _validate_data_range "$range_var" "${!range_var}"
+    CLUSTER_HTTP_PORT[$cluster]="${!http_var}"
+    CLUSTER_ZMQ_PORT[$cluster]="${!zmq_var}"
+    CLUSTER_DB[$cluster]="${!db_var}"
+    CLUSTER_SITE_CONFIG[$cluster]="${!site_var:-${UMRS_FRONT_CONFIG_ROOT}/${cluster}-front/site.yaml}"
+    [[ -f "${CLUSTER_SITE_CONFIG[$cluster]}" ]] || \
+        _config_error "site config for $cluster not found; set $site_var explicitly"
+    CLUSTER_VENUE[$cluster]="${!venue_var:-${cluster}-front}"
+    CLUSTER_DB_ENV_ARGS+=(-e "$db_var")
+    _load_tunnel_config "$cluster" "$prefix"
+}
+
+_load_front_inventory() {
+    local cluster prefix
+    [[ -n "${UMRS_FRONT_CLUSTERS:-}" ]] || \
+        _config_error "set UMRS_FRONT_CLUSTERS to a comma-separated external cluster list"
+    [[ -n "${UMRS_FRONT_CONFIG_ROOT:-}" ]] || \
+        _config_error "set UMRS_FRONT_CONFIG_ROOT to the external site-config root"
+    IFS=',' read -r -a FRONT_CLUSTERS <<<"$UMRS_FRONT_CLUSTERS"
+    ((${#FRONT_CLUSTERS[@]} > 0)) || _config_error "UMRS_FRONT_CLUSTERS is empty"
+    for cluster in "${FRONT_CLUSTERS[@]}"; do
+        [[ "$cluster" =~ ^[a-z][a-z0-9-]*$ ]] || \
+            _config_error "invalid cluster service label '$cluster'"
+        [[ -z "${CLUSTER_PREFIX[$cluster]+set}" ]] || \
+            _config_error "duplicate cluster '$cluster' in UMRS_FRONT_CLUSTERS"
+        prefix="$(_cluster_prefix "$cluster")"
+        CLUSTER_PREFIX[$cluster]="$prefix"
+        SERVER_SERVICES+=("umrs-server-${cluster}")
+        _load_cluster_values "$cluster" "$prefix"
+    done
+}
+
+RAG_ENABLED=false
+case "${UMRS_RAG_ENABLE:-true}" in
+    true|1) RAG_ENABLED=true ;;
+    false|0) ;;
+    *) _config_error "UMRS_RAG_ENABLE must be true/1 or false/0" ;;
+esac
+
+_configure_rag_registry() {
+    local cluster
+    [[ "$RAG_ENABLED" == "true" ]] || return 0
+    [[ -n "${UMRS_RAG_REGISTRY_VENUE:-}" ]] || \
+        _config_error "set UMRS_RAG_REGISTRY_VENUE explicitly when RAG is enabled"
+    RAG_CONFIG_CLUSTER="${UMRS_RAG_CONFIG_CLUSTER:-}"
+    if [[ -n "$RAG_CONFIG_CLUSTER" ]]; then
+        [[ -n "${CLUSTER_PREFIX[$RAG_CONFIG_CLUSTER]+set}" ]] || \
+            _config_error "UMRS_RAG_CONFIG_CLUSTER must name a declared cluster"
+        return 0
+    fi
+    for cluster in "${FRONT_CLUSTERS[@]}"; do
+        if [[ "${CLUSTER_VENUE[$cluster]}" == "$UMRS_RAG_REGISTRY_VENUE" ]]; then
+            [[ -z "$RAG_CONFIG_CLUSTER" ]] || \
+                _config_error "UMRS_RAG_REGISTRY_VENUE matches multiple clusters"
+            RAG_CONFIG_CLUSTER="$cluster"
+        fi
+    done
+    [[ -n "$RAG_CONFIG_CLUSTER" ]] || \
+        _config_error "set UMRS_RAG_CONFIG_CLUSTER for the registry venue's config and database"
+}
+
+_load_front_inventory
+_configure_rag_registry
+
+# Compose and all per-cluster values are operator-owned. No deleted in-repo
+# site directory is consulted as a fallback.
+COMPOSE_FILE="${UMRS_FRONT_COMPOSE_FILE:?set UMRS_FRONT_COMPOSE_FILE in external .env}"
 COMPOSE_ARGS=(--project-directory "$SCRIPT_DIR" -f "$COMPOSE_FILE")
 
 # ─── Object store settings (ADR-055: SeaweedFS; MINIO_* names accepted as legacy) ──
@@ -191,14 +340,6 @@ fi
 
 mkdir -p "$LOG_DIR"
 
-UMRS_RCCS_ZMQ_PORT="${UMRS_RCCS_ZMQ_PORT:-50090}"
-UMRS_RCCS_DATA_PORT_RANGE="${UMRS_RCCS_DATA_PORT_RANGE:-50091-50098}"
-UMRS_AI4S_ZMQ_PORT="${UMRS_AI4S_ZMQ_PORT:-50100}"
-UMRS_AI4S_DATA_PORT_RANGE="${UMRS_AI4S_DATA_PORT_RANGE:-50101-50108}"
-UMRS_BDRT_ZMQ_PORT="${UMRS_BDRT_ZMQ_PORT:-50110}"
-UMRS_BDRT_DATA_PORT_RANGE="${UMRS_BDRT_DATA_PORT_RANGE:-50111-50118}"
-UMRS_OCTOPUS_ZMQ_PORT="${UMRS_OCTOPUS_ZMQ_PORT:-50120}"
-UMRS_OCTOPUS_DATA_PORT_RANGE="${UMRS_OCTOPUS_DATA_PORT_RANGE:-50121-50128}"
 UMRS_ZMQ_AUTH_TYPE="${UMRS_ZMQ_AUTH_TYPE:-none}"
 
 # ─── Start infrastructure containers ─────────────────────────────────────────
@@ -275,7 +416,7 @@ if [[ "$START_MODE" != "--server" ]]; then
     # proved racy against the dependents' own stop (2026-09-14 cutover, ADR-055).
     # So: remove dependents first, explicitly, in reverse dependency order.
     # All of them are recreated by the `compose up` calls later in this script.
-    for _ctr in umrs-mcp-apps umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus umrs-server; do
+    for _ctr in umrs-mcp-apps "${SERVER_SERVICES[@]}" umrs-server; do
         if podman inspect "$_ctr" >/dev/null 2>&1; then
             echo "  Removing dependent container $_ctr (recreated later)..."
             podman stop -t 10 "$_ctr" 2>/dev/null || true
@@ -323,7 +464,7 @@ if [[ "$START_MODE" != "--server" ]]; then
         [[ "$i" -eq 30 ]] && echo " WARNING: postgres not ready after 30s"
     done
 
-    # Create AI4S database if it doesn't exist (container-first)
+    # Create each declared cluster database if it doesn't exist (container-first)
     _pg_cmd() { podman exec umrs-postgres psql -U "${POSTGRES_USER:-umrs}" "$@" 2>/dev/null || \
                 PGPASSWORD="${POSTGRES_PASSWORD}" psql -h 127.0.0.1 -p "${POSTGRES_PORT:-5432}" -U "${POSTGRES_USER:-umrs}" "$@" 2>/dev/null; }
     # Create a front database only when the existence check itself succeeded
@@ -348,13 +489,13 @@ if [[ "$START_MODE" != "--server" ]]; then
         [[ "$found" == "1" ]] && return 0
         _pg_cmd -d postgres -c "CREATE DATABASE ${db};" || true
     }
-    _ensure_front_db "${POSTGRES_DB_AI4S:-umrs_ai4s}"
-    _ensure_front_db "${POSTGRES_DB_BDRT:-front_bdrt}"
-    _ensure_front_db "${POSTGRES_DB_OCTOPUS:-front_octopus}"
+    for _cluster in "${FRONT_CLUSTERS[@]}"; do
+        _ensure_front_db "${CLUSTER_DB[$_cluster]}"
+    done
 
-    # Ensure pgvector extension in all databases
-    for db in "${POSTGRES_DB_RCCS:-front_rccs}" "${POSTGRES_DB_AI4S:-front_ai4s}" "${POSTGRES_DB_BDRT:-front_bdrt}" "${POSTGRES_DB_OCTOPUS:-front_octopus}"; do
-        _pg_cmd -d "$db" -c "CREATE EXTENSION IF NOT EXISTS vector;" || true
+    # Ensure pgvector extension in all declared cluster databases.
+    for _cluster in "${FRONT_CLUSTERS[@]}"; do
+        _pg_cmd -d "${CLUSTER_DB[$_cluster]}" -c "CREATE EXTENSION IF NOT EXISTS vector;" || true
     done
 
     # Wait for the S3 API (SeaweedFS answers /status). Everything after this
@@ -392,7 +533,7 @@ echo "Ensuring UMRS server image is available..."
 if [[ "${UMRS_IMAGE_REBUILD:-false}" == "true" ]] || \
    ! podman image exists "$UMRS_IMAGE" 2>/dev/null; then
     echo "  Building UMRS server image..."
-    podman compose "${COMPOSE_ARGS[@]}" build umrs-server-rccs
+    podman compose "${COMPOSE_ARGS[@]}" build "${SERVER_SERVICES[0]}"
 fi
 
 # Helper: run a one-shot Python snippet inside the UMRS server image.
@@ -406,7 +547,7 @@ _run_util() {
         -e S3_REGION -e S3_BUCKET -e S3_USE_SSL -e S3_BACKEND -e S3_IAM_ENDPOINT_URL \
         -e S3_ROOT_USER -e S3_ROOT_PASSWORD \
         -e S3_PORT -e POSTGRES_USER -e POSTGRES_PASSWORD \
-        -e POSTGRES_PORT -e POSTGRES_DB_RCCS -e POSTGRES_DB_AI4S -e POSTGRES_DB_BDRT -e POSTGRES_DB_OCTOPUS \
+        -e POSTGRES_PORT "${CLUSTER_DB_ENV_ARGS[@]}" \
         "$UMRS_IMAGE" python -c "$1"
 }
 
@@ -503,8 +644,8 @@ mkdir -p "$HOME/.config/umrs"
 cp -f "$S3CFG" "$HOME/.config/umrs/s3cfg"
 
 # ─── Create per-cluster conf_umrs.json and user_files dirs ───────────────────
-# Each cluster has its own conf_umrs_<cluster>.json and user_files_<cluster>/
-# so RCCS and AI4S users can be managed independently.
+# Each declared cluster has its own conf_umrs_<cluster>.json and
+# user_files_<cluster>/ so users can be managed independently.
 
 _init_cluster_conf() {
     local cluster="$1"
@@ -576,13 +717,13 @@ CONFJSON
     mkdir -p "$ufiles_dir"  # ensure dir exists even if conf already present
 }
 
-_init_cluster_conf rccs
-_init_cluster_conf ai4s
-_init_cluster_conf bdrt
-_init_cluster_conf octopus
+for _cluster in "${FRONT_CLUSTERS[@]}"; do
+    _init_cluster_conf "$_cluster"
+done
 
 _run_util "
 import json
+import os
 from pathlib import Path
 
 script_dir = Path('/work')
@@ -677,17 +818,18 @@ def _migrate_conf(cluster):
     if changed or conf.get('users') != existing_users:
         conf_path.write_text(json.dumps(conf, indent=2) + '\n')
 
-for cluster in ['rccs', 'ai4s', 'bdrt', 'octopus']:
+for cluster in os.environ['UMRS_FRONT_CLUSTERS'].split(','):
     _migrate_conf(cluster)
 "
 
 # ─── Stop existing UMRS server containers (or legacy native processes) ────────
 # Stop compose-managed UMRS containers (idempotent if not running)
 echo "Stopping existing UMRS server containers..."
-podman compose "${COMPOSE_ARGS[@]}" stop umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus 2>/dev/null || true
+podman compose "${COMPOSE_ARGS[@]}" stop "${SERVER_SERVICES[@]}" 2>/dev/null || true
 
-# Also clean up any legacy native PID-managed servers from before containerization
-for pidfile in "${SCRIPT_DIR}"/server-*.pid; do
+# Also clean up legacy native PID-managed servers for declared clusters only.
+for _cluster in "${FRONT_CLUSTERS[@]}"; do
+    pidfile="${SCRIPT_DIR}/server-${_cluster}.pid"
     [[ -f "$pidfile" ]] || continue
     pid=$(cat "$pidfile")
     if kill -0 "$pid" 2>/dev/null; then
@@ -729,6 +871,10 @@ _launch_tunnel() {
     local pidfile="$4"
     local logfile="$5"
 
+    [[ -n "$ssh_target" ]] || {
+        echo "ERROR: ${label} SSH target is required when its tunnel is enabled" >&2
+        exit 2
+    }
     echo "Starting ${label} S3 reverse tunnel: ${ssh_target} ${reverse_spec}"
     ssh -nNT \
         -R "$reverse_spec" \
@@ -779,84 +925,41 @@ _verify_tunnel() {
     echo "  ${label} S3 reverse tunnel healthy."
 }
 
-RCCS_SSH_TARGET="${RCCS_SSH_TARGET:-masaru.nagaso@rccs-cloud}"
-AI4S_SSH_TARGET="${AI4S_SSH_TARGET:-ea0022@AI4S}"
-BDRT_SSH_TARGET="${BDRT_SSH_TARGET:-mnagaso@nimbus-0}"
-OCTOPUS_SSH_TARGET="${OCTOPUS_SSH_TARGET:-mnagaso@octopus}"
-RCCS_S3_REVERSE_SPEC="${RCCS_S3_REVERSE_SPEC:-${RCCS_MINIO_REVERSE_SPEC:-127.0.0.1:9000:127.0.0.1:${S3_PORT}}}"
-AI4S_S3_REVERSE_SPEC="${AI4S_S3_REVERSE_SPEC:-${AI4S_MINIO_REVERSE_SPEC:-127.0.0.1:9000:127.0.0.1:${S3_PORT}}}"
-BDRT_S3_REVERSE_SPEC="${BDRT_S3_REVERSE_SPEC:-${BDRT_MINIO_REVERSE_SPEC:-127.0.0.1:9000:127.0.0.1:${S3_PORT}}}"
-OCTOPUS_S3_REVERSE_SPEC="${OCTOPUS_S3_REVERSE_SPEC:-${OCTOPUS_MINIO_REVERSE_SPEC:-127.0.0.1:9000:127.0.0.1:${S3_PORT}}}"
-
-# Per-cluster tunnel toggles. When a cluster's login node is unreachable
-# (e.g. AI4S offline / "No route to host"), set the corresponding flag to
-# false (via .env or the Ansible role) so the dual-cluster deploy is not
-# aborted by one missing tunnel.
-RCCS_S3_TUNNEL_ENABLED="${RCCS_S3_TUNNEL_ENABLED:-${RCCS_MINIO_TUNNEL_ENABLED:-true}}"
-AI4S_S3_TUNNEL_ENABLED="${AI4S_S3_TUNNEL_ENABLED:-${AI4S_MINIO_TUNNEL_ENABLED:-true}}"
-BDRT_S3_TUNNEL_ENABLED="${BDRT_S3_TUNNEL_ENABLED:-${BDRT_MINIO_TUNNEL_ENABLED:-true}}"
-OCTOPUS_S3_TUNNEL_ENABLED="${OCTOPUS_S3_TUNNEL_ENABLED:-${OCTOPUS_MINIO_TUNNEL_ENABLED:-true}}"
 # When strict, a tunnel that fails to establish aborts start.sh. Default is
 # non-strict: log a warning and continue (compute jobs on that cluster cannot
 # reach the S3 API until the tunnel is restored).
-S3_TUNNEL_STRICT="${S3_TUNNEL_STRICT:-${S3_TUNNEL_STRICT:-false}}"
+S3_TUNNEL_STRICT="${S3_TUNNEL_STRICT:-false}"
 
-# Stop existing tunnels
-# Pre-ADR-055 pid files (<cluster>-minio-reverse-tunnel.pid): stop those tunnels too.
-for _legacy in rccs ai4s bdrt octopus; do
-    _stop_existing_tunnel "${SCRIPT_DIR}/${_legacy}-minio-reverse-tunnel.pid" "${_legacy^^} (legacy pid)"
+# Stop only tunnels belonging to the declared roster, including legacy pid files.
+for _cluster in "${FRONT_CLUSTERS[@]}"; do
+    _label="${CLUSTER_PREFIX[$_cluster]}"
+    _stop_existing_tunnel "${SCRIPT_DIR}/${_cluster}-minio-reverse-tunnel.pid" "${_label} (legacy pid)"
+    _stop_existing_tunnel "${SCRIPT_DIR}/${_cluster}-s3-reverse-tunnel.pid" "$_label"
 done
-_stop_existing_tunnel "${SCRIPT_DIR}/rccs-s3-reverse-tunnel.pid" "RCCS"
-_stop_existing_tunnel "${SCRIPT_DIR}/ai4s-s3-reverse-tunnel.pid" "AI4S"
-_stop_existing_tunnel "${SCRIPT_DIR}/bdrt-s3-reverse-tunnel.pid" "BDRT"
-_stop_existing_tunnel "${SCRIPT_DIR}/octopus-s3-reverse-tunnel.pid" "OCTOPUS"
 
-# Launch enabled tunnels in parallel
-if [[ "$RCCS_S3_TUNNEL_ENABLED" == "true" ]]; then
-    _launch_tunnel "RCCS" "$RCCS_SSH_TARGET" "$RCCS_S3_REVERSE_SPEC" \
-        "${SCRIPT_DIR}/rccs-s3-reverse-tunnel.pid" "${LOG_DIR}/rccs-s3-reverse-tunnel.log"
-else
-    echo "Skipping RCCS S3 reverse tunnel (RCCS_S3_TUNNEL_ENABLED=false)."
-fi
-if [[ "$AI4S_S3_TUNNEL_ENABLED" == "true" ]]; then
-    _launch_tunnel "AI4S" "$AI4S_SSH_TARGET" "$AI4S_S3_REVERSE_SPEC" \
-        "${SCRIPT_DIR}/ai4s-s3-reverse-tunnel.pid" "${LOG_DIR}/ai4s-s3-reverse-tunnel.log"
-else
-    echo "Skipping AI4S S3 reverse tunnel (AI4S_S3_TUNNEL_ENABLED=false)."
-fi
-if [[ "$BDRT_S3_TUNNEL_ENABLED" == "true" ]]; then
-    _launch_tunnel "BDRT" "$BDRT_SSH_TARGET" "$BDRT_S3_REVERSE_SPEC" \
-        "${SCRIPT_DIR}/bdrt-s3-reverse-tunnel.pid" "${LOG_DIR}/bdrt-s3-reverse-tunnel.log"
-else
-    echo "Skipping BDRT S3 reverse tunnel (BDRT_S3_TUNNEL_ENABLED=false)."
-fi
-if [[ "$OCTOPUS_S3_TUNNEL_ENABLED" == "true" ]]; then
-    _launch_tunnel "OCTOPUS" "$OCTOPUS_SSH_TARGET" "$OCTOPUS_S3_REVERSE_SPEC" \
-        "${SCRIPT_DIR}/octopus-s3-reverse-tunnel.pid" "${LOG_DIR}/octopus-s3-reverse-tunnel.log"
-else
-    echo "Skipping OCTOPUS S3 reverse tunnel (OCTOPUS_S3_TUNNEL_ENABLED=false)."
-fi
+# Launch explicitly enabled tunnels in parallel.
+for _cluster in "${FRONT_CLUSTERS[@]}"; do
+    _label="${CLUSTER_PREFIX[$_cluster]}"
+    if [[ "${CLUSTER_TUNNEL_ENABLED[$_cluster]}" == "true" ]]; then
+        _launch_tunnel "$_label" "${CLUSTER_SSH_TARGET[$_cluster]}" \
+            "${CLUSTER_REVERSE_SPEC[$_cluster]}" \
+            "${SCRIPT_DIR}/${_cluster}-s3-reverse-tunnel.pid" \
+            "${LOG_DIR}/${_cluster}-s3-reverse-tunnel.log"
+    else
+        echo "Skipping ${_label} S3 reverse tunnel (${_label}_S3_TUNNEL_ENABLED=false)."
+    fi
+done
 
-# Wait once for both SSH processes to establish
 sleep 3
 
-# Verify enabled tunnels (non-fatal unless S3_TUNNEL_STRICT=true)
-if [[ "$RCCS_S3_TUNNEL_ENABLED" == "true" ]]; then
-    _verify_tunnel "RCCS" "$RCCS_SSH_TARGET" \
-        "${SCRIPT_DIR}/rccs-s3-reverse-tunnel.pid" "${LOG_DIR}/rccs-s3-reverse-tunnel.log"
-fi
-if [[ "$AI4S_S3_TUNNEL_ENABLED" == "true" ]]; then
-    _verify_tunnel "AI4S" "$AI4S_SSH_TARGET" \
-        "${SCRIPT_DIR}/ai4s-s3-reverse-tunnel.pid" "${LOG_DIR}/ai4s-s3-reverse-tunnel.log"
-fi
-if [[ "$BDRT_S3_TUNNEL_ENABLED" == "true" ]]; then
-    _verify_tunnel "BDRT" "$BDRT_SSH_TARGET" \
-        "${SCRIPT_DIR}/bdrt-s3-reverse-tunnel.pid" "${LOG_DIR}/bdrt-s3-reverse-tunnel.log"
-fi
-if [[ "$OCTOPUS_S3_TUNNEL_ENABLED" == "true" ]]; then
-    _verify_tunnel "OCTOPUS" "$OCTOPUS_SSH_TARGET" \
-        "${SCRIPT_DIR}/octopus-s3-reverse-tunnel.pid" "${LOG_DIR}/octopus-s3-reverse-tunnel.log"
-fi
+# Verify enabled tunnels (non-fatal unless S3_TUNNEL_STRICT=true).
+for _cluster in "${FRONT_CLUSTERS[@]}"; do
+    if [[ "${CLUSTER_TUNNEL_ENABLED[$_cluster]}" == "true" ]]; then
+        _verify_tunnel "${CLUSTER_PREFIX[$_cluster]}" "${CLUSTER_SSH_TARGET[$_cluster]}" \
+            "${SCRIPT_DIR}/${_cluster}-s3-reverse-tunnel.pid" \
+            "${LOG_DIR}/${_cluster}-s3-reverse-tunnel.log"
+    fi
+done
 
 _stop_port_listener() {
     local port="$1"
@@ -875,34 +978,25 @@ _stop_port_listener() {
     done
 }
 
-_stop_port_listener "${UMRS_RCCS_PORT:-8000}" "RCCS HTTP"
-_stop_port_listener "${UMRS_RCCS_ZMQ_PORT}" "RCCS ZMQ"
-[[ "${UMRS_RCCS_ZMQ_PORT}" == "5555" ]] || _stop_port_listener "5555" "legacy RCCS ZMQ"
-_stop_port_listener "${UMRS_AI4S_PORT:-8002}" "AI4S HTTP"
-_stop_port_listener "${UMRS_AI4S_ZMQ_PORT}" "AI4S ZMQ"
-[[ "${UMRS_AI4S_ZMQ_PORT}" == "5557" ]] || _stop_port_listener "5557" "legacy AI4S ZMQ"
-_stop_port_listener "${UMRS_BDRT_PORT:-8004}" "BDRT HTTP"
-_stop_port_listener "${UMRS_BDRT_ZMQ_PORT}" "BDRT ZMQ"
-_stop_port_listener "${UMRS_OCTOPUS_PORT:-8006}" "OCTOPUS HTTP"
-_stop_port_listener "${UMRS_OCTOPUS_ZMQ_PORT}" "OCTOPUS ZMQ"
+_stop_cluster_listeners() {
+    local cluster label
+    for cluster in "${FRONT_CLUSTERS[@]}"; do
+        label="${CLUSTER_PREFIX[$cluster]}"
+        _stop_port_listener "${CLUSTER_HTTP_PORT[$cluster]}" "${label} HTTP"
+        _stop_port_listener "${CLUSTER_ZMQ_PORT[$cluster]}" "${label} ZMQ"
+    done
+}
+
+_stop_cluster_listeners
 sleep 2
-_stop_port_listener "${UMRS_RCCS_PORT:-8000}" "RCCS HTTP"
-_stop_port_listener "${UMRS_RCCS_ZMQ_PORT}" "RCCS ZMQ"
-[[ "${UMRS_RCCS_ZMQ_PORT}" == "5555" ]] || _stop_port_listener "5555" "legacy RCCS ZMQ"
-_stop_port_listener "${UMRS_AI4S_PORT:-8002}" "AI4S HTTP"
-_stop_port_listener "${UMRS_AI4S_ZMQ_PORT}" "AI4S ZMQ"
-[[ "${UMRS_AI4S_ZMQ_PORT}" == "5557" ]] || _stop_port_listener "5557" "legacy AI4S ZMQ"
-_stop_port_listener "${UMRS_BDRT_PORT:-8004}" "BDRT HTTP"
-_stop_port_listener "${UMRS_BDRT_ZMQ_PORT}" "BDRT ZMQ"
-_stop_port_listener "${UMRS_OCTOPUS_PORT:-8006}" "OCTOPUS HTTP"
-_stop_port_listener "${UMRS_OCTOPUS_ZMQ_PORT}" "OCTOPUS ZMQ"
+_stop_cluster_listeners
 
 # ─── Build and start UMRS server containers ──────────────────────────────────
 # Force-remove existing UMRS server containers before recreate.
 #
 # `podman compose up -d` recreates these containers anyway (config/env may have
 # changed), but its built-in recreate intermittently fails with
-#   "the container name \"umrs-server-ai4s\" is already in use by <id>"
+#   "the container name \"umrs-server-<cluster>\" is already in use by <id>"
 # when a prior container is crash-looping under `restart: unless-stopped`
 # (e.g. a transient postgres "connection refused" at boot) or was created by a
 # compose run with a different project hash. In those cases the old container
@@ -912,7 +1006,7 @@ _stop_port_listener "${UMRS_OCTOPUS_ZMQ_PORT}" "OCTOPUS ZMQ"
 # Removing them unconditionally up front makes the subsequent `up -d`
 # deterministic. The names are owned exclusively by this compose stack, so a
 # force removal here is always safe.
-for _ctr in umrs-server umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus; do
+for _ctr in umrs-server "${SERVER_SERVICES[@]}"; do
     if podman inspect "$_ctr" >/dev/null 2>&1; then
         echo "  Removing existing container $_ctr (will be recreated)..."
         podman stop "$_ctr" 2>/dev/null || true
@@ -923,7 +1017,7 @@ for _ctr in umrs-server umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-
 done
 
 # ─── Knowledge ingest model service (ADR-116 amendment, 2026-11-13) ──────────
-# umrs-docmodels keeps Docling + GLiNER loaded for the four servers (compose
+# umrs-docmodels keeps Docling + GLiNER loaded for the declared servers (compose
 # service: loopback port only, internal network). Recreated on every start,
 # like the servers, so it runs the image they run and does not keep the
 # previous image alive (that blocks the converge's dangling-image prune). The
@@ -932,7 +1026,7 @@ done
 # only, else pypdf and no hints), with a note on the job.
 #
 # Token: UMRS_DOCMODELS_TOKEN (generated once into .env, like
-# S3_STS_SIGNING_KEY) is given to the service and the four servers. A client
+# S3_STS_SIGNING_KEY) is given to the service and every declared server. A client
 # makes the listener prove it before sending a document, so a process that
 # takes the loopback port while the service is down or being recreated gets
 # nothing, and the service answers no caller without it.
@@ -959,8 +1053,8 @@ if [[ "${UMRS_FRONT_ENABLE_DOCMODELS:-true}" == "true" ]]; then
         echo "  WARNING: umrs-docmodels did not start; the servers fall back (job notes)"
     fi
 else
-    for _front in RCCS AI4S BDRT OCTOPUS; do
-        _url_var="UMRS_${_front}_KNOWLEDGE_DOCMODELS_URL"
+    for _cluster in "${FRONT_CLUSTERS[@]}"; do
+        _url_var="UMRS_${CLUSTER_PREFIX[$_cluster]}_KNOWLEDGE_DOCMODELS_URL"
         [[ -n "${!_url_var:-}" ]] || export "${_url_var}=off"
     done
     echo "umrs-docmodels off (UMRS_FRONT_ENABLE_DOCMODELS=false): the servers run the models locally"
@@ -968,14 +1062,10 @@ fi
 
 echo ""
 echo "Starting UMRS server containers via podman compose..."
-echo "  RCCS site config: ${UMRS_FRONT_CONFIG_ROOT:-..}/rccs-front/site.yaml"
-echo "  AI4S site config: ${UMRS_FRONT_CONFIG_ROOT:-..}/ai4s-front/site.yaml"
-echo "  bdrt site config: ${UMRS_FRONT_CONFIG_ROOT:-..}/bdrt-front/site.yaml"
-echo "  octopus site config: ${UMRS_FRONT_CONFIG_ROOT:-..}/octopus-front/site.yaml"
-echo "  RCCS ZMQ port: ${UMRS_RCCS_ZMQ_PORT}, HTTP port: ${UMRS_RCCS_PORT:-8000}"
-echo "  AI4S ZMQ port: ${UMRS_AI4S_ZMQ_PORT}, HTTP port: ${UMRS_AI4S_PORT:-8002}"
-echo "  bdrt ZMQ port: ${UMRS_BDRT_ZMQ_PORT}, HTTP port: ${UMRS_BDRT_PORT:-8004}"
-echo "  octopus ZMQ port: ${UMRS_OCTOPUS_ZMQ_PORT}, HTTP port: ${UMRS_OCTOPUS_PORT:-8006}"
+for _cluster in "${FRONT_CLUSTERS[@]}"; do
+    echo "  ${_cluster} site config: ${CLUSTER_SITE_CONFIG[$_cluster]}"
+    echo "  ${_cluster} ZMQ port: ${CLUSTER_ZMQ_PORT[$_cluster]}, HTTP port: ${CLUSTER_HTTP_PORT[$_cluster]}"
+done
 echo "  Tunnel mode: ${UMRS_TUNNEL_MODE}"
 echo "  Server host: ${UMRS_SERVER_HOST}"
 echo "  Advertise host: ${UMRS_ADVERTISE_HOST:-<not set, will use SERVER_HOST>}"
@@ -989,8 +1079,7 @@ export VISION_S3_PRESIGN_ENDPOINT="${VISION_S3_PRESIGN_ENDPOINT:-http://minio-ho
 export UMRS_ADMIN_S3_CONFIGURATION_FILE="${UMRS_ADMIN_S3_CONFIGURATION_FILE:-/etc/umrs/s3cfg}"
 
 # Start UMRS server containers (image already built earlier)
-podman compose "${COMPOSE_ARGS[@]}" up -d \
-    umrs-server-rccs umrs-server-ai4s umrs-server-bdrt umrs-server-octopus
+podman compose "${COMPOSE_ARGS[@]}" up -d "${SERVER_SERVICES[@]}"
 
 # Start optional MCP Apps (when enabled)
 if [[ "${UMRS_FRONT_ENABLE_MCP:-false}" == "true" ]]; then
@@ -998,87 +1087,32 @@ if [[ "${UMRS_FRONT_ENABLE_MCP:-false}" == "true" ]]; then
     podman compose "${COMPOSE_ARGS[@]}" up -d mcp-apps
 fi
 
-# Wait for RCCS server readiness
-echo -n "  Waiting for RCCS HTTP bootstrap..."
-for i in $(seq 1 90); do
-    if curl -sf "http://127.0.0.1:${UMRS_RCCS_PORT:-8000}/health" >/dev/null 2>&1; then
-        echo " ready."
-        break
-    fi
-    if [[ "$(podman inspect -f '{{.State.Status}}' umrs-server-rccs 2>/dev/null)" == "exited" ]]; then
-        echo " failed (container exited)."
-        echo "ERROR: RCCS server container exited. Check logs:"
-        echo "  podman compose -f docker-compose.yaml logs umrs-server-rccs"
-        podman compose "${COMPOSE_ARGS[@]}" logs --tail=20 umrs-server-rccs 2>/dev/null || true
-        exit 1
-    fi
-    echo -n "."
-    sleep 1
-    [[ "$i" -eq 90 ]] && echo " WARNING: RCCS HTTP not ready after 90s"
-done
+_wait_for_server() {
+    local cluster="$1" service="umrs-server-$1" port i
+    port="${CLUSTER_HTTP_PORT[$cluster]}"
+    echo -n "  Waiting for ${cluster} HTTP bootstrap..."
+    for i in $(seq 1 90); do
+        if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+            echo " ready."
+            return 0
+        fi
+        if [[ "$(podman inspect -f '{{.State.Status}}' "$service" 2>/dev/null)" == "exited" ]]; then
+            echo " failed (container exited)."
+            echo "ERROR: $cluster server container exited. Check logs:"
+            podman compose "${COMPOSE_ARGS[@]}" logs --tail=20 "$service" 2>/dev/null || true
+            exit 1
+        fi
+        echo -n "."
+        sleep 1
+        [[ "$i" -eq 90 ]] && echo " WARNING: $cluster HTTP not ready after 90s"
+    done
+}
 
-# Wait for AI4S server readiness
-echo -n "  Waiting for AI4S HTTP bootstrap..."
-for i in $(seq 1 90); do
-    if curl -sf "http://127.0.0.1:${UMRS_AI4S_PORT:-8002}/health" >/dev/null 2>&1; then
-        echo " ready."
-        break
-    fi
-    if [[ "$(podman inspect -f '{{.State.Status}}' umrs-server-ai4s 2>/dev/null)" == "exited" ]]; then
-        echo " failed (container exited)."
-        echo "ERROR: AI4S server container exited. Check logs:"
-        echo "  podman compose -f docker-compose.yaml logs umrs-server-ai4s"
-        podman compose "${COMPOSE_ARGS[@]}" logs --tail=20 umrs-server-ai4s 2>/dev/null || true
-        exit 1
-    fi
-    echo -n "."
-    sleep 1
-    [[ "$i" -eq 90 ]] && echo " WARNING: AI4S HTTP not ready after 90s"
-done
-
-# Wait for bdrt server readiness
-echo -n "  Waiting for bdrt HTTP bootstrap..."
-for i in $(seq 1 90); do
-    if curl -sf "http://127.0.0.1:${UMRS_BDRT_PORT:-8004}/health" >/dev/null 2>&1; then
-        echo " ready."
-        break
-    fi
-    if [[ "$(podman inspect -f '{{.State.Status}}' umrs-server-bdrt 2>/dev/null)" == "exited" ]]; then
-        echo " failed (container exited)."
-        echo "ERROR: bdrt server container exited. Check logs:"
-        echo "  podman compose -f docker-compose.yaml logs umrs-server-bdrt"
-        podman compose "${COMPOSE_ARGS[@]}" logs --tail=20 umrs-server-bdrt 2>/dev/null || true
-        exit 1
-    fi
-    echo -n "."
-    sleep 1
-    [[ "$i" -eq 90 ]] && echo " WARNING: bdrt HTTP not ready after 90s"
-done
-
-# Wait for octopus server readiness
-echo -n "  Waiting for octopus HTTP bootstrap..."
-for i in $(seq 1 90); do
-    if curl -sf "http://127.0.0.1:${UMRS_OCTOPUS_PORT:-8006}/health" >/dev/null 2>&1; then
-        echo " ready."
-        break
-    fi
-    if [[ "$(podman inspect -f '{{.State.Status}}' umrs-server-octopus 2>/dev/null)" == "exited" ]]; then
-        echo " failed (container exited)."
-        echo "ERROR: octopus server container exited. Check logs:"
-        echo "  podman compose -f docker-compose.yaml logs umrs-server-octopus"
-        podman compose "${COMPOSE_ARGS[@]}" logs --tail=20 umrs-server-octopus 2>/dev/null || true
-        exit 1
-    fi
-    echo -n "."
-    sleep 1
-    [[ "$i" -eq 90 ]] && echo " WARNING: octopus HTTP not ready after 90s"
+for _cluster in "${FRONT_CLUSTERS[@]}"; do
+    _wait_for_server "$_cluster"
 done
 
 # ─── Start RAG Service (containerized) ───────────────────────────────────────
-RAG_ENABLED=false
-if [[ "${UMRS_RAG_ENABLE:-true}" == "true" || "${UMRS_RAG_ENABLE:-true}" == "1" ]]; then
-    RAG_ENABLED=true
-fi
 
 if [[ "$RAG_ENABLED" == "true" ]]; then
     echo ""
@@ -1101,17 +1135,17 @@ if [[ "$RAG_ENABLED" == "true" ]]; then
     # Endpoint registry (ADR-060 U-1 follow-up, 2026-10-03): RAG reads the
     # hub table in umrs_db that the servers own — READ-ONLY (no DDL, no
     # upsert: its mark_used upsert would rewrite venue and every column
-    # from its boot snapshot) and scoped to rccs-front, the venue whose
-    # config and user files this container mounts and the only rows it saw
-    # before U-1 (front_rccs). The front_rccs DSN stays as rollback fallback
-    # (unset UMRS_ENDPOINT_REGISTRY_SHARED) — frozen at the U-1 flip, so
-    # that rollback is lossy. UMRS_RAG_REGISTRY_VENUE overrides the venue;
-    # empty falls back to rccs-front. Never put UMRS_REGISTRY_READ_ONLY in
-    # .env: env_file feeds all four servers (a server drops it, logged).
+    # from its boot snapshot). UMRS_RAG_REGISTRY_VENUE must explicitly select
+    # the venue, and UMRS_RAG_CONFIG_CLUSTER selects (or is inferred from) the
+    # declared cluster whose config and database are mounted. The legacy DSN
+    # stays as rollback fallback (unset UMRS_ENDPOINT_REGISTRY_SHARED), frozen
+    # at the U-1 flip, so that rollback is lossy. Never put
+    # UMRS_REGISTRY_READ_ONLY in .env: env_file feeds every server (which drops
+    # the variable, logged).
     podman run -d --name umrs-rag \
         --network=host \
-        -v "${SCRIPT_DIR}/conf_umrs_rccs.json:/work/conf_umrs.json:ro,z" \
-        -v "${SCRIPT_DIR}/user_files_rccs:/work/user_files:ro,z" \
+        -v "${SCRIPT_DIR}/conf_umrs_${RAG_CONFIG_CLUSTER}.json:/work/conf_umrs.json:ro,z" \
+        -v "${SCRIPT_DIR}/user_files_${RAG_CONFIG_CLUSTER}:/work/user_files:ro,z" \
         -v umrs-front_umrs_config:/root/.config/umrs:z \
         -v "${SCRIPT_DIR}/s3cfg:/etc/umrs/s3cfg:ro,z" \
         -e UMRS_RAG_PORT="${UMRS_RAG_PORT:-8081}" \
@@ -1125,11 +1159,11 @@ if [[ "$RAG_ENABLED" == "true" ]]; then
         -e DB_PORT="${POSTGRES_PORT:-5432}" \
         -e DB_SUPERUSER="${POSTGRES_USER:-umrs}" \
         -e DB_SUPERUSER_PASSWORD="${POSTGRES_PASSWORD}" \
-        -e UMRS_REGISTRY_POSTGRES_DSN="postgres://${POSTGRES_USER:-umrs}:${POSTGRES_PASSWORD}@127.0.0.1:${POSTGRES_PORT:-5432}/${POSTGRES_DB_RCCS:-front_rccs}" \
+        -e UMRS_REGISTRY_POSTGRES_DSN="postgres://${POSTGRES_USER:-umrs}:${POSTGRES_PASSWORD}@127.0.0.1:${POSTGRES_PORT:-5432}/${CLUSTER_DB[$RAG_CONFIG_CLUSTER]}" \
         -e UMRS_JOBS_DB="${UMRS_JOBS_DB:-umrs_db}" \
         -e UMRS_ENDPOINT_REGISTRY_SHARED=1 \
         -e UMRS_REGISTRY_READ_ONLY=1 \
-        -e UMRS_REGISTRY_VENUE="${UMRS_RAG_REGISTRY_VENUE:-rccs-front}" \
+        -e UMRS_REGISTRY_VENUE="$UMRS_RAG_REGISTRY_VENUE" \
         -e PYTHONUNBUFFERED=1 \
         "$UMRS_IMAGE" python -m umrs.api.rag_service
 
@@ -1177,56 +1211,43 @@ echo -n "Verifying UMRS containers..."
 sleep 3
 FAIL=0
 
-RCCS_STATUS="$(podman inspect -f '{{.State.Status}}' umrs-server-rccs 2>/dev/null || echo 'missing')"
-if [[ "$RCCS_STATUS" != "running" ]]; then
-    echo ""
-    echo "ERROR: RCCS server container not running (status: ${RCCS_STATUS})"
-    podman compose "${COMPOSE_ARGS[@]}" logs --tail=20 umrs-server-rccs 2>/dev/null || true
-    FAIL=1
-fi
-
-AI4S_STATUS="$(podman inspect -f '{{.State.Status}}' umrs-server-ai4s 2>/dev/null || echo 'missing')"
-if [[ "$AI4S_STATUS" != "running" ]]; then
-    echo ""
-    echo "ERROR: AI4S server container not running (status: ${AI4S_STATUS})"
-    podman compose "${COMPOSE_ARGS[@]}" logs --tail=20 umrs-server-ai4s 2>/dev/null || true
-    FAIL=1
-fi
-
-if [[ "$FAIL" -eq 0 ]]; then
-    echo " both running."
-fi
+for _cluster in "${FRONT_CLUSTERS[@]}"; do
+    _service="umrs-server-${_cluster}"
+    _status="$(podman inspect -f '{{.State.Status}}' "$_service" 2>/dev/null || echo 'missing')"
+    if [[ "$_status" != "running" ]]; then
+        echo ""
+        echo "ERROR: $_cluster server container not running (status: ${_status})"
+        podman compose "${COMPOSE_ARGS[@]}" logs --tail=20 "$_service" 2>/dev/null || true
+        FAIL=1
+    fi
+done
+[[ "$FAIL" -ne 0 ]] || echo " all declared servers running."
 
 echo ""
-echo "╔══════════════════════════════════════════════════════════════╗"
-echo "║  UMRS Dual-Cluster Stack (umrs-front) — containerized       ║"
-echo "╠══════════════════════════════════════════════════════════════╣"
-echo "║  Tunnel mode:  ${UMRS_TUNNEL_MODE}                                       ║"
-echo "║  Server host:  ${UMRS_SERVER_HOST}                                   ║"
-echo "║  Postgres:     127.0.0.1:${POSTGRES_PORT:-5432}  (container)             ║"
-echo "║  S3 (SeaweedFS): ${S3_BIND}:${S3_PORT}  (container umrs-seaweedfs)     ║"
-echo "║  S3 Presign:   ${S3_PRESIGN_ENDPOINT}          ║"
-echo "║                                                              ║"
-echo "║  RCCS Cloud:   (container: umrs-server-rccs)                 ║"
-echo "║    UMRS HTTP:  0.0.0.0:${UMRS_RCCS_PORT:-8000}                            ║"
-echo "║    Site:       rccs-front/site.yaml                          ║"
-echo "║    Target:     ${RCCS_SSH_TARGET} (SSH)                              ║"
-echo "║                                                              ║"
-echo "║  AI4S:         (container: umrs-server-ai4s)                 ║"
-echo "║    UMRS HTTP:  0.0.0.0:${UMRS_AI4S_PORT:-8002}                            ║"
-echo "║    Site:       ai4s-front/site.yaml                          ║"
-echo "║    Target:     ${AI4S_SSH_TARGET} (SSH)                      ║"
+echo "UMRS Multi-Cluster Stack (umrs-front) — containerized"
+echo "  Clusters:     ${FRONT_CLUSTERS[*]}"
+echo "  Tunnel mode:  ${UMRS_TUNNEL_MODE}"
+echo "  Server host:  ${UMRS_SERVER_HOST}"
+echo "  Postgres:     127.0.0.1:${POSTGRES_PORT:-5432} (container)"
+echo "  S3:           ${S3_BIND}:${S3_PORT} (container umrs-seaweedfs)"
+echo "  S3 Presign:   ${S3_PRESIGN_ENDPOINT}"
+for _cluster in "${FRONT_CLUSTERS[@]}"; do
+    echo "  ${_cluster}:"
+    echo "    Container:  umrs-server-${_cluster}"
+    echo "    UMRS HTTP:  ${UMRS_SERVER_HOST}:${CLUSTER_HTTP_PORT[$_cluster]}"
+    echo "    Site:       ${CLUSTER_SITE_CONFIG[$_cluster]}"
+    echo "    Target:     ${CLUSTER_SSH_TARGET[$_cluster]:-<tunnel disabled>} (SSH)"
+done
 if [[ "$RAG_ENABLED" == "true" ]]; then
-echo "║                                                              ║"
-echo "║  RAG Service:  127.0.0.1:${UMRS_RAG_PORT:-8081}  (container: umrs-rag)   ║"
+    echo "  RAG Service:  127.0.0.1:${UMRS_RAG_PORT:-8081} (container umrs-rag)"
 fi
-echo "╚══════════════════════════════════════════════════════════════╝"
 echo ""
 echo "Logs:"
-echo "  RCCS:  podman compose -f docker-compose.yaml logs -f umrs-server-rccs"
-echo "  AI4S:  podman compose -f docker-compose.yaml logs -f umrs-server-ai4s"
+for _cluster in "${FRONT_CLUSTERS[@]}"; do
+    echo "  ${_cluster}: podman compose -f '$COMPOSE_FILE' logs -f umrs-server-${_cluster}"
+done
 if [[ "$RAG_ENABLED" == "true" ]]; then
-echo "  RAG:   podman logs -f umrs-rag"
+    echo "  RAG: podman logs -f umrs-rag"
 fi
 echo ""
 echo "Stop:    ./stop.sh"

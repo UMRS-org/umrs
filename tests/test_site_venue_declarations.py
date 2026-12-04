@@ -8,27 +8,26 @@ cluster now submits the same compute shim.
 
 from __future__ import annotations
 
-import filecmp
 import re
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+from site_fixtures import DEPLOY
 from umrs.orchestrator.site_config import load_site_config
 
 UMRS_ROOT = Path(__file__).resolve().parents[1]
-DEPLOY = UMRS_ROOT / "deploy"
-PODMAN_CLUSTERS = ("rccs", "bdrt", "octopus")
+SHIM = UMRS_ROOT / "deploy" / "templates" / "serve-model.slurm"
 
 
 class TestRccsDeclaresTheVenue:
     def test_pool_and_archive_dir(self):
         cfg = load_site_config(str(DEPLOY / "rccs" / "site.yaml"))
-        assert cfg.network.private_subnet_pool == "172.16.0.0/16"
-        assert cfg.runtime.image_archive_dir.endswith("/umrs_models/images")
+        assert cfg.network.private_subnet_pool == "172.30.0.0/16"
+        assert cfg.runtime.image_archive_dir.endswith("/umrs-fixture/images")
         env = cfg.to_env()
-        assert env["PRIV_SUBNET_POOL"] == "172.16.0.0/16"
+        assert env["PRIV_SUBNET_POOL"] == "172.30.0.0/16"
         assert env["RIVAULT_IMAGE_ARCHIVE_DIR"] == cfg.runtime.image_archive_dir
         assert env["RIVAULT_CGROUP_MANAGER"] == "cgroupfs"
 
@@ -38,7 +37,7 @@ class TestRccsDeclaresTheVenue:
             for line in (DEPLOY / "rccs" / "site.yaml").read_text().splitlines()
             if "image_archive_dir:" in line
         )
-        assert "${USER}" in line and "masaru" not in line
+        assert "${USER}" in line
 
     def test_archive_dir_shares_the_vision_tarball_tree(self):
         cfg = load_site_config(str(DEPLOY / "rccs" / "site.yaml"))
@@ -72,13 +71,13 @@ class TestAllSitesStillLoad:
 
 
 class TestComputeShimConvergence:
-    def test_shims_are_identical_across_podman_clusters(self):
-        ref = DEPLOY / "rccs" / "serve-model.slurm"
-        for cluster in PODMAN_CLUSTERS[1:]:
-            assert filecmp.cmp(ref, DEPLOY / cluster / "serve-model.slurm", shallow=False), cluster
+    def test_one_generic_shim_replaces_per_cluster_copies(self):
+        assert SHIM.is_file()
+        text = SHIM.read_text(encoding="utf-8")
+        assert not {"rccs-front", "ai4s-front", "bdrt-front", "octopus-front"} & set(text.split())
 
     def test_shim_contract_header_paths_and_exec(self):
-        text = (DEPLOY / "rccs" / "serve-model.slurm").read_text()
+        text = SHIM.read_text()
         assert 'echo "Fully qualified name: $(hostname -f)"' in text  # launcher parses this
         assert "#SBATCH --signal=B:TERM@120" in text  # graceful teardown window
         assert "RIVAULT_WRAPPER_DIR" in text and "UMRS_SITE_CONFIG" in text
@@ -86,11 +85,11 @@ class TestComputeShimConvergence:
 
     def test_shim_code_has_nothing_site_specific_or_concurrency_hostile(self):
         # Comments may name the legacy parts as history; code may not carry them.
-        text = (DEPLOY / "rccs" / "serve-model.slurm").read_text()
+        text = SHIM.read_text()
         code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
         forbidden = (
-            "/lvs0/",
-            "masaru",
+            "rccs-front",
+            "ai4s-front",
             "storage.conf",
             "conflist",
             "pkill",
@@ -102,7 +101,7 @@ class TestComputeShimConvergence:
 
     def test_shim_syntax(self):
         r = subprocess.run(
-            ["bash", "-n", str(DEPLOY / "rccs" / "serve-model.slurm")],
+            ["bash", "-n", str(SHIM)],
             capture_output=True,
             text=True,
             check=False,
@@ -112,9 +111,9 @@ class TestComputeShimConvergence:
     @pytest.mark.skipif(shutil.which("shellcheck") is None, reason="shellcheck not installed")
     def test_shim_and_staging_scripts_shellcheck_clean(self):
         files = [
-            DEPLOY / "rccs" / "serve-model.slurm",
-            DEPLOY / "_common" / "stage_images.sh",
-            DEPLOY / "_common" / "cluster-context.sh",
+            SHIM,
+            UMRS_ROOT / "deploy" / "_common" / "stage_images.sh",
+            UMRS_ROOT / "deploy" / "_common" / "cluster-context.sh",
         ]
         r = subprocess.run(
             ["shellcheck", "-s", "bash", *map(str, files)],
@@ -124,11 +123,11 @@ class TestComputeShimConvergence:
         )
         assert r.returncode == 0, r.stdout
 
-    def test_stage_images_shims_exist_for_podman_clusters(self):
-        for cluster in PODMAN_CLUSTERS:
-            shim = DEPLOY / cluster / "stage_images.sh"
-            assert shim.exists(), cluster
-            assert "_common/stage_images.sh" in shim.read_text()
+    def test_stage_images_has_one_generic_implementation(self):
+        script = UMRS_ROOT / "deploy" / "_common" / "stage_images.sh"
+        assert script.is_file()
+        text = script.read_text(encoding="utf-8")
+        assert "--archive-dir" in text and "--print-path" in text
 
 
 class TestWrapperUsesTheVenueLibrary:

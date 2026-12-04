@@ -1,7 +1,6 @@
-"""deploy/rccs/nimble_merge.py reproduces PEFT's BF16 LoRA merge (ADR-076).
+"""The generic LoRA merge CLI reproduces PEFT's BF16 arithmetic (ADR-076).
 
-Driven through its CLI on a synthetic two-shard checkpoint (the script is a
-deploy tool, not a package module).
+The test checkpoint and adapter hash are synthetic; no release pin is built in.
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ import pytest
 torch = pytest.importorskip("torch")
 st = pytest.importorskip("safetensors.torch")
 
-SCRIPT = Path(__file__).resolve().parents[1] / "deploy" / "rccs" / "nimble_merge.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "lora_merge.py"
 W1 = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
 W2 = "model.language_model.layers.1.mlp.down_proj.weight"
 UNTOUCHED = "model.visual.blocks.0.attn.qkv.weight"
@@ -113,7 +112,15 @@ def test_rerun_verifies_instead_of_rewriting(merged_run):
 
 def test_pinned_adapter_hash_is_enforced(tmp_path):
     base, adapter, _, _ = _checkpoint(tmp_path)
-    result = _run(base, adapter, tmp_path / "m")  # default = the release pin
+    result = _run(base, adapter, tmp_path / "m", "0" * 64)
     assert result.returncode != 0
     assert "pinned" in result.stderr
+    assert not (tmp_path / "m").exists()
+
+
+def test_adapter_hash_is_an_explicit_required_input(tmp_path):
+    base, adapter, _, _ = _checkpoint(tmp_path)
+    result = _run(base, adapter, tmp_path / "m")
+    assert result.returncode != 0
+    assert "--adapter-sha256" in result.stderr and "required" in result.stderr
     assert not (tmp_path / "m").exists()

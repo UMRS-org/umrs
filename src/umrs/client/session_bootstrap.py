@@ -12,7 +12,7 @@ Usage::
 
     # Before creating MessageQueue:
     session = bootstrap_curve_session(
-        gateway_url="https://data0.ai.r-ccs.riken.jp/rccs",
+        gateway_url="https://gateway.example.test/rccs",
         jwt_token="eyJ...",
         ttl_seconds=3600,
     )
@@ -68,7 +68,7 @@ def bootstrap_curve_session(
     Parameters
     ----------
     gateway_url:
-        Base URL of the UMRS API (e.g. "https://data0.ai.r-ccs.riken.jp/rccs").
+        Base URL of the UMRS API (e.g. "https://gateway.example.test/rccs").
         The /umrs/zmq/* endpoints must be accessible at this base.
     jwt_token:
         Valid JWT bearer token for authentication.

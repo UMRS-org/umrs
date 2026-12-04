@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from site_fixtures import DEPLOY
 from umrs.orchestrator.site_config import load_site_config
 
 UMRS = Path(__file__).resolve().parents[1]
@@ -87,15 +88,15 @@ def test_the_overrides_win(env: dict[str, str], expected: str) -> None:
     assert _resolve(**env)[0] == expected
 
 
-@pytest.mark.parametrize("partition", ["spark", "edge-double"])
+@pytest.mark.parametrize("partition", ["parallel", "pair"])
 def test_bdrt_pins_the_digest_through_its_partition_profiles(partition: str) -> None:
-    cfg = load_site_config(str(UMRS / "deploy" / "bdrt" / "site.yaml"))
+    cfg = load_site_config(str(DEPLOY / "bdrt" / "site.yaml"))
     assert DIGEST_REF.match(cfg.partition_env(partition)["LITELLM_IMAGE"])
 
 
 def test_no_other_venue_pins_litellm() -> None:
     """A digest is an opt-in per venue, verified on that venue's GPU nodes."""
-    for site in sorted((UMRS / "deploy").glob("*/site.yaml")):
+    for site in sorted(DEPLOY.glob("*/site.yaml")):
         if site.parent.name in PINNED_VENUES:
             continue
         profiles = (yaml.safe_load(site.read_text()) or {}).get("partition_profiles") or {}
@@ -104,8 +105,8 @@ def test_no_other_venue_pins_litellm() -> None:
 
 
 def test_an_unpinned_partition_exports_no_litellm_image() -> None:
-    cfg = load_site_config(str(UMRS / "deploy" / "bdrt" / "site.yaml"))
-    assert "LITELLM_IMAGE" not in cfg.partition_env("a100")
+    cfg = load_site_config(str(DEPLOY / "bdrt" / "site.yaml"))
+    assert "LITELLM_IMAGE" not in cfg.partition_env("cpu")
 
 
 @pytest.mark.parametrize(

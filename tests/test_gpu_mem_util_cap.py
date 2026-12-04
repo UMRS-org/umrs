@@ -9,14 +9,13 @@ services + vision sidecar initialise CUDA; registry serving profiles carry
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 
-import yaml
+from site_fixtures import DEPLOY
 from umrs.orchestrator.deployment_spec import _cap_gpu_mem_util
-from umrs.orchestrator.site_config import PartitionProfile
+from umrs.orchestrator.site_config import PartitionProfile, load_site_config
 
-REPO = Path(__file__).resolve().parents[1]
+SHARED_GPU_PARTITIONS = ("single", "pair-a", "pair-b", "pair-c", "step")
 
 
 def _site(**profiles):
@@ -44,10 +43,9 @@ def test_default_profile_declares_no_cap():
     assert PartitionProfile().gpu_mem_util_max == 0.0
 
 
-def test_rccs_gb10_partitions_declare_the_cap():
-    for rel in ("deploy/rccs/site.yaml", "deploy/rccs-front/site.yaml"):
-        profiles = yaml.safe_load((REPO / rel).read_text())["partition_profiles"]
-        caps = {
-            k: v.get("gpu_mem_util_max") for k, v in profiles.items() if k.startswith("ng-dgx-m")
-        }
-        assert caps and set(caps.values()) == {0.78}, (rel, caps)
+def test_shared_gpu_partitions_declare_the_cap():
+    for site in ("rccs", "rccs-front"):
+        path = DEPLOY / site / "site.yaml"
+        profiles = load_site_config(str(path)).partition_profiles
+        caps = {name: profiles[name].gpu_mem_util_max for name in SHARED_GPU_PARTITIONS}
+        assert set(caps.values()) == {0.78}, (path, caps)

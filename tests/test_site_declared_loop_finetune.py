@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from site_fixtures import site_file
 from umrs.jobs import cluster_venue, fine_tune
 from umrs.jobs.models import Job, JobAttempt, JobType
 from umrs.orchestrator import site_config as sc
@@ -57,6 +58,7 @@ runtime:
   loop_job_image: registry.example.test/loop:2
 extra:
   finetune_site: site-a
+  finetune_wrapper: /srv/umrs-ops/site-a/finetune-adapter.slurm
 """
 
 
@@ -218,11 +220,11 @@ def test_finetune_rejects_another_site(monkeypatch):
         fine_tune._validate_spec({**_SPEC, "site": "site-b"})
 
 
-def test_finetune_wrapper_defaults_to_the_declared_site(monkeypatch, tmp_path):
+def test_finetune_wrapper_refuses_a_repo_site_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(fine_tune, "_site_extra", lambda: {"finetune_site": "site-a"})
     monkeypatch.setenv("R4_REPO_ROOT", str(tmp_path))
-    expected = tmp_path / "deploy" / "site-a" / "finetune-adapter.slurm"
-    assert fine_tune._finetune_wrapper("site-a") == str(expected)
+    with pytest.raises(ValueError, match=r"explicit site wrapper.*extra\.finetune_wrapper"):
+        fine_tune._finetune_wrapper("site-a")
 
 
 def test_finetune_wrapper_override(monkeypatch):
@@ -268,17 +270,19 @@ def test_env_only_fallback(monkeypatch, name):
 
 
 def _deploy_site(name: str) -> dict:
-    return yaml.safe_load((UMRS / "deploy" / name / "site.yaml").read_text(encoding="utf-8"))
+    return yaml.safe_load(site_file(name).read_text(encoding="utf-8"))
 
 
 def test_rccs_front_declares_what_core_used_to_default():
     site = _deploy_site("rccs-front")
-    assert site["network"]["gateway_base"] == "https://data0.ai.r-ccs.riken.jp/rccs"
-    assert site["runtime"]["loop_job_image"] == "localhost/r4-mcp:latest"
+    assert site["network"]["gateway_base"] == "https://gateway.example.test/rccs"
+    assert site["runtime"]["loop_job_image"] == "registry.example.test/loop:1"
 
 
-def test_ai4s_front_declares_the_finetune_site():
-    assert _deploy_site("ai4s-front")["extra"]["finetune_site"] == "ai4s"
+def test_training_front_declares_site_and_explicit_wrapper():
+    extra = _deploy_site("ai4s-front")["extra"]
+    assert extra["finetune_site"] == "ai4s"
+    assert extra["finetune_wrapper"] == "/srv/umrs-ops/ai4s/finetune-adapter.slurm"
 
 
 @pytest.mark.parametrize("front", ["ai4s-front", "bdrt-front", "octopus-front"])

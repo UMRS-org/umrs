@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 
 import pytest
+from site_fixtures import DEPLOY as _DEPLOY_ROOT
 from umrs.orchestrator import provision_roster
 from umrs.orchestrator.serving_spec import (
     SiteSpec,
@@ -24,7 +25,6 @@ from umrs.orchestrator.serving_spec import (
 # Anchor on the test file, not the cwd: pytest can run with
 # working-directory=umrs (CI) or the parent repo root (repo-local).
 _UMRS_ROOT = Path(__file__).resolve().parents[1]
-_DEPLOY_ROOT = _UMRS_ROOT / "deploy"
 
 
 def _roster(*parts: str) -> str:
@@ -36,7 +36,7 @@ _ALL_ROSTERS_GLOB = os.path.join(_DEPLOY_ROOT, "**", "pool*.yaml")
 ALL_ROSTERS = sorted(
     p for p in glob.glob(_ALL_ROSTERS_GLOB, recursive=True) if "/templates/" not in p
 )
-assert ALL_ROSTERS, "expected at least one production roster"
+assert ALL_ROSTERS, "expected at least one synthetic roster"
 
 _FILLERS = {
     "partition",
@@ -133,17 +133,17 @@ def test_recipe_partition_lifted_when_request_has_none(monkeypatch):
     monkeypatch.setenv("UMRS_PROVISION_ROSTER", roster)
     provision_roster._cache.clear()
 
-    legacy = provision_roster.resolve_model_provision_defaults("deepseek-v4-flash-0731", None)
+    legacy = provision_roster.resolve_model_provision_defaults("fixture-org/multi-node-chat", None)
     assert legacy is not None
-    assert legacy.get("partition") == "edge-double"
+    assert legacy.get("partition") == "pair"
 
     spec = provision_roster.resolve_model_serving_spec(
-        "deepseek-v4-flash-0731",
+        "fixture-org/multi-node-chat",
         None,
         site=SiteSpec(cluster="bdrt", backend="slurm-remote", partition=""),
     )
     assert spec is not None
-    assert spec.site.partition == "edge-double", (
+    assert spec.site.partition == "pair", (
         "recipe partition must survive into the plan when the request carries no explicit partition"
     )
 
@@ -152,15 +152,15 @@ def test_resolver_serving_spec_returns_typed_plan(monkeypatch):
     monkeypatch.setenv("UMRS_PROVISION_ROSTER", _roster("rccs-front", "pool-rccs-cloud.yaml"))
     provision_roster._cache.clear()
     spec = provision_roster.resolve_model_serving_spec(
-        "cyberagent/calm3-22b-chat",
+        "fixture-org/calm-chat",
         None,
-        site=SiteSpec(cluster="rccs-front", backend="slurm-remote", partition="ng-dgx-m0"),
+        site=SiteSpec(cluster="rccs-front", backend="slurm-remote", partition="pair-a"),
     )
     assert spec is not None
     from umrs.orchestrator.serving_spec import ResolvedEndpointSpec
 
     assert isinstance(spec, ResolvedEndpointSpec)
-    assert spec.model.name == "cyberagent/calm3-22b-chat"
+    assert spec.model.name == "fixture-org/calm-chat"
     assert spec.engine.max_model_len == 8192
 
 
@@ -168,13 +168,13 @@ def test_legacy_public_shape_is_unchanged(monkeypatch):
     # Existing service callers expect this return shape — no new keys.
     monkeypatch.setenv("UMRS_PROVISION_ROSTER", _roster("rccs-front", "pool-rccs-cloud.yaml"))
     provision_roster._cache.clear()
-    defaults = provision_roster.resolve_model_provision_defaults("cyberagent/calm3-22b-chat", None)
+    defaults = provision_roster.resolve_model_provision_defaults("fixture-org/calm-chat", None)
     assert defaults is not None
     assert "_full_entry" not in defaults
     assert set(defaults) <= _FILLERS
 
 
-def test_production_roster_variants_resolve_distinct_plans(monkeypatch):
+def test_fixture_roster_variants_resolve_stable_plans(monkeypatch):
     for path in (_roster("bdrt", "pool-bdrt-step.yaml"),):
         monkeypatch.setenv("UMRS_PROVISION_ROSTER", path)
         provision_roster._cache.clear()

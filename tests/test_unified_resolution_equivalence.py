@@ -8,9 +8,8 @@ frontend, not a second interpretation of servings.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
+from site_fixtures import roster_file
 from umrs.orchestrator import provision_roster
 from umrs.orchestrator.serving_spec import (
     RecipeNotFoundError,
@@ -18,11 +17,9 @@ from umrs.orchestrator.serving_spec import (
     apply_user_overrides,
 )
 
-SITE = SiteSpec(cluster="rccs", backend="slurm-remote", partition="ng-dgx-m0")
-MODEL = "cyberagent/calm3-22b-chat"
-
-# Test-file anchored roster path (cwd-independent: CI runs with cwd=umrs).
-ROSTER = str(Path(__file__).resolve().parents[1] / "deploy" / "rccs-front" / "pool-rccs-cloud.yaml")
+SITE = SiteSpec(cluster="rccs", backend="slurm-remote", partition="pair-a")
+MODEL = "fixture-org/calm-chat"
+ROSTER = str(roster_file("rccs-front", "pool-rccs-cloud.yaml"))
 
 
 @pytest.fixture(autouse=True)
@@ -35,7 +32,7 @@ def _roster(monkeypatch):
 
 def _plan(*, project: str = "poster-iso-a", owner: str = "alice"):
     return provision_roster.resolve_model_serving_spec(
-        MODEL, "bonsai", site=SITE, project_id=project, owner_id=owner, storage_ref="/x/m"
+        MODEL, "standard", site=SITE, project_id=project, owner_id=owner, storage_ref="/x/m"
     )
 
 
@@ -54,7 +51,7 @@ def test_pool_variants_canonical_vs_named_differ_only_by_identity():
         MODEL, None, site=SITE, project_id="p", owner_id="u"
     )
     named = provision_roster.resolve_model_serving_spec(
-        MODEL, "bonsai", site=SITE, project_id="p", owner_id="u"
+        MODEL, "standard", site=SITE, project_id="p", owner_id="u"
     )
     assert canonical is not None and named is not None
     # Same plan material: the canonical fallback maps to the same entry both

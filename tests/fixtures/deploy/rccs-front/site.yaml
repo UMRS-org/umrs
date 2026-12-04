@@ -1,0 +1,58 @@
+extends: ../rccs/site.yaml
+name: rccs-front
+description: Synthetic service-default front with wildcard/default admission.
+scheduler:
+  kind: slurm-remote
+  partition: single,pair-b,pair-c,pair-a,step
+  hpc_access:
+    operator: Fixture Operator
+    modes_allowed: [service_account, user_account]
+    default_mode: service_account
+    service_account:
+      login: fixture-operator
+      personal: true
+      consent_ref: ""
+      allowed_projects: ["*", default]
+    user_account:
+      methods: [gated_key]
+      signing_domain: hpc.example.test
+      profile:
+        image_archive_dir: /srv/umrs-fixture/images
+runtime:
+  image_archive_dir: ""
+  cgroup_manager: ""
+  loop_job_image: registry.example.test/loop:1
+network:
+  private_subnet_pool: ""
+  gateway_base: https://gateway.example.test/rccs
+extra:
+  ssh_target: login.example.test
+  ssh_user: fixture-operator
+  slurm_job_info_dir: /srv/umrs-ops/rccs/jobs
+  slurm_wrapper_script: /srv/umrs-ops/rccs/serve-model.slurm
+  knowledge_ingest:
+    # Quote every entry: an unquoted wildcard is a YAML alias.
+    allowed_domains: ["*"]
+    denied_networks: [11.22.33.0/24]
+step_executor:
+  kind: inproc
+  partition: step
+  gpus: 0
+  cpus: 8
+  memory: ""
+  time_limit: "01:00:00"
+  account: fixture-serving
+  image: ""
+  gpu: true
+  gpu_form: nvidia-devices
+  remote_enabled: true
+  uploaded_code: refuse
+  workdir_root: /srv/umrs-fixture/steps
+  image_archive_dir: /srv/umrs-fixture/images
+  image_digests: /etc/umrs-fixture/step-digests/image-digests.json
+  allowed_images: [registry.example.test/step:1.2.3]
+  helper_path: /srv/umrs-fixture/code/umrs/deploy/_common/umrs_step_helper.py
+  venue_script: /srv/umrs-fixture/code/umrs/src/umrs/mini-rivault-llm/venue.sh
+  cgroups: enabled
+  pids_limit: 0
+  nproc_limit: 4096

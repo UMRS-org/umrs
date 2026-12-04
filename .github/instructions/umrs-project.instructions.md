@@ -99,37 +99,36 @@ demos/                       ← Demo scripts (15 directories: 00–14)
   13_plugins/                ← Plugin system demo (word_count_plugin.py)
   (2026-11-03: the private demos — HMAE 04/10, defect analysis 09, opossum 14, the SPring-8 direct demos — moved to a separate private repository held by the maintainer; they are no longer in this tree.)
 
-deploy/rccs-cloud/           ← Production deployment (RCCS Cloud login node)
-  demos/                     ← Deployment-level demo wrappers (00–10)
-    00_health_check.sh … (deployment-level wrappers)
-  docker-compose.yml         ← MinIO + PostgreSQL (podman, rootless)
-  serve-model.slurm          ← Model serving Slurm wrapper
-  ssh_tunnel.sh              ← SSH tunnel management (ports 5555, 5556, 9000, 8081)
-  start.sh / stop.sh         ← Service lifecycle
+deploy/_common/              ← Shared lifecycle implementation
+  templates/                 ← Generic site profiles and Slurm wrappers
+  umrs-front/                ← Generic front lifecycle logic only
 
-### SSH Connection
-- SSH alias: `rccs-cloud` → `login.cloud.r-ccs.riken.jp`
-- Login node: `login1.cloud.r-ccs.riken.jp`
-- User: `masaru.nagaso`
-- Tunnelled ports: 5555 (ZMQ control), 5556 (ZMQ data), 9000 (MinIO/S3), 8081 (RAG service)
+Real site profiles, rosters, inventories, client configuration and operational
+runbooks live in the private operations repository (parent ADR-107). SSH
+aliases, users, ports, hardware addresses, accounts and model paths come only
+from that external inventory; never add them here.
+
+### External site configuration
+
+An operator supplies `UMRS_SITE_CONFIG`, the external site directory, model
+roots, image archives and scheduler declarations explicitly. Generic local
+examples live under `deploy/local/` and `deploy/templates/`.
 ```
 
 ---
 
 ## Compute Node Hardware
 
-- **CPU/GPU**: NVIDIA GB10 (Blackwell), aarch64, CUDA 13.0, Driver 580.95.05
-- **CUDA capability**: 12.1 (requires cu130 wheels)
-- **OS**: Ubuntu 24.04.3 LTS
-- **IP**: 172.19.39.115
-- **Container runtime**: rootless podman
+Hardware, image tags and driver constraints are venue inputs. Record actual
+compute-node facts in the private operations repository; use sanitized values
+in public examples and hermetic fixtures.
 
 ---
 
 ## Mini-Rivault Stack
 
 ### Startup Flow
-1. `sbatch` triggers `deploy/rccs-cloud/serve-model.slurm` (wrapper on login node)
+1. `sbatch` triggers the external site's `serve-model.slurm` wrapper on its login node
 2. Wrapper `export`s `RIVAULT_PROFILES` (default: `harness vllm vision-bentoml`), sets host-context overrides (`VLLM_PATH_TO_HUGGINGFACE`, `HMAE_MODEL_PATH`, etc.), reloads the BentoML vision tarball if stale
 3. Wrapper calls `exec bash ./serve-model.slurm` (the real Slurm script in `src/umrs/mini-rivault-llm/`)
 4. `serve-model.slurm` auto-detects GPU, picks nvidia/rocm override YAML, writes `env.{uuid}`
@@ -151,11 +150,11 @@ Note: Vision serving (BentoML) runs via the `vision-bentoml` profile in `src/umr
 | `HMAE_CONFIG_PATH` | serve-model.yaml | `/models/hmae/infer_hmae_vit_b.yaml` (inside container) |
 | `HMAE_CHECKPOINT` | serve-model.yaml | `/models/hmae/latest_checkpoint.pth` (inside container) |
 | `RIVAULT_PROFILES` | wrapper slurm (exported) | space-separated list of compose profiles; default `harness vllm vision-bentoml` |
-| `VLLM_DOCKER_TAG` | wrapper slurm | `cu130-nightly-aarch64` (Blackwell GPU) |
+| `VLLM_DOCKER_TAG` | wrapper slurm | image tag declared for the site's architecture and GPU stack |
 | `VLLM_GPU_MEM_UTIL` | wrapper slurm | `0.10` (low — always-on LLM takes most GPU) |
 
 ### Tarball Auto-Reload
-The wrapper (`deploy/rccs-cloud/serve-model.slurm`) checks if `${RIVAULT_DIR}/images/umrs-vision.tar` is newer than the cached podman image. If yes, it runs `podman rmi -f` + `podman load`. Always re-save tarball after rebuilding image:
+A site wrapper can check whether its declared vision tarball is newer than the cached podman image and reload it when needed. The generic launcher reads image and archive locations from external site configuration:
 ```bash
 rm -f src/umrs/mini-rivault-llm/images/umrs-vision.tar
 podman save ghcr.io/riken-rccs/umrs-vision:latest -o src/umrs/mini-rivault-llm/images/umrs-vision.tar
@@ -400,7 +399,7 @@ curl -sf http://localhost:11434/vision/healthz && echo OK || echo FAIL
 
 ### Check Slurm job status
 ```bash
-squeue -u masaru.nagaso
+squeue -u "$USER"
 ```
 
 ### Get HMAE task error details
@@ -427,7 +426,7 @@ ${HMAE_MODEL_PATH}/<test images>   # site-specific, not in this repository
 # 1. Edit src/umrs/vision_service/service.py or models/
 
 # 2. Rebuild image (only COPY layer rebuilds, rest cached ~30s)
-cd /home/mnagaso/workspace/umrs
+cd /path/to/umrs
 podman build -t ghcr.io/riken-rccs/umrs-vision:latest -f src/umrs/vision_service/Dockerfile .
 
 # 3. Save tarball (auto-detected by wrapper on next job — tarball newer than cached image triggers reload)
@@ -436,7 +435,7 @@ podman save ghcr.io/riken-rccs/umrs-vision:latest -o src/umrs/mini-rivault-llm/i
 
 # 4. Submit new job (wrapper defaults to vision-bentoml — no --export needed)
 scancel <old_job_id>
-sbatch deploy/rccs-cloud/serve-model.slurm
+sbatch /path/to/external-ops-site/serve-model.slurm
 ```
 
 ---
@@ -449,7 +448,7 @@ which provides `$CLIENT`, `preflight()`, `wait_tasks()`, helpers.
 
 ### Run a single demo
 ```bash
-source deploy/rccs-cloud/.venv/bin/activate
+source /path/to/external-ops-site/.venv/bin/activate
 unset UMRS_SERVER_HOST
 cd demos/01_health_check && bash run_demo.sh
 ```
@@ -644,22 +643,20 @@ Legacy compound names map to `(modality, task)` pairs (e.g., `"segmentation"` �
 
 ---
 
-## RCCS-Cloud Deployment (deploy/rccs-cloud/)
+## External Site Deployment
 
-### Architecture
+### Generic architecture
 ```
-Local machine        rccs-cloud (login node)      ng-dgx-s (compute)
-umrs      ← SSH tunnel →  umrs-server      ← Slurm →  mini-rivault
-                                 minio (podman)              vLLM / BentoML
-                                 postgres (podman)
-                                 /lvs0/rccs-dmp/ (Lustre shared)
+Client ← operator-selected transport → UMRS ← Slurm → mini-rivault
+                                    external object store and Postgres
+                                    external shared model/image storage
 ```
 
 Key properties:
-- Native `umrs-server` process (not containerized) → can invoke Slurm CLI + SSH
-- Podman containers for MinIO and PostgreSQL (rootless, Lustre xattr workarounds)
-- SSH tunnels for compute node access (ZMQ 5555/5556, MinIO 9000, RAG 8081)
-- Model staging root: `~/.config/umrs/models/`
+- A login-direct deployment can run `umrs-server` natively so it invokes Slurm.
+- Infrastructure containers and tunnels are selected by external inventory.
+- Model roots, ports, SSH aliases and storage paths come from the external site
+  configuration; the code repository supplies no production values.
 
 ### Performance (GPU)
 - SAM3: ~46–58s per 8192×8192 image

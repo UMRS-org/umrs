@@ -2616,8 +2616,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="DIR",
         help=(
-            "Path to a deployment directory (e.g. umrs/deploy/rccs or "
-            "umrs/deploy/ai4s). Loads .env and site.yaml from that directory "
+            "Path to an external site directory (for example "
+            "/srv/umrs-ops/example). Loads .env and site.yaml from that directory "
             "automatically, so you don't need to cd + source .env + export "
             "UMRS_SITE_CONFIG manually. Resolves --config from the same dir."
         ),
@@ -2851,12 +2851,12 @@ def _apply_deploy_dir(deploy_dir: str) -> None:
 
     This replaces the manual workflow::
 
-        cd /path/to/deploy/rccs-front
+        cd /path/to/external-ops-site
         set -o allexport && source .env && set +o allexport
         export UMRS_SITE_CONFIG="$PWD/site.yaml"
         export PYTHONPATH="$(cd ../.. && pwd)/src${PYTHONPATH:+:$PYTHONPATH}"
 
-    with a single ``--deploy-dir /path/to/deploy/rccs-front`` flag.
+    with a single ``--deploy-dir /path/to/external-ops-site`` flag.
     """
     import os
     from pathlib import Path

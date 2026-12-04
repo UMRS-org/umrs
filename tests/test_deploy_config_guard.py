@@ -1,10 +1,10 @@
-"""Static guards for production deployment configuration."""
+"""Static guards keeping deployment-shaped fixtures free of secrets."""
 
 import re
-from pathlib import Path
 
-UMRS_ROOT = Path(__file__).resolve().parents[1]
-RCCS_CLOUD_SITE_CONFIG = UMRS_ROOT / "deploy" / "rccs" / "site.yaml"
+from site_fixtures import site_file
+
+RCCS_CLOUD_SITE_CONFIG = site_file("rccs")
 
 
 FORBIDDEN_RCCS_SITE_PATTERNS = {

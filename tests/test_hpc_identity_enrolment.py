@@ -140,7 +140,7 @@ def _resolve_charged(site, enrolment, project, *, admin=False):
     return resolve_hpc_identity(
         site,
         lane=Lane.USER_WORK,
-        user_id="demo_user",
+        user_id="shared-demo-user",
         project_id=project,
         is_admin=admin,
         slurm_account="site-acct",
@@ -151,7 +151,7 @@ def _resolve_charged(site, enrolment, project, *, admin=False):
 @pytest.mark.parametrize("enrolment", [None, Enrolment(), _with(ACTIVE_ACCOUNT)])
 @pytest.mark.parametrize("admin", [False, True])
 def test_a_listed_project_runs_on_the_site_identity_without_a_link(enrolment, admin):
-    ident = _resolve_charged(_user_site(["demo-commons"]), enrolment, "demo-commons", admin=admin)
+    ident = _resolve_charged(_user_site(["shared-demo"]), enrolment, "shared-demo", admin=admin)
     assert (ident.lane, ident.mode, ident.login, ident.slurm_account) == (
         Lane.USER_WORK,
         "service_account",
@@ -172,14 +172,14 @@ def test_a_listed_project_runs_on_the_site_identity_without_a_link(enrolment, ad
 @pytest.mark.parametrize("admin", [False, True])
 def test_an_unlisted_project_on_a_user_account_site_is_refused(enrolment, reason, admin):
     # No blanket admin exception on a user_account site.
-    site = _user_site(["demo-commons"])
+    site = _user_site(["shared-demo"])
     assert _reason(site, enrolment, project="proj-z", admin=admin) == reason
 
 
 def test_an_active_link_wins_over_a_listed_project():
-    link = {**ACTIVE_LINK, "project_id": "demo-commons"}
+    link = {**ACTIVE_LINK, "project_id": "shared-demo"}
     ident = _resolve_charged(
-        _user_site(["demo-commons"]), _with(ACTIVE_ACCOUNT, link), "demo-commons"
+        _user_site(["shared-demo"]), _with(ACTIVE_ACCOUNT, link), "shared-demo"
     )
     assert (ident.mode, ident.login, ident.slurm_account) == ("user_account", "alice_hpc", "grp-a")
 
@@ -187,8 +187,8 @@ def test_an_active_link_wins_over_a_listed_project():
 @pytest.mark.parametrize("status", ["pending", "suspended", "revoked"])
 def test_an_inactive_account_is_not_enrolled_even_for_a_listed_project(status):
     enrolment = _with({**ACTIVE_ACCOUNT, "status": status})
-    site = _user_site(["demo-commons"])
-    assert _reason(site, enrolment, project="demo-commons", admin=True) == "not_enrolled"
+    site = _user_site(["shared-demo"])
+    assert _reason(site, enrolment, project="shared-demo", admin=True) == "not_enrolled"
 
 
 def test_a_suspended_link_in_a_listed_project_never_falls_back():
@@ -198,7 +198,7 @@ def test_a_suspended_link_in_a_listed_project_never_falls_back():
 
 @pytest.mark.parametrize("project", [None, "", "default"])
 def test_the_default_bucket_needs_an_explicit_default_entry_on_a_user_account_site(project):
-    assert _reason(_user_site(["demo-commons"]), None, project=project) == "not_enrolled"
+    assert _reason(_user_site(["shared-demo"]), None, project=project) == "not_enrolled"
     assert _reason(_user_site(["*"]), None, project=project) == "not_enrolled"
     assert _resolve_charged(_user_site(["default"]), None, project).login == "op1"
 
@@ -328,7 +328,10 @@ def test_hpc_script_submit_refuses_lane_not_gated_before_any_ssh(tables, monkeyp
         return SimpleNamespace(run_remote=run_remote)
 
     job = SimpleNamespace(
-        job_id="j-1", attempt_id=None, user_id="alice", project_id="proj-a",
+        job_id="j-1",
+        attempt_id=None,
+        user_id="alice",
+        project_id="proj-a",
         spec={"script_path": "/x"},
     )
     attempt = SimpleNamespace(attempt_id="a-1", metrics={}, backend_ref="")
@@ -352,8 +355,12 @@ def test_cluster_loop_submit_refuses_lane_not_gated_before_submitting(tables, mo
 
     spec = {"loop_id": "loop-1", "driver": "engine", "venue": "cluster:site-x"}
     job = Job(
-        job_id="job-1", project_id="proj-a", user_id="alice",
-        job_type=JobType.RESEARCH_LOOP, spec=spec, idempotency_key="k1",
+        job_id="job-1",
+        project_id="proj-a",
+        user_id="alice",
+        job_type=JobType.RESEARCH_LOOP,
+        spec=spec,
+        idempotency_key="k1",
     )
     attempt = JobAttempt(attempt_id="att-1", job_id="job-1", attempt_no=1, backend="slurm")
     with pytest.raises(HpcAccessRefused) as info:

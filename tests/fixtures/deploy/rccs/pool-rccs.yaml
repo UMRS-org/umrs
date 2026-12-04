@@ -1,0 +1,130 @@
+pool: fixture-serving
+endpoints:
+  - name: multinode-service
+    model: fixture/multinode
+    service: {project_id: default, user: fixture-service, replicas: 1}
+    aliases: [svc-chat]
+    partition: pair-c,pair-a,pair-b
+    node_count: 2
+    gpu_count: 4
+    max_model_len: 131072
+    env_vars:
+      RIVAULT_NATIVE_LLM_RUNNER: tensorfold-dsv41
+      TF_DRAFTS: "1"
+      TF_CONTEXT: "131072"
+      TF_MIN_AVAIL_GIB: "111"
+      TF_MEMORY_RESERVE_GIB: "11.5"
+      TF_PRESTART_RECLAIM_GIB: "100"
+      TF_MIN_AVAIL_WAIT_S: "300"
+      TF_MASTER_IFACE: mgmt0
+      TF_WORKER_MODE: step
+      RIVAULT_USERNS_MODE: host
+      RIVAULT_MN_WORKER_MODE: step
+      RIVAULT_MN_PRESTART_RECLAIM_GIB: "100"
+      NCCL_SOCKET_IFNAME: mgmt0
+      NCCL_IB_DISABLE: "1"
+  - name: multinode-ondemand
+    model: fixture/multinode-nvfp4
+    aliases: [svc-chat]
+    partition: large
+    node_count: 2
+    gpu_count: 4
+    max_model_len: 131072
+    env_vars:
+      RIVAULT_NATIVE_LLM_RUNNER: sglang-mn
+      SG_MAX_RUNNING: "8"
+      SG_CONTEXT: "131072"
+      SG_KV_DTYPE: fp8_e4m3
+      SG_MEM_FRACTION: "0.80"
+      SG_ENGRAM_CONFIG: '{"placement":"cpu","replication":"none"}'
+      SG_SPEC: FIXTURE
+      SG_SPEC_BLOCK: "4"
+      SG_RUNTIME: singularity
+      SG_IMAGE: /srv/umrs-fixture/images/engine.sif
+      SG_TP: "4"
+      SG_GPUS_PER_NODE: "2"
+      SG_MODEL_ROOT: /srv/umrs-fixture/models/multinode-nvfp4
+      SG_MODEL_DIR: /srv/umrs-fixture/models/multinode-nvfp4/snapshots/fixture
+  - name: keepalive
+    model: fixture/keepalive
+    aliases: [svc-decision]
+    partition: single,pair-b,pair-c,pair-a,step
+    node_count: 1
+    gpu_count: 1
+    max_model_len: 8192
+    ttl_sec: 0
+    access: [system]
+    keep_alive:
+      project_id: default
+      user: fixture-service
+      renew_before_sec: 7200
+      handover_grace_sec: 300
+    env_vars:
+      VLLM_DOCKER_IMAGE: registry.example.test/vllm:v0.26.0
+      VLLM_GPU_MEM_UTIL: "0.75"
+      VLLM_LANGUAGE_MODEL_ONLY: "1"
+  - name: blocked
+    model: fixture/blocked
+    partition: single,pair-b,pair-c,pair-a,step
+    node_count: 1
+    max_model_len: 4096
+    env_vars:
+      FIXTURE_RECIPE: blocked
+  - name: chat-service
+    model: fixture/chat
+    service: {project_id: default, user: fixture-service, replicas: 1}
+    aliases: [svc-fast]
+    partition: single,pair-b,pair-c,pair-a,step
+    node_count: 1
+    gpu_count: 1
+    max_model_len: 262144
+    env_vars:
+      VLLM_DOCKER_IMAGE: registry.example.test/vllm:fixture-chat
+      VLLM_GPU_MEM_UTIL: "0.75"
+      VLLM_TOOL_CALL_PARSER: fixture_xml
+      VLLM_REASONING_PARSER: fixture
+      VLLM_SPECULATIVE_CONFIG: '{"method":"fixture","num_speculative_tokens":2}'
+      VLLM_EXTRA_ARGS: --kv-cache-dtype fp8 --fixture-flag
+      VLLM_HOST_MODEL_PATH: /srv/umrs-fixture/models/chat
+      VLLM_PATH_TO_HUGGINGFACE: /srv/umrs-fixture/models
+  - name: vision-service
+    model: fixture/vision
+    service: {project_id: default, user: fixture-service, replicas: 1}
+    aliases: [svc-vision]
+    partition: single,pair-b,pair-c,pair-a,step
+    node_count: 1
+    gpu_count: 1
+    max_model_len: 8192
+    env_vars:
+      RIVAULT_PROFILES: harness vllm litellm-db
+      VLLM_GPU_MEM_UTIL: "0.45"
+      VLLM_TOKENIZER: fixture/vision
+    # co_serve:
+    #   - {name: fixture-sidecar, model: fixture/vision-sidecar, aliases: [svc-vision2], model_type: vision, adapter: sam3}
+  - name: embedding-service
+    model: fixture/embedding
+    service: {project_id: default, user: fixture-service, replicas: 1, readiness_probe: models}
+    aliases: [svc-embed]
+    partition: single,pair-b,pair-c,pair-a,step
+    node_count: 1
+    gpu_count: 1
+    max_model_len: 8192
+    env_vars: {FIXTURE_ROLE: embedding}
+  - name: reranker-service
+    model: fixture/reranker
+    service: {project_id: default, user: fixture-service, replicas: 1, readiness_probe: models}
+    aliases: [svc-rerank]
+    partition: single,pair-b,pair-c,pair-a,step
+    node_count: 1
+    gpu_count: 1
+    max_model_len: 8192
+    env_vars: {FIXTURE_ROLE: reranker}
+  - name: ocr-service
+    model: fixture/ocr
+    service: {project_id: default, user: fixture-service, replicas: 1, readiness_probe: models}
+    aliases: [svc-ocr]
+    partition: single,pair-b,pair-c,pair-a,step
+    node_count: 1
+    gpu_count: 1
+    max_model_len: 8192
+    env_vars: {FIXTURE_ROLE: ocr}

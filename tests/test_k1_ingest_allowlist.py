@@ -23,12 +23,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from site_fixtures import DENIED_NETWORK, DEPLOY, FRONTS
 from umrs.knowledge import egress_fetch, ingest_allowlist
 from umrs.knowledge.ingest_allowlist import effective_site_allowlist, recommended_domains
 from umrs.knowledge.sources import EgressDisabledError, SourceResolver
 
 UMRS = Path(__file__).resolve().parents[1]
-FRONTS = ("rccs-front", "ai4s-front", "bdrt-front", "octopus-front")
 
 
 @pytest.fixture(autouse=True)
@@ -101,12 +101,12 @@ def test_doi_links_reach_the_publishers() -> None:
 
 def test_the_recommended_list_names_no_riken_intranet_host() -> None:
     """Review 2026-10-25: ``*.riken.jp`` admitted every RIKEN intranet name,
-    and RIKEN's 134.160.0.0/16 is global unicast, so the address check let
+    and RIKEN's 11.22.33.0/24 is global unicast, so the address check let
     them through (data0, the front itself, included). Only RIKEN's public
     sites are listed."""
     domains = list(recommended_domains())
     assert "*.riken.jp" not in domains and "riken.jp" not in domains
-    for host in ("data0.ai.r-ccs.riken.jp", "login.rikyu.r-ccs.riken.jp", "octopus.riken.jp"):
+    for host in ("intranet.example.test", "login.rikyu.r-ccs.riken.jp", "octopus.riken.jp"):
         assert not egress_fetch.domain_allowed(host, domains), host
     for host in ("www.riken.jp", "www.r-ccs.riken.jp"):
         assert egress_fetch.domain_allowed(host, domains), host
@@ -216,9 +216,9 @@ def test_the_resolver_uses_the_expanded_list() -> None:
 
 def test_the_resolver_carries_the_site_denied_networks() -> None:
     config = _site(["*"])
-    config.extra["knowledge_ingest"]["denied_networks"] = ["134.160.0.0/16", "2001:db8::/32"]
+    config.extra["knowledge_ingest"]["denied_networks"] = ["11.22.33.0/24", "2001:db8::/32"]
     resolved = SourceResolver(site_config=config).resolve("http_url", "https://any.example/x")
-    assert resolved.deny_networks == ["134.160.0.0/16", "2001:db8::/32"]
+    assert resolved.deny_networks == ["11.22.33.0/24", "2001:db8::/32"]
 
 
 def test_the_ingest_job_hands_the_denied_networks_to_the_fetcher(monkeypatch) -> None:
@@ -238,21 +238,21 @@ def test_the_ingest_job_hands_the_denied_networks_to_the_fetcher(monkeypatch) ->
         allow_egress=True,
         allow_domains=["*"],
         resolved=True,
-        deny_networks=["134.160.0.0/16"],
+        deny_networks=["11.22.33.0/24"],
     )
     result = knowledge_adapters.KnowledgeIngestResult()
     knowledge_adapters._fetch_and_store_remote(
         "job", "att", None, "proj", resolved, "art", result, [], []
     )
-    assert seen == {"allow_domains": ["*"], "deny_networks": ["134.160.0.0/16"]}
+    assert seen == {"allow_domains": ["*"], "deny_networks": ["11.22.33.0/24"]}
     assert result.failed_items[0]["error"] == "x"
 
 
 def test_a_bad_denied_network_is_logged_and_the_rest_apply(caplog) -> None:
     caplog.set_level(logging.ERROR, logger=ingest_allowlist.__name__)
     config = _site(["*"])
-    config.extra["knowledge_ingest"]["denied_networks"] = ["134.160.0.0/16", "intranet"]
-    assert ingest_allowlist.site_denied_networks(config) == ["134.160.0.0/16"]
+    config.extra["knowledge_ingest"]["denied_networks"] = ["11.22.33.0/24", "intranet"]
+    assert ingest_allowlist.site_denied_networks(config) == ["11.22.33.0/24"]
     assert "'intranet' is not a network" in caplog.text
 
 
@@ -296,16 +296,16 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 _PUBLIC = "93.184.215.14"
-_RIKEN_INTRANET = "134.160.189.136"  # global unicast, inside RIKEN
+_FIXTURE_INTRANET = "11.22.33.44"  # artificial public address in the denied fixture network
 _DNS = {
     "doi.org": [_PUBLIC],
     "www.nature.com": [_PUBLIC],
     "any.example": [_PUBLIC],
     "intranet.example": ["10.1.2.3"],
-    "data0.ai.r-ccs.riken.jp": [_RIKEN_INTRANET],
-    "mixed.example": [_PUBLIC, _RIKEN_INTRANET],
+    "intranet.example.test": [_FIXTURE_INTRANET],
+    "mixed.example": [_PUBLIC, _FIXTURE_INTRANET],
 }
-_DENY = ["134.160.0.0/16"]
+_DENY = ["11.22.33.0/24"]
 
 
 @pytest.fixture()
@@ -377,17 +377,17 @@ def test_allow_all_still_checks_every_redirect_hop(fake_net) -> None:
 @pytest.mark.parametrize(
     "url",
     [
-        "http://data0.ai.r-ccs.riken.jp/admin",
+        "http://intranet.example.test/admin",
         "http://mixed.example/doc",
-        f"http://{_RIKEN_INTRANET}/admin",
-        f"http://[::ffff:{_RIKEN_INTRANET}]/admin",
+        f"http://{_FIXTURE_INTRANET}/admin",
+        f"http://[::ffff:{_FIXTURE_INTRANET}]/admin",
     ],
 )
 def test_a_denied_network_refuses_a_global_address(fake_net, url) -> None:
     """RIKEN's intranet is global unicast: under ``*`` the global check
     alone admitted it; the site's denied_networks refuse it on every
     resolved address (review 2026-10-25)."""
-    assert egress_fetch.address_refusal(_RIKEN_INTRANET) == ""
+    assert egress_fetch.address_refusal(_FIXTURE_INTRANET) == ""
     result = egress_fetch.fetch_url(url, allow_domains=["*"], deny_networks=_DENY)
     assert result.content is None and "denied network" in result.error, result.error
 
@@ -396,7 +396,7 @@ def test_a_redirect_into_a_denied_network_is_refused(fake_net) -> None:
     _Handler.routes = {
         "/start": (
             302,
-            {"Location": "http://data0.ai.r-ccs.riken.jp/x", "Content-Length": "0"},
+            {"Location": "http://intranet.example.test/x", "Content-Length": "0"},
             b"",
         ),
     }
@@ -450,13 +450,13 @@ def _route_client(monkeypatch, config: Any, *, override: bool = True) -> Any:
 
 
 def test_the_route_answers_the_expanded_list(monkeypatch) -> None:
-    client = _route_client(monkeypatch, _site(["@recommended", "lab.example.org"], "ai4s"))
+    client = _route_client(monkeypatch, _site(["@recommended", "lab.example.org"], "test-front"))
     body = client.get("/umrs/k2/ingest/allowlist").json()
     assert body["allow_all"] is False
     assert body["configured"] == ["@recommended", "lab.example.org"]
     assert "doi.org" in body["entries"] and body["entries"][-1] == "lab.example.org"
-    assert body["site"] == "ai4s"
-    assert "umrs/deploy/ai4s-front/site.yaml" in body["how_to_change"]
+    assert body["site"] == "test-front"
+    assert "umrs/deploy/test-front/site.yaml" in body["how_to_change"]
     assert "'*'" in body["how_to_change"]
 
 
@@ -473,9 +473,9 @@ def test_the_route_reports_allow_all_and_checks_a_url(monkeypatch) -> None:
 
 def test_the_route_reports_the_denied_networks(monkeypatch) -> None:
     config = _site(["*"])
-    config.extra["knowledge_ingest"]["denied_networks"] = ["134.160.0.0/16"]
+    config.extra["knowledge_ingest"]["denied_networks"] = ["11.22.33.0/24"]
     body = _route_client(monkeypatch, config).get("/umrs/k2/ingest/allowlist").json()
-    assert body["denied_networks"] == ["134.160.0.0/16"]
+    assert body["denied_networks"] == ["11.22.33.0/24"]
     assert "denied_networks stay blocked" in body["how_to_change"]
 
 
@@ -520,30 +520,29 @@ def test_each_front_allows_every_public_site(front) -> None:
     denied-network, port, redirect and cap guards stay)."""
     from umrs.orchestrator.site_config import load_site_config
 
-    config = load_site_config(str(UMRS / "deploy" / front / "site.yaml"))
+    config = load_site_config(str(DEPLOY / front / "site.yaml"))
     assert ingest_allowlist.configured_entries(config) == ["*"]
     assert ingest_allowlist.site_allowlist(config) == ["*"]
     assert config.extra.get("ssh_target"), "the rest of extra is kept"
 
 
 @pytest.mark.parametrize("front", FRONTS)
-def test_each_front_denies_the_riken_network(front) -> None:
-    """Every front runs on umrs-front inside RIKEN (134.160.0.0/16, global
-    unicast): its own network is denied, data0 included."""
+def test_each_front_denies_its_declared_fixture_network(front) -> None:
+    """The wildcard never removes the fixture's explicit denied network."""
     from umrs.orchestrator.site_config import load_site_config
 
-    config = load_site_config(str(UMRS / "deploy" / front / "site.yaml"))
+    config = load_site_config(str(DEPLOY / front / "site.yaml"))
     denied = ingest_allowlist.site_denied_networks(config)
-    assert denied == ["134.160.0.0/16"]
+    assert denied == [DENIED_NETWORK]
     networks, _ = egress_fetch.parse_networks(denied)
-    assert "denied network" in egress_fetch.address_refusal(_RIKEN_INTRANET, networks)
+    assert "denied network" in egress_fetch.address_refusal(_FIXTURE_INTRANET, networks)
 
 
 @pytest.mark.parametrize("front", FRONTS)
 def test_each_front_says_to_quote_the_entries(front) -> None:
     """An unquoted ``*.example.org`` is a YAML alias and breaks the whole
     site.yaml (review 2026-10-25): the comment says to quote."""
-    text = (UMRS / "deploy" / front / "site.yaml").read_text()
+    text = (DEPLOY / front / "site.yaml").read_text()
     assert "Quote every entry" in text
 
 
@@ -563,10 +562,10 @@ def test_the_allowlist_is_announced_at_start(caplog) -> None:
     2026-10-25); the server now expands the list when it starts."""
     caplog.set_level(logging.INFO, logger=ingest_allowlist.__name__)
     config = _site(["@recomended", "arxiv.org"])
-    config.extra["knowledge_ingest"]["denied_networks"] = ["134.160.0.0/16"]
+    config.extra["knowledge_ingest"]["denied_networks"] = ["11.22.33.0/24"]
     assert ingest_allowlist.announce_site_allowlist(config) == ["arxiv.org"]
     assert "'@recomended' refused" in caplog.text
-    assert "1 entries; denied networks: 134.160.0.0/16" in caplog.text
+    assert "1 entries; denied networks: 11.22.33.0/24" in caplog.text
 
 
 def test_the_sidecar_announces_the_allowlist_when_it_starts(monkeypatch, caplog) -> None:
