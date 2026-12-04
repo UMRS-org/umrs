@@ -6,7 +6,12 @@ non-admin's endpoint gets a window: the request's ``serve_sec`` (or a chosen
 above the ceiling. Its clock starts at its first READY, the janitor never
 renews it and reaps it at the deadline, ``POST /{job_id}/extend`` moves the
 deadline up to the ceiling, and its Slurm job asks for ceiling + load margin
-with no ``--time-min``. Admins and uncapped sites are unchanged.
+with no ``--time-min``.
+
+Option 1 (2026-12-04): a named ``serve_sec`` is a hard deadline on every
+site, for admins too; where the site sets no ``serve_max_sec`` the ceiling
+is its Slurm ``time_limit`` (30 days when unlimited). Requests without
+``serve_sec`` keep the old TTL behaviour on uncapped sites and for admins.
 """
 
 from __future__ import annotations
@@ -207,18 +212,66 @@ def test_a_window_above_the_ceiling_is_refused_with_422(service, client, body):
 
 
 def test_an_admin_is_not_capped(service, client):
-    assert _provision(client, user="root", admin=True, serve_sec=86400).status_code == 202
+    """An admin naming no window keeps the old TTL on a capped site."""
+    assert _provision(client, user="root", admin=True).status_code == 202
     ttl, time_limit, metadata = _window(service)
     assert (ttl, time_limit) == (3600, None)
     assert "hard_deadline" not in metadata
 
 
-def test_an_uncapped_site_is_unchanged(service, client, site):
+def test_an_admin_window_is_honoured_up_to_the_site_walltime(service, client):
+    """Option 1 (2026-12-04): an admin's --for is a deadline, not the cap."""
+    assert _provision(client, user="root", admin=True, serve_sec=7200).status_code == 202
+    ttl, time_limit, metadata = _window(service)
+    assert (ttl, time_limit) == (0, 4 * 3600)  # the site time_limit 04:00:00
+    assert metadata["hard_deadline"] is True
+    assert (metadata["serve_sec"], metadata["serve_ceiling_sec"]) == (7200, 4 * 3600)
+
+
+def test_an_uncapped_site_without_a_window_is_unchanged(service, client, site):
     site["site"] = _site()  # every serve_* key at its default 0
-    assert _provision(client, serve_sec=86400).status_code == 202
+    assert _provision(client).status_code == 202
     ttl, time_limit, metadata = _window(service)
     assert (ttl, time_limit) == (3600, None)
     assert "hard_deadline" not in metadata
+
+
+def test_an_uncapped_site_keeps_a_chosen_ttl_as_a_ttl(service, client, site):
+    """Only serve_sec names a window where the site caps nothing."""
+    site["site"] = _site()
+    assert _provision(client, ttl_sec=7200).status_code == 202
+    ttl, time_limit, metadata = _window(service)
+    assert (ttl, time_limit) == (7200, None)
+    assert "hard_deadline" not in metadata
+
+
+def test_an_uncapped_site_honours_a_named_window(service, client, site):
+    """--for on rccs/bdrt/octopus: a deadline from READY, ceiling = walltime."""
+    site["site"] = _site(time_limit="1-00:00:00")
+    assert _provision(client, serve_sec=1800).status_code == 202
+    ttl, time_limit, metadata = _window(service)
+    assert (ttl, time_limit) == (0, 86400)
+    assert metadata["hard_deadline"] is True
+    assert (metadata["serve_sec"], metadata["serve_ceiling_sec"]) == (1800, 86400)
+
+
+def test_an_uncapped_site_refuses_a_window_above_its_walltime(service, client, site):
+    site["site"] = _site(time_limit="02:00:00")
+    response = _provision(client, serve_sec=3 * 3600)
+    assert response.status_code == 422, response.text
+    assert "7200" in response.json()["detail"]
+    assert service.requests == []
+
+
+@pytest.mark.parametrize("time_limit", ["0", "UNLIMITED", ""])
+def test_an_unlimited_site_bounds_a_named_window_at_thirty_days(time_limit):
+    from umrs.orchestrator.serve_window import CHOSEN_WINDOW_FALLBACK_SEC, resolve_window
+
+    sched = _site(time_limit=time_limit).scheduler
+    window = resolve_window(sched, serve_sec=3600, ttl_sec=3600, is_admin=False)
+    assert window is not None
+    assert (window.serve_sec, window.ceiling_sec) == (3600, CHOSEN_WINDOW_FALLBACK_SEC)
+    assert window.load_margin_sec == 0
 
 
 # ── the clock starts at the first READY ─────────────────────────────────

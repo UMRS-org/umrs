@@ -1201,7 +1201,8 @@ class ProvisionRequest(BaseModel):
             "when the endpoint is ready, a shorter window is raised to the "
             "site minimum and a longer one than the ceiling is refused (422). "
             "Omitted = ttl_sec when it is neither 0 nor 3600, else the site "
-            "default. Ignored for admins and on uncapped sites."
+            "default. For an admin, or on a site that caps nothing, a named "
+            "window is honoured up to the site's Slurm time limit."
         ),
     )
     gpu_count: int = Field(1, ge=1, description="Number of GPUs per node")
@@ -2990,8 +2991,9 @@ def _apply_serving_plan(request, serving_plan, ss, env_vars, **eff) -> dict:
 
 
 def _serve_window_or_422(request, is_admin: Any) -> Any:
-    """The provision's serving window (ADR-122 amendment), None when the
-    site has none or the caller is an admin; 422 above the site's ceiling."""
+    """The provision's serving window (ADR-122 amendment): the capped site's
+    window for a non-admin, else the window the request names (honoured on
+    every site up to its Slurm time limit), else None; 422 above the ceiling."""
     from ..orchestrator.serve_window import ServeWindowTooLong, resolve_window
     from ..orchestrator.site_config import get_site_config
 
