@@ -21,26 +21,6 @@ the design, the row is in
 > [R-CCS-HPBD/r4](https://github.com/R-CCS-HPBD/r4), a reviewed export of the
 > development repository.
 
-## Responsibilities (design → what ships, 2026-09-22)
-
-| Responsibility (design) | Today | Gap |
-|---|---|---|
-| **Account management** — identity, authorisation, quotas, mapping to cluster accounts | user records as JSON files (`umrs-server admin enroll / token / slurm-account`), roles user/admin/service, durable projects, per-user agent-process and disk caps, per-user Slurm accounting (`--account=`), optional per-user SSH delegation | accounts not in Postgres; no per-project GPU-hour budgets |
-| **Data transfer security** — ZeroMQ + CurveZMQ + ZAP only | ZeroMQ control + per-user data sockets with CURVE/ZAP (`session` mode on umrs-front) **and** a FastAPI HTTP sidecar behind the NGINX + auth-sidecar edge (JWT) | — (dual transport accepted by design amendment; gateway = UMRS's edge process) |
-| **Workflow job scheduling** on Slurm / Kubernetes / Podman | durable Job/Attempt engine; one `execution_authority` per job; Slurm + podman-compose (preferred), Kubernetes, Compose; workflow schema 2.0.0 with seven step kinds | no Snakemake/Nextflow/CWL import |
-| **Remote agent session scheduling** | `frontend_session` job kind: rootless-Podman worker sandbox on the front-end with a lease-token rail and credential-injecting inference proxy | no CPU-only venue, no pause/resume |
-| **Self-deployment of models** in sandboxes on GPU nodes | `ENDPOINT_PROVISION` jobs launch vLLM + LiteLLM (text) and BentoML (vision: SAM3, MAE, HMAE) per Slurm job; model registry with scopes, versions, certification; models pre-staged, offline at boot | VLM path undocumented; no single inference contract |
-| **mini-RiVault** — firewalled Podman sandbox around every job, session and model | compute stack via podman-compose profiles; remote sessions in rootless Podman; Singularity backend still present; embedding/ingest compute not sandboxed | Singularity backend still present; embedding/ingest compute not sandboxed |
-| **Raw → vector conversion** into Postgres + pgvector | `KNOWLEDGE_INGEST → UNDERSTAND → EMBED → VERIFY` jobs; `knowledge_node_embeddings`, `memory_vectors` (HNSW); image embeddings for tomography/vision | video absent; embedding policy |
-| **Storage** — S3 by project, Postgres + pgvector, written only through UMRS | `S3_BACKEND` abstraction (SeaweedFS on umrs-front, MinIO elsewhere), attempt-scoped STS credentials, presigned URLs internal only; per-user `s3cfg` still delivered at login | per-user `s3cfg` still delivered at login |
-| **MCP registry** | `/umrs/mcp/*` register / list / tools / call / health; capabilities from Hatch manifests | placement, trust class, lifecycle accounting |
-| **Process model** — UMRS is the parent of everything it launches | Slurm jobs, K8s jobs, compose stacks and frontend sandboxes are all launched and reconciled by UMRS; status relayed to the owning R4 session | — |
-
-The knowledge spine (graph registry, ontology, proposals, verification,
-bundles), the data catalog, skills registry, A2L lineage and companion
-trust also live here; they are the parts of the Scientific Catalog, which is
-not yet one object.
-
 ## Repository layout
 
 ```text
