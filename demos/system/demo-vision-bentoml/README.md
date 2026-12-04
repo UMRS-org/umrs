@@ -1,7 +1,8 @@
 # demo-vision-bentoml
 
-A step sends images to the site's BentoML vision service (`svc-vision2`:
-SAM3 text-prompted segmentation) and a second step summarises what was found.
+A step sends images to a BentoML vision endpoint (SAM3 text-prompted
+segmentation) and a second step summarises what was found. The endpoint is
+one you may use: the site's vision service, or one you serve yourself.
 
 ```
 segment ── summary
@@ -9,9 +10,13 @@ segment ── summary
 
 ## What it shows
 
-- A vision step declares `"requires": ["vision"]`, `"model_type": "vision"`
-  and `"model": "svc-vision2"` in workflow.json. The platform routes it to
-  the vision service; no service URL appears in the workflow.
+- A vision step declares `"requires": ["vision"]` and `"model_type":
+  "vision"` in workflow.json, and pins no model. The platform routes it to a
+  live vision endpoint you may use; no service URL appears in the workflow.
+  (Until 1.1.0 the step pinned `svc-vision2`, one site's vision service.
+  Without the pin a live site vision service still routes first; what
+  changed is the start at trigger time, which now happens only when exactly
+  one vision model is visible to you: see "What it needs".)
 - `ctx.endpoint_vision()` gives a client for the service's task API:
   `submit_and_wait(adapter, image_url, inference_config)` submits one task,
   polls it and returns the result. The adapter here is `sam3`
@@ -45,9 +50,18 @@ are sent (`max_images` in workflow.json); `.png`, `.jpg`, `.jpeg`, `.tif`,
 
 ## What it needs
 
-- **A vision endpoint on the site**: a live `svc-vision2` (SAM3 on the
-  BentoML vision service). Where the site does not serve it, the `segment`
-  step fails at routing. Not every site serves it.
+- **A vision endpoint you may use**: the site's vision service where it runs
+  one, or one you start yourself:
+
+  ```bash
+  r4 endpoint up --model <vision model> --for 1h
+  ```
+
+  When exactly one vision model is visible to you and nothing serves it, the
+  trigger starts it for you (as you; on a site that caps serving time it
+  stops after the site's default window). With several, it starts nothing
+  and the `segment` step fails at routing and says how to start one. Not
+  every site has a vision model.
 - The vision service must be able to read your bucket: it fetches the image
   from the `s3://` URL. If it cannot, each task reports an error and the step
   fails with the first one.

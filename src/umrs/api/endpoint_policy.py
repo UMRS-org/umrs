@@ -48,6 +48,7 @@ def _check_endpoint_spec(spec: dict[str, Any], user_id: str, project_id: str) ->
     from ..orchestrator.caller_roots import foreign_sources, raw_mount_sources
 
     _check_endpoint_spec_recipe(spec)
+    _check_endpoint_spec_window()
     foreign = foreign_sources(
         raw_mount_sources(spec.get("mounts")), project_id, user_id
     )
@@ -121,6 +122,29 @@ def _check_endpoint_spec_recipe(spec: dict[str, Any]) -> None:
     _enforce_provision_authorization(view, is_admin=False)
 
 
+def _check_endpoint_spec_window() -> None:
+    """ADR-122 amendment (2026-12-04): on a site that caps serving time
+    (``scheduler.serve_max_sec``) a non-admin's endpoint has a serving window,
+    which only ``POST /umrs/endpoints/provision`` sets up (clock from READY,
+    walltime ceiling + margin, no janitor renewal). A durable
+    endpoint_provision job carries none, so a non-admin may not submit one
+    there (422); admins never reach this check."""
+    from ..orchestrator.serve_window import serve_ceiling_sec
+    from ..orchestrator.site_config import get_site_config
+
+    ceiling = serve_ceiling_sec(get_site_config().scheduler)
+    if ceiling > 0:
+        raise_typed(
+            PlatformError.jobs(
+                "unprocessable",
+                "this site caps serving time (ceiling "
+                f"{ceiling} s): start the endpoint with 'r4 endpoint up --model "
+                "<model> --for <duration>' (POST /umrs/endpoints/provision); "
+                "an endpoint_provision job carries no serving window",
+            )
+        )
+
+
 def enforce_endpoint_policy(
     spec: dict[str, Any], user_id: str, project_id: str
 ) -> None:
@@ -152,6 +176,7 @@ __all__ = [
     "_check_endpoint_spec",
     "_check_endpoint_spec_model",
     "_check_endpoint_spec_recipe",
+    "_check_endpoint_spec_window",
     "_deny_unless",
     "_spec_targets",
     "enforce_endpoint_policy",

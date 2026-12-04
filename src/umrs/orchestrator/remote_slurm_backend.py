@@ -351,6 +351,7 @@ class RemoteSlurmBackend(SlurmBackend):
             partition_override=",".join(candidates) or None,
             slurm_account=slurm_account,
             nodelist_hint=nodelist_hint,
+            time_limit_sec=kwargs.pop("time_limit_sec", None),
         )
 
         # Pop unused kwargs before building env
@@ -678,6 +679,7 @@ class RemoteSlurmBackend(SlurmBackend):
         partition_override: str | None,
         slurm_account: str | None,
         nodelist_hint: str | None,
+        time_limit_sec: int | None = None,
     ) -> list[str]:
         """Assemble the resource-directive portion of a wrapper-job sbatch CLI.
 
@@ -686,9 +688,14 @@ class RemoteSlurmBackend(SlurmBackend):
         caller appends ``--comment``/``--export`` attribution and the wrapper
         script path. ``scheduler.memory`` is full-node sized; it is scaled by
         the requested GPU fraction so sub-node partitions (e.g. AI4S ``1n1gpu``)
-        do not trip ``MaxMemPerLimit``.
+        do not trip ``MaxMemPerLimit``. ``time_limit_sec`` (a hard-deadline
+        endpoint, serve_window.py) replaces the site's ``--time`` (never
+        above it) and drops ``--time-min``.
         """
+        from .serve_window import slurm_time_values
+
         sched = site.scheduler
+        time_value, time_min = slurm_time_values(sched, time_limit_sec)
         # Explicit GPU request wins; otherwise the site default.
         effective_gpus = gpu_count if gpu_count is not None else sched.gpus
         # Partition auto-selection honours the AI4S "<n>n<g>gpu" convention.
@@ -707,8 +714,8 @@ class RemoteSlurmBackend(SlurmBackend):
         # Optional scalar directives appended only when truthy.
         optional = [
             ("--partition=", partition),
-            ("--time=", sched.time_limit),
-            ("--time-min=", getattr(sched, "time_min", "")),
+            ("--time=", time_value),
+            ("--time-min=", time_min),
             ("--gres=gpu:", effective_gpus if sched.gpus != 0 else None),
             ("--cpus-per-task=", sched.cpus),
             ("--account=", slurm_account),

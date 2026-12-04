@@ -56,7 +56,9 @@ def _expand_env_refs(value: Any) -> Any:
     return value
 
 
-_WRAPPER_CODE_SOURCE_SCRIPTS = frozenset({"serve-model.slurm", "loop-job.slurm"})
+_WRAPPER_CODE_SOURCE_SCRIPTS = frozenset(
+    {"serve-model.slurm", "serve-vision.slurm", "loop-job.slurm"}
+)
 
 
 def wrapper_code_source_defaults(
@@ -189,6 +191,17 @@ class SchedulerConfig:
     # limit (never below this), e.g. to finish before a maintenance
     # reservation instead of pending behind it. "" = not sent.
     time_min: str = ""
+    # Bounded serving windows (ADR-122 amendment, 2026-12-04; see
+    # orchestrator/serve_window.py). Flat keys: the generic loader drops
+    # nested ones. serve_max_sec > 0 caps a non-admin's endpoint: a window
+    # (serve_default_sec when the request names none, raised to
+    # serve_min_sec) that starts at READY and extends up to serve_max_sec;
+    # its Slurm walltime is serve_max_sec + serve_load_margin_sec (capped by
+    # time_limit), with no --time-min. 0 = off (default): endpoints as before.
+    serve_default_sec: int = 0
+    serve_max_sec: int = 0
+    serve_load_margin_sec: int = 0
+    serve_min_sec: int = 0
     gpus: int = 1
     cpus: int = 8
     memory: str = "64G"

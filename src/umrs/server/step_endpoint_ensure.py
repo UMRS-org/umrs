@@ -14,15 +14,19 @@ the run's user may use (own project, or shared with them: ADR-078):
   (:func:`umrs.server.endpoint_relay.ensure_service_replica`); it stays the
   one owner of service lifetime (ADR-106 D-3);
 * any other registered model -> ``provision_endpoint`` as the triggering
-  user, user tier, ``ttl_sec=0``, ``wait=False``, ``access:
+  user, user tier, ``ttl_sec=0`` (the default window on a capped site,
+  below), ``wait=False``, ``access:
   [project:<run project>]``; for the user's own user-scope model ``access:
   []`` instead, so the endpoint stays owner-only (ADR-122 D-4: the run's
   steps reach it as the triggering user, and only the owner widens). The
   handler's own checks (model scope, quota, user gate, failure cap, recipe
   policy) decide; nothing here widens them.
 
-Lifetime is unchanged: the endpoint ends on ``r4 endpoint down`` or its Slurm
-walltime, never with the run. ``metadata.started_by_run`` names the run that
+Lifetime: the endpoint ends on ``r4 endpoint down`` or its Slurm walltime,
+never with the run. On a site that caps serving time (``scheduler.
+serve_max_sec``, ADR-122 amendment) ``ttl_sec=0`` resolves to the site's
+default window: the endpoint stops on its own that long after it is ready
+(finite ``expires_at``), unless its owner extends it. ``metadata.started_by_run`` names the run that
 started it. Plans are made and executed under one process lock and re-read
 the registry, so two triggers never start two endpoints for one model (the
 second sees the first's PROVISIONING row). A step pinning nothing, with

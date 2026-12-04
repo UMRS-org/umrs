@@ -1,8 +1,8 @@
 """demo-vision-bentoml: segment images with the routed BentoML vision service.
 
-The ``segment`` step declares ``"requires": ["vision"]``, ``"model_type":
-"vision"`` and ``"model": "svc-vision2"`` in workflow.json, so the platform
-routes it to the site's vision service. ``ctx.endpoint_vision()`` submits one
+The ``segment`` step declares ``"requires": ["vision"]`` and ``"model_type":
+"vision"`` in workflow.json (no model pin), so the platform routes it to a
+vision endpoint the run's user may use. ``ctx.endpoint_vision()`` submits one
 task per image, polls it and returns the result. The service reads the image
 itself from the ``s3://`` URL the step sends; the step only names it.
 

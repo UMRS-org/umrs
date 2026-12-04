@@ -40,6 +40,7 @@ from .base import (
     OrchestratorBackend,
     OrchestratorConfig,
 )
+from .serve_window import slurm_time_values
 from .site_config import SiteConfig, apply_wrapper_code_source_defaults, get_site_config
 
 logger = logging.getLogger(__name__)
@@ -225,6 +226,7 @@ class SlurmPodmanBackend(OrchestratorBackend):
             "min_gpu_memory_gb", None
         )  # resource hint from model catalog
         ttl_seconds = kwargs.pop("ttl_seconds", None)
+        time_limit_sec = kwargs.pop("time_limit_sec", None)
 
         if partition_override:
             allowed = self._partition_candidates(site.scheduler.partition)
@@ -259,8 +261,11 @@ class SlurmPodmanBackend(OrchestratorBackend):
         if node_count and node_count > 1:
             sbatch_args.append(f"--nodes={node_count}")
             logger.info("Multi-node job: --nodes=%d", node_count)
-        if site.scheduler.time_limit:
-            sbatch_args.append(f"--time={site.scheduler.time_limit}")
+        # A hard-deadline endpoint's walltime (serve_window.py), never above
+        # the site's; this backend sends no --time-min either way.
+        time_value, _ = slurm_time_values(site.scheduler, time_limit_sec)
+        if time_value:
+            sbatch_args.append(f"--time={time_value}")
         # Per-request gpu_count overrides site.scheduler.gpus;
         # partition profile gpus may further override both.
         # When the site scheduler explicitly disables GPU requests

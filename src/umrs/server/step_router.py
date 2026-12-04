@@ -205,6 +205,12 @@ PendingLookup = Callable[[str, str | None], dict[str, Any] | None]
 #: ``alias_models(name) -> models``: the models a role alias (``svc-*``) names.
 AliasLookup = Callable[[str], tuple[str, ...]]
 
+#: What a step that found no endpoint tells its user to do (2026-12-04).
+_START_ONE_HINT = (
+    "Start one you may use with 'r4 endpoint up --model <model> --for <duration>' "
+    "(e.g. --for 2h), then trigger the run again."
+)
+
 
 def _endpoint_id_of(ep: dict[str, Any]) -> str:
     """Return the stable identity used for affinity matching.
@@ -820,7 +826,8 @@ class StepRouter:
             raise StepRoutingError(
                 f"Step '{step.name}' requires "
                 f"capabilities={list(step.requires)} model_type={step.model_type!r} "
-                "but no matching active endpoint was found."
+                "but no matching active endpoint was found. "
+                f"{_START_ONE_HINT}"
             )
 
         # 4. Env fallback (today's behaviour)
@@ -1119,17 +1126,28 @@ def _wait_or_give_up(
     sleep(min(_step_endpoint_poll_sec(), left))
 
 
+def _caller_catalog_context(user_id: str | None, project_id: str | None) -> Any:
+    """The run's user in the run's project, never admin (2026-12-04)."""
+    from umrs.model_registry.store import AccessContext
+
+    memberships = {project_id} if project_id else set()
+    return AccessContext(
+        user_id=user_id or "", is_admin=False, project_memberships=memberships
+    )
+
+
 def _registry_models(
-    capabilities: list[str], model_type: str | None
+    capabilities: list[str], model_type: str | None, *, ctx: Any = None
 ) -> list[dict[str, Any]]:
-    """Model-registry entries of *model_type* carrying every capability."""
+    """Model-registry entries of *model_type* carrying every capability, as
+    *ctx* sees the catalog (default: every entry, the admin view)."""
     try:
         from umrs.api.endpoints import _capability_satisfied
         from umrs.api.models import get_model_store
         from umrs.model_registry.store import AccessContext
 
         store = get_model_store()
-        ctx = AccessContext(user_id="", is_admin=True)
+        ctx = ctx or AccessContext(user_id="", is_admin=True)
         entries = [e.to_dict() for e in store.list_models(ctx, limit=500)]
     except Exception as exc:  # noqa: BLE001
         logger.debug("Model registry lookup failed: %s", exc)
@@ -1140,6 +1158,58 @@ def _registry_models(
         if (not model_type or entry.get("model_type") == model_type)
         and all(_capability_satisfied(entry, tag) for tag in capabilities)
     ]
+
+
+def _registry_served_names() -> set[str]:
+    """Every model name a registry row serves (one scan)."""
+    try:
+        from umrs.orchestrator.endpoint_registry import get_registry
+
+        rows = get_registry().list_all()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Endpoint registry scan failed: %s", exc)
+        return set()
+    names = {ep.model for ep in rows}
+    names.update(str((ep.metadata or {}).get("served_model_name") or "") for ep in rows)
+    return names - {""}
+
+
+def _caller_reaches(name: str, project: str, user_id: str | None) -> bool:
+    """True when a live or starting endpoint of *name* is one the caller may use."""
+    return (
+        _registry_endpoint(name, project, user_id) is not None
+        or _registry_pending(name, project, user_id) is not None
+    )
+
+
+def _caller_models(
+    capabilities: list[str],
+    model_type: str | None,
+    *,
+    user_id: str | None,
+    project_id: str | None,
+) -> list[dict[str, Any]]:
+    """The step's candidate models for the run's user (2026-12-04).
+
+    Those the user may see in the catalog (their own, their project's,
+    system), plus any other whose live or starting endpoint is open to them
+    (an ADR-078 / ADR-122 D-4 share). Another user's private model with no
+    endpoint shared with the run's user is no candidate: it neither splits a
+    step's choice nor gets started for a caller who may not provision it.
+    Before, the list was the admin view of the whole catalog.
+    """
+    ctx = _caller_catalog_context(user_id, project_id)
+    visible = _registry_models(capabilities, model_type, ctx=ctx)
+    seen = {entry.get("name") for entry in visible}
+    served = _registry_served_names()
+    shared = [
+        entry
+        for entry in _registry_models(capabilities, model_type)
+        if entry.get("name") not in seen
+        and entry.get("name") in served
+        and _caller_reaches(str(entry.get("name")), project_id or "", user_id)
+    ]
+    return visible + shared
 
 
 def _endpoint_caller(user_id: str | None, project_id: str) -> Any:
@@ -1248,8 +1318,15 @@ def build_registry_backed_router(
     def _find_pending(model_name: str, proj: str | None) -> dict[str, Any] | None:
         return _registry_pending(model_name, proj or project_id or "", user_id)
 
+    def _find_models(
+        capabilities: list[str], model_type: str | None
+    ) -> list[dict[str, Any]]:
+        return _caller_models(
+            capabilities, model_type, user_id=user_id, project_id=project_id
+        )
+
     return StepRouter(
-        find_models=_registry_models,
+        find_models=_find_models,
         find_endpoint=_find_endpoint,
         find_pending=_find_pending,
         alias_models=_role_alias_models,

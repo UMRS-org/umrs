@@ -141,6 +141,9 @@ ENDPOINTS_ERRORS = {
     # 2026-10-23 (bdrt failing re-provision storm): the last attempts of this
     # model on this venue failed within the cap window; Retry-After says when.
     "endpoints.provision_capped": 429,
+    # 2026-12-04 (ADR-122 amendment): a serving window above the site's
+    # ceiling (scheduler.serve_max_sec); the detail names the ceiling.
+    "endpoints.unprocessable": 422,
 }
 
 MODELS_ERRORS = {

@@ -993,12 +993,6 @@
       "fingerprint": "52b9d7d80e7a5dddc25d88b4fb8739de26f49f844bca138419017cd80e226e02"
     },
     {
-      "file": "src/umrs/orchestrator/endpoint_registry.py",
-      "function": "RegisteredEndpoint.to_dict",
-      "complexity": 17,
-      "fingerprint": "73917a89687564fb30b7cd89fc04345e932784a4803f966a0fe62395d8578f67"
-    },
-    {
       "file": "src/umrs/orchestrator/hybrid/k8s_slurm_scheduler.py",
       "function": "K8sToSlurmTranslator._generate_script",
       "complexity": 14,

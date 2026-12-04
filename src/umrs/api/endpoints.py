@@ -860,8 +860,14 @@ def _refresh_probe(endpoint: Any) -> tuple[str, str, Any]:
     path = metadata.get("readiness_path")
     role_probe = metadata.get("role_probe")
     if role_probe:
-        return str(role_probe), str(metadata.get("vision_adapter") or endpoint.model), path
-    kind = metadata.get("readiness_probe") or _resolve_readiness_probe_mode(endpoint.model)
+        return (
+            str(role_probe),
+            str(metadata.get("vision_adapter") or endpoint.model),
+            path,
+        )
+    kind = metadata.get("readiness_probe") or _resolve_readiness_probe_mode(
+        endpoint.model
+    )
     return str(kind), str(metadata.get("served_model_name") or endpoint.model), path
 
 
@@ -982,6 +988,10 @@ class EndpointResponse(BaseModel):
     job_status: str | None = None
     max_model_len: int | None = None
     variant: str | None = None
+    # ADR-122 amendment: the serving window of a capped site's endpoint.
+    hard_deadline: bool = False
+    serve_remaining_sec: int | None = None
+    serve_ceiling_at: str | None = None
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -1100,6 +1110,11 @@ def _target_under(target: str, root: str) -> bool:
     return normalized == root or normalized.startswith(root + "/")
 
 
+# Upper bound on serve_sec / add_sec (30 days): a sanity bound so no request
+# value reaches datetime arithmetic unbounded; site ceilings stay the policy.
+MAX_SERVE_FIELD_SEC = 30 * 24 * 3600
+
+
 class ProvisionRequest(BaseModel):
     """Request to provision a new endpoint (U-202)."""
 
@@ -1175,6 +1190,19 @@ class ProvisionRequest(BaseModel):
         3600,
         ge=0,
         description="TTL in seconds (0 = no expiry / never auto-recycle)",
+    )
+    serve_sec: int | None = Field(
+        None,
+        ge=1,
+        le=MAX_SERVE_FIELD_SEC,
+        description=(
+            "Serving window in seconds on a site that caps serving time "
+            "(scheduler.serve_max_sec, ADR-122 amendment): the clock starts "
+            "when the endpoint is ready, a shorter window is raised to the "
+            "site minimum and a longer one than the ceiling is refused (422). "
+            "Omitted = ttl_sec when it is neither 0 nor 3600, else the site "
+            "default. Ignored for admins and on uncapped sites."
+        ),
     )
     gpu_count: int = Field(1, ge=1, description="Number of GPUs per node")
     node_count: int = Field(
@@ -2364,6 +2392,73 @@ async def mark_endpoint_used(
     return EndpointResponse(**endpoint.to_dict())
 
 
+class ServeExtendRequest(BaseModel):
+    """``POST /{job_id}/extend`` body (ADR-122 amendment)."""
+
+    add_sec: int = Field(
+        ..., gt=0, le=MAX_SERVE_FIELD_SEC, description="Seconds to add to the window"
+    )
+
+
+class ServeExtendResponse(BaseModel):
+    """The window of a hard-deadline endpoint after an extend."""
+
+    job_id: str
+    expires_at: str
+    serve_ceiling_at: str | None = None
+    serve_remaining_sec: int | None = None
+    granted_sec: int
+
+
+@router.post(
+    "/{job_id}/extend",
+    response_model=ServeExtendResponse,
+    summary="Extend a hard-deadline endpoint's serving window",
+    description="""
+    ADR-122 amendment: on a site that caps serving time, move a hard-deadline
+    endpoint's deadline later by `add_sec`, never past its ceiling. 409 when
+    the row has no window, is co-served, has not started its window (not yet
+    ready) or is already at its ceiling. The owner, a project manager or an
+    admin may extend (the same rule as down/stop).
+    """,
+)
+async def extend_endpoint_window(
+    job_id: str,
+    body: ServeExtendRequest,
+    project_id: str | None = Depends(get_project_id_optional),
+    registry: EndpointRegistry = Depends(get_registry),
+    is_admin: bool = Depends(_caller_is_admin),
+    requesting_user: str | None = Depends(_get_requesting_user),
+) -> ServeExtendResponse:
+    """Extend the serving window, capped at the row's ceiling."""
+    from ..orchestrator import serve_window as sw
+
+    _require_identity_for_mutation(project_id, "Extend endpoint")
+    existing = registry.get_by_job_id(job_id)
+    if not existing:
+        raise_typed(
+            PlatformError.endpoints("not_found", f"Endpoint not found: {job_id}"),
+        )
+    _forbid_unless_manager(
+        existing, project_id, user_id=requesting_user, is_admin=is_admin
+    )
+    _refuse_co_served(existing, "extend")
+    try:
+        deadline = sw.extended_deadline(existing, body.add_sec)
+    except sw.ServeExtendRefused as exc:
+        raise_typed(PlatformError.endpoints("conflict", str(exc)), cause=exc)
+    granted = int((deadline - existing.expires_at).total_seconds())
+    endpoint = registry.extend_ttl(job_id, deadline) or existing
+    fields = sw.window_fields(endpoint)
+    return ServeExtendResponse(
+        job_id=job_id,
+        expires_at=endpoint.expires_at.isoformat() + "Z",
+        serve_ceiling_at=fields["serve_ceiling_at"],
+        serve_remaining_sec=fields["serve_remaining_sec"],
+        granted_sec=granted,
+    )
+
+
 def _metrics_headers() -> dict[str, str]:
     """LiteLLM bearer for /metrics when configured (best-effort)."""
     try:
@@ -2894,6 +2989,39 @@ def _apply_serving_plan(request, serving_plan, ss, env_vars, **eff) -> dict:
     return eff
 
 
+def _serve_window_or_422(request, is_admin: Any) -> Any:
+    """The provision's serving window (ADR-122 amendment), None when the
+    site has none or the caller is an admin; 422 above the site's ceiling."""
+    from ..orchestrator.serve_window import ServeWindowTooLong, resolve_window
+    from ..orchestrator.site_config import get_site_config
+
+    try:
+        return resolve_window(
+            get_site_config().scheduler,
+            serve_sec=request.serve_sec,
+            ttl_sec=request.ttl_sec,
+            is_admin=is_admin is True,
+        )
+    except ServeWindowTooLong as exc:
+        raise_typed(PlatformError.endpoints("unprocessable", str(exc)), cause=exc)
+
+
+def _apply_serve_window(
+    window: Any, metadata: dict, ttl_sec: int
+) -> tuple[int, int | None]:
+    """``(ttl_sec, time_limit_sec)`` of the provision.
+
+    A hard-deadline row registers with no expiry: its clock starts at its
+    first READY (``EndpointRegistry.update_status``), so queue and load time
+    are not the caller's window. Its job asks for the ceiling plus the load
+    margin as walltime.
+    """
+    if window is None:
+        return ttl_sec, None
+    metadata.update(window.metadata())
+    return 0, window.time_limit_sec
+
+
 def _optional_metadata_fields(
     metadata: dict,
     request,
@@ -2996,7 +3124,7 @@ def _refuse_co_served(endpoint: Any, action: str) -> None:
     The caller acts on the primary, which takes every serving with it."""
     from ..orchestrator.co_serve import CO_SERVED_BY_KEY
 
-    primary = ((getattr(endpoint, "metadata", None) or {}).get(CO_SERVED_BY_KEY))
+    primary = (getattr(endpoint, "metadata", None) or {}).get(CO_SERVED_BY_KEY)
     if not primary:
         return
     raise_typed(
@@ -3606,6 +3734,9 @@ async def provision_endpoint(
     # already-provisioning dedupe returns below, silently receiving a
     # 200/202 it should have failed with. Fail fast before ANY reuse return.
     _enforce_recipe_policy(is_admin, request)
+    # ADR-122 amendment: the serving window of a capped site (422 above its
+    # ceiling), decided before any reuse return.
+    serve_window = _serve_window_or_422(request, is_admin)
 
     # ADR-122 D-5: the model-scope check precedes every reuse return, and
     # the name resolves for this caller (own user model, project's, system).
@@ -3809,6 +3940,9 @@ async def provision_endpoint(
     # W5/U3 (2026-10-05): max_output_tokens / reasoning flags the LLM proxy's
     # /v1/models listing publishes per model (known values only).
     request_metadata.update(endpoint_limit_metadata(model_entry))
+    effective_ttl_sec, time_limit_sec = _apply_serve_window(
+        serve_window, request_metadata, effective_ttl_sec
+    )
 
     _require_egress_proxy_for_request(request)
 
@@ -3845,6 +3979,7 @@ async def provision_endpoint(
         metadata=request_metadata,
         requesting_user=requesting_user,
         variant=request.variant,
+        time_limit_sec=time_limit_sec,
     )
 
     return await _finalize_provision(
@@ -4152,6 +4287,32 @@ def _upgrade_model_path(
     return resolved
 
 
+def _refuse_upgrade_conflict(endpoint: Any, job_id: str) -> None:
+    """409 for an upgrade this row cannot take.
+
+    Concurrency gate (Q-13 #3): one in-flight upgrade per endpoint. ADR-122
+    amendment: a hard-deadline row is not upgraded in place, since its
+    replacement job would carry neither the window's walltime nor its clock;
+    the caller starts a new endpoint (``r4 endpoint up --for``) instead.
+    """
+    from ..orchestrator.serve_window import is_hard_deadline
+
+    if endpoint.metadata.get("upgrade_in_flight"):
+        raise_typed(
+            PlatformError.endpoints(
+                "conflict", f"an upgrade is already in flight for endpoint {job_id}"
+            ),
+        )
+    if is_hard_deadline(endpoint):
+        raise_typed(
+            PlatformError.endpoints(
+                "conflict",
+                f"endpoint {job_id} has a serving window and is not upgraded in "
+                "place; start a new endpoint with the new model (--for)",
+            ),
+        )
+
+
 class EndpointUpgradeRequest(BaseModel):
     """Payload for POST /umrs/endpoints/{job_id}/upgrade."""
 
@@ -4241,13 +4402,7 @@ async def upgrade_endpoint(
         user_id=requesting_user,
     )
 
-    # Concurrency gate (Q-13 #3): one in-flight upgrade per endpoint.
-    if endpoint.metadata.get("upgrade_in_flight"):
-        raise_typed(
-            PlatformError.endpoints(
-                "conflict", f"an upgrade is already in flight for endpoint {job_id}"
-            ),
-        )
+    _refuse_upgrade_conflict(endpoint, job_id)
 
     from ..orchestrator.service import get_orchestration_service
 
