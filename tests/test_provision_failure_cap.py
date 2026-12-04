@@ -44,7 +44,14 @@ KEY = cap.AttemptKey("default", "Qwen3.8-27B-NVFP4", None, VENUE)
 
 @pytest.fixture(autouse=True)
 def _ring_buffer_only(monkeypatch):
-    """The in-process audit buffer, empty, and no persistent store."""
+    """The in-process audit buffer, empty, and no persistent store.
+
+    No model store either: the caller-aware name resolution (ADR-122 D-5)
+    reads the module-level store before the stubbed resolver, and a store
+    another test left behind (the r4-ext suite on Postgres without the r4
+    tables) fails that lookup closed with a 403.
+    """
+    monkeypatch.setattr("umrs.api.models._model_store", None)
     monkeypatch.setattr(audit_events, "_audit_store", None)
     monkeypatch.setattr(audit_events, "_audit_buffer", [])
     monkeypatch.setenv("UMRS_CLUSTER", VENUE)
