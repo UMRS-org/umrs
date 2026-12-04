@@ -15,6 +15,13 @@ renews it, and ``POST /umrs/endpoints/{job_id}/extend`` moves its deadline
 up to the ceiling and no further. Its Slurm job asks for ``ceiling + load
 margin`` (never more than the site's ``time_limit``) and no ``--time-min``.
 Admins are not capped.
+
+A window the caller names (``serve_sec``, ``r4 endpoint up --for``) is
+honoured on every site (2026-12-04, maintainer: option 1): on a site
+without ``serve_max_sec``, and for an admin on a capped site, it becomes a
+hard-deadline row whose ceiling is the site's Slurm ``time_limit`` (30 days
+when the site sets none). A request that names no window keeps the site's
+behaviour: capped sites give the default window, other sites the old TTL.
 """
 
 from __future__ import annotations
@@ -98,8 +105,9 @@ def serve_ceiling_sec(sched: Any) -> int:
 def resolve_window(
     sched: Any, *, serve_sec: int | None, ttl_sec: int, is_admin: bool
 ) -> ServeWindow | None:
-    """The window of a provision, or None when none applies (admin, or a
-    site without ``serve_max_sec``). Raises :class:`ServeWindowTooLong`.
+    """The window of a provision, or None when none applies (an admin or a
+    site without ``serve_max_sec``, and the request names no window).
+    Raises :class:`ServeWindowTooLong`.
 
     A site that sets the ceiling but leaves ``serve_default_sec`` at 0 gets
     the ceiling as its default (not a window that ends at READY), and a
@@ -107,7 +115,7 @@ def resolve_window(
     """
     ceiling = serve_ceiling_sec(sched)
     if is_admin or ceiling <= 0:
-        return None
+        return _chosen_window(sched, serve_sec)
     default = min(_sec(sched, "serve_default_sec") or ceiling, ceiling)
     window = requested_window(serve_sec, ttl_sec, default)
     if window > ceiling:
@@ -117,6 +125,30 @@ def resolve_window(
         ceiling_sec=ceiling,
         load_margin_sec=_sec(sched, "serve_load_margin_sec"),
     )
+
+
+#: Ceiling of a caller-named window on a site whose Slurm ``time_limit`` is
+#: unlimited or unset: the request field's own bound (30 days).
+CHOSEN_WINDOW_FALLBACK_SEC = 30 * 24 * 3600
+
+
+def _site_time_limit_sec(sched: Any) -> int:
+    """The site's Slurm ``time_limit`` in seconds, else the 30-day fallback."""
+    from .endpoint_relay import parse_slurm_duration  # it imports the registry
+
+    site_sec = parse_slurm_duration(str(getattr(sched, "time_limit", "") or ""))
+    return int(site_sec) if site_sec else CHOSEN_WINDOW_FALLBACK_SEC
+
+
+def _chosen_window(sched: Any, serve_sec: int | None) -> ServeWindow | None:
+    """A window the caller named where the site caps nothing (or for an
+    admin): bounded by the site's walltime only, no load margin."""
+    if serve_sec is None:
+        return None
+    ceiling = _site_time_limit_sec(sched)
+    if int(serve_sec) > ceiling:
+        raise ServeWindowTooLong(int(serve_sec), ceiling)
+    return ServeWindow(serve_sec=int(serve_sec), ceiling_sec=ceiling, load_margin_sec=0)
 
 
 def _hms(total_sec: int) -> str:
