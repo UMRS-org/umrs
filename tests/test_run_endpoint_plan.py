@@ -798,3 +798,45 @@ def test_runner_without_a_factory_calls_no_ensure(runner, tmp_path, monkeypatch)
     )
 
     assert record.status == "succeeded", record.error
+
+
+# ── slice 5: the plan's read-only step states (the run's serving status) ──
+
+
+def test_step_states_say_deferred_until_the_gate_passes():
+    plan, _fake = _plan(
+        [_plain("prep"), _gate("approve", ["prep"]), _seg("seg", after=["approve"])]
+    )
+    plan.initial()
+    before = plan.step_states()["seg"]
+    plan.step_done("approve", None, True)
+    after = plan.step_states()["seg"]
+
+    assert before == {
+        "start": "after_gate",
+        "ready": False,
+        "attempted": False,
+        "fired": False,
+        "gates_pending": ["approve"],
+    }
+    assert (after["ready"], after["attempted"], after["fired"], after["gates_pending"]) == (
+        True,
+        True,
+        True,
+        [],
+    )
+
+
+def test_plan_step_states_of_a_record_never_raises(monkeypatch):
+    record = types.SimpleNamespace(execution_id="wf-9", dispatch_token="t", status="running")
+    monkeypatch.setenv(rp.STRICT_ENV, "1")
+    assert rp.plan_step_states(record) == {}  # no plan: strict mode does not raise
+
+    plan, _fake = _plan([_seg("seg")])
+    rp.register_plan(record, plan)
+    try:
+        assert rp.plan_step_states(record)["seg"]["start"] == "at_trigger"
+        monkeypatch.setattr(plan, "step_states", lambda: 1 / 0)
+        assert rp.plan_step_states(record) == {}
+    finally:
+        rp.forget_plan(record)

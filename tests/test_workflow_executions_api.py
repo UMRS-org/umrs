@@ -191,3 +191,97 @@ def test_cancel_falls_back_to_durable_workflow_job(client, monkeypatch):
     assert response.status_code == 200
     assert store.cancelled is True
     assert response.json()["execution"]["status"] == "cancelled"
+
+
+# ── slice 5a: the run's serving status ────────────────────────────────────
+
+
+@pytest.fixture
+def endpoints(monkeypatch):
+    from umrs.orchestrator.endpoint_registry import EndpointRegistry
+
+    reg = EndpointRegistry()
+    monkeypatch.setattr("umrs.orchestrator.endpoint_registry.get_registry", lambda: reg)
+    return reg
+
+
+def _serving_record(endpoints):
+    from umrs.orchestrator.endpoint_registry import EndpointStatus
+
+    record = get_execution_registry().create(
+        workflow_name="wf",
+        user_id="alice",
+        params={"project_id": "project-a"},
+        identity_provenance="gateway_verified",
+    )
+    endpoints.register(
+        project_id="project-a",
+        model="sam3.1",
+        job_id="ep-7f3a",
+        host="node-7.internal",
+        port=4111,
+        backend="slurm",
+        ttl_sec=0,
+        metadata={"owner_id": "alice", "started_by_run": record.execution_id},
+    )
+    endpoints.get_by_job_id("ep-7f3a").status = EndpointStatus.READY
+    record.results.update(
+        {
+            "_serving_plan": {"seg": {"model": "sam3.1", "requires": ["vision"]}},
+            "_routing": {
+                "seg": {
+                    "resolved_via": "registry_capability",
+                    "endpoint_id": "ep-7f3a",
+                    "api_base": "http://node-7.internal:4111/v1",
+                }
+            },
+        }
+    )
+    return record
+
+
+def test_status_carries_serving(client, endpoints):
+    record = _serving_record(endpoints)
+
+    response = client.get(
+        f"/umrs/workflows/executions/{record.execution_id}", headers=_auth_headers()
+    )
+
+    assert response.status_code == 200
+    serving = response.json()["execution"]["serving"]
+    assert serving["v"] == 1 and serving["run_terminal"] is False
+    (row,) = serving["endpoints"]
+    assert (row["key"], row["job_id"], row["origin"], row["visibility"], row["status"]) == (
+        "e1",
+        "ep-7f3a",
+        "started",
+        "full",
+        "ready",
+    )
+    assert serving["steps"] == {"seg": {"endpoint": "e1", "phase": "routed"}}
+    assert "node-7" not in response.text
+
+
+def test_job_only_payload_serving_unavailable(client, monkeypatch):
+    monkeypatch.setattr(jobs_api, "_job_store", FakeJobStore(_workflow_job()))
+
+    response = client.get("/umrs/workflows/executions/wf-durable", headers=_auth_headers())
+
+    assert response.status_code == 200
+    assert response.json()["execution"]["serving"] == {
+        "v": 1,
+        "unavailable": "record_not_in_memory",
+    }
+
+
+def test_cancel_payload_has_no_serving(client, endpoints, monkeypatch):
+    """Guard: only the status routes carry ``serving``."""
+    record = _serving_record(endpoints)
+    response = client.post(
+        f"/umrs/workflows/executions/{record.execution_id}/cancel", headers=_auth_headers()
+    )
+    assert response.status_code == 200 and "serving" not in response.json()["execution"]
+
+    monkeypatch.setattr(jobs_api, "_job_store", FakeJobStore(_workflow_job()))
+    response = client.post("/umrs/workflows/executions/wf-durable/cancel", headers=_auth_headers())
+    assert response.status_code == 200 and "serving" not in response.json()["execution"]

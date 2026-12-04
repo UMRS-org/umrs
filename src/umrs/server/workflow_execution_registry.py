@@ -73,8 +73,10 @@ _TERMINAL = {"succeeded", "failed", "cancelled"}
 
 #: ``StepProgress.extra`` keys a wholesale ``set_step(extra=...)`` (a retry's
 #: attempt counter, a result) keeps: the connected-HPC lane's job facts are
-#: the reaper's only way to find a step's Slurm jobs and workdirs.
-STICKY_STEP_EXTRA = ("slurm_jobs",)
+#: the reaper's only way to find a step's Slurm jobs and workdirs; the
+#: step's endpoint wait facts (``endpoint_wait``) feed the run's serving
+#: status and its logs ("waited 3m") after the step's result lands.
+STICKY_STEP_EXTRA = ("slurm_jobs", "endpoint_wait")
 
 
 @dataclass

@@ -170,6 +170,9 @@ class _NullPlan:
     def step_done(self, _name: str, _err: str | None, _is_gate: bool) -> None:
         return None
 
+    def step_states(self) -> dict[str, dict[str, Any]]:
+        return {}
+
 
 class _LegacyPlan(_NullPlan):
     """A ``prelaunch(record)`` callable (``run_workflow_record(prelaunch=)``):
@@ -498,6 +501,26 @@ class EndpointPlan:
         if consumer is not None:
             self._consumed(consumer)
 
+    # ── read-only view (the run's serving status, slice 5) ─────────────
+
+    def step_states(self) -> dict[str, dict[str, Any]]:
+        """Per consumer step: its effective ``start``, whether its start
+        condition holds (``ready``), whether its key was asked for
+        (``attempted``) or is usable (``fired``), and the upstream gates
+        not passed yet (``gates_pending``). Step names only: no key, no
+        job, no policy."""
+        with self.lock:
+            return {
+                c.name: {
+                    "start": c.start,
+                    "ready": self._ready(c),
+                    "attempted": c.key in self.attempted,
+                    "fired": c.key in self.fired,
+                    "gates_pending": sorted(c.gates - self.passed_gates),
+                }
+                for c in self.consumers.values()
+            }
+
 
 # ── the process-local plan map ───────────────────────────────────────────
 
@@ -531,6 +554,22 @@ def plan_for(record: Any) -> Any:
     if strict and getattr(record, "status", None) == "running":
         raise AssertionError(f"no endpoint plan registered for {_plan_key(record)}")
     return _NULL
+
+
+def plan_step_states(record: Any) -> dict[str, dict[str, Any]]:
+    """:meth:`EndpointPlan.step_states` of *record*'s dispatch; {} when no
+    plan is registered here (another process runs it, or it ended). Never
+    raises (a status read must not fail on it, strict mode included)."""
+    with _PLANS_LOCK:
+        plan = _PLANS.get(_plan_key(record))
+    reader = getattr(plan, "step_states", None)
+    if not callable(reader):
+        return {}
+    try:
+        return dict(reader())
+    except Exception:
+        logger.exception("endpoint plan states of %s unreadable", _plan_key(record))
+        return {}
 
 
 def forget_plan(record: Any) -> None:

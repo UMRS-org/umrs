@@ -203,6 +203,94 @@ def test_http_durable_job_cross_tenant_denied(client, monkeypatch):
     assert response.status_code == 403
 
 
+# ── slice 5a: serving status over ZMQ; results drop runner-private keys ──
+
+
+@pytest.fixture
+def served_run(monkeypatch):
+    """A run of alice's whose step was routed to a READY row she started."""
+    from umrs.orchestrator.endpoint_registry import EndpointRegistry, EndpointStatus
+
+    endpoints = EndpointRegistry()
+    monkeypatch.setattr("umrs.orchestrator.endpoint_registry.get_registry", lambda: endpoints)
+    record = get_execution_registry().create(
+        workflow_name="wf",
+        user_id="alice",
+        params={"project_id": "project-a"},
+        identity_provenance="gateway_verified",
+    )
+    endpoints.register(
+        project_id="project-a",
+        model="sam3.1",
+        job_id="ep-1",
+        host="node-7.internal",
+        port=4111,
+        backend="slurm",
+        ttl_sec=0,
+        metadata={"owner_id": "alice", "started_by_run": record.execution_id},
+    )
+    endpoints.get_by_job_id("ep-1").status = EndpointStatus.READY
+    record.results.update(
+        {
+            "steps": {"seg": {"ok": 1}},
+            "final": {"ok": 1},
+            "_serving_plan": {"seg": {"model": "sam3.1", "requires": ["vision"]}},
+            "_routing": {
+                "seg": {
+                    "resolved_via": "registry_capability",
+                    "endpoint_id": "ep-1",
+                    "api_base": "http://node-7.internal:4111/v1",
+                }
+            },
+            "_endpoint_ensure": [{"model": "sam3.1", "job_id": "ep-1", "steps": ["seg"]}],
+        }
+    )
+    return record
+
+
+def _zmq(cmd, user: str, project: str, execution_id: str) -> dict:
+    payload = {"execution_id": execution_id, "project_id": project, "_identity_verified": True}
+    return json.loads(handle_workflow_command(cmd, user, json.dumps(payload)))
+
+
+def test_zmq_results_strip_private_keys(served_run):
+    data = _zmq(TaskCmd.WORKFLOW_RESULTS, "alice", "project-a", served_run.execution_id)
+
+    assert data["status"] == "ok"
+    assert data["results"] == {"steps": {"seg": {"ok": 1}}, "final": {"ok": 1}}
+    text = json.dumps(data)
+    assert "_routing" not in text and "_endpoint_ensure" not in text
+    assert "api_base" not in text and "node-7" not in text
+
+
+def test_zmq_status_carries_serving(served_run):
+    data = _zmq(TaskCmd.WORKFLOW_STATUS, "alice", "project-a", served_run.execution_id)
+
+    serving = data["execution"]["serving"]
+    assert [(r["key"], r["job_id"], r["origin"]) for r in serving["endpoints"]] == [
+        ("e1", "ep-1", "started")
+    ]
+    assert serving["steps"]["seg"] == {"endpoint": "e1", "phase": "routed"}
+    assert "node-7" not in json.dumps(data)
+
+
+def test_zmq_status_job_only_serving_unavailable(monkeypatch):
+    monkeypatch.setattr(jobs_api, "_job_store", FakeJobStore(_workflow_job()))
+    data = _zmq(TaskCmd.WORKFLOW_STATUS, "alice", "project-a", "wf-durable")
+    assert data["execution"]["serving"] == {"v": 1, "unavailable": "record_not_in_memory"}
+
+
+def test_other_user_cannot_read_run_serving(served_run, client):
+    """Guard: the serving view is behind the run's own access check."""
+    data = _zmq(TaskCmd.WORKFLOW_STATUS, "bob", "project-b", served_run.execution_id)
+    assert data["status"] == "error" and "execution" not in data
+    response = client.get(
+        f"/umrs/workflows/executions/{served_run.execution_id}",
+        headers=_auth_headers(user="bob", project="project-b"),
+    )
+    assert response.status_code in (403, 404) and "serving" not in response.text
+
+
 def test_zmq_status_denies_cross_tenant():
     registry = get_execution_registry()
     record = registry.create(

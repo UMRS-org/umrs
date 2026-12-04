@@ -42,6 +42,7 @@ from umrs.server.workflow_catalog_versions import (
     retire_version_files,
     sweep_pending_removals,
 )
+from umrs.server.workflow_serving_view import job_only_serving, safe_serving
 from umrs.server.workflow_versions import (
     CODE_UNAVAILABLE,
     WorkflowVersionError,
@@ -218,7 +219,30 @@ def _step_endpoint_meta(step: dict[str, Any]) -> dict[str, Any]:
     meta = {key: step[key] for key in keys if step.get(key) is not None}
     if is_gate_step(step):
         meta["gate"] = True
+    step_type = _step_type(step)
+    if step_type:
+        meta["step_type"] = step_type
     return meta
+
+
+def _step_type(step: dict[str, Any]) -> str | None:
+    """``manual_gate`` / ``gate`` / ``model`` (it routes to a model), else
+    None (a plain step keeps its old catalog shape)."""
+    if step.get("manual_gate"):
+        return "manual_gate"
+    if is_gate_step(step):
+        return "gate"
+    if any(step.get(key) for key in ("model", "model_type", "requires")):
+        return "model"
+    return None
+
+
+def public_results(results: dict[str, Any]) -> dict[str, Any]:
+    """A run's results without its runner-private ``_``-prefixed keys
+    (``_routing``, ``_endpoint_ensure``, ``_serving_plan``: endpoint ids, an
+    api base, ensure rows). The run's status carries the allowlisted
+    ``serving`` view instead (slice 5a)."""
+    return {k: v for k, v in dict(results or {}).items() if not str(k).startswith("_")}
 
 
 def catalog_steps(workflow_json: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2657,22 +2681,13 @@ def _handle_workflow_status(client_id: str, payload_str: str) -> str:
             }
         )
     if record is not None:
-        return json.dumps(
-            {
-                "status": "ok",
-                "execution": record.to_dict(),
-            },
-            default=str,
-        )
+        # Slice 5a: the run's serving status (the status routes only).
+        execution = {**record.to_dict(), "serving": safe_serving(record, job)}
+        return json.dumps({"status": "ok", "execution": execution}, default=str)
     from umrs.api.workflow_auth import execution_payload_from_job
 
-    return json.dumps(
-        {
-            "status": "ok",
-            "execution": execution_payload_from_job(job),
-        },
-        default=str,
-    )
+    execution = {**execution_payload_from_job(job), "serving": job_only_serving()}
+    return json.dumps({"status": "ok", "execution": execution}, default=str)
 
 
 def _handle_workflow_results(client_id: str, payload_str: str) -> str:
@@ -2708,7 +2723,7 @@ def _handle_workflow_results(client_id: str, payload_str: str) -> str:
         {
             "status": "ok",
             "execution": record.to_dict(),
-            "results": record.results,
+            "results": public_results(record.results),
             "artifacts": record.artifacts,
         },
         default=str,

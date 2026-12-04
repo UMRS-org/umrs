@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 import types
 from datetime import datetime
 from typing import Any
@@ -457,6 +458,166 @@ def test_a_cancelled_run_stops_waiting(monkeypatch):
         sr.resolve_waiting(
             _Flip(after=10**9).router(), StepSpec.from_dict(_vision_step()), cancelled=lambda: True
         )
+
+
+def test_resolve_waiting_reports_pending_before_sleep(monkeypatch):
+    """Slice 5: each pending answer is reported (with the wall-clock time
+    the wait gives up at) before the sleep that follows it."""
+    monkeypatch.setenv("UMRS_STEP_ENDPOINT_WAIT_SEC", "600")
+    events: list[Any] = []
+
+    def sleep(_sec: float) -> None:
+        events.append("sleep")
+
+    def on_pending(pending: Any, gives_up_at: float) -> None:
+        events.append((pending.model, pending.status, round(gives_up_at - time.time())))
+
+    decision = sr.resolve_waiting(
+        _Flip(after=2).router(),
+        StepSpec.from_dict(_vision_step()),
+        sleep=sleep,
+        on_pending=on_pending,
+    )
+    assert decision.endpoint_id == "ep-1"
+    assert events == [("hmae", "starting", 600), "sleep", ("hmae", "starting", 600), "sleep"]
+
+
+def _waited(record: Any, cancelled: Any = None, after: int = 10**9) -> Any:
+    from umrs.server.workflow_serving_view import WaitFacts
+
+    waits = WaitFacts(record, "seg")
+    return waits.track(
+        lambda: sr.resolve_waiting(
+            _Flip(after=after).router(),
+            StepSpec.from_dict(_vision_step()),
+            cancelled=cancelled,
+            sleep=lambda _s: None,
+            on_pending=waits.on_pending,
+        )
+    )
+
+
+def test_wait_fact_gave_up_on_timeout(monkeypatch):
+    monkeypatch.setenv("UMRS_STEP_ENDPOINT_WAIT_SEC", "0.05")
+    monkeypatch.setenv("UMRS_STEP_ENDPOINT_POLL_SEC", "0.01")
+    record = get_execution_registry().create(workflow_name="w", user_id="alice")
+
+    with pytest.raises(sr.StepRoutingError, match="not READY"):
+        _waited(record)
+    facts = record.steps["seg"].extra["endpoint_wait"]["hmae"]
+    assert (facts["status"], facts["gave_up"], facts["resolved"]) == ("starting", True, False)
+    assert facts["since"] <= time.time() and facts["gives_up_at"] >= facts["since"]
+
+
+def test_wait_fact_gave_up_on_cancel():
+    record = get_execution_registry().create(workflow_name="w", user_id="alice")
+
+    with pytest.raises(sr.StepRoutingError, match="cancelled while waiting"):
+        _waited(record, cancelled=lambda: True)
+    assert record.steps["seg"].extra["endpoint_wait"]["hmae"]["gave_up"] is True
+
+
+def test_wait_recorded_then_resolved(probe, tmp_path):
+    record = _run(_Flip(after=2).router(), tmp_path)
+
+    assert record.status == "succeeded", record.error
+    facts = record.steps["seg"].extra["endpoint_wait"]["hmae"]
+    assert (facts["resolved"], facts["gave_up"], facts["status"]) == (True, False, "starting")
+    # the step's result (its own extra) did not wipe the wait facts
+    assert record.steps["seg"].extra["extra"] == {"api_base": "http://vision"}
+    view = record.results["_serving_plan"]
+    assert view == {
+        "seg": {
+            "model": None,
+            "variant": None,
+            "requires": ["vision"],
+            "model_type": "vision",
+            "policy": {
+                "serve_sec": None,
+                "start": "at_trigger",
+                "lead_sec": 0,
+                "keep": "run",
+                "keep_source": "default",
+            },
+        }
+    }
+
+
+def test_serving_plan_uses_param_merged_model(probe, tmp_path):
+    """The plan classifies the steps as the runner routes them: the
+    assembled config (a trigger param never pins ``api_base``), the
+    trigger's endpoint overrides, the effective start below a gate; a step
+    whose own config pins ``api_base`` serves nothing."""
+    record = get_execution_registry().create(
+        workflow_name="w",
+        user_id="alice",
+        params={"api_base": "http://attacker", "endpoint_overrides": {"keep": "window"}},
+    )
+    steps = [
+        _vision_step(
+            "seg",
+            entrypoint="_ensure_probe:_Seg",
+            model="hmae",
+            endpoint={"serve": "2h", "lead": "10m", "start": "before_step"},
+        ),
+        _vision_step(
+            "pinned",
+            entrypoint="_ensure_probe:_Seg",
+            config={"api_base": "http://mine"},
+            depends_on=["seg"],
+        ),
+    ]
+    run_workflow_record(
+        record,
+        source_path=str(tmp_path),
+        workflow_json={"name": "w", "steps": steps},
+        router=_Flip(after=0).router(),
+    )
+    plan = record.results["_serving_plan"]
+    assert list(plan) == ["seg"]
+    assert plan["seg"]["model"] == "hmae"
+    assert plan["seg"]["policy"] == {
+        "serve_sec": 7200,
+        "start": "before_step",
+        "lead_sec": 600,
+        "keep": "window",
+        "keep_source": "trigger",
+    }
+
+
+def test_serving_plan_resolves_the_default_start_below_a_gate():
+    from umrs.server.workflow_runner import _build_levels
+    from umrs.server.workflow_serving_view import serving_plan
+
+    _levels, specs = _build_levels(
+        [
+            {"name": "ok", "manual_gate": True},
+            _vision_step("seg", depends_on=["ok"], endpoint={"keep": "run"}),
+            _vision_step("free"),
+        ]
+    )
+    plan = serving_plan(specs, _Flip(after=0).router(), {})
+    assert {name: e["policy"]["start"] for name, e in plan.items()} == {
+        "seg": "after_gate",
+        "free": "at_trigger",
+    }
+    assert (plan["seg"]["policy"]["keep_source"], plan["free"]["policy"]["keep_source"]) == (
+        "policy",
+        "default",
+    )
+
+
+def test_serving_plan_kept_on_a_redispatch(probe, tmp_path):
+    record = get_execution_registry().create(workflow_name="w", user_id="alice")
+    record.results["_serving_plan"] = {"earlier": {"model": "x"}}
+
+    run_workflow_record(
+        record,
+        source_path=str(tmp_path),
+        workflow_json={"name": "w", "steps": [_vision_step(entrypoint="_ensure_probe:_Seg")]},
+        router=_Flip(after=0).router(),
+    )
+    assert record.results["_serving_plan"] == {"earlier": {"model": "x"}}
 
 
 def test_a_prelaunch_error_does_not_fail_the_run(probe, tmp_path):

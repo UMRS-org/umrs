@@ -1171,6 +1171,7 @@ def resolve_waiting(
     cancelled: Callable[[], bool] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
+    on_pending: Callable[[StepEndpointPending, float], None] | None = None,
     **resolve_kwargs: Any,
 ) -> RoutingDecision:
     """``router.resolve`` that waits while the step's endpoint is starting.
@@ -1179,6 +1180,10 @@ def resolve_waiting(
     returns its decision. Past the bounded clock (or on cancel) it raises
     :class:`StepRoutingError` naming the model; any other routing error
     propagates at once, as before.
+
+    *on_pending* (the run's serving status, slice 5) is told each pending
+    answer and the wall-clock time the wait gives up at, before the wait
+    (or the give-up) that follows it.
     """
     budget = step_endpoint_wait_sec()
     deadline = clock() + budget
@@ -1186,7 +1191,22 @@ def resolve_waiting(
         try:
             return router.resolve(step, **resolve_kwargs)
         except StepEndpointPending as pending:
+            _report_pending(on_pending, pending, deadline - clock())
             _wait_or_give_up(pending, deadline, budget, clock, sleep, cancelled)
+
+
+def _report_pending(
+    on_pending: Callable[[StepEndpointPending, float], None] | None,
+    pending: StepEndpointPending,
+    left_sec: float,
+) -> None:
+    """Tell *on_pending* (never fails the wait: bookkeeping only)."""
+    if on_pending is None:
+        return
+    try:
+        on_pending(pending, time.time() + max(left_sec, 0.0))
+    except Exception:
+        logger.exception("endpoint wait of %s not recorded", pending.step_name)
 
 
 def _wait_or_give_up(
