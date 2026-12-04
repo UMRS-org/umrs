@@ -24,6 +24,13 @@ spacy
 diskcache
 jsonschema
 fastapi
+# fastapi >= 0.16x has built-in telemetry that calls
+# opentelemetry._logs.get_logger(name, version, schema_url, attributes=...);
+# opentelemetry 1.46.0 (released 2026-12-04) made that call a TypeError, so
+# every request returned 500 in CI. Keep the OTel family on 1.45 / 0.66b
+# (what src/uv.lock pins) until fastapi follows; lift the caps together.
+opentelemetry-api<1.46
+opentelemetry-sdk<1.46
 uvicorn[standard]
 requests
 python-multipart>=0.0.30
