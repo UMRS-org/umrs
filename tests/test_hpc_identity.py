@@ -186,12 +186,36 @@ def test_service_login_that_is_not_personal_says_so() -> None:
     assert "personal" not in exc.detail and "service account" in exc.detail
 
 
-@pytest.mark.parametrize("front", ["rccs-front", "ai4s-front", "bdrt-front", "octopus-front"])
-def test_every_personal_service_account_front_admits_future_projects(front) -> None:
+@pytest.mark.parametrize("front", ["rccs-front", "bdrt-front", "octopus-front"])
+def test_service_account_fronts_other_than_ai4s_admit_future_projects(front) -> None:
     # Maintainer decision 2026-12-02: no redeploy/list edit for each new project.
     site = load_site_config(str(DEPLOY / front / "site.yaml"))
     ident = _user_work(site, "project-created-after-the-last-deployment")
     assert (ident.mode, ident.login) == ("service_account", site.extra["ssh_user"])
+
+
+@pytest.mark.parametrize("admin", [True, False])
+@pytest.mark.parametrize(
+    "project",
+    [
+        "spring8-hatsui",
+        "kyoto-higo",
+        "hokkaido-zhang",
+        "sciencetokyo-hira",
+        "riken-rap-tani",
+        "default",
+        None,
+    ],
+)
+def test_ai4s_user_work_requires_a_personal_enrolment_and_link(project, admin) -> None:
+    # Maintainer decision 2026-12-04: nobody, including an admin, falls back
+    # to AI4S's shared allocation for user work. Platform lanes stay separate.
+    site = load_site_config(str(DEPLOY / "ai4s-front" / "site.yaml"))
+    access = site.scheduler.hpc_access
+    assert access is not None
+    assert access.modes_allowed == ["user_account"]
+    assert access.default_mode == "user_account"
+    assert _refusal(site, project, admin=admin).reason == "not_enrolled"
 
 
 # --- user work: undeclared and user_account ---------------------------------

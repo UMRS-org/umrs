@@ -556,9 +556,10 @@ def test_octopus_paths_are_on_the_octopus_home():
         assert path.startswith(OCTOPUS_HOME + "/"), path
 
 
-#: ADR-112 G-8 (2026-12-02): all personal-service-account fronts admit every
-#: verified project; the special default bucket remains an explicit second entry.
+#: ADR-112 G-8 (2026-12-02): rccs, bdrt and octopus keep wildcard/default
+#: admission. AI4S switched to personal-only user work on 2026-12-04.
 ALLOWED_PROJECTS = {front: ["*", "default"] for front in FRONTS}
+ALLOWED_PROJECTS["ai4s-front"] = []
 RETIRED_SCHEDULER_KEYS = (
     "slurm_delegation",
     "service_pubkey_path",
@@ -569,20 +570,22 @@ RETIRED_SCHEDULER_KEYS = (
 
 #: 2026-12-03 (maintainer decision): every front, not bdrt alone.
 USER_ACCOUNT_MODES = {front: ["service_account", "user_account"] for front in FRONTS}
+USER_ACCOUNT_MODES["ai4s-front"] = ["user_account"]
+DEFAULT_MODES = dict.fromkeys(FRONTS, "service_account")
+DEFAULT_MODES["ai4s-front"] = "user_account"
 
 
 @pytest.mark.parametrize("front", FRONTS)
-def test_every_front_declares_its_personal_service_account(front):
-    # ADR-112 D-1: per_user_ssh is retired; each front declares the login every
-    # lane uses, says it is personal, and lists who may run user work on it.
+def test_every_front_declares_its_hpc_access(front):
+    # ADR-112 D-1: per_user_ssh is retired; each front declares the login its
+    # platform lanes use and the access rule for user work.
     raw = yaml.safe_load((DEPLOY / front / "site.yaml").read_text())
     assert not set(RETIRED_SCHEDULER_KEYS) & set(raw["scheduler"]), front
     hpc = load_site_config(str(DEPLOY / front / "site.yaml")).scheduler.hpc_access
     assert hpc is not None and hpc.operator, front
-    # ADR-112 B1 (2026-11-08) on bdrt, every front since 2026-12-03: a person
-    # may register their own account; the default (who runs user work) stays
-    # the service account everywhere.
-    want = (USER_ACCOUNT_MODES.get(front, ["service_account"]), "service_account")
+    # Other fronts retain their service default; AI4S has required a personal
+    # account and allocation link for every user-work run since 2026-12-04.
+    want = (USER_ACCOUNT_MODES[front], DEFAULT_MODES[front])
     assert (hpc.modes_allowed, hpc.default_mode) == want, front
     service = hpc.service_account
     assert service is not None

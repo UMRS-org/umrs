@@ -42,28 +42,24 @@ scheduler:
   gpus: 1                                     # --gpus-per-node=1 by default
   cpus: 32                                    # GB200 node has 144 cores; give model load + sparse-attn enough parallelism
   memory: "1400G"                            # AI4S rejects --mem=0; node RealMemory=1720000M (2026-11-08; 1562.5G was stale). 64G OOM-killed DeepSeek-V4 at 1M context (host KV/sparse-attn structures). Request near-full node RAM.
-  # ADR-112 D-1 (2026-11-08): the declared access mode. per_user_ssh and the
-  # shared delegation key are retired. Every lane connects as extra.ssh_user,
-  # a personal login, so user work (staged steps, hpc_script, cluster loops)
-  # is admitted by allowed_projects. The reserved "*" entry admits every
-  # verified project (maintainer 2026-12-02); the default bucket remains
-  # explicit. [] = admins only (ADR-112 G-8).
+  # ADR-112 D-1/D-2; maintainer decision 2026-12-04: AI4S user work has no
+  # shared-login or shared-allocation fallback. Everyone, including admins,
+  # needs an active personal HPC account and an active project-allocation link.
+  # Only the separate platform/model-serving lanes use the service identity.
   hpc_access:
     operator: "R-CCS (RIKYU)"
-    modes_allowed: [service_account, user_account]
-    default_mode: service_account
+    modes_allowed: [user_account]
+    default_mode: user_account
     service_account:
+      # Platform-lane identity only; this block admits no user work.
       login: rku00126  # must equal extra.ssh_user
       personal: true
       consent_ref: ""
-      allowed_projects: ["*", "default"]  # maintainer 2026-12-02: every verified project + the default bucket
-    # ADR-112 (maintainer decision 2026-12-03): a person registers their own
-    # login here (r4 hpc add <this site>; the gate's site name is ai4s) and
-    # the server verifies it through their gate. default_mode stays
-    # service_account: a person's work moves to their own account only for a
-    # project they linked (r4 hpc link). Any project they are a live member
-    # of can be linked, to an allocation the site lists for their login.
-    # Same values as bdrt-front.
+      allowed_projects: []
+    # A person registers their own login here (r4 hpc add ai4s; the gate's site
+    # name is ai4s), and the server verifies it through their gate. Every user-
+    # work run also needs r4 hpc link for its verified project, to an allocation
+    # the site lists for that person's login. Same gate values as bdrt-front.
     user_account:
       methods: [gated_key]
       signing_domain: data0.ai.r-ccs.riken.jp
@@ -122,8 +118,10 @@ vllm:
 # and steps must execute on compute nodes with GPUs.
 step_executor:
   # 2026-11-08: the staged HPC lane (ADR-074 D-5) opens on RIKYU.
-  # 2026-11-09 (maintainer): charge spring-8 to rkp00101 (AIMON); every other
-  # project uses the rkp00043 default. Model serving stays on scheduler.account.
+  # 2026-11-09: explicit service/platform helper work charges spring-8 to
+  # rkp00101 (AIMON) and other projects to rkp00043. Since 2026-12-04 these
+  # values are never a fallback for user-account work, whose active project link
+  # supplies its allocation. Model serving stays on scheduler.account.
   # Same podman venue as rccs (podman 4.9.3 on login + GB200 nodes; rootless
   # GPU proven by probe jobs 157652/157653, 2026-10-02, and 298949/298964,
   # 2026-11-08). The earlier
@@ -136,9 +134,9 @@ step_executor:
   cpus: 32                                    # RIKYU per-GPU job limit: 32 cores, 400 GB
   memory: "240G"                              # a step never takes a whole node; serving keeps its own 1400G
   time_limit: "24:00:00"                      # --time = min(this, the step's timeout_seconds)
-  account: rkp00043                           # default for every project except spring-8
+  account: rkp00043                           # explicit service/helper default; never user-account fallback
   project_accounts:
-    spring-8: rkp00101                        # AIMON; selected from the run's verified project
+    spring-8: rkp00101                        # AIMON; explicit service/helper project charging only
   image: ""                                   # composed by the converge after the archive verifies
   gpu: true                                   # site gate; a step still needs routing_hints.gpu
   # nvidia-devices (device nodes + host driver libs, no hook): the CDI hook

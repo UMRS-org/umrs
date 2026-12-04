@@ -13,7 +13,12 @@ from pathlib import Path
 
 import pytest
 from umrs.hpc_accounts.site_profile import build_site_profile
-from umrs.orchestrator.hpc_identity import Enrolment, Lane, resolve_hpc_identity
+from umrs.orchestrator.hpc_identity import (
+    Enrolment,
+    HpcAccessRefused,
+    Lane,
+    resolve_hpc_identity,
+)
 from umrs.orchestrator.site_config import load_site_config
 
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
@@ -26,10 +31,11 @@ def _site(front: str):
 
 
 @pytest.mark.parametrize("front", FRONTS)
-def test_front_allows_user_account_and_keeps_the_service_default(front) -> None:
+def test_front_allows_user_account_and_uses_its_declared_default(front) -> None:
     access = _site(front).scheduler.hpc_access
+    expected_default = "user_account" if front == "ai4s-front" else "service_account"
     assert "user_account" in access.modes_allowed
-    assert access.default_mode == "service_account"
+    assert access.default_mode == expected_default
     assert access.user_account.methods == ["gated_key"]
     assert access.user_account.signing_domain == "data0.ai.r-ccs.riken.jp"
 
@@ -70,7 +76,7 @@ def test_any_linked_project_runs_under_the_persons_own_account(front) -> None:
     )
 
 
-@pytest.mark.parametrize("front", FRONTS)
+@pytest.mark.parametrize("front", ["rccs-front", "bdrt-front", "octopus-front"])
 def test_an_unlinked_project_stays_on_the_service_account(front) -> None:
     site = _site(front)
     ident = resolve_hpc_identity(
@@ -82,3 +88,16 @@ def test_an_unlinked_project_stays_on_the_service_account(front) -> None:
         enrolment=Enrolment(account={"status": "active"}, link=None),
     )
     assert (ident.mode, ident.login) == ("service_account", site.extra["ssh_user"])
+
+
+def test_an_unlinked_ai4s_project_is_refused_without_service_fallback() -> None:
+    with pytest.raises(HpcAccessRefused) as info:
+        resolve_hpc_identity(
+            _site("ai4s-front"),
+            lane=Lane.USER_WORK,
+            user_id="alice",
+            project_id="some-project",
+            is_admin=False,
+            enrolment=Enrolment(account={"status": "active"}, link=None),
+        )
+    assert info.value.reason == "allocation_not_linked"
