@@ -241,6 +241,22 @@ class TestSubmitJob:
         args = mock_exec.call_args.args if mock_exec.call_args.args else mock_exec.call_args[0]
         assert "--partition=test-gpu" in args
 
+    @pytest.mark.parametrize(
+        ("time_limit_sec", "expected"), [(5400, "--time=01:30:00"), (None, "--time=02:00:00")]
+    )
+    def test_submit_sends_a_hard_deadline_walltime(self, backend, time_limit_sec, expected):
+        """ADR-122 amendment: a hard-deadline endpoint's walltime, never above
+        the site's time_limit (02:00:00 here)."""
+        mock_proc = AsyncMock()
+        mock_proc.communicate.return_value = (b"99999\n", b"")
+        mock_proc.returncode = 0
+
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec:
+            _run(backend.submit_job(time_limit_sec=time_limit_sec))
+
+        args = mock_exec.call_args.args if mock_exec.call_args.args else mock_exec.call_args[0]
+        assert [a for a in args if str(a).startswith("--time")] == [expected]
+
     def test_submit_flattens_env_overrides(self, backend):
         mock_proc = AsyncMock()
         mock_proc.communicate.return_value = (b"99999\n", b"")

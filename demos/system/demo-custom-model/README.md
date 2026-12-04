@@ -24,8 +24,15 @@ prompt ── ask ── report
 
    ```bash
    r4 model register my-model --path <path on the site> --type llm
-   r4 endpoint up --model my-model --wait
+   r4 endpoint up --model my-model --for 2h --wait
    ```
+
+   `--for` is how long it serves once it is ready. On a site that bills GPU
+   hours (RIKYU) every endpoint you start has such a window: without `--for`
+   it gets the site's default, a longer one than the site's ceiling is
+   refused, and `r4 endpoint extend <job id> --by 30m` adds time up to that
+   ceiling. `r4 endpoint status <job id>` shows what is left; `r4 endpoint
+   down <job id>` stops it early.
 
 2. Trigger the demo with the model's name:
 
@@ -75,10 +82,14 @@ r4 workflow trigger my-custom-model --param bucket=<your bucket>
 
 With `model` pinned and the model registered but not serving, the platform
 tries to start its endpoint as you when the run is triggered (your quota and
-the model's scope apply).
+the model's scope apply; on a site that caps serving time it gets the site's
+default window). Only models you may see are candidates: another user's
+private model never is.
 
 ## What it needs
 
 - A live LLM endpoint you may use. **Without one the `ask` step fails at
-  routing** ("no matching active endpoint was found"); `prompt` still runs.
+  routing** ("no matching active endpoint was found", with the
+  `r4 endpoint up --model <model> --for <duration>` line to start one); `prompt`
+  still runs.
 - A site whose HPC lane admits you.

@@ -535,3 +535,77 @@ def test_provision_result_reads_both_answer_shapes():
     ready = ProvisionResponse(status="ready", job_id="j2")
     assert [relay.provision_result(r)["job_id"] for r in (accepted, ready)] == ["j1", "j2"]
     assert json.loads(accepted.body)["status"] == "provisioning"
+
+
+# ── candidates are the run's user's, not an admin's (2026-12-04) ──────────
+
+BOB_VISION = {
+    "name": "bob-sam3",
+    "scope": "user",
+    "owner_id": "bob",
+    "model_type": "vision",
+    "capabilities": {"supports_vision": True},
+}
+
+
+class _ScopedStore(_Store):
+    """The model store answering by the caller's context, as the ACL does:
+    system for all, user scope for its owner, everything for an admin."""
+
+    def list_models(self, ctx: Any, *_args: Any, **_kwargs: Any) -> list[Any]:
+        rows = super().list_models()
+        return [
+            row
+            for row in rows
+            if ctx.is_admin
+            or row.to_dict().get("scope") != "user"
+            or row.to_dict().get("owner_id") == ctx.user_id
+        ]
+
+
+@pytest.fixture
+def scoped_catalog(monkeypatch):
+    store = _ScopedStore([VISION, BOB_VISION])
+    monkeypatch.setattr("umrs.api.models.get_model_store", lambda: store)
+    monkeypatch.setattr("umrs.api.models._model_store", store)
+    return store
+
+
+def test_another_users_private_model_is_no_candidate(scoped_catalog):
+    names = [c["name"] for c in _router().registry_candidates(StepSpec.from_dict(_vision_step()))]
+    assert names == ["hmae"]
+
+
+def test_a_private_model_whose_endpoint_is_shared_with_the_user_stays_a_candidate(
+    scoped_catalog, registry, monkeypatch
+):
+    """ADR-078 / ADR-122 D-4: bob opened his endpoint to alice, so her step
+    still routes to it although the catalog hides his model from her."""
+    monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    _ready(registry, "bob-1", project="bobs", model="bob-sam3", access=["user:alice"])
+    unpinned = StepSpec.from_dict(_vision_step())
+    names = [c["name"] for c in _router().registry_candidates(unpinned)]
+    assert sorted(names) == ["bob-sam3", "hmae"]
+    step = StepSpec.from_dict(_vision_step(model="bob-sam3"))
+    decision = _router().resolve(step, project_id="project-special", user_id="alice")
+    assert decision.endpoint_id == "bob-1"
+
+
+def test_the_owner_sees_their_own_model_among_the_candidates(scoped_catalog):
+    router = sr.build_registry_backed_router(project_id="project-special", user_id="bob")
+    names = [c["name"] for c in router.registry_candidates(StepSpec.from_dict(_vision_step()))]
+    assert sorted(names) == ["bob-sam3", "hmae"]
+
+
+def test_ensure_starts_the_single_model_the_user_may_see(
+    roster, scoped_catalog, provisions, registry
+):
+    (row,) = _ensure([_vision_step()])
+    assert (row["via"], row["outcome"], row["model"]) == ("user", "provisioned", "hmae")
+    assert [call["request"].model for call in provisions] == ["hmae"]
+
+
+def test_a_routing_failure_says_how_to_start_an_endpoint(catalog, registry, monkeypatch):
+    monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    with pytest.raises(sr.StepRoutingError, match=r"r4 endpoint up --model <model> --for"):
+        _router().resolve(StepSpec.from_dict(_vision_step()), project_id="project-special")

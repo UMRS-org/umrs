@@ -12,7 +12,7 @@ admin uploads them (below).
 | [`demo-hello`](demo-hello/) | The simplest workflow: one step, one result file | nothing |
 | [`demo-pipeline`](demo-pipeline/) | A DAG: preprocess, two steps side by side, a joining step; `stage_inputs`, parent outputs, step config and trigger params | a bucket (it may be empty) |
 | [`demo-custom-model`](demo-custom-model/) | A step calling an LLM endpoint the caller may use, for example a model they serve themselves | a live LLM endpoint the caller may use |
-| [`demo-vision-bentoml`](demo-vision-bentoml/) | A step calling the BentoML vision service (`svc-vision2`, SAM3) | a live `svc-vision2` endpoint on the site, and images |
+| [`demo-vision-bentoml`](demo-vision-bentoml/) | A step calling a BentoML vision endpoint (SAM3) | a vision endpoint the caller may use (the site's, or `r4 endpoint up --model <model> --for <duration>`), and images |
 
 ## The contract they follow
 

@@ -127,7 +127,7 @@ def _podman_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SlurmPod
     return SlurmPodmanBackend(site=site, slurm_script=str(wrapper))
 
 
-@pytest.mark.parametrize("wrapper", ["serve-model.slurm", "loop-job.slurm"])
+@pytest.mark.parametrize("wrapper", ["serve-model.slurm", "serve-vision.slurm", "loop-job.slurm"])
 def test_code_source_defaults_cover_supported_wrappers(wrapper):
     defaults = sc.wrapper_code_source_defaults(
         {"code_repo_dir": f"{CODE_REPO}///"}, f"/ops/site/{wrapper}"
@@ -396,5 +396,6 @@ def test_schema_describes_the_separated_wrapper_code_declaration():
     assert "code_repo_dir" in description
     assert "serve-model.slurm" in description
     assert "loop-job.slurm" in description
+    assert "serve-vision.slurm" in description
     assert "serve.slurm" in description
     assert "serve-pd.slurm" in description

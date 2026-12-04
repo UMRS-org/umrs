@@ -333,6 +333,17 @@ class ProvisionRequest:
         None  # Username for per-user Slurm delegation & accounting
     )
     variant: str | None = None  # Deployment variant name (e.g. "128k", "tep-128k")
+    # Slurm walltime of a hard-deadline endpoint (serve_window.py); None =
+    # the site's time_limit, as before.
+    time_limit_sec: int | None = None
+
+
+def _time_limit_kwargs(request: ProvisionRequest) -> dict[str, int]:
+    """``time_limit_sec`` for the backend, only when the request sets one
+    (backends without a walltime never see the key)."""
+    if not request.time_limit_sec:
+        return {}
+    return {"time_limit_sec": int(request.time_limit_sec)}
 
 
 def _placement_metadata(request: ProvisionRequest) -> dict[str, Any]:
@@ -818,6 +829,7 @@ class OrchestrationService:
                 min_gpu_memory_gb=request.min_gpu_memory_gb,
                 requesting_user=request.requesting_user,
                 slurm_account=self._resolve_slurm_account(request.requesting_user),
+                **_time_limit_kwargs(request),
             )
 
             if not job_info or not job_info.job_id:

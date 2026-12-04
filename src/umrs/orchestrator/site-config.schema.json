@@ -47,7 +47,7 @@
     },
     "extra": {
       "type": "object",
-      "description": "Free-form site keys. Known: slurm_job_info_dir; code_repo_dir (ADR-107 O-2: submit-host path of the pinned UMRS checkout; supplies RIVAULT_DIR and UMRS_SRC_DIR to separated serve-model.slurm and loop-job.slurm wrappers, never Singularity serve.slurm or serve-pd.slurm whose RIVAULT_DIR names a SIF); finetune_site (ADR-117, U3 S6e-2: the one site this front trains fine_tune adapters on; absent = fine_tune refused); finetune_wrapper (required submit-host path of the fine-tune wrapper when fine_tune is enabled; there is deliberately no repository deploy-directory fallback)."
+      "description": "Free-form site keys. Known: slurm_job_info_dir; code_repo_dir (ADR-107 O-2: submit-host path of the pinned UMRS checkout; supplies RIVAULT_DIR and UMRS_SRC_DIR to separated serve-model.slurm, serve-vision.slurm and loop-job.slurm wrappers, never Singularity serve.slurm or serve-pd.slurm whose RIVAULT_DIR names a SIF); finetune_site (ADR-117, U3 S6e-2: the one site this front trains fine_tune adapters on; absent = fine_tune refused); finetune_wrapper (required submit-host path of the fine-tune wrapper when fine_tune is enabled; there is deliberately no repository deploy-directory fallback)."
     },
     "partition_profiles": {
       "type": "object",
@@ -216,6 +216,26 @@
         "qos": { "type": "string" },
         "time_limit": { "type": "string" },
         "time_min": { "type": "string" },
+        "serve_default_sec": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "ADR-122 amendment: a non-admin endpoint's serving window when the request names none (needs serve_max_sec). 0 = off."
+        },
+        "serve_max_sec": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "ADR-122 amendment: the ceiling of a non-admin endpoint's serving window (request plus extensions); the clock starts at READY. 0 = no window (default)."
+        },
+        "serve_load_margin_sec": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "ADR-122 amendment: Slurm walltime beyond serve_max_sec for model loading (the job asks for serve_max_sec + this, capped by time_limit)."
+        },
+        "serve_min_sec": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "ADR-122 amendment: a shorter requested window is raised to this."
+        },
         "gpus": { "type": "integer", "minimum": 0 },
         "cpus": { "type": "integer", "minimum": 0 },
         "memory": { "type": "string" },

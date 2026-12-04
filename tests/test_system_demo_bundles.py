@@ -63,7 +63,10 @@ def test_a_bundle_meets_the_upload_contract_without_advice(name):
     raw = (DEMOS / name / "workflow.json").read_bytes()
     warnings, version = _package_check(raw)
     assert warnings == []
-    assert is_semver(version) and version == "1.0.0"
+    # A changed bundle raises its version (ADR-113): the vision demo dropped
+    # its svc-vision2 pin on 2026-12-04.
+    expected = "1.1.0" if name == "demo-vision-bentoml" else "1.0.0"
+    assert is_semver(version) and version == expected
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -146,11 +149,11 @@ def test_the_vision_demo_names_an_adapter_the_service_ships():
     [segment] = [s for s in _manifest("demo-vision-bentoml")["steps"] if s["name"] == "segment"]
     adapters = DEMOS.parents[1] / "src" / "umrs" / "vision_service" / "default_adapters"
     assert (adapters / f"{segment['config']['adapter']}_adapter.py").is_file()
-    assert (segment["requires"], segment["model_type"], segment["model"]) == (
-        ["vision"],
-        "vision",
-        "svc-vision2",
-    )
+    # 2026-12-04: no model pin. A pin no candidate matches narrows nothing,
+    # and the router picks the one vision model the caller may use (the
+    # site's service, or one the caller serves with 'r4 endpoint up').
+    assert (segment["requires"], segment["model_type"]) == (["vision"], "vision")
+    assert "model" not in segment
 
 
 def test_the_custom_model_demo_routes_by_model_type_and_pins_no_model():

@@ -34,6 +34,7 @@ from .endpoint_registry import (
 )
 from .factory import get_orchestrator, resolve_configured_backend_name
 from .provision_failure_cap import REAPED_STUCK_MARK, record_reaped_stuck
+from .serve_window import is_hard_deadline
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,17 @@ def _has_idle_ttl(endpoint: Any) -> bool:
         return int((endpoint.metadata or {}).get("idle_ttl_sec") or 0) > 0
     except (TypeError, ValueError):
         return False
+
+
+def _never_auto_extended(endpoint: Any) -> bool:
+    """Rows whose deadline is theirs to keep: an idle TTL (``mark_used``
+    slides it) or a hard deadline (ADR-122 amendment: only an explicit
+    extend moves it, up to its ceiling)."""
+    return _has_idle_ttl(endpoint) or is_hard_deadline(endpoint)
+
+
+def _expiry_reason(endpoint: Any) -> str:
+    return "deadline" if is_hard_deadline(endpoint) else "ttl"
 
 
 def _stamp(endpoint: Any, name: str) -> datetime | None:
@@ -746,7 +758,7 @@ class Janitor:
         # Co-served rows renew with their primary (extend_ttl follows the job).
         endpoints = self._job_rows([EndpointStatus.READY, EndpointStatus.DEGRADED])
         for endpoint in endpoints:
-            if _has_idle_ttl(endpoint):
+            if _never_auto_extended(endpoint):
                 continue
             if not endpoint.expires_at:
                 continue
@@ -808,7 +820,11 @@ class Janitor:
             if not endpoint.expires_at:
                 continue
             if now > endpoint.expires_at + grace:
-                logger.info(f"TTL expired for endpoint {endpoint.job_id}, cleaning up")
+                logger.info(
+                    "TTL expired for endpoint %s (reason=%s), cleaning up",
+                    endpoint.job_id,
+                    _expiry_reason(endpoint),
+                )
                 success = await self._cleanup_endpoint(endpoint.job_id)
                 if success:
                     cleaned += 1

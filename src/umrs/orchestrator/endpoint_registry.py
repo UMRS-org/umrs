@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 
 from .co_serve import CO_SERVED_BY_KEY
 from .endpoint_access import ACCESS_BASE_KEY, OWNER_BASE, is_owner_base
+from .serve_window import start_clock, window_fields
 
 if TYPE_CHECKING:
     from .registry_backend import RegistryBackend
@@ -105,6 +106,11 @@ ENDED_AT_KEY = "ended_at"
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _iso_z(value: datetime | None) -> str | None:
+    """A naive UTC timestamp as the API writes it, or None."""
+    return value.isoformat() + "Z" if value else None
 
 
 def _naive_utc(raw: Any) -> datetime | None:
@@ -310,13 +316,9 @@ class RegisteredEndpoint:
             "status": self.status.value,
             "backend_job_id": self.backend_job_id,
             "created_at": self.created_at.isoformat() + "Z",
-            "ready_at": self.ready_at.isoformat() + "Z" if self.ready_at else None,
-            "last_used_at": self.last_used_at.isoformat() + "Z"
-            if self.last_used_at
-            else None,
-            "expires_at": self.expires_at.isoformat() + "Z"
-            if self.expires_at
-            else None,
+            "ready_at": _iso_z(self.ready_at),
+            "last_used_at": _iso_z(self.last_used_at),
+            "expires_at": _iso_z(self.expires_at),
             "backend": self.backend,
             "error_message": self.error_message,
             "litellm_url": self.litellm_url,
@@ -343,6 +345,13 @@ class RegisteredEndpoint:
             "owner_id": scope.owner_id,
             "project_id": scope.project_id,
         }
+        self._add_serving_fields(d)
+        # ADR-122 amendment: hard_deadline, serve_remaining_sec, serve_ceiling_at.
+        d.update(window_fields(self))
+        return d
+
+    def _add_serving_fields(self, d: dict[str, Any]) -> None:
+        """The serving metadata a response names when the row has it."""
         max_model_len = self.metadata.get("max_model_len")
         if isinstance(max_model_len, int) and max_model_len > 0:
             d["max_model_len"] = max_model_len
@@ -371,7 +380,6 @@ class RegisteredEndpoint:
         job_status = self.metadata.get("job_status")
         if job_status:
             d["job_status"] = job_status
-        return d
 
 
 class EndpointRegistry:
@@ -604,6 +612,7 @@ class EndpointRegistry:
             if status == EndpointStatus.READY and not endpoint.ready_at:
                 endpoint.ready_at = datetime.utcnow()
                 endpoint.consecutive_failures = 0
+                self._start_serve_clock(endpoint)
             elif status == EndpointStatus.FAILED:
                 endpoint.consecutive_failures += 1
             _stamp_transition(endpoint, old_status, status)
@@ -616,6 +625,16 @@ class EndpointRegistry:
             )
             self._follow_status(job_id, status, error_message)
             return endpoint
+
+    def _start_serve_clock(self, endpoint: RegisteredEndpoint) -> None:
+        """ADR-122 amendment: a hard-deadline row's window starts at its first
+        READY (a READY after DEGRADED included, since ``ready_at`` is unset
+        until then); its co-served rows follow the new deadline."""
+        if not start_clock(endpoint, endpoint.ready_at):
+            return
+        for row in self.co_rows(endpoint.job_id):
+            row.expires_at = endpoint.expires_at
+            self._persist(row)
 
     def update_location(
         self,
