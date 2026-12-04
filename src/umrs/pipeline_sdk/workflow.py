@@ -41,7 +41,7 @@ import zipfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from umrs.pipeline_sdk.base import (
     ComputeBackend,
@@ -53,6 +53,12 @@ from umrs.pipeline_sdk.base import (
 )
 from umrs.pipeline_sdk.staged_s3 import parse_stage_inputs
 from umrs.pipeline_sdk.step import Step, StepPolicy
+
+if TYPE_CHECKING:
+    # Type only: the step image ships umrs without umrs_protocol
+    # (docker/Containerfile.step), and `import umrs.pipeline_sdk` loads this
+    # module, so the protocol is imported only where a block is parsed.
+    from umrs_protocol.endpoint_policy import EndpointPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -209,6 +215,9 @@ class StepSpec:
     # Trigger inputs the server stages for this step on the HPC lane
     # (ADR-074 D-5): {"params": [...], "prefixes": [...]}.
     stage_inputs: dict[str, Any] = field(default_factory=dict)
+    # How the run serves the endpoint this step routes to (umrs_protocol.
+    # endpoint_policy): serve / start / lead / keep / variant. None = no block.
+    endpoint: EndpointPolicy | None = None
 
     def validate(self) -> None:
         if not self.name:
@@ -225,6 +234,15 @@ class StepSpec:
         self._validate_requires()
         self._validate_model_type()
         self._validate_stage_inputs()
+        self._validate_endpoint()
+
+    def _validate_endpoint(self) -> None:
+        """A gate runs no model: an ``endpoint`` block there is an error
+        (the upload contract refuses it first; this is defence in depth)."""
+        if self.endpoint is not None and self.gate:
+            raise ValueError(
+                f"Step '{self.name}': a gate step carries no endpoint block"
+            )
 
     def _validate_stage_inputs(self) -> None:
         try:
@@ -305,7 +323,14 @@ class StepSpec:
             d["routing_hints"] = dict(self.routing_hints)
         if self.stage_inputs:
             d["stage_inputs"] = parse_stage_inputs(self.stage_inputs)
+        d.update(self._endpoint_dict())
         return d
+
+    def _endpoint_dict(self) -> dict[str, Any]:
+        """``{"endpoint": {...}}`` with the block's defaults omitted, or {}."""
+        if self.endpoint is None:
+            return {}
+        return {"endpoint": self.endpoint.to_dict()}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> StepSpec:
@@ -329,6 +354,7 @@ class StepSpec:
             image=data.get("image", ""),
             routing_hints=dict(data.get("routing_hints") or {}),
             stage_inputs=_step_stage_inputs(data),
+            endpoint=_step_endpoint_policy(data),
         )
 
 
@@ -338,6 +364,17 @@ def _step_stage_inputs(data: dict[str, Any]) -> dict[str, Any]:
         return parse_stage_inputs(data.get("stage_inputs"))
     except ValueError as exc:
         raise ValueError(f"Step '{data.get('name')}': {exc}") from exc
+
+
+def _step_endpoint_policy(data: dict[str, Any]) -> EndpointPolicy | None:
+    """Parsed at load so an upload with a malformed block is refused by name
+    (the message already names the step and the field). No block, no
+    protocol import (the step image has none)."""
+    if data.get("endpoint") is None:
+        return None
+    from umrs_protocol.endpoint_policy import parse_endpoint_policy
+
+    return parse_endpoint_policy(data["endpoint"], str(data.get("name")))
 
 
 def _normalize_execution_parallel_steps(

@@ -48,6 +48,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from umrs_protocol.endpoint_policy import is_gate_step
+
 logger = logging.getLogger(__name__)
 
 PLAN_TTL_SECONDS = 900
@@ -317,6 +319,10 @@ class WorkflowQuote:
     account: str | None
     steps: tuple[StepQuote, ...]
     refusal: str = ""
+    #: The endpoints the run would start (per-step endpoint policy): a
+    #: listing of key, window, keep and start, not a price (the quote does
+    #: not count serving GPU hours yet).
+    endpoints: tuple[dict[str, Any], ...] = ()
 
     @property
     def gpu_steps(self) -> int:
@@ -443,7 +449,7 @@ def _step_quote(spec: dict[str, Any], lane: str) -> StepQuote:
     from umrs.pipeline_sdk.step import StepPolicy
 
     name = str(spec.get("name") or "")
-    if spec.get("gate"):
+    if is_gate_step(spec):  # either spelling (manual_gate was a compute step here)
         return StepQuote(name, lane, True, False, 0, 0, 1)
     policy = StepPolicy.from_mapping(spec)
     gpu = _step_needs_gpu(spec, lane)
@@ -495,7 +501,15 @@ def quote_workflow(workflow_json: dict[str, Any], source_path: str) -> WorkflowQ
         for spec in specs
     )
     partition, account = _scheduler_target(steps)
-    return WorkflowQuote(uploaded, partition, account, steps)
+    return WorkflowQuote(
+        uploaded, partition, account, steps, endpoints=_endpoint_listing(specs)
+    )
+
+
+def _endpoint_listing(specs: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    from umrs.server.run_endpoint_listing import endpoint_listing
+
+    return tuple(endpoint_listing(specs))
 
 
 # ── project plan policy (project_budgets, migration 0131) ─────────────────

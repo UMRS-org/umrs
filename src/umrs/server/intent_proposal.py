@@ -145,9 +145,15 @@ def _graph(steps: list[dict[str, Any]]) -> list[tuple[str, list[str], list[str]]
 def check_no_endpoints(steps: list[dict[str, Any]]) -> None:
     """B2 signs no endpoint: a step the router would send to a model endpoint
     (capability routing: ``requires`` or ``model_type``) cannot run gated
-    yet; refused before any step runs on the person's allocation."""
+    yet; refused before any step runs on the person's allocation. A step
+    with an ``endpoint`` block (per-step endpoint policy) is refused too:
+    the run would start an endpoint no signature covers."""
     for step in steps:
-        if step.get("requires") or step.get("model_type"):
+        if (
+            step.get("requires")
+            or step.get("model_type")
+            or step.get("endpoint") is not None
+        ):
             raise IntentInvalid(
                 "endpoint_not_supported",
                 f"step {step.get('name')!r} reads a model endpoint; runs under your own "

@@ -27,6 +27,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from umrs_protocol.endpoint_policy import is_gate_step
+
+from umrs.server.run_endpoint_listing import (
+    check_trigger_overrides,
+    run_starts_endpoints,
+    trigger_endpoint_plan,
+)
 from umrs.server.workflow_catalog_versions import (
     CATALOG_LAYOUT,
     PENDING_KEY,
@@ -192,12 +199,26 @@ _NAME_LEVEL_FIELDS = ("access", "trigger_version", "triggers_disabled", "adopted
 
 def _step_meta(step: dict[str, Any]) -> dict[str, Any]:
     depends_on = step.get("depends_on")
-    return {
+    meta = {
         "name": step.get("name", ""),
         "entrypoint": step.get("entrypoint", ""),
         "depends_on": list(depends_on) if isinstance(depends_on, list) else [],
         "description": step.get("description", ""),
     }
+    meta.update(_step_endpoint_meta(step))
+    return meta
+
+
+def _step_endpoint_meta(step: dict[str, Any]) -> dict[str, Any]:
+    """What ``workflow show`` needs to draw a serving step: the model it
+    routes to (``model`` / ``model_type`` / ``requires``), whether it is a
+    gate, and its ``endpoint`` block as uploaded. Only the keys the step
+    sets, so a step without them keeps its old catalog shape."""
+    keys = ("model", "model_type", "requires", "endpoint")
+    meta = {key: step[key] for key in keys if step.get(key) is not None}
+    if is_gate_step(step):
+        meta["gate"] = True
+    return meta
 
 
 def catalog_steps(workflow_json: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1158,7 +1179,8 @@ def _keep_run_spec(prior: Any, record: Any) -> None:
         record.update(run_spec_b64=prior.run_spec_b64, run_spec_id=prior.run_spec_id)
 
 
-#: ``record.results`` key listing what the trigger-time ensure started.
+#: ``record.results`` key listing what the trigger-time ensure started
+#: (the same key as ``step_endpoint_ensure.ENSURE_RESULTS_KEY``).
 ENDPOINT_ENSURE_RESULTS_KEY = "_endpoint_ensure"
 
 
@@ -1167,22 +1189,32 @@ def _endpoint_prelaunch(
     router: Any,
     client_id: str,
     verified_project: str | None,
+    params: dict[str, Any] | None = None,
+    intent: dict[str, str] | None = None,
 ) -> Any:
     """ADR-109 D-4: the run's hook that starts the endpoints its steps need.
 
     Only for a gateway-verified project (ADR-080): a provision spends that
     project's quota and GPU, so an unverified project claim (or the
     ``default`` bucket) starts nothing and the steps route as before.
-    ``UMRS_STEP_ENDPOINT_ENSURE=false`` turns it off.
+    ``UMRS_STEP_ENDPOINT_ENSURE=false`` turns it off. A run under the
+    person's own HPC account (it carries a signed intent or a grant, ADR-112
+    B2) starts none either: its steps cannot reach an endpoint, and its
+    signature covers no endpoint spend. The trigger's ``endpoint_overrides``
+    (*params*; refused at trigger for an agent-originated run) apply to
+    every endpoint the run starts.
     """
-    if not verified_project or not client_id:
-        return None
-    if os.getenv("UMRS_STEP_ENDPOINT_ENSURE", "true").lower() in ("0", "false", "no"):
+    if not run_starts_endpoints(
+        client_id=client_id, verified_project=verified_project, intent=intent
+    ):
         return None
     steps = list(workflow_json.get("steps") or [])
 
     def _prelaunch(record: Any) -> None:
-        from umrs.server.step_endpoint_ensure import ensure_step_endpoints
+        from umrs.server.step_endpoint_ensure import (
+            ensure_step_endpoints,
+            run_overrides,
+        )
 
         record.results[ENDPOINT_ENSURE_RESULTS_KEY] = ensure_step_endpoints(
             steps,
@@ -1190,6 +1222,7 @@ def _endpoint_prelaunch(
             project_id=verified_project,
             user_id=client_id,
             execution_id=record.execution_id,
+            overrides=run_overrides(params),
         )
 
     return _prelaunch
@@ -1332,7 +1365,9 @@ def _launch_workflow_from_catalog(
     verified_project = caller_project or _verified_caller_project(
         params, identity_verified
     )
-    prelaunch = _endpoint_prelaunch(workflow_json, router, client_id, verified_project)
+    prelaunch = _endpoint_prelaunch(
+        workflow_json, router, client_id, verified_project, params, intent
+    )
     # The HPC lane rule alone may also use an ingest event's project.
     hpc_project = verified_project or user_work_project
 
@@ -2133,6 +2168,10 @@ def _handle_run_workflow(
             caller_project=caller_project,
             version=payload.get("version"),
         )
+        # Per-step endpoint policy: the trigger's overrides checked (shape,
+        # origin; EndpointPlanRefused is a ValueError with a typed code)
+        # before anything is accepted.
+        check_trigger_overrides(params, payload)
     except ValueError as exc:
         return _run_refusal(exc)
     existing_job = _existing_durable_job(job_backend, params, idempotency_key)
@@ -2142,6 +2181,9 @@ def _handle_run_workflow(
         (caller_project, user_work_project),
         payload,
         replay_aware=existing_job is not None,
+    )
+    echo, refused = _endpoint_echo(
+        target, payload, (admission, refused), client_id, caller_project
     )
     if job_backend is not None:
         answer = _durable_admission_answer(
@@ -2157,7 +2199,7 @@ def _handle_run_workflow(
             existing_job=existing_job,
         )
         if answer is not None:
-            return answer
+            return _with_endpoint_echo(answer, echo)
     if refused:
         # A different plan/project behind this key never changes the owner's
         # original budget error into a replay (or reveals the durable ids).
@@ -2169,13 +2211,55 @@ def _handle_run_workflow(
         )
         return refused
 
-    return _run_in_process(
+    answer = _run_in_process(
         target,
         client_id,
         admission,
         identity_verified=identity_verified,
         user_work_project=user_work_project,
     )
+    return _with_endpoint_echo(answer, echo)
+
+
+def _endpoint_echo(
+    target: _RunTarget,
+    payload: dict[str, Any],
+    admitted: tuple[Any, str | None],
+    client_id: str,
+    verified_project: str | None,
+) -> tuple[dict[str, Any], str | None]:
+    """``(echo, refused)``: the endpoints the run starts, and the run's
+    refusal (*admitted*'s, else a ``--serve-for`` above the ceiling).
+
+    Listed, and the ceiling checked, only when the run starts endpoints at
+    all (the prelaunch's own rule, :func:`run_starts_endpoints`: verified
+    project, no intent or grant, ensure on). A refused admission starts
+    nothing. The ceiling refusal is no HPC code, so it is never audited as
+    one."""
+    admission, refused = admitted
+    if admission is None or refused:
+        return {}, refused
+    starts = run_starts_endpoints(
+        client_id=client_id,
+        verified_project=verified_project,
+        intent=admission.intent_spec(),
+    )
+    try:
+        params = payload.get("params", {})
+        echo = trigger_endpoint_plan(
+            target.workflow_json, params, payload, starts_endpoints=starts
+        )
+    except ValueError as exc:
+        return {}, _run_refusal(exc)
+    return echo, None
+
+
+def _with_endpoint_echo(answer: str, echo: dict[str, Any]) -> str:
+    """An accepted run's answer with its ``endpoint_plan`` /
+    ``endpoint_overrides_applied`` (a refusal or an empty echo: unchanged)."""
+    if not echo or _response_field(answer, "status") != "ok":
+        return answer
+    return json.dumps({**json.loads(answer), **echo}, default=str)
 
 
 def _run_in_process(

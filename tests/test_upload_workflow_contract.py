@@ -209,3 +209,35 @@ def test_an_uppercase_enum_is_refused_in_plain_words(tmp_path):
     assert not ok
     assert '"LOCAL_PATH" is not one of local_path' in message
     assert '"IN_PROCESS" is not one of in_process' in message
+
+
+def test_upload_400_names_endpoint_problem(tmp_path, monkeypatch):
+    """A malformed step ``endpoint`` block (2026-12-05) is a 400 naming the
+    step and the field; before, the block was dropped without a word."""
+    monkeypatch.setenv("UMRS_HANDSHAKE_HMAC_SECRET", "test-secret")
+    from umrs_protocol.handshake_hmac import sign_claims
+
+    app = FastAPI()
+    app.include_router(router)
+    headers = {
+        "X-User-ID": "alice",
+        "X-Verified-Project-ID": "project-a",
+        "X-Verified-Is-Admin": "true",
+        "X-Verified-HMAC": sign_claims("test-secret", "alice", "project-a", True),
+    }
+    wf = _workflow()
+    wf["steps"][0].update(model_type="vision", endpoint={"start": "later"})
+    with patch(
+        "umrs.server.workflow_registry_handler._catalog_path",
+        return_value=str(tmp_path / "catalog.json"),
+    ):
+        response = TestClient(app).post(
+            "/umrs/workflows/upload",
+            headers=headers,
+            data={"workflow_name": "contract"},
+            files={"file": ("contract.zip", Path(_zip(tmp_path, wf)).read_bytes())},
+        )
+    assert response.status_code == 400, response.text
+    detail = json.dumps(response.json())
+    assert 'steps[0] \\"segment\\".endpoint' in detail
+    assert "Step 'segment': endpoint.start must be one of" in detail

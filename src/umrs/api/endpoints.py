@@ -29,7 +29,7 @@ from fastapi import (
     Response,
     status,
 )
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from ..model_registry.capabilities import endpoint_limit_metadata
 from ..model_registry.models import MODELS_PROBE_TYPES
@@ -1240,6 +1240,10 @@ class ProvisionRequest(BaseModel):
         ),
     )
     wait: bool = Field(True, description="Wait for readiness before responding")
+    # Set only in-process by a workflow run's endpoint ensure (per-step
+    # endpoint policy): the row's walltime is its window plus headroom
+    # (_cap_run_window). Private, so no HTTP body can set it.
+    _run_started: bool = PrivateAttr(default=False)
     override_failure_cap: bool = Field(
         False,
         description=(
@@ -3008,6 +3012,18 @@ def _serve_window_or_422(request, is_admin: Any) -> Any:
         raise_typed(PlatformError.endpoints("unprocessable", str(exc)), cause=exc)
 
 
+def _cap_run_window(window: Any, request) -> Any:
+    """A run-started provision's window: its ceiling (so its Slurm walltime
+    and the extend limit) is the window plus the site's
+    ``run_endpoint_extend_headroom_sec``, not the site ceiling."""
+    if not request._run_started:
+        return window
+    from ..orchestrator.serve_window import cap_run_window
+    from ..orchestrator.site_config import get_site_config
+
+    return cap_run_window(window, get_site_config().scheduler)
+
+
 def _apply_serve_window(
     window: Any, metadata: dict, ttl_sec: int
 ) -> tuple[int, int | None]:
@@ -3589,8 +3605,10 @@ def _dedupe_in_flight(
                 job_id=ep.job_id,
                 retry_after=30,  # Check again in 30 seconds
             )
+            # "reused": this answer started nothing (a run's ensure must not
+            # attribute the row to itself). Additive; clients ignore it.
             return JSONResponse(
-                content=response.model_dump(),
+                content={**response.model_dump(), "reused": True},
                 status_code=status.HTTP_202_ACCEPTED,
                 headers={"Retry-After": "30"},
             )
@@ -3738,7 +3756,7 @@ async def provision_endpoint(
     _enforce_recipe_policy(is_admin, request)
     # ADR-122 amendment: the serving window of a capped site (422 above its
     # ceiling), decided before any reuse return.
-    serve_window = _serve_window_or_422(request, is_admin)
+    serve_window = _cap_run_window(_serve_window_or_422(request, is_admin), request)
 
     # ADR-122 D-5: the model-scope check precedes every reuse return, and
     # the name resolves for this caller (own user model, project's, system).

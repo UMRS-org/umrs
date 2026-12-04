@@ -278,37 +278,34 @@ def configure_endpoint_stop_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("job_id", help="Endpoint provision job ID to stop")
 
 
+_LONG_DURATION_RE = re.compile(
+    r"(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)"
+)
+
+
+def _short_duration(text: str) -> str:
+    """``"30 minutes"`` -> ``"30m"``: the long unit spellings this CLI has
+    always taken, in the shared grammar's form."""
+    match = _LONG_DURATION_RE.fullmatch(text)
+    return f"{match.group(1)}{match.group(2)[0]}" if match else text
+
+
 def parse_duration_seconds(raw: object, *, field_name: str = "duration") -> int:
+    """A positive duration; the grammar is ``umrs_protocol.endpoint_policy``'s
+    (seconds or ``<n>s|m|h|d``) plus the long unit spellings."""
+    from umrs_protocol.endpoint_policy import parse_duration_seconds as parse_shared
+
     if isinstance(raw, bool):
         raise ValueError(f"{field_name} must be a positive duration")
-    if isinstance(raw, int):
-        seconds = raw
-    else:
-        text = str(raw).strip().lower()
-        if not text:
-            raise ValueError(f"{field_name} must not be empty")
-        if text.isdigit():
-            seconds = int(text)
-        else:
-            match = re.fullmatch(
-                r"(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)",
-                text,
-            )
-            if not match:
-                raise ValueError(
-                    f"Invalid {field_name}: {raw!r}. Use seconds or a suffix like 30m, 1h, or 2d."
-                )
-            amount = int(match.group(1))
-            unit = match.group(2)
-            if unit.startswith("s"):
-                multiplier = 1
-            elif unit.startswith("m"):
-                multiplier = 60
-            elif unit.startswith("h"):
-                multiplier = 3600
-            else:
-                multiplier = 86400
-            seconds = amount * multiplier
+    text = raw if isinstance(raw, int) else _short_duration(str(raw).strip().lower())
+    if text == "":
+        raise ValueError(f"{field_name} must not be empty")
+    try:
+        seconds = parse_shared(text)
+    except ValueError:
+        raise ValueError(
+            f"Invalid {field_name}: {raw!r}. Use seconds or a suffix like 30m, 1h, or 2d."
+        ) from None
     if seconds <= 0:
         raise ValueError(f"{field_name} must be positive")
     return seconds

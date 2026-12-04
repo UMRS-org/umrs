@@ -195,12 +195,16 @@ class AffinityHints:
 #: ``find_models(capabilities, model_type) -> list[ModelEntry-as-dict]``.
 ModelLookup = Callable[[list[str], str | None], list[dict[str, Any]]]
 
-#: ``find_endpoint(model_name, project_id, owner_hint) -> Optional[EndpointDict]``.
-EndpointLookup = Callable[[str, str | None, str | None], dict[str, Any] | None]
+#: ``find_endpoint(model_name, project_id, owner_hint[, variant]) ->
+#: Optional[EndpointDict]``. The fourth argument (a deployment variant,
+#: ``endpoint.variant`` of a step) is passed only when one is asked for, so
+#: a three-argument lookup keeps working for steps without a variant.
+EndpointLookup = Callable[..., dict[str, Any] | None]
 
-#: ``find_pending(model_name, project_id) -> Optional[EndpointDict]``: a
-#: PENDING/PROVISIONING/STARTING row of the model the caller may use.
-PendingLookup = Callable[[str, str | None], dict[str, Any] | None]
+#: ``find_pending(model_name, project_id[, variant]) -> Optional[EndpointDict]``:
+#: a PENDING/PROVISIONING/STARTING row of the model the caller may use (the
+#: variant argument as for :data:`EndpointLookup`).
+PendingLookup = Callable[..., dict[str, Any] | None]
 
 #: ``alias_models(name) -> models``: the models a role alias (``svc-*``) names.
 AliasLookup = Callable[[str], tuple[str, ...]]
@@ -765,6 +769,27 @@ def endpoint_serving_backend(ep: dict[str, Any]) -> str | None:
     return str(backend) if backend else None
 
 
+def _step_variant(step: StepSpec) -> str | None:
+    """The deployment variant the step's ``endpoint`` block asks for."""
+    policy = getattr(step, "endpoint", None)
+    return policy.variant if policy is not None else None
+
+
+def _serves_long_enough(ep: dict[str, Any], min_remaining_sec: int) -> bool:
+    """A row with at least *min_remaining_sec* of its serving window left.
+
+    Only a hard-deadline row has a known end. Before its clock starts
+    (PENDING .. STARTING, ``serve_remaining_sec`` None) it will have its
+    whole window (``serve_sec``) left; a row without a window counts as
+    long enough."""
+    if min_remaining_sec <= 0:
+        return True
+    remaining = ep.get("serve_remaining_sec")
+    if remaining is None and ep.get("hard_deadline"):
+        remaining = ep.get("serve_sec")
+    return remaining is None or int(remaining) >= min_remaining_sec
+
+
 @dataclass
 class StepRouter:
     """Resolves :class:`StepSpec` -> :class:`RoutingDecision`."""
@@ -849,7 +874,9 @@ class StepRouter:
         # Resolve every viable candidate so we can score them. Without
         # affinity hints and with no load info, every score is 0 and the
         # first-by-scope candidate wins (legacy behaviour preserved).
-        viable = self._viable(candidates, project_id, _owner_hint(step))
+        viable = self._viable(
+            candidates, project_id, _owner_hint(step), _step_variant(step)
+        )
         if not viable:
             return None
 
@@ -879,14 +906,16 @@ class StepRouter:
         candidates: list[dict[str, Any]],
         project_id: str | None,
         owner_hint: str | None,
+        variant: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Candidates with a live endpoint that has an upstream URL."""
+        """Candidates with a live endpoint (of *variant*, when one is asked
+        for) that has an upstream URL."""
         viable: list[dict[str, Any]] = []
         for entry in candidates:
             model_name = str(entry.get("name") or "")
             ep = (
-                self.find_endpoint(model_name, project_id, owner_hint)
-                if model_name and self.find_endpoint is not None
+                self.live_endpoint(model_name, project_id, owner_hint, variant)
+                if model_name
                 else None
             )
             api_base = (ep.get("litellm_url") or ep.get("api_base")) if ep else None
@@ -960,29 +989,55 @@ class StepRouter:
         preferred = [m for m in candidates if m.get("name") in pinned]
         return preferred or candidates
 
+    def live_endpoint(
+        self,
+        model_name: str,
+        project_id: str | None,
+        owner_hint: str | None = None,
+        variant: str | None = None,
+    ) -> dict[str, Any] | None:
+        """A live endpoint of *model_name* (of *variant* when given), or None."""
+        if self.find_endpoint is None:
+            return None
+        if variant is None:
+            return self.find_endpoint(model_name, project_id, owner_hint)
+        return self.find_endpoint(model_name, project_id, owner_hint, variant)
+
     def pending_endpoint(
-        self, model_name: str, project_id: str | None
+        self, model_name: str, project_id: str | None, variant: str | None = None
     ) -> dict[str, Any] | None:
         """A starting endpoint of *model_name* the caller may use, or None."""
         if self.find_pending is None:
             return None
-        return self.find_pending(model_name, project_id)
+        if variant is None:
+            return self.find_pending(model_name, project_id)
+        return self.find_pending(model_name, project_id, variant)
 
-    def has_usable_endpoint(self, names: list[str], project_id: str | None) -> bool:
-        """True when any of *names* has a live or starting endpoint for the caller."""
+    def has_usable_endpoint(
+        self,
+        names: list[str],
+        project_id: str | None,
+        variant: str | None = None,
+        min_remaining_sec: int = 0,
+    ) -> bool:
+        """True when any of *names* has a live or starting endpoint for the
+        caller (of *variant*, when given) with at least *min_remaining_sec*
+        of its serving window left. The time floor is for planning a run's
+        endpoints only: routing still uses a row with less time left."""
         for name in names:
-            if self.find_endpoint is not None and self.find_endpoint(
-                name, project_id, None
-            ):
+            live = self.live_endpoint(name, project_id, None, variant)
+            if live and _serves_long_enough(live, min_remaining_sec):
                 return True
-            if self.pending_endpoint(name, project_id) is not None:
+            pending = self.pending_endpoint(name, project_id, variant)
+            if pending is not None and _serves_long_enough(pending, min_remaining_sec):
                 return True
         return False
 
     def _raise_if_pending(self, step: StepSpec, project_id: str | None) -> None:
+        variant = _step_variant(step)
         for entry in self.registry_candidates(step):
             name = str(entry.get("name") or "")
-            pending = self.pending_endpoint(name, project_id) if name else None
+            pending = self.pending_endpoint(name, project_id, variant) if name else None
             if pending is not None:
                 raise StepEndpointPending(
                     step.name, name, str(pending.get("status") or "")
@@ -1226,11 +1281,18 @@ def _serves_model(ep: Any, model_name: str) -> bool:
     return served == model_name or ep.model == model_name
 
 
-def _own_live_endpoint(registry: Any, project: str, model_name: str) -> Any:
+def _of_variant(ep: Any, variant: str | None) -> bool:
+    """Any row when no variant is asked for, else a row of that variant."""
+    return variant is None or getattr(ep, "variant", None) == variant
+
+
+def _own_live_endpoint(
+    registry: Any, project: str, model_name: str, variant: str | None = None
+) -> Any:
     from umrs.orchestrator.endpoint_access import is_owner_base
     from umrs.orchestrator.endpoint_registry import EndpointStatus
 
-    ep = registry.get(project, model_name, prefer_warm=True)
+    ep = registry.get(project, model_name, prefer_warm=True, variant=variant)
     if ep is not None:
         return ep
     # Fall back to scanning all ready endpoints for served model match.
@@ -1240,23 +1302,28 @@ def _own_live_endpoint(registry: Any, project: str, model_name: str) -> Any:
     ):
         # ADR-122 D-5: an empty project lists every row; an owner-base one
         # is reached only through the caller-aware shared lookup.
-        if _serves_model(candidate, model_name) and not is_owner_base(candidate):
+        if (
+            _serves_model(candidate, model_name)
+            and _of_variant(candidate, variant)
+            and not is_owner_base(candidate)
+        ):
             return candidate
     return None
 
 
 def _registry_endpoint(
-    model_name: str, project: str, user_id: str | None
+    model_name: str, project: str, user_id: str | None, variant: str | None = None
 ) -> dict[str, Any] | None:
-    """Own project first, then an endpoint shared with the caller (ADR-078 D-2)."""
+    """Own project first, then an endpoint shared with the caller (ADR-078
+    D-2); only rows of *variant* when one is asked for."""
     try:
         from umrs.orchestrator.endpoint_registry import get_registry
 
         registry = get_registry()
-        ep = _own_live_endpoint(registry, project, model_name)
+        ep = _own_live_endpoint(registry, project, model_name, variant)
         if ep is None:
             ep = registry.select_shared_endpoint(
-                _endpoint_caller(user_id, project), model_name
+                _endpoint_caller(user_id, project), model_name, variant=variant
             )
         return ep.to_dict() if ep is not None else None
     except Exception as exc:  # noqa: BLE001
@@ -1265,10 +1332,11 @@ def _registry_endpoint(
 
 
 def _registry_pending(
-    model_name: str, project: str, user_id: str | None
+    model_name: str, project: str, user_id: str | None, variant: str | None = None
 ) -> dict[str, Any] | None:
-    """A PENDING/PROVISIONING/STARTING row of the model the caller may use
-    (own project, or shared with the caller: ADR-078)."""
+    """A PENDING/PROVISIONING/STARTING row of the model (and *variant*, when
+    one is asked for) the caller may use (own project, or shared with the
+    caller: ADR-078)."""
     try:
         from umrs.orchestrator.endpoint_access import can_use
         from umrs.orchestrator.endpoint_registry import EndpointStatus, get_registry
@@ -1280,7 +1348,11 @@ def _registry_pending(
             EndpointStatus.STARTING,
         ]
         for ep in get_registry().list_all(status_filter=starting):
-            if _serves_model(ep, model_name) and can_use(ep, caller):
+            if (
+                _serves_model(ep, model_name)
+                and _of_variant(ep, variant)
+                and can_use(ep, caller)
+            ):
                 return ep.to_dict()
     except Exception as exc:  # noqa: BLE001
         logger.debug("Pending endpoint lookup failed: %s", exc)
@@ -1311,12 +1383,19 @@ def build_registry_backed_router(
     """
 
     def _find_endpoint(
-        model_name: str, proj: str | None, owner_hint: str | None
+        model_name: str,
+        proj: str | None,
+        owner_hint: str | None,
+        variant: str | None = None,
     ) -> dict[str, Any] | None:
-        return _registry_endpoint(model_name, proj or project_id or "", user_id)
+        return _registry_endpoint(
+            model_name, proj or project_id or "", user_id, variant
+        )
 
-    def _find_pending(model_name: str, proj: str | None) -> dict[str, Any] | None:
-        return _registry_pending(model_name, proj or project_id or "", user_id)
+    def _find_pending(
+        model_name: str, proj: str | None, variant: str | None = None
+    ) -> dict[str, Any] | None:
+        return _registry_pending(model_name, proj or project_id or "", user_id, variant)
 
     def _find_models(
         capabilities: list[str], model_type: str | None

@@ -275,6 +275,20 @@ def roster_entries() -> list[dict[str, Any]]:
     return entries
 
 
+def roster_variants() -> set[tuple[str, str]] | None:
+    """``(model, variant)`` for every named variant the published roster
+    serves, aliases included; None when no roster is published.
+
+    Read from the same index provisioning resolves against, so a variant
+    is "served" exactly when a provision of it finds its recipe. A
+    roster entry's variant is its ``name`` (:func:`_entry_variant`); an
+    entry carries no ``variant`` key."""
+    index = _load_index()
+    if not index:
+        return None
+    return {(model, variant) for model, variant in index if variant is not None}
+
+
 ROLE_ALIAS_PREFIX = "svc-"
 
 #: ADR-106 D-1: the roles a service tier can fill, in advertisement order

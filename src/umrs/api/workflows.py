@@ -42,6 +42,7 @@ from jsonschema.exceptions import SchemaError, ValidationError
 from jsonschema.validators import Draft202012Validator, validator_for
 from pydantic import BaseModel, Field, model_validator
 from referencing.exceptions import Unresolvable
+from umrs_protocol.endpoint_policy import ENDPOINT_OVERRIDES_KEY
 
 from ..core.TaskCmdStatus import TaskCmd
 from ..core.zmq_correlation import dumps_with_correlation_id
@@ -375,8 +376,12 @@ def _describe_workflow_entry(
 #: A workflow schema that does not declare them never sees them, so an
 #: ``additionalProperties: false`` schema keeps accepting the runs it did
 #: before full validation (ADR-105 D-3; the r4 pre-check mirrors this rule).
-#: ``mcp_tools`` is what ``r4 workflow run --mcp-tool`` injects.
-_PLATFORM_INJECTED_PARAMS = frozenset({"input_files", "project_id", "mcp_tools"})
+#: ``mcp_tools`` is what ``r4 workflow run --mcp-tool`` injects;
+#: ``endpoint_overrides`` what ``--serve-for`` / ``--keep-endpoints`` inject
+#: (umrs_protocol.endpoint_policy.ENDPOINT_OVERRIDES_KEY).
+_PLATFORM_INJECTED_PARAMS = frozenset(
+    {"input_files", "project_id", "mcp_tools", ENDPOINT_OVERRIDES_KEY}
+)
 #: At most this many schema violations go back in one refusal.
 _MAX_SCHEMA_ERRORS = 20
 
@@ -632,14 +637,29 @@ def _resolve_visible(
 
 
 def _typed_handler_error(data: dict[str, Any]) -> None:
-    """A handler error carrying an ADR-113 version code or an ADR-112
-    ``hpcaccess.*`` code: its typed error."""
+    """A handler error carrying an ADR-113 version code, an ADR-112
+    ``hpcaccess.*`` code or an endpoint-override code: its typed error."""
     code = data.get("code")
     if isinstance(code, str) and code in ERROR_HTTP_STATUS:
         _raise_version_error(
             WorkflowVersionError(code, str(data.get("message") or code))
         )
     _raise_hpcaccess(code, data)
+    _raise_endpoint_override_error(code, data)
+
+
+#: The trigger's endpoint-override refusals (umrs.server.run_endpoint_listing).
+_ENDPOINT_OVERRIDE_CODES = frozenset(
+    {"workflows.serve_for_above_ceiling", "workflows.endpoint_overrides_need_provision"}
+)
+
+
+def _raise_endpoint_override_error(code: Any, data: dict[str, Any]) -> None:
+    if not isinstance(code, str) or code not in _ENDPOINT_OVERRIDE_CODES:
+        return
+    raise_typed(
+        PlatformError.workflows(code.split(".", 1)[1], str(data.get("message")))
+    )
 
 
 def _raise_hpcaccess(code: Any, data: dict[str, Any]) -> None:
@@ -2877,6 +2897,8 @@ async def plan_workflow(
         "version": signed["version"],
         "source_sha256": signed["source_sha256"],
         "steps": [step.to_dict() for step in quote.steps],
+        # The endpoints the run would start (a listing, not a price).
+        "endpoints": list(quote.endpoints),
         "lane": quote.lane,
         "partition": quote.partition,
         "account": quote.account,

@@ -202,6 +202,19 @@ class SchedulerConfig:
     serve_max_sec: int = 0
     serve_load_margin_sec: int = 0
     serve_min_sec: int = 0
+    # Endpoints a workflow run starts for its steps (per-step endpoint
+    # policy, 2026-12-05; orchestrator/serve_window.py): always a finite
+    # window. run_endpoint_default_sec: the window when neither the step nor
+    # the trigger names one (0 = serve_default_sec, else 4 h);
+    # run_endpoint_max_sec: their ceiling (0 = the site's serving ceiling,
+    # else its time_limit); run_endpoint_extend_headroom_sec: walltime (and
+    # extend room) beyond the window; run_endpoint_max_per_user: concurrent
+    # run-started endpoints per user, by physical job (0 = no cap; checked by
+    # the trigger-time ensure, server/step_endpoint_ensure.py).
+    run_endpoint_default_sec: int = 0
+    run_endpoint_max_sec: int = 0
+    run_endpoint_extend_headroom_sec: int = 3600
+    run_endpoint_max_per_user: int = 0
     gpus: int = 1
     cpus: int = 8
     memory: str = "64G"

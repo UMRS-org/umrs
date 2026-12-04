@@ -27,7 +27,13 @@ Warnings never refuse an upload; they come back as advice:
 - a ``{{ ... }}`` placeholder in a built-in step's config that nothing
   fills in at run time. LLMStep renders only ``{{ params.* }}`` and
   ``{{ steps.* }}`` inside ``prompt_template``, and the router fills
-  ``model`` only when the config leaves it out.
+  ``model`` only when the config leaves it out;
+- a step key the platform does not read (``unknown_step_key``);
+- endpoint-block advice (``umrs_protocol.endpoint_policy``): no model to
+  start, a model-only step, ``after_gate`` with no gate upstream, and steps
+  sharing one endpoint whose ``serve`` differs from the merged one.
+
+A malformed ``endpoint`` block, or one on a gate step, is an error.
 
 Pure stdlib (the r4-contracts rule): UMRS and r4 both import it.
 """
@@ -38,6 +44,15 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+from .endpoint_policy import (
+    KNOWN_STEP_KEYS,
+    EndpointPolicy,
+    endpoint_policy_problems,
+    is_gate_step,
+    merge_policies,
+    parse_endpoint_policy,
+)
 
 ERROR = "error"
 WARNING = "warning"
@@ -224,12 +239,32 @@ def _depends_on_problems(
     return _edge_problems(name, deps, label, known), [d for d in deps if d in known and d != name]
 
 
+def _unknown_step_key_problems(step: Mapping[str, Any], label: str) -> list[PackageProblem]:
+    return [
+        _problem(
+            "unknown_step_key",
+            f"{label}.{key}",
+            "not a step key the platform reads, so it has no effect (a typo?)",
+            WARNING,
+        )
+        for key in sorted(str(k) for k in step if k not in KNOWN_STEP_KEYS)
+    ]
+
+
+def _endpoint_problems(
+    step: Mapping[str, Any], label: str, gates: Mapping[str, bool]
+) -> list[PackageProblem]:
+    findings = endpoint_policy_problems(step, label, upstream_gates=gates.get(step["name"]))
+    return [_problem(**finding) for finding in findings]
+
+
 def _step_problems(
     steps: Sequence[Any], known: set[str]
 ) -> tuple[list[PackageProblem], dict[str, list[str]]]:
     """Per-step entrypoint + depends_on checks; returns the valid edges too."""
     problems: list[PackageProblem] = []
     edges: dict[str, list[str]] = {}
+    gates = _upstream_gate_map(steps)
     for index, step in enumerate(steps):
         label = _step_label(step, index)
         if _step_name(step) is None:
@@ -238,7 +273,66 @@ def _step_problems(
         problems += _entrypoint_problems(step, label)
         step_problems, edges[step["name"]] = _depends_on_problems(steps, index, known)
         problems += step_problems
+        problems += _unknown_step_key_problems(step, label)
+        problems += _endpoint_problems(step, label, gates)
     return problems, edges
+
+
+def _dep_names(deps: Any) -> list[str]:
+    return [d for d in deps if isinstance(d, str)] if isinstance(deps, list) else []
+
+
+def _upstream_edges(steps: Sequence[Any]) -> dict[str, list[str]]:
+    """Each named step's direct predecessors: its ``depends_on``, or the
+    step before it when no step declares one (the runner's linear chain)."""
+    named = [s for s in steps if _step_name(s)]
+    if any(s.get("depends_on") is not None for s in named):
+        return {s["name"]: _dep_names(s.get("depends_on")) for s in named}
+    return {s["name"]: [named[i - 1]["name"]] if i else [] for i, s in enumerate(named)}
+
+
+def _gate_upstream(
+    name: str,
+    edges: Mapping[str, Sequence[str]],
+    gate: Mapping[str, bool],
+    memo: Mapping[str, bool],
+) -> bool:
+    """Whether a gate sits in *name*'s ``depends_on`` closure.
+
+    An explicit stack, not recursion: a deep chain (hundreds of steps)
+    must not raise RecursionError on upload or trigger. A step already in
+    *memo* has its exact answer, so its closure is not walked again; a
+    cycle (refused later by the upload) ends at the visited set."""
+    stack = list(edges.get(name, ()))
+    seen = {name}
+    while stack:
+        pred = stack.pop()
+        if pred in seen or pred not in gate:
+            continue
+        seen.add(pred)
+        if gate[pred] or memo.get(pred):
+            return True
+        if pred not in memo:
+            stack.extend(edges.get(pred, ()))
+    return False
+
+
+def _upstream_gate_map(steps: Sequence[Any]) -> dict[str, bool]:
+    """Whether a gate step sits anywhere upstream of each named step."""
+    edges = _upstream_edges(steps)
+    gate = {s["name"]: is_gate_step(s) for s in steps if _step_name(s)}
+    memo: dict[str, bool] = {}
+    for name in edges:
+        memo[name] = _gate_upstream(name, edges, gate, memo)
+    return memo
+
+
+def upstream_gate_map(steps: Sequence[Any]) -> dict[str, bool]:
+    """Whether a gate step (``gate`` or ``manual_gate``) sits anywhere
+    upstream of each named step: its ``depends_on`` closure, or the steps
+    before it when no step declares one. The run's endpoint plan resolves
+    an unset ``endpoint.start`` from it."""
+    return _upstream_gate_map(steps)
 
 
 def _find_cycle(edges: Mapping[str, Sequence[str]]) -> list[str] | None:
@@ -408,6 +502,53 @@ def _graph_problems(data: Mapping[str, Any], steps: Sequence[Any]) -> list[Packa
     return step_problems + _cycle_problems(edges) + _legacy_parallel_problems(data, steps)
 
 
+def _endpoint_key(step: Mapping[str, Any], policy: EndpointPolicy | None) -> tuple:
+    """What a lint can tell of the endpoint a step uses: its model, else its
+    model type and capability tags, and the variant."""
+    requires = step.get("requires")
+    tags = tuple(sorted(map(str, requires))) if isinstance(requires, list) else ()
+    route = step.get("model") or (step.get("model_type"), tags)
+    return (str(route), policy.variant if policy else None)
+
+
+def _step_policies(steps: Sequence[Any]) -> list[tuple[int, Any, EndpointPolicy | None]]:
+    """(index, step, policy) for each routed, non-gate step whose block parses."""
+    out: list[tuple[int, Any, EndpointPolicy | None]] = []
+    for index, step in enumerate(steps):
+        if not _step_name(step) or is_gate_step(step):
+            continue
+        try:
+            policy = parse_endpoint_policy(step.get("endpoint"), step["name"])
+        except ValueError:
+            continue  # reported as bad_endpoint
+        if step.get("requires") or step.get("model_type") or step.get("model"):
+            out.append((index, step, policy))
+    return out
+
+
+def _serve_text(serve_sec: int | None) -> str:
+    return "the site default" if serve_sec is None else f"{serve_sec}s"
+
+
+def _merged_serve_problems(steps: Sequence[Any]) -> list[PackageProblem]:
+    """A step whose ``serve`` differs from the one its shared endpoint gets."""
+    entries = [(i, s, p, _endpoint_key(s, p)) for i, s, p in _step_policies(steps)]
+    merged: dict[tuple, EndpointPolicy] = {}
+    for _index, _step, policy, key in entries:
+        merged[key] = merge_policies(merged.get(key, EndpointPolicy()), policy or EndpointPolicy())
+    return [
+        _problem(
+            "endpoint_serve_merged",
+            f"{_step_label(step, index)}.endpoint.serve",
+            f"the steps sharing this endpoint serve it for {_serve_text(merged[key].serve_sec)} "
+            f"(this step asks {_serve_text(policy.serve_sec)})",
+            WARNING,
+        )
+        for index, step, policy, key in entries
+        if policy is not None and policy.serve_sec != merged[key].serve_sec
+    ]
+
+
 def _errors_first(problems: list[PackageProblem]) -> list[PackageProblem]:
     return errors_of(problems) + warnings_of(problems)
 
@@ -420,6 +561,7 @@ def workflow_package_problems(data: Any) -> list[PackageProblem]:
     steps = data["steps"] if isinstance(data.get("steps"), list) else []
     problems += _graph_problems(data, steps)
     problems += _placeholder_problems(steps) + _schema_problems(data, steps)
+    problems += _merged_serve_problems(steps)
     return _errors_first(problems)
 
 

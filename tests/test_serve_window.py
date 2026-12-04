@@ -658,3 +658,93 @@ def test_serve_and_extend_fields_refuse_values_past_thirty_days() -> None:
     assert ServeExtendRequest(add_sec=MAX_SERVE_FIELD_SEC).add_sec == MAX_SERVE_FIELD_SEC
     fields = ProvisionRequest.model_fields["serve_sec"].metadata
     assert any(getattr(m, "le", None) == MAX_SERVE_FIELD_SEC for m in fields)
+
+
+# ── run-started endpoints (per-step endpoint policy, 2026-12-05) ─────────
+
+
+def _run_started(registry, monkeypatch, serve_sec=7200):
+    from umrs.server import step_endpoint_ensure as ensure
+
+    monkeypatch.delenv("UMRS_AUTH_MODE", raising=False)
+    monkeypatch.setattr("umrs.orchestrator.endpoint_registry.get_registry", lambda: registry)
+    return asyncio.run(
+        ensure._provision_user_tier(MODEL, project_id=PROJECT, user_id="alice", serve_sec=serve_sec)
+    )
+
+
+@pytest.mark.parametrize("time_limit", ["", "1-00:00:00"])
+def test_run_started_walltime_capped_on_uncapped_site(
+    service, registry, site, monkeypatch, time_limit
+):
+    """Before, a run-started endpoint on a site without serve_max_sec asked
+    for the site's whole walltime (30 days when unlimited)."""
+    site["site"] = _site(time_limit=time_limit)
+    answer = _run_started(registry, monkeypatch)
+    assert answer["outcome"] == "provisioned", answer
+    ttl, time_limit_sec, metadata = _window(service)
+    assert (ttl, time_limit_sec) == (0, 7200 + 3600)
+    assert (metadata["serve_sec"], metadata["serve_ceiling_sec"]) == (7200, 10800)
+
+
+def test_run_started_headroom_is_a_site_setting(service, registry, site, monkeypatch):
+    site["site"] = _site(time_limit="1-00:00:00", run_endpoint_extend_headroom_sec=600)
+    _run_started(registry, monkeypatch, serve_sec=1800)
+    assert _window(service)[1] == 2400
+
+
+def test_run_started_on_a_capped_site_keeps_the_lower_ceiling(service, registry, monkeypatch):
+    """serve + headroom above the site ceiling: the site ceiling stays."""
+    _run_started(registry, monkeypatch, serve_sec=14000)
+    ttl, time_limit_sec, metadata = _window(service)
+    assert metadata["serve_ceiling_sec"] == 14400
+    assert time_limit_sec == 14400 + 1800
+
+
+def test_run_started_extend_stops_at_walltime(service, client, registry, site, monkeypatch):
+    site["site"] = _site(time_limit="")
+    answer = _run_started(registry, monkeypatch, serve_sec=1800)
+    row = registry.mark_ready(answer["job_id"])
+    response = _extend(client, job=answer["job_id"], add_sec=30 * 24 * 3600)
+    assert response.status_code == 200, response.text
+    assert row.expires_at == row.ready_at + timedelta(seconds=1800 + 3600)
+
+
+def test_http_request_cannot_set_run_started(service, client, site):
+    site["site"] = _site(time_limit="")
+    response = _provision(client, serve_sec=7200, _run_started=True)
+    assert response.status_code == 202, response.text
+    _ttl, time_limit_sec, _metadata = _window(service)
+    assert time_limit_sec == 30 * 24 * 3600  # the ordinary --for ceiling, not capped
+
+
+def test_dedupe_answer_marks_reused(service, client):
+    """The 202 for a (model, variant) already in flight says it started
+    nothing; a run's ensure used to tag that row as its own."""
+    first = _provision(client)
+    second = _provision(client)
+    assert (first.status_code, second.status_code) == (202, 202)
+    assert "reused" not in first.json()
+    assert (second.json()["job_id"], second.json()["reused"]) == (first.json()["job_id"], True)
+    assert len(service.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("scheduler", "wanted", "expected"),
+    [
+        ({}, None, (4 * 3600, "")),  # time_limit 04:00:00 is the ceiling
+        ({"time_limit": ""}, 5 * 3600, (5 * 3600, "")),
+        ({"time_limit": "02:00:00"}, None, (7200, "serve clamped to 7200s (site ceiling)")),
+        ({"serve_max_sec": 3600, "serve_default_sec": 600}, None, (600, "")),
+        (
+            {"serve_max_sec": 3600, "run_endpoint_max_sec": 1800},
+            3600,
+            (1800, "serve clamped to 1800s (site ceiling)"),
+        ),
+        ({"run_endpoint_default_sec": 900, "serve_default_sec": 600}, None, (900, "")),
+    ],
+)
+def test_run_endpoint_serve_defaults_and_ceiling(scheduler, wanted, expected):
+    from umrs.orchestrator.serve_window import run_endpoint_serve
+
+    assert run_endpoint_serve(wanted, _site(**scheduler).scheduler) == expected

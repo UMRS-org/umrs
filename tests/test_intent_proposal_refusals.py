@@ -85,3 +85,11 @@ def test_a_step_that_reads_a_model_endpoint_is_refused(tmp_path, routing):
 def test_the_step_name_the_gate_reserves_is_bad_step_name(tmp_path):
     step = {**A, "name": "intent"}
     assert _refused(_request(tmp_path, [step], gpu_arch="x86_64")) == "bad_step_name"
+
+
+def test_endpoint_key_refused_on_user_account(tmp_path):
+    """A step with an ``endpoint`` block (per-step endpoint policy) would
+    start an endpoint no signature covers; before, only requires and
+    model_type were refused, so a model-only step with a block passed."""
+    step = {**A, "model": "qwen-vl", "endpoint": {"serve": "1h"}}
+    assert _refused(_request(tmp_path, [step], gpu_arch="x86_64")) == "endpoint_not_supported"

@@ -9,6 +9,7 @@ import struct
 import uuid
 import zipfile
 from dataclasses import dataclass
+from typing import Any
 
 from umrs.server.workflow_versions import (
     invalid_version_message,
@@ -326,7 +327,43 @@ def _package_check(raw: bytes) -> tuple[list[str], str]:
         raise _UploadRefused(
             invalid_version_message(version), "workflows.invalid_version"
         )
-    return [str(p) for p in warnings_of(problems)], str(version)
+    return [str(p) for p in warnings_of(problems)] + _variant_advice(data), str(version)
+
+
+def _roster_variants() -> set[tuple[str, str]]:
+    """(model, variant) for every named variant this site's roster serves
+    (the provisioning index: an entry's variant is its ``name``)."""
+    from umrs.orchestrator import provision_roster
+
+    return provision_roster.roster_variants() or set()
+
+
+def _unknown_variant(step: Any, served: set[tuple[str, str]]) -> str | None:
+    """The step's ``endpoint.variant`` when no roster entry serves it."""
+    block = step.get("endpoint") if isinstance(step, dict) else None
+    variant = block.get("variant") if isinstance(block, dict) else None
+    if not isinstance(variant, str) or not variant:
+        return None
+    model = step.get("model")
+    known = (model, variant) in served if model else variant in {v for _m, v in served}
+    return None if known else variant
+
+
+def _variant_advice(data: Any) -> list[str]:
+    """Advice, never a refusal: rosters differ per site, and the run refuses
+    a variant its site does not serve (``endpoint_variant_unknown_here``).
+    Silent when this server publishes no roster."""
+    served = _roster_variants()
+    steps = data.get("steps") if isinstance(data, dict) else None
+    if not served or not isinstance(steps, list):
+        return []
+    return [
+        f'steps[{i}] "{step.get("name")}".endpoint.variant: "{variant}" is not a variant '
+        "this server's roster serves (endpoint_variant_unknown_here); a site that "
+        "serves it can still run the workflow"
+        for i, step in enumerate(steps)
+        if (variant := _unknown_variant(step, served))
+    ]
 
 
 def _workflow_json_member(names: list[str]) -> str:

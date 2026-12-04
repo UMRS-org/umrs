@@ -963,3 +963,44 @@ def test_plan_and_commit_operation_ids_are_explicit_and_unique(openapi_spec, ope
     assert op["operationId"] == operation_id
     assert op["responses"]["200"]["content"]["application/json"]["schema"]
     assert op["requestBody"]["content"]["application/json"]["schema"]
+
+
+# ── per-step endpoint policy (2026-12-05) ─────────────────────────────────
+
+
+def test_quote_counts_manual_gate(monkeypatch, tmp_path):
+    """``manual_gate`` is a gate as ``gate`` is: no GPU, no wall time.
+    Before, the quote read only ``gate`` and priced the gate as a step."""
+    _step_env_clean(monkeypatch)
+    workflow = {
+        **_WORKFLOW,
+        "steps": [
+            {"name": "ok", "entrypoint": "m:G", "manual_gate": True, "routing_hints": {"gpu": True}}
+        ],
+    }
+    (step,) = quote_workflow(workflow, str(tmp_path)).steps
+    assert (step.gate, step.gpu, step.max_wall_seconds) == (True, False, 0)
+
+
+def test_quote_lists_endpoints(monkeypatch, tmp_path):
+    from umrs.orchestrator.site_config import SiteConfig
+
+    _step_env_clean(monkeypatch)
+    site = SiteConfig(name="quote-test")
+    monkeypatch.setattr("umrs.orchestrator.site_config.get_site_config", lambda *_a, **_k: site)
+    workflow = {
+        **_WORKFLOW,
+        "steps": [
+            *_WORKFLOW["steps"],
+            {"name": "vlm", "entrypoint": "m:V", "model": "qwen-vl", "endpoint": {"serve": "1h"}},
+        ],
+    }
+    (row,) = quote_workflow(workflow, str(tmp_path)).endpoints
+    assert (row["model"], row["steps"], row["serve_sec"], row["keep"], row["start"]) == (
+        "qwen-vl",
+        ["vlm"],
+        3600,
+        "run",
+        "at_trigger",
+    )
+    assert quote_workflow(_WORKFLOW, str(tmp_path)).endpoints == ()

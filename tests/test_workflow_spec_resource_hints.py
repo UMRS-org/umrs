@@ -9,6 +9,7 @@ These guard the back-compat invariants:
 
 from __future__ import annotations
 
+import json
 import logging
 
 import pytest
@@ -121,3 +122,75 @@ def test_known_capability_tags_present():
     # the reference workflow doesn't trigger the unknown-tag warning.
     for tag in ("vision", "tool_calling", "structured_output", "gpu"):
         assert tag in KNOWN_CAPABILITY_TAGS
+
+
+def test_endpoint_round_trip_byte_stable():
+    """A step's endpoint block (2026-12-05) survives load -> dump -> load,
+    defaults omitted, so a registered spec does not grow on every save."""
+    raw = {
+        "name": "seg",
+        "entrypoint": "steps:Seg",
+        "config": {},
+        "model_type": "vision",
+        "endpoint": {"serve": "2h", "start": "after_gate", "keep": "window", "variant": "128k"},
+    }
+    first = StepSpec.from_dict(raw).to_dict()
+    assert first["endpoint"] == {
+        "serve": 7200,
+        "start": "after_gate",
+        "keep": "window",
+        "variant": "128k",
+    }
+    second = StepSpec.from_dict(json.loads(json.dumps(first))).to_dict()
+    assert json.dumps(second) == json.dumps(first)
+    defaults = StepSpec.from_dict({**raw, "endpoint": {"keep": "run"}}).to_dict()
+    assert defaults["endpoint"] == {}
+
+
+def test_absent_endpoint_not_emitted():
+    spec = StepSpec.from_dict({"name": "s", "entrypoint": "m:C", "config": {}})
+    assert spec.endpoint is None
+    assert "endpoint" not in spec.to_dict()
+
+
+def test_malformed_endpoint_refused_at_load_by_name():
+    with pytest.raises(ValueError, match=r"Step 's': endpoint.keep"):
+        StepSpec.from_dict({"name": "s", "entrypoint": "m:C", "endpoint": {"keep": "x"}})
+
+
+_NO_PROTOCOL_PROBE = """
+import sys
+sys.path.insert(0, sys.argv[1])
+sys.modules["umrs_protocol"] = None  # the step image ships no umrs_protocol
+import umrs.pipeline_sdk
+from umrs.pipeline_sdk.workflow import StepSpec
+spec = StepSpec.from_dict({"name": "s", "entrypoint": "m:C"})
+assert spec.endpoint is None and "endpoint" not in spec.to_dict()
+print("ok")
+"""
+
+
+def test_the_step_image_closure_needs_no_protocol():
+    """``import umrs.pipeline_sdk`` loads this module on a compute node, whose
+    step image carries umrs without umrs_protocol (Containerfile.step)."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import umrs
+
+    src = str(Path(umrs.__file__).resolve().parents[1])
+    out = subprocess.run(
+        [sys.executable, "-c", _NO_PROTOCOL_PROBE, src],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert out.stdout.strip() == "ok", out.stderr
+
+
+def test_validate_refuses_endpoint_on_gate():
+    spec = StepSpec.from_dict({"name": "g", "gate": True, "endpoint": {}})
+    with pytest.raises(ValueError, match="gate step carries no endpoint"):
+        spec.validate()
