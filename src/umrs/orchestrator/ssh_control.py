@@ -54,7 +54,7 @@ class SSHControlConfig:
     server_alive_count_max: int = 3
     # Reverse tunnels to establish on connection (list of "bind:host:port")
     reverse_tunnels: list[str] = field(default_factory=list)
-    # ProxyJump for multi-hop SSH (e.g., "masaru.nagaso@rccs-cloud")
+    # ProxyJump for multi-hop SSH (e.g., "operator@cluster-login.example.test")
     proxy_jump: str = ""
     # Explicit identity file path (e.g., "/home/umrs/.ssh/ai4s_ed25519")
     identity_file: str = ""

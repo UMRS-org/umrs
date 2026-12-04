@@ -1,0 +1,18 @@
+pool: fixture-step
+endpoints:
+  - name: standard
+    model: fixture-org/multi-node-chat
+    partition: pair
+    node_count: 2
+    gpu_count: 2
+    max_model_len: 8192
+    env_vars:
+      FIXTURE_RECIPE: standard
+  - name: alternate
+    model: fixture-org/multi-node-chat
+    partition: parallel
+    node_count: 1
+    gpu_count: 1
+    max_model_len: 4096
+    env_vars:
+      FIXTURE_RECIPE: alternate

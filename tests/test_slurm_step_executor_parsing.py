@@ -76,7 +76,13 @@ def test_sacct_branch_fallback_after_squeue_empty(monkeypatch):
 
 @pytest.mark.parametrize(
     "raw",
-    ["not-json", "[]", '{"spring-8": 1}', '{"spring-8": "bad account"}', '{"": "rkp00101"}'],
+    [
+        "not-json",
+        "[]",
+        '{"project-special": 1}',
+        '{"project-special": "bad account"}',
+        '{"": "fixture-special-allocation"}',
+    ],
 )
 def test_project_account_overrides_refuse_malformed_values(monkeypatch, raw):
     monkeypatch.setenv("UMRS_SLURM_PROJECT_ACCOUNTS", raw)

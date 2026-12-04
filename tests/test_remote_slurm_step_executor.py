@@ -68,7 +68,7 @@ def tree(tmp_path) -> Path:
 def _ctx(s3, tree, *, step="s1", stage_inputs=None, params=None, metadata=None) -> StepContext:
     meta = {
         EXECUTOR_SOURCE_DIR_METADATA_KEY: str(tree),
-        STAGE_PROJECT_ID_METADATA_KEY: "spring-8",
+        STAGE_PROJECT_ID_METADATA_KEY: "project-special",
         STAGE_REQUEST_METADATA_KEY: {
             "owner": OWNER,
             "step": step,
@@ -375,19 +375,19 @@ def test_the_job_account_uses_the_verified_project_override(cluster, tree):
     record = ExecutionRecord(execution_id=RUN, workflow_name="lane", user_id=OWNER)
     workflow = {"steps": [{"name": "s1", "entrypoint": "steps.lane:Upper", "config": {}}]}
     executor = cluster.executor(keep_workdir=True)
-    executor.project_accounts = {"spring-8": "rkp00101"}
+    executor.project_accounts = {"project-special": "fixture-special-allocation"}
     wr.run_workflow_record(
         record,
         source_path=str(tree),
         workflow_json=workflow,
         project_id="an-unrelated-routing-project",
-        verified_project="spring-8",
+        verified_project="project-special",
         executor=executor,
     )
     [job] = step_jobs(record.steps["s1"]).values()
-    assert job["slurm_account"] == "rkp00101"
+    assert job["slurm_account"] == "fixture-special-allocation"
     script = (Path(job["workdir"]) / "job.sbatch").read_text()
-    assert "#SBATCH --account=rkp00101\n" in script
+    assert "#SBATCH --account=fixture-special-allocation\n" in script
 
 
 def test_parallel_steps_share_the_verified_project_account(cluster, tree):
@@ -403,17 +403,17 @@ def test_parallel_steps_share_the_verified_project_account(cluster, tree):
         ]
     }
     executor = cluster.executor(keep_workdir=True)
-    executor.project_accounts = {"spring-8": "rkp00101"}
+    executor.project_accounts = {"project-special": "fixture-special-allocation"}
     wr.run_workflow_record(
         record,
         source_path=str(tree),
         workflow_json=workflow,
-        verified_project="spring-8",
+        verified_project="project-special",
         executor=executor,
     )
     jobs = [job for name in ("s1", "s2") for job in step_jobs(record.steps[name]).values()]
     assert len(jobs) == 2
-    assert {job["slurm_account"] for job in jobs} == {"rkp00101"}
+    assert {job["slurm_account"] for job in jobs} == {"fixture-special-allocation"}
 
 
 # ── factory and site wiring (unchanged) ─────────────────────────────────────

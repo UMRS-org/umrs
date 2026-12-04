@@ -13,10 +13,11 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from site_fixtures import roster_file
 from umrs.orchestrator import provision_roster as pr
 
 ROOT = Path(__file__).resolve().parents[1]
-POOL = ROOT / "deploy/rccs/pool-rccs.yaml"
+POOL = roster_file("rccs", "pool-rccs.yaml")
 SLURM = ROOT / "src/umrs/mini-rivault-llm/serve-model.slurm"
 
 
@@ -24,7 +25,7 @@ SLURM = ROOT / "src/umrs/mini-rivault-llm/serve-model.slurm"
 def env(monkeypatch):
     monkeypatch.setenv(pr.ROSTER_ENV_VAR, str(POOL))
     pr._cache.clear()
-    defaults = pr.resolve_model_provision_defaults("DeepSeek-V4-Flash")
+    defaults = pr.resolve_model_provision_defaults("fixture/multinode")
     pr._cache.clear()
     assert defaults is not None
     return defaults["env_vars"]
@@ -87,9 +88,14 @@ def test_site_env_loader_failure_is_logged_not_silent(tmp_path):
     fake = tmp_path / "bin"
     fake.mkdir()
     py = fake / "python3"
-    py.write_text("#!/bin/sh\necho \"ModuleNotFoundError: No module named 'psycopg2'\" >&2\nexit 1\n")
+    py.write_text(
+        "#!/bin/sh\necho \"ModuleNotFoundError: No module named 'psycopg2'\" >&2\nexit 1\n"
+    )
     py.chmod(0o755)
-    script = _site_env_loader() + 'load_site_env_defaults; echo "rc=$? MARK=${RIVAULT_PARTITION_OCI_RUNTIME:-unset}"\n'
+    script = (
+        _site_env_loader()
+        + 'load_site_env_defaults; echo "rc=$? MARK=${RIVAULT_PARTITION_OCI_RUNTIME:-unset}"\n'
+    )
     proc = subprocess.run(
         ["bash", "-c", script],
         capture_output=True,
@@ -113,7 +119,7 @@ def test_rccs_deepseek_runs_nccl_over_the_mgmt_nic(env):
     """Job 458807: TCP over the QSFP fabric (enP2p1s0f1np1) is firewalled on
     rccs (ping OK, connect "No route to host"); NCCL's bootstrap died. The
     mgmt NIC accepts TCP (probe job 458815)."""
-    assert (env["NCCL_SOCKET_IFNAME"], env["NCCL_IB_DISABLE"]) == ("enP7s7", "1")
+    assert (env["NCCL_SOCKET_IFNAME"], env["NCCL_IB_DISABLE"]) == ("mgmt0", "1")
 
 
 def test_launcher_forwards_nccl_ib_disable():

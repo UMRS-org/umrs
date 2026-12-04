@@ -6,7 +6,7 @@
 # the caller is operating on and loads that cluster's parameters.
 #
 # The scripts in this directory are never invoked directly. Each cluster
-# directory (deploy/rccs, deploy/ai4s, deploy/bdrt, deploy/octopus) contains a
+# directory (for example deploy/example in an external ops tree) contains a
 # thin shim per script that exports UMRS_CLUSTER_DIR and execs the shared
 # implementation. This keeps the operator- and Ansible-facing paths unchanged
 # (`cd deploy/<cluster> && ./start.sh`) while the behaviour lives in one place.
@@ -45,8 +45,12 @@ fi
 UMRS_CLUSTER="${UMRS_CLUSTER:-$(basename "$UMRS_CLUSTER_DIR")}"
 
 # Root under which model weights are staged on this cluster's filesystem.
-# Only a fallback: site.yaml's storage.model_cache_dir wins when set.
-UMRS_MODEL_ROOT="${UMRS_MODEL_ROOT:-/lvs0/dne1/rccs-dmp/${USER}/umrs_models}"
+# Only a fallback: site.yaml's storage.model_cache_dir wins when set. An
+# operator must supply it explicitly; no production account path is packaged.
+if [[ -z "${UMRS_MODEL_ROOT:-}" ]]; then
+    echo "ERROR: set UMRS_MODEL_ROOT explicitly (no deployment default exists)." >&2
+    exit 1
+fi
 
 # SSH alias for this cluster's login node, used in operator hints and by
 # ssh_tunnel.sh.

@@ -8,7 +8,7 @@
 
 # files of other checkouts (r4 parent deploy tree, benchmark data, fixtures;
 # the research-round template is vendored since U2 exit, 2026-11-24)
-1 | site.yaml not found at
+# Sanitized in-tree site fixtures now replace the former external site.yaml skip.
 1 | benchmarks/retrieval not in this checkout
 1 | video_ai fixtures missing
 

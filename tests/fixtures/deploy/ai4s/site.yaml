@@ -1,0 +1,15 @@
+name: ai4s
+description: Synthetic direct site whose egress image is undeclared.
+scheduler:
+  kind: slurm-remote
+  partition: gpu
+  time_limit: "04:00:00"
+runtime:
+  kind: podman-compose
+network:
+  egress_proxy_image: ""
+  egress_proxy_command: ""
+partition_profiles:
+  gpu:
+    arch: aarch64
+    gpu_vendor: nvidia

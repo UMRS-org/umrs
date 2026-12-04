@@ -4,9 +4,9 @@ Slurm limit by handing over to a successor job before the deadline."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from pathlib import Path
 
 import pytest
+from site_fixtures import roster_file, site_file
 from umrs.orchestrator import provision_roster as pr
 from umrs.orchestrator.endpoint_registry import EndpointStatus, RegisteredEndpoint
 from umrs.orchestrator.endpoint_relay import (
@@ -16,19 +16,19 @@ from umrs.orchestrator.endpoint_relay import (
     plan_relay,
 )
 
-POOL = Path(__file__).resolve().parents[1] / "deploy/rccs/pool-rccs.yaml"
-SITE = Path(__file__).resolve().parents[1] / "deploy/rccs-front/site.yaml"
-BDRT_POOL = Path(__file__).resolve().parents[1] / "deploy/bdrt/pool-bdrt-step.yaml"
-BDRT_SITE = Path(__file__).resolve().parents[1] / "deploy/bdrt-front/site.yaml"
+POOL = roster_file("rccs", "pool-rccs.yaml")
+SITE = site_file("rccs-front")
+BDRT_POOL = roster_file("bdrt", "pool-bdrt-step.yaml")
+BDRT_SITE = site_file("bdrt-front")
 NOW = datetime(2026, 10, 2, 12, 0, 0)
 WALLTIME = 23 * 3600
-POLICY = KeepAlivePolicy(model="Bespoke-Nimble-9B", project_id="default")
+POLICY = KeepAlivePolicy(model="fixture/keepalive", project_id="default")
 
 
 def _ep(job_id, status, *, age_h, ready_ago_min=None, active=0, project="default"):
     return RegisteredEndpoint(
         project_id=project,
-        model="Bespoke-Nimble-9B",
+        model="fixture/keepalive",
         job_id=job_id,
         host="10.0.0.1",
         port=4000,
@@ -155,7 +155,7 @@ def test_no_walltime_only_respawns():
 
 
 def test_policy_walltime_overrides_site():
-    policy = KeepAlivePolicy(model="Bespoke-Nimble-9B", project_id="default", walltime_sec=4 * 3600)
+    policy = KeepAlivePolicy(model="fixture/keepalive", project_id="default", walltime_sec=4 * 3600)
     assert _plan(_ep("j1", EndpointStatus.READY, age_h=2.5, ready_ago_min=100), policy=policy) == [
         ("provision", None)
     ]
@@ -179,10 +179,11 @@ def test_policies_require_a_project():
 
 @pytest.fixture
 def rccs_roster(monkeypatch, tmp_path):
-    """The real rccs roster without its service-block entries: these tests
-    pin Nimble's keep_alive relay, and since 2026-11-03 the roster also keeps
-    fast/vision/embed/rerank/ocr up through the service controller
-    (tests/test_rccs_service_blocks.py covers those)."""
+    """The synthetic roster without service-block entries.
+
+    Service policy coverage lives in test_rccs_service_blocks.py; this fixture
+    isolates the explicit keep-alive relay.
+    """
     import yaml
 
     data = yaml.safe_load(POOL.read_text(encoding="utf-8"))
@@ -199,21 +200,21 @@ def _nimble_actions(actions):
     """The relay's actions for Nimble. Since 2026-11-03 the rccs roster also
     carries service blocks (fast, vision, embed, rerank, ocr), which add their
     own respawns when the test registry holds no endpoint for them."""
-    return [a for a in actions if a.model == "Bespoke-Nimble-9B"]
+    return [a for a in actions if a.model == "fixture/keepalive"]
 
 
 def test_rccs_nimble_entry_is_kept_alive_on_a_gb10_partition(rccs_roster):
     (policy,) = keep_alive_policies(pr.roster_entries())
-    assert (policy.model, policy.project_id) == ("Bespoke-Nimble-9B", "default")
+    assert (policy.model, policy.project_id) == ("fixture/keepalive", "default")
     # The successor window must cover a cold start (~45 min Lustre load).
     assert policy.renew_before_sec >= 3600
-    defaults = pr.resolve_model_provision_defaults("Bespoke-Nimble-9B")
+    defaults = pr.resolve_model_provision_defaults("fixture/keepalive")
     # ng-dgx-s first (preferred on ties by the rccs front), every other GB10
     # partition as a fallback so a successor never waits behind a full s
     # partition or its quota; ng-dgx-m3 (the step lane) last (2026-11-03).
     candidates = defaults["partition"].split(",")
-    assert (candidates[0], candidates[-1]) == ("ng-dgx-s", "ng-dgx-m3")
-    assert {"ng-dgx-m0", "ng-dgx-m1", "ng-dgx-m2"} < set(candidates)
+    assert (candidates[0], candidates[-1]) == ("single", "step")
+    assert {"pair-a", "pair-b", "pair-c"} < set(candidates)
     assert (defaults["ttl_sec"], defaults["max_model_len"]) == (0, 8192)
     env = defaults["env_vars"]
     # logprob_token_ids on /v1/completions needs vLLM >= 0.26 (a pinned tag).
@@ -224,32 +225,30 @@ def test_rccs_nimble_entry_is_kept_alive_on_a_gb10_partition(rccs_roster):
 
 
 def test_rccs_front_chooses_among_every_gb10_partition_ng_dgx_s_first_m3_last():
-    import yaml
+    from umrs.orchestrator.site_config import load_site_config
 
-    site = yaml.safe_load(SITE.read_text())
-    candidates = site["scheduler"]["partition"].split(",")
+    site = load_site_config(str(SITE))
+    candidates = site.scheduler.partition.split(",")
     # 2026-10-24: every GB10 partition is a candidate; RCCS refuses a list at
     # sbatch, so the site must choose one per submit. Ties go to ng-dgx-s
     # (singletons on the standalone nodes, pairs kept for pair work) and
     # never first to ng-dgx-m3, the step lane's only partition.
-    assert candidates[0] == "ng-dgx-s"
-    assert candidates[-1] == site["step_executor"]["partition"] == "ng-dgx-m3"
-    assert {"ng-dgx-m0", "ng-dgx-m1", "ng-dgx-m2", "ng-dgx-m3"} < set(candidates)
-    assert all(cand in site["partition_profiles"] for cand in candidates)
-    assert site["scheduler"]["partition_choice"] == "earliest_start"
+    assert candidates[0] == "single"
+    assert candidates[-1] == site.step_executor.partition == "step"
+    assert {"pair-a", "pair-b", "pair-c", "step"} < set(candidates)
+    assert all(cand in site.partition_profiles for cand in candidates)
+    assert site.scheduler.partition_choice == "earliest_start"
     # The relay's deadline comes from the site time_limit; it must sit under
     # the 1-00:00:00 partition maximum.
-    assert parse_slurm_duration(site["scheduler"]["time_limit"]) < 24 * 3600
+    assert parse_slurm_duration(site.scheduler.time_limit) < 24 * 3600
 
 
 def test_zero_walltime_site_only_respawns():
-    """bdrt-style sites set ``time_limit: "0"`` (no Slurm limit): a keep-alive
-    endpoint there is only respawned, never relayed (a 0 s walltime would
-    provision a successor every cycle)."""
-    import yaml
+    """A zero time limit means respawn only, never a wall-clock relay."""
+    from umrs.orchestrator.site_config import load_site_config
 
-    site = yaml.safe_load(BDRT_SITE.read_text())
-    walltime = parse_slurm_duration(site["scheduler"]["time_limit"])
+    site = load_site_config(str(BDRT_SITE))
+    walltime = parse_slurm_duration(site.scheduler.time_limit)
     assert walltime is None
     old = _ep("j1", EndpointStatus.READY, age_h=100, ready_ago_min=5000)
     assert plan_relay(POLICY, [old], walltime_sec=walltime, now=NOW) == []
@@ -312,7 +311,7 @@ def test_runner_provisions_through_the_api_handler(rccs_roster, monkeypatch):
     # wait=False: the relay must not block on a successor's readiness (a
     # replica queued for Resources held every other role's drain for hours).
     assert (request.model, request.tier, request.ttl_sec, request.prefer_warm, request.wait) == (
-        "Bespoke-Nimble-9B",
+        "fixture/keepalive",
         "system",
         0,
         False,
@@ -321,7 +320,7 @@ def test_runner_provisions_through_the_api_handler(rccs_roster, monkeypatch):
     assert (call["project_id"], call["is_admin"], call["requesting_user"]) == (
         "default",
         True,
-        "mnagaso",
+        "fixture-service",
     )
 
 
@@ -464,10 +463,9 @@ def test_remote_backend_time_left_refuses_a_non_numeric_job_id():
 
 
 def test_rccs_front_submits_with_a_time_min_below_the_limit():
-    import yaml
-    from umrs.orchestrator.site_config import SchedulerConfig, _dict_to_dataclass
+    from umrs.orchestrator.site_config import load_site_config
 
-    sched = _dict_to_dataclass(SchedulerConfig, yaml.safe_load(SITE.read_text())["scheduler"])
+    sched = load_site_config(str(SITE)).scheduler
     assert sched.time_min
     assert 0 < parse_slurm_duration(sched.time_min) < parse_slurm_duration(sched.time_limit)
 
@@ -486,7 +484,7 @@ def test_wrapper_sbatch_carries_time_min_only_when_set(time_min, present):
         output_dir="/tmp/x",
         gpu_count=None,
         node_count=None,
-        partition_override="ng-dgx-s",
+        partition_override="single",
         slurm_account=None,
         nodelist_hint=None,
     )

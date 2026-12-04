@@ -54,6 +54,6 @@ def test_the_job_script_and_wrapper_accept_both_names():
         assert f"${{UMRS_{name}:-${{R4_{name}" in script, name
         assert f'-e UMRS_{name}="' in script and f'-e R4_{name}="' in script, name
     assert "${UMRS_SRC_DIR:-${R4_DIR" in script
-    wrapper = (UMRS / "deploy/rccs/loop-job.slurm").read_text(encoding="utf-8")
+    wrapper = (UMRS / "deploy/templates/loop-job.slurm").read_text(encoding="utf-8")
     assert "${UMRS_SRC_DIR:-${R4_DIR" in wrapper
     assert "export R4_DIR UMRS_SRC_DIR" in wrapper

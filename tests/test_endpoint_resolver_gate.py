@@ -3,21 +3,17 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from site_fixtures import roster_file
 from umrs.api.endpoints import _current_cluster_name, _enforce_recipe_policy
 from umrs.orchestrator import provision_roster
 from umrs.orchestrator.serving_spec import ResolvedEndpointSpec, SiteSpec
 
-SITE = SiteSpec(cluster="rccs", backend="slurm-remote", partition="ng-dgx-m0")
-
-# Test-file anchored roster path (cwd-independent: CI runs with cwd=umrs).
-_RCCS_ROSTER = str(
-    Path(__file__).resolve().parents[1] / "deploy" / "rccs-front" / "pool-rccs-cloud.yaml"
-)
+SITE = SiteSpec(cluster="rccs", backend="slurm-remote", partition="pair-a")
+_RCCS_ROSTER = str(roster_file("rccs-front", "pool-rccs-cloud.yaml"))
 
 
 def test_enforce_recipe_policy_rejects_env_vars_for_non_admin():
@@ -56,12 +52,12 @@ def test_plan_drives_sizing_for_curd_model(monkeypatch):
     monkeypatch.setenv("UMRS_PROVISION_ROSTER", _RCCS_ROSTER)
     provision_roster._cache.clear()
     serving_plan = provision_roster.resolve_model_serving_spec(
-        "cyberagent/calm3-22b-chat",
+        "fixture-org/calm-chat",
         None,
         site=SITE,
         project_id="proj-a",
         owner_id="alice",
-        storage_ref="/lvs0/x/calm3-22b-chat",
+        storage_ref="/srv/umrs-fixture/calm3-22b-chat",
     )
     assert isinstance(serving_plan, ResolvedEndpointSpec)
     assert serving_plan.engine.max_model_len == 8192
@@ -103,7 +99,7 @@ def test_flask_style_extra_args_via_env_vars_also_blocked_for_non_admin():
 
 def test_generic_plan_carries_no_recipe_artifacts(monkeypatch):
     """Custom model lane must NOT inherit ANY recipe material (M2.3)."""
-    monkeypatch.setenv("UMRS_PROVISION_ROSTER", "umrs/deploy/rccs-front/pool-rccs-cloud.yaml")
+    monkeypatch.setenv("UMRS_PROVISION_ROSTER", _RCCS_ROSTER)
     provision_roster._cache.clear()
     plan = provision_roster.resolve_model_serving_spec(
         "user-owned/custom-7b",
@@ -119,7 +115,7 @@ def test_generic_plan_carries_no_recipe_artifacts(monkeypatch):
     generic = ss.build_generic_spec(
         model="user-owned/custom-7b",
         served_name=None,
-        storage_ref="/lvs0/x/user-owned-custom-7b",
+        storage_ref="/srv/umrs-fixture/user-owned-custom-7b",
         site=SITE,
         project_id="proj-c",
         owner_id="bob",
@@ -157,9 +153,9 @@ def test_unknown_config_degrades_to_noop_for_partition():
 def test_legacy_resolver_still_matches_plan_for_curated():
     os.environ["UMRS_PROVISION_ROSTER"] = _RCCS_ROSTER
     provision_roster._cache.clear()
-    legacy = provision_roster.resolve_model_provision_defaults("cyberagent/calm3-22b-chat", None)
+    legacy = provision_roster.resolve_model_provision_defaults("fixture-org/calm-chat", None)
     plan = provision_roster.resolve_model_serving_spec(
-        "cyberagent/calm3-22b-chat",
+        "fixture-org/calm-chat",
         None,
         site=SITE,
         project_id="p",

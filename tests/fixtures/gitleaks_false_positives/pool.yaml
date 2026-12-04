@@ -1,0 +1,5 @@
+# Synthetic input for the line-target allowlist regression, not a roster.
+endpoints:
+  - model: fixture/example
+    env_vars:
+      VLLM_TOKENIZER: "Qwen3.6-35B-A3B-NVFP4"

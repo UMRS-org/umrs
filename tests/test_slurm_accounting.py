@@ -107,10 +107,10 @@ class TestMeasureSlurmAccounting:
     def test_reports_the_account_slurm_returns(self):
         with patch(
             "umrs.server.slurm_step_executor.subprocess.run",
-            _sacct_run(stdout="00:10:00|billing=2,cpu=2|rkp00101\n"),
+            _sacct_run(stdout="00:10:00|billing=2,cpu=2|fixture-special-allocation\n"),
         ):
             acct = measure_slurm_accounting("42")
-        assert acct["account"] == "rkp00101"
+        assert acct["account"] == "fixture-special-allocation"
 
     def test_garbage_elapsed_is_unmeasured(self):
         with patch(
@@ -138,9 +138,9 @@ class TestReadSlurmAccount:
     def test_existing_job_account_is_returned(self):
         with patch(
             "umrs.server.slurm_step_executor.subprocess.run",
-            _sacct_run(stdout="rkp00101\n"),
+            _sacct_run(stdout="fixture-special-allocation\n"),
         ):
-            assert read_slurm_account("42") == "rkp00101"
+            assert read_slurm_account("42") == "fixture-special-allocation"
 
     def test_unavailable_account_is_not_invented(self):
         with patch(

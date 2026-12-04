@@ -13,9 +13,8 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from site_fixtures import DEPLOY
 from umrs.jobs.store import JobStore, configured_site_name
-
-DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 
 
 @pytest.fixture(autouse=True)
@@ -27,9 +26,7 @@ def _no_schema(monkeypatch):
 def no_site(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("UMRS_SITE_CONFIG", str(tmp_path / "absent.yaml"))
-    monkeypatch.setattr(
-        "umrs.orchestrator.site_config._default_site_config_path", lambda: ""
-    )
+    monkeypatch.setattr("umrs.orchestrator.site_config._default_site_config_path", lambda: "")
 
 
 def test_store_takes_the_site_name(monkeypatch):

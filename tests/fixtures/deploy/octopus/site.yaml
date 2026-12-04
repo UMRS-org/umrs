@@ -1,0 +1,15 @@
+name: octopus
+description: Synthetic direct closed site.
+scheduler:
+  kind: slurm-remote
+  partition: cpu-x86
+runtime:
+  kind: podman-compose
+step_executor:
+  kind: inproc
+  remote_enabled: false
+  uploaded_code: refuse
+partition_profiles:
+  cpu-x86:
+    arch: x86_64
+    gpu_vendor: amd

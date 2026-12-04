@@ -47,7 +47,7 @@
     },
     "extra": {
       "type": "object",
-      "description": "Free-form site keys. Known: slurm_job_info_dir; code_repo_dir (ADR-107 O-2: submit-host path of the pinned UMRS checkout; supplies RIVAULT_DIR and UMRS_SRC_DIR to separated serve-model.slurm and loop-job.slurm wrappers, never Singularity serve.slurm or serve-pd.slurm whose RIVAULT_DIR names a SIF); finetune_site (ADR-117, U3 S6e-2: the one site this front trains fine_tune adapters on; absent = fine_tune refused); finetune_wrapper (submit-host path of the fine-tune wrapper; default <repo>/deploy/<finetune_site>/finetune-adapter.slurm)."
+      "description": "Free-form site keys. Known: slurm_job_info_dir; code_repo_dir (ADR-107 O-2: submit-host path of the pinned UMRS checkout; supplies RIVAULT_DIR and UMRS_SRC_DIR to separated serve-model.slurm and loop-job.slurm wrappers, never Singularity serve.slurm or serve-pd.slurm whose RIVAULT_DIR names a SIF); finetune_site (ADR-117, U3 S6e-2: the one site this front trains fine_tune adapters on; absent = fine_tune refused); finetune_wrapper (required submit-host path of the fine-tune wrapper when fine_tune is enabled; there is deliberately no repository deploy-directory fallback)."
     },
     "partition_profiles": {
       "type": "object",

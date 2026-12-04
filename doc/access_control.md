@@ -91,7 +91,7 @@ Current safeguards:
 - Egress proxy environment is injected into Mini-RiVault launches.
 - Direct Slurm network blocking is a site infrastructure requirement; see the
   parent repo's `docs/EGRESS_INFRASTRUCTURE.md`.
-- RCCS Slurm/Podman launch defaults are captured in `deploy/rccs-cloud/site.yaml`
+- Slurm/Podman launch defaults are declared by each external `site.yaml`; the generic starting point is `deploy/templates/login-node/site.yaml`
   and `src/umrs/orchestrator/site_profiles/rccs-cloud.yaml`.
 
 ## Tests

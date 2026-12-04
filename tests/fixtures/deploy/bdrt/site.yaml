@@ -1,0 +1,26 @@
+name: bdrt
+description: Synthetic direct site with a pinned and an unpinned partition.
+scheduler:
+  kind: slurm-remote
+  partition: parallel,pair
+  time_limit: "0"
+  gpus: 0
+  cpus: 8
+  memory: ""
+runtime:
+  kind: podman-compose
+step_executor:
+  kind: inproc
+  partition: pair
+  image: ""
+  gpu: false
+partition_profiles:
+  parallel: &pinned_partition
+    arch: aarch64
+    gpu_vendor: nvidia
+    litellm_image: ghcr.io/berriai/litellm-non_root@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  pair: *pinned_partition
+  cpu:
+    arch: x86_64
+    gpu_vendor: none
+    litellm_image: ""

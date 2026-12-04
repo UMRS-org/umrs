@@ -14,14 +14,14 @@ Configuration in site.yaml::
       extra_sbatch: []
 
     extra:
-      ssh_target: rccs-cloud
+      ssh_target: cluster-login.example.test
       ssh_user: ""
       ssh_control_path: ""
       ssh_connect_timeout: 15
       ssh_command_timeout: 30
       ssh_reverse_tunnels:
         - "127.0.0.1:9000:127.0.0.1:9000"
-      slurm_job_info_dir: /lvs0/rccs-dmp/masaru.nagaso/ai4s-platform/umrs/deploy/rccs
+      slurm_job_info_dir: /srv/operator/umrs/deploy/site/jobs
 """
 
 from __future__ import annotations

@@ -139,11 +139,11 @@ def provisions(monkeypatch, registry):
     return calls
 
 
-def _router(project: str = "spring-8", user: str = "alice") -> sr.StepRouter:
+def _router(project: str = "project-special", user: str = "alice") -> sr.StepRouter:
     return sr.build_registry_backed_router(project_id=project, user_id=user)
 
 
-def _ensure(steps: list[dict[str, Any]], project: str = "spring-8") -> list[dict[str, Any]]:
+def _ensure(steps: list[dict[str, Any]], project: str = "project-special") -> list[dict[str, Any]]:
     return ensure.ensure_step_endpoints(
         steps, router=_router(project), project_id=project, user_id="alice", execution_id=RUN
     )
@@ -186,10 +186,10 @@ def test_missing_endpoint_is_provisioned_once_as_the_user(roster, catalog, provi
         "user",
         0,
         False,
-        ["project:spring-8"],
+        ["project:project-special"],
     )
     assert (call["project_id"], call["requesting_user"], call["is_admin"]) == (
-        "spring-8",
+        "project-special",
         "alice",
         False,
     )
@@ -255,7 +255,7 @@ def test_a_service_the_user_may_not_use_is_not_started(roster, catalog, provisio
 
 
 def test_existing_provisioning_row_is_reused(roster, catalog, provisions, registry):
-    registry.register(project_id="spring-8", model="hmae", job_id="j0", host="n", port=1)
+    registry.register(project_id="project-special", model="hmae", job_id="j0", host="n", port=1)
 
     assert (_ensure([_vision_step()]), provisions) == ([], [])
 
@@ -289,7 +289,7 @@ def test_router_routes_to_an_endpoint_shared_by_another_project(catalog, registr
     monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
     _ready(registry, "sys-1", project="platform", model="hmae", access=["system"])
 
-    decision = _router().resolve(StepSpec.from_dict(_vision_step()), project_id="spring-8")
+    decision = _router().resolve(StepSpec.from_dict(_vision_step()), project_id="project-special")
 
     assert (decision.resolved_via, decision.endpoint_id) == ("registry_capability", "sys-1")
 
@@ -299,15 +299,15 @@ def test_router_does_not_route_to_an_unshared_endpoint(catalog, registry, monkey
     _ready(registry, "priv-1", project="other", model="hmae")
 
     with pytest.raises(sr.StepRoutingError, match="no matching active endpoint"):
-        _router().resolve(StepSpec.from_dict(_vision_step()), project_id="spring-8")
+        _router().resolve(StepSpec.from_dict(_vision_step()), project_id="project-special")
 
 
 def test_router_answers_pending_for_a_starting_endpoint(catalog, registry, monkeypatch):
     monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
-    registry.register(project_id="spring-8", model="hmae", job_id="p1", host="n", port=1)
+    registry.register(project_id="project-special", model="hmae", job_id="p1", host="n", port=1)
 
     with pytest.raises(sr.StepEndpointPending) as raised:
-        _router().resolve(StepSpec.from_dict(_vision_step()), project_id="spring-8")
+        _router().resolve(StepSpec.from_dict(_vision_step()), project_id="project-special")
     assert (raised.value.model, raised.value.status) == ("hmae", "provisioning")
 
 
@@ -454,7 +454,7 @@ def test_ambiguous_unpinned_step_starts_nothing(roster, catalog, provisions):
 
 
 def test_live_own_endpoint_needs_nothing(roster, catalog, provisions, registry):
-    _ready(registry, "own-1", project="spring-8", model="hmae")
+    _ready(registry, "own-1", project="project-special", model="hmae")
     assert (_ensure([_vision_step()]), provisions) == ([], [])
 
 
@@ -464,10 +464,10 @@ def test_live_own_endpoint_needs_nothing(roster, catalog, provisions, registry):
 @pytest.mark.parametrize(
     ("project", "user", "env", "armed"),
     [
-        ("spring-8", "alice", None, True),
+        ("project-special", "alice", None, True),
         (None, "alice", None, False),  # unverified claim / default bucket
-        ("spring-8", "", None, False),
-        ("spring-8", "alice", "false", False),
+        ("project-special", "", None, False),
+        ("project-special", "alice", "false", False),
     ],
 )
 def test_prelaunch_needs_a_verified_project(project, user, env, armed, monkeypatch):
@@ -486,7 +486,7 @@ def test_prelaunch_records_what_it_started(roster, catalog, provisions):
     )
 
     record = types.SimpleNamespace(execution_id=RUN, results={})
-    _endpoint_prelaunch({"steps": [_vision_step()]}, _router(), "alice", "spring-8")(record)
+    _endpoint_prelaunch({"steps": [_vision_step()]}, _router(), "alice", "project-special")(record)
 
     assert [r["job_id"] for r in record.results[ENDPOINT_ENSURE_RESULTS_KEY]] == ["job-1"]
 

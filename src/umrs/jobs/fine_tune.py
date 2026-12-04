@@ -28,9 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from .download_safety import register_cancel_listener
@@ -41,7 +39,11 @@ logger = logging.getLogger(__name__)
 
 _VALID_RANKS = {8, 16, 32, 64}
 _BIG_PARAMS = 65536
-_WRAPPER_NAME = "finetune-adapter.slurm"
+FINETUNE_WRAPPER_REFUSAL = (
+    "fine_tune requires an explicit site wrapper: set site.yaml "
+    "extra.finetune_wrapper to the submit-host adapter wrapper; no repository "
+    "deploy-directory fallback is allowed"
+)
 FINETUNE_SITE_REFUSAL = (
     "fine_tune is not enabled on this front: its site declares no training "
     "venue (site.yaml extra.finetune_site; ADR-117)"
@@ -67,13 +69,11 @@ def _declared_finetune_site() -> str:
 
 
 def _finetune_wrapper(site: str) -> str:
-    """Submit-host path of the training wrapper: ``extra.finetune_wrapper``,
-    else ``<R4_REPO_ROOT or cwd>/deploy/<site>/finetune-adapter.slurm``."""
+    """Return the explicit submit-host wrapper for ``site`` or refuse clearly."""
     override = str(_site_extra().get("finetune_wrapper") or "").strip()
-    if override:
-        return override
-    repo = os.environ.get("R4_REPO_ROOT") or os.getcwd()
-    return str(Path(repo) / "deploy" / site / _WRAPPER_NAME)
+    if not override:
+        raise ValueError(f"{FINETUNE_WRAPPER_REFUSAL} (venue {site!r})")
+    return override
 
 
 @dataclass

@@ -5,8 +5,9 @@ user setups. These files are references and starting points; they are **not**
 deployed automatically.
 
 The older `deploy_cfg.sh` helper is no longer part of the current branch.
-Today, configuration is usually installed by site-specific setup scripts such
-as `deploy/rccs/setup_client.sh`, or copied manually into `~/.config/umrs/`.
+Today, an operator can adapt these examples into an external site directory and
+use the shared setup implementation through that site's shim, or copy them
+manually into `~/.config/umrs/`.
 
 ## Typical Target Layout
 
@@ -48,12 +49,14 @@ config directory.
 
 ### Site setup scripts
 
-For real deployments, prefer the setup scripts under `deploy/` because they
-install configs that match the deployment wrapper, tunnel, and site defaults.
+For real deployments, use an operator-owned site directory and its setup shims.
+The generic shared implementation is under `deploy/_common/`; real endpoint,
+wrapper, tunnel and site values stay outside this code repository.
 
 ## See Also
 
 - [../../doc/umrs_overview.md](../../doc/umrs_overview.md)
 - [../../doc/multi_users.md](../../doc/multi_users.md)
-- [../../deploy/rccs-front/README.md](../../deploy/rccs-front/README.md)
+- [../../deploy/_common/README.md](../../deploy/_common/README.md)
+- [../../deploy/templates/README.md](../../deploy/templates/README.md)
 

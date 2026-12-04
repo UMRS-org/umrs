@@ -9,12 +9,12 @@ personal in the open ``/health``.
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from site_fixtures import DEPLOY, FRONTS, USER_ONLY_FRONT
 from umrs.admin.user_store import UserStore
 from umrs.api import sites
 from umrs.orchestrator.site_config import (
@@ -23,8 +23,6 @@ from umrs.orchestrator.site_config import (
     SiteConfig,
     load_site_config,
 )
-
-DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 
 _VERIFIED = {"X-User-ID": "alice", "X-Verified-Project-ID": "proj-a"}
 
@@ -137,11 +135,11 @@ def test_consent_is_a_flag_never_the_reference(monkeypatch, store) -> None:
     assert "LETTER-2026-17" not in resp.text
 
 
-@pytest.mark.parametrize("front", ["rccs-front", "ai4s-front", "bdrt-front", "octopus-front"])
+@pytest.mark.parametrize("front", FRONTS)
 def test_every_front_reports_its_declared_hpc_access(front) -> None:
     # The old loader dropped scheduler.hpc_access, so every front read undeclared.
     access = sites.access_of(load_site_config(str(DEPLOY / front / "site.yaml")))
-    expected_mode = "user_account" if front == "ai4s-front" else "service_account"
+    expected_mode = "user_account" if front == USER_ONLY_FRONT else "service_account"
     assert (access.mode, access.declared, access.personal, access.consent) == (
         expected_mode,
         True,

@@ -9,7 +9,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 UMRS_CLIENT="${UMRS_CLIENT:-$(which umrs 2>/dev/null || echo "$REPO_ROOT/.venv/bin/umrs")}"
-PROFILE="${R4_PROFILE:-rccs-cloud}"
+PROFILE="${R4_PROFILE:-default}"
 RESULTS_DIR="$SCRIPT_DIR/results"
 mkdir -p "$RESULTS_DIR"
 
@@ -41,7 +41,6 @@ fi
 run_demo_test() {
     local demo_name="$1"
     local demo_dir="$SCRIPT_DIR/../demos/$demo_name"
-    local result_file="$RESULTS_DIR/${demo_name}.txt"
 
     if [ ! -d "$demo_dir" ] || [ ! -f "$demo_dir/README.md" ]; then
         log_skip "Demo $demo_name: no README.md"

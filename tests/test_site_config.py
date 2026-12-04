@@ -4,10 +4,10 @@ Unit tests for SiteConfig (YAML-based site configuration).
 
 import os
 import textwrap
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from site_fixtures import site_file
 from umrs.orchestrator.site_config import (
     DatabaseConfig,
     NetworkConfig,
@@ -23,7 +23,6 @@ from umrs.orchestrator.site_config import (
 )
 
 UMRS_ROOT = os.path.dirname(os.path.dirname(__file__))
-RCCS_CLOUD_SITE_CONFIG = os.path.join(UMRS_ROOT, "deploy", "rccs-cloud", "site.yaml")
 
 
 # =============================================================================
@@ -227,17 +226,17 @@ class TestLoadSiteConfig:
             name: env-site
             runtime:
               rivault_dir: $UMRS_TEST_ROOT/rivault
-              repo_dir: /lvs0/dne1/rccs-dmp/${USER}/ai4s-platform/umrs
+              repo_dir: /srv/${USER}/umrs-fixture/code
             storage:
-              model_cache_dir: ~/umrs_models/hf
+              model_cache_dir: ~/fixture-models/hf
         """)
         )
 
         cfg = load_site_config(str(p))
 
         assert cfg.runtime.rivault_dir == "/shared/alice/rivault"
-        assert cfg.runtime.repo_dir == "/lvs0/dne1/rccs-dmp/alice/ai4s-platform/umrs"
-        assert cfg.storage.model_cache_dir == os.path.expanduser("~/umrs_models/hf")
+        assert cfg.runtime.repo_dir == "/srv/alice/umrs-fixture/code"
+        assert cfg.storage.model_cache_dir == os.path.expanduser("~/fixture-models/hf")
 
     def test_blank_litellm_key_uses_environment_fallback(self, tmp_path, monkeypatch):
         monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-from-env")
@@ -255,21 +254,11 @@ class TestLoadSiteConfig:
 
         assert cfg.network.litellm_master_key == "sk-from-env"
 
-    def test_rccs_cloud_site_config_uses_deployed_runtime_paths(self):
-        """Requires rccs-cloud site.yaml — skip when not present (local dev)."""
-        import os
+    def test_fixture_site_config_uses_external_runtime_paths(self):
+        cfg = load_site_config(str(site_file("rccs")))
 
-        env_val = os.environ.get("UMRS_SITE_CONFIG", "")
-        p = Path(env_val) if env_val else Path(RCCS_CLOUD_SITE_CONFIG)
-
-        pytest.skip(f"site.yaml not found at {p}; not available in local dev")
-        cfg = load_site_config(str(p))
-
-        assert cfg.runtime.repo_dir == "/lvs0/rccs-dmp/masaru.nagaso/ai4s-platform/umrs"
-        assert (
-            cfg.runtime.rivault_dir
-            == "/lvs0/rccs-dmp/masaru.nagaso/ai4s-platform/umrs/src/umrs/mini-rivault-llm"
-        )
+        assert cfg.runtime.repo_dir == "/srv/umrs-fixture/code/umrs"
+        assert cfg.runtime.rivault_dir == ("/srv/umrs-fixture/code/umrs/src/umrs/mini-rivault-llm")
 
     def test_search_path_umrs_site_config_env(self, tmp_path):
         p = tmp_path / "custom_site.yaml"

@@ -5,9 +5,9 @@ from __future__ import annotations
 import hashlib
 import io
 import subprocess
-from pathlib import Path
 
 import pytest
+from site_fixtures import site_file
 from umrs.hpc_accounts.site_profile import build_site_profile, profile_bytes
 from umrs.orchestrator.site_config import (
     HpcAccessConfig,
@@ -18,9 +18,8 @@ from umrs.orchestrator.site_config import (
 
 from umrs_protocol import hpc_gate
 
-CONF_SERVER = "sctl1:6817,sctl2:6817"
+CONF_SERVER = "ctl-a.example.test:6817,ctl-b.example.test:6817"
 LEGACY_PROFILE_SHA256 = "1318f973f54572e97eb39cfb86886814adcac40d8fc7af0463320a9e0cd6d1d2"
-SITE_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _site(remote_env: dict | None = None, slurm_override: dict | None = None) -> SiteConfig:
@@ -115,9 +114,8 @@ def test_operator_slurm_override_can_still_supply_conf_server():
     assert profile["slurm"]["conf_server"] == CONF_SERVER
 
 
-def test_real_ai4s_site_loads_and_publishes_its_reviewed_conf_server():
-    path = SITE_ROOT / "deploy" / "ai4s-front" / "site.yaml"
-    site = load_site_config(str(path))
+def test_fixture_site_loads_and_publishes_its_declared_conf_server():
+    site = load_site_config(str(site_file("ai4s-front")))
     site.scheduler.hpc_access.user_account = UserAccountAccess(
         methods=["gated_key"],
         signing_domain="platform.example.org",
@@ -128,7 +126,7 @@ def test_real_ai4s_site_loads_and_publishes_its_reviewed_conf_server():
 
     assert site.extra["ssh_remote_env"]["PATH"]
     assert profile["slurm"]["conf_server"] == CONF_SERVER
-    assert b"/shared/software/apptainer" not in profile_bytes(profile)
+    assert b"/opt/fixture/bin" not in profile_bytes(profile)
 
 
 @pytest.mark.parametrize(

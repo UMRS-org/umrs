@@ -46,7 +46,7 @@ class ClusterLoopTransport:
     """Request summon surface (unit-tested; stdlib-only — the r4-mcp driver
     image carries no requests)."""
 
-    base_url: str  # guard-allowed ingress, e.g. https://data0.ai.r-ccs.riken.jp/rccs
+    base_url: str  # guard-allowed ingress, e.g. https://gateway.example.test/rccs
     owner_headers: dict[str, str]
     timeout: int = 30
     path_prefix: str = "/gw/loopjob"  # HMAC lane; rewrites to server's /umrs/loops/*

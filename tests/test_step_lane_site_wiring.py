@@ -9,7 +9,7 @@ image only after it verified the staged archive — so the lane opens only when
 without lane paths until onboarded (2026-09-27: bdrt awaits its R2 probe,
 octopus a runtime decision; a declared helper + workdir root starts the
 reaper's hourly SSH). ai4s (RIKYU) opens like rccs since 2026-11-08 (gpus flag);
-since 2026-11-09 only spring-8 charges rkp00101, all other projects rkp00043.
+since 2026-11-09 only project-special charges fixture-special-allocation, all other projects fixture-main-allocation.
 All four refuse uploaded code in-process by name, and
 each umrs-front server reads only its own cluster's UMRS_<C>_STEP_* from the
 converge's .env.
@@ -33,6 +33,7 @@ from pathlib import Path
 import jsonschema
 import pytest
 import yaml
+from site_fixtures import DEPLOY, FRONT_COMPOSE, FRONTS
 from umrs.orchestrator import partition_choice as pc
 from umrs.orchestrator.site_config import load_site_config, reset_site_config
 from umrs.orchestrator.ssh_control import SSHControlConfig
@@ -48,18 +49,16 @@ from umrs.server.step_staging import STAGE_PROJECT_ID_METADATA_KEY
 from umrs.server.step_trust import hpc_lane_available, uploaded_code_lane
 
 UMRS_ROOT = Path(__file__).resolve().parents[1]
-DEPLOY = UMRS_ROOT / "deploy"
-FRONTS = ("rccs-front", "ai4s-front", "bdrt-front", "octopus-front")
 #: rccs opened its lane 2026-10-02 (maintainer, after R2); the rest stay closed.
 #: bdrt left this list 2026-11-12 (ADR-112 B2 gated test lane).
 CLOSED_FRONTS = ("octopus-front",)
-RCCS_CHECKOUT = "/lvs0/rccs-dmp/masaru.nagaso/ai4s-platform"
+RCCS_CHECKOUT = "/srv/umrs-fixture/code"
 HELPER_REL = "umrs/deploy/_common/umrs_step_helper.py"
 VENUE_REL = "umrs/src/umrs/mini-rivault-llm/venue.sh"
 #: mng02's home; /home/mnagaso does not exist there (survey 2026-09-26).
-OCTOPUS_HOME = "/lustre/home/mnagaso"
+OCTOPUS_HOME = "/srv/umrs-fixture/octopus"
 SCHEMA = UMRS_ROOT / "src" / "umrs" / "orchestrator" / "site-config.schema.json"
-COMPOSE = DEPLOY / "umrs-front" / "docker-compose.yaml"
+COMPOSE = FRONT_COMPOSE
 #: The umrs-front server of each front, keyed by cluster name (the .env's <C>).
 CLUSTERS = ("rccs", "ai4s", "bdrt", "octopus")
 STEP_ENV = ("UMRS_STEP_IMAGE", "UMRS_STEP_IMAGE_ARCHIVE_DIR", "UMRS_STEP_HELPER",
@@ -135,13 +134,13 @@ def test_rccs_has_no_default_image_and_workdirs_outside_the_checkout():
     assert step.image == ""
     # 2026-10-02 R3: the site GPU gate is open; a step still needs routing_hints.gpu.
     assert step.gpu is True
-    assert step.workdir_root == "/lvs0/rccs-dmp/masaru.nagaso/umrs_steps"
+    assert step.workdir_root == "/srv/umrs-fixture/steps"
     assert not step.workdir_root.startswith(RCCS_CHECKOUT + "/")
 
 
 def test_rccs_lane_knobs_point_at_the_pinned_cluster_checkout():
     step = _step("rccs-front")
-    assert step.image_archive_dir == "/lvs0/rccs-dmp/masaru.nagaso/umrs_models/images"
+    assert step.image_archive_dir == "/srv/umrs-fixture/images"
     assert step.helper_path == f"{RCCS_CHECKOUT}/{HELPER_REL}"
     assert step.venue_script == f"{RCCS_CHECKOUT}/{VENUE_REL}"
     assert (UMRS_ROOT.parent / VENUE_REL).is_file()
@@ -150,7 +149,7 @@ def test_rccs_lane_knobs_point_at_the_pinned_cluster_checkout():
 def test_rccs_exports_the_lane_env_with_the_gpu_gate():
     env = load_site_config(str(DEPLOY / "rccs-front" / "site.yaml")).to_env()
     assert env["UMRS_SLURM_STEP_SUBMIT"] == "remote"
-    assert env["UMRS_SLURM_WORKDIR_ROOT"] == "/lvs0/rccs-dmp/masaru.nagaso/umrs_steps"
+    assert env["UMRS_SLURM_WORKDIR_ROOT"] == "/srv/umrs-fixture/steps"
     assert env["UMRS_STEP_HELPER"] == f"{RCCS_CHECKOUT}/{HELPER_REL}"
     assert env["UMRS_STEP_VENUE_SCRIPT"] == f"{RCCS_CHECKOUT}/{VENUE_REL}"
     assert env["UMRS_STEP_GPU"] == "1"
@@ -231,8 +230,8 @@ def test_rccs_step_jobs_ask_for_no_memory_and_no_gres(monkeypatch):
     script = _rendered(_site_executor(monkeypatch, "rccs-front"))
     assert "#SBATCH --mem" not in script and "#SBATCH --gres" not in script
     # one partition: the rccs job_submit policy refuses a list (R3 2026-10-02)
-    assert "#SBATCH --partition=ng-dgx-m3\n" in script
-    assert "#SBATCH --account=cloud-users" in script
+    assert "#SBATCH --partition=step\n" in script
+    assert "#SBATCH --account=fixture-serving" in script
 
 
 def test_rccs_steps_run_on_plain_podman_bounded_by_nproc(monkeypatch):
@@ -297,7 +296,7 @@ def test_each_lane_site_hands_its_executor_its_gpu_form(monkeypatch, front, form
 def test_bdrt_lane_knobs_size_spark_double_jobs_with_no_image():
     step = _step("bdrt-front")
     assert (step.kind, step.partition, step.gpus, step.cpus, step.memory) == (
-        "inproc", "spark-double", 0, 8, "",
+        "inproc", "pair", 0, 8, "",
     )  # fmt: skip
     assert (step.time_limit, step.account, step.image, step.gpu) == ("01:00:00", "", "", False)
 
@@ -349,21 +348,21 @@ def test_bdrt_every_scheduler_partition_has_an_aarch64_profile():
     cfg = load_site_config(str(DEPLOY / "bdrt-front" / "site.yaml"))
     for name in cfg.scheduler.partition.split(","):
         assert cfg.partition_profiles[name.strip()].arch == "aarch64", name
-    assert cfg.partition_profiles["edge-double"] == cfg.partition_profiles["spark-double"]
+    assert cfg.partition_profiles["parallel"] == cfg.partition_profiles["pair"]
 
 
 def test_bdrt_step_jobs_go_to_spark_double_without_mem_gres_or_account(monkeypatch):
     script = _rendered(_site_executor(monkeypatch, "bdrt-front"))
-    assert "#SBATCH --partition=spark-double" in script
+    assert "#SBATCH --partition=pair" in script
     for part in ("#SBATCH --mem", "#SBATCH --gres", "#SBATCH --account"):
         assert part not in script
 
 
 # ── bdrt: the ADR-112 B2 gated test lane (2026-11-12) ────────────────────────
 
-BDRT_CHECKOUT = "/home/mnagaso/ai4s-platform"
-BDRT_ARCHIVES = "/home/mnagaso/umrs_models/images"
-DIGESTS_IN_SERVER = "/etc/umrs/step-digests/image-digests.json"
+BDRT_CHECKOUT = "/srv/umrs-fixture/code"
+BDRT_ARCHIVES = "/srv/umrs-fixture/images"
+DIGESTS_IN_SERVER = "/etc/umrs-fixture/step-digests/image-digests.json"
 STEP_IMAGE = "localhost/umrs-step:0123456789ab"
 #: What the converge writes into .env for bdrt once its image verified
 #: (umrs-front.yaml "Step lane — write or remove ..."; the compose maps them).
@@ -435,7 +434,7 @@ def _verified_alice(tables: dict, venue: str = "bdrt-front") -> None:
             "uv_required": False,
         },
     )
-    store.upsert_link("alice", "bdr-opossum", "grp-a")
+    store.upsert_link("alice", "project-a", "grp-a")
 
 
 @pytest.fixture
@@ -457,7 +456,7 @@ def bdrt_open(site_env, monkeypatch):
 @pytest.fixture
 def ai4s_open(site_env, monkeypatch):
     """RIKYU (ai4s) as its server sees it: alice enrolled and linked to
-    demo-commons, demo_user with no RIKYU account, root admin."""
+    shared-demo, shared-demo-user with no RIKYU account, root admin."""
     from umrs.hpc_accounts.store import InMemorySiteAccountStore
     from umrs.shared import hpc_user_work_access as access
 
@@ -465,7 +464,7 @@ def ai4s_open(site_env, monkeypatch):
     site = load_site_config(str(DEPLOY / "ai4s-front" / "site.yaml"))
     tables: dict = {"accounts": {}, "links": {}}
     _verified_alice(tables, "ai4s")
-    InMemorySiteAccountStore("ai4s", tables).upsert_link("alice", "demo-commons", "grp-a")
+    InMemorySiteAccountStore("ai4s", tables).upsert_link("alice", "shared-demo", "grp-a")
     monkeypatch.setattr(access, "current_site", lambda: site)
     monkeypatch.setattr(access, "user_is_admin", lambda user: user == "root")
     monkeypatch.setattr(access, "_store_factory", lambda v: InMemorySiteAccountStore(v, tables))
@@ -473,36 +472,36 @@ def ai4s_open(site_env, monkeypatch):
 
 
 @pytest.mark.parametrize("gated", [True, False])
-@pytest.mark.parametrize("user", ["demo_user", "root"])
+@pytest.mark.parametrize("user", ["shared-demo-user", "root"])
 def test_ai4s_demo_commons_runs_every_user_work_lane_as_the_platform_login(ai4s_open, user, gated):
     # 2026-12-04: the listed project covers all user work, not only staged
-    # steps: an ungated lane (hpc_script, cluster loop) runs as rku00126 too.
+    # steps: an ungated lane (hpc_script, cluster loop) runs as fixture-operator too.
     who = ai4s_open.resolve_user_work(
-        user_id=user, project_id="demo-commons", slurm_account="rkp00043", gated=gated
+        user_id=user, project_id="shared-demo", slurm_account="fixture-main-allocation", gated=gated
     )
     assert (who.mode, who.login, who.slurm_account) == (
         "service_account",
-        "rku00126",
-        "rkp00043",
+        "fixture-operator",
+        "fixture-main-allocation",
     )
 
 
-@pytest.mark.parametrize("user", ["demo_user", "root"])
+@pytest.mark.parametrize("user", ["shared-demo-user", "root"])
 def test_ai4s_unlisted_projects_stay_personal_only_on_every_lane(ai4s_open, user):
     from umrs.orchestrator.hpc_identity import HpcAccessRefused
 
     with pytest.raises(HpcAccessRefused) as refused:
-        ai4s_open.resolve_user_work(user_id=user, project_id="spring-8", gated=False)
+        ai4s_open.resolve_user_work(user_id=user, project_id="project-special", gated=False)
     assert refused.value.reason == "not_enrolled"
 
 
 def test_ai4s_a_linked_person_in_demo_commons_runs_as_themselves(ai4s_open):
     from umrs.orchestrator.hpc_identity import HpcAccessRefused
 
-    who = ai4s_open.resolve_user_work(user_id="alice", project_id="demo-commons", gated=True)
+    who = ai4s_open.resolve_user_work(user_id="alice", project_id="shared-demo", gated=True)
     assert (who.mode, who.login, who.slurm_account) == ("user_account", "alice_hpc", "grp-a")
     with pytest.raises(HpcAccessRefused) as refused:
-        ai4s_open.resolve_user_work(user_id="alice", project_id="demo-commons", gated=False)
+        ai4s_open.resolve_user_work(user_id="alice", project_id="shared-demo", gated=False)
     assert refused.value.reason == "lane_not_gated"
 
 
@@ -513,11 +512,11 @@ def _uploaded(tmp_path: Path) -> tuple[dict, list, str]:
 
 
 def test_bdrt_service_account_admits_projects_but_personal_gate_still_wins(bdrt_open):
-    bob = bdrt_open.resolve_user_work(user_id="bob", project_id="bdr-opossum", gated=True)
-    assert (bob.mode, bob.login) == ("service_account", "mnagaso")
-    admin = bdrt_open.resolve_user_work(user_id="root", project_id="bdr-opossum", gated=True)
-    assert (admin.mode, admin.login) == ("service_account", "mnagaso")
-    person = bdrt_open.resolve_user_work(user_id="alice", project_id="bdr-opossum", gated=True)
+    bob = bdrt_open.resolve_user_work(user_id="bob", project_id="project-a", gated=True)
+    assert (bob.mode, bob.login) == ("service_account", "fixture-operator")
+    admin = bdrt_open.resolve_user_work(user_id="root", project_id="project-a", gated=True)
+    assert (admin.mode, admin.login) == ("service_account", "fixture-operator")
+    person = bdrt_open.resolve_user_work(user_id="alice", project_id="project-a", gated=True)
     assert (person.mode, person.login, person.slurm_account) == (
         "user_account",
         "alice_hpc",
@@ -532,7 +531,7 @@ def test_bdrt_only_the_personal_gate_has_a_lane_for_uploaded_code(bdrt_open, tmp
 
     def lane(user: str, intent: bool) -> tuple:
         return wr._workflow_executor_name(
-            wf, steps, src, injected=False, run_identity=(user, "bdr-opossum", intent)
+            wf, steps, src, injected=False, run_identity=(user, "project-a", intent)
         )
 
     assert lane("alice", True) == ("slurm", "")
@@ -610,9 +609,9 @@ def test_octopus_paths_are_on_the_octopus_home():
 
 #: ADR-112 G-8 (2026-12-02): rccs, bdrt and octopus keep wildcard/default
 #: admission. AI4S switched to personal-only user work on 2026-12-04, with
-#: the demos project listed (same day) so demo_user completes the demos.
+#: the demos project listed (same day) so shared-demo-user completes the demos.
 ALLOWED_PROJECTS = {front: ["*", "default"] for front in FRONTS}
-ALLOWED_PROJECTS["ai4s-front"] = ["demo-commons"]
+ALLOWED_PROJECTS["ai4s-front"] = ["shared-demo"]
 RETIRED_SCHEDULER_KEYS = (
     "slurm_delegation",
     "service_pubkey_path",
@@ -638,7 +637,7 @@ def test_every_front_declares_its_hpc_access(front):
     assert hpc is not None and hpc.operator, front
     # Other fronts retain their service default; AI4S has required a personal
     # account and allocation link for every user-work run since 2026-12-04,
-    # except in the listed demo-commons project (same day).
+    # except in the listed shared-demo project (same day).
     want = (USER_ACCOUNT_MODES[front], DEFAULT_MODES[front])
     assert (hpc.modes_allowed, hpc.default_mode) == want, front
     service = hpc.service_account
@@ -669,12 +668,12 @@ def test_allowed_images_are_pinned_and_archive_named(front):
         assert image_archive_stem(image)
 
 
-# ── ADR-109 D-3: per-partition GPU request; NVFP4 ng-dgx-l stays serving-only ───
+# ── ADR-109 D-3: per-partition GPU request; NVFP4 large stays serving-only ───
 
 #: rccs's compute-side file and the front's own (each server reads its own).
 RCCS_SITES = ("rccs", "rccs-front")
-GB10_PARTITIONS = ("ng-dgx-s", "ng-dgx-m0", "ng-dgx-m1", "ng-dgx-m2", "ng-dgx-m3")
-PRO6000_GRES = "#SBATCH --gres=gpu:PRO6000-96GB:2"
+GB10_PARTITIONS = ("single", "pair-a", "pair-b", "pair-c", "step")
+LARGE_GRES = "#SBATCH --gres=gpu:fixture-large:2"
 
 
 def _site(site: str):
@@ -686,10 +685,10 @@ def test_rccs_gb10_profiles_never_ask_for_gres_and_ai_pro6000_does(site):
     profiles = _site(site).partition_profiles
     for name in GB10_PARTITIONS:
         assert profiles[name].gpu_request == "none", name
-    assert "ai-pro6000" not in profiles  # hardware description, not the live partition key
-    pro = profiles["ng-dgx-l"]
+    assert "large-hardware" not in profiles  # hardware alias, not the logical partition key
+    pro = profiles["large"]
     assert (pro.arch, pro.gpu_vendor, pro.gpu_memory_gb, pro.gpus) == ("aarch64", "nvidia", 96, 2)
-    assert (pro.gpu_request, pro.gres, pro.exclusive) == ("gres", "gpu:PRO6000-96GB:2", True)
+    assert (pro.gpu_request, pro.gres, pro.exclusive) == ("gres", "gpu:fixture-large:2", True)
 
 
 @pytest.mark.parametrize("site", RCCS_SITES)
@@ -701,9 +700,7 @@ def test_rccs_site_yaml_validates_against_the_schema(site):
 def _ai_pro6000_roster_entries(roster: Path) -> list[dict]:
     endpoints = yaml.safe_load(roster.read_text()).get("endpoints", [])
     return [
-        entry
-        for entry in endpoints
-        if "ng-dgx-l" in pc.split_partitions(entry.get("partition", ""))
+        entry for entry in endpoints if "large" in pc.split_partitions(entry.get("partition", ""))
     ]
 
 
@@ -711,7 +708,7 @@ def _assert_only_on_demand_dsv41(roster: Path, matches: list[dict]) -> None:
     if roster.name != "pool-rccs.yaml":
         assert not matches, roster.name
         return
-    assert [entry["name"] for entry in matches] == ["deepseek-v4.1-flash-1017-nvfp4"]
+    assert [entry["name"] for entry in matches] == ["multinode-ondemand"]
     assert all("service" not in entry for entry in matches)
 
 
@@ -723,17 +720,17 @@ def test_ng_dgx_l_is_limited_to_the_on_demand_dsv41_roster_entry(site):
     cfg = _site(site)
     serving = pc.split_partitions(cfg.scheduler.partition)
     if site == "rccs":
-        assert serving[-1] == "ng-dgx-l"
+        assert serving[-1] == "large"
     else:
-        assert "ng-dgx-l" not in serving
-    assert "ng-dgx-l" not in pc.split_partitions(cfg.step_executor.partition)
+        assert "large" not in serving
+    assert "large" not in pc.split_partitions(cfg.step_executor.partition)
     for roster in (DEPLOY / site).glob("pool-*.yaml"):
         _assert_only_on_demand_dsv41(roster, _ai_pro6000_roster_entries(roster))
     if site == "rccs-front":
-        assert cfg.step_executor.partition == "ng-dgx-m3"  # the live step lane
+        assert cfg.step_executor.partition == "step"  # the synthetic step lane
 
 
-@pytest.mark.parametrize("partition", ["ng-dgx-m3", "ng-dgx-s"])
+@pytest.mark.parametrize("partition", ["step", "single"])
 def test_rccs_gb10_step_scripts_are_byte_identical_with_their_profiles(monkeypatch, partition):
     ex = _site_executor(monkeypatch, "rccs-front")
     gpu_step = {EXECUTOR_GPU_METADATA_KEY: True}  # site gpu gate on + the hint
@@ -746,26 +743,26 @@ def test_rccs_gb10_step_scripts_are_byte_identical_with_their_profiles(monkeypat
 
 
 def test_rccs_front_ai_pro6000_step_script_asks_for_its_whole_node(monkeypatch):
-    ex = _site_executor(monkeypatch, "rccs-front", partition="ng-dgx-m3,ng-dgx-l")
-    script = _rendered(ex, "ng-dgx-l", {EXECUTOR_GPU_METADATA_KEY: True})
+    ex = _site_executor(monkeypatch, "rccs-front", partition="step,large")
+    script = _rendered(ex, "large", {EXECUTOR_GPU_METADATA_KEY: True})
     lines = script.splitlines()
-    assert "#SBATCH --partition=ng-dgx-l" in lines
-    assert PRO6000_GRES in lines and "#SBATCH --exclusive" in lines
+    assert "#SBATCH --partition=large" in lines
+    assert LARGE_GRES in lines and "#SBATCH --exclusive" in lines
     # a step without the GPU hint holds the exclusive node but asks no GPU
-    plain = _rendered(ex, "ng-dgx-l").splitlines()
-    assert PRO6000_GRES not in plain and "#SBATCH --exclusive" in plain
+    plain = _rendered(ex, "large").splitlines()
+    assert LARGE_GRES not in plain and "#SBATCH --exclusive" in plain
 
 
 def test_rccs_front_two_gpu_steps_are_eligible_only_on_ai_pro6000(monkeypatch):
-    ex = _site_executor(monkeypatch, "rccs-front", partition="ng-dgx-m3,ng-dgx-l")
+    ex = _site_executor(monkeypatch, "rccs-front", partition="step,large")
 
     def ctx(count: int) -> StepContext:
         return StepContext(s3=None, input_bucket="b", input_keys=[], output_bucket="b-output",
                            metadata={EXECUTOR_GPU_COUNT_METADATA_KEY: count}, run_id="wf-1")  # fmt: skip
 
-    assert ex._lane_partitions(ctx(1)) == ["ng-dgx-m3", "ng-dgx-l"]
-    assert ex._lane_partitions(ctx(2)) == ["ng-dgx-l"]
-    live = _site_executor(monkeypatch, "rccs-front")  # today: ng-dgx-m3 only
+    assert ex._lane_partitions(ctx(1)) == ["step", "large"]
+    assert ex._lane_partitions(ctx(2)) == ["large"]
+    live = _site_executor(monkeypatch, "rccs-front")  # today: step only
     with pytest.raises(StepExecutionError, match="gpu_count 2"):
         live._lane_partitions(ctx(2))
 
@@ -776,18 +773,18 @@ def test_rccs_serving_args_of_every_gb10_candidate_are_unchanged(site):
 
     cfg = _site(site)
     args = ["sbatch", "--parsable", "--mem=0", "--partition=x", "--time=23:00:00",
-            "--cpus-per-task=8", "--account=cloud-users", "/deploy/serve-model.slurm"]  # fmt: skip
+            "--cpus-per-task=8", "--account=fixture-serving", "/deploy/serve-model.slurm"]  # fmt: skip
     shape = _partition_shaper(cfg, None)
     for name in GB10_PARTITIONS:
         assert shape(args, name) == pc.with_partition(args, name), name
-    assert shape(args, "ng-dgx-l")[3:6] == [
-        "--partition=ng-dgx-l", "--gres=gpu:PRO6000-96GB:2", "--exclusive",
+    assert shape(args, "large")[3:6] == [
+        "--partition=large", "--gres=gpu:fixture-large:2", "--exclusive",
     ]  # fmt: skip
 
 
 # ── RIKYU (ai4s-front): the lane opens 2026-11-08 ────────────────────────────
 
-AI4S_CHECKOUT = "/data1/rkp00043/rku00126/ai4s-platform"
+AI4S_CHECKOUT = "/srv/umrs-fixture/code"
 
 
 def test_ai4s_lane_is_declared_open_like_rccs_with_rikyu_limits():
@@ -795,7 +792,7 @@ def test_ai4s_lane_is_declared_open_like_rccs_with_rikyu_limits():
     assert (step.kind, step.partition, step.account, step.image) == (
         "inproc",
         "gpu",
-        "rkp00043",
+        "fixture-main-allocation",
         "",
     )
     assert (step.remote_enabled, step.uploaded_code, step.gpu, step.gpu_form) == (
@@ -806,33 +803,35 @@ def test_ai4s_lane_is_declared_open_like_rccs_with_rikyu_limits():
     )
     # RIKYU per-GPU job limit: 32 cores / 400 GB; refuses --gres=gpu:N, takes --gpus=N.
     assert (step.gpus, step.gpu_flag, step.cpus, step.memory) == (1, "gpus", 32, "240G")
-    assert step.workdir_root == "/data1/rkp00101/rku00126/umrs_steps"
-    assert step.image_archive_dir == "/data1/rkp00101/rku00126/umrs_models/images"
+    assert step.workdir_root == "/srv/umrs-fixture/steps"
+    assert step.image_archive_dir == "/srv/umrs-fixture/images"
     assert step.helper_path == f"{AI4S_CHECKOUT}/{HELPER_REL}"
     assert step.venue_script == f"{AI4S_CHECKOUT}/{VENUE_REL}"
     assert step.allowed_images == _step("rccs-front").allowed_images
 
 
 def test_ai4s_account_override_is_scoped_to_spring8():
-    assert _step("ai4s-front").project_accounts == {"spring-8": "rkp00101"}
+    assert _step("ai4s-front").project_accounts == {"project-special": "fixture-special-allocation"}
 
 
 def test_ai4s_serving_account_does_not_change():
     cfg = load_site_config(str(DEPLOY / "ai4s-front" / "site.yaml"))
-    assert cfg.scheduler.account == "rkp00043"
+    assert cfg.scheduler.account == "fixture-main-allocation"
 
 
 def test_ai4s_exports_the_gpus_flag_and_a_job_private_venue_root():
     cfg = load_site_config(str(DEPLOY / "ai4s-front" / "site.yaml"))
     env = cfg.to_env()
     assert env["UMRS_STEP_GPU_FLAG"] == "gpus"
-    assert env["UMRS_SLURM_ACCOUNT"] == "rkp00043"
-    assert json.loads(env["UMRS_SLURM_PROJECT_ACCOUNTS"]) == {"spring-8": "rkp00101"}
+    assert env["UMRS_SLURM_ACCOUNT"] == "fixture-main-allocation"
+    assert json.loads(env["UMRS_SLURM_PROJECT_ACCOUNTS"]) == {
+        "project-special": "fixture-special-allocation"
+    }
     assert env["UMRS_STEP_REMOTE_ENABLED"] == "1"
     remote_env = cfg.extra["ssh_remote_env"]
     assert remote_env["RIVAULT_VENUE_ROOT"].startswith("/tmp/")  # shared nodes: no common graphroot
     assert remote_env["RIVAULT_INIT_BINARY"].startswith(
-        "/data1/rkp00101/"
+        "/srv/umrs-fixture/"
     )  # RIKYU podman ships no catatonit
     assert remote_env["SLURM_CONF_SERVER"]
 
@@ -840,18 +839,18 @@ def test_ai4s_exports_the_gpus_flag_and_a_job_private_venue_root():
 def test_ai4s_executor_renders_gpus_not_gres(monkeypatch):
     executor = _site_executor(monkeypatch, "ai4s-front")
     assert executor.gpu_flag == "gpus"
-    assert executor.account == "rkp00043"
-    assert executor.project_accounts == {"spring-8": "rkp00101"}
+    assert executor.account == "fixture-main-allocation"
+    assert executor.project_accounts == {"project-special": "fixture-special-allocation"}
 
 
 def test_ai4s_steps_charge_only_spring8_to_aimon(monkeypatch):
     executor = _site_executor(monkeypatch, "ai4s-front")
     cases = {
-        "spring-8": "rkp00101",
-        "bdr-opossum": "rkp00043",
-        "brc-mouse": "rkp00043",
-        "default": "rkp00043",
-        None: "rkp00043",
+        "project-special": "fixture-special-allocation",
+        "project-a": "fixture-main-allocation",
+        "brc-mouse": "fixture-main-allocation",
+        "default": "fixture-main-allocation",
+        None: "fixture-main-allocation",
     }
     for project, account in cases.items():
         script = _rendered(executor, metadata={STAGE_PROJECT_ID_METADATA_KEY: project})
