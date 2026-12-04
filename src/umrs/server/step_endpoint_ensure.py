@@ -136,6 +136,31 @@ def _routed_step(spec: dict[str, Any]) -> StepSpec | None:
 routed_step = _routed_step
 
 
+def consumer_key(
+    spec: dict[str, Any], router: StepRouter
+) -> tuple[Key, tuple[str, ...], bool] | None:
+    """``(key, candidate names, routed)`` of a step that consumes a registry
+    endpoint, else None (ADR-123 slice 3: the run's endpoint plan).
+
+    The key is the one :func:`plan_ensure` starts the step's endpoint
+    under: ``(model, variant)``, the model as :func:`_target_model` picks it
+    (a step that pins nothing among several candidates gets the candidate
+    names joined: the plan tracks it, the ensure starts nothing for it).
+    *routed* is False for a ``model``-only step (O9: no lease, no catch-up)."""
+    step = _routed_step(spec)
+    if step is None:
+        return None
+    names = [
+        str(c.get("name")) for c in router.registry_candidates(step) if c.get("name")
+    ]
+    if not names:
+        return None
+    chosen = _target_model(step, names, router)
+    model = chosen[0] if chosen else "|".join(names)
+    routed = bool(step.requires or step.model_type)
+    return (model, step_policy(spec).variant), tuple(names), routed
+
+
 def _step_without_block(spec: dict[str, Any]) -> StepSpec | None:
     """The step's spec; its ``endpoint`` block is read by :func:`step_policy`
     (a malformed one must not drop the step's endpoint)."""
@@ -603,15 +628,17 @@ def _run_one(
 
 def refusal_note(results: Any, step_name: str) -> str:
     """``"; endpoint for <model>[<variant>] was refused: <error>"`` when the
-    run's ensure refused the endpoint *step_name* consumes, else ""."""
-    for row in results if isinstance(results, list) else ():
-        if row.get("outcome") == "refused" and step_name in (row.get("steps") or ()):
-            variant = f"[{row['variant']}]" if row.get("variant") else ""
-            return (
-                f"; endpoint for {row.get('model')}{variant} was refused: "
-                f"{row.get('error')}"
-            )
-    return ""
+    run's ensure refused the endpoint *step_name* consumes, else "".
+
+    The newest row naming the step decides: the run's plan appends a row
+    per ensure, and a catch-up that started the endpoint after an earlier
+    refusal must not leave the step's error naming that refusal."""
+    rows = results if isinstance(results, list) else []
+    row = next((r for r in reversed(rows) if step_name in (r.get("steps") or ())), None)
+    if row is None or row.get("outcome") != "refused":
+        return ""
+    variant = f"[{row['variant']}]" if row.get("variant") else ""
+    return f"; endpoint for {row.get('model')}{variant} was refused: {row.get('error')}"
 
 
 def ensure_step_endpoints(

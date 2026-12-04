@@ -1184,7 +1184,7 @@ def _keep_run_spec(prior: Any, record: Any) -> None:
 ENDPOINT_ENSURE_RESULTS_KEY = "_endpoint_ensure"
 
 
-def _endpoint_prelaunch(
+def _endpoint_plan_factory(
     workflow_json: dict[str, Any],
     router: Any,
     client_id: str,
@@ -1192,7 +1192,8 @@ def _endpoint_prelaunch(
     params: dict[str, Any] | None = None,
     intent: dict[str, str] | None = None,
 ) -> Any:
-    """ADR-109 D-4: the run's hook that starts the endpoints its steps need.
+    """ADR-123 slice 3: the run's endpoint-plan factory, or None when the
+    run starts no endpoint.
 
     Only for a gateway-verified project (ADR-080): a provision spends that
     project's quota and GPU, so an unverified project claim (or the
@@ -1203,34 +1204,70 @@ def _endpoint_prelaunch(
     signature covers no endpoint spend. The trigger's ``endpoint_overrides``
     (*params*; refused at trigger for an agent-originated run) apply to
     every endpoint the run starts.
+
+    The factory, ``factory(record, canonical_specs, levels)``, builds the
+    dispatch's :class:`~umrs.server.run_endpoint_plan.EndpointPlan`: each
+    key starts when a consumer's ``start`` condition holds (ADR-109 D-4
+    when it is ``at_trigger``), with the run's interest leases.
     """
     if not run_starts_endpoints(
         client_id=client_id, verified_project=verified_project, intent=intent
     ):
         return None
+    from umrs.server.step_endpoint_ensure import run_overrides
+
+    overrides = run_overrides(params)
+
+    def _factory(record: Any, specs: list[dict[str, Any]], levels: list[Any]) -> Any:
+        from umrs.server.run_endpoint_plan import EndpointPlan, run_plan_hooks
+
+        hooks = run_plan_hooks(
+            record,
+            router,
+            project_id=str(verified_project),
+            user_id=client_id,
+            overrides=overrides,
+        )
+        return EndpointPlan(
+            specs,
+            levels,
+            hooks=hooks,
+            execution_id=record.execution_id,
+            token=str(getattr(record, "dispatch_token", "") or ""),
+        )
+
+    return _factory
+
+
+def _endpoint_prelaunch(
+    workflow_json: dict[str, Any],
+    router: Any,
+    client_id: str,
+    verified_project: str | None,
+    params: dict[str, Any] | None = None,
+    intent: dict[str, str] | None = None,
+) -> Any:
+    """The plan's run-start half as a ``prelaunch(record)`` hook (interest
+    leases, then the keys ready at run start), for a caller holding only a
+    record; None when the run starts no endpoint
+    (:func:`_endpoint_plan_factory`). A run launched here uses the factory.
+
+    Run-start keys ONLY: the plan built here is never registered with the
+    runner, so a key deferred by its consumers' ``start`` (after a gate,
+    before a step) never fires through it, and its interest leases are
+    dropped only at the run's end. No production caller is left (tests
+    drive the run-start half through it)."""
+    factory = _endpoint_plan_factory(
+        workflow_json, router, client_id, verified_project, params, intent
+    )
+    if factory is None:
+        return None
     steps = list(workflow_json.get("steps") or [])
 
     def _prelaunch(record: Any) -> None:
-        from umrs.server.run_endpoint_lease import lease_run_interest
-        from umrs.server.step_endpoint_ensure import (
-            ensure_step_endpoints,
-            run_overrides,
-        )
+        from umrs.server.run_endpoint_plan import plan_from_steps
 
-        # ADR-123 slice 2: the run's interest in every row it may use, before
-        # the ensure starts what is missing (a row an earlier run started
-        # must not be stopped under this one).
-        lease_run_interest(steps, router, project_id=verified_project, record=record)
-        record.results[ENDPOINT_ENSURE_RESULTS_KEY] = ensure_step_endpoints(
-            steps,
-            router=router,
-            project_id=verified_project,
-            user_id=client_id,
-            execution_id=record.execution_id,
-            overrides=run_overrides(params),
-            # ADR-123 slice 2: the dispatch's leases.
-            dispatch_token=str(getattr(record, "dispatch_token", "") or ""),
-        )
+        plan_from_steps(factory, record, steps).initial()
 
     return _prelaunch
 
@@ -1372,7 +1409,7 @@ def _launch_workflow_from_catalog(
     verified_project = caller_project or _verified_caller_project(
         params, identity_verified
     )
-    prelaunch = _endpoint_prelaunch(
+    plan_factory = _endpoint_plan_factory(
         workflow_json, router, client_id, verified_project, params, intent
     )
     # The HPC lane rule alone may also use an ingest event's project.
@@ -1387,8 +1424,8 @@ def _launch_workflow_from_catalog(
                 router=router,
                 project_id=project_id,
                 user_id=client_id,
-                prelaunch=prelaunch,
                 verified_project=hpc_project,
+                endpoint_plan=plan_factory,
             )
         finally:
             # ADR-113 D-6: a deleted version this run kept goes now.
