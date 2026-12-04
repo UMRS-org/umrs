@@ -192,6 +192,9 @@ async def _retire(
         force=False,
         project_id=action.project_id,
         registry=get_registry(),
+        # The relay is the operator of its service rows (as in _provision).
+        is_admin=True,
+        requesting_user=policy.user,
     )
     logger.info(
         "endpoint relay: retired %s job=%s (%s)",

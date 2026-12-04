@@ -108,22 +108,35 @@ def _endpoint_writable(asset_id: str, caller: CallerScope) -> bool:
 
     Wired via the in-process EndpointRegistry (no duplicate dialect query):
     caller's project must match the endpoint's project_id, OR the endpoint's
-    recorded owner_id when one is pinned (admin wins anywhere).
+    recorded owner_id when one is pinned (admin wins anywhere). An owner-base
+    row (ADR-122 D-4) is its owner's only: never the project's, and never a
+    caller without a user id.
     """
+    from umrs.orchestrator.endpoint_access import is_owner_base
+
+    caller_pid = caller.project_id or ""
+    ep = _endpoint_row(asset_id, caller_pid)
+    if ep is None:
+        return False
+    owner = str(ep.metadata.get("owner_id") or "")
+    if owner and caller.user_id:
+        return owner == caller.user_id
+    if is_owner_base(ep):
+        return False
+    return bool(caller_pid) and ep.project_id == caller_pid
+
+
+def _endpoint_row(asset_id: str, caller_pid: str) -> Any:
+    """The registry row of this job id: the caller's project first, then
+    any. The unfiltered second listing is what finds an owner-base row
+    (ADR-122: a project filter leaves those out); the write check decides."""
     from umrs.orchestrator.endpoint_registry import get_registry
 
     registry = get_registry()
-    caller_pid = caller.project_id or ""
-    for ep in registry.list_all(project_id=caller_pid) + list(
+    rows = registry.list_all(project_id=caller_pid) + list(
         registry.list_all(project_id="") or []
-    ):
-        if ep.job_id != asset_id:
-            continue
-        owner = str(ep.metadata.get("owner_id") or "")
-        if owner and caller.user_id:
-            return owner == caller.user_id
-        return bool(caller_pid) and ep.project_id == caller_pid
-    return False
+    )
+    return next((ep for ep in rows if ep.job_id == asset_id), None)
 
 
 def _workflow_rows(name: str) -> list[dict]:

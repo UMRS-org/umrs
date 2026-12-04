@@ -265,7 +265,7 @@ class _JobStore:
         pass
 
 
-def _system_entry(name: str) -> dict:
+def _system_entry(name: str, *_identity: object) -> dict:
     """Every name resolves to a system-scope entry unless a test says otherwise."""
     return {"name": name, "scope": "system", "storage_ref": f"/models/{name}"}
 
@@ -350,7 +350,7 @@ def test_job_endpoint_provision_model_path_needs_the_site_prefixes(jobs):
 def test_job_endpoint_provision_catalog_storage_ref_is_not_caller_named(jobs, monkeypatch):
     client, store = jobs
     entry = {"name": "model-x", "scope": "system", "storage_ref": "/models/model-x"}
-    monkeypatch.setattr(endpoints_api, "_resolve_registered_model_entry", lambda _m: entry)
+    monkeypatch.setattr(endpoints_api, "_resolve_registered_model_entry", lambda _m, *_i: entry)
     body = _provision_job({"model_path": "/models/model-x"})
     assert client.post("/umrs/jobs", json=body, headers=ALICE).status_code == 201
     assert len(store.created) == 1
@@ -359,7 +359,7 @@ def test_job_endpoint_provision_catalog_storage_ref_is_not_caller_named(jobs, mo
 def test_job_endpoint_provision_refuses_another_users_private_model(jobs, monkeypatch):
     client, store = jobs
     entry = {"name": "model-x", "scope": "user", "owner_id": "bob", "storage_ref": "/m/x"}
-    monkeypatch.setattr(endpoints_api, "_resolve_registered_model_entry", lambda _m: entry)
+    monkeypatch.setattr(endpoints_api, "_resolve_registered_model_entry", lambda _m, *_i: entry)
     assert client.post("/umrs/jobs", json=_provision_job({}), headers=ALICE).status_code == 403
     assert store.created == []
 
@@ -415,7 +415,7 @@ def test_job_endpoint_provision_user_and_project_tiers_stay_open(jobs):
 @pytest.mark.parametrize("fan_out", [False, True], ids=["parent", "fan-out-child"])
 def test_job_endpoint_provision_refuses_an_unresolved_model(jobs, monkeypatch, fan_out):
     client, store = jobs
-    monkeypatch.setattr(endpoints_api, "_resolve_registered_model_entry", lambda _m: None)
+    monkeypatch.setattr(endpoints_api, "_resolve_registered_model_entry", lambda _m, *_i: None)
     r = client.post("/umrs/jobs", json=_provision_job({}, fan_out), headers=ALICE)
     assert r.status_code == 400, r.text
     assert "not in the model catalog" in r.text
@@ -426,7 +426,7 @@ def test_job_endpoint_provision_without_a_model_checks_the_default_entry(jobs, m
     client, store = jobs
     asked: list[str] = []
 
-    def _bobs(name):
+    def _bobs(name, *_identity):
         asked.append(name)
         return {"name": name, "scope": "user", "owner_id": "bob", "storage_ref": "/m/d"}
 
@@ -440,7 +440,7 @@ def test_job_endpoint_provision_without_a_model_checks_the_default_entry(jobs, m
 
 def test_job_endpoint_provision_without_a_model_and_no_default_entry(jobs, monkeypatch):
     client, store = jobs
-    monkeypatch.setattr(endpoints_api, "_resolve_registered_model_entry", lambda _m: None)
+    monkeypatch.setattr(endpoints_api, "_resolve_registered_model_entry", lambda _m, *_i: None)
     body = _provision_job({})
     body["spec"].pop("model")
     assert client.post("/umrs/jobs", json=body, headers=ALICE).status_code == 400
@@ -449,7 +449,7 @@ def test_job_endpoint_provision_without_a_model_and_no_default_entry(jobs, monke
 
 def test_job_endpoint_provision_admin_skips_the_catalog_lookup(jobs, monkeypatch):
     client, store = jobs
-    monkeypatch.setattr(endpoints_api, "_resolve_registered_model_entry", lambda _m: None)
+    monkeypatch.setattr(endpoints_api, "_resolve_registered_model_entry", lambda _m, *_i: None)
     assert client.post("/umrs/jobs", json=_provision_job({}), headers=ADMIN).status_code == 201
     assert len(store.created) == 1
 

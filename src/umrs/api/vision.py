@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from umrs.api import vision_durable
 from umrs.api.files import _header_str, get_project_id, validate_key
+from umrs.orchestrator.endpoint_access import is_owner_base
 from umrs.orchestrator.endpoint_registry import (
     EndpointRegistry,
     EndpointStatus,
@@ -105,7 +106,11 @@ def _has_project_access(endpoint: RegisteredEndpoint, project_id: str) -> bool:
     owner_type = str(
         endpoint.metadata.get("owner_type") or endpoint.metadata.get("tier") or ""
     )
-    return endpoint.project_id == project_id or owner_type == "system"
+    if owner_type == "system":
+        return True
+    # ADR-122 D-5: this route carries no caller, so an owner-base row of the
+    # project is not reachable here (fail closed).
+    return endpoint.project_id == project_id and not is_owner_base(endpoint)
 
 
 def _is_vision_endpoint(endpoint: RegisteredEndpoint) -> bool:

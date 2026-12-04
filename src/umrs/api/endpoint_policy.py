@@ -73,7 +73,11 @@ def _check_endpoint_spec_model(
     # with a JSON-catalog fallback when Postgres fails): check that same name
     # and refuse when no entry resolves here, or an unchecked entry runs.
     model = str(spec.get("model", "default") or "").strip()
-    entry = _resolve_registered_model_entry(model) if model else None
+    # ADR-122 D-5: resolved for the caller (own user model, the project's,
+    # then system), as the executor does for the job's user and project.
+    entry = (
+        _resolve_registered_model_entry(model, user_id, project_id) if model else None
+    )
     if entry is None:
         raise_typed(
             PlatformError.jobs(

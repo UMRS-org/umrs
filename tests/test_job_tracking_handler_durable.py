@@ -87,7 +87,7 @@ class FakeJobStore:
         self.jobs[job_id].status = JobStatus.CANCELLED
 
 
-def _system_entry(name: str) -> dict:
+def _system_entry(name: str, *_identity: object) -> dict:
     """Every name resolves to a system-scope entry (pre-H-1-2026-10-19: the
     ZMQ endpoint_provision submit checks the catalog the same way the HTTP
     lane does — the pre-policy fixtures never seeded one)."""
@@ -581,12 +581,30 @@ def test_handle_job_command_threads_the_admin_flag():
     assert allowed["status"] == "ok"
 
 
-def test_submit_with_another_users_idempotency_key_never_returns_their_job():
+@pytest.fixture
+def own_endpoint(monkeypatch):
+    """alice's endpoint ``job-x``: the cleanup the ZMQ payload names is hers to
+    queue (cleanup admission, tests/test_cleanup_job_ownership.py)."""
+    from umrs.orchestrator import endpoint_registry
+
+    registry = endpoint_registry.EndpointRegistry()
+    registry.register(
+        project_id="p",
+        model="m",
+        job_id="job-x",
+        host="node-1",
+        port=4000,
+        metadata={"owner_id": "alice"},
+    )
+    monkeypatch.setattr(endpoint_registry, "get_registry", lambda: registry)
+
+
+def test_submit_with_another_users_idempotency_key_never_returns_their_job(own_endpoint):
     store, _alice_job, bob_job = _two_owners()
     bob_key = store.jobs[bob_job].idempotency_key
     payload = json.dumps(
         {
-            # a type with no resource check, so the duplicate path is reached
+            # alice may queue this cleanup, so the duplicate path is reached
             "job_type": "cleanup",
             "project_id": "p",
             "idempotency_key": bob_key,

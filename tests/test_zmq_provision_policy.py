@@ -17,7 +17,7 @@ from test_job_tracking_handler_durable import FakeJobStore
 from umrs.server.job_tracking_handler import DurableJobCommandBackend
 
 
-def _system_entry(name: str) -> dict:
+def _system_entry(name: str, *_identity: object) -> dict:
     return {"name": name, "scope": "system", "storage_ref": f"/models/{name}"}
 
 
@@ -106,7 +106,7 @@ class TestModelCatalogPolicy:
     def test_unregistered_model_refused(self, monkeypatch):
         monkeypatch.setattr(
             "umrs.api.endpoints._resolve_registered_model_entry",
-            lambda _name: None,
+            lambda _name, *_identity: None,
         )
         _backend, result = _submit({})
         assert result["status"] == "error"

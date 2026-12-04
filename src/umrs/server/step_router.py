@@ -1157,6 +1157,7 @@ def _serves_model(ep: Any, model_name: str) -> bool:
 
 
 def _own_live_endpoint(registry: Any, project: str, model_name: str) -> Any:
+    from umrs.orchestrator.endpoint_access import is_owner_base
     from umrs.orchestrator.endpoint_registry import EndpointStatus
 
     ep = registry.get(project, model_name, prefer_warm=True)
@@ -1167,7 +1168,9 @@ def _own_live_endpoint(registry: Any, project: str, model_name: str) -> Any:
         project_id=project or None,
         status_filter=[EndpointStatus.READY, EndpointStatus.DEGRADED],
     ):
-        if _serves_model(candidate, model_name):
+        # ADR-122 D-5: an empty project lists every row; an owner-base one
+        # is reached only through the caller-aware shared lookup.
+        if _serves_model(candidate, model_name) and not is_owner_base(candidate):
             return candidate
     return None
 

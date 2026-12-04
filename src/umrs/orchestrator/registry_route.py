@@ -125,6 +125,20 @@ def _is_system_shared(endpoint: Any) -> bool:
     return any(scope.kind == "system" for scope in endpoint_scopes(endpoint))
 
 
+def _system_shared_beyond(project_id: str, every: list[Any]) -> list[Any]:
+    """System-shared rows the project's own listing does not hold: other
+    projects' rows, and an owner-base row of the project itself (a project
+    filter leaves those out, ADR-122 D-5; one shared with everyone is still
+    everyone's)."""
+    from umrs.orchestrator.endpoint_access import is_owner_base
+
+    return [
+        ep
+        for ep in every
+        if (ep.project_id != project_id or is_owner_base(ep)) and _is_system_shared(ep)
+    ]
+
+
 def registry_rows(project_id: str, role: str = "chat", registry: Any = None) -> list[Any]:
     """READY/DEGRADED rows in ``role`` the project may use: its own, then
     system-shared (UNGATED; :func:`resolve_candidates` gates them).
@@ -146,7 +160,7 @@ def registry_rows(project_id: str, role: str = "chat", registry: Any = None) -> 
     except Exception as exc:  # noqa: BLE001 — consumers degrade to "no endpoint"
         logger.warning("registry lookup failed: %s", exc)
         return []
-    shared = [ep for ep in every if ep.project_id != project_id and _is_system_shared(ep)]
+    shared = _system_shared_beyond(project_id, every)
     return [ep for ep in (*own, *shared) if _ROLES[role](ep)]
 
 

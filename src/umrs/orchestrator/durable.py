@@ -426,6 +426,21 @@ class DurableOrchestrationService:
         """Cancel a pending job."""
         return self._job_service.cancel_job(job_id)
 
+    def _provisioned_endpoint(self, job_id: str, request: Any) -> Any:
+        """The row this durable job registered (by its ``durable_job_id``),
+        else the project's warm row of the model. By job, an owner-base row
+        (ADR-122: never returned by the project-keyed lookup) is still found,
+        and never another row of the same model."""
+        registry = self.orchestration_service.registry
+        for row in registry.list_all():
+            if (row.metadata or {}).get("durable_job_id") == job_id:
+                return row
+        return registry.get(
+            project_id=request.project_id,
+            model=request.model,
+            prefer_warm=True,
+        )
+
     async def provision_sync(
         self,
         request: DurableProvisionRequest,
@@ -476,11 +491,7 @@ class DurableOrchestrationService:
 
             if job.status == JobStatus.COMPLETED:
                 # Get endpoint from registry
-                endpoint = self.orchestration_service.registry.get(
-                    project_id=request.project_id,
-                    model=request.model,
-                    prefer_warm=True,
-                )
+                endpoint = self._provisioned_endpoint(job_id, request)
                 return ProvisionResult(
                     success=True,
                     endpoint=endpoint,
