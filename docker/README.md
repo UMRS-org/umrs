@@ -9,9 +9,13 @@ All commands below assume you are running them from the repository root.
 
 ## What the Docker stack provides
 
+- `migrate` one-shot container (same image and `DB_*` settings as the
+  server) applying the numbered database migrations with the
+  `umrs.migrations` runner; `umrs-server` starts only after it exits 0, and
+  re-running it on a current database applies nothing
 - `umrs-server` container running `src/server_umrs.py`
 - PostgreSQL + pgvector
-- MinIO for S3-compatible object storage
+- SeaweedFS for S3-compatible object storage
 
 The compose file does not provision Slurm, Mini-RiVault, or compute-node GPU
 launches.
@@ -26,6 +30,14 @@ launches.
 ```bash
 docker compose -f docker/docker-compose.yml up -d --build
 docker logs -f umrs-server
+```
+
+Migrations run on every `up` (the `migrate` service; only new versions are
+applied). To run or check them by hand, e.g. after pulling a new checkout:
+
+```bash
+docker compose -f docker/docker-compose.yml run --rm migrate
+docker compose -f docker/docker-compose.yml logs migrate
 ```
 
 To stop the stack:

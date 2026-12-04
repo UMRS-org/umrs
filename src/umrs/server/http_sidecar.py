@@ -287,7 +287,12 @@ def _init_deep_stores(app, db_pool):
 
     Kept in a helper to hold ``_create_app`` under the McCabe gate (9).
     Order matters for boot logs only; each init is independently fallible.
+    The pending-migration check runs first, before any store's boot DDL, and
+    is the one step allowed to abort (``UMRS_REQUIRE_MIGRATED=1``).
     """
+    from umrs.server.migration_guard import check_pending_migrations
+
+    check_pending_migrations(db_pool)
     _init_job_store(db_pool)
     _init_catalog_meta_store(db_pool)
     _init_model_store(app, db_pool)
@@ -1448,6 +1453,35 @@ def _create_app():
     return app
 
 
+# EX_CONFIG (sysexits.h): the database is not migrated for this code.
+REFUSE_TO_START_EXIT_CODE = 78
+
+
+def _create_app_or_refuse():
+    """Build the sidecar app on its daemon thread; None disables the sidecar.
+
+    Any build failure leaves the daemon running without its sidecar, except
+    a database behind its migrations under ``UMRS_REQUIRE_MIGRATED=1``: that
+    stops the whole server process with exit code
+    :data:`REFUSE_TO_START_EXIT_CODE`. The sidecar runs on a daemon thread, so
+    raising here would stop only the thread; a SIGTERM to itself is ignored
+    when the server is PID 1 in a container (no handler is installed, and the
+    kernel drops default-action signals to a namespace's init), so it exits
+    with ``os._exit`` after flushing the log.
+    """
+    from umrs.server.migration_guard import PendingMigrationsError
+
+    try:
+        return _create_app()
+    except PendingMigrationsError as exc:
+        logger.critical("UMRS server refuses to start: %s", exc)
+        logging.shutdown()
+        os._exit(REFUSE_TO_START_EXIT_CODE)
+    except Exception as exc:  # noqa: BLE001 — the daemon runs on without its sidecar
+        logger.warning("HTTP sidecar disabled — app creation failed: %s", exc)
+        return None
+
+
 def start_http_sidecar(
     port: int | None = None,
     host: str | None = None,
@@ -1472,10 +1506,8 @@ def start_http_sidecar(
     def _run():
         import uvicorn
 
-        try:
-            app = _create_app()
-        except Exception as exc:  # noqa: BLE001 — the daemon runs on without its sidecar
-            logger.warning("HTTP sidecar disabled — app creation failed: %s", exc)
+        app = _create_app_or_refuse()
+        if app is None:
             return
         logger.info("Starting HTTP sidecar on %s:%d", resolved_host, port)
 

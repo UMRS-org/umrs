@@ -48,8 +48,14 @@ def _ring_buffer_only(monkeypatch):
 
     No model store either: the caller-aware name resolution (ADR-122 D-5)
     reads the module-level store before the stubbed resolver, and a store
-    another test left behind (the r4-ext suite on Postgres without the r4
-    tables) fails that lookup closed with a 403.
+    another test left behind fails that lookup closed with a 403.
+
+    Correction (2026-12-04): this said the left-behind store failed "without
+    the r4 tables". The missing table was model_catalog_entries, a core
+    model_registry table that only boot-time DDL created: the migration CLI,
+    which built the CI database, did not. apply_migrations now ensures it
+    (BOOT_TIME_SCHEMAS) and tests/conftest.py clears the store after every
+    test; this line stays as the file's own guarantee.
     """
     monkeypatch.setattr("umrs.api.models._model_store", None)
     monkeypatch.setattr(audit_events, "_audit_store", None)

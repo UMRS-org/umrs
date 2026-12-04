@@ -23,6 +23,11 @@ import time
 from typing import Any
 
 from umrs.shared.pg_calls import PgCalls
+from umrs.shared.schema_ledger import (
+    SchemaNewerThanCodeError,
+    current_ledger_version,
+    schema_ddl_lock,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -66,15 +71,49 @@ CREATE TABLE IF NOT EXISTS audit_schema_version (
 """
 
 
+AUDIT_TABLES: tuple[str, ...] = ("audit_events",)
+
+
 def ensure_audit_schema(conn) -> None:
     """Create audit tables and indexes if they don't exist.
 
     Performs forward-only schema migration: checks current stored version,
     applies any pending migrations, and updates the version record.
 
-    Raises RuntimeError if the stored version is *newer* than the code
-    (indicates a rollback scenario that needs manual intervention).
+    Raises :class:`SchemaNewerThanCodeError` (a RuntimeError) if the stored
+    version is *newer* than the code (a rollback that needs manual
+    intervention).
+
+    2026-12-04: a database already at this version returns after a read-only
+    check, with no DDL (the old bootstrap ran ``CREATE INDEX IF NOT EXISTS``
+    every time, which takes a SHARE lock on audit_events and queued every
+    writer behind any open transaction) and no ledger rewrite. The DDL path
+    holds :func:`schema_ddl_lock`, so a booting server and the migration
+    runner do not race on a fresh database.
     """
+    with conn.cursor() as cur:
+        stored = current_ledger_version(cur, "audit_schema_version", AUDIT_TABLES)
+    if stored is not None and stored > AUDIT_STORE_SCHEMA_VERSION:
+        conn.rollback()
+        raise SchemaNewerThanCodeError(_audit_downgrade_message(stored))
+    if stored == AUDIT_STORE_SCHEMA_VERSION:
+        conn.commit()
+        logger.debug("Audit schema is current (version %d)", stored)
+        return
+    with schema_ddl_lock(conn):
+        _ensure_audit_schema_locked(conn)
+
+
+def _audit_downgrade_message(stored_version: int) -> str:
+    return (
+        f"Audit schema version {stored_version} is newer than code version "
+        f"{AUDIT_STORE_SCHEMA_VERSION}. Cannot downgrade. "
+        "Deploy the newer code version or restore from backup."
+    )
+
+
+def _ensure_audit_schema_locked(conn) -> None:
+    """Bootstrap DDL, forward steps and the ledger upsert (slow path)."""
     cur = conn.cursor()
     try:
         # Bootstrap tables
@@ -89,11 +128,7 @@ def ensure_audit_schema(conn) -> None:
         stored_version = row[0] if row else 0
 
         if stored_version > AUDIT_STORE_SCHEMA_VERSION:
-            raise RuntimeError(
-                f"Audit schema version {stored_version} is newer than code version "
-                f"{AUDIT_STORE_SCHEMA_VERSION}. Cannot downgrade. "
-                "Deploy the newer code version or restore from backup."
-            )
+            raise SchemaNewerThanCodeError(_audit_downgrade_message(stored_version))
 
         if stored_version < AUDIT_STORE_SCHEMA_VERSION:
             _apply_audit_migrations(

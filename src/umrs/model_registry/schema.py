@@ -11,10 +11,12 @@ import logging
 
 import psycopg2
 
+from umrs.shared.schema_ledger import current_ledger_version, schema_ddl_lock
+
 logger = logging.getLogger(__name__)
 
 # Schema version - increment when schema changes
-MODEL_REGISTRY_SCHEMA_VERSION = 9
+MODEL_REGISTRY_SCHEMA_VERSION = 10
 
 # SQL for creating the model_catalog_entries table (U-801)
 CREATE_MODEL_CATALOG_TABLE = """
@@ -244,8 +246,11 @@ CREATE INDEX IF NOT EXISTS idx_artifacts_release
     ON model_artifacts(release_id)
     WHERE release_id IS NOT NULL;
 
--- Index for artifact type filtering
-CREATE INDEX IF NOT EXISTS idx_artifacts_type
+-- Index for artifact type filtering. Named idx_model_artifacts_type since
+-- schema v10 (2026-12-04): the old name idx_artifacts_type is also the
+-- artifact registry's index on artifacts(artifact_type) (migration 0068), and
+-- whichever ran first took the name while the other was silently skipped.
+CREATE INDEX IF NOT EXISTS idx_model_artifacts_type
     ON model_artifacts(artifact_type);
 
 COMMENT ON TABLE model_artifacts IS 'Model artifact tracking (U-806) - individual files per model/release';
@@ -321,7 +326,26 @@ def ensure_schema(conn: psycopg2.extensions.connection) -> int:
 
     Returns:
         Current schema version after any migrations
+
+    2026-12-04: a database at (or past) this version with every table present
+    returns after a read-only check, with no DDL and no table lock: the
+    migration runner now calls this too, on the live shared database. The
+    DDL path holds :func:`schema_ddl_lock`, so a booting server and the
+    runner do not race ``CREATE TABLE IF NOT EXISTS`` on a fresh database.
     """
+    with conn.cursor() as cur:
+        stored = current_ledger_version(
+            cur, "model_registry_schema_version", MODEL_REGISTRY_TABLES
+        )
+    if stored is not None and stored >= MODEL_REGISTRY_SCHEMA_VERSION:
+        logger.debug("Model registry schema is up to date (version %d)", stored)
+        return stored
+    with schema_ddl_lock(conn):
+        return _ensure_schema_locked(conn)
+
+
+def _ensure_schema_locked(conn: psycopg2.extensions.connection) -> int:
+    """Fresh install, forward steps, or a missing-table repair (slow path)."""
     with conn.cursor() as cur:
         # Create schema version table if not exists
         cur.execute(CREATE_SCHEMA_VERSION_TABLE)
@@ -370,7 +394,51 @@ def ensure_schema(conn: psycopg2.extensions.connection) -> int:
         logger.debug(
             "Model registry schema is up to date (version %d)", current_version
         )
+        if current_version == MODEL_REGISTRY_SCHEMA_VERSION:
+            _restore_missing_tables(conn, cur)
         return current_version
+
+
+# Every table _create_tables makes (the version ledger is made above).
+MODEL_REGISTRY_TABLES: tuple[str, ...] = (
+    "model_catalog_entries",
+    "model_policies",
+    "model_releases",
+    "model_artifacts",
+    "model_certifications",
+)
+
+
+def _restore_missing_tables(
+    conn: psycopg2.extensions.connection, cur: psycopg2.extensions.cursor
+) -> None:
+    """Create the tables a current-version ledger row claims but the DB lacks.
+
+    2026-12-04: the version row said current while model_catalog_entries was
+    missing (a dropped schema, or a ledger copied without its tables), and
+    nothing recreated it. The check reads the catalog only, so a healthy
+    database gets no DDL and no lock; a gap gets the current-version DDL,
+    which is all CREATE ... IF NOT EXISTS / COMMENT and touches no rows.
+
+    Limits: only tables are restored. Foreign keys that a ``DROP ... CASCADE``
+    removed from the surviving child tables stay dropped (their CREATE TABLE
+    IF NOT EXISTS is a no-op), and a ledger *behind* the code with tables
+    missing still fails in the forward steps; both need a manual repair.
+    """
+    cur.execute(
+        "SELECT name FROM unnest(%s::text[]) AS name WHERE to_regclass(name) IS NULL",
+        (list(MODEL_REGISTRY_TABLES),),
+    )
+    missing = [row[0] for row in cur.fetchall()]
+    if not missing:
+        return
+    logger.warning(
+        "Model registry schema version is current but tables are missing (%s); "
+        "creating them",
+        ", ".join(missing),
+    )
+    _create_tables(cur)
+    conn.commit()
 
 
 def _create_tables(cur: psycopg2.extensions.cursor) -> None:
@@ -589,8 +657,48 @@ def _migrate_schema(
         """)
         logger.info("Migration to version 8 complete")
 
+    _migrate_from_v8(cur, from_version)
+
+
+def _migrate_from_v8(cur: psycopg2.extensions.cursor, from_version: int) -> None:
+    """Forward steps after version 8 (kept apart for the McCabe gate)."""
     if from_version < 9:
         _migrate_to_v9(cur)
+    if from_version < 10:
+        _migrate_to_v10(cur)
+
+
+def _migrate_to_v10(cur: psycopg2.extensions.cursor) -> None:
+    """Version 10 (2026-12-04): give model_artifacts' type index its own name.
+
+    ``idx_artifacts_type`` named both this index and the artifact registry's
+    ``artifacts(artifact_type)`` index. Where the model registry ran first
+    (server boot before the numbered migrations) it holds the name and
+    artifacts has no type index; move it back to artifacts in that case.
+    """
+    logger.info("Running migration to version 10")
+    cur.execute(
+        "SELECT tablename FROM pg_indexes "
+        "WHERE schemaname = current_schema() AND indexname = 'idx_artifacts_type'"
+    )
+    row = cur.fetchone()
+    if row is not None and row[0] == "model_artifacts":
+        _return_artifacts_type_index(cur)
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_model_artifacts_type "
+        "ON model_artifacts(artifact_type)"
+    )
+    logger.info("Migration to version 10 complete")
+
+
+def _return_artifacts_type_index(cur: psycopg2.extensions.cursor) -> None:
+    """Drop the misplaced name and recreate it on artifacts, if that exists."""
+    cur.execute("DROP INDEX IF EXISTS idx_artifacts_type")
+    cur.execute("SELECT to_regclass('artifacts')")
+    if cur.fetchone()[0] is not None:
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_artifacts_type ON artifacts (artifact_type)"
+        )
 
 
 def _migrate_to_v9(cur: psycopg2.extensions.cursor) -> None:

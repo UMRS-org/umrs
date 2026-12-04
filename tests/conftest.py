@@ -404,6 +404,20 @@ def _reset_job_store_between_tests() -> Generator:
 
 
 @pytest.fixture(autouse=True)
+def _reset_model_store_between_tests() -> Generator:
+    """The models API store (``umrs.api.models._model_store``) is
+    module-global: a test that boots the real app with a database configured
+    left a PooledModelStore set, and ADR-122's caller-aware model lookup in a
+    later test read it and failed closed with a 403 when its tables were
+    missing (r4-ext suite, 2026-12-04, test_provision_failure_cap). Clear it
+    after every test; no-op when the module was never imported."""
+    yield
+    module = sys.modules.get("umrs.api.models")
+    if module is not None:
+        module._model_store = None
+
+
+@pytest.fixture(autouse=True)
 def _reset_user_store_pg_lane_between_tests() -> Generator:
     """The user-store PG lane (``user_store._PG_POOL``) is module-global: a
     test that builds the real app with a database configured (the CI Postgres
