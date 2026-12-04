@@ -968,7 +968,7 @@ class OrchestrationService:
             )
             reached_node = True
 
-            self.registry.update_status(job_id, EndpointStatus.STARTING)
+            self._mark_unless_stopping(job_id, EndpointStatus.STARTING)
             self.registry.update_metadata(
                 job_id,
                 {
@@ -995,7 +995,7 @@ class OrchestrationService:
             )
 
             if readiness_result.is_ready:
-                self.registry.mark_ready(job_id)
+                self._mark_unless_stopping(job_id, EndpointStatus.READY)
                 # ADR-109 D-2: each co-serving's role probe, in the background.
                 start_co_served_probes(self, job_id)
                 _record_attempt(request, job_id, ok=True)
@@ -1051,6 +1051,22 @@ class OrchestrationService:
                 error=str(e),
                 provisioning_time_sec=asyncio.get_event_loop().time() - start_time,
             )
+
+    def _mark_unless_stopping(self, job_id: str, status: EndpointStatus) -> None:
+        """Move a finalizing row on (STARTING, READY), unless a deprovision
+        was requested meanwhile (a person's, or the janitor releasing a run's
+        endpoint, ADR-123 slice 2): the finalize never brings a row being
+        stopped back into selection."""
+        row = self.registry.get_by_job_id(job_id)
+        if row is not None and (row.metadata or {}).get("deprovision_requested_at"):
+            logger.info(
+                "finalize of %s: deprovision requested; not %s", job_id, status.value
+            )
+            return
+        if status is EndpointStatus.READY:
+            self.registry.mark_ready(job_id)
+            return
+        self.registry.update_status(job_id, status)
 
     def _record_failed_attempt(
         self, request: ProvisionRequest, job_id: str, error: str, *, got_far: bool

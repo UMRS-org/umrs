@@ -992,6 +992,12 @@ class EndpointResponse(BaseModel):
     hard_deadline: bool = False
     serve_remaining_sec: int | None = None
     serve_ceiling_at: str | None = None
+    # ADR-123 slice 2: a run-started row's release state ("run": stops when
+    # its run is done; "kept"; "releasing") and how many run leases hold it;
+    # the run that started it, for its owner, managers and admins only.
+    release: str | None = None
+    run_leases: int = 0
+    started_by_run: str | None = None
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -2188,9 +2194,36 @@ async def list_endpoints(
     # user-facing ``r4 endpoint list`` output is always honest.
     endpoints = await _prune_ghost_ready(registry, endpoints)
     return EndpointsListResponse(
-        endpoints=[EndpointResponse(**e.to_dict()) for e in endpoints],
+        endpoints=_with_release(
+            registry,
+            endpoints,
+            project_id=project_id,
+            user_id=requesting_user,
+            is_admin=is_admin,
+        ),
         total=len(endpoints),
     )
+
+
+def _with_release(
+    registry: EndpointRegistry,
+    endpoints: list,
+    *,
+    project_id: str | None,
+    user_id: Any,
+    is_admin: Any,
+) -> list[EndpointResponse]:
+    """Responses carrying each row's run release state (ADR-123 slice 2);
+    ``started_by_run`` only for a viewer who manages the row."""
+    from ._endpoint_release import release_fields_for
+
+    extra = release_fields_for(
+        registry, endpoints, project_id=project_id, user_id=user_id, is_admin=is_admin
+    )
+    return [
+        EndpointResponse(**{**e.to_dict(), **fields})
+        for e, fields in zip(endpoints, extra, strict=True)
+    ]
 
 
 def _parse_status_filter(status_filter: str | None) -> list[EndpointStatus] | None:
@@ -2413,6 +2446,9 @@ class ServeExtendResponse(BaseModel):
     serve_ceiling_at: str | None = None
     serve_remaining_sec: int | None = None
     granted_sec: int
+    # ADR-123 slice 2: an extend leaves the release state alone; "run" tells
+    # the caller the row still stops when its run ends (`keep` keeps it).
+    release: str | None = None
 
 
 @router.post(
@@ -2461,6 +2497,90 @@ async def extend_endpoint_window(
         serve_ceiling_at=fields["serve_ceiling_at"],
         serve_remaining_sec=fields["serve_remaining_sec"],
         granted_sec=granted,
+        release=_release_of(registry, endpoint),
+    )
+
+
+def _release_of(registry: EndpointRegistry, endpoint: Any) -> str | None:
+    """The row's run release state (ADR-123 slice 2), None when untracked."""
+    from ._endpoint_release import release_fields_for
+
+    fields = release_fields_for(
+        registry, [endpoint], project_id=None, user_id=None, is_admin=False
+    )
+    return fields[0]["release"]
+
+
+class EndpointKeepResponse(BaseModel):
+    """A run-started endpoint kept past its run (ADR-123 slice 2)."""
+
+    job_id: str
+    started_by_run: str
+    release: str
+    kept_by: str | None = None
+    expires_at: str | None = None
+    serve_remaining_sec: int | None = None
+
+
+@router.post(
+    "/{job_id}/keep",
+    response_model=EndpointKeepResponse,
+    summary="Keep a run-started endpoint after its run ends",
+    description="""
+    ADR-123: an endpoint a workflow run started with `keep: run` stops once
+    its run is done. Keep turns that off: the endpoint then serves until its
+    window ends (it stays finite; extend it as usual). Only the endpoint's
+    owner or an admin may keep it. 409 when the row is co-served (keep the
+    primary), was not started by a run, has no window, or is already being
+    released. Keeping a kept endpoint again answers 200.
+    """,
+)
+async def keep_endpoint(
+    job_id: str,
+    project_id: str | None = Depends(get_project_id_optional),
+    registry: EndpointRegistry = Depends(get_registry),
+    is_admin: bool = Depends(_caller_is_admin),
+    requesting_user: str | None = Depends(_get_requesting_user),
+) -> EndpointKeepResponse:
+    """Clear a run-started row's release at run end (owner or admin)."""
+    from ..orchestrator.serve_window import window_fields
+    from ._endpoint_release import keep_run_endpoint, refuse_unless_owner
+    from .audit_events import emit_audit
+
+    _require_identity_for_mutation(project_id, "Keep endpoint")
+    existing = registry.get_by_job_id(job_id)
+    if not existing:
+        raise_typed(
+            PlatformError.endpoints("not_found", f"Endpoint not found: {job_id}"),
+        )
+    _forbid_unless_manager(
+        existing,
+        None if is_admin else project_id,
+        user_id=requesting_user,
+        is_admin=is_admin,
+    )
+    _refuse_co_served(existing, "keep")
+    refuse_unless_owner(existing, user_id=requesting_user, is_admin=is_admin)
+    actor = str(requesting_user or "")
+    kept = keep_run_endpoint(registry, existing, actor=actor)
+    emit_audit(
+        "endpoint.kept",
+        actor=actor,
+        project_id=existing.project_id,
+        details={
+            "job_id": job_id,
+            "owner": kept["owner_id"],
+            "execution_id": kept["execution_id"],
+        },
+    )
+    expires = existing.expires_at
+    return EndpointKeepResponse(
+        job_id=job_id,
+        started_by_run=kept["started_by_run"],
+        release=kept["release"],
+        kept_by=kept["kept_by"],
+        expires_at=expires.isoformat() + "Z" if expires else None,
+        serve_remaining_sec=window_fields(existing)["serve_remaining_sec"],
     )
 
 
@@ -2776,7 +2896,13 @@ async def get_endpoint(
 
     endpoint = await _refresh_endpoint_readiness(registry, endpoint)
 
-    return EndpointResponse(**endpoint.to_dict())
+    return _with_release(
+        registry,
+        [endpoint],
+        project_id=project_id,
+        user_id=requesting_user,
+        is_admin=is_admin,
+    )[0]
 
 
 def _merge_request_env(request, env_vars: dict) -> None:
@@ -3376,6 +3502,13 @@ def _require_slurm_account(user_record, requesting_user: str) -> None:
     )
 
 
+def _adopt_reused(registry, job_id, request, requesting_user) -> None:
+    """ADR-123 slice 2 (2F): see ``_endpoint_release.adopt_reused``."""
+    from ._endpoint_release import adopt_reused
+
+    adopt_reused(registry, job_id, request, requesting_user)
+
+
 async def _try_warm_reuse(registry, service, project_id: str, request, serves=None):
     """Prefer-warm short-circuit: ready endpoint with live backend or None.
 
@@ -3522,6 +3655,7 @@ async def _access_and_warm_reuse(
         warm = await _shared_reuse_or_refuse(
             registry, caller, request, resolved.refusal
         )
+        _adopt_reused(registry, getattr(warm, "job_id", None), request, requesting_user)
         return [], warm
     serves = resolved.serves if resolved is not None else None
     access = provision_access(request, caller)
@@ -3529,6 +3663,8 @@ async def _access_and_warm_reuse(
     warm = await _try_warm_reuse(registry, service, project_id, request, serves)
     if warm is None:
         warm = await _try_shared_warm_reuse(registry, service, caller, request, serves)
+    # ADR-123 slice 2: a person reusing a run-started row keeps it.
+    _adopt_reused(registry, getattr(warm, "job_id", None), request, requesting_user)
     return access, warm
 
 
@@ -3600,6 +3736,8 @@ def _dedupe_in_flight(
 
     for ep in _in_flight_rows(registry, project_id, requesting_user):
         if _same_deployment(ep, request, serves):
+            # ADR-123 slice 2: a person answered with a run-started row keeps it.
+            _adopt_reused(registry, ep.job_id, request, requesting_user)
             response = ProvisionResponse(
                 status="provisioning",
                 job_id=ep.job_id,

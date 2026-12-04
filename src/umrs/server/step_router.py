@@ -209,6 +209,11 @@ PendingLookup = Callable[..., dict[str, Any] | None]
 #: ``alias_models(name) -> models``: the models a role alias (``svc-*``) names.
 AliasLookup = Callable[[str], tuple[str, ...]]
 
+#: ``find_usable(model_name, project_id, variant) -> job ids``: the PHYSICAL
+#: jobs of every live or starting row of the model the caller may use,
+#: service replicas excluded (ADR-123 slice 2 interest leases).
+UsableLookup = Callable[[str, "str | None", "str | None"], list[str]]
+
 #: What a step that found no endpoint tells its user to do (2026-12-04).
 _START_ONE_HINT = (
     "Start one you may use with 'r4 endpoint up --model <model> --for <duration>' "
@@ -801,6 +806,7 @@ class StepRouter:
     extra_headers: dict[str, str] = field(default_factory=dict)
     find_pending: PendingLookup | None = None
     alias_models: AliasLookup | None = None
+    find_usable: UsableLookup | None = None
 
     def resolve(
         self,
@@ -1032,6 +1038,31 @@ class StepRouter:
             if pending is not None and _serves_long_enough(pending, min_remaining_sec):
                 return True
         return False
+
+    def usable_job_ids(
+        self, names: list[str], project_id: str | None, variant: str | None = None
+    ) -> list[str]:
+        """The physical jobs of the rows of *names* (of *variant*, when
+        given) the caller may use now or once started (ADR-123 slice 2: a
+        run leases them at its start). Without a ``find_usable`` lookup, the
+        rows routing and the wait would pick."""
+        jobs: list[str] = []
+        for name in names:
+            for job in self._usable_of(name, project_id, variant):
+                if job and job not in jobs:
+                    jobs.append(job)
+        return jobs
+
+    def _usable_of(
+        self, name: str, project_id: str | None, variant: str | None
+    ) -> list[str]:
+        if self.find_usable is not None:
+            return list(self.find_usable(name, project_id, variant))
+        rows = (
+            self.live_endpoint(name, project_id, None, variant),
+            self.pending_endpoint(name, project_id, variant),
+        )
+        return [str(row.get("job_id") or "") for row in rows if row]
 
     def _raise_if_pending(self, step: StepSpec, project_id: str | None) -> None:
         variant = _step_variant(step)
@@ -1359,6 +1390,47 @@ def _registry_pending(
     return None
 
 
+#: Rows a run may use now or once started (ADR-123 interest leases).
+_USABLE_OR_STARTING = ("ready", "degraded", "pending", "provisioning", "starting")
+
+
+def _usable_row(ep: Any, model_name: str, variant: str | None, caller: Any) -> bool:
+    from umrs.orchestrator.endpoint_access import can_use
+    from umrs.orchestrator.service_controller import DIGEST_KEY
+
+    return (
+        _serves_model(ep, model_name)
+        and _of_variant(ep, variant)
+        and not (ep.metadata or {}).get(DIGEST_KEY)
+        and can_use(ep, caller)
+    )
+
+
+def _registry_usable(
+    model_name: str, project: str, user_id: str | None, variant: str | None = None
+) -> list[str]:
+    """The physical jobs of the rows of the model (and *variant*) the caller
+    may use, live or starting; never a service replica (ADR-106 D-3: the
+    relay owns their lifetime)."""
+    try:
+        from umrs.orchestrator.endpoint_registry import EndpointStatus, get_registry
+        from umrs.orchestrator.run_release_store import physical_job_id
+
+        caller = _endpoint_caller(user_id, project)
+        statuses = [EndpointStatus(value) for value in _USABLE_OR_STARTING]
+        rows = get_registry().list_all(status_filter=statuses)
+        return sorted(
+            {
+                physical_job_id(ep)
+                for ep in rows
+                if _usable_row(ep, model_name, variant, caller)
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Usable endpoint lookup failed: %s", exc)
+    return []
+
+
 def _role_alias_models(name: str) -> tuple[str, ...]:
     try:
         from umrs.orchestrator.provision_roster import role_alias_models
@@ -1404,9 +1476,15 @@ def build_registry_backed_router(
             capabilities, model_type, user_id=user_id, project_id=project_id
         )
 
+    def _find_usable(
+        model_name: str, proj: str | None, variant: str | None = None
+    ) -> list[str]:
+        return _registry_usable(model_name, proj or project_id or "", user_id, variant)
+
     return StepRouter(
         find_models=_find_models,
         find_endpoint=_find_endpoint,
         find_pending=_find_pending,
         alias_models=_role_alias_models,
+        find_usable=_find_usable,
     )

@@ -1103,6 +1103,31 @@ def _announce_ingest_allowlist() -> None:
         logger.warning("knowledge ingest allowlist: not announced", exc_info=True)
 
 
+def _wire_run_release() -> None:
+    """ADR-123 slice 2: the janitor's run release reads run state and
+    audits through server code (the orchestrator never imports it)."""
+    try:
+        from umrs.orchestrator.janitor import get_janitor
+        from umrs.server.run_state_oracle import wire_run_release
+
+        wire_run_release(get_janitor())
+    except Exception:  # boot must survive; leases then stay
+        logger.warning("run release: oracle not wired", exc_info=True)
+
+
+def _stop_lifespan_runners(
+    application: Any, security_watch: Any, hosts: Any, account_sweep: Any
+) -> None:
+    """Stop the runners the lifespan started (each may be None), in the
+    order the lifespan's shutdown always used."""
+    if security_watch is not None and security_watch.stop():
+        application.state.security_watch_runner = None
+    if hosts is not None:
+        hosts.stop()
+    if account_sweep is not None:
+        account_sweep.stop()
+
+
 def _tag_metrics_source() -> None:
     """Tag all LLM metrics with the operational source (site name)."""
     try:
@@ -1212,6 +1237,7 @@ def _create_app():
         # Run threads submit provisions here, so the finalize tasks they
         # start outlive the call (umrs.server.main_loop).
         set_main_loop(asyncio.get_running_loop())
+        _wire_run_release()
         start_janitor()
         logger.info("Janitor started via lifespan hook")
         from umrs.server.endpoint_relay import start_endpoint_relay, stop_endpoint_relay
@@ -1230,12 +1256,7 @@ def _create_app():
         try:
             yield
         finally:
-            if security_watch is not None and security_watch.stop():
-                application.state.security_watch_runner = None
-            if hosts is not None:
-                hosts.stop()
-            if account_sweep is not None:
-                account_sweep.stop()
+            _stop_lifespan_runners(application, security_watch, hosts, account_sweep)
             stop_scheduler()
             _stop_durable_runtime(durable_runtime)
             stop_endpoint_relay()

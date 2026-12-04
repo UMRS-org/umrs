@@ -49,6 +49,7 @@ from umrs.pipeline_sdk.step import (
     call_with_deadline,
 )
 from umrs.pipeline_sdk.workflow import StepSpec
+from umrs.server.run_endpoint_lease import release_run_endpoints, resolve_leased
 from umrs.server.step_endpoint_ensure import ENSURE_RESULTS_KEY, refusal_note
 from umrs.server.step_executor import (
     EXECUTOR_ENDPOINT_METADATA_KEY,
@@ -741,13 +742,20 @@ def _resolve_step_decision(
         )
         # ADR-109 D-4: an endpoint still starting is waited for (bounded),
         # not a routing failure.
-        decision = resolve_waiting(
-            router,
-            step_spec_obj,
-            cancelled=cancelled,
+        # ADR-123 slice 2: the run leases the row it is routed to; a row
+        # being released is routed around (bounded).
+        decision = resolve_leased(
+            lambda: resolve_waiting(
+                router,
+                step_spec_obj,
+                cancelled=cancelled,
+                project_id=project_id,
+                user_id=user_id,
+                affinity_hints=affinity_hints,
+            ),
+            record=record,
             project_id=project_id,
-            user_id=user_id,
-            affinity_hints=affinity_hints,
+            step_name=step_name,
         )
         return decision, None
     except StepRoutingError as exc:
@@ -2193,6 +2201,8 @@ def run_workflow_record(
         from .gated_step_lane import clear_run_respec
 
         clear_run_respec(record)
+        # ADR-123 slice 2: this dispatch no longer needs any endpoint.
+        release_run_endpoints(record)
 
 
 def _run_workflow_record(

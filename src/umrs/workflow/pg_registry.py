@@ -150,6 +150,8 @@ def _record_json(record: ExecutionRecord) -> str:
     when the checker resolves the record from Postgres instead of memory.
     """
     payload = record.to_dict()
+    # ADR-123 slice 2: the dispatch token (not in the status payload).
+    payload["dispatch_token"] = getattr(record, "dispatch_token", "")
     results = dict(getattr(record, "results", None) or {})
     if results:
         results = dict(results)
@@ -197,6 +199,7 @@ def _record_from_payload(data: dict[str, Any]) -> DurableExecutionRecord:
         intent_id=data.get("intent_id"),
         grant_id=data.get("grant_id"),
         run_spec_id=data.get("run_spec_id"),
+        dispatch_token=str(data.get("dispatch_token") or ""),
     )
     record.steps = _steps_from_payload(data.get("steps"))
     results = dict(data.get("results") or {})

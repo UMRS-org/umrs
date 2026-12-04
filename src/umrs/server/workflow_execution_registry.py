@@ -46,7 +46,9 @@ def intent_fields(intent: RunIntentFields | None) -> dict[str, str | None]:
     """The record's gated-run fields from a spec's ``intent`` mapping: the
     three intent fields (B2), or the four grant-run fields (wave C)."""
     fields_: dict[str, str | None] = {
-        "intent_b64": None, "intent_signature": None, "intent_id": None,
+        "intent_b64": None,
+        "intent_signature": None,
+        "intent_id": None,
         **dict.fromkeys(GRANT_FIELDS),
     }
     if not isinstance(intent, dict):
@@ -60,6 +62,10 @@ def intent_fields(intent: RunIntentFields | None) -> dict[str, str | None]:
             intent_id=str(intent["id"]),
         )
     return fields_
+
+
+def _new_dispatch_token() -> str:
+    return uuid.uuid4().hex
 
 
 # Terminal statuses (no further updates expected).
@@ -138,6 +144,11 @@ class ExecutionRecord:
     # Manual approval gates (W5). Decisions are serializable audit data;
     # the wait events are transient threading primitives (never serialized).
     gate_decisions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: ADR-123 slice 2: this dispatch of the execution (a durable
+    #: re-dispatch reuses the execution id, never the token). The run's
+    #: endpoint leases carry it, so a superseded dispatch's run end drops
+    #: only its own leases; persisted in ``record_json``, not in the status.
+    dispatch_token: str = field(default_factory=_new_dispatch_token, compare=False)
     _gate_events: dict[str, threading.Event] = field(default_factory=dict, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     #: The record a durable re-dispatch of this execution id put in its place
