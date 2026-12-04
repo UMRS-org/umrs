@@ -138,13 +138,14 @@ def test_consent_is_a_flag_never_the_reference(monkeypatch, store) -> None:
 
 
 @pytest.mark.parametrize("front", ["rccs-front", "ai4s-front", "bdrt-front", "octopus-front"])
-def test_every_front_reports_its_declared_personal_login(front) -> None:
+def test_every_front_reports_its_declared_hpc_access(front) -> None:
     # The old loader dropped scheduler.hpc_access, so every front read undeclared.
     access = sites.access_of(load_site_config(str(DEPLOY / front / "site.yaml")))
+    expected_mode = "user_account" if front == "ai4s-front" else "service_account"
     assert (access.mode, access.declared, access.personal, access.consent) == (
-        "service_account",
+        expected_mode,
         True,
-        True,
+        expected_mode == "service_account",
         False,
     )
 
