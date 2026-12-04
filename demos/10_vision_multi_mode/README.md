@@ -112,12 +112,15 @@ into the new download.
 
 ## Using Different Models
 
-Swap the vision model in `workflow/workflow.json`:
+Swap the vision model in `workflow/workflow.json` (2026-12-04: the
+`bentoml_url` key shown here before was never read by the steps and is gone
+from workflow.json; a workflow on the current contract reaches the vision
+service through `ctx.endpoint_vision()`, see
+[demo-vision-bentoml](../system/demo-vision-bentoml/)):
 
 ```json
 {
-  "model_type": "your-model",
-  "bentoml_url": "http://gpu-host:PORT/vision"
+  "model_type": "your-model"
 }
 ```
 

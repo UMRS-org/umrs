@@ -1,6 +1,6 @@
 {
     "name": "word-count-embedding",
-    "version": "1.0",
+    "version": "1.0.0",
     "description": "Custom text embedding using word-count vectors (demo)",
 
     "source": {

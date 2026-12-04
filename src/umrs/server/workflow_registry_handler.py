@@ -45,7 +45,7 @@ from umrs.server.workflow_versions import (
     tree_digest_or_none,
     version_sort_key,
 )
-from umrs.shared.access_scopes import ResourceCaller, access_admits
+from umrs.shared.access_scopes import ResourceCaller, access_admits, share_project
 from umrs.shared.config import get_resolved_umrs_subdir
 from umrs.shared.workflow_execution_access import VERIFIED_PROJECT_SPEC_KEY
 
@@ -580,7 +580,7 @@ def _append_shared_workflows(
         return
     caller = ResourceCaller(
         str(include_for),
-        str(payload.get("verified_project") or ""),
+        share_project(payload.get("verified_project")) or "",
         circles_resolver=lambda: _resolve_circles(str(include_for)),
     )
     name_f = (payload.get("name") or "").lower()
@@ -680,8 +680,7 @@ def _verified_caller_project(params: Any, identity_verified: bool) -> str | None
     project (never an unverified claim, never the ``default`` bucket)."""
     if not identity_verified:
         return None
-    project = _workflow_project_id(params)
-    return None if project == "default" else project
+    return share_project(_workflow_project_id(params))
 
 
 def _workflow_run_context(
@@ -856,7 +855,7 @@ def resolve_workflow_version(
         catalog = _load_catalog()
     caller = ResourceCaller(
         client_id,
-        caller_project or "",
+        share_project(caller_project) or "",
         is_admin=is_admin,
         circles_resolver=lambda: _resolve_circles(client_id),
     )

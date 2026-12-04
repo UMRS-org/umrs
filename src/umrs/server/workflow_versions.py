@@ -50,6 +50,7 @@ ERROR_HTTP_STATUS = {
     "workflows.code_unavailable": 409,
     "workflows.source_mismatch": 409,
     "workflows.bad_request": 400,
+    "workflows.secret_in_bundle": 400,
     "workflows.failure": 500,
 }
 

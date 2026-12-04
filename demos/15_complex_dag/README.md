@@ -116,7 +116,7 @@ PYEOF
 cat > steps/workflow.json <<'JSONEOF'
 {
   "name": "complex-dag-demo",
-  "version": "1.0",
+  "version": "1.0.0",
   "source": {
   "type": "local_path",
   "path": "."

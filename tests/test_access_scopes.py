@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import pytest
 from umrs.shared.access_scopes import (
+    COMMONS_SHARE_REFUSAL,
     MAX_ACCESS_ENTRIES,
     AccessListError,
     ResourceCaller,
     access_admits,
+    share_project,
     stored_access_scopes,
     validate_access,
 )
@@ -195,3 +197,57 @@ def test_only_circle_entries_are_looked_up():
 def test_without_a_finder_the_entry_is_kept_as_before():
     assert validate_access(["circle:BDR/opossum"], _caller()) == ["circle:BDR/opossum"]
 
+
+# ── the commons project: ``project:default`` is no audience (2026-12-04) ──
+
+
+@pytest.mark.parametrize("admin", [False, True])
+def test_validate_refuses_sharing_with_the_default_project(admin):
+    caller = _caller(project="default", admin=admin)
+    with pytest.raises(AccessListError) as refused:
+        validate_access(["user:bob", "project:default"], caller)
+    assert str(refused.value) == COMMONS_SHARE_REFUSAL
+    assert "shares with everyone" in COMMONS_SHARE_REFUSAL
+    assert "r4 project register <id>" in COMMONS_SHARE_REFUSAL
+    with pytest.raises(AccessListError):
+        validate_access("project:default", caller)
+
+
+def test_other_projects_users_and_circles_are_still_grantable():
+    caller = _caller(project="default")
+    wanted = ["project:proj-b", "user:bob", "circle:proj-a/lab", "project:default-lab"]
+    assert validate_access(wanted, caller) == wanted
+
+
+def test_a_stored_default_project_entry_admits_nobody():
+    stored = ["project:default"]
+    assert not access_admits(stored, _caller(user="bob", project="default"))
+    assert not access_admits(stored, _caller(user="root", project="default", admin=True))
+    assert stored_access_scopes(stored) == []
+    kept = stored_access_scopes(["project:default", "user:bob", "project:proj-a"])
+    assert [str(s) for s in kept] == ["user:bob", "project:proj-a"]
+    assert access_admits(["project:default", "user:bob"], _caller(user="bob"))
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("default", None), ("", None), (None, None), ("  ", None), (" proj-a ", "proj-a")],
+)
+def test_share_project_drops_the_commons_and_the_empty(value, expected):
+    assert share_project(value) == expected
+
+
+def test_an_endpoint_keeps_its_implicit_owning_project():
+    """The owning-project scope of an endpoint is not a stored entry: one
+    registered in ``default`` stays usable by ``default`` callers, while a
+    stored ``project:default`` on another project's endpoint grants nothing."""
+    from types import SimpleNamespace
+
+    from umrs.orchestrator.endpoint_access import EndpointCaller, can_use
+
+    default_caller = EndpointCaller("bob", "default")
+    own = SimpleNamespace(project_id="default", metadata={})
+    assert can_use(own, default_caller)
+    foreign = SimpleNamespace(project_id="proj-a", metadata={"access": ["project:default"]})
+    assert not can_use(foreign, default_caller)
+    assert can_use(foreign, EndpointCaller("carol", "proj-a"))

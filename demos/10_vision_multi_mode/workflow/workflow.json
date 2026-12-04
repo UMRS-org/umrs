@@ -1,6 +1,6 @@
 {
   "name": "vision-multi-mode",
-  "version": "1.0",
+  "version": "1.0.0",
   "description": "Run multiple vision analysis modes in parallel on the same images: segmentation + feature extraction + thumbnail generation",
   "source": {
     "type": "uploaded",
@@ -13,7 +13,6 @@
       "entrypoint": "segment_mode:SegmentModeStep",
       "depends_on": [],
       "config": {
-        "bentoml_url": "http://localhost:11434",
         "model_type": "sam3",
         "prompt": "object",
         "threshold": 0.5,
@@ -25,7 +24,6 @@
       "entrypoint": "feature_mode:FeatureModeStep",
       "depends_on": [],
       "config": {
-        "bentoml_url": "http://localhost:11434",
         "model_type": "hmae",
         "feature_layer": "encoder",
         "timeout": 600

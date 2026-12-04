@@ -1,0 +1,54 @@
+{
+  "name": "demo-custom-model",
+  "version": "1.0.0",
+  "description": "System demo: a step calls an LLM endpoint the caller may use (for example a model you registered and serve yourself). prompt builds a small prompt set, ask sends each prompt to /v1/chat/completions of the routed endpoint, report writes answers.md. Needs a live LLM endpoint you may use; without one the ask step fails at routing.",
+  "source": {
+    "type": "uploaded",
+    "path": "."
+  },
+  "execution_mode": "slurm",
+  "parameter_schema": {
+    "type": "object",
+    "properties": {
+      "bucket": {
+        "type": "string",
+        "description": "A bucket you own (r4 bucket list); results land in its -output pair."
+      },
+      "model": {
+        "type": "string",
+        "description": "The served model name the ask step requests. It does not choose the endpoint (the platform routes the step); the step checks that the routed endpoint serves it. Default: the model of the routed endpoint."
+      },
+      "question": {
+        "type": "string",
+        "description": "One question of your own, asked instead of the built-in prompt set."
+      }
+    }
+  },
+  "steps": [
+    {
+      "name": "prompt",
+      "entrypoint": "steps:Prompt",
+      "depends_on": [],
+      "timeout_seconds": 600,
+      "config": {}
+    },
+    {
+      "name": "ask",
+      "entrypoint": "steps:Ask",
+      "depends_on": ["prompt"],
+      "timeout_seconds": 1800,
+      "model_type": "llm",
+      "config": {
+        "max_tokens": 200,
+        "temperature": 0.0
+      }
+    },
+    {
+      "name": "report",
+      "entrypoint": "steps:Report",
+      "depends_on": ["ask"],
+      "timeout_seconds": 600,
+      "config": {}
+    }
+  ]
+}

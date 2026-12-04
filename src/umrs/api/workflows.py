@@ -79,6 +79,7 @@ from ..server.workflow_versions import (
     sort_versions_desc,
     split_version_ref,
 )
+from ..shared.access_scopes import share_project
 from ._access import checked_access, resource_caller
 from ._verified_headers import get_verified_memberships
 from .jobs import CallerIdentity, get_caller_identity, get_optional_job_store
@@ -589,6 +590,18 @@ def _raise_version_error(exc: WorkflowVersionError) -> NoReturn:
     )
 
 
+def _share_project(project: str | None) -> str | None:
+    """The verified project header as a SHARING audience (ADR-080): None for
+    no project and for ``default``, the claim every account starts with.
+    Every workflow read path resolves through this one rule (list, describe,
+    access, package, export, run definitions, trigger), as the ZMQ handler's
+    ``_verified_caller_project`` always did. Before 2026-12-04 the REST read
+    paths passed the header through, so a row shared with
+    ``project:default`` was listed, described and exported to every account
+    that had no project of its own."""
+    return share_project(project)
+
+
 def _resolve_visible(
     workflow_name: str,
     caller: str,
@@ -605,7 +618,7 @@ def _resolve_visible(
             workflow_name,
             caller,
             is_admin=is_admin,
-            caller_project=caller_project,
+            caller_project=_share_project(caller_project),
             version=version,
         )
     except WorkflowVersionError as exc:
@@ -1008,7 +1021,7 @@ def _list_workflows_payload(
             ("user_id", resolved_user_id),
             # ADR-080: entries whose access list admits the caller (shared).
             ("include_shared_for", caller_id),
-            ("verified_project", verified_project),
+            ("verified_project", _share_project(verified_project)),
             # The owner filter above dropped the system-scope workflows every
             # user may run (review 2026-10-04).
             ("include_system", True if resolved_user_id else None),
@@ -1138,7 +1151,7 @@ def _definition_target(
             request.workflow_name,
             caller,
             is_admin=is_admin,
-            caller_project=project,
+            caller_project=_share_project(project),
             version=request.version,
         )
     except WorkflowVersionError as exc:
@@ -1379,7 +1392,7 @@ def _trigger_entry(resolved: ResolvedWorkflow, caller: str, is_admin: bool, proj
         str(resolved.entry.get("name")),
         caller,
         is_admin=is_admin,
-        caller_project=project,
+        caller_project=_share_project(project),
         version=str(pin),
     )
     return pinned or resolved.entry
@@ -1974,7 +1987,7 @@ async def get_workflow_access(
         workflow_name,
         caller,
         is_admin=_header_str(x_verified_is_admin) == "true",
-        caller_project=_header_str(x_verified_project_id),
+        caller_project=_share_project(x_verified_project_id),
     )
     if entry is None:
         raise_typed(

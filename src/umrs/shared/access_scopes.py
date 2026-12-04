@@ -24,6 +24,11 @@ Semantics (uniform across families, generalized from ADR-078 endpoints):
   meets a circle-scoped row never touches the database.
 - ``group:`` entries (superseded by ADR-086) parse but admit no one and
   are rejected on writes.
+- ``project:default`` (a commons project, 2026-12-04) is the claim every
+  account starts with, so it is no audience: such an entry is refused on
+  writes for everyone, admins included, and a stored one admits no one.
+  The implicit owning-project scope of an endpoint is not a stored entry
+  and is unchanged.
 
 Foundation module: stdlib + ``umrs.shared`` only.
 """
@@ -41,6 +46,17 @@ from .scope_grammar import Scope, ScopeError, parse
 ACCESS_KINDS = ("system", "project", "circle", "user")
 #: Cap on one row's access list (parsing/lookup stays bounded).
 MAX_ACCESS_ENTRIES = 16
+#: Projects every account may carry without having joined anything
+#: (``default`` is the claim a token is minted with when none is named, and
+#: it has no row in the projects table). Naming one in an access list would
+#: share with everyone, so it is refused on writes and ignored when stored.
+COMMONS_PROJECTS = frozenset({"default"})
+COMMONS_SHARE_REFUSAL = (
+    "project:default is the shared starting project of every account, so "
+    "sharing with it shares with everyone; share with user:<id> or "
+    "circle:<project>/<id>, or register your own project "
+    "(r4 project register <id>)"
+)
 
 
 class AccessListError(ValueError):
@@ -72,6 +88,19 @@ class ResourceCaller:
         return self._circles
 
 
+def is_commons_share(scope: Scope) -> bool:
+    """A ``project:`` entry naming a commons project (``project:default``)."""
+    return scope.kind == "project" and scope.id in COMMONS_PROJECTS
+
+
+def share_project(project: Any) -> str | None:
+    """The project a caller is verified into FOR SHARING: None when there is
+    none or it is a commons project, which is no audience (the one rule of
+    the workflow trigger, ZMQ and REST read paths)."""
+    value = project.strip() if isinstance(project, str) else ""
+    return None if not value or value in COMMONS_PROJECTS else value
+
+
 def parse_access_entry(raw: Any) -> Scope:
     """One stored/requested entry → Scope; AccessListError on bad kinds."""
     try:
@@ -84,14 +113,16 @@ def parse_access_entry(raw: Any) -> Scope:
 
 
 def stored_access_scopes(raw: Any) -> list[Scope]:
-    """Parse a stored access list; malformed entries grant nothing."""
+    """Parse a stored access list; malformed entries grant nothing, and
+    neither does a stored ``project:default`` (rows written before the
+    write refusal of 2026-12-04)."""
     scopes: list[Scope] = []
     for entry in raw if isinstance(raw, list) else ():
         try:
             scope = parse_access_entry(entry)
         except AccessListError:
             continue
-        if scope not in scopes:
+        if scope not in scopes and not is_commons_share(scope):
             scopes.append(scope)
     return scopes
 
@@ -143,7 +174,8 @@ def validate_access(raw: Any, caller: ResourceCaller) -> list[str]:
     """Normalize a requested access list; AccessListError when not grantable.
 
     ``None`` → ``[]`` (private again). A bare string is one entry.
-    Duplicates collapse; order kept; ``system`` entries are admin-only.
+    Duplicates collapse; order kept; ``system`` entries are admin-only;
+    ``project:default`` is refused for everyone (:data:`COMMONS_PROJECTS`).
     """
     if raw is None:
         return []
@@ -155,10 +187,18 @@ def validate_access(raw: Any, caller: ResourceCaller) -> list[str]:
         raise AccessListError(f"at most {MAX_ACCESS_ENTRIES} access entries")
     normalized: list[str] = []
     for entry in raw:
-        scope = parse_access_entry(entry)
-        if scope.kind == "system" and not caller.is_admin:
-            raise AccessListError(f"not allowed to share with {scope}")
-        _require_known_circle(scope, caller)
+        scope = _grantable_entry(entry, caller)
         if str(scope) not in normalized:
             normalized.append(str(scope))
     return normalized
+
+
+def _grantable_entry(entry: Any, caller: ResourceCaller) -> Scope:
+    """One requested entry the caller may set, or AccessListError."""
+    scope = parse_access_entry(entry)
+    if is_commons_share(scope):
+        raise AccessListError(COMMONS_SHARE_REFUSAL)
+    if scope.kind == "system" and not caller.is_admin:
+        raise AccessListError(f"not allowed to share with {scope}")
+    _require_known_circle(scope, caller)
+    return scope

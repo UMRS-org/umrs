@@ -1,0 +1,61 @@
+{
+  "name": "demo-pipeline",
+  "version": "1.0.0",
+  "description": "System demo: a four-step DAG. preprocess cleans the .txt files under inputs/ of the run bucket (or writes one built-in sample when there is none); word_count and text_stats run side by side on the cleaned files; postprocess joins both into report.md and summary.json in the output bucket.",
+  "source": {
+    "type": "uploaded",
+    "path": "."
+  },
+  "execution_mode": "slurm",
+  "parameter_schema": {
+    "type": "object",
+    "properties": {
+      "bucket": {
+        "type": "string",
+        "description": "A bucket you own (r4 bucket list). Text files are read from inputs/ in it; results land in its -output pair."
+      },
+      "min_word_length": {
+        "type": "integer",
+        "description": "word_count counts words of at least this many characters (default 3)."
+      }
+    },
+    "required": ["bucket"]
+  },
+  "steps": [
+    {
+      "name": "preprocess",
+      "entrypoint": "steps:Preprocess",
+      "depends_on": [],
+      "timeout_seconds": 600,
+      "config": {
+        "max_files": 50
+      },
+      "stage_inputs": {
+        "prefixes": ["inputs/"]
+      }
+    },
+    {
+      "name": "word_count",
+      "entrypoint": "steps:WordCount",
+      "depends_on": ["preprocess"],
+      "timeout_seconds": 600,
+      "config": {
+        "top_n": 10
+      }
+    },
+    {
+      "name": "text_stats",
+      "entrypoint": "steps:TextStats",
+      "depends_on": ["preprocess"],
+      "timeout_seconds": 600,
+      "config": {}
+    },
+    {
+      "name": "postprocess",
+      "entrypoint": "steps:Postprocess",
+      "depends_on": ["word_count", "text_stats"],
+      "timeout_seconds": 600,
+      "config": {}
+    }
+  ]
+}

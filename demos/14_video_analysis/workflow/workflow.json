@@ -1,6 +1,6 @@
 {
   "name": "video-motion-analysis",
-  "version": "1.0",
+  "version": "1.0.0",
   "description": "Detect motion events in video files using frame differencing (no external model required)",
   "source": {
     "type": "uploaded",

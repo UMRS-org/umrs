@@ -1,6 +1,6 @@
 {
   "name": "scientific-figure-understanding",
-  "version": "0.1",
+  "version": "0.1.0",
   "description": "Multimodal perception (VLM dense + OCR) feeding an LLM reasoner that returns a structured analysis of a scientific figure.",
   "source": {"type": "local_path", "path": "."},
   "steps": [
