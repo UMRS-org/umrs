@@ -114,6 +114,9 @@ WORKFLOWS_ERRORS = {
     "workflows.policy_unavailable": 503,
     "workflows.lane_unavailable": 409,
     "workflows.commit_unavailable": 503,
+    # Per-step endpoint policy (2026-12-05): a trigger's endpoint overrides.
+    "workflows.serve_for_above_ceiling": 422,
+    "workflows.endpoint_overrides_need_provision": 403,
 }
 
 OPS_ERRORS = {

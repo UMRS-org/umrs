@@ -32,6 +32,8 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from umrs_protocol.endpoint_policy import ENDPOINT_OVERRIDES_KEY
+
 from umrs.audit.step_events import (
     IMAGE_NOT_ALLOWED,
     LANE_UNAVAILABLE,
@@ -47,6 +49,7 @@ from umrs.pipeline_sdk.step import (
     call_with_deadline,
 )
 from umrs.pipeline_sdk.workflow import StepSpec
+from umrs.server.step_endpoint_ensure import ENSURE_RESULTS_KEY, refusal_note
 from umrs.server.step_executor import (
     EXECUTOR_ENDPOINT_METADATA_KEY,
     EXECUTOR_GPU_COUNT_METADATA_KEY,
@@ -658,9 +661,19 @@ _NO_HPC_LANE = (
 )
 
 #: Step-config keys a trigger param may not set (routing + credentials, and
-#: which config key a VisionStep reads its image from).
+#: which config key a VisionStep reads its image from). The trigger's
+#: endpoint overrides (umrs_protocol.endpoint_policy.ENDPOINT_OVERRIDES_KEY)
+#: are the platform's, never a step config key; step code still sees them in
+#: ``config["_workflow_params"]``, which is harmless (they hold no secret).
 _PARAM_RESERVED_KEYS = frozenset(
-    {"api_base", "api_key", "headers", "_routing", "image_param"}
+    {
+        "api_base",
+        "api_key",
+        "headers",
+        "_routing",
+        "image_param",
+        ENDPOINT_OVERRIDES_KEY,
+    }
 )
 
 
@@ -679,6 +692,13 @@ def _redacted_decision(decision: Any) -> dict[str, Any]:
     return view
 
 
+def _endpoint_refusal_note(record: Any, step_name: str) -> str:
+    """``"; endpoint for <model>[<variant>] was refused: <error>"`` when the
+    run's endpoint ensure refused the endpoint *step_name* consumes."""
+    results = getattr(record, "results", None) or {}
+    return refusal_note(results.get(ENSURE_RESULTS_KEY), step_name)
+
+
 def _resolve_step_decision(
     *,
     spec: dict[str, Any],
@@ -692,12 +712,15 @@ def _resolve_step_decision(
     routing_log: dict[str, dict[str, Any]],
     state_lock: threading.Lock,
     cancelled: Callable[[], bool] | None = None,
+    record: Any = None,
 ) -> tuple[RoutingDecision, str | None]:
     """Resolve the step's routing decision. Never raises.
 
     Returns ``(decision, error_msg)`` — ``StepRoutingError`` becomes a
     routing-error log entry plus error message; unexpected router
-    exceptions degrade to the env fallback decision.
+    exceptions degrade to the env fallback decision. Routing runs first:
+    when the run's endpoint ensure refused the endpoint this step consumes,
+    the error names that refusal too (*record*'s ``_endpoint_ensure`` rows).
     """
     try:
         spec_with_config = dict(spec)
@@ -728,7 +751,7 @@ def _resolve_step_decision(
         )
         return decision, None
     except StepRoutingError as exc:
-        msg = str(exc)
+        msg = str(exc) + _endpoint_refusal_note(record, step_name)
         with state_lock:
             routing_log[step_name] = {
                 "resolved_via": "routing_error",
@@ -1314,6 +1337,7 @@ def _execute_step(
         routing_log=routing_log,
         state_lock=state_lock,
         cancelled=lambda: bool(record.cancel_requested),
+        record=record,
     )
     if routing_err is not None:
         record.set_step(

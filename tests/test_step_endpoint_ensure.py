@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 from fastapi.responses import JSONResponse
+from umrs.orchestrator import provision_roster
 from umrs.orchestrator.endpoint_registry import EndpointRegistry, EndpointStatus
 from umrs.orchestrator.endpoint_relay import KeepAlivePolicy, keep_alive_policies
 from umrs.orchestrator.service_controller import DIGEST_KEY, plan_service
@@ -107,8 +108,24 @@ def roster(monkeypatch):
         monkeypatch.setattr(relay, "role_alias_models", alias_models)
         monkeypatch.setattr(sr, "_role_alias_models", alias_models)
 
+    monkeypatch.delenv("UMRS_PROVISION_ROSTER", raising=False)
     install()
     return install
+
+
+@pytest.fixture
+def roster_file(tmp_path, monkeypatch):
+    """A real provision roster file, read through the provisioning index
+    (an entry's variant is its ``name``; it has no ``variant`` key)."""
+
+    def publish(*entries: dict[str, Any]) -> None:
+        path = tmp_path / "roster.yaml"
+        path.write_text(json.dumps({"endpoints": list(entries)}))  # JSON is YAML
+        monkeypatch.setenv("UMRS_PROVISION_ROSTER", str(path))
+        # The relay reads the same published roster.
+        monkeypatch.setattr(relay, "roster_entries", provision_roster.roster_entries)
+
+    return publish
 
 
 @pytest.fixture
@@ -130,7 +147,12 @@ def provisions(monkeypatch, registry):
             host="node",
             port=8000,
             backend="slurm",
-            metadata={"access": list(request.access or [])},
+            # The handler records the requesting user as the owner.
+            metadata={
+                "access": list(request.access or []),
+                "owner_id": kwargs["requesting_user"],
+            },
+            variant=request.variant,
         )
         body = {"status": "provisioning", "job_id": job, "retry_after": 30}
         return JSONResponse(content=body, status_code=202)
@@ -229,8 +251,20 @@ def test_service_alias_asks_the_relay_for_a_replica(roster, catalog, provisions,
     )
     assert (row["via"], row["outcome"], row["job_id"]) == ("service", "provisioned", "job-1")
     metadata = registry.get_by_job_id("job-1").metadata
-    assert metadata[ensure.STARTED_BY_RUN_KEY] == RUN
     assert metadata[DIGEST_KEY] == keep_alive_policies([SVC_ENTRY])[0].digest
+
+
+def test_service_replica_not_tagged(roster, catalog, provisions, registry):
+    """ADR-106 D-3: the relay owns a replica's lifetime. Before, the run
+    tagged the replica it asked for as started by the run; serve and keep
+    never apply to one (policy_applied false)."""
+    roster(SVC_ENTRY)
+    catalog(VISION, SAM3)
+
+    (row,) = _ensure([_vision_step(model="svc-vision2", endpoint={"serve": "2h"})])
+
+    assert ensure.STARTED_BY_RUN_KEY not in registry.get_by_job_id("job-1").metadata
+    assert (row["via"], row["policy_applied"]) == ("service", False)
 
 
 def test_alias_without_a_service_entry_starts_nothing(roster, catalog, provisions):
@@ -609,3 +643,502 @@ def test_a_routing_failure_says_how_to_start_an_endpoint(catalog, registry, monk
     monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
     with pytest.raises(sr.StepRoutingError, match=r"r4 endpoint up --model <model> --for"):
         _router().resolve(StepSpec.from_dict(_vision_step()), project_id="project-special")
+
+
+# ── per-step endpoint policy (2026-12-05): serve, variant, merge, attribution ─
+
+
+@pytest.fixture
+def site(monkeypatch):
+    """The site the ensure reads its run-endpoint window settings from."""
+    from umrs.orchestrator.site_config import SiteConfig
+
+    holder = {"site": SiteConfig(name="ensure-test")}
+    monkeypatch.setattr(
+        "umrs.orchestrator.site_config.get_site_config", lambda *_a, **_k: holder["site"]
+    )
+
+    def configure(**scheduler: Any) -> None:
+        for key, value in scheduler.items():
+            setattr(holder["site"].scheduler, key, value)
+
+    return configure
+
+
+def _ensure_with(steps, **kwargs: Any) -> list[dict[str, Any]]:
+    return ensure.ensure_step_endpoints(
+        steps,
+        router=_router(),
+        project_id="project-special",
+        user_id="alice",
+        execution_id=RUN,
+        **kwargs,
+    )
+
+
+def test_ensure_passes_serve_sec(roster, catalog, provisions, site):
+    """Before, every ensure asked for ttl_sec=0 and no window."""
+    (row,) = _ensure([_vision_step(endpoint={"serve": "2h"})])
+
+    request = provisions[0]["request"]
+    assert (request.serve_sec, request._run_started, request.prefer_warm) == (7200, True, False)
+    assert (row["serve_sec"], row["serve_note"], row["keep"]) == (7200, "", "run")
+    assert (row["steps"], row["policy_applied"]) == (["seg"], True)
+
+
+def test_ensure_passes_variant(roster, roster_file, catalog, provisions, site):
+    """Before, a real roster entry (variant = its ``name``) was refused as an
+    unknown variant: the check read a ``variant`` key no entry has."""
+    roster_file({"model": "hmae", "name": "128k"})
+
+    (row,) = _ensure([_vision_step(endpoint={"variant": "128k"})])
+
+    assert (provisions[0]["request"].variant, row["variant"]) == ("128k", "128k")
+
+
+def test_two_variants_two_targets(roster, roster_file, catalog, provisions, site):
+    roster_file({"model": "hmae", "name": "128k"}, {"model": "hmae"})
+
+    rows = _ensure([_vision_step("a", endpoint={"variant": "128k"}), _vision_step("b")])
+
+    assert sorted((c["request"].variant or "") for c in provisions) == ["", "128k"]
+    assert sorted(tuple(r["steps"]) for r in rows) == [("a",), ("b",)]
+
+
+def test_steps_sharing_model_merge_policy(roster, catalog, provisions, site):
+    """One endpoint for both: the longer serve, keep window if any asks."""
+    (row,) = _ensure(
+        [
+            _vision_step("a", endpoint={"serve": "1h"}),
+            _vision_step("b", endpoint={"serve": "3h", "keep": "window"}),
+        ]
+    )
+
+    (call,) = provisions
+    assert call["request"].serve_sec == 3 * 3600
+    assert (row["steps"], row["keep"], row["serve_sec"]) == (["a", "b"], "window", 3 * 3600)
+
+
+def test_given_policies_override_subset_merge(roster, catalog, provisions, site):
+    from umrs_protocol.endpoint_policy import EndpointPolicy
+
+    policies = {("hmae", None): EndpointPolicy(serve_sec=600)}
+    (row,) = _ensure_with(
+        [_vision_step("a", endpoint={"serve": "1h"}), _vision_step("b")], policies=policies
+    )
+
+    assert (provisions[0]["request"].serve_sec, row["steps"]) == (600, ["a", "b"])
+
+
+def test_override_serve_replaces_policy(roster, catalog, provisions, site):
+    (row,) = _ensure_with([_vision_step(endpoint={"serve": "2h"})], overrides={"serve_sec": 1800})
+
+    assert (provisions[0]["request"].serve_sec, row["serve_sec"]) == (1800, 1800)
+
+
+def test_override_keep_window_forces_window(roster, catalog, provisions, site):
+    (row,) = _ensure_with([_vision_step(endpoint={"keep": "run"})], overrides={"keep": "window"})
+
+    assert row["keep"] == "window"
+
+
+@pytest.mark.parametrize(
+    ("scheduler", "window"),
+    [
+        ({}, 4 * 3600),  # the fallback: never "no expiry"
+        ({"serve_default_sec": 1800}, 1800),
+        ({"serve_default_sec": 1800, "run_endpoint_default_sec": 5400}, 5400),
+    ],
+)
+def test_no_policy_row_is_finite(roster, catalog, provisions, site, scheduler, window):
+    """Before, a step without a window got ttl_sec=0: on a site that caps
+    nothing the endpoint lived until its Slurm walltime."""
+    site(**scheduler)
+
+    (row,) = _ensure([_vision_step()])
+
+    assert (provisions[0]["request"].serve_sec, row["serve_sec"]) == (window, window)
+
+
+def test_policy_above_the_site_ceiling_is_clamped_with_a_note(roster, catalog, provisions, site):
+    site(serve_max_sec=3600, serve_default_sec=1800)
+
+    (row,) = _ensure([_vision_step(endpoint={"serve": "6h"})])
+
+    assert (row["serve_sec"], row["serve_note"]) == (3600, "serve clamped to 3600s (site ceiling)")
+
+
+def _answering(monkeypatch, registry, *, owner: str = "alice", reused: bool = False) -> list:
+    """A provision handler whose row is *owner*'s and whose 202 may be the
+    dedupe answer for a row that was already in flight."""
+    from umrs.api import endpoints as api
+
+    calls: list[Any] = []
+
+    async def fake(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        job = "in-flight" if reused else f"job-{len(calls)}"
+        if registry.get_by_job_id(job) is None:
+            registry.register(
+                project_id="project-special",
+                model="hmae",
+                job_id=job,
+                host="n",
+                port=1,
+                metadata={"owner_id": owner},
+            )
+        body = {"status": "provisioning", "job_id": job, "retry_after": 30}
+        return JSONResponse(content={**body, "reused": True} if reused else body, status_code=202)
+
+    monkeypatch.setattr(api, "provision_endpoint", fake)
+    return calls
+
+
+def test_dedupe_returned_row_not_tagged(roster, catalog, registry, site, monkeypatch):
+    """The handler's dedupe answers 202 + the job id of a row already in
+    flight (one this ensure's router did not see): the run did not start
+    it, so it does not claim it."""
+    _answering(monkeypatch, registry, reused=True)
+
+    (row,) = _ensure([_vision_step()])
+
+    assert row["outcome"] == "reused"
+    assert ensure.STARTED_BY_RUN_KEY not in registry.get_by_job_id("in-flight").metadata
+
+
+def test_foreign_owner_row_not_tagged(roster, catalog, registry, site, monkeypatch):
+    _answering(monkeypatch, registry, owner="bob")
+
+    (row,) = _ensure([_vision_step()])
+
+    assert row["outcome"] == "provisioned"
+    assert ensure.STARTED_BY_RUN_KEY not in registry.get_by_job_id("job-1").metadata
+
+
+def test_a_row_created_before_the_call_is_not_tagged(roster, catalog, registry, site, monkeypatch):
+    _answering(monkeypatch, registry)
+    registry.register(
+        project_id="other",
+        model="x",
+        job_id="job-1",
+        host="n",
+        port=1,
+        metadata={"owner_id": "alice"},
+    )  # the id the handler answers, registered before the ensure began
+
+    _ensure([_vision_step()])
+
+    assert ensure.STARTED_BY_RUN_KEY not in registry.get_by_job_id("job-1").metadata
+
+
+def test_unknown_variant_refused_not_provisioned(roster, roster_file, catalog, provisions, site):
+    roster_file({"model": "hmae", "name": "128k"})
+
+    (row,) = _ensure([_vision_step(endpoint={"variant": "64k"})])
+
+    assert (provisions, row["outcome"], row["steps"]) == ([], "refused", ["seg"])
+    assert "unknown variant '64k'" in row["error"]
+
+
+def test_a_variant_is_only_a_label_without_a_roster(roster, catalog, provisions, site):
+    (row,) = _ensure([_vision_step(endpoint={"variant": "64k"})])
+
+    assert (row["outcome"], provisions[0]["request"].variant) == ("provisioned", "64k")
+
+
+def test_a_variant_served_under_an_alias_is_known(roster, roster_file, catalog, provisions, site):
+    """The roster's ``aliases`` serve the same variants under another name."""
+    roster_file({"model": "hmae-recipe", "name": "128k", "aliases": ["hmae"]})
+
+    (row,) = _ensure([_vision_step(endpoint={"variant": "128k"})])
+
+    assert (row["outcome"], provisions[0]["request"].variant) == ("provisioned", "128k")
+
+
+def test_has_usable_endpoint_variant_aware(catalog, registry):
+    """A live row of another variant does not count for a step that asks
+    for one; before, any row of the model did."""
+    _ready(registry, "v1", project="project-special", model="hmae")
+    registry.get_by_job_id("v1").variant = "128k"
+    router = _router()
+
+    assert router.has_usable_endpoint(["hmae"], "project-special") is True
+    assert router.has_usable_endpoint(["hmae"], "project-special", variant="128k") is True
+    assert router.has_usable_endpoint(["hmae"], "project-special", variant="64k") is False
+
+
+def test_row_with_90s_left_does_not_suppress_2h_ensure(
+    roster, catalog, provisions, registry, site, monkeypatch
+):
+    from datetime import timedelta
+
+    monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    registry.register(
+        project_id="project-special",
+        model="hmae",
+        job_id="short",
+        host="n",
+        port=1,
+        metadata={"hard_deadline": True, "serve_sec": 1800, "serve_ceiling_sec": 1800},
+    )
+    row = registry.mark_ready("short")
+    row.expires_at = datetime.utcnow() + timedelta(seconds=90)
+
+    (result,) = _ensure([_vision_step(endpoint={"serve": "2h"})])
+
+    assert (result["outcome"], provisions[0]["request"].serve_sec) == ("provisioned", 7200)
+    # Routing still uses the short row while it serves (planning only).
+    decision = _router().resolve(StepSpec.from_dict(_vision_step()), project_id="project-special")
+    assert decision.endpoint_id == "short"
+
+
+def _hard_row(registry, job: str, *, serve_sec: int, left_sec: int | None) -> None:
+    """A hard-deadline row of hmae; READY with *left_sec* of its window
+    left, or still PROVISIONING (clock not started) when *left_sec* is None."""
+    from datetime import timedelta
+
+    registry.register(
+        project_id="project-special",
+        model="hmae",
+        job_id=job,
+        host="n",
+        port=1,
+        ttl_sec=0,  # as a provision registers it: no expiry until its first READY
+        metadata={"hard_deadline": True, "serve_sec": serve_sec, "serve_ceiling_sec": serve_sec},
+    )
+    if left_sec is not None:
+        row = registry.mark_ready(job)
+        row.expires_at = datetime.utcnow() + timedelta(seconds=left_sec)
+
+
+def test_starting_short_window_row_does_not_suppress_longer_ensure(
+    roster, catalog, provisions, registry, site, monkeypatch
+):
+    """Before, a row whose clock had not started (no ``expires_at``) always
+    counted as long enough: ``up --for 10m`` still PROVISIONING swallowed a
+    step's ``serve: 2h``."""
+    monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    _hard_row(registry, "short", serve_sec=600, left_sec=None)
+
+    (result,) = _ensure([_vision_step(endpoint={"serve": "2h"})])
+
+    assert (result["outcome"], provisions[0]["request"].serve_sec) == ("provisioned", 7200)
+
+
+def test_starting_row_with_the_whole_window_suppresses_ensure(
+    roster, catalog, provisions, registry, site, monkeypatch
+):
+    monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    _hard_row(registry, "long", serve_sec=7200, left_sec=None)
+
+    assert _ensure([_vision_step(endpoint={"serve": "2h"})]) == [] and provisions == []
+
+
+def test_serve_above_ceiling_reuses_a_row_at_the_ceiling(
+    roster, catalog, provisions, registry, site, monkeypatch
+):
+    """Before, the floor was the unclamped ``serve`` (1d): no row on an 8h
+    site could ever have it left, so every trigger started another one."""
+    monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    site(run_endpoint_max_sec=8 * 3600)
+    _hard_row(registry, "fresh", serve_sec=8 * 3600, left_sec=8 * 3600 - 5)
+
+    assert _ensure([_vision_step(endpoint={"serve": "1d"})]) == [] and provisions == []
+
+
+def test_a_barely_used_row_suppresses_ensure(
+    roster, catalog, provisions, registry, site, monkeypatch
+):
+    """Before, a row that had served one minute of a 2h window counted as
+    too short, and a second endpoint started."""
+    monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    _hard_row(registry, "used", serve_sec=7200, left_sec=7200 - 5 * 60)
+
+    assert _ensure([_vision_step(endpoint={"serve": "2h"})]) == [] and provisions == []
+
+
+def _run_started_row(registry, job: str, *, owner: str, model: str = "other") -> None:
+    registry.register(
+        project_id="project-special",
+        model=model,
+        job_id=job,
+        host="n",
+        port=1,
+        metadata={"owner_id": owner, ensure.STARTED_BY_RUN_KEY: "wf-earlier"},
+    )
+
+
+def test_per_user_cap_refuses_by_name(roster, catalog, provisions, registry, site):
+    """Before, ``run_endpoint_max_per_user`` was read by nothing: any number
+    of run-started endpoints started per user."""
+    site(run_endpoint_max_per_user=1)
+    _run_started_row(registry, "held", owner="alice")
+
+    (row,) = _ensure([_vision_step(endpoint={"serve": "1h"})])
+
+    assert (provisions, row["outcome"]) == ([], "refused")
+    assert "per-user cap of 1" in row["error"]
+
+
+def test_per_user_cap_counts_only_the_users_live_run_rows(
+    roster, catalog, provisions, registry, site
+):
+    site(run_endpoint_max_per_user=1)
+    _run_started_row(registry, "bobs", owner="bob")
+    _run_started_row(registry, "gone", owner="alice")
+    registry.get_by_job_id("gone").status = EndpointStatus.TERMINATED
+    registry.register(  # alice's own `endpoint up`: not run-started
+        project_id="project-special",
+        model="other",
+        job_id="manual",
+        host="n",
+        port=1,
+        metadata={"owner_id": "alice"},
+    )
+
+    (row,) = _ensure([_vision_step(endpoint={"serve": "1h"})])
+
+    assert row["outcome"] == "provisioned"
+
+
+def test_no_per_user_cap_by_default(roster, catalog, provisions, registry, site):
+    for i in range(3):
+        _run_started_row(registry, f"held-{i}", owner="alice")
+
+    (row,) = _ensure([_vision_step(endpoint={"serve": "1h"})])
+
+    assert row["outcome"] == "provisioned"
+
+
+def test_router_routes_a_variant_step_to_its_variant_row(catalog, registry, monkeypatch):
+    monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    _ready(registry, "plain", project="project-special", model="hmae")
+    _ready(registry, "long", project="project-special", model="hmae")
+    registry.get_by_job_id("long").variant = "128k"
+
+    step = StepSpec.from_dict(_vision_step(endpoint={"variant": "128k"}))
+    decision = _router().resolve(step, project_id="project-special")
+
+    assert decision.endpoint_id == "long"
+
+
+def test_router_without_a_variant_is_unchanged(catalog, registry, monkeypatch):
+    monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    _ready(registry, "long", project="project-special", model="hmae")
+    registry.get_by_job_id("long").variant = "128k"
+
+    decision = _router().resolve(StepSpec.from_dict(_vision_step()), project_id="project-special")
+
+    assert decision.endpoint_id == "long"
+
+
+def test_a_variant_step_does_not_wait_for_another_variant(catalog, registry, monkeypatch):
+    monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    registry.register(
+        project_id="project-special",
+        model="hmae",
+        job_id="p-other",
+        host="n",
+        port=1,
+        variant="64k",
+    )
+    step = StepSpec.from_dict(_vision_step(endpoint={"variant": "128k"}))
+
+    with pytest.raises(sr.StepRoutingError, match="no matching active endpoint"):
+        _router().resolve(step, project_id="project-special")
+
+
+def test_a_malformed_block_still_starts_the_default_endpoint(roster, catalog, provisions, site):
+    """An older registration may carry a block the upload now refuses: the
+    ensure logs it and starts the step's endpoint with the defaults."""
+    (row,) = _ensure([_vision_step(endpoint={"serve": "soon"})])
+
+    assert (row["outcome"], row["serve_sec"]) == ("provisioned", 4 * 3600)
+
+
+# ── gated runs, agent overrides, refusal surfacing ─────────────────────────
+
+
+def test_gated_intent_run_starts_no_endpoint():
+    """ADR-112 B2: a run under the person's own account (a signed intent or
+    a grant) starts no endpoint; before, the prelaunch ignored the intent."""
+    from umrs.server.workflow_registry_handler import _endpoint_prelaunch
+
+    hook = _endpoint_prelaunch(
+        {"steps": [_vision_step()]},
+        _router(),
+        "alice",
+        "project-special",
+        params={},
+        intent={"id": "i1", "b64": "x", "signature": "y"},
+    )
+    assert hook is None
+
+
+def test_prelaunch_applies_the_trigger_overrides(roster, catalog, provisions, site):
+    from umrs.server.workflow_registry_handler import _endpoint_prelaunch
+
+    record = types.SimpleNamespace(execution_id=RUN, results={})
+    params = {"endpoint_overrides": {"serve_sec": 900, "keep": "window"}}
+    _endpoint_prelaunch({"steps": [_vision_step()]}, _router(), "alice", "project-special", params)(
+        record
+    )
+
+    (row,) = record.results["_endpoint_ensure"]
+    assert (provisions[0]["request"].serve_sec, row["keep"]) == (900, "window")
+
+
+def test_agent_origin_overrides_refused(site):
+    from umrs.server.run_endpoint_listing import EndpointPlanRefused, trigger_endpoint_plan
+
+    params = {"endpoint_overrides": {"serve_sec": 1800}}
+    with pytest.raises(EndpointPlanRefused) as refused:
+        trigger_endpoint_plan({"steps": [_vision_step()]}, params, {"_origin_session_id": "ses_1"})
+    assert refused.value.code == "workflows.endpoint_overrides_need_provision"
+    # The same trigger by the person (no session) is accepted.
+    echo = trigger_endpoint_plan({"steps": [_vision_step()]}, params, {})
+    assert echo["endpoint_overrides_applied"] is True
+
+
+def test_routing_error_names_refused_endpoint(probe, tmp_path):
+    """Routing runs first; a step that then fails names the refused start
+    of its endpoint (before: only "no matching active endpoint")."""
+    refused = {
+        "steps": ["seg"],
+        "model": "hmae",
+        "variant": "128k",
+        "outcome": "refused",
+        "error": "unknown variant '128k' of hmae on this site",
+    }
+
+    def prelaunch(record: Any) -> None:
+        record.results["_endpoint_ensure"] = [refused]
+
+    never = sr.StepRouter(find_models=lambda *_a: [VISION], find_endpoint=lambda *_a: None)
+    record = _run(never, tmp_path, prelaunch=prelaunch)
+
+    assert record.status == "failed"
+    assert "no matching active endpoint" in str(record.error)
+    assert "endpoint for hmae[128k] was refused: unknown variant" in str(record.error)
+
+
+def test_model_only_step_runs_via_fallback_when_ensure_refused(probe, tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://fallback")
+    record = get_execution_registry().create(workflow_name="w", user_id="alice")
+    step = {"name": "seg", "entrypoint": "_ensure_probe:_Seg", "model": "gpt-x"}
+
+    def prelaunch(rec: Any) -> None:
+        rec.results["_endpoint_ensure"] = [
+            {"steps": ["seg"], "model": "gpt-x", "outcome": "refused", "error": "quota"}
+        ]
+
+    run_workflow_record(
+        record,
+        source_path=str(tmp_path),
+        workflow_json={"name": "w", "steps": [step]},
+        router=sr.StepRouter(find_models=lambda *_a: [], find_endpoint=lambda *_a: None),
+        prelaunch=prelaunch,
+    )
+
+    assert record.status == "succeeded", record.error
+    assert record.results["_routing"]["seg"]["api_base"] == "http://fallback"

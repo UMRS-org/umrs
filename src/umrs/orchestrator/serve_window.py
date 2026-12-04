@@ -1,7 +1,7 @@
 """Bounded serving windows (ADR-122 amendment, 2026-12-04).
 
-A site that bills per GPU hour (RIKYU, the ai4s front) caps how long a
-non-admin's endpoint serves. Four flat ``scheduler`` keys turn it on; all
+A site that bills per GPU hour caps how long a non-admin's endpoint
+serves. Four flat ``scheduler`` keys turn it on; all
 default to 0 = off, so other sites are unchanged:
 
 * ``serve_default_sec``: the window when the request names none;
@@ -22,11 +22,19 @@ without ``serve_max_sec``, and for an admin on a capped site, it becomes a
 hard-deadline row whose ceiling is the site's Slurm ``time_limit`` (30 days
 when the site sets none). A request that names no window keeps the site's
 behaviour: capped sites give the default window, other sites the old TTL.
+
+Run-started endpoints (per-step endpoint policy, 2026-12-05) always get a
+finite window (:func:`run_endpoint_serve`): the step's ``serve`` or the
+trigger's ``--serve-for``, else ``run_endpoint_default_sec``, else
+``serve_default_sec``, else :data:`RUN_ENDPOINT_FALLBACK_SEC`, clamped to
+:func:`run_endpoint_ceiling_sec`. Their Slurm walltime is the window plus
+``run_endpoint_extend_headroom_sec`` (:func:`cap_run_window`), never the
+site ceiling, so an extend cannot pass the job's walltime.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -151,6 +159,61 @@ def _chosen_window(sched: Any, serve_sec: int | None) -> ServeWindow | None:
     return ServeWindow(serve_sec=int(serve_sec), ceiling_sec=ceiling, load_margin_sec=0)
 
 
+# ── run-started endpoints (per-step endpoint policy) ──────────────────────
+
+#: The window of a run-started endpoint when neither the step, the trigger
+#: nor the site names one: never "no expiry" (an ensure used to ask for
+#: ``ttl_sec=0``, which lived until the job's walltime).
+RUN_ENDPOINT_FALLBACK_SEC = 4 * 3600
+
+#: ``scheduler.run_endpoint_extend_headroom_sec`` when the site sets none.
+RUN_ENDPOINT_HEADROOM_DEFAULT_SEC = 3600
+
+
+def run_endpoint_ceiling_sec(sched: Any) -> int:
+    """The longest window a run-started endpoint gets here: the site's
+    serving ceiling (else its Slurm ``time_limit``, else 30 days), lowered
+    to ``scheduler.run_endpoint_max_sec`` when the site sets one."""
+    ceiling = serve_ceiling_sec(sched) or _site_time_limit_sec(sched)
+    run_max = _sec(sched, "run_endpoint_max_sec")
+    return min(ceiling, run_max) if run_max else ceiling
+
+
+def run_endpoint_default_sec(sched: Any) -> int:
+    """The window a run-started endpoint gets when nothing names one."""
+    return (
+        _sec(sched, "run_endpoint_default_sec")
+        or _sec(sched, "serve_default_sec")
+        or RUN_ENDPOINT_FALLBACK_SEC
+    )
+
+
+def run_endpoint_serve(serve_sec: int | None, sched: Any) -> tuple[int, str]:
+    """``(window, note)`` of a run-started endpoint: *serve_sec* (the step's
+    ``serve`` or the trigger's override), else the site default, clamped to
+    :func:`run_endpoint_ceiling_sec` with a note (authors cannot know a
+    site's ceiling; an explicit ``--serve-for`` above it is refused at
+    trigger instead)."""
+    wanted = int(serve_sec) if serve_sec else run_endpoint_default_sec(sched)
+    ceiling = run_endpoint_ceiling_sec(sched)
+    if wanted <= ceiling:
+        return wanted, ""
+    return ceiling, f"serve clamped to {ceiling}s (site ceiling)"
+
+
+def cap_run_window(window: ServeWindow | None, sched: Any) -> ServeWindow | None:
+    """A run-started endpoint's window with its ceiling (so its Slurm
+    walltime and its extend limit) at ``serve + headroom``, never above the
+    site's own ceiling."""
+    if window is None:
+        return None
+    name = "run_endpoint_extend_headroom_sec"
+    room = (
+        _sec(sched, name) if hasattr(sched, name) else RUN_ENDPOINT_HEADROOM_DEFAULT_SEC
+    )
+    return replace(window, ceiling_sec=min(window.ceiling_sec, window.serve_sec + room))
+
+
 def _hms(total_sec: int) -> str:
     hours, rest = divmod(int(total_sec), 3600)
     return f"{hours:02d}:{rest // 60:02d}:{rest % 60:02d}"
@@ -219,18 +282,25 @@ def ceiling_at(endpoint: Any) -> datetime | None:
 
 
 def window_fields(endpoint: Any, now: datetime | None = None) -> dict[str, Any]:
-    """``hard_deadline``, ``serve_remaining_sec``, ``serve_ceiling_at`` of a row."""
+    """``hard_deadline``, ``serve_sec``, ``serve_remaining_sec``,
+    ``serve_ceiling_at`` of a row.
+
+    ``serve_sec`` is a hard-deadline row's whole window: until its clock
+    starts (first READY) ``serve_remaining_sec`` is None, and the window is
+    what it will have left."""
     hard = is_hard_deadline(endpoint)
+    metadata = endpoint.metadata or {}
     expires_at = getattr(endpoint, "expires_at", None)
     remaining = None
     if hard and expires_at is not None:
         delta = expires_at - (now or _utc_now())
         remaining = max(0, int(delta.total_seconds()))
-    ceiling = (endpoint.metadata or {}).get(SERVE_CEILING_AT_KEY) if hard else None
+    serve_sec = metadata.get(SERVE_SEC_KEY) if hard else None
     return {
         "hard_deadline": hard,
+        "serve_sec": int(serve_sec) if serve_sec else None,
         "serve_remaining_sec": remaining,
-        "serve_ceiling_at": ceiling,
+        "serve_ceiling_at": metadata.get(SERVE_CEILING_AT_KEY) if hard else None,
     }
 
 

@@ -236,6 +236,26 @@
           "minimum": 0,
           "description": "ADR-122 amendment: a shorter requested window is raised to this."
         },
+        "run_endpoint_default_sec": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Per-step endpoint policy: the serving window of an endpoint a workflow run starts when neither the step's endpoint.serve nor the trigger's --serve-for names one. 0 = serve_default_sec, else 4 h."
+        },
+        "run_endpoint_max_sec": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Per-step endpoint policy: the ceiling of a run-started endpoint's window; an author's serve above it is clamped, a --serve-for above it is refused (422). 0 = the site's serving ceiling, else its time_limit."
+        },
+        "run_endpoint_extend_headroom_sec": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Per-step endpoint policy: Slurm walltime (and extend room) a run-started endpoint gets beyond its window, never above the site's ceiling. Default 3600."
+        },
+        "run_endpoint_max_per_user": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Per-step endpoint policy: live run-started endpoints one user may hold (by physical job); at the cap a run's ensure refuses further starts by name. 0 = no cap (default)."
+        },
         "gpus": { "type": "integer", "minimum": 0 },
         "cpus": { "type": "integer", "minimum": 0 },
         "memory": { "type": "string" },

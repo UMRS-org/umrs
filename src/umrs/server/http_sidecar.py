@@ -1203,11 +1203,15 @@ def _create_app():
         _tag_metrics_source()
         from umrs.orchestrator.janitor import start_janitor, stop_janitor
         from umrs.scheduler.service import start_scheduler, stop_scheduler
+        from umrs.server.main_loop import set_main_loop
 
         await _wire_a2l_recorder(application)
         _upgrade_loop_store()
         _announce_ingest_allowlist()
 
+        # Run threads submit provisions here, so the finalize tasks they
+        # start outlive the call (umrs.server.main_loop).
+        set_main_loop(asyncio.get_running_loop())
         start_janitor()
         logger.info("Janitor started via lifespan hook")
         from umrs.server.endpoint_relay import start_endpoint_relay, stop_endpoint_relay
@@ -1236,6 +1240,7 @@ def _create_app():
             _stop_durable_runtime(durable_runtime)
             stop_endpoint_relay()
             stop_janitor()
+            set_main_loop(None)
             logger.info("Scheduler service + janitor stopped via lifespan hook")
             await _close_a2l_recorder(application)
 

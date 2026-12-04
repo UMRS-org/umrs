@@ -447,12 +447,6 @@
       "fingerprint": "2dca91baff8bbd544e6928f6f9778c8bd82a007d8fc16a308b1b03f1e25fc848"
     },
     {
-      "file": "src/umrs/client/control_commands.py",
-      "function": "parse_duration_seconds",
-      "complexity": 10,
-      "fingerprint": "bea36d1f70f1cc6791fd91842e3b41d3d5022c10963ebcec9aa43be7687923a6"
-    },
-    {
       "file": "src/umrs/client/discovery.py",
       "function": "EnvironmentDiscoverer._discover_bucket_aliases",
       "complexity": 11,
