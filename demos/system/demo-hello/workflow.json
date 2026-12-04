@@ -1,0 +1,32 @@
+{
+  "name": "demo-hello",
+  "version": "1.0.0",
+  "description": "System demo: the simplest workflow. One step, no inputs. It writes hello.json (a message, the run id, the run's buckets, the node and a UTC timestamp) to the run's output bucket.",
+  "source": {
+    "type": "uploaded",
+    "path": "."
+  },
+  "execution_mode": "slurm",
+  "parameter_schema": {
+    "type": "object",
+    "properties": {
+      "bucket": {
+        "type": "string",
+        "description": "A bucket you own (r4 bucket list); hello.json lands in its -output pair."
+      },
+      "message": {
+        "type": "string",
+        "description": "Text to put in hello.json (default: a built-in greeting)."
+      }
+    }
+  },
+  "steps": [
+    {
+      "name": "hello",
+      "entrypoint": "steps:Hello",
+      "depends_on": [],
+      "timeout_seconds": 600,
+      "config": {}
+    }
+  ]
+}

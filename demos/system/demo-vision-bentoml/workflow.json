@@ -1,0 +1,51 @@
+{
+  "name": "demo-vision-bentoml",
+  "version": "1.0.0",
+  "description": "System demo: a step calls the site's BentoML vision service (svc-vision2, SAM3 text-prompted segmentation). segment sends every image under images/ of the run bucket to the routed vision endpoint and records the objects found; summary writes summary.md and summary.json. Needs a live svc-vision2 endpoint on the site and at least one image under images/.",
+  "source": {
+    "type": "uploaded",
+    "path": "."
+  },
+  "execution_mode": "slurm",
+  "parameter_schema": {
+    "type": "object",
+    "properties": {
+      "bucket": {
+        "type": "string",
+        "description": "A bucket you own (r4 bucket list) with images under images/; results land in its -output pair."
+      },
+      "prompt": {
+        "type": "string",
+        "description": "What to segment, in words (default: object)."
+      }
+    },
+    "required": ["bucket"]
+  },
+  "steps": [
+    {
+      "name": "segment",
+      "entrypoint": "steps:Segment",
+      "depends_on": [],
+      "timeout_seconds": 1800,
+      "requires": ["vision"],
+      "model_type": "vision",
+      "model": "svc-vision2",
+      "config": {
+        "adapter": "sam3",
+        "threshold": 0.5,
+        "max_images": 8,
+        "task_timeout_seconds": 600
+      },
+      "stage_inputs": {
+        "prefixes": ["images/"]
+      }
+    },
+    {
+      "name": "summary",
+      "entrypoint": "steps:Summary",
+      "depends_on": ["segment"],
+      "timeout_seconds": 600,
+      "config": {}
+    }
+  ]
+}

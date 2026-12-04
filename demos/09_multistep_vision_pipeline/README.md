@@ -89,13 +89,15 @@ umrs data download user1-pipeline ./results --force-overwrite
 
 ## Customising
 
-### Use a different segmentation model
+### Change what is segmented
 
-Edit `workflow.json` → `steps[0].config`:
+Edit `workflow.json` → `steps[0].config` (2026-12-04: the `bentoml_url` key
+shown here before was never read by the step and is gone from workflow.json;
+a workflow on the current contract reaches the vision service through
+`ctx.endpoint_vision()`, see [demo-vision-bentoml](../system/demo-vision-bentoml/)):
 
 ```json
 {
-  "bentoml_url": "http://your-gpu-host:PORT/vision",
   "prompt": "defect",
   "threshold": 0.3
 }

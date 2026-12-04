@@ -365,7 +365,7 @@ class EmbedStep(Step):
 ```jsonc
 {
     "name": "my-pipeline",          // Unique workflow name
-    "version": "1.0",
+    "version": "1.0.0",
     "description": "...",
 
     // Where your Python scripts live

@@ -48,7 +48,7 @@ mkdir -p workflow results
 cat > workflow/workflow.json <<'JSONEOF'
 {
   "name": "custom-text-counter",
-  "version": "1.0",
+  "version": "1.0.0",
   "description": "Count words and characters in uploaded text files",
   "source": {
     "type": "uploaded",
@@ -140,7 +140,7 @@ The `workflow.json` defines a single-step pipeline:
 ```json
 {
   "name": "custom-text-counter",
-  "version": "1.0",
+  "version": "1.0.0",
   "description": "Count words and characters in uploaded text files",
   "source": { "type": "uploaded", "path": "." },
   "execution_mode": "in_process",

@@ -281,6 +281,18 @@ def _check_zip_size(zf) -> None:
             )
 
 
+def _refuse_secrets(zf) -> None:
+    """A bundle that carries a credential is refused before anything is
+    written (2026-12-04): a workflow is code other people may be given, and
+    the server keeps every version. The refusal names the file, the line
+    and the kind, never the value (``umrs.server.bundle_secret_scan``)."""
+    from umrs.server.bundle_secret_scan import first_secret, refusal_message
+
+    finding = first_secret(zf)
+    if finding is not None:
+        raise _UploadRefused(refusal_message(finding), "workflows.secret_in_bundle")
+
+
 def _package_check(raw: bytes) -> tuple[list[str], str]:
     """The upload contract (umrs_protocol.workflow_package, 2026-10-02): a
     description and an explicit flow graph (every step's ``depends_on``)
@@ -340,6 +352,7 @@ def _extract_checked(zf, dest_dir: str) -> tuple[list[str], str, str]:
     warnings, the workflow.json member and the bundle's version."""
 
     _check_zip_size(zf)
+    _refuse_secrets(zf)
     for member in zf.namelist():
         if not _within(dest_dir, os.path.realpath(os.path.join(dest_dir, member))):
             raise _UploadRefused(f"Zip contains unsafe path: {member}")

@@ -11,6 +11,14 @@ machine.
 > This file is the compact index for the public demo suite. For a full
 > operator/user walkthrough, see [USER_MANUAL.md](USER_MANUAL.md).
 
+> **2026-12-04.** The numbered demos below were written for the `umrs` CLI
+> and the in-process / ingest-pipeline lanes. Their workflow.json files now
+> carry a semantic version (an upload refuses any other), but they were not
+> moved to the connected-HPC step contract (`execution_mode: slurm`,
+> `stage_inputs`, `ctx.endpoint_http()` / `ctx.endpoint_vision()`). Four
+> workflows that follow that contract, with a test that runs their steps, are
+> in [system/](system/README.md).
+
 ## Documentation Map
 
 | Document | Purpose |

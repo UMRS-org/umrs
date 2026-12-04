@@ -1,6 +1,6 @@
 {
   "name": "custom-text-counter",
-  "version": "1.0",
+  "version": "1.0.0",
   "description": "Count words and characters in uploaded text files",
   "source": {
     "type": "uploaded",

@@ -1,6 +1,6 @@
 {
     "name": "image-invert-pipeline",
-    "version": "1.0",
+    "version": "1.0.0",
     "description": "Demo: invert images using a user-provided step (no UMRS code changes needed)",
     "source": {
         "type": "local_path",

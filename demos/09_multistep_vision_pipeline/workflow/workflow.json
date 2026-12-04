@@ -1,6 +1,6 @@
 {
   "name": "vision-pipeline-demo",
-  "version": "1.0",
+  "version": "1.0.0",
   "description": "Multi-step vision pipeline: SAM3 segmentation → region extraction → image statistics",
   "source": {
     "type": "uploaded",
@@ -13,7 +13,6 @@
       "entrypoint": "segment:SegmentStep",
       "depends_on": [],
       "config": {
-        "bentoml_url": "http://localhost:11434",
         "prompt": "object",
         "threshold": 0.5,
         "timeout": 600

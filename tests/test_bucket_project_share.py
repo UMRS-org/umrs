@@ -238,3 +238,25 @@ def test_project_share_against_postgres(monkeypatch):
         finally:
             pool.putconn(conn)
         pool.closeall()
+
+
+# ── the commons project is no audience (2026-12-04) ──────────────────────
+
+
+def test_a_stored_default_project_entry_admits_no_default_member(monkeypatch):
+    calls: list = []
+    _members(monkeypatch, {"default"}, calls)
+    conn = _SeqConn(rows=[None, (["project:default"],)])
+    assert not _store(conn).can_access("alice.default.data", "bob")
+    assert calls == []  # no project is named, so no membership read
+
+
+def test_list_shared_with_never_matches_the_default_project(monkeypatch):
+    _members(monkeypatch, {"default", "proj-a"})
+    conn = _SeqConn(all_rows=[])
+    _store(conn).list_shared_with("bob")
+    assert conn.record[0][1] == ("bob", "user:bob", "bob", ["project:proj-a"])
+
+
+def test_project_ids_drops_the_default_project():
+    assert ub._project_ids(["project:default", "project:a"]) == ["a"]

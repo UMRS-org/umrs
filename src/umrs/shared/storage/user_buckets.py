@@ -24,6 +24,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from umrs.shared.access_scopes import COMMONS_PROJECTS
+
 logger = logging.getLogger(__name__)
 
 #: One DNS-label-ish segment of a bucket name (S3 rules: lowercase letters,
@@ -141,13 +143,14 @@ _PROJECT_PREFIX = "project:"
 
 
 def _project_ids(access: Any) -> list[str]:
-    """The project ids named by ``project:<id>`` entries of a stored list."""
+    """The project ids named by ``project:<id>`` entries of a stored list;
+    a commons project (``project:default``) is no audience and is dropped."""
     if isinstance(access, str):
         access = json.loads(access)
     if not isinstance(access, list):
         return []
     found = (str(e)[len(_PROJECT_PREFIX) :] for e in access if str(e).startswith(_PROJECT_PREFIX))
-    return [pid for pid in found if pid]
+    return [pid for pid in found if pid and pid not in COMMONS_PROJECTS]
 
 
 def _member_projects(conn: Any, user_id: str) -> set[str]:
@@ -164,10 +167,12 @@ def _member_projects(conn: Any, user_id: str) -> set[str]:
 
 
 def _project_entries_for(conn: Any, user_id: str) -> list[str]:
-    """``project:<id>`` strings for the caller's live memberships; [] when
-    they cannot be read (a listing then shows no project-shared rows)."""
+    """``project:<id>`` strings for the caller's live memberships (never a
+    commons project); [] when they cannot be read (a listing then shows no
+    project-shared rows)."""
     try:
-        return sorted(_PROJECT_PREFIX + pid for pid in _member_projects(conn, user_id))
+        members = _member_projects(conn, user_id) - COMMONS_PROJECTS
+        return sorted(_PROJECT_PREFIX + pid for pid in members)
     except Exception:  # unreadable membership admits nothing
         logger.warning("project memberships unreadable for %s", user_id, exc_info=True)
         conn.rollback()
