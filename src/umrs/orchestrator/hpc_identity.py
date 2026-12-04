@@ -39,8 +39,8 @@ account but no link for a listed project takes the listed-project path;
 unlisted, they are ``allocation_not_linked``, and a person with no account
 is ``not_enrolled``. The result is a ``service_account`` identity, so it
 covers every user-work lane (staged steps, ``hpc_script``, cluster loops),
-not only gated ones. RIKYU (``ai4s-front``) lists ``demo-commons`` so the
-shared demos run for ``demo_user``.
+not only gated ones. A user_account site lists a shared demo project
+here so the shared demos run for the demo account (the site file names it).
 
 ``project_id`` must be the **verified** project; callers never pass the
 claimed one. ``None``, ``""`` and ``"default"`` (no verified project: the
