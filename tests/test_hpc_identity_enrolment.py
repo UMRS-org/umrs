@@ -113,7 +113,9 @@ def test_a_suspended_link_is_allocation_not_linked_never_the_platform_login(defa
     ],
 )
 def test_default_user_account_without_a_link_refuses_by_name(enrolment, reason):
-    assert _reason(_site(default="user_account"), enrolment, admin=True) == reason
+    # proj-z is not listed: the 2026-12-04 listed-project rule does not apply.
+    site = _site(default="user_account")
+    assert _reason(site, enrolment, project="proj-z", admin=True) == reason
 
 
 @pytest.mark.parametrize("enrolment", [None, Enrolment(), _with(ACTIVE_ACCOUNT)])
@@ -122,6 +124,89 @@ def test_default_service_account_without_a_link_keeps_the_wave_a_rules(enrolment
     ident = _resolve(site, enrolment)  # proj-a is listed
     assert (ident.mode, ident.login) == ("service_account", "op1")
     assert _reason(site, enrolment, project="proj-z") == "project_not_allowed"
+
+
+# ── listed projects on a user_account site (maintainer decision 2026-12-04) ──
+
+
+def _user_site(listed: list[str]) -> SiteConfig:
+    site = _site(default="user_account")
+    site.scheduler.hpc_access.modes_allowed = ["user_account"]
+    site.scheduler.hpc_access.service_account.allowed_projects = list(listed)
+    return site
+
+
+def _resolve_charged(site, enrolment, project, *, admin=False):
+    return resolve_hpc_identity(
+        site,
+        lane=Lane.USER_WORK,
+        user_id="demo_user",
+        project_id=project,
+        is_admin=admin,
+        slurm_account="site-acct",
+        enrolment=enrolment,
+    )
+
+
+@pytest.mark.parametrize("enrolment", [None, Enrolment(), _with(ACTIVE_ACCOUNT)])
+@pytest.mark.parametrize("admin", [False, True])
+def test_a_listed_project_runs_on_the_site_identity_without_a_link(enrolment, admin):
+    ident = _resolve_charged(_user_site(["demo-commons"]), enrolment, "demo-commons", admin=admin)
+    assert (ident.lane, ident.mode, ident.login, ident.slurm_account) == (
+        Lane.USER_WORK,
+        "service_account",
+        "op1",
+        "site-acct",
+    )
+    assert (ident.declared, ident.personal, ident.principal) == (True, True, "")
+
+
+@pytest.mark.parametrize(
+    ("enrolment", "reason"),
+    [
+        (None, "not_enrolled"),
+        (Enrolment(), "not_enrolled"),
+        (_with(ACTIVE_ACCOUNT), "allocation_not_linked"),
+    ],
+)
+@pytest.mark.parametrize("admin", [False, True])
+def test_an_unlisted_project_on_a_user_account_site_is_refused(enrolment, reason, admin):
+    # No blanket admin exception on a user_account site.
+    site = _user_site(["demo-commons"])
+    assert _reason(site, enrolment, project="proj-z", admin=admin) == reason
+
+
+def test_an_active_link_wins_over_a_listed_project():
+    link = {**ACTIVE_LINK, "project_id": "demo-commons"}
+    ident = _resolve_charged(
+        _user_site(["demo-commons"]), _with(ACTIVE_ACCOUNT, link), "demo-commons"
+    )
+    assert (ident.mode, ident.login, ident.slurm_account) == ("user_account", "alice_hpc", "grp-a")
+
+
+@pytest.mark.parametrize("status", ["pending", "suspended", "revoked"])
+def test_an_inactive_account_is_not_enrolled_even_for_a_listed_project(status):
+    enrolment = _with({**ACTIVE_ACCOUNT, "status": status})
+    site = _user_site(["demo-commons"])
+    assert _reason(site, enrolment, project="demo-commons", admin=True) == "not_enrolled"
+
+
+def test_a_suspended_link_in_a_listed_project_never_falls_back():
+    enrolment = _with(ACTIVE_ACCOUNT, ACTIVE_LINK, link_set={"status": "suspended"})
+    assert _reason(_user_site(["proj-a"]), enrolment, admin=True) == "allocation_not_linked"
+
+
+@pytest.mark.parametrize("project", [None, "", "default"])
+def test_the_default_bucket_needs_an_explicit_default_entry_on_a_user_account_site(project):
+    assert _reason(_user_site(["demo-commons"]), None, project=project) == "not_enrolled"
+    assert _reason(_user_site(["*"]), None, project=project) == "not_enrolled"
+    assert _resolve_charged(_user_site(["default"]), None, project).login == "op1"
+
+
+def test_an_empty_list_on_a_user_account_site_is_personal_only_even_with_consent():
+    site = _user_site([])
+    site.scheduler.hpc_access.service_account.consent_ref = "LETTER-1"
+    assert _reason(site, None, project="proj-a", admin=True) == "not_enrolled"
 
 
 def test_a_link_is_ignored_where_the_site_does_not_allow_user_accounts():

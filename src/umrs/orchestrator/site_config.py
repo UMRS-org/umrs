@@ -101,8 +101,12 @@ class ServiceAccountAccess:
 
     ``login`` is the site's platform login and must equal ``extra.ssh_user``.
     ``personal`` says that login belongs to a person. ``consent_ref`` names the
-    operator's written consent ("" = interim). While it is empty, user-work
+    operator's written consent ("" = interim). On a ``default_mode:
+    service_account`` site, while it is empty, user-work
     lanes run only for admins and ``allowed_projects`` ([] = admins only).
+    Under ``default_mode: user_account`` the list names the projects whose
+    user work a person without a link there may run under this login (no
+    admin exception; [] = personal accounts only; 2026-12-04).
     The reserved ``*`` entry admits every verified project; ``default`` still
     needs its own entry for runs without a verified project.
     """

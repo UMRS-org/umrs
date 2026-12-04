@@ -417,10 +417,10 @@ def test_bdrt_gets_only_the_gated_reaper_with_the_converge_env(monkeypatch):
         reset_site_config()
 
 
-def _verified_alice(tables: dict) -> None:
+def _verified_alice(tables: dict, venue: str = "bdrt-front") -> None:
     from umrs.hpc_accounts.store import InMemorySiteAccountStore
 
-    store = InMemorySiteAccountStore("bdrt-front", tables)
+    store = InMemorySiteAccountStore(venue, tables)
     store.issue_key("alice", "tk-000000000001", "SHA256:x")
     store.record_verified(
         "alice",
@@ -452,6 +452,58 @@ def bdrt_open(site_env, monkeypatch):
     monkeypatch.setattr(access, "user_is_admin", lambda user: user == "root")
     monkeypatch.setattr(access, "_store_factory", lambda v: InMemorySiteAccountStore(v, tables))
     return access
+
+
+@pytest.fixture
+def ai4s_open(site_env, monkeypatch):
+    """RIKYU (ai4s) as its server sees it: alice enrolled and linked to
+    demo-commons, demo_user with no RIKYU account, root admin."""
+    from umrs.hpc_accounts.store import InMemorySiteAccountStore
+    from umrs.shared import hpc_user_work_access as access
+
+    site_env("ai4s-front")
+    site = load_site_config(str(DEPLOY / "ai4s-front" / "site.yaml"))
+    tables: dict = {"accounts": {}, "links": {}}
+    _verified_alice(tables, "ai4s")
+    InMemorySiteAccountStore("ai4s", tables).upsert_link("alice", "demo-commons", "grp-a")
+    monkeypatch.setattr(access, "current_site", lambda: site)
+    monkeypatch.setattr(access, "user_is_admin", lambda user: user == "root")
+    monkeypatch.setattr(access, "_store_factory", lambda v: InMemorySiteAccountStore(v, tables))
+    return access
+
+
+@pytest.mark.parametrize("gated", [True, False])
+@pytest.mark.parametrize("user", ["demo_user", "root"])
+def test_ai4s_demo_commons_runs_every_user_work_lane_as_the_platform_login(ai4s_open, user, gated):
+    # 2026-12-04: the listed project covers all user work, not only staged
+    # steps: an ungated lane (hpc_script, cluster loop) runs as rku00126 too.
+    who = ai4s_open.resolve_user_work(
+        user_id=user, project_id="demo-commons", slurm_account="rkp00043", gated=gated
+    )
+    assert (who.mode, who.login, who.slurm_account) == (
+        "service_account",
+        "rku00126",
+        "rkp00043",
+    )
+
+
+@pytest.mark.parametrize("user", ["demo_user", "root"])
+def test_ai4s_unlisted_projects_stay_personal_only_on_every_lane(ai4s_open, user):
+    from umrs.orchestrator.hpc_identity import HpcAccessRefused
+
+    with pytest.raises(HpcAccessRefused) as refused:
+        ai4s_open.resolve_user_work(user_id=user, project_id="spring-8", gated=False)
+    assert refused.value.reason == "not_enrolled"
+
+
+def test_ai4s_a_linked_person_in_demo_commons_runs_as_themselves(ai4s_open):
+    from umrs.orchestrator.hpc_identity import HpcAccessRefused
+
+    who = ai4s_open.resolve_user_work(user_id="alice", project_id="demo-commons", gated=True)
+    assert (who.mode, who.login, who.slurm_account) == ("user_account", "alice_hpc", "grp-a")
+    with pytest.raises(HpcAccessRefused) as refused:
+        ai4s_open.resolve_user_work(user_id="alice", project_id="demo-commons", gated=False)
+    assert refused.value.reason == "lane_not_gated"
 
 
 def _uploaded(tmp_path: Path) -> tuple[dict, list, str]:
@@ -557,9 +609,10 @@ def test_octopus_paths_are_on_the_octopus_home():
 
 
 #: ADR-112 G-8 (2026-12-02): rccs, bdrt and octopus keep wildcard/default
-#: admission. AI4S switched to personal-only user work on 2026-12-04.
+#: admission. AI4S switched to personal-only user work on 2026-12-04, with
+#: the demos project listed (same day) so demo_user completes the demos.
 ALLOWED_PROJECTS = {front: ["*", "default"] for front in FRONTS}
-ALLOWED_PROJECTS["ai4s-front"] = []
+ALLOWED_PROJECTS["ai4s-front"] = ["demo-commons"]
 RETIRED_SCHEDULER_KEYS = (
     "slurm_delegation",
     "service_pubkey_path",
@@ -584,7 +637,8 @@ def test_every_front_declares_its_hpc_access(front):
     hpc = load_site_config(str(DEPLOY / front / "site.yaml")).scheduler.hpc_access
     assert hpc is not None and hpc.operator, front
     # Other fronts retain their service default; AI4S has required a personal
-    # account and allocation link for every user-work run since 2026-12-04.
+    # account and allocation link for every user-work run since 2026-12-04,
+    # except in the listed demo-commons project (same day).
     want = (USER_ACCOUNT_MODES[front], DEFAULT_MODES[front])
     assert (hpc.modes_allowed, hpc.default_mode) == want, front
     service = hpc.service_account

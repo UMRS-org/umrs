@@ -218,6 +218,28 @@ def test_ai4s_user_work_requires_a_personal_enrolment_and_link(project, admin) -
     assert _refusal(site, project, admin=admin).reason == "not_enrolled"
 
 
+@pytest.mark.parametrize("admin", [True, False])
+def test_ai4s_demo_commons_runs_on_the_rikyu_platform_login(admin) -> None:
+    # Maintainer decision 2026-12-04: demos complete on RIKYU for demo_user,
+    # who has no personal RIKYU account; RIKYU's login and account pay.
+    site = load_site_config(str(DEPLOY / "ai4s-front" / "site.yaml"))
+    assert site.scheduler.hpc_access.service_account.allowed_projects == ["demo-commons"]
+    ident = resolve_hpc_identity(
+        site,
+        lane=Lane.USER_WORK,
+        user_id="demo_user",
+        project_id="demo-commons",
+        is_admin=admin,
+        slurm_account=site.scheduler.account,
+    )
+    assert (ident.mode, ident.login, ident.slurm_account, ident.declared) == (
+        "service_account",
+        "rku00126",
+        "rkp00043",
+        True,
+    )
+
+
 # --- user work: undeclared and user_account ---------------------------------
 
 
@@ -238,7 +260,8 @@ def test_undeclared_site_serves_an_admin_on_the_platform_login_undeclared() -> N
 
 @pytest.mark.parametrize("admin", [True, False])
 def test_user_account_is_not_enrolled_until_wave_b_even_for_admins(admin) -> None:
-    exc = _refusal(_site(mode="user_account"), "proj-a", admin=admin)
+    # An unlisted project: a listed one runs on the site identity (2026-12-04).
+    exc = _refusal(_site(mode="user_account"), "proj-z", admin=admin)
     assert (exc.reason, exc.code) == ("not_enrolled", "hpcaccess.not_enrolled")
 
 
