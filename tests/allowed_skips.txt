@@ -10,7 +10,7 @@
 1 | the smoke subprocess needs r4-contracts installed
 
 # files of other checkouts (r4 parent deploy tree, benchmark data, fixtures)
-1 | site.yaml not found at
+# Sanitized in-tree site fixtures now replace the former external site.yaml skip.
 1 | benchmarks/retrieval not in this checkout
 1 | video_ai fixtures missing
 
