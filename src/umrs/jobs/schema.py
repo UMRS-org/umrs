@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import logging
 
+from umrs.shared.schema_ledger import schema_ddl_lock
+
 logger = logging.getLogger(__name__)
 
 
@@ -250,7 +252,34 @@ def ensure_schema(conn) -> bool:
 
     Creates tables and indexes if they don't exist.
     Returns True if schema was created/updated.
+
+    2026-12-04: a current database returns after a read-only ledger check
+    (no ``CREATE TABLE IF NOT EXISTS schema_versions``); the DDL path holds
+    the shared schema DDL lock, so a booting server and the migration runner
+    no longer race the first CREATE on a fresh database (UniqueViolation on
+    pg_type).
     """
+    current_version = _stored_jobs_version(conn)
+    if current_version >= SCHEMA_VERSION:
+        logger.debug(f"Job schema already at version {current_version}")
+        return False
+    with schema_ddl_lock(conn):
+        return _ensure_schema_locked(conn)
+
+
+def _stored_jobs_version(conn) -> int:
+    """The jobs ledger version, 0 when the ledger or its row is missing."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('schema_versions')")
+        if cur.fetchone()[0] is None:
+            return 0
+        cur.execute("SELECT version FROM schema_versions WHERE component = 'jobs'")
+        row = cur.fetchone()
+    return row[0] if row else 0
+
+
+def _ensure_schema_locked(conn) -> bool:
+    """Create or update the job schema (slow path, under the DDL lock)."""
     try:
         with conn.cursor() as cur:
             # Check if we need to migrate

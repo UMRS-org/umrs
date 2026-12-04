@@ -1,15 +1,55 @@
 # Docker Compose for UMRS project
-version: '3.8'
 
 services:
+  # One-shot schema migration (2026-12-04): the server never applies the
+  # numbered migrations itself, so a stand-alone stack used to boot on a
+  # database without them. Same image and DB settings as umrs-server; the
+  # server starts only after this exits 0. Re-running it on an up-to-date
+  # database applies nothing ("Applied 0 migration(s)"). It opens the server's
+  # own pool from the same DB_* settings (which creates umrs_db when it is
+  # missing, exactly as the server's boot does), so the target database is
+  # never spelled out twice, and runs umrs.migrations.apply_migrations on it:
+  # the runner behind `python -m umrs.migrations` and `umrs-server admin
+  # migrate` (the image carries no `umrs-server` script).
+  migrate:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: umrs-server-local
+    depends_on:
+      postgres:
+        condition: service_healthy
+    working_dir: /app/src
+    environment:
+      - PYTHONUNBUFFERED=1
+      - DB_HOST=postgres
+      - DB_SUPERUSER_PASSWORD=postgres
+    restart: "no"
+    command:
+      - python
+      - -c
+      - >-
+        import logging;
+        logging.basicConfig(level=logging.INFO);
+        from umrs.shared.pg import build_durable_job_db_pool_from_env;
+        from umrs.migrations import apply_migrations;
+        pool = build_durable_job_db_pool_from_env();
+        print(f"Applied {apply_migrations(pool)} migration(s)");
+        pool.closeall()
+
   umrs-server:
     build:
       context: ..
       dockerfile: docker/Dockerfile
+    image: umrs-server-local
     container_name: umrs-server
     depends_on:
-      - postgres
-      - seaweedfs
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_started
     ports:
       # Map UMRS HTTP API to 8001 on the host to avoid conflicts with
       # other stacks (e.g. RiVault/vLLM) that may also use 8000.
@@ -59,8 +99,15 @@ services:
       - POSTGRES_USER=postgres
       - POSTGRES_PASSWORD=postgres
       - POSTGRES_DB=images_and_texts_ejeannot
-
+    # `ports:` was missing before 2026-12-04, so "5432:5432" landed in
+    # `environment` as a stray variable and the port was never published.
+    ports:
       - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -h 127.0.0.1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./init_pgvector.sql:/docker-entrypoint-initdb.d/init_pgvector.sql:ro

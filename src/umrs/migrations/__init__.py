@@ -216,6 +216,46 @@ def _pending_up_to(applied: set, target_version: str | None) -> list[tuple[str, 
     return [(v, p) for v, p in pending if v <= target_version]
 
 
+# Store schemas that live as boot-time DDL (each module keeps its own
+# versioned ledger and forward-only steps) rather than as numbered files.
+# The runner ensures them before the files so a database built only by
+# ``python -m umrs.migrations`` / ``umrs-server admin migrate`` has every
+# table the server reads (2026-12-04: CI built its database with the CLI
+# alone, so model_catalog_entries did not exist and ADR-122's fail-closed
+# model lookup answered 403). Each ensure is idempotent: on a database
+# already at its version it reads the catalog and its ledger and returns, with
+# no DDL and no table lock (umrs.shared.schema_ledger); its DDL path holds a
+# shared advisory lock so a booting server and this runner take turns.
+# A store ledger *newer* than the code (a rollback) is logged and skipped,
+# as the server boot does, so the numbered files still run.
+# Lazily created plugin/task tables stay out: see
+# tests/test_migration_completeness.py (NOT_MIGRATED).
+BOOT_TIME_SCHEMAS: tuple[tuple[str, str], ...] = (
+    # Durable jobs: several file migrations FK it (0040, 0071).
+    ("umrs.jobs.schema", "ensure_schema"),
+    ("umrs.model_registry.schema", "ensure_schema"),
+    ("umrs.api.audit_store", "ensure_audit_schema"),
+    ("umrs.api.governance", "ensure_governance_schema"),
+)
+
+
+def ensure_boot_time_schemas(conn) -> None:
+    """Run every :data:`BOOT_TIME_SCHEMAS` ensure on ``conn``, committing each."""
+    import importlib
+
+    from umrs.shared.schema_ledger import SchemaNewerThanCodeError
+
+    for module_name, function_name in BOOT_TIME_SCHEMAS:
+        ensure = getattr(importlib.import_module(module_name), function_name)
+        try:
+            ensure(conn)
+        except SchemaNewerThanCodeError as exc:
+            conn.rollback()
+            logger.warning("Skipping %s.%s: %s", module_name, function_name, exc)
+            continue
+        conn.commit()
+
+
 def apply_migrations(
     db_pool,
     target_version: str | None = None,
@@ -237,13 +277,9 @@ def apply_migrations(
 
     try:
         with conn.cursor() as cursor:
-            # Durable-jobs schema is boot-time DDL (own versioned table set);
-            # several file migrations FK it (0040, 0071). A CLI-driven fresh
-            # bootstrap has no app boot yet, so ensure it first — idempotent.
-            from umrs.jobs.schema import ensure_schema as ensure_jobs_schema
-
-            ensure_jobs_schema(conn)
-            conn.commit()
+            # Boot-time store schemas first: a CLI-driven fresh bootstrap has
+            # no app boot yet, and file migrations FK the jobs tables.
+            ensure_boot_time_schemas(conn)
 
             # Ensure migrations table exists
             ensure_migrations_table(cursor)

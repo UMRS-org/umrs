@@ -13,6 +13,12 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from umrs.shared.schema_ledger import (
+    SchemaNewerThanCodeError,
+    current_ledger_version,
+    schema_ddl_lock,
+)
+
 logger = logging.getLogger(__name__)
 
 GOVERNANCE_SCHEMA_VERSION = 4
@@ -85,12 +91,50 @@ CREATE TABLE IF NOT EXISTS governance_schema_version (
 """
 
 
+GOVERNANCE_TABLES: tuple[str, ...] = (
+    "resource_ownership",
+    "resource_quotas",
+    "resource_shares",
+)
+
+
 def ensure_governance_schema(conn) -> None:
     """Create governance tables and indexes if they don't exist.
 
     Performs forward-only schema migration with version checking.
-    Raises RuntimeError if stored version is newer than code.
+    Raises :class:`SchemaNewerThanCodeError` (a RuntimeError) if the stored
+    version is newer than code.
+
+    2026-12-04: a database already at this version returns after a read-only
+    check, with no DDL (the old bootstrap's ``CREATE INDEX IF NOT EXISTS``
+    took a SHARE lock on resource_ownership on every call) and no ledger
+    rewrite; the DDL path holds :func:`schema_ddl_lock`.
     """
+    with conn.cursor() as cur:
+        stored = current_ledger_version(
+            cur, "governance_schema_version", GOVERNANCE_TABLES
+        )
+    if stored is not None and stored > GOVERNANCE_SCHEMA_VERSION:
+        conn.rollback()
+        raise SchemaNewerThanCodeError(_governance_downgrade_message(stored))
+    if stored == GOVERNANCE_SCHEMA_VERSION:
+        conn.commit()
+        logger.debug("Governance schema is current (version %d)", stored)
+        return
+    with schema_ddl_lock(conn):
+        _ensure_governance_schema_locked(conn)
+
+
+def _governance_downgrade_message(stored_version: int) -> str:
+    return (
+        f"Governance schema version {stored_version} is newer than code version "
+        f"{GOVERNANCE_SCHEMA_VERSION}. Cannot downgrade. "
+        "Deploy the newer code version or restore from backup."
+    )
+
+
+def _ensure_governance_schema_locked(conn) -> None:
+    """Bootstrap DDL, forward steps and the ledger upsert (slow path)."""
     cur = conn.cursor()
     try:
         # Bootstrap tables
@@ -108,10 +152,8 @@ def ensure_governance_schema(conn) -> None:
         stored_version = row[0] if row else 0
 
         if stored_version > GOVERNANCE_SCHEMA_VERSION:
-            raise RuntimeError(
-                f"Governance schema version {stored_version} is newer than code version "
-                f"{GOVERNANCE_SCHEMA_VERSION}. Cannot downgrade. "
-                "Deploy the newer code version or restore from backup."
+            raise SchemaNewerThanCodeError(
+                _governance_downgrade_message(stored_version)
             )
 
         if stored_version < GOVERNANCE_SCHEMA_VERSION:

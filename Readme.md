@@ -98,6 +98,28 @@ docker compose -f docker/docker-compose.yml up -d --build
 docker logs -f umrs-server
 ```
 
+The server never applies the numbered database migrations
+(`src/umrs/migrations/*.sql`) itself. The compose stack runs them in a
+one-shot `migrate` service before `umrs-server` starts (the server waits for
+it to exit 0). Any other stand-alone install applies them before the first
+start and after every upgrade, against the server's database:
+
+```bash
+umrs-server admin migrate --check --db-url postgresql://USER:PASS@HOST:5432/umrs_db  # exit 1 = pending
+umrs-server admin migrate --db-url postgresql://USER:PASS@HOST:5432/umrs_db
+# same runner without the installed script: python -m umrs.migrations --db-url ...
+```
+
+After an upgrade of the compose stack, `docker compose -f
+docker/docker-compose.yml up -d --build` re-runs `migrate` (it applies only
+what is new). At boot the server logs one ERROR naming the pending count, the
+first pending version and this command; `UMRS_REQUIRE_MIGRATED=1` makes it
+refuse to start instead (exit code 78). Set that flag only where migrations
+run before the server starts, as in this compose stack; never on a host that
+migrates after the restart (the umrs-front converge applies migrations inside
+the freshly started server container, so the flag would stop the server
+before the migration it waits for could run).
+
 See [docker/README.md](docker/README.md).
 
 ### Site deployments
