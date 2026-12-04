@@ -266,6 +266,39 @@ def test_plan_lists_the_endpoints(wf):
     assert sorted(tuple(row["steps"]) for row in endpoints) == [("describe",), ("seg",)]
 
 
+def test_step_meta_carries_policy():
+    """Slice 5a: the describe says what kind each step is (``step_type``)
+    next to its routing fields and its ``endpoint`` block; a plain step
+    keeps its old shape."""
+    from umrs.server.workflow_registry_handler import catalog_steps
+
+    steps = {
+        s["name"]: s
+        for s in catalog_steps(
+            {
+                "steps": [
+                    {"name": "plain", "entrypoint": "m:P"},
+                    {"name": "g", "gate": True},
+                    {"name": "mg", "manual_gate": True},
+                    {
+                        "name": "seg",
+                        "entrypoint": "m:S",
+                        "requires": ["vision"],
+                        "endpoint": {"start": "after_gate", "keep": "window"},
+                    },
+                ]
+            }
+        )
+    }
+    assert "step_type" not in steps["plain"]
+    assert {n: steps[n]["step_type"] for n in ("g", "mg", "seg")} == {
+        "g": "gate",
+        "mg": "manual_gate",
+        "seg": "model",
+    }
+    assert steps["seg"]["endpoint"] == {"start": "after_gate", "keep": "window"}
+
+
 def test_describe_steps_carry_the_serving_fields():
     """``workflow show`` draws a serving step: the model it routes to, its
     endpoint block, and the gate (either spelling). A plain step keeps its

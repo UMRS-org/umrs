@@ -73,6 +73,7 @@ from ..server.workflow_registry_handler import (
     unregister_workflow,
     workflow_access_entries,
 )
+from ..server.workflow_serving_view import job_only_serving, safe_serving
 from ..server.workflow_versions import (
     ERROR_HTTP_STATUS,
     WorkflowVersionError,
@@ -3060,8 +3061,14 @@ async def get_execution_status(
     )
     if record is not None:
         linked_job = _get_job_for_record(store, record) if job is None else job
-        return {"status": "ok", "execution": _execution_payload(record, linked_job)}
-    return {"status": "ok", "execution": _execution_payload_from_job(job)}
+        execution = _execution_payload(record, linked_job)
+        # Slice 5a: the run's serving status (the status routes only).
+        # Registry and release-store reads: off the event loop.
+        execution["serving"] = await asyncio.to_thread(safe_serving, record, linked_job)
+        return {"status": "ok", "execution": execution}
+    execution = _execution_payload_from_job(job)
+    execution["serving"] = job_only_serving()
+    return {"status": "ok", "execution": execution}
 
 
 @router.get(

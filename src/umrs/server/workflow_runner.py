@@ -89,6 +89,7 @@ from umrs.server.step_trust import (
     workflow_has_uploaded_code,
 )
 from umrs.server.workflow_execution_registry import ExecutionRecord
+from umrs.server.workflow_serving_view import WaitFacts, record_serving_plan
 
 logger = logging.getLogger(__name__)
 
@@ -750,14 +751,20 @@ def _resolve_step_decision(
         # not a routing failure.
         # ADR-123 slice 2: the run leases the row it is routed to; a row
         # being released is routed around (bounded).
+        # Slice 5: the wait's facts (status, gives-up time, outcome) go to
+        # the step's ``endpoint_wait`` entry for the run's serving status.
+        waits = WaitFacts(record, step_name)
         decision = resolve_leased(
-            lambda: resolve_waiting(
-                router,
-                step_spec_obj,
-                cancelled=cancelled,
-                project_id=project_id,
-                user_id=user_id,
-                affinity_hints=affinity_hints,
+            lambda: waits.track(
+                lambda: resolve_waiting(
+                    router,
+                    step_spec_obj,
+                    cancelled=cancelled,
+                    on_pending=waits.on_pending,
+                    project_id=project_id,
+                    user_id=user_id,
+                    affinity_hints=affinity_hints,
+                )
             ),
             record=record,
             project_id=project_id,
@@ -2306,6 +2313,7 @@ def _run_workflow_record(
     if prepared is None:
         return
     levels, s3_client, bucket, plan = prepared
+    record_serving_plan(record, levels, router)
     start_plan(plan, record)
 
     parent_results: dict[str, StepResult] = {}
@@ -2315,7 +2323,10 @@ def _run_workflow_record(
     # succeeds; consumed by dependents to bias routing toward the same
     # endpoint (best-effort tiebreaker, not a constraint).
     affinity_state: dict[str, str] = {}
-    record.results.setdefault("_routing", routing_log)
+    # Each dispatch routes every step afresh: a re-dispatched record (its
+    # results back from the store) must not keep the first dispatch's log
+    # while this one's routes go to a dict nobody stores.
+    record.results["_routing"] = routing_log
 
     total = sum(len(level) for level in levels)
     completed = 0

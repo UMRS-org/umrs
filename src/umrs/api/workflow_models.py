@@ -91,11 +91,86 @@ class WorkflowTriggerResponse(_OpenModel):
         description="sha256 of the signed intent of a run under your own HPC account (ADR-112)",
     )
     grant_id: str | None = Field(
-        default=None, description="The standing grant the run executes under (ADR-112 wave C)"
+        default=None,
+        description="The standing grant the run executes under (ADR-112 wave C)",
     )
     run_spec_id: str | None = Field(
-        default=None, description="sha256 of the run spec the server composed under the grant"
+        default=None,
+        description="sha256 of the run spec the server composed under the grant",
     )
+
+
+class ServingEndpoint(_OpenModel):
+    """One endpoint a run's steps use (slice 5a), as the run may see it.
+
+    ``hidden`` rows carry key, model, origin, visibility and steps only;
+    ``shared`` rows add status and remaining time; ``full`` rows add the
+    endpoint id and the run's keep / release facts."""
+
+    key: str = Field(..., description="Stable row key: e1, e2, ... (plan order)")
+    model: str | None = None
+    variant: str | None = None
+    origin: str | None = Field(
+        default=None,
+        description="started | reused | planned | refused | external | gone | unknown",
+    )
+    visibility: str | None = Field(default=None, description="full | shared | hidden")
+    status: str | None = Field(default=None, description="Registry status, lowercase")
+    job_id: str | None = Field(default=None, description="Endpoint id (full rows only)")
+    keep: str | None = Field(default=None, description="run | window | service")
+    keep_source: str | None = Field(
+        default=None,
+        description="policy | default | trigger | kept | service | other_run",
+    )
+    start: str | None = Field(
+        default=None, description="at_trigger | after_gate | before_step"
+    )
+    lead_sec: int | None = None
+    hard_deadline: bool | None = None
+    serve_remaining_sec: int | None = Field(
+        default=None, description="Hard-deadline rows once READY (server clock)"
+    )
+    serve_ceiling_at: str | None = None
+    expires_in_sec: int | None = Field(
+        default=None, description="Idle-TTL rows (server clock)"
+    )
+    release: str | None = Field(default=None, description="pending | releasing")
+    error: str | None = Field(default=None, description="Cleaned, at most 160 chars")
+    steps: list[str] | None = None
+
+
+class StepServing(_OpenModel):
+    """Where one serving step stands (slice 5a)."""
+
+    endpoint: str | None = Field(default=None, description="ServingEndpoint.key")
+    phase: str | None = Field(
+        default=None,
+        description=(
+            "planned | deferred | waiting | routed | routing_error | gave_up | not_run"
+        ),
+    )
+    wait: dict[str, Any] | None = Field(
+        default=None, description="{status, since, gives_up_in_sec} while waiting"
+    )
+    start: str | None = None
+    waits_for: list[str] | None = Field(
+        default=None, description="Upstream gates not passed yet (deferred)"
+    )
+    model: str | None = None
+    requires: list[str] | None = None
+
+
+class WorkflowServing(_OpenModel):
+    """``execution.serving`` v1: absent on older servers; ``unavailable``
+    when the run record is not in memory; else endpoints and steps."""
+
+    v: int = 1
+    unavailable: str | None = Field(
+        default=None, description="record_not_in_memory | error"
+    )
+    run_terminal: bool | None = None
+    endpoints: list[ServingEndpoint] | None = None
+    steps: dict[str, StepServing] | None = None
 
 
 class WorkflowExecution(_OpenModel):
@@ -120,6 +195,9 @@ class WorkflowExecution(_OpenModel):
     cancel_requested: bool | None = None
     identity_provenance: str | None = None
     gates: dict[str, Any] | None = None
+    serving: WorkflowServing | None = Field(
+        default=None, description="The run's serving status (status routes only)"
+    )
 
 
 class WorkflowExecutionResponse(_OpenModel):

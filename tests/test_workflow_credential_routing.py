@@ -92,3 +92,23 @@ def test_results_and_step_introspection_carry_no_key_values(tmp_path, monkeypatc
     assert all(v == "<redacted>" for v in stored["headers"].values())
     assert _SEEN["routing"]["api_key"] == "<redacted>"
     assert _SEEN["api_key"] == "sk-mock"  # the step itself still gets its key
+
+
+def test_redispatch_stores_this_dispatchs_routing(tmp_path, monkeypatch):
+    """FAIL-OLD: a record dispatched again with ``_routing`` already in its
+    results (back from the store) kept the first dispatch's log, and this
+    dispatch's routes went to a dict nobody stored (``setdefault``), so the
+    serving status and the release lookup read stale routes."""
+    monkeypatch.setenv("UMRS_STEP_ROUTER_MOCK", "1")
+    record = get_execution_registry().create(workflow_name="probe", user_id="alice", params={})
+    record.results["_routing"] = {"stale": {"resolved_via": "registry_capability"}}
+    workflow = {
+        "name": "probe",
+        "version": "1",
+        "steps": [
+            {"name": "probe", "entrypoint": "umrs_test_credential_probe:_ProbeStep", "config": {}}
+        ],
+    }
+    run_workflow_record(record, source_path=str(tmp_path), workflow_json=workflow)
+    assert record.status == "succeeded", record.error
+    assert set(record.results["_routing"]) == {"probe"}
