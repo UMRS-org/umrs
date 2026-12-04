@@ -7,10 +7,13 @@ dispatch token (:attr:`ExecutionRecord.dispatch_token`), and is written only
 where a release row exists (a ``keep: run`` row a run started): on any other
 row :meth:`add_lease` answers ``untracked`` and writes nothing.
 
-* At run start (:func:`lease_run_interest`, from the prelaunch hook): every
-  usable or starting row of every key of the run, so a row an earlier run
-  started is not stopped under this one. ``model``-only steps are left out
-  (ADR-123 O9: the router does not route them through the registry).
+* At run start (:func:`lease_key_interest` per key, from the run's endpoint
+  plan, ADR-123 slice 3; :func:`lease_run_interest` for a whole step list):
+  every usable or starting row of every key of the run, so a row an earlier
+  run started is not stopped under this one. ``model``-only steps are left
+  out (ADR-123 O9: the router does not route them through the registry).
+  The plan drops the lease on a job once the last consumer of every key
+  mapped to it is done (:func:`drop_run_lease`).
 * At routing (:func:`resolve_leased`): the row a step was routed to. A row
   being released answers ``releasing``: routing is asked again (the claim
   marks the row DRAINING, which routing never picks), at most
@@ -107,6 +110,43 @@ def lease_run_interest(
         logger.warning("run %s: interest leases skipped: %s", record.execution_id, exc)
         return {}
     return {job: _add_lease(job, record, project_id) for job in jobs}
+
+
+def lease_key_interest(
+    names: Iterable[str],
+    variant: str | None,
+    router: StepRouter,
+    *,
+    project_id: str,
+    record: Any,
+) -> dict[str, str]:
+    """Lease every usable row of one key (``job -> answer``; ADR-123 slice 3:
+    the run's endpoint plan tracks the jobs per key, to drop them once the
+    key's last consumer is done)."""
+    try:
+        jobs = router.usable_job_ids(list(names), project_id, variant)
+    except Exception as exc:  # noqa: BLE001 - interest is best effort
+        logger.warning("run %s: interest leases skipped: %s", record.execution_id, exc)
+        return {}
+    return {job: _add_lease(job, record, project_id) for job in jobs}
+
+
+def drop_run_lease(job_id: str, record: Any) -> None:
+    """Drop this dispatch's lease on one job (its last consumer is done);
+    never raises (the run-end drop and the janitor cover a miss)."""
+    try:
+        _store().drop_lease(job_id, record.execution_id, _token(record))
+    except Exception as exc:  # noqa: BLE001 - bookkeeping never fails a run
+        logger.warning("run lease on %s not dropped: %s", job_id, exc)
+
+
+def physical_of(job_id: str) -> str:
+    """The physical job of a registry row id (itself when no row is known)."""
+    try:
+        row = _registry().get_by_job_id(job_id)
+    except Exception:  # noqa: BLE001 - the id itself is the best guess
+        row = None
+    return physical_job_id(row) if row else job_id
 
 
 # ── routing ──────────────────────────────────────────────────────────────

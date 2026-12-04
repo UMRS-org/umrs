@@ -32,7 +32,7 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from umrs_protocol.endpoint_policy import ENDPOINT_OVERRIDES_KEY
+from umrs_protocol.endpoint_policy import ENDPOINT_OVERRIDES_KEY, is_gate_step
 
 from umrs.audit.step_events import (
     IMAGE_NOT_ALLOWED,
@@ -50,6 +50,12 @@ from umrs.pipeline_sdk.step import (
 )
 from umrs.pipeline_sdk.workflow import StepSpec
 from umrs.server.run_endpoint_lease import release_run_endpoints, resolve_leased
+from umrs.server.run_endpoint_plan import (
+    build_run_plan,
+    forget_plan,
+    plan_for,
+    start_plan,
+)
 from umrs.server.step_endpoint_ensure import ENSURE_RESULTS_KEY, refusal_note
 from umrs.server.step_executor import (
     EXECUTOR_ENDPOINT_METADATA_KEY,
@@ -1452,6 +1458,20 @@ def _execute_step(
     return step_name, result, None
 
 
+def _execute_step_with_endpoint(
+    spec: dict[str, Any], **kwargs: Any
+) -> tuple[str, StepResult | None, str | None]:
+    """:func:`_execute_step` inside the run's endpoint plan (ADR-123
+    slice 3): a consumer whose key is not started yet starts it first
+    (catch-up), and a finished step tells the plan (a passed gate fires
+    the consumers waiting on it; a key's last consumer drops its lease)."""
+    plan = plan_for(kwargs["record"])
+    plan.before_execute(spec)
+    name, result, err = _execute_step(spec, **kwargs)
+    plan.step_done(name, err, is_gate_step(spec))
+    return name, result, err
+
+
 # ----------------------------------------------------------------------
 # Runner phase helpers (complexity decomposition of run_workflow_record)
 # ----------------------------------------------------------------------
@@ -1921,7 +1941,7 @@ def _run_wave(
     wave_errors: list[str] = []
 
     if len(level) == 1:
-        name, _result, err = _execute_step(
+        name, _result, err = _execute_step_with_endpoint(
             level[0],
             wave_index=wave_index,
             record=record,
@@ -2004,7 +2024,7 @@ def _run_wave_parallel(
     ) as pool:
         futures = [
             pool.submit(
-                _execute_step,
+                _execute_step_with_endpoint,
                 spec,
                 wave_index=wave_index,
                 record=record,
@@ -2143,8 +2163,12 @@ def _prepare_run(
     state_lock: threading.Lock,
     project_id: str | None,
     executor: Any,
-) -> tuple[list[Any], Any, str] | None:
-    """``(levels, s3 client, bucket)``, or None after marking the run failed.
+    plan_hooks: tuple[Any, Any] = (None, None),
+) -> tuple[list[Any], Any, str, Any] | None:
+    """``(levels, s3 client, bucket, endpoint plan)``, or None after marking
+    the run failed. The plan (ADR-123 slice 3) is built from the canonical
+    specs (with their upstream closure) and registered for the dispatch;
+    *plan_hooks* is ``(plan factory, legacy prelaunch)``.
 
     Refusals: an invalid DAG, and an unreadable project storage binding
     (ADR-077) — the run fails loudly instead of writing a bound project's
@@ -2153,7 +2177,7 @@ def _prepare_run(
     from umrs.shared.storage.project_storage import ProjectStorageUnavailable
 
     try:
-        levels, _canonical = _build_levels(steps_spec)
+        levels, canonical = _build_levels(steps_spec)
     except (DAGValidationError, ValueError) as exc:
         _fail_run(record, executor, str(exc))
         return None
@@ -2164,7 +2188,8 @@ def _prepare_run(
     except ProjectStorageUnavailable as exc:
         _fail_run(record, executor, f"project storage binding unreadable: {exc}")
         return None
-    return levels, s3_client, bucket
+    plan = build_run_plan(plan_hooks, record, canonical, levels)
+    return levels, s3_client, bucket, plan
 
 
 # ----------------------------------------------------------------------
@@ -2183,6 +2208,7 @@ def run_workflow_record(
     executor: StepExecutor | None = None,
     prelaunch: Callable[[ExecutionRecord], None] | None = None,
     verified_project: str | None = None,
+    endpoint_plan: Callable[..., Any] | None = None,
 ) -> None:
     """Run a record and release its process-local K19 state on every exit."""
     try:
@@ -2196,11 +2222,14 @@ def run_workflow_record(
             executor=executor,
             prelaunch=prelaunch,
             verified_project=verified_project,
+            endpoint_plan=endpoint_plan,
         )
     finally:
         from .gated_step_lane import clear_run_respec
 
         clear_run_respec(record)
+        # ADR-123 slice 3: the dispatch's endpoint plan goes with it.
+        forget_plan(record)
         # ADR-123 slice 2: this dispatch no longer needs any endpoint.
         release_run_endpoints(record)
 
@@ -2216,6 +2245,7 @@ def _run_workflow_record(
     executor: StepExecutor | None = None,
     prelaunch: Callable[[ExecutionRecord], None] | None = None,
     verified_project: str | None = None,
+    endpoint_plan: Callable[..., Any] | None = None,
 ) -> None:
     """Execute the workflow described by ``workflow_json`` in-process.
 
@@ -2240,9 +2270,13 @@ def _run_workflow_record(
     inject a custom executor to assert isolation semantics without
     spawning real subprocesses.
 
-    ``prelaunch`` runs once the run is accepted (not refused, workflow
-    valid) and before the first wave: the handler starts the endpoints the
-    steps need there (ADR-109 D-4). Its failure never fails the run.
+    ``endpoint_plan`` (ADR-123 slice 3) is the handler's plan factory,
+    ``factory(record, canonical_specs, levels)``: the plan starts each
+    endpoint the steps need when its consumers' start condition holds (run
+    start, a gate passed, a predecessor wave started) and drops the run's
+    lease once a key's last consumer is done. ``prelaunch`` is the legacy
+    hook: it runs once the run is accepted (not refused, workflow valid)
+    and before the first wave. Neither ever fails the run.
 
     ``verified_project`` is the run's gateway-verified project (None when
     unverified). Uploaded code bound for the HPC lane is refused unless the
@@ -2266,11 +2300,13 @@ def _run_workflow_record(
     )
 
     state_lock = threading.Lock()
-    prepared = _prepare_run(record, steps_spec, state_lock, project_id, executor)
+    prepared = _prepare_run(
+        record, steps_spec, state_lock, project_id, executor, (endpoint_plan, prelaunch)
+    )
     if prepared is None:
         return
-    levels, s3_client, bucket = prepared
-    _run_prelaunch(prelaunch, record)
+    levels, s3_client, bucket, plan = prepared
+    start_plan(plan, record)
 
     parent_results: dict[str, StepResult] = {}
     routing_log: dict[str, dict[str, Any]] = {}
@@ -2307,6 +2343,7 @@ def _run_workflow_record(
             )
             continue
 
+        plan.wave_starting(wave_index)
         wave_errors = _run_wave(
             wave_index=wave_index,
             level=level,
@@ -2339,18 +2376,6 @@ def _run_workflow_record(
         executor=executor,
         state_lock=state_lock,
     )
-
-
-def _run_prelaunch(
-    prelaunch: Callable[[ExecutionRecord], None] | None, record: ExecutionRecord
-) -> None:
-    """Call the run's prelaunch hook; an error is logged, never raised."""
-    if prelaunch is None:
-        return
-    try:
-        prelaunch(record)
-    except Exception:  # the steps still route (and fail) by name
-        logger.exception("prelaunch of %s failed", record.execution_id)
 
 
 def _try_shutdown_executor(executor: StepExecutor) -> None:

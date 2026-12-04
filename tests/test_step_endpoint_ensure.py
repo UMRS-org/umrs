@@ -1266,3 +1266,166 @@ def test_prelaunch_passes_the_records_dispatch_token(roster, catalog, provisions
     _endpoint_prelaunch({"steps": [_vision_step()]}, _router(), "alice", "project-special")(record)
 
     assert registry.run_release.get("job-1").dispatch_token == "tok-9"
+
+
+# ── ADR-123 slice 3: the run's endpoint plan, on the production hooks ─────
+
+LEASES_SEEN: list[list[str]] = []
+
+
+class _LeaseTail(Step):
+    """A later step: the leases the run still holds on ``j1`` meanwhile."""
+
+    name = "tail"
+
+    def run(self, _ctx: StepContext) -> StepResult:
+        from umrs.orchestrator.endpoint_registry import get_registry
+
+        leases = get_registry().run_release.leases("j1")
+        LEASES_SEEN.append(sorted(le.execution_id for le in leases))
+        return StepResult(extra={})
+
+
+def _plan_factory(steps: list[dict[str, Any]]) -> Any:
+    from umrs.server.workflow_registry_handler import _endpoint_plan_factory
+
+    return _endpoint_plan_factory({"steps": steps}, _router(), "alice", "project-special")
+
+
+def _plan_initial(steps: list[dict[str, Any]], record: Any) -> Any:
+    from umrs.server.run_endpoint_plan import plan_from_steps
+
+    plan = plan_from_steps(_plan_factory(steps), record, steps)
+    plan.initial()
+    return plan
+
+
+def test_a_gated_step_endpoint_waits_for_the_gate_on_the_production_hooks(
+    roster, catalog, provisions, registry, site
+):
+    steps = [{"name": "approve", "gate": True}, _vision_step(depends_on=["approve"])]
+    record = types.SimpleNamespace(execution_id=RUN, dispatch_token="t1", results={})
+
+    plan = _plan_initial(steps, record)
+
+    assert (provisions, record.results[ensure.ENSURE_RESULTS_KEY]) == ([], [])
+    plan.step_done("approve", None, True)
+    assert [r["job_id"] for r in record.results[ensure.ENSURE_RESULTS_KEY]] == ["job-1"]
+
+
+def test_redispatch_refires_idempotently(roster, catalog, provisions, registry, site):
+    """A re-dispatch (new token) rebuilds the plan: it leases the row the
+    first dispatch started and starts no second one."""
+    steps = [_vision_step()]
+    first = types.SimpleNamespace(execution_id=RUN, dispatch_token="tok-1", results={})
+    again = types.SimpleNamespace(execution_id=RUN, dispatch_token="tok-2", results={})
+
+    _plan_initial(steps, first)
+    _plan_initial(steps, again)
+
+    assert len(provisions) == 1
+    assert sorted(le.dispatch_token for le in registry.run_release.leases("job-1")) == [
+        "tok-1",
+        "tok-2",
+    ]
+
+
+def test_last_consumer_drops_the_runs_lease_before_the_run_ends(
+    probe, roster, catalog, registry, site, tmp_path
+):
+    """Slice 2 held every lease until the run's end, so a row only the first
+    step needs could not be released while a long tail ran."""
+    sys.modules["_ensure_probe"]._LeaseTail = _LeaseTail  # type: ignore[attr-defined]
+    LEASES_SEEN.clear()
+    _ready(registry, "j1", project="project-special", model="hmae")
+    registry.run_release.mark_run_started(
+        "j1", "wf-earlier", "tok-e", "alice", "project-special", "run"
+    )
+    steps = [
+        _vision_step(entrypoint="_ensure_probe:_Seg"),
+        {"name": "tail", "entrypoint": "_ensure_probe:_LeaseTail", "depends_on": ["seg"]},
+    ]
+    record = get_execution_registry().create(workflow_name="w", user_id="alice")
+
+    run_workflow_record(
+        record,
+        source_path=str(tmp_path),
+        workflow_json={"name": "w", "steps": steps},
+        router=_router(),
+        project_id="project-special",
+        user_id="alice",
+        endpoint_plan=_plan_factory(steps),
+    )
+
+    assert record.status == "succeeded", record.error
+    assert record.results["_routing"]["seg"]["endpoint_id"] == "j1"
+    assert LEASES_SEEN == [[]]
+
+
+def test_a_redispatch_starts_a_fresh_list_of_ensure_rows(
+    roster, catalog, provisions, registry, site
+):
+    """A re-dispatched record carries its results back from the store: an
+    earlier dispatch's refusal must not stay among this dispatch's rows
+    (it would name a refusal in a step error the new ensure fixed)."""
+    stale = {"model": "hmae", "outcome": "refused", "steps": ["seg"], "error": "cap"}
+    record = types.SimpleNamespace(
+        execution_id=RUN,
+        dispatch_token="tok-2",
+        results={ensure.ENSURE_RESULTS_KEY: [stale]},
+    )
+
+    _plan_initial([_vision_step()], record)
+
+    rows = record.results[ensure.ENSURE_RESULTS_KEY]
+    assert [r["outcome"] for r in rows] == ["provisioned"]
+
+
+def test_refusal_note_follows_the_newest_row_of_the_step():
+    """A catch-up that started the endpoint after a refusal: the step's
+    error must not name the earlier refusal."""
+    refused = {"model": "hmae", "outcome": "refused", "steps": ["seg"], "error": "cap"}
+    started = {"model": "hmae", "outcome": "provisioned", "steps": ["seg"]}
+
+    assert ensure.refusal_note([refused, started], "seg") == ""
+    assert "was refused: cap" in ensure.refusal_note([started, refused], "seg")
+
+
+def test_a_gated_step_starts_nothing_at_run_start_through_the_prelaunch(
+    roster, catalog, provisions
+):
+    """Through the API both versions share: before slice 3 the run-start
+    hook started a gated step's endpoint before anyone approved."""
+    from umrs.server.workflow_registry_handler import _endpoint_prelaunch
+
+    steps = [{"name": "approve", "gate": True}, _vision_step(depends_on=["approve"])]
+    record = types.SimpleNamespace(execution_id=RUN, dispatch_token="t1", results={})
+
+    _endpoint_prelaunch({"steps": steps}, _router(), "alice", "project-special")(record)
+
+    assert provisions == []
+
+
+def test_a_live_dispatch_attaches_without_a_plan(monkeypatch):
+    """A second dispatch of a run still running here attaches: no plan and
+    no endpoint started (ADR-123 3D)."""
+    from umrs.server import workflow_registry_handler as handler
+
+    live = types.SimpleNamespace(execution_id="wf-live")
+    monkeypatch.setattr(
+        handler,
+        "_workflow_run_context",
+        lambda *_a, **_k: ("/src", {"steps": [_vision_step()]}, 1),
+    )
+    monkeypatch.setattr(get_execution_registry(), "running_here", lambda _eid: live)
+
+    def no_plan(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("an attach builds no endpoint plan")
+
+    monkeypatch.setattr(handler, "_endpoint_plan_factory", no_plan)
+
+    record, _src, _n = handler._launch_workflow_from_catalog(
+        workflow_name="w", client_id="alice", params={}, execution_id="wf-live"
+    )
+
+    assert record is live
