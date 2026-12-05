@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from r4_contracts import loop_plan
 from test_companion_venue_routes import READY_ENV, FakeSealed, _meta, _Pool
 from test_plan_run_venue import TokenPodman, VenueJobStore
 from umrs.companion_trust.approval_inbox import ApprovalInboxStore
@@ -31,6 +32,7 @@ from umrs.knowledge import ask_policy, tool_approvals
 from umrs.knowledge.engine_loop_runner import EngineLoopRunner
 from umrs.knowledge.loop import LoopStatus, ResearchLoop
 from umrs.session_policy import PolicyRule, PolicyRuleStore
+
 from umrs_r4.api import plan_run_venue
 from umrs_r4.jobs import plan_run_records as prr
 from umrs_r4.knowledge import plan_iteration
@@ -38,8 +40,6 @@ from umrs_r4.venues.frontend_config import FrontendVenueConfig
 from umrs_r4.venues.frontend_podman import FrontendPodmanProvisioner
 from umrs_r4.venues.frontend_service import FrontendVenueService
 from umrs_r4.venues.venue_sessions import VenueSessionStore
-
-from r4_contracts import loop_plan
 
 # The r4 client's research-round template, vendored (ADR-117 U2 exit): r4's
 # tests/test_research_round_vendored_parity.py keeps it byte-equal to
@@ -167,7 +167,7 @@ def _drive(loop, host: FakeHost, store: Store | None = None) -> ResearchLoop:
     plan_iteration.configure(host.host())
     store = store or Store()
     store.save(loop)
-    engine = lambda: plan_iteration.PlanIterationEngine(  # noqa: E731
+    engine = lambda: plan_iteration.PlanIterationEngine(
         executor=plan_iteration.PlanRunIteration(poll_seconds=0.0, sleep=lambda _s: None)
     )
     runner = EngineLoopRunner(loop, engine_factory=engine, store=store, poll_seconds=0.01)
@@ -231,7 +231,7 @@ class TestTheRound:
         _drive(loop, host)
         (start,) = host.starts
         own = start["definition"]["plan"]["budget"]["max_wallclock_sec"]
-        assert 1700 < own <= 1800 < 3600  # min(the template's 3600, what is left)
+        assert 1700 < own <= 1800  # min(the template's 3600, what is left)
         assert start["caps"]["max_wall_clock_sec"] == own
 
     def test_no_run_starts_without_the_venue(self):
@@ -245,7 +245,7 @@ class TestTheRound:
         plan_iteration.configure(None)
         store = Store()
         store.save(loop)
-        engine = lambda: plan_iteration.PlanIterationEngine()  # noqa: E731
+        engine = lambda: plan_iteration.PlanIterationEngine()
         EngineLoopRunner(loop, engine_factory=engine, store=store).drive(loop)
         assert loop.metadata["state_reason"].startswith("plan_host_unavailable")
 

@@ -7,6 +7,7 @@ from collections.abc import Iterator
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
 from umrs_r4.api.trust_routes import router
 from umrs_r4.trust.access import set_trust_store
 from umrs_r4.trust.store import DEFAULT_TTL_SEC, TrustAllowlistStore

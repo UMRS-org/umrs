@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from test_approval_inbox import ACTION, _app, tool_approvals
+
 from umrs_r4.trust.store import TrustAllowlistStore
 
 
@@ -17,6 +18,7 @@ def _clean_inbox():
 def test_always_flips_loop_to_auto_and_mints_session_trust():
     from umrs.api import loop as loop_api
     from umrs.knowledge.loop import LoopPhase, LoopStatus, ResearchLoop
+
     from umrs_r4.trust.access import set_trust_store
 
     store = TrustAllowlistStore()

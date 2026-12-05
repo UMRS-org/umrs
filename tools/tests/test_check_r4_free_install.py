@@ -18,6 +18,7 @@ from tools.check_r4_free_install import (
     SERVER_APP_PROBE,
     SERVER_IMPORTS,
     _argument_parser,
+    _assert_no_r4_install_artifacts,
     _venv_program,
     main,
     metadata_problems,
@@ -277,7 +278,7 @@ class InstalledProbeTests(PreflightTestCase):
             patch.object(sys, "argv", ["installed-probe", str(self.root)]),
             self.assertRaisesRegex(AssertionError, "umrs-r4"),
         ):
-            exec(INSTALLED_PROBE, {})
+            _assert_no_r4_install_artifacts()
 
     def test_probe_rejects_an_import_root_without_distribution_metadata(self) -> None:
         installed = [
@@ -293,7 +294,7 @@ class InstalledProbeTests(PreflightTestCase):
             patch.object(sys, "argv", ["installed-probe", str(self.root)]),
             self.assertRaisesRegex(AssertionError, "import root"),
         ):
-            exec(INSTALLED_PROBE, {})
+            _assert_no_r4_install_artifacts()
 
     def test_all_seventeen_protocol_modules_are_required(self) -> None:
         self.assertEqual(len(MOVED_PROTOCOL_MODULES), 17)

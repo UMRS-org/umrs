@@ -1,6 +1,7 @@
 """The R4 admin-session router re-exports UMRS core's admin dependency."""
 
 from umrs.api import admin_auth
+
 from umrs_r4.api import admin_sessions
 
 

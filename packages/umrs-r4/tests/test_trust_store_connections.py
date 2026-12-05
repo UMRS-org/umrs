@@ -6,12 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 from test_sync_store_connection_loss import _Conn, _Pool
+
 from umrs_r4.trust.store import SessionArchivedError, TrustAllowlistStore
 
 
 def test_archive_cascade_is_one_committed_transaction_on_one_connection(monkeypatch):
-    import umrs_r4.trust.access as trust_access
     from umrs.research_sessions.store import SessionStore
+
+    import umrs_r4.trust.access as trust_access
     from umrs_r4.trust.archive_participant import revoke_trust_on_archive
 
     conn = _Conn()
@@ -74,10 +76,11 @@ def test_trust_store_recovers_from_a_killed_connection():
 
 def test_sidecar_trust_store_and_inbox_borrow_per_call(monkeypatch):
     import umrs.companion_trust as trust_pkg
-    import umrs.knowledge.tool_approvals as tool_approvals
+    from umrs.knowledge import tool_approvals
+    from umrs.server.http_sidecar import _init_companion_trust_store
+
     import umrs_r4
     import umrs_r4.trust.access as trust_access
-    from umrs.server.http_sidecar import _init_companion_trust_store
 
     app = SimpleNamespace(state=SimpleNamespace())
     monkeypatch.setattr(trust_pkg, "ensure_schema", lambda _conn: True)

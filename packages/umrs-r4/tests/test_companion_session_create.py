@@ -16,6 +16,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from test_companion_snapshot_lww_pg import _db_url
+
 from umrs_r4.api.companion_session_create import (
     SessionCreateBody,
     create_session_row,

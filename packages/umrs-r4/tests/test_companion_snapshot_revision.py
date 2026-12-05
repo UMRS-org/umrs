@@ -98,6 +98,7 @@ def _payload(turn: str) -> str:
 def client(conn, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
+
     from umrs_r4.api.companion_sessions import router
 
     monkeypatch.setenv("UMRS_AUTH_MODE", "mvp")
@@ -285,6 +286,7 @@ def test_server_owned_queue_writes_do_not_bump_the_revision(client, conn):
 def rail_client(conn, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
+
     from umrs_r4.api import companion_venue
     from umrs_r4.api._rail_identity import RailPrincipal
 

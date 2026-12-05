@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 
 import pytest
+
 from umrs_r4.api.companion_sessions import queue_mutate_row, upsert_snapshot_row
 
 _MIGRATIONS = Path(__file__).resolve().parents[3] / "src" / "umrs" / "migrations"

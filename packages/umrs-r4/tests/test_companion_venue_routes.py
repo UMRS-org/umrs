@@ -16,6 +16,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from umrs.jobs.secret_broker import SecretBroker
+
 from umrs_r4.api.companion_venue import router
 from umrs_r4.jobs.frontend_session_backend import FrontendSessionBackend
 from umrs_r4.trust.chat_turn_approvals import ChatTurnApprovalsStore
@@ -402,7 +403,7 @@ def _run_lane(h) -> list[tuple[str, str]]:
         job.status = _status("running")
         try:
             ref = asyncio.run(backend.submit_job(job, SimpleNamespace(attempt_id="a1")))
-        except Exception as exc:
+        except (RuntimeError, TypeError, ValueError) as exc:
             job.status = _status("failed")
             h.jobs.attempts[job.job_id] = [_attempt("failed", str(exc))]
             out.append(("failed", str(exc)))

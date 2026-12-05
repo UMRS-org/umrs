@@ -759,7 +759,7 @@ class FrontendVenueService:
         """Raise a sanitized retryable error before any stopped/cancel metadata."""
         try:
             self.provisioner.teardown(session_id)
-        except Exception as exc:  # noqa: BLE001 — normalize host/broker errors
+        except Exception as exc:  # normalize host/broker errors
             logger.warning(
                 "venue teardown incomplete for %s (%s); row remains live",
                 session_id,
@@ -882,7 +882,7 @@ class FrontendVenueService:
 
         try:
             return list(self.job_store.live_extension_jobs(JobType.FRONTEND_SESSION))
-        except Exception as exc:  # noqa: BLE001 — unreadable certification is retryable
+        except Exception as exc:  # unreadable certification is retryable
             logger.warning("extension drain job lookup failed (%s)", type(exc).__name__)
             raise VenueError(
                 "unavailable",
@@ -898,7 +898,7 @@ class FrontendVenueService:
             self.job_store.settle_terminal_job_attempts_for_drain(  # type: ignore[union-attr]
                 job.job_id, reason=actor
             )
-        except Exception as exc:  # noqa: BLE001 — typed, secret-free retry
+        except Exception as exc:  # typed, secret-free retry
             raise VenueError(
                 "unavailable",
                 "extension drain could not settle durable attempts; retry the drain",
@@ -914,7 +914,7 @@ class FrontendVenueService:
 
         try:
             current = self.job_store.get_job(job.job_id)  # type: ignore[union-attr]
-        except Exception as exc:  # noqa: BLE001 — typed, secret-free retry
+        except Exception as exc:  # typed, secret-free retry
             raise VenueError(
                 "unavailable",
                 "extension drain could not re-read a job; retry the drain",
@@ -941,7 +941,7 @@ class FrontendVenueService:
                 lease = self.broker.get_lease(row.lease_id) if row.lease_id else None
                 if lease is not None and lease.is_valid:
                     live.append(row.session_id)
-        except Exception as exc:  # noqa: BLE001 — unreadable proof is not safe
+        except Exception as exc:  # unreadable proof is not safe
             raise VenueError(
                 "unavailable",
                 "extension drain could not verify leases; retry the drain",
@@ -964,7 +964,7 @@ class FrontendVenueService:
             return
         try:
             self.job_store.cancel_job(job_id, reason=f"stopped by {actor}")
-        except Exception as exc:  # noqa: BLE001 — normalized when drain requires it
+        except Exception as exc:  # normalized when drain requires it
             logger.info("session job %s not cancelled (%s)", job_id, type(exc).__name__)
             if required:
                 raise VenueError(

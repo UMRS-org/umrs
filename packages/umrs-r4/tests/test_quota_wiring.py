@@ -20,6 +20,7 @@ from test_quota_session_cap import _JobsPool, _sessions
 from test_session_policy_start import _harness, _start
 from tests.fake_pg_pool import FakePool
 from umrs.infer_proxy.__main__ import build_quota_enforcer
+
 from umrs_r4.api.companion_venue import _quota_check
 
 CODE = "x-platform-error-code"

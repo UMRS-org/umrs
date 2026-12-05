@@ -26,6 +26,7 @@ from test_companion_venue_routes import (
 from test_frontend_session_backend import NOW, _check, _job, _lane, _submit
 from umrs.api import audit_events
 from umrs.jobs.secret_broker import SecretBroker
+
 from umrs_r4.api.companion_venue import router
 from umrs_r4.jobs.frontend_session_backend import FrontendSessionStatusChecker
 from umrs_r4.venues.frontend_config import FrontendVenueConfig
@@ -155,7 +156,7 @@ class TestOwnerLifecycle:
 
 class TestLaneLifecycle:
     def _running(self, idle=600):
-        backend, prov, broker, pool = _lane(idle=idle)
+        backend, _prov, broker, _pool = _lane(idle=idle)
         ref = _submit(backend, _job())
         broker.add("lease-1", last=NOW)
         return backend, broker, FrontendSessionStatusChecker(backend), ref

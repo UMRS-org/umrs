@@ -28,14 +28,14 @@ from tests.rs0_auth_helpers import SECRET, _bearer
 from umrs.api import audit_events
 from umrs.jobs.secret_broker import SecretBroker
 from umrs.shared.handshake import ENV_VAR as HMAC_ENV
+from umrs_protocol.handshake_hmac import sign_claims
+
 from umrs_r4.api.admin_sessions import router as admin_router
 from umrs_r4.api.companion_venue import router as venue_router
 from umrs_r4.venues.frontend_config import FrontendVenueConfig
 from umrs_r4.venues.frontend_podman import FrontendPodmanProvisioner
 from umrs_r4.venues.frontend_service import FrontendVenueService
 from umrs_r4.venues.venue_sessions import VenueSessionStore
-
-from umrs_protocol.handshake_hmac import sign_claims
 
 ADMIN_URL = "/umrs/admin/sessions"
 

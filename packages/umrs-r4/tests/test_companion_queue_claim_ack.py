@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from umrs_r4.api._companion_queue_claim import (
     QueueAckBody,
     ack_entry,

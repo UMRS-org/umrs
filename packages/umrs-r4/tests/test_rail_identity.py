@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from umrs.jobs.secret_broker import SecretBroker
+
 from umrs_r4.api._rail_identity import RailAuthError, bearer_token, resolve_rail_principal
 
 

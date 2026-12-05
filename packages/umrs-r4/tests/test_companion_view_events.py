@@ -23,6 +23,7 @@ from test_companion_venue_routes import (  # noqa: F401 — fixtures used by nam
     harness,
     rail,
 )
+
 from umrs_r4.api import companion_view_events as events
 from umrs_r4.api._view_fanout import MAX_PAYLOAD, ViewHub, apply_payload, chunk_payloads
 from umrs_r4.api._view_ring import ViewRing

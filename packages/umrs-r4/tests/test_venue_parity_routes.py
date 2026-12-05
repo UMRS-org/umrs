@@ -26,6 +26,7 @@ from test_companion_venue_routes import (
     _run_lane,
 )
 from umrs.jobs.secret_broker import SecretBroker
+
 from umrs_r4.api.companion_venue import router as venue_router
 from umrs_r4.api.companion_venue_parity import router as parity_router
 from umrs_r4.trust.chat_turn_questions import ChatTurnQuestionsStore
@@ -252,17 +253,19 @@ class TestQuestions:
 
 
 class TestSettings:
-    DOC = {
-        "schema": 1,
-        "permission_mode": "auto_safe",
-        "interaction_mode": "autopilot",
-        "write_requires_plan": False,
-        "workflow_armed": True,
-        "ask_user_mode": "ask",
-        "approval_ttl_s": 1800,
-        "session_approved_tools": ["file_write"],
-        "future_key": {"kept": True},
-    }
+    @property
+    def DOC(self) -> dict[str, object]:
+        return {
+            "schema": 1,
+            "permission_mode": "auto_safe",
+            "interaction_mode": "autopilot",
+            "write_requires_plan": False,
+            "workflow_armed": True,
+            "ask_user_mode": "ask",
+            "approval_ttl_s": 1800,
+            "session_approved_tools": ["file_write"],
+            "future_key": {"kept": True},
+        }
 
     def test_rail_reads_nothing_before_the_first_push(self, h):
         r = h.client.get(f"{BASE}/rail/settings", headers=h.rail)

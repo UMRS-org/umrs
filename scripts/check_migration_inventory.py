@@ -12,6 +12,7 @@ from __future__ import annotations
 import sys
 
 import psycopg2
+
 from umrs.migrations import get_migration_files
 
 

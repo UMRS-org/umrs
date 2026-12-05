@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import pytest
 from tests.fake_pg_pool import FakePool
+
 from umrs_r4.trust.chat_turn_questions import (
     ChatTurnQuestionsStore,
     QuestionClosed,
@@ -231,12 +232,12 @@ class TestSettingsStore:
 
 
 def _pg_pool_or_skip():
-    pytest.importorskip("psycopg2")
+    psycopg2 = pytest.importorskip("psycopg2")
     from umrs.shared.pg import build_sync_pool_from_env
 
     try:
         pool = build_sync_pool_from_env(min_conn=1, max_conn=2)
-    except Exception as exc:
+    except psycopg2.Error as exc:
         pytest.skip(f"Postgres unavailable: {exc}")
     conn = pool.getconn()
     try:

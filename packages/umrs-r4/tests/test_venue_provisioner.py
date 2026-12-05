@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from umrs.jobs.secret_broker import SecretBroker
+
 from umrs_r4.venues.frontend_podman import (
     SELFTEST_SCRIPT,
     FrontendPodmanProvisioner,
@@ -125,7 +126,7 @@ class TestHappyPath:
         assert lease.egress_ip == "172.18.52.9"
 
     def test_plaintext_token_only_in_podman_secret(self, tmp_path):
-        _, broker, podman, result = _provision(tmp_path)
+        _, _broker, podman, _result = _provision(tmp_path)
         assert podman.secret_stdin is not None
         # Token goes via stdin to the secret driver — never into worker env.
         worker_run = next(c for c in podman.calls if c[0] == "run" and "worker-sess-t1" in c)
@@ -138,7 +139,7 @@ class TestHappyPath:
         at mode 0400 the worker (image USER r4user, uid 1000) could not read
         it and every venue worker exited 4 before consuming its queue."""
         _, _, podman, _ = _provision(tmp_path)
-        worker_run = [c for c in podman.calls if "worker-sess-t1" in c][0]
+        worker_run = next(c for c in podman.calls if "worker-sess-t1" in c)
         secret = worker_run[list(worker_run).index("--secret") + 1]
         for part in ("target=/run/secrets/session_token", "uid=1000", "gid=1000", "mode=0400"):
             assert part in secret
@@ -147,7 +148,7 @@ class TestHappyPath:
 class TestFailurePaths:
     @pytest.mark.parametrize("fail_at", ["--internal", "--name", "squid"])
     def test_steps_fail_compensating_teardown(self, fail_at, tmp_path):
-        _, broker, podman, result = _provision(tmp_path, fail_at=fail_at)
+        _, _broker, podman, result = _provision(tmp_path, fail_at=fail_at)
         assert result.state == "failed"
         assert result.reason
         # Teardown ran: network rm + secret rm + pod rm attempted.

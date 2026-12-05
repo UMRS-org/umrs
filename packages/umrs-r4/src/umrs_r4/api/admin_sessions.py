@@ -232,7 +232,7 @@ def _owner_verb_as_admin(
     fn = service.pause if verb == "pause" else service.resume
     out = fn(owner=row.user_id, session_id=session_id, actor=label, actor_id=admin)
     out["user_id"] = row.user_id
-    out["project"] = service._job_project(row.job_id)  # noqa: SLF001 — same package
+    out["project"] = service._job_project(row.job_id)  # same package
     return admin_view(out)
 
 

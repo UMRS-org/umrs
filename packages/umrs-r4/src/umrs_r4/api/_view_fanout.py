@@ -105,7 +105,7 @@ def publish(pool: Any, payloads: list[str]) -> None:
             for payload in payloads:
                 cur.execute("SELECT pg_notify(%s, %s)", (CHANNEL, payload))
         conn.commit()
-    except Exception:  # noqa: BLE001 — the local ring already holds the batch
+    except Exception:  # the local ring already holds the batch
         logger.warning("view-op fan-out publish failed", exc_info=True)
         _rollback(conn)
     finally:
@@ -115,7 +115,7 @@ def publish(pool: Any, payloads: list[str]) -> None:
 def _rollback(conn: Any) -> None:
     try:
         conn.rollback()
-    except Exception:  # noqa: BLE001 — a broken connection is the pool's to drop
+    except Exception:  # a broken connection is the pool's to drop
         logger.debug("rollback after a failed publish failed", exc_info=True)
 
 
@@ -158,7 +158,7 @@ class Listener:
         while not self._stop.is_set():
             try:
                 self._listen_once()
-            except Exception:  # noqa: BLE001 — reconnect; readers fall back to snapshots
+            except Exception:  # reconnect; readers fall back to snapshots
                 logger.warning("view-op fan-out listener lost its connection", exc_info=True)
                 self.ready.clear()
                 self._stop.wait(_RETRY_SECONDS)

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import pytest
-import umrs_r4.api.companion_sessions as cs
 from fastapi import HTTPException
+
+import umrs_r4.api.companion_sessions as cs
 
 
 class _Cfg:

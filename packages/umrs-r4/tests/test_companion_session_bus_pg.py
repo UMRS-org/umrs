@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 from fastapi import HTTPException
 from test_companion_snapshot_lww_pg import _db_url
+
 from umrs_r4.api._companion_session_bus import (
     SessionBusBindBody,
     SessionBusInboxBody,

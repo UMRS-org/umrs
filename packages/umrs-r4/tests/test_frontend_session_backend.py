@@ -11,6 +11,7 @@ import pytest
 from tests.fake_pg_pool import FakePool
 from umrs.jobs import download_safety
 from umrs.jobs.models import JobType
+
 from umrs_r4.jobs.frontend_session_backend import (
     REF_PREFIX,
     FrontendSessionBackend,
@@ -202,7 +203,7 @@ class TestChecker:
         assert backend.store.get("sess-1").state == "stopped"
 
     def test_idle_lease_is_revoked_then_torn_down(self):
-        backend, prov, broker, _pool, checker, ref = self._running(idle=60)
+        _backend, prov, broker, _pool, checker, ref = self._running(idle=60)
         broker.leases["lease-1"].last_accessed_at = NOW - timedelta(seconds=120)
         res = _check(checker, ref)
         assert res.status == "succeeded" and res.metrics["end"] == "idle"

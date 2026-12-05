@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 from umrs.shared.site_source import SITE_SOURCE_ID, SITE_SOURCE_NAME
+
 from umrs_r4.venues.frontend_service import FrontendVenueService
 
 

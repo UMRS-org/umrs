@@ -18,7 +18,6 @@ from types import SimpleNamespace
 
 import psycopg2
 import pytest
-import umrs_r4
 from psycopg2.pool import ThreadedConnectionPool
 from test_plan_loop_server import UNDECIDED, _loop
 from umrs.api import jobs as jobs_api
@@ -30,6 +29,8 @@ from umrs.knowledge import engine_loop_runner, loop_hosting
 from umrs.knowledge.loop import LoopStatus
 from umrs.knowledge.loop_store import LoopStore
 from umrs.server import durable_job_runtime as djr
+
+import umrs_r4
 from umrs_r4.jobs import plan_run_records as prr
 from umrs_r4.knowledge import plan_iteration
 
@@ -102,7 +103,7 @@ class _CompletedWorkerVenue:
 
     def __init__(self, job_store: JobStore):
         self.job_store = job_store
-        self.config = SimpleNamespace(missing=lambda: [])
+        self.config = SimpleNamespace(missing=list)
         self.store = SimpleNamespace(get=lambda _session_id: None)
         self.started: list[str] = []
 

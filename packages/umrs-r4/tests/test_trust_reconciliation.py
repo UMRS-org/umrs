@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-import umrs_r4
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from umrs.extensions import (
@@ -19,6 +18,8 @@ from umrs.extensions import (
 from umrs.extensions.seams import run_extension_startups
 from umrs.research_sessions import ResearchSession
 from umrs.research_sessions.store import SessionStore
+
+import umrs_r4
 from umrs_r4.api.trust_routes import router
 from umrs_r4.trust.access import get_trust_store, set_trust_store
 from umrs_r4.trust.store import SessionArchivedError, TrustAllowlistStore
@@ -197,7 +198,7 @@ def _prepare_replay_failure(conn, sessions, failure):
 
 
 def _inject_startup_failure(monkeypatch, conn, failure):
-    import umrs_r4.trust.archive_participant as archive_participant
+    from umrs_r4.trust import archive_participant
 
     if failure == "read":
         monkeypatch.setattr(

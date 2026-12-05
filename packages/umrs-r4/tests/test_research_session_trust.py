@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from test_research_sessions import _client_with_session_store
 from umrs.research_sessions.store import SessionStore
+
 from umrs_r4.trust.access import set_trust_store
 from umrs_r4.trust.store import TrustAllowlistStore
 

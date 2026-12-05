@@ -11,7 +11,6 @@ from __future__ import annotations
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-
 from umrs_protocol.handshake_hmac import sign_claims
 
 SECRET = "h1-admin-identity-secret"

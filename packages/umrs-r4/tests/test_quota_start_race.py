@@ -22,6 +22,7 @@ import uuid
 import pytest
 from fastapi import HTTPException
 from test_session_policy_start import _harness
+
 from umrs_r4.api.companion_venue import _start_lock
 from umrs_r4.quotas.session_cap import (
     START_LOCK_CLASS,

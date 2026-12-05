@@ -74,11 +74,13 @@ class MCPVerifier(VerifierBase):
 
         Returns a list of error strings; empty means OK.
         """
+        from r4_mcp.runners.custom_mcp import CustomMCPConfigError
+
         errors: list[str] = []
 
         try:
             manifests = self._load_manifests()
-        except Exception as exc:
+        except (CustomMCPConfigError, OSError) as exc:
             errors.append(f"Failed to load MCP manifest: {exc}")
             return errors
 
@@ -113,7 +115,7 @@ class MCPVerifier(VerifierBase):
 
     async def run(
         self,
-        knowledge_store,  # noqa: ARG002 - VerifierBase.run protocol; the MCP tool reads its own data
+        knowledge_store,
         project_id: str,
     ) -> list[Finding]:
         """Run the MCP tool and convert its output to findings."""

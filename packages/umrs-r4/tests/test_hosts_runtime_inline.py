@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from umrs_r4.venues.frontend_podman import FrontendPodmanProvisioner, ProvisionConfig
 
 HOSTS_PKG = Path(__file__).resolve().parents[3] / "src" / "umrs" / "hosts"
@@ -144,7 +145,7 @@ def audit_log(monkeypatch: pytest.MonkeyPatch) -> list[list[Any]]:
     def _emit(event: str, **kw: Any) -> None:
         events.append([event, _jsonable(kw)])
 
-    import umrs.api.audit_events as audit_events
+    from umrs.api import audit_events
 
     monkeypatch.setattr(audit_events, "emit_audit", _emit)
     return events
@@ -272,6 +273,7 @@ def test_inline_runtime_runs_any_worker_spec_without_r4_names(tmp_path: Path) ->
 
 def test_r4_extension_contributes_only_the_worker_spec() -> None:
     from umrs.hosts import HostRuntime, InlineHostRuntime
+
     from umrs_r4.venues.frontend_podman import r4_worker_spec
 
     spec = r4_worker_spec(_cfg())
@@ -284,6 +286,7 @@ def test_r4_extension_contributes_only_the_worker_spec() -> None:
 
 def test_admin_views_name_the_inline_host() -> None:
     from umrs.hosts import INLINE_HOST_ID, LAUNCH_MODES
+
     from umrs_r4.venues import frontend_service
 
     assert LAUNCH_MODES == ("inline",)

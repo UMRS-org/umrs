@@ -31,7 +31,7 @@ from umrs.companion_trust.schema import (
     sqliteify as _sqliteify,
 )
 from umrs.shared.pg_calls import PgCalls
-from umrs.shared.scope_grammar import parse_lenient
+from umrs.shared.scope_grammar import ScopeError, parse_lenient
 
 _T = TypeVar("_T")
 
@@ -53,7 +53,7 @@ def _norm_scope(raw: str | None) -> str:
     boundary so old rows stay readable while new writes are canonical."""
     try:
         return str(parse_lenient(raw))
-    except Exception:
+    except ScopeError:
         return "system"
 
 

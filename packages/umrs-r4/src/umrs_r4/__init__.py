@@ -57,12 +57,19 @@ def _rollback_failed_startup(conn: Any) -> None:
         conn.rollback()
 
 
+def _startup_failures() -> tuple[type[Exception], ...]:
+    """Operational database/pool errors normalized at the startup boundary."""
+    import psycopg2
+
+    return (RuntimeError, sqlite3.Error, psycopg2.Error)
+
+
 def _return_startup_connection(pool: Any, conn: Any) -> Exception | None:
     if conn is None:
         return None
     try:
         pool.putconn(conn)
-    except Exception as exc:
+    except _startup_failures() as exc:
         return exc
     return None
 
@@ -89,7 +96,7 @@ def init_trust_store(db_pool: Any) -> None:
         trust = _prepare_startup_store(db_pool, conn)
         reconcile_archives_on_startup(trust, conn)
         conn.commit()
-    except Exception as exc:
+    except _startup_failures() as exc:
         failure = exc
         _rollback_failed_startup(conn)
 

@@ -16,16 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
-# The extension CI installs umrs, umrs-r4[mcp] and public r4-mcp. Missing
-# dependencies are collection errors, never module-level optional skips.
-from umrs.knowledge.verifiers.base import Finding
-from umrs_r4.verifiers.mcp_adapter import (
-    MCPVerifier,
-    MCPVerifierConfig,
-    register_mcp_verifier,
-)
-
 from r4_mcp.runners.custom_mcp import (
     CustomMCPServer,
     load_manifests,
@@ -34,6 +24,16 @@ from r4_mcp.security import (
     CapabilityEnforcer,
     SecurityContext,
     ToolCapability,
+)
+
+# The extension CI installs umrs, umrs-r4[mcp] and public r4-mcp. Missing
+# dependencies are collection errors, never module-level optional skips.
+from umrs.knowledge.verifiers.base import Finding
+
+from umrs_r4.verifiers.mcp_adapter import (
+    MCPVerifier,
+    MCPVerifierConfig,
+    register_mcp_verifier,
 )
 
 # ── Fixtures ─────────────────────────────────────────────────────────

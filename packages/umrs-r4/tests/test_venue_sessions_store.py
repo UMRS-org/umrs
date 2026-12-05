@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from tests.fake_pg_pool import FakePool
+
 from umrs_r4.venues.venue_sessions import _COLUMNS, VenueSessionStore
 
 

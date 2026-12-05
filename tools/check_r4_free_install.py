@@ -21,6 +21,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib
+import importlib.metadata
+import importlib.util
+import inspect
 import os
 import re
 import shlex
@@ -80,7 +84,36 @@ SERVER_IMPORTS = (
 )
 REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 
-INSTALLED_PROBE = r"""
+
+def normalize_distribution(name: str) -> str:
+    """Return the PEP 503 normalized distribution name."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _assert_no_r4_install_artifacts() -> None:
+    """Reject forbidden distributions and import roots in this environment."""
+    installed = {
+        normalize_distribution(dist.metadata["Name"])
+        for dist in importlib.metadata.distributions()
+        if dist.metadata["Name"]
+    }
+    forbidden = FORBIDDEN_DISTRIBUTIONS
+    assert not installed & forbidden, f"forbidden distributions installed: {installed & forbidden}"
+    assert {"umrs", "umrs-protocol"} <= installed, "UMRS distributions were not installed"
+    for name in FORBIDDEN_IMPORT_ROOTS:
+        assert importlib.util.find_spec(name) is None, f"forbidden import root visible: {name}"
+
+
+# Keep the subprocess probe and its mocked unit tests on the same executable
+# guard without using exec() in the tests.
+_INSTALLED_DISTRIBUTION_HELPERS = "\n".join(
+    (
+        inspect.getsource(normalize_distribution),
+        inspect.getsource(_assert_no_r4_install_artifacts),
+    )
+)
+INSTALLED_PROBE = (
+    r"""
 import importlib
 import importlib.metadata
 import importlib.util
@@ -90,18 +123,12 @@ from pathlib import Path
 
 root = Path(sys.argv[1]).resolve()
 required = sys.argv[2:]
-normalize = lambda name: re.sub(r"[-_.]+", "-", name).lower()
-installed = {
-    normalize(dist.metadata["Name"])
-    for dist in importlib.metadata.distributions()
-    if dist.metadata["Name"]
-}
-forbidden = {"r4", "r4-contracts", "r4-mcp", "umrs-r4"}
-assert not installed & forbidden, f"forbidden distributions installed: {installed & forbidden}"
-assert {"umrs", "umrs-protocol"} <= installed, "UMRS distributions were not installed"
-for name in ("r4", "r4_contracts", "r4_mcp", "umrs_r4"):
-    assert importlib.util.find_spec(name) is None, f"forbidden import root visible: {name}"
-
+"""
+    + f"FORBIDDEN_DISTRIBUTIONS = {FORBIDDEN_DISTRIBUTIONS!r}\n"
+    + f"FORBIDDEN_IMPORT_ROOTS = {FORBIDDEN_IMPORT_ROOTS!r}\n"
+    + _INSTALLED_DISTRIBUTION_HELPERS
+    + r"""
+_assert_no_r4_install_artifacts()
 for name in ("umrs", "umrs_protocol", *required):
     module = importlib.import_module(name)
     expected = root / ("protocol/src" if name.startswith("umrs_protocol") else "src")
@@ -111,6 +138,7 @@ for name in ("umrs", "umrs_protocol", *required):
     )
 print(f"verified {len(required)} required imports and no R4 distributions/import roots")
 """
+)
 
 SERVER_APP_PROBE = r"""
 from umrs.extensions import load_extensions
@@ -122,11 +150,6 @@ app = _create_app()
 assert app.routes, "server application has no routes"
 print(f"constructed UMRS server app with {len(app.routes)} routes; lifespan not entered")
 """
-
-
-def normalize_distribution(name: str) -> str:
-    """Return the PEP 503 normalized distribution name."""
-    return re.sub(r"[-_.]+", "-", name).lower()
 
 
 def requirement_distribution(requirement: object) -> str | None:
@@ -184,8 +207,10 @@ def _target_problem(node: ast.AST, path: Path, target: str, kind: str) -> list[s
     if target.partition(".")[0] not in FORBIDDEN_IMPORT_ROOTS:
         return []
     return [
-        f"{path}:{getattr(node, 'lineno', 0)}:{getattr(node, 'col_offset', 0) + 1}: "
-        f"forbidden {kind} {target!r}; use umrs_protocol or the extension boundary"
+        (
+            f"{path}:{getattr(node, 'lineno', 0)}:{getattr(node, 'col_offset', 0) + 1}: "
+            f"forbidden {kind} {target!r}; use umrs_protocol or the extension boundary"
+        )
     ]
 
 

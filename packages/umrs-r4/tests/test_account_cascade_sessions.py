@@ -9,6 +9,7 @@ import pytest
 from test_account_cascade import SITE, _broker, _lease, _rec, _sweep
 from tests.fake_pg_pool import FakePool
 from umrs.admin import account_cascade as ac
+
 from umrs_r4.jobs.frontend_session_backend import (
     FrontendSessionBackend,
     FrontendSessionStatusChecker,
@@ -18,7 +19,8 @@ from umrs_r4.venues.venue_sessions import VenueSessionStore
 
 def _lane(broker, lease_id):
     class _Prov:
-        torn: list[str] = []
+        def __init__(self):
+            self.torn: list[str] = []
 
         def provision(self, cfg):
             del cfg

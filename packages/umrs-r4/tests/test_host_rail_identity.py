@@ -21,6 +21,7 @@ from test_hosts_identity import (
     b64url,
     generate_host_key,
 )
+
 from umrs_r4.api._rail_identity import RailAuthError, resolve_rail_principal
 
 pytest.importorskip("cryptography")

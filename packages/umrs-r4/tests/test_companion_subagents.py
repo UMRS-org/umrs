@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from typing_extensions import Self
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
 from umrs_r4.api._rail_identity import RailPrincipal
 from umrs_r4.api.companion_sessions import router as sessions_router
 from umrs_r4.api.companion_venue import rail_principal
@@ -81,10 +85,10 @@ class _Cursor:
         self.rows: list[tuple[Any, ...]] = []
         self.rowcount = 0
 
-    def __enter__(self) -> _Cursor:
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *_args: Any) -> bool:
+    def __exit__(self, *_args: object) -> bool:
         return False
 
     def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> None:

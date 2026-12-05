@@ -10,6 +10,7 @@ import pytest
 from umrs.extensions import loader, reset_extension_context
 from umrs.knowledge import loop_iteration_kinds
 from umrs.knowledge.loop import ResearchLoop
+
 from umrs_r4.knowledge import plan_iteration
 
 

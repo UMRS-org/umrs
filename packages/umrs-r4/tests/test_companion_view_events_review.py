@@ -32,6 +32,7 @@ from test_companion_venue_routes import (  # noqa: F401 — fixtures used by nam
     rail,
 )
 from test_companion_view_events import BASE, SID, frames, op, post, read, seqs, snap
+
 from umrs_r4.api import companion_view_events as events
 from umrs_r4.api._view_fanout import ViewHub, apply_payload
 from umrs_r4.api._view_ring import ViewRing

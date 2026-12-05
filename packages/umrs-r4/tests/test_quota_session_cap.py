@@ -28,6 +28,7 @@ from umrs.session_policy import (
     site_defaults,
     validate_rule_doc,
 )
+
 from umrs_r4.api.companion_venue import _quota_check
 from umrs_r4.quotas.session_cap import (
     check_concurrent_sessions,

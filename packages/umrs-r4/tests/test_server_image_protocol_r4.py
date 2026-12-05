@@ -10,7 +10,6 @@ import sys
 from pathlib import Path
 
 import pytest
-import umrs_r4.image_smoke as image_smoke
 from test_server_image_protocol import (
     GATE_PINS,
     R4_DOCKERFILE,
@@ -18,6 +17,8 @@ from test_server_image_protocol import (
     _install_run,
     _runtime_stage,
 )
+
+from umrs_r4 import image_smoke
 from umrs_r4.image_smoke import check_protocol_alias, check_registrations
 
 

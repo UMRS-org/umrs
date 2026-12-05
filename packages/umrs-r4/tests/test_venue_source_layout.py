@@ -3,7 +3,7 @@
 import ast
 import inspect
 
-import umrs_r4.venues.frontend_service as frontend_service
+from umrs_r4.venues import frontend_service
 
 
 def test_venue_gate_module_has_no_import_after_a_definition():
