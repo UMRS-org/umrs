@@ -177,9 +177,9 @@ def test_the_step_image_closure_needs_no_protocol():
     import sys
     from pathlib import Path
 
-    import umrs
-
-    src = str(Path(umrs.__file__).resolve().parents[1])
+    # From this file, not ``umrs.__file__``: in the parent repo's UMRS lane
+    # ``umrs`` can resolve as a namespace package whose ``__file__`` is None.
+    src = str(Path(__file__).resolve().parents[1] / "src")
     out = subprocess.run(
         [sys.executable, "-c", _NO_PROTOCOL_PROBE, src],
         capture_output=True,
