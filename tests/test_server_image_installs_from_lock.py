@@ -23,6 +23,7 @@ import pytest
 
 UMRS = Path(__file__).resolve().parents[1]
 DOCKERFILE = UMRS / "docker" / "Dockerfile.server"
+R4_DOCKERFILE = UMRS / "docker" / "Dockerfile.server-r4"
 LOCK_DIR = UMRS / "docker" / "server-image"
 FULL = LOCK_DIR / "requirements.lock.txt"
 CPU = LOCK_DIR / "requirements-cpu.lock.txt"
@@ -31,8 +32,7 @@ SMOKE = LOCK_DIR / "smoke.py"
 
 SPACY_STACK = ("spacy", "thinc", "preshed", "cymem", "srsly", "murmurhash", "blis")
 KNOWN_BAD = {"preshed": "3.0.14"}
-VALUE_FLAGS = {"-r", "--requirement", "-c", "--constraint", "-e", "--editable",
-               "-i", "--index-url"}
+VALUE_FLAGS = {"-r", "--requirement", "-c", "--constraint", "-e", "--editable", "-i", "--index-url"}
 PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?==([^\s;]+)")
 URL_PIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]* @ https://\S+#sha256=[0-9a-f]{64}$")
 
@@ -95,8 +95,9 @@ def _pins(path: Path) -> dict[str, str]:
     return {m.group(1).lower(): m.group(3) for m in matches if m}
 
 
-def test_every_pip_install_in_the_server_image_is_locked():
-    installs = pip_installs(DOCKERFILE.read_text())
+@pytest.mark.parametrize("dockerfile", [DOCKERFILE, R4_DOCKERFILE], ids=lambda p: p.name)
+def test_every_pip_install_in_the_server_image_is_locked(dockerfile):
+    installs = pip_installs(dockerfile.read_text())
     assert installs, "Dockerfile.server installs nothing?"
     problems = {" ".join(args): install_problems(args) for args in installs}
     assert {cmd: why for cmd, why in problems.items() if why} == {}
@@ -153,16 +154,23 @@ def test_the_lean_image_installs_cpu_torch():
     assert "torch-cpu.lock.txt" in text
 
 
-def test_the_build_runs_the_smoke_test_that_loads_the_model():
-    text = DOCKERFILE.read_text()
-    assert 'RUN UMRS_LEAN="${UMRS_LEAN}" python /opt/umrs/server-image-smoke.py' in text
+@pytest.mark.parametrize("dockerfile", [DOCKERFILE, R4_DOCKERFILE], ids=lambda p: p.name)
+def test_the_build_runs_the_smoke_test_that_loads_the_model(dockerfile):
+    text = re.sub(r"\\\n", " ", dockerfile.read_text())
+    assert 'UMRS_LEAN="${UMRS_LEAN}"' in text
+    if dockerfile == R4_DOCKERFILE:
+        assert "python -m umrs_r4.image_smoke" in text
+        assert "--r4" not in text
+    else:
+        assert "python /opt/umrs/server-image-smoke.py --core-only" in text
     smoke = SMOKE.read_text()
     assert 'SPACY_MODEL = "en_core_web_sm"' in smoke and "spacy.load(SPACY_MODEL" in smoke
 
 
-def test_the_image_downloads_no_unverified_binary():
+@pytest.mark.parametrize("dockerfile", [DOCKERFILE, R4_DOCKERFILE], ids=lambda p: p.name)
+def test_the_image_downloads_no_unverified_binary(dockerfile):
     """dl.min.io answered 410 and `curl -o ... || true` shipped the error page as mc."""
-    assert unverified_downloads(DOCKERFILE.read_text()) == []
+    assert unverified_downloads(dockerfile.read_text()) == []
 
 
 def test_the_rule_flags_the_old_mc_download():
@@ -180,8 +188,12 @@ def test_the_rule_rejects_the_unpinned_install_of_d41165f5():
     """The checker itself: the hotfix's install line is not locked."""
     old = (
         'RUN pip install --no-cache-dir \\\n    pyzmq boto3 "spacy==3.8.16" \\\n'
-        "    && (python -c \"import spacy\" && python -m spacy download en_core_web_sm || true)\n"
+        '    && (python -c "import spacy" && python -m spacy download en_core_web_sm || true)\n'
     )
     (first, *_) = pip_installs(old)
-    assert install_problems(first) == ["no --no-deps", "unlocked package pyzmq",
-                                       "unlocked package boto3", "unlocked package spacy==3.8.16"]
+    assert install_problems(first) == [
+        "no --no-deps",
+        "unlocked package pyzmq",
+        "unlocked package boto3",
+        "unlocked package spacy==3.8.16",
+    ]

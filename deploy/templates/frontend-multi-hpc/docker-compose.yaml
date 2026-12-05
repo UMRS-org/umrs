@@ -17,7 +17,7 @@
 x-umrs-common: &umrs-common
   build:
     context: ../../../../
-    dockerfile: umrs/docker/Dockerfile.server
+    dockerfile: umrs/docker/Dockerfile.server-r4
   image: localhost/umrs-server:latest
   restart: unless-stopped
   network_mode: host

@@ -1,11 +1,11 @@
-"""Setup scripts install umrs-protocol and r4-contracts from local paths only.
+"""Setup contracts for R4 fronts and deliberately R4-free core installs.
 
-Neither package (nor umrs) is published, so a package-index fallback installs
-whatever someone registered under the name (dependency confusion). Since
-U2.0 U-A0 (ADR-117 D-2) the server setup installs ``protocol/`` before
-r4-contracts in the same pip command and fails when either checkout is
-missing; the client setups and the umrs-front setup install both before
-resolving umrs.
+The unpublished ``umrs-protocol`` package always comes from this checkout.
+Core clients install only protocol and core UMRS. The shared
+rccs/ai4s/bdrt/octopus server setup retains R4 by default, with an explicitly
+empty ``UMRS_EXTENSIONS`` opt-out. The umrs-front setup is R4-only. Both R4
+paths install local contracts, MCP and ``umrs-r4`` in dependency order, check
+the resulting environment, prove the installed entry point, and persist R4.
 """
 
 from __future__ import annotations
@@ -16,11 +16,11 @@ from pathlib import Path
 import pytest
 
 UMRS_ROOT = Path(__file__).resolve().parents[1]
-# Exercise the shared implementations only. Operator-owned site shims and their
-# byte-level forwarding checks are validated privately with the site config.
-SERVER_SCRIPTS = ("deploy/_common/setup_server.sh",)
+COMMON_SERVER = "deploy/_common/setup_server.sh"
+SERVER_SCRIPTS = (COMMON_SERVER,)
 CLIENT_SCRIPTS = ("deploy/_common/setup_client.sh",)
 FRONT_SCRIPT = "deploy/umrs-front/setup.sh"
+FORBIDDEN_CORE = ("R4_CONTRACTS_DIR", "r4-contracts", "r4_contracts", "umrs-r4", "r4-mcp")
 
 
 def _code(rel: str) -> list[str]:
@@ -34,48 +34,95 @@ def _first(lines: list[str], pattern: str) -> int:
 
 
 @pytest.mark.parametrize("rel", SERVER_SCRIPTS)
-def test_server_installs_protocol_first_in_one_pip_command(rel: str) -> None:
+def test_server_installs_protocol_before_core(rel: str) -> None:
     lines = _code(rel)
-    install = [line for line in lines if re.search(r"pip install .*R4_CONTRACTS_DIR", line)]
-    assert install == ['pip install --quiet -e "${PROTOCOL_DIR}" -e "${R4_CONTRACTS_DIR}"']
+    assert 'pip install --quiet -e "${PROTOCOL_DIR}"' in lines
     assert 'PROTOCOL_DIR="${REPO_ROOT}/protocol"' in lines
     assert _first(lines, r"pip install .*PROTOCOL_DIR") < _first(
         lines, r'pip install .*"\$\{SRC_DIR\}"'
     )
-
-
-@pytest.mark.parametrize("rel", SERVER_SCRIPTS)
-def test_server_has_no_package_index_fallback(rel: str) -> None:
-    text = "\n".join(_code(rel))
-    assert "package index" not in text
-    assert re.search(r'\|\| die "umrs-protocol not found', text)
-    assert re.search(r'\|\| die "r4-contracts not found', text)
-
-
-@pytest.mark.parametrize("rel", SERVER_SCRIPTS)
-def test_server_verifies_umrs_protocol_import(rel: str) -> None:
-    lines = _code(rel)
-    assert _first(lines, r"^import umrs_protocol;") < _first(lines, r"^import r4_contracts;")
+    assert re.search(r'\|\| die "umrs-protocol not found', "\n".join(lines))
 
 
 @pytest.mark.parametrize("rel", CLIENT_SCRIPTS)
-def test_client_installs_local_contracts_before_umrs(rel: str) -> None:
+def test_client_installs_only_protocol_before_core(rel: str) -> None:
     lines = _code(rel)
-    local = _first(lines, r'uv pip install -e "\$\{PROTOCOL_DIR\}" -e "\$\{R4_CONTRACTS_DIR\}"')
-    assert local < _first(lines, r'uv pip install -e "\$\{SRC_DIR\}"')
+    protocol = _first(lines, r'uv pip install -e "\$\{PROTOCOL_DIR\}"')
+    assert protocol < _first(lines, r'uv pip install -e "\$\{SRC_DIR\}"')
+    assert _first(lines, r"^\s*uv pip check$") > protocol
     assert 'PROTOCOL_DIR="${SCRIPT_DIR}/../../protocol"' in [line.strip() for line in lines]
-    assert any("exit 1" in line for line in lines[:local])
-
-
-def test_front_installs_local_contracts_before_umrs() -> None:
-    lines = _code(FRONT_SCRIPT)
-    local = _first(lines, r'uv pip install -e "\$\{PROTOCOL_DIR\}" -e "\$\{R4_CONTRACTS_DIR\}"')
-    assert local < _first(lines, r'uv pip install -e "\$\{SRC_DIR\}\[all\]"')
-    assert 'PROTOCOL_DIR="${REPO_ROOT}/protocol"' in lines
+    assert any("exit 1" in line for line in lines[:protocol])
     text = "\n".join(lines)
-    assert re.search(r'\|\| die "umrs-protocol not found', text)
-    assert re.search(r'\|\| die "r4-contracts not found', text)
+    assert all(token not in text for token in FORBIDDEN_CORE)
 
 
-def test_protocol_dir_the_scripts_install_exists() -> None:
+def test_common_server_r4_install_order_and_dependency_check() -> None:
+    lines = _code(COMMON_SERVER)
+    installs = [
+        _first(lines, rf'pip install --quiet -e "\$\{{{name}\}}"')
+        for name in ("PROTOCOL_DIR", "R4_CONTRACTS_DIR", "R4_MCP_DIR", "SRC_DIR", "UMRS_R4_DIR")
+    ]
+    assert installs == sorted(installs)
+    assert _first(lines, r"^pip check$") > installs[-1]
+    assert 'UMRS_R4_DIR="${UMRS_R4_DIR:-${REPO_ROOT}/packages/umrs-r4}"' in [
+        line.strip() for line in lines
+    ]
+    text = "\n".join(lines)
+    for package in ("r4-contracts", "r4-mcp", "umrs-r4"):
+        assert re.search(rf'\|\| die "{package} not found', text)
+
+
+def test_common_server_r4_is_explicit_and_core_only_is_a_deliberate_opt_out() -> None:
+    lines = _code(COMMON_SERVER)
+    enablements = [line for line in lines if line.startswith("if [[")]
+    assert (
+        'UMRS_EXTENSIONS="${UMRS_EXTENSIONS-r4}"' in lines,
+        'r4|"") ;;' in [line.strip() for line in lines],
+        any("explicitly empty for core-only setup" in line for line in lines),
+        all("R4_CONTRACTS_DIR}/pyproject.toml" not in line for line in enablements),
+    ) == (True, True, True, True)
+
+
+def test_common_server_persists_the_explicit_extension_selection() -> None:
+    text = "\n".join(_code(COMMON_SERVER))
+    assert "grep -q '^UMRS_EXTENSIONS=' \"${SCRIPT_DIR}/.env\"" in text
+    assert 'sed -i "s/^UMRS_EXTENSIONS=.*/UMRS_EXTENSIONS=${UMRS_EXTENSIONS}/"' in text
+    assert "UMRS_EXTENSIONS=%s\\n" in text
+    assert '"${UMRS_EXTENSIONS}" >> "${SCRIPT_DIR}/.env"' in text
+
+
+def test_front_installs_the_r4_stack_in_dependency_order() -> None:
+    lines = _code(FRONT_SCRIPT)
+    installs = [
+        _first(lines, rf'uv pip install -e "\$\{{{name}\}}"')
+        for name in ("PROTOCOL_DIR", "R4_CONTRACTS_DIR", "R4_MCP_DIR")
+    ]
+    installs.append(_first(lines, r'uv pip install -e "\$\{SRC_DIR\}\[all\]"'))
+    installs.append(_first(lines, r'uv pip install -e "\$\{UMRS_R4_DIR\}"'))
+    assert installs == sorted(installs)
+    assert _first(lines, r"^uv pip check$") > installs[-1]
+    assert 'UMRS_R4_DIR="${UMRS_R4_DIR:-${REPO_ROOT}/packages/umrs-r4}"' in lines
+    text = "\n".join(lines)
+    for package in ("umrs-protocol", "r4-contracts", "r4-mcp", "umrs-r4"):
+        assert re.search(rf'\|\| die "{package} not found', text)
+
+
+@pytest.mark.parametrize("rel", (COMMON_SERVER, FRONT_SCRIPT))
+def test_r4_setup_proves_one_installed_entry_point_loads(rel: str) -> None:
+    text = "\n".join(_code(rel))
+    assert "metadata.entry_points().select(group='umrs.extensions', name='r4')" in text
+    assert "assert len(points) == 1, points" in text
+    assert "ctx = load_extensions()" in text
+    assert "assert ctx.active == ['r4'], ctx.active" in text
+
+
+def test_front_persistently_enables_the_r4_extension() -> None:
+    text = "\n".join(_code(FRONT_SCRIPT))
+    assert "UMRS_EXTENSIONS=r4" in text
+    assert "grep -q '^UMRS_EXTENSIONS=' \"${SCRIPT_DIR}/.env\"" in text
+    assert "sed -i 's/^UMRS_EXTENSIONS=.*/UMRS_EXTENSIONS=r4/'" in text
+
+
+def test_protocol_and_extension_dirs_the_scripts_install_exist() -> None:
     assert (UMRS_ROOT / "protocol" / "pyproject.toml").is_file()
+    assert (UMRS_ROOT / "packages" / "umrs-r4" / "pyproject.toml").is_file()

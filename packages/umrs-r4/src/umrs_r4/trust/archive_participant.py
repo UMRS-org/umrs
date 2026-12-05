@@ -1,37 +1,51 @@
-"""Session-archive participant of the companion trust ledger (U3 S3d).
+"""Research-session archive participation and startup archive replay.
 
 ADR-035 item 8: archiving a research session revokes its session-scope trust
-rows and writes the ``companion_session_archives`` tombstone, in the archive's
-own transaction. Core's archive (``research_sessions/store.py``) no longer
-knows the trust store: it runs the registered participants
-(``ExtensionContext.add_session_archive_participant``), and the in-tree r4
-part registers this one. Moved into ``umrs_r4`` with the trust cluster in U3 S4b.
+rows and writes the ``companion_session_archives`` tombstone in core's archive
+transaction. Startup replays every already-archived core row and then sweeps
+existing tombstones, recovering archives made while this extension was disabled.
 """
 
 from __future__ import annotations
 
-import sqlite3
 from typing import Any
 
-_TOMBSTONE_PG = (
-    "INSERT INTO companion_session_archives (session_id, archived_by) "
-    "VALUES (%s, %s) ON CONFLICT (session_id) DO NOTHING"
+STARTUP_ARCHIVED_BY = "r4.startup"
+_ARCHIVED_RESEARCH_SESSIONS = (
+    "SELECT session_id FROM research_sessions "
+    "WHERE status = 'archived' OR archived_at IS NOT NULL ORDER BY session_id"
 )
-_TOMBSTONE_SQLITE = "INSERT OR IGNORE INTO companion_session_archives (session_id, archived_by) VALUES (?, ?)"
 
 
 def revoke_trust_on_archive(cur: Any, session_id: str, archived_by: str) -> None:
-    """Tombstone + session-scope revoke on the archive's cursor (no-op unwired)."""
+    """Tombstone and revoke on core's cursor; enabled-but-unwired fails closed."""
     from umrs_r4.trust.access import get_trust_store
 
     trust_store = get_trust_store()
     if trust_store is None:
-        return
-    # Tombstone INSIDE the same transaction: check() consults
-    # companion_session_archives, so every archive channel must write it.
-    # ON CONFLICT no-op: channels may race; first tombstone wins.
-    sqlite = isinstance(cur.connection, sqlite3.Connection)
-    cur.execute(
-        _TOMBSTONE_SQLITE if sqlite else _TOMBSTONE_PG, (session_id, archived_by)
+        raise RuntimeError("R4 companion trust store is not initialized")
+    trust_store.archive_session_conn(
+        cur.connection,
+        session_id,
+        archived_by=archived_by,
     )
-    trust_store.revoke_session_scope_conn(cur.connection, session_id)
+
+
+def _archived_research_session_ids(cur: Any) -> list[str]:
+    """Read every archived core row on the caller's startup transaction."""
+    cur.execute(_ARCHIVED_RESEARCH_SESSIONS)
+    return [str(row[0]) for row in cur.fetchall()]
+
+
+def reconcile_archives_on_startup(store: Any, conn: Any) -> None:
+    """Replay core archives and old tombstones on one uncommitted connection."""
+    from umrs_r4.trust.access import reconciliation_trust_store
+
+    with reconciliation_trust_store(store):
+        cur = conn.cursor()
+        try:
+            for session_id in _archived_research_session_ids(cur):
+                revoke_trust_on_archive(cur, session_id, STARTUP_ARCHIVED_BY)
+        finally:
+            cur.close()
+    store.reconcile_existing_archives_conn(conn)

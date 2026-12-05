@@ -260,29 +260,4 @@ def test_0125_applies_and_the_store_round_trips(pg_conn):
         )
 
 
-@pytest.mark.integration
-def test_the_session_row_keeps_its_policy_through_a_job_restart(pg_conn):
-    from umrs_r4.venues.venue_sessions import VenueSessionStore
-
-    with pg_conn.cursor() as cur:
-        cur.execute(
-            "SELECT 1 FROM information_schema.columns WHERE table_name = "
-            "'companion_venue_sessions' AND column_name = 'policy'"
-        )
-        if cur.fetchone() is None:
-            pytest.skip("database not migrated to 0125 (python -m umrs.migrations)")
-    store = VenueSessionStore(_OneConnPool(_NoCommit(pg_conn)))
-    reserve = {
-        "session_id": "rs1-policy-test",
-        "user_id": "alice",
-        "subnet": "172.30.250.0/24",
-        "source_names": ("openai-main",),
-        "source_ids": ("11111111-1111-4111-8111-111111111111",),
-        "default_source_id": "11111111-1111-4111-8111-111111111111",
-        "default_source_name": "openai-main",
-        "web_policy": "none",
-    }
-    policy = {"web": {"mode": "none", "domains": []}, "origin": {"web.mode": "choice"}}
-    assert store.upsert_provisioning(**reserve, policy=policy).policy == policy
-    assert store.upsert_provisioning(**reserve, job_id="job-2").policy == policy
-    assert store.get("rs1-policy-test").to_dict()["policy"] == policy
+# The venue-session half of migration 0125 is tested in the R4 extension suite.

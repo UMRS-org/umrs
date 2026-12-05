@@ -69,6 +69,7 @@ def test_lockstep_version_with_core():
 
 def test_adapter_registers_into_core_registry(tmp_path: Path):
     from umrs.knowledge.verifiers import VERIFIER_REGISTRY
+
     from umrs_r4.verifiers import MCPVerifierConfig, register_mcp_verifier
 
     config = MCPVerifierConfig(tool_name="s2_probe", config_path=tmp_path)

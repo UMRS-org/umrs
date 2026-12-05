@@ -33,3 +33,15 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# This package used to inherit src/pyproject.toml's FastAPI exception while it
+# lived under src/. Keep that exception in a standalone UMRS checkout without
+# inheriting the R4 superproject's narrower rule selection.
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+ignore = [
+    "B008", # FastAPI route dependencies ride argument defaults by design.
+]

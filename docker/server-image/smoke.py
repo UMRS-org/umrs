@@ -1,19 +1,16 @@
-"""Server image smoke test (ADR-100): run INSIDE the built umrs-server image.
+"""Core server-image smoke test (ADR-100), run INSIDE the built image.
 
-    podman run --rm localhost/umrs-server:latest python /opt/umrs/server-image-smoke.py
+    podman run --rm <core-image> python /opt/umrs/server-image-smoke.py --core-only
 
-Dockerfile.server runs it as the last build step, so an image that cannot
-import its key libraries or load the spaCy model is never tagged. It would
-have failed the 2026-10-25 build: preshed 3.0.14 made
-``spacy.load("en_core_web_sm")`` raise OverflowError, and the rccs Text
-Embedding experience lost its text modalities at boot.
-
-It loads the model the way umrs.inference.loading.EmbeddingModel does.
-Exit 0 and one line per check on success; the first failure raises.
+The R4 variant runs this file without ``--core-only`` for the shared library
+and spaCy checks, then runs ``python -m umrs_r4.image_smoke`` for its own gate
+alias and registration checks. Keeping that code outside the core image's
+Python prevents the R4 compatibility checks from making core R4-dependent.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib
 import os
@@ -78,10 +75,20 @@ UMRS_MODULES = (
 
 SPACY_MODEL = "en_core_web_sm"
 
-# Dockerfile.server's ingest-models stage writes the notice only when it
-# bundled the models (UMRS_BUNDLE_INGEST_MODELS=1).
+# Dockerfile's ingest-models stage writes the notice only when it bundled the
+# models (UMRS_BUNDLE_INGEST_MODELS=1).
 BUNDLED_MODELS = "/opt/umrs/models"
 INGEST_NOTICE = "NOTICE-ingest-models.txt"
+
+# Distribution -> top-level import root. The core gate checks both views so an
+# accidentally copied source tree cannot hide behind missing dist metadata.
+R4_ROOTS = {
+    "r4": "r4",
+    "r4-contracts": "r4_contracts",
+    "r4-mcp": "r4_mcp",
+    "umrs-r4": "umrs_r4",
+}
+R4_APP_ROOTS = ("r4", "r4-contracts", "r4-mcp", "umrs-r4")
 
 
 def _timed(label: str, func) -> None:
@@ -117,17 +124,52 @@ def check_bundled_ingest_models(root: str = BUNDLED_MODELS) -> str:
     return ingest_models.bundle_status(root)
 
 
-def check_protocol_alias() -> str:
-    """One gate ships (ADR-117 D-2, U2.0b): ``r4_contracts.hpc_gate`` IS the
-    ``umrs_protocol`` module, and ``gate_sha256()`` hashes that module's file,
-    so the sha UMRS stores per HPC account is the bytes this image runs."""
-    import r4_contracts.hpc_gate as alias
+def check_gate_digest() -> str:
+    """Hash the protocol's own gate directly; core needs no R4 alias."""
     import umrs_protocol.hpc_gate as gate
 
-    assert alias is gate, f"r4_contracts.hpc_gate is {alias.__name__}, not umrs_protocol's"
     digest = hashlib.sha256(Path(gate.__file__).read_bytes()).hexdigest()
     assert gate.gate_sha256() == digest, "gate_sha256() does not hash umrs_protocol/hpc_gate.py"
     return digest
+
+
+def _installed_r4_distributions() -> list[str]:
+    from importlib import metadata
+
+    found = []
+    for name in R4_ROOTS:
+        try:
+            metadata.distribution(name)
+        except metadata.PackageNotFoundError:
+            continue
+        found.append(name)
+    return found
+
+
+def _importable_r4_roots() -> list[str]:
+    from importlib import util
+
+    return [name for name in R4_ROOTS.values() if util.find_spec(name) is not None]
+
+
+def _copied_r4_roots(app_root: str) -> list[str]:
+    return [name for name in R4_APP_ROOTS if (Path(app_root) / name).exists()]
+
+
+def check_core_only(app_root: str = "/app") -> None:
+    """No R4 dist metadata, source/import roots or active extension in core."""
+    installed = _installed_r4_distributions()
+    assert not installed, f"R4 distributions in the core image: {installed}"
+    importable = _importable_r4_roots()
+    assert not importable, f"R4 import roots in the core image: {importable}"
+    copied = _copied_r4_roots(app_root)
+    assert not copied, f"R4 source roots in the core image: {copied}"
+
+    from umrs.extensions.loader import load_extensions
+
+    context = load_extensions()
+    assert not context.active, f"extensions enabled in the core image: {context.active}"
+    assert not context.routers, "core image registered extension routers"
 
 
 def check_multilingual_model() -> None:
@@ -155,10 +197,20 @@ def check_multilingual_model() -> None:
     print("multilingual-e5 scores:", [round(float(x), 4) for x in scores], flush=True)
 
 
-def main() -> int:
+def _arguments(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--core-only", action="store_true", help="assert that R4 is absent")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _arguments(argv)
     check_imports(LIBRARIES)
     check_imports(UMRS_MODULES)
-    print(f"ok  umrs_protocol gate alias (sha256 {check_protocol_alias()})", flush=True)
+    print(f"ok  protocol gate digest (sha256 {check_gate_digest()})", flush=True)
+    if args.core_only:
+        check_core_only()
+        print("ok  core only: no R4 distributions, import roots or enablement", flush=True)
     _timed(f"spacy.load({SPACY_MODEL!r}) + sentencizer", check_spacy_model)
     print(f"ok  ingest models: {check_bundled_ingest_models()}", flush=True)
     _timed("multilingual-e5 Japanese retrieval", check_multilingual_model)

@@ -283,11 +283,19 @@ def compute_idempotency_key(
 #: up new content. Their keys are fresh-pass keys (below);
 #: ``JobStore.create_job`` refuses while a job of the same spec hash is live.
 INFLIGHT_DEDUPE_JOB_TYPES = frozenset({JobType.KNOWLEDGE_INGEST})
-FRESH_PASS_JOB_TYPES = frozenset({JobType.KNOWLEDGE_REINDEX}) | INFLIGHT_DEDUPE_JOB_TYPES
+FRESH_PASS_JOB_TYPES = (
+    frozenset({JobType.KNOWLEDGE_REINDEX}) | INFLIGHT_DEDUPE_JOB_TYPES
+)
 
 #: Statuses after which a job does no more work.
 TERMINAL_JOB_STATUSES = frozenset(
     {JobStatus.COMPLETED, JobStatus.ALL_COMPLETE, JobStatus.FAILED, JobStatus.CANCELLED}
+)
+
+#: Attempt states that may still own a backend resource. Drain/recovery reads
+#: include CREATED as well as the monitor's SUBMITTED/RUNNING pair.
+ACTIVE_ATTEMPT_STATUSES = frozenset(
+    {AttemptStatus.CREATED, AttemptStatus.SUBMITTED, AttemptStatus.RUNNING}
 )
 
 
@@ -418,8 +426,10 @@ class Job:
             next_run_at=_parse_datetime(data.get("next_run_at")),
             active_attempt_id=data.get("active_attempt_id"),
             commit_attempt_id=data.get("commit_attempt_id"),
-            created_at=_parse_datetime(data.get("created_at")) or datetime.now(timezone.utc).replace(tzinfo=None),
-            updated_at=_parse_datetime(data.get("updated_at")) or datetime.now(timezone.utc).replace(tzinfo=None),
+            created_at=_parse_datetime(data.get("created_at"))
+            or datetime.now(timezone.utc).replace(tzinfo=None),
+            updated_at=_parse_datetime(data.get("updated_at"))
+            or datetime.now(timezone.utc).replace(tzinfo=None),
             last_state_change_at=_parse_datetime(data.get("last_state_change_at")),
             last_heartbeat_at=_parse_datetime(data.get("last_heartbeat_at")),
         )
@@ -509,7 +519,8 @@ class JobAttempt:
             status_detail=data.get("status_detail"),
             ignored_at=_parse_datetime(data.get("ignored_at")),
             ignore_reason=data.get("ignore_reason"),
-            created_at=_parse_datetime(data.get("created_at")) or datetime.now(timezone.utc).replace(tzinfo=None),
+            created_at=_parse_datetime(data.get("created_at"))
+            or datetime.now(timezone.utc).replace(tzinfo=None),
         )
 
 

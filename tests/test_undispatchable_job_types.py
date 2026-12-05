@@ -22,6 +22,8 @@ def test_implemented_types_pass_the_guard() -> None:
     for job_type in JobType:
         if job_type in _UNDISPATCHABLE_JOB_TYPES:
             continue
+        if job_type == JobType.FRONTEND_SESSION:
+            continue  # registered/disabled/unconstructible cases have focused tests
         _enforce_dispatchable_job_type(job_type)  # must not raise
 
 

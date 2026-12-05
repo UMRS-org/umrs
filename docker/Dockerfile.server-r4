@@ -1,0 +1,200 @@
+# =============================================================================
+# Dockerfile.server-r4 — Production UMRS server image with the R4 extension
+# =============================================================================
+# Build from the parent workspace root. This preserves the full combined server
+# feature set while docker/Dockerfile.server remains the independent core image
+# built from the UMRS repository root. All config files are mounted at runtime.
+#
+# Key differences from dev Dockerfile:
+#   - Includes openssh-client for RemoteSlurmBackend (slurm-remote)
+#   - No test data, mock configs, or s3cfg baked in
+#   - All config mounted at runtime via volumes
+#   - Multi-stage build for a smaller final image (builder, bundled ingest
+#     models, runtime)
+# =============================================================================
+
+# ─── Stage 1: Build dependencies ─────────────────────────────────────────────
+FROM python:3.11-slim AS builder
+
+WORKDIR /build
+
+# System build deps
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential curl ca-certificates git \
+    && rm -rf /var/lib/apt/lists/*
+
+# Every third-party package comes from the image lock (ADR-100), installed
+# with --no-deps so pip resolves nothing on its own. The lock is exported from
+# the workspace uv.lock (umrs[server]) and carries the spaCy model pinned by
+# URL and sha256. Until 2026-10-26 this stage pip-installed an unpinned list:
+# the rebuild of 2026-10-25 picked up preshed 3.0.14, en_core_web_sm stopped
+# loading and the rccs Text Embedding experience lost its text modalities.
+COPY ./umrs/docker/server-image/*.lock.txt /build/server-image/
+
+# Torch wheel index. Default is empty => the locked CUDA build from PyPI,
+# which is what the GPU cluster images want. A CPU-only target (the stand-alone
+# single-host deployment, ADR-090) sets this to the CPU index and saves ~1.7 GB
+# of nvidia-* wheels that can never execute there:
+#   --build-arg TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
+# It then installs the LOCKED torch/torchvision versions from that index
+# (torch-cpu.lock.txt) and the rest of the lock minus the CUDA-only packages
+# (requirements-cpu.lock.txt). --index-url, not --extra-index-url: pip would
+# otherwise still prefer PyPI's CUDA build.
+ARG TORCH_INDEX_URL=""
+# UMRS_LEAN=1 uses the same CPU core without Docling + GLiNER or their unique
+# transitive dependencies. The default remains the full production lock.
+ARG UMRS_LEAN=0
+
+RUN if [ "${UMRS_LEAN}" = "1" ]; then \
+        pip install --no-cache-dir --no-deps \
+            --index-url "${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}" \
+            -r /build/server-image/torch-cpu.lock.txt \
+        && pip install --no-cache-dir --no-deps \
+            -r /build/server-image/requirements-cpu-lean.lock.txt; \
+    elif [ -n "${TORCH_INDEX_URL}" ]; then \
+        pip install --no-cache-dir --no-deps --index-url "${TORCH_INDEX_URL}" \
+            -r /build/server-image/torch-cpu.lock.txt \
+        && pip install --no-cache-dir --no-deps -r /build/server-image/requirements-cpu.lock.txt; \
+    else \
+        pip install --no-cache-dir --no-deps -r /build/server-image/requirements.lock.txt; \
+    fi \
+    && pip check
+
+# ─── Stage 2: Bundled knowledge ingest models (ADR-116 amendment) ────────────
+# Docling's layout + TableFormer weights and the GLiNER entity tagger, staged
+# at BUILD time like e5 below (maintainer request 2026-11-13: on by default),
+# so neither the servers nor the umrs-docmodels service ever download one.
+# A stage of its own, FROM the stage that has docling and gliner installed:
+# only ingest_models_stage.py (the pins and the staging code, standard library
+# at import, no runtime setting) and the notice are copied in, so an edit to
+# a runtime default or any other source never re-downloads ~1.4 GB, and the
+# hub cache (/tmp/hf) never reaches the runtime image. Every repository is
+# staged at a pinned commit (DOCLING_REVISIONS, GLINER_REVISION,
+# GLINER_BACKBONE_REVISION in ingest_models_stage.py) and `verify` fails the
+# build when a staged marker records anything else. The tree is made
+# world-readable here (not with a RUN in the runtime stage, which would copy
+# the 1.4 GB layer again) because umrs-docmodels runs as uid 65534.
+# --build-arg UMRS_BUNDLE_INGEST_MODELS=0 stages nothing (the CI smoke
+# image): the runtime then falls back to pypdf and no pre-tagging, with notes.
+FROM builder AS ingest-models
+ARG UMRS_BUNDLE_INGEST_MODELS=1
+ARG UMRS_LEAN=0
+COPY ./umrs/src/umrs/knowledge/ingest_models_stage.py /tmp/ingest/ingest_models_stage.py
+COPY ./umrs/docker/server-image/NOTICE-ingest-models.txt /tmp/ingest/NOTICE-ingest-models.txt
+WORKDIR /tmp/ingest
+RUN mkdir -p /opt/umrs/models \
+    && if [ "${UMRS_LEAN}" != "1" ] && [ "${UMRS_BUNDLE_INGEST_MODELS}" = "1" ]; then \
+        export HF_HOME=/tmp/hf HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 \
+        && python ingest_models_stage.py stage docling --dest /opt/umrs/models/docling \
+        && python ingest_models_stage.py stage gliner \
+            --dest /opt/umrs/models/gliner_medium-v2.1 \
+        && python ingest_models_stage.py verify \
+            --docling /opt/umrs/models/docling --gliner /opt/umrs/models/gliner_medium-v2.1 \
+        && cp /tmp/ingest/NOTICE-ingest-models.txt /opt/umrs/models/ \
+        && rm -rf /tmp/hf; \
+    fi \
+    && chmod -R a+rX /opt/umrs/models
+
+# ─── Stage 3: Runtime image ──────────────────────────────────────────────────
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# Runtime system deps
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    openssh-client curl ca-certificates postgresql-client podman \
+    && rm -rf /var/lib/apt/lists/*
+
+# No MinIO Client (mc) (2026-10-26, ADR-100): dl.min.io answers "410 Gone"
+# for the open-source client, and the old unverified `curl ... || true` had
+# shipped that error page as /usr/local/bin/mc since at least 2026-10-21. The
+# fronts use the SeaweedFS backend (ADR-055); a MinIO-backend site mounts a
+# verified mc binary of its own (docker/README.md).
+
+# Copy Python packages from builder
+COPY --from=builder /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
+COPY --from=builder /usr/local/bin /usr/local/bin
+
+# Bundled text embedder, intfloat/e5-base-v2 at /opt/umrs/models/e5-base-v2
+# (maintainer decision 2026-10-09): knowledge embedding and semantic search work
+# out of the box. Staged at BUILD time — UMRS never downloads a model at runtime
+# — and before the source copy, so source edits do not re-download ~420 MB.
+# --build-arg UMRS_BUNDLE_TEXT_EMBEDDER=0 skips it; the site then points
+# UMRS_KNOWLEDGE_EMBED_MODEL at a model it stages itself.
+ARG UMRS_BUNDLE_TEXT_EMBEDDER=1
+# Multilingual-e5 is bundled beside e5 for Japanese-first standalone RAG (me5b).
+# Pin the hub commit: new audiences get the same vectors, even years later.
+ARG MULTILINGUAL_E5_REVISION=d128750597153bb5987e10b1c3493a34e5a4502a
+COPY ./umrs/src/umrs/knowledge/text_embedder.py /tmp/text_embedder.py
+RUN if [ "${UMRS_BUNDLE_TEXT_EMBEDDER}" = "1" ]; then \
+        HF_HOME=/tmp/hf python /tmp/text_embedder.py stage \
+        && HF_HOME=/tmp/hf python /tmp/text_embedder.py stage \
+            --repo intfloat/multilingual-e5-base \
+            --revision "${MULTILINGUAL_E5_REVISION}" \
+            --dest /opt/umrs/models/me5b \
+        && chmod -R a+rX /opt/umrs/models/me5b \
+        && rm -rf /tmp/hf; \
+    fi \
+    && rm -f /tmp/text_embedder.py
+
+# Bundled knowledge ingest models (stage 2): /opt/umrs/models/docling,
+# /opt/umrs/models/gliner_medium-v2.1 and NOTICE-ingest-models.txt, or
+# nothing when UMRS_BUNDLE_INGEST_MODELS=0 (the stage then leaves the
+# directory empty). Before the source copy, like e5.
+COPY --from=ingest-models /opt/umrs/models/ /opt/umrs/models/
+
+COPY ./umrs/docker/server-image/NOTICE-multilingual-e5.txt /opt/umrs/models/NOTICE-multilingual-e5.txt
+
+# Local, unpublished packages: protocol and core from the pinned submodule,
+# R4 contracts and optional MCP support from the parent, then the extension.
+# Only these local packages are image inputs.
+COPY ./umrs/protocol /app/umrs-protocol
+COPY ./r4-contracts /app/r4-contracts
+COPY ./mcp-servers /app/r4-mcp
+COPY ./umrs/src /app/umrs-src
+COPY ./umrs/packages/umrs-r4 /app/umrs-r4
+
+# Install packages in editable-like mode (source available at runtime).
+# umrs-r4's mcp extra stays optional: UMRS_R4_MCP=1 installs its local r4-mcp
+# counterpart; the default registration path never imports that optional extra.
+# pip check proves every selected edge resolves, and the direct assertion proves
+# r4_contracts.hpc_gate is the umrs_protocol module (one gate, U2.0b).
+ARG UMRS_R4_MCP=0
+RUN pip install --no-cache-dir --no-deps -e /app/umrs-protocol \
+    && pip install --no-cache-dir --no-deps -e /app/r4-contracts \
+    && pip install --no-cache-dir --no-deps -e /app/umrs-src \
+    && pip install --no-cache-dir --no-deps -e /app/umrs-r4 \
+    && if [ "${UMRS_R4_MCP}" = "1" ]; then \
+        pip install --no-cache-dir --no-deps -e /app/r4-mcp; \
+    fi \
+    && pip check \
+    && python -c "import r4_contracts.hpc_gate as g, umrs_protocol.hpc_gate as p; assert g is p" \
+    && python -c "from importlib.metadata import entry_points as e; assert [x.value for x in e(group='umrs.extensions') if x.name == 'r4'] == ['umrs_r4:register']"
+
+# Shared checks live in the core smoke without R4 imports. The extension owns
+# the alias/entry-point/registration half, run separately below.
+COPY ./umrs/docker/server-image/smoke.py /opt/umrs/server-image-smoke.py
+ARG UMRS_LEAN=0
+RUN UMRS_LEAN="${UMRS_LEAN}" python /opt/umrs/server-image-smoke.py
+ENV UMRS_EXTENSIONS=r4
+RUN UMRS_EXTENSIONS=r4 UMRS_R4_MCP="${UMRS_R4_MCP}" \
+    python -m umrs_r4.image_smoke
+
+# Create directories for runtime mounts
+RUN mkdir -p /etc/umrs /app/logs /run/umrs-ssh \
+    && chmod 700 /run/umrs-ssh
+
+# SSH config: disable strict host key checking for automated operation
+# (keys are mounted from host, ControlMaster sockets use /run/umrs-ssh/)
+RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh \
+    && printf 'Host *\n  StrictHostKeyChecking accept-new\n  UserKnownHostsFile /root/.ssh/known_hosts\n  ControlPath /run/umrs-ssh/%%h-%%p\n' \
+    > /root/.ssh/config \
+    && chmod 600 /root/.ssh/config
+
+ENV PYTHONUNBUFFERED=1
+ENV UMRS_CONFIG=/etc/umrs
+
+EXPOSE 8000
+
+# Default entrypoint — conf path overridden via env or compose command
+CMD ["python", "/app/umrs-src/server_umrs.py", "-c", "/etc/umrs/conf_umrs.json"]

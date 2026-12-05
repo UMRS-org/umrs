@@ -1,28 +1,42 @@
-"""Process-global trust store accessor (ADR-053; umrs_r4 since U3 S4b).
+"""Process-global trust store access and startup-local archive reconciliation.
 
-`umrs.api.companion` previously owned the singleton factory/global used both
-by its routes and by jobs' archive cascade (`jobs/session_gc.py`, a
-foundation layer). The singleton now lives in the shared layer; the api
-module re-exports `get_trust_store`/`set_trust_store` unchanged so api
-callers are byte-identical (step 1.1).
+The published store is used by routes and ordinary archive participants. During
+startup, however, the previous global must already be cleared while the new
+store's transaction is still uncommitted. A context-local override lets that
+one replay use the existing participant without publishing the candidate store.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 _trust_store = None
+_reconciling_trust: ContextVar[Any | None] = ContextVar("reconciling_trust", default=None)
 
 
 def set_trust_store(store: Any) -> None:
-    """Install the process trust store (sidecar boot) — once."""
+    """Install the process trust store, or clear it with ``None``."""
     global _trust_store
     _trust_store = store
 
 
 def get_trust_store():
-    """Return the installed trust store (or None when not wired)."""
-    return _trust_store
+    """Return the startup-local candidate, then the published store."""
+    reconciling = _reconciling_trust.get()
+    return _trust_store if reconciling is None else reconciling
 
 
-__all__ = ["get_trust_store", "set_trust_store"]
+@contextmanager
+def reconciliation_trust_store(store: Any) -> Iterator[None]:
+    """Expose an uncommitted startup store only inside this replay context."""
+    token = _reconciling_trust.set(store)
+    try:
+        yield
+    finally:
+        _reconciling_trust.reset(token)
+
+
+__all__ = ["get_trust_store", "reconciliation_trust_store", "set_trust_store"]

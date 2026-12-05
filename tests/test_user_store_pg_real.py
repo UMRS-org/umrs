@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 
 import pytest
-from test_companion_snapshot_lww_pg import _db_url
 from umrs.admin.user_store import (
     UserRecord,
     UserStore,
@@ -35,9 +34,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def _test_db_url() -> str:
-    explicit = os.environ["UMRS_TEST_DB_URL"]
-    assert _db_url() == explicit
-    return explicit
+    return os.environ["UMRS_TEST_DB_URL"]
 
 
 def _connect():

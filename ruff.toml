@@ -1,0 +1,5 @@
+# Standalone Ruff defaults for paths not covered by src/pyproject.toml,
+# tests/ruff.toml, or packages/umrs-r4/pyproject.toml. Keeping the nearest
+# configuration here makes hosted UMRS CI and a parent-workspace checkout agree.
+target-version = "py310"
+line-length = 100

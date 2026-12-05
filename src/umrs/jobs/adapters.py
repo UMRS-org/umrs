@@ -1478,6 +1478,8 @@ def create_backend_factory(
     session_store=None,
     extension_backends=None,
     session_gc_backend=None,
+    extension_context=None,
+    db_pool=None,
 ):
     """
     Create a backend factory function for JobService.
@@ -1603,7 +1605,12 @@ def create_backend_factory(
             raise ValueError(f"Unsupported job type: {job_type}")
         return lazy()
 
-    return _with_extension_lanes(factory, extension_backends or {})
+    return _with_extension_lanes(
+        factory,
+        extension_backends or {},
+        extension_context=extension_context,
+        db_pool=db_pool,
+    )
 
 
 def _research_loop_backend() -> OrchestratorBackend:
@@ -1641,19 +1648,29 @@ _LAZY_BACKENDS: dict[JobType, Callable[[], OrchestratorBackend]] = {
 }
 
 
-def _with_extension_lanes(inner, backends: dict[str, Any]):
-    """U3 S3b: serve extension-owned job types from the lanes their extension
-    registered (``frontend_session``: ADR-046 A2, where UMRS_VENUE_ENABLED);
-    an extension type with no lane here fails loudly (the claim query already
-    skips those rows, D8)."""
-    from .extension_job_types import EXTENSION_JOB_TYPES
+def _with_extension_lanes(
+    inner,
+    backends: dict[str, Any],
+    *,
+    extension_context: Any | None = None,
+    db_pool: Any | None = None,
+):
+    """Serve the cached extension pair, retrying unavailable construction.
+
+    The optional arguments preserve the old standalone-factory API.  Durable
+    startup passes its actual pool/context so REST, dispatch and reconciliation
+    resolve the same backend instead of independently constructing lanes.
+    """
+    from .extension_job_types import EXTENSION_JOB_TYPES, build_job_type_lane
 
     def factory(job_type: JobType) -> OrchestratorBackend:
         backend = backends.get(job_type.value)
         if backend is not None:
             return backend
         if job_type.value in EXTENSION_JOB_TYPES:
-            raise RuntimeError(f"{job_type.value} lane not configured on this server")
+            lane = build_job_type_lane(job_type.value, db_pool, ctx=extension_context)
+            backends[job_type.value] = lane[0]
+            return lane[0]
         return inner(job_type)
 
     return factory

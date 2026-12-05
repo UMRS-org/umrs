@@ -1,0 +1,2 @@
+# Exact-count, exact-reason JUnit skips for the stdlib protocol suite.
+# Empty means every collected protocol test must execute.

@@ -17,7 +17,6 @@ from fastapi import HTTPException
 from umrs.extensions import loader, reset_extension_context
 from umrs.knowledge import loop_iteration_kinds
 from umrs.knowledge.loop import ResearchLoop
-from umrs_r4.knowledge import plan_iteration
 
 
 @pytest.fixture(autouse=True)
@@ -51,19 +50,6 @@ def _plain_loop() -> ResearchLoop:
     return loop
 
 
-def test_r4_provides_the_plan_kind():
-    kind = loop_iteration_kinds.kind_for_loop(_plan_loop())
-    assert kind.name == "plan"
-    assert kind.matches is plan_iteration.is_plan_loop
-    assert loop_iteration_kinds.kind_for_loop(_plain_loop()) is None
-
-
-def test_start_resolution():
-    assert loop_iteration_kinds.kind_for_start(SimpleNamespace(iteration_plan="  ")) is None
-    kind = loop_iteration_kinds.kind_for_start(SimpleNamespace(iteration_plan="research-round"))
-    assert kind.name == "plan"
-
-
 def test_without_the_extension_a_plan_loop_is_refused_by_name(monkeypatch):
     _without_extensions(monkeypatch)
     with pytest.raises(loop_iteration_kinds.IterationKindUnavailable, match="'r4'"):
@@ -93,17 +79,6 @@ def _capture_engine_register(monkeypatch) -> list[Any]:
         lambda _loop, **kw: registered.append(kw["engine_factory"]),
     )
     return registered
-
-
-def test_a_thread_rehosted_plan_loop_resumes_on_the_plan_executor(monkeypatch):
-    # Fails on the pre-S3c tree: the re-host fell through to the phased engine.
-    from umrs.api import loop as loop_api
-
-    registered = _capture_engine_register(monkeypatch)
-    monkeypatch.setattr(loop_api._loop_store, "save", lambda _loop: None)
-    monkeypatch.setattr(loop_api, "_get_engine", lambda: pytest.fail("not the phased engine"))
-    loop_api._rehost_on_thread(_plan_loop(hosting="thread"))
-    assert isinstance(registered[0](), plan_iteration.PlanIterationEngine)
 
 
 def test_rehost_without_the_extension_refuses(monkeypatch):

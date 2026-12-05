@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from tests.test_rs0_admin_sessions import SECRET, _bearer
+from tests.rs0_auth_helpers import SECRET, _bearer
 from umrs.api import audit_events
 from umrs.api.security_incidents import router
 from umrs.security_watch.incidents import Incident, ShadowAction

@@ -15,7 +15,7 @@
 # =============================================================================
 set -euo pipefail
 
-# shellcheck source=./cluster-context.sh
+# shellcheck source=/dev/null # Resolved from this script's directory, not the caller's cwd.
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cluster-context.sh"
 cd "$UMRS_CLUSTER_DIR"
 
@@ -25,9 +25,17 @@ SRC_DIR="${REPO_ROOT}/src"
 VENV_DIR="${SCRIPT_DIR}/.venv"
 UMRS_CONFIG_DIR="${HOME}/.config/umrs"
 RIVAULT_DATA_DIR="${UMRS_CONFIG_DIR}/rivault_data"
+# The rccs/ai4s/bdrt/octopus users of this shared setup are R4 fronts. Core-only
+# is a deliberate opt-out (UMRS_EXTENSIONS=), never directory auto-detection.
+UMRS_EXTENSIONS="${UMRS_EXTENSIONS-r4}"
 
 log()  { echo "[setup] $*"; }
 die()  { echo "[setup] ERROR: $*" >&2; exit 1; }
+
+case "${UMRS_EXTENSIONS}" in
+    r4|"") ;;
+    *) die "UMRS_EXTENSIONS must be 'r4' or explicitly empty for core-only setup." ;;
+esac
 
 ensure_symlink() {
     local target="$1"
@@ -115,35 +123,62 @@ log "Installing server dependencies from ${SRC_DIR}/requirements.txt ..."
 # pip will skip them if the version satisfies the requirement.
 pip install --quiet -r "${SRC_DIR}/requirements.txt"
 
-# ─── Install umrs-protocol and r4-contracts from local paths only ──────────
-# Neither is published (nor is umrs), so a package-index fallback would install
-# whatever someone registered under the name (dependency confusion): a missing
-# checkout fails instead. umrs-protocol (ADR-117 D-2) goes first, in the same
-# pip command, so r4-contracts never resolves it from an index.
+# ─── Install local packages in dependency order ─────────────────────────────
+# Never resolve an unpublished local project from a package index. Core needs
+# only protocol/ and src/; the R4 path adds its siblings explicitly.
 PROTOCOL_DIR="${REPO_ROOT}/protocol"
-R4_CONTRACTS_DIR="${R4_CONTRACTS_DIR:-${REPO_ROOT}/../r4-contracts}"
 [[ -f "${PROTOCOL_DIR}/pyproject.toml" ]] \
     || die "umrs-protocol not found at ${PROTOCOL_DIR} (incomplete umrs checkout)."
-[[ -f "${R4_CONTRACTS_DIR}/pyproject.toml" ]] \
-    || die "r4-contracts not found at ${R4_CONTRACTS_DIR}; set R4_CONTRACTS_DIR to the superproject's r4-contracts."
-log "Installing umrs-protocol and r4-contracts (editable) from ${PROTOCOL_DIR} and ${R4_CONTRACTS_DIR} ..."
-pip install --quiet -e "${PROTOCOL_DIR}" -e "${R4_CONTRACTS_DIR}"
+log "Installing umrs-protocol (editable) from ${PROTOCOL_DIR} ..."
+pip install --quiet -e "${PROTOCOL_DIR}"
+
+if [[ "${UMRS_EXTENSIONS}" == "r4" ]]; then
+    R4_CONTRACTS_DIR="${R4_CONTRACTS_DIR:-${REPO_ROOT}/../r4-contracts}"
+    R4_MCP_DIR="${R4_MCP_DIR:-${REPO_ROOT}/../mcp-servers}"
+    UMRS_R4_DIR="${UMRS_R4_DIR:-${REPO_ROOT}/packages/umrs-r4}"
+    [[ -f "${R4_CONTRACTS_DIR}/pyproject.toml" ]] \
+        || die "r4-contracts not found at ${R4_CONTRACTS_DIR}; set R4_CONTRACTS_DIR to the superproject's r4-contracts."
+    [[ -f "${R4_MCP_DIR}/pyproject.toml" ]] \
+        || die "r4-mcp not found at ${R4_MCP_DIR}; set R4_MCP_DIR to the superproject's mcp-servers."
+    [[ -f "${UMRS_R4_DIR}/pyproject.toml" ]] \
+        || die "umrs-r4 not found at ${UMRS_R4_DIR} (incomplete umrs checkout)."
+    log "Installing R4 contracts and MCP support from local paths ..."
+    pip install --quiet -e "${R4_CONTRACTS_DIR}"
+    pip install --quiet -e "${R4_MCP_DIR}"
+fi
 
 # ─── Install umrs package in editable mode ───────────────────────────────────
 log "Installing umrs package (editable mode) ..."
 pip install --quiet -e "${SRC_DIR}"
 
+if [[ "${UMRS_EXTENSIONS}" == "r4" ]]; then
+    log "Installing the R4 extension from ${UMRS_R4_DIR} ..."
+    pip install --quiet -e "${UMRS_R4_DIR}"
+fi
+pip check
+
 # ─── Verify key imports ─────────────────────────────────────────────────────
 log "Verifying installation..."
 python3 -c "
 import umrs_protocol; print('  umrs-protocol OK')
-import r4_contracts; print('  r4-contracts OK')
 import umrs; print(f'  umrs package OK ({umrs.__file__})')
 import torch; print(f'  torch {torch.__version__} (CUDA: {torch.cuda.is_available()})')
 from sentence_transformers import SentenceTransformer; print('  sentence-transformers OK')
 from umrs.orchestrator.site_config import load_site_config
 cfg = load_site_config(r'${SCRIPT_DIR}/site.yaml'); print(f'  site config OK ({cfg.name})')
 " || die "Import verification failed — check the installation."
+if [[ "${UMRS_EXTENSIONS}" == "r4" ]]; then
+    UMRS_EXTENSIONS=r4 python3 -c "
+from importlib import metadata
+points = metadata.entry_points().select(group='umrs.extensions', name='r4')
+assert len(points) == 1, points
+from umrs.extensions import load_extensions
+ctx = load_extensions()
+assert ctx.active == ['r4'], ctx.active
+import r4_contracts, r4_mcp, umrs_r4
+print('  R4 extension entry point is unique and loads')
+" || die "R4 extension import or entry-point verification failed."
+fi
 
 # ─── Link canonical deployment files into ~/.config/umrs/ ──────────────────
 # rivault_launcher.py (via config.py) looks for the wrapper at:
@@ -202,6 +237,14 @@ fi
 if [[ ! -f "${SCRIPT_DIR}/.env" ]]; then
     log "Copying env.example to .env — edit it before starting."
     cp "${SCRIPT_DIR}/env.example" "${SCRIPT_DIR}/.env"
+fi
+
+# Persist the explicit selection across start.sh's .env import.
+if grep -q '^UMRS_EXTENSIONS=' "${SCRIPT_DIR}/.env"; then
+    sed -i "s/^UMRS_EXTENSIONS=.*/UMRS_EXTENSIONS=${UMRS_EXTENSIONS}/" "${SCRIPT_DIR}/.env"
+else
+    printf '\n# Explicit UMRS extension selection (empty = core only).\nUMRS_EXTENSIONS=%s\n' \
+        "${UMRS_EXTENSIONS}" >> "${SCRIPT_DIR}/.env"
 fi
 
 # ─── Summary ─────────────────────────────────────────────────────────────────

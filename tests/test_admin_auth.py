@@ -12,14 +12,8 @@ import ast
 from pathlib import Path
 
 import pytest
-from umrs.api import admin_auth
-from umrs_r4.api import admin_sessions
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "umrs" / "api"
-
-
-def test_admin_sessions_reexports_the_core_dependency():
-    assert admin_sessions.require_session_admin is admin_auth.require_session_admin
 
 
 @pytest.mark.parametrize("name", ["admin_usage.py", "admin_session_policy.py"])

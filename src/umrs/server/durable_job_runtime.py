@@ -10,6 +10,7 @@ import time
 from concurrent.futures import TimeoutError as FutureTimeoutError
 
 from umrs.jobs.models import JobType
+from umrs.jobs.store import JobStore
 from umrs.metrics import METRICS
 from umrs.orchestrator.durable import DurableOrchestrationService
 from umrs.server.job_tracking_handler import (
@@ -67,9 +68,16 @@ class DurableJobRuntimeError(RuntimeError):
 class DurableJobRuntime:
     """Own a DurableOrchestrationService on a dedicated asyncio loop thread."""
 
-    def __init__(self, db_pool, service: DurableOrchestrationService | None = None):
+    def __init__(
+        self,
+        db_pool,
+        service: DurableOrchestrationService | None = None,
+        job_store: JobStore | None = None,
+    ):
         self._db_pool = db_pool
-        self._service = service or DurableOrchestrationService(db_pool=db_pool)
+        self._service = service or DurableOrchestrationService(
+            db_pool=db_pool, job_store=job_store
+        )
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._command_backend: DurableJobCommandBackend | None = None
@@ -236,7 +244,11 @@ class DurableJobRuntime:
         try:
             try:
                 loop.run_until_complete(self._startup())
-            except BaseException as exc:
+            except (asyncio.CancelledError, KeyboardInterrupt, SystemExit) as exc:
+                self._startup_error = exc
+                self._startup_complete.set()
+                return
+            except Exception as exc:  # noqa: BLE001 — always wake start()
                 self._startup_error = exc
                 self._startup_complete.set()
                 return
@@ -293,14 +305,57 @@ def start_durable_job_runtime_from_env(
     with _start_lock:
         running = _global_runtime
         if running is not None and not getattr(running, "_shutdown_called", False):
-            logger.info("Durable job runtime already running in this process; reusing it")
+            logger.info(
+                "Durable job runtime already running in this process; reusing it"
+            )
             return running
         return _start_new_runtime(timeout)
 
 
+def _upgrade_direct_loop_store() -> None:
+    """Give a direct server the sidecar's durable sync-loop upgrade.
+
+    A combined boot must not replace the sidecar's live store. Without a DSN,
+    direct startup keeps the same best-effort in-memory behavior as the sidecar.
+    """
+    try:
+        from umrs.api._asyncpg_pool import _resolve_knowledge_dsn
+
+        dsn_sync, _ = _resolve_knowledge_dsn()
+        if dsn_sync:
+            from umrs.api.loop import configure_loop_store_sync, get_loop_store
+
+            if get_loop_store().is_memory:
+                configure_loop_store_sync(dsn_sync)
+    except Exception:
+        logger.warning("loop store upgrade failed for direct server", exc_info=True)
+
+
+def _ensure_direct_job_store(db_pool) -> JobStore:
+    """Bind the API facade to one pool store, preserving an HTTP identity."""
+    from umrs.api.jobs import get_optional_job_store, set_job_store
+
+    existing = get_optional_job_store()
+    if existing is not None:
+        return existing
+    store = JobStore(db_pool)
+    set_job_store(store)
+    return store
+
+
+def _initialize_direct_stores(db_pool) -> JobStore:
+    """Finish shared storage setup before extension hosts and reconciliation."""
+    _upgrade_direct_loop_store()
+    return _ensure_direct_job_store(db_pool)
+
+
 def _start_new_runtime(timeout: float) -> DurableJobRuntime | None:
+    from umrs.extensions import get_extension_context
     from umrs.orchestrator.detection import detect_backend
 
+    # Registration/import errors name the enabled extension and escape this
+    # best-effort runtime initializer; they must not become a warning-and-skip.
+    extension_context = get_extension_context()
     detection = detect_backend()
     logger.info("Orchestrator backend detection: %s", detection.backend)
 
@@ -314,7 +369,14 @@ def _start_new_runtime(timeout: float) -> DurableJobRuntime | None:
         # ADR-115 D-2 (MB-S2a): step outputs this runtime collects get
         # provenance rows through the runtime's own pool.
         set_provenance_pool(db_pool)
-        runtime = DurableJobRuntime(db_pool=db_pool)
+        # Direct servers have no HTTP-sidecar initializer. The API and every
+        # plan-host closure share this store before reconciliation can re-host
+        # a persisted plan; this adds no scheduler or second state location.
+        job_store = _initialize_direct_stores(db_pool)
+        from umrs.extensions.seams import run_extension_startups
+
+        run_extension_startups(extension_context, db_pool)
+        runtime = DurableJobRuntime(db_pool=db_pool, job_store=job_store)
         runtime.start(timeout=timeout)
         _set_runtime(runtime)
         logger.info("Durable job runtime started")

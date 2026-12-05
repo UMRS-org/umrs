@@ -14,10 +14,6 @@ refused both new fields as unknown.
 from __future__ import annotations
 
 import pytest
-from test_companion_venue_routes import FakeSealed, _meta, _start
-from test_companion_venue_routes import harness as _venue_harness  # noqa: F401 — fixture
-from test_hosts_janitor_pg import _db_url, _session
-from test_hosts_janitor_pg import pool as _pg_pool  # noqa: F401 — fixture
 from umrs.hosts import HostRecord, HostRegistry
 from umrs.hosts.placement import (
     DEFAULT_ISOLATION,
@@ -32,7 +28,6 @@ from umrs.hosts.placement import (
     parse_memory_gb,
     place,
 )
-from umrs.hosts.registry import _Change
 from umrs.session_policy import (
     PolicyError,
     PolicyRule,
@@ -45,19 +40,6 @@ from umrs.session_policy import (
     site_defaults,
     validate_rule_doc,
 )
-
-
-@pytest.fixture()
-def harness(_venue_harness):  # noqa: F811 — the imported fixture, by name
-    """The venue routes' harness (test_companion_venue_routes)."""
-    return _venue_harness
-
-
-@pytest.fixture()
-def pool(_pg_pool):  # noqa: F811 — the imported fixture, by name
-    """A scratch-schema Postgres pool (test_hosts_janitor_pg)."""
-    return _pg_pool
-
 
 BOTH = ("inline", "agent")
 NFT = {"runtime": "crun", "egress": "nft"}
@@ -454,135 +436,7 @@ def test_resolved_policy_carries_the_new_sections():
     assert policy["mcp"] == {"max_instances": None}
 
 
-# ── the venue start (FrontendVenueService, routes harness) ─────────────────
-
-
-def _registry(**inline) -> HostRegistry:
-    registry = HostRegistry(None, venue="site-a")
-    registry.register("local", **inline)
-    return registry
-
-
-def _own_model_start(h):
-    """A sensitive project's start with a self-deployed source (the ADR-062
-    source gate admits it), so only placement can refuse it."""
-    own = _meta("own-model", allow_host="https://models.example.org")
-    own.provider_kind = "vllm"
-    h.service._sealed = FakeSealed({("alice", "own-model"): own})
-    h.pool.seed("alice", "sess-1")
-    h.pool.projects = {"proj-s": "sensitive"}
-    return _start(h, source_refs=["own-model"], project="proj-s")
-
-
-def test_single_node_start_unchanged_and_names_its_host(harness):
-    harness.pool.seed("alice", "sess-1")
-    r = _start(harness)
-    assert r.status_code == 200, r.text
-    assert harness.jobs.created[0]["spec"]["host_id"] == "local"
-
-
-def test_drained_front_takes_no_new_session(harness):
-    harness.pool.seed("alice", "sess-1")
-    registry = _registry()
-    registry.drain("local", "maintenance")
-    harness.service.host_registry = registry
-    r = _start(harness)
-    assert r.status_code == 503, r.text
-    assert r.headers["x-platform-error-code"] == "companionvenue.no_host"
-    assert not harness.jobs.created
-
-
-def test_sensitive_project_refused_on_a_squid_only_front(harness):
-    """The inline front reports crun/squid-only unless the site declares a
-    tier: a sensitive project's session is refused by name, no job made."""
-    r = _own_model_start(harness)
-    assert r.status_code == 503, r.text
-    assert r.headers["x-platform-error-code"] == "companionvenue.no_host"
-    assert "isolation" in r.json()["detail"]
-    assert not harness.jobs.created
-
-
-def test_sensitive_project_starts_on_a_declared_sensitive_front(harness):
-    harness.service.host_registry = _registry(isolation={"tier": "sensitive"})
-    r = _own_model_start(harness)
-    assert r.status_code == 200, r.text
-
-
-def test_sensitive_project_starts_on_an_nft_front(harness):
-    harness.service.host_registry = _registry(isolation=NFT)
-    assert _own_model_start(harness).status_code == 200
-
-
-def test_pinned_session_refused_when_its_host_is_down(harness, monkeypatch):
-    """A cpu:<host> session whose host is down: 409 host_unavailable, and
-    never a job on the front, which is active and empty."""
-    harness.pool.seed("alice", "sess-1")
-    harness.pool.table[("alice", "sess-1")]["venue"] = "cpu:atom-0"
-    monkeypatch.setattr("umrs_r4.venues.frontend_service.declared_cpu_hosts", lambda: {"atom-0"})
-    registry = _registry()
-    registry.register("atom-0", launch_mode="agent")
-    registry._backend.transition(  # what the janitor's mark_down leaves
-        "site-a", "atom-0", _Change(("active",), "down", "no heartbeat", "")
-    )
-    harness.service.host_registry = registry
-    r = _start(harness)
-    assert r.status_code == 409, r.text
-    assert r.headers["x-platform-error-code"] == "companionvenue.host_unavailable"
-    assert not harness.jobs.created
-
-
-def test_policy_labels_the_front_lacks_refuse_the_start(harness):
-    from umrs.session_policy import PolicyRuleStore
-
-    harness.pool.seed("alice", "sess-1")
-    store = PolicyRuleStore()
-    store.put(
-        PolicyRule(
-            venue="", scope="site", subject="", layer="admin",
-            doc={"placement": {"labels": ["gpu"]}},
-        )
-    )  # fmt: skip
-    harness.service.policy_store = store
-    r = _start(harness)
-    assert r.status_code == 503, r.text
-    assert r.headers["x-platform-error-code"] == "companionvenue.no_host"
-    assert "labels" in r.json()["detail"]
-
-
-# ── the load map on Postgres (env-gated like the other *_pg suites) ────────
-
-
-@pytest.mark.skipif(_db_url() is None, reason="no CI-shape Postgres")
-def test_host_load_counts_live_sessions_per_host_at_this_site(pool):
-    from umrs_r4.quotas.host_load import host_load
-
-    _session(pool, "s1", host="local", site="site-a", state="running")
-    _session(pool, "s2", host="local", site="site-a", state="paused")
-    _session(pool, "s3", host="h-b", site="site-a", state="provisioning")
-    _session(pool, "s4", host="h-b", site="site-a", state="stopped")
-    _session(pool, "s5", host="local", site="site-b", state="running")
-    assert host_load(pool, "site-a") == {"local": 2, "h-b": 1}
-    assert host_load(pool, "site-c") == {}
-    assert host_load(None, "site-a") == {}
-
-
-# ── the hosts registry switched off (review SH-H2) ─────────────────────────
-
-
-def test_hosts_registry_switched_off_places_on_the_inline_host(monkeypatch):
-    """``UMRS_HOSTS_ENABLED=false`` turns the registry loop off, so the
-    inline host never registers: placement read the empty Postgres registry
-    and refused every start ``no_host``. Off now means this process's inline
-    host alone (the service's in-memory registry), as without a pool."""
-    from umrs_r4.api.companion_venue import _host_sources
-
-    monkeypatch.setenv("UMRS_HOSTS_ENABLED", "false")
-    registry, load = _host_sources(object(), "site-a")
-    assert registry is None
-    assert callable(load)
-    monkeypatch.setenv("UMRS_HOSTS_ENABLED", "true")
-    registry, _ = _host_sources(object(), "site-a")
-    assert isinstance(registry, HostRegistry)
+# R4 venue-start integration consumes these core helpers in the extension suite.
 
 
 def test_hosts_enabled_flag():

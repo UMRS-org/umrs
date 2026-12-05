@@ -20,6 +20,8 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 ACTIVE_STATES = ("provisioning", "running")
+#: Rows that can still own podman resources; host_lost is deliberately absent.
+DRAIN_STATES = (*ACTIVE_STATES, "paused")
 # ``host_lost``: the session's host went down (ADR-098 D-4; set by the hosts
 # janitor through ``umrs_r4.venues.host_sessions``, never by a route).
 VALID_STATES = ("provisioning", "running", "paused", "failed", "stopped", "host_lost")
@@ -56,11 +58,7 @@ def _now() -> datetime:
 
 
 def _iso(value: Any) -> str | None:
-    return (
-        value.isoformat()
-        if isinstance(value, datetime)
-        else (str(value) if value else None)
-    )
+    return value.isoformat() if isinstance(value, datetime) else (str(value) if value else None)
 
 
 @dataclass
@@ -178,6 +176,23 @@ class VenueSessionStore:
         )
         return [_row_from_tuple(r) for r in rows]
 
+    def list_for_drain(self) -> list[VenueSessionRow]:
+        """Every non-host_lost row that can still own a sandbox or lease."""
+        if self._pool is None:
+            return [r for r in self._rows.values() if r.state in DRAIN_STATES]
+        rows = self._fetchall(
+            f"{_SELECT} WHERE state = ANY(%s) ORDER BY started_at",
+            (list(DRAIN_STATES),),
+        )
+        return [_row_from_tuple(r) for r in rows]
+
+    def list_lease_sessions(self) -> list[VenueSessionRow]:
+        """All lease-bearing rows for the post-drain proof, any job outcome."""
+        if self._pool is None:
+            return [r for r in self._rows.values() if r.lease_id]
+        rows = self._fetchall(f"{_SELECT} WHERE lease_id <> '' ORDER BY started_at", ())
+        return [_row_from_tuple(r) for r in rows]
+
     def list_for_admin(
         self, *, user_id: str = "", state: str = "", project: str = "", limit: int = 100
     ) -> list[tuple[VenueSessionRow, str]]:
@@ -188,9 +203,7 @@ class VenueSessionStore:
         In memory (tests, dev) no job table exists: the project is "" and a
         project filter matches nothing."""
         if self._pool is None:
-            return _memory_admin_rows(
-                self._rows.values(), user_id, state, project, limit
-            )
+            return _memory_admin_rows(self._rows.values(), user_id, state, project, limit)
         rows = self._fetchall(*_admin_list_sql(user_id, state, project, limit))
         return [(_row_from_tuple(r[:-1]), str(r[-1] or "")) for r in rows]
 
@@ -303,17 +316,13 @@ class VenueSessionStore:
     def mark_running(
         self, session_id: str, *, lease_id: str, egress_ip: str
     ) -> VenueSessionRow | None:
-        return self._transition(
-            session_id, state="running", lease_id=lease_id, egress_ip=egress_ip
-        )
+        return self._transition(session_id, state="running", lease_id=lease_id, egress_ip=egress_ip)
 
     def mark_failed(self, session_id: str, reason: str) -> VenueSessionRow | None:
         return self._transition(session_id, state="failed", reason=reason, stopped=True)
 
     def mark_stopped(self, session_id: str, reason: str = "") -> VenueSessionRow | None:
-        return self._transition(
-            session_id, state="stopped", reason=reason, stopped=True
-        )
+        return self._transition(session_id, state="stopped", reason=reason, stopped=True)
 
     def mark_paused(self, session_id: str, reason: str = "") -> VenueSessionRow | None:
         """D-09 pause verb: provisioning/running → paused (lease stays warm —
@@ -332,9 +341,7 @@ class VenueSessionStore:
             return None
         return self._transition(session_id, state="running", reason="resumed")
 
-    def update_runtime(
-        self, session_id: str, runtime: dict[str, Any]
-    ) -> VenueSessionRow | None:
+    def update_runtime(self, session_id: str, runtime: dict[str, Any]) -> VenueSessionRow | None:
         """Merge worker-reported runtime fields (phase, turn_seq, partial…)."""
         current = self.get(session_id)
         if current is None:
@@ -439,9 +446,7 @@ def project_session_state(pool: Any, owner: str, session_id: str, state: str) ->
             commit()
         return applied
     except Exception:  # projection never masks the runtime result
-        logger.warning(
-            "session state projection failed for %s", session_id, exc_info=True
-        )
+        logger.warning("session state projection failed for %s", session_id, exc_info=True)
         return False
     finally:
         pool.putconn(conn)
@@ -457,17 +462,13 @@ def _memory_admin_rows(
     if project:
         return []
     picked = [
-        r
-        for r in rows
-        if (not user_id or r.user_id == user_id) and (not state or r.state == state)
+        r for r in rows if (not user_id or r.user_id == user_id) and (not state or r.state == state)
     ]
     picked.sort(key=lambda r: r.started_at or _now(), reverse=True)
     return [(r, "") for r in picked[: max(0, limit)]]
 
 
-def _admin_list_sql(
-    user_id: str, state: str, project: str, limit: int
-) -> tuple[str, tuple]:
+def _admin_list_sql(user_id: str, state: str, project: str, limit: int) -> tuple[str, tuple]:
     """Rows joined to their session job for the project (one query)."""
     cols = ", ".join(f"s.{c}" for c in _COLUMNS)
     sql = (
