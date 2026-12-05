@@ -117,7 +117,7 @@ jobs:
       - name: Install umrs-protocol
         run: |
           mkdir -p "$TMPDIR"
-          pip install -e protocol pytest==9.1.1 pytest-asyncio==1.4.0
+          pip install -e protocol pytest==9.1.1 pytest-asyncio==1.4.0 ruff==0.16.6
       - name: Test the stdlib-only package
         run: |
           mkdir -p "$RUNNER_TEMP/home-protocol" && chmod a-w "$RUNNER_TEMP/home-protocol"

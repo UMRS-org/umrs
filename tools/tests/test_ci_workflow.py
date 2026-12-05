@@ -108,6 +108,12 @@ def test_lint_ratchets_cover_core_extension_and_remedial_tools(ci) -> None:
     assert "tools/tests" in lint
 
 
+def test_protocol_job_installs_ruff_for_its_zero_skip_gate(ci) -> None:
+    protocol = _run(ci, "test-protocol")
+    assert "ruff==0.16.6" in protocol
+    assert "junit-protocol.xml" in protocol
+
+
 def test_import_linter_and_ast_fence_run_current_contracts(ci) -> None:
     imports = _run(ci, "imports")
     assert "import-linter==2.16" in imports
