@@ -1,26 +1,13 @@
-"""OTel boot tests (WP-12 round 2) — umrs side of the parity pin.
+"""Core OTel boot tests: no-op default, knob precedence and active path.
 
-The exact same ``setup_otel`` file ships in gateway/sidecar/otel.py
-(KEEP IN SYNC docstring in both); this suite asserts the two files are
-byte-identical (parity), the no-op default, knob precedence, and that a
-stubbed OTel stack yields the active path without raising.
+The gateway file-parity test lives in the parent ``gateway/tests`` suite.
 """
 
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 
 from umrs.server import otel
-
-
-def test_parity_with_gateway_sidecar():
-    """The twin is kept byte-identical by design (docstring's parity note)."""
-    umrs_file = Path(otel.__file__).read_text()
-    sidecar_file = (
-        Path(__file__).resolve().parents[2] / "gateway" / "sidecar" / "otel.py"
-    ).read_text()
-    assert umrs_file == sidecar_file
 
 
 def test_otel_noop_default(monkeypatch):

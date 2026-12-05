@@ -124,9 +124,8 @@ def get_venue_service(request: Request) -> FrontendVenueService:
     return service
 
 
-def build_venue_service(pool: Any) -> FrontendVenueService:
-    """The venue service over ``pool`` (the routes' and, slice 8b, the plan
-    loop's: one construction, never a second configuration)."""
+def build_venue_service(pool: Any, *, job_store: Any = None) -> FrontendVenueService:
+    """Build the route/plan-loop venue over one pool and job-store facade."""
     from umrs.api.jobs import get_optional_job_store
     from umrs.api.secret_broker import get_broker
     from umrs.session_policy import PolicyRuleStore
@@ -135,6 +134,8 @@ def build_venue_service(pool: Any) -> FrontendVenueService:
     from umrs_r4.venues.frontend_podman import FrontendPodmanProvisioner
     from umrs_r4.venues.venue_sessions import VenueSessionStore
 
+    if job_store is None:
+        job_store = get_optional_job_store()
     config = FrontendVenueConfig.from_env()
     broker = get_broker()
     site = _site_name()
@@ -145,7 +146,7 @@ def build_venue_service(pool: Any) -> FrontendVenueService:
         store=VenueSessionStore(pool),
         provisioner=FrontendPodmanProvisioner(broker, session_root=config.session_root),
         pool=pool,
-        job_store=get_optional_job_store(),
+        job_store=job_store,
         site_name=site,
         quota_check=_quota_check(pool),
         start_lock=_start_lock(pool),
@@ -174,9 +175,7 @@ def _host_sources(pool: Any, site: str) -> tuple[Any, Any]:
 
 
 def _typed(exc: VenueError) -> None:
-    raise_typed(
-        PlatformError.companionvenue(exc.code, exc.message, **exc.detail), cause=exc
-    )
+    raise_typed(PlatformError.companionvenue(exc.code, exc.message, **exc.detail), cause=exc)
 
 
 def _unexpected(exc: Exception, verb: str) -> None:
@@ -274,9 +273,7 @@ def _checked_start_project(request: Request, requested: str) -> str:
 
 
 @router.post("/{session_id}/venue/start", response_model=dict[str, Any])
-async def start_venue(
-    session_id: str, body: VenueStartBody, request: Request
-) -> dict[str, Any]:
+async def start_venue(session_id: str, body: VenueStartBody, request: Request) -> dict[str, Any]:
     """Submit the session's ``frontend_session`` job; returns the ``provisioning``
     row (poll GET …/venue until running|failed). Design F-2, ADR-046 A2.
     # auth: verified
@@ -348,11 +345,7 @@ async def venue_status(session_id: str, request: Request) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 — unexpected → typed 503 naming the cause
         _unexpected(exc, "status")
     if status is None:
-        raise_typed(
-            PlatformError.companionvenue(
-                "not_found", "no venue runtime for this session"
-            )
-        )
+        raise_typed(PlatformError.companionvenue("not_found", "no venue runtime for this session"))
     return status
 
 
@@ -753,9 +746,7 @@ _RAIL_GW_DROP_HEADERS = frozenset(
 # ADR-092 slice 8: a plan-run worker reaches the traces family for its own
 # run only, and only the record verbs (the run, its attempts, its records,
 # finishing an attempt); never another run, never start, resume or cancel.
-_PLAN_RUN_TAILS = re.compile(
-    r"^(|/attempts|/records|/attempts/[A-Za-z0-9_.:-]+/finish)$"
-)
+_PLAN_RUN_TAILS = re.compile(r"^(|/attempts|/records|/attempts/[A-Za-z0-9_.:-]+/finish)$")
 
 
 def _lease_project(principal: RailPrincipal) -> str:
@@ -801,8 +792,7 @@ def _forwardable_headers(request: Request) -> dict[str, str]:
     return {
         k: v
         for k, v in request.headers.items()
-        if k.lower() not in _RAIL_GW_DROP_HEADERS
-        and not k.lower().startswith("x-verified")
+        if k.lower() not in _RAIL_GW_DROP_HEADERS and not k.lower().startswith("x-verified")
     }
 
 
@@ -822,12 +812,7 @@ def _created_job_id(store: Any, family: str, payload: Any) -> str:
         return ""
     from umrs.jobs.models import JobType
 
-    return (
-        store.find_job_id_by_spec_value(
-            JobType.WORKFLOW_RUN, "execution_id", execution_id
-        )
-        or ""
-    )
+    return store.find_job_id_by_spec_value(JobType.WORKFLOW_RUN, "execution_id", execution_id) or ""
 
 
 def stamp_rail_origin(store: Any, session_id: str, family: str, upstream: Any) -> str:
@@ -894,9 +879,7 @@ def _refuse_rail_family(family: str, method: str) -> None:
         )
 
 
-def _run_rail_gw_hook(
-    request: Request, principal: Any, path: str, upstream: Any
-) -> None:
+def _run_rail_gw_hook(request: Request, principal: Any, path: str, upstream: Any) -> None:
     hook = getattr(request.app.state, "companion_venue_rail_gw_hook", None)
     if hook is None:
         return
@@ -912,11 +895,7 @@ def _own_plan_run_path(request: Request, principal: RailPrincipal, path: str) ->
     started for (the record UMRS wrote), never one the sandbox names."""
     run_id, _job_id = get_venue_service(request).plan_run_binding(principal.session_id)
     prefix = f"traces/plan-runs/{run_id}"
-    if (
-        not run_id
-        or not path.startswith(prefix)
-        or not _PLAN_RUN_TAILS.match(path[len(prefix) :])
-    ):
+    if not run_id or not path.startswith(prefix) or not _PLAN_RUN_TAILS.match(path[len(prefix) :]):
         raise_typed(
             PlatformError.companionvenue(
                 "forbidden",
@@ -926,9 +905,7 @@ def _own_plan_run_path(request: Request, principal: RailPrincipal, path: str) ->
         )
 
 
-def _rail_family_scope(
-    request: Request, principal: RailPrincipal, family: str, path: str
-) -> bool:
+def _rail_family_scope(request: Request, principal: RailPrincipal, family: str, path: str) -> bool:
     """Refuse what the sandbox may not reach; True = attest the call (slice 8)."""
     if family == "traces":
         _own_plan_run_path(request, principal, path)
@@ -977,12 +954,8 @@ async def rail_gateway(
     family = path.split("/", 1)[0]
     attested = _rail_family_scope(request, principal, family, path)
     headers = _forwardable_headers(request)
-    headers.update(
-        mint_rail_identity(principal.owner, rail_project_for(principal, request))
-    )
-    upstream = await _dispatch(
-        request, path, headers, principal.session_id if attested else ""
-    )
+    headers.update(mint_rail_identity(principal.owner, rail_project_for(principal, request)))
+    upstream = await _dispatch(request, path, headers, principal.session_id if attested else "")
     logger.info(
         "rail_gw sid=%s owner=%s %s /umrs/%s -> %s",
         session_id,
@@ -993,17 +966,13 @@ async def rail_gateway(
     )
     _run_rail_gw_hook(request, principal, path, upstream)
     if request.method == "POST" and upstream.status_code < 300 and not attested:
-        stamp_rail_origin(
-            get_venue_service(request).job_store, session_id, family, upstream
-        )
+        stamp_rail_origin(get_venue_service(request).job_store, session_id, family, upstream)
     passthrough = {
         k: v
         for k, v in upstream.headers.items()
         if k.lower() in {"content-type", "x-platform-error-code", "x-correlation-id"}
     }
-    return Response(
-        content=upstream.content, status_code=upstream.status_code, headers=passthrough
-    )
+    return Response(content=upstream.content, status_code=upstream.status_code, headers=passthrough)
 
 
 def _approvals_store(request: Request, conn: Any):
@@ -1096,9 +1065,7 @@ def _bound_run_job(request: Request, principal: RailPrincipal) -> tuple[str, Any
         return run_id, service.job_store.get_job(job_id)
     except Exception as exc:  # noqa: BLE001 — a missing record is named
         raise_typed(
-            PlatformError.companionvenue(
-                "not_found", f"plan run record {job_id} not found"
-            ),
+            PlatformError.companionvenue("not_found", f"plan run record {job_id} not found"),
             cause=exc,
         )
 
@@ -1162,9 +1129,7 @@ async def rail_request_plan_gate(
     return {"session_id": session_id, "run_id": run_id, "approval": _gate_view(record)}
 
 
-@router.get(
-    "/{session_id}/rail/plan-gates/{approval_id}", response_model=dict[str, Any]
-)
+@router.get("/{session_id}/rail/plan-gates/{approval_id}", response_model=dict[str, Any])
 async def rail_get_plan_gate(
     session_id: str,
     approval_id: str,

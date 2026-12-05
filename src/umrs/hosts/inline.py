@@ -42,6 +42,7 @@ from umrs.venues.session_audit import audit_venue
 
 logger = logging.getLogger(__name__)
 
+
 def _iso_or_none(value: Any) -> str | None:
     return value.isoformat() if hasattr(value, "isoformat") else None
 
@@ -308,6 +309,24 @@ def worker_run_args(
 # ── Provisioner ──────────────────────────────────────────────────────────
 
 
+class TeardownError(RuntimeError):
+    """Actual resource cleanup failed; lifecycle metadata must stay live."""
+
+    def __init__(self, session_id: str, resources: list[str]) -> None:
+        self.session_id = session_id
+        self.resources = tuple(resources)
+        # Only resource class names: podman/filesystem errors may carry tokens.
+        super().__init__(
+            f"venue teardown failed for session {session_id}: {', '.join(resources)}"
+        )
+
+
+def _resource_is_absent(proc: subprocess.CompletedProcess) -> bool:
+    """Podman's explicit already-absent answers are idempotent successes."""
+    output = f"{proc.stdout or ''} {proc.stderr or ''}".lower()
+    return "no such" in output or "not found" in output
+
+
 class InlineHostRuntime:
     """Ordered provisioning with compensating teardown (idempotent sweeps).
 
@@ -564,20 +583,45 @@ class InlineHostRuntime:
     # ── Teardown ──────────────────────────────────────────────────────
 
     def teardown(self, session_id: str) -> None:
-        """Idempotent, order-fixed teardown; the orphan sweeper calls this."""
-        sid = session_id
-        for action in (
-            ("rm", "-f", f"worker-{sid}"),
-            ("pod", "rm", "-f", f"egress-{sid}"),
-            ("network", "rm", f"sess-{sid}"),
-            ("secret", "rm", f"{SECRET_NAME_PREFIX}{sid}-token"),
-        ):
+        """Delete real resources; any failure stays retryable and unmasked."""
+        failures = self._delete_podman_resources(session_id)
+        if failures:
+            raise TeardownError(session_id, failures)
+        self._remove_session_dir(session_id)
+        self._revoke_session_leases(session_id)
+        logger.info("teardown complete for session %s", session_id)
+
+    def _delete_podman_resources(self, sid: str) -> list[str]:
+        failures: list[str] = []
+        actions = (
+            ("container", ("rm", "-f", f"worker-{sid}")),
+            ("pod", ("pod", "rm", "-f", f"egress-{sid}")),
+            ("network", ("network", "rm", f"sess-{sid}")),
+            ("secret", ("secret", "rm", f"{SECRET_NAME_PREFIX}{sid}-token")),
+        )
+        for resource, action in actions:
             try:
-                self._podman(*action)
-            except Exception:  # noqa: BLE001 — teardown must never raise-chain
-                # The verb only: the arguments name the session secret (CodeQL).
-                logger.warning("teardown step failed: podman %s", " ".join(action[:2]))
-        revoked = self._broker.revoke_by_session(sid, actor="sweeper")
+                proc = self._podman(*action)
+                if proc.returncode != 0 and not _resource_is_absent(proc):
+                    failures.append(resource)
+            except Exception:  # noqa: BLE001 — normalize all runner failures
+                failures.append(resource)
+        return failures
+
+    def _remove_session_dir(self, sid: str) -> None:
+        try:
+            shutil.rmtree(self._root / sid)
+        except FileNotFoundError:
+            pass  # Confirmed absent is the idempotent success.
+        except OSError as exc:
+            logger.warning("session config teardown failed for %s", sid)
+            raise TeardownError(sid, ["session_dir"]) from exc
+
+    def _revoke_session_leases(self, sid: str) -> None:
+        try:
+            revoked = self._broker.revoke_by_session(sid, actor="sweeper")
+        except Exception as exc:
+            raise TeardownError(sid, ["lease"]) from exc
         if revoked:
             audit_venue(
                 "lease.revoke",
@@ -586,10 +630,6 @@ class InlineHostRuntime:
                 revoked=int(revoked),
                 via="teardown",
             )
-        session_dir = self._root / sid
-        if session_dir.exists():
-            shutil.rmtree(session_dir, ignore_errors=True)
-        logger.info("teardown complete for session %s", sid)
 
     # ── Runner helper ─────────────────────────────────────────────────
 

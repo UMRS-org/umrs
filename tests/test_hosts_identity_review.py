@@ -70,20 +70,7 @@ def test_hostile_claims_are_a_named_401(store, payload):
     assert exc.value.reason == "host_token_invalid" and exc.value.status == 401
 
 
-def test_rail_answers_401_not_500_for_hostile_claims(store):
-    from umrs_r4.api._rail_identity import RailAuthError, resolve_rail_principal
-
-    headers = {"x-umrs-host-token": _forged(_HEAD + b'"iat":1e999,"exp":1}')}
-    with pytest.raises(RailAuthError) as exc:
-        resolve_rail_principal(
-            token="t",
-            session_id="s",
-            client_ip="",
-            broker=None,
-            headers=headers,
-            host_keys=store,
-        )
-    assert exc.value.reason == "host_token_invalid"
+# The hostile-claim case through the R4 rail lives in test_host_rail_identity.py.
 
 
 def _plain_token_after_enrollment(store: HostKeyStore) -> str:

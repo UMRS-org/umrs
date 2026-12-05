@@ -41,24 +41,45 @@ log "Activating venv..."
 # shellcheck disable=SC1091
 source "${VENV_DIR}/bin/activate"
 
-# Both unpublished contract packages must come from local checkouts, before
-# resolving UMRS itself, so no package-index dependency substitution is possible.
+# This existing front is explicitly R4-enabled. Install every unpublished local
+# package in dependency order; core-only installs use protocol/ + src/ instead.
 PROTOCOL_DIR="${REPO_ROOT}/protocol"
 R4_CONTRACTS_DIR="${R4_CONTRACTS_DIR:-${REPO_ROOT}/../r4-contracts}"
+R4_MCP_DIR="${R4_MCP_DIR:-${REPO_ROOT}/../mcp-servers}"
+UMRS_R4_DIR="${UMRS_R4_DIR:-${REPO_ROOT}/packages/umrs-r4}"
 [[ -f "${PROTOCOL_DIR}/pyproject.toml" ]] \
     || die "umrs-protocol not found at ${PROTOCOL_DIR} (incomplete umrs checkout)."
 [[ -f "${R4_CONTRACTS_DIR}/pyproject.toml" ]] \
     || die "r4-contracts not found at ${R4_CONTRACTS_DIR}; set R4_CONTRACTS_DIR explicitly."
-log "Installing umrs-protocol and r4-contracts from local paths..."
-uv pip install -e "${PROTOCOL_DIR}" -e "${R4_CONTRACTS_DIR}"
+[[ -f "${R4_MCP_DIR}/pyproject.toml" ]] \
+    || die "r4-mcp not found at ${R4_MCP_DIR}; set R4_MCP_DIR explicitly."
+[[ -f "${UMRS_R4_DIR}/pyproject.toml" ]] \
+    || die "umrs-r4 not found at ${UMRS_R4_DIR} (incomplete umrs checkout)."
+log "Installing umrs-protocol from ${PROTOCOL_DIR}..."
+uv pip install -e "${PROTOCOL_DIR}"
+log "Installing R4 contracts and MCP support from local paths..."
+uv pip install -e "${R4_CONTRACTS_DIR}"
+uv pip install -e "${R4_MCP_DIR}"
 log "Installing UMRS server dependencies..."
 uv pip install -e "${SRC_DIR}[all]"
+log "Installing the R4 extension from ${UMRS_R4_DIR}..."
+uv pip install -e "${UMRS_R4_DIR}"
 
 GATEWAY_REQ="${REPO_ROOT}/../gateway/requirements.txt"
 if [[ -f "$GATEWAY_REQ" ]]; then
     log "Installing Gateway dependencies..."
     uv pip install -r "$GATEWAY_REQ"
 fi
+uv pip check
+UMRS_EXTENSIONS=r4 python -c "
+from importlib import metadata
+points = metadata.entry_points().select(group='umrs.extensions', name='r4')
+assert len(points) == 1, points
+from umrs.extensions import load_extensions
+ctx = load_extensions()
+assert ctx.active == ['r4'], ctx.active
+print('R4 extension entry point is unique and loads')
+" || die "R4 extension entry-point verification failed."
 mkdir -p "${SCRIPT_DIR}/logs" "${SCRIPT_DIR}/data"
 
 if [[ ! -f "${SCRIPT_DIR}/.env" ]]; then
@@ -66,6 +87,13 @@ if [[ ! -f "${SCRIPT_DIR}/.env" ]]; then
     cp "$ENV_TEMPLATE" "${SCRIPT_DIR}/.env"
     chmod 600 "${SCRIPT_DIR}/.env"
     log "*** Review .env before starting; no secrets were generated ***"
+fi
+
+# Existing fronts retain R4 behavior explicitly, including pre-existing .env.
+if grep -q '^UMRS_EXTENSIONS=' "${SCRIPT_DIR}/.env"; then
+    sed -i 's/^UMRS_EXTENSIONS=.*/UMRS_EXTENSIONS=r4/' "${SCRIPT_DIR}/.env"
+else
+    printf '\n# R4 runtime integration.\nUMRS_EXTENSIONS=r4\n' >> "${SCRIPT_DIR}/.env"
 fi
 
 log "Setup complete!"

@@ -63,9 +63,7 @@ def _spec_sources(spec: dict[str, Any]) -> tuple[list[str], list[str], str, str]
     source_ids = _clean_list(spec.get("source_ids"))
     source_names = _clean_list(spec.get("source_names"))
     if not source_ids or len(source_ids) != len(source_names):
-        raise ValueError(
-            "frontend_session spec requires paired source_ids/source_names"
-        )
+        raise ValueError("frontend_session spec requires paired source_ids/source_names")
     if len(source_ids) > MAX_SOURCES:
         raise ValueError(f"frontend_session spec allows at most {MAX_SOURCES} sources")
     default_id = str(spec.get("default_source_id") or source_ids[0])
@@ -162,9 +160,7 @@ def _policy_kwarg(spec: dict[str, Any]) -> dict[str, Any]:
 class FrontendSessionBackend(OrchestratorBackend):
     """Provision on submit; end (teardown + registry + snapshot) on demand."""
 
-    def __init__(
-        self, *, config: Any, provisioner: Any, store: Any, broker: Any, pool: Any
-    ):
+    def __init__(self, *, config: Any, provisioner: Any, store: Any, broker: Any, pool: Any):
         self.config = config
         self.provisioner = provisioner
         self.store = store
@@ -191,9 +187,7 @@ class FrontendSessionBackend(OrchestratorBackend):
         if row is not None and row.job_id == job_id and row.state == "provisioning":
             subnet = row.subnet  # the start route already reserved it
         else:
-            subnet = allocate_subnet(
-                self.config.subnet_pool, self.store.taken_subnets()
-            )
+            subnet = allocate_subnet(self.config.subnet_pool, self.store.taken_subnets())
             self.store.upsert_provisioning(
                 session_id=sid,
                 user_id=owner,
@@ -232,9 +226,7 @@ class FrontendSessionBackend(OrchestratorBackend):
                 job_id=job_id,
             )
             raise RuntimeError(f"frontend_session provision failed: {reason}")
-        self.store.mark_running(
-            sid, lease_id=result.lease_id, egress_ip=result.egress_ip
-        )
+        self.store.mark_running(sid, lease_id=result.lease_id, egress_ip=result.egress_ip)
         project_session_state(self.pool, owner, sid, "ongoing")
         logger.info("frontend_session running: job=%s session=%s", job_id, sid)
         return f"{REF_PREFIX}session_id={sid}|lease_id={result.lease_id}"
@@ -256,23 +248,16 @@ class FrontendSessionBackend(OrchestratorBackend):
 
     # ── ending a session (idempotent) ─────────────────────────────────
 
-    def end_session(
-        self, row: Any, *, reason: str, cause: str, failed: bool = False
-    ) -> None:
+    def end_session(self, row: Any, *, reason: str, cause: str, failed: bool = False) -> None:
         """Teardown + registry + snapshot, and the one ``venue.session.stop``
         audit row (``cause``: idle | lease_end | exit | done | cancel)."""
         from umrs_r4.venues.venue_sessions import project_session_state
 
-        try:
-            self.provisioner.teardown(row.session_id)
-        except Exception:  # teardown is best-effort + idempotent
-            logger.warning(
-                "frontend_session teardown raised for %s", row.session_id, exc_info=True
-            )
+        # A failed cleanup leaves the row live for the next monitor/drain pass;
+        # no stopped/failed projection or audit completion may claim it is gone.
+        self.provisioner.teardown(row.session_id)
         # ADR-099 D-8: no worker polls this session's questions any more.
-        cancel_session_questions(
-            self.pool, session_id=row.session_id, user_id=row.user_id
-        )
+        cancel_session_questions(self.pool, session_id=row.session_id, user_id=row.user_id)
         if failed:
             self.store.mark_failed(row.session_id, reason)
             project_session_state(self.pool, row.user_id, row.session_id, "error")
@@ -341,23 +326,22 @@ class FrontendSessionStatusChecker(BackendStatusChecker):
         backend = self._backend
         lease = backend.broker.get_lease(row.lease_id) if row.lease_id else None
         if lease is None or not lease.is_valid:
-            backend.end_session(
-                row, reason="lease expired or revoked", cause="lease_end"
-            )
+            backend.end_session(row, reason="lease expired or revoked", cause="lease_end")
             return AttemptCheckResult.succeeded(metrics={"end": "lease_ended"})
         if self._idle(lease, idle_seconds):
-            backend.broker.revoke_lease(lease.lease_id, actor="monitor")
-            audit_venue(
-                "lease.revoke",
-                actor="monitor",
-                session_id=row.session_id,
-                owner=row.user_id,
-                lease_id=lease.lease_id,
-                via="idle",
-            )
-            backend.end_session(
-                row, reason=f"idle beyond {idle_seconds}s", cause="idle"
-            )
+            # Teardown (including its own revoke) must succeed before the
+            # monitor can revoke/report completion. Failure leaves the row live.
+            backend.end_session(row, reason=f"idle beyond {idle_seconds}s", cause="idle")
+            revoked = backend.broker.revoke_lease(lease.lease_id, actor="monitor")
+            if revoked:
+                audit_venue(
+                    "lease.revoke",
+                    actor="monitor",
+                    session_id=row.session_id,
+                    owner=row.user_id,
+                    lease_id=lease.lease_id,
+                    via="idle",
+                )
             return AttemptCheckResult.succeeded(metrics={"end": "idle"})
         phase = str(row.runtime.get("phase") or "")
         if phase == "exited":

@@ -7,7 +7,11 @@ hooks the umrs-r4 package will use; with ``r4`` disabled they are absent.
 
 from __future__ import annotations
 
+import gc
 import re
+import threading
+import time
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -77,11 +81,11 @@ def test_site_config_parses_and_validates_extensions():
 
 
 def test_core_has_no_in_tree_extension_part(monkeypatch):
-    # U3 S5 emptied umrs.extensions.intree_r4; without an installed package,
-    # enabling r4 registers nothing.
+    # U3 S5 emptied umrs.extensions.intree_r4; explicitly enabling its absent
+    # entry point is a named boot error, never a hollow R4 surface.
     monkeypatch.setattr(loader, "_installed", dict)
-    ctx = load_extensions(("r4",))
-    assert (ctx.active, ctx.routers, ctx.startups) == ([], [], [])
+    with pytest.raises(ExtensionError, match="r4"):
+        load_extensions(("r4",))
 
 
 def test_nothing_enabled_registers_nothing():
@@ -89,10 +93,9 @@ def test_nothing_enabled_registers_nothing():
     assert (ctx.active, ctx.routers, ctx.startups) == ([], [], [])
 
 
-def test_enabled_but_absent_is_skipped(caplog):
-    ctx = load_extensions(("nope",))
-    assert ctx.active == []
-    assert "enabled but not installed" in caplog.text
+def test_enabled_but_absent_fails_by_name():
+    with pytest.raises(ExtensionError, match="nope.*enabled but not installed"):
+        load_extensions(("nope",))
 
 
 def _fake_entry_point(name: str, register):
@@ -128,9 +131,39 @@ def test_api_version_mismatch_fails(monkeypatch):
     mod, register, calls = _module_register(EXTENSION_API_VERSION + 1)
     monkeypatch.setitem(__import__("sys").modules, mod.__name__, mod)
     monkeypatch.setattr(loader, "_installed", lambda: {"x": _fake_entry_point("x", register)})
-    with pytest.raises(ExtensionError, match="targets ExtensionContext API"):
+    with pytest.raises(ExtensionError, match="x.*targets ExtensionContext API"):
         load_extensions(("x",))
     assert calls == []
+
+
+def test_import_failure_fails_by_name(monkeypatch):
+    def broken_load():
+        raise ImportError("broken dependency")
+
+    monkeypatch.setattr(
+        loader,
+        "_installed",
+        lambda: {"broken": SimpleNamespace(load=broken_load)},
+    )
+    with pytest.raises(ExtensionError, match="broken.*import failed"):
+        load_extensions(("broken",))
+
+
+def test_registration_failure_fails_by_name(monkeypatch):
+    mod, _register, _calls = _module_register(EXTENSION_API_VERSION)
+    monkeypatch.setitem(__import__("sys").modules, mod.__name__, mod)
+
+    def broken_register(_ctx):
+        raise RuntimeError("broken wiring")
+
+    broken_register.__module__ = mod.__name__
+    monkeypatch.setattr(
+        loader,
+        "_installed",
+        lambda: {"x": _fake_entry_point("x", broken_register)},
+    )
+    with pytest.raises(ExtensionError, match="x.*registration failed.*broken wiring"):
+        load_extensions(("x",))
 
 
 def test_duplicate_job_type_and_iteration_kind_fail():
@@ -170,7 +203,7 @@ def test_mount_appends_and_refuses_collisions():
         mount_extension_routers(app, clash)
 
 
-def test_startups_are_isolated(caplog):
+def test_startups_are_isolated_and_returned_by_extension(caplog):
     seen: list[object] = []
     ctx = ExtensionContext().bind("x")
 
@@ -179,9 +212,98 @@ def test_startups_are_isolated(caplog):
 
     ctx.add_startup(boom)
     ctx.add_startup(seen.append)
-    run_extension_startups(ctx, "pool")
+    assert run_extension_startups(ctx, "pool") == {"x": "RuntimeError: no"}
     assert seen == ["pool"]
     assert "startup boom failed" in caplog.text
+
+
+def test_successful_startups_run_once_per_pool_and_reset_forgets_them():
+    pools = [object(), object()]
+    calls: list[object] = []
+    ctx = ExtensionContext().bind("x")
+    ctx.add_startup(calls.append)
+
+    assert run_extension_startups(ctx, pools[0]) == {}
+    assert run_extension_startups(ctx, pools[0]) == {}
+    assert run_extension_startups(ctx, pools[1]) == {}
+    assert calls == pools
+
+    reset_extension_context()
+    assert run_extension_startups(ctx, pools[0]) == {}
+    assert calls == [*pools, pools[0]]
+
+
+def test_failed_startup_is_retried_before_success_is_memoized():
+    pool = object()
+    attempts: list[int] = []
+    ctx = ExtensionContext().bind("x")
+
+    def start(actual):
+        attempts.append(1)
+        assert actual is pool
+        if len(attempts) == 1:
+            raise RuntimeError("not ready")
+
+    ctx.add_startup(start)
+    assert run_extension_startups(ctx, pool) == {"x": "RuntimeError: not ready"}
+    assert run_extension_startups(ctx, pool) == {}
+    assert run_extension_startups(ctx, pool) == {}
+    assert attempts == [1, 1]
+
+
+def test_concurrent_startups_are_serialized_and_run_once():
+    pool = object()
+    ctx = ExtensionContext().bind("x")
+    entered = threading.Event()
+    release = threading.Event()
+    state_lock = threading.Lock()
+    active = 0
+    maximum = 0
+    calls: list[int] = []
+
+    def start(_pool):
+        nonlocal active, maximum
+        with state_lock:
+            active += 1
+            maximum = max(maximum, active)
+            calls.append(1)
+        entered.set()
+        assert release.wait(2)
+        time.sleep(0.01)
+        with state_lock:
+            active -= 1
+
+    ctx.add_startup(start)
+    results: list[dict[str, str]] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(run_extension_startups(ctx, pool)))
+        for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    assert entered.wait(2)
+    release.set()
+    for thread in threads:
+        thread.join(3)
+    assert all(not thread.is_alive() for thread in threads)
+    assert (results, len(calls), maximum) == ([{}, {}], 1, 1)
+
+
+def test_startup_memoization_holds_a_strong_pool_reference_until_reset():
+    class Pool:
+        pass
+
+    pool = Pool()
+    remaining = weakref.ref(pool)
+    ctx = ExtensionContext().bind("x")
+    ctx.add_startup(lambda _pool: None)
+    assert run_extension_startups(ctx, pool) == {}
+    del pool
+    gc.collect()
+    assert remaining() is not None
+    reset_extension_context()
+    gc.collect()
+    assert remaining() is None
 
 
 # ── the real sidecar ────────────────────────────────────────────────────────
@@ -198,7 +320,9 @@ def _sidecar(monkeypatch, extensions: str | None):
 
 
 def _r4_routes():
-    """(method, path) -> endpoint for every route the in-tree r4 part registers."""
+    """The installed extension's routes, or none in a core-only install."""
+    if "r4" not in loader._installed():
+        return {}
     ctx = load_extensions(("r4",))
     return {
         (method, route.path): route.endpoint

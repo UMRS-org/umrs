@@ -120,24 +120,6 @@ def _api():
     clear_loop_store()
 
 
-def test_the_start_route_refuses_a_plan_iteration_before_creating_anything(_api):
-    pytest.importorskip("umrs_r4", reason="needs the umrs-r4 extension (core-only run)")
-    client, loop_api = _api
-    resp = client.post(
-        "/umrs/loops",
-        json={
-            "project_id": "proj-plan",
-            "research_goal": "a plan per iteration",
-            "iteration_plan": "research-round",
-        },
-    )
-    assert resp.status_code == 422, resp.text
-    body = resp.text
-    assert "plan_iteration_needs_server_venue" in body
-    assert "ADR-092 slice 8" in body
-    assert loop_api._loop_store.list_all() == []
-
-
 def test_a_start_without_a_plan_is_unchanged(_api):
     client, _loop_api = _api
     resp = client.post(

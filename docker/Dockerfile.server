@@ -1,8 +1,8 @@
 # =============================================================================
-# Dockerfile.server — Production UMRS server image
+# Dockerfile.server — Production UMRS core server image
 # =============================================================================
-# Designed for containerized deployment on umrs-front (and later rccs-cloud).
-# All config files are mounted at runtime — nothing is baked in.
+# Build from the UMRS repository root. All config files are mounted at runtime;
+# nothing is baked in. This image installs the core and protocol only.
 #
 # Key differences from dev Dockerfile:
 #   - Includes openssh-client for RemoteSlurmBackend (slurm-remote)
@@ -23,14 +23,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Every third-party package comes from the image lock (ADR-100), installed
-# with --no-deps so pip resolves nothing on its own. The lock is exported from
-# the ai4s-platform workspace uv.lock (umrs[server]) by
-#   python scripts/deps/lockctl.py export
-# and carries the spaCy model pinned by URL and sha256. Until 2026-10-26 this
-# stage pip-installed an unpinned list: the rebuild of 2026-10-25 picked up
-# preshed 3.0.14, en_core_web_sm stopped loading and the rccs Text Embedding
-# experience lost its text modalities (wave ledger (81)).
-COPY ./umrs/docker/server-image/*.lock.txt /build/server-image/
+# with --no-deps so pip resolves nothing on its own. The lock carries the spaCy
+# model pinned by URL and sha256. Until 2026-10-26 this stage pip-installed an
+# unpinned list: the rebuild of 2026-10-25 picked up preshed 3.0.14,
+# en_core_web_sm stopped loading and the rccs Text Embedding experience lost
+# its text modalities (wave ledger (81)).
+COPY ./docker/server-image/*.lock.txt /build/server-image/
 
 # Torch wheel index. Default is empty => the locked CUDA build from PyPI,
 # which is what the GPU cluster images want. A CPU-only target (the stand-alone
@@ -80,8 +78,8 @@ RUN if [ "${UMRS_LEAN}" = "1" ]; then \
 FROM builder AS ingest-models
 ARG UMRS_BUNDLE_INGEST_MODELS=1
 ARG UMRS_LEAN=0
-COPY ./umrs/src/umrs/knowledge/ingest_models_stage.py /tmp/ingest/ingest_models_stage.py
-COPY ./umrs/docker/server-image/NOTICE-ingest-models.txt /tmp/ingest/NOTICE-ingest-models.txt
+COPY ./src/umrs/knowledge/ingest_models_stage.py /tmp/ingest/ingest_models_stage.py
+COPY ./docker/server-image/NOTICE-ingest-models.txt /tmp/ingest/NOTICE-ingest-models.txt
 WORKDIR /tmp/ingest
 RUN mkdir -p /opt/umrs/models \
     && if [ "${UMRS_LEAN}" != "1" ] && [ "${UMRS_BUNDLE_INGEST_MODELS}" = "1" ]; then \
@@ -126,7 +124,7 @@ ARG UMRS_BUNDLE_TEXT_EMBEDDER=1
 # Multilingual-e5 is bundled beside e5 for Japanese-first standalone RAG (me5b).
 # Pin the hub commit: new audiences get the same vectors, even years later.
 ARG MULTILINGUAL_E5_REVISION=d128750597153bb5987e10b1c3493a34e5a4502a
-COPY ./umrs/src/umrs/knowledge/text_embedder.py /tmp/text_embedder.py
+COPY ./src/umrs/knowledge/text_embedder.py /tmp/text_embedder.py
 RUN if [ "${UMRS_BUNDLE_TEXT_EMBEDDER}" = "1" ]; then \
         HF_HOME=/tmp/hf python /tmp/text_embedder.py stage \
         && HF_HOME=/tmp/hf python /tmp/text_embedder.py stage \
@@ -144,39 +142,25 @@ RUN if [ "${UMRS_BUNDLE_TEXT_EMBEDDER}" = "1" ]; then \
 # directory empty). Before the source copy, like e5.
 COPY --from=ingest-models /opt/umrs/models/ /opt/umrs/models/
 
-COPY ./umrs/docker/server-image/NOTICE-multilingual-e5.txt /opt/umrs/models/NOTICE-multilingual-e5.txt
+COPY ./docker/server-image/NOTICE-multilingual-e5.txt /opt/umrs/models/NOTICE-multilingual-e5.txt
 
-# Copy source code. The build context is the ai4s-platform root (the
-# umrs-front compose file), so umrs-protocol comes from this repo's protocol/
-# through the pinned submodule and r4-contracts from its parent sibling.
-# None is published (ADR-117 D-2; PyPI holds only 0.0.0 name reservations),
-# so all three install from these copies.
-COPY ./umrs/protocol /app/umrs-protocol
-COPY ./r4-contracts /app/r4-contracts
-COPY ./umrs/src /app/umrs-src
-# umrs-r4 (ADR-117 §6, U3 S4a): the R4 runtime extension, discovered through
-# the umrs.extensions entry point; an R4 front enables it (default r4 until S5).
-COPY ./umrs/packages/umrs-r4 /app/umrs-r4
+# Only core and its protocol are local packages in this image. Both are
+# unpublished, so install them from this UMRS-root build context.
+COPY ./protocol /app/umrs-protocol
+COPY ./src /app/umrs-src
 
 # Install packages in editable-like mode (source available at runtime).
-# pip check proves the local edges umrs -> umrs-protocol, r4-contracts and
-# r4-contracts -> umrs-protocol resolve to these installs; the assertion
-# proves r4_contracts.hpc_gate is the umrs_protocol module (one gate, U2.0b).
+# pip check proves the local umrs -> umrs-protocol edge resolves.
 RUN pip install --no-cache-dir --no-deps -e /app/umrs-protocol \
-    && pip install --no-cache-dir --no-deps -e /app/r4-contracts \
     && pip install --no-cache-dir --no-deps -e /app/umrs-src \
-    && pip install --no-cache-dir --no-deps -e /app/umrs-r4 \
-    && pip check \
-    && python -c "import umrs_protocol, r4_contracts.hpc_gate as g, umrs_protocol.hpc_gate as p; assert g is p" \
-    && python -c "from importlib.metadata import entry_points as e; assert [x.value for x in e(group='umrs.extensions')] == ['umrs_r4:register']"
+    && pip check
 
-# Smoke test (ADR-100): the key libraries import and en_core_web_sm loads the
-# way the embedding modality loads it; a broken dependency set fails the
-# build, so start.sh never swaps in an image that cannot serve. Kept in the
-# image for operators: podman run --rm <image> python /opt/umrs/server-image-smoke.py
-COPY ./umrs/docker/server-image/smoke.py /opt/umrs/server-image-smoke.py
+# Smoke test (ADR-100): imports, the direct protocol gate digest and spaCy all
+# fail the build before an unusable image can be tagged. --core-only also
+# rejects non-core distributions, import roots and extension registrations.
+COPY ./docker/server-image/smoke.py /opt/umrs/server-image-smoke.py
 ARG UMRS_LEAN=0
-RUN UMRS_LEAN="${UMRS_LEAN}" python /opt/umrs/server-image-smoke.py
+RUN UMRS_LEAN="${UMRS_LEAN}" python /opt/umrs/server-image-smoke.py --core-only
 
 # Create directories for runtime mounts
 RUN mkdir -p /etc/umrs /app/logs /run/umrs-ssh \

@@ -26,7 +26,10 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 def _printed_command() -> str:
     done = subprocess.run(
         ["bash", str(SCRIPT), "--print-command"],
-        capture_output=True, text=True, check=True, timeout=30,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
     )
     return done.stdout.strip()
 
@@ -53,7 +56,10 @@ def test_the_check_refuses_a_command_that_is_not_an_editable_install(tmp_path):
     )
     done = subprocess.run(
         ["bash", str(tmp_path / "scripts" / SCRIPT.name), "--print-command"],
-        capture_output=True, text=True, check=False, timeout=30,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
     )
     assert done.returncode == 1
     assert "unexpected install command" in done.stderr
@@ -69,16 +75,24 @@ def test_ci_runs_the_check_in_its_own_job(jobs):
     job = jobs["source-install"]
     assert job["runs-on"] == "ubuntu-latest"
     runs = [step.get("run", "") for step in job["steps"]]
-    assert "bash scripts/check_source_install.sh" in runs
-    # Nothing but uv is installed first: the README command must bring the rest.
+    assert "python tools/check_r4_free_install.py client" in runs
+    assert "python tools/check_r4_free_install.py server" in runs
+    # The independent R4-free client/server proofs do not replace the README proof.
+    assert "bash scripts/check_source_install.sh" in runs[-1]
+
+
+def test_the_readme_step_installs_only_uv_before_executing_the_readme(jobs):
+    runs = [step.get("run", "") for step in jobs["source-install"]["steps"]]
     installs = [run for run in runs if "pip install" in run]
-    assert installs == ["pip install uv==0.9.5"]
+    assert [" ".join(run.split()) for run in installs] == [
+        "pip install uv==0.9.5 bash scripts/check_source_install.sh"
+    ]
 
 
 def test_ci_success_requires_the_job(jobs):
     gate = jobs["ci-success"]
     assert "source-install" in gate["needs"]
-    asserted = set(re.findall(r"needs\.([a-z-]+)\.result", gate["steps"][0]["run"]))
+    asserted = set(re.findall(r"needs\.([a-z0-9-]+)\.result", gate["steps"][0]["run"]))
     assert asserted == set(gate["needs"])
 
 

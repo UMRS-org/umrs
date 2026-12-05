@@ -12,16 +12,15 @@ import ast
 from pathlib import Path
 
 import pytest
-from umrs.api.session_policy_errors import policy_typed
 from umrs.orchestrator import site_config
 from umrs.session_policy import WebChoice
 from umrs.session_policy.model import normalize_allow_domain
 from umrs.session_policy.web_check import web_choice
-from umrs_r4.api import companion_venue
-from umrs_r4.venues import frontend_podman, frontend_service
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "umrs"
-R4_SRC = Path(__file__).resolve().parents[1] / "packages" / "umrs-r4" / "src" / "umrs_r4"  # api/loop_plan_iteration.py since U3 S5
+R4_SRC = (
+    Path(__file__).resolve().parents[1] / "packages" / "umrs-r4" / "src" / "umrs_r4"
+)  # api/loop_plan_iteration.py since U3 S5
 
 
 def _imported(rel: str) -> set[str]:
@@ -46,12 +45,6 @@ def test_core_routes_take_policy_typed_from_core(rel):
     }
     # relative (core) or absolute (umrs_r4, U3 S5) form of the same core module
     assert {s.rsplit(".", 1)[-1] for s in sources} == {"session_policy_errors"}, (rel, sources)
-
-
-def test_reexports_are_the_core_objects():
-    assert frontend_podman.normalize_allow_domain is normalize_allow_domain
-    assert companion_venue.policy_typed is policy_typed
-    assert frontend_service._web_choice is web_choice
 
 
 def test_normalize_and_web_choice_keep_their_behaviour():

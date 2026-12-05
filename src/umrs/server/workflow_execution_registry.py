@@ -520,10 +520,15 @@ def get_execution_registry() -> WorkflowExecutionRegistry:
 
 
 def reset_execution_registry_for_tests() -> None:
-    """Drop the singleton so tests can start with an empty registry."""
+    """Start with an empty in-memory registry, even when CI provides Postgres.
+
+    Building through ``get_execution_registry`` would select the CI DSN again
+    on the next call. These unit fixtures need empty process-local state; live
+    database tests construct ``PgWorkflowExecutionRegistry`` explicitly.
+    """
     global _registry
     with _registry_lock:
-        _registry = None
+        _registry = WorkflowExecutionRegistry()
 
 
 def serialise_record(record: ExecutionRecord) -> str:

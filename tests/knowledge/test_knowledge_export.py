@@ -545,7 +545,7 @@ class _RefsConn:
 class TestGtwop2ReferencesAndMarkers:
     @pytest.mark.asyncio
     async def test_manifest_populates_references_and_declares_markers(
-        self, tmp_bundle_dir: Path
+        self, tmp_bundle_dir: Path, monkeypatch
     ) -> None:
         """G-P2-2 partial: skills/MCP by reference + declarative markers."""
         engine = KnowledgeExportEngine(
@@ -553,6 +553,9 @@ class TestGtwop2ReferencesAndMarkers:
             output_dir=tmp_bundle_dir.parent,
             secret_key="k",
         )
+        # This references-only unit exercises the documented no-snapshot shape;
+        # a real CI DSN otherwise supplies a valid snapshot of its own.
+        monkeypatch.setattr(engine, "_resolve_export_snapshot", lambda _project_id: None)
         result = await engine.export_project("test-project")
         assert result.signature
         manifest = json.loads((tmp_bundle_dir / "manifest.json").read_text())

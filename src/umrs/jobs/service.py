@@ -87,6 +87,7 @@ class JobService:
         db_pool,
         scheduler_interval: float = 1.0,
         monitor_interval: float = 5.0,
+        job_store: JobStore | None = None,
     ):
         """
         Initialize JobService.
@@ -95,16 +96,19 @@ class JobService:
             db_pool: Postgres connection pool
             scheduler_interval: Scheduler poll interval in seconds
             monitor_interval: Monitor poll interval in seconds
+            job_store: Existing process-bound store shared with API/extensions
         """
         self.db_pool = db_pool
         self.scheduler_interval = scheduler_interval
         self.monitor_interval = monitor_interval
 
-        # Generate unique instance ID for this UMRS instance
-        self.instance_id = str(uuid.uuid4())
+        # An injected store already owns the process's crash-detection identity.
+        self.instance_id = (
+            job_store.umrs_instance_id if job_store is not None else str(uuid.uuid4())
+        )
 
-        # Components (initialized during startup)
-        self._job_store: JobStore | None = None
+        # Components (the store may be dependency-injected by process boot)
+        self._job_store: JobStore | None = job_store
         self._unclaimable_job_types: frozenset[str] = frozenset()
         self._scheduler: Scheduler | None = None
         self._monitor: AttemptMonitor | None = None
@@ -162,7 +166,8 @@ class JobService:
         # job theft stays impossible because claims of site-bound rows only
         # happen on the site itself).
         # (JobStore takes the site name itself: configured_site_name.)
-        self._job_store = JobStore(self.db_pool, self.instance_id)
+        if self._job_store is None:
+            self._job_store = JobStore(self.db_pool, self.instance_id)
         self._job_store.unclaimable_job_types = self._unclaimable_job_types
 
         # WP-06 r2 leg-c + WP-10 r2 venue-pin enrichment prerequisite: attach a
@@ -183,7 +188,7 @@ class JobService:
             from .adapters import register_auto_ingest_callbacks
 
             register_auto_ingest_callbacks(self._job_store)
-        except Exception as exc:
+        except (ImportError, RuntimeError, TypeError, OSError) as exc:
             logger.warning(
                 "Auto-ingest hook registration skipped: %s",
                 exc,
@@ -239,7 +244,7 @@ class JobService:
             recovered = await recover_download_registry_from_job_store(self._job_store)
             if recovered:
                 logger.info("Recovered %d model download task context(s)", recovered)
-        except Exception as exc:
+        except (ImportError, RuntimeError, TypeError, OSError) as exc:
             logger.warning("Model download task registry recovery skipped: %s", exc)
 
     async def shutdown(self, timeout: float = 10.0) -> None:

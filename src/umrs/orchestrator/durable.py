@@ -115,6 +115,7 @@ class DurableOrchestrationService:
         orchestration_service: OrchestrationService | None = None,
         scheduler_interval: float = 1.0,
         monitor_interval: float = 5.0,
+        job_store=None,
     ):
         """
         Initialize DurableOrchestrationService.
@@ -124,9 +125,11 @@ class DurableOrchestrationService:
             orchestration_service: Existing service (creates new if None)
             scheduler_interval: Scheduler poll interval
             monitor_interval: Monitor poll interval
+            job_store: Existing pool-bound store shared with API and extensions
         """
         self.db_pool = db_pool
         self._orchestration_service = orchestration_service
+        self._boot_job_store = job_store
         self._job_service: JobService | None = None
         self._model_store_conn = None
         self._scheduler_interval = scheduler_interval
@@ -175,6 +178,7 @@ class DurableOrchestrationService:
             db_pool=self.db_pool,
             scheduler_interval=self._scheduler_interval,
             monitor_interval=self._monitor_interval,
+            job_store=self._boot_job_store,
         )
         from umrs.jobs.service import set_job_service
 
@@ -214,11 +218,13 @@ class DurableOrchestrationService:
 
         session_store, session_gc_backend = _session_gc_lane(self.db_pool)
 
-        # U3 S3b: extension-owned job types (frontend_session, ADR-046 A2:
-        # present only where the venue is configured); shared backend/checker.
-        from umrs.jobs.extension_job_types import unclaimable_here
+        # Extension-owned job types share one pool/context-cached pair with
+        # REST and reconciliation. Unavailable rows stay claimable only so the
+        # scheduler can apply their persisted pending grace (never forever).
+        from umrs.extensions import get_extension_context
 
-        lanes = _extension_lanes(self.db_pool)
+        extension_context = get_extension_context()
+        lanes = _extension_lanes(self.db_pool, extension_context=extension_context)
 
         backend_factory = create_backend_factory(
             orchestrator=orch.backend,
@@ -231,9 +237,11 @@ class DurableOrchestrationService:
             session_store=session_store,
             session_gc_backend=session_gc_backend,
             extension_backends={v: lane[0] for v, lane in lanes.items()},
+            extension_context=extension_context,
+            db_pool=self.db_pool,
         )
         self._job_service.set_backend_factory(backend_factory)
-        self._job_service.set_unclaimable_job_types(unclaimable_here(lanes))
+        self._job_service.set_unclaimable_job_types(frozenset())
 
         # Create status checker that uses readiness poller
         status_checker = create_status_checker(
@@ -556,13 +564,10 @@ def init_durable_orchestration_service(
     return _durable_service
 
 
-def _extension_lanes(db_pool: Any) -> dict[str, tuple[Any, Any]]:
-    """value -> (backend, checker) for the job types enabled extensions own."""
-    try:
-        from umrs.extensions import get_extension_context
-        from umrs.jobs.extension_job_types import build_extension_lanes
+def _extension_lanes(
+    db_pool: Any, *, extension_context: Any | None = None
+) -> dict[str, tuple[Any, Any]]:
+    """value -> the pool/context-cached (backend, checker) pairs."""
+    from umrs.jobs.extension_job_types import build_extension_lanes
 
-        return build_extension_lanes(get_extension_context(), db_pool)
-    except Exception as exc:  # noqa: BLE001 - extension lanes never block the runtime
-        logger.warning("extension job lanes skipped: %s", exc)
-        return {}
+    return build_extension_lanes(extension_context, db_pool)

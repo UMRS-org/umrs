@@ -14,12 +14,12 @@ NO backend cleanup (scancel/delete) - rely on attempt-scoped isolation.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 
 from umrs.metrics import METRICS
 
 from .models import AttemptStatus, Job, JobStatus, JobType
-from .store import JobStore
+from .store import JobStore, JobStoreError
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +83,10 @@ class Reconciler:
 
         logger.info(f"Starting boot reconciliation (instance={self.umrs_instance_id})")
 
+        # A disabled frontend venue needs its real sandbox teardown before
+        # core recovery may touch ANY durable row (including unrelated jobs).
+        self._require_extension_drains()
+
         # Find stale attempts (from previous UMRS instance or crashed state)
         stale_attempts = self._find_stale_attempts()
 
@@ -105,7 +109,7 @@ class Reconciler:
                 self._process_stale_attempt(
                     attempt_id, job_id, attempt_no, old_instance_id, result
                 )
-            except Exception as e:
+            except (JobStoreError, OSError, RuntimeError) as e:
                 logger.error(f"Error reconciling attempt {attempt_id}: {e}")
                 result.errors.append((attempt_id, str(e)))
 
@@ -164,6 +168,55 @@ class Reconciler:
         finally:
             self.job_store.db_pool.putconn(conn)
 
+    def _require_extension_drains(self) -> None:
+        """Refuse unavailable-lane boot before the first recovery mutation."""
+        from umrs.jobs.extension_job_types import constructed_job_type_lane
+
+        from .lanes import ExtensionDrainRequired
+
+        live = list(self.job_store.live_extension_jobs(JobType.FRONTEND_SESSION))
+        session_ids = list(self.job_store.live_venue_session_ids())
+        if not live and not session_ids:
+            return
+        lane = constructed_job_type_lane(
+            JobType.FRONTEND_SESSION.value,
+            self.job_store.db_pool,
+        )
+        if lane is None:
+            raise ExtensionDrainRequired(
+                [job.job_id for job in live], session_ids=session_ids
+            )
+
+    def _may_reconcile_job(self, job: Job) -> bool:
+        """Protect an extension attempt whose own backend is unavailable."""
+        from umrs.jobs.extension_job_types import constructed_job_type_lane
+
+        from .lanes import ExtensionDrainRequired, is_extension_job_type
+
+        if not is_extension_job_type(job.job_type):
+            return True
+        lane = constructed_job_type_lane(job.job_type.value, self.job_store.db_pool)
+        if lane is not None:
+            return True
+        if job.job_type == JobType.FRONTEND_SESSION:
+            session_id = str((job.spec or {}).get("session_id") or "")
+            raise ExtensionDrainRequired(
+                [job.job_id], session_ids=[session_id] if session_id else []
+            )
+        self._log_skipped_extension_once(job)
+        return False
+
+    def _log_skipped_extension_once(self, job: Job) -> None:
+        skipped = getattr(self, "_unreconciled_extension_types", set())
+        if job.job_type in skipped:
+            return
+        skipped.add(job.job_type)
+        self._unreconciled_extension_types = skipped
+        logger.warning(
+            "Leaving job %s untouched: extension_not_enabled before drain",
+            job.job_id,
+        )
+
     def _process_stale_attempt(
         self,
         attempt_id: str,
@@ -184,6 +237,12 @@ class Reconciler:
             f"(job={job_id}, no={attempt_no}, old_instance={old_instance_id})"
         )
 
+        # Per-attempt guard as well as the whole-boot guard above: a directly
+        # presented stale extension row is never generically LOST/requeued.
+        job = self.job_store.get_job(job_id)
+        if not self._may_reconcile_job(job):
+            return
+
         # Mark attempt as LOST
         ignore_reason = f"umrs_restart_no_cleanup (prev={old_instance_id})"
         self.job_store.mark_attempt_lost(attempt_id, ignore_reason)
@@ -191,8 +250,6 @@ class Reconciler:
         METRICS.job_lost("reconciler")
         METRICS.reconciler_items("lost")
 
-        # Get job to check retry policy
-        job = self.job_store.get_job(job_id)
         if job.job_type == JobType.MODEL_DOWNLOAD:
             self._record_model_download_recovery(job, attempt_id, result)
 
@@ -217,7 +274,7 @@ class Reconciler:
         the job is not requeued, so a cancelled job never runs again.
         """
         # Calculate backoff delay
-        next_run = datetime.utcnow()  # Run immediately on crash recovery
+        next_run = datetime.now(timezone.utc)  # Run immediately on crash recovery
 
         # Requeue the job
         if not self._requeue_job(job_id, next_run):

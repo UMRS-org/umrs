@@ -10,9 +10,9 @@ Enablement, first match wins:
    front installs ``umrs-r4`` and keeps its surface without an ops change).
 
 An enabled extension registers through its installed entry point (group
-``umrs.extensions``). Installed-but-disabled is allowed; enabled-but-absent
-is logged. A module whose ``EXTENSION_API_VERSION`` differs from core's fails
-boot.
+``umrs.extensions``). Installed-but-disabled is allowed; every enabled-but-
+missing or broken extension fails boot by name. A module whose
+``EXTENSION_API_VERSION`` differs from core's fails boot.
 """
 
 from __future__ import annotations
@@ -78,16 +78,20 @@ def _check_version(name: str, register: Callable[..., Any]) -> None:
         )
 
 
-def _register_one(ctx: ExtensionContext, name: str, installed: dict[str, Any]) -> bool:
+def _register_one(ctx: ExtensionContext, name: str, installed: dict[str, Any]) -> None:
     ep = installed.get(name)
     if ep is None:
-        logger.warning("extension %r is enabled but not installed", name)
-        return False
+        raise ExtensionError(f"extension {name!r} is enabled but not installed")
     ctx.bind(name)
-    register = ep.load()
-    _check_version(name, register)
-    register(ctx)
-    return True
+    try:
+        register = ep.load()
+    except Exception as exc:
+        raise ExtensionError(f"extension {name!r} import failed: {exc}") from exc
+    try:
+        _check_version(name, register)
+        register(ctx)
+    except Exception as exc:
+        raise ExtensionError(f"extension {name!r} registration failed: {exc}") from exc
 
 
 def load_extensions(names: tuple[str, ...] | None = None) -> ExtensionContext:
@@ -95,8 +99,8 @@ def load_extensions(names: tuple[str, ...] | None = None) -> ExtensionContext:
     ctx = ExtensionContext()
     installed = _installed()
     for name in enabled_extensions() if names is None else names:
-        if _register_one(ctx, name, installed):
-            ctx.active.append(name)
+        _register_one(ctx, name, installed)
+        ctx.active.append(name)
     ctx.bind("core")
     disabled = sorted(set(installed) - set(ctx.active))
     logger.info("UMRS extensions active=%s installed-disabled=%s", ctx.active, disabled)
@@ -115,6 +119,9 @@ def get_extension_context() -> ExtensionContext:
 
 
 def reset_extension_context(ctx: ExtensionContext | None = None) -> None:
-    """Tests: drop (or replace) the process-wide context."""
+    """Tests: drop (or replace) the context and successful-pool memoization."""
     global _CONTEXT
+    from umrs.extensions.seams import reset_extension_startups
+
     _CONTEXT = ctx
+    reset_extension_startups()

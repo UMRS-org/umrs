@@ -22,6 +22,7 @@ from typing import Any
 from umrs.hosts.inline import (
     SELFTEST_SCRIPT,
     InlineHostRuntime,
+    TeardownError,
     WorkerRunArgs,
     render_allowlist_file,
     render_squid_conf,
@@ -46,6 +47,7 @@ __all__ = [
     "SECRET_NAME_PREFIX",
     "SELFTEST_SCRIPT",
     "SESSION_DIR_ROOT",
+    "TeardownError",
     "FrontendPodmanProvisioner",
     "PodmanRunner",
     "ProvisionConfig",
@@ -136,6 +138,4 @@ class FrontendPodmanProvisioner(InlineHostRuntime):
         podman: PodmanRunner = default_podman_runner,
         session_root: Path = SESSION_DIR_ROOT,
     ) -> None:
-        super().__init__(
-            broker, r4_worker_spec, podman=podman, session_root=session_root
-        )
+        super().__init__(broker, r4_worker_spec, podman=podman, session_root=session_root)

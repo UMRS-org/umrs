@@ -23,7 +23,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 # is None (r4 CI, 2026-11-24). src/umrs/server/x.py -> src.
 SRC_DIR = Path(_step.__file__).resolve().parents[2]
 
-CHILD = '''
+CHILD = """
 import tempfile
 
 from umrs.server.slurm_step_executor import SlurmStepExecutor
@@ -32,14 +32,14 @@ from umrs.server.slurm_step_executor import SlurmStepExecutor
 def test_leaky_patterns():
     tempfile.mkdtemp(prefix="venue-route-")
     SlurmStepExecutor(image="img", keep_workdir=True)._new_workdir()
-'''
+"""
 
 
 def _child_env(probe: Path) -> dict[str, str]:
     env = dict(os.environ)
     env.pop("UMRS_KB_EXPORT_DIR", None)
     env.pop("PYTEST_XDIST_WORKER", None)
-    paths = [str(TESTS_DIR), str(SRC_DIR), env.get("PYTHONPATH", "")]
+    paths = [str(TESTS_DIR), str(TESTS_DIR.parent), str(SRC_DIR), env.get("PYTHONPATH", "")]
     env["PYTHONPATH"] = os.pathsep.join(p for p in paths if p)
     env["TMPDIR"] = str(probe)
     return env
@@ -56,6 +56,8 @@ def test_a_run_leaves_its_temp_dir_empty(tmp_path):
         "-c", os.devnull, "--rootdir", str(work), "--basetemp", str(tmp_path / "bt"),
         str(work / "test_child_leak.py"),
     ]  # fmt: skip
-    proc = subprocess.run(cmd, cwd=work, env=_child_env(probe), capture_output=True, text=True, timeout=300)
+    proc = subprocess.run(
+        cmd, cwd=work, env=_child_env(probe), capture_output=True, text=True, timeout=300
+    )
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
     assert sorted(os.listdir(probe)) == []
