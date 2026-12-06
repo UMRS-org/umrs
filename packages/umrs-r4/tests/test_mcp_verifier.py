@@ -123,6 +123,29 @@ def _text(result: dict[str, Any]) -> str:
     return json.dumps(result)
 
 
+async def _assert_manifest_rejected(
+    verifier: MCPVerifier,
+    *,
+    expected_error: str,
+    private_values: tuple[str, ...] = (),
+) -> None:
+    """Invalid manifests become validation errors and a normal capability finding."""
+    errors = verifier.validate_config()
+    assert len(errors) == 1
+    assert expected_error in errors[0]
+
+    findings = await verifier.run(knowledge_store=None, project_id="test-proj")
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.severity == "info"
+    assert finding.rule == "capability_check_failed"
+    assert finding.message == "MCP capability validation failed"
+
+    public_output = "\n".join([*errors, finding.rule, finding.message])
+    for private_value in private_values:
+        assert private_value not in public_output
+
+
 # ═════════════════════════════════════════════════════════════════════
 # 1. Capability Enforcement — MCP tools without KNOWLEDGE_VERIFY rejected
 # ═════════════════════════════════════════════════════════════════════
@@ -173,28 +196,79 @@ class TestKnowledgeVerifyCapability:
         assert len(errors) == 1
         assert "not declared in manifest" in errors[0]
 
-    def test_validate_config_rejects_bad_manifest(self, tmp_path: Path) -> None:
-        """validate_config errors when config.json is invalid."""
-        (tmp_path / "config.json").write_text("not json")
+    @pytest.mark.asyncio
+    async def test_validate_config_rejects_bad_manifest(self, tmp_path: Path) -> None:
+        """Malformed JSON is rejected without exposing its path or contents."""
+        secret = "manifest-secret-do-not-disclose"
+        (tmp_path / "config.json").write_text(f'{{"name": "{secret}"')
         config = MCPVerifierConfig(
             tool_name="check_knowledge",
             config_path=tmp_path,
         )
         verifier = MCPVerifier(config=config)
-        errors = verifier.validate_config()
-        assert len(errors) == 1
-        assert "Failed to load MCP manifest" in errors[0]
+        await _assert_manifest_rejected(
+            verifier,
+            expected_error="Failed to load MCP manifest",
+            private_values=(str(tmp_path), secret),
+        )
 
-    def test_validate_config_rejects_missing_manifest(self, tmp_path: Path) -> None:
-        """validate_config errors when no config.json exists."""
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "manifest_bytes",
+        [
+            pytest.param(b'["manifest-secret-do-not-disclose"]', id="array"),
+            pytest.param(b'"manifest-secret-do-not-disclose"', id="string"),
+            pytest.param(b"null", id="null"),
+            pytest.param(b'{"name": "manifest-secret-do-not-disclose",\xff}', id="non-utf8"),
+        ],
+    )
+    async def test_validate_config_normalizes_malformed_manifest_input(
+        self,
+        tmp_path: Path,
+        manifest_bytes: bytes,
+    ) -> None:
+        """Non-object JSON and undecodable bytes follow the validation contract."""
+        (tmp_path / "config.json").write_bytes(manifest_bytes)
         config = MCPVerifierConfig(
             tool_name="check_knowledge",
             config_path=tmp_path,
         )
         verifier = MCPVerifier(config=config)
-        errors = verifier.validate_config()
-        assert len(errors) == 1
-        assert "No MCP manifest found" in errors[0]
+        await _assert_manifest_rejected(
+            verifier,
+            expected_error="Failed to load MCP manifest",
+            private_values=(str(tmp_path), "manifest-secret-do-not-disclose"),
+        )
+
+    def test_validate_config_propagates_unexpected_loader_bugs(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Malformed-input normalization must not hide programming errors."""
+        config = MCPVerifierConfig(tool_name="check_knowledge", config_path=tmp_path)
+        verifier = MCPVerifier(config=config)
+
+        def raise_loader_bug() -> list:
+            raise RuntimeError("loader bug")
+
+        monkeypatch.setattr(verifier, "_load_manifests", raise_loader_bug)
+        with pytest.raises(RuntimeError, match="loader bug"):
+            verifier.validate_config()
+
+    @pytest.mark.asyncio
+    async def test_validate_config_rejects_missing_manifest(self, tmp_path: Path) -> None:
+        """A missing manifest produces the normal capability-check finding."""
+        config = MCPVerifierConfig(
+            tool_name="check_knowledge",
+            config_path=tmp_path,
+        )
+        verifier = MCPVerifier(config=config)
+        await _assert_manifest_rejected(
+            verifier,
+            expected_error="No MCP manifest found",
+            private_values=(str(tmp_path),),
+        )
 
 
 # ═════════════════════════════════════════════════════════════════════

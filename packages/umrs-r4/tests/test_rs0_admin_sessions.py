@@ -387,6 +387,84 @@ def _assert_drained_resources(admin_h, body: dict) -> None:
         } <= calls
 
 
+def _seed_live_session_on_other_site(admin_h):
+    session_id = "sess-other"
+    job_id = "job-other"
+    job = SimpleNamespace(
+        job_id=job_id,
+        project_id="proj-other",
+        status=SimpleNamespace(value="running"),
+        venue="site-b",
+        spec={"session_id": session_id, "owner": "carol", "venue": "site-b"},
+    )
+    admin_h.jobs.jobs[job_id] = job
+    attempt = SimpleNamespace(
+        status=SimpleNamespace(value="running"), exit_reason=None, status_detail=None
+    )
+    admin_h.jobs.attempts[job_id] = [attempt]
+    lease, _secret = admin_h.broker.issue_lease(
+        job_id,
+        "worker",
+        "inference",
+        session_id=session_id,
+        owner_id="carol",
+    )
+    admin_h.service.store.upsert_provisioning(
+        session_id=session_id,
+        user_id="carol",
+        subnet="172.30.98.0/24",
+        source_names=(),
+        source_ids=(),
+        default_source_id="",
+        default_source_name="",
+        web_policy="public",
+        job_id=job_id,
+    )
+    admin_h.service.store.mark_running(session_id, lease_id=lease.lease_id, egress_ip="172.20.98.2")
+    return job, attempt, lease
+
+
+def test_admin_drain_never_touches_another_sites_live_session(admin_h):
+    job, attempt, lease = _seed_live_session_on_other_site(admin_h)
+    podman = admin_h.service.provisioner._podman
+    calls_before = list(podman.calls)
+
+    result = admin_h.service.admin_drain(admin="root")
+
+    other_state = (
+        admin_h.service.store.get("sess-other").state,
+        job.status.value,
+        attempt.status.value,
+        admin_h.broker.get_lease(lease.lease_id).is_valid,
+    )
+    assert other_state == ("running", "running", "running", True)
+    assert "job-other" not in {job_id for job_id, _reason in admin_h.jobs.cancelled}
+    for call in podman.calls[len(calls_before) :]:
+        assert "sess-other" not in " ".join(call)
+    assert result == {
+        "action": "extension_drain",
+        "safe_to_disable": True,
+        "drained_session_ids": ["sess-a", "sess-b"],
+        "drained_job_ids": ["job-1", "job-2"],
+        "remaining": {"session_ids": [], "job_ids": [], "lease_session_ids": []},
+    }
+
+
+def test_admin_stop_refuses_another_sites_session_without_side_effects(admin_h):
+    job, _attempt, lease = _seed_live_session_on_other_site(admin_h)
+    podman = admin_h.service.provisioner._podman
+    calls_before = list(podman.calls)
+
+    response = admin_h.client.post(f"{ADMIN_URL}/sess-other/stop", headers=_bearer("root"))
+
+    assert response.status_code == 404
+    assert admin_h.service.store.get("sess-other").state == "running"
+    assert job.status.value == "running"
+    assert admin_h.broker.get_lease(lease.lease_id).is_valid is True
+    assert admin_h.jobs.cancelled == []
+    assert podman.calls == calls_before
+
+
 class TestExtensionDrainLifecycle:
     def test_terminal_active_attempt_preserves_job_outcome_and_repeat_converges(self, admin_h):
         from umrs.jobs.models import AttemptStatus, JobStatus
@@ -418,23 +496,29 @@ class TestExtensionDrainLifecycle:
             attempt.status.value,
         ) == (200, True, [], [], AttemptStatus.LOST.value), repeated.text
 
-    def test_unlinked_session_resources_are_drained(self, admin_h):
-        admin_h.service.store.upsert_provisioning(
-            session_id="sess-unlinked",
-            user_id="alice",
-            subnet="172.30.99.0/24",
-            source_names=(),
-            source_ids=(),
-            default_source_id="",
-            default_source_name="",
-            web_policy="public",
-            job_id="",
-        )
+    def test_unlinked_and_dangling_session_resources_are_drained(self, admin_h):
+        for session_id, job_id in (("sess-unlinked", ""), ("sess-dangling", "job-missing")):
+            admin_h.service.store.upsert_provisioning(
+                session_id=session_id,
+                user_id="alice",
+                subnet="172.30.99.0/24",
+                source_names=(),
+                source_ids=(),
+                default_source_id="",
+                default_source_name="",
+                web_policy="public",
+                job_id=job_id,
+            )
         response = admin_h.client.post(f"{ADMIN_URL}/drain", headers=_bearer("root"))
         assert response.status_code == 200, response.text
-        assert "sess-unlinked" in response.json()["drained_session_ids"]
-        assert admin_h.service.store.get("sess-unlinked").state == "stopped"
-        assert ("rm", "-f", "worker-sess-unlinked") in admin_h.service.provisioner._podman.calls
+        assert {"sess-unlinked", "sess-dangling"} <= set(response.json()["drained_session_ids"])
+        for session_id in ("sess-unlinked", "sess-dangling"):
+            assert admin_h.service.store.get(session_id).state == "stopped"
+            assert (
+                "rm",
+                "-f",
+                f"worker-{session_id}",
+            ) in admin_h.service.provisioner._podman.calls
 
     def test_host_lost_session_never_drives_podman(self, admin_h):
         row = admin_h.service.store.get("sess-a")

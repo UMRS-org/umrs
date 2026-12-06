@@ -80,8 +80,9 @@ class MCPVerifier(VerifierBase):
 
         try:
             manifests = self._load_manifests()
-        except (CustomMCPConfigError, OSError) as exc:
-            errors.append(f"Failed to load MCP manifest: {exc}")
+        except (CustomMCPConfigError, OSError):
+            # Loader errors can contain mount paths or rejected manifest values.
+            errors.append("Failed to load MCP manifest: invalid or unreadable configuration")
             return errors
 
         if not manifests:
@@ -107,9 +108,37 @@ class MCPVerifier(VerifierBase):
 
     def _load_manifests(self) -> list:
         """Load CustomMCPManifest from config_path."""
-        from r4_mcp.runners.custom_mcp import load_manifests
+        return [self._load_manifest(path) for path in self._manifest_paths()]
 
-        return load_manifests(str(self.config.config_path))
+    def _manifest_paths(self) -> list[Path]:
+        """Resolve manifest candidates using the custom MCP loader contract."""
+        from r4_mcp.runners.custom_mcp import CustomMCPConfigError
+
+        root = Path(self.config.config_path).expanduser().resolve()
+        if root.is_file():
+            return [root]
+        if not root.is_dir():
+            raise CustomMCPConfigError("Custom MCP config path does not exist")
+
+        direct = root / "config.json"
+        candidates = [direct] if direct.exists() else []
+        candidates.extend(sorted(path for path in root.glob("*/config.json") if path.is_file()))
+        return candidates
+
+    @staticmethod
+    def _load_manifest(path: Path) -> Any:
+        """Normalize manifest decoding before applying all semantic checks."""
+        from r4_mcp.runners.custom_mcp import CustomMCPConfigError, CustomMCPManifest
+
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except UnicodeDecodeError as exc:
+            raise CustomMCPConfigError("MCP manifest must be UTF-8") from exc
+        except json.JSONDecodeError as exc:
+            raise CustomMCPConfigError("Invalid JSON in MCP manifest") from exc
+        if not isinstance(raw, dict):
+            raise CustomMCPConfigError("MCP manifest must contain a JSON object")
+        return CustomMCPManifest.from_raw(raw, path.parent)
 
     # -- verifier protocol -----------------------------------------------
 

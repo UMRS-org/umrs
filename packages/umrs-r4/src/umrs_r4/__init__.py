@@ -69,7 +69,7 @@ def _return_startup_connection(pool: Any, conn: Any) -> Exception | None:
         return None
     try:
         pool.putconn(conn)
-    except _startup_failures() as exc:
+    except Exception as exc:  # noqa: BLE001 — returned for typed startup reporting
         return exc
     return None
 
@@ -89,6 +89,7 @@ def init_trust_store(db_pool: Any) -> None:
     conn = None
     trust = None
     failure = None
+    committed = False
     try:
         if db_pool is None:
             raise RuntimeError("R4 companion trust requires a database pool")
@@ -96,13 +97,19 @@ def init_trust_store(db_pool: Any) -> None:
         trust = _prepare_startup_store(db_pool, conn)
         reconcile_archives_on_startup(trust, conn)
         conn.commit()
+        committed = True
     except _startup_failures() as exc:
         failure = exc
-        _rollback_failed_startup(conn)
-
-    return_failure = _return_startup_connection(db_pool, conn)
-    if failure is None:
-        failure = return_failure
+    except Exception as exc:  # noqa: BLE001 — normalized after mandatory cleanup
+        failure = exc
+    finally:
+        try:
+            if not committed:
+                _rollback_failed_startup(conn)
+        finally:
+            return_failure = _return_startup_connection(db_pool, conn)
+            if failure is None:
+                failure = return_failure
     if failure is not None:
         set_trust_store(None)
         raise TrustStartupError() from failure

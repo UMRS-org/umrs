@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -187,6 +188,67 @@ def test_pool_store_is_published_only_after_commit(monkeypatch):
     conn.commit.assert_called_once_with()
     pool.putconn.assert_called_once_with(conn)
     assert get_trust_store()._pool is pool
+
+
+def test_ordinary_startup_error_is_typed_and_cleans_up_every_retry(monkeypatch):
+    pool = MagicMock()
+    conn = MagicMock()
+    pool.getconn.return_value = conn
+    failure = TypeError("injected ordinary startup failure")
+    monkeypatch.setattr(umrs_r4, "_prepare_startup_store", MagicMock(side_effect=failure))
+
+    for attempts in (1, 2):
+        with pytest.raises(umrs_r4.TrustStartupError) as caught:
+            umrs_r4.init_trust_store(pool)
+
+        assert caught.value.__cause__ is failure
+        assert get_trust_store() is None
+        assert (
+            pool.getconn.call_count,
+            conn.rollback.call_count,
+            pool.putconn.call_count,
+        ) == (attempts, attempts, attempts)
+    conn.commit.assert_not_called()
+
+
+def test_pool_return_failure_is_typed_after_commit(monkeypatch):
+    pool = MagicMock()
+    conn = MagicMock()
+    pool.getconn.return_value = conn
+    failure = TypeError("injected ordinary pool return failure")
+    pool.putconn.side_effect = failure
+    monkeypatch.setattr(umrs_r4, "_prepare_startup_store", lambda _pool, _conn: object())
+    monkeypatch.setattr(
+        "umrs_r4.trust.archive_participant.reconcile_archives_on_startup",
+        lambda _trust, _conn: None,
+    )
+
+    with pytest.raises(umrs_r4.TrustStartupError) as caught:
+        umrs_r4.init_trust_store(pool)
+
+    assert caught.value.__cause__ is failure
+    assert get_trust_store() is None
+    conn.commit.assert_called_once_with()
+    conn.rollback.assert_not_called()
+    pool.putconn.assert_called_once_with(conn)
+
+
+@pytest.mark.parametrize("failure_type", [KeyboardInterrupt, SystemExit, asyncio.CancelledError])
+def test_process_exit_errors_survive_cleanup_without_typed_normalization(monkeypatch, failure_type):
+    pool = MagicMock()
+    conn = MagicMock()
+    pool.getconn.return_value = conn
+    pool.putconn.side_effect = TypeError("injected pool return failure")
+    failure = failure_type("injected process exit")
+    monkeypatch.setattr(umrs_r4, "_prepare_startup_store", MagicMock(side_effect=failure))
+
+    with pytest.raises(failure_type) as caught:
+        umrs_r4.init_trust_store(pool)
+
+    assert caught.value is failure
+    assert get_trust_store() is None
+    conn.rollback.assert_called_once_with()
+    pool.putconn.assert_called_once_with(conn)
 
 
 def _prepare_replay_failure(conn, sessions, failure):

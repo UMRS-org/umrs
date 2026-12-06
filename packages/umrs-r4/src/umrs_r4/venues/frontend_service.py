@@ -737,6 +737,7 @@ class FrontendVenueService:
         row = self.store.get(session_id)
         if row is None or row.user_id != owner:
             raise VenueError("not_found", "no venue runtime for this session")
+        self._require_session_in_site(row)
         if row.state in ENDED_STATES:
             return self._describe(row)
         self._require_teardown(session_id)
@@ -805,6 +806,34 @@ class FrontendVenueService:
 
     # ── admin (C-1, remote-session plan RS-0) ─────────────────────────
 
+    def _job_in_site(self, job: Any) -> bool:
+        return str(getattr(job, "venue", "") or "") in ("", self.site_name)
+
+    def _session_in_site(self, row: VenueSessionRow) -> bool:
+        """Resolve a session's site through its one authoritative job link.
+
+        Unlinked and dangling rows are legacy shared work: every site drains
+        them rather than silently leaving their resources behind. Other job
+        read failures fail closed; a foreign linked row is never local work.
+        """
+        if not row.job_id:
+            return True
+        if self.job_store is None:
+            raise VenueError("unavailable", "session site could not be verified; retry")
+        from umrs.jobs.store import JobNotFoundError
+
+        try:
+            job = self.job_store.get_job(row.job_id)
+        except JobNotFoundError:
+            return True
+        except Exception as exc:
+            raise VenueError("unavailable", "session site could not be verified; retry") from exc
+        return self._job_in_site(job)
+
+    def _require_session_in_site(self, row: VenueSessionRow) -> None:
+        if not self._session_in_site(row):
+            raise VenueError("not_found", "no venue runtime for this session")
+
     def admin_list(
         self, *, user_id: str = "", state: str = "", project: str = "", limit: int = 100
     ) -> list[dict[str, Any]]:
@@ -851,7 +880,7 @@ class FrontendVenueService:
         decides whether disabling is safe.
         """
         jobs = self._live_frontend_jobs()
-        rows = self.store.list_for_drain()
+        rows = [row for row in self.store.list_for_drain() if self._session_in_site(row)]
         for row in rows:
             self.admin_stop(session_id=row.session_id, admin=admin, note=note)
         actor = f"extension drain by admin {admin}"
@@ -881,7 +910,8 @@ class FrontendVenueService:
         from umrs.jobs.models import JobType
 
         try:
-            return list(self.job_store.live_extension_jobs(JobType.FRONTEND_SESSION))
+            jobs = self.job_store.live_extension_jobs(JobType.FRONTEND_SESSION)
+            return [job for job in jobs if self._job_in_site(job)]
         except Exception as exc:  # unreadable certification is retryable
             logger.warning("extension drain job lookup failed (%s)", type(exc).__name__)
             raise VenueError(
@@ -891,9 +921,10 @@ class FrontendVenueService:
 
     def _drain_frontend_job(self, job: Any, actor: str) -> None:
         session_id = str((getattr(job, "spec", None) or {}).get("session_id") or "")
-        if session_id and not self._session_is_host_lost(session_id):
+        if self._session_teardown_required(session_id):
             self._require_teardown(session_id)
-        self._cancel_nonterminal_job(job, actor)
+        if not self._cancel_nonterminal_job(job, actor):
+            return
         try:
             self.job_store.settle_terminal_job_attempts_for_drain(  # type: ignore[union-attr]
                 job.job_id, reason=actor
@@ -904,12 +935,16 @@ class FrontendVenueService:
                 "extension drain could not settle durable attempts; retry the drain",
             ) from exc
 
-    def _session_is_host_lost(self, session_id: str) -> bool:
-        """SH-H1a: never drive this process's podman for a lost host."""
+    def _session_teardown_required(self, session_id: str) -> bool:
+        """Only a local session on a live host may drive this process's podman."""
+        if not session_id:
+            return False
         row = self.store.get(session_id)
-        return row is not None and row.state == "host_lost"
+        if row is None:
+            return True  # a job without its legacy row still owns named resources
+        return row.state != "host_lost" and self._session_in_site(row)
 
-    def _cancel_nonterminal_job(self, job: Any, actor: str) -> None:
+    def _cancel_nonterminal_job(self, job: Any, actor: str) -> bool:
         from umrs.jobs.models import TERMINAL_JOB_STATUSES
 
         try:
@@ -919,17 +954,22 @@ class FrontendVenueService:
                 "unavailable",
                 "extension drain could not re-read a job; retry the drain",
             ) from exc
+        if not self._job_in_site(current):
+            return False
         status = getattr(current.status, "value", current.status)
         terminal = {item.value for item in TERMINAL_JOB_STATUSES}
         if status in terminal:
-            return
+            return True
         self._cancel_job(job.job_id, actor, required=True)
+        return True
 
     def _drain_remaining(self) -> dict[str, Any]:
         """A fresh database/broker read proving there is nothing left live."""
         lease_session_ids = self._valid_lease_session_ids()
         return {
-            "session_ids": [row.session_id for row in self.store.list_for_drain()],
+            "session_ids": [
+                row.session_id for row in self.store.list_for_drain() if self._session_in_site(row)
+            ],
             "job_ids": [job.job_id for job in self._live_frontend_jobs()],
             "lease_session_ids": lease_session_ids,
         }
@@ -938,6 +978,8 @@ class FrontendVenueService:
         live: list[str] = []
         try:
             for row in self.store.list_lease_sessions():
+                if not self._session_in_site(row):
+                    continue
                 lease = self.broker.get_lease(row.lease_id) if row.lease_id else None
                 if lease is not None and lease.is_valid:
                     live.append(row.session_id)

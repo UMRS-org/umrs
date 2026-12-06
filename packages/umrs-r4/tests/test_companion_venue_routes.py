@@ -16,6 +16,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from umrs.jobs.secret_broker import SecretBroker
+from umrs.jobs.store import JobNotFoundError
 
 from umrs_r4.api.companion_venue import router
 from umrs_r4.jobs.frontend_session_backend import FrontendSessionBackend
@@ -309,7 +310,10 @@ class FakeJobStore:
         self.jobs[job_id].status = _status("queued")
 
     def get_job(self, job_id):
-        return self.jobs[job_id]
+        try:
+            return self.jobs[job_id]
+        except KeyError as exc:
+            raise JobNotFoundError(job_id) from exc
 
     def get_attempts_for_job(self, job_id):
         return list(self.attempts.get(job_id, []))
@@ -364,7 +368,7 @@ class FakeJobStore:
                 attempt.status.value in {"created", "submitted", "running"}
                 for attempt in self.attempts.get(job.job_id, [])
             )
-            if live or live_attempt:
+            if (live or live_attempt) and job.venue in ("", self.site_name):
                 rows.append(job)
         return sorted(rows, key=lambda row: row.job_id)
 
