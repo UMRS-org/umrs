@@ -8,18 +8,16 @@ and no table is written.
 
 from __future__ import annotations
 
-import ast
 import json
 import statistics
 import zlib
-from pathlib import Path
 
 import pytest
 from umrs.knowledge.retrieval import calibrate
 from umrs.knowledge.retrieval.calibrate import NULL_PROBES_V1, NullStats, null_for
+from umrs.knowledge.retrieval.nonsense_eval import NONSENSE_EVAL_V1
 from umrs.knowledge.retrieval.types import RetrieveSpec
 
-_SCIFACT = Path(__file__).resolve().parents[2] / "benchmarks" / "retrieval" / "scifact.py"
 _COSINES = [0.66 + 0.002 * i for i in range(30)]
 
 
@@ -83,14 +81,8 @@ def _spec(**overrides):
     return RetrieveSpec(**{"queries": ("q",), "project_id": "p1", **overrides})
 
 
-def _nonsense_eval_v1() -> tuple[str, ...]:
-    tree = ast.parse(_SCIFACT.read_text())
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-            getattr(t, "id", "") == "NONSENSE_EVAL_V1" for t in node.targets
-        ):
-            return tuple(ast.literal_eval(node.value))
-    raise AssertionError("NONSENSE_EVAL_V1 not found")
+def _normalized(probes: tuple[str, ...]) -> set[str]:
+    return {probe.strip().lower() for probe in probes}
 
 
 # ── the probe set ───────────────────────────────────────────────────────────
@@ -101,11 +93,10 @@ def test_thirty_distinct_probes():
     assert calibrate.PROBES_VERSION == "null-v1"
 
 
-@pytest.mark.skipif(not _SCIFACT.exists(), reason="benchmarks/retrieval not in this checkout")
 def test_the_probes_are_disjoint_from_the_eval_nonsense_set():
     """Calibrating on the probes the gate scores would be circular."""
-    evaluated = {p.strip().lower() for p in _nonsense_eval_v1()}
-    assert evaluated and not evaluated & {p.strip().lower() for p in NULL_PROBES_V1}
+    assert NONSENSE_EVAL_V1
+    assert not _normalized(NONSENSE_EVAL_V1) & _normalized(NULL_PROBES_V1)
 
 
 # ── null_for ────────────────────────────────────────────────────────────────
