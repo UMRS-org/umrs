@@ -1,7 +1,9 @@
 """PyJWT compatibility and failure paths for shared UMRS authentication."""
 
+import ast
 import json
 import time
+from pathlib import Path
 
 import jwt
 import pytest
@@ -10,6 +12,28 @@ from jwt.algorithms import RSAAlgorithm
 from umrs.shared import auth
 
 SECRET = "test-umrs-hmac-key-not-for-production"
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _imports_python_jose(path: Path) -> bool:
+    for node in ast.walk(ast.parse(path.read_bytes())):
+        if isinstance(node, ast.Import) and any(
+            alias.name.split(".")[0] == "jose" for alias in node.names
+        ):
+            return True
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "jose":
+            return True
+    return False
+
+
+def test_no_first_party_module_imports_python_jose() -> None:
+    offenders = [
+        str(path.relative_to(ROOT))
+        for directory in ("src", "tests", "packages")
+        for path in (ROOT / directory).rglob("*.py")
+        if _imports_python_jose(path)
+    ]
+    assert not offenders, f"python-jose was removed; use PyJWT instead: {offenders}"
 
 
 def _configure(monkeypatch, jwks):

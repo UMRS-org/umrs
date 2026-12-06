@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from jose import jwt as jose_jwt
+import jwt as jose_jwt
 
 SECRET = "test-jwt-secret-not-real"
 
