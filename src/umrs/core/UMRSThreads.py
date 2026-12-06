@@ -6,8 +6,7 @@ import threading
 import time
 from datetime import datetime
 
-from diskcache import Cache
-
+from umrs.core.ephemeral_store import EphemeralStore
 from umrs.core.TaskCmdStatus import TaskStatus
 from umrs.core.thread_pool import ThreadPoolManager
 from umrs.shared.pretty_print import pretty_print_thread_status
@@ -80,11 +79,11 @@ class UMRSThreads:
     1. Task submission: _submit_to_pool() submits a callable to the pool, attaches
        a thread_ident to the Future for identity tracking, and appends it to thread_list.
 
-    2. Lifecycle tracking: thread_dict (disk-backed Cache) stores per-task metadata
+    2. Lifecycle tracking: thread_dict (EphemeralStore) stores per-task metadata
        (command, status, user, timestamps). Entries survive the task lifetime for
        client STATUS queries.
 
-    3. Status store: status_store (disk-backed Cache) is written here and read by
+    3. Status store: status_store (EphemeralStore) is written here and read by
        the ZeroMQ layer to answer STATUS commands without hitting the pool.
 
     4. Cleanup: clean_finished_threads() is called each iteration of the server
@@ -95,17 +94,19 @@ class UMRSThreads:
 
     Key attributes:
     - thread_list  : list[Future] — active (not yet done) submitted tasks.
-    - thread_dict  : diskcache.Cache — per-task metadata keyed by thread_ident.
-    - status_store : diskcache.Cache — per-user summaries shared with ZeroMQ.
+    - thread_dict  : EphemeralStore — per-task metadata keyed by thread_ident.
+    - status_store : EphemeralStore — per-user summaries shared with ZeroMQ.
     - lock         : threading.Lock — guards thread_list and thread_dict updates.
     - pool         : ThreadPoolManager — bounded executor (max_workers configurable).
     """
 
     def __init__(self, status_store, thread_dict, pool=None):
 
-        if not isinstance(status_store, Cache) or not isinstance(thread_dict, Cache):
+        if not isinstance(status_store, EphemeralStore) or not isinstance(
+            thread_dict, EphemeralStore
+        ):
             sys.exit(
-                "Passed variables of UMRSThreads constructor must be Cache objects"
+                "Passed variables of UMRSThreads constructor must be EphemeralStore objects"
             )
 
         self.thread_id = 0
@@ -198,7 +199,9 @@ class UMRSThreads:
             device,
             embedding_backend,
             key,
-            client_callbacks={client_id: update_status_callback} if update_status_callback else {},
+            client_callbacks={client_id: update_status_callback}
+            if update_status_callback
+            else {},
         )
 
     def launch_s3_threads_batch(
@@ -232,17 +235,25 @@ class UMRSThreads:
                 cb(TaskStatus.LAUNCHED)
 
         groups = prepare_model_groups(
-            self, client_entries, buckets_cfg, device, key, client_callbacks,
+            self,
+            client_entries,
+            buckets_cfg,
+            device,
+            key,
+            client_callbacks,
         )
         stamp_skipped_indexed(groups, skipped_indexed)
 
         logger.info(
             "[PROCESS] %d model group(s) to process for key='%s'",
-            len(groups), key,
+            len(groups),
+            key,
         )
 
         for items, group_callbacks, group_users in groups:
-            model_name = getattr(items[0].get("model"), "model_name", str(items[0].get("model")))
+            model_name = getattr(
+                items[0].get("model"), "model_name", str(items[0].get("model"))
+            )
             logger.info(
                 "[PROCESS] Submitting pool thread — model='%s' buckets=%d clients=%s",
                 model_name,
@@ -251,7 +262,15 @@ class UMRSThreads:
             )
             thread_ident, _ = self._submit_to_pool(
                 process_model_group,
-                (self, items, group_callbacks, buckets_cfg, embedding_backend, key, group_users),
+                (
+                    self,
+                    items,
+                    group_callbacks,
+                    buckets_cfg,
+                    embedding_backend,
+                    key,
+                    group_users,
+                ),
                 key,
                 update_status_callback=None,
             )
@@ -260,7 +279,9 @@ class UMRSThreads:
             except RuntimeError as exc:
                 logger.info(
                     "WARNING: Thread %s did not register in time for '%s': %s",
-                    thread_ident, key, exc,
+                    thread_ident,
+                    key,
+                    exc,
                 )
 
     def launch_export_embeddings(
@@ -323,8 +344,17 @@ class UMRSThreads:
 
         thread_ident, _future = self._submit_to_pool(
             knn_search_worker,
-            (self, user, request, entry, control_mq, zmq_sender_id, key,
-             update_status_callback, buckets_cfg),
+            (
+                self,
+                user,
+                request,
+                entry,
+                control_mq,
+                zmq_sender_id,
+                key,
+                update_status_callback,
+                buckets_cfg,
+            ),
             key,
             update_status_callback=update_status_callback,
         )
@@ -505,7 +535,9 @@ class UMRSThreads:
                     f"WARNING: No bucket config for '{path_to_bucket}', skipping"
                 )
                 continue
-            work = _work_entry(result, path_to_bucket, keys_per_bucket[path_to_bucket], key)
+            work = _work_entry(
+                result, path_to_bucket, keys_per_bucket[path_to_bucket], key
+            )
             if user:
                 work["user"] = user
             array_of_works.append(work)
@@ -543,7 +575,7 @@ class UMRSThreads:
             if entry is None or not per_bucket:
                 return []
             users = _annotate_works(entry.get("work", []), field_name, per_bucket)
-            self.thread_dict[ident] = entry  # diskcache stores a copy
+            self.thread_dict[ident] = entry  # the JSON store keeps values isolated
         self.record_status_for_users_by_key(users, key)
         return users
 
@@ -566,7 +598,9 @@ class UMRSThreads:
         """Mark the calling thread's entry Done and re-record its users' STATUS."""
         done_key = self.update_status_to_done()
         entry = self.thread_dict.get(done_key) if done_key else None
-        users = sorted({w["user"] for w in (entry or {}).get("work", []) if w.get("user")})
+        users = sorted(
+            {w["user"] for w in (entry or {}).get("work", []) if w.get("user")}
+        )
         if users:
             self.record_status_for_users_by_key(users, key)
 
@@ -722,10 +756,8 @@ class UMRSThreads:
         except Exception as e:
             logger.info(f"Warning: pool shutdown error: {e}")
         try:
-            # if using diskcache.Cache
-            self.thread_dict.close()  # closes the cache
-            self.status_store.close()  # closes the cache
-            # optionally clear on disk
+            self.thread_dict.close()
+            self.status_store.close()
             self.thread_dict.clear()
             self.status_store.clear()
             logger.info("thread_dict and status store dictionnary deleted")

@@ -72,7 +72,9 @@ MAX_PROCESS_OBJECTS = 4 * DEFAULT_NB_MSG
 def s3_events_max_wait_s() -> int:
     from umrs.shared.env_knobs import env_int
 
-    return env_int(S3_EVENTS_MAX_WAIT_ENV, DEFAULT_S3_EVENTS_MAX_WAIT_S, lo=1, hi=86_400)
+    return env_int(
+        S3_EVENTS_MAX_WAIT_ENV, DEFAULT_S3_EVENTS_MAX_WAIT_S, lo=1, hi=86_400
+    )
 
 
 def _collect_stop_reason(last_received, timeout_s, deadline) -> str | None:
@@ -92,6 +94,7 @@ def _bounded_object_count(count: int) -> int:
             f"PROCESS_OBJECTS count {count} outside 0..{MAX_PROCESS_OBJECTS}"
         )
     return count
+
 
 # Sentinel for the control-loop dispatcher: continue the loop (never a parser result).
 _CONTINUE = object()
@@ -309,7 +312,9 @@ class MessageQueue:
         entry["last_activity"] = time.monotonic()
         return selected_port, port_range
 
-    def _queue_is_reapable(self, client_id, entry, now: float, idle_ttl_s: float) -> bool:
+    def _queue_is_reapable(
+        self, client_id, entry, now: float, idle_ttl_s: float
+    ) -> bool:
         """Idle-TTL + uncompleted-task guard for one client entry (never reap work)."""
         port = entry.get("port")
         data_queue = entry.get("data_queue")
@@ -430,7 +435,9 @@ class MessageQueue:
         self.tmp_dir = tmp_dir
         self.task_manager = task_manager
         self.status_store = status_store
-        self.use_status_all_cache = self._resolve_status_all_cache_flag(use_status_all_cache)
+        self.use_status_all_cache = self._resolve_status_all_cache_flag(
+            use_status_all_cache
+        )
         self.status_all_cache_ttl = status_all_cache_ttl
         # (timestamp, payload) — None until first build
         self._status_all_cache: tuple[float, str] | None = None
@@ -804,11 +811,15 @@ class MessageQueue:
 
     def _data_frame_receiver(self):
         """The data-plane frame receiver: owner-checked in session mode."""
-        return self._recv_owned_frame if self._owner_check_active() else self.socket.recv
+        return (
+            self._recv_owned_frame if self._owner_check_active() else self.socket.recv
+        )
 
     def _owner_check_active(self) -> bool:
         """Session mode on a data queue that knows its owner."""
-        return self.owner_client_id is not None and self._identity_provider() is not None
+        return (
+            self.owner_client_id is not None and self._identity_provider() is not None
+        )
 
     def _recv_owned_frame(self) -> bytes:
         """The next data-plane frame sent by the queue owner's session.
@@ -1445,7 +1456,8 @@ class MessageQueue:
         if not self._s3_events_lock.acquire(timeout=max_wait_s):
             logger.warning(
                 "wait_for_s3_events: data queue port %s busy for %s s, giving up",
-                self.port, max_wait_s,
+                self.port,
+                max_wait_s,
             )
             return []
         try:
@@ -1744,6 +1756,7 @@ class MessageQueue:
         if reply.startswith("tcp://"):
             return self._build_data_queue_from_advert(reply, effective_tunnel_mode)
         self._raise_data_queue_verdict(reply, busy_attempt)
+
     def _build_data_queue_from_advert(self, reply: str, effective_tunnel_mode):
         """Parse ``tcp://ip:port`` and build the data ``MessageQueue``.
 
@@ -1820,9 +1833,7 @@ class MessageQueue:
             admin_token=admin_token,
         )
         reply = self._await_notify_reply(blocking)
-        return self._notify_reply_verdict(
-            reply, notification_type, client_id, verbose
-        )
+        return self._notify_reply_verdict(reply, notification_type, client_id, verbose)
 
     def _await_notify_reply(self, blocking: bool):
         """Receive the server's reply, honoring the blocking-timeout swap."""
@@ -1914,8 +1925,17 @@ class MessageQueue:
 
         return reply
 
-    def request_knn(self, client_id, n, s3_object, bucket, subdir=None, *,
-                    query_name=None, timeout_ms=120_000):
+    def request_knn(
+        self,
+        client_id,
+        n,
+        s3_object,
+        bucket,
+        subdir=None,
+        *,
+        query_name=None,
+        timeout_ms=120_000,
+    ):
         """Send a KNN request and return the raw JSON reply (client role only).
 
         *bucket* is the server's ``path_to_bucket``; *s3_object* the query
@@ -1995,7 +2015,9 @@ class MessageQueue:
         ctx = self._auth_sessions.get(self._auth_key(client_id))
         entry = self._current_session_entry
         if entry is not None and entry.grants.is_admin and not (ctx and ctx.is_admin):
-            return AuthContext(user_id=client_id, username=client_id, role=UserRole.ADMIN)
+            return AuthContext(
+                user_id=client_id, username=client_id, role=UserRole.ADMIN
+            )
         if ctx is not None:
             return ctx
         # Create a default USER context for clients that connected before
@@ -2090,8 +2112,7 @@ class MessageQueue:
                         self.task_manager.tasks_status.all_tasks_summary_by_client()
                     )
 
-            # diskcache.Cache has no .keys() method — use list(store) (__iter__)
-            # which works for both plain dict and diskcache.Cache.
+            # Iterate the store directly; this works for dict and EphemeralStore.
             store_keys = list(store)
             all_ids = set(store_keys) | set(db_by_client.keys())
             clients = {
@@ -2104,7 +2125,7 @@ class MessageQueue:
             return json.dumps(
                 {"status": "ok", "generated_at": generated_at, "clients": clients},
                 ensure_ascii=False,
-                default=str,  # diskcache values may contain datetime or custom types
+                default=str,  # keep legacy summaries JSON-renderable
             )
         except Exception as exc:
             logger.exception("STATUS_ALL payload build failed: %s", exc)
@@ -2170,7 +2191,9 @@ class MessageQueue:
         except RuntimeError as exc:
             logger.error(
                 "notify_s3 failed for %s (message #%d): %s; object will NOT be indexed",
-                s3_object, attempt, exc,
+                s3_object,
+                attempt,
+                exc,
             )
             raise
         self._notify_s3_sent = attempt
@@ -2180,7 +2203,8 @@ class MessageQueue:
         if self.role == "client" and self.type == "data":
             logger.info(
                 "notify_s3: closing data queue, %d message(s) sent in total on port %s",
-                getattr(self, "_notify_s3_sent", 0), self.port,
+                getattr(self, "_notify_s3_sent", 0),
+                self.port,
             )
 
     def request_model_command(

@@ -32,7 +32,9 @@ def _dispatch_entries(ctx: HandlerContext, client_entries, client_callbacks) -> 
         logger.info("[PROCESS] All objects already indexed, nothing to do.")
         return
     active_callbacks = {
-        cid: client_callbacks[cid] for cid, _ in client_entries if cid in client_callbacks
+        cid: client_callbacks[cid]
+        for cid, _ in client_entries
+        if cid in client_callbacks
     }
     _launch_batch_threads(ctx, client_entries, active_callbacks, skipped)
 
@@ -47,7 +49,9 @@ def _apply_prefilter(ctx: HandlerContext, client_entries, client_callbacks):
     try:
         result = filter_already_indexed(ctx.buckets_cfg, client_entries)
     except Exception:  # never lose a batch to the optimisation
-        logger.warning("[PROCESS] indexed pre-filter failed; indexing all", exc_info=True)
+        logger.warning(
+            "[PROCESS] indexed pre-filter failed; indexing all", exc_info=True
+        )
         return client_entries, {}
     _report_fully_skipped(ctx, result, client_callbacks)
     return result.entries, result.skipped
@@ -58,15 +62,19 @@ def _report_fully_skipped(ctx: HandlerContext, result, client_callbacks) -> None
     submitted count); clients with nothing left finish like a normal run.
 
     The STATUS write fails open (review U1): it runs on the batch collector
-    thread, so an error there (diskcache timeout, full disk) used to drop
+    thread, so an error there (an ephemeral status-store failure) used to drop
     every client of the batch, the ones with new objects included.
     """
     try:
         ctx.task_manager.active_threads.record_skipped_work(
-            ctx.buckets_cfg, result.fully_skipped(), _KEY,
+            ctx.buckets_cfg,
+            result.fully_skipped(),
+            _KEY,
         )
     except Exception:
-        logger.warning("[PROCESS] STATUS for already-indexed buckets failed", exc_info=True)
+        logger.warning(
+            "[PROCESS] STATUS for already-indexed buckets failed", exc_info=True
+        )
     for cid in result.done_clients:
         cb = client_callbacks.get(cid)
         if cb:
@@ -74,8 +82,9 @@ def _report_fully_skipped(ctx: HandlerContext, result, client_callbacks) -> None
             cb(TaskStatus.COMPLETED)
 
 
-def _launch_batch_threads(ctx: HandlerContext, client_entries, active_callbacks,
-                          skipped=None) -> None:
+def _launch_batch_threads(
+    ctx: HandlerContext, client_entries, active_callbacks, skipped=None
+) -> None:
     """Pool submission honoring ServerOverloadedError (callbacks → ERROR)."""
     logger.info(
         "[PROCESS] S3 events ready — launching threads for %d client(s): %s",
@@ -123,7 +132,9 @@ class ProcessObjectsBatchHandler(CommandHandler):
         per_client_cbs: dict[str, list] = {}
         task_ids: list[tuple[str, int]] = []
         for client_id, nb_objects in payload:
-            task_id, cb = self._make_task(ctx, TaskCmd.PROCESS_OBJECTS, (client_id, nb_objects))
+            task_id, cb = self._make_task(
+                ctx, TaskCmd.PROCESS_OBJECTS, (client_id, nb_objects)
+            )
             per_client_cbs.setdefault(client_id, []).append(cb)
             task_ids.append((client_id, task_id))
         logger.info(
@@ -160,7 +171,9 @@ class ProcessObjectsBatchHandler(CommandHandler):
             if len(objects) < nb_objects:
                 logger.warning(
                     "Received %s/%s S3 events for client=%s (timeout)",
-                    len(objects), nb_objects, client_id,
+                    len(objects),
+                    nb_objects,
+                    client_id,
                 )
             return client_id, objects or None
 

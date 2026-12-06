@@ -36,9 +36,15 @@ def _model(name="clip"):
 
 def _entry(owner, *, store=True, model=None):
     return SimpleNamespace(
-        s3_username=owner, data_base=MagicMock(), table_name="t", db_name="d",
-        modality_name="image", task="embedding", store_embeddings_flag=store,
-        model=model if model is not None else _model(), s3_connection=MagicMock(),
+        s3_username=owner,
+        data_base=MagicMock(),
+        table_name="t",
+        db_name="d",
+        modality_name="image",
+        task="embedding",
+        store_embeddings_flag=store,
+        model=model if model is not None else _model(),
+        s3_connection=MagicMock(),
         num_objects=0,
     )
 
@@ -73,13 +79,17 @@ class _NoPersonalBuckets:
 
 @pytest.fixture()
 def buckets():
-    registry = _Registry({
-        ALICE_BUCKET: _entry("alice"),
-        BOB_BUCKET: _entry("bob"),
-        "alice.xp.scripts": _entry("alice", model=SimpleNamespace(
-            model_name="s", type="user_script", return_type="embedding")),
-        "alice.xp.raw": _entry("alice", store=False),
-    })
+    registry = _Registry(
+        {
+            ALICE_BUCKET: _entry("alice"),
+            BOB_BUCKET: _entry("bob"),
+            "alice.xp.scripts": _entry(
+                "alice",
+                model=SimpleNamespace(model_name="s", type="user_script", return_type="embedding"),
+            ),
+            "alice.xp.raw": _entry("alice", store=False),
+        }
+    )
     register_bucket_registry(registry)
     ub.set_user_bucket_store(_NoPersonalBuckets())
     yield registry
@@ -113,8 +123,9 @@ def test_a_valid_request_parses():
 @pytest.mark.parametrize("k", [0, -1, "abc", 2.5, True, None, [3]])
 def test_k_must_be_a_positive_integer(k):
     with pytest.raises(KnnRequestError):
-        knn_worker.parse_knn_request(_args(n=k) if k is not None else json.dumps(
-            {"object": "q.png", "bucket": ALICE_BUCKET}))
+        knn_worker.parse_knn_request(
+            _args(n=k) if k is not None else json.dumps({"object": "q.png", "bucket": ALICE_BUCKET})
+        )
 
 
 def test_k_is_capped_at_the_default_maximum():
@@ -135,8 +146,15 @@ def test_an_invalid_knob_keeps_the_default(monkeypatch, raw):
 
 @pytest.mark.parametrize(
     ("raw", "expected"),
-    [("pets", "pets"), ("pets/", "pets"), ("./pets//cats/", "pets/cats"), ("", None),
-     (None, None), (".", None), ("./", None)],
+    [
+        ("pets", "pets"),
+        ("pets/", "pets"),
+        ("./pets//cats/", "pets/cats"),
+        ("", None),
+        (None, None),
+        (".", None),
+        ("./", None),
+    ],
 )
 def test_subdir_is_normalised(raw, expected):
     assert knn_worker.normalise_subdir(raw) == expected
@@ -172,7 +190,9 @@ def test_malformed_payloads_are_refused(raw):
 
 
 def test_own_bucket_is_searchable(buckets):
-    assert knn_worker.searchable_entry(buckets, ALICE_BUCKET, "alice") is buckets.entries[ALICE_BUCKET]
+    assert (
+        knn_worker.searchable_entry(buckets, ALICE_BUCKET, "alice") is buckets.entries[ALICE_BUCKET]
+    )
 
 
 @pytest.mark.parametrize("bucket", [BOB_BUCKET, "nobody.xp.images"])
@@ -215,9 +235,12 @@ def _ctx(mq, buckets_cfg):
     task_manager = MagicMock()
     task_manager.tasks_status.create_task.return_value = 41
     return HandlerContext(
-        task_manager=task_manager, control_mq=mq,
-        server_cfg=SimpleNamespace(buckets_cfg=buckets_cfg), device="cpu",
-        embedding_backend=None, configure_file="",
+        task_manager=task_manager,
+        control_mq=mq,
+        server_cfg=SimpleNamespace(buckets_cfg=buckets_cfg),
+        device="cpu",
+        embedding_backend=None,
+        configure_file="",
     )
 
 
@@ -258,8 +281,13 @@ def test_another_users_bucket_is_refused_before_launch(buckets):
     _dispatch(ctx, {"n": 3, "object": "q.png", "bucket": ALICE_BUCKET}, client_id="bob")
 
     ctx.task_manager.active_threads.launch_knn.assert_not_called()
-    assert _replies(mq) == [{"status": "error", "code": "KNN_REFUSED",
-                             "message": f"No bucket entry found for path: {ALICE_BUCKET}"}]
+    assert _replies(mq) == [
+        {
+            "status": "error",
+            "code": "KNN_REFUSED",
+            "message": f"No bucket entry found for path: {ALICE_BUCKET}",
+        }
+    ]
 
 
 def test_a_bad_request_is_refused_before_launch(buckets):
@@ -289,7 +317,8 @@ def test_a_spoofed_project_never_reaches_the_handler(buckets):
 def test_an_unauthorized_caller_never_reaches_the_handler(buckets):
     mq = _MQ()
     mq.get_auth_context = lambda _cid: SimpleNamespace(
-        can_execute_command=lambda *_a, **_k: False, role=SimpleNamespace(value="guest"))
+        can_execute_command=lambda *_a, **_k: False, role=SimpleNamespace(value="guest")
+    )
     ctx = _ctx(mq, buckets)
     _dispatch(ctx, {"n": 3, "object": "q.png", "bucket": ALICE_BUCKET})
 
@@ -309,7 +338,7 @@ def test_an_overloaded_pool_replies_server_overloaded(buckets):
 
 def test_end_to_end_through_the_real_thread_pool(buckets, tmp_path, monkeypatch):
     """Registry -> KnnHandler -> UMRSThreads.launch_knn -> worker -> reply."""
-    from diskcache import Cache
+    from umrs.core.ephemeral_store import EphemeralStore
     from umrs.core.UMRSThreads import UMRSThreads
 
     monkeypatch.setenv("UMRS_SERVICE_LIFECYCLE", "manual")
@@ -320,7 +349,10 @@ def test_end_to_end_through_the_real_thread_pool(buckets, tmp_path, monkeypatch)
         return knn_worker.KnnOutcome(results=[], cached=False, n_indexed=0)
 
     monkeypatch.setattr(knn_worker, "search", _search)
-    threads = UMRSThreads(Cache(str(tmp_path / "status")), Cache(str(tmp_path / "threads")))
+    threads = UMRSThreads(
+        EphemeralStore(size_limit=10 * 1024 * 1024),
+        EphemeralStore(size_limit=10 * 1024 * 1024),
+    )
     mq = _MQ()
     ctx = _ctx(mq, buckets)
     ctx.task_manager.active_threads = threads
@@ -330,8 +362,9 @@ def test_end_to_end_through_the_real_thread_pool(buckets, tmp_path, monkeypatch)
     finally:
         threads.close()
 
-    assert seen == [(buckets.entries[ALICE_BUCKET],
-                     KnnRequest(n=3, s3_object="q.png", bucket=ALICE_BUCKET))]
+    assert seen == [
+        (buckets.entries[ALICE_BUCKET], KnnRequest(n=3, s3_object="q.png", bucket=ALICE_BUCKET))
+    ]
     (reply,) = _replies(mq)
     assert reply["status"] == "ok"
     statuses = [c.args[1] for c in ctx.task_manager.tasks_status.update_status.call_args_list]
@@ -342,13 +375,19 @@ def test_end_to_end_through_the_real_thread_pool(buckets, tmp_path, monkeypatch)
 def test_fast_searches_leave_no_phantom_running_entry(buckets, tmp_path, monkeypatch):
     """Review U1: launch_knn registered the STATUS entry after the worker had
     started, so a millisecond search finished first and its entry stayed Running."""
-    from diskcache import Cache
+    from umrs.core.ephemeral_store import EphemeralStore
     from umrs.core.UMRSThreads import ThreadStatus, UMRSThreads
 
     monkeypatch.setenv("UMRS_SERVICE_LIFECYCLE", "manual")
-    monkeypatch.setattr(knn_worker, "search", lambda _entry, _request: knn_worker.KnnOutcome(
-        results=[], cached=True, n_indexed=0))
-    threads = UMRSThreads(Cache(str(tmp_path / "status")), Cache(str(tmp_path / "threads")))
+    monkeypatch.setattr(
+        knn_worker,
+        "search",
+        lambda _entry, _request: knn_worker.KnnOutcome(results=[], cached=True, n_indexed=0),
+    )
+    threads = UMRSThreads(
+        EphemeralStore(size_limit=10 * 1024 * 1024),
+        EphemeralStore(size_limit=10 * 1024 * 1024),
+    )
     mq = _MQ()
     ctx = _ctx(mq, buckets)
     ctx.task_manager.active_threads = threads
@@ -370,16 +409,23 @@ def test_a_shared_bucket_search_is_recorded_for_the_caller(buckets, tmp_path, mo
     """Review U1: the work took the bucket owner as its user, so a member of an
     ADR-080 shared bucket left a Running 'knn' entry in the owner's STATUS and
     never saw the search in their own."""
-    from diskcache import Cache
+    from umrs.core.ephemeral_store import EphemeralStore
     from umrs.core.UMRSThreads import ThreadStatus, UMRSThreads
 
     monkeypatch.setenv("UMRS_SERVICE_LIFECYCLE", "manual")
-    monkeypatch.setattr(knn_worker, "search", lambda _entry, _request: knn_worker.KnnOutcome(
-        results=[], cached=True, n_indexed=0))
-    threads = UMRSThreads(Cache(str(tmp_path / "status")), Cache(str(tmp_path / "threads")))
+    monkeypatch.setattr(
+        knn_worker,
+        "search",
+        lambda _entry, _request: knn_worker.KnnOutcome(results=[], cached=True, n_indexed=0),
+    )
+    threads = UMRSThreads(
+        EphemeralStore(size_limit=10 * 1024 * 1024),
+        EphemeralStore(size_limit=10 * 1024 * 1024),
+    )
     try:
-        knn_worker.knn_search_worker(threads, "bob", _request(), object(), _MQ(user="bob"),
-                                     SENDER, "knn", None, buckets)
+        knn_worker.knn_search_worker(
+            threads, "bob", _request(), object(), _MQ(user="bob"), SENDER, "knn", None, buckets
+        )
         owner = threads.status_store.get("alice", {}).get("knn")
         caller = threads.status_store.get("bob", {}).get("knn")
     finally:
@@ -415,12 +461,14 @@ def _request(**kw):
 
 def test_worker_replies_ok_and_completes(monkeypatch):
     outcome = knn_worker.KnnOutcome(
-        results=[{"object": f"{ALICE_BUCKET}/a.png", "score": 0.9}], cached=True, n_indexed=4)
+        results=[{"object": f"{ALICE_BUCKET}/a.png", "score": 0.9}], cached=True, n_indexed=4
+    )
     monkeypatch.setattr(knn_worker, "search", lambda _entry, _req: outcome)
     threads, mq, statuses = _Threads(), _MQ(), []
 
-    knn_worker.knn_search_worker(threads, "alice", _request(), object(), mq, SENDER, "knn",
-                                 statuses.append)
+    knn_worker.knn_search_worker(
+        threads, "alice", _request(), object(), mq, SENDER, "knn", statuses.append
+    )
 
     (reply,) = _replies(mq)
     assert reply["status"] == "ok"
@@ -439,12 +487,16 @@ def test_worker_relays_a_refusal_verbatim(monkeypatch):
     monkeypatch.setattr(knn_worker, "search", _fail)
     threads, mq, statuses = _Threads(), _MQ(), []
 
-    knn_worker.knn_search_worker(threads, "alice", _request(), object(), mq, SENDER, "knn",
-                                 statuses.append)
+    knn_worker.knn_search_worker(
+        threads, "alice", _request(), object(), mq, SENDER, "knn", statuses.append
+    )
 
     (reply,) = _replies(mq)
-    assert reply == {"status": "error", "code": "KNN_REFUSED",
-                     "message": "Bucket alice.xp.images has no embedding table to search"}
+    assert reply == {
+        "status": "error",
+        "code": "KNN_REFUSED",
+        "message": "Bucket alice.xp.images has no embedding table to search",
+    }
     assert statuses == [TaskStatus.RUNNING, TaskStatus.ERROR]
     assert "removed" in threads.calls
 
@@ -454,14 +506,16 @@ _SECRET = 'connection to server at "10.9.8.7", port 5432 failed; table "t"'
 
 def test_worker_never_forwards_backend_exception_text(monkeypatch, caplog):
     """Review U1: raw psycopg2/botocore text carried internal hosts to the caller."""
+
     def _fail(_entry, _req):
         raise RuntimeError(_SECRET)
 
     monkeypatch.setattr(knn_worker, "search", _fail)
     threads, mq, statuses = _Threads(), _MQ(), []
 
-    knn_worker.knn_search_worker(threads, "alice", _request(), object(), mq, SENDER, "knn",
-                                 statuses.append)
+    knn_worker.knn_search_worker(
+        threads, "alice", _request(), object(), mq, SENDER, "knn", statuses.append
+    )
 
     (reply,) = _replies(mq)
     assert reply == {"status": "error", "code": "KNN_FAILED", "message": "KNN search failed"}
@@ -488,8 +542,13 @@ def test_s3_load_failure_is_reported_without_the_endpoint(monkeypatch):
 def test_worker_still_replies_when_the_summary_fails(monkeypatch):
     """Review U1: only search() was guarded; a failure building the reply left
     the caller waiting 120 s and the STATUS entry Running."""
-    monkeypatch.setattr(knn_worker, "search", lambda _e, _r: knn_worker.KnnOutcome(
-        results=[{"object": f"{ALICE_BUCKET}/a.png", "score": 0.5}], cached=True, n_indexed=1))
+    monkeypatch.setattr(
+        knn_worker,
+        "search",
+        lambda _e, _r: knn_worker.KnnOutcome(
+            results=[{"object": f"{ALICE_BUCKET}/a.png", "score": 0.5}], cached=True, n_indexed=1
+        ),
+    )
 
     def _broken(*_a, **_k):
         raise ValueError("cannot convert float NaN to integer")
@@ -497,8 +556,9 @@ def test_worker_still_replies_when_the_summary_fails(monkeypatch):
     monkeypatch.setattr("umrs.shared.pretty_print.pretty_print_knn", _broken)
     threads, mq, statuses = _Threads(), _MQ(), []
 
-    knn_worker.knn_search_worker(threads, "alice", _request(), object(), mq, SENDER, "knn",
-                                 statuses.append)
+    knn_worker.knn_search_worker(
+        threads, "alice", _request(), object(), mq, SENDER, "knn", statuses.append
+    )
 
     (reply,) = _replies(mq)
     assert reply["status"] == "error"
@@ -514,8 +574,9 @@ def test_bookkeeping_runs_even_if_the_worker_itself_raises(monkeypatch):
     threads, mq, statuses = _Threads(), _MQ(), []
 
     with pytest.raises(SystemError):
-        knn_worker.knn_search_worker(threads, "alice", _request(), object(), mq, SENDER,
-                                     "knn", statuses.append)
+        knn_worker.knn_search_worker(
+            threads, "alice", _request(), object(), mq, SENDER, "knn", statuses.append
+        )
 
     (reply,) = _replies(mq)
     assert reply["status"] == "error"
@@ -525,6 +586,7 @@ def test_bookkeeping_runs_even_if_the_worker_itself_raises(monkeypatch):
 
 def test_a_nan_score_is_a_zero_score():
     """pgvector's <=> is NaN for a zero-norm vector; the reply stays valid JSON."""
+
     class _Cur:
         def execute(self, *_a):
             pass
@@ -532,11 +594,18 @@ def test_a_nan_score_is_a_zero_score():
         def fetchall(self):
             return [(f"{ALICE_BUCKET}/z.png", float("nan")), (f"{ALICE_BUCKET}/a.png", 0.8)]
 
-    scope = knn_worker._Scope(table="t", prefix=f"{ALICE_BUCKET}/",
-                              bucket_prefix=f"{ALICE_BUCKET}/", model=None, has_model=False)
+    scope = knn_worker._Scope(
+        table="t",
+        prefix=f"{ALICE_BUCKET}/",
+        bucket_prefix=f"{ALICE_BUCKET}/",
+        model=None,
+        has_model=False,
+    )
     results = knn_worker._nearest(_Cur(), scope, "[0,0]", "etag", 2)
-    assert results == [{"object": f"{ALICE_BUCKET}/z.png", "score": 0.0},
-                       {"object": f"{ALICE_BUCKET}/a.png", "score": 0.8}]
+    assert results == [
+        {"object": f"{ALICE_BUCKET}/z.png", "score": 0.0},
+        {"object": f"{ALICE_BUCKET}/a.png", "score": 0.8},
+    ]
     json.loads(json.dumps(results), parse_constant=pytest.fail)
 
 
@@ -570,8 +639,13 @@ def test_a_timed_out_exact_pass_keeps_the_index_answer():
     """The exact pass is bounded by statement_timeout; when it fires the
     search answers with what the index found instead of failing."""
     cur = _SlowExactCursor()
-    scope = knn_worker._Scope(table="t", prefix=f"{ALICE_BUCKET}/",
-                              bucket_prefix=f"{ALICE_BUCKET}/", model=None, has_model=False)
+    scope = knn_worker._Scope(
+        table="t",
+        prefix=f"{ALICE_BUCKET}/",
+        bucket_prefix=f"{ALICE_BUCKET}/",
+        model=None,
+        has_model=False,
+    )
 
     results, n_indexed = knn_worker._scoped_nearest(cur, scope, "[1,0]", "etag", 5)
 
@@ -598,7 +672,7 @@ def _knn_client_mq(recv, sent=None):
     mq = MagicMock()
     mq.role = "client"
     mq.socket.getsockopt.return_value = 8000
-    mq.send_string = (sent.append if sent is not None else lambda _request: None)
+    mq.send_string = sent.append if sent is not None else lambda _request: None
     mq.recv_string = recv
     mq.request_model_command = lambda *a, **k: MessageQueue.request_model_command(mq, *a, **k)
     return mq
@@ -610,15 +684,26 @@ def test_request_knn_wire_format():
     sent = []
     mq = _knn_client_mq(MagicMock(return_value=(None, '{"status": "ok"}')), sent)
 
-    reply = MessageQueue.request_knn(mq, "al:ice", 4, "pets/.umrs-knn/ab-q.png", ALICE_BUCKET,
-                                     subdir="pets", query_name="pets/q.png")
+    reply = MessageQueue.request_knn(
+        mq,
+        "al:ice",
+        4,
+        "pets/.umrs-knn/ab-q.png",
+        ALICE_BUCKET,
+        subdir="pets",
+        query_name="pets/q.png",
+    )
 
     assert reply == '{"status": "ok"}'
     cmd, client, body = sent[0].split(":", 2)
     assert (cmd, client) == ("KNN", "al_ice")
-    assert json.loads(body) == {"n": 4, "object": "pets/.umrs-knn/ab-q.png",
-                                "bucket": ALICE_BUCKET, "subdir": "pets",
-                                "query_name": "pets/q.png"}
+    assert json.loads(body) == {
+        "n": 4,
+        "object": "pets/.umrs-knn/ab-q.png",
+        "bucket": ALICE_BUCKET,
+        "subdir": "pets",
+        "query_name": "pets/q.png",
+    }
     zmq = __import__("zmq")
     assert mq.socket.setsockopt.call_args_list[0].args == (zmq.RCVTIMEO, 120_000)
     mq.socket.setsockopt.assert_called_with(zmq.RCVTIMEO, 8000)
@@ -682,10 +767,18 @@ def test_knn_creates_a_task_row():
 
 
 def test_pretty_print_reports_k_over_indexed_and_one_row_per_hit():
-    text = pretty_print_knn("q.png", ALICE_BUCKET, 2,
-                            [{"object": f"{ALICE_BUCKET}/pets/a.png", "score": 0.95},
-                             {"object": f"{ALICE_BUCKET}/b.png", "score": -0.2}],
-                            0.0123, False, 40)
+    text = pretty_print_knn(
+        "q.png",
+        ALICE_BUCKET,
+        2,
+        [
+            {"object": f"{ALICE_BUCKET}/pets/a.png", "score": 0.95},
+            {"object": f"{ALICE_BUCKET}/b.png", "score": -0.2},
+        ],
+        0.0123,
+        False,
+        40,
+    )
     assert "k/n: 2/40" in text
     assert "(embedding recomputed)" in text
     assert "0.9500" in text and "a.png" in text and "pets/" not in text.split("\n", 2)[2]
@@ -736,8 +829,13 @@ class _ParamCursor:
 
 
 def _alice_scope():
-    return knn_worker._Scope(table="t", prefix=f"{ALICE_BUCKET}/",
-                             bucket_prefix=f"{ALICE_BUCKET}/", model=None, has_model=False)
+    return knn_worker._Scope(
+        table="t",
+        prefix=f"{ALICE_BUCKET}/",
+        bucket_prefix=f"{ALICE_BUCKET}/",
+        model=None,
+        has_model=False,
+    )
 
 
 def test_ef_search_stays_inside_pgvectors_range():
@@ -777,8 +875,10 @@ def test_a_timed_out_count_still_runs_the_exact_pass():
 def test_a_timed_out_check_keeps_the_index_answer():
     cur = _ParamCursor(rows=2, candidates=4, cancel_on=_CHECK_SQL)
     results, n_indexed = knn_worker._scoped_nearest(cur, _alice_scope(), "[1,0]", "etag", 5)
-    assert [hit["object"] for hit in results] == [f"{ALICE_BUCKET}/a0.png",
-                                                  f"{ALICE_BUCKET}/a1.png"]
+    assert [hit["object"] for hit in results] == [
+        f"{ALICE_BUCKET}/a0.png",
+        f"{ALICE_BUCKET}/a1.png",
+    ]
     assert n_indexed == 2
     assert not _ran_exact_pass(cur)
 
@@ -805,11 +905,22 @@ def test_a_timed_out_first_pass_answers_a_timeout_error():
 def test_the_reply_names_the_users_query_not_the_upload_key(monkeypatch):
     """Review U1: `umrs knn 5 cat.jpg alice-images/pets` printed the deleted
     temporary key pets/.umrs-knn/<uuid>-cat.jpg as the query."""
-    monkeypatch.setattr(knn_worker, "search", lambda _e, _r: knn_worker.KnnOutcome(
-        results=[], cached=True, n_indexed=4))
-    request = knn_worker.parse_knn_request(json.dumps({
-        "n": 2, "object": "pets/.umrs-knn/3f2a-cat.jpg", "bucket": ALICE_BUCKET,
-        "subdir": "pets", "query_name": "pets/cat.jpg"}))
+    monkeypatch.setattr(
+        knn_worker,
+        "search",
+        lambda _e, _r: knn_worker.KnnOutcome(results=[], cached=True, n_indexed=4),
+    )
+    request = knn_worker.parse_knn_request(
+        json.dumps(
+            {
+                "n": 2,
+                "object": "pets/.umrs-knn/3f2a-cat.jpg",
+                "bucket": ALICE_BUCKET,
+                "subdir": "pets",
+                "query_name": "pets/cat.jpg",
+            }
+        )
+    )
     mq = _MQ()
 
     knn_worker.knn_search_worker(_Threads(), "alice", request, object(), mq, SENDER, "knn")
@@ -829,18 +940,22 @@ def test_an_unsafe_query_name_is_refused(name):
 def test_a_failing_running_callback_still_replies_and_closes(monkeypatch):
     """Review U1: the RUNNING callback ran outside the try, so a task-store
     error there sent no reply (120 s client wait) and left the task open."""
-    monkeypatch.setattr(knn_worker, "search", lambda _e, _r: knn_worker.KnnOutcome(
-        results=[], cached=True, n_indexed=0))
+    monkeypatch.setattr(
+        knn_worker,
+        "search",
+        lambda _e, _r: knn_worker.KnnOutcome(results=[], cached=True, n_indexed=0),
+    )
     statuses = []
 
     def _callback(status):
         statuses.append(status)
         if status == TaskStatus.RUNNING:
-            raise OSError("diskcache timeout")
+            raise OSError("status-store failure")
 
     threads, mq = _Threads(), _MQ()
-    knn_worker.knn_search_worker(threads, "alice", _request(), object(), mq, SENDER, "knn",
-                                 _callback)
+    knn_worker.knn_search_worker(
+        threads, "alice", _request(), object(), mq, SENDER, "knn", _callback
+    )
 
     (reply,) = _replies(mq)
     assert reply["status"] == "ok"
@@ -892,12 +1007,24 @@ def test_control_api_knn_passes_name_subdir_and_timeout():
     from umrs.client.control_api import UMRSControlAPI
 
     mq = _ApiMQ('{"status": "ok", "results": []}')
-    reply = UMRSControlAPI(mq, "alice").knn(2, "pets/.umrs-knn/x-q.png", ALICE_BUCKET,
-                                            subdir="pets", query_name="pets/q.png",
-                                            timeout_ms=9_000)
+    reply = UMRSControlAPI(mq, "alice").knn(
+        2,
+        "pets/.umrs-knn/x-q.png",
+        ALICE_BUCKET,
+        subdir="pets",
+        query_name="pets/q.png",
+        timeout_ms=9_000,
+    )
     assert reply == {"status": "ok", "results": []}
-    assert mq.calls == [("alice", 2, "pets/.umrs-knn/x-q.png", ALICE_BUCKET,
-                         {"subdir": "pets", "query_name": "pets/q.png", "timeout_ms": 9_000})]
+    assert mq.calls == [
+        (
+            "alice",
+            2,
+            "pets/.umrs-knn/x-q.png",
+            ALICE_BUCKET,
+            {"subdir": "pets", "query_name": "pets/q.png", "timeout_ms": 9_000},
+        )
+    ]
 
 
 def test_control_api_knn_names_a_non_json_reply():
