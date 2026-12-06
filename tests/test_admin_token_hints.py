@@ -18,8 +18,8 @@ import re
 import shlex
 from pathlib import Path
 
+import jwt as jose_jwt
 import pytest
-from jose import jwt as jose_jwt
 from umrs.cli.admin.main import (
     PUBLIC_GATEWAY_URL_ENV,
     _format_login_hint,

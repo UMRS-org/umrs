@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import time
 
+import jwt as jose_jwt
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from jose import jwt as jose_jwt
 from umrs.api import endpoints as endpoints_api
 from umrs.api.endpoints import router
 from umrs.orchestrator.endpoint_registry import EndpointRegistry, get_registry

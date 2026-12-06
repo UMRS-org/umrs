@@ -12,8 +12,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import jwt as jose_jwt
 import pytest
-from jose import jwt as jose_jwt
 from umrs.cli.admin.main import PUBLIC_GATEWAY_URL_ENV, venue_gateway_url_env
 from umrs.cli.admin.main import main as admin_main
 
@@ -102,9 +102,7 @@ def test_no_gateway_url_beats_the_venue(tmp_path: Path, capsys: pytest.CaptureFi
     assert "gateway_url" not in _mint(tmp_path, capsys, "--venue", "octopus", "--no-gateway-url")
 
 
-def _mint_venue(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], venue: str
-) -> tuple[dict, str]:
+def _mint_venue(tmp_path: Path, capsys: pytest.CaptureFixture[str], venue: str) -> tuple[dict, str]:
     argv = ["token", "generate-jwt", "--user", "alice", "--project", "p1", "--json"]
     assert _run(tmp_path, *argv, "--venue", venue) == 0
     captured = capsys.readouterr()

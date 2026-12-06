@@ -183,8 +183,8 @@ jobs:
           # CPU wheels, as the server image does (Dockerfile.server).
           pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
           pip install -r src/requirements.txt
-          # The extras carry what requirements.txt does not (python-jose,
-          # asyncpg, textual, ...); the CPU torch above satisfies theirs.
+          # The extras carry what requirements.txt does not (asyncpg,
+          # textual, ...); the CPU torch above satisfies theirs.
           pip install -e protocol -e "src[server,client,otel]"
           # Pinned to the versions the r4 venv runs (asyncio_mode=auto below).
           pip install pytest==9.1.1 pytest-asyncio==1.4.0 pytest-xdist==3.8.0

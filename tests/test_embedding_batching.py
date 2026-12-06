@@ -57,12 +57,28 @@ class _Store:
     def __init__(self):
         self.calls: list[dict] = []
 
-    def __call__(self, _data_base, embeddings, _table_name, bucket, keys, saved,
-                 _modality, checksums, _model_name, **_kwargs):
-        self.calls.append({
-            "bucket": bucket, "keys": list(keys), "embeddings": list(embeddings),
-            "checksums": list(checksums), "saved": list(saved),
-        })
+    def __call__(
+        self,
+        _data_base,
+        embeddings,
+        _table_name,
+        bucket,
+        keys,
+        saved,
+        _modality,
+        checksums,
+        _model_name,
+        **_kwargs,
+    ):
+        self.calls.append(
+            {
+                "bucket": bucket,
+                "keys": list(keys),
+                "embeddings": list(embeddings),
+                "checksums": list(checksums),
+                "saved": list(saved),
+            }
+        )
 
 
 def _item(bucket, n_keys, model):
@@ -313,10 +329,13 @@ def test_no_objects_reports_failure(monkeypatch, loader):
 
 
 def test_pool_task_failure_logs_traceback(tmp_path, caplog):
-    from diskcache import Cache
+    from umrs.core.ephemeral_store import EphemeralStore
     from umrs.core.UMRSThreads import UMRSThreads
 
-    threads = UMRSThreads(Cache(str(tmp_path / "s")), Cache(str(tmp_path / "t")))
+    threads = UMRSThreads(
+        EphemeralStore(size_limit=10 * 1024 * 1024),
+        EphemeralStore(size_limit=10 * 1024 * 1024),
+    )
     try:
         failed: Future = Future()
         try:
