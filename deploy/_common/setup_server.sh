@@ -25,8 +25,8 @@ SRC_DIR="${REPO_ROOT}/src"
 VENV_DIR="${SCRIPT_DIR}/.venv"
 UMRS_CONFIG_DIR="${HOME}/.config/umrs"
 RIVAULT_DATA_DIR="${UMRS_CONFIG_DIR}/rivault_data"
-# The rccs/ai4s/bdrt/octopus users of this shared setup are R4 fronts. Core-only
-# is a deliberate opt-out (UMRS_EXTENSIONS=), never directory auto-detection.
+# R4 front deployments use this shared setup through their cluster shims.
+# Core-only is a deliberate opt-out (UMRS_EXTENSIONS=), never directory auto-detection.
 UMRS_EXTENSIONS="${UMRS_EXTENSIONS-r4}"
 
 log()  { echo "[setup] $*"; }
