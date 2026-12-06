@@ -592,9 +592,12 @@ class JobListResponse(BaseModel):
         description="With fields=: the projected rows (job_id plus the asked fields)",
     )
     next_cursor: str | None = Field(
-        default=None, description="Pass as cursor= for the next page; null on the last page"
+        default=None,
+        description="Pass as cursor= for the next page; null on the last page",
     )
-    summary: ReadSummary | None = Field(default=None, description="Present with summary=true")
+    summary: ReadSummary | None = Field(
+        default=None, description="Present with summary=true"
+    )
 
 
 class JobEvent(BaseModel):
@@ -774,10 +777,8 @@ async def create_job(
                 )
             )
 
-        # #216: reject types without a dispatch backend on the REST/scheduler
-        # path — otherwise a durable job is accepted and only explodes with
-        # "not yet implemented" at dispatch time.
-        _enforce_dispatchable_job_type(job_type)
+        # #216 + extension availability: the parent and every fan-out child
+        # are checked together after the spec exists and BEFORE any row insert.
         _enforce_client_job_types(job_type, request.fan_out_jobs)
 
         # Parse restart policy
@@ -794,6 +795,12 @@ async def create_job(
 
         # Build spec dict
         spec = request.spec.model_dump(exclude_none=True)
+        _enforce_dispatchable_targets(
+            job_type,
+            spec,
+            request.fan_out_jobs,
+            getattr(store, "db_pool", None),
+        )
         # ADR-105 D-5: the calling session tags its own job (client-asserted
         # lineage; event reads stay scoped to the verified caller).
         stamp_origin_session(spec, x_r4_session_id)
@@ -956,9 +963,39 @@ _UNDISPATCHABLE_JOB_TYPES = {
 }
 
 
-def _enforce_dispatchable_job_type(job_type: JobType) -> None:
-    """Reject unimplemented job types at submission (400) instead of burning a
-    durable job that only explodes with "not yet implemented" at dispatch (#216)."""
+def _enforce_dispatchable_job_type(
+    job_type: JobType, db_pool: Any = None, extension_context: Any = None
+) -> None:
+    """Reject unimplemented/unavailable lanes before durable rows exist.
+
+    An unregistered extension is a client/deployment mismatch (400).  A
+    registered lane that is disabled or cannot construct is retryable (503).
+    The successful build enters the same pool/context cache dispatch uses.
+    """
+    from ..jobs.extension_job_types import build_job_type_lane, registered_job_type
+    from ..jobs.lanes import ExtensionJobUnavailableError, is_extension_job_type
+
+    if is_extension_job_type(job_type):
+        registered = registered_job_type(job_type.value, extension_context)
+        if registered is None:
+            raise_typed(
+                PlatformError.jobs(
+                    "bad_request",
+                    f"job_type {job_type.value!r}: extension_not_enabled "
+                    "(lane not implemented on this deployment)",
+                )
+            )
+        try:
+            build_job_type_lane(job_type.value, db_pool, ctx=extension_context)
+        except ExtensionJobUnavailableError as exc:
+            raise_typed(
+                PlatformError.jobs(
+                    "unavailable",
+                    f"job_type {job_type.value!r}: extension_not_enabled; "
+                    "the registered lane is not currently constructible",
+                ),
+                cause=exc,
+            )
     if job_type in _UNDISPATCHABLE_JOB_TYPES:
         raise_typed(
             PlatformError.jobs(
@@ -970,6 +1007,17 @@ def _enforce_dispatchable_job_type(job_type: JobType) -> None:
                 ),
             )
         )
+
+
+def _enforce_dispatchable_targets(
+    job_type: JobType,
+    spec: dict[str, Any],
+    fan_out_jobs: list[dict[str, Any]] | None,
+    db_pool: Any,
+) -> None:
+    """Apply admission to a parent and every child before any row is created."""
+    for target_type, _target_spec in _spec_targets(job_type, spec, fan_out_jobs):
+        _enforce_dispatchable_job_type(target_type, db_pool)
 
 
 def _enforce_client_job_types(

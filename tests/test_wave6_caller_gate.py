@@ -21,7 +21,7 @@ from umrs.api import evidence as evidence_api
 from umrs.api import research_sessions as sessions_api
 from umrs.api import scientific_memory as sci_api
 from umrs.api._verified_headers import CallerIdentity, resolve_caller
-from umrs.evidence import build_default_store as build_evidence_store
+from umrs.evidence import InMemoryEvidenceStore as build_evidence_store
 from umrs.research_sessions.store import SessionStore
 from umrs.scientific_memory import InMemoryScientificMemoryStore
 
@@ -241,6 +241,7 @@ class _InMemorySessionStore(SessionStore):
         return self._sessions.get(session_id)
 
     def update(self, session_id, title=None, status=None, metadata=None):
+        del metadata  # the in-memory fake has no metadata column to update
         s = self._sessions.get(session_id)
         if s is None:
             return None

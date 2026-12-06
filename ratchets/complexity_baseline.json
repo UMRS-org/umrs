@@ -2187,13 +2187,13 @@
       "fingerprint": "937b9fd7681bbd0b3d89414f8992c8f34dc8b4a984f97d9630b60b9032988674"
     },
     {
-      "file": "tests/test_venue_provisioner.py",
+      "file": "packages/umrs-r4/tests/test_venue_provisioner.py",
       "function": "TestFailurePaths.test_steps_fail_compensating_teardown",
       "complexity": 12,
       "fingerprint": "0437680ac5d44e2066edf0eaf94dc4ef3967f7ae232b368d9c6cc4d768c0d4e4"
     },
     {
-      "file": "tests/test_venue_provisioner.py",
+      "file": "packages/umrs-r4/tests/test_venue_provisioner.py",
       "function": "TestHappyPath.test_plaintext_token_only_in_podman_secret",
       "complexity": 10,
       "fingerprint": "7555daf85be1bae48b3b3b270cdbdb61546dcfae7f2aca8f7a494aaa7a21998c"

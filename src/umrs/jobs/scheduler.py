@@ -19,6 +19,7 @@ from typing import Any, Protocol
 
 from umrs.metrics import METRICS
 
+from .lanes import ExtensionJobUnavailableError
 from .models import Job, JobAttempt, JobType
 from .store import JobStore, JobStoreError
 
@@ -47,6 +48,18 @@ def _persist_backend_metrics(job_store: Any, attempt_id: str, attempt: Any) -> N
         logger.warning(
             "attempt %s: backend metrics not persisted", attempt_id, exc_info=True
         )
+
+
+def _record_scheduling_delay(job: Job) -> None:
+    """Record ready-to-schedule delay when the row has a next-run timestamp."""
+    if not hasattr(job, "next_run_at") or not job.next_run_at:
+        return
+    next_run = job.next_run_at
+    if next_run.tzinfo is None:
+        next_run = next_run.replace(tzinfo=timezone.utc)
+    delay = (datetime.now(timezone.utc) - next_run).total_seconds()
+    if delay >= 0:
+        METRICS.scheduler_delay(delay)
 
 
 class OrchestratorBackend(Protocol):
@@ -145,8 +158,8 @@ class Scheduler:
                 t0 = time.monotonic()
                 await self._poll_cycle()
                 METRICS.scheduler_cycle_duration(time.monotonic() - t0)
-            except Exception as e:
-                logger.error(f"Scheduler cycle error: {e}", exc_info=True)
+            except Exception:
+                logger.exception("Scheduler cycle error")
 
             await asyncio.sleep(self.poll_interval)
 
@@ -164,7 +177,7 @@ class Scheduler:
            d. Mark attempt submitted
         """
         self._stats["cycles"] += 1
-        self._stats["last_cycle_at"] = datetime.utcnow().isoformat()
+        self._stats["last_cycle_at"] = datetime.now(timezone.utc).isoformat()
 
         # Claim jobs ready to run
         job_ids = self.job_store.claim_next_jobs(limit=self.batch_size)
@@ -201,19 +214,15 @@ class Scheduler:
                 job = self.job_store.get_job(job_id)
 
             # Record scheduling delay (time from ready to actual schedule)
-            if hasattr(job, "next_run_at") and job.next_run_at:
-                now = datetime.now(timezone.utc)
-                next_run = job.next_run_at
-                if next_run.tzinfo is None:
-                    next_run = next_run.replace(tzinfo=timezone.utc)
-                delay = (now - next_run).total_seconds()
-                if delay >= 0:
-                    METRICS.scheduler_delay(delay)
+            _record_scheduling_delay(job)
 
             # Get appropriate backend
             try:
                 backend = self.backend_factory(job.job_type)
-            except Exception as e:
+            except (JobStoreError, OSError, RuntimeError) as e:
+                if isinstance(e, ExtensionJobUnavailableError):
+                    self._skip_unavailable_job_type(job, e)
+                    return
                 logger.error(
                     f"backend_factory failed for job {job_id} "
                     f"(type={job.job_type.value}): {e}"
@@ -221,6 +230,8 @@ class Scheduler:
                 self._stats["jobs_failed"] += 1
                 METRICS.scheduler_cycle("backend_factory_error")
                 return
+
+            getattr(self, "_unavailable_jobs", set()).discard(job_id)
 
             # Create attempt (this acquires advisory lock)
             attempt_id = self.job_store.create_attempt(
@@ -248,10 +259,53 @@ class Scheduler:
             logger.error(f"JobStore error scheduling {job_id}: {e}")
             self._stats["jobs_failed"] += 1
             METRICS.scheduler_cycle("store_error")
-        except Exception as e:
-            logger.error(f"Unexpected error scheduling {job_id}: {e}", exc_info=True)
+        except Exception:
+            logger.exception(f"Unexpected error scheduling {job_id}")
             self._stats["jobs_failed"] += 1
             METRICS.scheduler_cycle("unexpected_error")
+
+    def _skip_unavailable_job_type(
+        self, job: Job, unavailable: ExtensionJobUnavailableError
+    ) -> None:
+        """Wait out the persisted grace, then fail once with one log/no attempt."""
+        from .lanes import extension_pending_expired
+
+        terminal = getattr(self, "_terminal_unavailable_jobs", set())
+        if job.job_id in terminal:
+            return
+        if extension_pending_expired(job):
+            self._fail_expired_unavailable(job, unavailable, terminal)
+            return
+        self._log_unavailable_once(job, unavailable, terminal=False)
+
+    def _fail_expired_unavailable(
+        self, job: Job, unavailable: Exception, terminal: set[str]
+    ) -> None:
+        reason = f"extension_not_enabled: {unavailable}"
+        if not self.job_store.fail_pending_job(job.job_id, reason=reason):
+            return
+        terminal.add(job.job_id)
+        self._terminal_unavailable_jobs = terminal
+        self._stats["jobs_failed"] += 1
+        METRICS.scheduler_cycle("extension_not_enabled_terminal")
+        self._log_unavailable_once(job, unavailable, terminal=True)
+
+    def _log_unavailable_once(
+        self, job: Job, unavailable: Exception, *, terminal: bool
+    ) -> None:
+        warned = getattr(self, "_unavailable_jobs", set())
+        if job.job_id not in warned:
+            warned.add(job.job_id)
+            self._unavailable_jobs = warned
+            outcome = "failed after the pending timeout" if terminal else "waiting"
+            logger.warning(
+                "Job %s (%s: extension_not_enabled) %s: %s; no attempt created",
+                job.job_id,
+                job.job_type.value,
+                outcome,
+                unavailable,
+            )
+        METRICS.scheduler_cycle("extension_not_enabled")
 
     async def _submit_attempt(
         self, job_id: str, job: Job, attempt_pair: tuple[str, Any], backend: Any
@@ -267,7 +321,7 @@ class Scheduler:
         except (HpcAccessRefused, LedgerRefused) as e:
             self._fail_refused_attempt(job_id, attempt_id, e)
             return
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — settle every ordinary submit failure
             self._fail_submitted_attempt(job_id, attempt_id, backend, e)
             return
         # Mark submitted

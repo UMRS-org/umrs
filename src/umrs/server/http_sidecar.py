@@ -64,13 +64,19 @@ def _resolve_bind_host(host: str | None) -> str:
 
 
 def _build_db_pool(app):
-    """Create the shared Postgres pool and attach it to app.state."""
+    """Resolve the process-shared Postgres pool and attach it to app.state."""
     try:
+        from umrs.server.durable_job_runtime import get_runtime_job_store
         from umrs.server.job_tracking_handler import (
             build_durable_job_db_pool_from_env,
         )
 
-        db_pool = build_durable_job_db_pool_from_env()
+        runtime_store = get_runtime_job_store()
+        db_pool = (
+            runtime_store.db_pool
+            if runtime_store is not None
+            else build_durable_job_db_pool_from_env()
+        )
         app.state.umrs_db_pool = db_pool
         return db_pool
     except Exception:  # noqa: BLE001 — boot/teardown must survive per-component failures
@@ -128,12 +134,14 @@ def _init_catalog_meta_store(db_pool):
 
 
 def _init_job_store(db_pool):
-    """Initialize the UMRS job store."""
+    """Bind the API to the runtime store, or initialize a sidecar-only store."""
     try:
         from umrs.api.jobs import set_job_store
         from umrs.jobs.store import JobStore
+        from umrs.server.durable_job_runtime import get_runtime_job_store
 
-        set_job_store(JobStore(db_pool))
+        runtime_store = get_runtime_job_store()
+        set_job_store(runtime_store if runtime_store is not None else JobStore(db_pool))
         logger.info("Job store initialized for HTTP sidecar")
     except Exception:  # noqa: BLE001 — boot/teardown must survive per-component failures
         logger.warning(
@@ -323,19 +331,16 @@ def _init_skill_store(db_pool) -> None:
         logger.warning("Skill store unavailable — in-memory skill registry")
 
 
-def _init_extension_startups(db_pool) -> None:
-    """U3 S3: extension ``add_startup`` callbacks, once the pool exists.
-
-    The r4 extension's trust store and plan-loop host (ADR-092 slice 8b)
-    start here (``umrs_r4.register``). Each callback is isolated; the boot
-    survives a failing one."""
+def _init_extension_startups(db_pool) -> dict[str, str] | None:
+    """Run extension callbacks once per pool and return isolated failures."""
     try:
         from umrs.extensions import get_extension_context
         from umrs.extensions.seams import run_extension_startups
 
-        run_extension_startups(get_extension_context(), db_pool)
+        return run_extension_startups(get_extension_context(), db_pool)
     except Exception:
         logger.warning("extension startups unavailable in HTTP sidecar", exc_info=True)
+        return None
 
 
 def _init_companion_trust_store(app, db_pool):

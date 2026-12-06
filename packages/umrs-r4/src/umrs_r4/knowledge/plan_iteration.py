@@ -43,9 +43,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from r4_contracts import loop_plan
 from umrs.knowledge.loop import LoopIteration, LoopPhase, LoopStatus, ResearchLoop
 
-from r4_contracts import loop_plan
 from umrs_r4.venues.venue_sessions import ENDED_STATES
 
 logger = logging.getLogger(__name__)
@@ -109,9 +109,7 @@ def round_definition(
     args = {
         **loop_plan.caller_args(shape, meta.get("args")),
         shape.goal_param: loop.research_goal,
-        shape.context_param: loop_plan.context_text(
-            loop.metadata.get(ROUNDS_KEY) or []
-        ),
+        shape.context_param: loop_plan.context_text(loop.metadata.get(ROUNDS_KEY) or []),
     }
     raw = loop_plan.plan_within_wallclock(meta.get("doc"), remaining_sec)
     capabilities = dict(meta.get("tool_capabilities") or {})
@@ -173,10 +171,7 @@ def _reported(last: dict[str, Any]) -> dict[str, Any]:
 
 def _worker_ended(venue: dict[str, Any], last: dict[str, Any]) -> dict[str, Any] | None:
     """A failed run when the worker's session ended with no attempt running."""
-    if (
-        venue.get("state") not in ENDED_STATES
-        or last.get("status") == "running"
-    ):
+    if venue.get("state") not in ENDED_STATES or last.get("status") == "running":
         return None
     why = venue.get("reason") or venue["state"]
     return {"status": "failed", "error": f"worker_ended: {why}"}
@@ -252,9 +247,7 @@ class PlanRunIteration:
         shape = loop_plan.loop_template(loop.metadata[META_KEY].get("template"))
         summary = outcome.get("summary") or {}
         review = loop_plan.review_of(summary.get("output"), shape)
-        decision = loop_plan.loop_decision(
-            outcome.get("status"), review, outcome.get("error")
-        )
+        decision = loop_plan.loop_decision(outcome.get("status"), review, outcome.get("error"))
         result: dict[str, Any] = {
             "iteration": iteration,
             "phase": "plan_iteration",
@@ -263,8 +256,7 @@ class PlanRunIteration:
                 "run_id": run_id,
                 "status": outcome.get("status"),
                 "venue": "server",
-                "error": str(outcome.get("error") or "")[: loop_plan.MAX_REASON]
-                or None,
+                "error": str(outcome.get("error") or "")[: loop_plan.MAX_REASON] or None,
                 "spent_tokens": summary.get("spent_tokens"),
             },
             "review": loop_plan.review_record(review),
@@ -425,9 +417,7 @@ class PlanIterationEngine:
         }
         verdict = self._approval_gate(action)
         if verdict == "deferred":
-            return _record(
-                loop, number, {"deferred_gate": PLAN_RUN}, "awaiting_decision"
-            )
+            return _record(loop, number, {"deferred_gate": PLAN_RUN}, "awaiting_decision")
         if verdict is not True:
             summary = _not_run(number, f"approval_rejected:{PLAN_RUN}")
             return _record(loop, number, summary, "rejected")
@@ -472,9 +462,7 @@ def remaining_wallclock_sec(loop: ResearchLoop) -> float | None:
     return max(0.0, (cap - elapsed_hours(loop)) * 3600.0)
 
 
-def _record(
-    loop: ResearchLoop, number: int, summary: dict[str, Any], status: str
-) -> LoopIteration:
+def _record(loop: ResearchLoop, number: int, summary: dict[str, Any], status: str) -> LoopIteration:
     now = datetime.now(timezone.utc).isoformat()
     iteration = LoopIteration(
         iteration_id=f"it-{loop.loop_id}-{number}",
@@ -484,9 +472,7 @@ def _record(
         started_at=now,
         completed_at=now,
         results=dict(summary),
-        evaluation=str(
-            (summary.get(loop_plan.LOOP_DECISION_KEY) or {}).get("reason") or ""
-        ),
+        evaluation=str((summary.get(loop_plan.LOOP_DECISION_KEY) or {}).get("reason") or ""),
         findings=[],
         status=status,
     )

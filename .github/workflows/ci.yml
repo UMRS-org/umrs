@@ -1,16 +1,7 @@
-# UMRS CI on GitHub-hosted runners (ADR-117 §7.2, U4).
-#
-# No secret and no self-hosted runner: the repository is public, so this runs
-# fork code; GPU, HPC and host-bound tests stay in the r4/r4-ops pipelines.
-# Real services from day one: Postgres 15 + pgvector (the production major)
-# and SeaweedFS (the production S3 backend, ADR-055).
-#
-# U4-a (this file): protocol tests, the core suite with the umrs-r4 extension
-# NOT installed (tests/conftest.py leaves the extension test files out and says
-# how many), a fresh-database migration check, and the one required check
-# `ci-success`. Still to come (U4-b..): lint ratchets moved from r4, the skip
-# gate (tests/allowed_skips.txt), the extension job, the pre-merge-main schema
-# upgrade path and the image build.
+# Parent-independent UMRS CI (ADR-117): public, GitHub-hosted, read-only.
+# Core proves every R4 distribution/import root absent. The separate extension
+# lane installs only public v0.3.0 contracts/MCP and the local umrs-r4 package.
+# Real pgvector/Postgres 15 and SeaweedFS 4.47 run before every xdist worker.
 name: UMRS CI
 
 on:
@@ -22,103 +13,159 @@ on:
 permissions:
   contents: read
 
-# A PR update cancels its stale run. A push to main never does: every main
-# commit needs its own verdict and JUnit (the r4 agreement soak, plan §7.3),
-# and a cancelled run left eb3daacc without one (2026-11-22).
 concurrency:
   group: umrs-ci-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   PYTHON_VERSION: "3.11"
+  R4_PUBLIC_REF: "48bdcb16f0f26a9c7228be027c6511ad5d15d487"
 
 jobs:
+  changes:
+    name: Record changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      paths: ${{ steps.diff.outputs.paths }}
+      count: ${{ steps.diff.outputs.count }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: diff
+        name: Diff against the event base
+        run: |
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -z "$base" ] || [[ "$base" =~ ^0+$ ]]; then
+            base=HEAD^
+          fi
+          git diff --name-only "$base"...HEAD | tee "$RUNNER_TEMP/changed-paths.txt"
+          count="$(awk 'NF { n += 1 } END { print n + 0 }' "$RUNNER_TEMP/changed-paths.txt")"
+          echo "changed paths: $count"
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo 'paths<<__UMRS_PATHS__' >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/changed-paths.txt" >> "$GITHUB_OUTPUT"
+          echo '__UMRS_PATHS__' >> "$GITHUB_OUTPUT"
+
+  lint:
+    name: Lint, ratchets and static contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [changes]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: docker/server-image/requirements-cpu.lock.txt
+      - name: Install static-check dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e protocol -e src psycopg2-binary
+          pip install ruff==0.16.6 pytest==9.1.1 pytest-asyncio==1.4.0 \
+            pytest-xdist==3.8.0 PyYAML shellcheck-py==0.11.0.1
+      - name: Lint ratchet
+        run: python ratchets/lint_baseline.py check src tests packages tools/check_r4_free_install.py tools/worker_database.py tools/tests docker/server-image scripts/check_migration_inventory.py scripts/skip_gate.py
+      - name: Complexity ratchet (new or touched functions stay at most 9)
+        run: python ratchets/complexity_baseline.py check src tests packages tools/check_r4_free_install.py tools/worker_database.py tools/tests docker/server-image scripts/check_migration_inventory.py scripts/skip_gate.py
+      - name: Tool and CI contracts
+        run: python -m pytest tools/tests -q -p no:cacheprovider
+      - name: YAML and shell entry points
+        run: |
+          python -c "import yaml; yaml.safe_load(open('.github/workflows/ci.yml'))"
+          shellcheck scripts/check-skip-gate.sh scripts/check_source_install.sh
+
+  imports:
+    name: Import boundaries and R4-free AST fence
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [changes]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install import-linter 2.16
+        run: pip install import-linter==2.16
+      - name: Import-linter contracts
+        run: PYTHONPATH=src:protocol/src lint-imports --no-cache
+      - name: Core and core-image AST fence
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from tools.check_r4_free_install import source_tree_problems
+
+          problems = source_tree_problems(Path.cwd())
+          assert not problems, "\n".join(problems)
+          print("R4-free AST fence: no forbidden core or core-image imports")
+          PY
+
   test-protocol:
     name: umrs-protocol tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    needs: [lint, imports]
+    env:
+      TMPDIR: /tmp/up
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install umrs-protocol
-        run: pip install -e protocol pytest
-      - name: Test (stdlib-only package)
-        run: python -m pytest protocol/tests -q -p no:cacheprovider
-
-  lint:
-    name: Lint and complexity ratchets
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
+        run: |
+          mkdir -p "$TMPDIR"
+          pip install -e protocol pytest==9.1.1 pytest-asyncio==1.4.0 ruff==0.16.6
+      - name: Test the stdlib-only package
+        run: |
+          mkdir -p "$RUNNER_TEMP/home-protocol" && chmod a-w "$RUNNER_TEMP/home-protocol"
+          export HOME="$RUNNER_TEMP/home-protocol"
+          python -m pytest protocol/tests -q -p no:cacheprovider \
+            --junitxml="$RUNNER_TEMP/junit-protocol.xml"
+      - name: Strict protocol skip gate
+        if: success() || failure()
+        run: bash scripts/check-skip-gate.sh "$RUNNER_TEMP/junit-protocol.xml" tests/allowed_skips_protocol.txt
+      - name: Upload protocol JUnit
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
-      # ADR-052 ratchets, moved from r4 (U4, plan §7.2). The whole tree is
-      # checked every run (seconds): a new finding or a new over-threshold
-      # function fails; baselined residue may only shrink. ruff is r4's pin.
-      - name: Install ruff
-        run: pip install ruff==0.16.6
-      - name: Lint ratchet (ratchets/lint_baseline.json)
-        run: python ratchets/lint_baseline.py check src tests
-      - name: Complexity ratchet (threshold 9, ratchets/complexity_baseline.json)
-        run: python ratchets/complexity_baseline.py check src tests
-
-  imports:
-    name: Import boundaries (import-linter)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-      # SI-01 layering, ported from r4's tools/import_boundary_validator.py
-      # (U4-g, plan §7.2): contracts in .importlinter. grimp parses the source
-      # statically, so umrs only has to be findable (PYTHONPATH=src); nothing
-      # is installed or imported.
-      - name: Install import-linter
-        run: pip install import-linter==2.16
-      - name: Contracts (.importlinter)
-        run: PYTHONPATH=src lint-imports --no-cache
+          name: junit-protocol
+          path: ${{ runner.temp }}/junit-protocol.xml
+          if-no-files-found: error
+          retention-days: 30
 
   source-install:
-    # UMRS-org/umrs#169: the README's source-install command, exactly as
-    # written, in a clean environment (fresh venv, its own HOME and uv
-    # cache). `umrs` needs the unpublished `umrs-protocol` from protocol/, so
-    # a command that forgets it only works where something else installed it.
-    name: Source install (README command, clean environment)
+    name: Clean client/server and README source installs
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
+    needs: [lint, imports, test-protocol]
+    env:
+      TMPDIR: /tmp/us
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - name: Install uv
-        run: pip install uv==0.9.5
-      - name: README install, pip check, umrs --help, versions and import paths
-        run: bash scripts/check_source_install.sh
+          cache: pip
+          cache-dependency-path: src/requirements.txt
+      - name: Create the short temporary root
+        run: mkdir -p "$TMPDIR"
+      - name: Accept the R4-free client profile
+        run: python tools/check_r4_free_install.py client
+      - name: Accept the R4-free server profile without lifespan or database
+        run: python tools/check_r4_free_install.py server
+      - name: Preserve the README-driven clean client proof
+        run: |
+          pip install uv==0.9.5
+          bash scripts/check_source_install.sh
 
   test-core:
-    # core: no R4-side module installed. r4-ext (U4-e): core + the umrs-r4
-    # extension + r4-contracts; the r4 client and r4-mcp stay absent, so the
-    # files importing them are not collected (tests/conftest.py).
-    name: Suite (${{ matrix.variant }})
+    name: Full core suite (no R4 distributions or import roots)
     runs-on: ubuntu-latest
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant: core
-            paths: tests/
-            allowlist: tests/allowed_skips.txt
-          - variant: r4-ext
-            paths: tests/ packages/umrs-r4/tests/
-            allowlist: tests/allowed_skips_r4_ext.txt
+    timeout-minutes: 100
+    needs: [source-install]
     services:
       postgres:
         image: pgvector/pgvector:pg15
@@ -129,14 +176,18 @@ jobs:
         ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U test" --health-interval 5s
-          --health-timeout 5s --health-retries 20
+          --health-timeout 5s --health-retries 30
     env:
+      TMPDIR: /tmp/uc
       POSTGRES_HOST: localhost
       POSTGRES_PORT: "5432"
       POSTGRES_USER: test
       POSTGRES_PASSWORD: test
       POSTGRES_DB: umrs_test
+      UMRS_TEST_DB_URL: postgresql://test:test@localhost:5432/umrs_test
+      DATABASE_URL: postgresql://test:test@localhost:5432/umrs_test
       S3_BACKEND: seaweedfs
+      S3_BUCKET: umrs-files
       S3_ENDPOINT_URL: http://localhost:9000
       S3_IAM_ENDPOINT_URL: http://localhost:8111
       S3_ACCESS_KEY: seaweedadmin
@@ -146,9 +197,6 @@ jobs:
       UMRS_S3_CONFORMANCE_ACCESS_KEY: seaweedadmin
       UMRS_S3_CONFORMANCE_SECRET_KEY: seaweedadmin
       UMRS_S3_CONFORMANCE_BUCKET: umrs-files
-      # U4 skip gate: the DB- and S3-backed tests run, never skip. The
-      # conftest re-points the two DSNs at each xdist worker's clone.
-      UMRS_TEST_DB_URL: postgresql://test:test@localhost:5432/umrs_test
       UMRS_TEST_S3_ENDPOINT: http://localhost:9000
       UMRS_TEST_S3_ACCESS_KEY: seaweedadmin
       UMRS_TEST_S3_SECRET_KEY: seaweedadmin
@@ -160,135 +208,328 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
-          cache-dependency-path: src/requirements.txt
-
-      - name: Start SeaweedFS (S3 + IAM, the production backend)
+          cache-dependency-path: docker/server-image/requirements-cpu.lock.txt
+      - name: Start SeaweedFS (production S3 and IAM)
         run: |
-          mkdir -p "$RUNNER_TEMP/seaweed" && touch "$RUNNER_TEMP/seaweed/.env"
+          mkdir -p "$TMPDIR/seaweed" && touch "$TMPDIR/seaweed/.env"
           S3_ROOT_USER=seaweedadmin S3_BUCKET=umrs-files bash -c \
-            'source deploy/_common/render_seaweedfs_iam.sh; render_seaweedfs_iam "$RUNNER_TEMP/seaweed"'
-          docker run -d --name ci-seaweed -p 9000:9000 -p 8111:8111 \
+            'source deploy/_common/render_seaweedfs_iam.sh; render_seaweedfs_iam "$TMPDIR/seaweed"'
+          docker run -d --name umrs-ci-core-seaweed -p 9000:9000 -p 8111:8111 \
             -e AWS_ACCESS_KEY_ID=seaweedadmin -e AWS_SECRET_ACCESS_KEY=seaweedadmin \
-            -v "$RUNNER_TEMP/seaweed/seaweedfs/iam.json:/etc/seaweedfs/iam.json:ro" \
+            -v "$TMPDIR/seaweed/seaweedfs/iam.json:/etc/seaweedfs/iam.json:ro" \
             docker.io/chrislusf/seaweedfs:4.47 \
             server -dir=/data -ip=127.0.0.1 -ip.bind=0.0.0.0 \
-            -volume.max=0 -volume.index=leveldb \
+            -volume.max=1000 -volume.index=leveldb \
             -s3 -s3.port=9000 -s3.iam -s3.iam.config=/etc/seaweedfs/iam.json \
             -iam -iam.port=8111
           timeout 90 bash -c "until curl -sf http://localhost:9000/status; do sleep 2; done"
-
-      - name: Install core (CPU torch)
+      - name: Install the production-locked core and test dependencies
         run: |
           python -m pip install --upgrade pip
-          # CPU wheels, as the server image does (Dockerfile.server).
-          pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
-          pip install -r src/requirements.txt
-          # The extras carry what requirements.txt does not (asyncpg,
-          # textual, ...); the CPU torch above satisfies theirs.
-          pip install -e protocol -e "src[server,client,otel]"
-          # Pinned to the versions the r4 venv runs (asyncio_mode=auto below).
-          pip install pytest==9.1.1 pytest-asyncio==1.4.0 pytest-xdist==3.8.0
-          pip install ruff==0.16.6  # the ratchet tools' own tests run ruff
-
-      - name: Assert no extension (core)
-        if: matrix.variant == 'core'
-        run: python -c "import importlib.util as u; assert u.find_spec('umrs_r4') is None, 'core-only job must not see umrs_r4'"
-
-      # r4-contracts is not on any index; the public R4 export carries it.
-      # Pinned to a commit whose r4-contracts tree equals the private one
-      # (f83f6b07); --no-deps because umrs-protocol comes from protocol/ above.
-      - name: Install the umrs-r4 extension (r4-ext)
-        if: matrix.variant == 'r4-ext'
+          # Install the exact image dependency set, including main's JWT and
+          # ephemeral-cache remediation, then verify the resolved environment.
+          pip install --no-deps --index-url https://download.pytorch.org/whl/cpu \
+            -r docker/server-image/torch-cpu.lock.txt
+          pip install --no-deps -r docker/server-image/requirements-cpu.lock.txt
+          pip install --no-deps -e protocol -e src
+          pip install pytest==9.1.1 pytest-asyncio==1.4.0 pytest-xdist==3.8.0 \
+            kubernetes shellcheck-py==0.11.0.1 ruff==0.16.6
+          pip check
+      - name: Assert every R4 distribution and import root is absent
         run: |
-          pip install --no-deps "r4-contracts @ git+https://github.com/R-CCS-HPBD/r4@63607f1f80160db912c82b8d8afb892e6730bb7b#subdirectory=r4-contracts"
-          pip install --no-deps -e packages/umrs-r4
-          python -c "import umrs_r4, r4_contracts.loop_plan; from importlib.metadata import entry_points as e; assert 'r4' in {x.name for x in e(group='umrs.extensions')}"
+          python - <<'PY' | tee "$RUNNER_TEMP/core-no-r4.txt"
+          import importlib.metadata as metadata
+          import importlib.util
+          import os
 
-      - name: Apply migrations to a fresh database
-        run: python -m umrs.migrations --db-url "postgresql://test:test@localhost:5432/umrs_test"
-
-      - name: Migrations are complete and idempotent
+          for name in ("r4", "r4-contracts", "r4-mcp", "umrs-r4"):
+              try:
+                  metadata.distribution(name)
+              except metadata.PackageNotFoundError:
+                  pass
+              else:
+                  raise AssertionError(f"core installed forbidden distribution {name}")
+          for name in ("r4", "r4_contracts", "r4_mcp", "umrs_r4"):
+              assert importlib.util.find_spec(name) is None, f"core exposes {name}"
+          assert not os.environ.get("UMRS_EXTENSIONS")
+          print("core is collection-safe without R4 distributions or import roots")
+          PY
+      - name: Apply every current migration before xdist clones
         run: |
-          python -m umrs.migrations --db-url "postgresql://test:test@localhost:5432/umrs_test" \
-            | tee "$RUNNER_TEMP/second-run.txt"
-          grep -q "Applied 0 migration" "$RUNNER_TEMP/second-run.txt"
-
-      # Plan §4 / §7.2: databases built on pre-merge `main` lack 0016/0018/0019,
-      # which the merged line adds below their last migration. Build one from
-      # the archived files and upgrade it (scripts/migration_upgrade_check.py).
-      - name: Upgrade from the pre-merge main schema
-        if: matrix.variant == 'core'
+          expected="$(find src/umrs/migrations -maxdepth 1 -name '*.sql' -type f | wc -l)"
+          test "$expected" -ge 125
+          first="$(python -m umrs.migrations --db-url "$UMRS_TEST_DB_URL")"
+          echo "$first"
+          test "$first" = "Applied $expected migration(s)"
+      - name: Prove migration idempotence and exact current inventory
         run: |
-          TAG=archive/main-pre-merge-2026-11
-          git fetch --no-tags --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
-          mkdir -p "$RUNNER_TEMP/premain"
-          git archive "$TAG" src/umrs/migrations | tar -x -C "$RUNNER_TEMP/premain"
-          PGPASSWORD=test psql -h localhost -U test -d postgres -c "CREATE DATABASE umrs_upgrade"
-          python scripts/migration_upgrade_check.py \
-            postgresql://test:test@localhost:5432/umrs_upgrade \
-            "$RUNNER_TEMP/premain/src/umrs/migrations"
-
-      - name: Suite
+          second="$(python -m umrs.migrations --db-url "$UMRS_TEST_DB_URL")"
+          echo "$second"
+          test "$second" = "Applied 0 migration(s)"
+          python scripts/check_migration_inventory.py "$UMRS_TEST_DB_URL"
+      - name: Run every core test including test_rag_pipeline
         run: |
-          mkdir -p "$RUNNER_TEMP/home" && chmod a-w "$RUNNER_TEMP/home"
-          export HOME="$RUNNER_TEMP/home"
-          python -m pytest ${{ matrix.paths }} -n 4 -q -p no:cacheprovider -o asyncio_mode=auto \
-            --ignore=tests/test_rag_pipeline.py -rfEs \
-            --junitxml="$RUNNER_TEMP/junit-${{ matrix.variant }}.xml"
-
-      - name: Skip gate (the variant's allowlist, which only shrinks)
+          mkdir -p "$RUNNER_TEMP/home-core" && chmod a-w "$RUNNER_TEMP/home-core"
+          export HOME="$RUNNER_TEMP/home-core"
+          PYTHONPATH=tests python -m pytest tests/ -n 4 --dist=loadfile \
+            -q -p no:cacheprovider -o asyncio_mode=auto -rfEs \
+            --junitxml="$RUNNER_TEMP/junit-core.xml"
+      - name: Strict core skip gate
         if: success() || failure()
-        run: python scripts/skip_gate.py "$RUNNER_TEMP/junit-${{ matrix.variant }}.xml" ${{ matrix.allowlist }}
-
-      - name: JUnit (for the r4 agreement check, ADR-117 §7.3)
+        run: bash scripts/check-skip-gate.sh "$RUNNER_TEMP/junit-core.xml" tests/allowed_skips.txt
+      - name: Upload core JUnit and no-R4 evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: junit-${{ matrix.variant }}
-          path: ${{ runner.temp }}/junit-${{ matrix.variant }}.xml
-          retention-days: 14
-        continue-on-error: true
+          name: junit-core
+          path: |
+            ${{ runner.temp }}/junit-core.xml
+            ${{ runner.temp }}/core-no-r4.txt
+          if-no-files-found: error
+          retention-days: 30
 
-  image:
-    # U4-d (plan §7.2): build docker/Dockerfile.server and run its smoke test,
-    # no push. The Dockerfile still expects the r4 checkout layout (umrs/ and
-    # r4-contracts/ side by side, the converge's build context), so the job
-    # assembles exactly that: this checkout as ctx/umrs and r4-contracts from
-    # the public R4 export (the same pin and tree as the r4-ext suite). CPU
-    # torch and no bundled weights, as r4's scripts/deps/image-smoke.sh.
-    name: Server image (build and smoke, no push)
+  test-r4-ext:
+    name: Full R4 extension suite (public pinned contracts and MCP)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 100
+    needs: [source-install]
+    services:
+      postgres:
+        image: pgvector/pgvector:pg15
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: umrs_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U test" --health-interval 5s
+          --health-timeout 5s --health-retries 30
+    env:
+      TMPDIR: /tmp/ue
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: test
+      POSTGRES_PASSWORD: test
+      POSTGRES_DB: umrs_test
+      UMRS_TEST_DB_URL: postgresql://test:test@localhost:5432/umrs_test
+      DATABASE_URL: postgresql://test:test@localhost:5432/umrs_test
+      UMRS_EXTENSIONS: r4
+      S3_BACKEND: seaweedfs
+      S3_BUCKET: umrs-files
+      S3_ENDPOINT_URL: http://localhost:9000
+      S3_IAM_ENDPOINT_URL: http://localhost:8111
+      S3_ACCESS_KEY: seaweedadmin
+      S3_SECRET_KEY: seaweedadmin
+      UMRS_S3_CONFORMANCE_ENDPOINT: http://localhost:9000
+      UMRS_S3_CONFORMANCE_IAM_ENDPOINT: http://localhost:8111
+      UMRS_S3_CONFORMANCE_ACCESS_KEY: seaweedadmin
+      UMRS_S3_CONFORMANCE_SECRET_KEY: seaweedadmin
+      UMRS_S3_CONFORMANCE_BUCKET: umrs-files
+      UMRS_TEST_S3_ENDPOINT: http://localhost:9000
+      UMRS_TEST_S3_ACCESS_KEY: seaweedadmin
+      UMRS_TEST_S3_SECRET_KEY: seaweedadmin
+      UMRS_PROJECT_STORAGE_IT_S3_URL: http://seaweedadmin:seaweedadmin@localhost:9000
+      UMRS_PROJECT_STORAGE_IT_PG_URI: postgresql://test:test@localhost:5432/umrs_test
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: docker/server-image/requirements-cpu.lock.txt
+      - name: Start SeaweedFS (production S3 and IAM)
+        run: |
+          mkdir -p "$TMPDIR/seaweed" && touch "$TMPDIR/seaweed/.env"
+          S3_ROOT_USER=seaweedadmin S3_BUCKET=umrs-files bash -c \
+            'source deploy/_common/render_seaweedfs_iam.sh; render_seaweedfs_iam "$TMPDIR/seaweed"'
+          docker run -d --name umrs-ci-ext-seaweed -p 9000:9000 -p 8111:8111 \
+            -e AWS_ACCESS_KEY_ID=seaweedadmin -e AWS_SECRET_ACCESS_KEY=seaweedadmin \
+            -v "$TMPDIR/seaweed/seaweedfs/iam.json:/etc/seaweedfs/iam.json:ro" \
+            docker.io/chrislusf/seaweedfs:4.47 \
+            server -dir=/data -ip=127.0.0.1 -ip.bind=0.0.0.0 \
+            -volume.max=1000 -volume.index=leveldb \
+            -s3 -s3.port=9000 -s3.iam -s3.iam.config=/etc/seaweedfs/iam.json \
+            -iam -iam.port=8111
+          timeout 90 bash -c "until curl -sf http://localhost:9000/status; do sleep 2; done"
+      - name: Install the production-locked core and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-deps --index-url https://download.pytorch.org/whl/cpu \
+            -r docker/server-image/torch-cpu.lock.txt
+          pip install --no-deps -r docker/server-image/requirements-cpu.lock.txt
+          pip install --no-deps -e protocol -e src
+          pip install pytest==9.1.1 pytest-asyncio==1.4.0 pytest-xdist==3.8.0 \
+            kubernetes shellcheck-py==0.11.0.1 ruff==0.16.6
+          pip check
+      - name: Verify the public v0.3.0 ref, then install contracts/MCP and local umrs-r4[mcp]
+        run: |
+          found="$(git ls-remote https://github.com/R-CCS-HPBD/r4.git 'refs/tags/v0.3.0^{}' | awk '{print $1}')"
+          test "$found" = "$R4_PUBLIC_REF"
+          pip install --no-deps "r4-contracts @ git+https://github.com/R-CCS-HPBD/r4@${R4_PUBLIC_REF}#subdirectory=r4-contracts"
+          pip install "r4-mcp @ git+https://github.com/R-CCS-HPBD/r4@${R4_PUBLIC_REF}#subdirectory=mcp-servers"
+          pip install --no-deps -e "packages/umrs-r4[mcp]"
+          pip check
+      - name: Prove public pins, no full SDK, and complete entry-point/router/lane/host registration
+        run: |
+          python - <<'PY' | tee "$RUNNER_TEMP/extension-registration.txt"
+          import importlib.metadata as metadata
+          import importlib.util
+          import json
+          import os
+          import r4_contracts.loop_plan
+          import r4_mcp
+          from umrs import extensions
+
+          expected = os.environ["R4_PUBLIC_REF"]
+          assert importlib.util.find_spec("r4") is None, "the full R4 SDK is not required"
+          for name in ("r4-contracts", "r4-mcp"):
+              dist = metadata.distribution(name)
+              direct = json.loads(dist.read_text("direct_url.json"))
+              assert direct["vcs_info"]["commit_id"] == expected, (name, direct)
+              assert direct["vcs_info"]["vcs"] == "git"
+              assert "R-CCS-HPBD/r4" in direct["url"]
+          point = [ep for ep in metadata.entry_points(group="umrs.extensions") if ep.name == "r4"]
+          assert len(point) == 1 and point[0].value == "umrs_r4:register", point
+          context = extensions.load_extensions(("r4",))
+          assert context.active == ["r4"]
+          assert list(context.loop_iteration_kinds) == ["plan"]
+          assert context.job_types["frontend_session"].build_lane.__name__ == "build_frontend_session_lane"
+          assert [fn.__name__ for fn in context.host_session_factories] == ["build_host_sessions"]
+          families = {reg.family for reg in context.routers}
+          assert {"admin", "companion", "traces"} <= families
+          traces = {reg.router.prefix for reg in context.routers if reg.family == "traces"}
+          assert {"/umrs/traces", "/umrs/traces/plan-runs"} <= traces
+          from umrs_r4.verifiers.mcp_adapter import MCPVerifierConfig
+          assert MCPVerifierConfig(tool_name="probe", config_path=".").provenance == "mcp:probe"
+          print("public refs, no SDK, MCP, entry point, plan lane, traces routers and host sessions: PASS")
+          PY
+      - name: Apply every current migration before xdist clones
+        run: |
+          expected="$(find src/umrs/migrations -maxdepth 1 -name '*.sql' -type f | wc -l)"
+          test "$expected" -ge 125
+          first="$(python -m umrs.migrations --db-url "$UMRS_TEST_DB_URL")"
+          echo "$first"
+          test "$first" = "Applied $expected migration(s)"
+      - name: Prove migration idempotence and exact current inventory
+        run: |
+          second="$(python -m umrs.migrations --db-url "$UMRS_TEST_DB_URL")"
+          echo "$second"
+          test "$second" = "Applied 0 migration(s)"
+          python scripts/check_migration_inventory.py "$UMRS_TEST_DB_URL"
+      - name: Run the full extension suite with per-worker database clones
+        run: |
+          mkdir -p "$RUNNER_TEMP/home-r4-ext" && chmod a-w "$RUNNER_TEMP/home-r4-ext"
+          export HOME="$RUNNER_TEMP/home-r4-ext"
+          UMRS_EXTENSIONS=r4 PYTHONPATH=tests:packages/umrs-r4/tests \
+            python -m pytest packages/umrs-r4/tests -n 4 --dist=loadfile \
+            -q -p no:cacheprovider -o asyncio_mode=auto -rfEs \
+            --junitxml="$RUNNER_TEMP/junit-r4-ext.xml"
+      - name: Strict extension skip gate
+        if: success() || failure()
+        run: bash scripts/check-skip-gate.sh "$RUNNER_TEMP/junit-r4-ext.xml" tests/allowed_skips_r4_ext.txt
+      - name: Upload extension JUnit and registration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-r4-ext
+          path: |
+            ${{ runner.temp }}/junit-r4-ext.xml
+            ${{ runner.temp }}/extension-registration.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  migrations:
+    name: Fresh current migrations and archived pre-merge upgrade
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    needs: [source-install]
+    services:
+      postgres:
+        image: pgvector/pgvector:pg15
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: umrs_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U test" --health-interval 5s
+          --health-timeout 5s --health-retries 30
+    env:
+      TMPDIR: /tmp/ug
+      DATABASE_URL: postgresql://test:test@localhost:5432/umrs_test
     steps:
       - uses: actions/checkout@v5
         with:
-          path: ctx/umrs
-      - name: r4-contracts from the public R4 export
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install the core migration runner
         run: |
-          curl -fsSL https://codeload.github.com/R-CCS-HPBD/r4/tar.gz/63607f1f80160db912c82b8d8afb892e6730bb7b \
-            | tar -xz -C ctx --strip-components=1 r4-63607f1f80160db912c82b8d8afb892e6730bb7b/r4-contracts
-          test -f ctx/r4-contracts/pyproject.toml
-      - name: Build (the Dockerfile runs the smoke test as its last step)
+          mkdir -p "$TMPDIR"
+          pip install -e protocol -e src psycopg2-binary
+      - name: Apply every current migration exactly once
+        run: |
+          expected="$(find src/umrs/migrations -maxdepth 1 -name '*.sql' -type f | wc -l)"
+          test "$expected" -ge 125
+          first="$(python -m umrs.migrations --db-url "$DATABASE_URL")"
+          echo "$first"
+          test "$first" = "Applied $expected migration(s)"
+      - name: Prove a second run is zero and the exact inventory is recorded
+        run: |
+          second="$(python -m umrs.migrations --db-url "$DATABASE_URL")"
+          echo "$second"
+          test "$second" = "Applied 0 migration(s)"
+          python scripts/check_migration_inventory.py "$DATABASE_URL"
+      - name: Upgrade the actual archived pre-merge schema, including 0016/0018/0019
+        run: |
+          tag=archive/main-pre-merge-2026-11
+          git fetch --no-tags --depth=1 origin "refs/tags/$tag:refs/tags/$tag"
+          mkdir -p "$TMPDIR/premain"
+          git archive "$tag" src/umrs/migrations | tar -x -C "$TMPDIR/premain"
+          old="$TMPDIR/premain/src/umrs/migrations"
+          test "$(find "$old" -maxdepth 1 -name '*.sql' -type f | wc -l)" -eq 22
+          PGPASSWORD=test psql -h localhost -U test -d postgres -c "CREATE DATABASE umrs_upgrade"
+          python scripts/migration_upgrade_check.py \
+            postgresql://test:test@localhost:5432/umrs_upgrade "$old" | tee "$TMPDIR/upgrade.txt"
+          grep -F "out-of-order gaps ['0016', '0018', '0019']" "$TMPDIR/upgrade.txt"
+          python scripts/check_migration_inventory.py postgresql://test:test@localhost:5432/umrs_upgrade
+
+  image:
+    name: Core server image (UMRS root, no push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: [test-core, test-r4-ext, migrations]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the direct core Dockerfile with CPU wheels and no model bundles
         run: |
           docker build --load \
             --build-arg TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu \
             --build-arg UMRS_BUNDLE_TEXT_EMBEDDER=0 \
             --build-arg UMRS_BUNDLE_INGEST_MODELS=0 \
-            -f ctx/umrs/docker/Dockerfile.server -t umrs-server-ci:${{ github.run_id }} ctx
-      - name: Smoke the tagged image
-        run: docker run --rm --network=none umrs-server-ci:${{ github.run_id }} python /opt/umrs/server-image-smoke.py
+            -f docker/Dockerfile.server \
+            -t umrs-server-ci:${{ github.run_id }} .
+      - name: Smoke the tagged core image without network or R4 artifacts
+        run: |
+          docker run --rm --network=none umrs-server-ci:${{ github.run_id }} \
+            python /opt/umrs/server-image-smoke.py --core-only
 
   ci-success:
     name: ci-success
-    if: always()
-    needs: [lint, imports, test-protocol, source-install, test-core, image]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: always()
+    needs: [changes, lint, imports, test-protocol, source-install, test-core, test-r4-ext, migrations, image]
     steps:
-      - name: Every required job passed
+      - name: Require every previous result to be exactly success
         run: |
+          test "${{ needs.changes.result }}" = success
           test "${{ needs.lint.result }}" = success
           test "${{ needs.imports.result }}" = success
           test "${{ needs.test-protocol.result }}" = success
           test "${{ needs.source-install.result }}" = success
           test "${{ needs.test-core.result }}" = success
+          test "${{ needs.test-r4-ext.result }}" = success
+          test "${{ needs.migrations.result }}" = success
           test "${{ needs.image.result }}" = success

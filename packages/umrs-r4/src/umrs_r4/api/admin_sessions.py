@@ -3,6 +3,7 @@
     GET  /umrs/admin/sessions                 every user's sessions
                                               (filters: user, project, state, host)
     GET  /umrs/admin/sessions/{sid}           one session of any owner
+    POST /umrs/admin/sessions/drain           tear down every live R4 sandbox
     POST /umrs/admin/sessions/{sid}/stop      stop it (the owner stop path,
                                               actor = the admin, cause = admin)
     POST /umrs/admin/sessions/{sid}/pause     pause it between turns (the owner
@@ -10,9 +11,9 @@
     POST /umrs/admin/sessions/{sid}/resume    resume a paused one (likewise)
 
 The routes sit on the existing ``FrontendVenueService`` (the owner routes'
-process-cached instance): no second session store, no new topology. Host
-drain is RS-2. (2026-11-24: pause/resume landed here, closing the RS-0 P-4
-residual; before that this note listed them under RS-2.)
+process-cached instance): no second session store, no new topology. Drain is
+an explicit pre-disable action and reports safe_to_disable only after a fresh
+read finds no live sessions, jobs or leases.
 
 Access: admin only, with the credentials the endpoint registry's admin
 routes already take (``endpoints._caller_is_admin``): an admin JWT bearer
@@ -116,6 +117,32 @@ async def admin_list_sessions(
     return {"sessions": sessions, "total": len(sessions), "hosts": [SESSION_HOST]}
 
 
+@router.post("/drain", response_model=dict[str, Any])
+async def admin_drain_sessions(
+    request: Request,
+    body: AdminStopBody | None = None,
+    admin: str = Depends(require_session_admin),
+) -> dict[str, Any]:
+    """Drain every R4 frontend sandbox before disabling the extension.
+
+    Partial cleanup is a typed, secret-free 503, never a safe-to-disable claim.
+    # auth: admin(jwt|verified-admin)
+    """
+    service = get_venue_service(request)
+    note = (body.note if body else "").strip()
+    result = await _guarded("admin drain", service.admin_drain, admin=admin, note=note)
+    audit_venue(
+        "admin.drain",
+        actor=admin,
+        session_id="",
+        scope="system",
+        safe_to_disable=result["safe_to_disable"],
+        drained_job_ids=result["drained_job_ids"],
+        drained_session_ids=result["drained_session_ids"],
+    )
+    return result
+
+
 @router.get("/{session_id}", response_model=dict[str, Any])
 async def admin_show_session(
     session_id: str, request: Request, admin: str = Depends(require_session_admin)
@@ -205,7 +232,7 @@ def _owner_verb_as_admin(
     fn = service.pause if verb == "pause" else service.resume
     out = fn(owner=row.user_id, session_id=session_id, actor=label, actor_id=admin)
     out["user_id"] = row.user_id
-    out["project"] = service._job_project(row.job_id)  # noqa: SLF001 — same package
+    out["project"] = service._job_project(row.job_id)  # same package
     return admin_view(out)
 
 
@@ -217,5 +244,12 @@ async def _guarded(verb: str, fn: Any, *args: Any, **kwargs: Any) -> Any:
         _typed(exc)
     except HTTPException:
         raise
-    except Exception as exc:  # noqa: BLE001 — unexpected → typed 503 naming the cause
+    except Exception as exc:  # noqa: BLE001 — typed, secret-free drain failure
+        if verb == "admin drain":
+            raise_typed(
+                PlatformError.companionvenue(
+                    "unavailable", "extension drain failed; retry the admin drain"
+                ),
+                cause=exc,
+            )
         _unexpected(exc, verb)

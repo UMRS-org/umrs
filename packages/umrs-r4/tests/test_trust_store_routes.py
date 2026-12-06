@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
 from umrs_r4.api.trust_routes import router
 from umrs_r4.trust.access import set_trust_store
 from umrs_r4.trust.store import DEFAULT_TTL_SEC, TrustAllowlistStore
@@ -16,11 +19,12 @@ def store() -> TrustAllowlistStore:
 
 
 @pytest.fixture()
-def api(store: TrustAllowlistStore) -> TestClient:
+def api(store: TrustAllowlistStore) -> Iterator[TestClient]:
     set_trust_store(store)
     app = FastAPI()
     app.include_router(router)
-    return TestClient(app)
+    yield TestClient(app)
+    set_trust_store(None)
 
 
 class TestTrustStore:
@@ -191,6 +195,31 @@ class TestTrustRouter:
             ]
             is False
         )
+
+    def test_direct_archive_route_keeps_revoke_attribution_and_late_grant_semantics(
+        self, api: TestClient, store: TrustAllowlistStore, monkeypatch
+    ):
+        monkeypatch.setattr("umrs.shared.pg.get_default_sync_pool", lambda: None)
+        store.grant("alice", "shell_exec", scope="session:s-direct")
+        store.grant("bob", "hpc_submit", scope="session:s-direct")
+        store.grant("alice", "keep", scope="system")
+
+        headers = {"X-User-ID": "alice"}
+        first = api.post("/umrs/companion/sessions/s-direct/archive", headers=headers)
+        assert first.status_code == 200
+        assert (first.json()["archived"], first.json()["revoked_count"]) == (True, 2)
+        second = api.post("/umrs/companion/sessions/s-direct/archive", headers=headers)
+        assert (second.status_code, second.json()["revoked_grants"]) == (200, [])
+        tombstone = store._conn.execute(
+            "SELECT archived_by FROM companion_session_archives WHERE session_id = 's-direct'"
+        ).fetchone()
+        assert (tombstone[0], store.check("alice", "keep") is not None) == ("alice", True)
+        late = api.put(
+            "/umrs/companion/trust",
+            json={"tool_name": "late", "scope": "session:s-direct"},
+            headers=headers,
+        )
+        assert late.status_code == 410
 
     def test_invalid_scope_rejected(self, api: TestClient):
         r = api.put(

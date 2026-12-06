@@ -16,19 +16,104 @@ Contents:
 
 from __future__ import annotations
 
+import contextlib
+import sqlite3
 from typing import Any
 
 # The ExtensionContext API version this extension targets (checked at load).
 EXTENSION_API_VERSION = 1
 
 
-def init_trust_store(db_pool: Any) -> None:
-    """The pool-backed trust store (schema ensured by core beforehand)."""
-    from umrs_r4.trust.access import set_trust_store
+class TrustStartupError(RuntimeError):
+    """Startup reconciliation failed; trust routes must remain unavailable."""
+
+    code = "companion_trust_startup_failed"
+
+    def __init__(self) -> None:
+        super().__init__(f"{self.code}: archive reconciliation did not complete")
+
+
+def _prepare_startup_store(pool: Any, conn: Any) -> Any:
+    """Ensure core-owned tables and build the still-unpublished candidate."""
+    from umrs.companion_trust.schema import ensure_schema
+    from umrs.research_sessions.store import SessionStore
+
     from umrs_r4.trust.store import TrustAllowlistStore
 
-    # Borrow per call, never a boot lease (http_sidecar._init_mcp_store).
-    set_trust_store(TrustAllowlistStore(db_pool))
+    if isinstance(conn, sqlite3.Connection):
+        trust = TrustAllowlistStore(conn=conn)
+        SessionStore(conn=conn)  # sqlite fallback: ensure the core schema too
+        return trust
+    ensure_schema(conn)
+    return TrustAllowlistStore(pool)
+
+
+def _rollback_failed_startup(conn: Any) -> None:
+    if conn is None:
+        return
+    # The original startup failure is more useful; returning the borrowed
+    # connection is still attempted by the caller.
+    with contextlib.suppress(Exception):
+        conn.rollback()
+
+
+def _startup_failures() -> tuple[type[Exception], ...]:
+    """Operational database/pool errors normalized at the startup boundary."""
+    import psycopg2
+
+    return (RuntimeError, sqlite3.Error, psycopg2.Error)
+
+
+def _return_startup_connection(pool: Any, conn: Any) -> Exception | None:
+    if conn is None:
+        return None
+    try:
+        pool.putconn(conn)
+    except Exception as exc:  # noqa: BLE001 — returned for typed startup reporting
+        return exc
+    return None
+
+
+def init_trust_store(db_pool: Any) -> None:
+    """Commit complete archive reconciliation before publishing trust.
+
+    Clearing the previous global first is deliberate: a failed read, replay,
+    revoke, commit or pool return must never expose grants from an earlier
+    store. Successful callbacks still use core's once-per-pool startup
+    memoization; publication itself happens only after commit and pool return.
+    """
+    from umrs_r4.trust.access import set_trust_store
+    from umrs_r4.trust.archive_participant import reconcile_archives_on_startup
+
+    set_trust_store(None)
+    conn = None
+    trust = None
+    failure = None
+    committed = False
+    try:
+        if db_pool is None:
+            raise RuntimeError("R4 companion trust requires a database pool")
+        conn = db_pool.getconn()
+        trust = _prepare_startup_store(db_pool, conn)
+        reconcile_archives_on_startup(trust, conn)
+        conn.commit()
+        committed = True
+    except _startup_failures() as exc:
+        failure = exc
+    except Exception as exc:  # noqa: BLE001 — normalized after mandatory cleanup
+        failure = exc
+    finally:
+        try:
+            if not committed:
+                _rollback_failed_startup(conn)
+        finally:
+            return_failure = _return_startup_connection(db_pool, conn)
+            if failure is None:
+                failure = return_failure
+    if failure is not None:
+        set_trust_store(None)
+        raise TrustStartupError() from failure
+    set_trust_store(trust)
 
 
 def init_loop_plan_host(db_pool: Any) -> None:

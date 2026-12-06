@@ -173,6 +173,11 @@ def pool():
     finally:
         pg_pool.putconn(conn)
     _seed_catalog(pg_pool)
+    # This module replaces corpus rows in place. Retrieval statistics are
+    # process-global; clear the old scope before the live assertions run.
+    from umrs.knowledge.retrieval.lexical import clear_caches
+
+    clear_caches()
     yield pg_pool
     conn = pg_pool.getconn()
     try:

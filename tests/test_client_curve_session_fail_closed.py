@@ -256,8 +256,5 @@ def test_a_session_registered_at_another_deployment_is_not_reused(client, tmp_pa
     assert client._maybe_load_saved_curve_session(_Conn()) is False
 
 
-def test_subject_matches_r4():
-    curve_session = pytest.importorskip("r4.curve_session")
-    client = importlib.import_module("client_umrs")
-    for credential in (_jwt("alice"), "opaque-api-key-0123"):
-        assert client._session_subject(credential) == curve_session.session_subject(credential)
+# Exact subject parity with the R4 client is tested in r4/tests without making
+# the standalone core suite depend on the full R4 SDK.

@@ -10,16 +10,13 @@ import yaml
 from umrs.orchestrator.base import OrchestratorConfig
 from umrs.orchestrator.kubernetes_backend import KubernetesBackend
 
-ROOT = Path(__file__).resolve().parents[2]
-# The umrs checkout this test lives in (r4's umrs/ submodule or a standalone
-# clone): its own wrapper files, never a sibling checkout's.
+# The standalone checkout's own wrapper files, never a sibling checkout's.
 UMRS_ROOT = Path(__file__).resolve().parents[1]
 MINI_RIVAULT = UMRS_ROOT / "src" / "umrs" / "mini-rivault-llm"
 SERVE_MODEL = MINI_RIVAULT / "serve-model.yaml"
 SERVE_MODEL_SLURM = MINI_RIVAULT / "serve-model.slurm"
 OUT_NGINX = MINI_RIVAULT / "nginx_fs" / "out-nginx.conf"
 ASSERT_OFFLINE = MINI_RIVAULT / "assert-offline.sh"
-E2E_COMPOSE = ROOT / "docker-compose.e2e.yaml"
 
 
 MINI_RIVAULT_SERVICES = (
@@ -106,15 +103,6 @@ def test_forward_proxy_allows_only_rendered_bucket_host():
     assert "return 403;" in nginx_conf
     assert "s@UMRS_S3_BUCKET_HOST@" in slurm
     assert '_substitute_required "out-nginx.conf"' in slurm
-
-
-def test_e2e_compute_mock_exports_proxy_env():
-    compose = yaml.safe_load(E2E_COMPOSE.read_text())
-    env = compose["services"]["compute-mock"]["environment"]
-
-    assert "HTTP_PROXY=http://gateway:8080" in env
-    assert "HTTPS_PROXY=http://gateway:8080" in env
-    assert any(item.startswith("NO_PROXY=") and "gateway" in item for item in env)
 
 
 def test_kubernetes_job_manifest_exports_egress_proxy_env():

@@ -19,8 +19,7 @@ import pytest
 from test_infer_proxy import _app, _lease, _request, _stream_response
 from umrs.infer_proxy.app import create_app
 from umrs.orchestrator.endpoint_registry import EndpointRegistry, EndpointStatus
-from umrs.shared.site_source import SITE_SOURCE_ID, SITE_SOURCE_NAME
-from umrs_r4.venues.frontend_service import FrontendVenueService
+from umrs.shared.site_source import SITE_SOURCE_ID
 
 URL = "/s/sess-1/site/v1/chat/completions"
 
@@ -188,13 +187,6 @@ def test_the_pushed_source_path_still_refuses_internal_hosts(monkeypatch):
         headers={"authorization": "Bearer tok-session"},
     )
     assert res.status_code == 470 and res.json()["error"] == "host_denied"
-
-
-def test_the_venue_start_resolves_site_without_a_pushed_credential():
-    service = FrontendVenueService.__new__(FrontendVenueService)
-    service._sealed = SimpleNamespace(get_meta=lambda _o, _n: None)
-    names, ids, missing = service._resolve_sources("alice", [SITE_SOURCE_NAME, "gone"])
-    assert (names, ids, missing) == ((SITE_SOURCE_NAME,), (SITE_SOURCE_ID,), ["gone"])
 
 
 def test_the_site_source_id_is_a_fixed_uuid():

@@ -28,6 +28,7 @@ from psycopg2.extras import RealDictCursor
 from umrs.metrics import METRICS
 
 from .models import (
+    ACTIVE_ATTEMPT_STATUSES,
     INFLIGHT_DEDUPE_JOB_TYPES,
     TERMINAL_JOB_STATUSES,
     AttemptStatus,
@@ -53,7 +54,6 @@ from .venue_names import (
 logger = logging.getLogger(__name__)
 
 
-
 def _manifest_identity(spec: dict[str, Any]) -> dict[str, str]:
     """A job spec's manifest identity: trigger, workflow name and the
     workflow version the run pinned (ADR-113 D-4; empty when none)."""
@@ -62,6 +62,7 @@ def _manifest_identity(spec: dict[str, Any]) -> dict[str, str]:
         "pipeline_name": str(spec.get("workflow_name") or ""),
         "pipeline_version": str(spec.get("workflow_version") or ""),
     }
+
 
 class JobStoreError(Exception):
     """Base exception for JobStore errors."""
@@ -115,7 +116,11 @@ def cross_site_venue_refusal(venue: Any, site_name: str) -> str | None:
     """
     name = str(venue or "").strip()
     own = (site_name or "").strip()
-    if not own or name in OWN_SITE_VENUE_ALIASES or name in (own, f"{CLUSTER_VENUE_PREFIX}{own}"):
+    if (
+        not own
+        or name in OWN_SITE_VENUE_ALIASES
+        or name in (own, f"{CLUSTER_VENUE_PREFIX}{own}")
+    ):
         return None
     return (
         f"cross_site_venue_refused: venue {name!r} is not this site ({own!r}); "
@@ -135,7 +140,9 @@ _LOCK_RETRY_DELAY_S = 0.05
 _INFLIGHT_LOCK_CLASS = 0x4E33
 
 
-def _refuse_inflight_duplicate(conn: Any, cur: Any, project_id: str, base_key: str) -> None:
+def _refuse_inflight_duplicate(
+    conn: Any, cur: Any, project_id: str, base_key: str
+) -> None:
     """Raise DuplicateJobError naming a live job of the same spec hash.
 
     The check and the caller's INSERT run in one transaction under an
@@ -1070,6 +1077,57 @@ class JobStore:
             row = cur.fetchone()
             return int(row[0]) if row else 0
 
+    def live_extension_jobs(self, job_type: JobType) -> list[Job]:
+        """Every live row of an extension lane, including terminal jobs with
+        an active attempt (whose sandbox can still exist)."""
+        terminal = sorted(status.value for status in TERMINAL_JOB_STATUSES)
+        active = sorted(status.value for status in ACTIVE_ATTEMPT_STATUSES)
+        with (
+            self._get_conn() as conn,
+            conn.cursor(cursor_factory=RealDictCursor) as cur,
+        ):
+            cur.execute(
+                """
+                SELECT j.* FROM jobs j
+                WHERE j.job_type = %s
+                  AND (j.venue = '' OR j.venue = %s)
+                  AND (
+                      NOT (j.status = ANY(%s))
+                      OR EXISTS (
+                          SELECT 1 FROM job_attempts a
+                          WHERE a.job_id = j.job_id AND a.status = ANY(%s)
+                      )
+                  )
+                ORDER BY j.created_at ASC
+                """,
+                (job_type.value, self.site_name, terminal, active),
+            )
+            return [self._row_to_job(row) for row in cur.fetchall()]
+
+    def live_venue_session_ids(self) -> list[str]:
+        """Live sessions this site can own, including NULL/terminal job rows.
+
+        Linked rows follow their job's venue exactly like ``live_extension_jobs``.
+        Unlinked and dangling legacy rows carry no reliable site scope, so every
+        front keeps refusing to boot until an operator has drained them.
+        """
+        states = ["provisioning", "running", "paused"]
+        with self._get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT s.session_id FROM companion_venue_sessions s
+                LEFT JOIN jobs j ON j.job_id = s.job_id
+                WHERE s.state = ANY(%s)
+                  AND (
+                      s.job_id = '' OR j.job_id IS NULL
+                      OR j.venue = '' OR j.venue = %s
+                  )
+                ORDER BY s.started_at ASC
+                """,
+                (states, self.site_name),
+            )
+            return [str(row[0]) for row in cur.fetchall()]
+
     # =========================================================================
     # Attempt Lifecycle Methods
     # =========================================================================
@@ -1282,7 +1340,9 @@ class JobStore:
             conn.commit()
 
         # WP-12: record the queue_wait phase span (best-effort)
-        self._record_attempt_timing(attempt_id, "running", datetime.now(timezone.utc).replace(tzinfo=None))
+        self._record_attempt_timing(
+            attempt_id, "running", datetime.now(timezone.utc).replace(tzinfo=None)
+        )
 
     def mark_attempt_succeeded(
         self,
@@ -1818,6 +1878,90 @@ class JobStore:
     # =========================================================================
     # Job Control Methods
     # =========================================================================
+
+    def fail_pending_job(self, job_id: str, *, reason: str) -> bool:
+        """Fail a queued/planned row without manufacturing a backend attempt.
+
+        The scheduler decides when the persisted grace expired.  This atomic
+        transition leaves a racing cancel or successful claim as the winner.
+        """
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        with self._get_conn() as conn, self._advisory_lock(conn, job_id):
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE jobs SET
+                        status = %s,
+                        active_attempt_id = NULL,
+                        next_run_at = NULL,
+                        last_state_change_at = %s
+                    WHERE job_id = %s AND status IN (%s, %s)
+                    RETURNING job_id
+                    """,
+                    (
+                        JobStatus.FAILED.value,
+                        now,
+                        job_id,
+                        JobStatus.PLANNED.value,
+                        JobStatus.QUEUED.value,
+                    ),
+                )
+                failed = cur.fetchone() is not None
+            conn.commit()
+        if failed:
+            METRICS.job_failed("extension_not_enabled")
+            self.fire_job_terminal(job_id, "failed", None, reason)
+        return failed
+
+    def settle_terminal_job_attempts_for_drain(
+        self, job_id: str, *, reason: str = "extension drain"
+    ) -> list[str]:
+        """LOST-settle active attempts of an already-terminal job only.
+
+        This deliberately does not touch the job's outcome, active/commit
+        pointers or next_run_at, and fires no additional terminal event.
+        """
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        active = sorted(status.value for status in ACTIVE_ATTEMPT_STATUSES)
+        terminal = sorted(status.value for status in TERMINAL_JOB_STATUSES)
+        with (
+            self._get_conn() as conn,
+            self._advisory_lock(conn, job_id, tries=_CANCEL_LOCK_TRIES),
+            conn.cursor() as cur,
+        ):
+            cur.execute(
+                """
+                    UPDATE job_attempts AS a SET
+                        status = %s,
+                        ended_at = %s,
+                        exit_reason = %s,
+                        ignored_at = %s,
+                        ignore_reason = 'extension_drain',
+                        status_detail = 'settled after terminal job during extension drain'
+                    WHERE a.job_id = %s AND a.status = ANY(%s)
+                      AND EXISTS (
+                          SELECT 1 FROM jobs j
+                          WHERE j.job_id = a.job_id AND j.status = ANY(%s)
+                      )
+                    RETURNING a.attempt_id
+                """,
+                (
+                    AttemptStatus.LOST.value,
+                    now,
+                    f"extension drain: {reason}"[:400],
+                    now,
+                    job_id,
+                    active,
+                    terminal,
+                ),
+            )
+            settled = [str(row[0]) for row in cur.fetchall()]
+            conn.commit()
+        for _attempt_id in settled:
+            METRICS.job_lost("durable")
+        if settled:
+            logger.info("Settled terminal job %s drain attempts %s", job_id, settled)
+        return settled
 
     def cancel_job(self, job_id: str, reason: str = "user_cancelled") -> None:
         """

@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from umrs.extensions import load_extensions, loader, reset_extension_context
+from umrs.extensions import loader, reset_extension_context
 from umrs.research_sessions.store import ResearchSession, SessionStore
 
 STORE_SRC = Path(__file__).resolve().parents[1] / "src" / "umrs" / "research_sessions" / "store.py"
@@ -62,24 +62,8 @@ def test_a_failing_participant_rolls_the_archive_back():
     assert store.get("rs-1").status != "archived"
 
 
-def test_r4_registers_the_trust_participant():
-    from umrs_r4.trust.archive_participant import revoke_trust_on_archive
-
-    assert load_extensions(("r4",)).session_archive_participants == [revoke_trust_on_archive]
-    assert load_extensions(()).session_archive_participants == []
-
-
-def test_default_participants_come_from_the_enabled_extensions(monkeypatch):
+def test_disabled_extension_leaves_core_only_archive_complete(monkeypatch):
     monkeypatch.setenv(loader.ENV, "none")
     reset_extension_context()
     store = _store_with_session()
     assert store.archive_with_cascade("rs-1").status == "archived"
-
-
-def test_trust_participant_is_a_no_op_when_the_ledger_is_unwired(monkeypatch):
-    import umrs_r4.trust.access as trust_access
-    from umrs_r4.trust.archive_participant import revoke_trust_on_archive
-
-    monkeypatch.setattr(trust_access, "_trust_store", None)
-    store = _store_with_session()
-    assert store.archive_with_cascade("rs-1", participants=[revoke_trust_on_archive])

@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import psycopg2
 import pytest
 
 # splice removed (ADR-053): umrs installed editable in .venv
@@ -1235,6 +1236,72 @@ class TestScheduler:
             exit_reason="backend_submission_failed: boom",
             retry_delay=30,
         )
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(ValueError("bad backend payload"), id="value-error"),
+            pytest.param(psycopg2.Error("database unavailable"), id="db-api-error"),
+        ],
+    )
+    def test_schedule_job_settles_created_attempt_after_ordinary_submit_error(self, error):
+        """No submit error may strand a CREATED attempt and RUNNING job."""
+        from umrs.jobs import AttemptStatus, JobStatus, JobType
+        from umrs.jobs.scheduler import Scheduler
+
+        job = MagicMock(
+            job_type=JobType.ENDPOINT_PROVISION,
+            next_run_at=None,
+            status=JobStatus.RUNNING,
+            active_attempt_id="att-123",
+        )
+        attempt = MagicMock(status=AttemptStatus.CREATED)
+        job_store = MagicMock()
+        job_store.get_job.return_value = job
+        job_store.create_attempt.return_value = "att-123"
+        job_store.get_attempt.return_value = attempt
+
+        def fail_created_attempt(*_args, **_kwargs):
+            attempt.status = AttemptStatus.FAILED
+            job.status = JobStatus.QUEUED
+            job.active_attempt_id = None
+            return True
+
+        job_store.mark_attempt_failed.side_effect = fail_created_attempt
+        job_store.get_active_attempts.side_effect = lambda: (
+            [attempt] if attempt.status in {AttemptStatus.SUBMITTED, AttemptStatus.RUNNING} else []
+        )
+        backend = MagicMock(backend_name="slurm-podman")
+        backend.submit_job = AsyncMock(side_effect=error)
+        scheduler = Scheduler(job_store, lambda _job_type: backend)
+
+        asyncio.run(scheduler._schedule_job("job-123"))
+
+        job_store.mark_attempt_failed.assert_called_once_with(
+            "att-123",
+            exit_reason=f"backend_submission_failed: {error}",
+            retry_delay=30,
+        )
+        assert attempt.status is AttemptStatus.FAILED
+        assert job.status is not JobStatus.RUNNING
+        assert job.active_attempt_id is None
+        assert job_store.get_active_attempts() == []
+
+    def test_submit_attempt_does_not_hide_system_exit(self):
+        """A deliberate process exit is not an ordinary backend failure."""
+        from umrs.jobs.scheduler import Scheduler
+
+        job_store = MagicMock()
+        backend = MagicMock(backend_name="slurm-podman")
+        backend.submit_job = AsyncMock(side_effect=SystemExit("stop"))
+        scheduler = Scheduler(job_store, lambda _job_type: backend)
+
+        with pytest.raises(SystemExit, match="stop"):
+            asyncio.run(
+                scheduler._submit_attempt("job-123", MagicMock(), ("att-123", MagicMock()), backend)
+            )
+
+        job_store.mark_attempt_failed.assert_not_called()
 
 
 class TestOrchestrationServiceConfig:

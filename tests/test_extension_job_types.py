@@ -1,8 +1,8 @@
-"""U3 S3b: extension-owned job types and the D8 claim policy.
+"""U3 S3b: extension-owned job types and their bounded pending grace.
 
-``frontend_session`` registers through ``ExtensionContext.add_job_type`` (the
-in-tree r4 part). A process with no lane for an extension type does not claim
-its rows: they stay QUEUED for a front that has the extension.
+``frontend_session`` registers through ``ExtensionContext.add_job_type``. An
+unavailable persisted row reaches the scheduler, waits its persisted grace and
+then fails once instead of remaining queued indefinitely.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from umrs.extensions import JobTypeRegistration, load_extensions
+from umrs.extensions import JobTypeRegistration
 from umrs.extensions.context import ExtensionContext
 from umrs.jobs.adapters import create_backend_factory, create_status_checker
 from umrs.jobs.extension_job_types import (
@@ -34,14 +34,6 @@ def test_every_extension_type_is_a_reserved_job_type_value():
     assert set(EXTENSION_JOB_TYPES) <= {t.value for t in JobType}
 
 
-def test_r4_registers_the_frontend_session_lane():
-    pytest.importorskip("umrs_r4", reason="needs the umrs-r4 extension (core-only run)")
-    ctx = load_extensions(("r4",))
-    reg = ctx.job_types["frontend_session"]
-    assert reg.build_lane.__name__ == "build_frontend_session_lane"
-    assert load_extensions(()).job_types == {}
-
-
 def test_lanes_wire_only_when_the_builder_delivers(caplog):
     caplog.set_level(logging.INFO, logger="umrs.jobs.extension_job_types")
     pair = (object(), object())
@@ -54,7 +46,7 @@ def test_lanes_wire_only_when_the_builder_delivers(caplog):
     assert build_extension_lanes(_ctx(frontend_session=lambda _p: None), "pool") == {}
     assert build_extension_lanes(_ctx(frontend_session=boom), "pool") == {}
     assert "frontend_session lane wiring skipped" in caplog.text
-    assert "not claimed on this server: ['companion_worker', 'frontend_session']" in caplog.text
+    assert "persisted rows use the pending grace" in caplog.text
 
 
 def test_unclaimable_is_the_unwired_extension_types():
@@ -130,10 +122,9 @@ def _queued(store, job_type: JobType, spec: dict) -> str:
     return job
 
 
-def test_claim_skips_extension_rows_without_a_lane(pool):
-    plain = _store(pool, unclaimable=frozenset({"frontend_session"}))
+def test_unavailable_extension_row_is_claimable_for_pending_grace(pool):
+    plain = _store(pool)
     session = _queued(plain, JobType.FRONTEND_SESSION, {"session_id": "s1"})
     loop = _queued(plain, JobType.RESEARCH_LOOP, {"loop_id": "l1"})
-    assert plain.claim_next_jobs(limit=10) == [loop]
-    # A front that has the lane claims the row the other one left QUEUED.
-    assert session in _store(pool).claim_next_jobs(limit=10)
+    # D8 is bounded now: a missing lane does not strand the row QUEUED forever.
+    assert set(plain.claim_next_jobs(limit=10)) == {session, loop}

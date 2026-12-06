@@ -65,9 +65,7 @@ def _caps(request: Request, project_id: str) -> dict[str, Any]:
 
 def _caller_scope(caller: CallerIdentity) -> tuple[str, str]:
     if caller.is_anonymous or not caller.user_id:
-        raise_typed(
-            PlatformError.auth("project_required", "A plan run needs a project")
-        )
+        raise_typed(PlatformError.auth("project_required", "A plan run needs a project"))
     return caller.user_id, caller.project_id
 
 
@@ -77,9 +75,7 @@ def _refused(exc: Exception, verb: str) -> None:
 
         policy_typed(exc)
     if isinstance(exc, VenueError):
-        raise_typed(
-            PlatformError.companionvenue(exc.code, exc.message, **exc.detail), cause=exc
-        )
+        raise_typed(PlatformError.companionvenue(exc.code, exc.message, **exc.detail), cause=exc)
     if isinstance(exc, prr.PlanRunRecordError):
         raise_typed(PlatformError.jobs(exc.code, exc.message), cause=exc)
     logger.exception("plan run venue %s failed", verb)
@@ -182,9 +178,7 @@ async def cancel_plan_run_on_venue(
 # ── slice 8b: the server-hosted loop's plan-run host ───────────────────────
 
 
-def build_loop_plan_host(
-    pool: Any, *, service: Any = None, job_store: Any = None
-) -> Any:
+def build_loop_plan_host(pool: Any, *, service: Any = None, job_store: Any = None) -> Any:
     """The venue verbs and the proposal lane a server-hosted plan loop uses
     (``umrs_r4.knowledge.plan_iteration``), bound at boot over ``pool``.
 
@@ -195,17 +189,18 @@ def build_loop_plan_host(
     from umrs_r4.api.companion_venue import build_venue_service
     from umrs_r4.knowledge.plan_iteration import PlanRunHost
 
-    venue = service or build_venue_service(pool)
-
-    def _store() -> Any:
-        if job_store is not None:
-            return job_store
+    bound_store = job_store
+    if bound_store is None:
         from umrs.api.jobs import get_optional_job_store
 
-        store = get_optional_job_store()
-        if store is None:
-            raise RuntimeError("durable job store unavailable")
-        return store
+        bound_store = get_optional_job_store()
+    if bound_store is None:
+        raise RuntimeError("durable job store unavailable")
+    venue = service or build_venue_service(pool, job_store=bound_store)
+
+    def _store() -> Any:
+        """The boot-bound facade shared with the venue, not a late HTTP global."""
+        return bound_store
 
     def start(*, owner, project, run_id, definition, caps, **venue_args):
         from umrs.api.loop import project_budget_caps
@@ -224,9 +219,7 @@ def build_loop_plan_host(
         )
 
     def view(*, owner, project, run_id):
-        return plan_runs.status(
-            venue, _store(), owner=owner, project=project, run_id=run_id
-        )
+        return plan_runs.status(venue, _store(), owner=owner, project=project, run_id=run_id)
 
     def cancel(*, owner, project, run_id):
         return plan_runs.cancel(
@@ -243,11 +236,7 @@ def build_loop_plan_host(
 
 
 def _tighter_caps(project: dict[str, Any], loop: dict[str, Any]) -> dict[str, Any]:
-    walls = [
-        int(c["max_wall_clock_sec"])
-        for c in (project, loop)
-        if c.get("max_wall_clock_sec")
-    ]
+    walls = [int(c["max_wall_clock_sec"]) for c in (project, loop) if c.get("max_wall_clock_sec")]
     return {"max_wall_clock_sec": min(walls)} if walls else {}
 
 

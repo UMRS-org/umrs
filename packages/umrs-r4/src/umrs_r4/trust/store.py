@@ -31,7 +31,7 @@ from umrs.companion_trust.schema import (
     sqliteify as _sqliteify,
 )
 from umrs.shared.pg_calls import PgCalls
-from umrs.shared.scope_grammar import parse_lenient
+from umrs.shared.scope_grammar import ScopeError, parse_lenient
 
 _T = TypeVar("_T")
 
@@ -53,7 +53,7 @@ def _norm_scope(raw: str | None) -> str:
     boundary so old rows stay readable while new writes are canonical."""
     try:
         return str(parse_lenient(raw))
-    except Exception:
+    except ScopeError:
         return "system"
 
 
@@ -192,9 +192,7 @@ class TrustAllowlistStore:
         is mutually exclusive commit ordering, caught by check() anyway.
         """
         scope = _norm_scope(scope)
-        alive_guard = (
-            _session_id_of_scope(scope) if scope.startswith("session:") else None
-        )
+        alive_guard = _session_id_of_scope(scope) if scope.startswith("session:") else None
 
         def _upsert(cur) -> None:
             if alive_guard is not None:
@@ -235,9 +233,7 @@ class TrustAllowlistStore:
             created_by=created_by,
         )
 
-    def check(
-        self, user_id: str, tool_name: str, scope: str = "system"
-    ) -> TrustRow | None:
+    def check(self, user_id: str, tool_name: str, scope: str = "system") -> TrustRow | None:
         """Return the row when present AND unexpired; lazy-GC expired rows.
 
         Tombstone rule (schema v2): a session-scope row never answers once
@@ -246,9 +242,7 @@ class TrustAllowlistStore:
         read path still refuses it).
         """
         scope = _norm_scope(scope)
-        if scope.startswith("session:") and self._session_archived(
-            _session_id_of_scope(scope)
-        ):
+        if scope.startswith("session:") and self._session_archived(_session_id_of_scope(scope)):
             return None
         row = self._fetch(user_id, scope, tool_name)
         if row is None:
@@ -315,8 +309,7 @@ class TrustAllowlistStore:
             else:
                 cur.execute(
                     self._q(
-                        "DELETE FROM companion_trust_allowlist "
-                        "WHERE scope = %s AND user_id = %s"
+                        "DELETE FROM companion_trust_allowlist WHERE scope = %s AND user_id = %s"
                     ),
                     (scope, user_id),
                 )
@@ -398,29 +391,45 @@ class TrustAllowlistStore:
         scope = _norm_scope(f"session:{session_id}")
 
         def _archive(cur) -> list[dict]:
-            if self._sqlite:
-                cur.execute(
-                    self._q(
-                        "INSERT OR IGNORE INTO companion_session_archives "
-                        "(session_id, archived_by) VALUES (%s, %s)"
-                    ),
-                    (session_id, archived_by),
-                )
-            else:
-                cur.execute(
-                    self._q(
-                        "INSERT INTO companion_session_archives (session_id, archived_by) "
-                        "VALUES (%s, %s) ON CONFLICT (session_id) DO NOTHING"
-                    ),
-                    (session_id, archived_by),
-                )
-            return self._revoke_scope_on(
-                cur, scope, reason=reason, session_id=session_id
-            )
+            return self._archive_session_on(cur, session_id, archived_by, scope, reason)
 
         # Tombstone + revoke + audit either all land or none — an exception
         # between them rolls back the transaction _run opened.
         return self._run(_archive, write=True)
+
+    def archive_session_conn(
+        self,
+        conn: Any,
+        session_id: str,
+        *,
+        archived_by: str,
+        reason: str = REASON_SESSION_ARCHIVED,
+    ) -> list[dict]:
+        """Join another store's open transaction; never commit or roll it back."""
+        cur = conn.cursor()
+        try:
+            return self._archive_session_on(
+                cur,
+                session_id,
+                archived_by,
+                _norm_scope(f"session:{session_id}"),
+                reason,
+            )
+        finally:
+            cur.close()
+
+    def _archive_session_on(
+        self, cur, session_id: str, archived_by: str, scope: str, reason: str
+    ) -> list[dict]:
+        statement = (
+            "INSERT OR IGNORE INTO companion_session_archives "
+            "(session_id, archived_by) VALUES (%s, %s)"
+            if self._sqlite
+            else "INSERT INTO companion_session_archives (session_id, archived_by) "
+            "VALUES (%s, %s) ON CONFLICT (session_id) DO NOTHING"
+        )
+        cur.execute(self._q(statement), (session_id, archived_by))
+        return self._revoke_scope_on(cur, scope, reason=reason, session_id=session_id)
 
     def revoke_session_scope_conn(
         self,
@@ -434,12 +443,41 @@ class TrustAllowlistStore:
         transaction and the trust revoke must commit (or roll back) WITH
         the archive update. No commit here; the caller commits."""
         cur = conn.cursor()
-        return self._revoke_scope_on(
-            cur,
-            _norm_scope(f"session:{session_id}"),
-            reason=reason,
-            session_id=session_id,
-        )
+        try:
+            return self._revoke_scope_on(
+                cur,
+                _norm_scope(f"session:{session_id}"),
+                reason=reason,
+                session_id=session_id,
+            )
+        finally:
+            cur.close()
+
+    def reconcile_existing_archives_conn(self, conn: Any) -> list[dict]:
+        """Revoke stale grants beside every existing archive tombstone.
+
+        The caller owns commit/rollback. Only actual grants produce audit
+        rows, so replay and restart cannot duplicate revocation history.
+        """
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                self._q("SELECT session_id FROM companion_session_archives ORDER BY session_id")
+            )
+            session_ids = [str(row[0]) for row in cur.fetchall()]
+            revoked: list[dict] = []
+            for session_id in session_ids:
+                revoked.extend(
+                    self._revoke_scope_on(
+                        cur,
+                        _norm_scope(f"session:{session_id}"),
+                        reason=REASON_SESSION_ARCHIVED,
+                        session_id=session_id,
+                    )
+                )
+            return revoked
+        finally:
+            cur.close()
 
     # -- internals ---------------------------------------------------------- #
 
@@ -491,8 +529,7 @@ class TrustAllowlistStore:
             self._q(
                 "SELECT 1 FROM companion_session_archives WHERE session_id = %s"
                 if self._sqlite
-                else "SELECT 1 FROM companion_session_archives "
-                "WHERE session_id = %s FOR UPDATE"
+                else "SELECT 1 FROM companion_session_archives WHERE session_id = %s FOR UPDATE"
             ),
             (session_id,),
         )

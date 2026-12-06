@@ -157,9 +157,7 @@ class FrontendVenueService:
         self._start_lock = start_lock or local_start_lock
         # ADR-099: the limit rules (in memory = no rules when none is given)
         # and the env the site defaults read (None = the process env).
-        self.policy_store = (
-            policy_store if policy_store is not None else PolicyRuleStore()
-        )
+        self.policy_store = policy_store if policy_store is not None else PolicyRuleStore()
         self._policy_env = policy_env
         # ADR-099 D-8: the ask_user questions store on a pooled connection
         # (None = ChatTurnQuestionsStore; tests inject the sqlite one).
@@ -230,12 +228,8 @@ class FrontendVenueService:
             "job_id": job_id,
             "status": str(getattr(job.status, "value", job.status)),
             "venue": getattr(job, "venue", ""),
-            "attempt_status": (
-                str(getattr(last.status, "value", last.status)) if last else None
-            ),
-            "attempt_detail": (
-                (last.exit_reason or last.status_detail or None) if last else None
-            ),
+            "attempt_status": (str(getattr(last.status, "value", last.status)) if last else None),
+            "attempt_detail": ((last.exit_reason or last.status_detail or None) if last else None),
         }
 
     def _describe(self, row: VenueSessionRow) -> dict[str, Any]:
@@ -244,13 +238,9 @@ class FrontendVenueService:
         lease = self.broker.get_lease(row.lease_id) if row.lease_id else None
         out["lease"] = (
             {
-                "expires_at": lease.expires_at.isoformat()
-                if lease.expires_at
-                else None,
+                "expires_at": lease.expires_at.isoformat() if lease.expires_at else None,
                 "last_accessed_at": (
-                    lease.last_accessed_at.isoformat()
-                    if lease.last_accessed_at
-                    else None
+                    lease.last_accessed_at.isoformat() if lease.last_accessed_at else None
                 ),
                 "max_lifetime_at": (
                     lease.max_lifetime_at.isoformat() if lease.max_lifetime_at else None
@@ -386,9 +376,7 @@ class FrontendVenueService:
         except StartInFlight as exc:
             raise VenueError("already_running", str(exc), state="starting") from exc
         except StartLockTimeout as exc:
-            raise VenueError(
-                "unavailable", f"another session start is in progress: {exc}"
-            ) from exc
+            raise VenueError("unavailable", f"another session start is in progress: {exc}") from exc
         self._cancel_questions(owner, session_id)
         self._enqueue(job_id, session_id)
         audit_venue(
@@ -480,9 +468,7 @@ class FrontendVenueService:
             env=self._policy_env,
         )
 
-    def _resolve_policy(
-        self, owner: str, project: str, choice: WebChoice
-    ) -> dict[str, Any]:
+    def _resolve_policy(self, owner: str, project: str, choice: WebChoice) -> dict[str, Any]:
         """The resolved session policy (limits + the checked web choice)."""
         return resolve_session_policy(
             self._limits(owner, project),
@@ -529,9 +515,7 @@ class FrontendVenueService:
             legacy_default=self.config.web_policy_default,
         )
 
-    def policy_preview(
-        self, *, owner: str, session_id: str, project: str
-    ) -> dict[str, Any]:
+    def policy_preview(self, *, owner: str, session_id: str, project: str) -> dict[str, Any]:
         """What a start of this session may choose (ADR-099 preview route):
         the effective limits, whether a web choice is required, and the
         policy the session's current row carries (None when absent)."""
@@ -568,9 +552,7 @@ class FrontendVenueService:
     def _require_not_running(self, owner: str, session_id: str) -> None:
         existing = self.store.get(session_id)
         if existing is not None and existing.user_id != owner:
-            raise VenueError(
-                "not_found", "session snapshot not mirrored for this owner"
-            )
+            raise VenueError("not_found", "session snapshot not mirrored for this owner")
         if existing is not None and existing.is_active:
             raise VenueError(
                 "already_running",
@@ -591,9 +573,7 @@ class FrontendVenueService:
         try:
             job = self.job_store.get_job(row.job_id)
         except Exception:  # an unreadable binding binds nothing
-            logger.warning(
-                "session job lookup failed for %s", session_id, exc_info=True
-            )
+            logger.warning("session job lookup failed for %s", session_id, exc_info=True)
             return "", ""
         spec = getattr(job, "spec", None) or {}
         if not isinstance(spec, dict) or not spec.get("plan_run_id"):
@@ -607,16 +587,12 @@ class FrontendVenueService:
         if missing:
             raise VenueError(
                 "source_not_pushed",
-                "sources not pushed: "
-                + ", ".join(missing)
-                + " (run `r4 source push <name>`)",
+                "sources not pushed: " + ", ".join(missing) + " (run `r4 source push <name>`)",
                 missing=missing,
             )
         return names, ids, ids[names.index(default_name)]
 
-    def _enforce_data_class_gate(
-        self, owner: str, project: str, names: tuple[str, ...]
-    ) -> None:
+    def _enforce_data_class_gate(self, owner: str, project: str, names: tuple[str, ...]) -> None:
         """ADR-062 (D-51 gate, first seam): a SENSITIVE project's session
         must not reach public-kind inference sources — refuse by name at
         venue start (the project claim rides the start body; no claim →
@@ -641,9 +617,7 @@ class FrontendVenueService:
         if public:
             raise VenueError(
                 "source_class_refused",
-                "project "
-                + project
-                + " is data_class=sensitive (ADR-062): public-kind sources "
+                "project " + project + " is data_class=sensitive (ADR-062): public-kind sources "
                 "refused for its sessions — self-deployed models and the "
                 "site's institutional providers only "
                 "(offenders: " + ", ".join(public) + ")",
@@ -659,16 +633,12 @@ class FrontendVenueService:
             self.host_registry = inline_only_registry(self.site_name)
         return self.host_registry
 
-    def _place_host(
-        self, project: str, policy: dict[str, Any], pin: str
-    ) -> HostRecord:
+    def _place_host(self, project: str, policy: dict[str, Any], pin: str) -> HostRecord:
         """The host this session runs on: resources, then the policy's
         labels and the data-class isolation floor, then the least loaded;
         a pin is that host or a typed refusal (``host_unavailable``), never
         another; no eligible host is ``no_host``."""
-        sensitive = bool(project) and (
-            data_class_for_project(self.pool, project) == "sensitive"
-        )
+        sensitive = bool(project) and (data_class_for_project(self.pool, project) == "sensitive")
         request = PlacementRequest(
             role="session",
             pin=pin,
@@ -693,13 +663,9 @@ class FrontendVenueService:
     def _submit_job(self, owner: str, session_id: str, spec: dict[str, Any]) -> str:
         """Create the ``frontend_session`` job (quota first). Returns job_id."""
         if self.job_store is None:
-            raise VenueError(
-                "unavailable", "durable job store unavailable on this server"
-            )
+            raise VenueError("unavailable", "durable job store unavailable on this server")
         if not self.site_name:
-            raise VenueError(
-                "unavailable", "site name unresolved; refusing an any-site job"
-            )
+            raise VenueError("unavailable", "site name unresolved; refusing an any-site job")
         try:
             # JobStore.create_job answers the job_id (str); tolerate a Job too.
             created = self.job_store.create_job(
@@ -771,12 +737,10 @@ class FrontendVenueService:
         row = self.store.get(session_id)
         if row is None or row.user_id != owner:
             raise VenueError("not_found", "no venue runtime for this session")
+        self._require_session_in_site(row)
         if row.state in ENDED_STATES:
             return self._describe(row)
-        try:
-            self.provisioner.teardown(session_id)
-        except Exception as exc:  # noqa: BLE001 — teardown is best-effort + idempotent
-            logger.warning("venue teardown raised for %s: %s", session_id, exc)
+        self._require_teardown(session_id)
         stopped = self.store.mark_stopped(session_id, reason=f"stopped by {actor}")
         self._project_registry(owner, session_id, state="stopped")
         self._cancel_questions(owner, session_id)
@@ -791,6 +755,21 @@ class FrontendVenueService:
         self._cancel_job(row.job_id, actor)
         assert stopped is not None
         return self._describe(stopped)
+
+    def _require_teardown(self, session_id: str) -> None:
+        """Raise a sanitized retryable error before any stopped/cancel metadata."""
+        try:
+            self.provisioner.teardown(session_id)
+        except Exception as exc:  # normalize host/broker errors
+            logger.warning(
+                "venue teardown incomplete for %s (%s); row remains live",
+                session_id,
+                type(exc).__name__,
+            )
+            raise VenueError(
+                "unavailable",
+                "session cleanup is incomplete; retry the stop or admin drain",
+            ) from exc
 
     def pause(
         self, *, owner: str, session_id: str, actor: str = "user", actor_id: str = ""
@@ -827,6 +806,34 @@ class FrontendVenueService:
 
     # ── admin (C-1, remote-session plan RS-0) ─────────────────────────
 
+    def _job_in_site(self, job: Any) -> bool:
+        return str(getattr(job, "venue", "") or "") in ("", self.site_name)
+
+    def _session_in_site(self, row: VenueSessionRow) -> bool:
+        """Resolve a session's site through its one authoritative job link.
+
+        Unlinked and dangling rows are legacy shared work: every site drains
+        them rather than silently leaving their resources behind. Other job
+        read failures fail closed; a foreign linked row is never local work.
+        """
+        if not row.job_id:
+            return True
+        if self.job_store is None:
+            raise VenueError("unavailable", "session site could not be verified; retry")
+        from umrs.jobs.store import JobNotFoundError
+
+        try:
+            job = self.job_store.get_job(row.job_id)
+        except JobNotFoundError:
+            return True
+        except Exception as exc:
+            raise VenueError("unavailable", "session site could not be verified; retry") from exc
+        return self._job_in_site(job)
+
+    def _require_session_in_site(self, row: VenueSessionRow) -> None:
+        if not self._session_in_site(row):
+            raise VenueError("not_found", "no venue runtime for this session")
+
     def admin_list(
         self, *, user_id: str = "", state: str = "", project: str = "", limit: int = 100
     ) -> list[dict[str, Any]]:
@@ -834,9 +841,7 @@ class FrontendVenueService:
 
         A list view: no per-row job or lease lookups (``admin_status`` has
         those)."""
-        rows = self.store.list_for_admin(
-            user_id=user_id, state=state, project=project, limit=limit
-        )
+        rows = self.store.list_for_admin(user_id=user_id, state=state, project=project, limit=limit)
         return [_admin_row(row, row_project) for row, row_project in rows]
 
     def admin_status(self, session_id: str) -> dict[str, Any] | None:
@@ -849,9 +854,7 @@ class FrontendVenueService:
         out["project"] = self._job_project(row.job_id)
         return admin_view(out)
 
-    def admin_stop(
-        self, *, session_id: str, admin: str, note: str = ""
-    ) -> dict[str, Any]:
+    def admin_stop(self, *, session_id: str, admin: str, note: str = "") -> dict[str, Any]:
         """Stop any user's session (the owner stop path, actor = the admin)."""
         row = self.store.get(session_id)
         if row is None:
@@ -868,6 +871,125 @@ class FrontendVenueService:
         out["project"] = self._job_project(row.job_id)
         return admin_view(out)
 
+    def admin_drain(self, *, admin: str, note: str = "") -> dict[str, Any]:
+        """Actually tear down every frontend sandbox before R4 is disabled.
+
+        Linked and unlinked resources are covered.  Already-terminal jobs keep
+        their outcome; only their still-active attempts become LOST with the
+        dedicated ignore reason.  A fresh read, not completed loop iterations,
+        decides whether disabling is safe.
+        """
+        jobs = self._live_frontend_jobs()
+        rows = [row for row in self.store.list_for_drain() if self._session_in_site(row)]
+        for row in rows:
+            self.admin_stop(session_id=row.session_id, admin=admin, note=note)
+        actor = f"extension drain by admin {admin}"
+        for job in jobs:
+            self._drain_frontend_job(job, actor)
+        remaining = self._drain_remaining()
+        if any(remaining.values()):
+            raise VenueError(
+                "unavailable",
+                "extension_drain_incomplete; retry the R4 admin drain",
+            )
+        return {
+            "action": "extension_drain",
+            "safe_to_disable": True,
+            "drained_session_ids": sorted({row.session_id for row in rows}),
+            "drained_job_ids": sorted({job.job_id for job in jobs}),
+            "remaining": remaining,
+        }
+
+    def _live_frontend_jobs(self) -> list[Any]:
+        """Read live durable work; no readable answer is never an empty answer."""
+        if self.job_store is None:
+            raise VenueError(
+                "unavailable",
+                "extension drain could not verify durable jobs; retry the drain",
+            )
+        from umrs.jobs.models import JobType
+
+        try:
+            jobs = self.job_store.live_extension_jobs(JobType.FRONTEND_SESSION)
+            return [job for job in jobs if self._job_in_site(job)]
+        except Exception as exc:  # unreadable certification is retryable
+            logger.warning("extension drain job lookup failed (%s)", type(exc).__name__)
+            raise VenueError(
+                "unavailable",
+                "extension drain could not verify durable jobs; retry the drain",
+            ) from exc
+
+    def _drain_frontend_job(self, job: Any, actor: str) -> None:
+        session_id = str((getattr(job, "spec", None) or {}).get("session_id") or "")
+        if self._session_teardown_required(session_id):
+            self._require_teardown(session_id)
+        if not self._cancel_nonterminal_job(job, actor):
+            return
+        try:
+            self.job_store.settle_terminal_job_attempts_for_drain(  # type: ignore[union-attr]
+                job.job_id, reason=actor
+            )
+        except Exception as exc:  # typed, secret-free retry
+            raise VenueError(
+                "unavailable",
+                "extension drain could not settle durable attempts; retry the drain",
+            ) from exc
+
+    def _session_teardown_required(self, session_id: str) -> bool:
+        """Only a local session on a live host may drive this process's podman."""
+        if not session_id:
+            return False
+        row = self.store.get(session_id)
+        if row is None:
+            return True  # a job without its legacy row still owns named resources
+        return row.state != "host_lost" and self._session_in_site(row)
+
+    def _cancel_nonterminal_job(self, job: Any, actor: str) -> bool:
+        from umrs.jobs.models import TERMINAL_JOB_STATUSES
+
+        try:
+            current = self.job_store.get_job(job.job_id)  # type: ignore[union-attr]
+        except Exception as exc:  # typed, secret-free retry
+            raise VenueError(
+                "unavailable",
+                "extension drain could not re-read a job; retry the drain",
+            ) from exc
+        if not self._job_in_site(current):
+            return False
+        status = getattr(current.status, "value", current.status)
+        terminal = {item.value for item in TERMINAL_JOB_STATUSES}
+        if status in terminal:
+            return True
+        self._cancel_job(job.job_id, actor, required=True)
+        return True
+
+    def _drain_remaining(self) -> dict[str, Any]:
+        """A fresh database/broker read proving there is nothing left live."""
+        lease_session_ids = self._valid_lease_session_ids()
+        return {
+            "session_ids": [
+                row.session_id for row in self.store.list_for_drain() if self._session_in_site(row)
+            ],
+            "job_ids": [job.job_id for job in self._live_frontend_jobs()],
+            "lease_session_ids": lease_session_ids,
+        }
+
+    def _valid_lease_session_ids(self) -> list[str]:
+        live: list[str] = []
+        try:
+            for row in self.store.list_lease_sessions():
+                if not self._session_in_site(row):
+                    continue
+                lease = self.broker.get_lease(row.lease_id) if row.lease_id else None
+                if lease is not None and lease.is_valid:
+                    live.append(row.session_id)
+        except Exception as exc:  # unreadable proof is not safe
+            raise VenueError(
+                "unavailable",
+                "extension drain could not verify leases; retry the drain",
+            ) from exc
+        return live
+
     def _job_project(self, job_id: str) -> str:
         if not job_id or self.job_store is None:
             return ""
@@ -878,14 +1000,19 @@ class FrontendVenueService:
             return ""
         return str(getattr(job, "project_id", "") or "")
 
-    def _cancel_job(self, job_id: str, actor: str) -> None:
+    def _cancel_job(self, job_id: str, actor: str, *, required: bool = False) -> None:
         """Settle the durable record after a direct stop (terminal → no-op)."""
         if not job_id or self.job_store is None:
             return
         try:
             self.job_store.cancel_job(job_id, reason=f"stopped by {actor}")
-        except Exception as exc:  # noqa: BLE001 — InvalidTransition (already terminal) etc.
-            logger.info("session job %s not cancelled: %s", job_id, exc)
+        except Exception as exc:  # normalized when drain requires it
+            logger.info("session job %s not cancelled (%s)", job_id, type(exc).__name__)
+            if required:
+                raise VenueError(
+                    "unavailable",
+                    "extension drain could not cancel a job; retry the drain",
+                ) from exc
 
     # ── worker rail ───────────────────────────────────────────────────
 
@@ -905,9 +1032,7 @@ class FrontendVenueService:
         renewed = bool(self.broker.renew_lease(lease_id, extend, actor="worker"))
         row = self.store.update_runtime(
             session_id,
-            _runtime_report(
-                phase, turn_seq, partial, detail, tool_activity=tool_activity
-            ),
+            _runtime_report(phase, turn_seq, partial, detail, tool_activity=tool_activity),
         )
         lease = self.broker.get_lease(lease_id)
         stop_requested = row is None or row.state in ENDED_STATES
@@ -926,9 +1051,7 @@ class FrontendVenueService:
         """Worker announced it is exiting (error/lease refusal): record honestly."""
         row = self.store.get(session_id)
         if row is not None and row.is_active:
-            self.store.update_runtime(
-                session_id, {"phase": "exited", "detail": reason[:400]}
-            )
+            self.store.update_runtime(session_id, {"phase": "exited", "detail": reason[:400]})
 
 
 # ── module helpers (kept flat for the ADR-052 ratchet) ────────────────────
@@ -957,6 +1080,7 @@ def inline_only_registry(site_name: str) -> HostRegistry:
     )
     return registry
 
+
 # Worker-reported runtime fields an admin view leaves out: the live
 # assistant text and tool lines are the user's conversation, not control data.
 _ADMIN_HIDDEN_RUNTIME = ("partial", "tool_activity")
@@ -970,25 +1094,19 @@ _ADMIN_HIDDEN_DETAIL_PHASES = ("awaiting_user", "awaiting_approval")
 def admin_view(out: dict[str, Any]) -> dict[str, Any]:
     """An owner-shaped session dict made fit for an admin (host + no content)."""
     runtime = {
-        k: v
-        for k, v in (out.get("runtime") or {}).items()
-        if k not in _ADMIN_HIDDEN_RUNTIME
+        k: v for k, v in (out.get("runtime") or {}).items() if k not in _ADMIN_HIDDEN_RUNTIME
     }
     if runtime.get("phase") in _ADMIN_HIDDEN_DETAIL_PHASES and "detail" in runtime:
         runtime["detail"] = ""
     return {**out, "runtime": runtime, "host": SESSION_HOST}
 
 
-def _audit_owner_verb(
-    event: str, owner: str, session_id: str, actor: str, actor_id: str
-) -> None:
+def _audit_owner_verb(event: str, owner: str, session_id: str, actor: str, actor_id: str) -> None:
     """Audit a pause/resume with who did it: the owner, or an admin
     (``actor_id`` set and not the owner; RS-0 P-4, 2026-11-24)."""
     who = actor_id or owner
     cause = "owner" if who == owner else "admin"
-    audit_venue(
-        event, actor=who, session_id=session_id, owner=owner, cause=cause, by=actor
-    )
+    audit_venue(event, actor=who, session_id=session_id, owner=owner, cause=cause, by=actor)
 
 
 def _admin_row(row: VenueSessionRow, project: str) -> dict[str, Any]:
@@ -1007,13 +1125,9 @@ def _idempotency_key(session_id: str) -> str:
 def _validated_refs(source_refs: list[str]) -> list[str]:
     refs = [r.strip() for r in source_refs if r and r.strip()]
     if not refs:
-        raise VenueError(
-            "bad_request", "source_refs must name at least one pushed source"
-        )
+        raise VenueError("bad_request", "source_refs must name at least one pushed source")
     if len(refs) > MAX_SOURCE_REFS:
-        raise VenueError(
-            "bad_request", f"at most {MAX_SOURCE_REFS} sources per session"
-        )
+        raise VenueError("bad_request", f"at most {MAX_SOURCE_REFS} sources per session")
     return refs
 
 

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Iterable
 from typing import Any
 
@@ -19,6 +20,12 @@ from umrs.extensions.context import ExtensionContext, ExtensionError
 logger = logging.getLogger(__name__)
 
 RouteKey = tuple[str, str]
+
+_STARTUP_LOCK = threading.Lock()
+# id(pool) -> (strong pool reference, extensions whose callbacks all succeeded).
+# The strong reference prevents id() reuse from associating a later pool with
+# an earlier pool's successful startups.
+_STARTUP_SUCCESSES: dict[int, tuple[Any, set[str]]] = {}
 
 
 def _route_keys(routes: Iterable[Any], prefix: str = "") -> set[RouteKey]:
@@ -60,14 +67,41 @@ def mount_extension_routers(app: Any, ctx: ExtensionContext) -> list[str]:
     return mounted
 
 
-def run_extension_startups(ctx: ExtensionContext, db_pool: Any) -> None:
-    for extension, fn in ctx.startups:
-        try:
-            fn(db_pool)
-        except Exception:
-            logger.warning(
-                "extension %s startup %s failed",
-                extension,
-                getattr(fn, "__name__", fn),
-                exc_info=True,
-            )
+def reset_extension_startups() -> None:
+    """Tests: forget successful pool startups along with the loader context."""
+    with _STARTUP_LOCK:
+        _STARTUP_SUCCESSES.clear()
+
+
+def _run_startup(
+    extension: str, fn: Any, db_pool: Any, failures: dict[str, str]
+) -> None:
+    try:
+        fn(db_pool)
+    except Exception as exc:
+        failures[extension] = f"{type(exc).__name__}: {exc}"
+        logger.warning(
+            "extension %s startup %s failed",
+            extension,
+            getattr(fn, "__name__", fn),
+            exc_info=True,
+        )
+
+
+def run_extension_startups(ctx: ExtensionContext, db_pool: Any) -> dict[str, str]:
+    """Run each extension's callbacks once per pool after complete success.
+
+    Startup is process-serialized. An extension that fails is retried on the
+    next call; other extensions still run and each failure is returned by name.
+    """
+    failures: dict[str, str] = {}
+    attempted: set[str] = set()
+    with _STARTUP_LOCK:
+        successful = _STARTUP_SUCCESSES.setdefault(id(db_pool), (db_pool, set()))[1]
+        for extension, fn in ctx.startups:
+            if extension in successful:
+                continue
+            attempted.add(extension)
+            _run_startup(extension, fn, db_pool, failures)
+        successful.update(attempted.difference(failures))
+    return failures

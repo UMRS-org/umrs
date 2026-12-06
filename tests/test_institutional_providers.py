@@ -321,23 +321,7 @@ class TestConnectInfoAdvertisesAllowlist:
 
 
 class TestGateModuleTexts:
-    def test_venue_gate_module_has_no_import_after_a_definition(self):
-        """F4: the gate helper sat inside the import block (E402)."""
-        import ast
-        import inspect
-
-        import umrs_r4.venues.frontend_service as mod
-
-        body = ast.parse(inspect.getsource(mod)).body
-        first_def = next(
-            i for i, node in enumerate(body) if isinstance(node, (ast.FunctionDef, ast.ClassDef))
-        )
-        late = [
-            node.lineno
-            for node in body[first_def:]
-            if isinstance(node, (ast.Import, ast.ImportFrom))
-        ]
-        assert late == []
+    # The R4 venue gate's source-layout test lives with its implementation.
 
     def test_proxy_docstring_names_the_institutional_exemption(self):
         """F8: the request-flow summary (step 2) predated the amendment."""

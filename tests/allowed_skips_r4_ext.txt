@@ -1,18 +1,3 @@
-# Skip allowlist for the r4-ext suite (U4-e: core + umrs-r4 + r4-contracts;
-# the r4 client and r4-mcp absent). Same rules as tests/allowed_skips.txt:
-# <exact count> | <reason prefix>; only shrinks; never a DB- or S3-backed skip.
-
-# the r4 client is absent here
-2 | could not import 'r4.hpc_signing'
-1 | could not import 'r4.curve_session'
-
-# files of other checkouts (r4 parent deploy tree, benchmark data, fixtures;
-# the research-round template is vendored since U2 exit, 2026-11-24)
-# Sanitized in-tree site fixtures now replace the former external site.yaml skip.
-1 | benchmarks/retrieval not in this checkout
-1 | video_ai fixtures missing
-
-# opt-in or optional backends the hosted runner does not carry
-6 | opt-in: UMRS_STEP_PODMAN_TESTS=1 and rootless podman
-6 | kubernetes package not installed
-1 | live PG rehearsal needs DATABASE_URL
+# Exact-count, exact-reason JUnit skips for the hosted R4 extension suite.
+# Empty means every collected extension test must execute. Missing public
+# contracts/MCP, SDK, Postgres, S3 and moved-test skips are never accepted.

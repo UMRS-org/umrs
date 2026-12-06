@@ -17,7 +17,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from umrs.companion_trust.approval_inbox import ApprovalInboxStore
 from umrs.knowledge import tool_approvals
-from umrs_r4.trust.store import TrustAllowlistStore
 
 ACTION = {"kind": "workflow_trigger", "workflow_name": "wf-x", "params": {"a": 1}}
 
@@ -163,16 +162,6 @@ def _app(actor: str) -> TestClient:
     return TestClient(app)
 
 
-@pytest.fixture()
-def trust_store():
-    from umrs_r4.trust.access import set_trust_store
-
-    store = TrustAllowlistStore()
-    set_trust_store(store)
-    yield store
-    set_trust_store(None)
-
-
 class TestRoutes:
     def test_pending_is_owner_scoped(self):
         tool_approvals.request_approval("loop-a", 1, ACTION, approval_id="a-alice", user_id="alice")
@@ -211,10 +200,12 @@ class TestRoutes:
         again = client.post("/umrs/companion/approvals/a-1/decision", json={"decision": "once"})
         assert again.status_code == 409
 
-    def test_always_flips_loop_to_auto_and_mints_session_trust(self, trust_store):
+    def test_always_flips_loop_to_auto_without_an_extension(self, monkeypatch):
         from umrs.api import loop as loop_api
         from umrs.knowledge.loop import LoopPhase, LoopStatus, ResearchLoop
+        from umrs.knowledge.loop_store import LoopStore
 
+        monkeypatch.setattr(loop_api, "_loop_store", LoopStore.memory())
         loop_api.clear_loop_store()
         loop_api._loop_store.save(
             ResearchLoop(
@@ -234,7 +225,4 @@ class TestRoutes:
         )
         assert resp.status_code == 200
         assert loop_api._loop_store.get("loop-always").metadata["mode"] == "auto"
-        row = trust_store.check("alice", "wf-x", scope="session:loop-always")
-        assert row is not None
-        assert row.created_by == "alice"
         loop_api.clear_loop_store()

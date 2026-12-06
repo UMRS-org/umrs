@@ -1,18 +1,28 @@
-"""umrs-r4 test configuration: the core suite's hermetic baseline.
+"""Run extension tests with current hooks, hermetic state and real registration.
 
-Mirrors ``umrs/tests/conftest.py`` (H-3.6 hermetic HOME, the explicit mvp
-auth baseline); this directory is outside that conftest's reach.
+The hosted command supplies ``PYTHONPATH=tests:packages/umrs-r4/tests`` for
+shared test helpers; this file deliberately never mutates Python's import path.
 """
+
+from __future__ import annotations
 
 import atexit
 import os
 import shutil
-import sys
 import tempfile
-from pathlib import Path
+from collections.abc import Generator
 
-# One pytest session may also load umrs/tests/conftest.py (both directories
-# on one command line); its scratch HOME then stays, never a second one.
+import pytest
+from tools.worker_database import clone_database_for_xdist_worker
+from umrs.extensions import reset_extension_context
+
+from umrs_r4.knowledge import plan_iteration
+from umrs_r4.trust.access import set_trust_store
+
+# Match core's xdist isolation before any fixture opens a store connection.
+clone_database_for_xdist_worker()
+
+# Reuse core's HOME when both suites share one invocation; otherwise make one.
 _INHERITED = os.path.basename(os.environ.get("HOME", "")).startswith("umrs-tests-home-")
 TEST_HOME = os.environ["HOME"] if _INHERITED else tempfile.mkdtemp(prefix="umrs-r4-tests-home-")
 os.environ["HOME"] = TEST_HOME
@@ -29,13 +39,33 @@ os.environ["UMRS_TRANSPORT_KEY_DIR"] = os.path.join(TEST_HOME, "transport-keys")
 if not _INHERITED:
     atexit.register(shutil.rmtree, TEST_HOME, True)
 
-# The suites were written against the historic mvp baseline; strict cases opt
-# in per test with monkeypatch.setenv("UMRS_AUTH_MODE", "strict").
+os.environ.setdefault("UMRS_SAT_KG_QUIET", "1")
 os.environ.setdefault("UMRS_AUTH_MODE", "mvp")
+os.environ.setdefault("UMRS_ADMIN_CLI_DB", "off")
+os.environ.setdefault("UMRS_ACCOUNT_SWEEP_ENABLED", "false")
+os.environ.setdefault("UMRS_LEDGER_SWEEP_ENABLED", "false")
 
-# The core suite's fakes (test_companion_venue_routes, test_plan_run_venue)
-# serve the tests that moved here (ADR-117 U2 exit). Appended, never
-# prepended: a run collecting umrs/tests too imports the same modules.
-_CORE_TESTS = str(Path(__file__).resolve().parents[3] / "tests")
-if _CORE_TESTS not in sys.path:
-    sys.path.append(_CORE_TESTS)
+
+def pytest_configure(config) -> None:
+    config.addinivalue_line("markers", "integration: test requires the migrated CI database")
+
+
+@pytest.fixture(autouse=True)
+def _enabled_r4(monkeypatch) -> Generator:
+    """Use the installed entry point and reset every current stateful hook."""
+    monkeypatch.setenv("UMRS_EXTENSIONS", "r4")
+    reset_extension_context()
+    plan_iteration.configure(None)
+    set_trust_store(None)
+    yield
+    plan_iteration.configure(None)
+    set_trust_store(None)
+    reset_extension_context()
+
+
+@pytest.fixture(autouse=True)
+def _restore_environ_between_tests() -> Generator:
+    snapshot = dict(os.environ)
+    yield
+    os.environ.clear()
+    os.environ.update(snapshot)

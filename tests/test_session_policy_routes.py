@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
-from tests.test_rs0_admin_sessions import SECRET, _bearer
+from tests.rs0_auth_helpers import SECRET, _bearer
 from umrs.api import audit_events
 from umrs.api.admin_session_policy import router as policy_router
 from umrs.api.jobs import CallerIdentity, get_caller_identity
