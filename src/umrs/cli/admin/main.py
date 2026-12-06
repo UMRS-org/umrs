@@ -588,9 +588,9 @@ def _issue_onboarding_token(
             gateway_url=_resolve_public_gateway_url(args),
             profile=getattr(args, "profile", None) or None,
         )
-        from jose import jwt as jose_jwt
+        import jwt
 
-        token = jose_jwt.encode(payload, secret, algorithm="HS256")
+        token = jwt.encode(payload, secret, algorithm="HS256")
     except Exception as exc:  # noqa: BLE001 — admin CLI degrades best-effort, named in output
         print(f"  warning: could not issue onboarding JWT: {exc}", file=sys.stderr)
         return None
@@ -1504,11 +1504,10 @@ def _cmd_token_generate_jwt(args: argparse.Namespace, _store: UserStore) -> int:
     import time
 
     try:
-        from jose import jwt as jose_jwt
+        import jwt
     except ImportError:
         print(
-            "error: python-jose is required. "
-            "Install with: pip install python-jose[cryptography]",
+            "error: PyJWT is required. Install with: pip install 'PyJWT[crypto]>=2.15.0'",
             file=sys.stderr,
         )
         return 2
@@ -1544,7 +1543,7 @@ def _cmd_token_generate_jwt(args: argparse.Namespace, _store: UserStore) -> int:
         gateway_url=_resolve_public_gateway_url(args),
         profile=getattr(args, "profile", None),
     )
-    token = jose_jwt.encode(payload, secret, algorithm="HS256")
+    token = jwt.encode(payload, secret, algorithm="HS256")
 
     using_default_user = args.user == "admin"
     using_default_project = args.project == "default" and not projects

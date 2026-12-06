@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 # Lazy imports via __getattr__ keep umrs[client] free of server deps (psycopg2,
-# pyzmq, tabulate, diskcache) when only lightweight symbols like TaskCmd are needed.
+# pyzmq, tabulate) when only lightweight symbols like TaskCmd are needed.
 # TYPE_CHECKING imports preserve Pylance go-to-definition without eager loads.
 
 if TYPE_CHECKING:

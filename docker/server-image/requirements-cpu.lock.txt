@@ -107,7 +107,7 @@ confection==1.3.3 ; python_full_version >= '3.11.5'
     #   thinc
     #   weasel
 cryptography==50.0.0 ; python_full_version >= '3.11.5'
-    # via python-jose
+    # via pyjwt
 cymem==2.0.16 ; python_full_version >= '3.11.5'
     # via
     #   preshed
@@ -119,8 +119,6 @@ defusedxml==0.7.1 ; python_full_version >= '3.11.5'
     #   docling-slim
 dill==0.4.1 ; python_full_version >= '3.11.5'
     # via multiprocess
-diskcache==5.6.3 ; python_full_version >= '3.11.5'
-    # via umrs
 distro==1.9.0 ; python_full_version >= '3.11.5'
     # via openai
 doclang==0.9.0 ; python_full_version >= '3.11.5'
@@ -137,8 +135,6 @@ docling-parse==7.25.0 ; python_full_version >= '3.11.5'
     # via docling-slim
 docling-slim==2.150.0 ; python_full_version >= '3.11.5'
     # via docling
-ecdsa==0.19.2 ; python_full_version >= '3.11.5'
-    # via python-jose
 et-xmlfile==2.0.0 ; python_full_version >= '3.11.5'
     # via openpyxl
 faker==40.54.0 ; python_full_version >= '3.11.5'
@@ -263,15 +259,15 @@ langchain-text-splitters==1.1.2 ; python_full_version >= '3.11.5'
     # via langchain-classic
 langcodes==3.5.1 ; python_full_version >= '3.11.5'
     # via docling-slim
-langgraph==1.2.6 ; python_full_version >= '3.11.5'
+langgraph==1.2.25 ; python_full_version >= '3.11.5'
     # via langchain
-langgraph-checkpoint==4.1.1 ; python_full_version >= '3.11.5'
+langgraph-checkpoint==4.3.2 ; python_full_version >= '3.11.5'
     # via
     #   langgraph
     #   langgraph-prebuilt
-langgraph-prebuilt==1.1.0 ; python_full_version >= '3.11.5'
+langgraph-prebuilt==1.1.3 ; python_full_version >= '3.11.5'
     # via langgraph
-langgraph-sdk==0.4.4 ; python_full_version >= '3.11.5'
+langgraph-sdk==0.4.14 ; python_full_version >= '3.11.5'
     # via langgraph
 langsmith==0.9.0 ; python_full_version >= '3.11.5'
     # via
@@ -306,7 +302,7 @@ mpire==2.10.2 ; python_full_version >= '3.11.5'
     # via semchunk
 mpmath==1.3.0 ; python_full_version >= '3.11.5'
     # via sympy
-multidict==6.7.1 ; python_full_version >= '3.11.5'
+multidict==7.2.1 ; python_full_version >= '3.11.5'
     # via
     #   aiohttp
     #   yarl
@@ -472,10 +468,6 @@ psutil==7.2.2 ; python_full_version >= '3.11.5'
     #   kantoku
 psycopg2-binary==2.9.13 ; python_full_version >= '3.11.5'
     # via umrs
-pyasn1==0.6.5 ; python_full_version >= '3.11.5'
-    # via
-    #   python-jose
-    #   rsa
 pyclipper==1.4.0 ; python_full_version >= '3.11.5'
     # via rapidocr
 pycparser==3.0 ; (python_full_version >= '3.11.5' and implementation_name != 'PyPy' and platform_python_implementation != 'PyPy') or (python_full_version >= '3.11.5' and implementation_name == 'pypy' and platform_python_implementation == 'PyPy')
@@ -510,6 +502,8 @@ pygments==2.20.0 ; python_full_version >= '3.11.5'
     #   mpire
     #   rich
     #   textual
+pyjwt==2.15.1 ; python_full_version >= '3.11.5'
+    # via umrs
 pylatexenc==2.11 ; python_full_version >= '3.11.5'
     # via docling-slim
 pyparsing==3.3.2 ; python_full_version >= '3.11.5'
@@ -530,8 +524,6 @@ python-dotenv==1.2.2 ; python_full_version >= '3.11.5'
     #   docling-slim
     #   pydantic-settings
     #   uvicorn
-python-jose==3.5.0 ; python_full_version >= '3.11.5'
-    # via umrs
 python-json-logger==4.2.0 ; python_full_version >= '3.11.5'
     # via bentoml
 python-multipart==0.0.32 ; python_full_version >= '3.11.5'
@@ -604,8 +596,6 @@ rpds-py==2026.5.1 ; python_full_version >= '3.11.5'
     # via
     #   jsonschema
     #   referencing
-rsa==4.9.1 ; python_full_version >= '3.11.5'
-    # via python-jose
 rtree==1.4.1 ; python_full_version >= '3.11.5'
     # via docling-slim
 s3transfer==0.19.2 ; python_full_version >= '3.11.5'
@@ -638,7 +628,7 @@ sentence-transformers==6.0.1 ; python_full_version >= '3.11.5'
     # via umrs
 sentencepiece==0.2.3 ; python_full_version >= '3.11.5'
     # via gliner
-setuptools==82.0.1 ; python_full_version >= '3.11.5'
+setuptools==84.2.1 ; python_full_version >= '3.11.5'
     # via
     #   spacy
     #   thinc
@@ -651,7 +641,6 @@ simple-di==0.1.5 ; python_full_version >= '3.11.5'
     # via bentoml
 six==1.17.0 ; python_full_version >= '3.11.5'
     # via
-    #   ecdsa
     #   python-dateutil
     #   rapidocr
 smart-open==8.0.1 ; python_full_version >= '3.11.5'
@@ -707,7 +696,7 @@ tokenizers==0.23.2 ; python_full_version >= '3.11.5'
     #   transformers
 tomli-w==1.2.0 ; python_full_version >= '3.11.5'
     # via bentoml
-tornado==6.5.9 ; python_full_version >= '3.11.5'
+tornado==6.6.2 ; python_full_version >= '3.11.5'
     # via kantoku
 tqdm==4.68.3 ; python_full_version >= '3.11.5'
     # via

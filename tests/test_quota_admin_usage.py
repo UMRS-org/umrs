@@ -17,10 +17,10 @@ import time
 import urllib.request
 from pathlib import Path
 
+import jwt as jose_jwt
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from jose import jwt as jose_jwt
 from umrs.api import audit_events
 from umrs.api.admin_usage import router as usage_router
 from umrs.api.quota_status import router as quota_router

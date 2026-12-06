@@ -59,30 +59,14 @@ jobs:
           grep -c '==' "$RUNNER_TEMP/umrs-lock.txt"
       # A finding fails the job. Accepted advisories go below, each with its
       # reason; first triage 2026-11-24 (OSV, the lock at umrs a4ca841a).
-      #   No fix released (accepted, exposure reviewed):
-      #     GHSA-3qf3-8w2g-rqmx python-jose: algorithm confusion via DER public
-      #       keys. umrs pins the algorithm per path (RS256 only for a JWKS kid,
-      #       HS256 with the shared secret otherwise, shared/auth.py), and no
-      #       JWKS issuer is connected. Follow-up: move to PyJWT.
-      #     GHSA-wj6h-64fc-37mp ecdsa: Minerva timing on P-256 signing; umrs
-      #       never signs with ecdsa (python-jose's transitive dependency).
-      #     GHSA-w8v5-vhqr-4h9v diskcache: unsafe pickle; the cache directory
-      #       is the process's own, never user-supplied.
-      #   Fixed upstream, pending the next lock refresh (deps lane):
-      #     GHSA-3fx2-cqw9-xr3c langgraph 1.2.14 / langgraph-sdk 0.4.6
-      #     GHSA-54p9-h82j-f925 multidict 6.9.1
+      # The python-jose/ecdsa/DiskCache and langgraph/multidict/setuptools/tornado
+      # exceptions were removed with the 2026-12-06 dependency remediation.
+      # Remaining separately capped OpenTelemetry family:
       #     GHSA-mf5v-w3w3-f6cg, GHSA-xcq7-p3pf-p88h opentelemetry-api 1.45.2
-      #     GHSA-h35f-9h28-mq5c, GHSA-xmj3-9gf7-h52w setuptools 84.1.0
-      #     GHSA-5cjw-f85j-cv6r, GHSA-pcg2-g6cj-q92c, GHSA-pw9p-v7r6-gx4p,
-      #       GHSA-r4j5-9xpp-3985 tornado 6.6.1
       - name: Audit
         run: |
           accepted=(
-            GHSA-3qf3-8w2g-rqmx GHSA-wj6h-64fc-37mp GHSA-w8v5-vhqr-4h9v
-            GHSA-3fx2-cqw9-xr3c GHSA-54p9-h82j-f925
             GHSA-mf5v-w3w3-f6cg GHSA-xcq7-p3pf-p88h
-            GHSA-h35f-9h28-mq5c GHSA-xmj3-9gf7-h52w
-            GHSA-5cjw-f85j-cv6r GHSA-pcg2-g6cj-q92c GHSA-pw9p-v7r6-gx4p GHSA-r4j5-9xpp-3985
           )
           ignore=()
           for id in "${accepted[@]}"; do ignore+=(--ignore-vuln "$id"); done

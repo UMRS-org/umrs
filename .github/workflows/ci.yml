@@ -226,6 +226,8 @@ jobs:
       - name: Install the production-locked core and test dependencies
         run: |
           python -m pip install --upgrade pip
+          # Install the exact image dependency set, including main's JWT and
+          # ephemeral-cache remediation, then verify the resolved environment.
           pip install --no-deps --index-url https://download.pytorch.org/whl/cpu \
             -r docker/server-image/torch-cpu.lock.txt
           pip install --no-deps -r docker/server-image/requirements-cpu.lock.txt

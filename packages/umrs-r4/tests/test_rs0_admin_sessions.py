@@ -10,10 +10,10 @@ from __future__ import annotations
 import time
 from types import SimpleNamespace
 
+import jwt as jose_jwt
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from jose import jwt as jose_jwt
 from test_companion_venue_routes import (
     READY_ENV,
     FakeJobStore,

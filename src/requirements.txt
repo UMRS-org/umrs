@@ -21,7 +21,7 @@ configparser
 pandas
 tabulate
 spacy
-diskcache
+PyJWT[crypto]>=2.15.0
 jsonschema
 fastapi
 # fastapi >= 0.16x has built-in telemetry that calls

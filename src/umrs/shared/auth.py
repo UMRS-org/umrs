@@ -995,32 +995,53 @@ def _find_jwks_key(jwks_data: dict, kid: str) -> dict | None:
     return None
 
 
-def _get_jwks_signing_key(token: str, jwks_url: str) -> dict:
-    """Return the JWKS key dict that signed *token*.
+def _load_jwks_document(jwks_url: str) -> dict:
+    """Load a JWKS object, preserving the caller's ``JWTError`` contract."""
+    try:
+        document = _fetch_jwks(jwks_url)
+    except (OSError, ValueError) as exc:
+        raise JWTError("Could not load JWKS signing keys") from exc
+    if not isinstance(document, dict):
+        raise JWTError("JWKS endpoint did not return an object")
+    return document
 
-    Caches the JWKS document; re-fetches once when *kid* is missing.
+
+def _rs256_key(key_data: dict) -> Any:
+    """Convert a JWK selected by ``kid`` to an explicit RS256 key object."""
+    import jwt
+
+    try:
+        return jwt.PyJWK(key_data, algorithm="RS256").key
+    except (jwt.PyJWTError, TypeError, ValueError) as exc:
+        raise JWTError("Invalid RS256 JWKS key") from exc
+
+
+def _get_jwks_signing_key(token: str, jwks_url: str) -> Any:
+    """Return the RS256 key object that signed *token*.
+
+    Cache the JWKS document; re-fetch once when *kid* is missing.
     """
     global _jwks_cache
 
-    from jose import jwt as jose_jwt
+    import jwt
 
-    header = jose_jwt.get_unverified_header(token)
+    header = jwt.get_unverified_header(token)
     kid = header.get("kid")
     if not kid:
         raise JWTError("Token header missing 'kid' — cannot match JWKS key")
 
     if _jwks_cache is None:
-        _jwks_cache = _fetch_jwks(jwks_url)
+        _jwks_cache = _load_jwks_document(jwks_url)
 
     key_data = _find_jwks_key(_jwks_cache, kid)
     if key_data is not None:
-        return key_data
+        return _rs256_key(key_data)
 
     # kid not found — refresh cache and retry once.
-    _jwks_cache = _fetch_jwks(jwks_url)
+    _jwks_cache = _load_jwks_document(jwks_url)
     key_data = _find_jwks_key(_jwks_cache, kid)
     if key_data is not None:
-        return key_data
+        return _rs256_key(key_data)
 
     raise JWTError(f"No JWKS key found for kid={kid}")
 
@@ -1038,13 +1059,13 @@ def _resolve_key_and_algorithms(
     """
     jwks_url = _resolve_jwks_url()
     if jwks_url:
-        from jose import jwt as jose_jwt
+        import jwt
 
         try:
-            header = jose_jwt.get_unverified_header(token)
+            header = jwt.get_unverified_header(token)
             if header.get("kid"):
                 return _get_jwks_signing_key(token, jwks_url), ["RS256"]
-        except Exception:
+        except jwt.PyJWTError:
             pass
         # No kid → fall through to HS256
     return secret, ["HS256"]
@@ -1070,12 +1091,11 @@ def validate_jwt(token: str, secret: str) -> dict[str, Any]:
         JWTError: On invalid signature, expiry, or malformed token.
     """
     try:
-        from jose import JWTError as JoseJWTError
-        from jose import jwt as jose_jwt
+        import jwt
     except ImportError:
         raise JWTError(
-            "python-jose is required for JWT validation. "
-            "Install with: pip install python-jose[cryptography]"
+            "PyJWT is required for JWT validation. "
+            "Install with: pip install 'PyJWT[crypto]>=2.15.0'"
         )
 
     key, algorithms = _resolve_key_and_algorithms(token, secret)
@@ -1085,8 +1105,7 @@ def validate_jwt(token: str, secret: str) -> dict[str, Any]:
         issuer = os.environ.get("JWT_ISSUER") or None
         audience = os.environ.get("JWT_AUDIENCE") or None
         decode_options = {
-            "require_exp": True,
-            "require_sub": True,
+            "require": ["exp", "sub"],
             "verify_iss": bool(issuer),
             "verify_aud": bool(audience),
         }
@@ -1098,21 +1117,20 @@ def validate_jwt(token: str, secret: str) -> dict[str, Any]:
     else:
         # HS256 API-key tokens: skip issuer/audience (OIDC-specific)
         decode_options = {
-            "require_exp": True,
-            "require_sub": True,
+            "require": ["exp", "sub"],
             "verify_iss": False,
             "verify_aud": False,
         }
         decode_kwargs = {"options": decode_options}
 
     try:
-        claims = jose_jwt.decode(
+        claims = jwt.decode(
             token,
             key,
             algorithms=algorithms,
             **decode_kwargs,
         )
-    except JoseJWTError as exc:
+    except jwt.PyJWTError as exc:
         raise JWTError(f"JWT validation failed: {exc}") from exc
 
     return claims
