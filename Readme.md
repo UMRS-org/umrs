@@ -1,25 +1,101 @@
-# UMRS — the infrastructure backbone
+# UMRS — scientific AI and workflow infrastructure
 
-UMRS (Unified Multimodal Retrieval System) is the server half of the
-R4 + UMRS platform. One UMRS server runs on the front-end of an institution's
-cluster and is the single trusted backbone through which the R4 client
-reaches accounts, compute, models and storage without touching any of them
-directly. Design: [R4-UMRS-DESIGN.md](https://github.com/R-CCS-HPBD/r4/blob/main/docs/R4-UMRS-DESIGN.md)
-(§"UMRS: the infrastructure backbone"). Where the code still differs from
-the design, the row is in
-[R4-UMRS-GAP-ANALYSIS-2026-09-22.md](https://github.com/R-CCS-HPBD/r4/blob/main/docs/R4-UMRS-GAP-ANALYSIS-2026-09-22.md).
+UMRS (Unified Multimodal Retrieval System) is a multi-user server for
+scientific AI, data-processing, and research workflows. It brings model
+serving, multimodal retrieval, durable execution, knowledge services, and
+project-scoped storage behind a common control plane.
 
-> UMRS has one branch: `main` of
-> [UMRS-org/umrs](https://github.com/UMRS-org/umrs) (since 2026-11-21; the
-> former `ai4s-platform` branch is archived as the tag
-> `archive/ai4s-platform-final`). The R4 platform repository (`r4`, formerly
-> `ai4s-platform`) consumes it as a git submodule pinned to a `main` commit.
-> How the two repositories relate, and the contracts between them:
-> [doc/AI4S_PLATFORM_BOUNDARY.md](doc/AI4S_PLATFORM_BOUNDARY.md).
->
-> Links to R4 documents on this page point at the public R4 repository,
-> [R-CCS-HPBD/r4](https://github.com/R-CCS-HPBD/r4), a reviewed export of the
-> development repository.
+UMRS can run on an HPC front-end, a Kubernetes cluster, or a local container
+host. Applications interact with it through HTTP APIs or authenticated ZeroMQ
+channels; the `umrs` CLI provides direct user, operator, and diagnostic
+operations.
+
+## What UMRS provides
+
+| Area | Capabilities |
+|---|---|
+| **Identity, projects, and policy** | User records, roles, durable projects, access controls, per-user quotas, and optional mapping to Slurm accounts or SSH identities |
+| **Durable workflows and jobs** | Declarative workflows, persistent Job/Attempt state, scheduling, retry and recovery, cancellation, and execution manifests |
+| **Compute orchestration** | Slurm with Podman Compose (preferred), Slurm with Singularity (legacy), Kubernetes Jobs, and Docker/Podman Compose |
+| **Model lifecycle and inference** | Scoped model registry, versions and certification, explicit model staging/downloads, and deployment of LLM, embedding, and vision services on CPU/GPU resources |
+| **Multimodal retrieval and RAG** | Text and scientific-image embeddings, vector and hybrid search, reranking, and ingest → understand → embed → verify pipelines backed by PostgreSQL + pgvector |
+| **Knowledge, catalog, and provenance** | Knowledge graphs, ontology and verification workflows, data catalogs, experiment/artifact registries, and A2L lineage |
+| **Data and storage** | Project- and user-scoped files and buckets through an S3-compatible abstraction (SeaweedFS or MinIO), with PostgreSQL for durable state |
+| **Remote sessions and isolation** | Rootless-Podman session venues, containerized workloads, credential-injecting inference proxies, and egress controls |
+| **Extensions** | Pipeline SDK, user workflows and plugins, skill registry, and Model Context Protocol (MCP) server registry/proxy |
+| **Service interfaces** | FastAPI HTTP APIs, ZeroMQ control/data transport with CURVE/ZAP authentication options, operator CLIs, and TUIs |
+
+UMRS owns the lifecycle of the jobs, services, and model endpoints it launches.
+Its scheduler and reconciler track execution and expose status and artifacts to
+clients, rather than requiring each client to manage cluster-specific state.
+
+## Architecture at a glance
+
+```text
+Applications, automation, notebooks, and operator tools
+                         |
+                 HTTP APIs / ZeroMQ
+                         v
+              +----------------------+
+              |   UMRS control plane |
+              | identity and policy  |
+              | durable jobs and APIs|
+              | models and registries|
+              +----------------------+
+                  |          |
+        +---------+          +------------------+
+        v                                      v
+Compute and service orchestration       Data and knowledge services
+Slurm / Kubernetes / Compose            PostgreSQL + pgvector
+Podman / Singularity                    S3-compatible object storage
+LLM and vision model endpoints          retrieval, catalog, lineage
+```
+
+A typical deployment places UMRS where it can reach both institutional compute
+and shared storage, such as a cluster front-end. A local Docker deployment uses
+the same server and API surfaces for development and lightweight experiments.
+
+## Using UMRS as a backend for R4
+
+[R4](https://github.com/R-CCS-HPBD/r4) is one possible client for UMRS. R4
+provides the researcher-facing console, CLI, agent environment, and research
+interactions; UMRS supplies the server-side infrastructure those interactions
+need.
+
+```text
+R4 console / CLI / agent
+           |
+    HTTP edge / ZeroMQ
+           |
+           v
+          UMRS
+           |
+   compute, models, workflows,
+   knowledge, and project data
+```
+
+In this arrangement:
+
+- **R4** handles presentation, local interaction, agent/session UX, and
+  workflow authoring.
+- **UMRS** handles authentication and authorization on its resources, durable
+  execution, scheduling, model deployment, retrieval, storage, and provenance.
+- **Other clients are equally possible.** They can use UMRS's HTTP APIs,
+  ZeroMQ protocol, or `umrs` CLI without adopting R4.
+
+R4-specific APIs are packaged in `packages/umrs-r4`, an extension in the
+`umrs.extensions` entry-point group; the UMRS core never imports that package.
+The R4 integration is therefore a use of UMRS, not the definition of UMRS.
+
+Integration contracts are documented in
+[doc/AI4S_PLATFORM_BOUNDARY.md](doc/AI4S_PLATFORM_BOUNDARY.md). The public R4
+repository holds the joint [platform design](https://github.com/R-CCS-HPBD/r4/blob/main/docs/R4-UMRS-DESIGN.md)
+and [integration gap analysis](https://github.com/R-CCS-HPBD/r4/blob/main/docs/R4-UMRS-GAP-ANALYSIS-2026-09-22.md);
+these track the combined deployment rather than limiting other uses of UMRS.
+
+> **Branch model:** UMRS development lands on `main`. The former
+> `ai4s-platform` branch has been archived as `archive/ai4s-platform-final`.
+> The R4 repository consumes UMRS as a submodule pinned to a `main` commit.
 
 ## Repository layout
 
@@ -64,11 +140,10 @@ tests/                           5,1xx tests (2026-09-21)
 Package manager: [uv](https://docs.astral.sh/uv/) (`pip` takes the same
 arguments). This repository holds three distributions: `protocol/`
 (`umrs-protocol`, the stdlib-only wire contract), `src/` (`umrs`, with the
-extras `client`, `client-full`, `server`, …) and `packages/umrs-r4` (the R4
-extension). Inside the R4 repository this checkout is also a uv workspace
-member of the parent.
+extras `client`, `client-full`, `server`, …) and the optional R4 extension in
+`packages/umrs-r4`.
 
-### Client only
+### Direct command-line client
 
 ```bash
 uv venv .venv && source .venv/bin/activate
@@ -87,9 +162,8 @@ the lighter set for gateway-only use. CI runs this exact command in a clean
 environment (the `source-install` job).
 
 Site setup scripts under `deploy/<site>/setup_client.sh` create the venv and
-the connection profile. Normal users do not use `umrs` directly — they use
-`r4`; `umrs` is the operator/diagnostic CLI and `umrs-server admin` the
-trusted-host administration CLI.
+the connection profile. `umrs` is the direct user and operator/diagnostic CLI;
+`umrs-server admin` is the trusted-host administration CLI.
 
 ### Local standalone stack
 
