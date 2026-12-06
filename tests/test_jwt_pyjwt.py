@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 from umrs.shared import auth
 
-SECRET = "0123456789abcdef0123456789abcdef"
+SECRET = "test-umrs-hmac-key-not-for-production"
 
 
 def _configure(monkeypatch, jwks):
