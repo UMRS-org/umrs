@@ -7,7 +7,7 @@ import os
 import socket
 import sys
 
-import diskcache
+from umrs.core.ephemeral_store import EphemeralStore
 
 # Add the parent directory of this script (src) to sys.path
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
@@ -270,8 +270,6 @@ def perform_initial_config(configure_file, status_store, skip_create_users=False
 
 #########################        Main server loop        #########################
 ##################################################################################
-
-
 
 
 def _reply_command_error(control_mq, payload, cmd, exc):
@@ -780,14 +778,10 @@ def main():
     print(f"Starting UMRS server with configuration file: {configure_file}")
     _log_site_config_path()
     _apply_inference_batch_size(args.batch_size)
-    status_store = diskcache.Cache(
-        f"{get_default_tmp_subdir()}/status_store", size_limit=500 * 1024 * 1024
-    )
+    status_store = EphemeralStore(size_limit=500 * 1024 * 1024)
 
     print("Initialized status store")
-    thread_dict = diskcache.Cache(
-        f"{get_default_tmp_subdir()}/thread_dict", size_limit=500 * 1024 * 1024
-    )
+    thread_dict = EphemeralStore(size_limit=500 * 1024 * 1024)
 
     print("Initialized thread dictionary")
 

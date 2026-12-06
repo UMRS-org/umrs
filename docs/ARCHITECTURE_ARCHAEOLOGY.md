@@ -215,12 +215,12 @@ api/endpoints.py
 | `mcp_tools` | mcp/ | MCP tool registrations | v1 |
 | `egress_audit_*` | migrations/ | EgressGuard audit logs | v1 |
 
-### SQLite (Local)
+### Local process state
 
 | Store | Module | Purpose |
 |-------|--------|---------|
-| `diskcache.Cache` | core/UMRSThreads | Thread status sharing |
-| `tasks.db` | core/UMRSTask | Task crash recovery |
+| `EphemeralStore` | core/UMRSThreads | JSON-only, in-memory thread status (DiskCache removed 2026-12-06) |
+| `tasks.db` | core/UMRSTask | Task crash recovery (SQLite) |
 
 ### MinIO (S3)
 
@@ -847,7 +847,7 @@ Add a CI check that scans for mutable global state that lacks synchronization:
 
 ```python
 # Check that EndpointRegistry uses locks
-# Check that diskcache.Cache is used for cross-thread state
+# Check that EphemeralStore uses locks and JSON copies for cross-thread state
 # Check that no module-level mutable dicts are accessed without locks
 ```
 

@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from diskcache import Cache
+from umrs.core.ephemeral_store import EphemeralStore
 from umrs.core.TaskCmdStatus import TaskStatus
 from umrs.core.UMRSThreads import ThreadStatus, UMRSThreads
 from umrs.server import processing
@@ -105,10 +105,20 @@ class _DataQueue:
 
 def _bucket_entry(user, data_base):
     return ServerBucketEntry(
-        bucket_alias=user, s3_username=user, sql_username=user, data_base=data_base,
-        db_name=f"db_{user}", table_name=f"tbl_{user}", model=_Model(),
-        store_embeddings_flag=True, modality_name="image", task="embedding",
-        s3_connection=_S3(), metadata={}, xp_name="xp", num_objects=0,
+        bucket_alias=user,
+        s3_username=user,
+        sql_username=user,
+        data_base=data_base,
+        db_name=f"db_{user}",
+        table_name=f"tbl_{user}",
+        model=_Model(),
+        store_embeddings_flag=True,
+        modality_name="image",
+        task="embedding",
+        s3_connection=_S3(),
+        metadata={},
+        xp_name="xp",
+        num_objects=0,
         return_type="embedding",
     )
 
@@ -125,17 +135,23 @@ def stack(tmp_path, monkeypatch):
     cfg.store("a", _bucket_entry("alice", _DataBase(indexed)))
     cfg.store("b", _bucket_entry("bob", _DataBase([])))
 
-    threads = UMRSThreads(Cache(str(tmp_path / "status")), Cache(str(tmp_path / "threads")))
+    threads = UMRSThreads(
+        EphemeralStore(size_limit=10 * 1024 * 1024),
+        EphemeralStore(size_limit=10 * 1024 * 1024),
+    )
     tasks = _Tasks()
     backend = _Backend()
     queues: dict[str, dict] = {}
     ctx = SimpleNamespace(
         task_manager=SimpleNamespace(tasks_status=tasks, active_threads=threads),
         control_mq=SimpleNamespace(client_dictionary=queues),
-        buckets_cfg=cfg, device="cpu", embedding_backend=backend,
+        buckets_cfg=cfg,
+        device="cpu",
+        embedding_backend=backend,
     )
-    stack = SimpleNamespace(ctx=ctx, threads=threads, tasks=tasks, backend=backend,
-                            queues=queues, cfg=cfg)
+    stack = SimpleNamespace(
+        ctx=ctx, threads=threads, tasks=tasks, backend=backend, queues=queues, cfg=cfg
+    )
     yield stack
     threads.close()
 
@@ -157,7 +173,8 @@ def _works(stack, bucket):
     return [
         (info["status"], work)
         for info in infos
-        for work in info["work"] if work["bucket"] == bucket
+        for work in info["work"]
+        if work["bucket"] == bucket
     ]
 
 
@@ -207,7 +224,7 @@ def test_other_tenants_are_not_filtered_by_alices_index(stack):
     assert [(i["path_to_bucket"], i["s3_keys"]) for i in stack.backend.items] == [
         ("b", ["k0", "k1", "k2"])
     ]
-    (_, bob_work), = _works(stack, "b")
+    ((_, bob_work),) = _works(stack, "b")
     assert bob_work["nb_objects"] == 3
     assert "nb_skipped_indexed" not in bob_work
 
@@ -228,7 +245,7 @@ def test_knob_off_indexes_everything(stack, monkeypatch):
     _run(stack, {"alice": objects})
 
     assert [item["s3_keys"] for item in stack.backend.items] == [[f"k{i}" for i in range(5)]]
-    (_, work), = _works(stack, "a")
+    ((_, work),) = _works(stack, "a")
     assert work["nb_objects"] == 5
     assert "nb_skipped_indexed" not in work
 
@@ -253,7 +270,7 @@ def test_a_failing_prefilter_indexes_everything(stack, monkeypatch):
 
 def test_a_failing_skip_report_still_launches_the_rest_of_the_batch(stack, monkeypatch):
     """The STATUS bookkeeping for a fully skipped bucket ran outside the
-    fail-open guard: one diskcache error there killed the collector thread,
+    fail-open guard: one status-store error there killed the collector thread,
     so bob's new objects were never indexed and both tasks stayed LAUNCHED."""
 
     def _boom(*_args, **_kwargs):
@@ -261,8 +278,10 @@ def test_a_failing_skip_report_still_launches_the_rest_of_the_batch(stack, monke
 
     monkeypatch.setattr(stack.threads, "record_skipped_work", _boom)
 
-    _run(stack, {"alice": [f"s3://a/k{i}" for i in range(3)],
-                 "bob": [f"s3://b/k{i}" for i in range(2)]})
+    _run(
+        stack,
+        {"alice": [f"s3://a/k{i}" for i in range(3)], "bob": [f"s3://b/k{i}" for i in range(2)]},
+    )
 
     assert [(i["path_to_bucket"], i["s3_keys"]) for i in stack.backend.items] == [
         ("b", ["k0", "k1"])
@@ -275,8 +294,13 @@ def test_a_failing_skip_report_still_launches_the_rest_of_the_batch(stack, monke
 
 
 def _parse_server_log_module():
-    path = (Path(__file__).resolve().parents[1] / "src" / "scripts" / "benchmarks"
-            / "parse_server_log.py")
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "scripts"
+        / "benchmarks"
+        / "parse_server_log.py"
+    )
     spec = importlib.util.spec_from_file_location("bench_parse_server_log", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -314,17 +338,20 @@ def _parsed_handler_log(stack, caplog, *batches):
 
 
 def _task_counts(tasks):
-    return {tid: (t.user, t.n_skipped, t.summary_row()[4])
-            for tid, t in tasks.items()}
+    return {tid: (t.user, t.n_skipped, t.summary_row()[4]) for tid, t in tasks.items()}
 
 
 def test_parse_server_log_keeps_every_client_of_a_batch(stack, caplog):
     """The Tasks/S3-ready patterns matched only the last (client, n) tuple:
     a two-client batch lost alice's row (review U1)."""
-    tasks = _parsed_handler_log(stack, caplog, {
-        "alice": [f"s3://a/k{i}" for i in range(5)],  # k0..k2 indexed
-        "bob": [f"s3://b/k{i}" for i in range(2)],
-    })
+    tasks = _parsed_handler_log(
+        stack,
+        caplog,
+        {
+            "alice": [f"s3://a/k{i}" for i in range(5)],  # k0..k2 indexed
+            "bob": [f"s3://b/k{i}" for i in range(2)],
+        },
+    )
 
     assert _task_counts(tasks) == {"1": ("alice", 3, 2), "2": ("bob", 0, 2)}
     assert all(t.t_running and t.t_completed for t in tasks.values())
@@ -334,7 +361,8 @@ def test_parse_server_log_gives_a_full_skip_to_its_own_task(stack, caplog):
     """A fully skipped batch logs no S3-ready line, so its skip count used
     to wait for, and land on, the next batch's task (review U1)."""
     tasks = _parsed_handler_log(
-        stack, caplog,
+        stack,
+        caplog,
         {"alice": [f"s3://a/k{i}" for i in range(3)]},  # all indexed
         {"alice": ["s3://a/k3", "s3://a/k4"]},
     )
@@ -347,8 +375,9 @@ def test_parse_server_log_gives_a_full_skip_to_its_own_task(stack, caplog):
 
 def _running_entries(stack):
     store = stack.threads.thread_dict
-    return [store[key] for key in list(store.iterkeys())
-            if store[key]["status"] == ThreadStatus.RUNNING]
+    return [
+        store[key] for key in list(store.iterkeys()) if store[key]["status"] == ThreadStatus.RUNNING
+    ]
 
 
 def _status_running(stack, user):
@@ -358,17 +387,19 @@ def _status_running(stack, user):
 
 def test_a_failing_skip_annotation_leaves_no_running_entry(stack, monkeypatch):
     """record_skipped_work registered the collector's entry as Running, then a
-    diskcache error in annotate_works skipped update_status_to_done: STATUS
+    status-store error in annotate_works skipped update_status_to_done: STATUS
     showed a running process_objects work forever and `umrs download` kept
     reporting the bucket as still processing."""
 
     def _boom(*_args, **_kwargs):
-        raise OSError("diskcache timeout")
+        raise OSError("status-store timeout")
 
     monkeypatch.setattr(stack.threads, "annotate_works", _boom)
 
-    _run(stack, {"alice": [f"s3://a/k{i}" for i in range(3)],
-                 "bob": [f"s3://b/k{i}" for i in range(2)]})
+    _run(
+        stack,
+        {"alice": [f"s3://a/k{i}" for i in range(3)], "bob": [f"s3://b/k{i}" for i in range(2)]},
+    )
 
     assert _running_entries(stack) == []
     assert _status_running(stack, "alice") == []
@@ -382,7 +413,7 @@ def test_a_failing_annotation_in_the_pool_thread_still_runs_the_group(stack, mon
     pool thread with its entry Running and every task stuck at LAUNCHED."""
 
     def _boom(*_args, **_kwargs):
-        raise OSError("diskcache timeout")
+        raise OSError("status-store timeout")
 
     monkeypatch.setattr(stack.threads, "annotate_works", _boom)
 
