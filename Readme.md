@@ -143,7 +143,7 @@ arguments). This repository holds three distributions: `protocol/`
 extras `client`, `client-full`, `server`, …) and the optional R4 extension in
 `packages/umrs-r4`.
 
-### Direct command-line client
+### Client only
 
 ```bash
 uv venv .venv && source .venv/bin/activate
