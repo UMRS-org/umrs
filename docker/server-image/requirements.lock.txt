@@ -150,7 +150,7 @@ faker==40.54.0 ; python_full_version >= '3.11.5'
     # via polyfactory
 fastapi==0.138.0 ; python_full_version >= '3.11.5'
     # via umrs
-filelock==4.2.4 ; python_full_version >= '3.11.5'
+filelock==4.3.3 ; python_full_version >= '3.11.5'
     # via
     #   huggingface-hub
     #   torch
