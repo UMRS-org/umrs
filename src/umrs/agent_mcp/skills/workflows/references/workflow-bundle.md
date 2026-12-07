@@ -1,6 +1,6 @@
 # Portable workflow bundle example
 
-This is a site-neutral example of a workflow definition that an authorized operator can adapt and register through a supported external authoring process. It is not an upload or registration procedure for this MCP surface, and it does not establish the schema of any deployed workflow.
+This is a site-neutral example of a workflow definition that an authorized operator can adapt and register through a supported external authoring process. It is not an automatic upload procedure and grants no permission to upload or register anything. It does not establish the schema of any deployed workflow. The separate elevated `workflow_upload` operation accepts only an explicitly user-designated ZIP beneath `UMRS_MCP_UPLOAD_ROOTS`.
 
 Always compare an actual registered workflow with `workflow_describe` and inspect the current MCP input schemas before using it.
 
@@ -12,7 +12,7 @@ my-workflow/
 └── params.example.json
 ```
 
-The definition describes the step graph and accepted run parameters. Extra code and data belong in a bundle only when the external authoring and deployment process explicitly supports them; this MCP surface cannot upload them.
+The definition describes the step graph and accepted run parameters. Extra code and data belong in a bundle only when the external authoring and deployment process explicitly supports them. No path is read or uploaded by implication: only the elevated, root-confined `workflow_upload` operation can submit a user-designated ZIP.
 
 ## workflow.json
 
@@ -104,7 +104,7 @@ Do not invent other roots, contract placeholders, scheduler expressions, or cred
 
 ## Using the example with MCP discovery
 
-1. Have an authorized operator adapt, validate, and register the bundle through a supported external process. Uploading and registering it here are unsupported.
+1. Have an authorized operator adapt and validate the bundle through a supported external process. When submission is intended, the operator must explicitly enable elevated operations and designate the ZIP beneath `UMRS_MCP_UPLOAD_ROOTS`; `workflow_upload` can then submit that exact archive. This example alone does not make upload or registration authorized.
 2. Use `workflow_list` to determine whether the resulting workflow is visible to the current user and site.
 3. Use `workflow_describe` to inspect the registered definition rather than assuming it matches this file.
 4. Use `workflow_plan` for non-executing inspection. Execution remains an elevated action subject to explicit user intent, the adapter elevation gate, and server authorization.

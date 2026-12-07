@@ -14,7 +14,7 @@ It holds what both sides of the UMRS boundary must agree on byte for byte:
 | `provenance`, `research`, `a2l` | execution provenance, research primitives, A2L conservation records |
 | `ask_policy` | ask-the-scientist action vocabulary shared by both loop venues |
 | `recipes`, `skills`, `security`, `workflow_package`, `workflows` | shared schemas and pre-flight validators |
-| `agent_tools` | stdlib-only UMRS manifest projection into closed client operation schemas; shared by R4 and standalone MCP adapters (ADR-124) |
+| `agent_tools` | stdlib-only UMRS manifest projection into closed client operation schemas; shared by R4 and UMRS-native MCP adapters (ADR-124) |
 
 It has **no runtime dependencies** beyond the Python standard library.
 `import umrs_protocol` loads no submodule; import the one you need.

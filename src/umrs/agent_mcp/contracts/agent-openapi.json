@@ -1,6 +1,60 @@
 {
   "components": {
     "schemas": {
+      "AgentBriefResponse": {
+        "properties": {
+          "degraded": {
+            "description": "Sections left out this time: they failed or missed the deadline",
+            "items": {
+              "type": "string"
+            },
+            "title": "Degraded",
+            "type": "array"
+          },
+          "generated_at": {
+            "description": "ISO 8601 UTC, Z suffix",
+            "title": "Generated At",
+            "type": "string"
+          },
+          "omitted": {
+            "description": "Project-scoped sections not built: the project is not the caller's verified (active) project",
+            "items": {
+              "type": "string"
+            },
+            "title": "Omitted",
+            "type": "array"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "sections": {
+            "items": {
+              "$ref": "#/components/schemas/BriefSection"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "text": {
+            "description": "The rendered block (data, not instructions); '' when no section was built",
+            "title": "Text",
+            "type": "string"
+          },
+          "ttl_s": {
+            "description": "Seconds this brief is reused (server cache)",
+            "title": "Ttl S",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project_id",
+          "generated_at",
+          "ttl_s",
+          "text"
+        ],
+        "title": "AgentBriefResponse",
+        "type": "object"
+      },
       "AttemptResponse": {
         "description": "Attempt data for API responses.",
         "properties": {
@@ -132,6 +186,37 @@
         "title": "Body_rag_upload",
         "type": "object"
       },
+      "BriefSection": {
+        "description": "One section: at most ``ROW_LIMIT`` rows of ``total``.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "BriefSection",
+        "type": "object"
+      },
       "DocumentInfo": {
         "description": "Document information.",
         "properties": {
@@ -164,6 +249,446 @@
           "project_id"
         ],
         "title": "DocumentInfo",
+        "type": "object"
+      },
+      "EndpointResponse": {
+        "description": "Endpoint data for API responses.",
+        "example": {
+          "backend": "slurm",
+          "created_at": "2024-01-15T10:30:00Z",
+          "detail": "starting container / loading model",
+          "expires_at": "2024-01-15T11:30:00Z",
+          "host": "compute-node-01",
+          "job_id": "slurm-456",
+          "job_status": "starting",
+          "last_used_at": "2024-01-15T10:35:00Z",
+          "litellm_url": "http://compute-node-01:11434/v1",
+          "model": "rivault-gpt-oss-static",
+          "owner_type": "user",
+          "port": 11434,
+          "project_id": "proj-123",
+          "ready_at": "2024-01-15T10:31:00Z",
+          "status": "ready",
+          "tier": "user"
+        },
+        "properties": {
+          "access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Access"
+          },
+          "access_base": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Access Base"
+          },
+          "backend": {
+            "title": "Backend",
+            "type": "string"
+          },
+          "container_image": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Container Image"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "hard_deadline": {
+            "default": false,
+            "title": "Hard Deadline",
+            "type": "boolean"
+          },
+          "host": {
+            "title": "Host",
+            "type": "string"
+          },
+          "invoke_base_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invoke Base Path"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "job_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Status"
+          },
+          "last_used_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Used At"
+          },
+          "launch_profiles": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Launch Profiles"
+          },
+          "litellm_url": {
+            "title": "Litellm Url",
+            "type": "string"
+          },
+          "max_model_len": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Model Len"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "model_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Type"
+          },
+          "output_format": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Format"
+          },
+          "owner_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Id"
+          },
+          "owner_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Type"
+          },
+          "port": {
+            "title": "Port",
+            "type": "integer"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "readiness_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Readiness Path"
+          },
+          "readiness_probe": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Readiness Probe"
+          },
+          "ready_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ready At"
+          },
+          "release": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release"
+          },
+          "run_leases": {
+            "default": 0,
+            "title": "Run Leases",
+            "type": "integer"
+          },
+          "serve_ceiling_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Serve Ceiling At"
+          },
+          "serve_remaining_sec": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Serve Remaining Sec"
+          },
+          "served_model_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Served Model Name"
+          },
+          "service_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Kind"
+          },
+          "service_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Url"
+          },
+          "serving_backend": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Serving Backend"
+          },
+          "started_by_run": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started By Run"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "tier": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tier"
+          },
+          "variant": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variant"
+          },
+          "vision_adapter": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vision Adapter"
+          },
+          "vision_task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vision Task"
+          }
+        },
+        "required": [
+          "project_id",
+          "model",
+          "job_id",
+          "host",
+          "port",
+          "status",
+          "created_at",
+          "backend",
+          "litellm_url"
+        ],
+        "title": "EndpointResponse",
+        "type": "object"
+      },
+      "EndpointsListResponse": {
+        "description": "Response for endpoint listing.",
+        "properties": {
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/EndpointResponse"
+            },
+            "title": "Endpoints",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "endpoints",
+          "total"
+        ],
+        "title": "EndpointsListResponse",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -281,8 +806,24 @@
         "type": "object"
       },
       "JobListResponse": {
-        "description": "Response for job listing.",
+        "description": "Response for job listing.\n\nADR-105 D-6 (S6a) read shaping, additive: ``items`` carries the\n``fields=`` projection (``jobs`` is then empty), ``next_cursor`` the\nposition after this page, ``summary`` the ``summary=true`` aggregates\n(``jobs`` empty, ``total`` = every matching job).",
         "properties": {
+          "items": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With fields=: the projected rows (job_id plus the asked fields)",
+            "title": "Items"
+          },
           "jobs": {
             "items": {
               "$ref": "#/components/schemas/JobResponse"
@@ -294,9 +835,32 @@
             "title": "Limit",
             "type": "integer"
           },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pass as cursor= for the next page; null on the last page",
+            "title": "Next Cursor"
+          },
           "offset": {
             "title": "Offset",
             "type": "integer"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReadSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present with summary=true"
           },
           "total": {
             "title": "Total",
@@ -310,6 +874,120 @@
           "offset"
         ],
         "title": "JobListResponse",
+        "type": "object"
+      },
+      "JobReceiptResponse": {
+        "description": "A job's results as references (ADR-105 D-10).",
+        "properties": {
+          "a2l_artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/ReceiptA2LArtifact"
+            },
+            "title": "A2L Artifacts",
+            "type": "array"
+          },
+          "artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/ReceiptArtifact"
+            },
+            "title": "Artifacts",
+            "type": "array"
+          },
+          "commit_attempt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReceiptAttempt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "execution_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Id"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "job_type": {
+            "title": "Job Type",
+            "type": "string"
+          },
+          "knowledge_artifact_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Knowledge Artifact Ids",
+            "type": "array"
+          },
+          "knowledge_jobs": {
+            "items": {
+              "$ref": "#/components/schemas/ReceiptKnowledgeJob"
+            },
+            "title": "Knowledge Jobs",
+            "type": "array"
+          },
+          "outputs": {
+            "items": {
+              "$ref": "#/components/schemas/ReceiptOutput"
+            },
+            "title": "Outputs",
+            "type": "array"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/ReceiptWarning"
+            },
+            "title": "Warnings",
+            "type": "array"
+          },
+          "workflow_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workflow Name"
+          },
+          "workflow_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workflow Version"
+          }
+        },
+        "required": [
+          "job_id",
+          "job_type",
+          "status",
+          "project_id"
+        ],
+        "title": "JobReceiptResponse",
         "type": "object"
       },
       "JobResponse": {
@@ -491,6 +1169,222 @@
         "title": "JobResponse",
         "type": "object"
       },
+      "ModelListResponse": {
+        "description": "Response for model list endpoint.",
+        "properties": {
+          "limit": {
+            "title": "Limit",
+            "type": "integer"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/ModelResponse"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "offset": {
+            "title": "Offset",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "models",
+          "total",
+          "limit",
+          "offset"
+        ],
+        "title": "ModelListResponse",
+        "type": "object"
+      },
+      "ModelResponse": {
+        "description": "Model data for API responses.",
+        "properties": {
+          "capabilities": {
+            "additionalProperties": true,
+            "default": {},
+            "title": "Capabilities",
+            "type": "object"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "execution_authority_default": {
+            "default": "compose",
+            "title": "Execution Authority Default",
+            "type": "string"
+          },
+          "huggingface_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Huggingface Id"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "model_ref": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Ref"
+          },
+          "model_type": {
+            "title": "Model Type",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "owner_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Id"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          },
+          "serving_profile": {
+            "additionalProperties": true,
+            "title": "Serving Profile",
+            "type": "object"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "storage_ref": {
+            "title": "Storage Ref",
+            "type": "string"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "visibility_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Visibility Source"
+          }
+        },
+        "required": [
+          "model_id",
+          "name",
+          "scope",
+          "owner_id",
+          "project_id",
+          "storage_ref",
+          "model_type",
+          "huggingface_id",
+          "description",
+          "serving_profile",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "ModelResponse",
+        "type": "object"
+      },
+      "ModelScope": {
+        "description": "Scope of model visibility and ownership.\n\n- SYSTEM: Admin-managed, visible to all users\n- PROJECT: Project-owned, visible to project members\n- USER: User-owned, visible only to owner",
+        "enum": [
+          "system",
+          "project",
+          "user"
+        ],
+        "title": "ModelScope",
+        "type": "string"
+      },
+      "ModelStatus": {
+        "description": "Model availability status.\n\n- STAGING: Being downloaded/prepared, not yet available\n- AVAILABLE: Ready for use\n- DEPRECATED: Marked for removal, still usable",
+        "enum": [
+          "staging",
+          "available",
+          "deprecated"
+        ],
+        "title": "ModelStatus",
+        "type": "string"
+      },
+      "ModelType": {
+        "description": "Type of model for inference.\n\n- LLM: Large language model for text generation (vLLM)\n- EMBEDDING: Embedding model for vector representations\n- VISION: Vision model for image analysis (SAM3, HMAE, etc.; BentoML)\n- RERANKER: Cross-encoder reranker / scorer (vLLM pooling runner)\n- OCR: Document OCR model (e.g. PaddleOCR-VL; vLLM, page -> text)\n- VLM: Vision-language model (vLLM; chat with image inputs)\n\nAdded 2026-11-02 (ADR-106 service tier): ``reranker``, ``ocr`` and\n``vlm``. Their behaviour comes from the sets below, not from scattered\nstring checks.",
+        "enum": [
+          "llm",
+          "embedding",
+          "vision",
+          "reranker",
+          "ocr",
+          "vlm"
+        ],
+        "title": "ModelType",
+        "type": "string"
+      },
       "RAGQueryRequest": {
         "description": "RAG query request.",
         "properties": {
@@ -620,6 +1514,582 @@
           "score"
         ],
         "title": "RAGSource",
+        "type": "object"
+      },
+      "ReadSummary": {
+        "description": "``summary=true`` aggregates over every row the read's filters match.",
+        "properties": {
+          "by_status": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "Row count per status",
+            "title": "By Status",
+            "type": "object"
+          },
+          "by_type": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "Row count per job type (jobs) or workflow name (executions)",
+            "title": "By Type",
+            "type": "object"
+          },
+          "newest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest creation/submit time (ISO 8601)",
+            "title": "Newest"
+          },
+          "oldest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Earliest creation/submit time (ISO 8601)",
+            "title": "Oldest"
+          },
+          "total": {
+            "description": "Rows matched (all pages)",
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total"
+        ],
+        "title": "ReadSummary",
+        "type": "object"
+      },
+      "ReceiptA2LArtifact": {
+        "description": "One a2l artifact recorded for the job.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "type": {
+            "title": "Type",
+            "type": "string"
+          },
+          "uri": {
+            "title": "Uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "uri",
+          "status"
+        ],
+        "title": "ReceiptA2LArtifact",
+        "type": "object"
+      },
+      "ReceiptArtifact": {
+        "description": "One artifact-registry row the job registered.",
+        "properties": {
+          "checksum": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checksum"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "registry_id": {
+            "title": "Registry Id",
+            "type": "string"
+          },
+          "size_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size Bytes"
+          },
+          "uri": {
+            "title": "Uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "registry_id",
+          "name",
+          "uri"
+        ],
+        "title": "ReceiptArtifact",
+        "type": "object"
+      },
+      "ReceiptAttempt": {
+        "description": "The attempt whose results the job committed.",
+        "properties": {
+          "attempt_id": {
+            "title": "Attempt Id",
+            "type": "string"
+          },
+          "attempt_no": {
+            "title": "Attempt No",
+            "type": "integer"
+          },
+          "backend": {
+            "title": "Backend",
+            "type": "string"
+          },
+          "ended_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ended At"
+          },
+          "exit_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exit Reason"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "attempt_id",
+          "attempt_no",
+          "status",
+          "backend"
+        ],
+        "title": "ReceiptAttempt",
+        "type": "object"
+      },
+      "ReceiptKnowledgeJob": {
+        "description": "A knowledge ingest or understand job the run chained.",
+        "properties": {
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "job_type": {
+            "title": "Job Type",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "job_type",
+          "status"
+        ],
+        "title": "ReceiptKnowledgeJob",
+        "type": "object"
+      },
+      "ReceiptOutput": {
+        "description": "One stored output of the commit attempt.",
+        "properties": {
+          "content_hash": {
+            "default": "",
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "ingest": {
+            "default": true,
+            "description": "False: outside the steps' declared ingest selection",
+            "title": "Ingest",
+            "type": "boolean"
+          },
+          "name": {
+            "default": "",
+            "title": "Name",
+            "type": "string"
+          },
+          "size_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size Bytes"
+          },
+          "source_ref": {
+            "default": "",
+            "title": "Source Ref",
+            "type": "string"
+          }
+        },
+        "title": "ReceiptOutput",
+        "type": "object"
+      },
+      "ReceiptWarning": {
+        "description": "A section that could not be read, and why.",
+        "properties": {
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "section": {
+            "title": "Section",
+            "type": "string"
+          }
+        },
+        "required": [
+          "section",
+          "reason"
+        ],
+        "title": "ReceiptWarning",
+        "type": "object"
+      },
+      "ServingEndpoint": {
+        "additionalProperties": true,
+        "description": "One endpoint a run's steps use (slice 5a), as the run may see it.\n\n``hidden`` rows carry key, model, origin, visibility and steps only;\n``shared`` rows add status and remaining time; ``full`` rows add the\nendpoint id and the run's keep / release facts.",
+        "properties": {
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Cleaned, at most 160 chars",
+            "title": "Error"
+          },
+          "expires_in_sec": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Idle-TTL rows (server clock)",
+            "title": "Expires In Sec"
+          },
+          "hard_deadline": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hard Deadline"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Endpoint id (full rows only)",
+            "title": "Job Id"
+          },
+          "keep": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "run | window | service",
+            "title": "Keep"
+          },
+          "keep_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "policy | default | trigger | kept | service | other_run",
+            "title": "Keep Source"
+          },
+          "key": {
+            "description": "Stable row key: e1, e2, ... (plan order)",
+            "title": "Key",
+            "type": "string"
+          },
+          "lead_sec": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lead Sec"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "started | reused | planned | refused | external | gone | unknown",
+            "title": "Origin"
+          },
+          "release": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "pending | releasing",
+            "title": "Release"
+          },
+          "serve_ceiling_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Serve Ceiling At"
+          },
+          "serve_remaining_sec": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Hard-deadline rows once READY (server clock)",
+            "title": "Serve Remaining Sec"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "at_trigger | after_gate | before_step",
+            "title": "Start"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Registry status, lowercase",
+            "title": "Status"
+          },
+          "steps": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Steps"
+          },
+          "variant": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variant"
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "full | shared | hidden",
+            "title": "Visibility"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "title": "ServingEndpoint",
+        "type": "object"
+      },
+      "StepServing": {
+        "additionalProperties": true,
+        "description": "Where one serving step stands (slice 5a).",
+        "properties": {
+          "endpoint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "ServingEndpoint.key",
+            "title": "Endpoint"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "phase": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "planned | deferred | waiting | routed | routing_error | gave_up | not_run",
+            "title": "Phase"
+          },
+          "requires": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requires"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start"
+          },
+          "wait": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "{status, since, gives_up_in_sec} while waiting",
+            "title": "Wait"
+          },
+          "waits_for": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Upstream gates not passed yet (deferred)",
+            "title": "Waits For"
+          }
+        },
+        "title": "StepServing",
         "type": "object"
       },
       "ValidationError": {
@@ -752,6 +2222,30 @@
             "description": "True when this plan was already committed: the payload names that run",
             "title": "Existing Run"
           },
+          "grant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The standing grant the run executes under (ADR-112 wave C)",
+            "title": "Grant Id"
+          },
+          "intent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "sha256 of the signed intent of a run under your own HPC account (ADR-112)",
+            "title": "Intent Id"
+          },
           "message": {
             "anyOf": [
               {
@@ -785,6 +2279,18 @@
               }
             ],
             "title": "Plan Id"
+          },
+          "run_spec_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "sha256 of the run spec the server composed under the grant",
+            "title": "Run Spec Id"
           },
           "source_path": {
             "anyOf": [
@@ -1102,6 +2608,17 @@
             ],
             "title": "Progress"
           },
+          "serving": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowServing"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The run's serving status (status routes only)"
+          },
           "source_sha256": {
             "anyOf": [
               {
@@ -1199,6 +2716,59 @@
           }
         },
         "title": "WorkflowExecution",
+        "type": "object"
+      },
+      "WorkflowExecutionListResponse": {
+        "description": "``GET /umrs/workflows/executions`` (operation ``workflow_executions``).",
+        "properties": {
+          "count": {
+            "description": "Rows in this page (0 with summary=true)",
+            "title": "Count",
+            "type": "integer"
+          },
+          "executions": {
+            "description": "Rows, newest first: execution_id, workflow_name, workflow_version, user_id, status, progress, submitted_at, started_at, finished_at (epoch seconds), error, steps_done, steps_total, durable_job_id; only the fields= names (and execution_id) when fields= is given",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Executions",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pass as cursor= for the next page; null on the last page",
+            "title": "Next Cursor"
+          },
+          "status": {
+            "description": "'ok'",
+            "title": "Status",
+            "type": "string"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReadSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present with summary=true"
+          }
+        },
+        "required": [
+          "status",
+          "count"
+        ],
+        "title": "WorkflowExecutionListResponse",
         "type": "object"
       },
       "WorkflowExecutionResponse": {
@@ -1412,6 +2982,18 @@
             "title": "Gpu Steps",
             "type": "integer"
           },
+          "grant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The one standing grant of yours that covers this run (ADR-112 wave C), else null; a grant is not a per-run approval: plan and commit still apply",
+            "title": "Grant Id"
+          },
           "lane": {
             "description": "The run's lane (the uploaded-code lane when any)",
             "title": "Lane",
@@ -1450,6 +3032,12 @@
           "require_plan": {
             "description": "Whether the project refuses direct triggers",
             "title": "Require Plan",
+            "type": "boolean"
+          },
+          "requires_intent": {
+            "default": false,
+            "description": "The run executes under your own HPC account (ADR-112): it starts only from a signed intent (r4 workflow trigger --site), never from a commit",
+            "title": "Requires Intent",
             "type": "boolean"
           },
           "signed": {
@@ -1700,6 +3288,70 @@
         "title": "WorkflowResultsResponse",
         "type": "object"
       },
+      "WorkflowServing": {
+        "additionalProperties": true,
+        "description": "``execution.serving`` v1: absent on older servers; ``unavailable``\nwhen the run record is not in memory; else endpoints and steps.",
+        "properties": {
+          "endpoints": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ServingEndpoint"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Endpoints"
+          },
+          "run_terminal": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Terminal"
+          },
+          "steps": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/StepServing"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Steps"
+          },
+          "unavailable": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "record_not_in_memory | error",
+            "title": "Unavailable"
+          },
+          "v": {
+            "default": 1,
+            "title": "V",
+            "type": "integer"
+          }
+        },
+        "title": "WorkflowServing",
+        "type": "object"
+      },
       "WorkflowTriggerRequest": {
         "description": "Workflow trigger request body (UMRS + public Gateway contract).",
         "properties": {
@@ -1827,6 +3479,30 @@
             ],
             "title": "Execution Id"
           },
+          "grant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The standing grant the run executes under (ADR-112 wave C)",
+            "title": "Grant Id"
+          },
+          "intent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "sha256 of the signed intent of a run under your own HPC account (ADR-112)",
+            "title": "Intent Id"
+          },
           "message": {
             "anyOf": [
               {
@@ -1849,6 +3525,18 @@
               }
             ],
             "title": "Params"
+          },
+          "run_spec_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "sha256 of the run spec the server composed under the grant",
+            "title": "Run Spec Id"
           },
           "source_path": {
             "anyOf": [
@@ -1971,14 +3659,151 @@
     "version": "0.3.0",
     "x-generated-with": {
       "fastapi": "0.138.0",
-      "pydantic": "2.13.4"
+      "pydantic": "2.14.2"
     }
   },
   "openapi": "3.1.0",
   "paths": {
+    "/umrs/endpoints": {
+      "get": {
+        "description": "Discover endpoints visible to the caller. The default view contains ready and degraded rows; include_stopped=true includes lifecycle states such as pending, failed and terminated. model and status_filter narrow the result.",
+        "operationId": "endpoint_list",
+        "parameters": [
+          {
+            "description": "Filter by catalog model name or served model name",
+            "in": "query",
+            "name": "model",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by catalog model name or served model name",
+              "title": "Model"
+            }
+          },
+          {
+            "description": "Include non-ready lifecycle states instead of only ready/degraded rows",
+            "in": "query",
+            "name": "include_stopped",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Include non-ready lifecycle states instead of only ready/degraded rows",
+              "title": "Include Stopped",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Comma-separated statuses",
+            "in": "query",
+            "name": "status_filter",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Comma-separated statuses",
+              "title": "Status Filter"
+            }
+          },
+          {
+            "description": "Admin only: every project, not the caller's own",
+            "in": "query",
+            "name": "all_projects",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Admin only: every project, not the caller's own",
+              "title": "All Projects",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EndpointsListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List inference endpoints",
+        "tags": [
+          "endpoints"
+        ]
+      }
+    },
+    "/umrs/endpoints/{job_id}": {
+      "get": {
+        "description": "Get endpoint details by job_id (an admin: any project's).",
+        "operationId": "endpoint_status",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EndpointResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get endpoint by job_id",
+        "tags": [
+          "endpoints"
+        ]
+      }
+    },
     "/umrs/jobs": {
       "get": {
-        "description": "List jobs with optional filters by project, status, and type.",
+        "description": "List jobs with optional filters by project, status, and type, newest first. Read shaping (ADR-105 D-6): `fields=` returns only those columns in `items`; `next_cursor` is passed back as `cursor=` for the next page; `summary=true` returns counts by status and type instead of rows.",
         "operationId": "job_list",
         "parameters": [
           {
@@ -2060,6 +3885,54 @@
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
+            }
+          },
+          {
+            "description": "next_cursor of the previous page (not with offset)",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "next_cursor of the previous page (not with offset)",
+              "title": "Cursor"
+            }
+          },
+          {
+            "description": "Comma-separated columns to return (job_id always kept)",
+            "in": "query",
+            "name": "fields",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Comma-separated columns to return (job_id always kept)",
+              "title": "Fields"
+            }
+          },
+          {
+            "description": "Counts by status and type instead of rows",
+            "in": "query",
+            "name": "summary",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Counts by status and type instead of rows",
+              "title": "Summary",
+              "type": "boolean"
             }
           }
         ],
@@ -2306,6 +4179,49 @@
         ]
       }
     },
+    "/umrs/jobs/{job_id}/receipt": {
+      "get": {
+        "description": "ADR-105 D-10: the job, its commit attempt's stored outputs (and whether each is ingested), its artifact-registry and a2l rows, and the knowledge ingest and understand jobs it chained, joined at read time. References only (ids, URIs, hashes), never content; a section that cannot be read is named in warnings. Another user's job answers 404 like an unknown id.",
+        "operationId": "job_receipt",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobReceiptResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "A job's results as references",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
     "/umrs/jobs/{job_id}/retry": {
       "post": {
         "description": "Force retry a failed or cancelled job. Admin operation.",
@@ -2346,6 +4262,244 @@
         "summary": "Retry a job",
         "tags": [
           "jobs"
+        ]
+      }
+    },
+    "/umrs/models": {
+      "get": {
+        "description": "List models visible to the current user (U-811).\n\nReturns system models, user's project models, and user's own models.\n``total`` counts the complete filtered, deployment-visible collection.",
+        "operationId": "model_list",
+        "parameters": [
+          {
+            "description": "Filter by scope",
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ModelScope"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by scope",
+              "title": "Scope"
+            }
+          },
+          {
+            "description": "Filter by type",
+            "in": "query",
+            "name": "model_type",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ModelType"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by type",
+              "title": "Model Type"
+            }
+          },
+          {
+            "description": "Filter by status",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ModelStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by status",
+              "title": "Status"
+            }
+          },
+          {
+            "description": "Filter by project",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by project",
+              "title": "Project Id"
+            }
+          },
+          {
+            "description": "Max results",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "description": "Max results",
+              "maximum": 1000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Pagination offset",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "description": "Pagination offset",
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Models",
+        "tags": [
+          "models"
+        ]
+      }
+    },
+    "/umrs/models/{model_id}": {
+      "get": {
+        "description": "Get model details by ID (U-812).\n\nRequires read access to the model.",
+        "operationId": "model_details",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Model",
+        "tags": [
+          "models"
+        ]
+      }
+    },
+    "/umrs/projects/{project_id}/agent-brief": {
+      "get": {
+        "description": "Live platform facts for one project, rendered as data (ADR-105 D-8).\n\nOwner, member or admin of the project (another or unknown project reads\nas not found, like every project read: 404 with the typed code\n``projects.not_found`` in ``x-platform-error-code``). Project-scoped\nsections are built only for the caller's verified project. Sections are\nbest effort under one deadline; the result is cached ``ttl_s`` seconds\nper caller.\n# auth: verified",
+        "operationId": "agent_brief",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The calling R4 session; its jobs are marked [this session]",
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The calling R4 session; its jobs are marked [this session]",
+              "title": "Session Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentBriefResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Situational brief for an agent turn (ADR-105 D-8)",
+        "tags": [
+          "projects"
         ]
       }
     },
@@ -2579,6 +4733,120 @@
           }
         },
         "summary": "List Workflows",
+        "tags": [
+          "workflows"
+        ]
+      }
+    },
+    "/umrs/workflows/executions": {
+      "get": {
+        "description": "The caller's workflow executions since this UMRS started, newest first (admins: every owner, or one with user_id). Read shaping (ADR-105 D-6): `fields=` returns only those keys; `next_cursor` is passed back as `cursor=`; `summary=true` returns counts by status and workflow instead of rows.",
+        "operationId": "workflow_executions",
+        "parameters": [
+          {
+            "description": "submitted|running|succeeded|failed|cancelled",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "submitted|running|succeeded|failed|cancelled",
+              "title": "Status"
+            }
+          },
+          {
+            "description": "Max rows",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "description": "Max rows",
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "next_cursor of the previous page",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "next_cursor of the previous page",
+              "title": "Cursor"
+            }
+          },
+          {
+            "description": "Comma-separated keys to return (execution_id always kept)",
+            "in": "query",
+            "name": "fields",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Comma-separated keys to return (execution_id always kept)",
+              "title": "Fields"
+            }
+          },
+          {
+            "description": "Counts instead of rows",
+            "in": "query",
+            "name": "summary",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Counts instead of rows",
+              "title": "Summary",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowExecutionListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List workflow executions",
         "tags": [
           "workflows"
         ]
@@ -2882,7 +5150,7 @@
     },
     "/umrs/workflows/{workflow_name}/trigger": {
       "post": {
-        "description": "Start a run. Refused (typed 403 ``workflows.plan_required``) when the\nproject requires plan -> commit (ADR-105 D-4); a work level's request\nneeds its scope's ``workflow:<name>`` grant (ADR-108 D-3).\n# auth: verified",
+        "description": "Start a run. Refused (typed 403 ``workflows.plan_required``) when the\nproject requires plan -> commit (ADR-105 D-4); a work level's request\nneeds its scope's ``workflow:<name>`` grant (ADR-108 D-3). A trigger that\ncarries a signed intent (ADR-112 B2) is not refused ``plan_required``:\nthe person's signature over the exact run is the explicit approval a\nplan asks for, and the dispatch admits the intent or refuses it (plan\n\u00a75 B2.0 \u00a710.3, fixer amendment 2026-11-08; a plan cannot carry one).\n# auth: verified",
         "operationId": "workflow_run",
         "parameters": [
           {

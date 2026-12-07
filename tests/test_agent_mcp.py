@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
 import subprocess
 import sys
+import threading
+import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
@@ -14,17 +18,86 @@ from umrs.agent_mcp.server import UMRSAgentMCPServer
 from umrs.agent_mcp.skills import SKILL_TOPICS, read_skill
 
 
+class WorkflowGatewayHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.received.append((self.path, self.headers.get("Authorization")))
+        body = json.dumps({"workflows": []}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("X-Request-Id", "stdio-request")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        return
+
+
+class RedirectGatewayHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self._reply()
+
+    def do_POST(self):
+        self._reply()
+
+    def _reply(self):
+        self.server.received.append(self.path)
+        if self.path == "/unrelated":
+            self.send_response(200)
+        else:
+            self.send_response(302)
+            self.send_header("Location", "/unrelated")
+        body = b'{"unexpected": true}'
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        return
+
+
+class _IncompleteReadResponse:
+    status = 200
+    headers = {
+        "x-request-id": "req-success",
+        "x-platform-error-code": "code.success",
+    }
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+    def read(self):
+        raise http.client.IncompleteRead(b"{")
+
+
+class _TruncatedHTTPError(urllib.error.HTTPError):
+    def read(self):
+        raise http.client.IncompleteRead(b"{")
+
+
 class FakeTransport:
-    def __init__(self, status: int = 200, body: Any = None):
+    def __init__(
+        self,
+        status: int = 200,
+        body: Any = None,
+        platform_error_code: str | None = None,
+        request_id: str | None = None,
+    ):
         self.status = status
         self.body = {"status": "ok"} if body is None else body
+        self.platform_error_code = platform_error_code
+        self.request_id = request_id
         self.calls = []
 
     def request(self, method: str, path: str, **kwargs: Any):
         self.calls.append((method, path, kwargs))
         from umrs.agent_mcp.http import HTTPResult
 
-        return HTTPResult(self.status, self.body)
+        return HTTPResult(self.status, self.body, self.platform_error_code, self.request_id)
 
 
 @pytest.fixture(autouse=True)
@@ -40,9 +113,19 @@ def _clean_agent_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
-def _server(transport: FakeTransport | None = None) -> UMRSAgentMCPServer:
+def _server(
+    transport: FakeTransport | None = None,
+    *,
+    max_risk: str = "elevated",
+    budget: int = 32_000,
+) -> UMRSAgentMCPServer:
     return UMRSAgentMCPServer(
-        MCPConfig("https://gateway.example/rccs", "synthetic-token"),
+        MCPConfig(
+            "https://gateway.example/rccs",
+            "synthetic-token",
+            max_risk=max_risk,
+            output_char_budget=budget,
+        ),
         transport or FakeTransport(),
     )
 
@@ -67,11 +150,11 @@ def test_inventory_covers_umrs_agent_capabilities_without_companion_only_tools()
         "mcp_invoke",
         "skill_get",
     } <= names
-    assert len(names) == 41
+    assert len(names) == 43
     assert "workflow_commit" not in names
     assert "rag_upload" not in names
     assert "knowledge_proposal_decide" not in names
-    assert server.skipped_operations["workflow_commit"] == "scope is not mcp-eligible"
+    assert server.skipped_operations["rag_upload"].startswith("request body is multipart/")
 
 
 def test_every_tool_maps_to_a_mounted_umrs_route(monkeypatch):
@@ -116,7 +199,7 @@ def test_generated_call_preserves_body_and_returns_typed_http_error():
     )
 
     assert result.is_error is True
-    assert "HTTP 409" in result.text
+    assert result.structured_content["http_status"] == 409
     assert "workflows.plan_required" in result.text
     method, path, kwargs = transport.calls[0]
     assert method == "POST"
@@ -183,12 +266,13 @@ def test_knowledge_ingest_uses_the_edge_k2_mapping():
     assert gateway_path("/umrs/k2/ingest", "/umrs") == "/umrs/k2/ingest"
 
 
-def test_http_transport_sends_bearer_and_agent_actor_without_printing_token(monkeypatch):
+def test_http_transport_sends_bearer_and_agent_actor_without_printing_token():
     captured = []
     raw = io.BytesIO(b'{"server_ready": true}')
 
     class Response:
         status = 200
+        headers = {}
 
         def __enter__(self):
             return self
@@ -203,8 +287,8 @@ def test_http_transport_sends_bearer_and_agent_actor_without_printing_token(monk
         captured.append((request, timeout))
         return Response()
 
-    monkeypatch.setattr("urllib.request.urlopen", open)
     transport = GatewayTransport(MCPConfig("https://gateway.example/rccs", "secret"))
+    transport._opener.open = open
 
     result = transport.request("GET", "/umrs/jobs", params={"limit": 2})
 
@@ -214,6 +298,121 @@ def test_http_transport_sends_bearer_and_agent_actor_without_printing_token(monk
     assert request.get_header("Authorization") == "Bearer secret"
     assert request.get_header("X-r4-actor") == "agent"
     assert timeout == 30
+
+
+def test_http_transport_does_not_follow_redirects():
+    gateway = ThreadingHTTPServer(("127.0.0.1", 0), RedirectGatewayHandler)
+    gateway.received = []
+    thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    thread.start()
+    transport = GatewayTransport(MCPConfig(f"http://127.0.0.1:{gateway.server_port}", "secret"))
+    try:
+        result = transport.request(
+            "POST", "/umrs/workflows/example/commit", json_body={"signed": {}}
+        )
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        thread.join(timeout=5)
+
+    assert (result.status, result.ok, gateway.received) == (
+        302,
+        False,
+        ["/gw/workflows/example/commit"],
+    )
+
+
+def test_truncated_http_response_becomes_a_connection_failure():
+    transport = GatewayTransport(MCPConfig("https://gateway.example", "secret"))
+    transport._opener.open = lambda *_args, **_kwargs: _IncompleteReadResponse()
+
+    result = transport.request("GET", "/umrs/jobs")
+
+    assert (
+        result.status,
+        result.body["error"],
+        result.request_id,
+        result.platform_error_code,
+    ) == (0, "connection_failed", "req-success", "code.success")
+
+
+def test_truncated_http_error_preserves_correlation_headers():
+    error = _TruncatedHTTPError(
+        "https://gateway.example",
+        502,
+        "upstream",
+        {
+            "x-request-id": "req-error",
+            "x-platform-error-code": "gateway.upstream",
+        },
+        None,
+    )
+
+    def fail_open(*_args, **_kwargs):
+        raise error
+
+    transport = GatewayTransport(MCPConfig("https://gateway.example", "secret"))
+    transport._opener.open = fail_open
+    result = transport.request("GET", "/umrs/jobs")
+
+    assert (
+        result.status,
+        result.body["error"],
+        result.request_id,
+        result.platform_error_code,
+    ) == (0, "connection_failed", "req-error", "gateway.upstream")
+
+
+def test_workflow_executions_uses_status_policy_and_reaches_http():
+    transport = FakeTransport(body={"executions": []})
+    result = _server(transport, max_risk="safe").call_tool("workflow_executions", {})
+
+    assert (result.is_error, transport.calls[0][:2]) == (
+        False,
+        ("GET", "/umrs/workflows/executions"),
+    )
+
+
+def test_endpoint_list_forwards_lifecycle_and_admin_filters():
+    transport = FakeTransport(body={"endpoints": []})
+    result = _server(transport).call_tool(
+        "endpoint_list",
+        {"include_stopped": True, "status_filter": "terminated", "all_projects": True},
+    )
+
+    assert result.is_error is False
+    method, path, kwargs = transport.calls[0]
+    assert (method, path) == ("GET", "/umrs/endpoints")
+    assert kwargs["params"] == {
+        "model": None,
+        "include_stopped": True,
+        "status_filter": "terminated",
+        "all_projects": True,
+    }
+
+
+def test_endpoint_include_stopped_is_forwarded_without_a_status_override():
+    transport = FakeTransport(body={"endpoints": []})
+    result = _server(transport).call_tool("endpoint_list", {"include_stopped": True})
+
+    assert result.is_error is False
+    assert transport.calls[0][2]["params"] == {
+        "model": None,
+        "include_stopped": True,
+        "status_filter": None,
+        "all_projects": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [{"limit": 101}, {"session_id": "s" * 129}, {"kind_prefix": "k" * 65}],
+)
+def test_job_events_rejects_unbounded_inputs_before_http(arguments):
+    transport = FakeTransport()
+    result = _server(transport, max_risk="safe").call_tool("job_events", arguments)
+
+    assert (result.is_error, transport.calls) == (True, [])
 
 
 def _workflow_archive(tmp_path):
@@ -322,7 +521,7 @@ def test_mcp_initialize_tools_and_packaged_skill_resources():
         }
     )
     assert "workflow_plan" in read["result"]["contents"][0]["text"]
-    assert "name: umrs-workflows" in read_skill("workflows")
+    assert "name: workflows" in read_skill("workflows")
 
 
 def test_umrs_profile_supplies_mcp_url_and_token_without_r4(tmp_path, monkeypatch):
@@ -389,5 +588,118 @@ def test_real_stdio_round_trip_has_only_json_on_stdout(tmp_path):
     assert len(lines) == 3
     messages = [json.loads(line) for line in lines]
     assert [message["id"] for message in messages] == [1, 2, 3]
-    assert len(messages[1]["result"]["tools"]) == 41
+    assert len(messages[1]["result"]["tools"]) == 32
     assert "endpoint_provision" in messages[2]["result"]["contents"][0]["text"]
+
+
+def test_safe_default_and_explicit_elevated_inventory():
+    safe = _server(max_risk="safe")
+    safe_names = {operation.name for operation in safe.operations}
+    elevated_names = {operation.name for operation in _server().operations}
+    mutations = {
+        "workflow_run",
+        "workflow_cancel",
+        "workflow_upload",
+        "endpoint_provision",
+        "endpoint_stop",
+        "job_cancel",
+        "job_retry",
+        "knowledge_propose",
+        "knowledge_ingest",
+        "mcp_invoke",
+    }
+    assert (
+        len(safe_names),
+        len(elevated_names),
+        mutations.isdisjoint(safe_names),
+        mutations <= elevated_names,
+        {"job_events", "job_receipt", "model_get", "workflow_executions"} <= safe_names,
+    ) == (32, 43, True, True, True)
+
+
+def test_nested_schema_validation_sends_no_http_request():
+    transport = FakeTransport()
+    result = _server(transport).call_tool(
+        "workflow_run", {"workflow_name": "relax", "parameters": []}
+    )
+
+    assert result.is_error is True
+    assert "type validation" in result.text
+    assert transport.calls == []
+
+
+def test_bounded_errors_keep_typed_correlation_metadata():
+    transport = FakeTransport(
+        403,
+        {"data": "x" * 2000},
+        platform_error_code="workflows.plan_required",
+        request_id="request-large",
+    )
+    result = _server(transport, budget=1000).call_tool("workflow_list", {})
+
+    assert result.is_error is True
+    assert result.structured_content["error"] == "response_too_large"
+    assert result.structured_content["platform_error_code"] == "workflows.plan_required"
+    assert result.structured_content["request_id"] == "request-large"
+    assert len(result.text) <= 1000
+
+
+def test_bounded_mutation_preserves_reconciliation_handles():
+    payload = {"execution_id": "exec-1", "durable_job_id": "job-1", "data": "x" * 2000}
+    transport = FakeTransport(200, payload)
+    result = _server(transport, budget=1000).call_tool(
+        "workflow_run", {"workflow_name": "relax", "parameters": {}}
+    )
+
+    assert result.structured_content["gateway_ok"] is True
+    assert result.structured_content["reconciliation"] == {
+        "execution_id": "exec-1",
+        "durable_job_id": "job-1",
+    }
+    assert len(result.text) <= 1000
+
+
+def test_real_stdio_tool_call_reaches_the_authenticated_gateway(tmp_path):
+    gateway = ThreadingHTTPServer(("127.0.0.1", 0), WorkflowGatewayHandler)
+    gateway.received = []
+    thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    thread.start()
+    env = os.environ.copy()
+    env["UMRS_CONFIG"] = str(tmp_path / "umrs")
+    env["UMRS_GATEWAY_URL"] = f"http://127.0.0.1:{gateway.server_port}"
+    env["UMRS_API_KEY"] = "stdio-test-token"
+    env["UMRS_API_PREFIX"] = "/gw"
+    request = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "workflow_list", "arguments": {}},
+        }
+    )
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-m", "umrs.agent_mcp.cli"],
+            input=request + "\n",
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+            check=True,
+        )
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        thread.join(timeout=5)
+
+    response = json.loads(completed.stdout)
+    result = response["result"]
+    assert result["isError"] is False
+    assert result["structuredContent"] == {
+        "ok": True,
+        "http_status": 200,
+        "platform_error_code": None,
+        "request_id": "stdio-request",
+        "result": {"workflows": []},
+    }
+    assert gateway.received == [("/gw/workflows", "Bearer stdio-test-token")]

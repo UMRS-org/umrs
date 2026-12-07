@@ -12,20 +12,23 @@ import math
 import re
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, TextIO
+from typing import Any, TextIO
 from urllib.parse import quote
 
 from jsonschema import Draft202012Validator, SchemaError
 
-from .config import MCPConfig
-from .gateway import GatewayClient, GatewayResult
-from .manifest import load_contract
+from .config import resolve_config
+from .http import GatewayTransport, HTTPResult
+from .operations import load_contract
 
 MAX_PLAN_FILE_BYTES = 1_048_576
-_ENVELOPE_KEYS = frozenset({"ok", "http_status", "platform_error_code", "request_id", "result"})
+_ENVELOPE_KEYS = frozenset(
+    {"ok", "http_status", "platform_error_code", "request_id", "result"}
+)
 _BASELINE_SIGNED_FIELDS = (
     "project_id",
     "user_id",
@@ -152,22 +155,36 @@ def _validate_response_schema(result: dict[str, Any]) -> None:
     try:
         validator = Draft202012Validator(schema)
         validator.check_schema(schema)
-        errors = sorted(validator.iter_errors(result), key=lambda error: error.json_path)
+        errors = sorted(
+            validator.iter_errors(result), key=lambda error: error.json_path
+        )
     except SchemaError as exc:
         raise PlanCommitError("invalid_plan_schema", exc.message) from exc
     if errors:
-        details = "; ".join(f"{error.json_path} failed {error.validator}" for error in errors[:3])
-        _refuse("invalid_plan_response", f"WorkflowPlanResponse validation failed: {details}")
+        details = "; ".join(
+            f"{error.json_path} failed {error.validator}" for error in errors[:3]
+        )
+        _refuse(
+            "invalid_plan_response",
+            f"WorkflowPlanResponse validation failed: {details}",
+        )
 
 
 def _signed_expiry(signed: dict[str, Any]) -> datetime:
     raw = signed.get("expires_at")
     try:
-        expires_at = datetime.fromisoformat(raw) if isinstance(raw, str) else None
+        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        expires_at = datetime.fromisoformat(normalized)
     except ValueError:
         expires_at = None
-    if expires_at is None or expires_at.tzinfo is None or expires_at.utcoffset() is None:
-        _refuse("invalid_plan_response", "signed.expires_at must be timezone-aware ISO-8601")
+    if (
+        expires_at is None
+        or expires_at.tzinfo is None
+        or expires_at.utcoffset() is None
+    ):
+        _refuse(
+            "invalid_plan_response", "signed.expires_at must be timezone-aware ISO-8601"
+        )
     return expires_at
 
 
@@ -198,11 +215,15 @@ def _reject_contradictions(result: dict[str, Any], signed: dict[str, Any]) -> No
 
 def _commit_path(workflow_name: str) -> str:
     if workflow_name in {".", ".."}:
-        _refuse("invalid_plan_response", "signed.workflow_name is not a valid path value")
-    return f"/gw/workflows/{quote(workflow_name, safe='')}/commit"
+        _refuse(
+            "invalid_plan_response", "signed.workflow_name is not a valid path value"
+        )
+    return f"/umrs/workflows/{quote(workflow_name, safe='')}/commit"
 
 
-def _validated_workflow_name(result: dict[str, Any], signed: dict[str, Any], digest: Any) -> str:
+def _validated_workflow_name(
+    result: dict[str, Any], signed: dict[str, Any], digest: Any
+) -> str:
     workflow_name = signed.get("workflow_name")
     if result["status"] != "ok":
         _refuse("invalid_plan_response", "result.status must be 'ok'")
@@ -211,7 +232,10 @@ def _validated_workflow_name(result: dict[str, Any], signed: dict[str, Any], dig
     if not workflow_name.strip():
         _refuse("invalid_plan_response", "signed.workflow_name must not be empty")
     if not isinstance(digest, str) or _DIGEST_RE.fullmatch(digest) is None:
-        _refuse("invalid_plan_response", "digest must be 64 lowercase hexadecimal characters")
+        _refuse(
+            "invalid_plan_response",
+            "digest must be 64 lowercase hexadecimal characters",
+        )
     if result["plan_id"] != f"plan-{digest[:24]}":
         _refuse("invalid_plan_response", "plan_id must be 'plan-' plus digest[:24]")
     return workflow_name
@@ -258,8 +282,13 @@ def _is_tty(stream: TextIO) -> bool:
 
 
 def _render_review(plan: SavedPlan, stderr: TextIO) -> None:
-    print("UMRS WORKFLOW PLAN REVIEW — local file, not yet server verified", file=stderr)
-    print(f"Envelope request_id (UNVERIFIED metadata): {_canonical(plan.request_id)}", file=stderr)
+    print(
+        "UMRS WORKFLOW PLAN REVIEW — local file, not yet server verified", file=stderr
+    )
+    print(
+        f"Envelope request_id (UNVERIFIED metadata): {_canonical(plan.request_id)}",
+        file=stderr,
+    )
     intent_grant = {
         "requires_intent": plan.requires_intent,
         "result_grant_id": plan.grant_id,
@@ -292,11 +321,18 @@ def _confirm_once(plan: SavedPlan, stdin: TextIO, stderr: TextIO) -> None:
     if not _is_tty(stdin) or not _is_tty(stderr):
         _refuse("interactive_terminal_required", "both stdin and stderr must be TTYs")
     _render_review(plan, stderr)
-    print(f"Type exactly COMMIT {plan.digest} to commit once.\n> ", end="", file=stderr, flush=True)
+    print(
+        f"Type exactly COMMIT {plan.digest} to commit once.\n> ",
+        end="",
+        file=stderr,
+        flush=True,
+    )
     response = stdin.readline()
     expected = f"COMMIT {plan.digest}"
     if response not in {expected + "\n", expected + "\r\n"}:
-        _refuse("confirmation_mismatch", "confirmation did not match; no request was sent")
+        _refuse(
+            "confirmation_mismatch", "confirmation did not match; no request was sent"
+        )
 
 
 def _ensure_not_expired(plan: SavedPlan, now: Callable[[], float]) -> None:
@@ -324,7 +360,7 @@ def _local_error(error: PlanCommitError, stderr: TextIO) -> int:
 
 
 def _print_gateway_result(
-    result: GatewayResult, plan: SavedPlan, *, exit_code: int | None = None
+    result: HTTPResult, plan: SavedPlan, *, exit_code: int | None = None
 ) -> int:
     payload = result.payload()
     if result.status == 0 or 500 <= result.status < 600:
@@ -334,12 +370,12 @@ def _print_gateway_result(
     return exit_code if exit_code is not None else (0 if result.ok else 1)
 
 
-async def commit_saved_plan(
+def commit_saved_plan(
     path: str | Path,
     *,
     stdin: TextIO | None = None,
     stderr: TextIO | None = None,
-    client: GatewayClient | None = None,
+    client: GatewayTransport | None = None,
     now: Callable[[], float] = time.time,
 ) -> int:
     """Review and commit once; all local refusals and confirmation precede HTTP."""
@@ -347,22 +383,28 @@ async def commit_saved_plan(
     error_stream = sys.stderr if stderr is None else stderr
     try:
         plan = _confirmed_plan(path, input_stream, error_stream, now)
-        active_client = client if client is not None else GatewayClient(MCPConfig.from_env())
+        active_client = (
+            client if client is not None else GatewayTransport(resolve_config())
+        )
     except PlanCommitError as exc:
         return _local_error(exc, error_stream)
     except ValueError as exc:
-        return _local_error(PlanCommitError("configuration_error", str(exc)), error_stream)
+        return _local_error(
+            PlanCommitError("configuration_error", str(exc)), error_stream
+        )
     except KeyboardInterrupt:
-        _local_error(PlanCommitError("interrupted", "confirmation interrupted"), error_stream)
+        _local_error(
+            PlanCommitError("interrupted", "confirmation interrupted"), error_stream
+        )
         return 130
     try:
-        result = await active_client.request(
+        result = active_client.request(
             "POST",
             plan.commit_path,
             json_body={"signed": plan.signed, "digest": plan.digest, "auto": False},
         )
     except KeyboardInterrupt:
-        interrupted = GatewayResult(
+        interrupted = HTTPResult(
             0,
             {
                 "kind": "interrupted_after_dispatch",

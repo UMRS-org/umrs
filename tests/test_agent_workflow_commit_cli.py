@@ -9,8 +9,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-
-from umrs_mcp import cli
+from umrs.agent_mcp import cli
 
 DIGEST = "d" * 64
 FUTURE = "2999-01-01T00:00:00Z"
@@ -28,7 +27,7 @@ class CommitHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(response)
 
-    def log_message(self, _format, *args):
+    def log_message(self, _format, *_args):
         return
 
 
@@ -112,7 +111,7 @@ def drain_fd(descriptor, chunks):
 def test_cli_dispatches_workflow_and_skills_without_confusion(monkeypatch, capsys, tmp_path):
     seen = []
 
-    async def fake_commit(path):
+    def fake_commit(path):
         seen.append(path)
         return 0
 
@@ -121,12 +120,13 @@ def test_cli_dispatches_workflow_and_skills_without_confusion(monkeypatch, capsy
     assert cli.main(["workflow", "commit", str(destination)]) == 0
     assert seen == [destination]
     assert cli.main(["skills", "list"]) == 0
+    assert cli.main(["skills", "export", str(tmp_path / "exported")]) == 0
     assert seen == [destination]
-    assert "umrs-workflows" in capsys.readouterr().out
+    assert "workflows" in capsys.readouterr().out
 
 
 def test_commit_has_no_yes_or_force_bypass(monkeypatch, tmp_path):
-    async def unexpected_commit(_path):
+    def unexpected_commit(_path):
         raise AssertionError("a bypass argument must not start the command")
 
     monkeypatch.setattr(cli, "commit_saved_plan", unexpected_commit)
@@ -146,9 +146,18 @@ def test_real_pty_commit_makes_one_loopback_request(tmp_path):
     master, slave = pty.openpty()
     environment = os.environ.copy()
     environment["UMRS_GATEWAY_URL"] = f"http://127.0.0.1:{server.server_port}"
-    environment["UMRS_GATEWAY_TOKEN"] = "pty-test-token"
+    environment["UMRS_API_KEY"] = "pty-test-token"
+    environment["UMRS_API_PREFIX"] = "/gw"
+    environment["UMRS_CONFIG"] = str(tmp_path / "no-profiles")
     process = subprocess.Popen(
-        [sys.executable, "-m", "umrs_mcp", "workflow", "commit", str(path)],
+        [
+            sys.executable,
+            "-m",
+            "umrs.agent_mcp.cli",
+            "workflow",
+            "commit",
+            str(path),
+        ],
         stdin=slave,
         stdout=subprocess.PIPE,
         stderr=slave,

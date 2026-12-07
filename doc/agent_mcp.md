@@ -52,19 +52,25 @@ For a direct UMRS sidecar rather than the authenticated edge, set
 `UMRS_API_PREFIX=/umrs` and point `UMRS_GATEWAY_URL` at that sidecar. The
 default `/gw` prefix includes the special `/umrs/k2/*` →
 `/gw/knowledge/ingest/*` route mapping. `UMRS_MCP_TIMEOUT` controls HTTP
-request time in seconds (default 30).
+request time in seconds (default 30, maximum 600). The gateway must use HTTPS
+except on loopback, and credential-bearing URLs are refused.
+`UMRS_MCP_OUTPUT_CHAR_BUDGET` bounds each tool result (default 32000).
 
 ## Tool coverage
 
-The server builds its core tools from the packaged ADR-105
-`agent-tools.json` and `agent-openapi.json` contracts. It currently provides
-41 explicit tools; there is no unrestricted raw-HTTP or arbitrary-path tool.
+The server builds its core tools from the packaged 23-operation ADR-105/124
+`agent-tools.json` and `agent-openapi.json` contracts plus reviewed native
+operations. It provides 32 safe tools by default and 43 tools when started
+with `--allow-elevated` (also available as `UMRS_MCP_MAX_RISK=elevated`).
+There is no unrestricted raw-HTTP or arbitrary-path tool. Local risk exposure
+is not authorization: the user must request the specific mutation and UMRS
+remains authoritative.
 
 | Area | Tools |
 |---|---|
 | Discovery | `platform_health`, `platform_guide`, `agent_brief` |
-| Durable jobs | `job_list`, `job_status`, `job_events`, `job_cancel`, `job_retry` |
-| Workflows | `workflow_list`, `workflow_describe`, `workflow_plan`, `workflow_run`, `workflow_trigger`, `workflow_status`, `workflow_wait`, `workflow_results`, `workflow_cancel`, `workflow_upload` |
+| Durable jobs | `job_list`, `job_status`, `job_events`, `job_receipt`, `job_cancel`, `job_retry` |
+| Workflows | `workflow_list`, `workflow_describe`, `workflow_executions`, `workflow_plan`, `workflow_run`, `workflow_trigger`, `workflow_status`, `workflow_wait`, `workflow_results`, `workflow_cancel`, `workflow_upload` |
 | Models and endpoints | `model_list`, `model_get`, `endpoint_list`, `endpoint_status`, `endpoint_provision`, `endpoint_stop` |
 | Knowledge and RAG | `knowledge_graph_list`, `knowledge_graph_get`, `knowledge_graph_content`, `knowledge_query`, `knowledge_propose`, `knowledge_proposal_list`, `knowledge_proposal_get`, `knowledge_ingest`, `rag_query`, `rag_list_documents`, `rag_get_document` |
 | Files | `file_list` |
@@ -82,9 +88,11 @@ The following are not exposed as MCP tools:
 
 - offline administration, account/credential/key minting, secret-broker and
   internal orchestrator routes;
-- `workflow_commit`, whose current ADR-105 contract is `companion-only`
-  (external MCP has no R4 approval ladder). A `require_plan` project can need
-  that companion approval path;
+- `workflow_commit` and `job_commit` as generic MCP tools; the contract marks
+  commit `companion-only`. An ordinary saved plan can instead be reviewed and
+  committed once through the separate human CLI below. Signed intent, grants,
+  own-account execution and all other delegation stay in the trusted ADR-112
+  path; `require_plan` alone is not execution authorization;
 - human decisions, including knowledge-proposal approval and skill review;
 - model-selected local-file RAG upload, raw/presigned storage access, and
   direct ZeroMQ data movement. Those remain subject to their own interfaces
@@ -107,10 +115,15 @@ inspect the same installed resources without a gateway or credentials:
 ```bash
 umrs-mcp --list-skills
 umrs-mcp --show-skill workflows
+umrs-mcp skills list
+umrs-mcp skills export /explicit/destination/skills
 ```
 
-The skills contain procedures rather than static deployment inventories.
-Use live tools for models, endpoints, quotas, workflows, graphs, and jobs.
+The exporter uses the same four directory names as the MCP resources and
+refuses to overwrite existing skill directories. It never edits agent
+configuration automatically. The skills contain procedures rather than static
+deployment inventories; use live tools for models, endpoints, quotas,
+workflows, graphs, and jobs.
 
 ## Local policy and upload confinement
 
@@ -128,3 +141,43 @@ read arbitrary local paths.
 
 Protocol responses and logs never intentionally include the bearer token;
 stdout contains only MCP JSON-RPC messages while the server is running.
+Successful and failed HTTP tool calls use the same structured envelope:
+`ok`, `http_status`, `platform_error_code`, `request_id`, and `result` or
+`error`. Oversized responses become bounded `response_too_large` errors and
+retain bounded durable execution/job identifiers for reconciliation. Network
+failures are not retried. Redirects are returned as errors without being
+followed, so they cannot turn a one-shot POST into another authenticated GET.
+
+## Human-only saved-plan commit
+
+Save only the MCP `structuredContent` object from a successful `workflow_plan`
+call as `PLAN_FILE`, not the complete MCP response wrapper or only its result.
+Then ask the human operator—not the agent—to run:
+
+```bash
+umrs-mcp workflow commit PLAN_FILE
+```
+
+The exact envelope contains `ok`, `http_status`, `platform_error_code`,
+`request_id`, and `result`. The CLI validates its complete
+`WorkflowPlanResponse`, bounds the input file, and refuses duplicate keys,
+non-finite numbers, contradictory mirrored fields, expired or malformed plans,
+and every non-null result/signed `grant_id`. It requires explicit
+`requires_intent: false`; intent and grant flows are not implemented here.
+Additional signed extension fields are preserved, while no signing or
+delegation inputs become generic MCP or CLI arguments.
+
+Both stdin and stderr must be TTYs. The review on stderr includes the full
+canonical signed object, complete digest and plan id, expiry, unverified
+request and intent/grant metadata, and every informational step as escaped
+JSON. The only accepted response is `COMMIT <full-digest>`; there is no force
+or `--yes` bypass. Expiry is checked before and after confirmation. A refusal,
+EOF or pre-dispatch interrupt sends no HTTP request.
+
+After confirmation one request posts `signed`, `digest`, and `auto: false`.
+HTTP status zero, 5xx and post-dispatch interruption report
+`outcome_unknown: true` with the plan id because acceptance may have occurred.
+There is no retry. Reconcile through safe reads before another mutation.
+TTY confirmation is only a local process boundary, not human authentication or
+a server-recorded approval; UMRS's HMAC verification, re-resolution and
+admission remain authoritative.

@@ -1,15 +1,15 @@
 """Strict saved-envelope validation and one-shot interactive plan commit."""
 
+import http.client
 import io
 import json
 from datetime import datetime, timezone
 
-import httpx
 import pytest
-
-from umrs_mcp.config import MCPConfig
-from umrs_mcp.gateway import GatewayClient, GatewayResult
-from umrs_mcp.workflow_commit import (
+import umrs.agent_mcp.workflow_commit as workflow_commit_module
+from umrs.agent_mcp.config import MCPConfig
+from umrs.agent_mcp.http import GatewayTransport, HTTPResult
+from umrs.agent_mcp.workflow_commit import (
     MAX_PLAN_FILE_BYTES,
     PlanCommitError,
     commit_saved_plan,
@@ -44,11 +44,11 @@ class TTYText(io.StringIO):
 
 class RecordingClient:
     def __init__(self, result=None, exception=None):
-        self.result = result or GatewayResult(200, {"execution_id": "exec-1"})
+        self.result = result or HTTPResult(200, {"execution_id": "exec-1"})
         self.exception = exception
         self.calls = []
 
-    async def request(self, method, path, **kwargs):
+    def request(self, method, path, **kwargs):
         self.calls.append((method, path, kwargs))
         if self.exception is not None:
             raise self.exception
@@ -132,7 +132,7 @@ def assert_refusal(tmp_path, value, code):
 def test_loads_only_the_standalone_envelope_and_preserves_signed_extensions(tmp_path):
     plan = load_saved_plan(write_json(tmp_path))
     assert plan.signed["future_signed_field"] == {"preserve": ["all", "values"]}
-    assert plan.commit_path == "/gw/workflows/a%2Fb%20c/commit"
+    assert plan.commit_path == "/umrs/workflows/a%2Fb%20c/commit"
     assert plan.request_id == "request-unverified"
 
 
@@ -153,9 +153,8 @@ def test_absent_and_null_grants_are_accepted_consistently(tmp_path, outer_grant,
     assert load_saved_plan(write_json(tmp_path, envelope)).signed is not None
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("location", ["result", "signed"])
-async def test_every_non_null_grant_is_refused_before_tty_or_http(tmp_path, location):
+def test_every_non_null_grant_is_refused_before_tty_or_http(tmp_path, location):
     envelope = plan_envelope()
     envelope["result"].pop("grant_id", None)
     envelope["result"]["signed"].pop("grant_id", None)
@@ -163,7 +162,7 @@ async def test_every_non_null_grant_is_refused_before_tty_or_http(tmp_path, loca
     target["grant_id"] = "grt-not-allowed"
     client = RecordingClient()
     stdin, stderr = TTYText(f"COMMIT {DIGEST}\n"), TTYText()
-    return_code = await commit_saved_plan(
+    return_code = commit_saved_plan(
         write_json(tmp_path, envelope), stdin=stdin, stderr=stderr, client=client
     )
     assert return_code == 2
@@ -269,14 +268,13 @@ def test_rejects_invalid_plan_response_fields(tmp_path, field, value, code):
     assert_refusal(tmp_path, envelope, code)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("field", BASELINE_SIGNED_FIELDS)
-async def test_every_baseline_signed_field_is_required_before_tty_or_http(tmp_path, field):
+def test_every_baseline_signed_field_is_required_before_tty_or_http(tmp_path, field):
     envelope = plan_envelope()
     del envelope["result"]["signed"][field]
     client = RecordingClient()
     stdin, stderr = TTYText(f"COMMIT {DIGEST}\n"), TTYText()
-    return_code = await commit_saved_plan(
+    return_code = commit_saved_plan(
         write_json(tmp_path, envelope), stdin=stdin, stderr=stderr, client=client
     )
     assert return_code == 2
@@ -292,6 +290,20 @@ def test_signed_expiry_must_be_timezone_aware_iso8601(tmp_path, expires_at):
     envelope["result"]["signed"]["expires_at"] = expires_at
     envelope["result"]["expires_at"] = expires_at
     assert_refusal(tmp_path, envelope, "invalid_plan_response")
+
+
+def test_terminal_z_expiry_uses_the_python310_iso_subset(tmp_path, monkeypatch):
+    class Python310Datetime(datetime):
+        @classmethod
+        def fromisoformat(cls, value):
+            if value.endswith("Z"):
+                raise ValueError("Python 3.10 does not accept trailing Z")
+            return datetime.fromisoformat(value)
+
+    monkeypatch.setattr(workflow_commit_module, "datetime", Python310Datetime)
+    plan = load_saved_plan(write_json(tmp_path))
+
+    assert plan.expires_at.isoformat() == "2999-01-01T00:00:00+00:00"
 
 
 @pytest.mark.parametrize(
@@ -319,15 +331,14 @@ def test_rejects_every_contradictory_duplicated_field(tmp_path, field, contradic
     assert_refusal(tmp_path, envelope, "plan_contradiction")
 
 
-@pytest.mark.asyncio
-async def test_local_expiry_is_refused_before_review_or_http(tmp_path, capsys):
+def test_local_expiry_is_refused_before_review_or_http(tmp_path, capsys):
     envelope = plan_envelope()
     expired = "2000-01-01T00:00:00Z"
     envelope["result"]["signed"]["expires_at"] = expired
     envelope["result"]["expires_at"] = expired
     client = RecordingClient()
     stdin, stderr = TTYText(f"COMMIT {DIGEST}\n"), TTYText()
-    return_code = await commit_saved_plan(
+    return_code = commit_saved_plan(
         write_json(tmp_path, envelope), stdin=stdin, stderr=stderr, client=client
     )
     assert return_code == 2
@@ -338,13 +349,12 @@ async def test_local_expiry_is_refused_before_review_or_http(tmp_path, capsys):
     assert capsys.readouterr().out == ""
 
 
-@pytest.mark.asyncio
-async def test_expiry_is_rechecked_once_after_confirmation(tmp_path):
+def test_expiry_is_rechecked_once_after_confirmation(tmp_path):
     path = write_json(tmp_path)
     times = iter([0.0, float(datetime(3000, 1, 1, tzinfo=timezone.utc).timestamp())])
     client = RecordingClient()
     stdin, stderr = TTYText(f"COMMIT {DIGEST}\n"), TTYText()
-    return_code = await commit_saved_plan(
+    return_code = commit_saved_plan(
         path, stdin=stdin, stderr=stderr, client=client, now=lambda: next(times)
     )
     assert return_code == 2
@@ -353,15 +363,12 @@ async def test_expiry_is_rechecked_once_after_confirmation(tmp_path):
     assert "plan_expired" in stderr.getvalue()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(("stdin_tty", "stderr_tty"), [(False, True), (True, False)])
-async def test_non_tty_refuses_without_reading_confirmation_or_http(
-    tmp_path, stdin_tty, stderr_tty
-):
+def test_non_tty_refuses_without_reading_confirmation_or_http(tmp_path, stdin_tty, stderr_tty):
     input_stream = TTYText(f"COMMIT {DIGEST}\n") if stdin_tty else io.StringIO("unread")
     error_stream = TTYText() if stderr_tty else io.StringIO()
     client = RecordingClient()
-    return_code = await commit_saved_plan(
+    return_code = commit_saved_plan(
         write_json(tmp_path), stdin=input_stream, stderr=error_stream, client=client
     )
     assert return_code == 2
@@ -370,14 +377,13 @@ async def test_non_tty_refuses_without_reading_confirmation_or_http(
     assert "interactive_terminal_required" in error_stream.getvalue()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "response", ["", f"COMMIT {DIGEST}", "COMMIT wrong\n", f" COMMIT {DIGEST}\n"]
 )
-async def test_eof_or_wrong_confirmation_has_one_prompt_and_no_http(tmp_path, response):
+def test_eof_or_wrong_confirmation_has_one_prompt_and_no_http(tmp_path, response):
     input_stream, error_stream = TTYText(response), TTYText()
     client = RecordingClient()
-    return_code = await commit_saved_plan(
+    return_code = commit_saved_plan(
         write_json(tmp_path), stdin=input_stream, stderr=error_stream, client=client
     )
     assert return_code == 2
@@ -385,45 +391,57 @@ async def test_eof_or_wrong_confirmation_has_one_prompt_and_no_http(tmp_path, re
     assert client.calls == []
 
 
-@pytest.mark.asyncio
-async def test_ctrl_c_returns_130_without_http(tmp_path):
+def test_ctrl_c_returns_130_without_http(tmp_path):
     class InterruptingTTY(TTYText):
         def readline(self):
             raise KeyboardInterrupt
 
     client = RecordingClient()
-    return_code = await commit_saved_plan(
+    return_code = commit_saved_plan(
         write_json(tmp_path), stdin=InterruptingTTY(), stderr=TTYText(), client=client
     )
     assert return_code == 130
     assert client.calls == []
 
 
-@pytest.mark.asyncio
-async def test_review_is_escaped_and_success_uses_escaped_route_and_exact_body(tmp_path, capsys):
+def test_review_is_escaped_and_success_uses_escaped_route_and_exact_body(
+    tmp_path, capsys, monkeypatch
+):
     requests = []
 
-    def handler(request):
-        requests.append(request)
-        return httpx.Response(
-            200,
-            json={"execution_id": "exec-1", "existing_run": True},
-            headers={"x-request-id": "gateway-request"},
-        )
+    class Response:
+        status = 200
+        headers = {"x-request-id": "gateway-request"}
 
-    config = MCPConfig(gateway_url="https://edge.example.test", gateway_token="test-token")
-    client = GatewayClient(config, httpx.MockTransport(handler))
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return json.dumps({"execution_id": "exec-1", "existing_run": True}).encode()
+
+    def open(request, timeout):
+        requests.append((request, timeout))
+        return Response()
+
+    monkeypatch.setattr("urllib.request.urlopen", open)
+    config = MCPConfig(gateway_url="https://edge.example.test", api_key="test-token")
+    client = GatewayTransport(config)
+    client._opener.open = open
     stderr = TTYText()
-    return_code = await commit_saved_plan(
+    return_code = commit_saved_plan(
         write_json(tmp_path),
         stdin=TTYText(f"COMMIT {DIGEST}\n"),
         stderr=stderr,
         client=client,
     )
     assert (return_code, len(requests)) == (0, 1)
-    request = requests[0]
-    assert request.url.raw_path == b"/gw/workflows/a%2Fb%20c/commit"
-    body = json.loads(request.content)
+    request, timeout = requests[0]
+    assert request.full_url == "https://edge.example.test/gw/workflows/a%2Fb%20c/commit"
+    assert timeout == 30
+    body = json.loads(request.data)
     assert (
         set(body),
         body["auto"],
@@ -453,16 +471,15 @@ async def test_review_is_escaped_and_success_uses_escaped_route_and_exact_body(t
     )
 
 
-@pytest.mark.asyncio
-async def test_gateway_failure_preserves_typed_error_and_request_id(tmp_path, capsys):
-    result = GatewayResult(
+def test_gateway_failure_preserves_typed_error_and_request_id(tmp_path, capsys):
+    result = HTTPResult(
         403,
         {"detail": "stale"},
         platform_error_code="workflows.plan_stale",
         request_id="request-403",
     )
     client = RecordingClient(result)
-    return_code = await commit_saved_plan(
+    return_code = commit_saved_plan(
         write_json(tmp_path),
         stdin=TTYText(f"COMMIT {DIGEST}\n"),
         stderr=TTYText(),
@@ -476,17 +493,16 @@ async def test_gateway_failure_preserves_typed_error_and_request_id(tmp_path, ca
     assert "outcome_unknown" not in payload
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("status", [500, 502, 504])
-async def test_http_5xx_is_uncertain_and_preserves_gateway_metadata(tmp_path, capsys, status):
-    result = GatewayResult(
+def test_http_5xx_is_uncertain_and_preserves_gateway_metadata(tmp_path, capsys, status):
+    result = HTTPResult(
         status,
         {"detail": "upstream result unavailable"},
         platform_error_code="gateway.upstream_error",
         request_id=f"request-{status}",
     )
     client = RecordingClient(result)
-    return_code = await commit_saved_plan(
+    return_code = commit_saved_plan(
         write_json(tmp_path),
         stdin=TTYText(f"COMMIT {DIGEST}\n"),
         stderr=TTYText(),
@@ -501,10 +517,9 @@ async def test_http_5xx_is_uncertain_and_preserves_gateway_metadata(tmp_path, ca
     assert payload["request_id"] == f"request-{status}"
 
 
-@pytest.mark.asyncio
-async def test_interrupt_after_dispatch_is_uncertain_and_never_retried(tmp_path, capsys):
+def test_interrupt_after_dispatch_is_uncertain_and_never_retried(tmp_path, capsys):
     client = RecordingClient(exception=KeyboardInterrupt())
-    return_code = await commit_saved_plan(
+    return_code = commit_saved_plan(
         write_json(tmp_path),
         stdin=TTYText(f"COMMIT {DIGEST}\n"),
         stderr=TTYText(),
@@ -518,10 +533,9 @@ async def test_interrupt_after_dispatch_is_uncertain_and_never_retried(tmp_path,
     assert payload["error"]["kind"] == "interrupted_after_dispatch"
 
 
-@pytest.mark.asyncio
-async def test_transport_failure_is_uncertain_and_never_retried(tmp_path, capsys):
-    client = RecordingClient(GatewayResult(0, {"kind": "transport_error"}))
-    return_code = await commit_saved_plan(
+def test_transport_failure_is_uncertain_and_never_retried(tmp_path, capsys):
+    client = RecordingClient(HTTPResult(0, {"kind": "transport_error"}))
+    return_code = commit_saved_plan(
         write_json(tmp_path),
         stdin=TTYText(f"COMMIT {DIGEST}\n"),
         stderr=TTYText(),
@@ -534,12 +548,49 @@ async def test_transport_failure_is_uncertain_and_never_retried(tmp_path, capsys
     assert payload["outcome_unknown"] is True
 
 
-@pytest.mark.asyncio
-async def test_missing_configuration_is_a_clean_typed_local_error(tmp_path, monkeypatch):
+def test_truncated_success_response_is_uncertain_and_never_retried(tmp_path, monkeypatch, capsys):
+    class TruncatedResponse:
+        status = 200
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            raise http.client.IncompleteRead(b"{")
+
+    def open(_request, timeout):
+        return TruncatedResponse()
+
+    monkeypatch.setattr("urllib.request.urlopen", open)
+    client = GatewayTransport(MCPConfig("https://edge.example.test", "test-token"))
+    client._opener.open = open
+    return_code = commit_saved_plan(
+        write_json(tmp_path),
+        stdin=TTYText(f"COMMIT {DIGEST}\n"),
+        stderr=TTYText(),
+        client=client,
+    )
+    payload = json.loads(capsys.readouterr().out)
+
+    assert (return_code, payload["plan_id"], payload["outcome_unknown"]) == (
+        1,
+        PLAN_ID,
+        True,
+    )
+    assert payload["error"]["error"] == "connection_failed"
+
+
+def test_missing_configuration_is_a_clean_typed_local_error(tmp_path, monkeypatch):
     monkeypatch.delenv("UMRS_GATEWAY_URL", raising=False)
-    monkeypatch.delenv("UMRS_GATEWAY_TOKEN", raising=False)
+    monkeypatch.delenv("UMRS_API_KEY", raising=False)
+    monkeypatch.delenv("UMRS_JWT", raising=False)
+    monkeypatch.setenv("UMRS_CONFIG", str(tmp_path / "no-profiles"))
     stderr = TTYText()
-    return_code = await commit_saved_plan(
+    return_code = commit_saved_plan(
         write_json(tmp_path), stdin=TTYText(f"COMMIT {DIGEST}\n"), stderr=stderr
     )
     assert return_code == 2
