@@ -153,7 +153,7 @@ umrs ping                 # against a configured server profile (~/.config/umrs/
 umrs info                 # profile, mode (must be `direct` for umrs-front clusters), ZeroMQ status
 ```
 
-`umrs` requires `umrs-protocol>=0.3.0`, which is not published (PyPI holds
+`umrs` requires `umrs-protocol>=0.3.1`, which is not published (PyPI holds
 only a `0.0.0` name reservation), so install `protocol/` from this checkout
 in the same command: `uv pip install -e src/` alone cannot resolve it. The
 `client-full` extra adds the direct ZeroMQ transport and the S3 libraries
