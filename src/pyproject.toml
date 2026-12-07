@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "umrs"
-version = "0.3.0"
+version = "0.3.1"
 description = "UMRS — Unified Model Registry & Storage"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
@@ -21,7 +21,7 @@ requires-python = ">=3.10"
 # ``pip install -e ../protocol``.
 dependencies = [
     "jsonschema>=4.18",  # referencing (ADR-105 S1 validation imports it)
-    "umrs-protocol>=0.3.0",
+    "umrs-protocol>=0.3.1",
 ]
 
 [project.optional-dependencies]
