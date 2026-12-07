@@ -2655,7 +2655,7 @@ def _ensure_user_config_after_login(username: str, args) -> int:
             # Agent/headless login is deterministic: never replace user state.
             set_current_user_config(str(cfg_path))
             return 0
-        print(f"\n  User config already exists: {_dim(str(cfg_path))}")
+        print("\n  User config already exists.")
         try:
             answer = (
                 input("  Overwrite with a fresh default config? [y/N] ").strip().lower()
@@ -2679,33 +2679,13 @@ def _ensure_user_config_after_login(username: str, args) -> int:
         f.write("\n")
 
     set_current_user_config(str(cfg_path))
-    print(f"\n  {_green('✓')} User config created → {_bold(str(cfg_path))}")
+    print(f"\n  {_green('✓')} User config initialized.")
     print(f"  Add experiences via: {_cyan('umrs experience add <experience.json>')}")
     print(f"  Then reload:        {_cyan('umrs reload')}")
     return 0
 
 
-def _print_login_identity(claims: dict | None) -> None:
-    """Display unverified JWT identity fields without using them as authority."""
-    if not claims:
-        return
-    print("  JWT identity (display only, not authoritative):")
-    if claims.get("sub"):
-        print(f"    Username: {claims['sub']}")
-    if "email" in claims:
-        print(f"    Email: {claims['email']}")
-    if "project_id" in claims:
-        print(f"    Project: {claims['project_id']}")
-    expires_at = claims.get("exp")
-    if not isinstance(expires_at, (int, float)):
-        return
-    remaining = expires_at - time.time()
-    if remaining <= 0:
-        print("    Token EXPIRED")
-        return
-    hours = int(remaining // 3600)
-    mins = int((remaining % 3600) // 60)
-    print(f"    Expires in: {hours}h {mins}m")
+# JWT claims select connection settings; never print token-derived values.
 
 
 def _login_api_key(args) -> str | None:
@@ -2792,27 +2772,19 @@ def _write_login_profile(args, api_key, gateway_url, username) -> tuple[str, Pat
     token_path = profile_path.with_suffix(".token")
     token_path.write_text(api_key + "\n", encoding="utf-8")
     token_path.chmod(0o600)
-    print(f"✓ Connection profile '{profile_name}' saved → {profile_path}")
-    print(f"  JWT stored → {token_path}")
     return profile_name, profile_path
 
 
-def _verify_gateway_login(gateway_url, api_key, username) -> None:
-    print(f"  Verifying connection to {gateway_url} ...")
+def _verify_gateway_login(gateway_url, api_key) -> None:
     try:
         result = _http_ping(gateway_url, api_key)
-        if result.get("server_ready"):
-            print("  ✓ Server is reachable via gateway")
-        else:
-            print("  ✗ Server not ready via gateway (may still be starting)")
-    except Exception as exc:  # noqa: BLE001 — profile is saved for a later retry
-        print(f"  ✗ Connection check failed: {exc}")
-        print("  Profile saved — you can retry with `umrs ping`")
-    print(f"\n✓ Login complete for user '{username}' via {gateway_url}")
+        if not result.get("server_ready"):
+            print("  ✗ Gateway verification did not report ready; retry with `umrs ping`")
+    except Exception:  # noqa: BLE001 — profile is saved for a later retry
+        print("  ✗ Verification failed; profile saved — retry with `umrs ping`")
 
 
-def _verify_direct_login(args, username) -> None:
-    print(f"  Verifying connection to {args.host}:{args.port} ...")
+def _verify_direct_login(args) -> None:
     try:
         mq = MessageQueue(
             role="client",
@@ -2823,21 +2795,17 @@ def _verify_direct_login(args, username) -> None:
             prefer_env_server_host=False,
         )
         mq.set_timeouts(5000, 5000)
-        if mq.is_server_ready(timeout_ms=5000):
-            print("  ✓ Server is reachable")
-        else:
-            print("  ✗ Server did not respond to ping (may still be starting)")
-    except Exception as exc:  # noqa: BLE001 — profile is saved for a later retry
-        print(f"  ✗ Connection check failed: {exc}")
-        print("  Profile saved — you can retry with `umrs ping`")
-    print(f"\n✓ Login complete for user '{username}' on {args.host}:{args.port}")
+        if not mq.is_server_ready(timeout_ms=5000):
+            print("  ✗ Server verification did not report ready; retry with `umrs ping`")
+    except Exception:  # noqa: BLE001 — profile is saved for a later retry
+        print("  ✗ Verification failed; profile saved — retry with `umrs ping`")
 
 
-def _verify_login(args, api_key, gateway_url, username) -> None:
+def _verify_login(args, api_key, gateway_url) -> None:
     if args.mode == "gateway" and gateway_url:
-        _verify_gateway_login(gateway_url, api_key, username)
+        _verify_gateway_login(gateway_url, api_key)
         return
-    _verify_direct_login(args, username)
+    _verify_direct_login(args)
 
 
 def _handle_login(args):
@@ -2849,7 +2817,6 @@ def _handle_login(args):
 
     claims = decode_jwt_claims_unsafe(api_key)
     apply_jwt_connection_hints(args, claims)
-    _print_login_identity(claims)
     proceed, gateway_url = _login_gateway_url(args)
     if not proceed:
         return 1
@@ -2858,15 +2825,12 @@ def _handle_login(args):
     username = _login_username(args)
     if not username:
         return 1
-    profile_name, _profile_path = _write_login_profile(
-        args, api_key, gateway_url, username
-    )
-    _verify_login(args, api_key, gateway_url, username)
-    print(f"  Profile: {profile_name}")
+    _write_login_profile(args, api_key, gateway_url, username)
+    _verify_login(args, api_key, gateway_url)
     rc = _ensure_user_config_after_login(username, args)
     if rc:
         return rc
-    print("  Run `umrs ping` to verify full connectivity.")
+    print("✓ Login complete. Run `umrs ping` to verify full connectivity.")
     return 0
 
 
@@ -3776,17 +3740,7 @@ class _ClientContext:
 # ---------------------------------------------------------------------------
 
 
-def _experience_control_queue(args, connection):
-    """Local experience edits need no transport; validation still needs ZMQ."""
-    if args.experience_action in {"add", "remove", "list", "recover"}:
-        return None
-    _maybe_bootstrap_curve_session(connection)
-    control_mq = _open_control_queue(connection)
-    if args.no_check_server:
-        return control_mq
-    return _ready_control_queue_or_exit(
-        connection, control_mq, exit_without_refresh=False
-    )
+# Local experience edits do not need a control queue.
 
 
 def _is_local_workflow_validation(args) -> bool:
@@ -8237,7 +8191,15 @@ def main():
                 explicit_server_ip=args.server_ip,
                 explicit_control_port=args.control_port,
             )
-            control_mq = _experience_control_queue(args, connection)
+            if args.experience_action in {"add", "remove", "list", "recover"}:
+                control_mq = None
+            else:
+                _maybe_bootstrap_curve_session(connection)
+                control_mq = _open_control_queue(connection)
+                if not args.no_check_server:
+                    control_mq = _ready_control_queue_or_exit(
+                        connection, control_mq, exit_without_refresh=False
+                    )
 
             # Load user config
             config_state = resolve_loaded_config(

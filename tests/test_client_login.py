@@ -91,6 +91,32 @@ def test_login_uses_jwt_gateway_and_profile_without_prompt(
     assert get_profile_path("rccs-cloud").with_suffix(".token").read_text().strip() == token
 
 
+def test_login_output_excludes_token_derived_identity_and_locations(
+    login_home: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    token = _jwt(
+        {
+            "sub": "scientist",
+            "email": "scientist@example.com",
+            "gateway_url": "https://gateway.example/rccs",
+            "profile": "rccs-cloud",
+        }
+    )
+    monkeypatch.setattr(client_umrs.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    _forbid_prompts_and_zmq(monkeypatch)
+    monkeypatch.setattr(client_umrs, "_http_ping", lambda *_: {"server_ready": True})
+
+    assert client_umrs._handle_login(_args(token)) == 0
+
+    output = capsys.readouterr().out
+    assert "scientist" not in output
+    assert "rccs-cloud" not in output
+    assert "gateway.example" not in output
+    assert token not in output
+    assert ".token" not in output
+    assert "User config" not in output
+
+
 def test_explicit_login_values_override_jwt_hints(
     login_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
