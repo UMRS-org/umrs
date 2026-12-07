@@ -45,9 +45,11 @@ def test_agent_mcp_uses_root_checkout_hosted_runner_and_python311(agent_job):
 
 
 def test_agent_mcp_uses_ephemeral_directories_and_native_tests(agent_job):
-    assert agent_job["env"]["UV_PYTHON"] == "${{ env.PYTHON_VERSION }}"
-    assert agent_job["env"]["UV_CACHE_DIR"].startswith("${{ runner.temp }}/")
+    # runner and nested env are not valid contexts in a job-level env map.
+    assert not agent_job.get("env")
     commands = "\n".join(_commands(agent_job))
+    assert "$RUNNER_TEMP/agent-mcp-test-venv" in commands
+    assert "$RUNNER_TEMP/agent-mcp-smoke/venv" in commands
     assert '"$RUNNER_TEMP/agent-mcp-test-venv/bin/python" -m pytest' in commands
     for test in (
         "tests/test_agent_mcp.py",

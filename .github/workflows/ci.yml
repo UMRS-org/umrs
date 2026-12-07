@@ -168,10 +168,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [lint, imports, test-protocol]
-    env:
-      UV_CACHE_DIR: ${{ runner.temp }}/agent-mcp-uv-cache
-      UV_PYTHON: ${{ env.PYTHON_VERSION }}
-      PIP_CACHE_DIR: ${{ runner.temp }}/agent-mcp-pip-cache
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
