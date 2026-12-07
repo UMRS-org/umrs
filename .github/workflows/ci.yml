@@ -161,6 +161,105 @@ jobs:
           pip install uv==0.9.5
           bash scripts/check_source_install.sh
 
+  agent-mcp:
+    # ADR-124: prove the native distribution's MCP, curated skills and wheel.
+    # All environments and artifacts stay outside the checkout.
+    name: Native agent MCP (tests, skills and wheels)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [lint, imports, test-protocol]
+    env:
+      UV_CACHE_DIR: ${{ runner.temp }}/agent-mcp-uv-cache
+      UV_PYTHON: ${{ env.PYTHON_VERSION }}
+      PIP_CACHE_DIR: ${{ runner.temp }}/agent-mcp-pip-cache
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install the native client and test tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install uv==0.9.5
+          uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/agent-mcp-test-venv"
+          uv pip install --python "$RUNNER_TEMP/agent-mcp-test-venv/bin/python" \
+            -e protocol -e src pytest==9.1.1 pytest-asyncio==1.4.0 skills-ref==0.1.1
+      - name: Test the native MCP and human workflow CLI
+        run: |
+          "$RUNNER_TEMP/agent-mcp-test-venv/bin/python" -m pytest \
+            tests/test_agent_mcp.py tests/test_agent_workflow_commit.py \
+            tests/test_agent_workflow_commit_cli.py tests/test_agent_skills_export.py \
+            --deselect tests/test_agent_mcp.py::test_every_tool_maps_to_a_mounted_umrs_route \
+            -q -p no:cacheprovider
+      - name: Validate every curated Agent Skill
+        run: |
+          for skill in platform workflows knowledge compute; do
+            "$RUNNER_TEMP/agent-mcp-test-venv/bin/agentskills" validate \
+              "src/umrs/agent_mcp/skills/$skill"
+          done
+      - name: Build protocol and native UMRS wheels
+        run: |
+          # umrs-protocol is not published, so the isolated smoke installs its
+          # wheel explicitly rather than resolving a same-named index package.
+          uv build --project protocol --wheel --out-dir "$RUNNER_TEMP/agent-mcp-dist"
+          uv build --project src --wheel --out-dir "$RUNNER_TEMP/agent-mcp-dist"
+      - name: Install and smoke the wheels without R4
+        run: |
+          uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/agent-mcp-smoke/venv"
+          uv pip install --python "$RUNNER_TEMP/agent-mcp-smoke/venv/bin/python" \
+            "$RUNNER_TEMP/agent-mcp-dist"/umrs_protocol-*.whl \
+            "$RUNNER_TEMP/agent-mcp-dist"/umrs-*.whl
+          uv pip check --python "$RUNNER_TEMP/agent-mcp-smoke/venv/bin/python"
+          mkdir -p "$RUNNER_TEMP/agent-mcp-smoke/home" "$RUNNER_TEMP/agent-mcp-smoke/xdg"
+          cd "$RUNNER_TEMP/agent-mcp-smoke"
+          export HOME="$RUNNER_TEMP/agent-mcp-smoke/home"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/agent-mcp-smoke/xdg"
+          unset PYTHONPATH
+          "$RUNNER_TEMP/agent-mcp-smoke/venv/bin/umrs-mcp" skills export exported-skills
+          "$RUNNER_TEMP/agent-mcp-smoke/venv/bin/python" - <<'PY'
+          import importlib.metadata as metadata
+          import importlib.util
+          import sys
+          from importlib import resources
+          from pathlib import Path
+
+          import umrs
+          from umrs.agent_mcp.config import MCPConfig
+          from umrs.agent_mcp.server import UMRSAgentMCPServer
+          from umrs.agent_mcp.skills import skill_names
+
+          installed = {
+              distribution.metadata["Name"].lower().replace("_", "-")
+              for distribution in metadata.distributions()
+          }
+          assert "umrs" in installed
+          assert not installed & {"r4", "r4-contracts", "r4-mcp"}
+          for module in ("r4", "r4_contracts", "r4_mcp"):
+              assert importlib.util.find_spec(module) is None, module
+          assert Path(umrs.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+
+          config = MCPConfig("http://127.0.0.1", None)
+          safe = UMRSAgentMCPServer(config, object())
+          elevated = UMRSAgentMCPServer(
+              MCPConfig("http://127.0.0.1", None, max_risk="elevated"), object()
+          )
+          assert len(safe.operations) == 32
+          assert len(elevated.operations) == 43
+          assert "workflow_commit" not in {item.name for item in elevated.operations}
+          expected_skills = ["compute", "knowledge", "platform", "workflows"]
+          assert skill_names() == expected_skills
+          package = resources.files("umrs.agent_mcp")
+          for contract in ("agent-tools.json", "agent-openapi.json"):
+              assert package.joinpath("contracts", contract).is_file()
+          for skill in expected_skills:
+              assert package.joinpath("skills", skill, "SKILL.md").is_file()
+              assert Path("exported-skills", skill, "SKILL.md").is_file()
+          assert Path(
+              "exported-skills/workflows/references/workflow-bundle.md"
+          ).is_file()
+          print("native wheel smoke OK: 32 safe / 43 elevated tools, four skills")
+          PY
+
   test-core:
     name: Full core suite (no R4 distributions or import roots)
     runs-on: ubuntu-latest
@@ -520,7 +619,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: always()
-    needs: [changes, lint, imports, test-protocol, source-install, test-core, test-r4-ext, migrations, image]
+    needs: [changes, lint, imports, test-protocol, source-install, agent-mcp, test-core, test-r4-ext, migrations, image]
     steps:
       - name: Require every previous result to be exactly success
         run: |
@@ -529,6 +628,7 @@ jobs:
           test "${{ needs.imports.result }}" = success
           test "${{ needs.test-protocol.result }}" = success
           test "${{ needs.source-install.result }}" = success
+          test "${{ needs.agent-mcp.result }}" = success
           test "${{ needs.test-core.result }}" = success
           test "${{ needs.test-r4-ext.result }}" = success
           test "${{ needs.migrations.result }}" = success

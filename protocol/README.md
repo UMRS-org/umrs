@@ -14,6 +14,7 @@ It holds what both sides of the UMRS boundary must agree on byte for byte:
 | `provenance`, `research`, `a2l` | execution provenance, research primitives, A2L conservation records |
 | `ask_policy` | ask-the-scientist action vocabulary shared by both loop venues |
 | `recipes`, `skills`, `security`, `workflow_package`, `workflows` | shared schemas and pre-flight validators |
+| `agent_tools` | stdlib-only UMRS manifest projection into closed client operation schemas; shared by R4 and standalone MCP adapters (ADR-124) |
 
 It has **no runtime dependencies** beyond the Python standard library.
 `import umrs_protocol` loads no submodule; import the one you need.
@@ -46,6 +47,9 @@ cd protocol && python -m pytest tests -q
 - `test_no_eager_imports.py`: `import umrs_protocol` loads no submodule;
 - `test_retired_codes.py`: retired codes are out of `known_error_codes()`,
   still decode, no server module raises one, and 1.0 ships them deleted.
+- `test_agent_tools.py`: manifest projection closes schemas, filters signing
+  inputs and risk/companion scope, and preserves safe path/request splitting
+  without importing an MCP framework or a client package.
 
 ## Retired error codes
 

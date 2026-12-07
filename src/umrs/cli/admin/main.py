@@ -2327,35 +2327,26 @@ def _umrs_api_delete(url: str, args: argparse.Namespace) -> dict | None:
     return umrs_api("DELETE", url, args)
 
 
-def _cmd_endpoint_list(args: argparse.Namespace, _store: UserStore) -> int:
-    """List all endpoints across all projects (admin view)."""
-    base = _umrs_base_url(args)
-    data = _umrs_api_get(f"{base}/umrs/endpoints?all_projects=true", args)
-
-    endpoints = data if isinstance(data, list) else data.get("endpoints", [])
-
-    # Apply filters
-    status_filter = getattr(args, "status", None)
+def _filter_admin_endpoints(
+    endpoints: list[dict[str, Any]],
+    *,
+    status_filter: str | None,
+    tier_filter: str | None,
+) -> list[dict[str, Any]]:
+    """Apply the optional admin status and tier filters."""
     if status_filter:
         endpoints = [e for e in endpoints if e.get("status") == status_filter]
-
-    tier_filter = getattr(args, "tier", None)
     if tier_filter:
         endpoints = [
             e
             for e in endpoints
             if e.get("tier") == tier_filter or e.get("owner_type") == tier_filter
         ]
+    return endpoints
 
-    if getattr(args, "json", False):
-        _print_json(endpoints)
-        return 0
 
-    if not endpoints:
-        print("(no endpoints)")
-        return 0
-
-    # Table output
+def _print_admin_endpoint_table(endpoints: list[dict[str, Any]]) -> None:
+    """Render the admin endpoint rows without changing their server order."""
     cols = [
         "JOB_ID",
         "MODEL",
@@ -2389,6 +2380,31 @@ def _cmd_endpoint_list(args: argparse.Namespace, _store: UserStore) -> int:
         print(fmt.format(*row))
 
     print(f"\nTotal: {len(endpoints)} endpoint(s)")
+
+
+def _cmd_endpoint_list(args: argparse.Namespace, _store: UserStore) -> int:
+    """List all endpoints across all projects (admin view)."""
+    base = _umrs_base_url(args)
+    data = _umrs_api_get(
+        f"{base}/umrs/endpoints?all_projects=true&include_stopped=true", args
+    )
+
+    endpoints = data if isinstance(data, list) else data.get("endpoints", [])
+    endpoints = _filter_admin_endpoints(
+        endpoints,
+        status_filter=getattr(args, "status", None),
+        tier_filter=getattr(args, "tier", None),
+    )
+
+    if getattr(args, "json", False):
+        _print_json(endpoints)
+        return 0
+
+    if not endpoints:
+        print("(no endpoints)")
+        return 0
+
+    _print_admin_endpoint_table(endpoints)
     return 0
 
 
@@ -2457,9 +2473,9 @@ def _add_endpoint_parsers(endpoint_sub: argparse._SubParsersAction) -> None:
         "list",
         help="List all endpoints across all users/projects (admin view)",
         description=(
-            "Query the running UMRS endpoint registry and display all "
-            "active endpoints. Unlike 'r4 endpoint list' which is scoped "
-            "to the current user's project, this shows everything."
+            "Query the running UMRS endpoint registry and display endpoints "
+            "across every lifecycle state. Unlike 'r4 endpoint list' which "
+            "is scoped to the current user's project, this shows everything."
         ),
         epilog=(
             "Examples:\n"

@@ -141,6 +141,48 @@ def test_active_endpoints_served_model_name_lookup_still_matches_single_endpoint
     assert payload["endpoints"][0]["job_id"] == "job-1"
 
 
+def test_endpoint_list_uses_catalog_served_name_with_empty_metadata(monkeypatch):
+    registry = EndpointRegistry()
+    _register_ready_endpoint(
+        registry,
+        project_id="project-a",
+        model="qwen3-8b",
+        job_id="job-1",
+    )
+    monkeypatch.setattr(
+        endpoints_module,
+        "_resolve_registered_model_entry",
+        lambda _name: {
+            "name": "qwen3-8b",
+            "serving_profile": {"served_model_name": "Qwen/Qwen3-8B"},
+        },
+    )
+
+    async def all_live(_registry, endpoints):
+        return endpoints
+
+    monkeypatch.setattr(endpoints_module, "_filter_live_ready_endpoints", all_live)
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_registry] = lambda: registry
+
+    with TestClient(app) as client:
+        unfiltered = client.get("/umrs/endpoints", headers={"X-Project-ID": "project-a"})
+        filtered = client.get(
+            "/umrs/endpoints",
+            params={"model": "Qwen/Qwen3-8B"},
+            headers={"X-Project-ID": "project-a"},
+        )
+
+    app.dependency_overrides.clear()
+
+    assert unfiltered.status_code == 200
+    assert unfiltered.json()["total"] == 1
+    assert filtered.status_code == 200
+    assert filtered.json()["total"] == 1
+    assert filtered.json()["endpoints"][0]["job_id"] == "job-1"
+
+
 def test_health_route_is_not_shadowed_by_job_id_route():
     registry = EndpointRegistry()
 

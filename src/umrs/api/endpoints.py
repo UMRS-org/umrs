@@ -104,7 +104,7 @@ def _validate_partition_allowed(request_partition: str | None) -> None:
         from ..orchestrator.site_config import load_site_config
 
         allowed = split_partitions(load_site_config().scheduler.partition)
-    except Exception:
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
         allowed = []
     unknown = [part for part in requested if part not in allowed]
     if allowed and unknown:
@@ -1643,7 +1643,7 @@ def _entry_from_json_catalog(model_name: str) -> dict[str, Any] | None:
             if entry.get("name") == model_name
         ]
         return _pick_first_by_scope(matches)
-    except Exception as e:
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as e:
         logger.debug(f"Failed to resolve model entry for {model_name}: {e}")
     return None
 
@@ -1808,8 +1808,8 @@ def _active_site_profiles() -> list[str]:
         from ..orchestrator.site_config import get_site_config
 
         profiles.extend(get_site_config().runtime.profiles)
-    except Exception:
-        pass
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        logger.debug("Site profile discovery unavailable: %s", exc)
     profiles.extend(_profile_list(os.environ.get("RIVAULT_PROFILES")))
     return list(dict.fromkeys(profiles))
 
@@ -2102,6 +2102,16 @@ async def get_active_endpoints(
     return _active_list_response(endpoints, capability_tags, normalized_model_type)
 
 
+def _endpoint_matches_model(endpoint: Any, normalized_model: str) -> bool:
+    """Match a catalog name or its metadata/catalog serving alias exactly."""
+    if endpoint.model == normalized_model:
+        return True
+    served = endpoint.metadata.get("served_model_name")
+    if not served:
+        served = _resolve_served_model_name(endpoint.model)
+    return served == normalized_model
+
+
 def _find_named_ready(
     registry: EndpointRegistry, project_id: str, normalized_model: str
 ):
@@ -2109,16 +2119,12 @@ def _find_named_ready(
     endpoint = registry.get(project_id, normalized_model, prefer_warm=True)
     if endpoint is not None:
         return endpoint
-    # Try matching by served_model_name in metadata
     all_eps = registry.list_all(
         project_id=project_id,
         status_filter=[EndpointStatus.READY, EndpointStatus.DEGRADED],
     )
     for ep in all_eps:
-        served = ep.metadata.get("served_model_name")
-        if not served:
-            served = _resolve_served_model_name(ep.model)
-        if served == normalized_model:
+        if _endpoint_matches_model(ep, normalized_model):
             return ep
     return None
 
@@ -2143,11 +2149,24 @@ def _active_list_response(
 @router.get(
     "",
     response_model=EndpointsListResponse,
-    summary="List all endpoints",
-    description="List all endpoints (for monitoring/admin). Optionally filter by project.",
+    operation_id="endpoint_list",
+    summary="List inference endpoints",
+    description=(
+        "Discover endpoints visible to the caller. The default view contains "
+        "ready and degraded rows; include_stopped=true includes lifecycle "
+        "states such as pending, failed and terminated. model and "
+        "status_filter narrow the result."
+    ),
 )
 async def list_endpoints(
     project_id: str | None = Depends(get_project_id_optional),
+    model: str | None = Query(
+        None, description="Filter by catalog model name or served model name"
+    ),
+    include_stopped: bool = Query(
+        False,
+        description="Include non-ready lifecycle states instead of only ready/degraded rows",
+    ),
     status_filter: str | None = Query(None, description="Comma-separated statuses"),
     all_projects: bool = Query(
         False, description="Admin only: every project, not the caller's own"
@@ -2181,11 +2200,12 @@ async def list_endpoints(
             ),
         )
 
-    statuses = _parse_status_filter(status_filter)
+    statuses = _discovery_statuses(status_filter, include_stopped)
+    candidates = registry.list_all(
+        project_id=project_id, status_filter=statuses, include_owner_base=True
+    )
     endpoints = manageable_rows(
-        registry.list_all(
-            project_id=project_id, status_filter=statuses, include_owner_base=True
-        ),
+        _endpoints_matching_model(candidates, model),
         user_id=requesting_user if isinstance(requesting_user, str) else None,
         is_admin=is_admin is True,
     )
@@ -2223,6 +2243,28 @@ def _with_release(
     return [
         EndpointResponse(**{**e.to_dict(), **fields})
         for e, fields in zip(endpoints, extra, strict=True)
+    ]
+
+
+def _discovery_statuses(
+    status_filter: str | None, include_stopped: bool
+) -> list[EndpointStatus] | None:
+    """Explicit statuses win; otherwise use the documented discovery view."""
+    statuses = _parse_status_filter(status_filter)
+    if statuses is not None or include_stopped:
+        return statuses
+    return [EndpointStatus.READY, EndpointStatus.DEGRADED]
+
+
+def _endpoints_matching_model(endpoints: list, model: str | None) -> list:
+    """Use the active route's exact catalog-name/served-name matching."""
+    normalized = model.strip() if model else None
+    if _is_all_models_query(normalized):
+        return endpoints
+    return [
+        endpoint
+        for endpoint in endpoints
+        if _endpoint_matches_model(endpoint, normalized)
     ]
 
 
@@ -2592,8 +2634,10 @@ def _metrics_headers() -> dict[str, str]:
         _key = get_site_config().network.litellm_master_key
         if _key:
             return {"Authorization": f"Bearer {_key}"}
-    except Exception:  # noqa: BLE001 - best-effort; continue without auth
-        pass
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        logger.debug(
+            "Metrics auth configuration unavailable; continuing without auth: %s", exc
+        )
     return {}
 
 
@@ -2839,11 +2883,12 @@ def _health_counts(endpoints: list) -> dict[str, int]:
 
 def _endpoint_health_info(ep: Any) -> EndpointHealthInfo:
     """One endpoint's health detail row."""
-    from datetime import datetime
+    from datetime import datetime, timezone
 
     uptime = None
     if ep.ready_at:
-        uptime = (datetime.utcnow() - ep.ready_at).total_seconds()
+        utc_now = datetime.now(timezone.utc).replace(tzinfo=None)
+        uptime = (utc_now - ep.ready_at).total_seconds()
     return EndpointHealthInfo(
         job_id=ep.job_id,
         project_id=ep.project_id,
@@ -2871,6 +2916,7 @@ def _overall_health(*, total: int, unhealthy: int) -> tuple[str, str | None]:
 @router.get(
     "/{job_id}",
     response_model=EndpointResponse,
+    operation_id="endpoint_status",
     summary="Get endpoint by job_id",
 )
 async def get_endpoint(
@@ -3415,10 +3461,9 @@ async def _finalize_provision(
             )
     except Exception as e:
         logger.exception(
-            "provision-failed trace=%s model=%s: %s",
+            "provision-failed trace=%s model=%s",
             provision_trace_id,
             request.model,
-            e,
         )
         emit_audit(
             "endpoint.provision_failed",

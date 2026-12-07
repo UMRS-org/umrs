@@ -69,6 +69,19 @@ FORGED = {
 }
 
 
+def _matches_filters(model, scope, model_type, status, project_id) -> bool:
+    expected = (
+        ("scope", scope),
+        ("model_type", model_type),
+        ("status", status),
+        ("project_id", project_id),
+    )
+    for attr, value in expected:
+        if value is not None and getattr(model, attr) != value:
+            return False
+    return True
+
+
 class FakeModelStore:
     """Enough of ModelStore for these routes, with the real ACL rules."""
 
@@ -84,9 +97,26 @@ class FakeModelStore:
         ):
             self.models[model.model_id] = model
 
-    def list_models_with_reasons(self, ctx, limit=100):
-        rows = [m for m in self.models.values() if self.acl.can_read(m, ctx)]
-        return [(m, self.acl.read_reason(m, ctx)) for m in rows][:limit]
+    def list_models_with_reasons(
+        self,
+        ctx,
+        *,
+        scope=None,
+        model_type=None,
+        status=None,
+        project_id=None,
+        limit=100,
+        offset=0,
+    ):
+        rows = [
+            model
+            for model in self.models.values()
+            if self.acl.can_read(model, ctx)
+            and _matches_filters(model, scope, model_type, status, project_id)
+        ]
+        rows.sort(key=lambda model: (model.scope.value, model.name, model.model_id))
+        page = rows[offset : offset + limit]
+        return [(model, self.acl.read_reason(model, ctx)) for model in page]
 
     def get_model(self, model_id, ctx):
         model = self.models.get(model_id)

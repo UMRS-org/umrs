@@ -133,15 +133,17 @@ docker/                          local standalone stack (server + Postgres + obj
 demos/                           demo suite (private demos live in a separate private repository, 2026-11-03)
 doc/, docs/                      documentation (see map below)
 tests/                           5,1xx tests (2026-09-21)
+agent-client/                    standalone `umrs-mcp` + curated Agent Skills for other AI agents (ADR-124)
 ```
 
 ## Quick start
 
 Package manager: [uv](https://docs.astral.sh/uv/) (`pip` takes the same
-arguments). This repository holds three distributions: `protocol/`
+arguments). This repository holds four distributions: `protocol/`
 (`umrs-protocol`, the stdlib-only wire contract), `src/` (`umrs`, with the
-extras `client`, `client-full`, `server`, …) and the optional R4 extension in
-`packages/umrs-r4`.
+extras `client`, `client-full`, `server`, …), the optional R4 extension in
+`packages/umrs-r4`, and the standalone external-agent client in
+`agent-client/` (`umrs-mcp`).
 
 ### Client only
 
@@ -164,6 +166,68 @@ environment (the `source-install` job).
 Site setup scripts under `deploy/<site>/setup_client.sh` create the venv and
 the connection profile. `umrs` is the direct user and operator/diagnostic CLI;
 `umrs-server admin` is the trusted-host administration CLI.
+
+### Other AI agents (MCP + skills)
+
+`agent-client/` contains the standalone `umrs-mcp` adapter for external MCP
+hosts, plus the curated `umrs`, `umrs-workflows`, `umrs-hpc` and
+`umrs-knowledge` Agent Skills. It requires Python 3.11 or newer but no R4
+packages. To configure a host such as OpenCode or Claude Code, follow that
+host's current instructions for a local stdio MCP server; supported features
+and compatibility remain host- and version-specific.
+
+Each stdio-only process serves one user and one gateway/site, with no
+cross-site failover. The gateway requires HTTPS except for loopback
+development. Safe discovery is the default: `agent_brief`, model and endpoint
+reads, workflow and durable-job reads, RAG reads, and non-mutating
+`workflow_plan`. Elevated operations require explicit operator opt-in with
+`--allow-elevated` (or `UMRS_MCP_MAX_RISK=elevated`), which exposes
+`workflow_run`, `workflow_cancel`, `job_cancel`, and `job_retry`; the user must
+separately request the mutation, and UMRS authorization still applies.
+
+From this UMRS source checkout:
+
+```bash
+export UMRS_GATEWAY_URL='https://<public-edge-host>/<site>'
+export UMRS_GATEWAY_TOKEN='<per-user-token>'
+uv run --locked --project agent-client umrs-mcp
+uv run --locked --project agent-client umrs-mcp skills list
+uv run --locked --project agent-client umrs-mcp skills export /explicit/destination/skills
+```
+
+Keep each user's token out of command arguments and checked-in configuration.
+Skill export refuses to overwrite existing skill directories and does not edit
+agent configuration automatically.
+
+`workflow_commit` and `job_commit` are not MCP tools. For an ordinary saved
+`workflow_plan`, a human operator can save the exact standalone
+`structured_content` envelope (not the MCP wrapper or only its `result`) as
+`PLAN_FILE`, then run the separate interactive CLI
+`umrs-mcp workflow commit PLAN_FILE`:
+
+```bash
+uv run --locked --project agent-client umrs-mcp workflow commit PLAN_FILE
+```
+
+The CLI requires interactive TTYs, presents the full plan review, and accepts
+only exact full-digest confirmation; an agent must not run it or answer its
+prompt. TTY confirmation is not human authentication or server-recorded
+approval, and `require_plan` is not independent human proof or permission to
+execute without this human interaction. The generic command requires explicit
+`requires_intent: false` and null/absent `grant_id` values. Own-account intent
+execution and every grant-based delegation remain exclusively in the trusted
+[ADR-112](https://github.com/R-CCS-HPBD/r4/blob/main/docs/adr/112-user-hpc-accounts-gated-delegation.md) flows, with
+UMRS's server-side verification and admission checks authoritative.
+
+The client has no generic file/knowledge/workflow upload, model or image
+staging, raw job submission, hosted MCP listener, agent-resume/completion
+service, or hosted third-party skill publication. R4's separate
+`r4-mcp platform` retains its R4-specific residual tools and behavior; the
+shared protocol manifest/schema/path builder does not make the adapters'
+personalities or policy behavior identical. See
+[agent-client/README.md](agent-client/README.md) for exact configuration,
+plan-envelope, security and failure semantics. Architecture and rollout:
+[ADR-124](https://github.com/R-CCS-HPBD/r4/blob/main/docs/adr/124-umrs-external-agent-client.md).
 
 ### Local standalone stack
 
@@ -259,6 +323,7 @@ still describe the code.
 - [doc/admin_guide.md](doc/admin_guide.md), [doc/user_guide.md](doc/user_guide.md), [doc/onboarding.md](doc/onboarding.md), [doc/access_control.md](doc/access_control.md), [doc/multi_users.md](doc/multi_users.md), [deploy/](deploy/) site roots
 - [doc/rag_implementation.md](doc/rag_implementation.md), [doc/set-up_pgvector.md](doc/set-up_pgvector.md), [doc/design_user_defined_models.md](doc/design_user_defined_models.md), [doc/s3_requirements_for_admin.md](doc/s3_requirements_for_admin.md)
 - [src/umrs/mini-rivault-llm/README.md](src/umrs/mini-rivault-llm/README.md) — GPU runtime stack
+- [agent-client/README.md](agent-client/README.md) — standalone MCP and curated Agent Skills for other AI agents ([ADR-124](https://github.com/R-CCS-HPBD/r4/blob/main/docs/adr/124-umrs-external-agent-client.md))
 - [demos/README.md](demos/README.md) — canonical demos (`00_onboarding` … `32_backbone_durability`, plus `99_cleanup`)
 - R4 repository: [R4-UMRS-PLATFORM-OVERVIEW.md](https://github.com/R-CCS-HPBD/r4/blob/main/docs/R4-UMRS-PLATFORM-OVERVIEW.md) §3.3–3.8, ADRs under [docs/adr/](https://github.com/R-CCS-HPBD/r4/blob/main/docs/adr/README.md)
 

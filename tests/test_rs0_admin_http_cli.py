@@ -101,12 +101,31 @@ def test_flag_wins_over_env(tmp_path, calls, monkeypatch):
     assert seen[0].get_header("Authorization") == "Bearer x.y.z"
 
 
-def test_endpoint_list_asks_for_every_project(tmp_path, calls, monkeypatch):
+def test_endpoint_list_asks_for_every_project_and_lifecycle_state(tmp_path, calls, monkeypatch):
     seen, replies = calls
     monkeypatch.setenv("UMRS_ADMIN_JWT", FAKE_JWT)
     replies.append({"endpoints": [], "total": 0})
     assert _run(tmp_path, "endpoint", "list") == 0
-    assert seen[0].full_url.endswith("/umrs/endpoints?all_projects=true")
+    assert seen[0].full_url.endswith("/umrs/endpoints?all_projects=true&include_stopped=true")
+
+
+def test_endpoint_list_status_failed_sees_failed_rows(tmp_path, calls, capsys, monkeypatch):
+    seen, replies = calls
+    monkeypatch.setenv("UMRS_ADMIN_JWT", FAKE_JWT)
+    replies.append(
+        {
+            "endpoints": [
+                {"job_id": "pending-1", "status": "pending"},
+                {"job_id": "ready-1", "status": "ready"},
+                {"job_id": "failed-1", "status": "failed"},
+            ]
+        }
+    )
+
+    assert _run(tmp_path, "endpoint", "list", "--status", "failed", "--json") == 0
+
+    assert "include_stopped=true" in seen[0].full_url
+    assert json.loads(capsys.readouterr().out) == [{"job_id": "failed-1", "status": "failed"}]
 
 
 def test_session_list_builds_the_filtered_query(tmp_path, calls, capsys, monkeypatch):

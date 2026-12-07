@@ -23,7 +23,7 @@ import json
 import logging
 import os
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from umrs.model_registry.models import ModelScope, ModelType, ServingProfile
@@ -44,6 +44,8 @@ logger = logging.getLogger(__name__)
 
 _CATALOG_LOCK = threading.Lock()
 _ACL = ACLEnforcer()
+_DEFAULT_MODEL_LIST_LIMIT = 100
+_MAX_MODEL_LIST_LIMIT = 1000
 
 
 class DurableModelCommandBackend:
@@ -131,12 +133,15 @@ class DurableModelCommandBackend:
     def list_models(self, client_id: str, payload_str: str) -> str:
         try:
             payload = _parse_list_payload(payload_str)
+            limit, offset = _parse_list_page(payload)
             access_ctx = _build_access_context(client_id, payload)
             scope = _parse_scope(payload) if payload.get("scope") else None
             models = self._with_store(
                 lambda store: store.list_models(
                     ctx=access_ctx,
                     scope=scope,
+                    limit=limit,
+                    offset=offset,
                 )
             )
         except (PermissionDeniedError, ValueError) as exc:
@@ -199,7 +204,7 @@ def _normalize_project_memberships(raw_data: Any) -> dict[str, set[str]]:
     if isinstance(raw_data, dict) and isinstance(raw_data.get("users"), dict):
         raw_data = raw_data["users"]
     if not isinstance(raw_data, dict):
-        raise ValueError("Project membership mapping must be a JSON object")
+        raise TypeError("Project membership mapping must be a JSON object")
 
     memberships: dict[str, set[str]] = {}
     for username, projects in raw_data.items():
@@ -289,6 +294,20 @@ def _parse_list_payload(payload_str: str) -> dict[str, Any]:
         return {}
 
 
+def _parse_list_page(payload: dict[str, Any]) -> tuple[int, int]:
+    limit = payload.get("limit", _DEFAULT_MODEL_LIST_LIMIT)
+    offset = payload.get("offset", 0)
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or not 1 <= limit <= _MAX_MODEL_LIST_LIMIT
+    ):
+        raise ValueError(f"limit must be an integer from 1 to {_MAX_MODEL_LIST_LIMIT}")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("offset must be a non-negative integer")
+    return limit, offset
+
+
 def _validate_register_request(
     client_id: str, payload: dict[str, Any]
 ) -> dict[str, Any]:
@@ -349,7 +368,7 @@ def _build_catalog_entry(
         "description": payload.get("description"),
         "huggingface_id": payload.get("huggingface_id"),
         "registered_by": client_id,
-        "registered_at": datetime.now().isoformat(),
+        "registered_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
     }
 
 
@@ -472,7 +491,11 @@ def _handle_list(
     if backend is not None:
         return backend.list_models(client_id, payload_str)
 
-    payload = _parse_list_payload(payload_str)
+    try:
+        payload = _parse_list_payload(payload_str)
+        limit, offset = _parse_list_page(payload)
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
 
     with _CATALOG_LOCK:
         catalog = _load_catalog()
@@ -481,6 +504,7 @@ def _handle_list(
     access_ctx = _build_access_context(client_id, payload)
     models = _visible_models(models, access_ctx)
     models = _filter_models_by_scope(models, payload.get("scope"))
+    models = models[offset : offset + limit]
 
     return json.dumps(
         {
