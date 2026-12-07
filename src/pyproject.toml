@@ -130,7 +130,7 @@ api-test = [
 [project.scripts]
 umrs = "umrs.client.cli:main"
 umrs-client = "umrs.client.cli:main"  # backwards-compatible alias
-umrs-mcp = "umrs.agent_mcp.cli:main"
+umrs-mcp = "umrs.agent_mcp.__main__:main"
 umrs-server = "umrs.server.main:main"
 
 [tool.uv]
