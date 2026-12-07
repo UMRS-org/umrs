@@ -14,10 +14,13 @@ cd umrs/src
 # Install with pip (in a virtual environment)
 python3 -m venv ~/.venv/umrs
 source ~/.venv/umrs/bin/activate   # or: . ~/.venv/umrs/bin/activate
-pip install .
+pip install '.[client-full]'       # direct ZMQ, data transfer, and S3 operations
 
 # Or with uv
-uv pip install .
+uv pip install '.[client-full]'
+
+# Gateway-only installations can instead use '.[client]'.
+# The native umrs-mcp server uses HTTP and needs no R4 installation.
 ```
 
 Verify:

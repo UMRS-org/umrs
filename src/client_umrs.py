@@ -46,6 +46,7 @@ from umrs.client.download_results import (
     incomplete_error_payload,
     parse_process_objects_readiness,
 )
+from umrs.client.login import apply_jwt_connection_hints
 from umrs.client.metadata import check_and_build_metadata
 from umrs.client.upload_batching import (
     BatchedNotifier,
@@ -412,23 +413,17 @@ def _handle_info(args):
     lines.append(_kv("data_port_range", connection.data_port_range_label))
 
     # Which actions use which transport?
-    gateway_actions = {"reload", "list_buckets", "model list"} if gateway_url else set()
-    zmq_actions = {
-        "ping",
-        "status",
-        "upload_file",
-        "upload_dir",
-        "download_results",
-        "recompute",
-        "update",
-        "check",
-        "export_embeddings",
-        "knn",
-        "job *",
-        "endpoint *",
-        "workflow *",
-        "monitor",
-    }
+    gateway_actions = (
+        {
+            "ping",
+            "reload",
+            "bucket list",
+            "model list/register/delete",
+            "workflow upload/export",
+        }
+        if gateway_url
+        else set()
+    )
     lines.append("")
     lines.append(
         _kv(
@@ -437,7 +432,7 @@ def _handle_info(args):
         )
     )
     lines.append(
-        _kv("zmq_actions", _dim("all others (ping, upload, jobs, endpoints, ...)"))
+        _kv("zmq_actions", _dim("direct-only actions (upload, jobs, endpoints, ...)"))
     )
 
     # --- ZMQ reachability ---
@@ -445,7 +440,7 @@ def _handle_info(args):
     lines.append(_section("ZMQ Status"))
     try:
         lines.append(_info_zmq_status(connection))
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 — info is best-effort diagnostics
         lines.append(_kv("server", f"{_red('● error')}  {_dim(str(exc)[:80])}"))
 
     # --- CURVE session ---
@@ -2656,14 +2651,18 @@ def _ensure_user_config_after_login(username: str, args) -> int:
     cfg_path = users_dir / f"{username}.json"
 
     if cfg_path.exists():
-        # Ask whether to overwrite.
-        print(f"\n  User config already exists: {_dim(str(cfg_path))}")
+        if not sys.stdin.isatty():
+            # Agent/headless login is deterministic: never replace user state.
+            set_current_user_config(str(cfg_path))
+            return 0
+        print("\n  User config already exists.")
         try:
             answer = (
                 input("  Overwrite with a fresh default config? [y/N] ").strip().lower()
             )
         except (EOFError, KeyboardInterrupt):
             print()
+            set_current_user_config(str(cfg_path))
             return 0
         if answer not in ("y", "yes"):
             # Keep existing, just make sure it's the current config.
@@ -2680,169 +2679,158 @@ def _ensure_user_config_after_login(username: str, args) -> int:
         f.write("\n")
 
     set_current_user_config(str(cfg_path))
-    print(f"\n  {_green('✓')} User config created → {_bold(str(cfg_path))}")
+    print(f"\n  {_green('✓')} User config initialized.")
     print(f"  Add experiences via: {_cyan('umrs experience add <experience.json>')}")
     print(f"  Then reload:        {_cyan('umrs reload')}")
     return 0
 
 
-def _handle_login(args):
-    """Unified login: save JWT, create profile + user config, verify connection."""
+# JWT claims select connection settings; never print token-derived values.
+
+
+def _login_api_key(args) -> str | None:
     import getpass
 
-    host = args.host
-    port = args.port
+    token = getattr(args, "jwt", None) or args.api_key
+    if not token and sys.stdin.isatty():
+        token = getpass.getpass("Enter JWT or onboarding token: ")
+    if token:
+        return token
+    print(_red("✗ No token provided."), file=sys.stderr)
+    return None
+
+
+def _login_gateway_url(args) -> tuple[bool, str | None]:
     gateway_url = getattr(args, "gateway_url", None)
-
-    # If stdin is a TTY and no gateway URL was given, prompt for it so a bare
-    # ``umrs login`` is sufficient for the shared umrs-front deployment.
-    if not gateway_url and sys.stdin.isatty():
+    if gateway_url or not sys.stdin.isatty():
+        return True, gateway_url
+    try:
         entered = input(
-            f"Gateway URL (leave blank for direct ZMQ at {host}:{port}): "
+            f"Gateway URL (leave blank for direct ZMQ at {args.host}:{args.port}): "
         ).strip()
-        if entered:
-            gateway_url = entered
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False, None
+    return True, entered or None
 
-    # --gateway-url implies --mode gateway
-    if gateway_url and args.mode == "direct":
-        args.mode = "gateway"
-    mode = args.mode
-    api_key = args.api_key
-    username = args.username
 
-    # --- 1. Get the token (positional JWT or --api-key) ---
-    jwt_arg = getattr(args, "jwt", None)
-    api_key = jwt_arg or api_key
-    if not api_key:
-        api_key = getpass.getpass("Enter JWT or onboarding token: ")
-    if not api_key:
-        print(_red("✗ No token provided."), file=sys.stderr)
-        return 1
+def _login_username(args) -> str | None:
+    if args.username:
+        return args.username
+    if sys.stdin.isatty():
+        return input("UMRS username: ").strip() or None
+    print(
+        _red("✗ Username is required (use --username in non-interactive login)."),
+        file=sys.stderr,
+    )
+    return None
 
-    # --- 2. Extract username from JWT if not provided ---
-    from umrs.shared.auth import decode_jwt_claims_unsafe
 
-    claims = decode_jwt_claims_unsafe(api_key)
-    if claims:
-        jwt_user = claims.get("sub")
-        if jwt_user and not username:
-            username = jwt_user
-        print("  JWT identity (display only, not authoritative):")
-        if jwt_user:
-            print(f"    Username: {jwt_user}")
-        if "email" in claims:
-            print(f"    Email: {claims['email']}")
-        if "project_id" in claims:
-            print(f"    Project: {claims['project_id']}")
-        if "exp" in claims:
-            import time as _time
-
-            remaining = claims["exp"] - _time.time()
-            if remaining > 0:
-                hours = int(remaining // 3600)
-                mins = int((remaining % 3600) // 60)
-                print(f"    Expires in: {hours}h {mins}m")
-            else:
-                print("    Token EXPIRED")
-
-    if not username:
-        username = input("UMRS username: ").strip()
-    if not username:
-        print(_red("✗ Username is required."), file=sys.stderr)
-        return 1
-
-    # --- 3. Create connection profile ---
-    profile_name = args.profile_name or f"{host}-{mode}"
+def _write_login_profile(args, api_key, gateway_url, username) -> tuple[str, Path]:
+    # Login verification may be HTTP-only, but the persistent UMRS profile is
+    # hybrid: umrs-front contracts require direct/ssh_tunnel + gateway_url.
+    mode = "ssh_tunnel" if args.mode == "ssh_tunnel" else "direct"
+    profile_name = args.profile_name or f"{args.host}-{args.mode}"
     profile_path = get_profile_path(profile_name)
     profile_path.parent.mkdir(parents=True, exist_ok=True)
-
-    minio_url = f"http://{host}:9000"
-    rag_url = f"http://{host}:8081"
     profile_data = {
         "name": profile_name,
         "mode": mode,
+        "username": username,
+        # HTTP works with the light client; client-full can later use ZMQ.
+        "zmq": {
+            "host": args.host,
+            "control_port": args.port,
+            "data_port_range": {"start": args.port + 1, "end": args.port + 8},
+            "tunnel_mode": mode == "ssh_tunnel",
+            "health_check_timeout_ms": 5000,
+        },
+        "services": {
+            "minio_url": f"http://{args.host}:9000",
+            "rag_url": f"http://{args.host}:8081",
+        },
     }
     if gateway_url:
         profile_data["gateway_url"] = gateway_url.rstrip("/")
-    if mode != "gateway":
-        # ZMQ config only for direct/ssh_tunnel modes
-        profile_data["zmq"] = {
-            "host": host,
-            "control_port": port,
-            "data_port_range": {"start": port + 1, "end": port + 8},
-            "tunnel_mode": mode == "ssh_tunnel",
-            "health_check_timeout_ms": 5000,
-        }
-    profile_data["services"] = {
-        "minio_url": minio_url,
-        "rag_url": rag_url,
-    }
     if mode == "ssh_tunnel":
         profile_data["ssh"] = {
-            "host": host,
-            "command_hint": f"ssh -L {port}:localhost:{port} {host}",
+            "host": args.host,
+            "command_hint": f"ssh -L {args.port}:localhost:{args.port} {args.host}",
             "local_forwards": [
-                {"local_port": port, "remote_host": "localhost", "remote_port": port},
+                {
+                    "local_port": args.port,
+                    "remote_host": "localhost",
+                    "remote_port": args.port,
+                }
             ],
         }
-
-    import json as _json_mod
-
-    with open(profile_path, "w", encoding="utf-8") as f:
-        _json_mod.dump(profile_data, f, indent=2, ensure_ascii=False)
-        f.write("\n")
+    with open(profile_path, "w", encoding="utf-8") as handle:
+        _json.dump(profile_data, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
     profile_path.chmod(0o600)
     set_current_profile_name(profile_name)
-
-    # Store the JWT in a separate token file (profile schema does not allow extra fields).
     token_path = profile_path.with_suffix(".token")
     token_path.write_text(api_key + "\n", encoding="utf-8")
     token_path.chmod(0o600)
+    return profile_name, profile_path
 
-    print(f"✓ Connection profile '{profile_name}' saved → {profile_path}")
-    print(f"  JWT stored → {token_path}")
 
-    # --- 4. Verify connection ---
-    if mode == "gateway" and gateway_url:
-        print(f"  Verifying connection to {gateway_url} ...")
-        try:
-            result = _http_ping(gateway_url, api_key)
-            if result.get("server_ready"):
-                print("  ✓ Server is reachable via gateway")
-            else:
-                print("  ✗ Server not ready via gateway (may still be starting)")
-        except Exception as e:
-            print(f"  ✗ Connection check failed: {e}")
-            print("  Profile saved — you can retry with `umrs ping`")
-        print(f"\n✓ Login complete for user '{username}' via {gateway_url}")
-    else:
-        print(f"  Verifying connection to {host}:{port} ...")
-        try:
-            mq = MessageQueue(
-                role="client",
-                queue_type="control",
-                server_ip=host,
-                port=port,
-                tunnel_mode=(mode == "ssh_tunnel"),
-                prefer_env_server_host=False,
-            )
-            mq.set_timeouts(5000, 5000)
-            if mq.is_server_ready(timeout_ms=5000):
-                print("  ✓ Server is reachable")
-            else:
-                print("  ✗ Server did not respond to ping (may still be starting)")
-        except Exception as e:
-            print(f"  ✗ Connection check failed: {e}")
-            print("  Profile saved — you can retry with `umrs ping`")
-        print(f"\n✓ Login complete for user '{username}' on {host}:{port}")
-    print(f"  Profile: {profile_name}")
+def _verify_gateway_login(gateway_url, api_key) -> None:
+    try:
+        result = _http_ping(gateway_url, api_key)
+        if not result.get("server_ready"):
+            print("  ✗ Gateway verification did not report ready; retry with `umrs ping`")
+    except Exception:  # noqa: BLE001 — profile is saved for a later retry
+        print("  ✗ Verification failed; profile saved — retry with `umrs ping`")
 
-    # --- 5. Auto-create user config if missing ---
+
+def _verify_direct_login(args) -> None:
+    try:
+        mq = MessageQueue(
+            role="client",
+            queue_type="control",
+            server_ip=args.host,
+            port=args.port,
+            tunnel_mode=args.mode == "ssh_tunnel",
+            prefer_env_server_host=False,
+        )
+        mq.set_timeouts(5000, 5000)
+        if not mq.is_server_ready(timeout_ms=5000):
+            print("  ✗ Server verification did not report ready; retry with `umrs ping`")
+    except Exception:  # noqa: BLE001 — profile is saved for a later retry
+        print("  ✗ Verification failed; profile saved — retry with `umrs ping`")
+
+
+def _verify_login(args, api_key, gateway_url) -> None:
+    if args.mode == "gateway" and gateway_url:
+        _verify_gateway_login(gateway_url, api_key)
+        return
+    _verify_direct_login(args)
+
+
+def _handle_login(args):
+    """Unified login: save JWT, create profile + user config, verify connection."""
+    api_key = _login_api_key(args)
+    if not api_key:
+        return 1
+    from umrs.shared.auth import decode_jwt_claims_unsafe
+
+    claims = decode_jwt_claims_unsafe(api_key)
+    apply_jwt_connection_hints(args, claims)
+    proceed, gateway_url = _login_gateway_url(args)
+    if not proceed:
+        return 1
+    if gateway_url and args.mode == "direct":
+        args.mode = "gateway"
+    username = _login_username(args)
+    if not username:
+        return 1
+    _write_login_profile(args, api_key, gateway_url, username)
+    _verify_login(args, api_key, gateway_url)
     rc = _ensure_user_config_after_login(username, args)
     if rc:
         return rc
-
-    print("  Run `umrs ping` to verify full connectivity.")
+    print("✓ Login complete. Run `umrs ping` to verify full connectivity.")
     return 0
 
 
@@ -3353,9 +3341,10 @@ _CLIENT_EPILOG = (
     "Related CLIs:\n"
     "  r4            Gateway-mediated research workflows (chat, RAG, endpoints).\n"
     "  umrs   UMRS diagnostics, endpoint control, experience recovery, migration.\n"
+    "  umrs-mcp      Native MCP tools and Agent Skills for any AI agent (no R4 required).\n"
     "  umrs-server   Offline operator administration (user management, server runtime).\n\n"
     "Install variants:\n"
-    "  pip install 'umrs[client]'        Lightweight gateway client (no pyzmq/boto3).\n"
+    "  pip install 'umrs[client]'        Lightweight HTTP + S3 config client (no pyzmq/pillow).\n"
     "  pip install 'umrs[client-full]'   Full client with direct ZMQ + S3 transport.\n"
     "  pip install 'umrs[server]'        Server runtime and ML stack.\n"
 )
@@ -3749,6 +3738,46 @@ class _ClientContext:
 # ---------------------------------------------------------------------------
 # Per-action handlers — each returns an int exit code
 # ---------------------------------------------------------------------------
+
+
+# Local experience edits do not need a control queue.
+
+
+def _is_local_workflow_validation(args) -> bool:
+    if args.action != "workflow":
+        return False
+    return getattr(args, "workflow_action", None) == "validate-sandbox"
+
+
+def _is_gateway_bucket_list(args) -> bool:
+    if args.action != "bucket":
+        return False
+    return getattr(args, "bucket_action", None) == "list"
+
+
+def _is_gateway_workflow_action(args) -> bool:
+    if args.action != "workflow":
+        return False
+    return getattr(args, "workflow_action", None) in {"upload", "export"}
+
+
+def _is_gateway_model_action(args) -> bool:
+    if args.action != "model":
+        return False
+    return getattr(args, "model_action", None) in {"list", "register", "delete"}
+
+
+def _action_can_skip_zmq(args, gateway_url: str | None) -> bool:
+    """Whether this action already has a local or HTTP implementation."""
+    if _is_local_workflow_validation(args):
+        return True
+    if not gateway_url:
+        return False
+    if args.action in {"ping", "reload", "list_buckets"}:
+        return True
+    if _is_gateway_bucket_list(args) or _is_gateway_workflow_action(args):
+        return True
+    return _is_gateway_model_action(args)
 
 
 def _action_ping(ctx):
@@ -8162,15 +8191,15 @@ def main():
                 explicit_server_ip=args.server_ip,
                 explicit_control_port=args.control_port,
             )
-            _maybe_bootstrap_curve_session(connection)
-
-            control_mq = _open_control_queue(connection)
-
-            # Check server readiness (one CURVE session refresh and retry)
-            if not args.no_check_server:
-                control_mq = _ready_control_queue_or_exit(
-                    connection, control_mq, exit_without_refresh=False
-                )
+            if args.experience_action in {"add", "remove", "list", "recover"}:
+                control_mq = None
+            else:
+                _maybe_bootstrap_curve_session(connection)
+                control_mq = _open_control_queue(connection)
+                if not args.no_check_server:
+                    control_mq = _ready_control_queue_or_exit(
+                        connection, control_mq, exit_without_refresh=False
+                    )
 
             # Load user config
             config_state = resolve_loaded_config(
@@ -8245,24 +8274,9 @@ def main():
         explicit_control_port=args.control_port,
     )
 
-    # --- Gateway-only mode: skip ZMQ for actions that work over HTTP or local config ---
-    _gateway_http_actions = {"reload", "list_buckets"}
+    # --- Lightweight mode: skip ZMQ for actions with local or HTTP handlers ---
     gateway_url = getattr(connection, "gateway_url", None)
-    _is_model_list = (
-        args.action == "model" and getattr(args, "model_action", None) == "list"
-    )
-    _is_model_register = (
-        args.action == "model" and getattr(args, "model_action", None) == "register"
-    )
-    _is_model_delete = (
-        args.action == "model" and getattr(args, "model_action", None) == "delete"
-    )
-    if gateway_url and (
-        args.action in _gateway_http_actions
-        or _is_model_list
-        or _is_model_register
-        or _is_model_delete
-    ):
+    if _action_can_skip_zmq(args, gateway_url):
         # Resolve admin token and config state without ZMQ
         admin_token = args.admin_token or os.environ.get("UMRS_ADMIN_TOKEN")
         config_state = resolve_loaded_config(

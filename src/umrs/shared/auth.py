@@ -1154,8 +1154,9 @@ def decode_jwt_claims_unsafe(token: str) -> dict[str, Any] | None:
         # Pad to multiple of 4.
         payload += "=" * (-len(payload) % 4)
         decoded = base64.urlsafe_b64decode(payload)
-        return json.loads(decoded)
-    except Exception:
+        claims = json.loads(decoded)
+        return claims if isinstance(claims, dict) else None
+    except Exception:  # noqa: BLE001 — malformed/untrusted JWT is only a UX hint
         return None
 
 

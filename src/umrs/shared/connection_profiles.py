@@ -237,6 +237,7 @@ class ConnectionProfile:
     s3_url: str | None = None
     rag_url: str | None = None
     gateway_url: str | None = None
+    username: str | None = None
     ssh_host: str | None = None
     local_forwards: list[dict[str, Any]] = field(default_factory=list)
     command_hint: str | None = None
@@ -381,6 +382,7 @@ def _profile_from_content(content: dict[str, Any], path: Path) -> ConnectionProf
         s3_url=services.get("s3_url"),
         rag_url=services.get("rag_url"),
         gateway_url=content.get("gateway_url"),
+        username=content.get("username"),
         ssh_host=ssh_cfg.get("host"),
         local_forwards=list(ssh_cfg.get("local_forwards") or []),
         command_hint=ssh_cfg.get("command_hint"),
