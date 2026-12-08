@@ -5,15 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "umrs-r4"
 # Lockstep with umrs and umrs-protocol.
-version = "0.3.1"
+version = "0.3.2"
 description = "The R4 runtime hosted by UMRS, as a UMRS extension (ADR-117 §6)."
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
 # Not published (like umrs and umrs-protocol): install editable from the
 # checkout, after umrs: ``pip install -e umrs/src -e umrs/packages/umrs-r4``.
 dependencies = [
-    "umrs>=0.3.1",
-    "umrs-protocol>=0.3.1",
+    "umrs>=0.3.2",
+    "umrs-protocol>=0.3.2",
     # U3 S5 (ADR-117 U3a D9): the plan-run cluster imports r4_contracts.loop_plan
     # and team_engine; core no longer does.
     "r4-contracts>=0.1.0",

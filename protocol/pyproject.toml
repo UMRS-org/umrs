@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "umrs-protocol"
 # Static and lockstep with the platform release; cut.sh seds this line.
-version = "0.3.1"
+version = "0.3.2"
 description = "UMRS wire protocol, handshake signing, error codes and the HPC gate: the stdlib-only contract shared by UMRS and its clients (ADR-117 D-2)."
 readme = "README.md"
 license = "Apache-2.0"
