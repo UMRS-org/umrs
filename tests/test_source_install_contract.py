@@ -1,6 +1,6 @@
 """The README's source install is the one CI runs (UMRS-org/umrs#169).
 
-``umrs`` requires ``umrs-protocol>=0.3.1``, which no index publishes, so
+``umrs`` requires ``umrs-protocol>=0.3.2``, which no index publishes, so
 ``uv pip install -e src/`` alone cannot resolve; the README names ``protocol/``
 too. ``scripts/check_source_install.sh`` reads the command from the README
 and runs it in a clean environment, in the ``source-install`` CI job, which
