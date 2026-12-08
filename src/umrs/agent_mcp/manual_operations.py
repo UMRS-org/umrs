@@ -44,6 +44,7 @@ def _operation(
     locations: dict[str, str] | None = None,
     has_body: bool = False,
     policy_operation: str | None = None,
+    risk: str = "safe",
 ) -> Operation:
     properties = properties or {}
     return Operation(
@@ -60,6 +61,7 @@ def _operation(
         locations=locations or {name: "query" for name in properties},
         has_body=has_body,
         policy_operation=policy_operation,
+        risk=risk,
     )
 
 
@@ -105,39 +107,11 @@ def _platform_operations() -> list[Operation]:
                 )
             },
         ),
-        _operation(
-            "agent_brief",
-            "GET",
-            "/umrs/projects/{project_id}/agent-brief",
-            "Get live project facts for an agent turn (ADR-105 D-8).",
-            {
-                "project_id": _string("Project whose brief should be read."),
-                "session_id": _string("Optional external-agent session identifier."),
-            },
-            required=("project_id",),
-            locations={"project_id": "path", "session_id": "query"},
-        ),
     ]
 
 
 def _compute_operations() -> list[Operation]:
     return [
-        _operation(
-            "endpoint_list",
-            "GET",
-            "/umrs/endpoints",
-            "List visible inference endpoints, optionally filtering by model or including stopped rows.",
-            {"model": _string(), "include_stopped": _boolean()},
-        ),
-        _operation(
-            "endpoint_status",
-            "GET",
-            "/umrs/jobs/{job_id}",
-            "Read the durable provisioning job for an endpoint.",
-            {"job_id": _string("Endpoint provisioning job ID.")},
-            required=("job_id",),
-            locations={"job_id": "path"},
-        ),
         _body_operation(
             "endpoint_provision",
             "/umrs/endpoints/provision",
@@ -149,6 +123,7 @@ def _compute_operations() -> list[Operation]:
                 "tier": {"type": "string", "enum": ["user", "project", "system"]},
             },
             ("model",),
+            risk="elevated",
         ),
         _operation(
             "endpoint_stop",
@@ -158,29 +133,7 @@ def _compute_operations() -> list[Operation]:
             {"job_id": _string("Endpoint provisioning job ID.")},
             required=("job_id",),
             locations={"job_id": "path"},
-        ),
-        _operation(
-            "model_list",
-            "GET",
-            "/umrs/models",
-            "List models visible to the current user.",
-            {
-                "scope": {"type": "string", "enum": ["system", "project", "user"]},
-                "model_type": _string(),
-                "status": _string(),
-                "project_id": _string(),
-                "limit": _integer("Maximum rows.", 1),
-                "offset": _integer("Pagination offset.", 0),
-            },
-        ),
-        _operation(
-            "model_get",
-            "GET",
-            "/umrs/models/{model_id}",
-            "Get one visible model by its catalog ID.",
-            {"model_id": _string("Model catalog ID, not a filesystem path.")},
-            required=("model_id",),
-            locations={"model_id": "path"},
+            risk="elevated",
         ),
         _operation(
             "file_list",
@@ -223,6 +176,7 @@ def _extension_operations() -> list[Operation]:
                 "metadata": _object("Optional call metadata; never credentials."),
             },
             ("tool",),
+            risk="elevated",
         ),
         _operation(
             "skill_list",
@@ -322,6 +276,7 @@ def _knowledge_operations() -> list[Operation]:
             },
             ("graph_id", "reason"),
             path_fields=("graph_id",),
+            risk="elevated",
         ),
         _body_operation(
             "knowledge_ingest",
@@ -343,6 +298,7 @@ def _knowledge_operations() -> list[Operation]:
                 "graph_id": _string("Optional target graph ID or name."),
             },
             ("sources", "proposal_id"),
+            risk="elevated",
         ),
         _operation(
             "knowledge_proposal_list",
@@ -381,10 +337,13 @@ def _knowledge_operations() -> list[Operation]:
 def manual_operations(generated: list[Operation]) -> list[Operation]:
     operations = _platform_operations() + _compute_operations()
     operations += _extension_operations() + _knowledge_operations()
-    run = next(operation for operation in generated if operation.name == "workflow_run")
-    operations.append(
-        replace(run, name="workflow_trigger", description=WORKFLOW_TOOL_HELP["run"])
+    run = next(
+        (operation for operation in generated if operation.name == "workflow_run"), None
     )
+    if run is not None:
+        operations.append(
+            replace(run, name="workflow_trigger", description=WORKFLOW_TOOL_HELP["run"])
+        )
     operations.extend(
         [
             _operation(
@@ -415,6 +374,7 @@ def manual_operations(generated: list[Operation]) -> list[Operation]:
                 locations={"workflow_name": "body", "archive_path": "body"},
                 has_body=True,
                 policy_operation="upload",
+                risk="elevated",
             ),
         ]
     )

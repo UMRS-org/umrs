@@ -1,5 +1,5 @@
 ---
-name: umrs-compute
+name: compute
 description: Discover models, operate endpoints and jobs, inspect files, and invoke registered MCP tools.
 ---
 
@@ -32,3 +32,17 @@ Use `mcp_list_servers` and `mcp_list_tools` before `mcp_invoke`. Supply only
 the selected tool's declared JSON arguments. UMRS checks visibility and trust
 class and proxies the call with any upstream credential held server-side;
 never ask for or forward that credential through the agent.
+
+## Mutation and uncertainty rules
+
+Provisioning, stopping, cancellation, retry, knowledge mutation and arbitrary
+registered-tool invocation require an explicit user request and the operator's
+`--allow-elevated` flag. Discovery and model download never imply permission
+to provision. Inspect a known terminal failure before `job_retry`; never retry
+or duplicate an active or ambiguous job.
+
+A queued or disconnected submission is not proof of rejection. Reconcile with
+`job_status`, `job_list`, `job_events`, `job_receipt`, or `endpoint_status`
+before any new mutation. Do not invent scheduler, memory, image or storage
+causes that the responses do not establish. Raw scheduler commands and direct
+container, object-store or cross-site access are outside this MCP surface.

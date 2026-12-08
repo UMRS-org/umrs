@@ -1,6 +1,45 @@
 {
   "operations": [
     {
+      "method": "GET",
+      "operation_id": "agent_brief",
+      "path": "/umrs/projects/{project_id}/agent-brief",
+      "request_schema": null,
+      "response_schema": "AgentBriefResponse",
+      "risk": "safe",
+      "scope": "mcp-eligible",
+      "site": false,
+      "summary": "Situational brief for an agent turn (ADR-105 D-8)",
+      "taint": "none",
+      "tool": "agent_brief"
+    },
+    {
+      "method": "GET",
+      "operation_id": "endpoint_list",
+      "path": "/umrs/endpoints",
+      "request_schema": null,
+      "response_schema": "EndpointsListResponse",
+      "risk": "safe",
+      "scope": "mcp-eligible",
+      "site": true,
+      "summary": "List inference endpoints",
+      "taint": "none",
+      "tool": "endpoint_list"
+    },
+    {
+      "method": "GET",
+      "operation_id": "endpoint_status",
+      "path": "/umrs/endpoints/{job_id}",
+      "request_schema": null,
+      "response_schema": "EndpointResponse",
+      "risk": "safe",
+      "scope": "mcp-eligible",
+      "site": true,
+      "summary": "Get endpoint by job_id",
+      "taint": "none",
+      "tool": "endpoint_status"
+    },
+    {
       "method": "POST",
       "operation_id": "job_cancel",
       "path": "/umrs/jobs/{job_id}/cancel",
@@ -40,6 +79,19 @@
       "tool": "job_list"
     },
     {
+      "method": "GET",
+      "operation_id": "job_receipt",
+      "path": "/umrs/jobs/{job_id}/receipt",
+      "request_schema": null,
+      "response_schema": "JobReceiptResponse",
+      "risk": "safe",
+      "scope": "mcp-eligible",
+      "site": true,
+      "summary": "A job's results as references",
+      "taint": "none",
+      "tool": "job_receipt"
+    },
+    {
       "method": "POST",
       "operation_id": "job_retry",
       "path": "/umrs/jobs/{job_id}/retry",
@@ -64,6 +116,32 @@
       "summary": "Get job details",
       "taint": "none",
       "tool": "job_status"
+    },
+    {
+      "method": "GET",
+      "operation_id": "model_details",
+      "path": "/umrs/models/{model_id}",
+      "request_schema": null,
+      "response_schema": "ModelResponse",
+      "risk": "safe",
+      "scope": "mcp-eligible",
+      "site": false,
+      "summary": "Get Model",
+      "taint": "none",
+      "tool": "model_details"
+    },
+    {
+      "method": "GET",
+      "operation_id": "model_list",
+      "path": "/umrs/models",
+      "request_schema": null,
+      "response_schema": "ModelListResponse",
+      "risk": "safe",
+      "scope": "mcp-eligible",
+      "site": false,
+      "summary": "List Models",
+      "taint": "none",
+      "tool": "model_list_registry"
     },
     {
       "method": "GET",
@@ -142,6 +220,19 @@
       "summary": "Describe Workflow",
       "taint": "none",
       "tool": "workflow_describe"
+    },
+    {
+      "method": "GET",
+      "operation_id": "workflow_executions",
+      "path": "/umrs/workflows/executions",
+      "request_schema": null,
+      "response_schema": "WorkflowExecutionListResponse",
+      "risk": "safe",
+      "scope": "mcp-eligible",
+      "site": true,
+      "summary": "List workflow executions",
+      "taint": "none",
+      "tool": "workflow_executions"
     },
     {
       "method": "GET",

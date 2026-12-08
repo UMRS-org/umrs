@@ -22,8 +22,10 @@ See DEVELOPMENT_OBJECTIVES.md Section 1.9.2 for design details.
 
 import logging
 import os
+from collections.abc import Callable
 from typing import Any
 
+import psycopg2
 from fastapi import APIRouter, Depends, Header, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -788,11 +790,26 @@ def _rollback_staged_model(
 # =============================================================================
 
 
-@router.get("", response_model=ModelListResponse)
+_MODEL_SCAN_PAGE_SIZE = 1000
+
+
+def _collect_model_pages(fetch_page: Callable[[int], list]) -> list:
+    """Drain the store's ordered, authorized pages without a second unbounded query."""
+    rows = []
+    offset = 0
+    while True:
+        page = fetch_page(offset)
+        rows.extend(page)
+        if len(page) < _MODEL_SCAN_PAGE_SIZE:
+            return rows
+        offset += _MODEL_SCAN_PAGE_SIZE
+
+
+@router.get("", response_model=ModelListResponse, operation_id="model_list")
 async def list_models(
-    scope: str | None = Query(None, description="Filter by scope"),
-    model_type: str | None = Query(None, description="Filter by type"),
-    status: str | None = Query(None, description="Filter by status"),
+    scope: ModelScope | None = Query(None, description="Filter by scope"),
+    model_type: ModelType | None = Query(None, description="Filter by type"),
+    status: ModelStatus | None = Query(None, description="Filter by status"),
     project_id: str | None = Query(None, description="Filter by project"),
     limit: int = Query(100, ge=1, le=1000, description="Max results"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
@@ -803,53 +820,68 @@ async def list_models(
     List models visible to the current user (U-811).
 
     Returns system models, user's project models, and user's own models.
+    ``total`` counts the complete filtered, deployment-visible collection.
     """
-    # Parse enum filters
     scope_enum = ModelScope(scope) if scope else None
     type_enum = ModelType(model_type) if model_type else None
     status_enum = ModelStatus(status) if status else None
+    filters = {
+        "scope": scope_enum,
+        "model_type": type_enum,
+        "status": status_enum,
+        "project_id": project_id,
+    }
 
     # P10-C3 (WP-06 r2): grant-aware listing with the visibility-reason chip.
     # System/project/user rows also get the chip; grant rows only when the
     # verified grant path pinned them (never decorative).
     try:
-        models_with_reasons = store.list_models_with_reasons(ctx, limit=limit)
+        all_models = _collect_model_pages(
+            lambda page_offset: store.list_models_with_reasons(
+                ctx,
+                **filters,
+                limit=_MODEL_SCAN_PAGE_SIZE,
+                offset=page_offset,
+            )
+        )
     except (AttributeError, RuntimeError):
         # Conservative fallback: the classic scope-only listing (never fabricate)
-        fallback = store.list_models(
-            ctx=ctx,
-            scope=scope_enum,
-            model_type=type_enum,
-            status=status_enum,
-            project_id=project_id,
-            limit=limit,
-            offset=offset,
+        all_models = _collect_model_pages(
+            lambda page_offset: [
+                (model, None)
+                for model in store.list_models(
+                    ctx=ctx,
+                    **filters,
+                    limit=_MODEL_SCAN_PAGE_SIZE,
+                    offset=page_offset,
+                )
+            ]
         )
-        models_with_reasons = [(m, None) for m in fallback]
 
-    # Apply deployment-scoped visibility (e.g. frontier-only on AI4S).
+    # Deployment visibility is part of the collection, not a post-page filter:
+    # merged ACL/grant ordering and de-duplication stay with the store helper.
     from .model_visibility import is_model_visible
 
-    models_with_reasons = [
-        (m, r)
-        for (m, r) in models_with_reasons
-        if is_model_visible(getattr(m, "name", None))
+    visible_models = [
+        (model, reason)
+        for model, reason in all_models
+        if is_model_visible(getattr(model, "name", None))
     ]
-
+    page = visible_models[offset : offset + limit]
     responses: list[ModelResponse] = []
-    for model, reason in models_with_reasons:
+    for model, reason in page:
         resp = ModelResponse.from_entry(model)
         resp.visibility_source = reason
         responses.append(resp)
     return ModelListResponse(
         models=responses,
-        total=len(responses),  # TODO: Add count query for accurate total
+        total=len(visible_models),
         limit=limit,
         offset=offset,
     )
 
 
-@router.get("/{model_id}", response_model=ModelResponse)
+@router.get("/{model_id}", response_model=ModelResponse, operation_id="model_details")
 async def get_model(
     model_id: str,
     ctx: AccessContext = Depends(get_access_context),
@@ -1260,7 +1292,7 @@ async def detect_model_capabilities(
 
     try:
         store.update_capabilities(model.model_id, merged)
-    except Exception as e:
+    except (ValueError, RuntimeError, psycopg2.Error) as e:
         raise_typed(
             PlatformError.models("failure", f"Failed to update capabilities: {e}"),
             cause=e,
@@ -1363,7 +1395,7 @@ async def _detect_via_ssh(model) -> Any:
 
     try:
         result = await ssh.run_remote(cmd, timeout=30)
-    except Exception as exc:
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
         logger.debug("SSH detection failed for %s: %s", model.name, exc)
         return None
 
@@ -1398,7 +1430,7 @@ async def _get_ssh_control_manager():
         backend = orchestrator.backend if orchestrator else None
         if backend and hasattr(backend, "_get_ssh"):
             return await backend._get_ssh()
-    except Exception as exc:
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
         logger.debug("Failed to get SSH control manager: %s", exc)
     return None
 

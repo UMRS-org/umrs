@@ -18,6 +18,7 @@ REQUIRED_JOBS = (
     "imports",
     "test-protocol",
     "source-install",
+    "agent-mcp",
     "test-core",
     "test-r4-ext",
     "migrations",
@@ -62,7 +63,10 @@ def test_workflow_has_exact_jobs_and_coherent_acceptance_chain(ci) -> None:
     assert _needs(ci, "lint") == {"changes"}
     assert _needs(ci, "imports") == {"changes"}
     assert _needs(ci, "test-protocol") == {"lint", "imports"}
-    assert _needs(ci, "source-install") == {"lint", "imports", "test-protocol"}
+    assert (_needs(ci, "source-install"), _needs(ci, "agent-mcp")) == (
+        {"lint", "imports", "test-protocol"},
+        {"lint", "imports", "test-protocol"},
+    )
     for job in ("test-core", "test-r4-ext", "migrations"):
         assert _needs(ci, job) == {"source-install"}
     assert _needs(ci, "image") == {"test-core", "test-r4-ext", "migrations"}

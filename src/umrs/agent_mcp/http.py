@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.parse
@@ -17,6 +18,22 @@ from .config import MCPConfig
 class HTTPResult:
     status: int
     body: Any
+    platform_error_code: str | None = None
+    request_id: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return 200 <= self.status < 300
+
+    def payload(self) -> dict[str, Any]:
+        payload = {
+            "ok": self.ok,
+            "http_status": self.status,
+            "platform_error_code": self.platform_error_code,
+            "request_id": self.request_id,
+        }
+        payload["result" if self.ok else "error"] = self.body
+        return payload
 
 
 def gateway_path(path: str, api_prefix: str) -> str:
@@ -39,9 +56,41 @@ def _response_body(raw: bytes) -> Any:
         return {"detail": text}
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep one-request mutations on the configured site and preserve their method."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def _connection_failed(error: Exception, headers: Any = None) -> HTTPResult:
+    known = headers or {}
+    return HTTPResult(
+        0,
+        {"error": "connection_failed", "message": str(error)},
+        known.get("x-platform-error-code"),
+        known.get("x-request-id"),
+    )
+
+
+def _response_result(response: Any, status: int) -> HTTPResult:
+    headers = response.headers or {}
+    try:
+        body = _response_body(response.read())
+    except (OSError, http.client.HTTPException) as exc:
+        return _connection_failed(exc, headers)
+    return HTTPResult(
+        status,
+        body,
+        headers.get("x-platform-error-code"),
+        headers.get("x-request-id"),
+    )
+
+
 class GatewayTransport:
     def __init__(self, config: MCPConfig):
         self.config = config
+        self._opener = urllib.request.build_opener(_NoRedirectHandler)
 
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json", "X-R4-Actor": "agent"}
@@ -78,14 +127,17 @@ class GatewayTransport:
 
     def _open(self, request: urllib.request.Request) -> HTTPResult:
         try:
-            with urllib.request.urlopen(
-                request, timeout=self.config.timeout
-            ) as response:
-                return HTTPResult(response.status, _response_body(response.read()))
+            with self._opener.open(request, timeout=self.config.timeout) as response:
+                return _response_result(response, response.status)
         except urllib.error.HTTPError as exc:
-            return HTTPResult(exc.code, _response_body(exc.read()))
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            return HTTPResult(0, {"error": "connection_failed", "message": str(exc)})
+            return _response_result(exc, exc.code)
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            http.client.HTTPException,
+        ) as exc:
+            return _connection_failed(exc)
 
 
 def multipart_archive(

@@ -24,12 +24,78 @@ from .skills import platform_guide, read_skill, skill_resources
 class ToolResult:
     text: str
     is_error: bool = False
+    structured_content: dict[str, Any] | None = None
 
     def to_mcp(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "content": [{"type": "text", "text": self.text}],
             "isError": self.is_error,
         }
+        if self.structured_content is not None:
+            result["structuredContent"] = self.structured_content
+        return result
+
+
+_RECONCILIATION_FIELDS = ("execution_id", "durable_job_id", "job_id", "plan_id")
+
+
+def _bounded_metadata(value: Any) -> str | int | None:
+    if isinstance(value, (str, int)) and len(str(value)) <= 128:
+        return value
+    return None
+
+
+def _bounded_identifiers(body: Any) -> dict[str, Any]:
+    if not isinstance(body, dict):
+        return {}
+    result = {}
+    for name in _RECONCILIATION_FIELDS:
+        value = _bounded_metadata(body.get(name))
+        if value is not None:
+            result[name] = value
+        if len(result) == 2:
+            break
+    return result
+
+
+def _oversized_payload(
+    result: HTTPResult, original: str, budget: int
+) -> dict[str, Any]:
+    body = result.body if result.ok else {}
+    return {
+        "ok": False,
+        "gateway_ok": result.ok,
+        "error": "response_too_large",
+        "http_status": result.status,
+        "platform_error_code": _bounded_metadata(result.platform_error_code),
+        "request_id": _bounded_metadata(result.request_id),
+        "original_characters": len(original),
+        "output_char_budget": budget,
+        "reconciliation": _bounded_identifiers(body),
+        "message": (
+            "Response content withheld; no request was retried. Use safe reads and any "
+            "preserved identifiers to reconcile before another mutation."
+        ),
+    }
+
+
+def _bounded_oversized_result(
+    payload: dict[str, Any], budget: int
+) -> tuple[dict[str, Any], str]:
+    text = json.dumps(payload, indent=2)
+    if len(text) <= budget:
+        return payload, text
+    payload["reconciliation"] = {}
+    payload["message"] = "Use safe reads to reconcile; no request was retried."
+    text = json.dumps(payload, indent=2)
+    if len(text) <= budget:
+        return payload, text
+    minimal = {
+        "ok": False,
+        "error": "response_too_large",
+        "http_status": payload["http_status"],
+    }
+    return minimal, json.dumps(minimal, indent=2)
 
 
 class UMRSAgentMCPServer:
@@ -40,22 +106,31 @@ class UMRSAgentMCPServer:
     def __init__(self, config: MCPConfig, transport: Any = None):
         self.config = config
         self.transport = transport or GatewayTransport(config)
-        generated, self.skipped_operations = build_operations(*load_contract())
-        self._operations = {
-            operation.name: operation
-            for operation in generated + manual_operations(generated)
-        }
+        generated, self.skipped_operations = build_operations(
+            *load_contract(), max_risk=config.max_risk
+        )
+        additional = manual_operations(generated)
+        allowed = generated + [
+            operation
+            for operation in additional
+            if config.max_risk == "elevated" or operation.risk == "safe"
+        ]
+        self._operations = {operation.name: operation for operation in allowed}
 
     @property
     def operations(self) -> list[Operation]:
         return list(self._operations.values())
 
     def _format(self, result: HTTPResult) -> ToolResult:
-        text = json.dumps(result.body, indent=2, default=str)
-        if result.status == 0 or result.status >= 400:
-            prefix = f"HTTP {result.status}: " if result.status else ""
-            return ToolResult(prefix + text, is_error=True)
-        return ToolResult(text)
+        payload = result.payload()
+        text = json.dumps(payload, indent=2, default=str)
+        if len(text) > self.config.output_char_budget:
+            payload = _oversized_payload(result, text, self.config.output_char_budget)
+            payload, text = _bounded_oversized_result(
+                payload, self.config.output_char_budget
+            )
+            return ToolResult(text, is_error=True, structured_content=payload)
+        return ToolResult(text, is_error=not result.ok, structured_content=payload)
 
     def _policy_denied(self, name: str, arguments: dict[str, Any]) -> ToolResult | None:
         parameters = arguments.get("parameters")
@@ -145,8 +220,20 @@ class UMRSAgentMCPServer:
             return ToolResult(problem, True)
         include_stopped = bool(arguments.get("include_stopped", False))
         model = arguments.get("model")
-        path = "/umrs/endpoints" if include_stopped else "/umrs/endpoints/active"
-        result = self.transport.request("GET", path, params={"model": model})
+        status_filter = arguments.get("status_filter")
+        all_projects = arguments.get("all_projects")
+        path = (
+            "/umrs/endpoints"
+            if any((include_stopped, status_filter, all_projects))
+            else "/umrs/endpoints/active"
+        )
+        params = {
+            "model": model,
+            "include_stopped": include_stopped,
+            "status_filter": status_filter,
+            "all_projects": all_projects,
+        }
+        result = self.transport.request("GET", path, params=params)
         if not 200 <= result.status < 400:
             return self._format(result)
         if not include_stopped or not model:

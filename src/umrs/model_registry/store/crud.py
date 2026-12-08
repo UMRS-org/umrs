@@ -74,6 +74,30 @@ def _visibility_condition(ctx: AccessContext) -> tuple[str, list[Any]]:
     return f"({' OR '.join(parts)})", params
 
 
+def _matches_model_filters(
+    model: ModelEntry,
+    *,
+    scope: ModelScope | None,
+    model_type: ModelType | None,
+    status: ModelStatus | None,
+    project_id: str | None,
+) -> bool:
+    """Apply the public list filters to a grant-derived row as well."""
+    return all(
+        (
+            scope is None or model.scope == scope,
+            model_type is None or model.model_type == model_type,
+            status is None or model.status == status,
+            project_id is None or model.project_id == project_id,
+        )
+    )
+
+
+def _model_sort_key(model: ModelEntry) -> tuple[str, str, str]:
+    """Match both SQL listings' deterministic order for their merged page."""
+    return model.scope.value, model.name, model.model_id
+
+
 class ModelStore:
     """
     Model Registry data access layer.
@@ -109,16 +133,18 @@ class ModelStore:
                 if self._conn is not None:
                     try:
                         self._pool.putconn(self._conn, close=True)
-                    except Exception:
-                        pass
+                    except psycopg2.Error as exc:
+                        logger.debug(
+                            "Could not return stale model connection to pool: %s", exc
+                        )
                 self._conn = self._pool.getconn()
             else:
                 # No pool — reconnect with the same DSN
                 if self._conn is not None:
                     try:
                         self._conn.close()
-                    except Exception:
-                        pass
+                    except psycopg2.Error as exc:
+                        logger.debug("Could not close stale model connection: %s", exc)
                 from umrs.shared.pg_settings import pg_connect_kwargs
 
                 self._conn = psycopg2.connect(
@@ -379,7 +405,7 @@ class ModelStore:
                    created_at, updated_at, capabilities, runtime_config
             FROM model_catalog_entries
             WHERE {where_clause}
-            ORDER BY scope, name
+            ORDER BY scope, name, model_id
             LIMIT %s OFFSET %s
         """
         params.extend([limit, offset])
@@ -407,27 +433,49 @@ class ModelStore:
         self,
         ctx: AccessContext,
         *,
+        scope: ModelScope | None = None,
+        model_type: ModelType | None = None,
+        status: ModelStatus | None = None,
+        project_id: str | None = None,
         limit: int = 500,
+        offset: int = 0,
     ) -> list[tuple[ModelEntry, str]]:
-        """Grant-aware model listing with a visibility-reason chip per row.
+        """List one filtered, deterministically ordered, grant-aware page.
 
-        Same base rows ``list_models`` returns, PLUS rows a live ADR-041 grant
-        authorized for this caller — each row carries its `claim'
-        reason ('system' | 'project' | 'user' | 'admin' | 'grant' |
-        'none'; 'none' rows never appear because they aren't readable at all).
-        No fabrication: 'grant' only rides on verified grant_authorizes.
+        Base and grant-derived rows use the same filters. They are authorized,
+        de-duplicated and merged before ``offset``/``limit`` is applied, so a
+        grant cannot duplicate an ordinary row or push an out-of-page row into
+        the response. A ``grant`` reason still comes only from the verified
+        ADR-041 grant path.
         """
-        base = self.list_models(ctx, limit=limit)
-        out: list[tuple[ModelEntry, str]] = []
-        for model in base:
-            out.append((model, self.acl.read_reason(model, ctx)))
-        if self.acl._grant_reader is None:
-            return out
+        page_end = offset + limit
+        base = self.list_models(
+            ctx,
+            scope=scope,
+            model_type=model_type,
+            status=status,
+            project_id=project_id,
+            limit=page_end,
+            offset=0,
+        )
+        grant_rows = (
+            self._grant_model_candidates(ctx)
+            if self.acl._grant_reader is not None
+            else []
+        )
+        merged = self._merge_reasoned_models(
+            base,
+            grant_rows,
+            ctx,
+            scope=scope,
+            model_type=model_type,
+            status=status,
+            project_id=project_id,
+        )
+        return merged[offset:page_end]
 
-        # Grant-driven rows base SQL could never find (grantee not the scope owner).
-
-        now = datetime.now(timezone.utc)
-        grant_rows: list[ModelEntry] = []
+    def _grant_model_candidates(self, ctx: AccessContext) -> list[ModelEntry]:
+        """Rows named by this caller's grants; live grants are rechecked on merge."""
         with self.conn.cursor() as cur:
             cur.execute(
                 """
@@ -446,24 +494,44 @@ class ModelStore:
                     OR
                     (g.grantee_kind = 'project' AND g.grantee_id = ANY(%s))
                 )
-                ORDER BY m.scope, m.name
-                LIMIT %s
+                ORDER BY m.scope, m.name, m.model_id
                 """,
                 (
                     ctx.user_id,
                     sorted(ctx.project_memberships) if ctx.project_memberships else [],
-                    limit,
                 ),
             )
-            grant_rows.extend(ModelEntry.from_row(row) for row in cur.fetchall())
-        seen = {m.model_id for m, _ in out}
+            return [ModelEntry.from_row(row) for row in cur.fetchall()]
+
+    def _merge_reasoned_models(
+        self,
+        base: list[ModelEntry],
+        grant_rows: list[ModelEntry],
+        ctx: AccessContext,
+        *,
+        scope: ModelScope | None,
+        model_type: ModelType | None,
+        status: ModelStatus | None,
+        project_id: str | None,
+    ) -> list[tuple[ModelEntry, str]]:
+        """Merge authorized rows before pagination; ordinary visibility wins."""
+        out = [(model, self.acl.read_reason(model, ctx)) for model in base]
+        seen = {model.model_id for model in base}
         for model in grant_rows:
-            if model.model_id in seen:
+            matches = _matches_model_filters(
+                model,
+                scope=scope,
+                model_type=model_type,
+                status=status,
+                project_id=project_id,
+            )
+            if model.model_id in seen or not matches:
                 continue
             reason = self.acl.read_reason(model, ctx)
-            # 'grant' only if the verified check pinned it (never decorative)
             if reason != "none":
                 out.append((model, reason))
+                seen.add(model.model_id)
+        out.sort(key=lambda item: _model_sort_key(item[0]))
         return out
 
     # -------------------------------------------------------------------------
@@ -1160,7 +1228,7 @@ class ModelStore:
         )
 
         version_id = ModelVersion.generate_version_id()
-        now = datetime.now()
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
 
         ver_obj = ModelVersion(
             version_id=version_id,
@@ -1272,7 +1340,7 @@ class ModelStore:
             )
 
         ver.status = VersionStatus.DEPRECATED
-        ver.deprecated_at = datetime.now()
+        ver.deprecated_at = datetime.now(timezone.utc).replace(tzinfo=None)
         ver.is_latest = False
 
         with self.conn.cursor() as cur:

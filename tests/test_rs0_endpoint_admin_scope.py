@@ -23,7 +23,8 @@ SECRET = "test-jwt-secret-not-real"
 
 
 def _bearer(sub: str, roles: list[str], project: str) -> dict[str, str]:
-    claims = {"sub": sub, "roles": roles, "project_id": project, "exp": int(time.time()) + 600}
+    # The full UMRS suite exceeds ten minutes; use a realistic 24-hour token.
+    claims = {"sub": sub, "roles": roles, "project_id": project, "exp": int(time.time()) + 86400}
     return {"Authorization": "Bearer " + jose_jwt.encode(claims, SECRET, algorithm="HS256")}
 
 
@@ -40,6 +41,7 @@ def client(monkeypatch):
         registry.register(
             project_id=project, model="m", job_id=job, host="n", port=1, backend="slurm"
         )
+        registry.mark_ready(job)
 
     async def all_live(_registry, endpoints):
         return endpoints
