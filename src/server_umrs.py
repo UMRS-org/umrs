@@ -426,7 +426,12 @@ def server_event_loop(
                 "####### Waiting for new objects in the S3 bucket (Press CTRL+C to exit)... #######",
                 flush=True,
             )
-            task_manager.tasks_status.pretty_print_tasks(limit=20)
+            # The task table costs two SQL queries, run here on the ZMQ control
+            # loop at every command: with a slow PostgreSQL this blocked the
+            # loop for seconds. Build it only when the user asked for
+            # server-side tables with --pretty-print.
+            if ENABLE_PRETTY_PRINT:
+                task_manager.tasks_status.pretty_print_tasks(limit=20)
 
             # Honor SIGHUP-triggered hot reload from the offline admin CLI.
             if consume_reload_request():

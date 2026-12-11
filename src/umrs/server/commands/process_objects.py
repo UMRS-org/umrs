@@ -116,7 +116,13 @@ class ProcessObjectsBatchHandler(CommandHandler):
     """
 
     def execute(self, payload: list, ctx: HandlerContext) -> None:
-        # --- Task creation ---
+        # execute() runs on the ZMQ control loop: it only prepares the batch
+        # and starts the "process-objects-batch" thread. Everything that waits
+        # on PostgreSQL or S3 runs in that thread, including the task INSERTs:
+        # with a slow database they blocked the loop (STATUS included) for
+        # seconds per batch.
+        #
+        # --- Task creation (batch thread, _create_tasks) ---
         #
         # The ZMQ drain may deliver several PROCESS_OBJECTS from the *same*
         # client in one batch (e.g. the client uploaded two sets of files in
@@ -129,26 +135,44 @@ class ProcessObjectsBatchHandler(CommandHandler):
         # a client appears N times, the single callable stored in the dict is
         # a closure that fires all N sub-task callbacks at once.  Callers are
         # unaware of this multiplicity — they just call cb(status) as usual.
-        per_client_cbs: dict[str, list] = {}
-        task_ids: list[tuple[str, int]] = []
-        for client_id, nb_objects in payload:
-            task_id, cb = self._make_task(
-                ctx, TaskCmd.PROCESS_OBJECTS, (client_id, nb_objects)
-            )
-            per_client_cbs.setdefault(client_id, []).append(cb)
-            task_ids.append((client_id, task_id))
-        logger.info(
-            "[PROCESS] Tasks created: %s",
-            [(cid, tid) for cid, tid in task_ids],
-        )
+        def _create_tasks() -> dict[str, Any] | None:
+            """One task per request → client_callbacks; None if one fails.
 
-        # Adapter closure: dict[str, callable] interface, multi-task internals.
-        # The lambda captures `cbs` by value (default-arg trick) to avoid the
-        # classic late-binding pitfall in Python loop closures.
-        client_callbacks: dict[str, Any] = {
-            cid: (lambda status, cbs=cbs: [cb(status) for cb in cbs])
-            for cid, cbs in per_client_cbs.items()
-        }
+            On failure the tasks already created are set to Error and the
+            batch is dropped before any S3 event is consumed (as when this
+            ran on the control loop, where the exception dropped the batch).
+            """
+            per_client_cbs: dict[str, list] = {}
+            task_ids: list[tuple[str, int]] = []
+            created: list = []
+            for client_id, nb_objects in payload:
+                try:
+                    task_id, cb = self._make_task(
+                        ctx, TaskCmd.PROCESS_OBJECTS, (client_id, nb_objects)
+                    )
+                except Exception:
+                    logger.exception(
+                        "[PROCESS] task creation failed for client=%s; batch dropped",
+                        client_id,
+                    )
+                    for created_cb in created:
+                        created_cb(TaskStatus.ERROR)
+                    return None
+                created.append(cb)
+                per_client_cbs.setdefault(client_id, []).append(cb)
+                task_ids.append((client_id, task_id))
+            logger.info(
+                "[PROCESS] Tasks created: %s",
+                [(cid, tid) for cid, tid in task_ids],
+            )
+
+            # Adapter closure: dict[str, callable] interface, multi-task
+            # internals. The lambda captures `cbs` by value (default-arg trick)
+            # to avoid the classic late-binding pitfall in Python loop closures.
+            return {
+                cid: (lambda status, cbs=cbs: [cb(status) for cb in cbs])
+                for cid, cbs in per_client_cbs.items()
+            }
 
         # --- S3 event collection ---
         #
@@ -195,6 +219,10 @@ class ProcessObjectsBatchHandler(CommandHandler):
             return client_entries, failed
 
         def _collect_and_process() -> None:
+            client_callbacks = _create_tasks()
+            if client_callbacks is None:
+                return
+
             # Collect S3 events for all clients in parallel so the pool thread
             # starts as soon as the LAST client responds, not sum(all waits).
             client_entries, failed = _fetch_all_client_events()

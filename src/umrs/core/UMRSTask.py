@@ -606,7 +606,7 @@ class UMRSTask:
                 message = "Tasks in DB:\n" + table
 
         if print_output:
-            logger.debug(message)
+            logger.info(message)
         return message
 
     def close(self, verbose=False):
