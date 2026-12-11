@@ -20,6 +20,7 @@ from umrs.server.config import (
     get_umrs_server_db_user,
 )
 from umrs.shared.buckets import BucketsCfg
+from umrs.shared.pg import BlockingThreadedConnectionPool
 from umrs.shared.pg_settings import pg_connect_kwargs
 from umrs.shared.sql_helpers import create_db_name, metadata_dict
 
@@ -801,7 +802,10 @@ def create_server_db_pool(pool_size: int = 10) -> pg_pool.ThreadedConnectionPool
     # every thread, the ZMQ control loop included, waited on that lock.
     # Opening all connections at startup (before any client is served) and
     # never closing them removes these reconnects.
-    return pg_pool.ThreadedConnectionPool(
+    # BlockingThreadedConnectionPool: when all connections are in use,
+    # getconn() waits for one instead of raising "connection pool exhausted"
+    # (task creation in parallel batch threads dropped whole batches).
+    return BlockingThreadedConnectionPool(
         minconn=pool_size,
         maxconn=pool_size,
         dbname=DB_NAME,

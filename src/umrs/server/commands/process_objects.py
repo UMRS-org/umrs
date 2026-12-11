@@ -146,6 +146,14 @@ class ProcessObjectsBatchHandler(CommandHandler):
             task_ids: list[tuple[str, int]] = []
             created: list = []
             for client_id, nb_objects in payload:
+                # Until the INSERT succeeds the task is pending with no id
+                # (conceptually id -1): it exists only in this batch, not in
+                # the tasks table, and STATUS does not show it yet. When every
+                # connection is in use, the pool makes the INSERT wait for one
+                # (BlockingThreadedConnectionPool) instead of failing. Every
+                # pending task shares this "-1", which is not an identifier:
+                # two umrs_client.py run in parallel with the same client_id
+                # cannot tell their requests apart (known corner case).
                 try:
                     task_id, cb = self._make_task(
                         ctx, TaskCmd.PROCESS_OBJECTS, (client_id, nb_objects)

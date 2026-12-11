@@ -32,6 +32,78 @@ _pool_lock = threading.Lock()
 _default_pool: Any = None
 
 
+class BlockingThreadedConnectionPool(pg_pool.ThreadedConnectionPool):
+    """A ThreadedConnectionPool whose getconn() waits for a free connection.
+
+    psycopg2 raises PoolError("connection pool exhausted") at once when all
+    maxconn connections are in use. Under load (many batch threads and pool
+    workers asking at the same time) this failed task creation and bucket
+    ownership checks although a connection would be back within
+    milliseconds. Here each pool has its own semaphore with one token per
+    connection (maxconn tokens): getconn() takes a token, sleeping until one
+    is returned, and putconn() gives it back, waking the oldest waiting
+    thread. Waiters are woken in FIFO order, but a thread arriving at that
+    moment may take the token first (no strict ordering).
+
+    acquire_timeout bounds the wait: a thread that already holds a
+    connection and asks the same pool for another one could otherwise wait
+    forever if every thread does the same. A warning is logged after
+    _WARN_AFTER_S of waiting (the pool is saturated); at the timeout an
+    ERROR is logged and PoolError is raised as before.
+    """
+
+    _WARN_AFTER_S = 10.0  # warning when a getconn() has waited this long
+
+    def __init__(self, minconn, maxconn, *args, acquire_timeout=60.0, **kwargs):
+        self._slots = threading.BoundedSemaphore(maxconn)
+        self._acquire_timeout = acquire_timeout
+        super().__init__(minconn, maxconn, *args, **kwargs)
+
+    def _describe(self) -> str:
+        name = self._kwargs.get("application_name", "") or "?"
+        return f"pool={name} maxconn={self.maxconn} thread={threading.current_thread().name}"
+
+    def _acquire_slot(self) -> None:
+        """Take a token; warn after _WARN_AFTER_S, ERROR and PoolError at the timeout."""
+        if self._slots.acquire(timeout=min(self._WARN_AFTER_S, self._acquire_timeout)):
+            return
+        if self._acquire_timeout > self._WARN_AFTER_S:
+            logger.warning(
+                "PG pool saturated: waiting for a free connection for %.0f s (%s)",
+                self._WARN_AFTER_S,
+                self._describe(),
+            )
+            if self._slots.acquire(timeout=self._acquire_timeout - self._WARN_AFTER_S):
+                return
+        logger.error(
+            "PG POOL STARVED: no free connection after %.0f s (%s). All %d "
+            "connections stayed in use: a thread holding a connection may be "
+            "asking this pool for a second one, connections may not be "
+            "returned (missing putconn), or PostgreSQL is blocked. Raising "
+            "PoolError.",
+            self._acquire_timeout,
+            self._describe(),
+            self.maxconn,
+        )
+        raise pg_pool.PoolError(
+            f"no free connection after {self._acquire_timeout:.0f} s ({self._describe()})"
+        )
+
+    def getconn(self, key=None):
+        self._acquire_slot()
+        try:
+            return super().getconn(key)
+        except BaseException:
+            self._slots.release()  # no connection handed out: give the token back
+            raise
+
+    def putconn(self, conn=None, key=None, close=False):
+        try:
+            super().putconn(conn, key, close)
+        finally:
+            self._slots.release()  # wakes the next waiting thread
+
+
 def _env_first(*names: str, default: str = "") -> str:
     for name in names:
         value = os.environ.get(name)
@@ -50,7 +122,11 @@ def pg_configured_from_env() -> bool:
     return bool(os.environ.get("DB_HOST") or os.environ.get("DATABASE_URL"))
 
 
-def build_sync_pool_from_env(*, min_conn: int = 1, max_conn: int = 4) -> Any:
+# min_conn == max_conn: psycopg2 closes a returned connection as soon as
+# min_conn idle ones are in the pool and reopens one, under the pool lock,
+# at the next getconn(); keeping all max_conn connections open avoids these
+# reconnects (same reason as create_server_db_pool in umrs.server.sql).
+def build_sync_pool_from_env(*, min_conn: int = 4, max_conn: int = 4) -> Any:
     """Build a ThreadedConnectionPool from process environment.
 
     Raises:
@@ -66,9 +142,11 @@ def build_sync_pool_from_env(*, min_conn: int = 1, max_conn: int = 4) -> Any:
         "maxconn": max_conn,
         **pg_connect_kwargs("sync-pool"),
     }
+    # Blocking pool: callers wait for a free connection instead of getting
+    # "connection pool exhausted" (see BlockingThreadedConnectionPool).
     if dsn:
-        return pg_pool.ThreadedConnectionPool(dsn=dsn, **kwargs)
-    return pg_pool.ThreadedConnectionPool(
+        return BlockingThreadedConnectionPool(dsn=dsn, **kwargs)
+    return BlockingThreadedConnectionPool(
         host=_env_first("DB_HOST", default="127.0.0.1"),
         port=_env_first("DB_PORT", "POSTGRES_PORT", default="5432"),
         dbname=_env_first("UMRS_DB", "UMRS_JOBS_DB", "POSTGRES_DB", default="umrs_db"),
