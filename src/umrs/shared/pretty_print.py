@@ -108,11 +108,12 @@ def pretty_print_thread_status(thread_status, running_only=True, print_output=Tr
     ):
         info = thread_status[key]
         thread_id = _render_thread_id(info.get("thread_id", "N/A"))
-        status = info.get("status", "N/A")
-        updated_at = _render_last_update(info)
-        if status != "Running" and running_only:
-            continue
         for work in info.get("work", []):
+            # A work of a per-bucket job has its own status and time.
+            status = work.get("status") or info.get("status", "N/A")
+            if status != "Running" and running_only:
+                continue
+            updated_at = _render_last_update(work if "status" in work else info)
             rows.append(
                 _build_thread_status_row(
                     work, thread_id, status, updated_at, running_only

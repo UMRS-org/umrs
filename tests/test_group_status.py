@@ -61,3 +61,17 @@ def test_finish_closes_what_the_callbacks_did_not():
     status.finish([True])
     assert seen == {"alice": [R, C], "carol": [R, C]}
     assert buckets.updated == ["b0"]
+
+
+def test_each_bucket_status_follows_its_slices():
+    moves = []
+    items = [{"path_to_bucket": "b0"}, {"path_to_bucket": "b1"}]
+    status = _GroupStatus(
+        items, [{"alice"}, {"bob"}], {"alice": print, "bob": print}, _Buckets(),
+        set_work_status=lambda path, st: moves.append((path, st)),
+    )
+    status.bucket_started(0)
+    status.bucket_done(0, True)
+    status.bucket_started(1)
+    status.bucket_done(1, False)
+    assert moves == [("b0", "Running"), ("b0", "Done"), ("b1", "Running"), ("b1", "Error")]
