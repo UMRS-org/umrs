@@ -534,16 +534,11 @@ def server_event_loop(
                 finished_threads_ident_list, TaskStatus.COMPLETED
             )
 
-            # After any event and cleanup, update per-user task status summaries
-            try:
-                users = {entry.s3_username for entry in buckets_cfg.values()}
-                users = {u for u in users if u}
-                task_manager.active_threads.record_status_for_users_by_key(
-                    users, TaskCmd.PROCESS_OBJECTS
-                )
-            except Exception as e:  # noqa: BLE001 — server loop must survive per-command failures
-                # Non-fatal: do not disrupt server loop on status recording errors
-                print(f"Warning: failed to update task status: {e}")
+            # The PROCESS_OBJECTS status of each user is written by the
+            # processing threads themselves (PROCESS_OBJECTS_STATUS_KEY), not
+            # here: this loop used to rewrite an uppercase "PROCESS_OBJECTS"
+            # entry for every user after every event, always empty ("Server is
+            # idle"), next to the real one.
 
     except KeyboardInterrupt:
         print("\nInterrupted by user. Waiting for running tasks to finish...")

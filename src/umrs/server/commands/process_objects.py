@@ -15,7 +15,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
-from umrs.core.TaskCmdStatus import TaskCmd, TaskStatus
+from umrs.core.TaskCmdStatus import PROCESS_OBJECTS_STATUS_KEY, TaskCmd, TaskStatus
 from umrs.core.thread_pool import ServerOverloadedError
 from umrs.server.indexed_prefilter import filter_already_indexed, prefilter_enabled
 
@@ -23,7 +23,7 @@ from .base import CommandHandler, HandlerContext
 
 logger = logging.getLogger(__name__)
 
-_KEY = "process_objects"
+_KEY = PROCESS_OBJECTS_STATUS_KEY
 
 
 def _dispatch_entries(ctx: HandlerContext, client_entries, client_callbacks) -> None:

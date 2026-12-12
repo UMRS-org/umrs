@@ -75,6 +75,12 @@ class TaskCmd:
         )
 
 
+
+# The one status-store key of PROCESS_OBJECTS work: written by the startup
+# snapshot and by the processing threads, read by STATUS and download_results.
+PROCESS_OBJECTS_STATUS_KEY = TaskCmd.PROCESS_OBJECTS.lower()
+
+
 class TaskStatus:
     SUBMITTED = "Submitted"
     RUNNING = "Running"
