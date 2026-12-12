@@ -5871,6 +5871,38 @@ def _action_status(ctx):
     return 0
 
 
+# Lifecycle order for the task counters (others follow, by name).
+_TASK_STATUS_ORDER = (
+    "Submitted", "Launched", "Initializing", "Running", "Completed",
+    "Error", "Failed", "Aborted", "Overridden",
+)
+
+
+def _format_task_counts(counts) -> str:
+    """STATUS_ALL ``task_counts`` (cmd -> status -> n) as one line:
+    ``Tasks: PROCESS_OBJECTS Launched 98, Running 2, Completed 27``."""
+    if not counts:
+        return "Tasks: none"
+    rank = {status: i for i, status in enumerate(_TASK_STATUS_ORDER)}
+    parts = []
+    for cmd in sorted(counts):
+        by_status = counts[cmd]
+        ordered = sorted(by_status, key=lambda st: (rank.get(st, len(rank)), st))
+        parts.append(f"{cmd} " + ", ".join(f"{st} {by_status[st]}" for st in ordered))
+    return "Tasks: " + " | ".join(parts)
+
+
+def _sum_task_counts(clients) -> dict:
+    """The per-client counters added up over every client."""
+    total: dict = {}
+    for entry in clients.values():
+        for cmd, by_status in (entry.get("task_counts") or {}).items():
+            into = total.setdefault(cmd, {})
+            for status, n in by_status.items():
+                into[status] = into.get(status, 0) + n
+    return total
+
+
 def format_status_all_text(parsed):
     """Render a STATUS_ALL response as human-readable text."""
     if parsed.get("status") != "ok":
@@ -5885,13 +5917,20 @@ def format_status_all_text(parsed):
     if generated_at:
         header_line += f"  {_dim('(' + utc_to_local(generated_at) + ')')}"
 
-    blocks = [header_line, ""]
+    blocks = [header_line]
+    # All clients together, then each client's own counters under its block.
+    has_counts = any("task_counts" in entry for entry in clients.values())
+    if has_counts:
+        blocks.append(_format_task_counts(_sum_task_counts(clients)))
+    blocks.append("")
     for client_id in sorted(clients.keys()):
         if client_id == "system":
             continue
         entry = clients[client_id]
         per_client = {"status": "ok", "client": client_id, "summaries": entry.get("summaries", {})}
         blocks.append(format_status_text(per_client, "process_objects"))
+        if "task_counts" in entry:
+            blocks.append(f"  {_format_task_counts(entry['task_counts'])}")
         blocks.append("")
 
     if blocks and blocks[-1] == "":
