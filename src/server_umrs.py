@@ -859,6 +859,12 @@ def main():
         skip_create_users=args.skip_create_users,
         allow_modality_errors=args.allow_modality_errors,
     )
+    # The control queue reads the tasks through the task manager: STATUS and
+    # STATUS_ALL send each client's uncompleted tasks, and the data-queue
+    # reaper keeps the queue of a client with tasks in progress. Without this
+    # link they sent no task and the reaper checked none. The reads come from
+    # UMRSTask's in-memory view: no SQL on the control loop.
+    control_mq.task_manager = task_manager
 
     print("Initial configuration done.")
     reconcile_status_on_startup(task_manager.active_threads, server_cfg.buckets_cfg)
