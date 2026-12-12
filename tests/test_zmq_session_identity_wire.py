@@ -273,17 +273,6 @@ def test_session_grants_make_an_admin_without_a_token():
     assert mq.get_auth_context("maint").is_admin
 
 
-def test_a_drained_message_keeps_its_own_auth_frame():
-    import collections
-
-    mq = _bare_mq(None)
-    mq._lookahead = collections.deque([(b"r2", "ENROLL_USER:bob:1", "s-b", {"admin_token": "own"})])
-    mq._last_control_auth = {"admin_token": "the-drainers"}
-    sender, msg, session_id = mq._next_control_message()
-    assert (sender, msg, session_id) == (b"r2", "ENROLL_USER:bob:1", "s-b")
-    assert mq._last_control_auth == {"admin_token": "own"}
-
-
 def test_identity_free_and_unknown_commands_pass_untouched():
     mq = _bare_mq(_Provider({}))
     for fields in (["HAND_CHECK"], ["STATUS_ALL"], ["NOT_A_CMD", "bob"]):

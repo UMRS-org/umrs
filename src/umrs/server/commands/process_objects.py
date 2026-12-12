@@ -110,9 +110,10 @@ def _launch_batch_threads(
 class ProcessObjectsBatchHandler(CommandHandler):
     """Handle PROCESS_OBJECTS_BATCH — batch multi-client embedding computation.
 
-    ``payload`` is ``[(client_id, nb_objects), ...]``.
-    Each client gets its own task_id; authorization was already performed per
-    client when their individual PROCESS_OBJECTS was ACKed by the ZMQ loop.
+    ``payload`` is ``[(client_id, nb_objects), ...]``. The ZMQ loop sends one
+    request per batch; requests are merged later, per model, by the
+    ModelBatchDispatcher. Each client gets its own task_id; authorization was
+    already performed when its PROCESS_OBJECTS was ACKed by the ZMQ loop.
     """
 
     def execute(self, payload: list, ctx: HandlerContext) -> None:
