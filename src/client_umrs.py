@@ -5878,25 +5878,28 @@ _TASK_STATUS_ORDER = (
 )
 
 
+_RUN_TASKS_LABEL = "Tasks since server start:"
+
+
 def _format_task_counts(counts) -> str:
-    """STATUS_ALL ``task_counts`` (cmd -> status -> n) as one line:
-    ``Tasks: PROCESS_OBJECTS Launched 98, Running 2, Completed 27``."""
+    """STATUS_ALL counters (cmd -> status -> n) as one line:
+    ``Tasks since server start: PROCESS_OBJECTS Launched 98, Running 2``."""
     if not counts:
-        return "Tasks: none"
+        return f"{_RUN_TASKS_LABEL} none"
     rank = {status: i for i, status in enumerate(_TASK_STATUS_ORDER)}
     parts = []
     for cmd in sorted(counts):
         by_status = counts[cmd]
         ordered = sorted(by_status, key=lambda st: (rank.get(st, len(rank)), st))
         parts.append(f"{cmd} " + ", ".join(f"{st} {by_status[st]}" for st in ordered))
-    return "Tasks: " + " | ".join(parts)
+    return f"{_RUN_TASKS_LABEL} " + " | ".join(parts)
 
 
 def _sum_task_counts(clients) -> dict:
     """The per-client counters added up over every client."""
     total: dict = {}
     for entry in clients.values():
-        for cmd, by_status in (entry.get("task_counts") or {}).items():
+        for cmd, by_status in (entry.get("run_task_counts") or {}).items():
             into = total.setdefault(cmd, {})
             for status, n in by_status.items():
                 into[status] = into.get(status, 0) + n
@@ -5918,8 +5921,10 @@ def format_status_all_text(parsed):
         header_line += f"  {_dim('(' + utc_to_local(generated_at) + ')')}"
 
     blocks = [header_line]
-    # All clients together, then each client's own counters under its block.
-    has_counts = any("task_counts" in entry for entry in clients.values())
+    # All clients together, then each client's own counters under its block;
+    # the tasks created since the server started, the period the thread
+    # tables cover (the whole history is in each client's ``status``).
+    has_counts = any("run_task_counts" in entry for entry in clients.values())
     if has_counts:
         blocks.append(_format_task_counts(_sum_task_counts(clients)))
     blocks.append("")
@@ -5928,9 +5933,11 @@ def format_status_all_text(parsed):
             continue
         entry = clients[client_id]
         per_client = {"status": "ok", "client": client_id, "summaries": entry.get("summaries", {})}
-        blocks.append(format_status_text(per_client, "process_objects"))
-        if "task_counts" in entry:
-            blocks.append(f"  {_format_task_counts(entry['task_counts'])}")
+        block = format_status_text(per_client, "process_objects")
+        # A client without thread table (no bucket here) still gets its name.
+        blocks.append(block if block.strip() else _section(client_id))
+        if "run_task_counts" in entry:
+            blocks.append(f"  {_format_task_counts(entry['run_task_counts'])}")
         blocks.append("")
 
     if blocks and blocks[-1] == "":

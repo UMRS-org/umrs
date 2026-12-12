@@ -263,4 +263,20 @@ def test_status_all_reply_copies_the_task_counts():
     mq.task_manager = SimpleNamespace(tasks_status=tasks)
     reply = json.loads(mq._build_status_all_payload())
     assert reply["clients"]["alice"]["task_counts"] == {"PROCESS_OBJECTS": {"Running": 1}}
+    assert reply["clients"]["alice"]["run_task_counts"] == {"PROCESS_OBJECTS": {"Running": 1}}
     assert _ids(reply["clients"]["alice"]["uncompleted_key_list"]) == [(tid, "Running")]
+
+
+def test_run_counters_hold_only_the_tasks_created_since_start():
+    old = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    tasks, _ = _tasks([
+        (1, "alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.ABORTED, old, old),
+    ])
+    assert tasks.task_counts(run_only=True) == {}
+    tid = tasks.add_task("alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.SUBMITTED)
+    tasks.update_status(tid, TaskStatus.RUNNING)
+    tasks.update_status(1, TaskStatus.ERROR)  # an old task: not this run's
+    assert tasks.task_counts(run_only=True) == {"alice": {"PROCESS_OBJECTS": {"Running": 1}}}
+    tasks.update_status(tid, TaskStatus.COMPLETED)
+    assert tasks.task_counts(run_only=True) == {"alice": {"PROCESS_OBJECTS": {"Completed": 1}}}
+    assert tasks.task_counts()["alice"]["PROCESS_OBJECTS"] == {"Error": 1, "Completed": 1}
