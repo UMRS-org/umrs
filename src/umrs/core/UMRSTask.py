@@ -1,6 +1,7 @@
 import json
 import logging
 import textwrap
+import threading
 import time
 import traceback
 
@@ -12,15 +13,39 @@ from umrs.shared.utils import utc_to_local
 
 logger = logging.getLogger(__name__)
 
+# A task with one of these statuses is finished: it leaves the in-memory view.
+_FINISHED_STATUSES = (TaskStatus.COMPLETED, TaskStatus.OVERRIDDEN)
+
+# Columns of a task row, in the order every query below reads them.
+_TASK_COLUMNS = "id, client_id, cmd, payload, status, submitted_at, updated_at"
+
+
+def _task_dict(row) -> dict:
+    """A ``_TASK_COLUMNS`` row as the dict STATUS sends."""
+    return {
+        "id": row[0], "client_id": row[1], "cmd": row[2],
+        "payload": row[3], "status": row[4],
+        "submitted_at": str(row[5]) if row[5] else "-",
+        "updated_at": str(row[6]) if row[6] else "-",
+    }
+
 
 class UMRSTask:
     def __init__(self, db_pool, max_attempts=3, reset=False):
         self.db_pool = db_pool
         self.max_attempts = max_attempts
+        # The uncompleted tasks (status not Completed nor Overridden), kept in
+        # memory: STATUS and STATUS_ALL are answered on the ZMQ control loop,
+        # which must never wait for PostgreSQL. The server is the only writer
+        # of the tasks table and every write goes through this class, which
+        # updates this view after each commit. client_id -> {task_id -> task}.
+        self._uncompleted: dict[str, dict[int, dict]] = {}
+        self._uncompleted_lock = threading.Lock()
         self._init_db()
         if reset:
             self._reset_table()
         self.mark_running_tasks_aborted()
+        self._load_uncompleted()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -28,6 +53,42 @@ class UMRSTask:
 
     def _get_conn(self):
         return self.db_pool.getconn()
+
+    # ------------------------------------------------------------------
+    # In-memory view of the uncompleted tasks (read by STATUS, STATUS_ALL)
+    # ------------------------------------------------------------------
+
+    def _load_uncompleted(self) -> None:
+        """One SQL read, at server start: the uncompleted tasks already in the
+        table (left by earlier runs, e.g. Aborted or Error)."""
+        conn = self._get_conn()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"SELECT {_TASK_COLUMNS} FROM tasks WHERE status NOT IN (%s, %s)",
+                        _FINISHED_STATUSES,
+                    )
+                    rows = cur.fetchall()
+        finally:
+            self._put_conn(conn)
+        with self._uncompleted_lock:
+            self._uncompleted.clear()
+        for row in rows:
+            self._remember(row)
+
+    def _remember(self, row) -> None:
+        """Record a task row just committed: kept while uncompleted, dropped
+        once finished."""
+        task = _task_dict(row)
+        with self._uncompleted_lock:
+            tasks = self._uncompleted.setdefault(task["client_id"], {})
+            if task["status"] in _FINISHED_STATUSES:
+                tasks.pop(task["id"], None)
+            else:
+                tasks[task["id"]] = task
+            if not tasks:
+                del self._uncompleted[task["client_id"]]
 
     def _put_conn(self, conn):
         self.db_pool.putconn(conn)
@@ -174,6 +235,7 @@ class UMRSTask:
                     rows = cur.fetchall()
 
                 seen_tasks = {}
+                overridden = []
                 for task_id, client_id, cmd, payload, status, submitted_at in rows:
                     key = (client_id, cmd, payload)
                     if key not in seen_tasks:
@@ -190,11 +252,15 @@ class UMRSTask:
                         ):
                             with conn.cursor() as cur:
                                 cur.execute(
-                                    "UPDATE tasks SET status = %s, updated_at = now() WHERE id = %s",
+                                    f"UPDATE tasks SET status = %s, updated_at = now() "
+                                    f"WHERE id = %s RETURNING {_TASK_COLUMNS}",
                                     (TaskStatus.OVERRIDDEN, task_id),
                                 )
+                                overridden.append(cur.fetchone())
         finally:
             self._put_conn(conn)
+        for row in overridden:  # committed: they leave the in-memory view
+            self._remember(row)
 
         return {
             key: {"id": info["id"], "status": info["status"]}
@@ -256,40 +322,45 @@ class UMRSTask:
                             "VALUES (%s, %s, %s, %s) "
                             "ON CONFLICT (client_id, cmd, payload_hash) "
                             "WHERE status IN ('Submitted', 'Running') DO NOTHING "
-                            "RETURNING id",
+                            f"RETURNING {_TASK_COLUMNS}",
                             (client_id, cmd, payload, status),
                         )
-                        row = cur.fetchone()
-                        if row is not None:
-                            return row[0]
-
-                        # Conflict path: another thread already holds an active task
-                        # for this (client_id, cmd, payload) — reuse it.
-                        cur.execute(
-                            "SELECT id FROM tasks "
-                            "WHERE client_id = %s AND cmd = %s "
-                            "AND payload_hash = md5(%s) "
-                            "AND status IN (%s, %s)",
-                            (
-                                client_id,
-                                cmd,
-                                payload,
-                                TaskStatus.SUBMITTED,
-                                TaskStatus.RUNNING,
-                            ),
-                        )
-                        row = cur.fetchone()
-                        if row is not None:
+                        inserted = cur.fetchone()
+                        if inserted is None:
+                            # Conflict path: another thread already holds an
+                            # active task for this (client_id, cmd, payload) —
+                            # reuse it (same transaction as the INSERT).
+                            cur.execute(
+                                "SELECT id FROM tasks "
+                                "WHERE client_id = %s AND cmd = %s "
+                                "AND payload_hash = md5(%s) "
+                                "AND status IN (%s, %s)",
+                                (
+                                    client_id,
+                                    cmd,
+                                    payload,
+                                    TaskStatus.SUBMITTED,
+                                    TaskStatus.RUNNING,
+                                ),
+                            )
+                            row = cur.fetchone()
+                            if row is None:
+                                # Should not happen: conflict fired but no active
+                                # task found. The task likely transitioned to a
+                                # terminal state between the INSERT conflict and
+                                # the SELECT — retry the whole block.
+                                raise psycopg2.OperationalError(
+                                    "dedup conflict but no active task found"
+                                )
                             logger.info(
                                 f"Task dedup: reusing existing task {row[0]} for ({client_id}, {cmd})"
                             )
-                            return row[0]
-                        # Should not happen: conflict fired but no active task found.
-                        # The task likely transitioned to a terminal state between
-                        # the INSERT conflict and the SELECT — retry the whole block.
-                        raise psycopg2.OperationalError(
-                            "dedup conflict but no active task found"
-                        )
+                            existing_id = row[0]
+                # Committed (end of the ``with conn`` block).
+                if inserted is not None:
+                    self._remember(inserted)  # a new task: into the in-memory view
+                    return inserted[0]
+                return existing_id  # already in the view since its own insert
             except psycopg2.Error as e:
                 if attempt < self.max_attempts:
                     time.sleep(0.5)
@@ -315,9 +386,13 @@ class UMRSTask:
                 with conn:
                     with conn.cursor() as cur:
                         cur.execute(
-                            "UPDATE tasks SET status = %s, updated_at = now() WHERE id = %s",
+                            f"UPDATE tasks SET status = %s, updated_at = now() "
+                            f"WHERE id = %s RETURNING {_TASK_COLUMNS}",
                             (new_status, task_id),
                         )
+                        row = cur.fetchone()
+                if row is not None:  # committed: update the in-memory view
+                    self._remember(row)
                 break
             except psycopg2.errors.UniqueViolation:
                 # Another task with the same (client, cmd, payload_hash) is
@@ -462,66 +537,32 @@ class UMRSTask:
         ]
 
     def all_uncompleted_task(self, client_id, status_key):
-        query = (
-            "SELECT id, client_id, cmd, payload, status, submitted_at, updated_at "
-            "FROM tasks WHERE client_id = %s "
-            "AND status NOT IN (%s, %s)"
-        )
-        params = [client_id, TaskStatus.COMPLETED, TaskStatus.OVERRIDDEN]
-        if status_key not in (TaskCmd.ALL, "*"):
-            query += " AND cmd = %s"
-            params.append(status_key)
-
-        conn = self._get_conn()
-        try:
-            with conn:
-                with conn.cursor() as cur:
-                    cur.execute(query, params)
-                    rows = cur.fetchall()
-        finally:
-            self._put_conn(conn)
-
-        return [
-            {
-                "id": r[0], "client_id": r[1], "cmd": r[2],
-                "payload": r[3], "status": r[4],
-                "submitted_at": str(r[5]) if r[5] else "-",
-                "updated_at": str(r[6]) if r[6] else "-",
-            }
-            for r in rows
-        ]
+        """The client's uncompleted tasks (all commands, or ``status_key``),
+        from memory: no SQL, safe on the ZMQ control loop."""
+        with self._uncompleted_lock:
+            tasks = [
+                dict(task)
+                for task in self._uncompleted.get(client_id, {}).values()
+                if status_key in (TaskCmd.ALL, "*") or task["cmd"] == status_key
+            ]
+        return sorted(tasks, key=lambda task: task["id"])
 
     def all_tasks_summary_by_client(self) -> dict:
-        """Single SQL query returning uncompleted tasks grouped by client_id.
-
-        Used by STATUS_ALL to answer in one DB round-trip instead of one
-        query per client.  Returns dict[client_id -> list[task_dict]].
-        """
-        query = (
-            "SELECT client_id, id, cmd, status, submitted_at, updated_at "
-            "FROM tasks "
-            "WHERE status NOT IN (%s, %s) "
-            "ORDER BY client_id, updated_at DESC"
-        )
-        conn = self._get_conn()
-        try:
-            with conn:
-                with conn.cursor() as cur:
-                    cur.execute(query, (TaskStatus.COMPLETED, TaskStatus.OVERRIDDEN))
-                    rows = cur.fetchall()
-        finally:
-            self._put_conn(conn)
-
-        result: dict = {}
-        for r in rows:
-            client_id = r[0]
-            result.setdefault(client_id, []).append({
-                "id": r[1], "client_id": r[0], "cmd": r[2],
-                "status": r[3],
-                "submitted_at": str(r[4]) if r[4] else "-",
-                "updated_at": str(r[5]) if r[5] else "-",
-            })
-        return result
+        """Uncompleted tasks grouped by client_id, newest update first, from
+        memory (no SQL). Used by STATUS_ALL. Returns dict[client_id ->
+        list[task_dict]], task dicts without their payload."""
+        with self._uncompleted_lock:
+            snapshot = {
+                client_id: [
+                    {k: v for k, v in task.items() if k != "payload"}
+                    for task in tasks.values()
+                ]
+                for client_id, tasks in self._uncompleted.items()
+            }
+        return {
+            client_id: sorted(tasks, key=lambda task: task["updated_at"], reverse=True)
+            for client_id, tasks in sorted(snapshot.items())
+        }
 
     def pretty_print_tasks(
         self,
