@@ -1,5 +1,6 @@
-"""UMRSTask keeps the uncompleted tasks in memory: STATUS and STATUS_ALL,
-answered on the ZMQ control loop, read them without any SQL.
+"""UMRSTask keeps every task in memory: STATUS (all the client's tasks, and
+the uncompleted ones), STATUS_ALL and the reaper, run on the ZMQ control
+loop, read them without any SQL.
 
 The PostgreSQL pool is a fake that implements the few statements UMRSTask
 sends (INSERT/UPDATE ... RETURNING, the start-up SELECT) on a dict table.
@@ -54,8 +55,11 @@ class _Cursor:
         elif sql.startswith("SELECT id, client_id, cmd, payload, status, submitted_at FROM tasks ORDER BY submitted_at DESC"):
             ordered = sorted(self.t.rows.values(), key=lambda r: r[5], reverse=True)
             self._all = [tuple(r[:6]) for r in ordered]
-        elif sql.startswith("SELECT id, client_id, cmd, payload, status, submitted_at, updated_at FROM tasks WHERE status NOT IN"):
-            self._all = [tuple(r) for r in self.t.rows.values() if r[4] not in params]
+        elif sql.startswith("SELECT id, client_id, cmd, CASE WHEN status IN"):
+            self._all = [
+                (r[0], r[1], r[2], None if r[4] in params else r[3], *r[4:])
+                for r in self.t.rows.values()
+            ]
 
     def fetchone(self):
         return self._one
@@ -109,6 +113,8 @@ def test_a_task_is_in_the_view_from_its_insert_to_its_completion():
     tasks.update_status(tid, TaskStatus.COMPLETED)
     assert tasks.all_uncompleted_task("alice", TaskCmd.ALL) == []
     assert tasks.all_tasks_summary_by_client() == {}
+    # ... but STATUS still sends it, with its final status.
+    assert _ids(tasks.all_tasks("alice")) == [(tid, "Completed")]
 
 
 def test_status_reads_never_touch_postgresql():
@@ -117,6 +123,7 @@ def test_status_reads_never_touch_postgresql():
     before = table.sql_count
     tasks.all_uncompleted_task("alice", TaskCmd.ALL)
     tasks.all_tasks_summary_by_client()
+    tasks.all_tasks("alice")
     assert table.sql_count == before
 
 
@@ -136,6 +143,7 @@ def test_the_view_is_loaded_at_start_from_the_table():
     ])
     assert _ids(tasks.all_uncompleted_task("alice", TaskCmd.ALL)) == [(1, "Aborted")]
     assert sorted(tasks.all_tasks_summary_by_client()) == ["alice", "bob"]
+    assert _ids(tasks.all_tasks("alice")) == [(1, "Aborted"), (2, "Completed")]
 
 
 def test_a_command_filter_and_the_summary_shape():
@@ -163,11 +171,22 @@ def test_an_update_of_an_unknown_task_changes_nothing():
 
 
 @pytest.mark.parametrize("finished", [TaskStatus.COMPLETED, TaskStatus.OVERRIDDEN])
-def test_finished_statuses_leave_the_view(finished):
+def test_finished_tasks_are_no_longer_uncompleted_and_drop_their_payload(finished):
     tasks, _ = _tasks()
-    tid = tasks.add_task("alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.SUBMITTED)
+    tid = tasks.add_task("alice", TaskCmd.PROCESS_OBJECTS, '{"n": 32}', TaskStatus.SUBMITTED)
+    assert tasks.all_uncompleted_task("alice", "*")[0]["payload"] == '{"n": 32}'
     tasks.update_status(tid, finished)
     assert tasks.all_uncompleted_task("alice", "*") == []
+    assert tasks._tasks["alice"][tid]["payload"] is None
+
+
+def test_all_tasks_sends_no_payload_and_only_the_clients_tasks():
+    tasks, _ = _tasks()
+    a = tasks.add_task("alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.SUBMITTED)
+    tasks.add_task("bob", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.SUBMITTED)
+    assert [t["id"] for t in tasks.all_tasks("alice")] == [a]
+    assert all("payload" not in t for t in tasks.all_tasks("alice"))
+    assert tasks.all_tasks("nobody") == []
 
 
 def test_tasks_overridden_at_start_leave_the_view():
@@ -180,3 +199,26 @@ def test_tasks_overridden_at_start_leave_the_view():
     assert _ids(tasks.all_uncompleted_task("alice", TaskCmd.ALL)) == [(1, "Error")]
     tasks.list_incomplete_tasks(mark_override=True)
     assert tasks.all_uncompleted_task("alice", TaskCmd.ALL) == []
+    assert _ids(tasks.all_tasks("alice")) == [(1, "Overridden"), (2, "Completed")]
+
+
+def test_status_reply_carries_every_task_of_the_client():
+    """STATUS (MessageQueue._get_status_payload) sends ``tasks``: the
+    client's tasks whatever their status, Completed included."""
+    import json
+    from types import SimpleNamespace
+
+    from umrs.core.MessageQueue import MessageQueue
+
+    tasks, _ = _tasks()
+    done = tasks.add_task("alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.SUBMITTED)
+    tasks.update_status(done, TaskStatus.COMPLETED)
+    running = tasks.add_task("alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.SUBMITTED)
+    tasks.update_status(running, TaskStatus.RUNNING)
+
+    mq = MessageQueue.__new__(MessageQueue)  # only the STATUS payload is used
+    mq.status_store = {"alice": {"process_objects": {"summary": "idle"}}}
+    mq.task_manager = SimpleNamespace(tasks_status=tasks, active_threads=None)
+    reply = json.loads(mq._get_status_payload("alice", TaskCmd.ALL))
+    assert _ids(reply["tasks"]) == [(done, "Completed"), (running, "Running")]
+    assert _ids(reply["uncompleted_key_list"]) == [(running, "Running")]

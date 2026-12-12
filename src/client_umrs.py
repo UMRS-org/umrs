@@ -3022,8 +3022,8 @@ def merge_metadata(base_metadata, override_meta_dict):
 
 
 def _format_task_table(tasks):
-    """The client's uncompleted tasks (STATUS ``uncompleted_key_list``), one
-    row per task: the per-task view, next to the per-thread one."""
+    """Every task of the client (STATUS ``tasks``), one row per task: the
+    per-task view, next to the per-thread one."""
     rows = [
         [
             task.get("id"),
@@ -3038,7 +3038,7 @@ def _format_task_table(tasks):
         "Tasks",
         ["Task ID", "Command", "Status", "Submitted", "Last Update"],
         rows,
-        empty_message="No uncompleted task",
+        empty_message="No task",
     )
 
 
@@ -3098,7 +3098,7 @@ def format_status_text(response_payload, default_key):
     else:
         return f"{_red('✗')} Unexpected status payload"
 
-    tasks = response_payload.get("uncompleted_key_list")
+    tasks = response_payload.get("tasks")
     if tasks is not None:  # None: the server sent no task list
         lines.append("")
         lines.append(f"  {_format_task_table(tasks)}")

@@ -13,7 +13,7 @@ from umrs.shared.utils import utc_to_local
 
 logger = logging.getLogger(__name__)
 
-# A task with one of these statuses is finished: it leaves the in-memory view.
+# A task with one of these statuses is finished: no longer "uncompleted".
 _FINISHED_STATUSES = (TaskStatus.COMPLETED, TaskStatus.OVERRIDDEN)
 
 # Columns of a task row, in the order every query below reads them.
@@ -34,18 +34,19 @@ class UMRSTask:
     def __init__(self, db_pool, max_attempts=3, reset=False):
         self.db_pool = db_pool
         self.max_attempts = max_attempts
-        # The uncompleted tasks (status not Completed nor Overridden), kept in
-        # memory: STATUS and STATUS_ALL are answered on the ZMQ control loop,
-        # which must never wait for PostgreSQL. The server is the only writer
-        # of the tasks table and every write goes through this class, which
-        # updates this view after each commit. client_id -> {task_id -> task}.
-        self._uncompleted: dict[str, dict[int, dict]] = {}
-        self._uncompleted_lock = threading.Lock()
+        # Every task, kept in memory: STATUS and STATUS_ALL are answered on
+        # the ZMQ control loop, which must never wait for PostgreSQL. The
+        # server is the only writer of the tasks table and every write goes
+        # through this class, which updates this view after each commit.
+        # client_id -> {task_id -> task}. A finished task (Completed,
+        # Overridden) keeps no payload: nothing reads it any more.
+        self._tasks: dict[str, dict[int, dict]] = {}
+        self._tasks_lock = threading.Lock()
         self._init_db()
         if reset:
             self._reset_table()
         self.mark_running_tasks_aborted()
-        self._load_uncompleted()
+        self._load_tasks()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -55,40 +56,37 @@ class UMRSTask:
         return self.db_pool.getconn()
 
     # ------------------------------------------------------------------
-    # In-memory view of the uncompleted tasks (read by STATUS, STATUS_ALL)
+    # In-memory view of the tasks (read by STATUS, STATUS_ALL, the reaper)
     # ------------------------------------------------------------------
 
-    def _load_uncompleted(self) -> None:
-        """One SQL read, at server start: the uncompleted tasks already in the
-        table (left by earlier runs, e.g. Aborted or Error)."""
+    def _load_tasks(self) -> None:
+        """One SQL read, at server start: every task already in the table
+        (payload only for the unfinished ones)."""
         conn = self._get_conn()
         try:
             with conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        f"SELECT {_TASK_COLUMNS} FROM tasks WHERE status NOT IN (%s, %s)",
+                        "SELECT id, client_id, cmd, "
+                        "CASE WHEN status IN (%s, %s) THEN NULL ELSE payload END, "
+                        "status, submitted_at, updated_at FROM tasks",
                         _FINISHED_STATUSES,
                     )
                     rows = cur.fetchall()
         finally:
             self._put_conn(conn)
-        with self._uncompleted_lock:
-            self._uncompleted.clear()
+        with self._tasks_lock:
+            self._tasks.clear()
         for row in rows:
             self._remember(row)
 
     def _remember(self, row) -> None:
-        """Record a task row just committed: kept while uncompleted, dropped
-        once finished."""
+        """Record a task row just committed (a new task or a new status)."""
         task = _task_dict(row)
-        with self._uncompleted_lock:
-            tasks = self._uncompleted.setdefault(task["client_id"], {})
-            if task["status"] in _FINISHED_STATUSES:
-                tasks.pop(task["id"], None)
-            else:
-                tasks[task["id"]] = task
-            if not tasks:
-                del self._uncompleted[task["client_id"]]
+        if task["status"] in _FINISHED_STATUSES:
+            task["payload"] = None
+        with self._tasks_lock:
+            self._tasks.setdefault(task["client_id"], {})[task["id"]] = task
 
     def _put_conn(self, conn):
         self.db_pool.putconn(conn)
@@ -536,14 +534,25 @@ class UMRSTask:
             for r in rows
         ]
 
+    def all_tasks(self, client_id) -> list:
+        """Every task of the client, by id, without payload; from memory (no
+        SQL, safe on the ZMQ control loop). Sent by STATUS."""
+        with self._tasks_lock:
+            tasks = [
+                {k: v for k, v in task.items() if k != "payload"}
+                for task in self._tasks.get(client_id, {}).values()
+            ]
+        return sorted(tasks, key=lambda task: task["id"])
+
     def all_uncompleted_task(self, client_id, status_key):
         """The client's uncompleted tasks (all commands, or ``status_key``),
         from memory: no SQL, safe on the ZMQ control loop."""
-        with self._uncompleted_lock:
+        with self._tasks_lock:
             tasks = [
                 dict(task)
-                for task in self._uncompleted.get(client_id, {}).values()
-                if status_key in (TaskCmd.ALL, "*") or task["cmd"] == status_key
+                for task in self._tasks.get(client_id, {}).values()
+                if task["status"] not in _FINISHED_STATUSES
+                and (status_key in (TaskCmd.ALL, "*") or task["cmd"] == status_key)
             ]
         return sorted(tasks, key=lambda task: task["id"])
 
@@ -551,17 +560,19 @@ class UMRSTask:
         """Uncompleted tasks grouped by client_id, newest update first, from
         memory (no SQL). Used by STATUS_ALL. Returns dict[client_id ->
         list[task_dict]], task dicts without their payload."""
-        with self._uncompleted_lock:
+        with self._tasks_lock:
             snapshot = {
                 client_id: [
                     {k: v for k, v in task.items() if k != "payload"}
                     for task in tasks.values()
+                    if task["status"] not in _FINISHED_STATUSES
                 ]
-                for client_id, tasks in self._uncompleted.items()
+                for client_id, tasks in self._tasks.items()
             }
         return {
             client_id: sorted(tasks, key=lambda task: task["updated_at"], reverse=True)
             for client_id, tasks in sorted(snapshot.items())
+            if tasks
         }
 
     def pretty_print_tasks(
