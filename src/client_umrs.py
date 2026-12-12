@@ -55,7 +55,7 @@ from umrs.client.upload_batching import (
     report_nothing_uploaded,
 )
 from umrs.client.warnings_cli import emit_cli_warning
-from umrs.core.TaskCmdStatus import TaskCmd
+from umrs.core.TaskCmdStatus import PROCESS_OBJECTS_STATUS_KEY, TaskCmd
 from umrs.shared.auth import create_auth_context_from_request
 from umrs.shared.buckets import BucketsCfg, ClientBucketEntry
 from umrs.shared.config import (
@@ -6489,7 +6489,7 @@ def _action_s3_transfer(ctx):
 
         def _fetch_readiness():
             raw_response = ctx.control_mq.request_status(
-                effective_username, TaskCmd.PROCESS_OBJECTS
+                effective_username, PROCESS_OBJECTS_STATUS_KEY
             )
             if raw_response is None:
                 return parse_process_objects_readiness(None, full_bucket_name)

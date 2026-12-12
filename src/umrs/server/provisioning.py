@@ -15,7 +15,7 @@ import requests
 
 logger = logging.getLogger(__name__)
 
-from umrs.core.TaskCmdStatus import TaskCmd
+from umrs.core.TaskCmdStatus import PROCESS_OBJECTS_STATUS_KEY
 from umrs.inference.loading import load_model
 from umrs.server.sql import configure_table, create_db, create_db_user
 from umrs.shared.buckets import BucketsCfg, ServerBucketEntry
@@ -246,7 +246,10 @@ def is_client_configured(client_id, server_cfg):
 
 
 def reconcile_status_on_startup(active_threads, buckets_cfg):
-    """Write initial PROCESS_OBJECTS status entries based on pgvector counts."""
+    """Write initial PROCESS_OBJECTS status entries based on pgvector counts.
+
+    They go under the key the processing threads use, which replace them
+    with the live status once a user's first job starts."""
 
     user_entries: dict[str, list[tuple[str, ServerBucketEntry]]] = {}
     for path_to_bucket, entry in buckets_cfg.items():
@@ -264,7 +267,7 @@ def reconcile_status_on_startup(active_threads, buckets_cfg):
                     "table_name": entry.table_name,
                     "modality_name": entry.modality_name,
                     "bucket": path_to_bucket,
-                    "work_type": TaskCmd.PROCESS_OBJECTS,
+                    "work_type": PROCESS_OBJECTS_STATUS_KEY,
                     "nb_objects": entry.num_objects,
                 }
             )
@@ -286,12 +289,7 @@ def reconcile_status_on_startup(active_threads, buckets_cfg):
         json_safe = active_threads._json_safe_thread_status(synthetic_thread_status)
         active_threads.record_status(
             username,
-            TaskCmd.PROCESS_OBJECTS,
-            {"summary": summary, "data": json_safe, "last_updated_at": snapshot_time},
-        )
-        active_threads.record_status(
-            username,
-            TaskCmd.PROCESS_OBJECTS,
+            PROCESS_OBJECTS_STATUS_KEY,
             {"summary": summary, "data": json_safe, "last_updated_at": snapshot_time},
         )
     logger.info("Status store reconciled with pgvector counts.")

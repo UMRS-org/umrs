@@ -8,7 +8,6 @@ from unittest.mock import MagicMock
 import client_umrs
 from client_umrs import _fmt_cell, _resolve_status_target, action_list_buckets, format_status_text
 from umrs.client.control_commands import configure_status_parser
-from umrs.core.TaskCmdStatus import TaskCmd
 from umrs.server.provisioning import reconcile_status_on_startup
 from umrs.shared.pretty_print import pretty_print_thread_status
 
@@ -165,10 +164,12 @@ def test_reconcile_status_on_startup_records_snapshot_status():
 
     reconcile_status_on_startup(active_threads, buckets_cfg)
 
-    assert active_threads.record_status.call_count == 2
+    # One entry, under the key the processing threads use (no uppercase twin).
+    assert active_threads.record_status.call_count == 1
     first_call = active_threads.record_status.call_args_list[0]
     assert first_call.args[0] == "alice"
-    assert first_call.args[1] == TaskCmd.PROCESS_OBJECTS  # code passes uppercase
+    assert first_call.args[1] == "process_objects"
+    assert first_call.args[2]["data"][0]["work"][0]["work_type"] == "process_objects"
     payload = first_call.args[2]
     assert payload["data"][0]["thread_id"] == "snapshot"
     assert payload["last_updated_at"] == payload["data"][0]["updated_at"]
