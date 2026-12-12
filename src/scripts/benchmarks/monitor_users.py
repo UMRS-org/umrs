@@ -31,11 +31,12 @@ NOT_FOUND = "NOT_FOUND"
 
 
 def _count_done(entries: list) -> int:
-    """Done entries excluding the server-startup snapshot row (round-0 marker)."""
+    """Finished entries (Done, or Error: a bucket whose store failed is over
+    too) excluding the server-startup snapshot row (round-0 marker)."""
     return sum(
         1
         for e in entries
-        if e.get("status") == "Done" and e.get("thread_id") != "snapshot"
+        if e.get("status") in ("Done", "Error") and e.get("thread_id") != "snapshot"
     )
 
 
