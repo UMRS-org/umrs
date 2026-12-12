@@ -222,3 +222,45 @@ def test_status_reply_carries_every_task_of_the_client():
     reply = json.loads(mq._get_status_payload("alice", TaskCmd.ALL))
     assert _ids(reply["tasks"]) == [(done, "Completed"), (running, "Running")]
     assert _ids(reply["uncompleted_key_list"]) == [(running, "Running")]
+
+
+def test_task_counts_follow_every_write():
+    old = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    tasks, table = _tasks([
+        (1, "alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.ABORTED, old, old),
+        (2, "alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.COMPLETED, old, old),
+    ])
+    assert tasks.task_counts() == {"alice": {"PROCESS_OBJECTS": {"Aborted": 1, "Completed": 1}}}
+
+    tid = tasks.add_task("alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.SUBMITTED)
+    tasks.update_status(tid, TaskStatus.LAUNCHED)
+    assert tasks.task_counts()["alice"]["PROCESS_OBJECTS"] == {
+        "Aborted": 1, "Completed": 1, "Launched": 1,
+    }
+    tasks.update_status(tid, TaskStatus.RUNNING)
+    tasks.update_status(tid, TaskStatus.COMPLETED)
+    assert tasks.task_counts()["alice"]["PROCESS_OBJECTS"] == {"Aborted": 1, "Completed": 2}
+
+    before = table.sql_count
+    counts = tasks.task_counts()
+    counts["alice"]["PROCESS_OBJECTS"]["Completed"] = 99  # a copy: the view is untouched
+    assert tasks.task_counts()["alice"]["PROCESS_OBJECTS"]["Completed"] == 2
+    assert table.sql_count == before  # no SQL
+
+
+def test_status_all_reply_copies_the_task_counts():
+    import json
+    from types import SimpleNamespace
+
+    from umrs.core.MessageQueue import MessageQueue
+
+    tasks, _ = _tasks()
+    tid = tasks.add_task("alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.SUBMITTED)
+    tasks.update_status(tid, TaskStatus.RUNNING)
+
+    mq = MessageQueue.__new__(MessageQueue)  # only the STATUS_ALL payload is used
+    mq.status_store = {}
+    mq.task_manager = SimpleNamespace(tasks_status=tasks)
+    reply = json.loads(mq._build_status_all_payload())
+    assert reply["clients"]["alice"]["task_counts"] == {"PROCESS_OBJECTS": {"Running": 1}}
+    assert _ids(reply["clients"]["alice"]["uncompleted_key_list"]) == [(tid, "Running")]
