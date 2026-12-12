@@ -75,11 +75,12 @@ def _user_status(works) -> tuple:
     statuses = [w["status"] for w in works if "status" in w]
     if not statuses:
         return None, None
-    for status in (ThreadStatus.RUNNING, ThreadStatus.PENDING, ThreadStatus.ERROR):
+    for status in (ThreadStatus.RUNNING, ThreadStatus.PENDING, ThreadStatus.ERROR,
+                   ThreadStatus.DONE):
         if status in statuses:
             break
     else:
-        status = ThreadStatus.DONE
+        status = statuses[0]  # e.g. Idle (startup snapshot of empty buckets)
     updated_at = max((w.get("updated_at") or "" for w in works), default="") or None
     return status, updated_at
 

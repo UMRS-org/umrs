@@ -30,6 +30,18 @@ def _task_dict(row) -> dict:
     }
 
 
+def _move_count(counts, client, old, task) -> None:
+    """One task in ``counts`` (client -> cmd -> status -> n): out of its old
+    status (when it had one), into its new one."""
+    if old is not None:
+        by_status = counts[client][old["cmd"]]
+        by_status[old["status"]] -= 1
+        if not by_status[old["status"]]:
+            del by_status[old["status"]]
+    by_status = counts.setdefault(client, {}).setdefault(task["cmd"], {})
+    by_status[task["status"]] = by_status.get(task["status"], 0) + 1
+
+
 class UMRSTask:
     def __init__(self, db_pool, max_attempts=3, reset=False):
         self.db_pool = db_pool
@@ -44,9 +56,13 @@ class UMRSTask:
         # Kept up to date by each write, read as they are by STATUS_ALL (no
         # walk over the tasks on the control loop):
         #   _uncompleted: client_id -> ids of its uncompleted tasks;
-        #   _counts: client_id -> cmd -> status -> number of tasks.
+        #   _counts: client_id -> cmd -> status -> number of tasks;
+        #   _run_counts: the same, for the tasks created since the server
+        #   started (_run_ids), the period the thread STATUS covers.
         self._uncompleted: dict[str, set[int]] = {}
         self._counts: dict[str, dict[str, dict[str, int]]] = {}
+        self._run_ids: set[int] = set()
+        self._run_counts: dict[str, dict[str, dict[str, int]]] = {}
         self._tasks_lock = threading.Lock()
         self._init_db()
         if reset:
@@ -85,11 +101,14 @@ class UMRSTask:
             self._tasks.clear()
             self._uncompleted.clear()
             self._counts.clear()
+            self._run_ids.clear()
+            self._run_counts.clear()
         for row in rows:
             self._remember(row)
 
-    def _remember(self, row) -> None:
-        """Record a task row just committed (a new task or a new status)."""
+    def _remember(self, row, *, created=False) -> None:
+        """Record a task row just committed (a new task or a new status);
+        *created*: a task this server run just created."""
         task = _task_dict(row)
         if task["status"] in _FINISHED_STATUSES:
             task["payload"] = None
@@ -97,14 +116,14 @@ class UMRSTask:
         with self._tasks_lock:
             tasks = self._tasks.setdefault(client, {})
             old = tasks.get(task["id"])
-            if old is not None:  # a status change: the old status loses one
-                by_status = self._counts[client][old["cmd"]]
-                by_status[old["status"]] -= 1
-                if not by_status[old["status"]]:
-                    del by_status[old["status"]]
+            if created:
+                self._run_ids.add(task["id"])
+            counters = [self._counts]
+            if task["id"] in self._run_ids:
+                counters.append(self._run_counts)
+            for counts in counters:
+                _move_count(counts, client, old, task)
             tasks[task["id"]] = task
-            by_status = self._counts.setdefault(client, {}).setdefault(task["cmd"], {})
-            by_status[task["status"]] = by_status.get(task["status"], 0) + 1
             uncompleted = self._uncompleted.setdefault(client, set())
             if task["status"] in _FINISHED_STATUSES:
                 uncompleted.discard(task["id"])
@@ -379,7 +398,8 @@ class UMRSTask:
                             existing_id = row[0]
                 # Committed (end of the ``with conn`` block).
                 if inserted is not None:
-                    self._remember(inserted)  # a new task: into the in-memory view
+                    # A new task: into the in-memory view and this run's counters.
+                    self._remember(inserted, created=True)
                     return inserted[0]
                 return existing_id  # already in the view since its own insert
             except psycopg2.Error as e:
@@ -567,13 +587,15 @@ class UMRSTask:
             ]
         return sorted(tasks, key=lambda task: task["id"])
 
-    def task_counts(self) -> dict:
+    def task_counts(self, run_only=False) -> dict:
         """client_id -> cmd -> status -> number of tasks, as kept by each
-        write (no walk over the tasks). Used by STATUS_ALL."""
+        write (no walk over the tasks). *run_only*: only the tasks created
+        since the server started. Used by STATUS_ALL."""
         with self._tasks_lock:
+            counts = self._run_counts if run_only else self._counts
             return {
                 client_id: {cmd: dict(by_status) for cmd, by_status in cmds.items()}
-                for client_id, cmds in self._counts.items()
+                for client_id, cmds in counts.items()
             }
 
     def all_uncompleted_task(self, client_id, status_key):

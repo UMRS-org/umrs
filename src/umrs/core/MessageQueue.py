@@ -2024,6 +2024,7 @@ class MessageQueue:
 
             db_by_client: dict = {}
             counts_by_client: dict = {}
+            run_counts_by_client: dict = {}
             if self.task_manager is not None:
                 with contextlib.suppress(Exception):
                     db_by_client = (
@@ -2032,6 +2033,9 @@ class MessageQueue:
                 # Kept up to date by UMRSTask at each write: copied, not computed.
                 with contextlib.suppress(Exception):
                     counts_by_client = self.task_manager.tasks_status.task_counts()
+                    run_counts_by_client = self.task_manager.tasks_status.task_counts(
+                        run_only=True
+                    )
 
             # Iterate the store directly; this works for dict and EphemeralStore.
             store_keys = list(store)
@@ -2041,6 +2045,8 @@ class MessageQueue:
                     "summaries": store.get(cid, {}),
                     "uncompleted_key_list": db_by_client.get(cid, []),
                     "task_counts": counts_by_client.get(cid, {}),
+                    # Since the server started: the period the thread STATUS covers.
+                    "run_task_counts": run_counts_by_client.get(cid, {}),
                 }
                 for cid in all_ids
             }

@@ -269,6 +269,10 @@ def reconcile_status_on_startup(active_threads, buckets_cfg):
                     "bucket": path_to_bucket,
                     "work_type": PROCESS_OBJECTS_STATUS_KEY,
                     "nb_objects": entry.num_objects,
+                    # Per bucket: Done when it holds indexed objects, Idle
+                    # when nothing was ever processed into it.
+                    "status": "Done" if entry.num_objects > 0 else "Idle",
+                    "updated_at": snapshot_time,
                 }
             )
         if not works:

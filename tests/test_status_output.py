@@ -170,9 +170,23 @@ def test_reconcile_status_on_startup_records_snapshot_status():
     assert first_call.args[0] == "alice"
     assert first_call.args[1] == "process_objects"
     assert first_call.args[2]["data"][0]["work"][0]["work_type"] == "process_objects"
+    assert first_call.args[2]["data"][0]["work"][0]["status"] == "Done"  # 3 objects
     payload = first_call.args[2]
     assert payload["data"][0]["thread_id"] == "snapshot"
     assert payload["last_updated_at"] == payload["data"][0]["updated_at"]
+
+
+def test_reconcile_status_on_startup_marks_empty_buckets_idle():
+    active_threads = MagicMock()
+    active_threads._json_safe_thread_status.side_effect = lambda data: [data["startup"]]
+    entry = dict(db_name="db", table_name="t", modality_name="text")
+    buckets_cfg = {
+        "full": SimpleNamespace(s3_username="alice", num_objects=3, **entry),
+        "empty": SimpleNamespace(s3_username="alice", num_objects=0, **entry),
+    }
+    reconcile_status_on_startup(active_threads, buckets_cfg)
+    works = active_threads.record_status.call_args.args[2]["data"][0]["work"]
+    assert {w["bucket"]: w["status"] for w in works} == {"full": "Done", "empty": "Idle"}
 
 
 def test_format_status_text_lists_the_tasks_next_to_the_threads():
@@ -199,27 +213,42 @@ def test_format_status_text_task_list_empty_or_absent():
     assert "[Tasks]" not in format_status_text(base, "all")
 
 
-def test_format_status_all_text_shows_the_task_counters():
+def test_format_status_all_text_shows_the_task_counters_of_this_run():
     from client_umrs import format_status_all_text
 
     parsed = {
         "status": "ok",
         "clients": {
-            "alice": {"summaries": {}, "task_counts": {
-                "PROCESS_OBJECTS": {"Completed": 2, "Running": 1, "Launched": 3}}},
-            "bob": {"summaries": {}, "task_counts": {
+            "alice": {"summaries": {}, "task_counts": {"PROCESS_OBJECTS": {"Completed": 99}},
+                      "run_task_counts": {
+                          "PROCESS_OBJECTS": {"Completed": 2, "Running": 1, "Launched": 3}}},
+            "bob": {"summaries": {}, "run_task_counts": {
                 "PROCESS_OBJECTS": {"Completed": 1}, "KNN": {"Error": 1}}},
         },
     }
     lines = format_status_all_text(parsed).splitlines()
-    # All clients first, statuses in lifecycle order.
-    assert lines[1] == "Tasks: KNN Error 1 | PROCESS_OBJECTS Launched 3, Running 1, Completed 3"
-    assert "  Tasks: PROCESS_OBJECTS Launched 3, Running 1, Completed 2" in lines
-    assert "  Tasks: KNN Error 1 | PROCESS_OBJECTS Completed 1" in lines
+    # All clients first (this run only, not the history), lifecycle order.
+    assert lines[1] == (
+        "Tasks since server start: KNN Error 1 | "
+        "PROCESS_OBJECTS Launched 3, Running 1, Completed 3"
+    )
+    assert "  Tasks since server start: PROCESS_OBJECTS Launched 3, Running 1, Completed 2" in lines
+    assert "  Tasks since server start: KNN Error 1 | PROCESS_OBJECTS Completed 1" in lines
+    assert not any("99" in line for line in lines)
+
+
+def test_format_status_all_text_names_a_client_without_thread_table():
+    from client_umrs import format_status_all_text
+
+    text = format_status_all_text({"status": "ok", "clients": {
+        "user4": {"summaries": {}, "run_task_counts": {}}}})
+    lines = text.splitlines()
+    i = next(n for n, line in enumerate(lines) if "user4" in line)
+    assert lines[i + 1] == "  Tasks since server start: none"
 
 
 def test_format_status_all_text_without_counters_has_no_task_line():
     from client_umrs import format_status_all_text
 
     text = format_status_all_text({"status": "ok", "clients": {"alice": {"summaries": {}}}})
-    assert "Tasks:" not in text
+    assert "Tasks" not in text
