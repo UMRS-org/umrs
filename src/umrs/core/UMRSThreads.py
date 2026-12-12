@@ -4,14 +4,38 @@ import logging
 import sys
 import threading
 import time
+from concurrent.futures import Future
 from datetime import datetime
 
 from umrs.core.ephemeral_store import EphemeralStore
 from umrs.core.TaskCmdStatus import TaskStatus
+from umrs.core.model_batch_dispatcher import RIVAULT, ModelBatchDispatcher, group_kind
 from umrs.core.thread_pool import ThreadPoolManager
+from umrs.shared.env_knobs import env_flag
 from umrs.shared.pretty_print import pretty_print_thread_status
 
 logger = logging.getLogger(__name__)
+
+# PROCESS_OBJECTS model groups go through the ModelBatchDispatcher (merge per
+# model, per-kind concurrency limits); 0/false/off submits each group to the
+# pool directly, as before the dispatcher.
+MODEL_DISPATCHER_ENV = "UMRS_MODEL_DISPATCHER"
+
+
+def _dispatch_key(model) -> str:
+    """Which groups may be merged: one key per model. A RiVault model also
+    keys on its type and its vision task or prompt, like the launcher's
+    Slurm job cache (rivault_launcher.launch_rivault_model), so one merged
+    job never mixes two endpoints."""
+    name = getattr(model, "model_name", str(model))
+    if getattr(model, "type", None) != RIVAULT:
+        return name
+    cfg = getattr(model, "model", None)
+    cfg = cfg if isinstance(cfg, dict) else {}
+    vmc = cfg.get("vision_model_config") or {}
+    variant = vmc.get("task") or vmc.get("prompt")
+    key = f"{name}:{cfg.get('model_type', '')}"
+    return f"{key}:{variant}" if variant else key
 
 
 # Status-payload keys copied verbatim into a status entry. ``s3cfg_content``
@@ -129,6 +153,10 @@ class UMRSThreads:
         else:
             self.pool = pool
 
+        # PROCESS_OBJECTS model groups wait here and are merged per model
+        # before their pool job is submitted (model_batch_dispatcher).
+        self.model_dispatcher = ModelBatchDispatcher(self._submit_model_group)
+
     def _now_iso(self):
         return datetime.utcnow().isoformat() + "Z"
 
@@ -183,6 +211,45 @@ class UMRSThreads:
 
         return thread_ident, future
 
+    def _submit_to_pool_nowait(self, target, args) -> Future:
+        """Submit *target* to the pool without waiting for a worker.
+
+        Same bookkeeping as ``_submit_to_pool`` (Future in ``thread_list``,
+        ``future.ident`` = the worker thread's ident, set when it starts),
+        but returns at once: the dispatcher thread must never block.
+        """
+        holder: dict = {}
+        assigned = threading.Event()
+
+        def _wrapper(*a, **kw):
+            assigned.wait()
+            holder["future"].ident = threading.current_thread().ident
+            return target(*a, **kw)
+
+        future = self.pool.submit(_wrapper, *args)
+        future.ident = None  # not started yet
+        holder["future"] = future
+        assigned.set()
+        with self.lock:
+            self.thread_list.append(future)
+        return future
+
+    def _submit_model_group(self, name, items, callbacks, users, context):
+        """Dispatcher ``submit``: one ``process_model_group`` pool job."""
+        from umrs.server.processing import process_model_group
+
+        buckets_cfg, embedding_backend, key = context
+        logger.info(
+            "[PROCESS] Submitting pool thread — model='%s' buckets=%d clients=%s",
+            name,
+            len(items),
+            sorted(callbacks.keys()),
+        )
+        return self._submit_to_pool_nowait(
+            process_model_group,
+            (self, items, callbacks, buckets_cfg, embedding_backend, key, users),
+        )
+
     def launch_s3_threads(
         self,
         s3_objects,
@@ -214,12 +281,16 @@ class UMRSThreads:
         client_callbacks=None,
         skipped_indexed=None,
     ):
-        """Submit one pool thread per model group across all client entries.
+        """Hand each model group of these client entries to the dispatcher.
 
         ``prepare_model_groups`` resolves bucket configs and groups items by
-        model synchronously (before pool submission), so each submitted thread
-        is independent and can run in parallel — Rivault nodes on different
-        GPUs, or simply different local models.
+        model synchronously, in the calling (batch) thread. Each group is
+        then deposited in ``model_dispatcher``, which merges the groups
+        waiting for the same model and submits one ``process_model_group``
+        pool job per merged group, within its concurrency limits (local
+        models: shared limit; RiVault models: per-model limit). Returns at
+        once. With ``UMRS_MODEL_DISPATCHER=0`` each group is submitted
+        directly, one pool thread per group, as before.
 
         ``skipped_indexed`` (``{bucket: n}``) is what the indexed pre-filter
         removed; each thread adds it back to its STATUS ``nb_objects``.
@@ -249,6 +320,27 @@ class UMRSThreads:
             len(groups),
             key,
         )
+
+        if env_flag(MODEL_DISPATCHER_ENV, True):
+            for items, group_callbacks, group_users in groups:
+                model = items[0].get("model")
+                name = _dispatch_key(model)
+                logger.info(
+                    "[PROCESS] Depositing model group — model='%s' (%s) buckets=%d clients=%s",
+                    name,
+                    group_kind(items),
+                    len(items),
+                    sorted(group_callbacks.keys()),
+                )
+                self.model_dispatcher.deposit(
+                    (key, name, id(buckets_cfg), id(embedding_backend)),
+                    items,
+                    group_callbacks,
+                    group_users,
+                    context=(buckets_cfg, embedding_backend, key),
+                    name=name,
+                )
+            return
 
         for items, group_callbacks, group_users in groups:
             model_name = getattr(
@@ -651,6 +743,9 @@ class UMRSThreads:
             return finished_idents
 
     def waitall(self):
+        # Model groups still in the dispatcher have no Future yet: wait for
+        # the dispatcher to submit them and for their jobs to finish.
+        self.model_dispatcher.wait_idle()
         finished_idents = []
         with self.lock:
             items = list(self.thread_list)
