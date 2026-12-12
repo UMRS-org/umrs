@@ -6,6 +6,7 @@ import threading
 from collections import defaultdict
 
 from umrs.core.TaskCmdStatus import TaskStatus
+from umrs.core.UMRSThreads import ThreadStatus
 from umrs.shared.pretty_print import pretty_print_thread_status
 
 logger = logging.getLogger(__name__)
@@ -317,11 +318,15 @@ class _GroupStatus:
       - it goes Completed (Error if one of its buckets failed) when the last
         of its buckets is done.
     Until then it stays Launched (Initializing during a RiVault launch).
+    Each bucket's own STATUS line follows too (``set_work_status``): Pending,
+    Running at its first forward pass, Done (Error) once stored.
     Called from the pool thread only.
     """
 
-    def __init__(self, items, client_sets, group_callbacks, buckets_cfg):
+    def __init__(self, items, client_sets, group_callbacks, buckets_cfg,
+                 set_work_status=None):
         self._paths = [item["path_to_bucket"] for item in items]
+        self._set_work_status = set_work_status  # (path_to_bucket, status)
         self._client_sets = client_sets  # bucket index -> its clients
         self._callbacks = group_callbacks  # client -> status callback
         self._buckets_cfg = buckets_cfg
@@ -335,12 +340,14 @@ class _GroupStatus:
         self._finished: set = set()
 
     def bucket_started(self, bucket) -> None:
+        self._work_status(bucket, ThreadStatus.RUNNING)
         for cid in self._client_sets[bucket]:
             self._set_running(cid)
 
     def bucket_done(self, bucket, ok) -> None:
         self._buckets_done.add(bucket)
         self._buckets_cfg.update_num_objects(self._paths[bucket])
+        self._work_status(bucket, ThreadStatus.DONE if ok else ThreadStatus.ERROR)
         for cid in self._client_sets[bucket]:
             if not ok:
                 self._failed.add(cid)
@@ -372,6 +379,10 @@ class _GroupStatus:
         cb = self._callbacks.get(cid)
         if cb:
             cb(status)
+
+    def _work_status(self, bucket, status) -> None:
+        if self._set_work_status:
+            self._set_work_status(self._paths[bucket], status)
 
 
 def _release_phase_for_group(active_threads, items) -> None:
@@ -448,7 +459,11 @@ def process_model_group(
     # The Queued entries these items had while they waited in the dispatcher
     # go first: the Running entry registered next records STATUS without them.
     active_threads.drop_queued_works(items)
-    active_threads.update_thread_dict(buckets_cfg, _submitted_counts(items), key)
+    # Each bucket gets its own status (Pending until its first forward pass):
+    # this job serves many clients, its own status says nothing about one.
+    active_threads.update_thread_dict(
+        buckets_cfg, _submitted_counts(items), key, work_status=ThreadStatus.PENDING
+    )
     _annotate_skipped(active_threads, items, key)
 
     model_name = getattr(items[0].get("model"), "model_name", str(items[0].get("model")))
@@ -471,7 +486,10 @@ def process_model_group(
 
     # --- Extract and acquire per-bucket locks ---
     reentrant_locks, client_sets = _pop_locks_and_clients(items)
-    status = _GroupStatus(items, client_sets, group_callbacks, buckets_cfg)
+    status = _GroupStatus(
+        items, client_sets, group_callbacks, buckets_cfg,
+        set_work_status=lambda path, st: active_threads.set_work_status(path, st, key),
+    )
     results = _compute_group_batch(embedding_backend, items, reentrant_locks, status)
     status.finish(results)
 
