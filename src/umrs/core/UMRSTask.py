@@ -41,6 +41,12 @@ class UMRSTask:
         # client_id -> {task_id -> task}. A finished task (Completed,
         # Overridden) keeps no payload: nothing reads it any more.
         self._tasks: dict[str, dict[int, dict]] = {}
+        # Kept up to date by each write, read as they are by STATUS_ALL (no
+        # walk over the tasks on the control loop):
+        #   _uncompleted: client_id -> ids of its uncompleted tasks;
+        #   _counts: client_id -> cmd -> status -> number of tasks.
+        self._uncompleted: dict[str, set[int]] = {}
+        self._counts: dict[str, dict[str, dict[str, int]]] = {}
         self._tasks_lock = threading.Lock()
         self._init_db()
         if reset:
@@ -77,6 +83,8 @@ class UMRSTask:
             self._put_conn(conn)
         with self._tasks_lock:
             self._tasks.clear()
+            self._uncompleted.clear()
+            self._counts.clear()
         for row in rows:
             self._remember(row)
 
@@ -85,8 +93,23 @@ class UMRSTask:
         task = _task_dict(row)
         if task["status"] in _FINISHED_STATUSES:
             task["payload"] = None
+        client = task["client_id"]
         with self._tasks_lock:
-            self._tasks.setdefault(task["client_id"], {})[task["id"]] = task
+            tasks = self._tasks.setdefault(client, {})
+            old = tasks.get(task["id"])
+            if old is not None:  # a status change: the old status loses one
+                by_status = self._counts[client][old["cmd"]]
+                by_status[old["status"]] -= 1
+                if not by_status[old["status"]]:
+                    del by_status[old["status"]]
+            tasks[task["id"]] = task
+            by_status = self._counts.setdefault(client, {}).setdefault(task["cmd"], {})
+            by_status[task["status"]] = by_status.get(task["status"], 0) + 1
+            uncompleted = self._uncompleted.setdefault(client, set())
+            if task["status"] in _FINISHED_STATUSES:
+                uncompleted.discard(task["id"])
+            else:
+                uncompleted.add(task["id"])
 
     def _put_conn(self, conn):
         self.db_pool.putconn(conn)
@@ -544,17 +567,26 @@ class UMRSTask:
             ]
         return sorted(tasks, key=lambda task: task["id"])
 
+    def task_counts(self) -> dict:
+        """client_id -> cmd -> status -> number of tasks, as kept by each
+        write (no walk over the tasks). Used by STATUS_ALL."""
+        with self._tasks_lock:
+            return {
+                client_id: {cmd: dict(by_status) for cmd, by_status in cmds.items()}
+                for client_id, cmds in self._counts.items()
+            }
+
     def all_uncompleted_task(self, client_id, status_key):
         """The client's uncompleted tasks (all commands, or ``status_key``),
         from memory: no SQL, safe on the ZMQ control loop."""
         with self._tasks_lock:
-            tasks = [
-                dict(task)
-                for task in self._tasks.get(client_id, {}).values()
-                if task["status"] not in _FINISHED_STATUSES
-                and (status_key in (TaskCmd.ALL, "*") or task["cmd"] == status_key)
+            tasks = self._tasks.get(client_id, {})
+            selected = [
+                dict(tasks[task_id])
+                for task_id in self._uncompleted.get(client_id, ())
+                if status_key in (TaskCmd.ALL, "*") or tasks[task_id]["cmd"] == status_key
             ]
-        return sorted(tasks, key=lambda task: task["id"])
+        return sorted(selected, key=lambda task: task["id"])
 
     def all_tasks_summary_by_client(self) -> dict:
         """Uncompleted tasks grouped by client_id, newest update first, from
@@ -563,11 +595,10 @@ class UMRSTask:
         with self._tasks_lock:
             snapshot = {
                 client_id: [
-                    {k: v for k, v in task.items() if k != "payload"}
-                    for task in tasks.values()
-                    if task["status"] not in _FINISHED_STATUSES
+                    {k: v for k, v in self._tasks[client_id][task_id].items() if k != "payload"}
+                    for task_id in ids
                 ]
-                for client_id, tasks in self._tasks.items()
+                for client_id, ids in self._uncompleted.items()
             }
         return {
             client_id: sorted(tasks, key=lambda task: task["updated_at"], reverse=True)
