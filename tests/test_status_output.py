@@ -197,3 +197,29 @@ def test_format_status_text_task_list_empty_or_absent():
     base = {"status": "ok", "client": "alice", "summaries": {}}
     assert "No task" in format_status_text({**base, "tasks": []}, "all")
     assert "[Tasks]" not in format_status_text(base, "all")
+
+
+def test_format_status_all_text_shows_the_task_counters():
+    from client_umrs import format_status_all_text
+
+    parsed = {
+        "status": "ok",
+        "clients": {
+            "alice": {"summaries": {}, "task_counts": {
+                "PROCESS_OBJECTS": {"Completed": 2, "Running": 1, "Launched": 3}}},
+            "bob": {"summaries": {}, "task_counts": {
+                "PROCESS_OBJECTS": {"Completed": 1}, "KNN": {"Error": 1}}},
+        },
+    }
+    lines = format_status_all_text(parsed).splitlines()
+    # All clients first, statuses in lifecycle order.
+    assert lines[1] == "Tasks: KNN Error 1 | PROCESS_OBJECTS Launched 3, Running 1, Completed 3"
+    assert "  Tasks: PROCESS_OBJECTS Launched 3, Running 1, Completed 2" in lines
+    assert "  Tasks: KNN Error 1 | PROCESS_OBJECTS Completed 1" in lines
+
+
+def test_format_status_all_text_without_counters_has_no_task_line():
+    from client_umrs import format_status_all_text
+
+    text = format_status_all_text({"status": "ok", "clients": {"alice": {"summaries": {}}}})
+    assert "Tasks:" not in text
