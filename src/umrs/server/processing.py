@@ -280,7 +280,11 @@ def _skipped_counts(items) -> dict[str, int]:
 
 def _compute_group_batch(embedding_backend, items, reentrant_locks):
     """Acquire every bucket lock, run one batch compute, always release."""
-    for lock in reentrant_locks:
+    # Take the locks sorted by bucket name, not in item order: two jobs that
+    # share buckets then always lock them in the same order and cannot
+    # deadlock (each holding one bucket and waiting for the other's). The
+    # sort key is the name only: locks themselves are not comparable.
+    for _, lock in sorted(zip([i["path_to_bucket"] for i in items], reentrant_locks), key=lambda p: p[0]):
         lock.acquire()
     try:
         return embedding_backend.compute_and_store_batch(items)
