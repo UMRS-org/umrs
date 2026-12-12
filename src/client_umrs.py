@@ -80,6 +80,7 @@ from umrs.shared.loaded_config_profiles import (
     set_current_user_config,
 )
 from umrs.shared.modality import modality_category, resolve_modality_task
+from umrs.shared.pretty_print import format_table
 from umrs.shared.sql_helpers import create_db_name, metadata_dict
 from umrs.shared.utils import utc_to_local
 from umrs.shared.warnings import operation_ignored_warning, print_warning_structured
@@ -3020,6 +3021,27 @@ def merge_metadata(base_metadata, override_meta_dict):
     return merged
 
 
+def _format_task_table(tasks):
+    """The client's uncompleted tasks (STATUS ``uncompleted_key_list``), one
+    row per task: the per-task view, next to the per-thread one."""
+    rows = [
+        [
+            task.get("id"),
+            task.get("cmd"),
+            task.get("status"),
+            str(task.get("submitted_at", ""))[:19],  # to the second, no zone
+            str(task.get("updated_at", ""))[:19],
+        ]
+        for task in tasks
+    ]
+    return format_table(
+        "Tasks",
+        ["Task ID", "Command", "Status", "Submitted", "Last Update"],
+        rows,
+        empty_message="No uncompleted task",
+    )
+
+
 def format_status_text(response_payload, default_key):
     if response_payload.get("status") != "ok":
         message = response_payload.get("message", "status unavailable")
@@ -3075,6 +3097,11 @@ def format_status_text(response_payload, default_key):
             lines.pop()
     else:
         return f"{_red('✗')} Unexpected status payload"
+
+    tasks = response_payload.get("uncompleted_key_list")
+    if tasks is not None:  # None: the server sent no task list
+        lines.append("")
+        lines.append(f"  {_format_task_table(tasks)}")
 
     return "\n".join(lines)
 

@@ -173,3 +173,27 @@ def test_reconcile_status_on_startup_records_snapshot_status():
     payload = first_call.args[2]
     assert payload["data"][0]["thread_id"] == "snapshot"
     assert payload["last_updated_at"] == payload["data"][0]["updated_at"]
+
+
+def test_format_status_text_lists_the_tasks_next_to_the_threads():
+    payload = {
+        "status": "ok",
+        "client": "alice",
+        "summaries": {"process_objects": {"summary": "Server is idle"}},
+        "uncompleted_key_list": [
+            {"id": 8333, "client_id": "alice", "cmd": "PROCESS_OBJECTS",
+             "status": "Running", "submitted_at": "2026-12-12 16:12:21.727588+01:00",
+             "updated_at": "2026-12-12 16:12:21.958313+01:00"},
+        ],
+    }
+    rendered = format_status_text(payload, "all")
+    assert "[Tasks]" in rendered
+    row = next(line for line in rendered.splitlines() if "8333" in line)
+    assert "PROCESS_OBJECTS" in row and "Running" in row
+    assert "2026-12-12 16:12:21" in row and ".727588" not in row
+
+
+def test_format_status_text_task_list_empty_or_absent():
+    base = {"status": "ok", "client": "alice", "summaries": {}}
+    assert "No uncompleted task" in format_status_text({**base, "uncompleted_key_list": []}, "all")
+    assert "[Tasks]" not in format_status_text(base, "all")
