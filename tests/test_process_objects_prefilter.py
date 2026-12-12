@@ -77,8 +77,13 @@ class _Backend:
     def __init__(self):
         self.items: list[dict] = []
 
-    def compute_and_store_batch(self, items):
+    def compute_and_store_batch(self, items, on_bucket_start=None, on_bucket_done=None):
         self.items.extend(items)
+        for idx in range(len(items)):
+            if on_bucket_start:
+                on_bucket_start(idx)
+            if on_bucket_done:
+                on_bucket_done(idx, True)
         return [True] * len(items)
 
 
