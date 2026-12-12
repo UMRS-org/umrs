@@ -1938,8 +1938,11 @@ class MessageQueue:
         )
 
     def _collect_status_extras(self, client_id, status_key):
-        """(uncompleted_key_list, pool_metrics) — both optional, failure-tolerant."""
+        """(uncompleted_key_list, tasks, pool_metrics) — all optional,
+        failure-tolerant. ``tasks``: every task of the client, whatever its
+        status; read from memory, no SQL."""
         uncompleted_key_list = None
+        tasks = None
         pool_metrics = None
         if self.task_manager is not None:
             try:
@@ -1948,6 +1951,7 @@ class MessageQueue:
                         client_id, status_key
                     )
                 )
+                tasks = self.task_manager.tasks_status.all_tasks(client_id)
             except Exception as e:
                 logger.warning(
                     "Could not fetch uncompleted tasks for STATUS (pool exhausted?): %s",
@@ -1955,7 +1959,7 @@ class MessageQueue:
                 )
             with contextlib.suppress(Exception):
                 pool_metrics = self.task_manager.active_threads.pool.metrics().to_dict()
-        return uncompleted_key_list, pool_metrics
+        return uncompleted_key_list, tasks, pool_metrics
 
     def _get_status_payload(self, client_id, status_key):
         store = self.status_store or {}
@@ -1965,7 +1969,7 @@ class MessageQueue:
             payload = {"status": "error", "message": "Missing client identifier"}
             return json.dumps(payload, ensure_ascii=False)
 
-        uncompleted_key_list, pool_metrics = self._collect_status_extras(
+        uncompleted_key_list, tasks, pool_metrics = self._collect_status_extras(
             client_id, status_key
         )
 
@@ -1985,6 +1989,8 @@ class MessageQueue:
                     "summaries": client_store,
                     "uncompleted_key_list": uncompleted_key_list,
                 }
+            if tasks is not None:
+                payload["tasks"] = tasks
             if pool_metrics is not None:
                 payload["pool"] = pool_metrics
             return json.dumps(payload, ensure_ascii=False)
@@ -2004,6 +2010,8 @@ class MessageQueue:
                 "summary": entry,
                 "uncompleted_key_list": uncompleted_key_list,
             }
+        if tasks is not None:
+            payload["tasks"] = tasks
         if pool_metrics is not None:
             payload["pool"] = pool_metrics
         return json.dumps(payload, ensure_ascii=False)
