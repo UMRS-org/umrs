@@ -317,13 +317,15 @@ class UMRSTask:
                     cur.execute(
                         """
                         UPDATE tasks SET status = %s, updated_at = now()
-                        WHERE status IS NULL OR status NOT IN (%s, %s, %s)
+                        WHERE status IS NULL OR status NOT IN (%s, %s, %s, %s)
                         """,
                         (
                             TaskStatus.ABORTED,
                             TaskStatus.COMPLETED,
                             TaskStatus.OVERRIDDEN,
                             TaskStatus.NO_SUCH_BUCKET,
+                            # Already Aborted: kept as is, with the date it stopped.
+                            TaskStatus.ABORTED,
                         ),
                     )
         finally:

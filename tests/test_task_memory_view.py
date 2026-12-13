@@ -44,6 +44,11 @@ class _Cursor:
                 self.t.rows[row[0]] = row
                 self.t.next_id += 1
                 self._one = tuple(row)
+        elif sql.startswith("UPDATE tasks SET status = %s, updated_at = now() WHERE status IS NULL OR status NOT IN"):
+            status, *kept = params  # start-up: unfinished tasks become Aborted
+            for row in self.t.rows.values():
+                if row[4] is None or row[4] not in kept:
+                    row[4], row[6] = status, now
         elif sql.startswith("SELECT id FROM tasks"):
             self._one = (self.t.dedup_id,)
         elif sql.startswith("UPDATE tasks SET status = %s, updated_at = now() WHERE id = %s RETURNING"):
@@ -190,13 +195,13 @@ def test_all_tasks_sends_no_payload_and_only_the_clients_tasks():
 
 
 def test_tasks_overridden_at_start_leave_the_view():
-    """An Error task superseded by a newer Completed one of the same request."""
+    """An Aborted task superseded by a newer Completed one of the same request."""
     t1, t2 = datetime(2026, 12, 1, tzinfo=timezone.utc), datetime(2026, 12, 2, tzinfo=timezone.utc)
     tasks, _ = _tasks([
-        (1, "alice", TaskCmd.RECOMPUTE, '""', TaskStatus.ERROR, t1, t1),
+        (1, "alice", TaskCmd.RECOMPUTE, '""', TaskStatus.ABORTED, t1, t1),
         (2, "alice", TaskCmd.RECOMPUTE, '""', TaskStatus.COMPLETED, t2, t2),
     ])
-    assert _ids(tasks.all_uncompleted_task("alice", TaskCmd.ALL)) == [(1, "Error")]
+    assert _ids(tasks.all_uncompleted_task("alice", TaskCmd.ALL)) == [(1, "Aborted")]
     tasks.list_incomplete_tasks(mark_override=True)
     assert tasks.all_uncompleted_task("alice", TaskCmd.ALL) == []
     assert _ids(tasks.all_tasks("alice")) == [(1, "Overridden"), (2, "Completed")]
@@ -280,3 +285,16 @@ def test_run_counters_hold_only_the_tasks_created_since_start():
     tasks.update_status(tid, TaskStatus.COMPLETED)
     assert tasks.task_counts(run_only=True) == {"alice": {"PROCESS_OBJECTS": {"Completed": 1}}}
     assert tasks.task_counts()["alice"]["PROCESS_OBJECTS"] == {"Error": 1, "Completed": 1}
+
+
+def test_start_aborts_running_tasks_and_keeps_the_date_of_aborted_ones():
+    old = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    tasks, table = _tasks([
+        (1, "alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.RUNNING, old, old),
+        (2, "alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.ABORTED, old, old),
+        (3, "alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.COMPLETED, old, old),
+    ])
+    assert [table.rows[i][4] for i in (1, 2, 3)] == ["Aborted", "Aborted", "Completed"]
+    assert table.rows[1][6] > old  # stopped by this restart
+    assert table.rows[2][6] == old  # already Aborted: its date is kept
+    assert table.rows[3][6] == old
