@@ -110,6 +110,7 @@ def load_model(model_cfg, modality, task=None):
     if model_type == "HMAE":
         em._hmae_config = spec["extras"]["hmae_config"]
         em.device = spec["extras"]["device"]
+        em.model.to(em.device)  # EmbeddingModel.__init__ moved it to cuda/cpu, not mps
     elif model_type == "SAM3":
         em._sam3_processor = spec["extras"]["sam3_processor"]
 
