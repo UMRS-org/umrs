@@ -67,9 +67,31 @@ jobs:
       #     PYSEC-2026-4403, PYSEC-2026-4405, PYSEC-2026-4406 orjson 3.11.9
       #     Published 2026-12-08/10 with no fixed release: OSV marks every
       #     version through 3.13.0, the newest on PyPI, as affected, so no
-      #     pin clears them. UMRS imports orjson nowhere; the lock carries it
-      #     only for langgraph-sdk and langsmith. Remove these three and bump
-      #     orjson as soon as a fixed release exists.
+      #     pin clears them. Remove these three and bump orjson as soon as a
+      #     fixed release exists; the step after Audit turns red then.
+      #
+      #     Risk for UMRS (analysed 2026-12-13 at 935775aa; langsmith 0.9.0,
+      #     langgraph-sdk 0.4.14):
+      #     - What each needs: 4403 (key-cache hash collision) and 4405 (read
+      #       of a released memoryview) need attacker JSON to reach
+      #       orjson.loads; 4406 (heap overflow closing nested arrays) needs
+      #       attacker-shaped data to reach orjson.dumps.
+      #     - UMRS never calls orjson, and has no ORJSONResponse: its HTTP JSON
+      #       goes through FastAPI, pydantic and the openai SDK.
+      #     - Who can call it: langsmith (tracing client, OTel exporter,
+      #       dataset API); langgraph-sdk (client for a LangGraph server, never
+      #       imported by UMRS); opt-in adapters in python-json-logger, cattrs
+      #       and the torch profiler, none used by UMRS.
+      #     - Measured with orjson.loads/dumps instrumented: importing
+      #       umrs.api.rag_service, the RAG chat call (ChatOpenAI.invoke) and
+      #       a retriever call make 0 orjson calls with tracing off. With
+      #       LANGSMITH_TRACING=true the same chat call made 11 orjson.dumps
+      #       calls over the prompt, so 4406 would be reachable from user
+      #       queries and retrieved documents.
+      #     - Condition: LangSmith tracing stays off on every UMRS server
+      #       (LANGSMITH_TRACING and LANGCHAIN_TRACING_V2 unset). Nothing in
+      #       this repository sets them; no code enforces it. Embedding was
+      #       read, not run: its langchain wrapper has no orjson call.
       - name: Audit
         run: |
           accepted=(
