@@ -333,12 +333,6 @@
       "fingerprint": "8410f23e699657528010d0636e26e9d59fa7d506e8157bde53760b474fd57271"
     },
     {
-      "file": "src/umrs/artifact_registry/auto_register.py",
-      "function": "register_artifacts_on_success",
-      "complexity": 11,
-      "fingerprint": "4201455b00949b9a6f7136e2cf9a94a997aa792b8eb02314a4653185cb5e92e9"
-    },
-    {
       "file": "src/umrs/billing/cost_model.py",
       "function": "load_pricing",
       "complexity": 12,
@@ -1485,28 +1479,10 @@
       "fingerprint": "60fc144c707af257974498a00cdeb042424da83ba47c1ea87d2129c5da340c88"
     },
     {
-      "file": "src/umrs/shared/resource_tracker.py",
-      "function": "ResourceTracker.generate_report",
-      "complexity": 12,
-      "fingerprint": "e27507081be1e347d37976236989b7f20e5d78ed18d81159065ed5ee6178a6f0"
-    },
-    {
       "file": "src/umrs/shared/result_diff.py",
       "function": "ResultComparator._compare_values",
       "complexity": 17,
       "fingerprint": "cc44ec7ab9927e07d53ca957cbd0541a52541a07c7ab6687e9e608bc4e9f2f22"
-    },
-    {
-      "file": "src/umrs/shared/scheduler.py",
-      "function": "JobScheduler.tick",
-      "complexity": 24,
-      "fingerprint": "275d2e99ceabb0a33ed0adcd76f8d919603375753b7ee3dbc254a3ef159ef10c"
-    },
-    {
-      "file": "src/umrs/shared/scheduler.py",
-      "function": "_cron_field_matches",
-      "complexity": 11,
-      "fingerprint": "51e3bb1cd479133500b47828a912e3af14771a8eecc957ef968f6dee840f6aee"
     },
     {
       "file": "src/umrs/shared/storage/minio.py",
@@ -1519,12 +1495,6 @@
       "function": "download_objects",
       "complexity": 15,
       "fingerprint": "e00e7614e2b5d0024e6790e050cd71e25c31b4c676ae8f72be94177823d59acf"
-    },
-    {
-      "file": "src/umrs/slurm/k8s_bootstrap.py",
-      "function": "K8sBootstrapWrapper.get_status",
-      "complexity": 14,
-      "fingerprint": "1cd4ff46fde192cd36908ad39732482bcff27c55a5e560408020a0f1e5b68de1"
     },
     {
       "file": "src/umrs/tui/app.py",
@@ -1621,12 +1591,6 @@
       "function": "VisionModelService.infer",
       "complexity": 17,
       "fingerprint": "7d857340692351b68a8adca0451c293c123840f3c75eee16ca304892217c28c4"
-    },
-    {
-      "file": "src/umrs/workflow/persistence.py",
-      "function": "validate_workflow_data",
-      "complexity": 12,
-      "fingerprint": "f0cbad4801bd44818a624965ec38e37b5e83bf46afda15b67235b7ca00a48193"
     },
     {
       "file": "tests/_transport_parity_helpers.py",
