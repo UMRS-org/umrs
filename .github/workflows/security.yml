@@ -80,6 +80,69 @@ jobs:
           for id in "${accepted[@]}"; do ignore+=(--ignore-vuln "$id"); done
           pip-audit -r "$RUNNER_TEMP/umrs-lock.txt" --require-hashes --disable-pip \
             --vulnerability-service osv --progress-spinner off --desc on "${ignore[@]}"
+      # The reminder for the temporary acceptances above: red as soon as an
+      # accepted advisory gains a fixed release, the package publishes a
+      # release newer than the last affected one, or the package leaves the
+      # lock. Runs with the weekly schedule and on every PR.
+      - name: Temporary acceptances are still needed
+        run: |
+          python - "$RUNNER_TEMP/umrs-lock.txt" <<'PY'
+          import json
+          import re
+          import sys
+          import urllib.request
+
+          from packaging.version import Version
+
+          # package -> advisories accepted only until a fixed release exists
+          TEMPORARY = {
+              "orjson": ["PYSEC-2026-4403", "PYSEC-2026-4405", "PYSEC-2026-4406"],
+          }
+
+
+          def get(url):
+              with urllib.request.urlopen(url, timeout=30) as response:
+                  return json.load(response)
+
+
+          def advisory_problem(package, advisory, newest):
+              record = get(f"https://api.osv.dev/v1/vulns/{advisory}")
+              events = [
+                  event
+                  for affected in record.get("affected", [])
+                  for version_range in affected.get("ranges", [])
+                  for event in version_range.get("events", [])
+              ]
+              fixed = sorted({event["fixed"] for event in events if "fixed" in event})
+              if fixed:
+                  return f"{advisory}: fixed in {package} {', '.join(fixed)}"
+              last = max(
+                  (Version(e["last_affected"]) for e in events if "last_affected" in e),
+                  default=None,
+              )
+              if last is not None and newest > last:
+                  return f"{advisory}: {package} {newest} is newer than last affected {last}"
+              return None
+
+
+          lock = open(sys.argv[1], encoding="utf-8").read()
+          problems = []
+          for package, advisories in TEMPORARY.items():
+              if not re.search(rf"^{re.escape(package)}==", lock, re.M):
+                  problems.append(f"{package} left the lock: its acceptances are stale")
+                  continue
+              newest = Version(get(f"https://pypi.org/pypi/{package}/json")["info"]["version"])
+              for advisory in advisories:
+                  problem = advisory_problem(package, advisory, newest)
+                  if problem:
+                      problems.append(problem)
+          if problems:
+              print("Temporary advisory acceptances need review:")
+              print("\n".join(f"  {problem}" for problem in problems))
+              print("Bump the package if it is still locked, then remove its ids from this job.")
+              sys.exit(1)
+          print("Temporary acceptances are still needed: no fixed release yet.")
+          PY
 
   secret-scan:
     name: Secret scan (HEAD tree, PR commits)
