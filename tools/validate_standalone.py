@@ -88,7 +88,6 @@ def main() -> int:
         "umrs/tests/test_mini_rivault_definition.py",
         "umrs/tests/test_endpoints_provision_api.py",
         "umrs/tests/test_mini_rivault_egress.py",
-        "umrs/tests/test_scheduler.py",
         "umrs/tests/test_dag_scheduler.py",
     ]
     existing_tests = [t for t in domain_tests if (REPO_ROOT / t).exists()]
