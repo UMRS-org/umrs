@@ -3151,9 +3151,12 @@ def _probe_remote_buckets(username: str, user_cfg: dict | None) -> dict:
         result["warning"] = f"S3 connection failed: {exc}"
         return result
 
+    username_prefix = _normalise_recovery_part(username) + "."
     remote_names: dict[str, int] = {}
     for item in response.get("Buckets", []):
         bname = item.get("Name", "")
+        if not bname.startswith(username_prefix):
+            continue  # not this user's: never displayed, no need to count it
         try:
             count, _ = _bucket_object_stats(s3, bname)
         except Exception:
