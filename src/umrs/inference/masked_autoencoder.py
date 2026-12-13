@@ -1,5 +1,5 @@
+import logging
 import os
-import sys
 
 import numpy as np
 import torch
@@ -9,6 +9,8 @@ from torchvision import transforms
 
 from umrs.shared.storage.s3 import s3_key_exists, save_tiff_image_to_s3
 
+logger = logging.getLogger(__name__)
+
 
 ################################ Masked Autoencoder(  ###########################
 def load_masked_autoencoder(config_path, checkpoint_path):
@@ -16,8 +18,14 @@ def load_masked_autoencoder(config_path, checkpoint_path):
     1. Load the trained MAE model from checkpoint
     """
 
-    sys.path.append("..")
-    from external.MAE import MAE
+    # The MAE class (formerly src/external/MAE.py) now lives in doc/reference_implementations/,
+    # outside the package: the MAE model cannot be loaded. Use HMAE.
+    msg = (
+        "model_type 'MAE' is not available: its model class is not part of the umrs package "
+        "(doc/reference_implementations/MAE.py); use HMAE instead"
+    )
+    logger.warning(msg)
+    raise NotImplementedError(msg)
 
     # Load config
     with open(config_path) as f:
@@ -26,7 +34,7 @@ def load_masked_autoencoder(config_path, checkpoint_path):
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     # Initialize model architecture
-    model = MAE(
+    model = MAE(  # noqa: F821 -- unreachable since MAE was removed, see above
         img_size=config["model"]["img_size"],
         patch_size=config["model"]["patch_size"],
         in_chans=config["model"]["in_channels"],
