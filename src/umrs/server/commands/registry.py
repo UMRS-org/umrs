@@ -70,9 +70,8 @@ class CommandRegistry:
         """Register an internally-generated command that bypasses _authorize.
 
         Use this for commands that are never received directly from a ZMQ
-        client — e.g. PROCESS_OBJECTS_BATCH, which is synthesised by the
-        server's ZMQ drain loop from already-authorised PROCESS_OBJECTS
-        requests.
+        client — e.g. PROCESS_OBJECTS_BATCH, which the server's ZMQ loop
+        synthesises from an already-authorised PROCESS_OBJECTS request.
         """
         self._handlers[cmd] = handler
         self._internal_cmds.add(cmd)

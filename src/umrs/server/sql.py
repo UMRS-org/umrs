@@ -20,6 +20,7 @@ from umrs.server.config import (
     get_umrs_server_db_user,
 )
 from umrs.shared.buckets import BucketsCfg
+from umrs.shared.pg import BlockingThreadedConnectionPool
 from umrs.shared.pg_settings import pg_connect_kwargs
 from umrs.shared.sql_helpers import create_db_name, metadata_dict
 
@@ -794,8 +795,18 @@ def create_server_db_pool(pool_size: int = 10) -> pg_pool.ThreadedConnectionPool
     # servers where UMRSTask is called from multiple futures/threads in parallel.
     # R-14 session hygiene (application_name + idle-in-transaction reaper)
     # comes from umrs.shared.pg_settings — one place for every pool.
-    return pg_pool.ThreadedConnectionPool(
-        minconn=1,
+    # minconn == maxconn: psycopg2 closes a returned connection as soon as
+    # minconn idle ones are already in the pool, and opens new ones while
+    # holding the pool lock. With minconn=1 the server reconnected all the
+    # time under load; with a slow PostgreSQL one connect took seconds and
+    # every thread, the ZMQ control loop included, waited on that lock.
+    # Opening all connections at startup (before any client is served) and
+    # never closing them removes these reconnects.
+    # BlockingThreadedConnectionPool: when all connections are in use,
+    # getconn() waits for one instead of raising "connection pool exhausted"
+    # (task creation in parallel batch threads dropped whole batches).
+    return BlockingThreadedConnectionPool(
+        minconn=pool_size,
         maxconn=pool_size,
         dbname=DB_NAME,
         user=DB_USER,
