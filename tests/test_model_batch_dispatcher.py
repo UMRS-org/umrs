@@ -12,8 +12,6 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
-
-from umrs.core.TaskCmdStatus import TaskStatus
 from umrs.core.model_batch_dispatcher import (
     DEFAULT_MAX_LOCAL,
     DEFAULT_MAX_RIVAULT,
@@ -26,6 +24,7 @@ from umrs.core.model_batch_dispatcher import (
     max_local_from_env,
     max_rivault_from_env,
 )
+from umrs.core.TaskCmdStatus import TaskStatus
 
 TIMEOUT = 2.0
 LOCAL_MODEL = SimpleNamespace(type="loaded", model_name="resnet")
@@ -70,7 +69,7 @@ class FakeSubmit:
 
 def group(name, client="c", model=LOCAL_MODEL):
     """One bucket item *name* for *client*: (items, callbacks, users)."""
-    return [{"bucket": name, "model": model}], {client: (lambda status: None)}, [f"user-{name}"]
+    return [{"bucket": name, "model": model}], {client: (lambda _status: None)}, [f"user-{name}"]
 
 
 def settle():
@@ -262,3 +261,22 @@ def test_dispatch_key_follows_the_rivault_job_cache_key():
     assert _dispatch_key(hmae) == "hmae:bentoml://hmae:embed"
     assert _dispatch_key(hmae) != _dispatch_key(sam3)  # two endpoints, never merged
     assert _dispatch_key(plain) == "txt:openai://e5"
+
+
+def test_idle_queue_is_forgotten(make):
+    """Queue keys hold object ids that change at every hot reload: a queue
+    with nothing waiting or running must not stay."""
+    submit = FakeSubmit()
+    d = make(submit)
+    d.deposit("resnet", *group("b1"))
+    submit.wait_jobs(1)
+    d.deposit("resnet", *group("b2"))
+    assert len(d._queues) == 1
+    submit.finish(0)
+    submit.wait_jobs(2)
+    assert len(d._queues) == 1  # b2 runs: the queue stays
+    submit.finish(1)
+    assert d.wait_idle(TIMEOUT)
+    assert d._queues == {}
+    d.deposit("resnet", *group("b3"))  # and comes back on demand
+    assert submit.wait_jobs(3)[2]["model"] == "resnet"

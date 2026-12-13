@@ -226,6 +226,17 @@ def _configure_users_or_exit(users, server_cfg, control_mq, allow_modality_error
         )
 
 
+def _print_task_table(task_manager) -> None:
+    """Log the task table, only with ``--pretty-print``.
+
+    The table costs two SQL queries and is asked for on the ZMQ control loop
+    at every command: with a slow PostgreSQL this blocked the loop for
+    seconds.
+    """
+    if ENABLE_PRETTY_PRINT:
+        task_manager.tasks_status.pretty_print_tasks(limit=20)
+
+
 def perform_initial_config(
     configure_file,
     status_store,
@@ -455,12 +466,7 @@ def server_event_loop(
                 "####### Waiting for new objects in the S3 bucket (Press CTRL+C to exit)... #######",
                 flush=True,
             )
-            # The task table costs two SQL queries, run here on the ZMQ control
-            # loop at every command: with a slow PostgreSQL this blocked the
-            # loop for seconds. Build it only when the user asked for
-            # server-side tables with --pretty-print.
-            if ENABLE_PRETTY_PRINT:
-                task_manager.tasks_status.pretty_print_tasks(limit=20)
+            _print_task_table(task_manager)
 
             # Honor SIGHUP-triggered hot reload from the offline admin CLI.
             if consume_reload_request():

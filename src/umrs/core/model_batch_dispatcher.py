@@ -267,6 +267,11 @@ class ModelBatchDispatcher:
             queue.running -= 1
             if queue.kind == LOCAL:
                 self._running_local -= 1
+            if not queue.groups and not queue.running:
+                # Forget an idle queue: its key holds object ids (buckets
+                # config, backend) that change at every hot reload, so idle
+                # queues would otherwise pile up. deposit() makes a new one.
+                self._queues = {k: q for k, q in self._queues.items() if q is not queue}
             self._cond.notify_all()
 
     def _run(self) -> None:

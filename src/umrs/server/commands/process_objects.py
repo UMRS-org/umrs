@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 from umrs.core.TaskCmdStatus import TaskCmd, TaskStatus
+from umrs.core.thread_pool import ServerOverloadedError
 from umrs.server.indexed_prefilter import filter_already_indexed, prefilter_enabled
 
 from .base import CommandHandler, HandlerContext
@@ -86,21 +87,33 @@ def _launch_batch_threads(
     ctx: HandlerContext, client_entries, active_callbacks, skipped=None
 ) -> None:
     """Group by model and deposit in the ModelBatchDispatcher (returns at
-    once; a failed pool submission sets the clients to Error there)."""
+    once; a failed pool submission sets the clients to Error there).
+
+    With ``UMRS_MODEL_DISPATCHER=0`` the groups are submitted to the pool
+    from this thread, which raises ``ServerOverloadedError`` when the pool is
+    full, or ``RuntimeError`` when no worker starts in time (also what a
+    closed dispatcher raises): the clients are set to Error here, or their
+    tasks would never reach a final status.
+    """
     logger.info(
         "[PROCESS] S3 events ready — depositing model groups for %d client(s): %s",
         len(client_entries),
         [(cid, len(objs)) for cid, objs in client_entries],
     )
-    ctx.task_manager.active_threads.launch_s3_threads_batch(
-        client_entries,
-        ctx.buckets_cfg,
-        ctx.device,
-        ctx.embedding_backend,
-        _KEY,
-        client_callbacks=active_callbacks,
-        skipped_indexed=skipped,
-    )
+    try:
+        ctx.task_manager.active_threads.launch_s3_threads_batch(
+            client_entries,
+            ctx.buckets_cfg,
+            ctx.device,
+            ctx.embedding_backend,
+            _KEY,
+            client_callbacks=active_callbacks,
+            skipped_indexed=skipped,
+        )
+    except (ServerOverloadedError, RuntimeError) as exc:
+        logger.warning("Rejecting PROCESS_OBJECTS_BATCH: %s", exc)
+        for cb in active_callbacks.values():
+            cb(TaskStatus.ERROR)
 
 
 class ProcessObjectsBatchHandler(CommandHandler):

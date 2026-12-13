@@ -1,5 +1,6 @@
 # Manages server background tasks submitted to a ThreadPoolExecutor
 
+import itertools
 import logging
 import sys
 import threading
@@ -8,8 +9,8 @@ from concurrent.futures import Future
 from datetime import datetime
 
 from umrs.core.ephemeral_store import EphemeralStore
-from umrs.core.TaskCmdStatus import TaskStatus
 from umrs.core.model_batch_dispatcher import RIVAULT, ModelBatchDispatcher, group_kind
+from umrs.core.TaskCmdStatus import TaskStatus
 from umrs.core.thread_pool import ThreadPoolManager
 from umrs.shared.env_knobs import env_flag
 from umrs.shared.pretty_print import pretty_print_thread_status
@@ -56,8 +57,15 @@ def _sanitize_status_data(data):
 
 
 class ThreadStatus:
+    # A model group waiting in the ModelBatchDispatcher: no pool job yet.
+    # Clients treat every status but Done/Idle as unfinished work.
+    QUEUED = "Queued"
     RUNNING = "Running"
     DONE = "Done"
+
+
+# Item key holding the thread_dict key of a group's Queued entry.
+_QUEUED_KEY = "_queued_key"
 
 
 def _annotate_works(works, field_name, per_bucket) -> list[str]:
@@ -156,6 +164,7 @@ class UMRSThreads:
         # PROCESS_OBJECTS model groups wait here and are merged per model
         # before their pool job is submitted (model_batch_dispatcher).
         self.model_dispatcher = ModelBatchDispatcher(self._submit_model_group)
+        self._queued_seq = itertools.count(1)
 
     def _now_iso(self):
         return datetime.utcnow().isoformat() + "Z"
@@ -245,10 +254,69 @@ class UMRSThreads:
             len(items),
             sorted(callbacks.keys()),
         )
-        return self._submit_to_pool_nowait(
-            process_model_group,
-            (self, items, callbacks, buckets_cfg, embedding_backend, key, users),
+        try:
+            return self._submit_to_pool_nowait(
+                process_model_group,
+                (self, items, callbacks, buckets_cfg, embedding_backend, key, users),
+            )
+        except Exception:
+            # No job will run: the groups are no longer queued either (the
+            # dispatcher sets their clients to Error).
+            self.record_status_for_users_by_key(self.drop_queued_works(items), key)
+            raise
+
+    def register_queued_work(self, buckets_cfg, items, key) -> None:
+        """STATUS entry (Queued) for a model group handed to the dispatcher.
+
+        A group may wait there for as long as the jobs before it run, and
+        its Running entry only appears when its own job starts. Without this
+        entry STATUS showed no work for its buckets meanwhile, which
+        ``download_results`` reads as "nothing in progress". The entry's key
+        travels on the group's first item; ``drop_queued_works`` removes it.
+        """
+        from umrs.server.processing import _submitted_counts
+
+        queued_key = f"queued-{next(self._queued_seq)}"
+        self.update_thread_dict(
+            buckets_cfg,
+            _submitted_counts(items),
+            key,
+            thread_ident=queued_key,
+            status=ThreadStatus.QUEUED,
         )
+        items[0][_QUEUED_KEY] = queued_key
+
+    def drop_queued_works(self, items) -> list[str]:
+        """Remove the Queued entries of *items* (their job starts, or will
+        never run); returns the users of the removed works. STATUS is not
+        re-recorded here: the caller does it, with what replaces the entries."""
+        users = set()
+        with self.lock:
+            for queued_key in [item.pop(_QUEUED_KEY, None) for item in items]:
+                entry = self.thread_dict.pop(queued_key, None) if queued_key else None
+                users.update(w.get("user") for w in (entry or {}).get("work", []))
+        return sorted(user for user in users if user)
+
+    def _deposit_model_groups(self, groups, buckets_cfg, embedding_backend, key) -> None:
+        """Hand each model group to the dispatcher, visible in STATUS as Queued."""
+        for items, group_callbacks, group_users in groups:
+            name = _dispatch_key(items[0].get("model"))
+            logger.info(
+                "[PROCESS] Depositing model group — model='%s' (%s) buckets=%d clients=%s",
+                name,
+                group_kind(items),
+                len(items),
+                sorted(group_callbacks.keys()),
+            )
+            self.register_queued_work(buckets_cfg, items, key)
+            self.model_dispatcher.deposit(
+                (key, name, id(buckets_cfg), id(embedding_backend)),
+                items,
+                group_callbacks,
+                group_users,
+                context=(buckets_cfg, embedding_backend, key),
+                name=name,
+            )
 
     def launch_s3_threads(
         self,
@@ -322,24 +390,7 @@ class UMRSThreads:
         )
 
         if env_flag(MODEL_DISPATCHER_ENV, True):
-            for items, group_callbacks, group_users in groups:
-                model = items[0].get("model")
-                name = _dispatch_key(model)
-                logger.info(
-                    "[PROCESS] Depositing model group — model='%s' (%s) buckets=%d clients=%s",
-                    name,
-                    group_kind(items),
-                    len(items),
-                    sorted(group_callbacks.keys()),
-                )
-                self.model_dispatcher.deposit(
-                    (key, name, id(buckets_cfg), id(embedding_backend)),
-                    items,
-                    group_callbacks,
-                    group_users,
-                    context=(buckets_cfg, embedding_backend, key),
-                    name=name,
-                )
+            self._deposit_model_groups(groups, buckets_cfg, embedding_backend, key)
             return
 
         for items, group_callbacks, group_users in groups:
@@ -611,9 +662,17 @@ class UMRSThreads:
         return thread_ident
 
     def update_thread_dict(
-        self, buckets_cfg, keys_per_bucket, key, thread_ident="self", *, user=None
+        self,
+        buckets_cfg,
+        keys_per_bucket,
+        key,
+        thread_ident="self",
+        *,
+        user=None,
+        status=ThreadStatus.RUNNING,
     ):
-        """Register the thread's works (one per bucket) as Running.
+        """Register the thread's works (one per bucket) as Running (or as
+        *status*: Queued for a group waiting in the dispatcher).
 
         A work's user is the bucket owner, unless *user* names who runs it
         (KNN by an ADR-080 shared-bucket member: their STATUS, not the owner's).
@@ -645,7 +704,7 @@ class UMRSThreads:
             self.thread_dict[thread_ident] = {
                 "thread_id": thread_id,
                 "work": array_of_works,
-                "status": ThreadStatus.RUNNING,
+                "status": status,
                 "updated_at": self._now_iso(),
             }
 
@@ -846,6 +905,9 @@ class UMRSThreads:
             self.record_status(user, key, payload)
 
     def close(self):
+        # Stop the dispatcher thread first: nothing is submitted to a pool
+        # that is shutting down.
+        self.model_dispatcher.close()
         try:
             self.pool.shutdown(wait=True)
         except Exception as e:
