@@ -63,10 +63,18 @@ jobs:
       # exceptions were removed with the 2026-12-06 dependency remediation.
       # Remaining separately capped OpenTelemetry family:
       #     GHSA-mf5v-w3w3-f6cg, GHSA-xcq7-p3pf-p88h opentelemetry-api 1.45.2
+      # Accepted 2026-12-13 (maintainer decision), temporary:
+      #     PYSEC-2026-4403, PYSEC-2026-4405, PYSEC-2026-4406 orjson 3.11.9
+      #     Published 2026-12-08/10 with no fixed release: OSV marks every
+      #     version through 3.13.0, the newest on PyPI, as affected, so no
+      #     pin clears them. UMRS imports orjson nowhere; the lock carries it
+      #     only for langgraph-sdk and langsmith. Remove these three and bump
+      #     orjson as soon as a fixed release exists.
       - name: Audit
         run: |
           accepted=(
             GHSA-mf5v-w3w3-f6cg GHSA-xcq7-p3pf-p88h
+            PYSEC-2026-4403 PYSEC-2026-4405 PYSEC-2026-4406
           )
           ignore=()
           for id in "${accepted[@]}"; do ignore+=(--ignore-vuln "$id"); done
