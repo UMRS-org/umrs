@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import http.client
 import io
 import json
@@ -12,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
+from umrs.agent_mcp import skills as agent_skills
 from umrs.agent_mcp.config import MCPConfig, resolve_config
 from umrs.agent_mcp.http import GatewayTransport, gateway_path
 from umrs.agent_mcp.server import UMRSAgentMCPServer
@@ -128,6 +130,20 @@ def _server(
         ),
         transport or FakeTransport(),
     )
+
+
+def _modern_params(**values: Any) -> dict[str, Any]:
+    return {
+        **values,
+        "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+                "name": "umrs-agent-mcp-tests",
+                "version": "1.0",
+            },
+            "io.modelcontextprotocol/clientCapabilities": {},
+        },
+    }
 
 
 def test_inventory_covers_umrs_agent_capabilities_without_companion_only_tools():
@@ -509,9 +525,14 @@ def test_mcp_initialize_tools_and_packaged_skill_resources():
     resources = server.handle_message(
         {"jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {}}
     )["result"]["resources"]
-    assert {item["uri"] for item in resources} == {
+    assert {
         f"umrs://skills/{topic}" for topic in SKILL_TOPICS
+    } <= {
+        item["uri"] for item in resources
     }
+    assert "resultType" not in server.handle_message(
+        {"jsonrpc": "2.0", "id": 4, "method": "resources/list", "params": {}}
+    )["result"]
     read = server.handle_message(
         {
             "jsonrpc": "2.0",
@@ -522,6 +543,198 @@ def test_mcp_initialize_tools_and_packaged_skill_resources():
     )
     assert "workflow_plan" in read["result"]["contents"][0]["text"]
     assert "name: workflows" in read_skill("workflows")
+
+
+def test_server_discovery_advertises_skills_extension():
+    response = _server().handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": _modern_params(),
+        }
+    )["result"]
+
+    assert "2026-07-28" in response["supportedVersions"]
+    assert response["capabilities"]["resources"] == {}
+    assert response["capabilities"]["extensions"] == {
+        "io.modelcontextprotocol/skills": {}
+    }
+    assert response["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "umrs"
+    assert response["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+    assert response["resultType"] == "complete"
+    assert (
+        _server()
+        .handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": {"protocolVersion": "2026-07-28"},
+            }
+        )["result"]["protocolVersion"]
+        == "2024-11-05"
+    )
+
+
+def test_modern_requests_require_metadata_and_return_versioned_results():
+    server = _server()
+    invalid_discovery = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                }
+            },
+        }
+    )
+    assert invalid_discovery["error"]["code"] == -32602
+
+    tools = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": _modern_params(),
+        }
+    )["result"]
+    assert tools["resultType"] == "complete"
+    assert tools["cacheScope"] == "public"
+    assert tools["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+    assert tools["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "umrs"
+
+
+def test_modern_discovery_accepts_optional_client_identity():
+    params = _modern_params()
+    del params["_meta"]["io.modelcontextprotocol/clientInfo"]
+    response = _server().handle_message(
+        {"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": params}
+    )
+    assert response["result"]["resultType"] == "complete"
+
+
+def test_modern_tool_call_returns_protocol_envelope():
+    result = _server().handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": _modern_params(name="workflow_list", arguments={}),
+        }
+    )["result"]
+
+    assert result["resultType"] == "complete"
+    assert result["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+
+
+def _assert_manifest_resource_integrity(resource: dict[str, Any]) -> None:
+    content = agent_skills.read_skill_resource(resource["uri"]).encode("utf-8")
+    assert resource["size"] == len(content)
+    assert resource["digest"] == f"sha256:{hashlib.sha256(content).hexdigest()}"
+
+
+def test_skills_list_has_frontmatter_and_complete_resources():
+    server = _server()
+    entries = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "skills/list",
+            "params": _modern_params(),
+        }
+    )["result"]["skills"]
+
+    assert {entry["frontmatter"]["name"] for entry in entries} == set(SKILL_TOPICS)
+    for entry in entries:
+        assert entry["uri"] == f"skill://{entry['frontmatter']['name']}/SKILL.md"
+        assert entry["resources"]
+
+
+def test_skill_resource_manifests_match_raw_content():
+    entries = agent_skills.list_skills()["skills"]
+    for entry in entries:
+        for resource in entry["resources"]:
+            _assert_manifest_resource_integrity(resource)
+
+
+def test_skills_get_and_resources_read_support_nested_reference():
+    server = _server()
+    uri = "skill://workflows/SKILL.md"
+    fetched = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "skills/get",
+            "params": _modern_params(uri=uri),
+        }
+    )["result"]
+    assert fetched["skill"]["uri"] == uri
+    assert fetched["resultType"] == "complete"
+
+    reference = "skill://workflows/references/workflow-bundle.md"
+    read = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": _modern_params(uri=reference),
+        }
+    )["result"]
+    assert "workflow.json" in read["contents"][0]["text"]
+    assert read["ttlMs"] == agent_skills.SKILL_CACHE_TTL_MS
+    assert read["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+
+
+def test_skills_list_pagination_and_unknown_uri_errors(monkeypatch):
+    monkeypatch.setattr(agent_skills, "SKILL_PAGE_SIZE", 2)
+    server = _server()
+    first = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "skills/list",
+            "params": _modern_params(),
+        }
+    )["result"]
+    second = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "skills/list",
+            "params": _modern_params(cursor=first["nextCursor"]),
+        }
+    )["result"]
+
+    assert len(first["skills"]) == len(second["skills"]) == 2
+    assert "nextCursor" not in second
+    unknown = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "skills/get",
+            "params": _modern_params(uri="skill://unknown/SKILL.md"),
+        }
+    )
+    assert unknown["error"]["code"] == -32602
+    assert server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "skills/list",
+            "params": _modern_params(cursor="not-a-cursor"),
+        }
+    )["error"]["code"] == -32602
+    assert server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "resources/read",
+            "params": _modern_params(uri="skill://workflows/../unknown.md"),
+        }
+    )["error"]["code"] == -32602
 
 
 def test_umrs_profile_supplies_mcp_url_and_token_without_r4(tmp_path, monkeypatch):
@@ -695,6 +908,7 @@ def test_real_stdio_tool_call_reaches_the_authenticated_gateway(tmp_path):
     response = json.loads(completed.stdout)
     result = response["result"]
     assert result["isError"] is False
+    assert "resultType" not in result
     assert result["structuredContent"] == {
         "ok": True,
         "http_status": 200,
