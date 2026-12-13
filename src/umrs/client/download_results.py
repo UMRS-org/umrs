@@ -17,7 +17,7 @@ from umrs.shared.warnings import (
 )
 
 # Terminal statuses for PROCESS_OBJECTS thread entries.
-_TERMINAL_STATUSES = frozenset({"Done", "Idle"})
+_TERMINAL_STATUSES = frozenset({"Done", "Idle", "Error"})  # Error: failed, nothing more will come
 
 
 @dataclass(frozen=True)
