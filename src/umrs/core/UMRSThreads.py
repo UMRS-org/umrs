@@ -57,13 +57,13 @@ def _sanitize_status_data(data):
 
 
 class ThreadStatus:
-    # A model group waiting in the ModelBatchDispatcher: no pool job yet.
-    # Clients treat every status but Done/Idle as unfinished work.
-    QUEUED = "Queued"
     RUNNING = "Running"
     DONE = "Done"
     # Per-work (per-bucket) statuses of a PROCESS_OBJECTS job: one job serves
     # many clients, hence its own status says nothing about one bucket.
+    # Queued (waiting in the ModelBatchDispatcher), Pending (job started),
+    # Running (first forward pass), then Done or Error.
+    QUEUED = "Queued"
     PENDING = "Pending"
     ERROR = "Error"
 
@@ -75,8 +75,8 @@ def _user_status(works) -> tuple:
     statuses = [w["status"] for w in works if "status" in w]
     if not statuses:
         return None, None
-    for status in (ThreadStatus.RUNNING, ThreadStatus.PENDING, ThreadStatus.ERROR,
-                   ThreadStatus.DONE):
+    for status in (ThreadStatus.RUNNING, ThreadStatus.PENDING, ThreadStatus.QUEUED,
+                   ThreadStatus.ERROR, ThreadStatus.DONE):
         if status in statuses:
             break
     else:
@@ -303,7 +303,7 @@ class UMRSThreads:
             _submitted_counts(items),
             key,
             thread_ident=queued_key,
-            status=ThreadStatus.QUEUED,
+            work_status=ThreadStatus.QUEUED,
         )
         items[0][_QUEUED_KEY] = queued_key
 
@@ -690,11 +690,9 @@ class UMRSThreads:
         thread_ident="self",
         *,
         user=None,
-        status=ThreadStatus.RUNNING,
         work_status=None,
     ):
-        """Register the thread's works (one per bucket) as Running (or as
-        *status*: Queued for a group waiting in the dispatcher).
+        """Register the thread's works (one per bucket) as Running.
 
         A work's user is the bucket owner, unless *user* names who runs it
         (KNN by an ADR-080 shared-bucket member: their STATUS, not the owner's).
@@ -731,7 +729,7 @@ class UMRSThreads:
             self.thread_dict[thread_ident] = {
                 "thread_id": thread_id,
                 "work": array_of_works,
-                "status": status,
+                "status": ThreadStatus.RUNNING,
                 "updated_at": self._now_iso(),
             }
 
