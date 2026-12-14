@@ -21,6 +21,10 @@ RUN curl -sSL -o /usr/local/bin/mc https://dl.min.io/client/mc/release/linux-amd
     && chmod +x /usr/local/bin/mc \
     && mc --version || true
 
+# Install the local protocol package required by the UMRS server.
+COPY ./protocol /app/umrs-protocol
+RUN python -m pip install --no-cache-dir --no-deps /app/umrs-protocol
+
 COPY ./src /app/src
 COPY ./doc /app/doc
 COPY ./docker/data /root/data
