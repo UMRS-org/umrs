@@ -34,6 +34,10 @@ opentelemetry-sdk<1.46
 uvicorn[standard]
 requests
 python-multipart>=0.0.30
+# The asyncpg pool (umrs/api/_asyncpg_pool.py) and the a2l store: a server-core
+# dependency in pyproject.toml that this list lacked until 2026-12-14, so the
+# docker/Dockerfile image logged "a2l recorder init failed" at every boot.
+asyncpg
 langchain
 langchain-community
 # aiohttp is transitive (langchain-community, bentoml); listed only for its

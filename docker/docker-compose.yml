@@ -53,7 +53,9 @@ services:
     ports:
       # Map UMRS HTTP API to 8001 on the host to avoid conflicts with
       # other stacks (e.g. RiVault/vLLM) that may also use 8000.
-      - "8001:8000"
+      # Loopback only (2026-12-14, from #221): the API has no authentication
+      # in this development stack.
+      - "127.0.0.1:8001:8000"
       - "5555:5555" # ZeroMQ control plane
     environment:
       - PYTHONUNBUFFERED=1
@@ -61,6 +63,25 @@ services:
       - DB_SUPERUSER_PASSWORD=postgres
       - DB_USER_PASSWORD=ejeannot
       - UMRS_SERVER_HOST=umrs-server
+      # Object storage is the seaweedfs service below (ADR-055). Without
+      # S3_BACKEND the server picks the MinIO adapter, whose `mc` client the
+      # image no longer has; user provisioning goes through the IAM API, the
+      # `-iam -iam.port=8111` service of the seaweedfs command. ./s3cfg names
+      # the same host and carries the admin keys seaweedfs starts with.
+      - S3_BACKEND=seaweedfs
+      - S3_IAM_ENDPOINT_URL=http://seaweedfs:8111
+      # The stack is a compose stack with no container CLI inside the server:
+      # auto-detection answers "unknown" and the janitor then fails every
+      # cycle on "Unknown orchestrator backend: unknown".
+      - RIVAULT_ORCHESTRATOR=compose
+      # ...and so nothing here can list or remove backend jobs: the orphan
+      # sweep would only warn "Orphan cleanup failed" once a minute.
+      - JANITOR_ENABLE_ORPHAN=false
+      # The HTTP API binds 127.0.0.1:8082 by default (the gateway's sidecar
+      # address). Bind what `ports:` publishes as host 8001, so that
+      # http://localhost:8001/docs answers.
+      - UMRS_HTTP_HOST=0.0.0.0
+      - UMRS_HTTP_PORT=8000
       - SENTENCE_TRANSFORMERS_HOME=/shared/models/sentence_transformers
       - HF_HOME=/shared/models/hf
     volumes:
@@ -68,7 +89,17 @@ services:
       - $GLOBUS_DIR:/GLOBUS
       - model_cache:/shared/models
     restart: unless-stopped
-    command: ["python", "src/server_umrs.py", "-c", "/root/conf_umrs.json"]
+    # --allow-modality-errors: the bundled user files configure a Resnet-50
+    # modality whose checkpoint (nvidia_resnet50_200821.pth.tar) is not in the
+    # repository. Since 2026-12-13 a modality that cannot be configured stops
+    # the server; here it starts without that modality and names it in the log.
+    # Put the file in the model_cache volume (/shared/models) to enable it.
+    command:
+      - python
+      - src/server_umrs.py
+      - -c
+      - /root/conf_umrs.json
+      - --allow-modality-errors
 
   # SeaweedFS object store (ADR-055; MinIO adapter support stays in code,
   # no deployment runs it anymore).
@@ -77,7 +108,9 @@ services:
     container_name: seaweedfs
     ports:
       - "9000:9000"
-      - "8111:8111"
+      # IAM API, loopback only (from #221): it administers users with the
+      # well-known development keys below.
+      - "127.0.0.1:8111:8111"
       - "9327:9327"
     environment:
       - AWS_ACCESS_KEY_ID=s3admin
@@ -85,7 +118,7 @@ services:
     command: >
       server -dir=/data -ip=127.0.0.1 -ip.bind=0.0.0.0
       -volume.max=0 -volume.index=leveldb
-      -s3 -s3.port=9000 -metricsPort=9327
+      -s3 -s3.port=9000 -iam -iam.port=8111 -metricsPort=9327
     volumes:
       - s3_data:/data
     restart: unless-stopped

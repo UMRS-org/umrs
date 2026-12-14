@@ -21,6 +21,17 @@ RUN curl -sSL -o /usr/local/bin/mc https://dl.min.io/client/mc/release/linux-amd
     && chmod +x /usr/local/bin/mc \
     && mc --version || true
 
+# umrs-protocol is this repository's protocol/ package: the server imports it
+# (src/pyproject.toml depends on it since 2026-11-15) and it is not published,
+# so requirements.txt cannot name it. Install it from the build context, as
+# Dockerfile.server does; it is stdlib-only, hence --no-deps. Until 2026-12-14
+# this image left it out and umrs-server died at startup with
+# "ModuleNotFoundError: No module named 'umrs_protocol'" (issue #219). The
+# import fails the build before such an image can be tagged.
+COPY ./protocol /app/protocol
+RUN pip install --no-cache-dir --no-deps /app/protocol \
+    && python -c "import umrs_protocol.endpoint_policy"
+
 COPY ./src /app/src
 COPY ./doc /app/doc
 COPY ./docker/data /root/data
