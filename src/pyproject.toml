@@ -29,7 +29,11 @@ dependencies = [
 # Includes boto3 for S3/MinIO connectivity checks and bucket access, plus
 # psycopg2-binary for the `list-recovery-status` Postgres inspection helper
 # (see umrs/src/client_umrs.py:_list_recovery_postgres_status).
-# No pyzmq/pillow. Install with: pip install umrs[client]
+# pyzmq and requests (2026-12-14): a profile whose ZMQ auth is "session"
+# (what `r4 login` / `umrs login` write for such a deployment) needs a CURVE
+# session, set up in umrs.client.session_bootstrap with both; without them
+# every command on that profile refused to connect.
+# No pillow. Install with: pip install umrs[client]
 client = [
     "httpx",
     "pyyaml",
@@ -37,6 +41,8 @@ client = [
     "textual>=0.47",
     "boto3",
     "psycopg2-binary",
+    "pyzmq",
+    "requests",
 ]
 # OTel tracing (WP-12 round 2): no-op unless OTEL_EXPORTER_OTLP_ENDPOINT
 # is set; instrumented FastAPI + OTLP/HTTP JSON exporter.
@@ -48,8 +54,8 @@ otel = [
     "opentelemetry-exporter-otlp-proto-http>=1.27.0,<1.46",
     "opentelemetry-instrumentation-fastapi>=0.48b0,<0.67b0",
 ]
-# Full client: adds direct ZMQ transport (pyzmq) and S3 bucket upload/download
-# (boto3/pillow), plus the CURVE session bootstrap transport (requests).
+# Full client: adds S3 bucket upload/download (boto3/pillow). pyzmq and
+# requests are listed here too, as before; they also come with umrs[client].
 # Install with: pip install umrs[client-full]
 client-full = [
     "umrs[client]",

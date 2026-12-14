@@ -7704,6 +7704,8 @@ client = [
     { name = "httpx", marker = "python_full_version >= '3.11.5'" },
     { name = "psycopg2-binary", marker = "python_full_version >= '3.11.5'" },
     { name = "pyyaml", marker = "python_full_version >= '3.11.5'" },
+    { name = "pyzmq", marker = "python_full_version >= '3.11.5'" },
+    { name = "requests", marker = "python_full_version >= '3.11.5'" },
     { name = "rich", marker = "python_full_version >= '3.11.5'" },
     { name = "textual", marker = "python_full_version >= '3.11.5'" },
 ]
@@ -7870,7 +7872,9 @@ requires-dist = [
     { name = "python-multipart", marker = "extra == 'server-core'" },
     { name = "python-pptx", marker = "extra == 'server-core'", specifier = ">=1.0" },
     { name = "pyyaml", marker = "extra == 'client'" },
+    { name = "pyzmq", marker = "extra == 'client'" },
     { name = "pyzmq", marker = "extra == 'client-full'" },
+    { name = "requests", marker = "extra == 'client'" },
     { name = "requests", marker = "extra == 'client-full'" },
     { name = "rich", marker = "extra == 'client'", specifier = ">=13.0" },
     { name = "scikit-learn", marker = "extra == 'server-core'" },

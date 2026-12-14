@@ -3344,7 +3344,7 @@ _CLIENT_EPILOG = (
     "  umrs-mcp      Native MCP tools and Agent Skills for any AI agent (no R4 required).\n"
     "  umrs-server   Offline operator administration (user management, server runtime).\n\n"
     "Install variants:\n"
-    "  pip install 'umrs[client]'        Lightweight HTTP + S3 config client (no pyzmq/pillow).\n"
+    "  pip install 'umrs[client]'        Lightweight client: HTTP, S3 config, ZMQ session (no pillow).\n"
     "  pip install 'umrs[client-full]'   Full client with direct ZMQ + S3 transport.\n"
     "  pip install 'umrs[server]'        Server runtime and ML stack.\n"
 )
