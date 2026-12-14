@@ -78,6 +78,12 @@ def test_the_server_selects_the_seaweedfs_backend_and_its_iam_service(services):
     assert env["S3_IAM_ENDPOINT_URL"] == f"http://seaweedfs:{_weed_flag(services, 'iam.port')}"
 
 
+def test_the_iam_api_is_published_on_loopback_only(services):
+    port = _weed_flag(services, "iam.port")
+    assert f"127.0.0.1:{port}:{port}" in services["seaweedfs"]["ports"]
+    assert f"{port}:{port}" not in services["seaweedfs"]["ports"]
+
+
 def test_the_configured_orchestrator_backend_is_one_the_factory_knows(services):
     backend = _env(services["umrs-server"])["RIVAULT_ORCHESTRATOR"]
     factory = (UMRS_ROOT / "src" / "umrs" / "orchestrator" / "factory.py").read_text(
@@ -95,7 +101,7 @@ def test_the_http_api_binds_the_container_port_compose_publishes(services):
     server = services["umrs-server"]
     env = _env(server)
     assert env["UMRS_HTTP_HOST"] == "0.0.0.0"
-    assert f"8001:{env['UMRS_HTTP_PORT']}" in server["ports"]
+    assert f"127.0.0.1:8001:{env['UMRS_HTTP_PORT']}" in server["ports"]
     readme = (DOCKER / "README.md").read_text(encoding="utf-8")
     assert "curl http://localhost:8001/docs" in readme
 

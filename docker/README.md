@@ -70,10 +70,10 @@ the canonical in-container CLI invocation is still `python src/client_umrs.py`.
 
 | Host port | Service |
 |---|---|
-| `8001` | UMRS HTTP API (`/docs`) |
+| `8001` | UMRS HTTP API (`/docs`), loopback only |
 | `5555` | ZMQ control plane |
 | `9000` | SeaweedFS S3 API |
-| `8111` | SeaweedFS IAM API (user provisioning) |
+| `8111` | SeaweedFS IAM API (user provisioning), loopback only |
 | `9327` | SeaweedFS metrics |
 | `5432` | PostgreSQL |
 

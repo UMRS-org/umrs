@@ -53,7 +53,9 @@ services:
     ports:
       # Map UMRS HTTP API to 8001 on the host to avoid conflicts with
       # other stacks (e.g. RiVault/vLLM) that may also use 8000.
-      - "8001:8000"
+      # Loopback only (2026-12-14, from #221): the API has no authentication
+      # in this development stack.
+      - "127.0.0.1:8001:8000"
       - "5555:5555" # ZeroMQ control plane
     environment:
       - PYTHONUNBUFFERED=1
@@ -106,7 +108,9 @@ services:
     container_name: seaweedfs
     ports:
       - "9000:9000"
-      - "8111:8111"
+      # IAM API, loopback only (from #221): it administers users with the
+      # well-known development keys below.
+      - "127.0.0.1:8111:8111"
       - "9327:9327"
     environment:
       - AWS_ACCESS_KEY_ID=s3admin
