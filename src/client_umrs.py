@@ -5877,7 +5877,7 @@ def _action_status(ctx):
 # Lifecycle order for the task counters (others follow, by name).
 _TASK_STATUS_ORDER = (
     "Submitted", "Launched", "Initializing", "Running", "Completed",
-    "Error", "Failed", "Aborted", "Overridden",
+    "Error", "Aborted", "Overridden",
 )
 
 
