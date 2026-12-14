@@ -53,7 +53,7 @@ services:
     ports:
       # Map UMRS HTTP API to 8001 on the host to avoid conflicts with
       # other stacks (e.g. RiVault/vLLM) that may also use 8000.
-      - "8001:8000"
+      - "127.0.0.1:8001:8000"
       - "5555:5555" # ZeroMQ control plane
     environment:
       - PYTHONUNBUFFERED=1
@@ -63,6 +63,8 @@ services:
       - UMRS_SERVER_HOST=umrs-server
       - SENTENCE_TRANSFORMERS_HOME=/shared/models/sentence_transformers
       - HF_HOME=/shared/models/hf
+      - UMRS_HTTP_HOST=0.0.0.0
+      - UMRS_HTTP_PORT=8000
     volumes:
       - ./s3cfg:/root/.s3cfg:ro
       - $GLOBUS_DIR:/GLOBUS
