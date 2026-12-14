@@ -1329,6 +1329,20 @@ def store_one_embedding_in_db(
         data_base.put_conn(conn)
 
 
+def set_file_checksum(data_base, table_name, s3_object, checksum):
+    """Give the chunks just written ("pending:<checksum>") the file's checksum."""
+    update = "UPDATE {} SET checksum = %s WHERE s3_object = %s AND checksum = %s"
+    table = sql.Identifier(table_name)
+    conn = data_base.get_conn()
+    try:
+        with conn.cursor() as cur:
+            params = (checksum, s3_object, f"pending:{checksum}")
+            cur.execute(sql.SQL(update).format(table), params)
+        conn.commit()
+    finally:
+        data_base.put_conn(conn)
+
+
 def store_embeddings_in_db(
     data_base,
     embeddings,
@@ -1406,8 +1420,11 @@ def store_embeddings_in_db(
                     md5=chunk["md5"],
                     metadata=metadata,
                     model_name=model_name,
-                    checksum=checksum,
+                    checksum=f"pending:{checksum}",
                 )
+            # every chunk is in: until now an interruption reads as a mismatch
+            s3_object = f"{bucket_name}/{s3_key}"
+            set_file_checksum(data_base, table_name, s3_object, checksum)
 
     else:
         raise ValueError(

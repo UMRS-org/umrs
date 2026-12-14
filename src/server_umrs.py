@@ -623,17 +623,9 @@ def handle_maintenance_flags(
                 continue
 
             if cmd == TaskCmd.PROCESS_OBJECTS:
-                s3_objects = json.loads(payload)
-                thread_ident = task_manager.active_threads.launch_s3_threads(
-                    s3_objects,
-                    buckets_cfg,
-                    device,
-                    embedding_backend,
-                    cmd,
-                    update_status_callback=update_status_func,
-                )
-                task_manager.associate_thread_with_task(thread_ident, task_id)
-            elif cmd in (TaskCmd.RECOMPUTE, TaskCmd.UPDATE, TaskCmd.CHECK):
+                # its payload is only a count of objects: UPDATE indexes what is missing
+                cmd = TaskCmd.UPDATE
+            if cmd in (TaskCmd.RECOMPUTE, TaskCmd.UPDATE, TaskCmd.CHECK):
                 user_config_map = server_cfg.user_config_map
                 thread_ident = _handle_maintenance_command(
                     task_manager.active_threads,
