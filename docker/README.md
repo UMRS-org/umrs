@@ -57,7 +57,7 @@ docker exec -it umrs-server python src/client_umrs.py ping
 
 # List buckets from the bundled config
 docker exec -it umrs-server \
-   python src/client_umrs.py --conf /root/conf_umrs.json list_buckets user1
+   python src/client_umrs.py --conf /root/user_files/user1.json bucket list user1
 
 # HTTP API docs from the host
 curl http://localhost:8001/docs
@@ -72,8 +72,10 @@ the canonical in-container CLI invocation is still `python src/client_umrs.py`.
 |---|---|
 | `8001` | UMRS HTTP API (`/docs`) |
 | `5555` | ZMQ control plane |
-| `9000` | MinIO S3 API |
-| `9001` | MinIO console |
+| `9000` | SeaweedFS S3 API |
+| `8111` | SeaweedFS IAM API (user provisioning) |
+| `9327` | SeaweedFS metrics |
+| `5432` | PostgreSQL |
 
 ## Files In This Directory
 
@@ -85,7 +87,7 @@ the canonical in-container CLI invocation is still `python src/client_umrs.py`.
 | `conf_umrs.json` | bundled server config used by the container |
 | `user_files/` | bundled user configs |
 | `init_pgvector.sql` | pgvector initialization |
-| `s3cfg`, `s3cfg_user1`, `s3cfg_user2` | MinIO/S3 credentials |
+| `s3cfg`, `s3cfg_user1`, `s3cfg_user2` | S3 settings for the `seaweedfs` service (local development values) |
 | `env.default` | example environment values |
 | `data/` | sample data baked into the image |
 
@@ -94,6 +96,15 @@ the canonical in-container CLI invocation is still `python src/client_umrs.py`.
 - This stack is for local development; it is not the same runtime path as the
    site-specific Slurm+Podman deployments under `deploy/`.
 - The Docker image starts the server with `python src/server_umrs.py -c /root/conf_umrs.json`.
+- The compose file adds `--allow-modality-errors` (2026-12-14): the bundled
+   user files configure a Resnet-50 image modality whose checkpoint,
+   `nvidia_resnet50_200821.pth.tar`, is not in the repository. The server
+   starts without that modality and logs `Failed to configure modality 'image'
+   in experience 'Images and Texts'`; the other four modalities work. To
+   enable it, put the file in the `model_cache` volume (`/shared/models`).
+- Object storage is SeaweedFS (`S3_BACKEND=seaweedfs`); `s3cfg` holds the
+   local development admin keys the `seaweedfs` service is started with.
+   These are for this throwaway stack only.
 - For site deployments, use the generic guidance under `deploy/_common` and
    `deploy/templates` with external site configuration, or the admin guide,
    instead of copying Docker commands.
