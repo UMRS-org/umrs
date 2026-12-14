@@ -16,6 +16,12 @@ logger = logging.getLogger(__name__)
 # A task with one of these statuses is finished: no longer "uncompleted".
 _FINISHED_STATUSES = (TaskStatus.COMPLETED, TaskStatus.OVERRIDDEN)
 
+# A restart sets a task with one of these statuses to Aborted.
+_ABORTED_AT_RESTART = (
+    TaskStatus.SUBMITTED, TaskStatus.LAUNCHED, TaskStatus.INITIALIZING, TaskStatus.RUNNING,
+    TaskStatus.UNKNOWN,
+)
+
 # Columns of a task row, in the order every query below reads them.
 _TASK_COLUMNS = "id, client_id, cmd, payload, status, submitted_at, updated_at"
 
@@ -309,7 +315,8 @@ class UMRSTask:
         }
 
     def mark_running_tasks_aborted(self):
-        """Set non-terminal tasks to Aborted on server restart/recovery."""
+        """Set the tasks not finished to Aborted on server restart/recovery
+        (Error and Aborted tasks keep their status and date)."""
         conn = self._get_conn()
         try:
             with conn:
@@ -317,16 +324,9 @@ class UMRSTask:
                     cur.execute(
                         """
                         UPDATE tasks SET status = %s, updated_at = now()
-                        WHERE status IS NULL OR status NOT IN (%s, %s, %s, %s)
+                        WHERE status IS NULL OR status IN %s
                         """,
-                        (
-                            TaskStatus.ABORTED,
-                            TaskStatus.COMPLETED,
-                            TaskStatus.OVERRIDDEN,
-                            TaskStatus.NO_SUCH_BUCKET,
-                            # Already Aborted: kept as is, with the date it stopped.
-                            TaskStatus.ABORTED,
-                        ),
+                        (TaskStatus.ABORTED, _ABORTED_AT_RESTART),
                     )
         finally:
             self._put_conn(conn)
