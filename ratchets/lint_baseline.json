@@ -1770,14 +1770,6 @@
       "fingerprint": "762a0332b304f1ddf9510a2119e517540c1766f56a63c16a2f1df3615b5bf5a4"
     },
     {
-      "file": "src/umrs/artifact_registry/auto_register.py",
-      "line": 122,
-      "col": 20,
-      "code": "BLE001",
-      "message": "Do not catch blind exception: `Exception`",
-      "fingerprint": "762a0332b304f1ddf9510a2119e517540c1766f56a63c16a2f1df3615b5bf5a4"
-    },
-    {
       "file": "src/umrs/asset_index/fanout.py",
       "line": 86,
       "col": 12,
@@ -6394,14 +6386,6 @@
       "fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf"
     },
     {
-      "file": "src/umrs/shared/scheduler.py",
-      "line": 408,
-      "col": 28,
-      "code": "BLE001",
-      "message": "Do not catch blind exception: `Exception`",
-      "fingerprint": "762a0332b304f1ddf9510a2119e517540c1766f56a63c16a2f1df3615b5bf5a4"
-    },
-    {
       "file": "src/umrs/shared/storage/minio.py",
       "line": 656,
       "col": 16,
@@ -6520,70 +6504,6 @@
       "code": "RUF059",
       "message": "Unpacked variable `updated_at` is never used",
       "fingerprint": "f22cdab51977cacbcd0c6b3ab25daa7397fc0ff2e57e2d827389004c7c9dc426"
-    },
-    {
-      "file": "src/umrs/slurm/k8s_bootstrap.py",
-      "line": 196,
-      "col": 26,
-      "code": "PLW1510",
-      "message": "`subprocess.run` without explicit `check` argument",
-      "fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d"
-    },
-    {
-      "file": "src/umrs/slurm/k8s_bootstrap.py",
-      "line": 209,
-      "col": 60,
-      "code": "DTZ005",
-      "message": "`datetime.datetime.now()` called without a `tz` argument",
-      "fingerprint": "3166854f51e189f065c36517c61d07285b6da1f734612dcf208b09eb48f02318"
-    },
-    {
-      "file": "src/umrs/slurm/k8s_bootstrap.py",
-      "line": 217,
-      "col": 44,
-      "code": "DTZ005",
-      "message": "`datetime.datetime.now()` called without a `tz` argument",
-      "fingerprint": "f052302487f4532c4e3186b8e573be2ebbcf7fc63edb2381a961ee376ebdaa6b"
-    },
-    {
-      "file": "src/umrs/slurm/k8s_bootstrap.py",
-      "line": 220,
-      "col": 44,
-      "code": "DTZ005",
-      "message": "`datetime.datetime.now()` called without a `tz` argument",
-      "fingerprint": "f052302487f4532c4e3186b8e573be2ebbcf7fc63edb2381a961ee376ebdaa6b"
-    },
-    {
-      "file": "src/umrs/slurm/k8s_bootstrap.py",
-      "line": 224,
-      "col": 36,
-      "code": "PLW1510",
-      "message": "`subprocess.run` without explicit `check` argument",
-      "fingerprint": "adfe12c23911a6de2e5cfcf43290027a6982acfc30c1f8a6595fc22ad5e8602b"
-    },
-    {
-      "file": "src/umrs/slurm/k8s_bootstrap.py",
-      "line": 231,
-      "col": 44,
-      "code": "DTZ005",
-      "message": "`datetime.datetime.now()` called without a `tz` argument",
-      "fingerprint": "f052302487f4532c4e3186b8e573be2ebbcf7fc63edb2381a961ee376ebdaa6b"
-    },
-    {
-      "file": "src/umrs/slurm/k8s_bootstrap.py",
-      "line": 234,
-      "col": 44,
-      "code": "DTZ005",
-      "message": "`datetime.datetime.now()` called without a `tz` argument",
-      "fingerprint": "f052302487f4532c4e3186b8e573be2ebbcf7fc63edb2381a961ee376ebdaa6b"
-    },
-    {
-      "file": "src/umrs/slurm/k8s_bootstrap.py",
-      "line": 263,
-      "col": 36,
-      "code": "DTZ005",
-      "message": "`datetime.datetime.now()` called without a `tz` argument",
-      "fingerprint": "f052302487f4532c4e3186b8e573be2ebbcf7fc63edb2381a961ee376ebdaa6b"
     },
     {
       "file": "src/umrs/tenants/__init__.py",
@@ -10576,38 +10496,6 @@
       "code": "ARG002",
       "message": "Unused method argument: `spec`",
       "fingerprint": "4df489687053474bad63f0155f62b31c501c352e37e41099db9d7e2d782fc64a"
-    },
-    {
-      "file": "tests/test_scheduler.py",
-      "line": 218,
-      "col": 39,
-      "code": "ARG005",
-      "message": "Unused lambda argument: `spec`",
-      "fingerprint": "3686080bae5c4de86fa554043ad7cad1859fe7b9e6303c528d97d8ea87439859"
-    },
-    {
-      "file": "tests/test_scheduler.py",
-      "line": 248,
-      "col": 31,
-      "code": "ARG005",
-      "message": "Unused lambda argument: `spec`",
-      "fingerprint": "0d469b5a6cdb6d15861a107b986bf9b8210578f483c015357cd05591ca2289db"
-    },
-    {
-      "file": "tests/test_scheduler.py",
-      "line": 250,
-      "col": 31,
-      "code": "ARG005",
-      "message": "Unused lambda argument: `spec`",
-      "fingerprint": "0d469b5a6cdb6d15861a107b986bf9b8210578f483c015357cd05591ca2289db"
-    },
-    {
-      "file": "tests/test_scheduler.py",
-      "line": 261,
-      "col": 31,
-      "code": "ARG005",
-      "message": "Unused lambda argument: `spec`",
-      "fingerprint": "0d469b5a6cdb6d15861a107b986bf9b8210578f483c015357cd05591ca2289db"
     },
     {
       "file": "tests/test_scope_grammar.py",

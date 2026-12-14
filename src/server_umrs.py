@@ -201,7 +201,48 @@ def _apply_inference_batch_size(cli_value: int) -> int:
     return batch_size
 
 
-def perform_initial_config(configure_file, status_store, skip_create_users=False):
+def _configure_users_or_exit(users, server_cfg, control_mq, allow_modality_errors):
+    """Configure every user; stop at the first one with a broken modality.
+
+    ``configure_user`` records modality errors and carries on, which hot
+    reload needs. At startup this would leave a server that looks ready but
+    lacks modalities, so exit unless ``--allow-modality-errors`` is set.
+    """
+    for user in users:
+        errors = []
+        configure_user(user, server_cfg, modality_errors=errors)
+        if not errors or allow_modality_errors:
+            continue
+        details = "\n".join(
+            f"  - experience '{e['xp_name']}', modality '{e['modality']}': {e['error']}"
+            for e in errors
+        )
+        control_mq.close()
+        sys.exit(
+            f"\nERROR: server not started, {len(errors)} modality error(s) "
+            f"for user '{user['username']}':\n{details}\n"
+            "Fix the error(s) above, or use --allow-modality-errors to start "
+            "without these modalities."
+        )
+
+
+def _print_task_table(task_manager) -> None:
+    """Log the task table, only with ``--pretty-print``.
+
+    The table costs two SQL queries and is asked for on the ZMQ control loop
+    at every command: with a slow PostgreSQL this blocked the loop for
+    seconds.
+    """
+    if ENABLE_PRETTY_PRINT:
+        task_manager.tasks_status.pretty_print_tasks(limit=20)
+
+
+def perform_initial_config(
+    configure_file,
+    status_store,
+    skip_create_users=False,
+    allow_modality_errors=False,
+):
     if not os.path.exists(configure_file):
         sys.exit(f"Configuration file '{configure_file}' not found.")
 
@@ -252,8 +293,7 @@ def perform_initial_config(configure_file, status_store, skip_create_users=False
             create_s3_sql_users(user, admin_s3_configuration_file)
 
     server_cfg = ServerCfg()
-    for user in users:
-        configure_user(user, server_cfg)
+    _configure_users_or_exit(users, server_cfg, control_mq, allow_modality_errors)
 
     import torch
 
@@ -426,7 +466,7 @@ def server_event_loop(
                 "####### Waiting for new objects in the S3 bucket (Press CTRL+C to exit)... #######",
                 flush=True,
             )
-            task_manager.tasks_status.pretty_print_tasks(limit=20)
+            _print_task_table(task_manager)
 
             # Honor SIGHUP-triggered hot reload from the offline admin CLI.
             if consume_reload_request():
@@ -768,6 +808,12 @@ def main():
         help="Disable S3 bucket/user provisioning checks to speed up server startup",
     )
     _add_batch_size_argument(parser)
+    parser.add_argument(
+        "--allow-modality-errors",
+        action="store_true",
+        help="Start even if some modalities cannot be configured (they are skipped). "
+        "By default the server stops at the first user with such an error",
+    )
     args = parser.parse_args()
     configure_file = args.conf
 
@@ -808,7 +854,10 @@ def main():
 
     print("Performing initial configuration...")
     control_mq, server_cfg, device, embedding_backend = perform_initial_config(
-        configure_file, status_store, skip_create_users=args.skip_create_users
+        configure_file,
+        status_store,
+        skip_create_users=args.skip_create_users,
+        allow_modality_errors=args.allow_modality_errors,
     )
 
     print("Initial configuration done.")

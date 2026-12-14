@@ -43,8 +43,8 @@ def build_registry() -> CommandRegistry:
     r = CommandRegistry()
 
     # --- Ingestion --------------------------------------------------------
-    # PROCESS_OBJECTS_BATCH is synthesised by the ZMQ drain loop from
-    # already-authorised PROCESS_OBJECTS requests — skip _authorize.
+    # PROCESS_OBJECTS_BATCH is synthesised by the ZMQ loop from an
+    # already-authorised PROCESS_OBJECTS request — skip _authorize.
     r.register_internal(TaskCmd.PROCESS_OBJECTS_BATCH, ProcessObjectsBatchHandler())
 
     # --- Maintenance (admin-only: RECOMPUTE, UPDATE, CHECK, RELOAD) -------

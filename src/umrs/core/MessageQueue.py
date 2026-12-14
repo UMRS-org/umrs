@@ -1157,10 +1157,6 @@ class MessageQueue:
         if self.role != "server":
             raise PermissionError("Only server can call 'server_control_queue_loop'.")
 
-        # Lookahead deque: non-PROCESS_OBJECTS messages captured during batch drain
-        if not hasattr(self, "_lookahead"):
-            self._lookahead = collections.deque()
-
         while True:
             zmq_sender_id, msg, session_id = self._next_control_message()
             self._dispatch_session_id = session_id
@@ -1182,23 +1178,19 @@ class MessageQueue:
                 # Command handled inline, loop continues
                 continue
 
-            # Got a PROCESS_OBJECTS — always wrap in BATCH (N=1 is handled uniformly)
+            # One PROCESS_OBJECTS request = one batch of one client. Requests
+            # are merged later, per model, by the ModelBatchDispatcher (the
+            # dynamic batching), not here.
             if result[0] == TaskCmd.PROCESS_OBJECTS:
-                return self._assemble_process_batch(result)
+                return self._process_batch_of_one(result)
 
             return result
 
     def _next_control_message(self):
-        """Lookahead deque first, then blocking ZMQ receive (ejeannot batch lane).
-
-        Returns ``(sender, message, session_id)``; ``session_id`` is the
-        connection's ZAP user-id (``None`` outside session mode).
+        """Blocking ZMQ receive → ``(sender, message, session_id)``;
+        ``session_id`` is the connection's ZAP user-id (``None`` outside
+        session mode).
         """
-        if self._lookahead:
-            zmq_sender_id, msg, session_id, auth = self._lookahead.popleft()
-            # Its own auth frame, never the one of the message that drained it.
-            self._last_control_auth = auth
-            return zmq_sender_id, msg, session_id
         zmq_sender_id, msg = self.recv_string()
         return zmq_sender_id, msg, self._last_control_session
 
@@ -1331,94 +1323,11 @@ class MessageQueue:
                 self.send_string("SERVER_ERROR", zmq_sender_id)
         return _CONTINUE
 
-    def _assemble_process_batch(self, result):
-        """PROCESS_OBJECTS result + inline drain → a BATCH tuple for the caller."""
-        batch = [result[1]]
-        batch.extend(self._drain_process_objects())
-        logger.info(
-            "[PROCESS] Batch assembled: %d client request(s) — %s",
-            len(batch),
-            [(cid, nb) for cid, nb in batch],
-        )
-        return TaskCmd.PROCESS_OBJECTS_BATCH, batch
-
-    def _drain_process_objects(self):
-        """Non-blocking drain of the ZMQ control socket.
-
-        Collects additional PROCESS_OBJECTS payloads that are already queued.
-        Non-PROCESS_OBJECTS messages are pushed to the lookahead deque for the
-        next iteration of server_control_queue_loop.
-
-        Returns a list of additional PROCESS_OBJECTS payloads (may be empty).
-        """
-        extra = []
-        while True:
-            try:
-                raw = self.socket.recv_multipart(flags=zmq.NOBLOCK, copy=False)
-            except zmq.Again:
-                break
-
-            drained = self._read_drained_message(raw)
-            if drained is None:
-                continue
-            zmq_sender_id, msg, session_id, auth = drained
-
-            splited_msg = msg.split(":")
-            cmd = splited_msg[0]
-
-            if cmd != TaskCmd.PROCESS_OBJECTS:
-                self._lookahead.append((zmq_sender_id, msg, session_id, auth))
-                continue
-
-            splited_msg = self._bind_session_identity(
-                cmd, splited_msg, zmq_sender_id, session_id
-            )
-            if splited_msg is None:
-                continue
-            self._ack_process_object_drain(splited_msg, cmd, zmq_sender_id, extra)
-
-        return extra
-
-    def _read_drained_message(self, raw):
-        """Drained ROUTER frames → ``(sender, message, session_id, auth)``;
-        None for unexpected frame counts. The message keeps its own session
-        and auth frame for when the lookahead deque hands it on."""
-        session_id = _frame_session_id(raw[-1]) if raw else None
-        frames = [_frame_bytes(frame) for frame in raw]
-        parsed = self._parse_drain_frames(frames)
-        if parsed is None:
-            return None
-        has_auth = len(frames) == 3 and frames[1] != b""
-        auth = self._decode_control_auth_frame(frames[2]) if has_auth else {}
-        return (*parsed, session_id, auth)
-
-    @staticmethod
-    def _parse_drain_frames(frames):
-        """ROUTER frame → (sender_id, msg); None for unexpected frame counts."""
-        if len(frames) == 3 and frames[1] == b"":
-            zmq_sender_id, msg_bytes = frames[0], frames[2]
-        elif len(frames) == 3:
-            zmq_sender_id, msg_bytes = frames[0], frames[1]
-        elif len(frames) == 2:
-            zmq_sender_id, msg_bytes = frames[0], frames[1]
-        else:
-            logger.warning(
-                "_drain_process_objects: unexpected frame count %d", len(frames)
-            )
-            return None
-        return zmq_sender_id, msg_bytes.decode()
-
-    def _ack_process_object_drain(self, splited_msg, cmd, zmq_sender_id, extra) -> None:
-        """Parse and ACK one drained PROCESS_OBJECTS inline (errors → SERVER_ERROR)."""
-        try:
-            result = self._parse_count_cmd(splited_msg, zmq_sender_id)
-        except Exception as e:
-            logger.error("_drain_process_objects: parse error for %s: %s", cmd, e)
-            with contextlib.suppress(RuntimeError):
-                self.send_string("SERVER_ERROR", zmq_sender_id)
-            return
-        if result is not None:
-            extra.append(result[1])
+    def _process_batch_of_one(self, result):
+        """PROCESS_OBJECTS result → a one-client BATCH tuple for the caller."""
+        cid, nb = result[1]
+        logger.info("[PROCESS] Batch of one client request: %s (%d objects)", cid, nb)
+        return TaskCmd.PROCESS_OBJECTS_BATCH, [result[1]]
 
     def wait_for_s3_events(self, nb_objects, debug=False, timeout_s=60):
         """Collect *nb_objects* S3 event messages from this data queue.

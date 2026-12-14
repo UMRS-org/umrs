@@ -194,7 +194,7 @@ long <- pivot_longer(bench, c(serial_s, batch_s),
                      names_to = "part", values_to = "s")
 long$part <- factor(long$part,
                     levels = c("serial_s", "batch_s"),
-                    labels = c("Sequential baseline (N × t₁, extrapolated)",
+                    labels = c("Sequential baseline (N × t[1], extrapolated)",
                                "Batch (measured)"))
 
 # ── Plot ──────────────────────────────────────────────────────────────────────
@@ -215,7 +215,7 @@ ggplot(long, aes(x = n_label, y = s, fill = part)) +
   
   
   scale_fill_manual(values = c(
-    "Sequential baseline (N \u00d7 t\u2081, extrapolated)" = "#d96828",
+    "Sequential baseline (N \u00d7 t[1], extrapolated)" = "#d96828",
     "Batch (measured)"                                      = "#10c890"
   )) +
   scale_colour_manual(
@@ -232,7 +232,6 @@ ggplot(long, aes(x = n_label, y = s, fill = part)) +
     fill = NULL
   ) +
   scale_y_log10()+
-  theme_minimal(base_size = 13) +
   theme(
     plot.title         = element_text(face = "bold", size = 14),
     plot.subtitle      = element_text(colour = "grey50", size = 10,

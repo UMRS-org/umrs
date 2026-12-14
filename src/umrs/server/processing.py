@@ -263,24 +263,39 @@ def stamp_skipped_indexed(groups, skipped_per_bucket) -> None:
             item["_skipped_indexed"] = skipped_per_bucket.get(item["path_to_bucket"], 0)
 
 
+def _sum_per_bucket(pairs) -> dict[str, int]:
+    """``(bucket, n)`` pairs → totals per bucket. A group merged by the
+    ModelBatchDispatcher may hold several items for one bucket (one per
+    PROCESS_OBJECTS request): their counts add up, the last one must not
+    replace the others."""
+    totals: dict[str, int] = {}
+    for bucket, count in pairs:
+        totals[bucket] = totals.get(bucket, 0) + count
+    return totals
+
+
 def _submitted_counts(items) -> dict[str, int]:
     """STATUS ``nb_objects`` per bucket: what was submitted, skipped included."""
-    return {
-        item["path_to_bucket"]: len(item["s3_keys"]) + item.get("_skipped_indexed", 0)
+    return _sum_per_bucket(
+        (item["path_to_bucket"], len(item["s3_keys"]) + item.get("_skipped_indexed", 0))
         for item in items
-    }
+    )
 
 
 def _skipped_counts(items) -> dict[str, int]:
-    return {
-        item["path_to_bucket"]: item["_skipped_indexed"]
+    return _sum_per_bucket(
+        (item["path_to_bucket"], item["_skipped_indexed"])
         for item in items if item.get("_skipped_indexed")
-    }
+    )
 
 
 def _compute_group_batch(embedding_backend, items, reentrant_locks):
     """Acquire every bucket lock, run one batch compute, always release."""
-    for lock in reentrant_locks:
+    # Take the locks sorted by bucket name, not in item order: two jobs that
+    # share buckets then always lock them in the same order and cannot
+    # deadlock (each holding one bucket and waiting for the other's). The
+    # sort key is the name only: locks themselves are not comparable.
+    for _, lock in sorted(zip([i["path_to_bucket"] for i in items], reentrant_locks), key=lambda p: p[0]):
         lock.acquire()
     try:
         return embedding_backend.compute_and_store_batch(items)
@@ -375,6 +390,9 @@ def process_model_group(
     """
     # Register this thread in thread_dict so update_status_to_done() can locate it.
     # Must happen before any items are popped (s3_keys and path_to_bucket are still present).
+    # The Queued entries these items had while they waited in the dispatcher
+    # go first: the Running entry registered next records STATUS without them.
+    active_threads.drop_queued_works(items)
     active_threads.update_thread_dict(buckets_cfg, _submitted_counts(items), key)
     _annotate_skipped(active_threads, items, key)
 

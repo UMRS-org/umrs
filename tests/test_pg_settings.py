@@ -224,7 +224,11 @@ def test_build_sync_pool_from_env_forwards_hygiene(monkeypatch):
 
     monkeypatch.setattr(real_pool, "ThreadedConnectionPool", _FakePool)
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@h:5432/db")
+    import umrs.shared.pg as pg_mod
     from umrs.shared.pg import build_sync_pool_from_env
+
+    # The builder uses the blocking subclass, bound at import time.
+    monkeypatch.setattr(pg_mod, "BlockingThreadedConnectionPool", _FakePool)
 
     build_sync_pool_from_env(min_conn=1, max_conn=2)
     assert captured["dsn"] == "postgresql://u:p@h:5432/db"
