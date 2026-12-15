@@ -112,7 +112,7 @@ def test_prepare_model_groups_errors_the_refused_client_only(buckets, monkeypatc
         [("alice", [f"s3://{BOB_BUCKET}/x.png"]), ("bob", [f"s3://{BOB_BUCKET}/y.png"])],
         buckets,
         "cpu",
-        "process_objects",
+        "PROCESS_OBJECTS",
         client_callbacks={cid: statuses[cid].append for cid in statuses},
     )
     assert groups == []

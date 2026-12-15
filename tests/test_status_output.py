@@ -25,7 +25,7 @@ def test_pretty_print_thread_status_shows_snapshot_and_last_update():
                 "updated_at": "2026-04-19T02:11:24Z",
                 "work": [
                     {
-                        "work_type": "process_objects",
+                        "work_type": "PROCESS_OBJECTS",
                         "user": "alice",
                         "nb_objects": 2,
                         "modality_name": "text",
@@ -56,7 +56,7 @@ def test_format_status_text_shows_generated_and_last_update_timestamps():
                 "summary": "Server status:\nall good",
             },
         },
-        "process_objects",
+        "PROCESS_OBJECTS",
     )
 
     assert "2026-04-19" in rendered  # timestamps present
@@ -66,9 +66,9 @@ def test_format_status_text_explains_missing_reload_status():
     rendered = format_status_text(
         {
             "status": "error",
-            "message": "No status for 'reload'",
+            "message": "No status for 'RELOAD'",
         },
-        "reload",
+        "RELOAD",
     )
 
     assert "Reload is synchronous" in rendered
@@ -168,8 +168,8 @@ def test_reconcile_status_on_startup_records_snapshot_status():
     assert active_threads.record_status.call_count == 1
     first_call = active_threads.record_status.call_args_list[0]
     assert first_call.args[0] == "alice"
-    assert first_call.args[1] == "process_objects"
-    assert first_call.args[2]["data"][0]["work"][0]["work_type"] == "process_objects"
+    assert first_call.args[1] == "PROCESS_OBJECTS"
+    assert first_call.args[2]["data"][0]["work"][0]["work_type"] == "PROCESS_OBJECTS"
     assert first_call.args[2]["data"][0]["work"][0]["status"] == "Done"  # 3 objects
     payload = first_call.args[2]
     assert payload["data"][0]["thread_id"] == "snapshot"
@@ -193,7 +193,7 @@ def test_format_status_text_lists_the_tasks_next_to_the_threads():
     payload = {
         "status": "ok",
         "client": "alice",
-        "summaries": {"process_objects": {"summary": "Server is idle"}},
+        "summaries": {"PROCESS_OBJECTS": {"summary": "Server is idle"}},
         "tasks": [
             {"id": 8333, "client_id": "alice", "cmd": "PROCESS_OBJECTS",
              "status": "Running", "submitted_at": "2026-12-12 16:12:21.727588+01:00",

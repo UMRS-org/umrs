@@ -1971,14 +1971,14 @@ class MessageQueue:
     def _get_status_payload(self, client_id, status_key):
         store = self.status_store or {}
         key = status_key or TaskCmd.ALL
+        if key not in (TaskCmd.ALL, "*"):
+            key = key.upper()  # status keys are the commands (TaskCmd); the CLI sends lowercase
 
         if not client_id:
             payload = {"status": "error", "message": "Missing client identifier"}
             return json.dumps(payload, ensure_ascii=False)
 
-        uncompleted_key_list, tasks, pool_metrics = self._collect_status_extras(
-            client_id, status_key
-        )
+        uncompleted_key_list, tasks, pool_metrics = self._collect_status_extras(client_id, key)
 
         client_store = store.get(client_id, {})
         if key in (TaskCmd.ALL, "*"):

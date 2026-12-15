@@ -9,7 +9,7 @@ from umrs.core.ephemeral_store import EphemeralStore
 from umrs.core.UMRSThreads import ThreadStatus, UMRSThreads
 from umrs.shared.pretty_print import pretty_print_thread_status
 
-KEY = "process_objects"
+KEY = "PROCESS_OBJECTS"
 OWNERS = {"a": "alice", "b": "bob"}
 
 

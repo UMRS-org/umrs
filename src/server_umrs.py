@@ -478,7 +478,7 @@ def server_event_loop(
                         log_output=ENABLE_PRETTY_PRINT,
                     )
                     filter_outcome(
-                        task_manager.active_threads, outcome, buckets_cfg, "reload"
+                        task_manager.active_threads, outcome, buckets_cfg, TaskCmd.RELOAD
                     )
                     if "error" in outcome:
                         print(
@@ -535,10 +535,9 @@ def server_event_loop(
             )
 
             # The PROCESS_OBJECTS status of each user is written by the
-            # processing threads themselves (PROCESS_OBJECTS_STATUS_KEY), not
-            # here: this loop used to rewrite an uppercase "PROCESS_OBJECTS"
-            # entry for every user after every event, always empty ("Server is
-            # idle"), next to the real one.
+            # processing threads themselves, not here: this loop used to
+            # rewrite a second PROCESS_OBJECTS entry for every user after
+            # every event, always empty ("Server is idle"), next to the real one.
 
     except KeyboardInterrupt:
         print("\nInterrupted by user. Waiting for running tasks to finish...")

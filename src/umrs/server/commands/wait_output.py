@@ -68,7 +68,7 @@ class WaitOutputHandler(CommandHandler):
                     timeout,
                     ctx.control_mq,
                     zmq_sender_id,
-                    "wait_output",
+                    TaskCmd.WAIT_OUTPUT,
                     update_status_callback=update_status,
                 )
             )

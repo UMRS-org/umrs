@@ -244,10 +244,16 @@ def test_status_reply_carries_every_task_of_the_client():
     tasks.update_status(running, TaskStatus.RUNNING)
 
     mq = MessageQueue.__new__(MessageQueue)  # only the STATUS payload is used
-    mq.status_store = {"alice": {"process_objects": {"summary": "idle"}}}
+    mq.status_store = {"alice": {"PROCESS_OBJECTS": {"summary": "idle"}}}
     mq.task_manager = SimpleNamespace(tasks_status=tasks, active_threads=None)
     reply = json.loads(mq._get_status_payload("alice", TaskCmd.ALL))
     assert _ids(reply["tasks"]) == [(done, "Completed"), (running, "Running")]
+    assert _ids(reply["uncompleted_key_list"]) == [(running, "Running")]
+
+    # The CLI sends the key in lowercase: the status key and the task filter
+    # are the command, in uppercase.
+    reply = json.loads(mq._get_status_payload("alice", "process_objects"))
+    assert reply["summary"] == {"summary": "idle"}
     assert _ids(reply["uncompleted_key_list"]) == [(running, "Running")]
 
 

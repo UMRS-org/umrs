@@ -16,7 +16,7 @@ from umrs.server import processing
 from umrs.server.commands import process_objects
 from umrs.shared.buckets import BucketsCfg, ServerBucketEntry
 
-_KEY = "process_objects"
+_KEY = "PROCESS_OBJECTS"
 TIMEOUT = 5.0
 
 

@@ -15,7 +15,7 @@ import requests
 
 logger = logging.getLogger(__name__)
 
-from umrs.core.TaskCmdStatus import PROCESS_OBJECTS_STATUS_KEY
+from umrs.core.TaskCmdStatus import TaskCmd
 from umrs.inference.loading import load_model
 from umrs.server.sql import configure_table, create_db, create_db_user
 from umrs.shared.buckets import BucketsCfg, ServerBucketEntry
@@ -267,7 +267,7 @@ def reconcile_status_on_startup(active_threads, buckets_cfg):
                     "table_name": entry.table_name,
                     "modality_name": entry.modality_name,
                     "bucket": path_to_bucket,
-                    "work_type": PROCESS_OBJECTS_STATUS_KEY,
+                    "work_type": TaskCmd.PROCESS_OBJECTS,
                     "nb_objects": entry.num_objects,
                     # Per bucket: Done when it holds indexed objects, Idle
                     # when nothing was ever processed into it.
@@ -293,7 +293,7 @@ def reconcile_status_on_startup(active_threads, buckets_cfg):
         json_safe = active_threads._json_safe_thread_status(synthetic_thread_status)
         active_threads.record_status(
             username,
-            PROCESS_OBJECTS_STATUS_KEY,
+            TaskCmd.PROCESS_OBJECTS,
             {"summary": summary, "data": json_safe, "last_updated_at": snapshot_time},
         )
     logger.info("Status store reconciled with pgvector counts.")

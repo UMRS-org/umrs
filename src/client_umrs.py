@@ -55,7 +55,7 @@ from umrs.client.upload_batching import (
     report_nothing_uploaded,
 )
 from umrs.client.warnings_cli import emit_cli_warning
-from umrs.core.TaskCmdStatus import PROCESS_OBJECTS_STATUS_KEY, TaskCmd
+from umrs.core.TaskCmdStatus import TaskCmd
 from umrs.shared.auth import create_auth_context_from_request
 from umrs.shared.buckets import BucketsCfg, ClientBucketEntry
 from umrs.shared.config import (
@@ -3043,11 +3043,11 @@ def _format_task_table(tasks):
 
 
 def _status_error_text(response_payload):
-    """✗ line of a failed STATUS; 'reload' has no status (it is synchronous)."""
+    """✗ line of a failed STATUS; RELOAD has no status (it is synchronous)."""
     message = response_payload.get("message", "status unavailable")
-    if message == "No status for 'reload'":
+    if message == f"No status for '{TaskCmd.RELOAD}'":
         message = (
-            "No status for 'reload'. Reload is synchronous; use "
+            f"No status for '{TaskCmd.RELOAD}'. Reload is synchronous; use "
             "'umrs status all' for a summary or "
             "'umrs bucket list' to verify onboarding."
         )
@@ -5917,7 +5917,7 @@ def _sum_task_counts(clients) -> dict:
 def _client_status_block(client_id, entry):
     """One client's thread table and its task counters, for status all."""
     per_client = {"status": "ok", "client": client_id, "summaries": entry.get("summaries", {})}
-    block = format_status_text(per_client, "process_objects")
+    block = format_status_text(per_client, TaskCmd.PROCESS_OBJECTS)
     # A client without thread table (no bucket here) still gets its name.
     lines = [block if block.strip() else _section(client_id)]
     if "run_task_counts" in entry:
@@ -6570,7 +6570,7 @@ def _action_s3_transfer(ctx):
 
         def _fetch_readiness():
             raw_response = ctx.control_mq.request_status(
-                effective_username, PROCESS_OBJECTS_STATUS_KEY
+                effective_username, TaskCmd.PROCESS_OBJECTS
             )
             if raw_response is None:
                 return parse_process_objects_readiness(None, full_bucket_name)

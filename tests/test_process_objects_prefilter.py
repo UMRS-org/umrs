@@ -23,7 +23,7 @@ from umrs.server import processing
 from umrs.server.commands.process_objects import ProcessObjectsBatchHandler
 from umrs.shared.buckets import BucketsCfg, ServerBucketEntry
 
-_KEY = "process_objects"
+_KEY = "PROCESS_OBJECTS"
 
 
 class _Cursor:
