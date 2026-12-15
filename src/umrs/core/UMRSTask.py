@@ -305,14 +305,18 @@ class UMRSTask:
                                 overridden.append(cur.fetchone())
         finally:
             self._put_conn(conn)
-        for row in overridden:  # committed: they leave the in-memory view
-            self._remember(row)
+        self._remember_overridden(overridden)
 
         return {
             key: {"id": info["id"], "status": info["status"]}
             for key, info in seen_tasks.items()
             if info["status"] != TaskStatus.COMPLETED
         }
+
+    def _remember_overridden(self, rows) -> None:
+        """Tasks just set to Overridden, once committed, leave the in-memory view."""
+        for row in rows:
+            self._remember(row)
 
     def mark_running_tasks_aborted(self):
         """Set the tasks not finished to Aborted on server restart/recovery
