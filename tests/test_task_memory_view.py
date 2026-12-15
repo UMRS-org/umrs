@@ -36,41 +36,63 @@ class _Cursor:
     def execute(self, sql, params=()):
         self.t.sql_count += 1
         sql = " ".join(sql.split())
-        now = datetime.now(timezone.utc)
         self._one, self._all = None, []
-        if sql.startswith("INSERT INTO tasks"):
-            if self.t.dedup_id is None:
-                row = [self.t.next_id, *params, now, now]
-                self.t.rows[row[0]] = row
-                self.t.next_id += 1
-                self._one = tuple(row)
-        elif sql.startswith("UPDATE tasks SET status = %s, updated_at = now() WHERE status IS NULL OR status IN"):
-            status, in_progress = params  # start-up: tasks in progress become Aborted
-            for row in self.t.rows.values():
-                if row[4] is None or row[4] in in_progress:
-                    row[4], row[6] = status, now
-        elif sql.startswith("SELECT id FROM tasks"):
-            self._one = (self.t.dedup_id,)
-        elif sql.startswith("UPDATE tasks SET status = %s, updated_at = now() WHERE id = %s RETURNING"):
-            status, task_id = params
-            row = self.t.rows.get(task_id)
-            if row is not None:
+        for start, statement in _STATEMENTS:
+            if sql.startswith(start):
+                statement(self, params, datetime.now(timezone.utc))
+                return
+
+    def _insert(self, params, now):
+        if self.t.dedup_id is None:
+            row = [self.t.next_id, *params, now, now]
+            self.t.rows[row[0]] = row
+            self.t.next_id += 1
+            self._one = tuple(row)
+
+    def _abort_at_restart(self, params, now):
+        status, aborted_at_restart = params
+        for row in self.t.rows.values():
+            if row[4] is None or row[4] in aborted_at_restart:
                 row[4], row[6] = status, now
-                self._one = tuple(row)
-        elif sql.startswith("SELECT id, client_id, cmd, payload, status, submitted_at FROM tasks ORDER BY submitted_at DESC"):
-            ordered = sorted(self.t.rows.values(), key=lambda r: r[5], reverse=True)
-            self._all = [tuple(r[:6]) for r in ordered]
-        elif sql.startswith("SELECT id, client_id, cmd, CASE WHEN status IN"):
-            self._all = [
-                (r[0], r[1], r[2], None if r[4] in params else r[3], *r[4:])
-                for r in self.t.rows.values()
-            ]
+
+    def _dedup_id(self, _params, _now):
+        self._one = (self.t.dedup_id,)
+
+    def _set_status(self, params, now):
+        status, task_id = params
+        row = self.t.rows.get(task_id)
+        if row is not None:
+            row[4], row[6] = status, now
+            self._one = tuple(row)
+
+    def _select_for_recovery(self, _params, _now):
+        ordered = sorted(self.t.rows.values(), key=lambda r: r[5], reverse=True)
+        self._all = [tuple(r[:6]) for r in ordered]
+
+    def _select_view(self, params, _now):
+        self._all = [
+            (r[0], r[1], r[2], None if r[4] in params else r[3], *r[4:])
+            for r in self.t.rows.values()
+        ]
 
     def fetchone(self):
         return self._one
 
     def fetchall(self):
         return self._all
+
+
+# Start of each statement UMRSTask sends, and the method that applies it.
+_STATEMENTS = (
+    ("INSERT INTO tasks", _Cursor._insert),
+    ("UPDATE tasks SET status = %s, updated_at = now() WHERE status IS NULL OR status IN",
+     _Cursor._abort_at_restart),
+    ("SELECT id FROM tasks", _Cursor._dedup_id),
+    ("UPDATE tasks SET status = %s, updated_at = now() WHERE id = %s RETURNING", _Cursor._set_status),
+    ("SELECT id, client_id, cmd, payload, status, submitted_at FROM tasks ORDER BY submitted_at DESC",
+     _Cursor._select_for_recovery),
+    ("SELECT id, client_id, cmd, CASE WHEN status IN", _Cursor._select_view),
+)
 
 
 class _Conn:

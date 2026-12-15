@@ -3042,16 +3042,21 @@ def _format_task_table(tasks):
     )
 
 
+def _status_error_text(response_payload):
+    """✗ line of a failed STATUS; 'reload' has no status (it is synchronous)."""
+    message = response_payload.get("message", "status unavailable")
+    if message == "No status for 'reload'":
+        message = (
+            "No status for 'reload'. Reload is synchronous; use "
+            "'umrs status all' for a summary or "
+            "'umrs bucket list' to verify onboarding."
+        )
+    return f"{_red('✗')} {message}"
+
+
 def format_status_text(response_payload, default_key):
     if response_payload.get("status") != "ok":
-        message = response_payload.get("message", "status unavailable")
-        if message == "No status for 'reload'":
-            message = (
-                "No status for 'reload'. Reload is synchronous; use "
-                "'umrs status all' for a summary or "
-                "'umrs bucket list' to verify onboarding."
-            )
-        return f"{_red('✗')} {message}"
+        return _status_error_text(response_payload)
 
     client_label = response_payload.get("client")
     lines = []
@@ -5909,6 +5914,17 @@ def _sum_task_counts(clients) -> dict:
     return total
 
 
+def _client_status_block(client_id, entry):
+    """One client's thread table and its task counters, for status all."""
+    per_client = {"status": "ok", "client": client_id, "summaries": entry.get("summaries", {})}
+    block = format_status_text(per_client, "process_objects")
+    # A client without thread table (no bucket here) still gets its name.
+    lines = [block if block.strip() else _section(client_id)]
+    if "run_task_counts" in entry:
+        lines.append(f"  {_format_task_counts(entry['run_task_counts'])}")
+    return "\n".join(lines)
+
+
 def format_status_all_text(parsed):
     """Render a STATUS_ALL response as human-readable text."""
     if parsed.get("status") != "ok":
@@ -5930,22 +5946,11 @@ def format_status_all_text(parsed):
     has_counts = any("run_task_counts" in entry for entry in clients.values())
     if has_counts:
         blocks.append(_format_task_counts(_sum_task_counts(clients)))
-    blocks.append("")
-    for client_id in sorted(clients.keys()):
-        if client_id == "system":
-            continue
-        entry = clients[client_id]
-        per_client = {"status": "ok", "client": client_id, "summaries": entry.get("summaries", {})}
-        block = format_status_text(per_client, "process_objects")
-        # A client without thread table (no bucket here) still gets its name.
-        blocks.append(block if block.strip() else _section(client_id))
-        if "run_task_counts" in entry:
-            blocks.append(f"  {_format_task_counts(entry['run_task_counts'])}")
-        blocks.append("")
-
-    if blocks and blocks[-1] == "":
-        blocks.pop()
-    return "\n".join(blocks)
+    client_blocks = [
+        _client_status_block(client_id, clients[client_id])
+        for client_id in sorted(clients) if client_id != "system"
+    ]
+    return "\n\n".join(["\n".join(blocks), *client_blocks])
 
 
 def _action_status_all(ctx):
