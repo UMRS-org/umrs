@@ -22,9 +22,9 @@ def test_probe_counts_only_the_buckets_of_the_user(tmp_path, monkeypatch):
         def list_buckets(self):
             return {"Buckets": [{"Name": n} for n in names]}
 
-    monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=lambda *a, **k: _S3()))
-    monkeypatch.setattr(client_umrs, "_read_s3cfg", lambda path: {})
-    monkeypatch.setattr(client_umrs, "_s3_endpoint_from_cfg", lambda cfg: ("https://s3", False))
+    monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=lambda *_a, **_k: _S3()))
+    monkeypatch.setattr(client_umrs, "_read_s3cfg", lambda _path: {})
+    monkeypatch.setattr(client_umrs, "_s3_endpoint_from_cfg", lambda _cfg: ("https://s3", False))
     counted = []
 
     def _stats(s3, bname):
