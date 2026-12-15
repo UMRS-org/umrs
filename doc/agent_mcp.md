@@ -101,12 +101,25 @@ The following are not exposed as MCP tools:
 ## Packaged Agent Skills
 
 Four reviewed procedural skills ship inside the UMRS wheel and are available
-as MCP resources:
+through the finalized MCP Skills extension and as backward-compatible MCP
+resources:
 
 - `umrs://skills/platform`
 - `umrs://skills/workflows`
 - `umrs://skills/knowledge`
 - `umrs://skills/compute`
+
+The stdio server advertises `io.modelcontextprotocol/skills` through
+`server/discover` for protocol version `2026-07-28`. `skills/list` returns each
+skill's YAML frontmatter and a manifest of every packaged file, including its
+`skill://<name>/<path>` URI, raw-byte SHA-256 digest, and byte size.
+`skills/get` retrieves the skill manifest; read each listed file through
+`resources/read`. Only files in the packaged skill trees are readable, and
+directory reads are not advertised. Modern requests carry the 2026-07-28
+protocol and client metadata, and their results carry the negotiated protocol
+version and current response envelopes. The older `initialize`,
+`umrs://skills/*`, `platform_guide`, and export interfaces remain available
+with their legacy response shapes.
 
 Agents without MCP resource support can call `platform_guide` with `topic` set
 to `platform`, `workflows`, `knowledge`, `compute`, or `all`. Shell users can

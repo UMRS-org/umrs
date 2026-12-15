@@ -17,7 +17,30 @@ from .http import GatewayTransport, HTTPResult, multipart_archive
 from .manual_operations import manual_operations
 from .operations import Operation, argument_problem, build_operations, load_contract
 from .policy import load_policy
-from .skills import platform_guide, read_skill, skill_resources
+from .skills import (
+    SKILL_CACHE_SCOPE,
+    SKILL_CACHE_TTL_MS,
+    get_skill,
+    list_skills,
+    platform_guide,
+    read_skill,
+    read_skill_resource,
+    skill_resources,
+)
+
+_CURRENT_PROTOCOL_VERSION = "2026-07-28"
+_PROTOCOL_VERSION_META = "io.modelcontextprotocol/protocolVersion"
+_CLIENT_INFO_META = "io.modelcontextprotocol/clientInfo"
+_CLIENT_CAPABILITIES_META = "io.modelcontextprotocol/clientCapabilities"
+
+
+def _validate_client_info(client_info: Any) -> None:
+    if client_info is not None and (
+        not isinstance(client_info, dict)
+        or not isinstance(client_info.get("name"), str)
+        or not isinstance(client_info.get("version"), str)
+    ):
+        raise ValueError("Invalid MCP client identity")
 
 
 @dataclass(frozen=True)
@@ -26,11 +49,13 @@ class ToolResult:
     is_error: bool = False
     structured_content: dict[str, Any] | None = None
 
-    def to_mcp(self) -> dict[str, Any]:
+    def to_mcp(self, *, modern_protocol: bool = False) -> dict[str, Any]:
         result: dict[str, Any] = {
             "content": [{"type": "text", "text": self.text}],
             "isError": self.is_error,
         }
+        if modern_protocol:
+            result["resultType"] = "complete"
         if self.structured_content is not None:
             result["structuredContent"] = self.structured_content
         return result
@@ -101,7 +126,13 @@ def _bounded_oversized_result(
 class UMRSAgentMCPServer:
     name = "umrs"
     version = "1.0.0"
-    protocol_versions = ("2025-06-18", "2025-03-26", "2024-11-05")
+    protocol_versions = (
+        _CURRENT_PROTOCOL_VERSION,
+        "2025-06-18",
+        "2025-03-26",
+        "2024-11-05",
+    )
+    legacy_protocol_versions = protocol_versions[1:]
 
     def __init__(self, config: MCPConfig, transport: Any = None):
         self.config = config
@@ -351,35 +382,138 @@ class UMRSAgentMCPServer:
     def _capabilities(self) -> dict[str, Any]:
         return {"tools": {}, "resources": {}}
 
+    def _request_protocol_version(self, params: dict[str, Any]) -> str | None:
+        metadata = params.get("_meta")
+        if not isinstance(metadata, dict):
+            return None
+        version = metadata.get(_PROTOCOL_VERSION_META)
+        if version is None:
+            return None
+        if version in self.legacy_protocol_versions:
+            return None
+        client_info = metadata.get(_CLIENT_INFO_META)
+        client_capabilities = metadata.get(_CLIENT_CAPABILITIES_META)
+        if (
+            version != _CURRENT_PROTOCOL_VERSION
+            or not isinstance(client_capabilities, dict)
+        ):
+            raise ValueError("Invalid MCP request metadata")
+        _validate_client_info(client_info)
+        return version
+
+    def _discovery(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self._request_protocol_version(params) != _CURRENT_PROTOCOL_VERSION:
+            raise ValueError("server/discover requires 2026-07-28 request metadata")
+        capabilities = {
+            **self._capabilities(),
+            "extensions": {"io.modelcontextprotocol/skills": {}},
+        }
+        return {
+            "resultType": "complete",
+            "supportedVersions": list(self.protocol_versions),
+            "capabilities": capabilities,
+            "_meta": {
+                "io.modelcontextprotocol/serverInfo": {
+                    "name": self.name,
+                    "version": self.version,
+                }
+            },
+            "instructions": (
+                "UMRS provides authenticated platform tools and four curated "
+                "Agent Skills. Load skills on demand and use live tools for "
+                "current platform state."
+            ),
+            "ttlMs": 3_600_000,
+            "cacheScope": "public",
+        }
+
     def _initialize(self, params: dict[str, Any]) -> dict[str, Any]:
         requested = params.get("protocolVersion")
-        version = requested if requested in self.protocol_versions else "2024-11-05"
+        version = (
+            requested
+            if requested in self.legacy_protocol_versions
+            else "2024-11-05"
+        )
         return {
             "protocolVersion": version,
             "capabilities": self._capabilities(),
             "serverInfo": {"name": self.name, "version": self.version},
         }
 
-    def _handle_request(self, method: str, params: dict[str, Any]) -> Any:
+    def _handle_protocol_request(self, method: str, params: dict[str, Any]) -> Any:
+        if method == "server/discover":
+            return self._discovery(params)
         if method == "initialize":
             return self._initialize(params)
-        if method == "ping":
-            return {}
+        return {}
+
+    def _list_tools(self, *, modern_protocol: bool) -> dict[str, Any]:
+        result = {"tools": [operation.to_mcp_tool() for operation in self.operations]}
+        if modern_protocol:
+            result.update(ttlMs=SKILL_CACHE_TTL_MS, cacheScope="public")
+        return result
+
+    def _handle_tool_request(
+        self, method: str, params: dict[str, Any], *, modern_protocol: bool
+    ) -> dict[str, Any]:
         if method == "tools/list":
-            return {"tools": [operation.to_mcp_tool() for operation in self.operations]}
-        if method == "tools/call":
-            return self.call_tool(
-                params.get("name", ""), params.get("arguments", {})
-            ).to_mcp()
+            return self._list_tools(modern_protocol=modern_protocol)
+        return self.call_tool(
+            params.get("name", ""), params.get("arguments", {})
+        ).to_mcp(modern_protocol=modern_protocol)
+
+    def _handle_skill_request(
+        self, method: str, params: dict[str, Any], *, modern_protocol: bool
+    ) -> dict[str, Any]:
+        if not modern_protocol:
+            raise ValueError("MCP Skills requires protocol 2026-07-28")
+        if method == "skills/list":
+            return list_skills(params.get("cursor"))
+        if method == "skills/get":
+            uri = params.get("uri")
+            if not isinstance(uri, str):
+                raise ValueError("skills/get requires a skill URI")
+            return get_skill(uri)
+        raise ValueError(f"Method not found: {method}")
+
+    def _handle_resource_request(
+        self, method: str, params: dict[str, Any], *, modern_protocol: bool
+    ) -> dict[str, Any]:
         if method == "resources/list":
-            return {"resources": skill_resources()}
-        if method == "resources/read":
+            result = {"resources": skill_resources()}
+        else:
             uri = params.get("uri", "")
-            topic = uri.removeprefix("umrs://skills/")
-            text = read_skill(topic)
-            return {
+            if not isinstance(uri, str):
+                raise ValueError("resources/read requires a resource URI")
+            text = (
+                read_skill(uri.removeprefix("umrs://skills/"))
+                if uri.startswith("umrs://skills/")
+                else read_skill_resource(uri)
+            )
+            result = {
                 "contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]
             }
+        if modern_protocol:
+            result.update(ttlMs=SKILL_CACHE_TTL_MS, cacheScope=SKILL_CACHE_SCOPE)
+        return result
+
+    def _handle_request(
+        self, method: str, params: dict[str, Any], *, modern_protocol: bool
+    ) -> Any:
+        if method in {"server/discover", "initialize", "ping"}:
+            return self._handle_protocol_request(method, params)
+        if method in {"tools/list", "tools/call"}:
+            return self._handle_tool_request(
+                method, params, modern_protocol=modern_protocol
+            )
+        if method in {"skills/list", "skills/get"}:
+            return self._handle_skill_request(
+                method, params, modern_protocol=modern_protocol
+            )
+        if method in {"resources/list", "resources/read"}:
+            return self._handle_resource_request(
+                method, params, modern_protocol=modern_protocol
+            )
         raise ValueError(f"Method not found: {method}")
 
     def handle_message(self, message: dict[str, Any]) -> dict[str, Any] | None:
@@ -397,7 +531,19 @@ class UMRSAgentMCPServer:
                 "error": {"code": -32602, "message": "params must be an object"},
             }
         try:
-            result = self._handle_request(method, params)
+            protocol_version = self._request_protocol_version(params)
+            modern_protocol = protocol_version == _CURRENT_PROTOCOL_VERSION
+            result = self._handle_request(
+                method, params, modern_protocol=modern_protocol
+            )
+            if modern_protocol and isinstance(result, dict):
+                result.setdefault("resultType", "complete")
+                response_metadata = result.setdefault("_meta", {})
+                response_metadata[_PROTOCOL_VERSION_META] = protocol_version
+                response_metadata.setdefault(
+                    "io.modelcontextprotocol/serverInfo",
+                    {"name": self.name, "version": self.version},
+                )
             return {"jsonrpc": "2.0", "id": message_id, "result": result}
         except ValueError as exc:
             code = -32601 if str(exc).startswith("Method not found:") else -32602

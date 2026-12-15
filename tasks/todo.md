@@ -1,5 +1,24 @@
 # TODO
 
+## MCP Skills Extension (2026-12-12)
+
+**Goal:** Add the finalized MCP Skills extension to the existing native stdio
+server while preserving its legacy resource, guide, and export interfaces.
+Related: ADR-124; parent gap rows D-27 and D-66. No R4 consumer changes or
+deployment are in scope.
+
+- [x] S1 Support protocol `2026-07-28` discovery and advertise
+      `io.modelcontextprotocol/skills` without changing legacy initialization.
+- [x] S2 Build complete, deterministic skill manifests from packaged skill
+      trees, including raw-byte SHA-256 digests and sizes.
+- [x] S3 Implement `skills/list`, `skills/get`, and safe reads for every
+      manifest file; preserve existing UMRS skill resource URIs.
+- [x] S4 Add protocol, backwards-compatibility, invalid-URI, pagination, and
+      packaged-resource tests.
+- [x] S5 Document the extension, run focused tests and the UMRS gate, and
+      verify packaged skill assets in the built wheel. Parent validation follows
+      when the parent pin advances after this PR lands.
+
 ## TUI Action Unification + Data Port Range (2026-04-20)
 
 **Goal:** Add range-based data-port allocation in the ZMQ transport, remove
