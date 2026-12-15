@@ -30,7 +30,7 @@ ICON_DONE    = "🟢"
 NOT_FOUND = "NOT_FOUND"
 
 
-def _count_done(entries: list) -> int:
+def _count_finished(entries: list) -> int:
     """Finished entries (Done, or Error: a bucket whose store failed is over
     too) excluding the server-startup snapshot row (round-0 marker)."""
     return sum(
@@ -40,28 +40,28 @@ def _count_done(entries: list) -> int:
     )
 
 
-def _resolve_latest(dated: list, process_objects: dict, n_done: int) -> tuple:
+def _resolve_latest(dated: list, process_objects: dict, n_finished: int) -> tuple:
     """Latest-entry verdict from dated rows (or the Idle/generated_at fallback)."""
     if not dated:
         generated_at = process_objects.get("generated_at")
         if generated_at:
-            return False, "Idle", generated_at, n_done
+            return False, "Idle", generated_at, n_finished
         return None, None, None, 0
     latest = max(dated, key=lambda e: e["updated_at"])
     latest_status = latest.get("status")
     latest_ts = latest["updated_at"]
-    return latest_status == "Running", latest_status, latest_ts, n_done
+    return latest_status == "Running", latest_status, latest_ts, n_finished
 
 
 def _parse_client_entry(entry: "dict | None") -> tuple:
     """Parse one client entry from a STATUS or STATUS_ALL response.
 
-    Returns ``(is_running, latest_status, latest_ts, n_done)``:
+    Returns ``(is_running, latest_status, latest_ts, n_finished)``:
     - NOT_FOUND  when entry is None (server has no record of the client)
     - True/False when a run is known
     - None       on a transient / incomplete response
 
-    ``n_done`` is the total count of Done entries in ``data`` — used to
+    ``n_finished`` is the count of finished (Done or Error) entries in ``data`` — used to
     detect completed rounds regardless of polling interval.
     """
     if entry is None:
@@ -70,9 +70,9 @@ def _parse_client_entry(entry: "dict | None") -> tuple:
     summaries = entry.get("summaries", {})
     po = summaries.get("process_objects") or summaries.get("PROCESS_OBJECTS") or {}
     entries = po.get("data", [])
-    n_done = _count_done(entries)
+    n_finished = _count_finished(entries)
     dated = [e for e in entries if e.get("updated_at")]
-    return _resolve_latest(dated, po, n_done)
+    return _resolve_latest(dated, po, n_finished)
 
 
 def query_user(user: str, config_dir: str, client: str, debug: bool = False) -> tuple:
@@ -257,11 +257,11 @@ def _parse_args() -> "argparse.Namespace":
 
 def _resolve_bootstrap_user(snapshot_entry, user, state, base_done, bootstrap_bar, debug):
     """One user's bootstrap verdict; advances the bar when resolvable."""
-    is_running, latest_status, latest_ts, n_done = snapshot_entry
+    is_running, latest_status, latest_ts, n_finished = snapshot_entry
     if debug:
         print(f"[bootstrap] {user}: is_running={is_running} "
               f"latest_status={latest_status} latest_ts={latest_ts} "
-              f"n_done={n_done}", flush=True)
+              f"n_finished={n_finished}", flush=True)
     if is_running is NOT_FOUND:
         if bootstrap_bar is not None:
             bootstrap_bar.close()
@@ -276,7 +276,7 @@ def _resolve_bootstrap_user(snapshot_entry, user, state, base_done, bootstrap_ba
         return False
     # Record baseline: pre-existing Done entries don't count as completed
     # rounds for this benchmark run.
-    base_done[user] = n_done
+    base_done[user] = n_finished
     if bootstrap_bar is not None:
         bootstrap_bar.update(1)
     return True
@@ -335,9 +335,9 @@ def _apply_new_completions(user, is_running, latest_ts, state, completions, roun
 
 def _update_user_state(user, entry, state, completions, base_done, rounds, done, last_done_ts):
     """One bulk-scan entry → state/completions transition; returns the winning ts."""
-    is_running, latest_ts, n_done = entry[0], entry[2], entry[3]
+    is_running, latest_ts, n_finished = entry[0], entry[2], entry[3]
     prev_state = state[user]
-    new_completions = max(0, n_done - base_done[user])
+    new_completions = max(0, n_finished - base_done[user])
     if new_completions > completions[user]:
         last_done_ts = _apply_new_completions(
             user, is_running, latest_ts, state, completions, rounds, done,
@@ -389,7 +389,7 @@ def _debug_dump(to_scan, cur_snapshot, state, completions, base_done, rounds, po
         print(f"[poll {poll_count}] {user}: state={state[user]} "
               f"completions={completions[user]}/{rounds} "
               f"is_running={ir} latest_status={ls} "
-              f"n_done={nd} base_done={base_done[user]} latest_ts={ts}",
+              f"n_finished={nd} base_done={base_done[user]} latest_ts={ts}",
               flush=True)
 
 
