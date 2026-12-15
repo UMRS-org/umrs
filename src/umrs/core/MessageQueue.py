@@ -158,6 +158,13 @@ def _remember(cache, key, value) -> None:
         cache.popitem(last=False)
 
 
+def _status_body(client_id, field, value, message_if_empty):
+    """STATUS reply: ok with *value* under *field*, or error with *message_if_empty*."""
+    if not value:
+        return {"status": "error", "message": message_if_empty, "client": client_id}
+    return {"status": "ok", "client": client_id, field: value}
+
+
 class MessageQueue:
     # ZMQ identity binding state (session mode; see _bind_session_identity).
     # Class defaults keep instances built without __init__ (test doubles) sound.
@@ -1975,41 +1982,12 @@ class MessageQueue:
 
         client_store = store.get(client_id, {})
         if key in (TaskCmd.ALL, "*"):
-            if not client_store:
-                payload = {
-                    "status": "error",
-                    "message": "No status entries",
-                    "client": client_id,
-                    "uncompleted_key_list": uncompleted_key_list,
-                }
-            else:
-                payload = {
-                    "status": "ok",
-                    "client": client_id,
-                    "summaries": client_store,
-                    "uncompleted_key_list": uncompleted_key_list,
-                }
-            if tasks is not None:
-                payload["tasks"] = tasks
-            if pool_metrics is not None:
-                payload["pool"] = pool_metrics
-            return json.dumps(payload, ensure_ascii=False)
-
-        entry = client_store.get(key)
-        if not entry:
-            payload = {
-                "status": "error",
-                "message": f"No status for '{key}'",
-                "client": client_id,
-                "uncompleted_key_list": uncompleted_key_list,
-            }
+            payload = _status_body(client_id, "summaries", client_store, "No status entries")
         else:
-            payload = {
-                "status": "ok",
-                "client": client_id,
-                "summary": entry,
-                "uncompleted_key_list": uncompleted_key_list,
-            }
+            payload = _status_body(
+                client_id, "summary", client_store.get(key), f"No status for '{key}'"
+            )
+        payload["uncompleted_key_list"] = uncompleted_key_list
         if tasks is not None:
             payload["tasks"] = tasks
         if pool_metrics is not None:
