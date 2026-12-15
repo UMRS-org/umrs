@@ -179,7 +179,7 @@ def test_reconcile_status_on_startup_records_snapshot_status():
 def test_reconcile_status_on_startup_marks_empty_buckets_idle():
     active_threads = MagicMock()
     active_threads._json_safe_thread_status.side_effect = lambda data: [data["startup"]]
-    entry = dict(db_name="db", table_name="t", modality_name="text")
+    entry = {"db_name": "db", "table_name": "t", "modality_name": "text"}
     buckets_cfg = {
         "full": SimpleNamespace(s3_username="alice", num_objects=3, **entry),
         "empty": SimpleNamespace(s3_username="alice", num_objects=0, **entry),
