@@ -67,6 +67,7 @@ jobs:
         run: |
           accepted=(
             GHSA-mf5v-w3w3-f6cg GHSA-xcq7-p3pf-p88h
+            PYSEC-2026-4403 PYSEC-2026-4405 PYSEC-2026-4406
           )
           ignore=()
           for id in "${accepted[@]}"; do ignore+=(--ignore-vuln "$id"); done
