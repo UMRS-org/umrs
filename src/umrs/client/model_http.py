@@ -36,7 +36,10 @@ def register(transport: GatewayTransport, entry: dict[str, Any]) -> dict[str, An
         return checked(result, "model_id", f"Could not register {name!r}")
     except UMRSError as exc:
         if exc.code == "models.conflict":
-            exc.add_hint(f"To replace it, first run `umrs model delete {name}`")
+            # Without the scope the command takes a model of the same name in
+            # the user's own scope.
+            command = f"umrs model delete {name} --scope {entry['scope']}"
+            exc.add_hint(f"To replace it, first run `{command}`")
         raise
 
 

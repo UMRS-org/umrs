@@ -340,9 +340,41 @@ def test_a_named_bucket_is_used_and_the_same_files_are_sent_once(gateway, client
     code, out, _err = register("--bucket", own)
     reply = json.loads(out)
     assert (code, reply["code"]) == (1, "models.conflict")
-    assert "umrs model delete linear-demo" in reply["message"]
+    assert reply["message"].endswith("first run `umrs model delete linear-demo --scope user`")
     assert gateway.count("POST", "/files/upload") == 2
     assert MODELS not in gateway.store.buckets
+
+
+PROJECT = ("--scope", "project", "--project-id", "demo")
+
+
+def test_the_advice_after_a_conflict_deletes_the_model_in_the_way(umrs, catalog, register):
+    """Not the user's own model of the same name."""
+    for extra in ((), PROJECT):
+        assert register(*extra)[0] == 0
+    message = json.loads(register(*PROJECT)[1])["message"]
+    command = re.search(r"`umrs (.*)`", message).group(1).split()
+    code, out, _err = umrs.command(*command, "--force")
+    assert code == 0, out
+    assert [row["scope"] for row in catalog.rows.values()] == ["user"]
+    assert register(*PROJECT)[0] == 0
+
+
+def test_delete_takes_an_id(umrs, catalog, register):
+    model_id = json.loads(register(*PROJECT)[1])["model_id"]
+    assert umrs.command("model", "delete", model_id, "--force")[0] == 0
+    assert catalog.rows == {}
+
+
+def test_delete_never_guesses_between_two_projects():
+    rows = [
+        {"model_id": f"mdl-{n}", "name": "m", "scope": "project", "project_id": f"p{n}"}
+        for n in (1, 2)
+    ]
+    choose = run_tests.client_umrs._model_to_delete
+    with pytest.raises(ValueError, match=r"Use an id: mdl-1 \(project p1\), mdl-2 \(project p2\)"):
+        choose(rows, "m", "project")
+    assert choose(rows, "mdl-2", "user") is rows[1]
 
 
 def test_the_token_of_the_environment_is_enough_to_replace_a_model(umrs, catalog, register):

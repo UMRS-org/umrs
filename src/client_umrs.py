@@ -3514,6 +3514,29 @@ def _http_model_list(
         return {"status": "error", "message": str(e)}
 
 
+def _model_to_delete(models: list[dict], name: str, scope: str) -> dict:
+    """The one model with the id *name*, or with that name in *scope*.
+
+    Project scope can show one name for each project of the caller: an
+    ambiguous name raises ValueError, so that no other model is deleted."""
+    found = [m for m in models if m.get("model_id") == name] or [
+        m for m in models if m.get("name") == name and m.get("scope") == scope
+    ]
+    if not found:
+        raise ValueError(f"Model '{name}' not found in {scope} scope")
+    _refuse_second_model(found, name)
+    return found[0]
+
+
+def _refuse_second_model(found: list[dict], name: str) -> None:
+    if len(found) < 2:
+        return
+    listed = ", ".join(
+        f"{m.get('model_id')} (project {m.get('project_id')})" for m in found
+    )
+    raise ValueError(f"More than one model '{name}'. Use an id: {listed}")
+
+
 def _http_model_delete(
     gateway_url: str,
     *,
@@ -3532,20 +3555,15 @@ def _http_model_delete(
     import urllib.request
 
     # Resolve name+scope to model_id via list
-    list_result = _http_model_list(gateway_url, api_key, scope=scope)
+    is_id = name.startswith("mdl-")
+    list_result = _http_model_list(gateway_url, api_key, scope=None if is_id else scope)
     if list_result.get("status") != "ok":
         return list_result
-    matches = [
-        m
-        for m in list_result.get("models", [])
-        if m.get("name") == name and m.get("scope") == scope
-    ]
-    if not matches:
-        return {
-            "status": "error",
-            "message": f"Model '{name}' not found in {scope} scope",
-        }
-    model_id = matches[0].get("model_id") or matches[0].get("id")
+    try:
+        match = _model_to_delete(list_result.get("models", []), name, scope)
+    except ValueError as exc:
+        return {"status": "error", "message": str(exc)}
+    model_id = match.get("model_id") or match.get("id")
     if not model_id:
         return {
             "status": "error",
