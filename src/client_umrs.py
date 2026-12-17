@@ -421,6 +421,7 @@ def _handle_info(args):
             "bucket list",
             "model list/register/delete",
             "workflow upload/export",
+            "workflow run/status/results/cancel (https address)",
         }
         if gateway_url
         else set()
@@ -3806,6 +3807,31 @@ def _is_gateway_model_action(args) -> bool:
     return getattr(args, "model_action", None) in {"list", "register", "delete"}
 
 
+# Commands with an HTTPS route: action -> (argument that names the
+# subcommand, subcommands). They use it when the profile has an HTTPS gateway.
+_HTTPS_ACTIONS = {
+    "workflow": ("workflow_action", {"run", "status", "results", "cancel"}),
+}
+
+
+def _is_https_gateway(gateway_url: str | None) -> bool:
+    """An address the token may be sent to: https, or http on this machine."""
+    from umrs.client.transport import validate_gateway_url
+
+    try:
+        validate_gateway_url(gateway_url or "")
+    except ValueError:
+        return False
+    return True
+
+
+def _is_https_action(args, gateway_url: str | None) -> bool:
+    argument, subcommands = _HTTPS_ACTIONS.get(args.action, ("", set()))
+    if getattr(args, argument, None) not in subcommands:
+        return False
+    return _is_https_gateway(gateway_url)
+
+
 def _action_can_skip_zmq(args, gateway_url: str | None) -> bool:
     """Whether this action already has a local or HTTP implementation."""
     if _is_local_workflow_validation(args):
@@ -3816,7 +3842,7 @@ def _action_can_skip_zmq(args, gateway_url: str | None) -> bool:
         return True
     if _is_gateway_bucket_list(args) or _is_gateway_workflow_action(args):
         return True
-    return _is_gateway_model_action(args)
+    return _is_gateway_model_action(args) or _is_https_action(args, gateway_url)
 
 
 def _action_ping(ctx):
@@ -4519,6 +4545,108 @@ def _action_monitor(ctx):
     return 0
 
 
+def _https_transport(ctx):
+    """The shared HTTPS transport for this profile; None when it has no token."""
+    from umrs.client.transport import GatewayTransport, TransportConfig
+
+    token = (_resolve_session_jwt(ctx.connection) or "").strip()
+    if not token:
+        return None
+    return GatewayTransport(TransportConfig(_get_gateway_url_from_ctx(ctx), token))
+
+
+def _missing_token_reply(ctx) -> dict:
+    profile = getattr(ctx.connection, "profile_name", None) or "default"
+    return {
+        "status": "error",
+        "message": (
+            f"No token for the gateway of profile '{profile}'. "
+            "Run `umrs login <token>`, or set UMRS_JWT_TOKEN."
+        ),
+        "code": "token_missing",
+    }
+
+
+def _print_https_error(parsed: dict) -> None:
+    print(f"{_red('✗')} {parsed.get('message', 'unknown error')}")
+    for label, key in (
+        ("code", "code"),
+        ("HTTP status", "http_status"),
+        ("request id", "request_id"),
+    ):
+        if parsed.get(key):
+            print(f"  {label}: {parsed[key]}")
+
+
+def _run_https_command(ctx, request, show) -> int:
+    """One command over HTTPS: ``request(transport)`` gives the reply to print.
+
+    A refusal or a network failure ends the command. It is not tried again
+    over ZeroMQ: a run could start twice.
+    """
+    try:
+        transport = _https_transport(ctx)
+        parsed = request(transport) if transport else _missing_token_reply(ctx)
+    except ValueError as exc:
+        parsed = {"status": "error", "message": str(exc)}
+    ok = parsed.get("status") == "ok"
+    if ctx.args.output == "json":
+        print(_json.dumps(parsed, ensure_ascii=False))
+    elif ok:
+        show(parsed)
+    else:
+        _print_https_error(parsed)
+    return 0 if ok else 1
+
+
+def _workflow_run_params(ctx) -> dict:
+    args = ctx.args
+    params = (
+        parse_json_object_arg(args.params, field_name="params") if args.params else {}
+    )
+    bucket = _resolve_workflow_bucket(ctx, args.bucket)
+    return {**params, "bucket": bucket} if bucket else params
+
+
+def _print_workflow_cancel(parsed: dict) -> None:
+    print(f"{_green('✓')} {parsed['message']}")
+
+
+def _action_workflow_https(ctx) -> int:
+    """``umrs workflow run | status | results | cancel`` over HTTPS."""
+    from umrs.client import workflow_http
+
+    args = ctx.args
+    action = args.workflow_action
+    show = {
+        "run": _print_workflow_run,
+        "status": _print_workflow_status,
+        "results": _print_workflow_results,
+        "cancel": _print_workflow_cancel,
+    }[action]
+
+    def request(transport):
+        if action == "run":
+            result = workflow_http.run(
+                transport, args.workflow_name, _workflow_run_params(ctx)
+            )
+        else:
+            call = getattr(workflow_http, action)
+            result = call(transport, args.execution_id)
+        return workflow_http.cli_reply(action, result)
+
+    return _run_https_command(ctx, request, show)
+
+
+def _action_workflow_entry(ctx) -> int:
+    """HTTPS when ``main`` opened no queue for it; else the ZeroMQ handler."""
+    if ctx.control_mq is None and _is_https_action(
+        ctx.args, _get_gateway_url_from_ctx(ctx)
+    ):
+        return _action_workflow_https(ctx)
+    return _action_workflow(ctx)
+
+
 def _action_workflow(ctx):
     """Unified dispatch for ``umrs workflow <action>``.
 
@@ -4814,7 +4942,7 @@ def _print_workflow_results(parsed: dict) -> None:
     if artifacts:
         print(f"\n{_bold('Artifacts')}:")
         for a in artifacts:
-            print(f"  • {a}")
+            print(f"  • {a.get('key', a) if isinstance(a, dict) else a}")
 
 
 def _print_workflow_errors(parsed: dict) -> None:
@@ -6979,7 +7107,7 @@ _ACTION_HANDLERS = {
     "job": _action_job,
     "endpoint": _action_endpoint,
     "monitor": _action_monitor,
-    "workflow": _action_workflow,
+    "workflow": _action_workflow_entry,
     # New umbrella handlers
     "bucket": _action_bucket,
     "data": _action_data,
