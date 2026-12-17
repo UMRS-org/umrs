@@ -264,6 +264,29 @@ def test_endpoint_routes_refuse_it_by_name(catalog, endpoint_client, monkeypatch
     assert "'linear-demo' is a science model" in response.json()["detail"]
 
 
+@pytest.mark.parametrize("science_name", ["a-analysis", "z-analysis"])
+def test_upgrade_takes_a_folder_that_also_holds_a_served_model(
+    catalog, endpoint_client, monkeypatch, science_name
+):
+    """A script may lie next to the weights; the order of the names is no rule."""
+    store = catalog_store(catalog)
+    script = ModelScript.from_dict(SCRIPT)
+    for name, model_type, block in sorted(
+        [(science_name, ModelType.SCIENCE, script), ("base", ModelType.LLM, None)],
+        key=lambda row: row[0],
+    ):
+        store.create_model(name, ModelScope.SYSTEM, "/models/base", model_type, script=block)
+
+    def launcher():
+        raise HTTPException(418, "reached the launcher")
+
+    monkeypatch.setattr("umrs.orchestrator.service.get_orchestration_service", launcher)
+    response = endpoint_client.post(
+        "/umrs/endpoints/job-1/upgrade?project_id=p1", json={"model_path": "/models/base"}
+    )
+    assert response.status_code == 418, response.text
+
+
 def test_a_queued_endpoint_job_is_refused_at_submit(client):
     from umrs.api.endpoint_policy import _check_endpoint_spec_model
 
