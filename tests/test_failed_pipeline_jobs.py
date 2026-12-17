@@ -1,22 +1,24 @@
-"""A PROCESS_OBJECTS job that fails, in part or whole: every task and every
-bucket status ends, in Error where something was lost, and the users merged
-into the same job are not affected."""
+"""A PROCESS_OBJECTS, UPDATE or RECOMPUTE job that fails, in part or whole:
+every task and every bucket status ends, in Error where something was lost, and
+the users merged into the same job are not affected."""
 
 from __future__ import annotations
 
 import io
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import boto3
 import pytest
+from botocore.config import Config
 from botocore.exceptions import ClientError, EndpointConnectionError
 from PIL import Image
 from umrs.core.ephemeral_store import EphemeralStore
 from umrs.core.thread_pool import PoolConfig, ThreadPoolManager
 from umrs.core.UMRSThreads import UMRSThreads
 from umrs.inference.embeddings import compute_and_store_embedding_batch
-from umrs.server import processing, rivault_launcher
+from umrs.server import maintenance, processing, rivault_launcher
 from umrs.shared.buckets import BucketsCfg, ServerBucketEntry
 from umrs.shared.storage.s3 import is_store_failure
 
@@ -29,9 +31,17 @@ class _S3:
 
     def __init__(self, *keys):
         self.keys = keys
+        self.listed = keys
         self.bodies: dict[str, bytes] = {}
         self.asked: list[str] = []
         self.error: Exception | None = None
+        self.list_error: Exception | None = None
+        self.exceptions = SimpleNamespace(NoSuchBucket=KeyError)
+
+    def list_objects_v2(self, **_kwargs):
+        if self.list_error is not None:
+            raise self.list_error
+        return {"Contents": [{"Key": k, "ETag": '"e"', "Size": 1} for k in self.listed]}
 
     def get_object(self, Bucket, Key):  # noqa: N803 — boto3 signature
         self.asked.append(Key)
@@ -292,3 +302,151 @@ def test_a_bucket_the_pipeline_does_not_process_ends_its_task(site):
     site.cfg.store("alice", _entry("alice", site.stores["alice"], site.model, False))
     assert _send(site, "alice", "k1")[-1] == "Completed"
     assert site.backend.jobs == []
+
+
+@pytest.fixture
+def cut_body():
+    """A real client and a store that cuts the body of the key ``cut``."""
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 — http.server name
+            self.send_response(200)
+            self.send_header("ETag", '"e"')
+            self.send_header("Content-Length", "100" if self.path.endswith("cut") else "4")
+            self.end_headers()
+            self.wfile.write(b"text")
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield boto3.client(
+        "s3",
+        endpoint_url=f"http://127.0.0.1:{server.server_port}",
+        region_name="us-east-1",
+        aws_access_key_id="x",
+        aws_secret_access_key="x",
+        config=Config(
+            retries={"total_max_attempts": 1}, s3={"addressing_style": "path"}, proxies={}
+        ),
+    )
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_cut_body_concerns_that_object_only(site, cut_body):
+    site.stores["alice"].get_object = cut_body.get_object
+    statuses = _send(site, "alice", "k1", "cut", "k2")
+    _finish(site)
+    assert (statuses[-1], _works(site, "alice")) == ("Error", ["Error"])
+    assert site.backend.stored == ["alice/k1", "alice/k2"]
+
+
+# -- UPDATE and RECOMPUTE ------------------------------------------------------
+
+
+@pytest.fixture(params=["UPDATE", "RECOMPUTE"])
+def maintain(request, site, monkeypatch):
+    """Run the command for a user on the pool: ``(task statuses, stored status)``."""
+    monkeypatch.setattr(
+        maintenance,
+        "check_S3_object_status_in_db",
+        lambda _path, objects, *_args: [{"status": "not_found"} for _ in objects],
+    )
+    site.backend.go.set()
+
+    def _run(user):
+        statuses: list[str] = []
+        maintenance.handle_maintenance_command(
+            site.threads, request.param, user, site.cfg, "cpu", site.backend,
+            "", {}, request.param, update_status_callback=statuses.append,
+        )  # fmt: skip
+        site.threads.waitall()
+        return statuses, site.threads.status_store[user or "alice"][request.param]
+
+    return _run
+
+
+def test_maintenance_without_a_failure_ends_completed(site, maintain):
+    statuses, stored = maintain("alice")
+    assert statuses[-1] == "Completed"
+    assert "error" not in stored and "Error" not in stored["summary"]
+    assert stored["data"]["alice"]["status"] == "Done"
+    assert site.backend.stored == ["alice/k1", "alice/k2"]
+
+
+def _unreadable_object(site):
+    site.stores["alice"].listed = ("k1", "gone", "k2")
+    return ["alice/k1", "alice/k2"]
+
+
+def _store_fails_after_the_listing(site):
+    site.stores["alice"].error = _http_error(503, "503")
+    return []
+
+
+def _store_cannot_be_listed(site):
+    site.stores["alice"].list_error = EndpointConnectionError(endpoint_url="http://store")
+    return []
+
+
+def _model_raises(site):
+    site.model.error = RuntimeError("out of memory")
+    return []
+
+
+def _launch_fails(site):
+    site.model.type = "rivault"
+    return []
+
+
+def test_a_quick_command_keeps_its_stored_outcome(site, maintain, monkeypatch):
+    """The launcher registered the command after it had ended."""
+    submit = site.threads.pool.submit
+
+    def _ends_at_once(*args, **kwargs):
+        future = submit(*args, **kwargs)
+        future.result(TIMEOUT)
+        return future
+
+    monkeypatch.setattr(site.threads.pool, "submit", _ends_at_once)
+    statuses, stored = maintain("alice")
+    assert statuses[-1] == "Completed"
+    assert stored["data"]["alice"]["nb_objects"] in (2, "0/2")
+
+
+@pytest.mark.parametrize(
+    "break_it",
+    [
+        _unreadable_object,
+        _store_fails_after_the_listing,
+        _store_cannot_be_listed,
+        _model_raises,
+        _launch_fails,
+    ],
+)
+def test_maintenance_that_loses_objects_ends_in_error(site, maintain, monkeypatch, break_it):
+    def _no_node(_model):
+        raise RuntimeError("no node")
+
+    monkeypatch.setattr(rivault_launcher, "launch_rivault_model", _no_node)
+    stored_objects = break_it(site)
+    statuses, stored = maintain("alice")
+    assert statuses[-1] == "Error"
+    assert "Completed" not in statuses
+    assert stored["error"].startswith("Objects were not indexed in 1 bucket(s): alice.")
+    assert stored["error"] in stored["summary"]
+    assert stored["data"]["alice"]["status"] == "Error"
+    assert site.backend.stored == stored_objects
+
+
+def test_maintenance_of_all_users_goes_on_and_tells_each_user_their_own(site, maintain):
+    """The server's own run (``--force-update``): alice's store is down."""
+    site.stores["alice"].list_error = EndpointConnectionError(endpoint_url="http://store")
+    statuses, stored = maintain(None)
+    assert statuses[-1] == "Error"
+    assert "alice" in stored["error"]
+    assert site.backend.stored == ["bob/k1", "bob/k2"]
+    bob = next(v for k, v in site.threads.status_store["bob"].items() if k != KEY)
+    assert "error" not in bob and list(bob["data"]) == ["bob"]

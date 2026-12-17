@@ -583,6 +583,29 @@ class UMRSThreads:
 
         return thread_ident
 
+    def _launch_maintenance(
+        self, target, args, client_id, buckets_cfg, key, update_status_callback
+    ):
+        """Run a maintenance command on the pool; its worker's ident.
+
+        The worker registers its own STATUS entry before it starts. Registered
+        from here, after the submission, the entry of a quick command came
+        last: it replaced the stored outcome and stayed Running."""
+        keys_per_bucket = {
+            path_to_bucket: entry.num_objects
+            for path_to_bucket, entry in buckets_cfg.items()
+            if client_id is None or entry.s3_username == client_id
+        }
+
+        def _registered(*a):
+            self.update_thread_dict(buckets_cfg, keys_per_bucket, key)
+            return target(*a)
+
+        thread_ident, _future = self._submit_to_pool(
+            _registered, args, key, update_status_callback=update_status_callback
+        )
+        return thread_ident
+
     def launch_check_objects(
         self,
         client_id,
@@ -594,7 +617,7 @@ class UMRSThreads:
     ):
         from umrs.server.maintenance import check_objects
 
-        thread_ident, future = self._submit_to_pool(
+        return self._launch_maintenance(
             check_objects,
             (
                 self,
@@ -605,20 +628,11 @@ class UMRSThreads:
                 log_output,
                 update_status_callback,
             ),
+            client_id,
+            buckets_cfg,
             key,
-            update_status_callback=update_status_callback,
+            update_status_callback,
         )
-
-        keys_per_bucket = {}
-        for path_to_bucket, entry in buckets_cfg.items():
-            if client_id is None or entry.s3_username == client_id:
-                keys_per_bucket[path_to_bucket] = entry.num_objects
-
-        self.update_thread_dict(
-            buckets_cfg, keys_per_bucket, key, thread_ident=thread_ident
-        )
-
-        return thread_ident
 
     def launch_update_objects(
         self,
@@ -633,7 +647,7 @@ class UMRSThreads:
     ):
         from umrs.server.maintenance import update_objects
 
-        thread_ident, future = self._submit_to_pool(
+        return self._launch_maintenance(
             update_objects,
             (
                 self,
@@ -646,20 +660,11 @@ class UMRSThreads:
                 log_output,
                 update_status_callback,
             ),
+            client_id,
+            buckets_cfg,
             key,
-            update_status_callback=update_status_callback,
+            update_status_callback,
         )
-
-        keys_per_bucket = {}
-        for path_to_bucket, entry in buckets_cfg.items():
-            if client_id is None or entry.s3_username == client_id:
-                keys_per_bucket[path_to_bucket] = entry.num_objects
-
-        self.update_thread_dict(
-            buckets_cfg, keys_per_bucket, key, thread_ident=thread_ident
-        )
-
-        return thread_ident
 
     def launch_recompute_all_objects(
         self,
@@ -673,7 +678,7 @@ class UMRSThreads:
     ):
         from umrs.server.maintenance import recompute_all_objects
 
-        thread_ident, future = self._submit_to_pool(
+        return self._launch_maintenance(
             recompute_all_objects,
             (
                 self,
@@ -685,20 +690,11 @@ class UMRSThreads:
                 log_output,
                 update_status_callback,
             ),
+            client_id,
+            buckets_cfg,
             key,
-            update_status_callback=update_status_callback,
+            update_status_callback,
         )
-
-        keys_per_bucket = {}
-        for path_to_bucket, entry in buckets_cfg.items():
-            if client_id is None or entry.s3_username == client_id:
-                keys_per_bucket[path_to_bucket] = entry.num_objects
-
-        self.update_thread_dict(
-            buckets_cfg, keys_per_bucket, key, thread_ident=thread_ident
-        )
-
-        return thread_ident
 
     def update_thread_dict(
         self,
