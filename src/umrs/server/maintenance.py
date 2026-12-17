@@ -23,6 +23,100 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
+def _index_objects(
+    active_threads, entry, s3_objects, buckets_cfg, device, embedding_backend, key,
+    force_recompute=False,
+):
+    """Index objects of one bucket in this thread: ``(ok, seconds)``. ``ok`` is
+    False when one of them was not indexed."""
+    from umrs.server.processing import process_s3_objects_batch
+
+    if not s3_objects:
+        return True, 0.0
+    statuses: list[str] = []  # an unreadable object is reported, it does not raise
+    start_time = time.perf_counter()
+    process_s3_objects_batch(
+        active_threads,
+        [(entry.s3_username, s3_objects)],
+        buckets_cfg,
+        device,
+        embedding_backend,
+        key,
+        client_callbacks={entry.s3_username: statuses.append},
+        update_when_done=False,
+        force_recompute=force_recompute,
+    )
+    return TaskStatus.ERROR not in statuses, round(time.perf_counter() - start_time, 3)
+
+
+def _index_each_bucket(username, buckets_cfg, index_bucket):
+    """Run ``index_bucket(path, entry) -> (ok, seconds, nb_objects, bytes)`` on
+    every bucket of *username* (None: all users); the rows of the summary. A
+    bucket that raises has failed, and the next ones are still indexed."""
+    rows = {}
+    for path_to_bucket, entry in buckets_cfg.items():
+        if username is not None and username != entry.s3_username:
+            continue
+        with entry.reentrant_lock:
+            try:
+                ok, duration, nb_objects, size = index_bucket(path_to_bucket, entry)
+            except Exception:
+                logger.exception("bucket %s was not indexed", path_to_bucket)
+                ok, duration, nb_objects, size = False, 0.0, "unknown", 0
+        rows[path_to_bucket] = {
+            "bucket_alias": entry.bucket_alias,
+            "duration": duration,
+            "nb_objects": nb_objects,
+            "modality_name": entry.modality_name,
+            "s3_username": entry.s3_username,
+            "total_size_MB": round(size / (1024**2), 3),
+            "model": entry.model,
+            "status": "Done" if ok else "Error",
+        }
+    return rows
+
+
+def _indexing_outcome(rows, update):
+    """The stored status of RECOMPUTE and UPDATE: the table, and the buckets
+    with objects that were not indexed."""
+    outcome = {
+        "summary": pretty_print_recompute(rows, update=update, print_output=False),
+        "data": rows,
+    }
+    failed = sorted(path for path, row in rows.items() if row["status"] == "Error")
+    if failed:
+        outcome["error"] = (
+            f"Objects were not indexed in {len(failed)} bucket(s): {', '.join(failed)}."
+            " The server log gives the cause."
+        )
+        outcome["summary"] += f"\nError: {outcome['error']}\n"
+    return outcome
+
+
+def _finish_indexing(
+    active_threads, username, buckets_cfg, key, rows, update, log_output,
+    update_status_callback,
+):
+    """Store the outcome for the users concerned and end the task, in Error
+    when one bucket failed."""
+    outcome = _indexing_outcome(rows, update)
+    if log_output:
+        logger.info(outcome["summary"])
+
+    if active_threads.is_worker_thread():
+        active_threads.update_status_to_done()
+        active_threads.record_status_for_users_by_key(
+            _concerned_users(username, buckets_cfg), key
+        )
+        active_threads.remove_from_running_list()
+
+    filter_outcome(active_threads, outcome, buckets_cfg, key, username=username)
+    if update_status_callback:
+        update_status_callback(
+            TaskStatus.ERROR if "error" in outcome else TaskStatus.COMPLETED
+        )
+
+
 def recompute_all_objects(
     active_threads,
     username,
@@ -43,64 +137,36 @@ def recompute_all_objects(
     if update_status_callback:
         update_status_callback(TaskStatus.RUNNING)
 
-    recompute_dict = {}
-
-    for path_to_bucket, entry in buckets_cfg.items():
-        with entry.reentrant_lock:
-            # skip none matching username
-            if username is not None and username != entry.s3_username:
-                continue
-            s3_objects, total_size, _ = list_s3_bucket(
-                entry.s3_connection, path_to_bucket
-            )
-            if len(s3_objects) > 0:
-                from umrs.server.processing import process_s3_objects_batch
-
-                start_time = time.perf_counter()
-                process_s3_objects_batch(
-                    active_threads,
-                    [(entry.s3_username, s3_objects)],
-                    buckets_cfg,
-                    device,
-                    embedding_backend,
-                    key,
-                    client_callbacks={},
-                    update_when_done=False,
-                    force_recompute=True,
-                )
-                duration = round((time.perf_counter() - start_time), 3)
-            else:
-                duration = 0
-
-            recompute_dict[path_to_bucket] = {
-                "bucket_alias": entry.bucket_alias,
-                "duration": duration,
-                "nb_objects": len(s3_objects),
-                "modality_name": entry.modality_name,
-                "s3_username": entry.s3_username,
-                "total_size_MB": round(total_size / (1024**2), 3),
-                "model": entry.model,
-            }
-
-    summary = pretty_print_recompute(recompute_dict, print_output=False)
-    if log_output:
-        logger.info(summary)
-
-    if active_threads.is_worker_thread():
-        active_threads.update_status_to_done()
-        users = (
-            {username}
-            if username is not None
-            else {entry.s3_username for entry in buckets_cfg.values()}
+    def _recompute(path_to_bucket, entry):
+        s3_objects, total_size, _ = list_s3_bucket(
+            entry.s3_connection, path_to_bucket, raise_errors=True
         )
-        active_threads.record_status_for_users_by_key(users, key)
-        active_threads.remove_from_running_list()
+        ok, duration = _index_objects(
+            active_threads, entry, s3_objects, buckets_cfg, device, embedding_backend,
+            key, force_recompute=True,
+        )
+        return ok, duration, len(s3_objects), total_size
 
-    outcome = {"summary": summary, "data": recompute_dict}
-    filter_outcome(active_threads, outcome, buckets_cfg, key, username=username)
-    # execute callback to update task status to completed
-    if update_status_callback:
-        update_status_callback(TaskStatus.COMPLETED)
+    rows = _index_each_bucket(username, buckets_cfg, _recompute)
+    _finish_indexing(
+        active_threads, username, buckets_cfg, key, rows, False, log_output,
+        update_status_callback,
+    )
+
+
+def _objects_to_update(path_to_bucket, s3_objects, checksums, buckets_cfg, verbose):
+    """The objects whose database row is missing or of another content."""
+    status = check_S3_object_status_in_db(
+        path_to_bucket, s3_objects, checksums, buckets_cfg
+    )
+    if verbose:
+        for s3_object, row in zip(s3_objects, status, strict=True):
+            logger.info(f"{s3_object}: {row['status']}")
+    return [
+        s3_object
+        for s3_object, row in zip(s3_objects, status, strict=True)
+        if row["status"] != "match"
+    ]
 
 
 def update_objects(
@@ -124,76 +190,24 @@ def update_objects(
     if update_status_callback:
         update_status_callback(TaskStatus.RUNNING)
 
-    update_dict = {}
-
-    for path_to_bucket, entry in buckets_cfg.items():
-        with entry.reentrant_lock:
-            # skip none matching username
-            if username is not None and username != entry.s3_username:
-                continue
-            s3_objects, total_size, checksums = list_s3_bucket(
-                entry.s3_connection, path_to_bucket
-            )
-            status = check_S3_object_status_in_db(
-                path_to_bucket, s3_objects, checksums, buckets_cfg
-            )
-
-            to_update_objects = []
-            for i, s3_object in enumerate(s3_objects):
-                s = status[i]["status"]
-                if verbose:
-                    logger.info(f"{s3_object}: {s}")
-                if s != "match":
-                    to_update_objects.append(s3_object)
-
-            if len(to_update_objects) > 0:
-                from umrs.server.processing import process_s3_objects_batch
-
-                start_time = time.perf_counter()
-                process_s3_objects_batch(
-                    active_threads,
-                    [(entry.s3_username, to_update_objects)],
-                    buckets_cfg,
-                    device,
-                    embedding_backend,
-                    key,
-                    client_callbacks={},
-                    update_when_done=False,
-                )
-                duration = round(time.perf_counter() - start_time, 3)
-            else:
-                duration = 0.0
-
-            update_dict[path_to_bucket] = {
-                "bucket_alias": entry.bucket_alias,
-                "duration": duration,
-                "nb_objects": f"{len(s3_objects) - len(to_update_objects)}/{len(s3_objects)}",
-                "modality_name": entry.modality_name,
-                "s3_username": entry.s3_username,
-                "total_size_MB": round(total_size / (1024**2), 3),
-                "model": entry.model,
-            }
-
-    summary = pretty_print_recompute(update_dict, update=True, print_output=False)
-    if log_output:
-        logger.info(summary)
-
-    if active_threads.is_worker_thread():
-        active_threads.update_status_to_done()
-        users = (
-            {username}
-            if username is not None
-            else {entry.s3_username for entry in buckets_cfg.values()}
+    def _update(path_to_bucket, entry):
+        s3_objects, total_size, checksums = list_s3_bucket(
+            entry.s3_connection, path_to_bucket, raise_errors=True
         )
-        active_threads.record_status_for_users_by_key(users, key)
-        active_threads.remove_from_running_list()
+        outdated = _objects_to_update(
+            path_to_bucket, s3_objects, checksums, buckets_cfg, verbose
+        )
+        ok, duration = _index_objects(
+            active_threads, entry, outdated, buckets_cfg, device, embedding_backend, key
+        )
+        synced = f"{len(s3_objects) - len(outdated)}/{len(s3_objects)}"
+        return ok, duration, synced, total_size
 
-    outcome = {"summary": summary, "data": update_dict}
-    filter_outcome(active_threads, outcome, buckets_cfg, key, username=username)
-
-    # execute callback to update task status to completed
-    if update_status_callback:
-        update_status_callback(TaskStatus.COMPLETED)
+    rows = _index_each_bucket(username, buckets_cfg, _update)
+    _finish_indexing(
+        active_threads, username, buckets_cfg, key, rows, True, log_output,
+        update_status_callback,
+    )
 
 
 def check_objects(
@@ -296,18 +310,20 @@ def check_objects(
 # ---------------------------------------------------------------------------
 
 
+def _concerned_users(username, buckets_cfg):
+    """*username*, or every user with a bucket for None."""
+    if username is not None:
+        return {username}
+    return {entry.s3_username for entry in buckets_cfg.values()}
+
+
 def filter_outcome(active_threads, outcome, buckets_cfg, key, username=None):
     """Store outcome in the status store, scoped to the requesting user.
 
     username=None (admin/bootstrap): store for every user in buckets_cfg.
     username set (regular user): store only for that user.
     """
-    users = (
-        {username}
-        if username is not None
-        else {entry.s3_username for entry in buckets_cfg.values()}
-    )
-    for user in users:
+    for user in _concerned_users(username, buckets_cfg):
         filtered_outcome = _filter_outcome_for_client(key, outcome, user, buckets_cfg)
         active_threads.record_status(user, key, filtered_outcome)
 
@@ -335,10 +351,7 @@ def _filter_outcome_for_client(cmd, outcome, client_id, buckets_cfg):
         if cmd in (TaskCmd.RECOMPUTE, TaskCmd.UPDATE):
             full = outcome.get("data", {}) if isinstance(outcome, dict) else {}
             filtered = _filter_dict_by_user(full, client_id)
-            summary = pretty_print_recompute(
-                filtered, update=(cmd == TaskCmd.UPDATE), print_output=False
-            )
-            return {"summary": summary, "data": filtered}
+            return _indexing_outcome(filtered, update=(cmd == TaskCmd.UPDATE))
 
         if cmd == TaskCmd.CHECK:
             full = outcome.get("data", {}) if isinstance(outcome, dict) else {}

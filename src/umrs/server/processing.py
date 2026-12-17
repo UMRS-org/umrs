@@ -3,7 +3,7 @@
 import logging
 import os
 import threading
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from umrs.core.TaskCmdStatus import TaskStatus
 from umrs.core.UMRSThreads import ThreadStatus
@@ -114,18 +114,23 @@ def _resolve_model_groups(keys_per_bucket, bucket_to_clients, buckets_cfg,
     return model_groups, bucket_errors
 
 
+def objects_are_processed(store_embeddings_flag, model) -> bool:
+    """Whether the pipeline does anything with a bucket's objects: it stores
+    their embeddings, or the model writes files or is a user script/workflow."""
+    return bool(
+        store_embeddings_flag
+        or (model is not None and getattr(model, "return_type", None) == "file")
+        or (model is not None and getattr(model, "type", None) in ("user_script", "user_workflow"))
+    )
+
+
 def _pack_model_group_slot(result, path_to_bucket, s3_keys, device, buckets_cfg,
                            force_recompute, clients):
     """One bucket's resolved config → its model-group slot, or None to skip."""
     (user, data_base, table_name, model, store_embeddings_flag,
      modality_name, task, s3_connection, output_bucket, reentrant_lock,
      keep_endpoint) = result
-    should_process = (
-        store_embeddings_flag
-        or (model is not None and getattr(model, "return_type", None) == "file")
-        or (model is not None and getattr(model, "type", None) in ("user_script", "user_workflow"))
-    )
-    if not should_process:
+    if not objects_are_processed(store_embeddings_flag, model):
         logger.info("No embeddings configured for bucket '%s', skipping", path_to_bucket)
         buckets_cfg.update_num_objects(path_to_bucket)
         return None
@@ -158,6 +163,15 @@ def _fire_bucket_error_callbacks(bucket_errors, bucket_to_clients, client_callba
             if cb:
                 cb(TaskStatus.ERROR)
     return errored_clients
+
+
+def _complete_clients_without_work(result_groups, client_callbacks, errored_clients):
+    """Completed for a client none of whose buckets is processed: no job runs
+    for it, so nothing else would end its task."""
+    busy = set().union(*(callbacks for _items, callbacks, _users in result_groups))
+    for cid in client_callbacks.keys() - busy - errored_clients:
+        client_callbacks[cid](TaskStatus.RUNNING)
+        client_callbacks[cid](TaskStatus.COMPLETED)
 
 
 def _assemble_result_groups(model_groups, client_callbacks, errored_clients):
@@ -219,7 +233,9 @@ def prepare_model_groups(
         if callback:
             callback(TaskStatus.ERROR)
     errored_clients |= refused
-    return _assemble_result_groups(model_groups, client_callbacks, errored_clients)
+    groups = _assemble_result_groups(model_groups, client_callbacks, errored_clients)
+    _complete_clients_without_work(groups, client_callbacks, errored_clients)
+    return groups
 
 
 def _launch_group_rivault_model(model, items, group_callbacks):
@@ -319,13 +335,15 @@ class _GroupStatus:
         of its buckets is done.
     Until then it stays Launched (Initializing during a RiVault launch).
     Each bucket's own STATUS line follows too (``set_work_status``): Pending,
-    Running at its first forward pass, Done (Error) once stored.
+    Running at its first forward pass, Done (Error) once stored. A merged job
+    may hold a bucket several times (one item per request): its line ends with
+    the last of them, in Error if one failed.
     Called from the pool thread only.
     """
 
     def __init__(self, items, client_sets, group_callbacks, buckets_cfg,
                  set_work_status=None):
-        self._paths = [item["path_to_bucket"] for item in items]
+        self.paths = [item["path_to_bucket"] for item in items]
         self._set_work_status = set_work_status  # (path_to_bucket, status)
         self._client_sets = client_sets  # bucket index -> its clients
         self._callbacks = group_callbacks  # client -> status callback
@@ -335,6 +353,8 @@ class _GroupStatus:
             for cid in clients:
                 self._buckets_left[cid] = self._buckets_left.get(cid, 0) + 1
         self._buckets_done: set = set()
+        self._path_items_left = Counter(self.paths)
+        self._failed_paths: set = set()
         self._running: set = set()
         self._failed: set = set()
         self._finished: set = set()
@@ -346,8 +366,8 @@ class _GroupStatus:
 
     def bucket_done(self, bucket, ok) -> None:
         self._buckets_done.add(bucket)
-        self._buckets_cfg.update_num_objects(self._paths[bucket])
-        self._work_status(bucket, ThreadStatus.DONE if ok else ThreadStatus.ERROR)
+        self._buckets_cfg.update_num_objects(self.paths[bucket])
+        self._close_work(bucket, ok)
         for cid in self._client_sets[bucket]:
             if not ok:
                 self._failed.add(cid)
@@ -364,6 +384,36 @@ class _GroupStatus:
         for cid in self._callbacks:
             if cid not in self._finished:
                 self._finish(cid)
+
+    def fail(self) -> None:
+        """The job raised: every bucket and client it left open ends in Error.
+        One step that fails here (the database is down) does not stop the
+        others."""
+        open_buckets = [b for b in range(len(self.paths)) if b not in self._buckets_done]
+        self._buckets_done.update(open_buckets)
+        for bucket in open_buckets:
+            self._try(self._close_work, bucket, False)
+            self._try(self._buckets_cfg.update_num_objects, self.paths[bucket])
+        for cid in self._callbacks.keys() - self._finished:
+            self._failed.add(cid)
+            self._try(self._finish, cid)
+
+    @staticmethod
+    def _try(step, *args) -> None:
+        try:
+            step(*args)
+        except Exception:
+            logger.exception("[THREAD] could not close a part of a failed job")
+
+    def _close_work(self, bucket, ok) -> None:
+        """Done or Error on the bucket's STATUS line, with its last item."""
+        path = self.paths[bucket]
+        self._path_items_left[path] -= 1
+        if not ok:
+            self._failed_paths.add(path)
+        if not self._path_items_left[path]:
+            failed = path in self._failed_paths
+            self._work_status(bucket, ThreadStatus.ERROR if failed else ThreadStatus.DONE)
 
     def _set_running(self, cid) -> None:
         if cid not in self._running:
@@ -382,7 +432,7 @@ class _GroupStatus:
 
     def _work_status(self, bucket, status) -> None:
         if self._set_work_status:
-            self._set_work_status(self._paths[bucket], status)
+            self._set_work_status(self.paths[bucket], status)
 
 
 def _release_phase_for_group(active_threads, items) -> None:
@@ -444,6 +494,10 @@ def process_model_group(
 ):
     """Process one model group in a pool thread.
 
+    Whatever happens, the group's works and tasks reach a final status: a
+    failed RiVault launch or an exception of the backend (re-raised) leaves
+    them in Error, never in Pending or Running.
+
     Handles Rivault model launch (when needed), acquires per-bucket
     reentrant locks, runs a single ``compute_and_store_batch`` call, fires
     per-client status callbacks as each client's objects are computed and
@@ -474,6 +528,28 @@ def process_model_group(
         sorted(group_callbacks.keys()),
     )
 
+    try:
+        ran = _run_group(
+            active_threads, items, group_callbacks, buckets_cfg, embedding_backend, key
+        )
+    finally:
+        # --- Thread-dict lifecycle --- (a work still open goes to Error)
+        if update_when_done:
+            active_threads.update_status_to_done()
+            active_threads.record_status_for_users_by_key(all_users, key)
+            active_threads.remove_from_running_list()
+    if not ran:
+        return
+
+    _release_phase_for_group(active_threads, items)
+    _report_group_pretty_status(active_threads, all_users)
+
+
+def _run_group(
+    active_threads, items, group_callbacks, buckets_cfg, embedding_backend, key
+) -> bool:
+    """Launch the model if needed and compute the group; False when the
+    launch failed (its clients are then in Error)."""
     # No RUNNING here: each client goes to Running when its objects enter a
     # forward pass, and to Completed when they are stored (_GroupStatus).
     model = items[0]["model"]
@@ -482,7 +558,7 @@ def process_model_group(
     if getattr(model, "type", None) == "rivault":
         model = _launch_group_rivault_model(model, items, group_callbacks)
         if model is None:
-            return
+            return False
 
     # --- Extract and acquire per-bucket locks ---
     reentrant_locks, client_sets = _pop_locks_and_clients(items)
@@ -490,17 +566,15 @@ def process_model_group(
         items, client_sets, group_callbacks, buckets_cfg,
         set_work_status=lambda path, st: active_threads.set_work_status(path, st, key),
     )
-    results = _compute_group_batch(embedding_backend, items, reentrant_locks, status)
-    status.finish(results)
-
-    # --- Thread-dict lifecycle ---
-    if update_when_done:
-        active_threads.update_status_to_done()
-        active_threads.record_status_for_users_by_key(all_users, key)
-        active_threads.remove_from_running_list()
-
-    _release_phase_for_group(active_threads, items)
-    _report_group_pretty_status(active_threads, all_users)
+    try:
+        results = _compute_group_batch(embedding_backend, items, reentrant_locks, status)
+        status.finish(results)
+    except Exception:
+        # Logged here: the pool only keeps the exception in the job's Future.
+        logger.exception("[THREAD] job failed for buckets %s", status.paths)
+        status.fail()
+        raise
+    return True
 
 
 def process_s3_objects_batch(

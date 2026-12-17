@@ -281,9 +281,9 @@ class UMRSThreads:
                 (self, items, callbacks, buckets_cfg, embedding_backend, key, users),
             )
         except Exception:
-            # No job will run: the groups are no longer queued either (the
-            # dispatcher sets their clients to Error).
-            self.record_status_for_users_by_key(self.drop_queued_works(items), key)
+            # No job will run: STATUS shows it, as the dispatcher sets the
+            # clients of these groups to Error.
+            self.record_status_for_users_by_key(self.fail_queued_works(items), key)
             raise
 
     def register_queued_work(self, buckets_cfg, items, key) -> None:
@@ -316,6 +316,24 @@ class UMRSThreads:
             for queued_key in [item.pop(_QUEUED_KEY, None) for item in items]:
                 entry = self.thread_dict.pop(queued_key, None) if queued_key else None
                 users.update(w.get("user") for w in (entry or {}).get("work", []))
+        return sorted(user for user in users if user)
+
+    def fail_queued_works(self, items) -> list[str]:
+        """Close the Queued entries of *items* in Error: their job never ran.
+        Only removing them left STATUS with the bucket's work before this one,
+        a Done. Returns their users; the caller re-records STATUS."""
+        users = set()
+        now = self._now_iso()
+        with self.lock:
+            for queued_key in [item.pop(_QUEUED_KEY, None) for item in items]:
+                entry = self.thread_dict.get(queued_key) if queued_key else None
+                if entry is None:
+                    continue
+                entry.update(status=ThreadStatus.DONE, updated_at=now)
+                for work in entry["work"]:
+                    work.update(status=ThreadStatus.ERROR, updated_at=now)
+                    users.add(work.get("user"))
+                self.thread_dict[queued_key] = entry
         return sorted(user for user in users if user)
 
     def _deposit_model_groups(self, groups, buckets_cfg, embedding_backend, key) -> None:
@@ -565,6 +583,29 @@ class UMRSThreads:
 
         return thread_ident
 
+    def _launch_maintenance(
+        self, target, args, client_id, buckets_cfg, key, update_status_callback
+    ):
+        """Run a maintenance command on the pool; its worker's ident.
+
+        The worker registers its own STATUS entry before it starts. Registered
+        from here, after the submission, the entry of a quick command came
+        last: it replaced the stored outcome and stayed Running."""
+        keys_per_bucket = {
+            path_to_bucket: entry.num_objects
+            for path_to_bucket, entry in buckets_cfg.items()
+            if client_id is None or entry.s3_username == client_id
+        }
+
+        def _registered(*a):
+            self.update_thread_dict(buckets_cfg, keys_per_bucket, key)
+            return target(*a)
+
+        thread_ident, _future = self._submit_to_pool(
+            _registered, args, key, update_status_callback=update_status_callback
+        )
+        return thread_ident
+
     def launch_check_objects(
         self,
         client_id,
@@ -576,7 +617,7 @@ class UMRSThreads:
     ):
         from umrs.server.maintenance import check_objects
 
-        thread_ident, future = self._submit_to_pool(
+        return self._launch_maintenance(
             check_objects,
             (
                 self,
@@ -587,20 +628,11 @@ class UMRSThreads:
                 log_output,
                 update_status_callback,
             ),
+            client_id,
+            buckets_cfg,
             key,
-            update_status_callback=update_status_callback,
+            update_status_callback,
         )
-
-        keys_per_bucket = {}
-        for path_to_bucket, entry in buckets_cfg.items():
-            if client_id is None or entry.s3_username == client_id:
-                keys_per_bucket[path_to_bucket] = entry.num_objects
-
-        self.update_thread_dict(
-            buckets_cfg, keys_per_bucket, key, thread_ident=thread_ident
-        )
-
-        return thread_ident
 
     def launch_update_objects(
         self,
@@ -615,7 +647,7 @@ class UMRSThreads:
     ):
         from umrs.server.maintenance import update_objects
 
-        thread_ident, future = self._submit_to_pool(
+        return self._launch_maintenance(
             update_objects,
             (
                 self,
@@ -628,20 +660,11 @@ class UMRSThreads:
                 log_output,
                 update_status_callback,
             ),
+            client_id,
+            buckets_cfg,
             key,
-            update_status_callback=update_status_callback,
+            update_status_callback,
         )
-
-        keys_per_bucket = {}
-        for path_to_bucket, entry in buckets_cfg.items():
-            if client_id is None or entry.s3_username == client_id:
-                keys_per_bucket[path_to_bucket] = entry.num_objects
-
-        self.update_thread_dict(
-            buckets_cfg, keys_per_bucket, key, thread_ident=thread_ident
-        )
-
-        return thread_ident
 
     def launch_recompute_all_objects(
         self,
@@ -655,7 +678,7 @@ class UMRSThreads:
     ):
         from umrs.server.maintenance import recompute_all_objects
 
-        thread_ident, future = self._submit_to_pool(
+        return self._launch_maintenance(
             recompute_all_objects,
             (
                 self,
@@ -667,20 +690,11 @@ class UMRSThreads:
                 log_output,
                 update_status_callback,
             ),
+            client_id,
+            buckets_cfg,
             key,
-            update_status_callback=update_status_callback,
+            update_status_callback,
         )
-
-        keys_per_bucket = {}
-        for path_to_bucket, entry in buckets_cfg.items():
-            if client_id is None or entry.s3_username == client_id:
-                keys_per_bucket[path_to_bucket] = entry.num_objects
-
-        self.update_thread_dict(
-            buckets_cfg, keys_per_bucket, key, thread_ident=thread_ident
-        )
-
-        return thread_ident
 
     def update_thread_dict(
         self,
