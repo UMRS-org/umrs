@@ -200,6 +200,83 @@ def test_a_text_parameter_gets_one_key_and_not_a_list(client, gateway, texts):
         client.run("count-words", data={"table": texts})
 
 
+@pytest.mark.parametrize(
+    ("rule", "sent"),
+    [
+        ({"type": ["string", "null"]}, "table/a.txt"),
+        ({"anyOf": [{"type": "string"}, {"type": "null"}]}, "table/a.txt"),
+        ({"oneOf": [{"type": "string"}, {"type": "array"}]}, ["table/a.txt"]),
+        ({"type": "array"}, ["table/a.txt"]),
+        ({}, ["table/a.txt"]),
+    ],
+)
+def test_the_schema_decides_between_one_key_and_a_list(client, gateway, texts, rule, sent):
+    gateway.definition = {
+        "steps": [{"stage_inputs": {"params": ["table"]}}],
+        "parameter_schema": {"properties": {"table": rule}},
+    }
+
+    client.run("count-words", data=texts / "a.txt")
+
+    assert gateway.started[0]["table"] == sent
+
+
+@pytest.mark.parametrize("name", ["text/", "maks", "mask/", "texts2"])
+def test_a_place_the_workflow_does_not_declare_is_refused(client, gateway, texts, name):
+    """The folder holds files of an earlier call: the run would read those."""
+    gateway.definition = {"steps": [{"stage_inputs": {"prefixes": ["texts/"], "params": ["mask"]}}]}
+    client.run("count-words", data={"texts/": texts})
+
+    with pytest.raises(UMRSError, match="It declares: texts/, mask") as refused:
+        client.run("count-words", data={name: texts})
+
+    assert refused.value.code == "destination_unknown"
+    assert len(gateway.started) == 1
+    assert len(gateway.store.keys(BUCKET)) == 2
+
+
+def test_a_folder_inside_or_above_a_declared_one_is_accepted(client, gateway, texts, tmp_path):
+    client.run("count-words", data={"texts/new": texts / "a.txt"})
+    with pytest.warns(UserWarning, match="1 file"):
+        client.run("count-words", data={"/": texts})
+
+    assert gateway.store.keys(BUCKET) == ["a.txt", "b.txt", "texts/new/a.txt"]
+
+
+def test_a_workflow_without_declared_input_takes_any_folder(client, gateway, texts):
+    gateway.definition = {"steps": [{"name": "count"}]}
+
+    client.run("count-words", data={"free": texts / "a.txt"})
+
+    assert gateway.store.keys(BUCKET) == ["free/a.txt"]
+
+
+@pytest.mark.parametrize("arguments", [{"data": ""}, {"data": {"texts/": ["  "]}}])
+def test_an_empty_path_is_not_the_current_folder(client, gateway, texts, monkeypatch, arguments):
+    monkeypatch.chdir(texts)
+
+    with pytest.raises(UMRSError, match="is empty") as refused:
+        client.run("count-words", **arguments)
+
+    assert refused.value.code == "input_missing"
+    assert gateway.store.objects == {}
+
+
+def test_an_empty_download_folder_is_refused(client, gateway):
+    with pytest.raises(UMRSError, match="is empty") as refused:
+        client.run("count-words", download="")
+
+    assert (refused.value.code, gateway.requests) == ("output_unwritable", [])
+
+
+def test_the_list_after_a_run_is_repeated(client, gateway, tmp_path):
+    gateway.refusals = [("GET", "/files/list", 502)]
+
+    result = client.run("count-words", download=tmp_path / "out")
+
+    assert len(result.files) == 2
+
+
 def test_run_does_not_start_when_a_declared_folder_is_empty(client, gateway, texts):
     gateway.definition = {"steps": [{"stage_inputs": {"prefixes": ["texts/", "masks/"]}}]}
 
@@ -244,6 +321,24 @@ def test_a_timeout_names_the_run_that_goes_on(client, gateway, pauses):
 
     assert (stopped.value.code, stopped.value.run_id) == ("wait_timeout", RUN)
     assert sum(pauses) == 3
+
+
+@pytest.mark.parametrize("status", [0, 502, 429])
+def test_a_timeout_is_kept_while_the_gateway_does_not_answer(client, monkeypatch, pauses, status):
+    limits = []
+
+    def silent(transport, _run_id):
+        limits.append(transport.config.timeout)
+        return HTTPResult(status, {"message": "nothing"})
+
+    monkeypatch.setattr(session.workflow_http, "status", silent)
+
+    with pytest.raises(UMRSError, match="It goes on") as stopped:
+        client.wait(RUN, timeout=5)
+
+    assert (stopped.value.code, stopped.value.run_id) == ("wait_timeout", RUN)
+    assert sum(pauses) == 5
+    assert limits == [5, 4, 2, 1]
 
 
 def test_the_wait_survives_a_server_restart(client, gateway):

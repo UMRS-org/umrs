@@ -19,7 +19,7 @@ import re
 import time
 import warnings
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -36,6 +36,7 @@ from umrs.shared.auth import decode_jwt_claims_unsafe
 _REQUEST_TIMEOUT = 120.0
 _FIRST_POLL = 1.0
 _SLOWEST_POLL = 10.0
+_SHORTEST_TIMEOUT = 1.0
 # A run may last for hours: about two minutes without an answer do not end
 # the wait.
 _POLL_ATTEMPTS = 9
@@ -193,14 +194,26 @@ class Session:
         """The state of a run: ``status``, ``progress``, ``error``, ``steps``."""
         return self._status(run_id, attempts=1)
 
-    def _status(self, run_id: str, attempts: int) -> dict[str, Any]:
+    def _status(
+        self, run_id: str, attempts: int, deadline: float | None = None
+    ) -> dict[str, Any]:
         result = send(
-            lambda: workflow_http.status(self._transport, run_id),
+            lambda: workflow_http.status(self._until(deadline), run_id),
             passing=PASSING_FAILURES,
             attempts=attempts,
+            deadline=deadline,
         )
         reply = checked(result, "execution", f"Could not read the run {run_id}")
         return dict(reply["execution"] or {})
+
+    def _until(self, deadline: float | None) -> GatewayTransport:
+        """The transport, with a request time-out that ends near *deadline*."""
+        if deadline is None:
+            return self._transport
+        config = self._transport.config
+        left = max(deadline - time.monotonic(), _SHORTEST_TIMEOUT)
+        short = replace(config, timeout=min(config.timeout, left))  # type: ignore[type-var]
+        return GatewayTransport(short, self._transport.actor)
 
     def wait(self, run_id: str, timeout: float | None = None) -> dict[str, Any]:
         """Follow a run until it ends; returns its last status.
@@ -217,7 +230,7 @@ class Session:
         pause = _FIRST_POLL
         seen = ""
         while True:
-            execution = self._status(run_id, attempts=_POLL_ATTEMPTS)
+            execution = self._poll(run_id, deadline, timeout)
             state = str(execution.get("status") or "unknown")
             if state != seen:
                 tell(f"run {run_id}: {state}")
@@ -233,6 +246,24 @@ class Session:
                 )
             time.sleep(min(pause, left))
             pause = min(pause * 1.5, _SLOWEST_POLL)
+
+    def _poll(
+        self, run_id: str, deadline: float | None, timeout: float | None
+    ) -> dict[str, Any]:
+        try:
+            return self._status(run_id, _POLL_ATTEMPTS, deadline)
+        except UMRSError as exc:
+            late = deadline is not None and time.monotonic() >= deadline
+            if not late or exc.http_status not in {*PASSING_FAILURES, 429}:
+                raise
+            raise UMRSError(
+                f"No answer about the run {run_id} within {timeout} s. It goes on. "
+                f"Last problem: {exc.message}",
+                code="wait_timeout",
+                http_status=exc.http_status,
+                request_id=exc.request_id,
+                run_id=run_id,
+            ) from exc
 
     def cancel(self, run_id: str) -> dict[str, Any]:
         """Ask the server to stop a run; returns its state."""
@@ -361,7 +392,7 @@ class Session:
                     code="input_missing",
                 )
             older = {key for key in keys - sent if not key.endswith("/")}
-            if older and keys & sent:
+            if older:
                 warnings.warn(
                     f"{bucket}/{prefix} also holds {len(older)} file(s) that are not part of "
                     "this call. The run reads them too",
@@ -395,6 +426,10 @@ def _one_key_each(paths: tuple[PathLike, ...], folder: str) -> dict[str, Path]:
 
 def _local_folder(dest: PathLike) -> Path:
     """Make the folder now: after a long run is too late to find it cannot be."""
+    if not os.fspath(dest).strip():  # Python reads it as the current folder
+        raise UMRSError(
+            "The path of the output folder is empty", code="output_unwritable"
+        )
     folder = Path(dest).expanduser()
     try:
         folder.mkdir(parents=True, exist_ok=True)

@@ -67,14 +67,21 @@ def send(
     *,
     passing: frozenset[int] = frozenset(),
     attempts: int = 5,
+    deadline: float | None = None,
 ) -> HTTPResult:
     """Send *request*; again after a pause when the failure is a passing one.
 
-    *passing* is only for requests that change nothing on the server.
+    *passing* is only for requests that change nothing on the server. After
+    *deadline* (a ``time.monotonic`` value) there is no further attempt.
     """
     for attempt in range(attempts - 1):
         result = request()
         if not _is_worth_repeating(result, passing):
             return result
-        time.sleep(min(2.0**attempt, _MAX_DELAY))
+        pause = min(2.0**attempt, _MAX_DELAY)
+        if deadline is not None:
+            pause = min(pause, deadline - time.monotonic())
+        if pause <= 0:
+            return result
+        time.sleep(pause)
     return request()

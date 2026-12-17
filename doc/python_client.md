@@ -34,6 +34,9 @@ umrs workflow run count-words --data ./my-texts --download ./out
 - `--params '{"top": 5}'` gives parameters to the workflow.
 - `--output json` (before `workflow`) prints one JSON object.
 
+Both flags use the gateway of your profile. Together with `--server-ip`,
+`--control-port`, `UMRS_SERVER_HOST` or `UMRS_CONTROL_PORT` they are refused.
+
 The command waits until the run ends. The exit code is 0 only when the run
 succeeded. If you stop the command with Ctrl-C, the run goes on:
 `umrs workflow status <run id>` shows it.
@@ -114,6 +117,13 @@ session.run("segment", data={"images/": "./scans", "mask": "./mask.png"})
 - Files from an earlier call stay in the folder, and the workflow reads them
   too. You get a warning. Use another bucket to keep two inputs apart.
 - A link that leads out of the folder you send is refused.
-- The run does not start when a declared folder is empty.
+- The run does not start when a declared folder is empty, or when you name an
+  input that the workflow does not declare. A folder inside a declared folder
+  is fine.
+- Every file must be readable. A file or folder that cannot be read stops the
+  call before the run starts. An empty path is refused; write `.` for the
+  current folder.
 
 Output files come from `runs/<run id>/` in the bucket `<your bucket>-output`.
+Two names that differ only in case are one file on most macOS and Windows
+computers. The second one is then not copied, and the call ends with an error.

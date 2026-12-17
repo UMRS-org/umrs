@@ -64,10 +64,23 @@ def _single_value_params(definition: Mapping[str, Any]) -> frozenset[str]:
     if not isinstance(properties, dict):
         return frozenset()
     return frozenset(
-        name
-        for name, rule in properties.items()
-        if isinstance(rule, dict) and rule.get("type") == "string"
+        name for name, rule in properties.items() if _takes_one_text(_types(rule))
     )
+
+
+def _takes_one_text(types: set[str]) -> bool:
+    return "string" in types and "array" not in types
+
+
+def _types(rule: Any) -> set[str]:
+    """The JSON types a rule allows, also as a list or in ``anyOf``/``oneOf``."""
+    if not isinstance(rule, dict):
+        return set()
+    named = rule.get("type")
+    types = {named} if isinstance(named, str) else set(_strings(named))
+    for branch in [*(rule.get("anyOf") or []), *(rule.get("oneOf") or [])]:
+        types |= _types(branch)
+    return types
 
 
 def declared_inputs(definition: Mapping[str, Any]) -> Declared:
@@ -103,8 +116,25 @@ def input_groups(data: DataArgument, declared: Declared) -> list[InputGroup]:
 def _group(place: str, paths: tuple[PathLike, ...], declared: Declared) -> InputGroup:
     if place in declared.params:
         return InputGroup(paths, f"{place}/", place)
-    folder = place.strip("/")
-    return InputGroup(paths, f"{folder}/" if folder else "")
+    name = place.strip("/")
+    folder = f"{name}/" if name else ""
+    _refuse_undeclared(place, folder, declared)
+    return InputGroup(paths, folder)
+
+
+def _refuse_undeclared(place: str, folder: str, declared: Declared) -> None:
+    """A mistyped name would start the run on old input, or on none.
+
+    A folder above or below a declared one is fine. A workflow that declares
+    nothing may read any folder.
+    """
+    names = [*declared.prefixes, *declared.params]
+    related = (folder.startswith(p) or p.startswith(folder) for p in declared.prefixes)
+    if names and not any(related):
+        raise UMRSError(
+            f"The workflow has no input {place!r}. It declares: {', '.join(names)}",
+            code="destination_unknown",
+        )
 
 
 def _only_destination(declared: Declared) -> str:

@@ -156,6 +156,19 @@ def test_without_the_flags_the_command_only_starts_the_run(umrs, gateway):
     assert gateway.requests == [("POST", "/gw/workflows/count-words/trigger")]
 
 
+@pytest.mark.parametrize("item", ["texts/=", ""])
+def test_an_unset_shell_variable_does_not_send_the_current_folder(
+    umrs, gateway, texts, monkeypatch, item
+):
+    monkeypatch.chdir(texts)
+
+    code, out, _err = umrs.command("workflow", "run", "count-words", "--data", item)
+
+    assert code == 1
+    assert "is empty" in out
+    assert gateway.store.objects == {}
+
+
 def test_data_items(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "a=b").write_text("x", encoding="utf-8")
