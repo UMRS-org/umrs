@@ -128,21 +128,26 @@ def client(gateway):
 # -- the whole way -------------------------------------------------------------
 
 
+def _run_now(tmp_path, monkeypatch, gateway, resolved) -> dict:
+    """Run a started workflow with the real runner and step."""
+    workflow = json.loads(Path(resolved.entry["source_path"], "workflow.json").read_text())
+    record = step_tests.run_on_podman(
+        tmp_path, monkeypatch, workflow, gateway.store, resolved.params
+    )
+    gateway.states, gateway.error = [record.status], record.error
+    gateway.started.append(resolved.params)
+    return {"status": "ok", "execution_id": record.execution_id, "job_id": None}
+
+
 def test_the_example_of_the_guide_runs_from_register_to_the_results(
     umrs, gateway, files, register, tmp_path, monkeypatch
 ):
     """Register, generate, copy in, run the script in a process, copy out."""
-
-    def run_now(resolved, _session):
-        workflow = json.loads(Path(resolved.entry["source_path"], "workflow.json").read_text())
-        record = step_tests.run_on_podman(
-            tmp_path, monkeypatch, workflow, gateway.store, resolved.params
-        )
-        gateway.states, gateway.error = [record.status], record.error
-        gateway.started.append(resolved.params)
-        return {"status": "ok", "execution_id": record.execution_id, "job_id": None}
-
-    monkeypatch.setattr(wf, "_dispatch_trigger", run_now)
+    monkeypatch.setattr(
+        wf,
+        "_dispatch_trigger",
+        lambda resolved, _session: _run_now(tmp_path, monkeypatch, gateway, resolved),
+    )
     code, out, _err = register()
     assert code == 0, out
 
@@ -154,13 +159,38 @@ def test_the_example_of_the_guide_runs_from_register_to_the_results(
     assert code == 0, out
     results = tmp_path / "results" / "model" / "a_pred.csv"
     assert results.read_text().split() == ["x,y", "1.0,30.0", "2.5,60.0"]
-    assert gateway.started[0]["inputs"] == ["inputs/a.csv"]
-    assert gateway.store.keys(RUNS) == ["inputs/a.csv"]
+    (key,) = gateway.started[0]["inputs"]
+    assert re.fullmatch(r"input-[0-9a-f]{12}/inputs/a\.csv", key)
+    assert gateway.store.keys(RUNS) == [key]
     assert "1 downloaded" in out
     assert "workflow: model.linear-demo@1.0.0-e" in err
 
 
+def test_a_later_run_does_not_change_the_input_of_a_waiting_one(
+    gateway, client, files, register, tmp_path, monkeypatch
+):
+    """Two starts with one file name; the first one runs after the second start."""
+    register()
+    for x in (1, 100):
+        (files.data / "a.csv").write_text(f"x\n{x}\n")
+        client.run_model("linear-demo", data=files.data)
+    _run_now(tmp_path, monkeypatch, gateway, gateway.dispatched[0])
+    assert gateway.states == ["succeeded"], gateway.error
+    result = gateway.store.objects[(f"{RUNS}-output", f"runs/{step_tests.RUN}/model/a_pred.csv")]
+    assert result.split() == [b"x,y", b"1.0,3.0"]
+
+
 # -- run -----------------------------------------------------------------------
+
+
+def test_the_same_input_is_sent_once(gateway, client, files, register):
+    register()
+    before = gateway.count("POST", "/files/upload")
+    for _ in range(2):
+        client.run_model("linear-demo", data=files.data)
+    assert gateway.count("POST", "/files/upload") == before + 1
+    first, second = (run.params["inputs"] for run in gateway.dispatched)
+    assert first == second
 
 
 def _change(gateway, text: bytes) -> bytes:
@@ -193,7 +223,7 @@ def test_the_script_parameters_and_the_bucket_are_kept_apart(gateway, client, fi
     sent = gateway.dispatched[-1].params
     assert {key: sent[key] for key in ("bucket", "inputs", "parameters")} == {
         "bucket": own,
-        "inputs": ["inputs/a.csv"],
+        "inputs": gateway.store.keys(own),
         "parameters": {"scale": 2},
     }
     with pytest.raises(UMRSError, match="scal"):  # a mistyped name does not pass silently

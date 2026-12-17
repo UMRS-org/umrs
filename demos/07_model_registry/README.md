@@ -102,7 +102,9 @@ POST /umrs/models/{id}/workflow
  "version": "1.0.0-e3f9a2c41b7d", "source_sha256": "..."}
 ```
 
-- Upload the input files to your bucket. Then start exactly this version with
+- Upload the input files to your bucket. Give each run its own folder, such as
+  `run-7/inputs/a.csv`: a run reads its files when it starts, not when you ask
+  for it. The script sees `inputs/a.csv`. Then start exactly this version with
   the usual workflow request. Its parameters are `bucket`, the list of files
   under the name of the input folder (here `inputs`), and, if the script takes
   any, its own parameters under `parameters`.

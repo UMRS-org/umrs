@@ -410,8 +410,9 @@ Good to know:
 - After a change, run `umrs model delete linear-demo` and register it again.
   The changed model gets a new folder. The old files stay in the bucket.
 - `--data` is needed. The input goes into your bucket `model-<model name>`,
-  or into the one you name with `--bucket`. A run reads only the files you
-  give it, not those of an earlier run.
+  or into the one you name with `--bucket`. Each set of input files gets its
+  own folder there, so a run reads only the files you give it, not those of
+  an earlier or a later run.
 - The script has no network and cannot install anything. The standard image
   has numpy, pandas, pillow, opencv, pyyaml and jsonschema. For other
   libraries ask your administrator for an image and name it as `image:` in

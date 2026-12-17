@@ -134,18 +134,12 @@ class Session:
         A file the server already holds with the same SHA-256 is not sent again.
         """
         folder = f"{prefix.strip('/')}/" if prefix.strip("/") else ""
-        return self._upload(bucket, run_inputs.as_paths(paths), folder, _silent)
+        files = _one_key_each(run_inputs.as_paths(paths), folder)
+        return self._send(bucket, files, _silent)
 
-    def _upload(
-        self, bucket: str, paths: tuple[PathLike, ...], folder: str, tell: Progress
-    ) -> list[str]:
-        return self._send(bucket, _one_key_each(paths, folder), folder, tell)
-
-    def _send(
-        self, bucket: str, files: dict[str, Path], folder: str, tell: Progress
-    ) -> list[str]:
+    def _send(self, bucket: str, files: dict[str, Path], tell: Progress) -> list[str]:
         listed = files_http.list_objects(
-            self._transport, bucket, folder, provenance=True
+            self._transport, bucket, os.path.commonprefix(list(files)), provenance=True
         )
         stored = {str(item.get("key")): item for item in listed}
         keys = []
@@ -157,6 +151,24 @@ class Session:
             keys.append(files_http.upload_file(self._transport, bucket, path, key))
             tell(f"uploaded: {key}")
         return keys
+
+    def _send_apart(
+        self, bucket: str, files: dict[str, Path], place: str, tell: Progress
+    ) -> tuple[str, list[str]]:
+        """Send *files* to a folder of their own: *place* and their digest.
+
+        Files with other contents go to another folder, so nothing that is
+        sent later replaces them. Returns the folder and the keys.
+        """
+        digest = model_folder.folder_digest(files)
+        folder = f"{place}{digest}/"
+        sent = {folder + key: path for key, path in files.items()}
+        keys = self._send(bucket, sent, tell)
+        if model_folder.folder_digest(files) != digest:
+            raise UMRSError(
+                "A file changed while it was sent. Start again", code="input_changed"
+            )
+        return folder, keys
 
     def download(self, run_id: str, dest: PathLike) -> list[Path]:
         """Copy the output files of a run into the local folder *dest*."""
@@ -317,11 +329,24 @@ class Session:
         A run that fails or is cancelled raises :class:`UMRSError` with code
         ``run_failed`` and the ``run_id``.
         """
-        tell = on_progress or _silent
         values = dict(params or {})
+        tell = on_progress or _silent
+        return self._run(name, data, download, values, timeout, tell)
+
+    def _run(
+        self,
+        name: str,
+        data: DataArgument | None,
+        download: PathLike | None,
+        values: dict[str, Any],
+        timeout: float | None,
+        tell: Progress,
+        *,
+        model: bool = False,
+    ) -> RunResult:
         folder = None if download is None else _local_folder(download)
         if data is not None:
-            self._send_inputs(name, data, values, tell)
+            self._send_inputs(name, data, values, tell, model=model)
         elif folder is not None:
             self._ensure_bucket(name, values, tell)
         run_id = self.start(name, values)
@@ -387,16 +412,8 @@ class Session:
                 f"Hidden files and caches are not sent: {', '.join(local.left_out)}",
                 stacklevel=2,
             )
-        digest = model_folder.folder_digest(local.files)
         place = bucket or self.create_bucket("models", project_id)
-        prefix = f"models/{name}/{digest}/"
-        files = {prefix + key: path for key, path in local.files.items()}
-        self._send(place, files, prefix, tell)
-        if model_folder.folder_digest(local.files) != digest:
-            raise UMRSError(
-                f"A file in {folder} changed while it was sent. Start again",
-                code="input_changed",
-            )
+        prefix, _keys = self._send_apart(place, local.files, f"models/{name}/", tell)
         entry = {
             "name": name,
             "scope": scope,
@@ -422,10 +439,13 @@ class Session:
     ) -> RunResult:
         """Run the registered script model *name* (or its id) once.
 
-        The server makes the workflow of the model, and :meth:`run` starts
-        exactly that version. *params* are the parameters of the script.
+        The server makes the workflow of the model, and exactly that version
+        is started. *params* are the parameters of the script.
         *bucket* is your bucket for input and output, as ``params["bucket"]``
         of :meth:`run`. All other arguments are those of :meth:`run`.
+
+        The input goes to a folder of its own in the bucket, named by its
+        content. So a later run never changes the input of this one.
         """
         if data is None:
             raise UMRSError(
@@ -434,33 +454,36 @@ class Session:
                 code="input_missing",
             )
         workflow = model_http.workflow_of(self._transport, name)
-        (on_progress or _silent)(f"workflow: {workflow}")
+        tell = on_progress or _silent
+        tell(f"workflow: {workflow}")
         values: dict[str, Any] = {"parameters": dict(params or {})}
         if bucket:
             values["bucket"] = bucket
-        return self.run(
-            workflow,
-            data,
-            download,
-            values,
-            timeout=timeout,
-            on_progress=on_progress,
-        )
+        return self._run(workflow, data, download, values, timeout, tell, model=True)
 
     # -- the input of a run --------------------------------------------------
 
     def _send_inputs(
-        self, name: str, data: DataArgument, values: dict[str, Any], tell: Progress
+        self,
+        name: str,
+        data: DataArgument,
+        values: dict[str, Any],
+        tell: Progress,
+        *,
+        model: bool,
     ) -> None:
         declared = run_inputs.declared_inputs(self._definition(name))
         groups = run_inputs.input_groups(data, declared)
         run_inputs.refuse_param_conflicts(groups, values)
-        for group in groups:  # a wrong path stops here, before a bucket is made
-            _one_key_each(group.paths, group.prefix)
+        # A wrong path stops here, before a bucket is made.
+        files = [_one_key_each(group.paths, group.prefix) for group in groups]
         bucket = self._ensure_bucket(name, values, tell)
         sent: set[str] = set()
-        for group in groups:
-            keys = self._upload(bucket, group.paths, group.prefix, tell)
+        for group, local in zip(groups, files, strict=True):
+            if model:
+                _folder, keys = self._send_apart(bucket, local, "input-", tell)
+            else:
+                keys = self._send(bucket, local, tell)
             sent.update(keys)
             if group.param:
                 values[group.param] = run_inputs.param_value(group, keys, declared)
@@ -503,7 +526,7 @@ class Session:
                 warnings.warn(
                     f"{bucket}/{prefix} also holds {len(older)} file(s) that are not part of "
                     "this call. The run reads them too",
-                    stacklevel=4,
+                    stacklevel=5,
                 )
 
     def _token_project(self) -> str | None:

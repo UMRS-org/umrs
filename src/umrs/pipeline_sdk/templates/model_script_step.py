@@ -28,7 +28,7 @@ Config (workflow.json ``steps[].config``)::
       "model_files": {"bucket": "alice.lab.data", "prefix": "models/linear-demo/<digest>/",
                       "python_sha256": "<64 hex digits>",  # another state of the
                       "files_sha256": "<64 hex digits>"},  # folder is refused
-      "input_prefix": "inputs/",               # cut off the input keys
+      "input_prefix": "inputs/",               # cut off the input keys, with all before it
       "output_globs": ["outputs/*_pred.npy"],  # each must match a file
       "timeout_seconds": 600,                  # optional; else the step's own limit
       "parameters": {"scale": 2}               # normally from the run parameters
@@ -38,7 +38,8 @@ The two digests are those of ``umrs.model_registry.script_workflow.FolderState``
 A lane that stages without ETags (the signed runs of a person's own HPC
 account) checks only the Python files; the signature names all other files.
 
-An input key outside ``input_prefix`` keeps only its file name.
+``inputs/a/x.csv`` and ``input-1/inputs/a/x.csv`` are both ``a/x.csv`` for the
+script. An input key without the folder ``inputs/`` keeps only its file name.
 
 Trust: this runs a user's script. ``umrs.server.step_trust`` sends it to a
 staged lane like uploaded code, and the step refuses to run anywhere else.
@@ -340,9 +341,8 @@ class ModelScriptStep(Step):
         logger.info("model script %s: %d input file(s)", self.script, count)
 
     def _input_name(self, key: str) -> str:
-        if key.startswith(self.input_prefix):
-            return key[len(self.input_prefix) :]
-        return key.rsplit("/", 1)[-1]
+        _start, folder, name = f"/{key}".partition(f"/{self.input_prefix}")
+        return name if folder else key.rsplit("/", 1)[-1]
 
     def _check_script(self, path: str) -> None:
         """The bytes that run are the ones the workflow names."""

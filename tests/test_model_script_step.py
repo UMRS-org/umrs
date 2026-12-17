@@ -315,14 +315,16 @@ pathlib.Path("outputs/seen").write_text(",".join(sorted(names)))
 """
 
 
-def test_an_input_outside_the_prefix_keeps_its_file_name(staged):
+def test_what_is_before_the_input_folder_is_cut_off(staged):
     staged.add("raw/2024/x.npy", b"")
     staged.add("inputs/y.npy", b"")
+    staged.add("input-0123/inputs/deep/inputs/z.npy", b"")
+    staged.add("input-0123/my-inputs/w.npy", b"")
     staged.add("inputs/", b"")  # a folder marker
     staged.add(PREFIX + "run_model.py.bak", b"", bucket="alice.proj.other")
     staged.run(LIST_INPUTS)
     seen = (staged.root / "out" / OUT / "seen").read_text()
-    assert seen == "run_model.py.bak,x.npy,y.npy"
+    assert seen == "deep/inputs/z.npy,run_model.py.bak,w.npy,x.npy,y.npy"
     assert list((staged.root / "tmp").iterdir()) == []  # nothing is left behind
 
 
