@@ -86,7 +86,9 @@ _HASHED_DIR = ".umrs-hashed"
 _SEGMENT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@+=,-]{0,254}")
 _KEY_SEGMENT_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _UNSAFE_CHARS_RE = re.compile(r"[^A-Za-z0-9_-]")
-_OWNED_REMAINDER_RE = re.compile(r"[a-z0-9-]+\.[a-z0-9-]+")
+# Bounded: a bucket name has at most 63 characters, and the name comes from the
+# request.
+_OWNED_REMAINDER_RE = re.compile(r"[a-z0-9-]{1,63}\.[a-z0-9-]{1,63}")
 _META_TYPES = (
     tarfile.GNUTYPE_LONGNAME,
     tarfile.GNUTYPE_LONGLINK,
