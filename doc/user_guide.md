@@ -302,6 +302,7 @@ See [Demo 07](../demos/07_user_model/README.md) for a complete example
 | `umrs bucket status <bucket>` | Show what the pipeline did with a bucket |
 | `umrs workflow list` | List the workflows you can run |
 | `umrs workflow run <name> [--params <json>]` | Start a workflow |
+| `umrs workflow run <name> --data <path> --download <dir>` | Send the input, run, wait and get the result files ([more](python_client.md)) |
 | `umrs workflow executions` | List your runs, newest first |
 | `umrs workflow status <execution id>` | Show one run and its steps |
 | `umrs workflow results <execution id>` | Show the results and the result files of a run |
@@ -335,6 +336,7 @@ then ends with an error, because it has no ZeroMQ form.
 
 ## See Also
 
+- [Run a workflow from the command line or from Python](python_client.md) — over HTTPS, with one command
 - [Admin Guide](admin_guide.md) — deployment and administration
 - [UMRS Overview](umrs_overview.md) — architecture details
 - [Demo: Text Embedding](../demos/01_text_embedding/README.md)

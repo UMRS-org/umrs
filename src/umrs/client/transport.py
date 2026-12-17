@@ -11,10 +11,12 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, BinaryIO, Protocol
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_CHUNK = 1024 * 1024
 
 
 def validate_gateway_url(value: str) -> str:
@@ -145,6 +147,35 @@ def _response_result(response: Any, status: int) -> HTTPResult:
     )
 
 
+def _copied_result(response: Any, sink: BinaryIO) -> HTTPResult:
+    """Copy a successful body into *sink* piece by piece.
+
+    A body shorter than its declared length is a failure, not a small file.
+    A write error of *sink* is the caller's: it is raised as it is.
+    """
+    headers = response.headers or {}
+    copied = 0
+    while True:
+        try:
+            chunk = response.read(_CHUNK)
+        except (OSError, http.client.HTTPException) as exc:
+            return _connection_failed(exc, headers)
+        if not chunk:
+            break
+        sink.write(chunk)
+        copied += len(chunk)
+    declared = headers.get("content-length")
+    if declared is not None and int(declared) != copied:
+        short = OSError(f"the reply ended after {copied} of {declared} bytes")
+        return _connection_failed(short, headers)
+    return HTTPResult(
+        response.status,
+        {"size": copied},
+        headers.get("x-platform-error-code"),
+        headers.get("x-request-id"),
+    )
+
+
 class GatewayTransport:
     """One request at a time; an HTTP error is a result, not an exception.
 
@@ -165,6 +196,26 @@ class GatewayTransport:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
         return headers
 
+    def _request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None,
+        data: bytes | Iterable[bytes] | None,
+        content_type: str | None,
+    ) -> urllib.request.Request:
+        route = gateway_path(path, self.config.api_prefix)
+        url = self.config.gateway_url + route
+        query = {
+            key: value for key, value in (params or {}).items() if value is not None
+        }
+        if query:
+            url += "?" + urllib.parse.urlencode(query, doseq=True)
+        headers = self._headers()
+        if content_type:
+            headers["Content-Type"] = content_type
+        return urllib.request.Request(url, data=data, headers=headers, method=method)
+
     def request(
         self,
         method: str,
@@ -175,27 +226,48 @@ class GatewayTransport:
         content: bytes | None = None,
         content_type: str | None = None,
     ) -> HTTPResult:
-        route = gateway_path(path, self.config.api_prefix)
-        url = self.config.gateway_url + route
-        query = {
-            key: value for key, value in (params or {}).items() if value is not None
-        }
-        if query:
-            url += "?" + urllib.parse.urlencode(query, doseq=True)
         data = content
-        headers = self._headers()
         if json_body is not None:
             data = json.dumps(json_body).encode("utf-8")
             content_type = "application/json"
-        if content_type:
-            headers["Content-Type"] = content_type
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)
-        return self._open(request)
+        return self._open(self._request(method, path, params, data, content_type))
 
-    def _open(self, request: urllib.request.Request) -> HTTPResult:
+    def send_blocks(
+        self,
+        path: str,
+        blocks: Iterable[bytes],
+        *,
+        length: int,
+        content_type: str,
+        timeout: float,
+    ) -> HTTPResult:
+        """POST a large body block by block; *length* is its full size."""
+        request = self._request("POST", path, None, blocks, content_type)
+        request.add_header("Content-Length", str(length))
+        return self._open(request, timeout)
+
+    def fetch_to(
+        self,
+        path: str,
+        sink: BinaryIO,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout: float,
+    ) -> HTTPResult:
+        """GET a large body into *sink*; the result body is ``{"size": bytes}``."""
+        request = self._request("GET", path, params, None, None)
+        return self._open(request, timeout, sink)
+
+    def _open(
+        self,
+        request: urllib.request.Request,
+        timeout: float | None = None,
+        sink: BinaryIO | None = None,
+    ) -> HTTPResult:
         try:
-            with self._opener.open(request, timeout=self.config.timeout) as response:
-                return _response_result(response, response.status)
+            response = self._opener.open(
+                request, timeout=timeout or self.config.timeout
+            )
         except urllib.error.HTTPError as exc:
             return _response_result(exc, exc.code)
         except (
@@ -205,3 +277,7 @@ class GatewayTransport:
             http.client.HTTPException,
         ) as exc:
             return _connection_failed(exc)
+        with response:
+            if sink is not None:
+                return _copied_result(response, sink)
+            return _response_result(response, response.status)

@@ -3870,6 +3870,15 @@ def _is_https_action(args, gateway_url: str | None) -> bool:
     return _is_https_gateway(gateway_url)
 
 
+def _is_run_with_files(args) -> bool:
+    """``workflow run`` with --data or --download: it has no ZeroMQ version."""
+    if getattr(args, "workflow_action", None) != "run":
+        return False
+    return bool(getattr(args, "data", None)) or (
+        getattr(args, "download", None) is not None
+    )
+
+
 def _is_bucket_status(args) -> bool:
     """It has no ZeroMQ form: without an HTTPS gateway it only prints an error."""
     if args.action != "bucket":
@@ -3879,7 +3888,9 @@ def _is_bucket_status(args) -> bool:
 
 def _action_can_skip_zmq(args, gateway_url: str | None) -> bool:
     """Whether this action already has a local or HTTP implementation."""
-    if _is_local_workflow_validation(args) or _is_bucket_status(args):
+    if _is_local_workflow_validation(args) or _is_run_with_files(args):
+        return True
+    if _is_bucket_status(args):
         return True
     if not gateway_url:
         return False
@@ -4632,6 +4643,10 @@ def _run_https_command(ctx, request, show) -> int:
         parsed = request(transport) if transport else _missing_token_reply(ctx)
     except ValueError as exc:
         parsed = {"status": "error", "message": str(exc)}
+    return _show_https_reply(ctx, parsed, show)
+
+
+def _show_https_reply(ctx, parsed: dict, show) -> int:
     ok = parsed.get("status") == "ok"
     if ctx.args.output == "json":
         print(_json.dumps(parsed, ensure_ascii=False))
@@ -4697,6 +4712,46 @@ def _action_workflow_https(ctx) -> int:
         ),
         show,
     )
+
+
+def _print_run_with_files(parsed: dict) -> None:
+    _print_workflow_results(parsed)
+    if parsed["bucket"]:
+        print(f"{_bold('Bucket')}: {parsed['bucket']}")
+    if parsed["files"]:
+        print(f"{_bold('Files')}: {len(parsed['files'])} downloaded")
+
+
+def _run_with_files_refusal(ctx) -> dict | None:
+    """Why this command line cannot run over HTTPS; None when it can."""
+    if _names_zmq_server(ctx.args):
+        message = (
+            "--data and --download use the gateway of the profile, not a ZeroMQ "
+            "server. Leave out --server-ip, --control-port, UMRS_SERVER_HOST and "
+            "UMRS_CONTROL_PORT, or choose another --profile."
+        )
+        return {"status": "error", "message": message, "code": "server_not_used"}
+    if not _get_gateway_url_from_ctx(ctx):
+        message = (
+            "--data and --download need a profile with an HTTPS gateway address. "
+            "Run `umrs login <token> --gateway-url <address>`"
+        )
+        return {"status": "error", "message": message, "code": "not_configured"}
+    return None
+
+
+def _action_run_with_files(ctx) -> int:
+    """``umrs workflow run NAME --data PATH --download DIR``."""
+    from umrs.client import run_command
+
+    refusal = _run_with_files_refusal(ctx)
+    if refusal is not None:
+        return _show_https_reply(ctx, refusal, _print_run_with_files)
+
+    def request(transport):
+        return run_command.run(ctx.args, transport.config, _workflow_run_params(ctx))
+
+    return _run_https_command(ctx, request, _print_run_with_files)
 
 
 def _action_job_https(ctx) -> int:
@@ -4772,6 +4827,8 @@ def _action_bucket_https(ctx) -> int:
 
 def _action_https_entry(ctx) -> int:
     """HTTPS when ``main`` opened no queue for it; else the ZeroMQ handler."""
+    if _is_run_with_files(ctx.args):
+        return _action_run_with_files(ctx)
     over_https, over_zmq = {
         "workflow": (_action_workflow_https, _action_workflow),
         "job": (_action_job_https, _action_job),
@@ -7447,13 +7504,9 @@ def _resolve_session_jwt(connection) -> str | None:
     """
     jwt_token = os.environ.get("UMRS_JWT_TOKEN") or os.environ.get("UMRS_API_KEY")
     if not jwt_token:
-        profile_path = getattr(connection, "profile_path", None)
-        if profile_path:
-            from pathlib import Path as _Path
+        from umrs.client.settings import profile_token
 
-            token_path = _Path(profile_path).with_suffix(".token")
-            if token_path.is_file():
-                jwt_token = token_path.read_text(encoding="utf-8").strip()
+        jwt_token = profile_token(getattr(connection, "profile_path", None))
     if not jwt_token:
         profile_name = getattr(connection, "profile_name", None)
         jwt_token = _try_read_r4_token(profile_name)
@@ -8249,6 +8302,21 @@ def main():
         "run", help="Trigger execution of a registered workflow on the server"
     )
     configure_workflow_run_parser(wr_p)
+    wr_p.add_argument(
+        "--data",
+        action="append",
+        default=[],
+        metavar="[DEST=]PATH",
+        help="Local file or folder to send as input (repeatable). It goes where the "
+        "workflow declares its input; with more than one, name it: images/=./scans. "
+        "Needs an HTTPS gateway address. The command then waits for the run",
+    )
+    wr_p.add_argument(
+        "--download",
+        default=None,
+        metavar="DIR",
+        help="Wait for the run, then copy its output files into DIR",
+    )
 
     # workflow status
     wst_p = wf_sub.add_parser("status", help="Show execution status for a workflow run")

@@ -322,6 +322,7 @@ still describe the code.
 - [doc/admin_guide.md](doc/admin_guide.md), [doc/user_guide.md](doc/user_guide.md), [doc/onboarding.md](doc/onboarding.md), [doc/access_control.md](doc/access_control.md), [doc/multi_users.md](doc/multi_users.md), [deploy/](deploy/) site roots
 - [doc/rag_implementation.md](doc/rag_implementation.md), [doc/set-up_pgvector.md](doc/set-up_pgvector.md), [doc/design_user_defined_models.md](doc/design_user_defined_models.md), [doc/s3_requirements_for_admin.md](doc/s3_requirements_for_admin.md)
 - [src/umrs/mini-rivault-llm/README.md](src/umrs/mini-rivault-llm/README.md) — GPU runtime stack
+- [doc/python_client.md](doc/python_client.md) — run a workflow with one command or from Python, over HTTPS
 - [doc/agent_mcp.md](doc/agent_mcp.md) — native MCP and curated Agent Skills for other AI agents ([ADR-124](https://github.com/R-CCS-HPBD/r4/blob/main/docs/adr/124-umrs-external-agent-client.md))
 - [demos/README.md](demos/README.md) — canonical demos (`00_onboarding` … `32_backbone_durability`, plus `99_cleanup`)
 - R4 repository: [R4-UMRS-PLATFORM-OVERVIEW.md](https://github.com/R-CCS-HPBD/r4/blob/main/docs/R4-UMRS-PLATFORM-OVERVIEW.md) §3.3–3.8, ADRs under [docs/adr/](https://github.com/R-CCS-HPBD/r4/blob/main/docs/adr/README.md)

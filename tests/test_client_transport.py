@@ -105,7 +105,5 @@ def test_http_transport_import_loads_no_server_mcp_or_storage_code():
     assert {name for name in loaded if name.split(".")[0] == "umrs"} == {
         "umrs",
         "umrs.client",
-        "umrs.client.cli",
-        "umrs.client.client",
         "umrs.client.transport",
     }
