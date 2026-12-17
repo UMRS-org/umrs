@@ -18,7 +18,7 @@ import os
 import re
 import time
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -346,18 +346,28 @@ class Session:
         self, name: str, data: DataArgument, values: dict[str, Any], tell: Progress
     ) -> None:
         declared = run_inputs.declared_inputs(self._definition(name))
+        if isinstance(data, Mapping):
+            data = {place: run_inputs.as_paths(paths) for place, paths in data.items()}
+        else:
+            data = run_inputs.as_paths(data)
         groups = run_inputs.input_groups(data, declared)
         run_inputs.refuse_param_conflicts(groups, values)
         for group in groups:  # a wrong path stops here, before a bucket is made
             _one_key_each(group.paths, group.prefix)
         bucket = self._ensure_bucket(name, values, tell)
+        groups = run_inputs.input_groups(data, declared, bucket)
         sent: set[str] = set()
         for group in groups:
             keys = self._upload(bucket, group.paths, group.prefix, tell)
             sent.update(keys)
             if group.param:
                 values[group.param] = run_inputs.param_value(group, keys, declared)
-        self._check_prefixes(bucket, declared.prefixes, sent)
+        prefixes = tuple(
+            prefix.removeprefix(f"s3://{bucket}/")
+            for prefix in (*declared.prefixes, *declared.s3_prefixes)
+            if not prefix.startswith("s3://") or prefix.startswith(f"s3://{bucket}/")
+        )
+        self._check_prefixes(bucket, prefixes, sent)
 
     def _definition(self, name: str) -> dict[str, Any]:
         path = f"/umrs/workflows/{quote(name, safe='')}/package"
