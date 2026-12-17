@@ -4,8 +4,9 @@ ModelScript — the contract of a model that is one Python script.
 Stored as JSONB in ``model_catalog_entries.script`` of a ``science`` entry.
 Such a model is not served. It runs once inside a workflow step: files in,
 the script runs, files out. The block says which script runs, where its input
-is and which files it writes. The model files are the entry's ``storage_ref``;
-``file`` is a path inside that folder::
+is and which files it writes. The model files are in the entry's folder: the
+path ``storage_ref`` or the bucket folder ``model_ref``. ``file`` is a path
+inside that folder::
 
     script:
       file: run_model.py
@@ -100,6 +101,14 @@ def _literal_path(raw: Any, name: str) -> str:
     return path
 
 
+def folder_prefix(raw: Any, name: str) -> str:
+    """A literal relative path that ends with ``/``."""
+    prefix = _literal_path(raw, name)
+    if not prefix.endswith("/"):
+        raise ValueError(f"{name} must end with '/': write {prefix + '/'!r}")
+    return prefix
+
+
 def _script_file(raw: Any) -> str:
     path = _literal_path(raw, "script.file")
     if not path.endswith(".py"):
@@ -109,12 +118,7 @@ def _script_file(raw: Any) -> str:
 
 def _input_prefix(raw: Any) -> str:
     block = _mapping(raw, "script.input", allowed=("prefix",), required=("prefix",))
-    prefix = _literal_path(block["prefix"], "script.input.prefix")
-    if not prefix.endswith("/"):
-        raise ValueError(
-            f"script.input.prefix must end with '/': write {prefix + '/'!r}"
-        )
-    return prefix
+    return folder_prefix(block["prefix"], "script.input.prefix")
 
 
 def _output_glob(raw: Any) -> str:
@@ -254,7 +258,7 @@ class ModelScript:
     Build a new one with :meth:`from_dict`, which checks every value.
     """
 
-    #: The script, relative to the entry's ``storage_ref``.
+    #: The script, relative to the folder of the entry.
     file: str
     #: Where the input files are, as a prefix in the run's input bucket.
     input_prefix: str
