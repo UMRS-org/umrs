@@ -603,73 +603,113 @@ def handle_maintenance_flags(
             log_output=ENABLE_PRETTY_PRINT,
         )
     if args.check_incomplete_command:
-        incomplete_commands = task_manager.tasks_status.list_incomplete_tasks(
-            mark_override=True
+        _recover_incomplete_commands(
+            task_manager, buckets_cfg, device, embedding_backend, configure_file, server_cfg
         )
-        for command, info in incomplete_commands.items():
-            client_id, cmd, payload = command
-            task_id = int(info["id"])
-            status = info["status"]
 
-            print(f"==> Recovering {cmd} for {client_id} with status: {status}")
 
-            # create a callback with task_id embedded
-            update_status_func = make_status_callback(task_manager, task_id)
+# Interrupted commands that recovery resumes by running them again for the client.
+_RECOVERED_BY_MAINTENANCE = (TaskCmd.RECOMPUTE, TaskCmd.UPDATE, TaskCmd.CHECK)
 
-            if not is_client_configured(client_id, server_cfg):
-                print(f"Client {client_id} is not configured. Skipping recovery.")
-                update_status_func(TaskStatus.ERROR)
-                continue
 
-            if cmd == TaskCmd.PROCESS_OBJECTS:
-                # its payload is only a count of objects: UPDATE indexes what is missing
-                cmd = TaskCmd.UPDATE
-            if cmd in (TaskCmd.RECOMPUTE, TaskCmd.UPDATE, TaskCmd.CHECK):
-                user_config_map = server_cfg.user_config_map
-                thread_ident = _handle_maintenance_command(
-                    task_manager.active_threads,
-                    cmd,
-                    client_id,
-                    buckets_cfg,
-                    device,
-                    embedding_backend,
-                    configure_file,
-                    user_config_map,
-                    cmd,
-                    update_status_callback=update_status_func,
-                )
-                if thread_ident is None:
-                    update_status_func(TaskStatus.COMPLETED)
-                else:
-                    task_manager.associate_thread_with_task(thread_ident, task_id)
+def _recovery_command(cmd):
+    """The command that resumes an interrupted *cmd*. A PROCESS_OBJECTS
+    payload holds only a count of objects (they are in S3): an UPDATE of its
+    client indexes what is missing."""
+    return TaskCmd.UPDATE if cmd == TaskCmd.PROCESS_OBJECTS else cmd
 
-            elif cmd == TaskCmd.FILE:
-                user_config_map = server_cfg.user_config_map
-                files = json.loads(payload)
-                for file in files:
-                    if not os.path.exists(file):
-                        print(
-                            f"Trying to recover file: {file}, but it no longer exists. Skipping."
-                        )
-                        continue
-                    print(f"Recovering file: {file}")
 
-                    ok, uname, dest = _persist_uploaded_user_config(
-                        file,
-                        configure_file,
-                        user_config_map,
-                        expected_username=client_id,
-                    )
-                    if ok:
-                        print(f"User config persisted for '{uname}' -> {dest}")
-                    else:
-                        print(
-                            f"Note: file '{file}' was not recognized as a valid user config or there was an identity mismatch; left in place."
-                        )
+def _recover_incomplete_commands(
+    task_manager, buckets_cfg, device, embedding_backend, configure_file, server_cfg
+):
+    """``--check-incomplete-command``: resume the tasks a stop of the server
+    left uncompleted.
 
-                update_status_func(TaskStatus.COMPLETED)
-            else:
-                print("\tNothing to do for command of type {cmd}")
+    RECOMPUTE, UPDATE and CHECK act on all the buckets of a client, whatever
+    their payload: the interrupted tasks of one client that resume as the
+    same command share one run of it (an upload cut in ten PROCESS_OBJECTS
+    tasks is one UPDATE of the client, not ten scans of its buckets).
+    """
+    incomplete_commands = task_manager.tasks_status.list_incomplete_tasks(mark_override=True)
+    maintenance: dict[tuple, list[int]] = {}  # (client, command) -> the tasks it resumes
+    for (client_id, cmd, payload), info in incomplete_commands.items():
+        task_id = int(info["id"])
+        print(f"==> Recovering {cmd} for {client_id} with status: {info['status']}")
+        update_status_func = make_status_callback(task_manager, task_id)
+
+        if not is_client_configured(client_id, server_cfg):
+            print(f"Client {client_id} is not configured. Skipping recovery.")
+            update_status_func(TaskStatus.ERROR)
+            continue
+
+        cmd = _recovery_command(cmd)
+        if cmd in _RECOVERED_BY_MAINTENANCE:
+            maintenance.setdefault((client_id, cmd), []).append(task_id)
+        elif cmd == TaskCmd.FILE:
+            _recover_uploaded_files(
+                json.loads(payload), client_id, configure_file, server_cfg.user_config_map
+            )
+            update_status_func(TaskStatus.COMPLETED)
+        else:
+            print(f"\tNothing to do for command of type {cmd}")
+
+    for (client_id, cmd), task_ids in maintenance.items():
+        _recover_maintenance(
+            task_manager, cmd, client_id, task_ids, buckets_cfg, device,
+            embedding_backend, configure_file, server_cfg.user_config_map,
+        )
+
+
+def _recover_maintenance(
+    task_manager, cmd, client_id, task_ids, buckets_cfg, device, embedding_backend,
+    configure_file, user_config_map,
+):
+    """One run of *cmd* for the client; every task of *task_ids* follows it."""
+
+    def update_status_func(status):
+        for task_id in task_ids:
+            task_manager.tasks_status.update_status(task_id, status)
+
+    thread_ident = _handle_maintenance_command(
+        task_manager.active_threads,
+        cmd,
+        client_id,
+        buckets_cfg,
+        device,
+        embedding_backend,
+        configure_file,
+        user_config_map,
+        cmd,
+        update_status_callback=update_status_func,
+    )
+    if thread_ident is None:
+        update_status_func(TaskStatus.COMPLETED)
+    else:
+        # The thread table holds one task per thread; the others get their
+        # statuses from the callback, as this one does.
+        task_manager.associate_thread_with_task(thread_ident, task_ids[0])
+
+
+def _recover_uploaded_files(files, client_id, configure_file, user_config_map):
+    """Recovery of a FILE task: persist again the uploaded files still there."""
+    for file in files:
+        if not os.path.exists(file):
+            print(f"Trying to recover file: {file}, but it no longer exists. Skipping.")
+            continue
+        print(f"Recovering file: {file}")
+
+        ok, uname, dest = _persist_uploaded_user_config(
+            file,
+            configure_file,
+            user_config_map,
+            expected_username=client_id,
+        )
+        if ok:
+            print(f"User config persisted for '{uname}' -> {dest}")
+        else:
+            print(
+                f"Note: file '{file}' was not recognized as a valid user config or there was an identity mismatch; left in place."
+            )
 
 
 def check_umrs_config_directory():
