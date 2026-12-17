@@ -24,6 +24,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from umrs.shared.sql_helpers import reserved_for_api_buckets
+
 logger = logging.getLogger(__name__)
 
 
@@ -265,6 +267,19 @@ class IdentityValidationResult:
     warnings: list[str] = field(default_factory=list)
 
 
+def _reserved_database_names(config: dict, username: str) -> list[str]:
+    """An error for each experience that names the SQL role or the database
+    of somebody's API buckets: it would open another user's data."""
+    return [
+        f"Experience '{xp.get('xp_name')}' uses a reserved database name or"
+        f" sql_username '{xp.get('sql_username')}'"
+        for xp in config.get("experiences", [])
+        if reserved_for_api_buckets(
+            str(xp.get("sql_username", "")), str(xp.get("xp_name", "")), username
+        )
+    ]
+
+
 def validate_config_identity(
     config: dict,
     expected_username: str,
@@ -302,6 +317,9 @@ def validate_config_identity(
             f"User ID mismatch: config has '{config_user_id}', "
             f"expected '{expected_user_id}'"
         )
+
+    result.errors.extend(_reserved_database_names(config, expected_username))
+    result.valid = not result.errors
 
     # Check for suspicious fields
     if config.get("is_admin") or config.get("role") == "admin":
