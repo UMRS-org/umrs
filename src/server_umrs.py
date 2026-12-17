@@ -749,6 +749,29 @@ def _start_step_lane_reaper(booted_at: float, durable_job_runtime) -> None:
         print(f"Warning: step lane reaper not started: {exc}")
 
 
+def _publish_pipeline_to_http(
+    task_manager, server_cfg, device, embedding_backend, configure_file
+) -> None:
+    """Give the HTTPS bucket routes the live pipeline. Without this call they
+    answer 503. ``control_mq`` stays None: HTTP threads must never touch a
+    ZeroMQ socket."""
+    try:
+        from umrs.api.buckets import set_pipeline_context
+
+        set_pipeline_context(
+            HandlerContext(
+                task_manager=task_manager,
+                control_mq=None,
+                server_cfg=server_cfg,
+                device=device,
+                embedding_backend=embedding_backend,
+                configure_file=configure_file,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 — the ZeroMQ server runs without its HTTPS routes
+        print(f"Warning: could not publish the pipeline to HTTPS: {exc}")
+
+
 def main():
     # Offline admin CLI: route `umrs-server admin ...` before any daemon
     # bootstrap so it works without a configured UMRS_CONFIG directory.
@@ -934,6 +957,10 @@ def main():
         )
     except Exception as _ctx_exc:  # noqa: BLE001 — server loop must survive per-command failures
         print(f"Warning: could not set reload context: {_ctx_exc}")
+
+    _publish_pipeline_to_http(
+        task_manager, server_cfg, device, embedding_backend, configure_file
+    )
 
     # Start HTTP sidecar so the Platform Gateway can proxy REST requests
     # back to this UMRS instance (port 8082 by default). The sidecar runs

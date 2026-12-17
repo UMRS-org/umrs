@@ -44,6 +44,13 @@ def _dispatch_key(model) -> str:
 _STATUS_PASSTHROUGH_FIELDS = ("last_updated_at", "requires_update", "error")
 
 
+# Held from the moment a status view is computed until it is stored. Without it
+# a writer that computed an older view could store it last, and a finished
+# bucket stayed "Running" until the user's next job. Never taken with
+# ``UMRSThreads.lock`` held: the view takes that lock itself.
+_STATUS_WRITE_LOCK = threading.RLock()
+
+
 def _sanitize_status_data(data):
     if isinstance(data, dict):
         return {k: _sanitize_status_data(v) for k, v in data.items()}
@@ -927,9 +934,10 @@ class UMRSThreads:
         # print(f"[{owner}]: {key} -> {entry}")
 
         # get owner dict or empty dict
-        owner_dict = self.status_store.get(owner, {})
-        owner_dict[key] = entry
-        self.status_store[owner] = owner_dict
+        with _STATUS_WRITE_LOCK:
+            owner_dict = self.status_store.get(owner, {})
+            owner_dict[key] = entry
+            self.status_store[owner] = owner_dict
 
     def _json_safe_thread_status(self, ts_dict):
         """Convert thread-keyed dict into a JSON-serializable list of thread info dicts, avoiding key collisions."""
@@ -956,17 +964,21 @@ class UMRSThreads:
         if self.status_store is None:
             return
         for user in users:
-            filtered = self.filter_thread_status_for_user(user, key)
-            # Include both Running and Done threads, preserving status column
-            summary = pretty_print_thread_status(
-                filtered, running_only=False, print_output=False
-            )
-            json_safe = self._json_safe_thread_status(filtered)
-            payload = {"summary": summary, "data": json_safe}
-            last_updated_at = self._derive_last_updated_at(json_safe)
-            if last_updated_at:
-                payload["last_updated_at"] = last_updated_at
-            self.record_status(user, key, payload)
+            with _STATUS_WRITE_LOCK:
+                self._record_current_view(user, key)
+
+    def _record_current_view(self, user, key):
+        filtered = self.filter_thread_status_for_user(user, key)
+        # Include both Running and Done threads, preserving status column
+        summary = pretty_print_thread_status(
+            filtered, running_only=False, print_output=False
+        )
+        json_safe = self._json_safe_thread_status(filtered)
+        payload = {"summary": summary, "data": json_safe}
+        last_updated_at = self._derive_last_updated_at(json_safe)
+        if last_updated_at:
+            payload["last_updated_at"] = last_updated_at
+        self.record_status(user, key, payload)
 
     def close(self):
         # Stop the dispatcher thread first: nothing is submitted to a pool
