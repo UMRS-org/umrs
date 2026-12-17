@@ -137,6 +137,27 @@ def check_script_for_type(model_type: ModelType, script: ModelScript | None) -> 
         )
 
 
+def check_model_place(
+    model_type: ModelType, storage_ref: str, model_ref: ModelRef | None
+) -> bool:
+    """Whether an entry's files are in a bucket folder instead of at a path.
+
+    Raises ValueError unless only a science entry names a bucket folder, and
+    it names one of the two.
+    """
+    if model_ref is None or model_ref.ref_type is not ModelRefType.S3_REF:
+        return False
+    if model_type is not ModelType.SCIENCE:
+        raise ValueError(
+            f"A bucket folder needs model type 'science', not '{model_type.value}'"
+        )
+    if storage_ref:
+        raise ValueError(
+            "Name either a path (storage_ref) or a bucket folder (model_ref), not both"
+        )
+    return True
+
+
 class ModelStatus(Enum):
     """
     Model availability status.
@@ -481,7 +502,7 @@ class ModelEntry:
     project_id: str | None = None  # NULL for system/user models
 
     # Storage (legacy field for backwards compatibility)
-    storage_ref: str = ""  # Filesystem path to model weights
+    storage_ref: str = ""  # Filesystem path; "" with a bucket folder in model_ref
 
     # ModelRef abstraction (U-808) - preferred over storage_ref
     model_ref: ModelRef | None = None

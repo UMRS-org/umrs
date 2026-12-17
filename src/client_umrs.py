@@ -4042,6 +4042,8 @@ def _register_model(ctx, api) -> dict:
 
 
 def _action_model(ctx):
+    from umrs.shared.model_catalog import entry_location
+
     args = ctx.args
     client_id = _resolve_control_client_id(ctx.user)
     api = UMRSControlAPI(ctx.control_mq, client_id, admin_token=ctx.admin_token)
@@ -4235,7 +4237,7 @@ def _action_model(ctx):
                                         _fmt_cell(m["name"], 30),
                                         _fmt_cell(m.get("model_type", ""), 10),
                                         _fmt_cell(scope_str, 8),
-                                        _dim(m.get("storage_ref", "")),
+                                        _dim(entry_location(m)),
                                     ]
                                 )
                             )

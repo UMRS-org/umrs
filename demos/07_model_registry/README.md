@@ -69,6 +69,22 @@ umrs model register linear-demo /home/user/models/linear-demo \
     --type science --script-file entry.yaml
 ```
 
+The folder with the script and the model files can also be in one of your
+buckets. Name it in `model_ref` instead of `storage_ref`. The command has no
+option for this yet, so send the request over HTTPS (`POST /umrs/models`):
+
+```json
+{"name": "linear-demo", "scope": "user", "model_type": "science",
+ "model_ref": {"type": "s3_ref", "bucket": "<your bucket>", "key": "models/linear-demo/v1/"},
+ "script": {"file": "run_model.py", "input": {"prefix": "inputs/"},
+            "output": {"globs": ["outputs/*.npy"]}}}
+```
+
+- The bucket must be yours or shared with you.
+- The folder must end with `/`. UMRS does not check that the files are there.
+- `PATCH /umrs/models/{id}` with a new `model_ref` moves the entry to another
+  folder.
+
 The entry only describes the model. UMRS cannot run it by name yet.
 
 ### 3. List registered models

@@ -27,12 +27,14 @@ from datetime import datetime, timezone
 from typing import Any
 
 from umrs.model_registry.models import (
+    ModelRef,
     ModelScope,
     ModelType,
     ServingProfile,
+    check_model_place,
     check_script_for_type,
 )
-from umrs.model_registry.script_contract import ModelScript, model_script_or_none
+from umrs.model_registry.script_contract import model_script_or_none
 from umrs.model_registry.store import (
     AccessContext,
     ACLEnforcer,
@@ -43,6 +45,7 @@ from umrs.model_registry.store import (
     PermissionDeniedError,
     release_connection,
 )
+from umrs.server.model_bucket import bucket_folder_or_none
 from umrs.shared.auth import create_auth_context_from_request
 from umrs.shared.config import get_resolved_umrs_subdir
 
@@ -100,6 +103,7 @@ class DurableModelCommandBackend:
                     name=validated["name"],
                     scope=scope,
                     storage_ref=validated["normalized_path"],
+                    model_ref=validated["model_ref"],
                     model_type=model_type,
                     owner_id=validated["access_ctx"].user_id
                     if scope == ModelScope.USER
@@ -122,17 +126,19 @@ class DurableModelCommandBackend:
         ) as exc:
             return json.dumps({"status": "error", "message": str(exc)})
 
+        entry = model.to_dict()
+        location = entry_location(entry)
         logger.info(
             "Registered model in durable registry: %s at %s (scope=%s)",
             model.name,
-            model.storage_ref,
+            location,
             model.scope.value,
         )
         return json.dumps(
             {
                 "status": "ok",
-                "message": f"Model '{model.name}' registered at {model.storage_ref}",
-                "model": model.to_dict(),
+                "message": f"Model '{model.name}' registered at {location}",
+                "model": entry,
             },
             default=str,
         )
@@ -169,6 +175,7 @@ class DurableModelCommandBackend:
 # server tree are byte-identical.
 from umrs.shared.model_catalog import (  # noqa: F401 — _catalog_path re-exported for legacy import sites
     _catalog_path,
+    entry_location,
     load_catalog,
     save_catalog,
 )
@@ -319,7 +326,6 @@ def _validate_register_request(
     client_id: str, payload: dict[str, Any]
 ) -> dict[str, Any]:
     name = payload.get("name", "").strip()
-    path = payload.get("path", "").strip()
     project_id = payload.get("project_id")
     scope = _parse_scope(payload)
     access_ctx = _build_access_context(client_id, payload)
@@ -327,6 +333,25 @@ def _validate_register_request(
 
     if not name:
         raise ValueError("Model name is required")
+    path = payload.get("path", "").strip()
+    model_ref = bucket_folder_or_none(payload.get("model_ref"), access_ctx.user_id)
+    return {
+        "access_ctx": access_ctx,
+        "name": name,
+        # A request that names both is refused later, by check_model_place.
+        "normalized_path": _validated_path(path, scope, access_ctx, project_id)
+        if path or model_ref is None
+        else "",
+        "model_ref": model_ref,
+        "project_id": project_id,
+        "scope": scope,
+    }
+
+
+def _validated_path(
+    path: str, scope: ModelScope, access_ctx: AccessContext, project_id: str | None
+) -> str:
+    """The absolute form of *path*, refused outside the folders of its scope."""
     if not path:
         raise ValueError("Model path is required")
 
@@ -347,25 +372,22 @@ def _validate_register_request(
         PathValidator(["/shared/projects/{project_id}/models/*"]).validate_scope_path(
             normalized_path, scope, project_id=project_id
         )
-    return {
-        "access_ctx": access_ctx,
-        "name": name,
-        "normalized_path": normalized_path,
-        "project_id": project_id,
-        "scope": scope,
-    }
+    return normalized_path
 
 
-def _catalog_script(payload: dict[str, Any]) -> ModelScript | None:
-    """The script block of a JSON-catalog entry, checked like a stored one.
-    The catalog keeps any ``model_type`` text, so only ``science`` is compared."""
+def _science_fields(
+    payload: dict[str, Any], storage_ref: str, model_ref: ModelRef | None
+) -> dict[str, Any]:
+    """The fields that only a science entry of the JSON catalog has, checked
+    like those of a stored one. The catalog keeps any ``model_type`` text, so
+    only ``science`` is compared."""
     script = model_script_or_none(payload.get("script"))
     is_science = payload.get("model_type") == ModelType.SCIENCE.value
-    if script is not None or is_science:
-        check_script_for_type(
-            ModelType.SCIENCE if is_science else ModelType.LLM, script
-        )
-    return script
+    model_type = ModelType.SCIENCE if is_science else ModelType.LLM
+    check_script_for_type(model_type, script)
+    check_model_place(model_type, storage_ref, model_ref)
+    fields = {"script": script, "model_ref": model_ref}
+    return {name: value.to_dict() for name, value in fields.items() if value}
 
 
 def _build_catalog_entry(
@@ -377,9 +399,10 @@ def _build_catalog_entry(
     scope = validated["scope"]
     access_ctx = validated["access_ctx"]
     project_id = validated["project_id"]
-    script = _catalog_script(payload)
     return {
-        **({"script": script.to_dict()} if script else {}),
+        **_science_fields(
+            payload, validated["normalized_path"], validated["model_ref"]
+        ),
         "name": validated["name"],
         "storage_ref": validated["normalized_path"],
         "model_type": payload.get("model_type", "embedding"),
@@ -492,13 +515,13 @@ def _handle_register(
     logger.info(
         "Registered model: %s at %s (scope=%s)",
         entry["name"],
-        entry["storage_ref"],
+        entry_location(entry),
         scope.value,
     )
     return json.dumps(
         {
             "status": "ok",
-            "message": f"Model '{entry['name']}' registered at {entry['storage_ref']}",
+            "message": f"Model '{entry['name']}' registered at {entry_location(entry)}",
             "model": entry,
         },
         default=str,
