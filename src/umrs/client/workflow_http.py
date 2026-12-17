@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 from urllib.parse import quote
 
@@ -17,7 +18,13 @@ _REPLY_KEY = {
     "status": "execution",
     "results": "execution_status",
     "cancel": "execution",
+    "list": "workflows",
+    "executions": "executions",
 }
+
+_MAYBE_STARTED = (
+    " The run may have started. Check `umrs workflow executions` before you try again."
+)
 
 
 def _execution_path(execution_id: str) -> str:
@@ -50,6 +57,45 @@ def cancel(transport: GatewayTransport, execution_id: str) -> HTTPResult:
     return transport.request("POST", f"{_execution_path(execution_id)}/cancel")
 
 
+def list_workflows(
+    transport: GatewayTransport,
+    *,
+    scope: str | None = None,
+    user: str | None = None,
+    name: str | None = None,
+) -> HTTPResult:
+    """Read the workflows the caller may run, or those of one owner."""
+    params = {
+        "scope": scope,
+        "name": name,
+        # Read for administrators only; another caller keeps the own view.
+        "all_users": "true" if user else None,
+    }
+    result = transport.request("GET", _WORKFLOWS, params=params)
+    return _only_owner(result, user) if user else result
+
+
+def _only_owner(result: HTTPResult, user: str) -> HTTPResult:
+    """Keep the rows of ``user``: the route puts the caller in place of the filter."""
+    rows = result.body.get("workflows") if isinstance(result.body, dict) else None
+    if not result.ok or not isinstance(rows, list):
+        return result
+    kept = [row for row in rows if row.get("user_id") == user]
+    return replace(result, body={**result.body, "workflows": kept, "count": len(kept)})
+
+
+def executions(
+    transport: GatewayTransport,
+    *,
+    user: str | None = None,
+    status: str | None = None,
+    limit: int = 50,
+) -> HTTPResult:
+    """Read the caller's runs, newest first."""
+    params = {"user_id": user, "status": status, "limit": limit}
+    return transport.request("GET", _EXECUTIONS, params=params)
+
+
 def _with_execution(reply: dict[str, Any]) -> dict[str, Any]:
     """The results route has no ``execution`` object; the command output has one.
 
@@ -70,6 +116,8 @@ def _with_execution(reply: dict[str, Any]) -> dict[str, Any]:
 def cli_reply(action: str, result: HTTPResult) -> dict[str, Any]:
     """``result`` of ``action`` as the reply the ``umrs`` printers read."""
     reply = data_reply(result, _REPLY_KEY[action])
+    if action == "run" and result.status == 0:
+        reply["message"] += _MAYBE_STARTED
     if reply["status"] != "ok":
         return reply
     if action == "results":
