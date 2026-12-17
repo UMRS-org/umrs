@@ -398,10 +398,12 @@ port. The token decides who you are and which project you work in. A failed
 request is not sent again over ZeroMQ. `bucket status` needs the gateway; the
 other commands use ZeroMQ when the profile has no gateway address.
 
-If you name a ZeroMQ server yourself, these commands go to that server and
-never to the gateway of the profile. You name one with `--server-ip`,
-`--control-port`, `UMRS_SERVER_HOST` or `UMRS_CONTROL_PORT`. `bucket status`
-then ends with an error, because it has no ZeroMQ form.
+If you name a ZeroMQ server yourself, the workflow, job and endpoint commands
+above with a ZeroMQ form, plus `model list`, `workflow upload` and `reload`, go
+to that server and never to the gateway of the profile. You name one with
+`--server-ip`, `--control-port`, `UMRS_SERVER_HOST` or `UMRS_CONTROL_PORT`.
+`bucket status`, `bucket list` and `workflow export` then end with an error,
+because they have no ZeroMQ form.
 
 ## See Also
 
