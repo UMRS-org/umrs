@@ -63,6 +63,35 @@ jobs:
       # exceptions were removed with the 2026-12-06 dependency remediation.
       # Remaining separately capped OpenTelemetry family:
       #     GHSA-mf5v-w3w3-f6cg, GHSA-xcq7-p3pf-p88h opentelemetry-api 1.45.2
+      # Accepted 2026-12-13 (maintainer decision), temporary:
+      #     PYSEC-2026-4403, PYSEC-2026-4405, PYSEC-2026-4406 orjson 3.11.9
+      #     Published 2026-12-08/10 with no fixed release: OSV marks every
+      #     version through 3.13.0, the newest on PyPI, as affected, so no
+      #     pin clears them. Remove these three and bump orjson as soon as a
+      #     fixed release exists; the step after Audit turns red then.
+      #
+      #     Risk for UMRS (analysed 2026-12-13 at 935775aa; langsmith 0.9.0,
+      #     langgraph-sdk 0.4.14):
+      #     - What each needs: 4403 (key-cache hash collision) and 4405 (read
+      #       of a released memoryview) need attacker JSON to reach
+      #       orjson.loads; 4406 (heap overflow closing nested arrays) needs
+      #       attacker-shaped data to reach orjson.dumps.
+      #     - UMRS never calls orjson, and has no ORJSONResponse: its HTTP JSON
+      #       goes through FastAPI, pydantic and the openai SDK.
+      #     - Who can call it: langsmith (tracing client, OTel exporter,
+      #       dataset API); langgraph-sdk (client for a LangGraph server, never
+      #       imported by UMRS); opt-in adapters in python-json-logger, cattrs
+      #       and the torch profiler, none used by UMRS.
+      #     - Measured with orjson.loads/dumps instrumented: importing
+      #       umrs.api.rag_service, the RAG chat call (ChatOpenAI.invoke) and
+      #       a retriever call make 0 orjson calls with tracing off. With
+      #       LANGSMITH_TRACING=true the same chat call made 11 orjson.dumps
+      #       calls over the prompt, so 4406 would be reachable from user
+      #       queries and retrieved documents.
+      #     - Condition: LangSmith tracing stays off on every UMRS server
+      #       (LANGSMITH_TRACING and LANGCHAIN_TRACING_V2 unset). Nothing in
+      #       this repository sets them; no code enforces it. Embedding was
+      #       read, not run: its langchain wrapper has no orjson call.
       - name: Audit
         run: |
           accepted=(
@@ -73,6 +102,69 @@ jobs:
           for id in "${accepted[@]}"; do ignore+=(--ignore-vuln "$id"); done
           pip-audit -r "$RUNNER_TEMP/umrs-lock.txt" --require-hashes --disable-pip \
             --vulnerability-service osv --progress-spinner off --desc on "${ignore[@]}"
+      # The reminder for the temporary acceptances above: red as soon as an
+      # accepted advisory gains a fixed release, the package publishes a
+      # release newer than the last affected one, or the package leaves the
+      # lock. Runs with the weekly schedule and on every PR.
+      - name: Temporary acceptances are still needed
+        run: |
+          python - "$RUNNER_TEMP/umrs-lock.txt" <<'PY'
+          import json
+          import re
+          import sys
+          import urllib.request
+
+          from packaging.version import Version
+
+          # package -> advisories accepted only until a fixed release exists
+          TEMPORARY = {
+              "orjson": ["PYSEC-2026-4403", "PYSEC-2026-4405", "PYSEC-2026-4406"],
+          }
+
+
+          def get(url):
+              with urllib.request.urlopen(url, timeout=30) as response:
+                  return json.load(response)
+
+
+          def advisory_problem(package, advisory, newest):
+              record = get(f"https://api.osv.dev/v1/vulns/{advisory}")
+              events = [
+                  event
+                  for affected in record.get("affected", [])
+                  for version_range in affected.get("ranges", [])
+                  for event in version_range.get("events", [])
+              ]
+              fixed = sorted({event["fixed"] for event in events if "fixed" in event})
+              if fixed:
+                  return f"{advisory}: fixed in {package} {', '.join(fixed)}"
+              last = max(
+                  (Version(e["last_affected"]) for e in events if "last_affected" in e),
+                  default=None,
+              )
+              if last is not None and newest > last:
+                  return f"{advisory}: {package} {newest} is newer than last affected {last}"
+              return None
+
+
+          lock = open(sys.argv[1], encoding="utf-8").read()
+          problems = []
+          for package, advisories in TEMPORARY.items():
+              if not re.search(rf"^{re.escape(package)}==", lock, re.M):
+                  problems.append(f"{package} left the lock: its acceptances are stale")
+                  continue
+              newest = Version(get(f"https://pypi.org/pypi/{package}/json")["info"]["version"])
+              for advisory in advisories:
+                  problem = advisory_problem(package, advisory, newest)
+                  if problem:
+                      problems.append(problem)
+          if problems:
+              print("Temporary advisory acceptances need review:")
+              print("\n".join(f"  {problem}" for problem in problems))
+              print("Bump the package if it is still locked, then remove its ids from this job.")
+              sys.exit(1)
+          print("Temporary acceptances are still needed: no fixed release yet.")
+          PY
 
   secret-scan:
     name: Secret scan (HEAD tree, PR commits)
