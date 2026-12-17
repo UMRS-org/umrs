@@ -196,25 +196,14 @@ class GatewayTransport:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
         return headers
 
-    def request(
+    def _request(
         self,
         method: str,
         path: str,
-        *,
-        params: dict[str, Any] | None = None,
-        json_body: Any = None,
-        content: bytes | Iterable[bytes] | None = None,
-        content_type: str | None = None,
-        content_length: int | None = None,
-        sink: BinaryIO | None = None,
-        timeout: float | None = None,
-    ) -> HTTPResult:
-        """Send one request.
-
-        For large files: *content* may be an iterable of byte blocks when
-        *content_length* names its size, and *sink* receives the body of a
-        successful reply. *timeout* replaces the configured one.
-        """
+        params: dict[str, Any] | None,
+        data: bytes | Iterable[bytes] | None,
+        content_type: str | None,
+    ) -> urllib.request.Request:
         route = gateway_path(path, self.config.api_prefix)
         url = self.config.gateway_url + route
         query = {
@@ -222,26 +211,63 @@ class GatewayTransport:
         }
         if query:
             url += "?" + urllib.parse.urlencode(query, doseq=True)
-        data = content
         headers = self._headers()
+        if content_type:
+            headers["Content-Type"] = content_type
+        return urllib.request.Request(url, data=data, headers=headers, method=method)
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: Any = None,
+        content: bytes | None = None,
+        content_type: str | None = None,
+    ) -> HTTPResult:
+        data = content
         if json_body is not None:
             data = json.dumps(json_body).encode("utf-8")
             content_type = "application/json"
-        if content_type:
-            headers["Content-Type"] = content_type
-        if content_length is not None:
-            headers["Content-Length"] = str(content_length)
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)
-        return self._open(request, timeout or self.config.timeout, sink)
+        return self._open(self._request(method, path, params, data, content_type))
+
+    def send_blocks(
+        self,
+        path: str,
+        blocks: Iterable[bytes],
+        *,
+        length: int,
+        content_type: str,
+        timeout: float,
+    ) -> HTTPResult:
+        """POST a large body block by block; *length* is its full size."""
+        request = self._request("POST", path, None, blocks, content_type)
+        request.add_header("Content-Length", str(length))
+        return self._open(request, timeout)
+
+    def fetch_to(
+        self,
+        path: str,
+        sink: BinaryIO,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout: float,
+    ) -> HTTPResult:
+        """GET a large body into *sink*; the result body is ``{"size": bytes}``."""
+        request = self._request("GET", path, params, None, None)
+        return self._open(request, timeout, sink)
 
     def _open(
         self,
         request: urllib.request.Request,
-        timeout: float,
+        timeout: float | None = None,
         sink: BinaryIO | None = None,
     ) -> HTTPResult:
         try:
-            response = self._opener.open(request, timeout=timeout)
+            response = self._opener.open(
+                request, timeout=timeout or self.config.timeout
+            )
         except urllib.error.HTTPError as exc:
             return _response_result(exc, exc.code)
         except (
