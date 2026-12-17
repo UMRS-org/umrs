@@ -3454,3 +3454,10 @@ async def approve_execution_gate(
         logger.warning("a2l gate decision conservation failed", exc_info=True)
 
     return {"status": "ok", "execution": _execution_payload(updated, linked_job)}
+
+
+# ADR-128 D-3 (step B4): GET /executions/{execution_id}/manifest, the run's
+# results as references, derived on read (``workflow_run_manifest``).
+from .workflow_run_manifest import register as _register_manifest_route
+
+_register_manifest_route(router)
