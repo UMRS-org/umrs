@@ -108,7 +108,7 @@ def test_local_experience_actions_never_construct_zmq(
 
 
 def test_direct_only_action_still_uses_zmq(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(client_umrs.sys, "argv", ["umrs", "job", "list"])
+    monkeypatch.setattr(client_umrs.sys, "argv", ["umrs", "job", "cancel", "job-1"])
     monkeypatch.setattr(client_umrs, "resolve_connection", lambda **_kwargs: _connection())
     monkeypatch.setattr(client_umrs, "_bootstrap_curve_session_or_exit", lambda *_: None)
     monkeypatch.setattr(client_umrs, "_force_refresh_curve_session", lambda *_: False)

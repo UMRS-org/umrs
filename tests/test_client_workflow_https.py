@@ -1,4 +1,4 @@
-"""``umrs workflow run | status | results | cancel`` over HTTPS, through ``main()``."""
+"""``umrs`` commands over HTTPS, through ``main()``: workflow, job, endpoint, bucket."""
 
 from __future__ import annotations
 
@@ -186,6 +186,7 @@ def test_network_failure_is_an_error_and_not_retried(umrs, gateway):
     assert (code, len(gateway.sent)) == (1, 1)
     assert (reply["code"], reply["http_status"]) == ("connection_failed", 0)
     assert "Could not reach the gateway: timed out" in reply["message"]
+    assert "The run may have started." in reply["message"]
 
 
 @pytest.mark.parametrize("body", [{"detail": "<html>sign in</html>"}, [], {"status": "ok"}])
@@ -248,6 +249,143 @@ def test_only_a_safe_gateway_address_replaces_zeromq(action, gateway_url, skips)
     assert client_umrs._action_can_skip_zmq(args, gateway_url) is skips
 
 
+_JOBS = [
+    {"job_id": "job-1", "status": "running", "job_type": "benchmark", "project_id": "p1"},
+    {"job_id": "job-2", "status": "failed", "job_type": "benchmark", "project_id": "p2"},
+]
+_WORKFLOWS = [
+    {"name": "mine", "user_id": "ann", "steps": []},
+    {"name": "shared", "user_id": "bob", "steps": []},
+]
+
+
+@pytest.mark.parametrize(
+    ("argv", "path", "body", "shown"),
+    [
+        (
+            ["workflow", "list", "--name", "m"],
+            "workflows?name=m",
+            {"status": "ok", "workflows": _WORKFLOWS},
+            ["mine", "shared"],
+        ),
+        (
+            ["workflow", "executions", "--status", "running"],
+            "workflows/executions?status=running&limit=50",
+            {"status": "ok", "count": 1, "executions": [_EXECUTION]},
+            ["wf-1", "50%"],
+        ),
+        (
+            ["job", "list", "--limit", "5"],
+            "jobs?limit=5&offset=0",
+            {"jobs": _JOBS, "total": 2, "limit": 5, "offset": 0},
+            ["job-1", "job-2"],
+        ),
+        (["job", "status", "a/b"], "jobs/a%2Fb", _JOBS[0], ["job-1", "running", "p1"]),
+        (
+            ["endpoint", "list"],
+            "jobs?job_type=endpoint_provision&limit=200&offset=0",
+            {"jobs": [{**_JOBS[0], "spec": {"model": "m-7"}}], "total": 1},
+            ["job-1", "m-7"],
+        ),
+        (
+            ["bucket", "status", "me.xp.b"],
+            "buckets/me.xp.b/status",
+            {"bucket": "me.xp.b", "pipeline_configured": True, "status": "Running", "waiting": 4},
+            ["me.xp.b", "Running", "4", "not known"],
+        ),
+    ],
+)
+def test_read_commands_use_their_route(umrs, gateway, argv, path, body, shown):
+    gateway.answer = HTTPResult(200, body)
+
+    code, out = umrs.command(*argv)
+
+    request = gateway.sent[0]
+    assert code == 0
+    assert (request.method, request.full_url) == ("GET", f"{_GATEWAY}/gw/{path}")
+    assert request.get_header("X-r4-actor") is None
+    for part in shown:
+        assert part in out
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["workflow", "list"],
+        ["workflow", "executions"],
+        ["job", "list"],
+        ["job", "status", "job-1"],
+        ["endpoint", "list"],
+        ["bucket", "status", "b"],
+    ],
+)
+def test_a_refused_read_is_an_error(umrs, gateway, argv):
+    gateway.answer = HTTPResult(404, {"message": "Not found."}, "files.not_found", "req-1")
+
+    code, out = umrs.command(*argv)
+
+    assert code == 1
+    for part in ("Not found.", "files.not_found", "404", "req-1"):
+        assert part in out
+
+
+def test_job_status_json_keeps_the_job_state_inside_the_job(umrs, gateway):
+    gateway.answer = HTTPResult(200, _JOBS[1])
+
+    code, out = umrs.command("--output", "json", "job", "status", "job-2")
+
+    assert code == 0
+    assert json.loads(out) == {"status": "ok", "job": _JOBS[1]}
+
+
+def test_workflow_list_of_one_owner_shows_only_that_owner(umrs, gateway):
+    gateway.answer = HTTPResult(200, {"status": "ok", "count": 2, "workflows": _WORKFLOWS})
+
+    _code, out = umrs.command("--output", "json", "workflow", "list", "--user", "bob")
+
+    reply = json.loads(out)
+    assert "all_users=true" in gateway.sent[0].full_url
+    assert (reply["count"], reply["workflows"]) == (1, [_WORKFLOWS[1]])
+
+
+def test_job_list_of_one_project_shows_no_other_project(umrs, gateway):
+    gateway.answer = HTTPResult(200, {"jobs": _JOBS, "total": 2})
+
+    _code, out = umrs.command("--output", "json", "job", "list", "--project", "p1")
+
+    reply = json.loads(out)
+    assert "project_id=p1" in gateway.sent[0].full_url
+    assert (reply["total"], reply["jobs"]) == (1, [_JOBS[0]])
+
+
+def test_executions_refuse_a_project_the_token_decides(umrs, gateway):
+    code, out = umrs.command("workflow", "executions", "--project", "p2")
+
+    assert code == 1
+    assert "the token names the project" in out
+    assert gateway.sent == []
+
+
+def test_bucket_without_a_pipeline_says_so(umrs, gateway):
+    gateway.answer = HTTPResult(200, {"bucket": "b", "pipeline_configured": False, "status": None})
+
+    code, out = umrs.command("bucket", "status", "b")
+
+    assert code == 0
+    assert "No pipeline works on this bucket." in out
+
+
+@pytest.mark.parametrize("gateway_url", [None, "http://gateway.example"])
+def test_bucket_status_needs_an_https_gateway(umrs, gateway, gateway_url):
+    umrs.connection.gateway_url = gateway_url
+
+    code, out = umrs.command("bucket", "status", "b")
+
+    assert code == 1
+    assert "needs an https gateway address" in out
+    assert gateway.sent == []
+
+
 def test_an_open_queue_keeps_the_zeromq_handler(monkeypatch):
     seen = []
     monkeypatch.setattr(client_umrs, "_action_workflow", lambda ctx: seen.append(ctx) or 0)
@@ -257,7 +395,7 @@ def test_an_open_queue_keeps_the_zeromq_handler(monkeypatch):
         connection=SimpleNamespace(gateway_url=_GATEWAY),
     )
 
-    assert client_umrs._action_workflow_entry(ctx) == 0
+    assert client_umrs._action_https_entry(ctx) == 0
     assert seen == [ctx]
 
 
