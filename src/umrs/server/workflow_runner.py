@@ -1287,6 +1287,18 @@ def _apply_step_routing(
     return routed
 
 
+def _given_model(
+    config: dict[str, Any], routed_keys: list[str], executor: StepExecutor
+) -> str | None:
+    """The ``model`` the step's code receives, for the run's provenance. An
+    author's or a trigger's value wins over the router's. A staged lane takes
+    the router's value out of the step's payload, so the step never sees it."""
+    if "model" in routed_keys and callable(getattr(executor, "bind_run", None)):
+        return None
+    model = config.get("model")
+    return model if isinstance(model, str) and model else None
+
+
 def _execute_step(
     spec: dict[str, Any],
     *,
@@ -1372,6 +1384,8 @@ def _execute_step(
 
     # ---- Slice 10/12: per-step image + GPU overrides ----------------------
     image_hint, gpu_hint = _apply_routing_overrides(spec, decision_dict)
+    # The decision's ``model`` is what was routed; this is what the step got.
+    decision_dict["given_model"] = _given_model(config, routed_keys, executor)
 
     with state_lock:
         routing_log[step_name] = decision_dict

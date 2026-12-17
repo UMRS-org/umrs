@@ -3,6 +3,15 @@
 Error codes are append-only: a code is retired before it is removed, and
 removals happen only at a major version (see `errors.py`).
 
+## Unreleased
+
+### Added
+
+- `result_manifest`: `ResultManifest` (`schema_version` 1) and its parts. It
+  describes what a run produced as references to native files: bucket, key,
+  ETag, size, media type, role and checksum state. UMRS answers it at
+  `GET /umrs/workflows/executions/{execution_id}/manifest`.
+
 ## 0.3.0 — 2026-11-30
 
 ### Retired

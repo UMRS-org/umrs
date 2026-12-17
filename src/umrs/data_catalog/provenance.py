@@ -399,18 +399,24 @@ def rows_of_execution(
         return [_row_from(found) for found in cur.fetchall()]
 
 
+def rows_of_execution_or_none(
+    pool: Any, execution_id: str, buckets: list[str]
+) -> list[ObjectProvenance] | None:
+    """:func:`rows_of_execution` on a pooled connection; None when there is
+    no pool or the read failed, so a caller can say the rows are unknown."""
+    return _on_pooled(
+        pool,
+        lambda conn: rows_of_execution(conn, execution_id, buckets),
+        None,
+        f"the outputs of {execution_id}",
+    )
+
+
 def rows_of_execution_best_effort(
     pool: Any, execution_id: str, buckets: list[str]
 ) -> list[ObjectProvenance]:
-    """:func:`rows_of_execution` on a pooled connection; none on failure."""
-    return list(
-        _on_pooled(
-            pool,
-            lambda conn: rows_of_execution(conn, execution_id, buckets),
-            [],
-            f"the outputs of {execution_id}",
-        )
-    )
+    """:func:`rows_of_execution_or_none`; an empty list when unknown."""
+    return rows_of_execution_or_none(pool, execution_id, buckets) or []
 
 
 # ── the writers' one call each ──────────────────────────────────────────────
@@ -782,6 +788,7 @@ __all__ = [
     "reserve_create_only",
     "rows_of_execution",
     "rows_of_execution_best_effort",
+    "rows_of_execution_or_none",
     "set_provenance_pool",
     "verify_object",
     "verify_object_pooled",
