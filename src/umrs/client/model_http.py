@@ -36,8 +36,7 @@ def register(transport: GatewayTransport, entry: dict[str, Any]) -> dict[str, An
         return checked(result, "model_id", f"Could not register {name!r}")
     except UMRSError as exc:
         if exc.code == "models.conflict":
-            exc.message += f". To replace it, first run `umrs model delete {name}`"
-            exc.args = (exc.message,)
+            exc.add_hint(f"To replace it, first run `umrs model delete {name}`")
         raise
 
 

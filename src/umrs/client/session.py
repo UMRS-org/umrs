@@ -48,6 +48,10 @@ _SHORTEST_TIMEOUT = 1.0
 # the wait.
 _POLL_ATTEMPTS = 9
 
+# One bucket for the runs of every model. Its name has to fit: the user and
+# the project are parts of a bucket name too, and a model name can be long.
+_MODEL_RUNS = "model-runs"
+
 Progress = Callable[[str], None]
 
 
@@ -125,6 +129,15 @@ class Session:
                 code="project_missing",
             )
         return str(files_http.create_bucket(self._transport, place, alias)["bucket"])
+
+    def _default_bucket(self, alias: str, project: str | None) -> str:
+        """The bucket for a call that names none."""
+        try:
+            return self.create_bucket(alias, project)
+        except UMRSError as exc:
+            if exc.code == "files.bucket_name_invalid":
+                exc.add_hint("Name a bucket you have with --bucket (in Python: bucket)")
+            raise
 
     def upload(
         self, bucket: str, paths: PathLike | Iterable[PathLike], prefix: str = ""
@@ -412,7 +425,7 @@ class Session:
                 f"Hidden files and caches are not sent: {', '.join(local.left_out)}",
                 stacklevel=2,
             )
-        place = bucket or self.create_bucket("models", project_id)
+        place = bucket or self._default_bucket("models", project_id)
         prefix, _keys = self._send_apart(place, local.files, f"models/{name}/", tell)
         entry = {
             "name": name,
@@ -441,8 +454,8 @@ class Session:
 
         The server makes the workflow of the model, and exactly that version
         is started. *params* are the parameters of the script.
-        *bucket* is your bucket for input and output, as ``params["bucket"]``
-        of :meth:`run`. All other arguments are those of :meth:`run`.
+        *bucket* is your bucket for input and output, else your bucket
+        ``model-runs``. All other arguments are those of :meth:`run`.
 
         The input goes to a folder of its own in the bucket, named by its
         content. So a later run never changes the input of this one.
@@ -477,7 +490,7 @@ class Session:
         run_inputs.refuse_param_conflicts(groups, values)
         # A wrong path stops here, before a bucket is made.
         files = [_one_key_each(group.paths, group.prefix) for group in groups]
-        bucket = self._ensure_bucket(name, values, tell)
+        bucket = self._ensure_bucket(_MODEL_RUNS if model else name, values, tell)
         sent: set[str] = set()
         for group, local in zip(groups, files, strict=True):
             if model:
@@ -500,7 +513,7 @@ class Session:
         given = str(values.get("bucket") or "").strip()
         if not given:
             alias = re.sub(r"[^a-z0-9-]+", "-", name.split("@")[0].lower()).strip("-")
-            given = self.create_bucket(alias, values.get("project_id"))
+            given = self._default_bucket(alias, values.get("project_id"))
         values["bucket"] = given
         tell(f"bucket: {given}")
         return given

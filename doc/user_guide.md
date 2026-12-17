@@ -409,7 +409,7 @@ Good to know:
   command. So does a link that leads out of the folder or to a hidden file.
 - After a change, run `umrs model delete linear-demo` and register it again.
   The changed model gets a new folder. The old files stay in the bucket.
-- `--data` is needed. The input goes into your bucket `model-<model name>`,
+- `--data` is needed. The input goes into your bucket `model-runs`,
   or into the one you name with `--bucket`. Each set of input files gets its
   own folder there, so a run reads only the files you give it, not those of
   an earlier or a later run.

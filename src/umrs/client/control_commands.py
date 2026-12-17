@@ -188,7 +188,7 @@ def configure_model_run_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--bucket",
         default=None,
-        help="Your bucket for input and output (default: one with the model's name)",
+        help="Your bucket for input and output (default: your bucket 'model-runs')",
     )
 
 

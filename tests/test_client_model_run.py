@@ -17,6 +17,7 @@ import test_model_script_step as step_tests
 from tests import test_client_run_command as run_tests
 from tests.client_gateway_support import TOKEN, MemoryStore, running_gateway
 from tests.model_catalog_fake import FakeCatalog, catalog_store
+from umrs.api import buckets as buckets_api
 from umrs.api import models as models_api
 from umrs.api import workflows as wf
 from umrs.client import model_folder, model_http, session
@@ -29,7 +30,7 @@ from umrs.model_registry.script_workflow import _MODEL_NAME_RE
 umrs = run_tests.umrs  # the command line, as in the tests of `workflow run`
 
 GUIDE = Path(__file__).parents[1] / "doc" / "user_guide.md"
-MODELS, RUNS = "alice.demo.models", "alice.demo.model-linear-demo"
+MODELS, RUNS = "alice.demo.models", "alice.demo.model-runs"
 
 
 SCRIPT = {
@@ -181,6 +182,28 @@ def test_a_later_run_does_not_change_the_input_of_a_waiting_one(
 
 
 # -- run -----------------------------------------------------------------------
+
+
+def test_the_default_bucket_fits_also_with_long_names(
+    gateway, client, files, catalog, monkeypatch
+):
+    """A model that can be registered can be run: no name is cut or refused."""
+    user, project = "firstname.lastname@example.org", "ocean-temps"
+    real = buckets_api.bucket_name
+    monkeypatch.setattr(buckets_api, "bucket_name", lambda _o, p, a: real(user, p, a))
+    monkeypatch.setattr(session.Session, "_token_project", lambda _self: project)
+    name = "n" * 122
+    client.register_model(name, files.model, SCRIPT)
+    assert client.run_model(name, data=files.data).status == "succeeded"
+    assert gateway.dispatched[0].params["bucket"].endswith(".ocean-temps.model-runs")
+
+    monkeypatch.setattr(session.Session, "_token_project", lambda _self: "p" * 42)
+    for call in (
+        lambda: client.run_model(name, data=files.data),
+        lambda: client.register_model("m", files.model, SCRIPT),
+    ):
+        with pytest.raises(UMRSError, match=r"longer than 56 characters\. Name a bucket .* --bucket"):
+            call()
 
 
 def test_the_same_input_is_sent_once(gateway, client, files, register):
