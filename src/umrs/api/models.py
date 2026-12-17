@@ -696,21 +696,15 @@ def serving_profile_changes(
 
 def capabilities_from_request(
     req: CapabilitiesRequest | None,
+    current: ModelCapabilities | None = None,
 ) -> ModelCapabilities | None:
-    """Convert request to ModelCapabilities."""
+    """Convert request to ModelCapabilities, keeping unsent PATCH values."""
     if req is None:
         return None
-    return ModelCapabilities(
-        supports_tool_calling=req.supports_tool_calling,
-        supports_vision=req.supports_vision,
-        supports_structured_output=req.supports_structured_output,
-        supports_reasoning=req.supports_reasoning,
-        max_output_tokens=req.max_output_tokens,
-        max_position_embeddings=req.max_position_embeddings,
-        model_family=req.model_family,
-        reasoning_effort_levels=req.reasoning_effort_levels,
-        reasoning_effort_default=req.reasoning_effort_default,
-    )
+    values = req.model_dump(exclude_unset=current is not None)
+    if current is not None:
+        values = current.to_dict() | values
+    return ModelCapabilities.from_dict(values)
 
 
 def _resolve_job_project_id(
@@ -1236,7 +1230,12 @@ async def update_model(
     )
     try:
         status_enum = ModelStatus(request.status) if request.status else None
-        capabilities = capabilities_from_request(request.capabilities)
+        current_capabilities = (
+            store.get_model(model_id, ctx).capabilities
+            if request.capabilities is not None
+            else None
+        )
+        capabilities = capabilities_from_request(request.capabilities, current_capabilities)
 
         model = store.update_model(
             model_id=model_id,

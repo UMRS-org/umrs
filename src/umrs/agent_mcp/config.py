@@ -44,6 +44,11 @@ def resolve_config(
         profile_name=profile_name,
         token_env=("UMRS_API_KEY", "UMRS_JWT"),
     )
+    if access.token_is_for_another_address:
+        raise ValueError(
+            f"The saved token is not for {access.url}. "
+            "Run `umrs login` for that address."
+        )
     prefix = api_prefix_from_environment()
     resolved_timeout = (
         timeout
