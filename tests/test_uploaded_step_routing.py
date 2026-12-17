@@ -8,14 +8,27 @@ it goes to the site's HPC lane, or the run is refused by name.
 
 from __future__ import annotations
 
+import importlib
+import pkgutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import umrs.pipeline_sdk
+from umrs import workflow_plans
 from umrs.pipeline_sdk.step import StepResult
+from umrs.pipeline_sdk.templates.model_script_step import ModelScriptStep
+from umrs.pipeline_sdk.templates.shell_step import ShellStep
+from umrs.pipeline_sdk.templates.video_step import VideoStep
+from umrs.server import intent_proposal
 from umrs.server import workflow_runner as wr
+from umrs.server.hpc_user_work import hpc_lane_of
+from umrs.server.step_router import RoutingDecision
 from umrs.server.step_trust import is_uploaded_step, uploaded_code_lane
 from umrs.server.workflow_execution_registry import ExecutionRecord
+
+_CALLER_COMMAND_STEPS = (ShellStep, VideoStep, ModelScriptStep)
 
 
 def _upload(root: Path, marker: Path) -> str:
@@ -102,6 +115,106 @@ def test_classification():
     assert is_uploaded_step("umrs.pipeline_sdk.templates.video_step:VideoStep", None)
     assert not is_uploaded_step("umrs.pipeline_sdk.templates.llm_step:LLMStep", None)
     assert not is_uploaded_step("", "/")  # a gate step is no code
+
+
+MODEL_SCRIPT = "umrs.pipeline_sdk.templates.model_script_step:ModelScriptStep"
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        MODEL_SCRIPT,
+        # The same file under another import path: from the repository root
+        # (``src`` is a plain folder) and from inside the package.
+        "src.umrs.pipeline_sdk.templates.model_script_step:ModelScriptStep",
+        "src.umrs.pipeline_sdk.templates.video_step:VideoStep",
+        "pipeline_sdk.templates.shell_step:ShellStep",
+        "site_plugins.models:ModelScriptStep",
+    ],
+)
+def test_a_caller_command_template_is_uploaded_code_by_any_path(entrypoint):
+    assert is_uploaded_step(entrypoint, None)
+    assert is_uploaded_step(entrypoint, "/")
+
+
+def test_no_platform_module_offers_such_a_template_under_another_name():
+    """An alias or a subclass would pass as an operator's step."""
+    found = []
+    for info in pkgutil.walk_packages(umrs.pipeline_sdk.__path__, "umrs.pipeline_sdk."):
+        module = importlib.import_module(info.name)
+        for name, value in vars(module).items():
+            if isinstance(value, type) and issubclass(value, _CALLER_COMMAND_STEPS):
+                found.append(f"{info.name}:{name}")
+    assert MODEL_SCRIPT in found
+    assert [entry for entry in found if not is_uploaded_step(entry, None)] == []
+
+
+def test_an_alias_or_subclass_in_the_uploaded_tree_is_uploaded_code(tmp_path):
+    (tmp_path / "mine.py").write_text(
+        "from umrs.pipeline_sdk.templates.model_script_step import ModelScriptStep as Plain\n"
+        "class Child(Plain): pass\n"
+    )
+    assert is_uploaded_step("mine:Plain", str(tmp_path))
+    assert is_uploaded_step("mine:Child", str(tmp_path))
+
+
+_MODEL_STEP = {"name": "model", "entrypoint": MODEL_SCRIPT, "config": {}}
+_LLM_STEP = {"name": "llm", "entrypoint": "umrs.pipeline_sdk.templates.llm_step:LLMStep"}
+
+
+def test_every_lane_decision_treats_a_model_script_as_uploaded_code(monkeypatch):
+    """Runner, plan and gate: the platform step beside it keeps its own lane."""
+    monkeypatch.setattr("umrs.server.step_trust.hpc_lane_available", lambda: True)
+    steps = [_MODEL_STEP, _LLM_STEP]
+    workflow = {"execution_mode": "in_process", "steps": steps}
+
+    lanes = wr._StepLanes("sandbox", "server", None)
+    assert [lanes.pick(step) for step in steps] == ["sandbox", "server"]
+
+    uploaded, template, refusal = workflow_plans._run_lanes(workflow, steps, "")
+    assert (uploaded, template, refusal) == ("slurm", "inproc", "")
+    planned = [workflow_plans._step_lane(step, "", uploaded, template) for step in steps]
+    assert planned == ["slurm", "inproc"]
+
+    assert hpc_lane_of([_MODEL_STEP], None, "inproc") == "slurm"
+    request = SimpleNamespace(workflow_json={"steps": [_MODEL_STEP]}, source_path=None)
+    intent_proposal.check_lanes(request)
+    request.workflow_json = workflow
+    with pytest.raises(intent_proposal.IntentInvalid, match="'llm' would not run"):
+        intent_proposal.check_lanes(request)
+
+
+def test_a_model_script_gets_no_routed_credential():
+    decision = RoutingDecision(
+        api_base="http://model", api_key="sk-platform", headers={"X-Key": "k"}
+    )
+    config: dict = {}
+    wr._apply_step_routing(config, decision, _MODEL_STEP, None)
+    assert not {"api_key", "headers", "_routing"} & set(config)
+
+
+@pytest.mark.parametrize("policy", ["refuse", "legacy_in_process"])
+def test_a_model_script_never_runs_on_a_site_without_a_staged_lane(monkeypatch, policy):
+    """Refused; with the old switch the template itself refuses."""
+    monkeypatch.setattr("umrs.server.step_trust._load_site_env", lambda: None)
+    monkeypatch.setattr("umrs.shared.uploaded_code.load_site_env", lambda: None)
+    for name in ("UMRS_SLURM_STEP_SUBMIT", "UMRS_STEP_UPLOADED_CODE_LANE", "UMRS_STEP_STAGED"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("UMRS_STEP_UPLOADED_CODE", policy)
+    monkeypatch.setattr("subprocess.Popen", None)
+    config = {
+        "script": "run.py",
+        "script_sha256": "0" * 64,
+        "model_files": {"bucket": "alice.proj.data", "prefix": "models/m/"},
+        "input_prefix": "inputs/",
+        "output_globs": ["outputs/*"],
+    }
+    record = ExecutionRecord(execution_id="e3", workflow_name="w", user_id="u")
+    workflow = {"execution_mode": "in_process", "steps": [_MODEL_STEP | {"config": config}]}
+    wr.run_workflow_record(record, source_path=None, workflow_json=workflow)
+    assert record.status == "failed"
+    wanted = "connected HPC" if policy == "refuse" else "only in the sandbox"
+    assert wanted in (record.error or "")
 
 
 def test_lane_choice(monkeypatch):

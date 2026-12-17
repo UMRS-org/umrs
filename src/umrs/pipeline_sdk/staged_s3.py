@@ -394,6 +394,32 @@ class StagedS3Client:
         with open(Filename, "wb") as dst:
             self.download_fileobj(Bucket, Key, dst, ExtraArgs, Callback, Config)
 
+    # ── whole folders, for a step that hands them to a script ───────────────
+
+    def staged_files(self) -> Iterator[tuple[str, str, str]]:
+        """``(bucket, key, file)`` of every object staged for this step.
+
+        Where a file lies under ``/work/in`` depends on the lane; only the
+        manifest says it. A file that is missing or leaves ``/work/in`` (a
+        link) is refused by name.
+        """
+        root = os.path.realpath(self._in_dir) + os.sep
+        for full in self._objects:
+            bucket, _, key = full.partition("/")
+            entry = self._staged_entry(bucket, key) or {}
+            path = os.path.realpath(str(entry.get("file") or ""))
+            if not path.startswith(root) or not os.path.isfile(path):
+                raise StagedS3Error(
+                    f"staged object s3://{full} has no file under {self._in_dir}"
+                )
+            yield bucket, key, path
+
+    def output_dir(self) -> str:
+        """The folder whose files the server copies to the output bucket."""
+        path = os.path.join(self._out_dir, check_bucket_name(self.output_bucket))
+        os.makedirs(path, exist_ok=True)
+        return path
+
     # ── writes ──────────────────────────────────────────────────────────────
 
     def _out_path(self, op: str, bucket: str, key: str) -> str:
