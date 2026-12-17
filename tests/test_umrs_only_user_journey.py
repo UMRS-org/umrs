@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import Mock
@@ -160,6 +161,26 @@ def test_cleanup_drops_databases_after_failure(
         isolated_site.umrs_db,
         isolated_site.site_db,
     ]
+    assert not isolated_site.admin_key_file.exists()
+
+
+def test_admin_key_file_goes_when_the_teardown_is_cut_short(
+    isolated_site: journey.Site,
+) -> None:
+    """xdist kills an interrupted worker while the user is being deleted."""
+    isolated_site.config_dir.mkdir(parents=True)
+    isolated_site.admin_key_file.touch()
+    sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
+    isolated_site.process = subprocess.Popen(sleeper, start_new_session=True)
+    watchdog = journey._start_watchdog(isolated_site.process.pid, isolated_site.admin_key_file)
+    isolated_site.watchdog = watchdog
+    journey.stop_server(isolated_site)
+    assert isolated_site.process.returncode is not None
+    assert isolated_site.admin_key_file.exists()
+    # A killed test process closes its end of the pipe; nothing else runs.
+    if watchdog.stdin is not None and not watchdog.stdin.closed:
+        watchdog.stdin.close()
+    watchdog.wait(timeout=30)
     assert not isolated_site.admin_key_file.exists()
 
 

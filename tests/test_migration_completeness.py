@@ -347,7 +347,41 @@ def test_registry_v10_moves_a_misplaced_artifact_type_index_back(fresh_db: str) 
 
     test_the_artifact_type_index_stays_on_artifacts(fresh_db)
     version = _query(fresh_db, "SELECT version FROM model_registry_schema_version")
-    assert version == [(MODEL_REGISTRY_SCHEMA_VERSION,)] == [(10,)]
+    assert version == [(MODEL_REGISTRY_SCHEMA_VERSION,)]
+
+
+def test_registry_v11_adds_the_science_type_and_its_script(fresh_db: str) -> None:
+    """From the v10 shape: the old row stays as it is, and the new type and
+    its script block are accepted."""
+    insert = (
+        "INSERT INTO model_catalog_entries (model_id, name, scope, storage_ref, model_type) "
+        "VALUES ('{0}', '{0}', 'system', '/models/{0}', '{1}')"
+    )
+    _query(fresh_db, "ALTER TABLE model_catalog_entries DROP COLUMN script")
+    _query(
+        fresh_db,
+        "ALTER TABLE model_catalog_entries "
+        "DROP CONSTRAINT model_catalog_entries_model_type_check, "
+        "ADD CONSTRAINT model_catalog_entries_model_type_check "
+        "CHECK (model_type IN ('llm', 'embedding', 'vision', 'reranker', 'ocr', 'vlm'))",
+    )
+    _query(fresh_db, "UPDATE model_registry_schema_version SET version = 10")
+    _query(fresh_db, insert.format("m-old", "llm"))
+
+    _ensure_model_registry(fresh_db)
+
+    _query(fresh_db, insert.format("m-new", "science"))
+    _query(
+        fresh_db,
+        "UPDATE model_catalog_entries SET script = '{\"file\": \"run.py\"}' "
+        "WHERE model_id = 'm-new'",
+    )
+    rows = _query(
+        fresh_db,
+        "SELECT model_id, model_type, script FROM model_catalog_entries "
+        "WHERE model_id IN ('m-new', 'm-old') ORDER BY model_id",
+    )
+    assert rows == [("m-new", "science", {"file": "run.py"}), ("m-old", "llm", None)]
 
 
 def _migrate(url: str, **connect_kwargs) -> int:

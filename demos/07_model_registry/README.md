@@ -49,6 +49,28 @@ umrs model register project-vit /shared/projects/spring8/models/vit \
     --type vision --scope project --description "ViT trained on Spring-8 data"
 ```
 
+#### A science model: one Python script
+
+A science model is a Python script that runs in a workflow step. It reads
+files, runs once and writes files. It is not served: `endpoint up` refuses it.
+Put the script next to the model files and describe it in a small file:
+
+```yaml
+# entry.yaml
+file: run_model.py               # inside the model folder
+input: {prefix: "inputs/"}       # where the input files are in the bucket
+output: {globs: ["outputs/*.npy"]}
+image: ""                        # empty = the platform step image
+resources: {gpu_count: 0, timeout_seconds: 600}
+```
+
+```bash
+umrs model register linear-demo /home/user/models/linear-demo \
+    --type science --script-file entry.yaml
+```
+
+The entry only describes the model. UMRS cannot run it by name yet.
+
 ### 3. List registered models
 
 ```bash

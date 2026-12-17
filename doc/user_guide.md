@@ -325,6 +325,16 @@ See [Demo 07](../demos/07_user_model/README.md) for a complete example
 |---------|-------------|
 | `umrs ping` | Check server readiness |
 | `umrs bucket list` | Show available bucket aliases |
+| `umrs bucket status <bucket>` | Show what the pipeline did with a bucket |
+| `umrs workflow list` | List the workflows you can run |
+| `umrs workflow run <name> [--params <json>]` | Start a workflow |
+| `umrs workflow run <name> --data <path> --download <dir>` | Send the input, run, wait and get the result files ([more](python_client.md)) |
+| `umrs workflow executions` | List your runs, newest first |
+| `umrs workflow status <execution id>` | Show one run and its steps |
+| `umrs workflow results <execution id>` | Show the results and the result files of a run |
+| `umrs workflow cancel <execution id>` | Stop a run |
+| `umrs job list`, `umrs job status <job id>` | Show your jobs |
+| `umrs endpoint list` | List endpoint jobs |
 | `umrs data upload <file> <bucket>` | Upload single file |
 | `umrs data dir-upload <dir> <bucket>` | Upload directory |
 | `umrs status [target]` | Check processing status |
@@ -338,8 +348,21 @@ See [Demo 07](../demos/07_user_model/README.md) for a complete example
 
 All commands accept `-c <config>` (config file), `--server-ip <ip>`, `--output json|text`, and `-v` (verbose).
 
+The `workflow` commands above, `job list`, `job status`, `endpoint list` and
+`bucket status` use HTTPS when the connection profile has an `https` gateway
+address and you have a token (`umrs login <token>`). They then need no ZeroMQ
+port. The token decides who you are and which project you work in. A failed
+request is not sent again over ZeroMQ. `bucket status` needs the gateway; the
+other commands use ZeroMQ when the profile has no gateway address.
+
+If you name a ZeroMQ server yourself, these commands go to that server and
+never to the gateway of the profile. You name one with `--server-ip`,
+`--control-port`, `UMRS_SERVER_HOST` or `UMRS_CONTROL_PORT`. `bucket status`
+then ends with an error, because it has no ZeroMQ form.
+
 ## See Also
 
+- [Run a workflow from the command line or from Python](python_client.md) — over HTTPS, with one command
 - [Admin Guide](admin_guide.md) — deployment and administration
 - [UMRS Overview](umrs_overview.md) — architecture details
 - [Demo: Text Embedding](../demos/01_text_embedding/README.md)

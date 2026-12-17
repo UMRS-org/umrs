@@ -462,7 +462,7 @@ def test_model_list_query_enums_constrain_the_generated_operation_input_schema()
     document = app.openapi()
     expected = {
         "scope": {"system", "project", "user"},
-        "model_type": {"llm", "embedding", "vision", "reranker", "ocr", "vlm"},
+        "model_type": {"llm", "embedding", "vision", "reranker", "ocr", "vlm", "science"},
         "status": {"staging", "available", "deprecated"},
     }
     for name, values in expected.items():

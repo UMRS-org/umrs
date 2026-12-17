@@ -27,10 +27,12 @@ from ..models import (
     ModelStatus,
     ModelType,
     ServingProfile,
+    check_script_for_type,
     generate_model_id,
     generate_policy_id,
 )
 from ..runtime_config import RuntimeConfig
+from ..script_contract import ModelScript
 from ..versions import (
     ModelVersion,
     VersionHistory,
@@ -49,10 +51,23 @@ def _require_admin(ctx: AccessContext | None, target: str, action: str) -> None:
         raise PermissionDeniedError(ctx.user_id, target, action, "Admin only")
 
 
-def _resolve_system_capabilities(
-    name: str, storage_ref: str, capabilities: ModelCapabilities | None
+def _script_json(script: ModelScript | None) -> str | None:
+    """The stored ``script`` value; SQL NULL (not JSON null) without one."""
+    return json.dumps(script.to_dict()) if script else None
+
+
+def _initial_capabilities(
+    name: str,
+    storage_ref: str,
+    capabilities: ModelCapabilities | None,
+    model_type: ModelType,
 ) -> ModelCapabilities:
-    """Explicit capabilities win; otherwise detect from the storage ref."""
+    """Explicit capabilities win; otherwise detect from the storage ref.
+
+    Nothing is guessed for a science model: the name rules and the config
+    files describe language models that are served."""
+    if model_type is ModelType.SCIENCE:
+        return capabilities or ModelCapabilities()
     caps = resolve_capabilities(name, capabilities or ModelCapabilities())
     if storage_ref and capabilities is None:
         from ..detect import merge_detected_capabilities
@@ -173,18 +188,21 @@ class ModelStore:
         status: ModelStatus = ModelStatus.AVAILABLE,
         model_ref: ModelRef | None = None,
         execution_authority_default: ExecutionAuthority = ExecutionAuthority.COMPOSE,
+        script: ModelScript | None = None,
         ctx: AccessContext | None = None,
     ) -> ModelEntry:
         """
         Create a new model entry.
 
         Raises:
+            ValueError: If the script block and the model type do not match
             PermissionDeniedError: If user cannot create in scope
             PathNotAllowedError: If storage path is not allowed
             DuplicateModelError: If model name already exists in scope
         """
         if ctx:
             self.acl.enforce_create(scope, ctx, project_id)
+        check_script_for_type(model_type, script)
 
         self.path_validator.validate_scope_path(
             storage_ref, scope, owner_id, project_id
@@ -192,14 +210,9 @@ class ModelStore:
 
         model_id = generate_model_id()
         serving_profile = serving_profile or ServingProfile()
-        explicit_capabilities = capabilities is not None
-        capabilities = resolve_capabilities(name, capabilities or ModelCapabilities())
-        if storage_ref and not explicit_capabilities:
-            from ..detect import merge_detected_capabilities
-
-            capabilities = merge_detected_capabilities(
-                capabilities, storage_ref, model_name=name
-            )
+        capabilities = _initial_capabilities(
+            name, storage_ref, capabilities, model_type
+        )
         runtime_config = runtime_config or RuntimeConfig()
 
         model = ModelEntry(
@@ -216,6 +229,7 @@ class ModelStore:
             serving_profile=serving_profile,
             capabilities=capabilities,
             runtime_config=runtime_config,
+            script=script,
             execution_authority_default=execution_authority_default,
             status=status,
         )
@@ -228,9 +242,9 @@ class ModelStore:
                         model_id, name, scope, owner_id, project_id,
                         storage_ref, model_type, huggingface_id, description,
                         serving_profile, status, model_ref_json, execution_authority_default,
-                        capabilities, runtime_config
+                        capabilities, runtime_config, script
                     ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                     )
                     RETURNING created_at, updated_at
                     """,
@@ -252,6 +266,7 @@ class ModelStore:
                         model.execution_authority_default.value,
                         json.dumps(model.capabilities.to_dict()),
                         json.dumps(model.runtime_config.to_dict()),
+                        _script_json(model.script),
                     ),
                 )
                 row = cur.fetchone()
@@ -288,7 +303,7 @@ class ModelStore:
                 SELECT model_id, name, scope, owner_id, project_id,
                        storage_ref, model_type, huggingface_id, description,
                        serving_profile, status, model_ref_json, execution_authority_default,
-                       created_at, updated_at, capabilities, runtime_config
+                       created_at, updated_at, capabilities, runtime_config, script
                 FROM model_catalog_entries
                 WHERE model_id = %s
                 """,
@@ -322,7 +337,7 @@ class ModelStore:
                     SELECT model_id, name, scope, owner_id, project_id,
                            storage_ref, model_type, huggingface_id, description,
                            serving_profile, status, model_ref_json, execution_authority_default,
-                           created_at, updated_at, capabilities, runtime_config
+                           created_at, updated_at, capabilities, runtime_config, script
                     FROM model_catalog_entries
                     WHERE name = %s AND scope = 'system'
                     """,
@@ -334,7 +349,7 @@ class ModelStore:
                     SELECT model_id, name, scope, owner_id, project_id,
                            storage_ref, model_type, huggingface_id, description,
                            serving_profile, status, model_ref_json, execution_authority_default,
-                           created_at, updated_at, capabilities, runtime_config
+                           created_at, updated_at, capabilities, runtime_config, script
                     FROM model_catalog_entries
                     WHERE name = %s AND scope = 'project' AND project_id = %s
                     """,
@@ -346,7 +361,7 @@ class ModelStore:
                     SELECT model_id, name, scope, owner_id, project_id,
                            storage_ref, model_type, huggingface_id, description,
                            serving_profile, status, model_ref_json, execution_authority_default,
-                           created_at, updated_at, capabilities, runtime_config
+                           created_at, updated_at, capabilities, runtime_config, script
                     FROM model_catalog_entries
                     WHERE name = %s AND scope = 'user' AND owner_id = %s
                     """,
@@ -402,7 +417,7 @@ class ModelStore:
             SELECT model_id, name, scope, owner_id, project_id,
                    storage_ref, model_type, huggingface_id, description,
                    serving_profile, status, model_ref_json, execution_authority_default,
-                   created_at, updated_at, capabilities, runtime_config
+                   created_at, updated_at, capabilities, runtime_config, script
             FROM model_catalog_entries
             WHERE {where_clause}
             ORDER BY scope, name, model_id
@@ -483,7 +498,7 @@ class ModelStore:
                        m.storage_ref, m.model_type, m.huggingface_id, m.description,
                        m.serving_profile, m.status, m.model_ref_json,
                        m.execution_authority_default, m.created_at, m.updated_at,
-                       m.capabilities, m.runtime_config
+                       m.capabilities, m.runtime_config, m.script
                 FROM model_catalog_entries m
                 JOIN asset_grants g
                   ON g.asset_kind = 'model'
@@ -543,11 +558,18 @@ class ModelStore:
         model_id: str,
         ctx: AccessContext,
         description: str | None = None,
-        serving_profile: ServingProfile | None = None,
+        serving_profile_changes: dict[str, Any] | None = None,
         status: ModelStatus | None = None,
         capabilities: ModelCapabilities | None = None,
+        script: ModelScript | None = None,
     ) -> ModelEntry:
-        """Update model metadata."""
+        """Update model metadata.
+
+        A value that is None leaves the stored one alone; ``script`` replaces
+        the whole script block of a science model.
+        ``serving_profile_changes`` holds only the serving fields to change;
+        the stored value of every other field is kept.
+        """
         model = self.get_model(model_id)
         self.acl.enforce_write(model, ctx)
 
@@ -558,9 +580,12 @@ class ModelStore:
             updates.append("description = %s")
             params.append(description)
 
-        if serving_profile is not None:
+        if serving_profile_changes is not None:
             updates.append("serving_profile = %s")
-            params.append(json.dumps(serving_profile.to_dict()))
+            profile = ServingProfile.from_dict(
+                {**model.serving_profile.to_dict(), **serving_profile_changes}
+            )
+            params.append(json.dumps(profile.to_dict()))
 
         if status is not None:
             updates.append("status = %s")
@@ -569,6 +594,11 @@ class ModelStore:
         if capabilities is not None:
             updates.append("capabilities = %s")
             params.append(json.dumps(capabilities.to_dict()))
+
+        if script is not None:
+            check_script_for_type(model.model_type, script)
+            updates.append("script = %s")
+            params.append(_script_json(script))
 
         if not updates:
             return model
@@ -1078,6 +1108,7 @@ class ModelStore:
         denied_projects: list[str] | None = None,
         max_concurrent_endpoints: int | None = None,
         priority: int = 0,
+        script: ModelScript | None = None,
         ctx: AccessContext | None = None,
     ) -> tuple[ModelEntry, ModelPolicy]:
         """
@@ -1086,6 +1117,7 @@ class ModelStore:
         Atomic operation that creates both model entry and policy.
         """
         _require_admin(ctx, name, "create_system_model")
+        check_script_for_type(model_type, script)
 
         self.path_validator.validate(storage_ref)
 
@@ -1096,7 +1128,7 @@ class ModelStore:
         policy_id = generate_policy_id()
 
         profile = serving_profile or ServingProfile()
-        caps = _resolve_system_capabilities(name, storage_ref, capabilities)
+        caps = _initial_capabilities(name, storage_ref, capabilities, model_type)
 
         try:
             with self.conn.cursor() as cur:
@@ -1105,8 +1137,8 @@ class ModelStore:
                     INSERT INTO model_catalog_entries (
                         model_id, name, scope, storage_ref, model_type,
                         huggingface_id, description, serving_profile,
-                        execution_authority_default, status, capabilities
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        execution_authority_default, status, capabilities, script
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         model_id,
@@ -1120,6 +1152,7 @@ class ModelStore:
                         execution_authority_default.value,
                         ModelStatus.AVAILABLE.value,
                         json.dumps(caps.to_dict()),
+                        _script_json(script),
                     ),
                 )
 

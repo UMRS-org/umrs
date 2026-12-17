@@ -62,6 +62,7 @@ MOVED_PROTOCOL_MODULES = (
 )
 CLIENT_IMPORTS = (
     "umrs.client.cli",
+    "umrs.client.session",
     "umrs.jobs.provenance",
     "umrs.recipes",
     "umrs.security.scanner",

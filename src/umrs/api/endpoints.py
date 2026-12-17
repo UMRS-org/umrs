@@ -32,7 +32,7 @@ from fastapi import (
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from ..model_registry.capabilities import endpoint_limit_metadata
-from ..model_registry.models import MODELS_PROBE_TYPES
+from ..model_registry.models import MODELS_PROBE_TYPES, not_served_reason
 from ..orchestrator import provision_failure_cap
 from ..orchestrator.caller_roots import (
     apply_caller_roots_env,
@@ -179,6 +179,17 @@ def _authorize_model_entry_for_caller(
             ),
         ),
     )
+
+
+def _refuse_unserved_entry(entry: dict[str, Any] | None) -> None:
+    """422 for a catalog entry that is never served: a science model is one
+    script run in a workflow step (2026-12-18). Without this check its type
+    would fall through to vLLM, the default of every non-vision type."""
+    reason = not_served_reason(
+        (entry or {}).get("name"), (entry or {}).get("model_type")
+    )
+    if reason:
+        raise_typed(PlatformError.endpoints("model_not_servable", reason))
 
 
 def _scope_matches(
@@ -2054,7 +2065,10 @@ async def get_active_endpoints(
     ),
     model_type: str | None = Query(
         None,
-        description="Filter by ModelType: 'llm', 'vision', or 'embedding'.",
+        description=(
+            "Filter by the served model's type: llm, embedding, vision, "
+            "reranker, ocr or vlm. A science model has no endpoint."
+        ),
     ),
     project_id: str = Depends(get_project_id),
     registry: EndpointRegistry = Depends(get_registry),
@@ -3657,6 +3671,7 @@ def _authorized_model_entry(request, requesting_user, project_id) -> _ResolvedMo
         )
     except HTTPException as refusal:
         return _ResolvedModel(model_entry, refusal)
+    _refuse_unserved_entry(model_entry)
     return _ResolvedModel(model_entry, None)
 
 
@@ -4433,29 +4448,39 @@ async def deprovision_endpoint(
 # ---------------------------------------------------------------------------
 
 
-def _registered_entry_for_path(model_path: str) -> dict[str, Any] | None:
-    """The catalog entry whose storage_ref is *model_path* (the upgrade route
+def _registered_entries_for_path(model_path: str) -> list[dict[str, Any]]:
+    """The catalog entries whose storage_ref is *model_path* (the upgrade route
     names a path, not a model); a missing or failing store reads as none."""
     from .models import get_optional_model_store
 
     store = get_optional_model_store()
     if store is None:
-        return None
+        return []
     from ..model_registry.store import AccessContext
 
     try:
         entries = store.list_models(AccessContext(user_id="", is_admin=True), limit=500)
     except Exception as exc:  # noqa: BLE001 — fail closed: the path must then be the caller's
         logger.warning("Model store lookup for %s failed: %s", model_path, exc)
-        return None
+        return []
     rows = [entry.to_dict() for entry in entries]
-    return _pick_first_by_scope(
-        [
-            row
-            for row in rows
-            if row.get("storage_ref") and not caller_named_host_path(model_path, row)
-        ]
-    )
+    return [
+        row
+        for row in rows
+        if row.get("storage_ref") and not caller_named_host_path(model_path, row)
+    ]
+
+
+def _registered_entry_for_path(model_path: str) -> dict[str, Any] | None:
+    return _pick_first_by_scope(_registered_entries_for_path(model_path))
+
+
+def _refuse_unserved_path(model_path: str) -> None:
+    """422 when the catalog knows *model_path* only as a model that is never
+    served. A script may lie next to the weights of a served model."""
+    entries = _registered_entries_for_path(model_path)
+    if all(not_served_reason(e.get("name"), e.get("model_type")) for e in entries):
+        _refuse_unserved_entry(_pick_first_by_scope(entries))
 
 
 def _upgrade_model_path(
@@ -4604,6 +4629,7 @@ async def upgrade_endpoint(
         project_id=project_id,
         user_id=requesting_user,
     )
+    _refuse_unserved_path(new_model_path)
 
     _refuse_upgrade_conflict(endpoint, job_id)
 

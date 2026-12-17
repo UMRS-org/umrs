@@ -147,6 +147,9 @@ ENDPOINTS_ERRORS = {
     # 2026-12-04 (ADR-122 amendment): a serving window above the site's
     # ceiling (scheduler.serve_max_sec); the detail names the ceiling.
     "endpoints.unprocessable": 422,
+    # 2026-12-18: the catalog entry is a science model (one script run in a
+    # workflow step); no endpoint can serve it. The detail names the model.
+    "endpoints.model_not_servable": 422,
 }
 
 MODELS_ERRORS = {

@@ -17,6 +17,10 @@ removals happen only at a major version (see `errors.py`).
   repeats a key or holds a key the server would have to change.
 - `files.object_mismatch` (409): an object is missing from the store or has
   another size than declared; nothing was started.
+- `result_manifest`: `ResultManifest` (`schema_version` 1) and its parts. It
+  describes what a run produced as references to native files: bucket, key,
+  ETag, size, media type, role and checksum state. UMRS answers it at
+  `GET /umrs/workflows/executions/{execution_id}/manifest`.
 
 ## 0.3.0 — 2026-11-30
 

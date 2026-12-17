@@ -13,6 +13,7 @@ It holds what both sides of the UMRS boundary must agree on byte for byte:
 | `models`, `retrieval`, `context_pack` | model profiles, retrieval sizing, context packing |
 | `provenance`, `research`, `a2l` | execution provenance, research primitives, A2L conservation records |
 | `ask_policy` | ask-the-scientist action vocabulary shared by both loop venues |
+| `result_manifest` | what a run produced, as references to native files (ADR-128 D-3) |
 | `recipes`, `skills`, `security`, `workflow_package`, `workflows` | shared schemas and pre-flight validators |
 | `agent_tools` | stdlib-only UMRS manifest projection into closed client operation schemas; shared by R4 and UMRS-native MCP adapters (ADR-124) |
 
