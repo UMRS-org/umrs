@@ -51,6 +51,12 @@ class Store(MemoryStore):
     def head_object(self, Bucket, Key):  # noqa: N803 - the names of boto3
         return super().head_object(Bucket, Key) | {"ETag": '"e"'}
 
+    def list_objects_v2(self, *, Bucket, **kwargs):  # noqa: N803
+        page = super().list_objects_v2(Bucket=Bucket, **kwargs)
+        for row in page["Contents"]:
+            row["ETag"] = step_tests.etag(self.objects[(Bucket, row["Key"])])
+        return page
+
     def put_object(self, *, Bucket, Key, Body, **_):  # noqa: N803
         self.objects[(Bucket, Key)] = Body if isinstance(Body, bytes) else Body.read()
 

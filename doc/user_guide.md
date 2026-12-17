@@ -401,7 +401,9 @@ print(result.files)
 Good to know:
 
 - Register sends the folder to your bucket `models`; `--bucket` names another
-  one of yours. Who may read that bucket can read the model.
+  one of yours. If you share that bucket, the people you share it with can
+  read and also change the model. A run uses the files that are in the folder
+  when you start it. If one changes after that, the run fails and says so.
 - Hidden files (such as `.env` or `.git`) and `__pycache__` are not sent, and
   the command lists them. A file that looks like a key or a token stops the
   command. So does a link that leads out of the folder or to a hidden file.

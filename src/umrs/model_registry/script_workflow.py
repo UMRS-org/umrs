@@ -1,10 +1,10 @@
 """The one-step workflow that runs the script of a science model entry.
 
-Pure: entry and script SHA-256 in, ``workflow.json`` out (2026-12-18, plan
+Pure: entry and state of its folder in, ``workflow.json`` out (2026-12-18, plan
 step B2). The step is ``ModelScriptStep``. It gets the entry's bucket folder,
 and the input files that one run parameter names.
 
-The version is made from the content, so the same entry and script give the
+The version is made from the content, so the same entry and folder give the
 same version, and a changed one gives another. Start exactly the version you
 were given: such versions have no useful order.
 """
@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from umrs_protocol.endpoint_policy import ENDPOINT_OVERRIDES_KEY
@@ -49,6 +50,18 @@ _MODEL_NAME_RE = re.compile(rf"[A-Za-z0-9._-]{{1,{128 - len(WORKFLOW_NAME_PREFIX
 #: Makes the script's schema a document of its own, so that a ``#/$defs/...``
 #: in it still points into it.
 _PARAMETERS_ID = "urn:umrs:model-script-parameters"
+
+
+@dataclass(frozen=True)
+class FolderState:
+    """What the folder of a model holds now. The step refuses another state."""
+
+    #: SHA-256 of the script.
+    script_sha256: str
+    #: ``rows_sha256`` of ``(name, SHA-256)`` of every ``.py`` file.
+    python_sha256: str
+    #: ``rows_sha256`` of ``(name, size, ETag)`` of every file.
+    files_sha256: str
 
 
 def _workflow_name(entry: ModelEntry) -> str:
@@ -116,7 +129,7 @@ def _parameter_schema(script: ModelScript, input_name: str) -> dict[str, Any]:
     }
 
 
-def _step(entry: ModelEntry, input_name: str, script_sha256: str) -> dict[str, Any]:
+def _step(entry: ModelEntry, input_name: str, state: FolderState) -> dict[str, Any]:
     script, ref = script_and_folder(entry)
     timeout = script.resources.timeout_seconds
     return {
@@ -132,8 +145,13 @@ def _step(entry: ModelEntry, input_name: str, script_sha256: str) -> dict[str, A
         "config": {
             "entry": {"id": entry.model_id, "name": entry.name},
             "script": script.file,
-            "script_sha256": script_sha256,
-            "model_files": {"bucket": ref.bucket, "prefix": ref.key},
+            "script_sha256": state.script_sha256,
+            "model_files": {
+                "bucket": ref.bucket,
+                "prefix": ref.key,
+                "python_sha256": state.python_sha256,
+                "files_sha256": state.files_sha256,
+            },
             "input_prefix": script.input_prefix,
             "output_globs": list(script.output_globs),
             "timeout_seconds": timeout,
@@ -141,11 +159,10 @@ def _step(entry: ModelEntry, input_name: str, script_sha256: str) -> dict[str, A
     }
 
 
-def build_script_workflow(entry: ModelEntry, script_sha256: str) -> dict[str, Any]:
+def build_script_workflow(entry: ModelEntry, state: FolderState) -> dict[str, Any]:
     """The ``workflow.json`` that runs *entry* once.
 
-    *script_sha256* is the digest of the script file as it is stored now; the
-    step refuses another one. Raises ValueError when the entry cannot be run.
+    Raises ValueError when the entry cannot be run.
     """
     script, _folder = script_and_folder(entry)
     input_name = _input_parameter(script)
@@ -158,7 +175,7 @@ def build_script_workflow(entry: ModelEntry, script_sha256: str) -> dict[str, An
         "source": {"type": "uploaded", "path": "."},
         "execution_mode": "slurm",
         "parameter_schema": _parameter_schema(script, input_name),
-        "steps": [_step(entry, input_name, script_sha256)],
+        "steps": [_step(entry, input_name, state)],
     }
     content = json.dumps(workflow, sort_keys=True).encode()
     return {**workflow, "version": f"1.0.0-e{hashlib.sha256(content).hexdigest()[:12]}"}

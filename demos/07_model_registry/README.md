@@ -106,8 +106,9 @@ POST /umrs/models/{id}/workflow
   the usual workflow request. Its parameters are `bucket`, the list of files
   under the name of the input folder (here `inputs`), and, if the script takes
   any, its own parameters under `parameters`.
-- The same model gives the same version. A changed script or entry gives a new
-  one, so ask again before each run.
+- The same model gives the same version. A changed entry, or any changed file in
+  the folder, gives a new one, so ask again before each run. A version whose
+  folder has changed since then refuses to run.
 - You must be allowed to read the model and its bucket. The model must be in a
   bucket folder, not at a path. Its name may hold only letters, digits, `.`,
   `_` and `-`.

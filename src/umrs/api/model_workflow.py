@@ -28,7 +28,7 @@ from ..model_registry.store import (
     PermissionDeniedError,
 )
 from ..server.file_handling import UploadOutcome, store_generated_workflow
-from ..server.model_bucket import check_folder_readable, stored_script_sha256
+from ..server.model_bucket import check_folder_readable, stored_folder_state
 from ..server.workflow_registry_handler import (
     ensure_catalog_layout,
     register_workflow,
@@ -85,20 +85,20 @@ def upload_claims(
 
 
 def _build(entry: ModelEntry, user_id: str, project_id: str) -> dict[str, Any]:
-    """The workflow of *entry*, with the SHA-256 of the script stored now."""
+    """The workflow of *entry*, for the files that are in its folder now."""
     from .files import bucket_store, get_s3_config
 
     script, folder = script_and_folder(entry)
     check_folder_readable(folder, user_id)
     store = bucket_store(folder.bucket, project_id or None, get_s3_config())
     try:
-        digest = stored_script_sha256(store.get_client(), folder, script.file)
+        state = stored_folder_state(store.get_client(), folder, script.file)
     except (BotoCoreError, ClientError) as exc:
         raise_typed(
             PlatformError.models("unavailable", "The model folder cannot be read now"),
             cause=exc,
         )
-    return build_script_workflow(entry, digest)
+    return build_script_workflow(entry, state)
 
 
 def _store(
@@ -182,7 +182,7 @@ def register(router: APIRouter) -> None:
 
         For anyone who may read the entry and its bucket; both are checked on
         each request. The workflow is stored for the caller as
-        ``model.<model name>``. The same entry and script give the same
+        ``model.<model name>``. The same entry and folder give the same
         version. Start exactly the version in the answer.
         """
         try:

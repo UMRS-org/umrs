@@ -7,8 +7,8 @@ fakes. The store of workflow versions, the runner and the step are real.
 
 from __future__ import annotations
 
-import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +16,6 @@ import pytest
 import test_model_script_step as step_tests
 from botocore.exceptions import ClientError, EndpointConnectionError
 from fastapi import HTTPException
-from step_lane_harness import FakeS3
 from tests.model_catalog_fake import FakeCatalog, catalog_client, catalog_store
 from tests.test_upload_workflow_name import _zip
 from umrs.api import audit_events, files, governance
@@ -26,6 +25,7 @@ from umrs.model_registry.script_contract import ModelScript
 from umrs.model_registry.script_workflow import (
     MAX_INPUT_NAME_CHARS,
     RESERVED_PARAMETERS,
+    FolderState,
     build_script_workflow,
 )
 from umrs.pipeline_sdk.staged_s3 import parse_stage_inputs
@@ -41,7 +41,9 @@ from umrs_protocol.handshake_hmac import sign_claims, sign_workflow_author_claim
 from umrs_protocol.workflow_package import workflow_package_problems
 
 BUCKET, FOLDER = step_tests.IN, step_tests.PREFIX
-SHA = hashlib.sha256(step_tests.MODEL["run_model.py"]).hexdigest()
+SHA = step_tests.sha256(step_tests.MODEL["run_model.py"])
+FILES = step_tests.model_files(step_tests.MODEL)
+STATE = FolderState(SHA, FILES["python_sha256"], FILES["files_sha256"])
 SCRIPT = {
     "file": "run_model.py",
     "input": {"prefix": "inputs/"},
@@ -71,7 +73,7 @@ def _entry(name: str = "linear-demo", ref: dict | None = REF, **script) -> Model
 
 
 def _built(**script) -> dict:
-    return build_script_workflow(_entry(**script), SHA)
+    return build_script_workflow(_entry(**script), STATE)
 
 
 def test_the_workflow_passes_the_upload_check_and_the_step_takes_its_config():
@@ -83,6 +85,7 @@ def test_the_workflow_passes_the_upload_check_and_the_step_takes_its_config():
     assert workflow["name"] == "model.linear-demo"
     assert step["stage_inputs"] == {"params": ["inputs"], "prefixes": [f"s3://{BUCKET}/{FOLDER}"]}
     assert step["config"]["script_sha256"] == SHA
+    assert step["config"]["model_files"] == FILES
     assert step["config"]["timeout_seconds"] == 60 < step["timeout_seconds"]
 
 
@@ -93,10 +96,11 @@ def test_the_version_follows_the_content():
     moved = _entry(ref=REF | {"key": "models/linear-demo/v2/"})
     others = {
         _built(image="img:1")["version"],
-        build_script_workflow(_entry(), "0" * 64)["version"],
-        build_script_workflow(moved, SHA)["version"],
+        build_script_workflow(_entry(), replace(STATE, script_sha256="0" * 64))["version"],
+        build_script_workflow(_entry(), replace(STATE, files_sha256="0" * 64))["version"],
+        build_script_workflow(moved, STATE)["version"],
     }
-    assert len(others | {version}) == 4
+    assert len(others | {version}) == 5
 
 
 @pytest.mark.parametrize(
@@ -186,20 +190,20 @@ def test_the_limits_agree_with_those_of_the_server():
     assert parse_stage_inputs(longest["steps"][0]["stage_inputs"])
     with pytest.raises(ValueError, match="longer than 128"):
         _built(input={"prefix": "i" * (MAX_INPUT_NAME_CHARS + 1) + "/"})
-    name = build_script_workflow(_entry(name="n" * 122), SHA)["name"]
+    name = build_script_workflow(_entry(name="n" * 122), STATE)["name"]
     assert file_handling.WORKFLOW_NAME_RE.fullmatch(name)
 
 
 @pytest.mark.parametrize("name", ["org/model", "my model", "n" * 123, "a\n", "\u3042"])
 def test_a_model_name_that_fits_no_workflow_name_is_refused(name):
     with pytest.raises(ValueError, match="cannot be part of a workflow name"):
-        build_script_workflow(_entry(name=name), SHA)
+        build_script_workflow(_entry(name=name), STATE)
 
 
 # -- the route -----------------------------------------------------------------
 
 
-class Bucket(FakeS3):
+class Bucket(step_tests.Store):
     """A missing key answers like a real store."""
 
     broken = False
@@ -261,11 +265,13 @@ def test_the_same_entry_twice_gives_the_same_version(client):
     assert _versions() == [first.json()["version"]]
 
 
-def test_a_changed_script_gives_a_new_version(client, bucket):
-    """The digest is of the stored file; the client sends none."""
+@pytest.mark.parametrize("name", ["run_model.py", "scaling.py", "weights/w.txt", "new.py"])
+def test_a_changed_file_gives_a_new_version(client, bucket, name):
+    """The state is that of the stored files; the client sends none."""
     model_id = _register(client)
     first = _workflow(client, model_id).json()
-    bucket.objects[(BUCKET, FOLDER + "run_model.py")] += b"# changed\n"
+    key = (BUCKET, FOLDER + name)
+    bucket.objects[key] = bucket.objects.get(key, b"") + b"\n"
     changed = _workflow(client, model_id).json()
     assert changed["status"] == "ok"
     assert changed["source_sha256"] != first["source_sha256"]
@@ -331,11 +337,25 @@ def test_an_entry_that_cannot_run_says_why(client, changes, message):
     assert message in response.json()["detail"]
 
 
-def test_a_script_that_is_too_large_is_refused(client, monkeypatch):
-    monkeypatch.setattr(model_bucket, "MAX_SCRIPT_BYTES", 10)
+@pytest.mark.parametrize(
+    ("limit", "message"),
+    [("MAX_PYTHON_BYTES", "are larger than 1 bytes"), ("MAX_PYTHON_FILES", "more than 1 Python")],
+)
+def test_more_code_than_the_server_reads_is_refused(client, monkeypatch, limit, message):
+    monkeypatch.setattr(model_bucket, limit, 1)
     response = _workflow(client, _register(client))
     assert response.status_code == 400
-    assert "larger than 10 bytes" in response.json()["detail"]
+    assert message in response.json()["detail"]
+
+
+def test_a_bucket_that_is_gone_is_named(client, bucket, monkeypatch):
+    def gone(**_kwargs):
+        raise ClientError({"Error": {"Code": "NoSuchBucket"}}, "ListObjectsV2")
+
+    monkeypatch.setattr(bucket, "list_objects_v2", gone)
+    response = _workflow(client, _register(client))
+    assert response.status_code == 400
+    assert BUCKET in response.json()["detail"]
 
 
 def test_a_store_that_does_not_answer_is_no_fault_of_the_entry(client, bucket):

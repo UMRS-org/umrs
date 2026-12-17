@@ -25,12 +25,18 @@ Config (workflow.json ``steps[].config``)::
       "entry": {"id": "mdl-1", "name": "linear-demo"},   # optional, only reported
       "script": "run_model.py",                # path in the model folder
       "script_sha256": "<64 hex digits>",      # another script is refused
-      "model_files": {"bucket": "alice.lab.data", "prefix": "models/linear-demo/<digest>/"},
+      "model_files": {"bucket": "alice.lab.data", "prefix": "models/linear-demo/<digest>/",
+                      "python_sha256": "<64 hex digits>",  # another state of the
+                      "files_sha256": "<64 hex digits>"},  # folder is refused
       "input_prefix": "inputs/",               # cut off the input keys
       "output_globs": ["outputs/*_pred.npy"],  # each must match a file
       "timeout_seconds": 600,                  # optional; else the step's own limit
       "parameters": {"scale": 2}               # normally from the run parameters
     }
+
+The two digests are those of ``umrs.model_registry.script_workflow.FolderState``.
+A lane that stages without ETags (the signed runs of a person's own HPC
+account) checks only the Python files; the signature names all other files.
 
 An input key outside ``input_prefix`` keeps only its file name.
 
@@ -61,6 +67,7 @@ from umrs.pipeline_sdk.staged_s3 import (
     check_bucket_name,
     is_staged,
     normalize_key,
+    rows_sha256,
 )
 from umrs.pipeline_sdk.step import Step, StepContext, StepResult
 
@@ -102,10 +109,15 @@ def _script(raw: Any) -> str:
     return raw
 
 
-def _sha256(raw: Any) -> str:
+def _sha256(raw: Any, what: str) -> str:
     if not isinstance(raw, str) or not _SHA256_RE.fullmatch(raw):
-        raise ValueError(f"script_sha256: {raw!r} is not 64 lower-case hex digits")
+        raise ValueError(f"{what}: {raw!r} is not 64 lower-case hex digits")
     return raw
+
+
+def _file_sha256(path: str) -> str:
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
 
 
 def _output_globs(raw: Any) -> list[str]:
@@ -272,9 +284,11 @@ class ModelScriptStep(Step):
         model = _object(config.get("model_files"), "model_files")
         self.entry = _object(config.get("entry"), "entry")
         self.script = _script(config.get("script"))
-        self.script_sha256 = _sha256(config.get("script_sha256"))
+        self.script_sha256 = _sha256(config.get("script_sha256"), "script_sha256")
         self.model_bucket = check_bucket_name(model.get("bucket"))
         self.model_prefix = _folder(model.get("prefix"), "model_files.prefix")
+        self.python_sha256 = _sha256(model.get("python_sha256"), "python_sha256")
+        self.files_sha256 = _sha256(model.get("files_sha256"), "files_sha256")
         self.input_prefix = _folder(config.get("input_prefix"), "input_prefix")
         self.output_globs = _output_globs(config.get("output_globs"))
         self.timeout = _timeout(config.get("timeout_seconds"))
@@ -322,6 +336,7 @@ class ModelScriptStep(Step):
         with open(os.path.join(work, "params.json"), "w", encoding="utf-8") as handle:
             json.dump(self.parameters, handle)
         self._check_script(os.path.join(work, "model", self.script))
+        self._check_folder(client, os.path.join(work, "model"), model)
         logger.info("model script %s: %d input file(s)", self.script, count)
 
     def _input_name(self, key: str) -> str:
@@ -333,8 +348,7 @@ class ModelScriptStep(Step):
         """The bytes that run are the ones the workflow names."""
         folder = f"s3://{self.model_bucket}/{self.model_prefix}"
         try:
-            with open(path, "rb") as handle:
-                found = hashlib.sha256(handle.read()).hexdigest()
+            found = _file_sha256(path)
         except OSError as exc:
             raise RuntimeError(
                 f"the model folder {folder} has no script {self.script!r}"
@@ -344,6 +358,33 @@ class ModelScriptStep(Step):
                 f"script {self.script!r} in {folder} is not the registered one: its "
                 f"SHA-256 is {found}, the workflow names {self.script_sha256}"
             )
+
+    def _check_folder(
+        self, client: StagedS3Client, folder: str, model: list[tuple[str, str]]
+    ) -> None:
+        """A helper file or a weight file changes the result like the script."""
+        names = [name for name, _path in model]
+        rows = [(name, *self._size_and_etag(client, name)) for name in names]
+        python = [
+            (name, _file_sha256(os.path.join(folder, name)))
+            for name in names
+            if name.endswith(".py")
+        ]
+        same = rows_sha256(python) == self.python_sha256
+        if any(etag for _name, _size, etag in rows):
+            same = same and rows_sha256(rows) == self.files_sha256
+        if not same:
+            raise RuntimeError(
+                f"the model folder s3://{self.model_bucket}/{self.model_prefix} "
+                "changed after this workflow was made. Start the model again: the "
+                "server then makes a workflow for the files that are there now"
+            )
+
+    def _size_and_etag(self, client: StagedS3Client, name: str) -> tuple[int, str]:
+        head = client.head_object(
+            Bucket=self.model_bucket, Key=self.model_prefix + name
+        )
+        return head["ContentLength"], head["ETag"]
 
     def _run_script(self, work: str, outputs: str) -> None:
         env = {
