@@ -155,6 +155,22 @@ work. `failed` is always `null`: the server keeps no such count.
 `pipeline_configured: false` means the pipeline has no settings for the bucket,
 so its objects are not indexed.
 
+Indexing can be started over HTTPS too, for objects that are already stored:
+`POST /umrs/buckets/<bucket>/ready` (`POST /gw/buckets/<bucket>/ready`) with
+
+```json
+{"objects": [{"key": "images/1.png", "size": 52311}, {"key": "images/2.png"}]}
+```
+
+It does what `PROCESS_OBJECTS` does over ZeroMQ. The answer is 202 with a
+`task_id`, before the work runs; the bucket status shows the progress. One
+request takes up to 40960 objects. `size` is optional: when at least one object
+gives it, the request takes up to 1000 objects, the server compares each given
+size with the store, and one missing object or wrong size refuses the whole
+request. `sha256` is accepted, but the server neither checks nor stores it.
+Sending the same list twice starts two tasks; objects that are already indexed
+are skipped in plain embedding buckets only.
+
 ## 7. Export Embeddings
 
 Once processing is complete, export computed embeddings:

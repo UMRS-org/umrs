@@ -11,18 +11,19 @@ owner (ADR-074 D-5). No credential or presigned URL is ever returned.
 
 ``GET /umrs/buckets/{bucket}/status`` says whether the object pipeline has
 indexed a bucket, from the same status store the ZeroMQ ``STATUS`` command
-reads (parent ADR-128 D-1).
+reads; ``POST /umrs/buckets/{bucket}/ready`` starts indexing a list of stored
+objects, as ``PROCESS_OBJECTS`` does over ZeroMQ (parent ADR-128 D-1).
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import Any, NoReturn
 
 from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from umrs.shared.storage.s3_config import get_s3_config
 from umrs.shared.storage.user_buckets import (
@@ -34,7 +35,7 @@ from umrs.shared.storage.user_buckets import (
 
 from ._access import checked_access, resource_caller
 from ._verified_headers import CallerIdentity, get_verified_caller
-from .files import bucket_store
+from .files import _raw_key, bucket_store
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -102,6 +103,40 @@ class BucketStatus(BaseModel):
     failed: int | None = Field(
         None, description="Always null: the server keeps no such count"
     )
+
+
+class ReadyObject(BaseModel):
+    # An unknown field is refused: a misspelt ``size`` must not skip the check.
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = Field(..., max_length=1024, description="Object key inside the bucket")
+    size: int | None = Field(
+        None, ge=0, description="Size in bytes; checked against the store when given"
+    )
+    sha256: str | None = Field(
+        None,
+        pattern=r"^[0-9a-fA-F]{64}$",
+        description="Accepted for later use; the server neither checks nor stores it",
+    )
+
+
+class BucketReadyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    objects: list[ReadyObject]
+
+
+class BucketReadyResponse(BaseModel):
+    task_id: int
+    bucket: str
+    accepted: int = Field(..., description="Objects handed to the pipeline")
+    sizes_checked: int = Field(
+        ..., description="Of those, the ones whose size was checked in the store"
+    )
+    sha256_verified: bool = Field(
+        False, description="Always false: the server does not read the objects here"
+    )
+    status: str
 
 
 # The live pipeline (a ``HandlerContext``), set by the server process. None in
@@ -423,4 +458,135 @@ def get_bucket_status(
         bucket=bucket,
         pipeline_configured=True,
         **pipeline_status(recorded.get("data", []), bucket, entry.num_objects),
+    )
+
+
+#: Most objects of one request when at least one gives its size: each size
+#: costs one HEAD, and the caller waits for all of them.
+MAX_CHECKED_OBJECTS = 1000
+#: Offending keys named in one refusal.
+MAX_NAMED_MISMATCHES = 20
+
+
+def _refuse_list(message: str) -> NoReturn:
+    raise_typed(PlatformError.files("object_list_invalid", message))
+
+
+def _check_list_length(objects: list[ReadyObject]) -> None:
+    from umrs.core.MessageQueue import MAX_PROCESS_OBJECTS
+
+    checked = any(obj.size is not None for obj in objects)
+    limit = MAX_CHECKED_OBJECTS if checked else MAX_PROCESS_OBJECTS
+    if not 1 <= len(objects) <= limit:
+        _refuse_list(
+            f"{len(objects)} objects: send 1 to {MAX_PROCESS_OBJECTS} in one request,"
+            f" or 1 to {MAX_CHECKED_OBJECTS} when an object gives its size"
+        )
+
+
+def _ready_keys(objects: list[ReadyObject]) -> list[str]:
+    """The keys of a well-formed list. A key the files routes would change
+    (leading "/", surrounding spaces) is refused: the store may hold another
+    object under the changed name."""
+    _check_list_length(objects)
+    keys = [obj.key for obj in objects]
+    changed = next((key for key in keys if _raw_key(key) != key), None)
+    if changed is not None:
+        _refuse_list(f"Key {changed!r} starts with '/' or has spaces around it")
+    if len(set(keys)) != len(keys):
+        _refuse_list("The same key is in the list more than once")
+    return keys
+
+
+def _mismatch(obj: ReadyObject, head: dict[str, Any] | None) -> str | None:
+    """Why the stored object is not the declared one, else None."""
+    if head is None:
+        return f"{obj.key!r} is missing"
+    if head.get("ContentLength") != obj.size:
+        return f"{obj.key!r} has {head.get('ContentLength')} bytes, not {obj.size}"
+    return None
+
+
+def _stored_heads(s3: Any, bucket: str, keys: list[str]) -> dict[str, dict[str, Any] | None]:
+    """The store's answer per key (None: no such object). One failed HEAD
+    refuses the request: an unread object must not count as missing."""
+    from umrs.server.indexed_prefilter import HeadPhaseAborted, head_objects
+
+    try:
+        return head_objects(s3, bucket, keys, max_failures=1)
+    except HeadPhaseAborted as exc:
+        logger.warning("ready: sizes in bucket %s not checked: %s", bucket, exc)
+        raise_typed(
+            PlatformError.files(
+                "bucket_unreachable",
+                f"The store did not answer for bucket {bucket!r}; nothing was started",
+            ),
+            cause=exc,
+        )
+
+
+def _check_sizes(s3: Any, bucket: str, objects: list[ReadyObject]) -> int:
+    """Compare each declared size with the store; the number of objects
+    checked. One mismatch refuses the whole request."""
+    declared = [obj for obj in objects if obj.size is not None]
+    if not declared:
+        return 0
+    heads = _stored_heads(s3, bucket, [obj.key for obj in declared])
+    wrong = [text for obj in declared if (text := _mismatch(obj, heads[obj.key]))]
+    if wrong:
+        more = len(wrong) - MAX_NAMED_MISMATCHES
+        raise_typed(
+            PlatformError.files(
+                "object_mismatch",
+                f"{len(wrong)} of {len(declared)} objects differ from the store,"
+                f" nothing was started: {'; '.join(wrong[:MAX_NAMED_MISMATCHES])}"
+                + (f"; and {more} more" if more > 0 else ""),
+            )
+        )
+    return len(declared)
+
+
+# A plain ``def``: the HEADs and the task INSERT may wait, so it runs in a
+# worker thread, never on the event loop.
+@router.post("/{bucket}/ready", response_model=BucketReadyResponse, status_code=202)
+def mark_objects_ready(
+    bucket: str,
+    body: BucketReadyRequest,
+    caller: CallerIdentity = Depends(get_verified_caller),
+) -> BucketReadyResponse:
+    """Start indexing stored objects of the bucket: ``PROCESS_OBJECTS`` over
+    HTTPS. The answer comes before the work; GET .../status shows its
+    progress. Every check runs before a task exists.
+    # auth: verified
+    """
+    from umrs.core.TaskCmdStatus import TaskStatus
+    from umrs.server.commands.process_objects import submit_object_list
+
+    ctx, entry = _pipeline_for(bucket, caller)
+    if entry is None:
+        raise_typed(
+            PlatformError.files(
+                "pipeline_not_configured",
+                f"The pipeline has no settings for bucket {bucket!r}:"
+                " its objects cannot be indexed",
+            )
+        )
+    keys = _ready_keys(body.objects)
+    sizes_checked = _check_sizes(entry.s3_connection, bucket, body.objects)
+    try:
+        task_id = submit_object_list(ctx, caller.user_id, bucket, keys)
+    except Exception as exc:
+        logger.exception("ready: no task for bucket %s", bucket)
+        raise_typed(
+            PlatformError.files(
+                "pipeline_unavailable", "The request could not be recorded; send it again"
+            ),
+            cause=exc,
+        )
+    return BucketReadyResponse(
+        task_id=task_id,
+        bucket=bucket,
+        accepted=len(keys),
+        sizes_checked=sizes_checked,
+        status=TaskStatus.SUBMITTED,
     )

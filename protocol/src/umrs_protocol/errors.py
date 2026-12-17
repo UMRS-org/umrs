@@ -623,9 +623,14 @@ FILES_ERRORS = {
     "files.prefix_write_denied": 403,
     "files.create_only_exists": 409,
     "files.create_only_unavailable": 503,
-    # ADR-128 D-1 (2026-12-18): bucket status over HTTPS in a server that runs
-    # no object pipeline.
+    # ADR-128 D-1 (2026-12-18): bucket status and "data ready" over HTTPS. The
+    # server runs no object pipeline; the bucket has no pipeline settings; the
+    # object list is empty, too long or repeats a key; an object is missing
+    # from the store or has another size than declared.
     "files.pipeline_unavailable": 503,
+    "files.pipeline_not_configured": 409,
+    "files.object_list_invalid": 400,
+    "files.object_mismatch": 409,
 }
 
 HPCACCESS_ERRORS = {

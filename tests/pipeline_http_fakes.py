@@ -1,6 +1,6 @@
 """A live object pipeline without services, behind the HTTPS bucket routes:
 the real status store, threads, bucket settings and ownership rule, with a
-fake model, backend, task table and object store.
+fake model, backend and task table.
 """
 
 from __future__ import annotations
@@ -46,6 +46,23 @@ class Backend:
         for index in range(len(items)):
             on_bucket_done(index, True)
         return [True] * len(items)
+
+
+class Tasks:
+    """The task table: every row's command, payload and statuses in order."""
+
+    def __init__(self):
+        self.rows: list[dict] = []
+        self.finished = threading.Event()
+
+    def create_task(self, cmd, payload):
+        self.rows.append({"cmd": cmd, "payload": payload, "statuses": ["Submitted"]})
+        return len(self.rows)
+
+    def update_status(self, task_id, status):
+        self.rows[task_id - 1]["statuses"].append(status)
+        if status in ("Completed", "Error"):
+            self.finished.set()
 
 
 class NoControlQueue:
@@ -104,8 +121,9 @@ def make_pipeline(monkeypatch, entries: dict[str, ServerBucketEntry]) -> SimpleN
     )
     backend = Backend()
     personal = PersonalBuckets()
+    tasks = Tasks()
     ctx = HandlerContext(
-        task_manager=SimpleNamespace(active_threads=threads),
+        task_manager=SimpleNamespace(active_threads=threads, tasks_status=tasks),
         control_mq=NoControlQueue(),
         server_cfg=SimpleNamespace(buckets_cfg=cfg),
         device="cpu",
@@ -115,7 +133,9 @@ def make_pipeline(monkeypatch, entries: dict[str, ServerBucketEntry]) -> SimpleN
     monkeypatch.setattr(user_buckets, "_store", personal)
     monkeypatch.setattr(step_staging, "_bucket_registry", cfg)
     monkeypatch.setattr(buckets_api, "_pipeline_ctx", ctx)
-    return SimpleNamespace(threads=threads, cfg=cfg, backend=backend, personal=personal, ctx=ctx)
+    return SimpleNamespace(
+        threads=threads, cfg=cfg, backend=backend, personal=personal, tasks=tasks, ctx=ctx
+    )
 
 
 def client(user: str | None = OWNER) -> TestClient:

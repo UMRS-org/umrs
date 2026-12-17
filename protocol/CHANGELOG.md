@@ -8,7 +8,14 @@ removals happen only at a major version (see `errors.py`).
 ### Added
 
 - `files.pipeline_unavailable` (503): the server that answered runs no object
-  pipeline (`GET /umrs/buckets/{bucket}/status`).
+  pipeline, or could not record the request
+  (`GET /umrs/buckets/{bucket}/status`, `POST /umrs/buckets/{bucket}/ready`).
+- `files.pipeline_not_configured` (409): the pipeline has no settings for the
+  bucket (`POST /umrs/buckets/{bucket}/ready`, as the next two).
+- `files.object_list_invalid` (400): the object list is empty, too long,
+  repeats a key or holds a key the server would have to change.
+- `files.object_mismatch` (409): an object is missing from the store or has
+  another size than declared; nothing was started.
 
 ## 0.3.0 — 2026-11-30
 
