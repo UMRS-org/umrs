@@ -18,6 +18,10 @@ is and which files it writes. The model files are the entry's ``storage_ref``;
 This module only reads and checks the block. It runs nothing and reads no
 file. The step lane decides at run time whether ``image`` is allowed
 (ADR-074 D-7).
+
+A block is checked once, when it is written (:meth:`ModelScript.from_dict`).
+A stored block is read back without a check (:meth:`ModelScript.from_stored`):
+a name lookup reads hundreds of rows.
 """
 
 from __future__ import annotations
@@ -35,7 +39,8 @@ MAX_OUTPUT_GLOBS = 32
 MAX_IMAGE_CHARS = 512
 MAX_GPU_COUNT = 64
 MAX_TIMEOUT_SECONDS = 7 * 24 * 3600
-MAX_PARAMETERS_BYTES = 64 * 1024
+#: Checking a schema takes time that grows with its size; keep it small.
+MAX_PARAMETERS_BYTES = 16 * 1024
 
 #: The built-in shell step collects files under this folder of its work dir.
 OUTPUT_ROOT = "outputs/"
@@ -146,6 +151,19 @@ def _bounded_int(raw: Any, name: str, *, low: int, high: int) -> int:
     return raw
 
 
+def _plain_json(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """A JSON copy of *raw*. The size is checked here, before the costly check."""
+    try:
+        text = json.dumps(raw, allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"script.parameters is not plain JSON: {exc}") from exc
+    if len(text) > MAX_PARAMETERS_BYTES:
+        raise ValueError(
+            f"script.parameters is larger than {MAX_PARAMETERS_BYTES} bytes"
+        )
+    return json.loads(text)
+
+
 def _parameters(raw: Any) -> dict[str, Any] | None:
     """A bounded JSON Schema of an object, or None when there is none."""
     if raw is None:
@@ -154,20 +172,14 @@ def _parameters(raw: Any) -> dict[str, Any] | None:
         raise ValueError(
             'script.parameters must be a JSON Schema with "type": "object"'
         )
+    schema = _plain_json(raw)
     try:
-        text = json.dumps(raw, allow_nan=False)
-        schema = json.loads(text)
         Draft202012Validator.check_schema(schema)
-    except SchemaError as exc:
+    except (SchemaError, RecursionError) as exc:
+        detail = getattr(exc, "message", exc)
         raise ValueError(
-            f"script.parameters is not a valid JSON Schema: {exc.message}"
+            f"script.parameters is not a valid JSON Schema: {detail}"
         ) from exc
-    except (TypeError, ValueError, RecursionError) as exc:
-        raise ValueError(f"script.parameters is not plain JSON: {exc}") from exc
-    if len(text.encode()) > MAX_PARAMETERS_BYTES:
-        raise ValueError(
-            f"script.parameters is larger than {MAX_PARAMETERS_BYTES} bytes"
-        )
     return schema
 
 
@@ -213,7 +225,7 @@ class ScriptResources:
 class ModelScript:
     """The ``script`` block of a science model entry.
 
-    Build it with :meth:`from_dict`, which checks every value.
+    Build a new one with :meth:`from_dict`, which checks every value.
     """
 
     #: The script, relative to the entry's ``storage_ref``.
@@ -256,7 +268,24 @@ class ModelScript:
             parameters=_parameters(block.get("parameters")),
         )
 
+    @classmethod
+    def from_stored(cls, data: Mapping[str, Any]) -> ModelScript:
+        """Read back what :meth:`to_dict` wrote. Nothing is checked again."""
+        return cls(
+            file=data["file"],
+            input_prefix=data["input"]["prefix"],
+            output_globs=tuple(data["output"]["globs"]),
+            image=data["image"],
+            resources=ScriptResources(**data["resources"]),
+            parameters=data.get("parameters"),
+        )
+
 
 def model_script_or_none(data: Any) -> ModelScript | None:
-    """The checked block, or None when the entry has none."""
+    """The checked block of a request, or None when it has none."""
     return None if data is None else ModelScript.from_dict(data)
+
+
+def stored_script_or_none(data: Any) -> ModelScript | None:
+    """The stored block of an entry, or None when it has none."""
+    return None if data is None else ModelScript.from_stored(data)

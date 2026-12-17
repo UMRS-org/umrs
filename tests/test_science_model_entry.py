@@ -22,16 +22,23 @@ from umrs.client.control_api import UMRSControlAPI
 from umrs.client.control_commands import build_control_command_parser
 from umrs.client.model_script import MAX_FILE_BYTES, read_script_file, register_fields
 from umrs.jobs.models import Job, JobAttempt, JobType
-from umrs.model_registry import schema
-from umrs.model_registry.models import MODEL_TYPE_VALUES, ModelPolicy, ModelScope, ModelType
+from umrs.model_registry import schema, script_contract
+from umrs.model_registry.models import (
+    MODEL_TYPE_VALUES,
+    ModelEntry,
+    ModelPolicy,
+    ModelScope,
+    ModelType,
+)
 from umrs.model_registry.script_contract import ModelScript
-from umrs.model_registry.store import PathValidator
+from umrs.model_registry.store import AccessContext, PathValidator
 from umrs.orchestrator.endpoint_registry import EndpointRegistry, get_registry
 from umrs.server import model_registry_handler as handler
 
 ENTRY = json.loads((Path(__file__).parent / "fixtures/science_model/linear-demo.json").read_text())
 SCRIPT = ENTRY["script"]
 ALICE = {"user_id": "alice"}
+ADMIN = AccessContext(user_id="", is_admin=True)
 NEW_SCRIPT = {**SCRIPT, "file": "run_v2.py"}
 
 
@@ -87,6 +94,24 @@ def test_create_get_and_list_return_the_script(client, catalog):
     one = client.get(f"/umrs/models/{model['model_id']}", params=ALICE).json()
     listed = client.get("/umrs/models", params=ALICE).json()["models"]
     assert [one["script"], listed[0]["script"]] == [SCRIPT, SCRIPT]
+
+
+def test_reading_a_stored_row_checks_no_schema(client, catalog, monkeypatch):
+    """A name lookup reads up to 500 rows of all users, so a read must be cheap."""
+    script = SCRIPT | {"parameters": {"type": "object"}}
+    model_id = _created(client, script=script)["model_id"]
+
+    def no_check(*_args, **_kwargs):
+        raise AssertionError("a stored script block was checked again")
+
+    monkeypatch.setattr(script_contract.Draft202012Validator, "check_schema", no_check)
+    store = catalog_store(catalog)
+    entry = store.get_model(model_id)
+    assert entry.script.to_dict() == script
+    assert [row.script for row in store.list_models(ADMIN)] == [entry.script]
+    assert ModelEntry.from_dict(entry.to_dict()) == entry
+    response = client.get(f"/umrs/models/{model_id}", params=ALICE)
+    assert response.json()["script"] == script
 
 
 def test_a_served_model_has_no_script(client, catalog):

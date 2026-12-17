@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 import pytest
+from umrs.model_registry import script_contract
 from umrs.model_registry.capabilities import ModelCapabilities
 from umrs.model_registry.models import MODEL_TYPE_VALUES, ModelEntry, ServingProfile
 from umrs.model_registry.runtime_config import RuntimeConfig
@@ -118,6 +119,19 @@ def test_parameters_round_trip():
 def test_a_bad_value_is_refused_by_name(path, value, message):
     with pytest.raises(ValueError, match=message):
         ModelScript.from_dict(_block(path, value))
+
+
+def test_the_size_of_parameters_is_checked_before_the_schema(monkeypatch):
+    """The schema check takes longer the larger the schema is."""
+
+    def no_check(*_args, **_kwargs):
+        raise AssertionError("a schema over the limit was checked")
+
+    monkeypatch.setattr(script_contract.Draft202012Validator, "check_schema", no_check)
+    large = {"type": "object", "allOf": [{}] * 6000}
+    assert 16 * 1024 == MAX_PARAMETERS_BYTES < len(json.dumps(large))
+    with pytest.raises(ValueError, match="larger than 16384 bytes"):
+        ModelScript.from_dict(_block("parameters", large))
 
 
 @pytest.mark.parametrize("block", ["run.py", [], 1])

@@ -27,7 +27,7 @@ from typing import Any
 # Re-export capabilities from the dedicated module (Phase 5)
 from umrs.model_registry.capabilities import ModelCapabilities
 from umrs.model_registry.runtime_config import RuntimeConfig
-from umrs.model_registry.script_contract import ModelScript, model_script_or_none
+from umrs.model_registry.script_contract import ModelScript, stored_script_or_none
 
 logger = logging.getLogger(__name__)
 
@@ -456,7 +456,7 @@ _ENTRY_CONVERSIONS: tuple[tuple[str, type, Callable[[Any], Any]], ...] = (
     ("serving_profile", dict, ServingProfile.from_dict),
     ("capabilities", dict, ModelCapabilities.from_dict),
     ("runtime_config", dict, RuntimeConfig.from_dict),
-    ("script", dict, ModelScript.from_dict),
+    ("script", dict, ModelScript.from_stored),
     ("execution_authority_default", str, ExecutionAuthority),
     ("model_ref", dict, ModelRef.from_dict),
 )
@@ -585,7 +585,7 @@ class ModelEntry:
             serving_profile=ServingProfile.from_dict(data.get("serving_profile", {})),
             capabilities=ModelCapabilities.from_dict(data.get("capabilities", {})),
             runtime_config=RuntimeConfig.from_dict(data.get("runtime_config", {})),
-            script=model_script_or_none(data.get("script")),
+            script=stored_script_or_none(data.get("script")),
             execution_authority_default=ExecutionAuthority(
                 data.get("execution_authority_default", "compose")
             ),
@@ -635,7 +635,7 @@ class ModelEntry:
             updated_at=row[14],
             capabilities=ModelCapabilities.from_dict(capabilities_data or {}),
             runtime_config=RuntimeConfig.from_dict(runtime_config_data or {}),
-            script=model_script_or_none(script_data),
+            script=stored_script_or_none(script_data),
         )
 
 
