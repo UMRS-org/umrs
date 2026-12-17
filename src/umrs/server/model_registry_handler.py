@@ -45,6 +45,7 @@ from umrs.model_registry.store import (
     PermissionDeniedError,
     release_connection,
 )
+from umrs.server.file_handling import verified_users_may_upload
 from umrs.server.model_bucket import bucket_folder_or_none
 from umrs.shared.auth import create_auth_context_from_request
 from umrs.shared.config import get_resolved_umrs_subdir
@@ -322,6 +323,22 @@ def _parse_list_page(payload: dict[str, Any]) -> tuple[int, int]:
     return limit, offset
 
 
+def _check_may_register_script(
+    payload: dict[str, Any], access_ctx: AccessContext
+) -> None:
+    """A script is code, like an uploaded workflow. Where a site lets only
+    workflow authors upload, this path cannot show that role."""
+    if payload.get("script") is None or access_ctx.is_admin:
+        return
+    if not verified_users_may_upload():
+        raise PermissionDeniedError(
+            access_ctx.user_id,
+            "new_model",
+            "create",
+            "this site lets only workflow authors register a script; use HTTPS",
+        )
+
+
 def _validate_register_request(
     client_id: str, payload: dict[str, Any]
 ) -> dict[str, Any]:
@@ -330,6 +347,7 @@ def _validate_register_request(
     scope = _parse_scope(payload)
     access_ctx = _build_access_context(client_id, payload)
     _ACL.enforce_create(scope, access_ctx, project_id)
+    _check_may_register_script(payload, access_ctx)
 
     if not name:
         raise ValueError("Model name is required")

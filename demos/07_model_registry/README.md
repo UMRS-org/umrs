@@ -85,7 +85,27 @@ option for this yet, so send the request over HTTPS (`POST /umrs/models`):
 - `PATCH /umrs/models/{id}` with a new `model_ref` moves the entry to another
   folder.
 
-The entry only describes the model. UMRS cannot run it by name yet.
+To run such a model, ask for its workflow. The server makes it, stores it for
+you and answers its name and version:
+
+```
+POST /umrs/models/{id}/workflow
+{"status": "ok", "model_id": "...", "workflow_name": "model.linear-demo",
+ "version": "1.0.0-e3f9a2c41b7d", "source_sha256": "..."}
+```
+
+- Upload the input files to your bucket. Then start exactly this version with
+  the usual workflow request. Its parameters are `bucket`, the list of files
+  under the name of the input folder (here `inputs`), and, if the script takes
+  any, its own parameters under `parameters`.
+- The same model gives the same version. A changed script or entry gives a new
+  one, so ask again before each run.
+- You must be allowed to read the model and its bucket. The model must be in a
+  bucket folder, not at a path. Its name may hold only letters, digits, `.`,
+  `_` and `-`.
+- Workflow names that start with `model.` are kept for these workflows. An
+  upload with such a name is refused.
+- Registering a script needs the same right as uploading a workflow.
 
 ### 3. List registered models
 

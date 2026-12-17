@@ -7,6 +7,7 @@ Provides:
 - GET /umrs/models/{model_id} - Get model details
 - POST /umrs/models - Register a new model
 - POST /umrs/models/stage - Request model download (creates job)
+- POST /umrs/models/{model_id}/workflow - The workflow that runs a script model
 - POST /umrs/models/{name}/download - Download to user space (U-818)
 - DELETE /umrs/models/{model_id} - Delete model entry
 
@@ -57,6 +58,7 @@ from ..shared.config import get_resolved_model_staging_root
 from ._scope_identity import get_caller_scope
 from ._verified_headers import get_verified_memberships
 from .jobs import get_job_store
+from .model_workflow import UploadClaims, upload_claims
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -998,6 +1000,7 @@ async def create_model(
     request: ModelCreateRequest,
     ctx: AccessContext = Depends(get_access_context),
     store: ModelStore = Depends(get_model_store),
+    claims: UploadClaims = Depends(upload_claims),
 ) -> ModelResponse:
     """
     Register a new model in the catalog (U-813).
@@ -1005,7 +1008,9 @@ async def create_model(
     The model files must already exist at storage_ref, or in the bucket folder
     model_ref of a science model.
     For downloading models, use POST /umrs/models/stage instead.
+    A model with a script needs the right to upload workflows on this site.
     """
+    claims.check_may_register(ctx, request.scope, request.script)
     try:
         scope = ModelScope(request.scope)
         model_type = ModelType(request.model_type)
@@ -1214,16 +1219,21 @@ async def update_model(
     request: ModelUpdateRequest,
     ctx: AccessContext = Depends(get_access_context),
     store: ModelStore = Depends(get_model_store),
+    claims: UploadClaims = Depends(upload_claims),
 ) -> ModelResponse:
     """
     Update model metadata.
 
     Only description, serving_profile, capabilities, status, script and
     model_ref can be updated. Inside ``serving_profile`` only the fields that
-    are sent change; ``script`` and ``model_ref`` are replaced as a whole.
+    are sent change; ``script`` and ``model_ref`` are replaced as a whole, and
+    need the right to upload workflows on this site.
     """
     from ..server.model_bucket import bucket_folder_or_none
 
+    claims.check_may_register(
+        ctx, ModelScope.USER.value, request.script, request.model_ref
+    )
     try:
         status_enum = ModelStatus(request.status) if request.status else None
         capabilities = capabilities_from_request(request.capabilities)
@@ -1580,6 +1590,7 @@ async def publish_model(
     request: ModelPublishRequest,
     ctx: AccessContext = Depends(get_access_context),
     store: ModelStore = Depends(get_model_store),
+    claims: UploadClaims = Depends(upload_claims),
 ) -> ModelResponse:
     """Publish a user-scoped model to project scope by creating a project copy."""
     from ..server.model_bucket import check_folder_readable
@@ -1589,6 +1600,7 @@ async def publish_model(
 
         _check_publish_allowed(source_model, request, ctx)
         check_folder_readable(source_model.model_ref, ctx.user_id)
+        claims.check_may_register(ctx, ModelScope.PROJECT.value, source_model.script)
 
         published_name = request.new_name or source_model.name
         published_model = store.create_model(
@@ -2523,3 +2535,9 @@ async def deactivate_model_version(
         )
     except PermissionDeniedError as e:
         raise_typed(PlatformError.models("forbidden", str(e)), cause=e)
+
+
+# 2026-12-18 (plan step B2): POST /{model_id}/workflow (``model_workflow``).
+from .model_workflow import register as _register_workflow_route
+
+_register_workflow_route(router)

@@ -52,6 +52,7 @@ from ..server.file_handling import (
     MAX_UPLOAD_BYTES,
     UploadOutcome,
     upload_workflow_bundle,
+    verified_users_may_upload,
     workflow_name_refusal,
 )
 from ..server.job_tracking_handler import DurableJobCommandBackend
@@ -893,14 +894,6 @@ def require_verified_workflow_identity(
 _require_verified_workflow_identity = require_verified_workflow_identity
 
 
-def _verified_users_may_upload() -> bool:
-    """``UMRS_WORKFLOW_UPLOAD_ROLE``: ``verified`` (default, ADR-079 D-1) lets
-    any gateway-verified user upload user-scope workflows; ``workflow_author``
-    restores the ADR-027 role gate."""
-    policy = os.environ.get("UMRS_WORKFLOW_UPLOAD_ROLE", "verified").strip().lower()
-    return policy != "workflow_author"
-
-
 def _scope_policy_decides(
     scope: str, is_admin: bool, headers_present: bool, deny: Any
 ) -> bool:
@@ -910,7 +903,7 @@ def _scope_policy_decides(
     never runs in the server (ADR-074) and runs only for its owner (D-8)."""
     if scope == "system" and not is_admin:
         deny("system scope requires admin")
-    return headers_present and _verified_users_may_upload()
+    return headers_present and verified_users_may_upload()
 
 
 def _enforce_workflow_upload_role(

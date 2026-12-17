@@ -10,7 +10,11 @@ administrator gets no exception, because the copy knows none either.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 from typing import Any
+
+from botocore.exceptions import ClientError
 
 from umrs.model_registry.models import ModelRef, ModelRefType
 from umrs.model_registry.script_contract import folder_prefix
@@ -20,6 +24,9 @@ from umrs.pipeline_sdk.staged_s3 import check_bucket_name, check_key_text
 from .step_staging import bucket_owned_by
 
 _FIELDS = {"type", "bucket", "key"}
+_MISSING_CODES = {"NoSuchKey", "NoSuchBucket", "404"}
+#: The script is read whole, here and by the step.
+MAX_SCRIPT_BYTES = 16 * 1024 * 1024
 
 
 def _bucket_folder(raw: Any) -> ModelRef:
@@ -52,3 +59,22 @@ def bucket_folder_or_none(raw: Any, user_id: str) -> ModelRef | None:
     model_ref = _bucket_folder(raw)
     check_folder_readable(model_ref, user_id)
     return model_ref
+
+
+def stored_script_sha256(s3_client: Any, folder: ModelRef, file: str) -> str:
+    """SHA-256 of the script as it is in the bucket now. Raises ValueError when
+    the folder has no such file or the file is too large to be a script."""
+    key = f"{folder.key}{file}"
+    try:
+        stored = s3_client.get_object(Bucket=folder.bucket, Key=key)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") not in _MISSING_CODES:
+            raise
+        raise ValueError(
+            f"the model folder s3://{folder.bucket}/{folder.key} has no script {file!r}"
+        ) from exc
+    with contextlib.closing(stored["Body"]) as body:
+        text = body.read(MAX_SCRIPT_BYTES + 1)
+    if len(text) > MAX_SCRIPT_BYTES:
+        raise ValueError(f"script {file!r} is larger than {MAX_SCRIPT_BYTES} bytes")
+    return hashlib.sha256(text).hexdigest()
