@@ -153,6 +153,7 @@ the platform gateway). `status` is `Idle`, `Queued`, `Pending`, `Running`,
 `submitted`, `already_indexed` and `waiting` count the objects of unfinished
 work. `failed` is always `null`: the server keeps no such count.
 `pipeline_configured: false` means the pipeline does not index the bucket.
+`settings_source`, `modality` and `model` say how it does.
 `Error` means that the last work failed for at least one object: the server log
 names it, and the other objects of the bucket are indexed when they could be.
 
@@ -171,6 +172,48 @@ refuses the whole request. A project with its own object store cannot use this
 route: the pipeline does not read that store. `sha256` is accepted, but the server neither checks nor stores it.
 Sending the same list twice starts two tasks; objects that are already indexed
 are skipped in plain embedding buckets only.
+
+### A bucket without a configuration file
+
+A bucket made over HTTPS needs no entry in your user configuration file. Give
+the data type (`modality`) when you create it:
+`POST /umrs/buckets` (`POST /gw/buckets`) with
+
+```json
+{"project": "proj", "alias": "photos", "modality": "image"}
+```
+
+For a bucket you already have, use `PUT /umrs/buckets/<bucket>/pipeline`
+(`PUT /gw/buckets/<bucket>/pipeline`) with `modality`, and `model` if you do not
+want the first one of this list:
+
+| `modality` | `model` |
+|---|---|
+| `text`, `text_file` | `e5-base-v2`, `all-mpnet-base-v2` |
+| `image` | `clip-vit-b-32` |
+
+Then upload, and start indexing with `POST .../ready` as above. Good to know:
+
+- Only the owner can set this. Any other value is refused with 400 and the
+  allowed names. A model of your own still needs a configuration file.
+- The settings survive a reload and a restart of the server. Another server on
+  the same database sees a change after its own reload.
+- When the settings are saved but could not be loaded at a start (the model hub
+  was down, for example), `status` and `ready` answer 503. The server tries
+  again at a later request, at most once a minute.
+- An entry for the same bucket in a configuration file wins, also when the
+  server could not set it up. `PUT` then answers 409 and changes nothing;
+  `settings_source` is `config_file`.
+- You can change the settings later. The new index starts empty: the answer
+  gives in `objects_set_aside` how many objects you have to index again, and in
+  `objects_unfinished` how many are still being indexed with the old settings.
+  Send those again too. The old rows are kept, and used again if you go back to
+  the old settings.
+- Purging the bucket (`umrs bucket purge`) also removes its settings.
+- When the bucket was created but its settings were not set, the error says so.
+  Send only the `PUT` then.
+- A project with its own object store cannot use this: the pipeline does not
+  read that store.
 
 ## 7. Export Embeddings
 

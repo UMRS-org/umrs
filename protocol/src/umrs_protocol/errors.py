@@ -634,6 +634,11 @@ FILES_ERRORS = {
     "files.pipeline_not_configured": 409,
     "files.object_list_invalid": 400,
     "files.object_mismatch": 409,
+    # ADR-128 step A3 (2026-12-18): pipeline settings of a personal bucket. A
+    # modality, model or task is not on the server's list; a user config file
+    # configures the bucket and wins.
+    "files.pipeline_settings_invalid": 400,
+    "files.pipeline_in_config_file": 409,
 }
 
 HPCACCESS_ERRORS = {

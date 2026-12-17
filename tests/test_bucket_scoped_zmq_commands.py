@@ -54,6 +54,9 @@ class _NoPersonalBuckets:
     def can_access(self, _bucket, _user_id):
         return False
 
+    def clear_pipelines(self, _buckets):
+        pass
+
 
 @pytest.fixture()
 def buckets():

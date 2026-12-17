@@ -22,6 +22,7 @@ from umrs.shared.buckets import BucketsCfg, ServerBucketEntry
 from umrs.shared.cache_paths import find_model_cache
 from umrs.shared.modality import resolve_modality_task
 from umrs.shared.pretty_print import pretty_print_thread_status
+from umrs.shared.sql_helpers import API_BUCKETS_XP, create_db_name
 from umrs.shared.storage.s3 import (
     configure_bucket,
     connect_to_s3,
@@ -403,6 +404,11 @@ def configure_user(
         data_base, _db_name = create_db(sql_username, xp_name, username)
         for modality in xp["modalities"]:
             try:
+                buckets_cfg.add_config_file_bucket(
+                    make_path_to_bucket_string(
+                        xp_name, modality["s3"]["bucket_alias"], username
+                    )
+                )
                 bucket_alias, path_to_bucket, num_objects, bucket_entry = (
                     _configure_modality_bucket(
                         user_cfg,
@@ -443,6 +449,69 @@ def configure_user(
                     )
 
 
+def _provisioned_buckets(user_cfg) -> list[str]:
+    """Every input and output bucket the user's config file names."""
+    buckets = []
+    for xp in user_cfg.get("experiences", []):
+        for modality in xp.get("modalities", []):
+            names = (xp["xp_name"], modality["s3"]["bucket_alias"], user_cfg["username"])
+            buckets.append(make_path_to_bucket_string(*names))
+            if modality["s3"].get("need_output_bucket", False):
+                buckets.append(make_path_to_bucket_string(*names, output=True))
+    return buckets
+
+
+def _remove_each(what, remove, names) -> None:
+    """``remove(name)`` for each of *names*; one that fails is logged and does
+    not stop the others."""
+    for name in names:
+        try:
+            remove(name)
+        except Exception as e:
+            logger.info(f"  Warning: failed to remove {what} '{name}': {e}")
+
+
+def _drop_databases(db_names, sql_usernames) -> None:
+    """Drop the databases, then the roles that owned them."""
+    from umrs.server.sql import drop_db, drop_db_user
+
+    _remove_each("database", drop_db, db_names)
+    _remove_each("DB user", drop_db_user, sql_usernames)
+
+
+def _forget_api_buckets(username: str) -> None:
+    """Remove what ``bucket_pipeline`` keeps for the user's API buckets: the
+    settings first, or a server that starts now would make the rest again."""
+    from umrs.server.bucket_pipeline import owner_role
+    from umrs.shared.storage.user_buckets import get_user_bucket_store
+
+    _remove_each(
+        "API bucket settings of",
+        lambda owner: get_user_bucket_store().clear_pipelines(owner=owner),
+        [username],
+    )
+    role = owner_role(username)
+    _drop_databases([create_db_name(role, API_BUCKETS_XP)], [role])
+
+
+def _remove_from_object_store(username, bucket_names, admin_s3_configuration_file):
+    """Remove S3 buckets and the object-store identity through the configured
+    backend adapter (ADR-055: MinIO via mc, SeaweedFS via its IAM API)."""
+    from umrs.shared.storage.backends import get_backend
+
+    admin_cfg_path = os.path.expanduser(admin_s3_configuration_file)
+    if not os.path.isfile(admin_cfg_path):
+        logger.info(
+            f"  Warning: admin S3 config not found at '{admin_cfg_path}', skipping S3 cleanup."
+        )
+        return
+    backend = get_backend()
+    _remove_each("bucket", lambda b: backend.remove_bucket(b, admin_cfg_path), bucket_names)
+    _remove_each(
+        "object-store user", lambda u: backend.delete_user(u, admin_cfg_path), [username]
+    )
+
+
 def deprovision_user(user_cfg, admin_s3_configuration_file):
     """Full teardown of a user's provisioned resources.
 
@@ -450,75 +519,29 @@ def deprovision_user(user_cfg, admin_s3_configuration_file):
     - All S3 buckets (input + output) and their contents
     - PostgreSQL databases per experience
     - PostgreSQL roles per experience
+    - The database, role and pipeline settings of their API buckets (not the
+      buckets themselves)
     - Object-store identity and attached policies (backend adapter, ADR-055)
     - User S3 config file (~/.s3cfg_<username>)
     """
-
-    from umrs.server.sql import create_db_name, drop_db, drop_db_user
-    from umrs.shared.storage.backends import get_backend
+    from umrs.shared.config import default_s3cfg_path
 
     username = user_cfg["username"]
     logger.info(
         f"######################\nDeprovisioning {username}\n######################"
     )
 
-    # Collect all bucket names and SQL usernames.
-    bucket_names = []
-    sql_usernames = set()
-    for xp in user_cfg.get("experiences", []):
-        xp_name = xp["xp_name"]
-        sql_username = xp["sql_username"]
-        sql_usernames.add(sql_username)
-        db_name = create_db_name(sql_username, xp_name, username)
-
-        for modality in xp.get("modalities", []):
-            bucket_alias = modality["s3"]["bucket_alias"]
-            path_to_bucket = make_path_to_bucket_string(xp_name, bucket_alias, username)
-            bucket_names.append(path_to_bucket)
-            if modality["s3"].get("need_output_bucket", False):
-                output_path = make_path_to_bucket_string(
-                    xp_name, bucket_alias, username, output=True
-                )
-                bucket_names.append(output_path)
-
-        # Drop PostgreSQL database.
-        try:
-            drop_db(db_name)
-        except Exception as e:
-            logger.info(f"  Warning: failed to drop database '{db_name}': {e}")
-
-    # Drop PostgreSQL roles.
-    for sql_user in sql_usernames:
-        try:
-            drop_db_user(sql_user)
-        except Exception as e:
-            logger.info(f"  Warning: failed to drop DB user '{sql_user}': {e}")
-
-    # Remove S3 buckets and the object-store identity through the configured
-    # backend adapter (ADR-055: MinIO via mc, SeaweedFS via its IAM API).
-    admin_cfg_path = os.path.expanduser(admin_s3_configuration_file)
-    if os.path.isfile(admin_cfg_path):
-        backend = get_backend()
-        for bucket in bucket_names:
-            try:
-                backend.remove_bucket(bucket, admin_cfg_path)
-            except Exception as e:
-                logger.info(f"  Warning: failed to remove bucket '{bucket}': {e}")
-
-        try:
-            backend.delete_user(username, admin_cfg_path)
-        except Exception as e:
-            logger.info(
-                f"  Warning: failed to remove {backend.profile.display_name} user '{username}': {e}"
-            )
-    else:
-        logger.info(
-            f"  Warning: admin S3 config not found at '{admin_cfg_path}', skipping S3 cleanup."
-        )
+    experiences = user_cfg.get("experiences", [])
+    _drop_databases(
+        [create_db_name(xp["sql_username"], xp["xp_name"], username) for xp in experiences],
+        {xp["sql_username"] for xp in experiences},
+    )
+    _forget_api_buckets(username)
+    _remove_from_object_store(
+        username, _provisioned_buckets(user_cfg), admin_s3_configuration_file
+    )
 
     # Remove user S3 config file.
-    from umrs.shared.config import default_s3cfg_path
-
     user_s3_cfg = os.path.expanduser(
         user_cfg.get("s3_configuration_file", default_s3cfg_path(username))
     )
