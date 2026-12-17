@@ -186,6 +186,7 @@ def test_no_language_model_capability_is_guessed(client):
         ({"model_type": "llm"}, "needs model type 'science', not 'llm'"),
         ({"script": SCRIPT | {"file": "../x.py"}}, "script.file"),
         ({"script": SCRIPT | {"entry": 1}}, "unknown key(s): entry"),
+        ({"script": SCRIPT | {"parameters": {"type": "object", "title": "\x00"}}}, "NUL"),
     ],
 )
 def test_create_refuses_a_bad_entry(client, catalog, changes, message):

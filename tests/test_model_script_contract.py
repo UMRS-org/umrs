@@ -80,6 +80,7 @@ def test_parameters_round_trip():
         ("file", "a//run.py", "script.file must not hold"),
         ("file", "a\\run.py", "backslash"),
         ("file", "run.py\n", "control character"),
+        ("file", "\ud800.py", "surrogate"),
         ("file", "*.py", "wildcard"),
         ("file", "run.sh", "must name a Python file"),
         ("file", "", "script needs|non-empty"),
@@ -96,6 +97,7 @@ def test_parameters_round_trip():
         ("output.globs", ["outputs/*"] * (MAX_OUTPUT_GLOBS + 1), "list of 1 to"),
         ("output.globs", ["*.npy"], "under 'outputs/'"),
         ("output.globs", ["outputs/../inputs/*"], "must not hold"),
+        ("output.globs", ["outputs/\udfff"], "surrogate"),
         ("image", "no spaces allowed", "container image name"),
         ("image", 5, "container image name"),
         ("resources.gpu_count", -1, "whole number from 0"),
@@ -113,6 +115,9 @@ def test_parameters_round_trip():
             {"type": "object", "title": "x" * MAX_PARAMETERS_BYTES},
             "larger than",
         ),
+        ("parameters", {"type": "object", "title": "a\x00"}, "script.parameters must not hold"),
+        ("parameters", {"type": "object", "enum": [{"a": ["\ud800"]}]}, "must not hold"),
+        ("parameters", {"type": "object", "properties": {"\x00": {}}}, "must not hold"),
         ("model_dir", "/models", r"script has unknown key\(s\): model_dir"),
     ],
 )
@@ -132,6 +137,12 @@ def test_the_size_of_parameters_is_checked_before_the_schema(monkeypatch):
     assert 16 * 1024 == MAX_PARAMETERS_BYTES < len(json.dumps(large))
     with pytest.raises(ValueError, match="larger than 16384 bytes"):
         ModelScript.from_dict(_block("parameters", large))
+
+
+def test_parameters_keep_all_other_text():
+    """The escape text itself and a character outside the 16-bit range are fine."""
+    schema = PARAMETERS | {"title": "\\u0000 \U0001f9ea \n"}
+    assert ModelScript.from_dict(_block("parameters", schema)).parameters == schema
 
 
 @pytest.mark.parametrize("block", ["run.py", [], 1])

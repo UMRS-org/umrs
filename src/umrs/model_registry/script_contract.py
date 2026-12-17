@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -49,7 +49,11 @@ DEFAULT_TIMEOUT_SECONDS = 3600
 
 _FIELDS = ("file", "input", "output", "image", "resources", "parameters")
 _IMAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]*")
-_UNSAFE_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\\]")
+#: Half of a surrogate pair. JSON can carry one; UTF-8 and Postgres cannot.
+_SURROGATES = r"\ud800-\udfff"
+_UNSAFE_CHARS_RE = re.compile(rf"[\x00-\x1f\x7f\\{_SURROGATES}]")
+#: What a Postgres JSONB string cannot hold.
+_UNSTORABLE_RE = re.compile(rf"[\x00{_SURROGATES}]")
 _GLOB_CHARS_RE = re.compile(r"[*?\[\]]")
 
 
@@ -78,7 +82,10 @@ def _relative_path(raw: Any, name: str) -> str:
     if len(raw) > MAX_PATH_CHARS:
         raise ValueError(f"{name} is longer than {MAX_PATH_CHARS} characters")
     if _UNSAFE_CHARS_RE.search(raw):
-        raise ValueError(f"{name} must not hold a backslash or a control character")
+        raise ValueError(
+            f"{name} must not hold a backslash, a control character "
+            "or half of a surrogate pair"
+        )
     if raw.startswith(("/", "~")):
         raise ValueError(f"{name} must be a relative path, not {raw!r}")
     if any(part in ("", ".", "..") for part in raw.removesuffix("/").split("/")):
@@ -151,6 +158,19 @@ def _bounded_int(raw: Any, name: str, *, low: int, high: int) -> int:
     return raw
 
 
+def _strings(value: Any) -> Iterator[str]:
+    """Every key and every string value inside a decoded JSON *value*."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, dict):
+            pending.extend((*item, *item.values()))
+        elif isinstance(item, list):
+            pending.extend(item)
+
+
 def _plain_json(raw: Mapping[str, Any]) -> dict[str, Any]:
     """A JSON copy of *raw*. The size is checked here, before the costly check."""
     try:
@@ -161,7 +181,13 @@ def _plain_json(raw: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError(
             f"script.parameters is larger than {MAX_PARAMETERS_BYTES} bytes"
         )
-    return json.loads(text)
+    schema = json.loads(text)
+    if any(_UNSTORABLE_RE.search(part) for part in _strings(schema)):
+        raise ValueError(
+            "script.parameters must not hold a NUL character or half of a "
+            "surrogate pair: the database cannot store it"
+        )
+    return schema
 
 
 def _parameters(raw: Any) -> dict[str, Any] | None:
