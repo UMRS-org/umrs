@@ -117,7 +117,11 @@ def test_prepare_model_groups_errors_the_refused_client_only(buckets, monkeypatc
     )
     assert groups == []
     assert seen["keys"] == {BOB_BUCKET: ["y.png"]}
-    assert statuses == {"alice": [TaskStatus.ERROR], "bob": []}
+    # bob has no work to do here (no group): his task ends all the same.
+    assert statuses == {
+        "alice": [TaskStatus.ERROR],
+        "bob": [TaskStatus.RUNNING, TaskStatus.COMPLETED],
+    }
 
 
 # ── EXPORT_EMBEDDINGS ───────────────────────────────────────────────────────

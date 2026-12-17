@@ -258,21 +258,53 @@ def test_pipeline_preserves_order_under_jittery_io(monkeypatch):
     assert _stored_per_bucket(store) == [_expected_store(i) for i in items]
 
 
-def test_loader_failure_propagates_and_leaves_no_thread(monkeypatch):
+def test_a_store_that_fails_gives_up_its_bucket_only(monkeypatch):
+    """The failure used to end the whole job, the buckets of other users too."""
     monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", "2")
 
     def on_load(n, bucket, keys):
-        if n == 2:
+        if bucket == "a" and n >= 2:
             raise ConnectionError("s3 down")
+
+    loader = _Loader(on_load)
+    monkeypatch.setattr(embeddings, "load_data_from_s3", loader)
+    model, store, done = _FakeModel(), _Store(), []
+
+    results = embeddings.compute_and_store_embedding_batch(
+        [_item("a", 8, model), _item("b", 2, model)], store_fn=store,
+        on_bucket_done=lambda i, ok: done.append((i, ok)),
+    )
+
+    assert results == [False, True]
+    assert done == [(0, False), (1, True)]
+    # Slices are stored as they are computed: the first one of "a" is kept.
+    assert [(c["bucket"], c["keys"]) for c in store.calls] == [
+        ("a", ["k0", "k1"]), ("b", ["k0", "k1"]),
+    ]
+    assert [bucket for bucket, _keys in loader.calls] == ["a", "a", "b"]  # asked once more only
+    assert _prefetch_threads() == []
+
+
+def test_an_unreadable_object_fails_its_bucket_and_the_rest_is_stored(monkeypatch):
+    monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", "0")
+
+    def on_load(_n, bucket, keys):
+        if bucket == "a" and "k1" in keys:
+            raise ValueError("not an image")
 
     monkeypatch.setattr(embeddings, "load_data_from_s3", _Loader(on_load))
     model, store = _FakeModel(), _Store()
 
-    with pytest.raises(ConnectionError, match="s3 down"):
-        embeddings.compute_and_store_embedding_batch([_item("a", 8, model)], store_fn=store)
-    # Slices are stored as they are computed: the first one is kept, no later one.
-    assert [c["keys"] for c in store.calls] == [["k0", "k1"]]
-    assert _prefetch_threads() == []
+    results = embeddings.compute_and_store_embedding_batch(
+        [_item("a", 3, model), _item("b", 2, model)], store_fn=store
+    )
+
+    assert results == [False, True]
+    assert len(model.calls) == 1
+    assert [(c["bucket"], c["keys"], c["embeddings"], c["checksums"]) for c in store.calls] == [
+        ("a", ["k0", "k2"], ["emb:a/k0", "emb:a/k2"], ["etag-k0", "etag-k2"]),
+        ("b", ["k0", "k1"], ["emb:b/k0", "emb:b/k1"], ["etag-k0", "etag-k1"]),
+    ]
 
 
 def test_model_failure_stops_a_blocked_loader(monkeypatch):

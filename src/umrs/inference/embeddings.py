@@ -29,7 +29,7 @@ from sklearn.cluster import KMeans
 
 from umrs.metrics import METRICS
 from umrs.shared.env_knobs import env_int
-from umrs.shared.storage.s3 import load_data_from_s3
+from umrs.shared.storage.s3 import is_store_failure, load_data_from_s3
 from umrs.shared.utils import zero_out_embeddings_for_empty_objects
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -359,7 +359,9 @@ _PREFETCH_DEPTH = 2
 
 
 class _Segment(NamedTuple):
-    """The keys of one bucket that fall in one slice, loaded from S3 in one call."""
+    """The keys of one bucket that fall in one slice, loaded from S3 in one
+    call. ``complete`` is False when some of them could not be read: ``keys``
+    then holds the ones that were."""
 
     bucket: int  # index of the bucket in ``items``
     keys: list
@@ -368,14 +370,69 @@ class _Segment(NamedTuple):
     checksums: list
     sizes: list
     has_zero: bool
+    complete: bool = True
+
+
+def _load_keys(item, keys):
+    return load_data_from_s3(
+        item["s3_connection"], item["path_to_bucket"], keys, item["modality_name"],
+    )
 
 
 def _load_segment(items, bucket, keys) -> _Segment:
-    item = items[bucket]
-    loaded = load_data_from_s3(
-        item["s3_connection"], item["path_to_bucket"], keys, item["modality_name"],
-    )
-    return _Segment(bucket, list(keys), *loaded)
+    """One call for all keys; when it fails, key by key, so that a missing or
+    broken object fails its own bucket and not the other buckets of the job."""
+    try:
+        return _Segment(bucket, list(keys), *_load_keys(items[bucket], keys))
+    except Exception as exc:  # the cause is logged per key below
+        if is_store_failure(exc):
+            raise
+    return _load_readable(items[bucket], bucket, keys)
+
+
+def _load_readable(item, bucket, keys) -> _Segment:
+    """The segment of the keys that can be read; the others are logged."""
+    segment = _Segment(bucket, [], [], [], [], [], False, complete=False)
+    has_zero = False
+    for key in keys:
+        try:
+            objects, metadata, checksums, sizes, zero = _load_keys(item, [key])
+        except Exception as exc:
+            if is_store_failure(exc):
+                raise
+            logger.warning("object %s/%s cannot be read, not indexed: %r",
+                           item["path_to_bucket"], key, exc)
+            continue
+        segment.keys.append(key)
+        segment.objects.extend(objects)
+        segment.metadata.extend(metadata)
+        segment.checksums.extend(checksums)
+        segment.sizes.extend(sizes)
+        has_zero = has_zero or zero
+    return segment._replace(has_zero=has_zero)
+
+
+class _SegmentLoader:
+    """Loads the segments of one job. A bucket whose store does not answer is
+    given up for the rest of the job (each try costs the client's retries);
+    the other buckets, maybe in another store, go on."""
+
+    def __init__(self, items):
+        self._items = items
+        self._given_up: set[int] = set()
+
+    def __call__(self, key_batch) -> list[_Segment]:
+        return [self._load(bucket, keys) for bucket, keys in _group_runs(key_batch)]
+
+    def _load(self, bucket, keys) -> _Segment:
+        if bucket not in self._given_up:
+            try:
+                return _load_segment(self._items, bucket, keys)
+            except Exception:  # its bucket ends in Error, the job goes on
+                logger.exception("bucket %s cannot be read, given up",
+                                 self._items[bucket]["path_to_bucket"])
+                self._given_up.add(bucket)
+        return _Segment(bucket, [], [], [], [], [], False, complete=False)
 
 
 def _compute(model, segments):
@@ -431,10 +488,6 @@ def _group_runs(key_batch):
         else:
             runs.append((bucket, [key]))
     return runs
-
-
-def _load_key_batch(items, key_batch):
-    return [_load_segment(items, idx, keys) for idx, keys in _group_runs(key_batch)]
 
 
 class _PrefetchError:
@@ -538,7 +591,7 @@ def _pipelined_embed(items, model, batch_size, store_fn, on_bucket_start, on_buc
     ok = [True] * len(items)
     n_objects = 0
     t_compute = 0.0
-    with _Prefetcher(lambda batch: _load_key_batch(items, batch), batches) as prefetch:
+    with _Prefetcher(_SegmentLoader(items), batches) as prefetch:
         for n, segments in enumerate(prefetch):
             # 1. Buckets starting here: their clients go Running.
             for bucket in buckets_starting[n]:
@@ -551,24 +604,34 @@ def _pipelined_embed(items, model, batch_size, store_fn, on_bucket_start, on_buc
 
             # 3. Store the slice: the embeddings come back in the order the
             #    segments were loaded, each segment takes its own rows.
-            offset = 0
-            for segment in segments:
-                count = len(segment.objects)
-                rows = list(embeddings[offset:offset + count])
-                offset += count
-                n_objects += count
-                stored = _store_batch_slice(
-                    store_fn, items[segment.bucket], rows, segment.keys,
-                    segment.checksums, segment.metadata, [None] * count,
-                    segment.sizes, segment.has_zero, model.model_name,
-                )
-                ok[segment.bucket] = ok[segment.bucket] and stored
+            n_objects += sum(len(segment.objects) for segment in segments)
+            for bucket in _store_segments(store_fn, items, segments, embeddings, model):
+                ok[bucket] = False
 
             # 4. Buckets ending here are fully stored: report them.
             for bucket in buckets_ending[n]:
                 if on_bucket_done:
                     on_bucket_done(bucket, ok[bucket])
     return ok, n_objects, prefetch.io_seconds, t_compute
+
+
+def _store_segments(store_fn, items, segments, embeddings, model) -> set[int]:
+    """Store one slice, segment by segment; the buckets that lost an object
+    (it could not be read, or not be stored)."""
+    failed = set()
+    offset = 0
+    for segment in segments:
+        count = len(segment.objects)
+        rows = list(embeddings[offset:offset + count])
+        offset += count
+        stored = not count or _store_batch_slice(
+            store_fn, items[segment.bucket], rows, segment.keys,
+            segment.checksums, segment.metadata, [None] * count,
+            segment.sizes, segment.has_zero, model.model_name,
+        )
+        if not (stored and segment.complete):
+            failed.add(segment.bucket)
+    return failed
 
 
 def _job_metadata_fields(idj, mv, mp, embeddings) -> dict:

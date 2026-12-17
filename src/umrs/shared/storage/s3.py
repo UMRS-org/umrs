@@ -10,7 +10,7 @@ from io import BytesIO
 
 import boto3
 import urllib3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from charset_normalizer import from_bytes, from_path
 from PIL import Image
 
@@ -404,6 +404,21 @@ def list_s3_bucket(s3, bucket_name, prefix=""):
         print(f"Error listing bucket '{bucket_name}': {e}")
 
     return objects_list, total_size, checksums
+
+
+#: ``ClientError`` codes that say the bucket or the store cannot answer.
+_STORE_FAILURE_CODES = frozenset(
+    {"NoSuchBucket", "InternalError", "ServiceUnavailable", "SlowDown", "500", "503"}
+)
+
+
+def is_store_failure(exc: BaseException) -> bool:
+    """The store or the whole bucket does not answer, so asking for the next
+    object is useless. False for an error of one object: missing, refused or
+    not readable as its type."""
+    if isinstance(exc, ClientError):
+        return str(exc.response.get("Error", {}).get("Code")) in _STORE_FAILURE_CODES
+    return isinstance(exc, (BotoCoreError, ConnectionError, TimeoutError))
 
 
 def load_data_from_s3(s3, path_to_bucket, s3_keys, modality_name):
