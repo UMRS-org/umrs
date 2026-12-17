@@ -10,7 +10,13 @@ from io import BytesIO
 
 import boto3
 import urllib3
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    FlexibleChecksumError,
+    IncompleteReadError,
+    ParamValidationError,
+)
 from charset_normalizer import from_bytes, from_path
 from PIL import Image
 
@@ -406,18 +412,27 @@ def list_s3_bucket(s3, bucket_name, prefix=""):
     return objects_list, total_size, checksums
 
 
-#: ``ClientError`` codes that say the bucket or the store cannot answer.
+#: ``ClientError`` codes that concern the bucket or the store, whatever the
+#: HTTP status that came with them.
 _STORE_FAILURE_CODES = frozenset(
-    {"NoSuchBucket", "InternalError", "ServiceUnavailable", "SlowDown", "500", "503"}
+    {"NoSuchBucket", "InternalError", "ServiceUnavailable", "SlowDown"}
 )
+#: ``BotoCoreError`` classes that concern one object: an invalid key (no
+#: request was sent), and a body that is cut or does not match its checksum.
+_ONE_OBJECT_ERRORS = (ParamValidationError, FlexibleChecksumError, IncompleteReadError)
 
 
 def is_store_failure(exc: BaseException) -> bool:
     """The store or the whole bucket does not answer, so asking for the next
-    object is useless. False for an error of one object: missing, refused or
-    not readable as its type."""
+    object is useless. False for an error of one object: missing, refused,
+    not a valid key or not readable as its type. Any HTTP 5xx counts as the
+    store: a proxy in front of it answers 502 or 504 with a page that holds no
+    S3 error code."""
     if isinstance(exc, ClientError):
-        return str(exc.response.get("Error", {}).get("Code")) in _STORE_FAILURE_CODES
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") or 0
+        return status >= 500 or exc.response.get("Error", {}).get("Code") in _STORE_FAILURE_CODES
+    if isinstance(exc, _ONE_OBJECT_ERRORS):
+        return False
     return isinstance(exc, (BotoCoreError, ConnectionError, TimeoutError))
 
 
