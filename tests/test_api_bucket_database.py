@@ -67,9 +67,11 @@ STOLEN = [
 def test_a_config_file_cannot_name_them(xp_name, sql_username, username):
     assert reserved_for_api_buckets(sql_username, xp_name, username)
     good = _experience("buckets", "ub_lab")
-    users = [_user(_experience(xp_name, sql_username), good, username=username)]
-    check_duplicated_database(users)  # at the start and at every reload
+    stolen = _experience(xp_name, sql_username)
+    users = [_user(stolen, stolen, good, username=username)]
+    named = check_duplicated_database(users)  # at the start and at every reload
     assert users[0]["experiences"] == [good]
+    assert named == frozenset()  # such a file turns off nobody's API settings
 
 
 def test_an_upload_that_names_them_is_refused(tmp_path):

@@ -6,8 +6,8 @@ from typing import Any
 
 from umrs.core.TaskCmdStatus import TaskCmd, TaskStatus
 from umrs.server.bucket_pipeline import (
-    CONFIGURATION_LOCK,
     add_stored_buckets,
+    configuration_held,
     forget_buckets,
 )
 from umrs.server.provisioning import ServerCfg, configure_user
@@ -18,7 +18,7 @@ from umrs.shared.pretty_print import (
     pretty_print_recompute,
 )
 from umrs.shared.sql_helpers import create_db_name, reserved_for_api_buckets
-from umrs.shared.storage.s3 import list_s3_bucket
+from umrs.shared.storage.s3 import list_s3_bucket, make_path_to_bucket_string
 
 logger = logging.getLogger(__name__)
 
@@ -397,7 +397,15 @@ def _filter_outcome_for_client(cmd, outcome, client_id, buckets_cfg):
 # ---------------------------------------------------------------------------
 
 
-def check_duplicated_database(users):
+def _buckets_named_by(xp, username) -> set[str]:
+    """The input buckets of an experience of a user config file."""
+    return {
+        make_path_to_bucket_string(xp["xp_name"], m["s3"]["bucket_alias"], username)
+        for m in xp.get("modalities", [])
+    }
+
+
+def check_duplicated_database(users) -> frozenset[str]:
     """Quarantine experiences whose database name collides with another's.
 
     Each experience resolves to a Postgres database named
@@ -419,8 +427,14 @@ def check_duplicated_database(users):
 
     An experience that names the role or the database of somebody's API buckets
     (``server/bucket_pipeline.py``) is dropped too: it would open their data.
+
+    Returns the buckets of the duplicates. A config file names them, so
+    settings made through the API must not replace it
+    (``BucketsCfg.config_file_buckets``). Those of a reserved experience are
+    left out: such a file must not turn off anybody's API bucket.
     """
     database_owner: dict[str, str] = {}
+    named: set[str] = set()
     for user in users:
         username = user["username"]
         kept_experiences = []
@@ -449,10 +463,12 @@ def check_duplicated_database(users):
                     db_name,
                     prior_owner,
                 )
+                named |= _buckets_named_by(xp, username)
                 continue
             database_owner[db_name] = username
             kept_experiences.append(xp)
         user["experiences"] = kept_experiences
+    return frozenset(named)
 
 
 def _close_buckets_connections(buckets_cfg):
@@ -491,7 +507,7 @@ def _format_modality_errors(modality_errors: list[dict[str, Any]]) -> str:
 def reload_configuration(configure_file, buckets_cfg, user_config_map, log_output=True):
     """Hot-reload server configuration from disk. Buckets configured through
     the API come back from their stored settings."""
-    with CONFIGURATION_LOCK:
+    with configuration_held(buckets_cfg, -1):
         return _reload_configuration(
             configure_file, buckets_cfg, user_config_map, log_output
         )
@@ -508,12 +524,13 @@ def _reload_configuration(configure_file, buckets_cfg, user_config_map, log_outp
         )
     try:
         new_admin_s3_cfg, new_users, _ = load_server_cfg_file(configure_file)
-        check_duplicated_database(new_users)
+        duplicates = check_duplicated_database(new_users)
         _close_buckets_connections(buckets_cfg)
 
         new_server_cfg, modality_errors = _provision_all_users(
             new_users, new_admin_s3_cfg
         )
+        new_server_cfg.buckets_cfg.config_file_buckets |= duplicates
         modality_errors += add_stored_buckets(
             new_server_cfg.buckets_cfg, live=buckets_cfg
         )

@@ -809,9 +809,12 @@ class UMRSThreads:
         self.record_status_for_users_by_key(users, key)
         return users
 
-    def record_skipped_work(self, buckets_cfg, skipped_per_bucket, key) -> None:
+    def record_skipped_work(
+        self, buckets_cfg, skipped_per_bucket, key, *, tables
+    ) -> None:
         """A finished STATUS entry for buckets whose every object was skipped
-        as already indexed (no pool thread runs for them).
+        as already indexed (no pool thread runs for them). *tables* gives the
+        table each bucket's objects were found in.
 
         The entry is closed whatever fails after it was registered (review
         U1): the collector thread exits, so nothing else would mark it Done.
@@ -819,7 +822,9 @@ class UMRSThreads:
         if not skipped_per_bucket:
             return
         try:
-            self.update_thread_dict(buckets_cfg, dict(skipped_per_bucket), key)
+            self.update_thread_dict(
+                buckets_cfg, dict(skipped_per_bucket), key, tables=tables
+            )
             self.annotate_works("nb_skipped_indexed", skipped_per_bucket, key)
         finally:
             self._finish_own_entry(key)

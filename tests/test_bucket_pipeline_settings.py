@@ -8,6 +8,7 @@ test builds an entry in a real PostgreSQL.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
@@ -19,7 +20,7 @@ import pytest
 from botocore.exceptions import ClientError
 from pipeline_http_fakes import OWNER, Backend, bucket_entry, client, make_pipeline
 from umrs.api import buckets as buckets_api
-from umrs.server import bucket_pipeline, maintenance, provisioning, sql
+from umrs.server import bucket_pipeline, indexed_prefilter, maintenance, provisioning, sql
 from umrs.shared.buckets import BucketsCfg
 from umrs.shared.storage import user_buckets as ub
 
@@ -104,6 +105,8 @@ class Store:
 class Tables:
     """Every table of every database: ``{table: {object}}``."""
 
+    db_name = "d"
+
     def __init__(self):
         self.rows: dict[str, set[str]] = {}
 
@@ -142,6 +145,7 @@ class Server:
         monkeypatch.setattr(bucket_pipeline, "configure_table", self._configure_table)
         monkeypatch.setattr(bucket_pipeline, "_ready_roles", set())
         monkeypatch.setattr(bucket_pipeline, "_retry_at", {})
+        monkeypatch.setattr(bucket_pipeline, "_purged", set())
         monkeypatch.setattr(bucket_pipeline, "get_s3_config", lambda: self.store)
         monkeypatch.setattr(buckets_api, "get_s3_config", lambda: self.store)
         self.start()
@@ -357,6 +361,46 @@ def _user_file(bucket_alias="photos"):
     }
 
 
+def _provision_for_real(server, monkeypatch, user_file, load_model):
+    """The next reload sets up *user_file* with the real code."""
+    for name, value in {
+        "create_s3_sql_users": lambda *_a: None,
+        "connect_to_s3": lambda *_a: (server.store, "x"),
+        "create_db": lambda *_a: (server.tables, "d"),
+        "configure_bucket": lambda _s3, alias, xp, user, _location: f"{user}.{xp}.{alias}",
+        "configure_table": server._configure_table,
+        "load_model": load_model,
+    }.items():
+        monkeypatch.setattr(provisioning, name, value)
+    monkeypatch.setattr(
+        "umrs.server.json_config.load_server_cfg_file", lambda _f: ("", [user_file], {})
+    )
+
+
+def _file_model(*_args, **_kwargs):
+    return SimpleNamespace(model_name="m", type="loaded", return_type=None)
+
+
+def _with_a_duplicate():
+    """The second experience names BUCKET and is dropped: it has the database
+    of the first one."""
+    user_file = _user_file("other")
+    user_file["experiences"] += _user_file()["experiences"]
+    return user_file
+
+
+def test_a_config_file_entry_dropped_as_a_duplicate_still_wins(server, monkeypatch):
+    _create(modality="text_file")
+    _provision_for_real(server, monkeypatch, _with_a_duplicate(), _file_model)
+    maintenance.reload_configuration("conf", server.cfg, {}, log_output=False)
+    assert list(server.cfg.keys()) == ["alice.proj.other"]
+    assert _status()["pipeline_configured"] is False
+    _refused(_put(modality="text"), 409, "files.pipeline_in_config_file")
+
+    server.reload()  # the file no longer names the bucket
+    assert _status()["settings_source"] == "api"
+
+
 def test_a_config_file_entry_that_fails_still_wins(server, monkeypatch):
     """The real provisioning of a file whose model does not load."""
     _create(modality="text_file")
@@ -364,17 +408,7 @@ def test_a_config_file_entry_that_fails_still_wins(server, monkeypatch):
     def _down(*_args, **_kwargs):
         raise RuntimeError("hub down")
 
-    for name, value in {
-        "create_s3_sql_users": lambda *_a: None,
-        "connect_to_s3": lambda *_a: (server.store, "x"),
-        "create_db": lambda *_a: (server.tables, "d"),
-        "configure_bucket": lambda *_a, **_k: BUCKET,
-        "load_model": _down,
-    }.items():
-        monkeypatch.setattr(provisioning, name, value)
-    monkeypatch.setattr(
-        "umrs.server.json_config.load_server_cfg_file", lambda _f: ("", [_user_file()], {})
-    )
+    _provision_for_real(server, monkeypatch, _user_file(), _down)
     outcome = maintenance.reload_configuration("conf", server.cfg, {}, log_output=False)
     assert "hub down" in outcome["error"]
     assert _status()["pipeline_configured"] is False
@@ -481,6 +515,116 @@ def test_a_purge_that_keeps_the_settings_says_so(purgeable):
     assert "settings were kept" in answer["errors"][0]["error"]
 
 
+@contextlib.contextmanager
+def _busy(work, *args):
+    """*work* runs in another thread, from its call of the ``pause`` it gets
+    until the end of the block."""
+    paused, go = threading.Event(), threading.Event()
+
+    def _pause():
+        paused.set()
+        assert go.wait(TIMEOUT)
+
+    thread = threading.Thread(target=work, args=(_pause, *args))
+    thread.start()
+    try:
+        assert paused.wait(TIMEOUT)
+        yield
+    finally:
+        go.set()
+        thread.join(TIMEOUT)
+
+
+@pytest.fixture
+def impatient(purgeable, monkeypatch):
+    """A purge that waits as long as a request would fail its test."""
+    monkeypatch.setattr(bucket_pipeline, "LOCK_WAIT_S", 0.2)
+    monkeypatch.setattr(bucket_pipeline, "PURGE_WAIT_S", 0.05, raising=False)
+    return purgeable
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_a_purge_does_not_wait_for_a_reload_that_read_the_settings(impatient, live):
+    """The reload would bring the bucket back, from the live entry or the row."""
+    server = impatient
+    _create(modality="image")
+    if not live:
+        server.start()
+    read_rows = server.rows.list_pipelines
+
+    def _reload(pause):
+        def _slow_rows():
+            rows = read_rows()
+            pause()
+            return rows
+
+        server.rows.list_pipelines = _slow_rows
+        server.reload()
+
+    with _busy(_reload):
+        assert _purge(server, BUCKET)["status"] == "ok"
+        assert server.rows.pipelines == {}
+        assert _status()["pipeline_configured"] is False
+    assert list(server.cfg.keys()) == []
+    assert bucket_pipeline._purged == set()
+
+
+def _hold_the_lock(pause):
+    with bucket_pipeline.CONFIGURATION_LOCK:
+        pause()
+
+
+def test_a_request_withdraws_what_a_purge_could_not(impatient):
+    server = impatient
+    _create(modality="image")
+    with _busy(_hold_the_lock):
+        assert _purge(server, BUCKET)["status"] == "ok"
+        for _ in range(2):
+            assert _status()["pipeline_configured"] is False
+        ready = client().post(f"{URL}/ready", json={"objects": [{"key": "a.png"}]})
+        _refused(ready, 409, "files.pipeline_not_configured")
+    assert _status()["pipeline_configured"] is False
+    assert list(server.cfg.keys()) == []
+
+
+def test_a_bucket_made_again_after_such_a_purge_keeps_its_new_settings(impatient):
+    server = impatient
+    _create(modality="image")
+    with _busy(_hold_the_lock):
+        _purge(server, BUCKET)
+    _create(modality="image")
+    for again in (lambda: None, server.reload, server.restart):
+        again()
+        assert _status()["pipeline_configured"] is True
+
+
+def test_settings_saved_during_a_purge_go_with_the_bucket(impatient):
+    server = impatient
+    _create()
+    save = server.rows.set_pipeline
+
+    def _purge_then_save(bucket, settings):
+        purge = threading.Thread(target=_purge, args=(server, bucket))
+        purge.start()
+        purge.join(TIMEOUT)
+        return save(bucket, settings)
+
+    server.rows.set_pipeline = _purge_then_save
+    _put()
+    assert (server.rows.pipelines, list(server.cfg.keys())) == ({}, [])
+    assert _status()["pipeline_configured"] is False
+
+
+def test_a_purge_of_a_config_file_bucket_never_takes_the_lock(impatient, monkeypatch):
+    bucket = "alice.xp.images"
+    monkeypatch.setattr(bucket_pipeline, "PURGE_WAIT_S", TIMEOUT)
+    impatient.start({bucket: bucket_entry(bucket)})
+    with _busy(_hold_the_lock):
+        started = time.monotonic()
+        assert _purge(impatient, bucket)["status"] == "ok"
+        assert time.monotonic() - started < TIMEOUT / 2
+
+
 def test_a_bucket_known_only_from_a_config_file_says_so_to_its_owner(server):
     server.start({"alice.xp.images": bucket_entry("alice.xp.images")})
     url = "/umrs/buckets/alice.xp.images"
@@ -523,22 +667,37 @@ def test_new_settings_do_not_disturb_a_loop_over_the_configuration(server):
     assert server.cfg.get(BUCKET) is not None
 
 
-def test_the_server_start_adds_the_stored_buckets(server, monkeypatch, tmp_path):
+@pytest.fixture
+def start_server(monkeypatch, tmp_path):
+    """The real server start with *users* as the config files."""
     import server_umrs
 
-    _create(modality="image")
     conf = tmp_path / "conf.json"
     conf.write_text("{}")
     for name, value in {
-        "load_server_cfg_file": lambda _f: ("", [], {}),
         "enforce_model_paths": lambda **_k: None,
         "_init_session_curve_provider": lambda: None,
         "_log_zmq_bind": lambda _q: None,
         "MessageQueue": lambda **_k: SimpleNamespace(set_debug=lambda _on: None),
     }.items():
         monkeypatch.setattr(server_umrs, name, value)
-    _queue, started, _device, _backend = server_umrs.perform_initial_config(str(conf), None)
-    assert started.buckets_cfg.get(BUCKET).api_settings == server.rows.pipelines[BUCKET]
+
+    def _start(*users):
+        monkeypatch.setattr(server_umrs, "load_server_cfg_file", lambda _f: ("", list(users), {}))
+        return server_umrs.perform_initial_config(str(conf), None, True)[1].buckets_cfg
+
+    return _start
+
+
+def test_the_server_start_adds_the_stored_buckets(server, start_server):
+    _create(modality="image")
+    assert start_server().get(BUCKET).api_settings == server.rows.pipelines[BUCKET]
+
+
+def test_the_server_start_lets_a_dropped_duplicate_win(server, monkeypatch, start_server):
+    _create(modality="image")
+    _provision_for_real(server, monkeypatch, None, _file_model)
+    assert list(start_server(_with_a_duplicate()).keys()) == ["alice.proj.other"]
 
 
 # -- a second PUT --------------------------------------------------------------
@@ -595,6 +754,24 @@ def test_work_of_the_earlier_settings_is_counted_and_never_shown_as_the_new(serv
     body = _status()
     assert (body["status"], body["objects_indexed"]) == ("Idle", 0)
     assert server.tables.rows[server.cfg.get(BUCKET).table_name] == set()
+
+
+def test_objects_found_in_the_earlier_index_say_nothing_about_the_new_one(server, monkeypatch):
+    """The settings change while the pre-filter looks the objects up."""
+    _create(modality="text_file", model="e5-base-v2")
+    server.index("a.txt", "b.txt")
+
+    def _change_then_answer(entry, bucket, keys):
+        assert _put(modality="text_file", model="all-mpnet-base-v2").status_code == 200
+        return {key for key in keys if f"{bucket}/{key}" in server.tables.rows[entry.table_name]}
+
+    monkeypatch.setattr(indexed_prefilter, "_indexed_keys", _change_then_answer)
+    server.index("a.txt", "b.txt")
+    _wait(lambda: _status()["submitted"] == 0)
+    assert (_status()["status"], _status()["objects_indexed"]) == ("Idle", 0)
+
+    _put(modality="text_file", model="e5-base-v2")
+    assert (_status()["status"], _status()["objects_indexed"]) == ("Done", 2)
 
 
 def test_the_same_settings_replace_the_ones_another_server_saved(server, monkeypatch):

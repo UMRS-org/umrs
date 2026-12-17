@@ -41,10 +41,16 @@ CONFIGURATION_LOCK = threading.RLock()
 _LOAD_LOCK = threading.Lock()
 #: How long an API request waits for a reload, or for another request.
 LOCK_WAIT_S = 60.0
+#: How long a purge waits for a reload: it runs on the ZeroMQ control loop.
+PURGE_WAIT_S = 1.0
 #: After stored settings failed to load, requests for the bucket do not try
 #: again for this long: a status is polled, and a model may take minutes.
 RETRY_AFTER_S = 60.0
 _retry_at: dict[str, float] = {}
+#: Purged buckets whose API entry may still be live, or be made live by a
+#: reload that read their settings before. Whoever holds ``CONFIGURATION_LOCK``
+#: withdraws them (:func:`configuration_held`).
+_purged: set[str] = set()
 
 
 class SettingsError(ValueError):
@@ -249,6 +255,37 @@ def _held(lock: Any, wait_s: float | None = None) -> Iterator[None]:
         lock.release()
 
 
+@contextlib.contextmanager
+def configuration_held(
+    buckets_cfg: BucketsCfg, wait_s: float | None = None
+) -> Iterator[None]:
+    """``CONFIGURATION_LOCK``, for every change of *buckets_cfg*. Buckets purged
+    before or meanwhile are withdrawn, so a purge need not wait for the end.
+    *wait_s*: -1 waits without a limit."""
+    with _held(CONFIGURATION_LOCK, wait_s):
+        _withdraw_purged(buckets_cfg)
+        try:
+            yield
+        finally:
+            _withdraw_purged(buckets_cfg)
+
+
+def _withdraw_purged(buckets_cfg: BucketsCfg) -> None:
+    gone = set(_purged)
+    if gone:
+        buckets_cfg.withdraw(_api_entries(buckets_cfg).keys() & gone)
+        _purged.difference_update(gone)
+
+
+def _try_to_withdraw_purged(buckets_cfg: BucketsCfg, wait_s: float) -> None:
+    """When the lock is not free, its holder does it."""
+    with (
+        contextlib.suppress(PipelineSetupError),
+        _held(CONFIGURATION_LOCK, wait_s),
+    ):
+        _withdraw_purged(buckets_cfg)
+
+
 def _live_api_entry(buckets_cfg: BucketsCfg, bucket: str) -> Any:
     """The live entry that came from the API, None without an entry."""
     if _in_config_file(buckets_cfg, bucket):
@@ -261,6 +298,16 @@ def _in_config_file(buckets_cfg: BucketsCfg, bucket: str) -> bool:
     return bucket in buckets_cfg.config_file_buckets or (
         entry is not None and entry.api_settings is None
     )
+
+
+def _save_settings(
+    store: UserBucketStore, bucket: str, settings: dict[str, str]
+) -> bool:
+    """``set_pipeline``, undone when a purge cleared the row just before."""
+    changed = store.set_pipeline(bucket, settings)
+    if bucket in _purged:
+        store.clear_pipelines([bucket])
+    return changed
 
 
 def apply_settings(
@@ -276,13 +323,13 @@ def apply_settings(
     _live_api_entry(buckets_cfg, bucket)
     with _held(_LOAD_LOCK):
         _load_preset(settings)
-        with _held(CONFIGURATION_LOCK):
+        with configuration_held(buckets_cfg):
             live = _live_api_entry(buckets_cfg, bucket)
             if live is not None and live.api_settings == settings:
-                changed = store.set_pipeline(bucket, settings)
+                changed = _save_settings(store, bucket, settings)
                 return Applied(live, changed=changed, already_used=True)
             entry = build_entry(bucket, owner, settings, s3)
-            store.set_pipeline(bucket, settings)
+            _save_settings(store, bucket, settings)
             buckets_cfg.publish(bucket, entry)
             _retry_at.pop(bucket, None)
     return Applied(
@@ -369,6 +416,16 @@ def _restored_entry(
 # -- later ---------------------------------------------------------------------
 
 
+def live_entry(buckets_cfg: BucketsCfg, bucket: str) -> ServerBucketEntry | None:
+    """The entry of *bucket* in the live configuration, None for a purged one:
+    it is withdrawn here, or by whoever holds the lock now."""
+    entry = buckets_cfg.get(bucket)
+    if entry is None or entry.api_settings is None or bucket not in _purged:
+        return entry
+    _try_to_withdraw_purged(buckets_cfg, 0.0)
+    return None
+
+
 def restore_bucket(
     buckets_cfg: BucketsCfg, store: UserBucketStore, bucket: str
 ) -> ServerBucketEntry | None:
@@ -401,7 +458,7 @@ def _publish_stored(
 ) -> ServerBucketEntry | None:
     """The end of :func:`restore_bucket`. The row is read again: it may have
     changed or gone while the model was loaded."""
-    with _held(CONFIGURATION_LOCK):
+    with configuration_held(buckets_cfg):
         entry, stored = buckets_cfg.get(bucket), store.pipeline_of(bucket)
         if entry is None and stored is not None:
             s3 = get_s3_config().get_client()
@@ -412,11 +469,14 @@ def _publish_stored(
 
 def forget_buckets(buckets_cfg: BucketsCfg | None, buckets: list[str]) -> None:
     """Drop the API settings of deleted *buckets*, so that no start or reload
-    brings them back. Their rows in the database stay."""
-    with _held(CONFIGURATION_LOCK):
-        get_user_bucket_store().clear_pipelines(buckets)
-        if buckets_cfg is not None:
-            buckets_cfg.withdraw(_api_entries(buckets_cfg).keys() & set(buckets))
+    brings them back. Their rows in the database stay. A live entry goes at
+    once, or at the end of a reload that takes longer than ``PURGE_WAIT_S``."""
+    get_user_bucket_store().clear_pipelines(buckets)
+    if buckets_cfg is None:
+        return
+    _purged.update(buckets)
+    if _api_entries(buckets_cfg).keys() & set(buckets):
+        _try_to_withdraw_purged(buckets_cfg, PURGE_WAIT_S)
 
 
 __all__ = [
@@ -432,7 +492,9 @@ __all__ = [
     "apply_settings",
     "build_entry",
     "checked_settings",
+    "configuration_held",
     "forget_buckets",
+    "live_entry",
     "owner_role",
     "presets_for",
     "restore_bucket",

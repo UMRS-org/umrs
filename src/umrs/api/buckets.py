@@ -529,11 +529,15 @@ def _pipeline_or_refuse() -> Any:
 def _entry_of(buckets_cfg: Any, bucket: str) -> Any:
     """The pipeline entry of *bucket*, None without one. Saved settings that
     are not in use yet are loaded now; "no settings" would be wrong for them."""
-    entry = buckets_cfg.get(bucket)
+    from umrs.server.bucket_pipeline import (
+        StoredSettingsUnusable,
+        live_entry,
+        restore_bucket,
+    )
+
+    entry = live_entry(buckets_cfg, bucket)
     if entry is not None:
         return entry
-    from umrs.server.bucket_pipeline import StoredSettingsUnusable, restore_bucket
-
     try:
         return restore_bucket(buckets_cfg, get_user_bucket_store(), bucket)
     except StoredSettingsUnusable as exc:

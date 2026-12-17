@@ -250,7 +250,7 @@ def perform_initial_config(
     admin_s3_configuration_file, users, server_cfg = load_server_cfg_file(
         configure_file
     )
-    check_duplicated_database(users)
+    duplicates = check_duplicated_database(users)
     print("Configuration loaded successfully.")
 
     # Task 10: model path boot check — fail fast if paths are inaccessible
@@ -295,6 +295,7 @@ def perform_initial_config(
 
     server_cfg = ServerCfg()
     _configure_users_or_exit(users, server_cfg, control_mq, allow_modality_errors)
+    server_cfg.buckets_cfg.config_file_buckets |= duplicates
     add_stored_buckets(server_cfg.buckets_cfg)
 
     import torch
