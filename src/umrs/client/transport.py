@@ -34,6 +34,11 @@ def validate_gateway_url(value: str) -> str:
     return url
 
 
+def _is_header_text(token: str) -> bool:
+    """False for a token http.client would refuse, with the token in its message."""
+    return all("!" <= char <= "~" for char in token)
+
+
 class GatewayConfig(Protocol):
     """What the transport reads from a configuration object."""
 
@@ -65,6 +70,8 @@ class TransportConfig:
             raise ValueError("API prefix must be /gw (edge) or /umrs (direct sidecar)")
         if self.timeout <= 0:
             raise ValueError("UMRS request timeout must be positive")
+        if not _is_header_text(self.api_key or ""):
+            raise ValueError("UMRS token contains a space or a control character")
 
 
 @dataclass(frozen=True)
