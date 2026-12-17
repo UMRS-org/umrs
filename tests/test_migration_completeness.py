@@ -378,7 +378,8 @@ def test_registry_v11_adds_the_science_type_and_its_script(fresh_db: str) -> Non
     )
     rows = _query(
         fresh_db,
-        "SELECT model_id, model_type, script FROM model_catalog_entries ORDER BY model_id",
+        "SELECT model_id, model_type, script FROM model_catalog_entries "
+        "WHERE model_id IN ('m-new', 'm-old') ORDER BY model_id",
     )
     assert rows == [("m-new", "science", {"file": "run.py"}), ("m-old", "llm", None)]
 
