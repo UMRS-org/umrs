@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from typing import Any
+from urllib.parse import quote
 
 from botocore.exceptions import ClientError
 from fastapi.responses import Response, StreamingResponse
@@ -164,11 +165,20 @@ def _safe_filename(key: str) -> str:
 
 
 def content_disposition(meta: ObjectMeta, requested: str | None) -> str:
-    """``inline`` only when asked for and the type is on the allowlist."""
+    """``inline`` only when asked for and the type is on the allowlist.
+
+    Non-ASCII names use an ASCII fallback and an RFC 5987 extended value;
+    the latter keeps the original basename without putting it in a header.
+    """
     base_type = meta.content_type.split(";", 1)[0].strip().lower()
     inline = (requested or "").strip().lower() == "inline" and base_type in INLINE_TYPES
     kind = "inline" if inline else "attachment"
-    return f'{kind}; filename="{_safe_filename(meta.key)}"'
+    filename = _safe_filename(meta.key)
+    if filename.isascii():
+        return f'{kind}; filename="{filename}"'
+    fallback = filename.encode("ascii", "replace").decode("ascii")
+    quoted = quote(meta.key.rsplit("/", 1)[-1], safe="")
+    return f'{kind}; filename="{fallback}"; filename*=UTF-8\'\'{quoted}'
 
 
 def _base_headers(meta: ObjectMeta, disposition: str | None) -> dict[str, str]:
