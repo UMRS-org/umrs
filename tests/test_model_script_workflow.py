@@ -151,6 +151,29 @@ def test_the_parameters_of_the_script_are_checked(parameters, params, refused):
     assert caught.value.status_code == 400
 
 
+@pytest.mark.parametrize("key", ["$ref", "$dynamicRef"])
+@pytest.mark.parametrize("place", ["properties", "anyOf"])
+def test_the_schema_of_a_script_names_no_other_document(key, place):
+    rule = {key: "file:///etc/secret.json"}
+    part = {"properties": {"a": rule}, "anyOf": [{"items": rule}]}[place]
+    with pytest.raises(ValueError, match="must start with '#'"):
+        _built(parameters={"type": "object", place: part})
+
+
+def test_the_check_of_a_run_opens_no_file(tmp_path):
+    """An uploaded workflow can name one too. The schema then cannot be used,
+    and the old rule for such a schema applies: only required names count."""
+    secret = tmp_path / "secret.json"
+    secret.write_text('{"const": "file-secret"}')
+    schema = {"type": "object", "properties": {"a": {"$ref": secret.as_uri()}}}
+    _validate_params_against_schema({"a": 1}, schema)
+
+
+def test_a_parameter_may_have_the_name_of_a_keyword():
+    own = {"type": "object", "properties": {"$ref": {"type": "string"}}}
+    assert _built(parameters=own)["parameter_schema"]["properties"]["parameters"]
+
+
 @pytest.mark.parametrize("name", sorted(RESERVED_PARAMETERS))
 def test_an_input_folder_with_the_name_of_another_parameter_is_refused(name):
     with pytest.raises(ValueError, match="has another meaning"):

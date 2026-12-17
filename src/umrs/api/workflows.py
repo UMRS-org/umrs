@@ -41,6 +41,7 @@ from fastapi.responses import StreamingResponse
 from jsonschema.exceptions import SchemaError, ValidationError
 from jsonschema.validators import Draft202012Validator, validator_for
 from pydantic import BaseModel, Field, model_validator
+from referencing import Registry
 from referencing.exceptions import Unresolvable
 from umrs_protocol.endpoint_policy import ENDPOINT_OVERRIDES_KEY
 
@@ -523,15 +524,17 @@ def _schema_violations(
     params: dict[str, Any], schema: dict[str, Any]
 ) -> list[dict[str, str]] | None:
     """Up to ``_MAX_SCHEMA_ERRORS`` ``{path, message}`` rows; ``None`` when the
-    workflow's own schema cannot be used (invalid, or an unresolvable $ref)."""
+    workflow's own schema cannot be used (invalid, or an unresolvable $ref).
+
+    The schema is a user's. The empty registry keeps jsonschema from opening
+    what a ``$ref`` names: by default it reads ``file://`` and ``http://``."""
     validator_cls = validator_for(schema, default=Draft202012Validator)
     try:
         validator_cls.check_schema(schema)
         checked = _regex_free(schema)
         view = _coerced_view(params, checked)
-        found = list(
-            islice(validator_cls(checked).iter_errors(view), _MAX_SCHEMA_ERRORS)
-        )
+        validator = validator_cls(checked, registry=Registry())
+        found = list(islice(validator.iter_errors(view), _MAX_SCHEMA_ERRORS))
     except (SchemaError, Unresolvable, RecursionError) as exc:
         logger.warning(
             "Workflow parameter_schema is not valid JSON Schema (%s); "

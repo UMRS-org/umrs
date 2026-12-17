@@ -175,6 +175,30 @@ def _strings(value: Any) -> Iterator[str]:
             pending.extend(item)
 
 
+def _objects(value: Any) -> Iterator[dict[str, Any]]:
+    """Every object inside a decoded JSON *value*, itself included."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            yield item
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+
+
+def _refuse_outside_references(schema: dict[str, Any]) -> None:
+    """A reference to another document: the server must not open it."""
+    for item in _objects(schema):
+        for key in ("$ref", "$dynamicRef"):
+            target = item.get(key)
+            if isinstance(target, str) and not target.startswith("#"):
+                raise ValueError(
+                    f"script.parameters: {key} {target[:80]!r} must start with '#'; "
+                    "only a part of the same schema can be named"
+                )
+
+
 def _plain_json(raw: Mapping[str, Any]) -> dict[str, Any]:
     """A JSON copy of *raw*. The size is checked here, before the costly check."""
     try:
@@ -210,6 +234,7 @@ def _parameters(raw: Any) -> dict[str, Any] | None:
         raise ValueError(
             f"script.parameters is not a valid JSON Schema: {detail}"
         ) from exc
+    _refuse_outside_references(schema)
     return schema
 
 
