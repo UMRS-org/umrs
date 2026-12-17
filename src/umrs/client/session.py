@@ -420,11 +420,7 @@ class Session:
         tell = on_progress or _silent
         model_http.check_name(name)
         local = model_folder.read_folder(folder, str(script.get("file")))
-        if local.left_out:  # a warning, so that it is seen without on_progress
-            warnings.warn(
-                f"Hidden files and caches are not sent: {', '.join(local.left_out)}",
-                stacklevel=2,
-            )
+        _warn_left_out(local.left_out, stacklevel=3)
         place = bucket or self._default_bucket("models", project_id)
         prefix, _keys = self._send_apart(place, local.files, f"models/{name}/", tell)
         entry = {
@@ -458,7 +454,8 @@ class Session:
         ``model-runs``. All other arguments are those of :meth:`run`.
 
         The input goes to a folder of its own in the bucket, named by its
-        content. So a later run never changes the input of this one.
+        content. So a later run never changes the input of this one. Hidden
+        files inside a folder are left out, with a warning that names them.
         """
         if data is None:
             raise UMRSError(
@@ -489,7 +486,10 @@ class Session:
         groups = run_inputs.input_groups(data, declared)
         run_inputs.refuse_param_conflicts(groups, values)
         # A wrong path stops here, before a bucket is made.
-        files = [_one_key_each(group.paths, group.prefix) for group in groups]
+        left_out: list[Path] = []
+        skip = model_folder.leave_out_hidden(left_out) if model else files_http.keep_all
+        files = [_one_key_each(group.paths, group.prefix, skip) for group in groups]
+        _warn_left_out(map(str, left_out), stacklevel=5)
         bucket = self._ensure_bucket(_MODEL_RUNS if model else name, values, tell)
         sent: set[str] = set()
         for group, local in zip(groups, files, strict=True):
@@ -553,11 +553,24 @@ def _silent(_message: str) -> None:
     return None
 
 
-def _one_key_each(paths: tuple[PathLike, ...], folder: str) -> dict[str, Path]:
+def _warn_left_out(names: Iterable[str], stacklevel: int) -> None:
+    """A warning, so that it is seen without ``on_progress``."""
+    listed = ", ".join(names)
+    if listed:
+        warnings.warn(
+            f"Hidden files and caches are not sent: {listed}", stacklevel=stacklevel
+        )
+
+
+def _one_key_each(
+    paths: tuple[PathLike, ...],
+    folder: str,
+    skip: Callable[[Path], bool] = files_http.keep_all,
+) -> dict[str, Path]:
     """``key -> local file``; two files for one key would lose one of them."""
     files: dict[str, Path] = {}
     for source in paths:
-        for path, key in files_http.local_files(source, folder):
+        for path, key in files_http.local_files(source, folder, skip):
             if key in files:
                 raise UMRSError(
                     f"{files[key]} and {path} would both be stored as {key}",

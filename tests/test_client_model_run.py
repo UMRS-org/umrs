@@ -206,6 +206,26 @@ def test_the_default_bucket_fits_also_with_long_names(gateway, client, files, ca
             call()
 
 
+def test_hidden_files_of_an_input_folder_are_left_out_and_named(
+    umrs, gateway, client, files, register
+):
+    """The same rule as for the model folder. A file that is named is sent."""
+    register()
+    for name in (".DS_Store", ".env"):
+        (files.data / name).write_text("A=1")
+    code, out, err = umrs.command("model", "run", "linear-demo", "--data", str(files.data))
+    assert code == 0, out
+    left_out = ", ".join(str(files.data / name) for name in (".DS_Store", ".env"))
+    assert f"warning: Hidden files and caches are not sent: {left_out}\n" in err
+    sent = gateway.store.keys(RUNS)
+    assert [key.rsplit("/", 1)[-1] for key in sent] == ["a.csv"]
+    with pytest.warns(UserWarning, match="Hidden files") as caught:
+        client.run_model("linear-demo", data=files.data)
+    assert caught[0].filename == __file__
+    client.run_model("linear-demo", data=files.data / ".env")
+    assert gateway.dispatched[-1].params["inputs"][0].endswith("/inputs/.env")
+
+
 def test_the_same_input_is_sent_once(gateway, client, files, register):
     register()
     before = gateway.count("POST", "/files/upload")

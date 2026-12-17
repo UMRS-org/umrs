@@ -74,14 +74,15 @@ def _list_page(transport: GatewayTransport, params: dict[str, str]) -> dict[str,
 # -- upload ------------------------------------------------------------------
 
 
-def _keep_all(_path: Path) -> bool:
+def keep_all(_path: Path) -> bool:
+    """The ``skip`` of :func:`local_files` that leaves nothing out."""
     return False
 
 
 def local_files(
     source: str | os.PathLike[str],
     prefix: str = "",
-    skip: Callable[[Path], bool] = _keep_all,
+    skip: Callable[[Path], bool] = keep_all,
 ) -> list[tuple[Path, str]]:
     """``(local file, key)`` for one file, or for every file in a folder.
 

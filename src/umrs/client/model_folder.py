@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 
@@ -36,15 +36,9 @@ def read_folder(folder: PathLike, script: str) -> ModelFolder:
     root = Path(folder).expanduser()
     if not root.is_dir():
         raise UMRSError(f"{root} is not a folder", code="input_missing")
-    left_out: list[str] = []
-
-    def skip(path: Path) -> bool:
-        if not _is_left_out(path):
-            return False
-        left_out.append(path.relative_to(root).as_posix())
-        return True
-
-    files = {key: path for path, key in files_http.local_files(folder, skip=skip)}
+    left_out: list[Path] = []
+    found = files_http.local_files(folder, skip=leave_out_hidden(left_out))
+    files = {key: path for path, key in found}
     if script not in files:
         raise UMRSError(
             f"The script block names the file {script!r}, and {root} does not hold it",
@@ -52,7 +46,20 @@ def read_folder(folder: PathLike, script: str) -> ModelFolder:
         )
     for path in files.values():
         _refuse_secret(path, root)
-    return ModelFolder(files, tuple(left_out))
+    names = tuple(path.relative_to(root).as_posix() for path in left_out)
+    return ModelFolder(files, names)
+
+
+def leave_out_hidden(left_out: list[Path]) -> Callable[[Path], bool]:
+    """The ``skip`` of ``local_files`` for hidden files; notes them in *left_out*."""
+
+    def skip(path: Path) -> bool:
+        if not _is_left_out(path):
+            return False
+        left_out.append(path)
+        return True
+
+    return skip
 
 
 def folder_digest(files: Mapping[str, Path]) -> str:

@@ -407,6 +407,8 @@ Good to know:
 - Hidden files (such as `.env` or `.git`) and `__pycache__` are not sent, and
   the command lists them. A file that looks like a key or a token stops the
   command. So does a link that leads out of the folder or to a hidden file.
+  Hidden files in a `--data` folder are left out too. To send one, name the
+  file itself.
 - After a change, run `umrs model delete linear-demo` and register it again.
   For a model of a project, add `--scope project`.
   The changed model gets a new folder. The old files stay in the bucket.
