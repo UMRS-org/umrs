@@ -3195,14 +3195,24 @@ def _run_buckets(params: Any) -> tuple[str, str]:
     return bucket, f"{bucket}-output"
 
 
+def _step_bodies(record: Any) -> dict[str, Any]:
+    """Each step's ``{"output_keys": ...}``: ``results.steps``, then the
+    progress entry of a finished step that is not in it. The runner fills
+    ``results.steps`` at the end of a run and never for a cancelled one."""
+    bodies = dict((record.results or {}).get("steps") or {})
+    for name, step in dict(getattr(record, "steps", None) or {}).items():
+        bodies.setdefault(name, step.extra)
+    return bodies
+
+
 def declared_outputs(record: Any) -> list[ExecutionOutput]:
-    """The union of ``results.steps[*].output_keys`` in step order, each
-    object once (the first step that declared it). Nothing is listed or
-    HEAD-ed in the store: the run's own record says what it wrote."""
+    """The union of the steps' ``output_keys`` in step order, each object
+    once (the first step that declared it). Nothing is listed or HEAD-ed in
+    the store: the run's own record says what it wrote."""
     _input, output = _run_buckets(record.params)
     seen: set[tuple[str, str]] = set()
     outputs: list[ExecutionOutput] = []
-    for step, body in ((record.results or {}).get("steps") or {}).items():
+    for step, body in _step_bodies(record).items():
         outputs.extend(_step_outputs(step, body, output, seen))
     return outputs
 
@@ -3267,8 +3277,8 @@ async def get_execution_outputs(
     request: Request,
     identity: CallerIdentity = Depends(get_caller_identity),
 ) -> ExecutionOutputsResponse:
-    """The union of the run's ``results.steps[*].output_keys`` with each
-    object's provenance (sha256, state, origin). The client never guesses a
+    """The union of the run's step ``output_keys`` (a running or cancelled
+    run: those of its finished steps) with each object's provenance (sha256, state, origin). The client never guesses a
     ``runs/<id>/`` prefix. Visibility is the execution's (the same rule as
     ``/results``): another project's run is 403. A run known only as a
     durable job (its record lost to a restart) answers from its
