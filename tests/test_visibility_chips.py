@@ -117,6 +117,7 @@ class TestModelListRouteChips:
         entry.serving_profile = MagicMock(to_dict=lambda: {})
         entry.capabilities = MagicMock(to_dict=lambda: {})
         entry.runtime_config = MagicMock(to_dict=lambda: {})
+        entry.script = None
         entry.execution_authority_default = ExecutionAuthority.COMPOSE
         entry.status = ModelStatus.AVAILABLE
         entry.created_at = None
