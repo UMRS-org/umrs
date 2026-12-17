@@ -21,7 +21,11 @@ from umrs.pipeline_sdk.staged_s3 import StagedS3Client, rows_sha256
 from umrs.pipeline_sdk.step import StepContext, StepResult
 from umrs.pipeline_sdk.templates.model_script_step import ModelScriptStep
 from umrs.server import workflow_runner as wr
-from umrs.server.step_executor import InProcessExecutor, StepExecutionError
+from umrs.server.step_executor import (
+    EXECUTOR_GPU_METADATA_KEY,
+    InProcessExecutor,
+    StepExecutionError,
+)
 from umrs.server.step_reply import result_from_json
 from umrs.server.step_staging import (
     STAGE_PROJECT_ID_METADATA_KEY,
@@ -142,8 +146,8 @@ def _no_bucket_registry():
 # ── the three staged lanes ──────────────────────────────────────────────────
 
 
-def test_the_helper_lane_runs_the_script(tmp_path, monkeypatch):
-    store, step = _store(), _step()
+def _run_on_helper(tmp_path, monkeypatch, store: FakeS3, **metadata) -> StepResult:
+    step = _step()
     ctx = StepContext(
         s3=store,
         input_bucket=IN,
@@ -152,12 +156,18 @@ def test_the_helper_lane_runs_the_script(tmp_path, monkeypatch):
         metadata={
             STAGE_PROJECT_ID_METADATA_KEY: "proj",
             STAGE_REQUEST_METADATA_KEY: stage_request(step, PARAMS, "alice"),
+            **metadata,
         },
         run_id=RUN,
     )
     config = wr._assemble_step_config(step, PARAMS)
     executor = make_cluster(tmp_path, monkeypatch).executor()
-    result = executor.execute(entrypoint=ENTRYPOINT, config=config, ctx=ctx)
+    return executor.execute(entrypoint=ENTRYPOINT, config=config, ctx=ctx)
+
+
+def test_the_helper_lane_runs_the_script(tmp_path, monkeypatch):
+    store = _store()
+    result = _run_on_helper(tmp_path, monkeypatch, store)
     assert _outputs(store) == EXPECTED
     assert result.output_keys == [f"runs/{RUN}/model/{name}" for name in sorted(EXPECTED)]
     assert result.extra["script_sha256"] == _config()["script_sha256"]
@@ -203,6 +213,30 @@ def _run_workflow(
 def test_a_whole_workflow_runs_the_script_on_the_podman_lane(tmp_path, monkeypatch):
     """The workflow asks for no lane, and still nothing runs in this process."""
     record, store = _run_workflow(tmp_path, monkeypatch, _step())
+    assert record.status == "succeeded", record.error
+    assert _outputs(store) == EXPECTED
+
+
+GPU_STEP = {**_step(), "routing_hints": {"gpu": True, "gpu_count": 1}}
+
+
+@pytest.mark.parametrize("site", [None, "0"])
+def test_a_model_that_needs_a_gpu_does_not_run_without_one(tmp_path, monkeypatch, site):
+    """It ran on the CPU and was reported as succeeded."""
+    monkeypatch.delenv("UMRS_STEP_GPU", raising=False)
+    if site:
+        monkeypatch.setenv("UMRS_STEP_GPU", site)
+    record, store = _run_workflow(tmp_path, monkeypatch, GPU_STEP)
+    assert record.status == "failed"
+    assert "this site gives steps no GPU" in (record.error or "")
+    with pytest.raises(StepExecutionError, match="this site gives steps no GPU"):
+        _run_on_helper(tmp_path, monkeypatch, store, **{EXECUTOR_GPU_METADATA_KEY: True})
+    assert _outputs(store) == {}
+
+
+def test_a_site_with_gpus_runs_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("UMRS_STEP_GPU", "1")
+    record, store = _run_workflow(tmp_path, monkeypatch, GPU_STEP)
     assert record.status == "succeeded", record.error
     assert _outputs(store) == EXPECTED
 

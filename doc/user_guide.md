@@ -420,6 +420,9 @@ Good to know:
   has numpy, pandas, pillow, opencv, pyyaml and jsonschema. For other
   libraries ask your administrator for an image and name it as `image:` in
   `entry.yaml`.
+- With `gpu_count: 1` or more the model runs only where the site gives steps a
+  GPU; elsewhere the run is refused. On a site that runs steps on the server
+  itself, the script sees every GPU of that computer, whatever the number.
 - Model and input together may have at most 32 GiB, and one file 8 GiB.
 - A pattern in `output` that matches no file makes the run fail.
 - If your site runs steps under your own HPC account, `umrs` alone cannot

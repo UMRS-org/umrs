@@ -34,8 +34,9 @@ from umrs.shared.uploaded_code import load_site_env as _load_site_env
 logger = logging.getLogger(__name__)
 
 
+MODEL_SCRIPT_CLASS = "ModelScriptStep"
 #: Platform templates whose config names the command/binary/script they run.
-_CALLER_COMMAND_CLASSES = frozenset({"ShellStep", "VideoStep", "ModelScriptStep"})
+_CALLER_COMMAND_CLASSES = frozenset({"ShellStep", "VideoStep", MODEL_SCRIPT_CLASS})
 #: The lanes that run a step on a connected HPC (the ADR-061 ``gpu-job`` lane).
 HPC_LANES = frozenset({"slurm", "slurm-remote"})
 #: ADR-091: the local staged podman lane for uploaded code
@@ -73,6 +74,24 @@ def is_uploaded_step(entrypoint: str, source_path: str | None) -> bool:
     if class_name in _CALLER_COMMAND_CLASSES:
         return True
     return _module_in_tree(module_name, source_path)
+
+
+def model_gpu_refusal(entrypoint: str, gpu_hint: Any) -> str | None:
+    """Why a script model that needs a GPU may not run here, or None.
+
+    A site without ``UMRS_STEP_GPU=1`` gives steps none. Another uploaded step
+    then runs without one; the entry of a model says what one run *needs*, so
+    a slow or other result must not look like a good one (2026-12-18).
+    """
+    needs_gpu = str(gpu_hint).strip().lower() in _TRUE
+    if entrypoint.partition(":")[2] != MODEL_SCRIPT_CLASS or not needs_gpu:
+        return None
+    if os.environ.get("UMRS_STEP_GPU", "").strip() == "1":
+        return None
+    return (
+        "the model needs a GPU (resources.gpu_count), and this site gives steps "
+        "no GPU; nothing was run"
+    )
 
 
 def workflow_has_uploaded_code(

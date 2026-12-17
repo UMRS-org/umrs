@@ -64,6 +64,7 @@ from .remote_slurm_step_executor import (
     _step_timeout,
     _upstream_parents,
     _without,
+    check_model_gpu,
     safe_segment,
 )
 from .slurm_step_executor import (
@@ -538,6 +539,7 @@ class PodmanStagedStepExecutor:
         self._check_lane(ctx)
         step_user()  # a malformed UMRS_STEP_USER refuses before staging
         image = self._lane_image(ctx)
+        check_model_gpu(entrypoint, ctx)
         gpu = self._gpu_devices(ctx)
         plan = build_stage_plan(ctx, caps=self.caps)
         source_dir = SlurmStepExecutor._resolve_source_dir(ctx)
