@@ -281,9 +281,9 @@ class UMRSThreads:
                 (self, items, callbacks, buckets_cfg, embedding_backend, key, users),
             )
         except Exception:
-            # No job will run: the groups are no longer queued either (the
-            # dispatcher sets their clients to Error).
-            self.record_status_for_users_by_key(self.drop_queued_works(items), key)
+            # No job will run: STATUS shows it, as the dispatcher sets the
+            # clients of these groups to Error.
+            self.record_status_for_users_by_key(self.fail_queued_works(items), key)
             raise
 
     def register_queued_work(self, buckets_cfg, items, key) -> None:
@@ -316,6 +316,24 @@ class UMRSThreads:
             for queued_key in [item.pop(_QUEUED_KEY, None) for item in items]:
                 entry = self.thread_dict.pop(queued_key, None) if queued_key else None
                 users.update(w.get("user") for w in (entry or {}).get("work", []))
+        return sorted(user for user in users if user)
+
+    def fail_queued_works(self, items) -> list[str]:
+        """Close the Queued entries of *items* in Error: their job never ran.
+        Only removing them left STATUS with the bucket's work before this one,
+        a Done. Returns their users; the caller re-records STATUS."""
+        users = set()
+        now = self._now_iso()
+        with self.lock:
+            for queued_key in [item.pop(_QUEUED_KEY, None) for item in items]:
+                entry = self.thread_dict.get(queued_key) if queued_key else None
+                if entry is None:
+                    continue
+                entry.update(status=ThreadStatus.DONE, updated_at=now)
+                for work in entry["work"]:
+                    work.update(status=ThreadStatus.ERROR, updated_at=now)
+                    users.add(work.get("user"))
+                self.thread_dict[queued_key] = entry
         return sorted(user for user in users if user)
 
     def _deposit_model_groups(self, groups, buckets_cfg, embedding_backend, key) -> None:
