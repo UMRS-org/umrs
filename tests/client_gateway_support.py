@@ -13,7 +13,7 @@ import io
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import uvicorn
@@ -207,8 +207,10 @@ def _verified_provenance(store: MemoryStore):
     return rows
 
 
-def _app(gateway: Gateway) -> FastAPI:
+def _app(gateway: Gateway, more_routes: Callable[[FastAPI], None] | None) -> FastAPI:
     app = FastAPI()
+    if more_routes is not None:  # first, so they win over the scripted ones
+        more_routes(app)
     app.include_router(files_api.router)
     app.include_router(buckets_api.router)
     _workflow_routes(app, gateway)
@@ -217,7 +219,9 @@ def _app(gateway: Gateway) -> FastAPI:
 
 
 @contextlib.contextmanager
-def running_gateway(monkeypatch) -> Iterator[Gateway]:
+def running_gateway(
+    monkeypatch, more_routes: Callable[[FastAPI], None] | None = None
+) -> Iterator[Gateway]:
     """Serve a fresh :class:`Gateway` on a free loopback port."""
     gateway = Gateway()
     config = _StoreConfig(gateway.store)
@@ -229,7 +233,8 @@ def running_gateway(monkeypatch) -> Iterator[Gateway]:
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         gateway.url = f"http://127.0.0.1:{listener.getsockname()[1]}"
-        server = uvicorn.Server(uvicorn.Config(_app(gateway), log_level="error", lifespan="off"))
+        app = _app(gateway, more_routes)
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
         thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         thread.start()
         try:

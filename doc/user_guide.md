@@ -319,6 +319,106 @@ Inside the container, they are available at `/models/user/`.
 See [Demo 07](../demos/07_user_model/README.md) for a complete example
 (`example_adapters/grayscale_adapter.py`).
 
+## 12. Run Your Own Model Script
+
+Your model can be one Python script. You register it once. Then one command
+sends your files, runs the script on the server and brings the results back.
+You need a token and an HTTPS address ([set-up](python_client.md#before-the-first-run)).
+
+**1. Put the script and the model files in one folder**, here `linear-demo`.
+
+`linear-demo/weights.json`:
+
+```json
+{"slope": 2.0, "offset": 1.0}
+```
+
+`linear-demo/run_model.py`:
+
+```python
+"""Predict y = slope * x + offset for every CSV file of a run."""
+
+import csv
+import json
+import os
+from pathlib import Path
+
+model = Path(os.environ["UMRS_MODEL_DIR"])  # this folder, read-only
+inputs = Path(os.environ["UMRS_INPUTS_DIR"])  # the files of this run, read-only
+outputs = Path(os.environ["UMRS_OUTPUTS_DIR"])  # write your results here
+params = json.loads(Path(os.environ["UMRS_PARAMS_FILE"]).read_text())
+
+weights = json.loads((model / "weights.json").read_text())
+scale = params.get("scale", 1.0)
+
+for path in sorted(inputs.glob("*.csv")):
+    with path.open(newline="") as source:
+        xs = [float(row["x"]) for row in csv.DictReader(source)]
+    with (outputs / f"{path.stem}_pred.csv").open("w", newline="") as sink:
+        writer = csv.writer(sink)
+        writer.writerow(["x", "y"])
+        for x in xs:
+            writer.writerow([x, scale * (weights["slope"] * x + weights["offset"])])
+    print(f"{path.name}: {len(xs)} rows")
+```
+
+**2. Describe it** in a small file next to the folder, `entry.yaml`:
+
+```yaml
+file: run_model.py                    # the script, inside the folder
+input: {prefix: "inputs/"}            # where the input files go
+output: {globs: ["outputs/*_pred.csv"]}   # what the script must write
+resources: {gpu_count: 0, timeout_seconds: 600}
+parameters:                           # optional: what --params may hold
+  type: object
+  properties: {scale: {type: number}}
+  additionalProperties: false
+```
+
+**3. Register it once:**
+
+```bash
+umrs model register linear-demo --type science --script-file entry.yaml --from ./linear-demo
+```
+
+**4. Run it** on a file or a folder:
+
+```bash
+umrs model run linear-demo --data ./mydata --download ./results --params '{"scale": 10}'
+```
+
+The results are in `./results/model/`. The same from Python:
+
+```python
+import umrs.client
+
+result = umrs.client.connect().run_model(
+    "linear-demo", data="./mydata", download="./results", params={"scale": 10}
+)
+print(result.files)
+```
+
+Good to know:
+
+- Register sends the folder to your bucket `models`; `--bucket` names another
+  one of yours. Who may read that bucket can read the model.
+- Hidden files (such as `.env` or `.git`) and `__pycache__` are not sent, and
+  the command lists them. A file that looks like a key or a token stops the
+  command. So does a link that leads out of the folder or to a hidden file.
+- After a change, run `umrs model delete linear-demo` and register it again.
+  The changed model gets a new folder. The old files stay in the bucket.
+- `--data` is needed. The input goes into your bucket `model-<model name>`,
+  or into the one you name with `--bucket`. A run reads only the files you
+  give it, not those of an earlier run.
+- The script has no network and cannot install anything. The standard image
+  has numpy, pandas, pillow, opencv, pyyaml and jsonschema. For other
+  libraries ask your administrator for an image and name it as `image:` in
+  `entry.yaml`.
+- Model and input together may have at most 32 GiB, and one file 8 GiB.
+- A pattern in `output` that matches no file makes the run fail.
+- If your site runs steps under your own HPC account, `umrs` alone cannot
+  start the run yet.
+
 ## Quick Reference
 
 | Command | Description |
@@ -329,6 +429,7 @@ See [Demo 07](../demos/07_user_model/README.md) for a complete example
 | `umrs workflow list` | List the workflows you can run |
 | `umrs workflow run <name> [--params <json>]` | Start a workflow |
 | `umrs workflow run <name> --data <path> --download <dir>` | Send the input, run, wait and get the result files ([more](python_client.md)) |
+| `umrs model run <name> --data <path> --download <dir>` | Run your registered model script ([more](#12-run-your-own-model-script)) |
 | `umrs workflow executions` | List your runs, newest first |
 | `umrs workflow status <execution id>` | Show one run and its steps |
 | `umrs workflow results <execution id>` | Show the results and the result files of a run |

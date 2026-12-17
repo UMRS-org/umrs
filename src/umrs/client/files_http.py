@@ -74,31 +74,42 @@ def _list_page(transport: GatewayTransport, params: dict[str, str]) -> dict[str,
 # -- upload ------------------------------------------------------------------
 
 
+def _keep_all(_path: Path) -> bool:
+    return False
+
+
 def local_files(
-    source: str | os.PathLike[str], prefix: str = ""
+    source: str | os.PathLike[str],
+    prefix: str = "",
+    skip: Callable[[Path], bool] = _keep_all,
 ) -> list[tuple[Path, str]]:
     """``(local file, key)`` for one file, or for every file in a folder.
 
     The folder's own name is not part of the keys. A link that leaves the
     folder is refused: it could send a file nobody meant to send. So is an
-    empty path: Python reads it as the current folder.
+    empty path: Python reads it as the current folder. *skip* names the files
+    and folders inside the folder that are left out, with all they hold.
     """
     if not os.fspath(source).strip():
         raise UMRSError("The path of the input is empty", code="input_missing")
     try:
-        return _local_files(Path(source).expanduser(), prefix)
+        return _local_files(Path(source).expanduser(), prefix, skip)
     except OSError as exc:
         raise UMRSError(
             f"Could not read {source}: {exc}", code="input_unreadable"
         ) from exc
 
 
-def _local_files(path: Path, prefix: str) -> list[tuple[Path, str]]:
+def _local_files(
+    path: Path, prefix: str, skip: Callable[[Path], bool]
+) -> list[tuple[Path, str]]:
     if path.is_file():
         return [(path, prefix + path.name)]
     if not path.is_dir():
         raise UMRSError(f"{path} does not exist", code="input_missing")
-    files = [(item, prefix + item.relative_to(path).as_posix()) for item in _walk(path)]
+    files = [
+        (item, prefix + item.relative_to(path).as_posix()) for item in _walk(path, skip)
+    ]
     if not files:
         raise UMRSError(f"The folder {path} holds no files", code="input_missing")
     return files
@@ -109,14 +120,18 @@ def _raise(error: OSError) -> None:
     raise error
 
 
-def _walk(folder: Path) -> Iterator[Path]:
+def _kept(here: Path, names: list[str], skip: Callable[[Path], bool]) -> list[str]:
+    return [name for name in sorted(names) if not skip(here / name)]
+
+
+def _walk(folder: Path, skip: Callable[[Path], bool]) -> Iterator[Path]:
     root = folder.resolve()
     for current, folders, names in os.walk(folder, onerror=_raise):
-        folders.sort()
-        for name in sorted(
-            [*names, *(n for n in folders if (Path(current) / n).is_symlink())]
-        ):
-            item = Path(current) / name
+        here = Path(current)
+        folders[:] = _kept(here, folders, skip)
+        links = [name for name in folders if (here / name).is_symlink()]
+        for name in sorted([*_kept(here, names, skip), *links]):
+            item = here / name
             if item.is_symlink():
                 _refuse_outside_link(item, root)
             if item.is_file():
@@ -211,7 +226,7 @@ def upload_file(transport: GatewayTransport, bucket: str, path: Path, key: str) 
     return str(stored["key"])
 
 
-def _file_sha256(path: Path) -> str:
+def file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         while block := handle.read(_CHUNK):
@@ -231,7 +246,7 @@ def is_stored(path: Path, stored: dict[str, Any] | None) -> bool:
     try:
         if (stored or {}).get("size") != path.stat().st_size:
             return False
-        return bool(record["sha256"] == _file_sha256(path))
+        return bool(record["sha256"] == file_sha256(path))
     except OSError:  # the upload that follows names the problem
         return False
 

@@ -133,13 +133,15 @@ def test_the_helper_lane_runs_the_script(tmp_path, monkeypatch):
     assert result.extra["script_sha256"] == _config()["script_sha256"]
 
 
-def run_on_podman(tmp_path, monkeypatch, workflow: dict, store: FakeS3) -> ExecutionRecord:
+def run_on_podman(
+    tmp_path, monkeypatch, workflow: dict, store: FakeS3, params: dict = PARAMS
+) -> ExecutionRecord:
     """The whole runner on a site with the local podman lane."""
     monkeypatch.setattr("umrs.server.step_trust._load_site_env", lambda: None)
     monkeypatch.setattr("umrs.server.step_trust.hpc_lane_available", lambda: False)
     monkeypatch.setattr("umrs.server.step_trust.gated_lane_available", lambda: False)
     monkeypatch.setenv("UMRS_STEP_UPLOADED_CODE_LANE", "podman")
-    monkeypatch.setattr(wr, "_resolve_s3_client", lambda *_a, **_k: (store, IN))
+    monkeypatch.setattr(wr, "_resolve_s3_client", lambda *_a, **_k: (store, params["bucket"]))
     for name in ("fakepodman", "steps"):
         (tmp_path / name).mkdir()
     binary = tmp_path / "fakepodman" / "podman"
@@ -149,7 +151,7 @@ def run_on_podman(tmp_path, monkeypatch, workflow: dict, store: FakeS3) -> Execu
     lanes = {"podman-staged": podman_lane._executor(podman_lane.Podman(binary), tmp_path / "steps")}
     monkeypatch.setattr(wr, "build_step_executor", lambda *, name=None: lanes[name])
     record = ExecutionRecord(
-        execution_id=RUN, workflow_name="model.linear-demo", user_id="alice", params=PARAMS
+        execution_id=RUN, workflow_name="model.linear-demo", user_id="alice", params=params
     )
     (tmp_path / "bundle").mkdir()
     wr.run_workflow_record(record, source_path=str(tmp_path / "bundle"), workflow_json=workflow)

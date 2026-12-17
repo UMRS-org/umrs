@@ -8,7 +8,8 @@ Experimental: names, arguments and return values may still change.
     result = session.run("count-words", data="./texts", download="./out")
     print(result.run_id, result.files)
 
-``umrs workflow run NAME --data PATH --download DIR`` calls :meth:`Session.run`.
+``umrs workflow run NAME --data PATH --download DIR`` calls :meth:`Session.run`,
+and ``umrs model run`` calls :meth:`Session.run_model`.
 Every failure is a :class:`~umrs.client.errors.UMRSError`.
 """
 
@@ -26,7 +27,13 @@ from urllib.parse import quote
 
 from umrs_protocol.workflows import WORKFLOW_TERMINAL_STATUSES
 
-from umrs.client import files_http, run_inputs, workflow_http
+from umrs.client import (
+    files_http,
+    model_folder,
+    model_http,
+    run_inputs,
+    workflow_http,
+)
 from umrs.client.errors import PASSING_FAILURES, UMRSError, checked, send
 from umrs.client.run_inputs import DataArgument, PathLike
 from umrs.client.settings import api_prefix_from_environment, resolve_gateway
@@ -53,6 +60,8 @@ class RunResult:
     bucket: str | None = None
     results: dict[str, Any] = field(default_factory=dict)
     files: list[Path] = field(default_factory=list)
+    #: What was started. A script model has ``<workflow>@<version>`` here.
+    workflow: str = ""
 
 
 def connect(
@@ -130,7 +139,11 @@ class Session:
     def _upload(
         self, bucket: str, paths: tuple[PathLike, ...], folder: str, tell: Progress
     ) -> list[str]:
-        files = _one_key_each(paths, folder)
+        return self._send(bucket, _one_key_each(paths, folder), folder, tell)
+
+    def _send(
+        self, bucket: str, files: dict[str, Path], folder: str, tell: Progress
+    ) -> list[str]:
         listed = files_http.list_objects(
             self._transport, bucket, folder, provenance=True
         )
@@ -314,10 +327,11 @@ class Session:
         run_id = self.start(name, values)
         tell(f"run {run_id}: started")
         try:
-            return self._finish(run_id, values.get("bucket"), folder, timeout, tell)
+            result = self._finish(run_id, values.get("bucket"), folder, timeout, tell)
         except UMRSError as exc:
             exc.run_id = run_id
             raise
+        return replace(result, workflow=name)
 
     def _finish(
         self,
@@ -339,6 +353,99 @@ class Session:
             else self._download(f"{bucket}-output", run_id, folder, tell)
         )
         return RunResult(run_id, state, bucket, dict(values["results"] or {}), files)
+
+    # -- models that are one script -------------------------------------------
+
+    def register_model(
+        self,
+        name: str,
+        folder: PathLike,
+        script: dict[str, Any],
+        *,
+        bucket: str | None = None,
+        scope: str = "user",
+        project_id: str | None = None,
+        description: str | None = None,
+        huggingface_id: str | None = None,
+        on_progress: Progress | None = None,
+    ) -> dict[str, Any]:
+        """Send the local *folder* of a model and register it; returns the entry.
+
+        *script* is the script block: which file runs, where its input is and
+        what it writes. The files go to ``models/<name>/<digest>/`` of
+        *bucket*, else of your bucket ``models``. The digest comes from the
+        file names and contents, so a changed model gets a new folder.
+
+        Hidden files are left out, with a warning that names them. A file that
+        looks like a secret stops the call before anything is sent.
+        """
+        tell = on_progress or _silent
+        model_http.check_name(name)
+        local = model_folder.read_folder(folder, str(script.get("file")))
+        if local.left_out:  # a warning, so that it is seen without on_progress
+            warnings.warn(
+                f"Hidden files and caches are not sent: {', '.join(local.left_out)}",
+                stacklevel=2,
+            )
+        digest = model_folder.folder_digest(local.files)
+        place = bucket or self.create_bucket("models", project_id)
+        prefix = f"models/{name}/{digest}/"
+        files = {prefix + key: path for key, path in local.files.items()}
+        self._send(place, files, prefix, tell)
+        if model_folder.folder_digest(local.files) != digest:
+            raise UMRSError(
+                f"A file in {folder} changed while it was sent. Start again",
+                code="input_changed",
+            )
+        entry = {
+            "name": name,
+            "scope": scope,
+            "model_type": "science",
+            "model_ref": {"type": "s3_ref", "bucket": place, "key": prefix},
+            "script": script,
+            "project_id": project_id,
+            "description": description,
+            "huggingface_id": huggingface_id,
+        }
+        return model_http.register(self._transport, entry)
+
+    def run_model(
+        self,
+        name: str,
+        data: DataArgument | None = None,
+        download: PathLike | None = None,
+        params: dict[str, Any] | None = None,
+        *,
+        bucket: str | None = None,
+        timeout: float | None = None,
+        on_progress: Progress | None = None,
+    ) -> RunResult:
+        """Run the registered script model *name* (or its id) once.
+
+        The server makes the workflow of the model, and :meth:`run` starts
+        exactly that version. *params* are the parameters of the script.
+        *bucket* is your bucket for input and output, as ``params["bucket"]``
+        of :meth:`run`. All other arguments are those of :meth:`run`.
+        """
+        if data is None:
+            raise UMRSError(
+                "A model reads files. Say which: data=... in Python, --data PATH "
+                "in the command",
+                code="input_missing",
+            )
+        workflow = model_http.workflow_of(self._transport, name)
+        (on_progress or _silent)(f"workflow: {workflow}")
+        values: dict[str, Any] = {"parameters": dict(params or {})}
+        if bucket:
+            values["bucket"] = bucket
+        return self.run(
+            workflow,
+            data,
+            download,
+            values,
+            timeout=timeout,
+            on_progress=on_progress,
+        )
 
     # -- the input of a run --------------------------------------------------
 

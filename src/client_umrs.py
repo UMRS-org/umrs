@@ -33,7 +33,9 @@ from umrs.client.control_commands import (
     configure_model_download_parser,
     configure_model_list_parser,
     configure_model_register_parser,
+    configure_model_run_parser,
     configure_ping_parser,
+    configure_run_files_parser,
     configure_status_parser,
     configure_workflow_executions_parser,
     configure_workflow_list_parser,
@@ -3893,6 +3895,15 @@ def _is_run_with_files(args) -> bool:
     )
 
 
+def _is_model_with_files(args) -> bool:
+    """``model run`` and ``model register --from``: they have no ZeroMQ version."""
+    if args.action != "model":
+        return False
+    return args.model_action == "run" or (
+        getattr(args, "from_folder", None) is not None
+    )
+
+
 def _is_bucket_status(args) -> bool:
     """It has no ZeroMQ form: without an HTTPS gateway it only prints an error."""
     if args.action != "bucket":
@@ -3900,11 +3911,15 @@ def _is_bucket_status(args) -> bool:
     return getattr(args, "bucket_action", None) == "status"
 
 
+def _is_https_only(args) -> bool:
+    return (
+        _is_run_with_files(args) or _is_bucket_status(args) or _is_model_with_files(args)
+    )
+
+
 def _action_can_skip_zmq(args, gateway_url: str | None) -> bool:
     """Whether this action already has a local or HTTP implementation."""
-    if _is_local_workflow_validation(args) or _is_run_with_files(args):
-        return True
-    if _is_bucket_status(args):
+    if _is_local_workflow_validation(args) or _is_https_only(args):
         return True
     if not gateway_url:
         return False
@@ -4738,18 +4753,18 @@ def _print_run_with_files(parsed: dict) -> None:
         print(f"{_bold('Files')}: {len(parsed['files'])} downloaded")
 
 
-def _run_with_files_refusal(ctx) -> dict | None:
+def _run_with_files_refusal(ctx, what: str = "--data and --download") -> dict | None:
     """Why this command line cannot run over HTTPS; None when it can."""
     if _names_zmq_server(ctx.args):
         message = (
-            "--data and --download use the gateway of the profile, not a ZeroMQ "
-            "server. Leave out --server-ip, --control-port, UMRS_SERVER_HOST and "
+            f"{what} use the gateway of the profile, not a ZeroMQ server. "
+            "Leave out --server-ip, --control-port, UMRS_SERVER_HOST and "
             "UMRS_CONTROL_PORT, or choose another --profile."
         )
         return {"status": "error", "message": message, "code": "server_not_used"}
     if not _get_gateway_url_from_ctx(ctx):
         message = (
-            "--data and --download need a profile with an HTTPS gateway address. "
+            f"{what} need a profile with an HTTPS gateway address. "
             "Run `umrs login <token> --gateway-url <address>`"
         )
         return {"status": "error", "message": message, "code": "not_configured"}
@@ -4768,6 +4783,38 @@ def _action_run_with_files(ctx) -> int:
         return run_command.run(ctx.args, transport.config, _workflow_run_params(ctx))
 
     return _run_https_command(ctx, request, _print_run_with_files)
+
+
+def _print_model_from_folder(parsed: dict) -> None:
+    folder = parsed["model_ref"]
+    print(f"{_green('✓')} {parsed['message']}")
+    print(_kv("files", f"s3://{folder['bucket']}/{folder['key']}"))
+
+
+def _action_model_with_files(ctx) -> int:
+    """``umrs model run``, and ``umrs model register --from FOLDER``."""
+    from umrs.client import run_command
+
+    args = ctx.args
+    runs = args.model_action == "run"
+    show = _print_run_with_files if runs else _print_model_from_folder
+    refusal = _run_with_files_refusal(ctx, "umrs model run and register --from")
+    if refusal is not None:
+        return _show_https_reply(ctx, refusal, show)
+
+    def request(transport):
+        bucket = _resolve_workflow_bucket(ctx, args.bucket)
+        if not runs:
+            return run_command.register_model(args, transport.config, bucket)
+        params = parse_json_object_arg(args.params, field_name="params")
+        return run_command.run_model(args, transport.config, params, bucket)
+
+    return _run_https_command(ctx, request, show)
+
+
+def _action_model_entry(ctx) -> int:
+    handler = _action_model_with_files if _is_model_with_files(ctx.args) else _action_model
+    return handler(ctx)
 
 
 def _action_job_https(ctx) -> int:
@@ -7337,7 +7384,7 @@ def _action_project(ctx):
 # Action dispatch table — maps CLI action name to handler function
 _ACTION_HANDLERS = {
     "ping": _action_ping,
-    "model": _action_model,
+    "model": _action_model_entry,
     "job": _action_https_entry,
     "endpoint": _action_https_entry,
     "monitor": _action_monitor,
@@ -8141,13 +8188,19 @@ def main():
 
     # --- Model registry commands ---
     model_p = subparsers.add_parser(
-        "model", help="Model registry commands (register, list, download, upload)"
+        "model", help="Model registry commands (register, run, list, download, upload)"
     )
     model_sub = model_p.add_subparsers(dest="model_action", required=True)
 
     # model register
     mr_p = model_sub.add_parser("register", help="Register a local model with UMRS")
-    configure_model_register_parser(mr_p)
+    configure_model_register_parser(mr_p, from_folder=True)
+
+    # model run (HTTPS only)
+    mrun_p = model_sub.add_parser(
+        "run", help="Run a registered script model on your files"
+    )
+    configure_model_run_parser(mrun_p)
 
     # model list
     ml_p = model_sub.add_parser("list", help="List registered models")
@@ -8318,21 +8371,7 @@ def main():
         "run", help="Trigger execution of a registered workflow on the server"
     )
     configure_workflow_run_parser(wr_p)
-    wr_p.add_argument(
-        "--data",
-        action="append",
-        default=[],
-        metavar="[DEST=]PATH",
-        help="Local file or folder to send as input (repeatable). It goes where the "
-        "workflow declares its input; with more than one, name it: images/=./scans. "
-        "Needs an HTTPS gateway address. The command then waits for the run",
-    )
-    wr_p.add_argument(
-        "--download",
-        default=None,
-        metavar="DIR",
-        help="Wait for the run, then copy its output files into DIR",
-    )
+    configure_run_files_parser(wr_p)
 
     # workflow status
     wst_p = wf_sub.add_parser("status", help="Show execution status for a workflow run")

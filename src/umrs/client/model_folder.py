@@ -1,0 +1,106 @@
+"""The local folder of a script model: what is sent, and its digest.
+
+The folder is stored on the server and can be shared with other people, so
+nothing is sent or left out without a word:
+
+- Hidden files and folders, ``__pycache__`` and what is no real file are left
+  out, and named.
+- A file that looks like a secret, or a link to a hidden file, stops the call.
+  So does a link that leaves the folder (``files_http``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path, PurePath
+
+from umrs.client import files_http
+from umrs.client.errors import UMRSError
+from umrs.client.run_inputs import PathLike
+from umrs.shared.secret_scan import MAX_SCAN_BYTES, secret_file_kind, secret_in_text
+
+
+@dataclass(frozen=True)
+class ModelFolder:
+    """What :func:`read_folder` found. Paths are relative to the folder."""
+
+    files: dict[str, Path]
+    left_out: tuple[str, ...]
+
+
+def read_folder(folder: PathLike, script: str) -> ModelFolder:
+    """The files of *folder*, which must hold the file *script*."""
+    root = Path(folder).expanduser()
+    if not root.is_dir():
+        raise UMRSError(f"{root} is not a folder", code="input_missing")
+    left_out: list[str] = []
+
+    def skip(path: Path) -> bool:
+        if not _is_left_out(path):
+            return False
+        left_out.append(path.relative_to(root).as_posix())
+        return True
+
+    files = {key: path for path, key in files_http.local_files(folder, skip=skip)}
+    if script not in files:
+        raise UMRSError(
+            f"The script block names the file {script!r}, and {root} does not hold it",
+            code="input_missing",
+        )
+    for path in files.values():
+        _refuse_secret(path, root)
+    return ModelFolder(files, tuple(left_out))
+
+
+def folder_digest(files: Mapping[str, Path]) -> str:
+    """12 hex digits made from the names and the contents of *files*."""
+    try:
+        rows = [
+            [key, files_http.file_sha256(path)] for key, path in sorted(files.items())
+        ]
+    except OSError as exc:
+        raise UMRSError(
+            f"Could not read the model folder: {exc}", code="input_unreadable"
+        ) from exc
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()[:12]
+
+
+def _is_hidden(path: PurePath) -> bool:
+    return any(part.startswith(".") for part in path.parts)
+
+
+def _is_left_out(path: Path) -> bool:
+    if path.name.startswith(".") or path.name == "__pycache__":
+        return True
+    return not (path.is_symlink() or path.is_file() or path.is_dir())
+
+
+def _refuse_secret(path: Path, root: Path) -> None:
+    try:
+        found = _secret(path, path.resolve().relative_to(root.resolve()))
+    except OSError as exc:
+        raise UMRSError(
+            f"Could not read {path}: {exc}", code="input_unreadable"
+        ) from exc
+    if found:
+        raise UMRSError(
+            f"{path} {found}. Nothing was sent. Take it out of the folder",
+            code="secret_in_folder",
+        )
+
+
+def _secret(path: Path, real: PurePath) -> str | None:
+    """Why *path* must not be sent. *real* is the file behind a link."""
+    if _is_hidden(real):
+        return f"is a link to the hidden file {real}"
+    kind = secret_file_kind(path.name) or secret_file_kind(real.name)
+    if kind:
+        return f"is a secret by its name ({kind})"
+    with path.open("rb") as handle:
+        hit = secret_in_text(handle.read(MAX_SCAN_BYTES))
+    return (
+        f"holds what looks like a secret in line {hit[0]} ({hit[1]})" if hit else None
+    )

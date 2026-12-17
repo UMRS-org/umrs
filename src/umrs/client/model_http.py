@@ -1,0 +1,88 @@
+"""Script models over HTTPS: register one, find one, ask for its workflow."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+from urllib.parse import quote
+
+from umrs.client.errors import PASSING_FAILURES, UMRSError, checked, send
+from umrs.client.transport import GatewayTransport
+
+_MODELS = "/umrs/models"
+_PAGE = 1000
+#: The rule of the server for a model that can run: its name becomes a part of
+#: a workflow name (``umrs.model_registry.script_workflow``).
+MODEL_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,122}")
+
+
+def check_name(name: str) -> str:
+    """Refuse a name that could not run, before any file is sent."""
+    if not MODEL_NAME_RE.fullmatch(name) or not name.strip("."):
+        raise UMRSError(
+            f"The model name {name[:80]!r} cannot be used: it needs 1 to 122 "
+            "letters, digits, '.', '_' or '-'",
+            code="model_name_invalid",
+        )
+    return name
+
+
+def register(transport: GatewayTransport, entry: dict[str, Any]) -> dict[str, Any]:
+    """Add *entry* to the model catalog; returns the stored entry."""
+    name = entry["name"]
+    body = {key: value for key, value in entry.items() if value is not None}
+    result = send(lambda: transport.request("POST", _MODELS, json_body=body))
+    try:
+        return checked(result, "model_id", f"Could not register {name!r}")
+    except UMRSError as exc:
+        if exc.code == "models.conflict":
+            exc.message += f". To replace it, first run `umrs model delete {name}`"
+            exc.args = (exc.message,)
+        raise
+
+
+def _science_models(transport: GatewayTransport) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    while True:
+        params = {"model_type": "science", "limit": _PAGE, "offset": len(rows)}
+        result = send(
+            lambda params=params: transport.request("GET", _MODELS, params=params),
+            passing=PASSING_FAILURES,
+        )
+        page = checked(result, "models", "Could not list the models")
+        rows.extend(page["models"])
+        if not page["models"] or len(rows) >= int(page.get("total") or 0):
+            return rows
+
+
+def find(transport: GatewayTransport, name: str) -> str:
+    """The id of the script model *name*, which may also be the id itself."""
+    found = [
+        row
+        for row in _science_models(transport)
+        if name in (row.get("model_id"), row.get("name"))
+    ]
+    if not found:
+        raise UMRSError(
+            f"You have no script model {name!r}. `umrs model list` shows the models",
+            code="model_not_found",
+        )
+    if len(found) > 1:
+        listed = ", ".join(f"{row['model_id']} ({row.get('scope')})" for row in found)
+        raise UMRSError(
+            f"More than one script model has the name {name!r}. Use an id: {listed}",
+            code="model_ambiguous",
+        )
+    return str(found[0]["model_id"])
+
+
+def workflow_of(transport: GatewayTransport, name: str) -> str:
+    """The workflow of the model *name* as ``<workflow>@<version>``.
+
+    The server makes it, or finds it again. Start exactly this version: the
+    highest one can belong to another state of the model.
+    """
+    path = f"{_MODELS}/{quote(find(transport, name), safe='')}/workflow"
+    result = send(lambda: transport.request("POST", path), passing=PASSING_FAILURES)
+    reply = checked(result, "version", f"Could not prepare the model {name!r}")
+    return f"{reply['workflow_name']}@{reply['version']}"

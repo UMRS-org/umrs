@@ -69,9 +69,17 @@ umrs model register linear-demo /home/user/models/linear-demo \
     --type science --script-file entry.yaml
 ```
 
-The folder with the script and the model files can also be in one of your
-buckets. Name it in `model_ref` instead of `storage_ref`. The command has no
-option for this yet, so send the request over HTTPS (`POST /umrs/models`):
+To run the script, the folder must be in one of your buckets. With `--from`
+the command sends a local folder there and registers it. Then run it with one
+command ([user guide, section 12](../../doc/user_guide.md#12-run-your-own-model-script)):
+
+```bash
+umrs model register linear-demo --type science --script-file entry.yaml --from ./linear-demo
+umrs model run linear-demo --data ./mydata --download ./results
+```
+
+The rest of this part shows the same with HTTPS requests. Name the bucket
+folder in `model_ref` instead of `storage_ref` (`POST /umrs/models`):
 
 ```json
 {"name": "linear-demo", "scope": "user", "model_type": "science",

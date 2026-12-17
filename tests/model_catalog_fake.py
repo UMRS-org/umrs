@@ -13,6 +13,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+import psycopg2
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from umrs.api.models import get_model_store, router
@@ -56,6 +57,9 @@ class _Cursor:
         names = re.search(r"\(([^)]*)\) VALUES", text).group(1)
         columns = [name.strip() for name in names.split(",")]
         row = {c: _decoded(c, v) for c, v in zip(columns, params, strict=True)}
+        place = ("scope", "owner_id", "project_id", "name")
+        if any(all(old[c] == row[c] for c in place) for old in self._rows.values()):
+            raise psycopg2.errors.UniqueViolation
         row |= {"created_at": _NOW, "updated_at": _NOW}
         self._rows[row["model_id"]] = row
         self._result = [(_NOW, _NOW)]

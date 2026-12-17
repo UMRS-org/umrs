@@ -44,6 +44,10 @@ succeeded. If you stop the command with Ctrl-C, the run goes on:
 Without `--data` and `--download`, `umrs workflow run` only starts the run, as
 before.
 
+To run a model that is one Python script, use `umrs model run` or
+`session.run_model(...)`: see the
+[user guide, section 12](user_guide.md#12-run-your-own-model-script).
+
 ## From Python
 
 ```python
