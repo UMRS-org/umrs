@@ -19,6 +19,8 @@ from umrs.api import workflow_run_manifest as wrm
 from umrs.api import workflows as wf_api
 from umrs.data_catalog import provenance
 from umrs.jobs.models import AttemptStatus, Job, JobAttempt, JobStatus, JobType
+from umrs.server import workflow_runner as runner
+from umrs.server.step_router import StepRouter
 from umrs.server.workflow_execution_registry import (
     get_execution_registry,
     reset_execution_registry_for_tests,
@@ -205,7 +207,7 @@ def _finished(registry: Any) -> Any:
         final=final,
         _routing={
             "prepare": {"image": "step:1", "model": None},
-            "segment": {"image": "step:1", "model": "sam3", "api_key": "<redacted>"},
+            "segment": {"image": "step:1", "model": "routed", "given_model": "sam3"},
         },
     )
     record.update(status="succeeded", finished_at=NOW.timestamp() + 60)
@@ -324,7 +326,8 @@ def test_a_run_known_only_as_a_job(registry, monkeypatch) -> None:
     monkeypatch.setattr(wf_api, "get_optional_job_store", lambda: store)
     got = _manifest(_Pool(_row("segment", "half.png")))
     assert (got.status, got.error) == ("failed", "workflow run failed: boom")
-    assert got.steps == [] and "steps" in [w.section for w in got.warnings]
+    assert got.steps == []
+    assert [w.section for w in got.warnings] == ["outputs", "steps", "inputs"]
     assert [(o.step, o.partial) for o in got.outputs] == [("segment", None)]
 
 
@@ -415,7 +418,7 @@ def _leaky(registry: Any) -> None:
     record.set_step("fetch", status="failed", error=f"GET {SIGNED} failed", extra={})
     record.results.update(
         steps={"fetch": _outputs(SIGNED, f"s3://{OUT}/a.bin?X-Amz-Signature=feed", "ok.bin")},
-        _routing={"fetch": {"model": SIGNED, "api_base": "https://u:pw@llm.example"}},
+        _routing={"fetch": {"given_model": SIGNED, "api_base": "https://u:pw@llm.example"}},
     )
     record.update(error=f"fetch: GET {SIGNED} failed with Authorization: Bearer {TOKEN}")
 
@@ -475,3 +478,181 @@ def test_a_section_over_its_cap_is_named(registry, monkeypatch) -> None:
         record.set_step(name, status="running")
     got = _manifest(_Pool())
     assert [s.name for s in got.steps] == ["a"] and got.truncated == ["steps"]
+
+
+# ── review of pull request 230 ──────────────────────────────────────────────
+
+
+class _Uploads:
+    """Accepts what an in-process step uploads through ``ctx.s3``."""
+
+    def __init__(self) -> None:
+        self.written: list[str] = []
+
+    def put_object(self, *, Bucket: str, Key: str, **_kw: Any) -> dict[str, Any]:
+        self.written.append(f"{Bucket}/{Key}")
+        return {}
+
+
+def _llm(name: str, *after: str, **spec: Any) -> dict[str, Any]:
+    config = {"prompt_template": "hi", **spec.pop("config", {})}
+    entry = "umrs.pipeline_sdk.templates.llm_step:LLMStep"
+    return {"name": name, "entrypoint": entry, "depends_on": list(after), "config": config, **spec}
+
+
+def _execute(record: Any, *steps: dict[str, Any], **kwargs: Any) -> None:
+    runner.run_workflow_record(
+        record, source_path=None, workflow_json={"name": "wf", "steps": list(steps)}, **kwargs
+    )
+
+
+@pytest.fixture
+def real_runner(monkeypatch):
+    """The real runner with mocked model answers and a store double."""
+    store = _Uploads()
+    monkeypatch.setenv("UMRS_LLM_MOCK", "1")
+    monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    monkeypatch.delenv("UMRS_STEP_EXECUTOR", raising=False)
+    monkeypatch.setattr(
+        runner, "_resolve_s3_client", lambda record, *_a, **_k: (store, record.params["bucket"])
+    )
+    return store
+
+
+def _router() -> StepRouter:
+    endpoint = {"litellm_url": "http://gw", "served_model_name": "other", "job_id": "ep-1"}
+    return StepRouter(
+        find_models=lambda *_a, **_k: [{"name": "other", "scope": "system"}],
+        find_endpoint=lambda *_a, **_k: endpoint,
+    )
+
+
+def test_a_cancelled_run_lists_what_its_finished_steps_declared(
+    registry, real_runner, monkeypatch
+) -> None:
+    record = _run(registry, "submitted")
+    success, seen = runner._record_step_success, []
+
+    def _cancel_after(**kwargs: Any) -> None:
+        success(**kwargs)
+        seen.append(_manifest(_Pool()))  # still running
+        record.cancel_requested = True
+
+    monkeypatch.setattr(runner, "_record_step_success", _cancel_after)
+    _execute(record, _llm("a"), _llm("b", "a"))
+    [running], cancelled = seen, _manifest(_Pool())
+    assert (running.status, cancelled.status) == ("running", "cancelled")
+    for got in (running, cancelled):
+        assert [f"{o.bucket}/{o.key}" for o in got.outputs] == real_runner.written
+        assert [(o.step, o.partial) for o in got.outputs] == [("a", False)]
+    listed = _get(_Pool(), path="outputs").json()["outputs"]
+    assert [f"{o['bucket']}/{o['key']}" for o in listed] == real_runner.written
+
+
+@pytest.mark.parametrize(
+    ("params", "config", "used"),
+    [({}, {"model": "pinned"}, "pinned"), ({"model": "asked"}, {}, "asked"), ({}, {}, "other")],
+)
+def test_the_model_is_what_the_step_was_given(registry, real_runner, params, config, used) -> None:
+    record = _run(registry, "submitted", **params)
+    _execute(record, _llm("a", requires=["chat"], config=config), router=_router())
+    assert record.steps["a"].extra["extra"]["model"] == used
+    assert record.results["_routing"]["a"]["model"] == "other"
+    got = _manifest(_Pool())
+    assert [s.model for s in got.steps] == [used] and [m.id for m in got.models] == [used]
+    assert "models" not in [w.section for w in got.warnings]
+
+
+def test_a_staged_step_never_gets_the_routers_model() -> None:
+    class _Staged:
+        def bind_run(self) -> None: ...
+
+    config = {"model": "other"}
+    assert runner._given_model(config, ["model"], _Staged()) is None
+    assert runner._given_model(config, [], _Staged()) == "other"
+    assert runner._given_model(config, ["model"], object()) == "other"
+
+
+@pytest.mark.parametrize(
+    ("route", "result"), [({"model": "other"}, {}), ({"given_model": None}, {"model": "default"})]
+)
+def test_an_unrecorded_model_is_null_with_a_warning(registry, route, result) -> None:
+    record = _run(registry, "running")
+    record.set_step("a", status="succeeded", extra={"extra": result})
+    record.results["_routing"] = {"a": route}
+    got = _manifest(_Pool())
+    assert got.steps[0].model is None and got.models == []
+    [warning] = [w for w in got.warnings if w.section == "models"]
+    assert warning.reason.endswith(": a")
+
+
+def test_two_held_outputs_with_one_key(registry, monkeypatch) -> None:
+    """The job names its copies without their bucket, so both have one name
+    and one object, which holds the last one written."""
+    record = _run(registry, "succeeded", bucket="")
+    record.results["blobs"] = {"wf-runner-output/x.json": b"1", "scratch/x.json": b"22"}
+    stored = [
+        {
+            "name": "x.json",
+            "source_ref": "s3://results/j/x.json",
+            "content_hash": h,
+            "size_bytes": n,
+        }
+        for h, n in (("c" * 64, 1), ("d" * 64, 2))
+    ]
+    attempt = _attempt(1, AttemptStatus.SUCCEEDED, metrics={"artifacts": stored})
+    store = _Store(_job(JobStatus.COMPLETED), attempt)
+    monkeypatch.setattr(wf_api, "get_optional_job_store", lambda: store)
+    assert [(o.bucket, o.storage, o.size_bytes) for o in _manifest().outputs] == [
+        ("results", "object_store", 2),
+        ("wf-runner-output", "run_record", 1),
+    ]
+
+
+def test_a_whole_bucket_is_an_input(registry, monkeypatch, tmp_path: Path) -> None:
+    stage = {"prefixes": ["s3://alice.p.ref/", "s3://alice.p.ok/a/"]}
+    definition = {"steps": [{"name": "s", "stage_inputs": stage}]}
+    (tmp_path / "workflow.json").write_text(json.dumps(definition), encoding="utf-8")
+    _run(registry, "running")
+    store = _Store(_job(JobStatus.RUNNING, source_path=str(tmp_path)))
+    monkeypatch.setattr(wf_api, "get_optional_job_store", lambda: store)
+    assert [(i.bucket, i.prefix, i.step) for i in _manifest(_Pool()).inputs] == [
+        (BUCKET, None, None),
+        ("alice.p.ref", None, "s"),
+        ("alice.p.ok", "a/", "s"),
+    ]
+
+
+def test_a_finished_job_without_its_record_says_outputs_may_be_missing(
+    registry, monkeypatch
+) -> None:
+    store = _Store(_job(JobStatus.COMPLETED))
+    monkeypatch.setattr(wf_api, "get_optional_job_store", lambda: store)
+    got = _manifest(_Pool())
+    assert (got.status, got.outputs) == ("succeeded", [])
+    assert [w.reason for w in got.warnings if w.section == "outputs"] == [wrm._NO_DECLARED]
+
+
+def test_a_run_that_fell_back_to_memory_lists_each_output_once(registry, monkeypatch) -> None:
+    """The run names a bucket but the server had no usable store settings."""
+    monkeypatch.setenv("UMRS_LLM_MOCK", "1")
+    monkeypatch.setattr(runner, "_find_s3cfg", lambda: None)
+    monkeypatch.setattr(runner, "_project_bound_s3", lambda *_a: None)
+    record = _run(registry, "submitted")
+    _execute(record, _llm("a"), _llm("b", "a"))
+    got = _manifest(_Pool())
+    assert [(o.bucket, o.step, o.role, o.storage) for o in got.outputs] == [
+        ("wf-runner-output", "a", "step_output", "run_record"),
+        ("wf-runner-output", "b", "final", "run_record"),
+    ]
+    assert got.outputs_total == 2
+
+
+def test_a_declared_output_that_is_not_held_is_left_out(registry) -> None:
+    record = _run(registry, "succeeded", bucket="")
+    record.results.update(
+        blobs={"wf-runner-output/a": b"1"}, steps={"s": _outputs("a", "never-written")}
+    )
+    got = _manifest()
+    assert [(o.key, o.step) for o in got.outputs] == [("a", "s")]
+    assert any("1 declared output(s) are not known" in w.reason for w in got.warnings)

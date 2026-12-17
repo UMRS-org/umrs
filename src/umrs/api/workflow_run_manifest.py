@@ -15,6 +15,10 @@ table, no cache, no copied file. The sources, all written before this module:
 Nothing is listed or read in the object store. So an object that a step wrote
 and nothing recorded is not in the manifest.
 
+A step's model is the one the runner recorded as given to it. The router's
+choice is never reported in its place: the step's own configuration wins over
+it.
+
 Status and access are those of the status and results routes: the same
 functions decide both. The manifest carries no credential and no presigned
 URL: a reference that looks like a URL is left out with a warning, and free
@@ -110,13 +114,16 @@ def _iso(epoch: Any) -> str | None:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
 
 
-def _object_refs(value: Any, default_bucket: str | None) -> list[tuple[str, str]]:
+def _object_refs(
+    value: Any, default_bucket: str | None, *, prefixes: bool = False
+) -> list[tuple[str, str]]:
     """The ``(bucket, key)`` pairs *value* names: ``s3://`` URIs and, with a
-    default bucket, bare keys. Anything else is skipped."""
+    default bucket, bare keys. Anything else is skipped. A prefix may have an
+    empty key: the whole bucket."""
     found = []
     for item in value if isinstance(value, list) else [value]:
         try:
-            bucket, key = split_s3_ref(item, default_bucket)
+            bucket, key = split_s3_ref(item, default_bucket, allow_empty_key=prefixes)
         except ValueError:
             continue
         if bucket and not _SIGNED_RE.search(key):
@@ -146,8 +153,8 @@ def _step_inputs(
     ]
     for prefix in declared.get("prefixes", []):
         found.extend(
-            rm.InputReference(bucket=b, prefix=k, step=name)
-            for b, k in _object_refs(prefix, bucket)
+            rm.InputReference(bucket=b, prefix=k or None, step=name)
+            for b, k in _object_refs(prefix, bucket, prefixes=True)
         )
     return found
 
@@ -207,34 +214,84 @@ def _steps(run: RunFacts) -> list[rm.StepOutcome]:
                 image=_identity(route.get("image"))
                 if _ran_in_container(step)
                 else None,
-                model=_identity(route.get("model")),
+                model=_identity(route.get("given_model")),
             )
         )
     return found
 
 
+def _model_unrecorded(route: Mapping[str, Any], step: Any) -> bool:
+    """Whether a step seems to have used a model but what it was given is not
+    in the log: a run from before ``given_model``, a staged step (it never
+    gets the router's choice), or a template that fell back to its default.
+    The router's choice and the step's own report are hints, not evidence."""
+    result = (getattr(step, "extra", None) or {}).get("extra")
+    reported = result.get("model") if isinstance(result, dict) else None
+    hints = (route.get("model"), route.get("endpoint_id"), route.get("model_type"))
+    return not route.get("given_model") and any((*hints, reported))
+
+
+def _steps_without_model(run: RunFacts) -> list[str]:
+    routing = run.results.get("_routing") or {}
+    steps = list((getattr(run.record, "steps", None) or {}).values())
+    return [s.name for s in steps if _model_unrecorded(routing.get(s.name) or {}, s)]
+
+
 # ── outputs ─────────────────────────────────────────────────────────────────
 
 
-def _add_declared(found: _Outputs, run: RunFacts) -> None:
-    """The steps' ``output_keys``, as the outputs route reads them."""
-    from .workflows import _output_ref, _run_buckets, declared_outputs
+def _held_refs(run: RunFacts) -> list[tuple[str, str]]:
+    """The outputs UMRS holds in the run's record, in the order written."""
+    blobs = dict(run.results.get("blobs") or {})
+    return [(b, k) for b, _, k in (full_key.partition("/") for full_key in blobs)]
+
+
+def _native_ref(
+    run: RunFacts, ref: tuple[str, str], held: set[tuple[str, str]]
+) -> tuple[str, str] | None:
+    """Where a declared output is. A run whose outputs are held wrote to no
+    bucket, also when its parameters name one (the server had no usable store
+    settings): its keys are under the in-memory bucket. None: not held, so
+    not known to exist."""
+    from .workflows import _run_buckets
+
+    if not held or ref in held:
+        return ref
+    memory = (_run_buckets(None)[1], ref[1])
+    own_bucket = ref[0] == _run_buckets(run.params)[1]
+    return memory if own_bucket and memory in held else None
+
+
+def _final_refs(run: RunFacts) -> set[tuple[str, str]]:
+    """What the last step of a run that succeeded declared."""
+    from .workflows import _output_ref, _run_buckets
+
+    default = _run_buckets(run.params)[1]
+    keys = (run.results.get("final") or {}).get("output_keys") or []
+    return {ref for ref in (_output_ref(raw, default) for raw in keys) if ref}
+
+
+def _add_declared(found: _Outputs, run: RunFacts) -> int:
+    """The steps' ``output_keys``, as the outputs route reads them; how many
+    of them are not known to exist and were left out."""
+    from .workflows import declared_outputs
 
     if run.record is None:
-        return
+        return 0
+    held, final = set(_held_refs(run)), _final_refs(run)
+    left_out = 0
     for out in declared_outputs(run.record):
-        found[(out.bucket, out.key)] = rm.OutputEntry(
-            out.bucket, out.key, step=out.step
-        )
-    default = _run_buckets(run.params)[1]
-    for raw in (run.results.get("final") or {}).get("output_keys") or []:
-        ref = _output_ref(raw, default)
-        if ref in found:
-            found[ref] = replace(found[ref], role=rm.ROLE_FINAL)
+        ref = _native_ref(run, (out.bucket, out.key), held)
+        if ref is None:
+            left_out += 1
+            continue
+        role = rm.ROLE_FINAL if (out.bucket, out.key) in final else rm.ROLE_STEP_OUTPUT
+        found.setdefault(ref, rm.OutputEntry(*ref, step=out.step, role=role))
+    return left_out
 
 
 def _add_held(found: _Outputs, run: RunFacts) -> None:
-    """The outputs of a run without a bucket: UMRS holds their bytes."""
+    """The outputs of a run that wrote to no bucket: UMRS holds their bytes."""
     prefixes = {
         physical_prefix(run.execution_id, name): name
         for name in list(getattr(run.record, "steps", None) or {})
@@ -273,13 +330,15 @@ def _stored_copies(attempt: Any) -> list[tuple[str, rm.OutputEntry]]:
 
 
 def _add_stored(found: _Outputs, run: RunFacts) -> None:
-    """Each bucket copy takes the place, step and role of the held output."""
-    held = {
-        e.key: ref for ref, e in found.items() if e.storage == rm.STORAGE_RUN_RECORD
-    }
+    """Each bucket copy takes the place, step and role of the held output.
+    Copies are named without their bucket, so two held outputs with one key
+    share one object: it holds the last one written, and the other one stays
+    listed as held."""
+    held = {ref[1]: ref for ref in _held_refs(run)}
     for name, copy in _stored_copies(run.attempt):
-        old = found.pop(held[name]) if name in held else copy
-        found[(copy.bucket, copy.key)] = replace(copy, step=old.step, role=old.role)
+        ref = (copy.bucket, copy.key)
+        old = found.pop(held.pop(name, ("", "")), None) or found.get(ref) or copy
+        found[ref] = replace(copy, step=old.step, role=old.role)
 
 
 def _add_rows(found: _Outputs, run: RunFacts) -> None:
@@ -304,15 +363,18 @@ def _partial(run: RunFacts, step: str | None) -> bool | None:
     return None if known is None else known.status != "succeeded"
 
 
-def _outputs(run: RunFacts) -> list[rm.OutputEntry]:
-    """Every output once, ordered by bucket and key."""
+def _outputs(run: RunFacts) -> tuple[list[rm.OutputEntry], int]:
+    """Every output once, ordered by bucket and key; and how many declared
+    ones are not known to exist."""
     found: _Outputs = {}
-    for add in (_add_declared, _add_held, _add_stored, _add_rows):
+    unknown = _add_declared(found, run)
+    for add in (_add_held, _add_stored, _add_rows):
         add(found, run)
-    return [
+    outputs = [
         replace(entry, partial=_partial(run, entry.step))
-        for _ref, entry in sorted(found.items())
+        for _ref, entry in sorted(found.items(), key=lambda item: item[0])
     ]
+    return outputs, unknown
 
 
 # ── the page ────────────────────────────────────────────────────────────────
@@ -356,19 +418,44 @@ _NO_ROWS = (
     "ETag, size and checksum are unknown"
 )
 _NO_RECORD = "the run's record is gone: its steps and models are unknown"
+_NO_DECLARED = (
+    "the run's record is gone: only outputs with a provenance row or a stored "
+    "copy are listed, and others may be missing"
+)
 _NO_DEFINITION = (
     "the workflow definition could not be read: only the bucket and s3:// "
     "parameters are listed"
 )
 
 
-def _warnings(run: RunFacts, left_out: int) -> list[rm.ManifestWarning]:
-    urls = f"{left_out} output(s) are URLs, not object references, and are left out"
+def _named(names: list[str]) -> str:
+    """The first names, and how many there are."""
+    more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+    return ", ".join(names[:5]) + more
+
+
+def _warnings(run: RunFacts, urls: int, unknown: int) -> list[rm.ManifestWarning]:
+    unrecorded = _steps_without_model(run)
     checks = (
         # A run without a bucket has no rows to miss.
         (run.rows is None and bool(run.params.get("bucket")), "outputs", _NO_ROWS),
-        (left_out > 0, "outputs", urls),
+        (run.record is None, "outputs", _NO_DECLARED),
+        (
+            urls > 0,
+            "outputs",
+            f"{urls} output(s) are URLs, not object references, and are left out",
+        ),
+        (
+            unknown > 0,
+            "outputs",
+            f"{unknown} declared output(s) are not known to exist and are left out",
+        ),
         (run.record is None, "steps", _NO_RECORD),
+        (
+            bool(unrecorded),
+            "models",
+            f"the model these steps used is not recorded: {_named(unrecorded)}",
+        ),
         (run.workflow is None, "inputs", _NO_DEFINITION),
     )
     return [
@@ -398,7 +485,7 @@ def build_manifest(
 ) -> rm.ResultManifest:
     """The manifest of *run*, one page of outputs. Pure: no I/O. A cursor
     that cannot be used raises ``CursorError``."""
-    everything = _outputs(run)
+    everything, unknown = _outputs(run)
     outputs = [entry for entry in everything if not _SIGNED_RE.search(entry.key)]
     page, next_cursor = _page(outputs, run.execution_id, limit, cursor)
     steps = _steps(run)
@@ -426,7 +513,7 @@ def build_manifest(
         outputs_total=len(outputs),
         next_cursor=next_cursor,
         truncated=truncated,
-        warnings=_warnings(run, len(everything) - len(outputs)),
+        warnings=_warnings(run, len(everything) - len(outputs), unknown),
         **sections,
     )
 

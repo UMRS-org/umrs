@@ -100,7 +100,8 @@ class StepOutcome:
     #: The container image the step ran in; None when it ran in none or UMRS
     #: did not record it.
     image: str | None = None
-    #: ``ModelIdentity.id`` of the model the step was given.
+    #: ``ModelIdentity.id`` of the model the step was given; None when it was
+    #: given none or UMRS did not record it (then ``warnings`` says so).
     model: str | None = None
 
 
