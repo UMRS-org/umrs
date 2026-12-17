@@ -25,6 +25,8 @@ def gateway(monkeypatch):
 def umrs(gateway, monkeypatch, tmp_path, capsys):
     """Run one command line; opening a ZeroMQ queue fails the test."""
     monkeypatch.setenv("UMRS_JWT_TOKEN", TOKEN)
+    for name in ("UMRS_SERVER_HOST", "UMRS_CONTROL_PORT"):
+        monkeypatch.delenv(name, raising=False)
     connection = SimpleNamespace(
         gateway_url=gateway.url, profile_name="site", profile_path=str(tmp_path / "site.json")
     )
@@ -119,6 +121,31 @@ def test_without_an_https_address_the_flags_are_refused(umrs, gateway, texts, ur
 
     assert code == 1
     assert "HTTPS" in out
+    assert gateway.requests == []
+
+
+@pytest.mark.parametrize(
+    ("options", "environment"),
+    [
+        (["--server-ip", "127.0.0.2"], {}),
+        (["--control-port", "6666"], {}),
+        ([], {"UMRS_SERVER_HOST": "127.0.0.2"}),
+        ([], {"UMRS_CONTROL_PORT": "6666"}),
+    ],
+)
+def test_a_named_zeromq_server_is_refused_and_not_ignored(
+    umrs, gateway, texts, monkeypatch, options, environment
+):
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    code, out, _err = umrs.command(
+        "--output", "json", *options, "workflow", "run", "count-words", "--data", str(texts)
+    )
+
+    reply = json.loads(out)
+    assert (code, reply["code"]) == (1, "server_not_used")
+    assert "--server-ip" in reply["message"]
     assert gateway.requests == []
 
 

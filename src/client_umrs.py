@@ -3842,8 +3842,10 @@ def _is_https_action(args, gateway_url: str | None) -> bool:
 
 def _is_run_with_files(args) -> bool:
     """``workflow run`` with --data or --download: it has no ZeroMQ version."""
-    return bool(getattr(args, "data", None) or getattr(args, "download", None)) and (
-        getattr(args, "workflow_action", None) == "run"
+    if getattr(args, "workflow_action", None) != "run":
+        return False
+    return bool(getattr(args, "data", None)) or (
+        getattr(args, "download", None) is not None
     )
 
 
@@ -4707,17 +4709,31 @@ def _print_run_with_files(parsed: dict) -> None:
         print(f"{_bold('Files')}: {len(parsed['files'])} downloaded")
 
 
-def _action_run_with_files(ctx) -> int:
-    """``umrs workflow run NAME --data PATH --download DIR``."""
-    from umrs.client import run_command
-
+def _run_with_files_refusal(ctx) -> dict | None:
+    """Why this command line cannot run over HTTPS; None when it can."""
+    if _names_zmq_server(ctx.args):
+        message = (
+            "--data and --download use the gateway of the profile, not a ZeroMQ "
+            "server. Leave out --server-ip, --control-port, UMRS_SERVER_HOST and "
+            "UMRS_CONTROL_PORT, or choose another --profile."
+        )
+        return {"status": "error", "message": message, "code": "server_not_used"}
     if not _get_gateway_url_from_ctx(ctx):
         message = (
             "--data and --download need a profile with an HTTPS gateway address. "
             "Run `umrs login <token> --gateway-url <address>`"
         )
-        parsed = {"status": "error", "message": message, "code": "not_configured"}
-        return _show_https_reply(ctx, parsed, _print_run_with_files)
+        return {"status": "error", "message": message, "code": "not_configured"}
+    return None
+
+
+def _action_run_with_files(ctx) -> int:
+    """``umrs workflow run NAME --data PATH --download DIR``."""
+    from umrs.client import run_command
+
+    refusal = _run_with_files_refusal(ctx)
+    if refusal is not None:
+        return _show_https_reply(ctx, refusal, _print_run_with_files)
 
     def request(transport):
         return run_command.run(ctx.args, transport.config, _workflow_run_params(ctx))
