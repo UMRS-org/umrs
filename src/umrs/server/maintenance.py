@@ -5,6 +5,7 @@ import time
 from typing import Any
 
 from umrs.core.TaskCmdStatus import TaskCmd, TaskStatus
+from umrs.server.bucket_pipeline import CONFIGURATION_LOCK, add_stored_buckets
 from umrs.server.provisioning import ServerCfg, configure_user
 from umrs.server.sql import check_S3_object_status_in_db
 from umrs.shared.pretty_print import (
@@ -472,7 +473,15 @@ def _format_modality_errors(modality_errors: list[dict[str, Any]]) -> str:
 
 
 def reload_configuration(configure_file, buckets_cfg, user_config_map, log_output=True):
-    """Hot-reload server configuration from disk."""
+    """Hot-reload server configuration from disk. Buckets configured through
+    the API come back from their stored settings."""
+    with CONFIGURATION_LOCK:
+        return _reload_configuration(
+            configure_file, buckets_cfg, user_config_map, log_output
+        )
+
+
+def _reload_configuration(configure_file, buckets_cfg, user_config_map, log_output):
     from umrs.server.json_config import load_server_cfg_file
 
     if log_output:
@@ -489,6 +498,7 @@ def reload_configuration(configure_file, buckets_cfg, user_config_map, log_outpu
         new_server_cfg, modality_errors = _provision_all_users(
             new_users, new_admin_s3_cfg
         )
+        add_stored_buckets(new_server_cfg.buckets_cfg, live=buckets_cfg)
 
         buckets_cfg.replace_cfg(new_server_cfg.buckets_cfg)
         user_config_map.clear()

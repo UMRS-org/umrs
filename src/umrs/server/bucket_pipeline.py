@@ -1,0 +1,339 @@
+"""Pipeline settings of buckets made through the API (parent ADR-128, step A3).
+
+A user config file gives the object pipeline its buckets
+(``provisioning.configure_user``). A personal bucket (ADR-079) has no such
+file: its owner picks a modality and one of the :data:`PRESETS`, kept in the
+``user_buckets`` row. This module checks the choice, builds the same
+``ServerBucketEntry`` as a config file does, and puts it in the live
+configuration: at once (:func:`apply_settings`), and again at start and at
+every reload (:func:`add_stored_buckets`). A config file entry for the same
+bucket always wins.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import logging
+import threading
+from collections.abc import Iterator
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any
+
+from umrs.inference.loading import load_model
+from umrs.server.sql import configure_table, create_db, create_db_user
+from umrs.shared.buckets import BucketsCfg, ServerBucketEntry
+from umrs.shared.modality import DEFAULT_TASK
+from umrs.shared.storage.s3_config import get_s3_config
+from umrs.shared.storage.user_buckets import UserBucketStore, get_user_bucket_store
+
+logger = logging.getLogger(__name__)
+
+#: Held by whoever replaces or extends the live ``BucketsCfg``: a reload for
+#: its whole duration, so settings saved meanwhile are never lost.
+CONFIGURATION_LOCK = threading.RLock()
+#: One API request at a time loads a model. Always taken before
+#: ``CONFIGURATION_LOCK``, which a slow model download must not hold.
+_LOAD_LOCK = threading.Lock()
+#: How long an API request waits for a reload, or for another request.
+LOCK_WAIT_S = 60.0
+
+
+class SettingsError(ValueError):
+    """The requested settings are not on the server's list."""
+
+
+class ConfigFileWins(RuntimeError):
+    """A user config file already configures the bucket."""
+
+
+class PipelineSetupError(RuntimeError):
+    """The server could not set up the bucket now; nothing was changed."""
+
+
+@dataclass(frozen=True)
+class Preset:
+    """A model the API may name, as the ``model`` part of a user config file."""
+
+    modalities: tuple[str, ...]
+    model_name: str
+    model_type: str
+    vector_size: int
+    spacy_model: str | None = None
+    task: str = DEFAULT_TASK
+
+    def model_cfg(self) -> dict[str, Any]:
+        cfg: dict[str, Any] = {
+            "model_name": self.model_name,
+            "model_type": self.model_type,
+            "vector_size": self.vector_size,
+            "return_type": None,
+        }
+        if self.spacy_model:
+            cfg["spacy_model"] = self.spacy_model
+        return cfg
+
+
+_TEXT = ("text", "text_file")
+
+#: The models a bucket may use. The first one that fits a modality is its
+#: default. Never a ``user_script://`` or ``user_workflow://`` model, a path or
+#: a URL: a user picks a name of this list and nothing else.
+PRESETS: MappingProxyType[str, Preset] = MappingProxyType(
+    {
+        "e5-base-v2": Preset(
+            _TEXT, "intfloat/e5-base-v2", "TransformerEncoder", 768, "en_core_web_sm"
+        ),
+        "all-mpnet-base-v2": Preset(
+            _TEXT, "all-mpnet-base-v2", "SentenceTransformer", 768, "en_core_web_sm"
+        ),
+        "clip-vit-b-32": Preset(
+            ("image",), "clip-ViT-B-32", "SentenceTransformer", 512
+        ),
+    }
+)
+
+
+def presets_for(modality: str) -> list[str]:
+    return [name for name, preset in PRESETS.items() if modality in preset.modalities]
+
+
+def checked_settings(
+    modality: str, model: str | None = None, task: str | None = None
+) -> dict[str, str]:
+    """``{"modality", "task", "model"}`` as stored, or :class:`SettingsError`
+    with the allowed names."""
+    allowed = presets_for(modality)
+    if not allowed:
+        known = sorted(
+            {name for preset in PRESETS.values() for name in preset.modalities}
+        )
+        raise SettingsError(
+            f"Modality {modality!r} is not available. Allowed: {', '.join(known)}"
+        )
+    name = model or allowed[0]
+    if name not in allowed:
+        raise SettingsError(
+            f"Model {name!r} is not available for modality {modality!r}."
+            f" Allowed: {', '.join(allowed)}"
+        )
+    preset = PRESETS[name]
+    if task not in (None, preset.task):
+        raise SettingsError(
+            f"Task {task!r} is not available for model {name!r}. Allowed: {preset.task}"
+        )
+    return {"modality": modality, "task": preset.task, "model": name}
+
+
+# -- entry ---------------------------------------------------------------------
+
+
+def _digest(*parts: str) -> str:
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+
+
+def owner_role(owner: str) -> str:
+    """SQL role of an owner's API buckets. A digest: the owner's name may hold
+    any character, and two names must never share a role or a database."""
+    return f"ub_{_digest(owner)[:24]}"
+
+
+def table_name(bucket: str, settings: dict[str, str]) -> str:
+    """One table per bucket and settings. Other settings get another table, so
+    the rows indexed before are kept and vectors of two models never mix. Short
+    enough for the index names built on it (63 characters in PostgreSQL)."""
+    preset = PRESETS[settings["model"]]
+    digest = _digest(
+        bucket,
+        settings["modality"],
+        settings["task"],
+        preset.model_name,
+        str(preset.vector_size),
+    )
+    alias = bucket.rsplit(".", 1)[-1].replace("-", "_")
+    return f"b_{alias[:16]}_{digest[:12]}"
+
+
+def _load_preset(settings: dict[str, str]) -> Any:
+    cfg = PRESETS[settings["model"]].model_cfg()
+    return load_model(cfg, settings["modality"], task=settings["task"])
+
+
+_ready_roles: set[str] = set()
+
+
+def _owner_database(owner: str) -> tuple[Any, str]:
+    """The owner's database: one for all their API buckets, because each open
+    database costs the server a PostgreSQL connection."""
+    role = owner_role(owner)
+    if role not in _ready_roles:
+        create_db_user(role)
+        _ready_roles.add(role)
+    return create_db(role, "buckets")
+
+
+def build_entry(
+    bucket: str, owner: str, settings: dict[str, str], s3: Any
+) -> ServerBucketEntry:
+    """The pipeline entry of a personal bucket, as ``configure_user`` builds
+    the one of a config file. *s3* is the client of the bucket's store."""
+    _owner, project, alias = bucket.split(".")
+    model = _load_preset(settings)
+    role = owner_role(owner)
+    data_base, db_name = _owner_database(owner)
+    sql_cfg = {
+        "table_name": table_name(bucket, settings),
+        "store_embeddings": "yes",
+        "meta_data": [],
+    }
+    try:
+        table, store_embeddings, metadata = configure_table(
+            data_base, sql_cfg, settings["modality"], model
+        )
+    except SystemExit as exc:  # its answer to a table that does not fit
+        raise PipelineSetupError(str(exc)) from exc
+    return ServerBucketEntry(
+        bucket_alias=alias,
+        s3_username=owner,
+        sql_username=role,
+        data_base=data_base,
+        db_name=db_name,
+        table_name=table,
+        model=model,
+        store_embeddings_flag=store_embeddings,
+        modality_name=settings["modality"],
+        task=settings["task"],
+        s3_connection=s3,
+        metadata=metadata,
+        xp_name=project,
+        num_objects=data_base.count_s3_objects(table),
+        return_type=model.return_type,
+        api_settings=dict(settings),
+    )
+
+
+# -- at once -------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Applied:
+    entry: ServerBucketEntry
+    changed: bool
+    #: Objects indexed with the settings before these ones; their rows are kept.
+    objects_set_aside: int = 0
+
+
+@contextlib.contextmanager
+def _held(lock: Any) -> Iterator[None]:
+    if not lock.acquire(timeout=LOCK_WAIT_S):
+        raise PipelineSetupError("The server is busy with its configuration")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _live_api_entry(buckets_cfg: BucketsCfg, bucket: str) -> Any:
+    """The live entry that came from the API, None without an entry."""
+    live = buckets_cfg.get(bucket)
+    if live is not None and live.api_settings is None:
+        raise ConfigFileWins(bucket)
+    return live
+
+
+def apply_settings(
+    buckets_cfg: BucketsCfg,
+    store: UserBucketStore,
+    bucket: str,
+    owner: str,
+    settings: dict[str, str],
+    s3: Any,
+) -> Applied:
+    """Save *settings* (from :func:`checked_settings`) and use them from now
+    on. The entry is built first: settings that do not work are not saved."""
+    _live_api_entry(buckets_cfg, bucket)
+    with _held(_LOAD_LOCK):
+        _load_preset(settings)
+        with _held(CONFIGURATION_LOCK):
+            live = _live_api_entry(buckets_cfg, bucket)
+            if live is not None and live.api_settings == settings:
+                store.set_pipeline(bucket, settings)
+                return Applied(live, changed=False)
+            entry = build_entry(bucket, owner, settings, s3)
+            store.set_pipeline(bucket, settings)
+            buckets_cfg.publish(bucket, entry)
+    return Applied(
+        entry, changed=True, objects_set_aside=live.num_objects if live else 0
+    )
+
+
+# -- start and reload ----------------------------------------------------------
+
+
+def add_stored_buckets(target: BucketsCfg, live: BucketsCfg | None = None) -> None:
+    """Add the buckets configured through the API to *target*, which holds the
+    ones of the config files. *live* is the configuration being replaced: its
+    entries are used again when their settings did not change. One bucket that
+    fails is logged and left out; it never stops a start or a reload. The
+    caller holds ``CONFIGURATION_LOCK`` when other threads run."""
+    kept = _api_entries(live) if live is not None else {}
+    rows, s3 = _stored_rows(kept)
+    for bucket, owner, settings in rows:
+        if target.get(bucket) is not None:
+            logger.info("Bucket %s: the config file wins over its API settings", bucket)
+            continue
+        entry = _restored_entry(bucket, owner, settings, s3, kept.get(bucket))
+        if entry is not None:
+            target.store(bucket, entry)
+
+
+def _api_entries(buckets_cfg: BucketsCfg) -> dict[str, ServerBucketEntry]:
+    return {
+        bucket: entry
+        for bucket, entry in buckets_cfg.items()
+        if entry.api_settings is not None
+    }
+
+
+def _stored_rows(kept: dict[str, ServerBucketEntry]) -> tuple[list[tuple], Any]:
+    """The stored rows and a client of the server's store. When the rows cannot
+    be read, the ones of *kept*: the buckets in use must not disappear."""
+    try:
+        rows = get_user_bucket_store().list_pipelines()
+        return rows, get_s3_config().get_client() if rows else None
+    except Exception:
+        logger.warning("pipeline settings of API buckets not read", exc_info=True)
+        return [(b, e.s3_username, e.api_settings) for b, e in kept.items()], None
+
+
+def _restored_entry(
+    bucket: str, owner: str, stored: Any, s3: Any, kept: ServerBucketEntry | None
+) -> ServerBucketEntry | None:
+    """The entry of one stored row: *kept* when it has the same settings."""
+    try:
+        settings = checked_settings(stored["modality"], stored["model"], stored["task"])
+        if kept is not None and kept.api_settings == settings:
+            return kept
+        return build_entry(bucket, owner, settings, s3)
+    except Exception:
+        logger.warning(
+            "Bucket %s: its pipeline settings do not work", bucket, exc_info=True
+        )
+        return None
+
+
+__all__ = [
+    "CONFIGURATION_LOCK",
+    "PRESETS",
+    "Applied",
+    "ConfigFileWins",
+    "PipelineSetupError",
+    "Preset",
+    "SettingsError",
+    "add_stored_buckets",
+    "apply_settings",
+    "build_entry",
+    "checked_settings",
+    "presets_for",
+]

@@ -268,6 +268,37 @@ class UserBucketStore:
             self._owners.pop(input_bucket_of(bucket), None)
         return updated
 
+    def set_pipeline(self, bucket: str, settings: dict[str, str]) -> None:
+        """Save the object pipeline settings of *bucket* (checked upstream)."""
+
+        def work(conn: Any) -> bool:
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE user_buckets SET pipeline = %s::jsonb WHERE bucket = %s",
+                (json.dumps(settings), bucket),
+            )
+            conn.commit()
+            return cur.rowcount == 1
+
+        if not _borrowed(self._pool(), work, absent=False):
+            raise UserBucketError(
+                "the pipeline settings were not saved: no bucket record, no"
+                " Postgres store, or migration 0156 is missing"
+            )
+
+    def list_pipelines(self) -> list[tuple[str, str, dict[str, str]]]:
+        """``(bucket, owner, settings)`` of every bucket with settings."""
+
+        def work(conn: Any) -> list[tuple[str, str, dict[str, str]]]:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT bucket, owner_id, pipeline FROM user_buckets "
+                "WHERE pipeline IS NOT NULL ORDER BY bucket"
+            )
+            return [(row[0], row[1], row[2]) for row in cur.fetchall()]
+
+        return _borrowed(self._pool(), work, absent=[])
+
     def can_access(self, bucket: str, user_id: str) -> bool:
         """May *user_id* read/write OBJECTS in *bucket* (ADR-080)?
 

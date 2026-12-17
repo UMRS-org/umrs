@@ -32,6 +32,9 @@ class ServerBucketEntry:
     # When True, the mini-rivault backend endpoint serving this bucket's model
     # is left warm after a processing batch instead of being auto-released.
     keep_endpoint: bool = False
+    # ``{"modality", "task", "model"}`` when the owner configured the bucket
+    # through the API; None for an entry of a user config file.
+    api_settings: dict[str, str] | None = None
 
 
 @dataclass
@@ -61,6 +64,12 @@ class BucketsCfg:
 
     def store(self, key: str, entry: BucketEntry):
         self._store[key] = entry
+
+    def publish(self, key: str, entry: BucketEntry):
+        """``store`` for a configuration other threads are reading: it swaps
+        the dict, as ``replace_cfg`` does, so no loop over the entries sees it
+        change. Writers hold ``bucket_pipeline.CONFIGURATION_LOCK``."""
+        self._store = {**self._store, key: entry}
 
     def get(
         self,
