@@ -66,6 +66,7 @@ def _check_endpoint_spec_model(
     from ..orchestrator.caller_roots import model_path_in_scope
     from .endpoints import (
         _authorize_model_entry_for_caller,
+        _refuse_unserved_entry,
         _resolve_registered_model_entry,
         _validated_model_path_override,
     )
@@ -87,6 +88,7 @@ def _check_endpoint_spec_model(
             )
         )
     _authorize_model_entry_for_caller(entry, user_id=user_id, project_id=project_id)
+    _refuse_unserved_entry(entry)
     raw_path = str(spec.get("model_path") or "").strip()
     if not raw_path:
         return

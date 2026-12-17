@@ -1242,11 +1242,25 @@ def _caller_catalog_context(user_id: str | None, project_id: str | None) -> Any:
     )
 
 
+def _served_entries(models: list[Any]) -> list[dict[str, Any]]:
+    """The catalog entries an endpoint can serve, as dictionaries. Without
+    this, a science model would satisfy a step that only asks for ``gpu``."""
+    from umrs.model_registry.models import not_served_reason
+
+    entries = [model.to_dict() for model in models]
+    return [
+        entry
+        for entry in entries
+        if not not_served_reason(entry.get("name"), entry.get("model_type"))
+    ]
+
+
 def _registry_models(
     capabilities: list[str], model_type: str | None, *, ctx: Any = None
 ) -> list[dict[str, Any]]:
     """Model-registry entries of *model_type* carrying every capability, as
-    *ctx* sees the catalog (default: every entry, the admin view)."""
+    *ctx* sees the catalog (default: every entry, the admin view). A science
+    model is never one: it has no endpoint a step could be routed to."""
     try:
         from umrs.api.endpoints import _capability_satisfied
         from umrs.api.models import get_model_store
@@ -1254,7 +1268,7 @@ def _registry_models(
 
         store = get_model_store()
         ctx = ctx or AccessContext(user_id="", is_admin=True)
-        entries = [e.to_dict() for e in store.list_models(ctx, limit=500)]
+        entries = _served_entries(store.list_models(ctx, limit=500))
     except Exception as exc:  # noqa: BLE001
         logger.debug("Model registry lookup failed: %s", exc)
         return []

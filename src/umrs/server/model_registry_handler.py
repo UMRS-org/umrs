@@ -26,7 +26,13 @@ import threading
 from datetime import datetime, timezone
 from typing import Any
 
-from umrs.model_registry.models import ModelScope, ModelType, ServingProfile
+from umrs.model_registry.models import (
+    ModelScope,
+    ModelType,
+    ServingProfile,
+    check_script_for_type,
+)
+from umrs.model_registry.script_contract import ModelScript, model_script_or_none
 from umrs.model_registry.store import (
     AccessContext,
     ACLEnforcer,
@@ -104,6 +110,7 @@ class DurableModelCommandBackend:
                     huggingface_id=payload.get("huggingface_id"),
                     description=payload.get("description"),
                     serving_profile=serving_profile,
+                    script=model_script_or_none(payload.get("script")),
                     ctx=validated["access_ctx"],
                 )
             )
@@ -349,6 +356,18 @@ def _validate_register_request(
     }
 
 
+def _catalog_script(payload: dict[str, Any]) -> ModelScript | None:
+    """The script block of a JSON-catalog entry, checked like a stored one.
+    The catalog keeps any ``model_type`` text, so only ``science`` is compared."""
+    script = model_script_or_none(payload.get("script"))
+    is_science = payload.get("model_type") == ModelType.SCIENCE.value
+    if script is not None or is_science:
+        check_script_for_type(
+            ModelType.SCIENCE if is_science else ModelType.LLM, script
+        )
+    return script
+
+
 def _build_catalog_entry(
     *,
     client_id: str,
@@ -358,7 +377,9 @@ def _build_catalog_entry(
     scope = validated["scope"]
     access_ctx = validated["access_ctx"]
     project_id = validated["project_id"]
+    script = _catalog_script(payload)
     return {
+        **({"script": script.to_dict()} if script else {}),
         "name": validated["name"],
         "storage_ref": validated["normalized_path"],
         "model_type": payload.get("model_type", "embedding"),
@@ -440,12 +461,12 @@ def _handle_register(
     try:
         payload = _parse_register_payload(payload_str)
         validated = _validate_register_request(client_id, payload)
+        entry = _build_catalog_entry(
+            client_id=client_id, payload=payload, validated=validated
+        )
     except (PathNotAllowedError, PermissionDeniedError, ValueError) as exc:
         return json.dumps({"status": "error", "message": str(exc)})
 
-    entry = _build_catalog_entry(
-        client_id=client_id, payload=payload, validated=validated
-    )
     scope = validated["scope"]
     project_id = validated["project_id"]
 

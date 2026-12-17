@@ -33,6 +33,7 @@ from ..jobs.models import JobType, RestartPolicy
 from ..jobs.store import DuplicateJobError, JobStore
 from ..knowledge.access_scope import CallerScope, project_writable, writable_project_for
 from ..model_registry.models import (
+    MODEL_TYPE_VALUES,
     ModelCapabilities,
     ModelEntry,
     ModelPolicy,
@@ -41,6 +42,7 @@ from ..model_registry.models import (
     ModelType,
     ServingProfile,
 )
+from ..model_registry.script_contract import model_script_or_none
 from ..model_registry.store import (
     AccessContext,
     DuplicateModelError,
@@ -189,6 +191,15 @@ class CapabilitiesRequest(BaseModel):
     )
 
 
+MODEL_TYPE_HELP = f"Type: {', '.join(MODEL_TYPE_VALUES)}"
+SCRIPT_HELP = (
+    "Required for type science, refused for every other type. The model is one "
+    "Python script that runs in a workflow step: {file, input: {prefix}, "
+    "output: {globs}, image, resources: {gpu_count, timeout_seconds}, "
+    "parameters}. file is a path inside storage_ref"
+)
+
+
 class ModelCreateRequest(BaseModel):
     """Request to register a new model."""
 
@@ -197,7 +208,7 @@ class ModelCreateRequest(BaseModel):
     )
     scope: str = Field(..., description="Scope: system, project, user")
     storage_ref: str = Field(..., description="Filesystem path to model weights")
-    model_type: str = Field("llm", description="Type: llm, embedding, or vision")
+    model_type: str = Field("llm", description=MODEL_TYPE_HELP)
 
     owner_id: str | None = Field(
         None, description="Owner user ID (required for user scope)"
@@ -216,6 +227,7 @@ class ModelCreateRequest(BaseModel):
     capabilities: CapabilitiesRequest | None = Field(
         None, description="Model capabilities"
     )
+    script: dict[str, Any] | None = Field(None, description=SCRIPT_HELP)
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -245,7 +257,7 @@ class ModelStageRequest(BaseModel):
         ..., min_length=1, max_length=256, description="Name for the model"
     )
     scope: str = Field("user", description="Target scope: project or user")
-    model_type: str = Field("llm", description="Type: llm, embedding, or vision")
+    model_type: str = Field("llm", description=MODEL_TYPE_HELP)
 
     project_id: str | None = Field(None, description="Project ID (for project scope)")
     description: str | None = Field(None, description="Model description")
@@ -278,6 +290,13 @@ class ModelUpdateRequest(BaseModel):
     capabilities: CapabilitiesRequest | None = Field(
         None, description="Model capabilities"
     )
+    script: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "New script block of a science model; it replaces the whole block. "
+            "Left out or null: the stored block stays"
+        ),
+    )
 
 
 class ModelResponse(BaseModel):
@@ -295,6 +314,7 @@ class ModelResponse(BaseModel):
     description: str | None
     serving_profile: dict[str, Any]
     capabilities: dict[str, Any] = {}
+    script: dict[str, Any] | None = None
     execution_authority_default: str = "compose"
     status: str
     created_at: str | None
@@ -318,6 +338,7 @@ class ModelResponse(BaseModel):
             description=entry.description,
             serving_profile=entry.serving_profile.to_dict(),
             capabilities=entry.capabilities.to_dict(),
+            script=entry.script.to_dict() if entry.script else None,
             execution_authority_default=entry.execution_authority_default.value,
             status=entry.status.value,
             created_at=entry.created_at.isoformat() if entry.created_at else None,
@@ -964,6 +985,7 @@ async def create_model(
             description=request.description,
             serving_profile=serving_profile,
             capabilities=capabilities,
+            script=model_script_or_none(request.script),
             ctx=ctx,
         )
 
@@ -1151,8 +1173,9 @@ async def update_model(
     """
     Update model metadata.
 
-    Only description, serving_profile, capabilities and status can be updated.
-    Inside ``serving_profile`` only the fields that are sent change.
+    Only description, serving_profile, capabilities, status and script can be
+    updated. Inside ``serving_profile`` only the fields that are sent change;
+    ``script`` is replaced as a whole.
     """
     try:
         status_enum = ModelStatus(request.status) if request.status else None
@@ -1165,6 +1188,7 @@ async def update_model(
             serving_profile_changes=serving_profile_changes(request.serving_profile),
             status=status_enum,
             capabilities=capabilities,
+            script=model_script_or_none(request.script),
         )
 
         return ModelResponse.from_entry(model)
@@ -1177,6 +1201,11 @@ async def update_model(
     except PermissionDeniedError as e:
         raise_typed(
             PlatformError.models("forbidden", str(e)),
+            cause=e,
+        )
+    except ValueError as e:
+        raise_typed(
+            PlatformError.models("bad_request", str(e)),
             cause=e,
         )
 
@@ -1629,7 +1658,7 @@ class SystemModelCreateRequest(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=256, description="Model name")
     storage_ref: str = Field(..., description="Filesystem path to model weights")
-    model_type: str = Field("llm", description="Type: llm, embedding, or vision")
+    model_type: str = Field("llm", description=MODEL_TYPE_HELP)
     huggingface_id: str | None = Field(None, description="Source HuggingFace model ID")
     description: str | None = Field(
         None, max_length=1000, description="Model description"
@@ -1637,6 +1666,7 @@ class SystemModelCreateRequest(BaseModel):
     serving_profile: ServingProfileRequest | None = Field(
         None, description="Serving configuration"
     )
+    script: dict[str, Any] | None = Field(None, description=SCRIPT_HELP)
     execution_authority_default: str = Field(
         "compose", description="Default authority: slurm, k8s, compose"
     )
@@ -1729,6 +1759,7 @@ async def create_system_model(
             denied_projects=request.denied_projects,
             max_concurrent_endpoints=request.max_concurrent_endpoints,
             priority=request.priority,
+            script=model_script_or_none(request.script),
             ctx=ctx,
         )
 
@@ -1865,6 +1896,7 @@ async def download_model_to_user_space(
             huggingface_id=source_model.huggingface_id,
             description=source_model.description or f"Copy of system/{model_name}",
             serving_profile=source_model.serving_profile,
+            script=source_model.script,
             execution_authority_default=source_model.execution_authority_default,
             status=ModelStatus.STAGING,
             ctx=ctx,

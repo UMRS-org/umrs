@@ -32,7 +32,7 @@ from fastapi import (
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from ..model_registry.capabilities import endpoint_limit_metadata
-from ..model_registry.models import MODELS_PROBE_TYPES
+from ..model_registry.models import MODELS_PROBE_TYPES, not_served_reason
 from ..orchestrator import provision_failure_cap
 from ..orchestrator.caller_roots import (
     apply_caller_roots_env,
@@ -179,6 +179,17 @@ def _authorize_model_entry_for_caller(
             ),
         ),
     )
+
+
+def _refuse_unserved_entry(entry: dict[str, Any] | None) -> None:
+    """422 for a catalog entry that is never served: a science model is one
+    script run in a workflow step (2026-12-18). Without this check its type
+    would fall through to vLLM, the default of every non-vision type."""
+    reason = not_served_reason(
+        (entry or {}).get("name"), (entry or {}).get("model_type")
+    )
+    if reason:
+        raise_typed(PlatformError.endpoints("model_not_servable", reason))
 
 
 def _scope_matches(
@@ -2054,7 +2065,10 @@ async def get_active_endpoints(
     ),
     model_type: str | None = Query(
         None,
-        description="Filter by ModelType: 'llm', 'vision', or 'embedding'.",
+        description=(
+            "Filter by the served model's type: llm, embedding, vision, "
+            "reranker, ocr or vlm. A science model has no endpoint."
+        ),
     ),
     project_id: str = Depends(get_project_id),
     registry: EndpointRegistry = Depends(get_registry),
@@ -3657,6 +3671,7 @@ def _authorized_model_entry(request, requesting_user, project_id) -> _ResolvedMo
         )
     except HTTPException as refusal:
         return _ResolvedModel(model_entry, refusal)
+    _refuse_unserved_entry(model_entry)
     return _ResolvedModel(model_entry, None)
 
 
@@ -4604,6 +4619,7 @@ async def upgrade_endpoint(
         project_id=project_id,
         user_id=requesting_user,
     )
+    _refuse_unserved_entry(_registered_entry_for_path(new_model_path))
 
     _refuse_upgrade_conflict(endpoint, job_id)
 

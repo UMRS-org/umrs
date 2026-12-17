@@ -3551,6 +3551,21 @@ def _http_model_delete(
         return {"status": "error", "message": str(e)}
 
 
+def _registered_envelope(result: Any, *, name: str, scope: str) -> Any:
+    """The CLI answer for a registered model."""
+    if not isinstance(result, dict):
+        return result
+    # Preserve the model's own 'status' field (e.g. 'available') under a
+    # different key, and set the envelope status to 'ok'.
+    model_status = result.pop("status", None)
+    envelope = {"status": "ok", **result}
+    if model_status is not None:
+        envelope["model_status"] = model_status
+    model_name = result.get("name", name)
+    envelope["message"] = f"Model '{model_name}' registered ({scope} scope)"
+    return envelope
+
+
 def _http_model_register(
     gateway_url: str,
     *,
@@ -3561,6 +3576,7 @@ def _http_model_register(
     project_id: str | None = None,
     description: str | None = None,
     huggingface_id: str | None = None,
+    script: dict | None = None,
     api_key: str | None = None,
 ) -> dict:
     """Register a model via the HTTP gateway endpoint (POST /gw/models)."""
@@ -3574,12 +3590,13 @@ def _http_model_register(
         "model_type": model_type,
         "scope": scope,
     }
-    if project_id:
-        body["project_id"] = project_id
-    if description:
-        body["description"] = description
-    if huggingface_id:
-        body["huggingface_id"] = huggingface_id
+    optional = {
+        "project_id": project_id,
+        "description": description,
+        "huggingface_id": huggingface_id,
+        "script": script,
+    }
+    body.update({key: value for key, value in optional.items() if value})
     data = _json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST")
     req.add_header("Content-Type", "application/json")
@@ -3588,17 +3605,7 @@ def _http_model_register(
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             result = _json.loads(resp.read().decode("utf-8"))
-            if isinstance(result, dict):
-                # Preserve the model's own 'status' field (e.g. 'available')
-                # under a different key, and set the envelope status to 'ok'.
-                model_status = result.pop("status", None)
-                envelope = {"status": "ok", **result}
-                if model_status is not None:
-                    envelope["model_status"] = model_status
-                model_name = result.get("name", name)
-                envelope["message"] = f"Model '{model_name}' registered ({scope} scope)"
-                return envelope
-            return result
+            return _registered_envelope(result, name=name, scope=scope)
     except urllib.error.HTTPError as e:
         try:
             err_body = e.read().decode("utf-8", errors="replace")
@@ -3942,6 +3949,23 @@ def _action_ping(ctx):
     return 1
 
 
+def _register_model(ctx, api) -> dict:
+    """``umrs model register``: over ZeroMQ, or HTTP on a gateway-only profile."""
+    from umrs.client.model_script import register_fields
+
+    fields = register_fields(ctx.args)
+    if ctx.control_mq is not None:
+        return api.register_model(**fields)
+    gateway_url = _get_gateway_url_from_ctx(ctx)
+    if not gateway_url:
+        raise ValueError(
+            "model register requires either a ZMQ connection or a gateway_url in the connection profile"
+        )
+    return _http_model_register(
+        gateway_url, **fields, api_key=_get_api_key_from_profile(ctx)
+    )
+
+
 def _action_model(ctx):
     args = ctx.args
     client_id = _resolve_control_client_id(ctx.user)
@@ -3950,41 +3974,7 @@ def _action_model(ctx):
     exit_code = 0
     try:
         if model_action == "register":
-            if ctx.control_mq is None:
-                # ZMQ not available (gateway-only mode) — use HTTP fallback
-                gateway_url = _get_gateway_url_from_ctx(ctx)
-                if not gateway_url:
-                    print(
-                        api_json(
-                            status="error",
-                            action="model",
-                            message="model register requires either a ZMQ connection or a gateway_url in the connection profile",
-                            output_format=args.output,
-                        )
-                    )
-                    return 1
-                api_key = _get_api_key_from_profile(ctx)
-                parsed = _http_model_register(
-                    gateway_url,
-                    name=args.name,
-                    path=args.path,
-                    model_type=args.model_type,
-                    scope=args.scope,
-                    project_id=args.project_id,
-                    description=args.description,
-                    huggingface_id=args.huggingface_id,
-                    api_key=api_key,
-                )
-            else:
-                parsed = api.register_model(
-                    name=args.name,
-                    path=args.path,
-                    model_type=args.model_type,
-                    scope=args.scope,
-                    project_id=args.project_id,
-                    description=args.description,
-                    huggingface_id=args.huggingface_id,
-                )
+            parsed = _register_model(ctx, api)
         elif model_action == "list":
             if ctx.control_mq is None:
                 # ZMQ not available (gateway-only mode) — use HTTP fallback
@@ -7788,7 +7778,8 @@ def main():
     mu_p.add_argument("--name", required=True, help="Model name for registration")
     mu_p.add_argument(
         "--type",
-        choices=MODEL_TYPE_CHOICES,
+        # A science model needs a script block: use `model register` for it.
+        choices=[name for name in MODEL_TYPE_CHOICES if name != "science"],
         default="embedding",
         dest="model_type",
         help="Model type",

@@ -192,6 +192,16 @@ def _resolve_model_entry(
     return None
 
 
+def _refuse_unserved_model(entry: ModelEntry) -> None:
+    """The executor's own check, for a job the submit policy did not see (an
+    administrator's, or one queued before its model was registered again)."""
+    from umrs.model_registry.models import not_served_reason
+
+    reason = not_served_reason(entry.name, entry.model_type.value)
+    if reason:
+        raise RuntimeError(f"endpoints.model_not_servable: {reason}")
+
+
 def _resolve_registered_model(model_name: str) -> dict[str, Any] | None:
     """Resolve a model name from the UMRS catalog (backward-compat wrapper).
 
@@ -586,6 +596,7 @@ class EndpointProvisionBackend(OrchestratorBackend):
                 f"Model '{model_name}' not found in registry. "
                 "Register it first: umrs-server model register {model_name} <path>"
             )
+        _refuse_unserved_model(model_entry)
         if not model_path:
             model_path = model_entry.storage_ref
 

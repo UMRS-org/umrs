@@ -13,6 +13,7 @@ from umrs.client.control_commands import (
     parse_json_object_arg,
     prepare_control_command_line,
 )
+from umrs.client.model_script import register_fields
 from umrs.core.TaskCmdStatus import TaskCmd
 from umrs.core.zmq_correlation import dumps_with_correlation_id
 
@@ -123,6 +124,7 @@ class UMRSControlAPI:
         project_id: str | None = None,
         description: str | None = None,
         huggingface_id: str | None = None,
+        script: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         body = {
             "name": name,
@@ -133,6 +135,8 @@ class UMRSControlAPI:
             "description": description,
             "huggingface_id": huggingface_id,
         }
+        if script is not None:
+            body["script"] = script
         if self._admin_token:
             body["admin_token"] = self._admin_token
         payload = dumps_with_correlation_id(body)
@@ -499,15 +503,7 @@ class UMRSControlAPI:
             if args.model_action == "list":
                 return self.list_models(scope=args.scope)
             if args.model_action == "register":
-                return self.register_model(
-                    name=args.name,
-                    path=args.path,
-                    model_type=args.model_type,
-                    scope=args.scope,
-                    project_id=getattr(args, "project_id", None),
-                    description=args.description,
-                    huggingface_id=args.huggingface_id,
-                )
+                return self.register_model(**register_fields(args))
             if args.model_action == "download":
                 return self.download_model_server_side(
                     repo_id=args.repo_id,

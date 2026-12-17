@@ -44,6 +44,9 @@ class _Cursor:
 
     def execute(self, sql: str, params: Any = ()) -> None:
         text = " ".join(sql.split())
+        self._result = []
+        if "model_policies" in text:
+            return  # this table is not modelled
         verb = text.split(" ", 1)[0]
         {"INSERT": self._insert, "SELECT": self._select, "UPDATE": self._update}[verb](
             text, list(params)
@@ -58,10 +61,10 @@ class _Cursor:
         self._result = [(_NOW, _NOW)]
 
     def _select(self, text: str, params: list[Any]) -> None:
-        listed = re.search(r"SELECT (.*?) FROM", text).group(1)
+        listed = re.search(r"SELECT (?:DISTINCT )?(.*?) FROM", text).group(1)
         key = re.search(r"WHERE (model_id|name) = %s", text)
         rows = [row for row in self._rows.values() if key is None or row[key.group(1)] == params[0]]
-        columns = [name.strip() for name in listed.split(",")]
+        columns = [name.strip().removeprefix("m.") for name in listed.split(",")]
         self._result = [tuple(row.get(c) for c in columns) for row in rows]
 
     def _update(self, text: str, params: list[Any]) -> None:

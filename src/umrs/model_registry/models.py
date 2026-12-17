@@ -3,7 +3,7 @@ Model Registry data models and enums.
 
 Defines:
 - ModelScope: system, project, user
-- ModelType: llm, embedding, vision
+- ModelType: llm, embedding, vision, reranker, ocr, vlm, science
 - ModelStatus: staging, available, deprecated
 - ExecutionAuthority: slurm, k8s, compose (U-807)
 - ModelRefType: filesystem_path, pvc_ref, s3_ref, hf_repo_ref (U-808)
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -26,6 +27,7 @@ from typing import Any
 # Re-export capabilities from the dedicated module (Phase 5)
 from umrs.model_registry.capabilities import ModelCapabilities
 from umrs.model_registry.runtime_config import RuntimeConfig
+from umrs.model_registry.script_contract import ModelScript, model_script_or_none
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +79,7 @@ class ModelType(Enum):
     - RERANKER: Cross-encoder reranker / scorer (vLLM pooling runner)
     - OCR: Document OCR model (e.g. PaddleOCR-VL; vLLM, page -> text)
     - VLM: Vision-language model (vLLM; chat with image inputs)
+    - SCIENCE: One Python script that runs in a workflow step; never served
 
     Added 2026-11-02 (ADR-106 service tier): ``reranker``, ``ocr`` and
     ``vlm``. Their behaviour comes from the sets below, not from scattered
@@ -89,6 +92,7 @@ class ModelType(Enum):
     RERANKER = "reranker"
     OCR = "ocr"
     VLM = "vlm"
+    SCIENCE = "science"
 
 
 #: Every valid ``model_type`` value (the DB CHECK constraint mirrors it).
@@ -110,6 +114,27 @@ IMAGE_UNDERSTANDING_TYPES: frozenset[str] = frozenset({"vision", "vlm"})
 def normalized_model_type(value: object) -> str:
     """A metadata/registry ``model_type`` as a lowercase string; ``llm`` when unset."""
     return str(value or "llm").strip().lower() or "llm"
+
+
+def not_served_reason(name: object, model_type: object) -> str | None:
+    """Why no endpoint can be started for this entry, or None when one can."""
+    if normalized_model_type(model_type) != ModelType.SCIENCE.value:
+        return None
+    return (
+        f"Model '{name}' is a science model: it is one script that runs in a "
+        "workflow step, and it is not served as an endpoint"
+    )
+
+
+def check_script_for_type(model_type: ModelType, script: ModelScript | None) -> None:
+    """A science entry has a ``script`` block, and no other entry has one."""
+    is_science = model_type is ModelType.SCIENCE
+    if is_science and script is None:
+        raise ValueError("A model of type 'science' needs a script block")
+    if script is not None and not is_science:
+        raise ValueError(
+            f"A script block needs model type 'science', not '{model_type.value}'"
+        )
 
 
 class ModelStatus(Enum):
@@ -423,6 +448,20 @@ class ServingProfile:
         )
 
 
+#: ``ModelEntry`` fields that may be given in their stored form.
+_ENTRY_CONVERSIONS: tuple[tuple[str, type, Callable[[Any], Any]], ...] = (
+    ("scope", str, ModelScope),
+    ("model_type", str, ModelType),
+    ("status", str, ModelStatus),
+    ("serving_profile", dict, ServingProfile.from_dict),
+    ("capabilities", dict, ModelCapabilities.from_dict),
+    ("runtime_config", dict, RuntimeConfig.from_dict),
+    ("script", dict, ModelScript.from_dict),
+    ("execution_authority_default", str, ExecutionAuthority),
+    ("model_ref", dict, ModelRef.from_dict),
+)
+
+
 @dataclass
 class ModelEntry:
     """
@@ -462,6 +501,9 @@ class ModelEntry:
     # Runtime configuration (schema v6 — authoritative, replaces serve.slurm derivations)
     runtime_config: RuntimeConfig = field(default_factory=RuntimeConfig)
 
+    # The script of a science model (schema v11); None for every other type
+    script: ModelScript | None = None
+
     # Execution authority default (U-807)
     execution_authority_default: ExecutionAuthority = ExecutionAuthority.COMPOSE
 
@@ -474,25 +516,11 @@ class ModelEntry:
 
     def __post_init__(self) -> None:
         """Validate model entry after initialization."""
-        # Convert string enums if needed
-        if isinstance(self.scope, str):
-            self.scope = ModelScope(self.scope)
-        if isinstance(self.model_type, str):
-            self.model_type = ModelType(self.model_type)
-        if isinstance(self.status, str):
-            self.status = ModelStatus(self.status)
-        if isinstance(self.serving_profile, dict):
-            self.serving_profile = ServingProfile.from_dict(self.serving_profile)
-        if isinstance(self.capabilities, dict):
-            self.capabilities = ModelCapabilities.from_dict(self.capabilities)
-        if isinstance(self.runtime_config, dict):
-            self.runtime_config = RuntimeConfig.from_dict(self.runtime_config)
-        if isinstance(self.execution_authority_default, str):
-            self.execution_authority_default = ExecutionAuthority(
-                self.execution_authority_default
-            )
-        if isinstance(self.model_ref, dict):
-            self.model_ref = ModelRef.from_dict(self.model_ref)
+        # Convert string enums and stored JSON objects if needed
+        for name, raw_type, convert in _ENTRY_CONVERSIONS:
+            value = getattr(self, name)
+            if isinstance(value, raw_type):
+                setattr(self, name, convert(value))
 
         # Validate scope-ownership consistency
         if self.scope == ModelScope.SYSTEM:
@@ -531,6 +559,7 @@ class ModelEntry:
             "serving_profile": self.serving_profile.to_dict(),
             "capabilities": self.capabilities.to_dict(),
             "runtime_config": self.runtime_config.to_dict(),
+            "script": self.script.to_dict() if self.script else None,
             "execution_authority_default": self.execution_authority_default.value,
             "status": self.status.value,
             "created_at": self.created_at.isoformat() if self.created_at else None,
@@ -556,6 +585,7 @@ class ModelEntry:
             serving_profile=ServingProfile.from_dict(data.get("serving_profile", {})),
             capabilities=ModelCapabilities.from_dict(data.get("capabilities", {})),
             runtime_config=RuntimeConfig.from_dict(data.get("runtime_config", {})),
+            script=model_script_or_none(data.get("script")),
             execution_authority_default=ExecutionAuthority(
                 data.get("execution_authority_default", "compose")
             ),
@@ -581,11 +611,12 @@ class ModelEntry:
         model_id, name, scope, owner_id, project_id, storage_ref,
         model_type, huggingface_id, description, serving_profile,
         status, model_ref_json, execution_authority_default,
-        created_at, updated_at, capabilities, runtime_config
+        created_at, updated_at, capabilities, runtime_config, script
         """
         model_ref_data = row[11]  # model_ref_json
         capabilities_data = row[15] if len(row) > 15 else None
         runtime_config_data = row[16] if len(row) > 16 else None
+        script_data = row[17] if len(row) > 17 else None
         return cls(
             model_id=row[0],
             name=row[1],
@@ -604,6 +635,7 @@ class ModelEntry:
             updated_at=row[14],
             capabilities=ModelCapabilities.from_dict(capabilities_data or {}),
             runtime_config=RuntimeConfig.from_dict(runtime_config_data or {}),
+            script=model_script_or_none(script_data),
         )
 
 

@@ -37,12 +37,18 @@ def test_db_check_constraint_lists_every_type():
     assert schema.MODEL_REGISTRY_SCHEMA_VERSION >= 9
 
 
-def test_v9_migration_widens_the_constraint():
+@pytest.mark.parametrize(
+    ("migrate", "values"),
+    [
+        (schema._migrate_to_v9, set(MODEL_TYPE_VALUES) - {"science"}),
+        (schema._migrate_to_v11, set(MODEL_TYPE_VALUES)),
+    ],
+)
+def test_a_migration_widens_the_constraint(migrate, values):
     statements: list[str] = []
-    cur = SimpleNamespace(execute=statements.append)
-    schema._migrate_to_v9(cur)
+    migrate(SimpleNamespace(execute=statements.append))
     assert "DROP CONSTRAINT IF EXISTS model_catalog_entries_model_type_check" in statements[0]
-    assert _check_values(statements[1]) == set(MODEL_TYPE_VALUES)
+    assert _check_values(statements[1]) == values
 
 
 def test_client_choices_match_the_enum():
@@ -86,6 +92,7 @@ def _endpoint(model_type: str | None, **meta):
         ("ocr", False),
         ("embedding", False),
         ("vision", False),
+        ("science", False),
     ],
 )
 def test_knowledge_chat_candidates(model_type, chat):
@@ -110,6 +117,7 @@ def test_knowledge_still_skips_an_embedding_service_kind():
         ("llm", False, False),
         ("ocr", True, False),  # OCR extracts text; it does not caption
         ("reranker", True, False),
+        ("science", True, False),
     ],
 )
 def test_perception_vision_capability(model_type, supports_vision, capable):

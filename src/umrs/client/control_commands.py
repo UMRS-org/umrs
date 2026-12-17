@@ -7,7 +7,15 @@ import re
 from umrs.core.TaskCmdStatus import TaskCmd
 
 PING_TIMEOUT_MS_DEFAULT = 2000
-MODEL_TYPE_CHOICES = ("llm", "embedding", "vision", "reranker", "ocr", "vlm")
+MODEL_TYPE_CHOICES = (
+    "llm",
+    "embedding",
+    "vision",
+    "reranker",
+    "ocr",
+    "vlm",
+    "science",
+)
 MODEL_SCOPE_CHOICES = ("system", "project", "user")
 WORKFLOW_SCOPE_CHOICES = ("system", "user")
 JOB_TYPE_CHOICES = ("endpoint_provision", "index_build", "cleanup")
@@ -84,7 +92,16 @@ def configure_model_register_parser(parser: argparse.ArgumentParser) -> None:
         choices=MODEL_TYPE_CHOICES,
         default="llm",
         dest="model_type",
-        help="Model type",
+        help="Model type (science: one Python script, see --script-file)",
+    )
+    parser.add_argument(
+        "--script-file",
+        default=None,
+        metavar="FILE",
+        help=(
+            "YAML or JSON file with the script block of a science model: file, "
+            "input, output, image, resources, parameters (needs --type science)"
+        ),
     )
     parser.add_argument(
         "--scope",
