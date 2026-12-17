@@ -16,6 +16,7 @@ from botocore.exceptions import (
     FlexibleChecksumError,
     IncompleteReadError,
     ParamValidationError,
+    ResponseStreamingError,
 )
 from charset_normalizer import from_bytes, from_path
 from PIL import Image
@@ -353,7 +354,7 @@ def count_objects_in_bucket(s3, bucket_name, verbose=False):
         raise RuntimeError(f"Error accessing bucket '{bucket_name}': {e}") from e
 
 
-def list_s3_bucket(s3, bucket_name, prefix=""):
+def list_s3_bucket(s3, bucket_name, prefix="", raise_errors=False):
     """
     List all objects in an S3 bucket, optionally restricted to one subdirectory.
 
@@ -363,6 +364,9 @@ def list_s3_bucket(s3, bucket_name, prefix=""):
     bucket_name : str
     prefix : str
         e.g. "folder/subfolder/" — only files under this path are listed.
+    raise_errors : bool
+        Raise when the bucket cannot be listed. By default the error is
+        printed and the objects listed so far are returned.
 
     Returns
     -------
@@ -404,10 +408,13 @@ def list_s3_bucket(s3, bucket_name, prefix=""):
             else:
                 break
 
-    except s3.exceptions.NoSuchBucket:
-        print(f"Bucket not found: {bucket_name}")
     except Exception as e:
-        print(f"Error listing bucket '{bucket_name}': {e}")
+        if raise_errors:
+            raise
+        if isinstance(e, s3.exceptions.NoSuchBucket):
+            print(f"Bucket not found: {bucket_name}")
+        else:
+            print(f"Error listing bucket '{bucket_name}': {e}")
 
     return objects_list, total_size, checksums
 
@@ -419,7 +426,14 @@ _STORE_FAILURE_CODES = frozenset(
 )
 #: ``BotoCoreError`` classes that concern one object: an invalid key (no
 #: request was sent), and a body that is cut or does not match its checksum.
-_ONE_OBJECT_ERRORS = (ParamValidationError, FlexibleChecksumError, IncompleteReadError)
+#: A cut body is ``ResponseStreamingError`` with urllib3 2, else
+#: ``IncompleteReadError``.
+_ONE_OBJECT_ERRORS = (
+    ParamValidationError,
+    FlexibleChecksumError,
+    IncompleteReadError,
+    ResponseStreamingError,
+)
 
 
 def is_store_failure(exc: BaseException) -> bool:
