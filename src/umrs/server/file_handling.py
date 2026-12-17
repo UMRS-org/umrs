@@ -299,8 +299,8 @@ def _refuse_secrets(zf) -> None:
     """A bundle that carries a credential is refused before anything is
     written (2026-12-04): a workflow is code other people may be given, and
     the server keeps every version. The refusal names the file, the line
-    and the kind, never the value (``umrs.server.bundle_secret_scan``)."""
-    from umrs.server.bundle_secret_scan import first_secret, refusal_message
+    and the kind, never the value (``umrs.shared.secret_scan``)."""
+    from umrs.shared.secret_scan import first_secret, refusal_message
 
     finding = first_secret(zf)
     if finding is not None:

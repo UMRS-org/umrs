@@ -20,8 +20,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from umrs.api.workflows import router
-from umrs.server import bundle_secret_scan as scan
 from umrs.server.file_handling import upload_workflow_bundle
+from umrs.shared import secret_scan as scan
 
 CODE = "x-platform-error-code"
 HMAC_SECRET = "test-secret"
