@@ -35,6 +35,7 @@ from umrs.client.control_commands import (
     configure_model_register_parser,
     configure_ping_parser,
     configure_status_parser,
+    configure_workflow_executions_parser,
     configure_workflow_list_parser,
     configure_workflow_run_parser,
     parse_duration_seconds,
@@ -66,6 +67,7 @@ from umrs.shared.connection_profiles import (
     discover_connection_profiles,
     get_profile_path,
     import_connection_profile,
+    names_control_server,
     resolve_connection,
     set_current_profile_name,
 )
@@ -460,6 +462,8 @@ def _handle_info(args):
             "bucket list",
             "model list/register/delete",
             "workflow upload/export",
+            "workflow run/status/results/cancel/list/executions (https address)",
+            "job list/status, endpoint list, bucket status (https address)",
         }
         if gateway_url
         else set()
@@ -3815,9 +3819,60 @@ def _is_gateway_model_action(args) -> bool:
     return getattr(args, "model_action", None) in {"list", "register", "delete"}
 
 
+# Commands with an HTTPS route: action -> (argument that names the
+# subcommand, subcommands). They use it when the profile has an HTTPS gateway.
+_HTTPS_ACTIONS = {
+    "workflow": (
+        "workflow_action",
+        {"run", "status", "results", "cancel", "list", "executions"},
+    ),
+    "job": ("job_action", {"list", "status"}),
+    "endpoint": ("endpoint_action", {"list"}),
+    "bucket": ("bucket_action", {"status"}),
+}
+
+
+def _is_https_gateway(gateway_url: str | None) -> bool:
+    """An address the token may be sent to: https, or http on this machine."""
+    from umrs.client.transport import validate_gateway_url
+
+    try:
+        validate_gateway_url(gateway_url or "")
+    except ValueError:
+        return False
+    return True
+
+
+def _names_zmq_server(args) -> bool:
+    return names_control_server(
+        getattr(args, "server_ip", None), getattr(args, "control_port", None)
+    )
+
+
+def _is_https_action(args, gateway_url: str | None) -> bool:
+    """Whether this command goes to the gateway of the profile.
+
+    Never when the user names a ZeroMQ server: it can be another deployment,
+    and a run must not start or stop on a server the user did not name.
+    """
+    if _names_zmq_server(args):
+        return False
+    argument, subcommands = _HTTPS_ACTIONS.get(args.action, ("", set()))
+    if getattr(args, argument, None) not in subcommands:
+        return False
+    return _is_https_gateway(gateway_url)
+
+
+def _is_bucket_status(args) -> bool:
+    """It has no ZeroMQ form: without an HTTPS gateway it only prints an error."""
+    if args.action != "bucket":
+        return False
+    return getattr(args, "bucket_action", None) == "status"
+
+
 def _action_can_skip_zmq(args, gateway_url: str | None) -> bool:
     """Whether this action already has a local or HTTP implementation."""
-    if _is_local_workflow_validation(args):
+    if _is_local_workflow_validation(args) or _is_bucket_status(args):
         return True
     if not gateway_url:
         return False
@@ -3825,7 +3880,7 @@ def _action_can_skip_zmq(args, gateway_url: str | None) -> bool:
         return True
     if _is_gateway_bucket_list(args) or _is_gateway_workflow_action(args):
         return True
-    return _is_gateway_model_action(args)
+    return _is_gateway_model_action(args) or _is_https_action(args, gateway_url)
 
 
 def _action_ping(ctx):
@@ -4206,6 +4261,62 @@ def _action_model(ctx):
     return exit_code
 
 
+def _print_job_list(parsed: dict) -> None:
+    """Pretty-print the ``job list`` response."""
+    jobs = parsed.get("jobs", [])
+    if not jobs:
+        print(f"  {_dim('No jobs found.')}")
+    else:
+        print(_section("Jobs"))
+        print(
+            "  "
+            + "  ".join(
+                [
+                    _fmt_cell("Job ID", 18, style=_bold),
+                    _fmt_cell("Status", 10, style=_bold),
+                    _fmt_cell("Type", 18, style=_bold),
+                    _bold("Project"),
+                ]
+            )
+        )
+        print(f"  {_dim('-' * 70)}")
+        for job in jobs:
+            st = job.get("status", "")
+            if st in ("completed", "done"):
+                st_str = _green(st)
+            elif st in ("failed", "cancelled"):
+                st_str = _red(st)
+            elif st in ("running",):
+                st_str = _cyan(st)
+            else:
+                st_str = _yellow(st)
+            print(
+                f"  {job.get('job_id', ''):18s}  "
+                f"{st_str}  "
+                f"{job.get('job_type', ''):18s}  "
+                f"{_dim(job.get('project_id', ''))}"
+            )
+
+
+def _print_job_status(parsed: dict) -> None:
+    """Pretty-print the ``job status`` response."""
+    job = parsed.get("job", {})
+    st = job.get("status", "")
+    if st in ("completed", "done"):
+        st_str = _green(st)
+    elif st in ("failed", "cancelled"):
+        st_str = _red(st)
+    elif st in ("running",):
+        st_str = _cyan(st)
+    else:
+        st_str = _yellow(st)
+    print(_section("Job Details"))
+    print(_kv("job_id", _bold(job.get("job_id", ""))))
+    print(_kv("status", st_str))
+    print(_kv("job_type", job.get("job_type", "")))
+    print(_kv("project_id", job.get("project_id", "")))
+
+
 def _action_job(ctx):
     args = ctx.args
     client_id = _resolve_control_client_id(ctx.user)
@@ -4255,55 +4366,9 @@ def _action_job(ctx):
         else:
             if parsed.get("status") == "ok":
                 if job_action == "list":
-                    jobs = parsed.get("jobs", [])
-                    if not jobs:
-                        print(f"  {_dim('No jobs found.')}")
-                    else:
-                        print(_section("Jobs"))
-                        print(
-                            "  "
-                            + "  ".join(
-                                [
-                                    _fmt_cell("Job ID", 18, style=_bold),
-                                    _fmt_cell("Status", 10, style=_bold),
-                                    _fmt_cell("Type", 18, style=_bold),
-                                    _bold("Project"),
-                                ]
-                            )
-                        )
-                        print(f"  {_dim('-' * 70)}")
-                        for job in jobs:
-                            st = job.get("status", "")
-                            if st in ("completed", "done"):
-                                st_str = _green(st)
-                            elif st in ("failed", "cancelled"):
-                                st_str = _red(st)
-                            elif st in ("running",):
-                                st_str = _cyan(st)
-                            else:
-                                st_str = _yellow(st)
-                            print(
-                                f"  {job.get('job_id', ''):18s}  "
-                                f"{st_str}  "
-                                f"{job.get('job_type', ''):18s}  "
-                                f"{_dim(job.get('project_id', ''))}"
-                            )
+                    _print_job_list(parsed)
                 elif job_action == "status":
-                    job = parsed.get("job", {})
-                    st = job.get("status", "")
-                    if st in ("completed", "done"):
-                        st_str = _green(st)
-                    elif st in ("failed", "cancelled"):
-                        st_str = _red(st)
-                    elif st in ("running",):
-                        st_str = _cyan(st)
-                    else:
-                        st_str = _yellow(st)
-                    print(_section("Job Details"))
-                    print(_kv("job_id", _bold(job.get("job_id", ""))))
-                    print(_kv("status", st_str))
-                    print(_kv("job_type", job.get("job_type", "")))
-                    print(_kv("project_id", job.get("project_id", "")))
+                    _print_job_status(parsed)
                 else:
                     print(f"{_green('✓')} {parsed.get('message', 'OK')}")
             else:
@@ -4321,6 +4386,56 @@ def _action_job(ctx):
     finally:
         ctx.control_mq.close()
     return exit_code
+
+
+def _print_endpoint_list(parsed: dict) -> None:
+    """Pretty-print the ``endpoint list`` response."""
+    endpoints = parsed.get("endpoints") or parsed.get("jobs", [])
+    if not endpoints:
+        print(f"  {_dim('No endpoint jobs found.')}")
+    else:
+        print(_section("Endpoints"))
+        print(
+            "  "
+            + "  ".join(
+                [
+                    _fmt_cell("Job ID", 18, style=_bold),
+                    _fmt_cell("Status", 10, style=_bold),
+                    _fmt_cell("Model", 24, style=_bold),
+                    _fmt_cell("Idle TTL", 8, style=_bold),
+                    _bold("Backend"),
+                ]
+            )
+        )
+        print(f"  {_dim('-' * 92)}")
+        for job in endpoints:
+            spec = job.get("spec") or {}
+            status = job.get("status", "")
+            if status in ("failed", "cancelled"):
+                status_str = _red(status)
+            elif status == "running":
+                status_str = _cyan(status)
+            elif status == "completed":
+                status_str = _green(status)
+            else:
+                status_str = _yellow(status)
+            print(
+                "  "
+                + "  ".join(
+                    [
+                        _fmt_cell(job.get("job_id", ""), 18),
+                        _fmt_cell(status_str, 10),
+                        _fmt_cell(spec.get("model", ""), 24),
+                        _fmt_cell(
+                            _format_duration_label(
+                                spec.get("idle_ttl_sec")
+                            ),
+                            8,
+                        ),
+                        _dim(_endpoint_backend_ref(job) or "-"),
+                    ]
+                )
+            )
 
 
 def _action_endpoint(ctx):
@@ -4376,52 +4491,7 @@ def _action_endpoint(ctx):
         else:
             if parsed.get("status") == "ok":
                 if endpoint_action == "list":
-                    endpoints = parsed.get("endpoints") or parsed.get("jobs", [])
-                    if not endpoints:
-                        print(f"  {_dim('No endpoint jobs found.')}")
-                    else:
-                        print(_section("Endpoints"))
-                        print(
-                            "  "
-                            + "  ".join(
-                                [
-                                    _fmt_cell("Job ID", 18, style=_bold),
-                                    _fmt_cell("Status", 10, style=_bold),
-                                    _fmt_cell("Model", 24, style=_bold),
-                                    _fmt_cell("Idle TTL", 8, style=_bold),
-                                    _bold("Backend"),
-                                ]
-                            )
-                        )
-                        print(f"  {_dim('-' * 92)}")
-                        for job in endpoints:
-                            spec = job.get("spec") or {}
-                            status = job.get("status", "")
-                            if status in ("failed", "cancelled"):
-                                status_str = _red(status)
-                            elif status == "running":
-                                status_str = _cyan(status)
-                            elif status == "completed":
-                                status_str = _green(status)
-                            else:
-                                status_str = _yellow(status)
-                            print(
-                                "  "
-                                + "  ".join(
-                                    [
-                                        _fmt_cell(job.get("job_id", ""), 18),
-                                        _fmt_cell(status_str, 10),
-                                        _fmt_cell(spec.get("model", ""), 24),
-                                        _fmt_cell(
-                                            _format_duration_label(
-                                                spec.get("idle_ttl_sec")
-                                            ),
-                                            8,
-                                        ),
-                                        _dim(_endpoint_backend_ref(job) or "-"),
-                                    ]
-                                )
-                            )
+                    _print_endpoint_list(parsed)
                 elif endpoint_action == "status":
                     job = parsed.get("endpoint") or parsed.get("job", {})
                     spec = job.get("spec") or {}
@@ -4526,6 +4596,203 @@ def _action_monitor(ctx):
     finally:
         ctx.control_mq.close()
     return 0
+
+
+def _https_transport(ctx):
+    """The shared HTTPS transport for this profile; None when it has no token."""
+    from umrs.client.transport import GatewayTransport, TransportConfig
+
+    token = (_resolve_session_jwt(ctx.connection) or "").strip()
+    if not token:
+        return None
+    return GatewayTransport(TransportConfig(_get_gateway_url_from_ctx(ctx), token))
+
+
+def _missing_token_reply(ctx) -> dict:
+    profile = getattr(ctx.connection, "profile_name", None) or "default"
+    return {
+        "status": "error",
+        "message": (
+            f"No token for the gateway of profile '{profile}'. "
+            "Run `umrs login <token>`, or set UMRS_JWT_TOKEN."
+        ),
+        "code": "token_missing",
+    }
+
+
+def _print_https_error(parsed: dict) -> None:
+    print(f"{_red('✗')} {parsed.get('message', 'unknown error')}")
+    for label, key in (
+        ("code", "code"),
+        ("HTTP status", "http_status"),
+        ("request id", "request_id"),
+    ):
+        if parsed.get(key):
+            print(f"  {label}: {parsed[key]}")
+
+
+def _run_https_command(ctx, request, show) -> int:
+    """One command over HTTPS: ``request(transport)`` gives the reply to print.
+
+    A refusal or a network failure ends the command. It is not tried again
+    over ZeroMQ: a run could start twice.
+    """
+    try:
+        transport = _https_transport(ctx)
+        parsed = request(transport) if transport else _missing_token_reply(ctx)
+    except ValueError as exc:
+        parsed = {"status": "error", "message": str(exc)}
+    ok = parsed.get("status") == "ok"
+    if ctx.args.output == "json":
+        print(_json.dumps(parsed, ensure_ascii=False))
+    elif ok:
+        show(parsed)
+    else:
+        _print_https_error(parsed)
+    return 0 if ok else 1
+
+
+def _workflow_run_params(ctx) -> dict:
+    args = ctx.args
+    params = (
+        parse_json_object_arg(args.params, field_name="params") if args.params else {}
+    )
+    bucket = _resolve_workflow_bucket(ctx, args.bucket)
+    return {**params, "bucket": bucket} if bucket else params
+
+
+def _print_workflow_cancel(parsed: dict) -> None:
+    print(f"{_green('✓')} {parsed['message']}")
+
+
+def _workflow_https_result(transport, ctx):
+    """Send the request of one ``umrs workflow`` subcommand."""
+    from umrs.client import workflow_http
+
+    args = ctx.args
+    action = args.workflow_action
+    if action == "run":
+        params = _workflow_run_params(ctx)
+        return workflow_http.run(transport, args.workflow_name, params)
+    if action == "list":
+        return workflow_http.list_workflows(
+            transport, scope=args.scope, user=args.user, name=args.name
+        )
+    if action == "executions":
+        if args.project_id:
+            raise ValueError("--project has no use over HTTPS: the token names the project.")
+        return workflow_http.executions(
+            transport, user=args.user, status=args.status, limit=args.limit
+        )
+    return getattr(workflow_http, action)(transport, args.execution_id)
+
+
+def _action_workflow_https(ctx) -> int:
+    """The ``umrs workflow`` subcommands of ``_HTTPS_ACTIONS``."""
+    from umrs.client import workflow_http
+
+    action = ctx.args.workflow_action
+    show = {
+        "run": _print_workflow_run,
+        "status": _print_workflow_status,
+        "results": _print_workflow_results,
+        "cancel": _print_workflow_cancel,
+        "list": _print_workflow_list,
+        "executions": _print_workflow_executions,
+    }[action]
+    return _run_https_command(
+        ctx,
+        lambda transport: workflow_http.cli_reply(
+            action, _workflow_https_result(transport, ctx)
+        ),
+        show,
+    )
+
+
+def _action_job_https(ctx) -> int:
+    """``umrs job list | status`` over HTTPS."""
+    from umrs.client import job_http
+
+    args = ctx.args
+    if args.job_action == "status":
+        return _run_https_command(
+            ctx, lambda transport: job_http.get_job(transport, args.job_id), _print_job_status
+        )
+    return _run_https_command(
+        ctx,
+        lambda transport: job_http.list_jobs(
+            transport,
+            project=args.project,
+            status=args.status,
+            job_type=args.job_type,
+            limit=args.limit,
+            offset=args.offset,
+        ),
+        _print_job_list,
+    )
+
+
+def _action_endpoint_https(ctx) -> int:
+    """``umrs endpoint list`` over HTTPS."""
+    from umrs.client import job_http
+
+    args = ctx.args
+    return _run_https_command(
+        ctx,
+        lambda transport: job_http.list_endpoints(
+            transport,
+            project=args.project,
+            status=args.status,
+            limit=args.limit,
+            offset=args.offset,
+        ),
+        _print_endpoint_list,
+    )
+
+
+def _print_bucket_status(parsed: dict) -> None:
+    """Pretty-print the ``bucket status`` response."""
+    state = parsed["bucket_status"]
+    print(_section(f"Bucket {state.get('bucket', '?')}"))
+    if not state.get("pipeline_configured"):
+        print(f"  {_dim('No pipeline works on this bucket.')}")
+        return
+    for key in (
+        "status",
+        "updated_at",
+        "objects_indexed",
+        "submitted",
+        "already_indexed",
+        "waiting",
+        "failed",
+    ):
+        value = state.get(key)
+        print(_kv(key, _dim("not known") if value is None else str(value)))
+
+
+def _action_bucket_https(ctx) -> int:
+    """``umrs bucket status`` (the route has no ZeroMQ form)."""
+    from umrs.client import bucket_http
+
+    bucket = _resolve_workflow_bucket(ctx, ctx.args.name)
+    return _run_https_command(
+        ctx, lambda transport: bucket_http.bucket_status(transport, bucket), _print_bucket_status
+    )
+
+
+def _action_https_entry(ctx) -> int:
+    """HTTPS when ``main`` opened no queue for it; else the ZeroMQ handler."""
+    over_https, over_zmq = {
+        "workflow": (_action_workflow_https, _action_workflow),
+        "job": (_action_job_https, _action_job),
+        "endpoint": (_action_endpoint_https, _action_endpoint),
+        "bucket": (_action_bucket_https, _action_bucket),
+    }[ctx.args.action]
+    if ctx.control_mq is None and _is_https_action(
+        ctx.args, _get_gateway_url_from_ctx(ctx)
+    ):
+        return over_https(ctx)
+    return over_zmq(ctx)
 
 
 def _action_workflow(ctx):
@@ -4823,7 +5090,7 @@ def _print_workflow_results(parsed: dict) -> None:
     if artifacts:
         print(f"\n{_bold('Artifacts')}:")
         for a in artifacts:
-            print(f"  • {a}")
+            print(f"  • {a.get('key', a) if isinstance(a, dict) else a}")
 
 
 def _print_workflow_errors(parsed: dict) -> None:
@@ -6850,6 +7117,19 @@ def _action_s3_transfer(ctx):
 # === Umbrella command handlers ===
 
 
+def _bucket_status_refusal(args) -> str:
+    if _names_zmq_server(args):
+        return (
+            "bucket status asks the gateway of the profile, not a ZeroMQ server. "
+            "Leave out --server-ip, --control-port, UMRS_SERVER_HOST and "
+            "UMRS_CONTROL_PORT, or choose another --profile."
+        )
+    return (
+        "bucket status needs an https gateway address in the "
+        "connection profile. Run `umrs login <token>` to set one."
+    )
+
+
 def _action_bucket(ctx):
     """Dispatch bucket subcommands."""
     action = getattr(ctx.args, "bucket_action", None)
@@ -6872,9 +7152,19 @@ def _action_bucket(ctx):
         except Exception as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
+    elif action == "status":
+        print(
+            api_json(
+                status="error",
+                action="bucket",
+                message=_bucket_status_refusal(ctx.args),
+                output_format=ctx.args.output,
+            )
+        )
+        return 1
     else:
         print(
-            "Unknown bucket action. Use: bucket list|purge|create",
+            "Unknown bucket action. Use: bucket list|status|purge|create",
             file=sys.stderr,
         )
         return 1
@@ -6985,12 +7275,12 @@ def _action_project(ctx):
 _ACTION_HANDLERS = {
     "ping": _action_ping,
     "model": _action_model,
-    "job": _action_job,
-    "endpoint": _action_endpoint,
+    "job": _action_https_entry,
+    "endpoint": _action_https_entry,
     "monitor": _action_monitor,
-    "workflow": _action_workflow,
+    "workflow": _action_https_entry,
     # New umbrella handlers
-    "bucket": _action_bucket,
+    "bucket": _action_https_entry,
     "data": _action_data,
     "project": _action_project,
     # Legacy flat commands (backward compat)
@@ -7574,6 +7864,11 @@ def main():
         help="Bucket name to create",
     )
 
+    bs_p = bucket_sub.add_parser(
+        "status", help="Show what the pipeline did with a bucket (HTTPS)"
+    )
+    bs_p.add_argument("name", help="Bucket alias or full bucket name")
+
     # === Data transfer commands ===
     data_p = subparsers.add_parser("data", help="Data transfer (upload, download)")
     data_sub = data_p.add_subparsers(dest="data_action", required=True)
@@ -7967,6 +8262,10 @@ def main():
     # workflow status
     wst_p = wf_sub.add_parser("status", help="Show execution status for a workflow run")
     wst_p.add_argument("execution_id", help="Execution ID to inspect")
+
+    # workflow executions
+    wex_p = wf_sub.add_parser("executions", help="List your workflow runs, newest first")
+    configure_workflow_executions_parser(wex_p)
 
     # workflow results
     wres_p = wf_sub.add_parser(
