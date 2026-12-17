@@ -22,6 +22,9 @@ _REPLY_KEY = {
     "executions": "executions",
 }
 
+_MAX_EXECUTIONS = 500
+_DEFAULT_EXECUTIONS = 50
+
 _MAYBE_STARTED = (
     " The run may have started. Check `umrs workflow executions` before you try again."
 )
@@ -89,10 +92,14 @@ def executions(
     *,
     user: str | None = None,
     status: str | None = None,
-    limit: int = 50,
+    limit: int = _DEFAULT_EXECUTIONS,
 ) -> HTTPResult:
-    """Read the caller's runs, newest first."""
-    params = {"user_id": user, "status": status, "limit": limit}
+    """Read the caller's runs, newest first.
+
+    A limit out of range gives the default, as over ZeroMQ.
+    """
+    rows = limit if 1 <= limit <= _MAX_EXECUTIONS else _DEFAULT_EXECUTIONS
+    params = {"user_id": user, "status": status, "limit": rows}
     return transport.request("GET", _EXECUTIONS, params=params)
 
 

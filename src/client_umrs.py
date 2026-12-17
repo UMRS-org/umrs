@@ -67,6 +67,7 @@ from umrs.shared.connection_profiles import (
     discover_connection_profiles,
     get_profile_path,
     import_connection_profile,
+    names_control_server,
     resolve_connection,
     set_current_profile_name,
 )
@@ -3833,7 +3834,20 @@ def _is_https_gateway(gateway_url: str | None) -> bool:
     return True
 
 
+def _names_zmq_server(args) -> bool:
+    return names_control_server(
+        getattr(args, "server_ip", None), getattr(args, "control_port", None)
+    )
+
+
 def _is_https_action(args, gateway_url: str | None) -> bool:
+    """Whether this command goes to the gateway of the profile.
+
+    Never when the user names a ZeroMQ server: it can be another deployment,
+    and a run must not start or stop on a server the user did not name.
+    """
+    if _names_zmq_server(args):
+        return False
     argument, subcommands = _HTTPS_ACTIONS.get(args.action, ("", set()))
     if getattr(args, argument, None) not in subcommands:
         return False
@@ -7094,6 +7108,19 @@ def _action_s3_transfer(ctx):
 # === Umbrella command handlers ===
 
 
+def _bucket_status_refusal(args) -> str:
+    if _names_zmq_server(args):
+        return (
+            "bucket status asks the gateway of the profile, not a ZeroMQ server. "
+            "Leave out --server-ip, --control-port, UMRS_SERVER_HOST and "
+            "UMRS_CONTROL_PORT, or choose another --profile."
+        )
+    return (
+        "bucket status needs an https gateway address in the "
+        "connection profile. Run `umrs login <token>` to set one."
+    )
+
+
 def _action_bucket(ctx):
     """Dispatch bucket subcommands."""
     action = getattr(ctx.args, "bucket_action", None)
@@ -7121,10 +7148,7 @@ def _action_bucket(ctx):
             api_json(
                 status="error",
                 action="bucket",
-                message=(
-                    "bucket status needs an https gateway address in the "
-                    "connection profile. Run `umrs login <token>` to set one."
-                ),
+                message=_bucket_status_refusal(ctx.args),
                 output_format=ctx.args.output,
             )
         )
