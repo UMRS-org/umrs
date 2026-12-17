@@ -6,18 +6,22 @@ The journey runs the real server and the real ``umrs-server admin`` and
 For throwaway services only. A run is kept apart from other runs on the same
 services (scratch homes, a unique user and unique database names, free
 ports, a server that listens on loopback only), and the teardown removes what
-the run created and then checks that nothing is left. Two things reach past
+the run created and then checks that nothing is left. Three things reach past
 the run all the same:
 
 * Every server start sets the password of the cluster-wide Postgres role
   ``umrs_server_db_user`` to the superuser's password. The role has a fixed
   name and is never removed. A run refuses to start when the role already
   has another password, because another server depends on it then.
+* The product's migrations create the cluster-wide roles ``umrs_api`` and
+  ``umrs_infer`` when they are absent. They cannot log in, and they stay.
 * A hard kill (SIGTERM, SIGKILL, or xdist ending a worker it had to
   interrupt) runs no teardown, or only its first part. A helper process
   still stops the server and deletes the copy of the object store admin
-  key, but the run's databases, role, bucket and S3 user can stay. Every
-  such name holds ``journey`` and the run's eight hex digits.
+  key, but the run's databases, role, bucket and S3 user can stay. With
+  xdist that includes a plain Ctrl-C: a worker gets ten seconds, and the
+  product's delete command alone can take longer. Every such name holds
+  ``journey`` and the run's eight hex digits.
 
 The few steps no command covers are small named helpers. Each says which
 missing product function it stands for.
@@ -71,12 +75,14 @@ SERVER_READY_TIMEOUT_S = 240
 EXPORT_TIMEOUT_S = 180
 
 # Runs in a helper process. The read ends when the test process is gone,
-# however it died. Neither the server nor the admin key file may outlive it.
+# however it died, or when the teardown is over. Neither the server nor the
+# admin key file may outlive it. Any byte read means the server is already
+# stopped, so its process id may belong to another program by now.
 _WATCHDOG = """
 import contextlib, os, signal, sys
-sys.stdin.buffer.read()
-with contextlib.suppress(OSError):
-    os.killpg(int(sys.argv[1]), signal.SIGKILL)
+if not sys.stdin.buffer.read():
+    with contextlib.suppress(OSError):
+        os.killpg(int(sys.argv[1]), signal.SIGKILL)
 with contextlib.suppress(OSError):
     os.unlink(sys.argv[2])
 """
@@ -592,19 +598,33 @@ def stop_server(site: Site) -> None:
     """Kill the server and every process it started, at once.
 
     No clean exit: the server holds nothing worth keeping, and a slow stop
-    can use up the time a parallel worker gets for its teardown.
+    can use up the time a parallel worker gets for its teardown. The helper
+    stays: the admin key file is still needed, and this process can be
+    killed before it deletes the file itself.
     """
-    if site.watchdog is not None:
-        # Stopped first, so it cannot fire later at a process id used again.
-        site.watchdog.kill()
-        site.watchdog.communicate()
     if site.process is not None:
         # The server runs in its own session, so its pid names its group.
         with contextlib.suppress(ProcessLookupError):
             os.killpg(site.process.pid, signal.SIGKILL)
+        # Told before the wait: until then the process id cannot be used again.
+        _tell_watchdog_server_is_gone(site)
         site.process.wait(timeout=30)
     if site.log_handle is not None:
         site.log_handle.close()
+
+
+def _tell_watchdog_server_is_gone(site: Site) -> None:
+    if site.watchdog is not None and site.watchdog.stdin is not None:
+        with contextlib.suppress(OSError):
+            site.watchdog.stdin.write(b"stopped")
+            site.watchdog.stdin.flush()
+
+
+def _delete_admin_key_file(site: Site) -> None:
+    """Delete the admin key file and let the helper end."""
+    site.admin_key_file.unlink(missing_ok=True)
+    if site.watchdog is not None:
+        site.watchdog.communicate(timeout=30)
 
 
 def issue_token(site: Site) -> str:
@@ -735,7 +755,7 @@ def _remove_from_services(site: Site) -> None:
         try:
             drop_site_databases(site)
         finally:
-            site.admin_key_file.unlink(missing_ok=True)
+            _delete_admin_key_file(site)
     try:
         left = left_on_services(site)
     except Exception as exc:
