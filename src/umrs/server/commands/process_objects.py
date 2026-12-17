@@ -23,7 +23,7 @@ from .base import CommandHandler, HandlerContext
 
 logger = logging.getLogger(__name__)
 
-_KEY = "process_objects"
+_KEY = TaskCmd.PROCESS_OBJECTS
 
 
 def _dispatch_entries(ctx: HandlerContext, client_entries, client_callbacks) -> None:

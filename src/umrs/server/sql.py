@@ -1177,12 +1177,17 @@ def store_one_embedding_in_db(
         table_name: Name of the table to store embeddings
         bucket_name: Name of the S3 bucket
         s3_key: S3 object key
+
+    Returns:
+        True once the row is committed; False when the write failed (the
+        error is logged and rolled back here, not raised).
     """
     date = datetime.today().strftime("%Y-%m-%d")
     time = datetime.now().strftime("%H:%M:%S")
 
     conn = data_base.get_conn()
     cur = None
+    stored = False
     try:
         cur = conn.cursor()
 
@@ -1302,6 +1307,7 @@ def store_one_embedding_in_db(
                 )
 
         conn.commit()
+        stored = True
 
         if not silent:
             logger.debug(
@@ -1327,6 +1333,63 @@ def store_one_embedding_in_db(
             except Exception as close_err:
                 logger.info(f"Warning: Failed to close cursor: {close_err}")
         data_base.put_conn(conn)
+    return stored
+
+
+def set_file_checksum(data_base, table_name, s3_object, checksum):
+    """Give the chunks just written ("pending:<checksum>") the file's checksum."""
+    update = "UPDATE {} SET checksum = %s WHERE s3_object = %s AND checksum = %s"
+    table = sql.Identifier(table_name)
+    conn = data_base.get_conn()
+    try:
+        with conn.cursor() as cur:
+            params = (checksum, s3_object, f"pending:{checksum}")
+            cur.execute(sql.SQL(update).format(table), params)
+        conn.commit()
+    finally:
+        data_base.put_conn(conn)
+
+
+def _store_text_object(
+    data_base, chunks, table_name, bucket_name, s3_key, saved_s3_object, metadata,
+    model_name, checksum,
+) -> bool:
+    """Write the chunks of one text file, then mark the file complete.
+
+    The chunks are written with checksum ``pending:<checksum>`` and get the
+    file's checksum only once every one of them is stored. A file cut in the
+    middle, by a stop of the server or by a chunk whose write failed (False,
+    the chunks stay pending), reads as a mismatch and is written again by
+    the next UPDATE.
+    """
+    stored = [
+        store_one_embedding_in_db(
+            data_base,
+            embedding=chunk["embedding"],
+            table_name=table_name,
+            bucket_name=bucket_name,
+            s3_key=s3_key,
+            saved_s3_object=saved_s3_object,
+            content=chunk["text"],
+            start=chunk["start"],
+            end=chunk["end"],
+            md5=chunk["md5"],
+            metadata=metadata,
+            model_name=model_name,
+            checksum=f"pending:{checksum}",
+        )
+        for chunk in sorted(chunks, key=lambda chunk: chunk["start"])
+    ]
+    s3_object = f"{bucket_name}/{s3_key}"
+    if not all(stored):
+        logger.warning(
+            "%d of %d chunks of '%s' were not stored in '%s': the file stays "
+            "pending and is written again by the next UPDATE",
+            stored.count(False), len(stored), s3_object, table_name,
+        )
+        return False
+    set_file_checksum(data_base, table_name, s3_object, checksum)
+    return True
 
 
 def store_embeddings_in_db(
@@ -1391,23 +1454,10 @@ def store_embeddings_in_db(
             checksums,
             strict=False,
         ):
-            sorted_chunks = sorted(chunked_embeddings, key=lambda chunk: chunk["start"])
-            for chunk in sorted_chunks:
-                store_one_embedding_in_db(
-                    data_base,
-                    embedding=chunk["embedding"],
-                    table_name=table_name,
-                    bucket_name=bucket_name,
-                    s3_key=s3_key,
-                    saved_s3_object=saved_s3_object,
-                    content=chunk["text"],
-                    start=chunk["start"],
-                    end=chunk["end"],
-                    md5=chunk["md5"],
-                    metadata=metadata,
-                    model_name=model_name,
-                    checksum=checksum,
-                )
+            _store_text_object(
+                data_base, chunked_embeddings, table_name, bucket_name, s3_key,
+                saved_s3_object, metadata, model_name, checksum,
+            )
 
     else:
         raise ValueError(

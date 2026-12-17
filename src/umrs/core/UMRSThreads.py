@@ -57,11 +57,32 @@ def _sanitize_status_data(data):
 
 
 class ThreadStatus:
-    # A model group waiting in the ModelBatchDispatcher: no pool job yet.
-    # Clients treat every status but Done/Idle as unfinished work.
-    QUEUED = "Queued"
     RUNNING = "Running"
     DONE = "Done"
+    # Per-work (per-bucket) statuses of a PROCESS_OBJECTS job: one job serves
+    # many clients, hence its own status says nothing about one bucket.
+    # Queued (waiting in the ModelBatchDispatcher), Pending (job started),
+    # Running (first forward pass), then Done or Error.
+    QUEUED = "Queued"
+    PENDING = "Pending"
+    ERROR = "Error"
+
+
+def _user_status(works) -> tuple:
+    """(status, updated_at) of one client from its works in a job entry,
+    when they carry their own status (per-bucket job); (None, None) when they
+    do not (the entry's status is then the client's)."""
+    statuses = [w["status"] for w in works if "status" in w]
+    if not statuses:
+        return None, None
+    for status in (ThreadStatus.RUNNING, ThreadStatus.PENDING, ThreadStatus.QUEUED,
+                   ThreadStatus.ERROR, ThreadStatus.DONE):
+        if status in statuses:
+            break
+    else:
+        status = statuses[0]  # e.g. Idle (startup snapshot of empty buckets)
+    updated_at = max((w.get("updated_at") or "" for w in works), default="") or None
+    return status, updated_at
 
 
 # Item key holding the thread_dict key of a group's Queued entry.
@@ -282,7 +303,7 @@ class UMRSThreads:
             _submitted_counts(items),
             key,
             thread_ident=queued_key,
-            status=ThreadStatus.QUEUED,
+            work_status=ThreadStatus.QUEUED,
         )
         items[0][_QUEUED_KEY] = queued_key
 
@@ -669,13 +690,14 @@ class UMRSThreads:
         thread_ident="self",
         *,
         user=None,
-        status=ThreadStatus.RUNNING,
+        work_status=None,
     ):
-        """Register the thread's works (one per bucket) as Running (or as
-        *status*: Queued for a group waiting in the dispatcher).
+        """Register the thread's works (one per bucket) as Running.
 
         A work's user is the bucket owner, unless *user* names who runs it
         (KNN by an ADR-080 shared-bucket member: their STATUS, not the owner's).
+        With *work_status*, each work also gets its own status (then moved by
+        ``set_work_status``): a client's STATUS reads its works, not the entry.
         """
         array_of_works = []
         for path_to_bucket in keys_per_bucket:
@@ -691,6 +713,9 @@ class UMRSThreads:
             )
             if user:
                 work["user"] = user
+            if work_status:
+                work["status"] = work_status
+                work["updated_at"] = self._now_iso()
             array_of_works.append(work)
         with self.lock:
             thread_id = self.thread_id
@@ -704,7 +729,7 @@ class UMRSThreads:
             self.thread_dict[thread_ident] = {
                 "thread_id": thread_id,
                 "work": array_of_works,
-                "status": status,
+                "status": ThreadStatus.RUNNING,
                 "updated_at": self._now_iso(),
             }
 
@@ -712,6 +737,24 @@ class UMRSThreads:
         users = sorted({work["user"] for work in array_of_works if work.get("user")})
         if users:
             self.record_status_for_users_by_key(users, key)
+
+    def set_work_status(self, path_to_bucket, status, key) -> None:
+        """Set the status of the calling thread's work for one bucket, and
+        re-record the STATUS of that bucket's users (only them)."""
+        ident = threading.current_thread().ident
+        with self.lock:
+            entry = self.thread_dict.get(ident)
+            if entry is None:
+                return
+            users = set()
+            now = self._now_iso()
+            for work in entry.get("work", []):
+                if work.get("bucket") == path_to_bucket:
+                    work["status"] = status
+                    work["updated_at"] = now
+                    users.add(work.get("user"))
+            self.thread_dict[ident] = entry  # the JSON store keeps values isolated
+        self.record_status_for_users_by_key(sorted(u for u in users if u), key)
 
     def annotate_works(self, field_name, per_bucket, key) -> list[str]:
         """Add ``field_name`` to the calling thread's works, re-record status.
@@ -773,6 +816,11 @@ class UMRSThreads:
                 entry = self.thread_dict.pop(thread_ident)  # remove  get the full dict
                 entry["status"] = ThreadStatus.DONE  # modify it
                 entry["updated_at"] = self._now_iso()
+                # A work the job left unfinished did not complete.
+                for work in entry.get("work", []):
+                    if work.get("status") in (ThreadStatus.PENDING, ThreadStatus.RUNNING):
+                        work["status"] = ThreadStatus.ERROR
+                        work["updated_at"] = entry["updated_at"]
                 new_key = f"{thread_ident}-{entry['thread_id']}"  # done thread keys are prepended with their ID
                 self.thread_dict[new_key] = entry  # reassign back to cache
             else:
@@ -830,11 +878,13 @@ class UMRSThreads:
                     if w.get("user") == client_id and w.get("work_type") == key
                 ]
                 if user_works:
-                    # Shallow copy with filtered works
+                    # Shallow copy with filtered works. In a per-bucket job the
+                    # client's status is that of its own works.
+                    status, updated_at = _user_status(user_works)
                     filtered[thread_ident] = {
                         "thread_id": info.get("thread_id"),
-                        "status": info.get("status"),
-                        "updated_at": info.get("updated_at"),
+                        "status": status or info.get("status"),
+                        "updated_at": updated_at or info.get("updated_at"),
                         "work": user_works,
                     }
         return filtered

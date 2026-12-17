@@ -60,7 +60,7 @@ class KnnHandler(CommandHandler):
                 ctx.buckets_cfg,
                 ctx.control_mq,
                 zmq_sender_id,
-                "knn",
+                TaskCmd.KNN,
                 update_status_callback=update_status,
             )
             ctx.task_manager.associate_thread_with_task(thread_ident, task_id)

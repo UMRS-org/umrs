@@ -246,7 +246,10 @@ def is_client_configured(client_id, server_cfg):
 
 
 def reconcile_status_on_startup(active_threads, buckets_cfg):
-    """Write initial PROCESS_OBJECTS status entries based on pgvector counts."""
+    """Write initial PROCESS_OBJECTS status entries based on pgvector counts.
+
+    They go under the key the processing threads use, which replace them
+    with the live status once a user's first job starts."""
 
     user_entries: dict[str, list[tuple[str, ServerBucketEntry]]] = {}
     for path_to_bucket, entry in buckets_cfg.items():
@@ -266,6 +269,10 @@ def reconcile_status_on_startup(active_threads, buckets_cfg):
                     "bucket": path_to_bucket,
                     "work_type": TaskCmd.PROCESS_OBJECTS,
                     "nb_objects": entry.num_objects,
+                    # Per bucket: Done when it holds indexed objects, Idle
+                    # when nothing was ever processed into it.
+                    "status": "Done" if entry.num_objects > 0 else "Idle",
+                    "updated_at": snapshot_time,
                 }
             )
         if not works:
@@ -284,11 +291,6 @@ def reconcile_status_on_startup(active_threads, buckets_cfg):
             print_output=False,
         )
         json_safe = active_threads._json_safe_thread_status(synthetic_thread_status)
-        active_threads.record_status(
-            username,
-            TaskCmd.PROCESS_OBJECTS,
-            {"summary": summary, "data": json_safe, "last_updated_at": snapshot_time},
-        )
         active_threads.record_status(
             username,
             TaskCmd.PROCESS_OBJECTS,

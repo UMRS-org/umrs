@@ -13,6 +13,7 @@ import time
 from umrs.core.TaskCmdStatus import TaskCmd
 from umrs.shared.auth import AuthContext, UserRole, create_auth_context_from_request
 from umrs.shared.connection_profiles import DataPortRange, parse_data_port_range
+from umrs.shared.env_knobs import env_int
 
 try:
     import zmq
@@ -156,6 +157,19 @@ def _remember(cache, key, value) -> None:
     cache.move_to_end(key)
     while len(cache) > _IDENTITY_CACHE_MAX:
         cache.popitem(last=False)
+
+
+def _status_tasks_limit() -> int:
+    """Most tasks one STATUS reply lists: ``UMRS_STATUS_TASKS_LIMIT``
+    (default 100; 0: all of them)."""
+    return env_int("UMRS_STATUS_TASKS_LIMIT", 100, lo=0)
+
+
+def _status_body(client_id, field, value, message_if_empty):
+    """STATUS reply: ok with *value* under *field*, or error with *message_if_empty*."""
+    if not value:
+        return {"status": "error", "message": message_if_empty, "client": client_id}
+    return {"status": "ok", "client": client_id, field: value}
 
 
 class MessageQueue:
@@ -315,7 +329,7 @@ class MessageQueue:
     def _queue_is_reapable(
         self, client_id, entry, now: float, idle_ttl_s: float
     ) -> bool:
-        """Idle-TTL + uncompleted-task guard for one client entry (never reap work)."""
+        """Idle-TTL + task-in-progress guard for one client entry (never reap work)."""
         port = entry.get("port")
         data_queue = entry.get("data_queue")
         if port is None or data_queue is None:
@@ -328,9 +342,9 @@ class MessageQueue:
         if self.task_manager is None:
             return True
         try:
-            uncompleted = self.task_manager.tasks_status.all_uncompleted_task(
-                client_id, "all"
-            )
+            # In progress, not "uncompleted": an old Error or Aborted task
+            # never ends and would keep the port for ever.
+            in_progress = self.task_manager.tasks_status.has_tasks_in_progress(client_id)
         except Exception as exc:  # noqa: BLE001 — doubt means keep the queue
             logger.warning(
                 "Data-queue reaper: status lookup failed for %s (%s); keeping",
@@ -338,7 +352,7 @@ class MessageQueue:
                 exc,
             )
             return False
-        return not uncompleted
+        return not in_progress
 
     def reap_idle_data_queues(self, idle_ttl_s: float | None = None) -> list:
         """Release ports held by idle client data queues (server role).
@@ -351,9 +365,10 @@ class MessageQueue:
         data-plane activity is older than the TTL and hands their ports
         back to the pool.
 
-        A queue is NEVER reaped while its client has uncompleted tasks
+        A queue is NEVER reaped while its client has tasks in progress
         (any command): cancelling an in-flight PROCESS_OBJECTS burst
-        would drop S3 events mid-upload.
+        would drop S3 events mid-upload. A task that ended in Error or was
+        Aborted by a restart does not hold the queue.
 
         TTL: ``idle_ttl_s`` argument, else ``UMRS_DATA_QUEUE_IDLE_TTL_S``
         (default 90 s).  Returns the list of reaped client ids.
@@ -1938,16 +1953,21 @@ class MessageQueue:
         )
 
     def _collect_status_extras(self, client_id, status_key):
-        """(uncompleted_key_list, pool_metrics) — both optional, failure-tolerant."""
+        """(uncompleted_key_list, tasks, pool_metrics) — all optional,
+        failure-tolerant. ``tasks``: ``{"tasks": [...], "tasks_total": n}``,
+        the client's newest tasks (``_status_tasks_limit``) and those in
+        progress, whatever their status; read from memory, no SQL."""
         uncompleted_key_list = None
+        tasks = None
         pool_metrics = None
         if self.task_manager is not None:
             try:
-                uncompleted_key_list = (
-                    self.task_manager.tasks_status.all_uncompleted_task(
-                        client_id, status_key
-                    )
-                )
+                tasks_status = self.task_manager.tasks_status
+                uncompleted_key_list = tasks_status.all_uncompleted_task(client_id, status_key)
+                tasks = {
+                    "tasks": tasks_status.all_tasks(client_id, limit=_status_tasks_limit()),
+                    "tasks_total": tasks_status.count_tasks(client_id),
+                }
             except Exception as e:
                 logger.warning(
                     "Could not fetch uncompleted tasks for STATUS (pool exhausted?): %s",
@@ -1955,55 +1975,30 @@ class MessageQueue:
                 )
             with contextlib.suppress(Exception):
                 pool_metrics = self.task_manager.active_threads.pool.metrics().to_dict()
-        return uncompleted_key_list, pool_metrics
+        return uncompleted_key_list, tasks, pool_metrics
 
     def _get_status_payload(self, client_id, status_key):
         store = self.status_store or {}
         key = status_key or TaskCmd.ALL
+        if key not in (TaskCmd.ALL, "*"):
+            key = key.upper()  # status keys are the commands (TaskCmd); the CLI sends lowercase
 
         if not client_id:
             payload = {"status": "error", "message": "Missing client identifier"}
             return json.dumps(payload, ensure_ascii=False)
 
-        uncompleted_key_list, pool_metrics = self._collect_status_extras(
-            client_id, status_key
-        )
+        uncompleted_key_list, tasks, pool_metrics = self._collect_status_extras(client_id, key)
 
         client_store = store.get(client_id, {})
         if key in (TaskCmd.ALL, "*"):
-            if not client_store:
-                payload = {
-                    "status": "error",
-                    "message": "No status entries",
-                    "client": client_id,
-                    "uncompleted_key_list": uncompleted_key_list,
-                }
-            else:
-                payload = {
-                    "status": "ok",
-                    "client": client_id,
-                    "summaries": client_store,
-                    "uncompleted_key_list": uncompleted_key_list,
-                }
-            if pool_metrics is not None:
-                payload["pool"] = pool_metrics
-            return json.dumps(payload, ensure_ascii=False)
-
-        entry = client_store.get(key)
-        if not entry:
-            payload = {
-                "status": "error",
-                "message": f"No status for '{key}'",
-                "client": client_id,
-                "uncompleted_key_list": uncompleted_key_list,
-            }
+            payload = _status_body(client_id, "summaries", client_store, "No status entries")
         else:
-            payload = {
-                "status": "ok",
-                "client": client_id,
-                "summary": entry,
-                "uncompleted_key_list": uncompleted_key_list,
-            }
+            payload = _status_body(
+                client_id, "summary", client_store.get(key), f"No status for '{key}'"
+            )
+        payload["uncompleted_key_list"] = uncompleted_key_list
+        if tasks is not None:
+            payload.update(tasks)  # "tasks" and "tasks_total"
         if pool_metrics is not None:
             payload["pool"] = pool_metrics
         return json.dumps(payload, ensure_ascii=False)
@@ -2015,10 +2010,18 @@ class MessageQueue:
             generated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
             db_by_client: dict = {}
+            counts_by_client: dict = {}
+            run_counts_by_client: dict = {}
             if self.task_manager is not None:
                 with contextlib.suppress(Exception):
                     db_by_client = (
                         self.task_manager.tasks_status.all_tasks_summary_by_client()
+                    )
+                # Kept up to date by UMRSTask at each write: copied, not computed.
+                with contextlib.suppress(Exception):
+                    counts_by_client = self.task_manager.tasks_status.task_counts()
+                    run_counts_by_client = self.task_manager.tasks_status.task_counts(
+                        run_only=True
                     )
 
             # Iterate the store directly; this works for dict and EphemeralStore.
@@ -2028,6 +2031,9 @@ class MessageQueue:
                 cid: {
                     "summaries": store.get(cid, {}),
                     "uncompleted_key_list": db_by_client.get(cid, []),
+                    "task_counts": counts_by_client.get(cid, {}),
+                    # Since the server started: the period the thread STATUS covers.
+                    "run_task_counts": run_counts_by_client.get(cid, {}),
                 }
                 for cid in all_ids
             }

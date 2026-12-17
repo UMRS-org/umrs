@@ -6,7 +6,7 @@ data-port pool.  The contract:
 1. The server reaps IDLE client data queues at the contention point
    (``reap_idle_data_queues`` at failed allocation, then retries the
    allocation once) — an active client is never harvested (liveness is
-   stamped on every data-plane receive; uncompleted tasks veto a reap).
+   stamped on every data-plane receive; tasks in progress veto a reap).
 2. The client treats NO_DATA_PORT_AVAILABLE as transient: bounded
    exponential backoff + jitter until ``UMRS_DATA_QUEUE_BUSY_TIMEOUT_S``
    elapses; past the deadline the historical RuntimeError fires.
@@ -40,10 +40,10 @@ class _FakeDataQueue:
         self.closed = True
 
 
-def _tasks(uncompleted_by_client: dict):
+def _tasks(in_progress_by_client: dict):
     class _TasksStatus:
-        def all_uncompleted_task(self, client_id, _status_key):
-            return uncompleted_by_client.get(client_id, [])
+        def has_tasks_in_progress(self, client_id):
+            return bool(in_progress_by_client.get(client_id))
 
     return SimpleNamespace(tasks_status=_TasksStatus())
 
@@ -65,7 +65,7 @@ def test_reap_releases_idle_queue_and_port(monkeypatch):
     assert mq.client_dictionary["new"]["port"] == 50092
 
 
-def test_reap_never_harvests_a_client_with_uncompleted_tasks():
+def test_reap_never_harvests_a_client_with_tasks_in_progress():
     mq = _server_queue(task_manager=_tasks({"busy": ["task-1"]}))
     now = time.monotonic()
     queue = _FakeDataQueue(now - 3600)
@@ -80,7 +80,7 @@ def test_reap_never_harvests_a_client_with_uncompleted_tasks():
 
 def test_reap_keeps_queue_when_status_lookup_fails():
     class _FailingStatus:
-        def all_uncompleted_task(self, _client_id, _status_key):
+        def has_tasks_in_progress(self, _client_id):
             raise RuntimeError("pool exhausted")
 
     tm = SimpleNamespace(tasks_status=_FailingStatus())

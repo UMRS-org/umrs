@@ -118,12 +118,25 @@ def test_batch_size_caps_each_forward_pass(monkeypatch, loader):
     assert results == [True, True, True]
     assert len(model.calls) == math.ceil(10 / 4)
     assert [len(call) for call in model.calls] == [4, 4, 2]
-    # Each item is stored once, its embeddings in key order.
-    assert [_stored(c) for c in store.calls] == [_expected_store(i) for i in items]
+    # Each slice is stored after its forward pass: "b" and "c" span two slices.
+    assert [(c["bucket"], c["keys"]) for c in store.calls] == [
+        ("a", ["k0", "k1", "k2"]), ("b", ["k0"]),
+        ("b", ["k1", "k2", "k3"]), ("c", ["k0"]),
+        ("c", ["k1", "k2"]),
+    ]
+    # Put together, each item's embeddings are stored in key order.
+    assert _stored_per_bucket(store) == [_expected_store(i) for i in items]
 
 
-def _stored(call):
-    return (call["bucket"], call["embeddings"], call["checksums"], call["saved"])
+def _stored_per_bucket(store):
+    """Store calls merged per bucket (in order): (bucket, embeddings, checksums, saved)."""
+    merged: dict[str, list] = {}
+    for call in store.calls:
+        rows = merged.setdefault(call["bucket"], [[], [], []])
+        rows[0] += call["embeddings"]
+        rows[1] += call["checksums"]
+        rows[2] += call["saved"]
+    return [(bucket, *rows) for bucket, rows in merged.items()]
 
 
 def _expected_store(item):
@@ -147,7 +160,7 @@ def _forward_sizes(monkeypatch, raw):
     items = [_item("a", 30, model), _item("b", 30, model), _item("c", 5, model)]
     results = embeddings.compute_and_store_embedding_batch(items, store_fn=store)
     assert results == [True, True, True]
-    assert [_stored(c) for c in store.calls] == [_expected_store(i) for i in items]
+    assert _stored_per_bucket(store) == [_expected_store(i) for i in items]
     return [len(call) for call in model.calls]
 
 
@@ -198,7 +211,7 @@ def test_backend_batches_by_the_knob(monkeypatch, loader):
 
     assert backend.compute_and_store_batch([_item("bucket", 5, model)]) == [True]
     assert [len(c) for c in model.calls] == [2, 2, 1]
-    assert store.calls[0]["embeddings"] == [f"emb:bucket/k{i}" for i in range(5)]
+    assert _stored_per_bucket(store)[0][1] == [f"emb:bucket/k{i}" for i in range(5)]
 
 
 def test_backend_has_only_the_batch_entry_point():
@@ -242,8 +255,7 @@ def test_pipeline_preserves_order_under_jittery_io(monkeypatch):
 
     flat = [obj for call in model.calls for obj in call]
     assert flat == [f"{i['path_to_bucket']}/{k}" for i in items for k in i["s3_keys"]]
-    for call, item in zip(store.calls, items, strict=True):
-        assert call["embeddings"] == [f"emb:{item['path_to_bucket']}/{k}" for k in item["s3_keys"]]
+    assert _stored_per_bucket(store) == [_expected_store(i) for i in items]
 
 
 def test_loader_failure_propagates_and_leaves_no_thread(monkeypatch):
@@ -258,7 +270,8 @@ def test_loader_failure_propagates_and_leaves_no_thread(monkeypatch):
 
     with pytest.raises(ConnectionError, match="s3 down"):
         embeddings.compute_and_store_embedding_batch([_item("a", 8, model)], store_fn=store)
-    assert store.calls == []
+    # Slices are stored as they are computed: the first one is kept, no later one.
+    assert [c["keys"] for c in store.calls] == [["k0", "k1"]]
     assert _prefetch_threads() == []
 
 
@@ -349,3 +362,100 @@ def test_pool_task_failure_logs_traceback(tmp_path, caplog):
         threads.close()
     records = [r for r in caplog.records if "Pool task raised" in r.getMessage()]
     assert records and records[0].exc_info is not None
+
+
+# --- per-slice store and per-item progress callbacks ----------------------------
+
+
+def test_each_slice_is_stored_before_the_next_forward_pass(monkeypatch, loader):
+    monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", "2")
+    events: list[str] = []
+    model = _FakeModel(on_call=lambda n: events.append(f"forward{n}"))
+
+    class _LoggingStore(_Store):
+        def __call__(self, *args, **kwargs):
+            super().__call__(*args, **kwargs)
+            events.append(f"store{len(self.calls)}")
+
+    embeddings.compute_and_store_embedding_batch([_item("a", 5, model)], store_fn=_LoggingStore())
+
+    assert events == ["forward1", "store1", "forward2", "store2", "forward3", "store3"]
+
+
+def test_items_are_reported_as_they_start_and_finish(monkeypatch, loader):
+    """Batch of 4 over a(3) b(4) c(3): slices [a a a b] [b b b c] [c c]."""
+    monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", "4")
+    events: list = []
+    model = _FakeModel(on_call=lambda n: events.append(("forward", n)))
+    items = [_item("a", 3, model), _item("b", 4, model), _item("c", 3, model)]
+
+    results = embeddings.compute_and_store_embedding_batch(
+        items, store_fn=_Store(),
+        on_bucket_start=lambda i: events.append(("start", i)),
+        on_bucket_done=lambda i, ok: events.append(("done", i, ok)),
+    )
+
+    assert results == [True, True, True]
+    assert events == [
+        ("start", 0), ("start", 1), ("forward", 1), ("done", 0, True),
+        ("start", 2), ("forward", 2), ("done", 1, True),
+        ("forward", 3), ("done", 2, True),
+    ]
+
+
+def test_a_failed_slice_store_fails_its_item_only(monkeypatch, loader):
+    monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", "2")
+    model = _FakeModel()
+
+    class _FailingStore(_Store):
+        def __call__(self, _db, _emb, _table, bucket, keys, *args, **kwargs):
+            if bucket == "a" and keys == ["k2"]:
+                raise OSError("pgvector down")
+            super().__call__(_db, _emb, _table, bucket, keys, *args, **kwargs)
+
+    done: list = []
+    results = embeddings.compute_and_store_embedding_batch(
+        [_item("a", 3, model), _item("b", 3, model)], store_fn=_FailingStore(),
+        on_bucket_done=lambda i, ok: done.append((i, ok)),
+    )
+
+    assert results == [False, True]
+    assert done == [(0, False), (1, True)]
+
+
+def test_a_bucket_without_keys_is_in_no_slice(monkeypatch, loader):
+    """No slice holds it, hence no report: process_model_group closes it at
+    the end (_GroupStatus.finish); it still counts as a success."""
+    monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", "4")
+    model = _FakeModel()
+    done: list = []
+    results = embeddings.compute_and_store_embedding_batch(
+        [_item("a", 0, model), _item("b", 2, model)], store_fn=_Store(),
+        on_bucket_done=lambda i, ok: done.append((i, ok)),
+    )
+    assert results == [True, True]
+    assert done == [(1, True)]
+
+
+def test_one_forward_pass_reports_every_item(monkeypatch, loader):
+    monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", "0")
+    model = _FakeModel()
+    events: list = []
+    embeddings.compute_and_store_embedding_batch(
+        [_item("a", 2, model), _item("b", 3, model)], store_fn=_Store(),
+        on_bucket_start=lambda i: events.append(("start", i)),
+        on_bucket_done=lambda i, ok: events.append(("done", i, ok)),
+    )
+    assert events == [("start", 0), ("start", 1), ("done", 0, True), ("done", 1, True)]
+    assert len(model.calls) == 1
+
+
+def test_buckets_starting_and_ending_per_slice():
+    """The docstring example: A, B, C of 40 objects, slices of 64."""
+    model = _FakeModel()
+    items = [_item("a", 40, model), _item("b", 40, model), _item("c", 40, model)]
+    batches = list(embeddings._iter_key_batches(items, 64))
+    starting, ending = embeddings._buckets_starting_and_ending(batches)
+    assert [len(b) for b in batches] == [64, 56]
+    assert dict(starting) == {0: [0, 1], 1: [2]}
+    assert dict(ending) == {0: [0], 1: [1, 2]}

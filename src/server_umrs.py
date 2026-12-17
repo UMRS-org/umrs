@@ -478,7 +478,7 @@ def server_event_loop(
                         log_output=ENABLE_PRETTY_PRINT,
                     )
                     filter_outcome(
-                        task_manager.active_threads, outcome, buckets_cfg, "reload"
+                        task_manager.active_threads, outcome, buckets_cfg, TaskCmd.RELOAD
                     )
                     if "error" in outcome:
                         print(
@@ -534,16 +534,10 @@ def server_event_loop(
                 finished_threads_ident_list, TaskStatus.COMPLETED
             )
 
-            # After any event and cleanup, update per-user task status summaries
-            try:
-                users = {entry.s3_username for entry in buckets_cfg.values()}
-                users = {u for u in users if u}
-                task_manager.active_threads.record_status_for_users_by_key(
-                    users, TaskCmd.PROCESS_OBJECTS
-                )
-            except Exception as e:  # noqa: BLE001 — server loop must survive per-command failures
-                # Non-fatal: do not disrupt server loop on status recording errors
-                print(f"Warning: failed to update task status: {e}")
+            # The PROCESS_OBJECTS status of each user is written by the
+            # processing threads themselves, not here: this loop used to
+            # rewrite a second PROCESS_OBJECTS entry for every user after
+            # every event, always empty ("Server is idle"), next to the real one.
 
     except KeyboardInterrupt:
         print("\nInterrupted by user. Waiting for running tasks to finish...")
@@ -609,81 +603,113 @@ def handle_maintenance_flags(
             log_output=ENABLE_PRETTY_PRINT,
         )
     if args.check_incomplete_command:
-        incomplete_commands = task_manager.tasks_status.list_incomplete_tasks(
-            mark_override=True
+        _recover_incomplete_commands(
+            task_manager, buckets_cfg, device, embedding_backend, configure_file, server_cfg
         )
-        for command, info in incomplete_commands.items():
-            client_id, cmd, payload = command
-            task_id = int(info["id"])
-            status = info["status"]
 
-            print(f"==> Recovering {cmd} for {client_id} with status: {status}")
 
-            # create a callback with task_id embedded
-            update_status_func = make_status_callback(task_manager, task_id)
+# Interrupted commands that recovery resumes by running them again for the client.
+_RECOVERED_BY_MAINTENANCE = (TaskCmd.RECOMPUTE, TaskCmd.UPDATE, TaskCmd.CHECK)
 
-            if not is_client_configured(client_id, server_cfg):
-                print(f"Client {client_id} is not configured. Skipping recovery.")
-                update_status_func(TaskStatus.ERROR)
-                continue
 
-            if cmd == TaskCmd.PROCESS_OBJECTS:
-                s3_objects = json.loads(payload)
-                thread_ident = task_manager.active_threads.launch_s3_threads(
-                    s3_objects,
-                    buckets_cfg,
-                    device,
-                    embedding_backend,
-                    cmd,
-                    update_status_callback=update_status_func,
-                )
-                task_manager.associate_thread_with_task(thread_ident, task_id)
-            elif cmd in (TaskCmd.RECOMPUTE, TaskCmd.UPDATE, TaskCmd.CHECK):
-                user_config_map = server_cfg.user_config_map
-                thread_ident = _handle_maintenance_command(
-                    task_manager.active_threads,
-                    cmd,
-                    client_id,
-                    buckets_cfg,
-                    device,
-                    embedding_backend,
-                    configure_file,
-                    user_config_map,
-                    cmd,
-                    update_status_callback=update_status_func,
-                )
-                if thread_ident is None:
-                    update_status_func(TaskStatus.COMPLETED)
-                else:
-                    task_manager.associate_thread_with_task(thread_ident, task_id)
+def _recovery_command(cmd):
+    """The command that resumes an interrupted *cmd*. A PROCESS_OBJECTS
+    payload holds only a count of objects (they are in S3): an UPDATE of its
+    client indexes what is missing."""
+    return TaskCmd.UPDATE if cmd == TaskCmd.PROCESS_OBJECTS else cmd
 
-            elif cmd == TaskCmd.FILE:
-                user_config_map = server_cfg.user_config_map
-                files = json.loads(payload)
-                for file in files:
-                    if not os.path.exists(file):
-                        print(
-                            f"Trying to recover file: {file}, but it no longer exists. Skipping."
-                        )
-                        continue
-                    print(f"Recovering file: {file}")
 
-                    ok, uname, dest = _persist_uploaded_user_config(
-                        file,
-                        configure_file,
-                        user_config_map,
-                        expected_username=client_id,
-                    )
-                    if ok:
-                        print(f"User config persisted for '{uname}' -> {dest}")
-                    else:
-                        print(
-                            f"Note: file '{file}' was not recognized as a valid user config or there was an identity mismatch; left in place."
-                        )
+def _recover_incomplete_commands(
+    task_manager, buckets_cfg, device, embedding_backend, configure_file, server_cfg
+):
+    """``--check-incomplete-command``: resume the tasks a stop of the server
+    left uncompleted.
 
-                update_status_func(TaskStatus.COMPLETED)
-            else:
-                print("\tNothing to do for command of type {cmd}")
+    RECOMPUTE, UPDATE and CHECK act on all the buckets of a client, whatever
+    their payload: the interrupted tasks of one client that resume as the
+    same command share one run of it (an upload cut in ten PROCESS_OBJECTS
+    tasks is one UPDATE of the client, not ten scans of its buckets).
+    """
+    incomplete_commands = task_manager.tasks_status.list_incomplete_tasks(mark_override=True)
+    maintenance: dict[tuple, list[int]] = {}  # (client, command) -> the tasks it resumes
+    for (client_id, cmd, payload), info in incomplete_commands.items():
+        task_id = int(info["id"])
+        print(f"==> Recovering {cmd} for {client_id} with status: {info['status']}")
+        update_status_func = make_status_callback(task_manager, task_id)
+
+        if not is_client_configured(client_id, server_cfg):
+            print(f"Client {client_id} is not configured. Skipping recovery.")
+            update_status_func(TaskStatus.ERROR)
+            continue
+
+        cmd = _recovery_command(cmd)
+        if cmd in _RECOVERED_BY_MAINTENANCE:
+            maintenance.setdefault((client_id, cmd), []).append(task_id)
+        elif cmd == TaskCmd.FILE:
+            _recover_uploaded_files(
+                json.loads(payload), client_id, configure_file, server_cfg.user_config_map
+            )
+            update_status_func(TaskStatus.COMPLETED)
+        else:
+            print(f"\tNothing to do for command of type {cmd}")
+
+    for (client_id, cmd), task_ids in maintenance.items():
+        _recover_maintenance(
+            task_manager, cmd, client_id, task_ids, buckets_cfg, device,
+            embedding_backend, configure_file, server_cfg.user_config_map,
+        )
+
+
+def _recover_maintenance(
+    task_manager, cmd, client_id, task_ids, buckets_cfg, device, embedding_backend,
+    configure_file, user_config_map,
+):
+    """One run of *cmd* for the client; every task of *task_ids* follows it."""
+
+    def update_status_func(status):
+        for task_id in task_ids:
+            task_manager.tasks_status.update_status(task_id, status)
+
+    thread_ident = _handle_maintenance_command(
+        task_manager.active_threads,
+        cmd,
+        client_id,
+        buckets_cfg,
+        device,
+        embedding_backend,
+        configure_file,
+        user_config_map,
+        cmd,
+        update_status_callback=update_status_func,
+    )
+    if thread_ident is None:
+        update_status_func(TaskStatus.COMPLETED)
+    else:
+        # The thread table holds one task per thread; the others get their
+        # statuses from the callback, as this one does.
+        task_manager.associate_thread_with_task(thread_ident, task_ids[0])
+
+
+def _recover_uploaded_files(files, client_id, configure_file, user_config_map):
+    """Recovery of a FILE task: persist again the uploaded files still there."""
+    for file in files:
+        if not os.path.exists(file):
+            print(f"Trying to recover file: {file}, but it no longer exists. Skipping.")
+            continue
+        print(f"Recovering file: {file}")
+
+        ok, uname, dest = _persist_uploaded_user_config(
+            file,
+            configure_file,
+            user_config_map,
+            expected_username=client_id,
+        )
+        if ok:
+            print(f"User config persisted for '{uname}' -> {dest}")
+        else:
+            print(
+                f"Note: file '{file}' was not recognized as a valid user config or there was an identity mismatch; left in place."
+            )
 
 
 def check_umrs_config_directory():
@@ -859,6 +885,12 @@ def main():
         skip_create_users=args.skip_create_users,
         allow_modality_errors=args.allow_modality_errors,
     )
+    # The control queue reads the tasks through the task manager: STATUS and
+    # STATUS_ALL send each client's uncompleted tasks, and the data-queue
+    # reaper keeps the queue of a client with tasks in progress. Without this
+    # link they sent no task and the reaper checked none. The reads come from
+    # UMRSTask's in-memory view: no SQL on the control loop.
+    control_mq.task_manager = task_manager
 
     print("Initial configuration done.")
     reconcile_status_on_startup(task_manager.active_threads, server_cfg.buckets_cfg)

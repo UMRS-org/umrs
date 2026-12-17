@@ -6,6 +6,7 @@ import threading
 from collections import defaultdict
 
 from umrs.core.TaskCmdStatus import TaskStatus
+from umrs.core.UMRSThreads import ThreadStatus
 from umrs.shared.pretty_print import pretty_print_thread_status
 
 logger = logging.getLogger(__name__)
@@ -289,7 +290,7 @@ def _skipped_counts(items) -> dict[str, int]:
     )
 
 
-def _compute_group_batch(embedding_backend, items, reentrant_locks):
+def _compute_group_batch(embedding_backend, items, reentrant_locks, status):
     """Acquire every bucket lock, run one batch compute, always release."""
     # Take the locks sorted by bucket name, not in item order: two jobs that
     # share buckets then always lock them in the same order and cannot
@@ -298,25 +299,90 @@ def _compute_group_batch(embedding_backend, items, reentrant_locks):
     for _, lock in sorted(zip([i["path_to_bucket"] for i in items], reentrant_locks), key=lambda p: p[0]):
         lock.acquire()
     try:
-        return embedding_backend.compute_and_store_batch(items)
+        return embedding_backend.compute_and_store_batch(
+            items, on_bucket_start=status.bucket_started, on_bucket_done=status.bucket_done,
+        )
     finally:
         for lock in reentrant_locks:
             lock.release()
 
 
-def _report_group_results(items, results, client_sets, group_callbacks, buckets_cfg):
-    """Per-bucket num_objects updates + per-client final status callbacks."""
-    client_status = {cid: TaskStatus.COMPLETED for cid in group_callbacks}
-    for item, ok in zip(items, results):
-        buckets_cfg.update_num_objects(item["path_to_bucket"])
-        if not ok:
-            for cid in client_sets[items.index(item)]:
-                if cid in client_status:
-                    client_status[cid] = TaskStatus.ERROR
-    for cid, status in client_status.items():
-        cb = group_callbacks.get(cid)
+class _GroupStatus:
+    """Turns the backend's per-bucket reports into per-client task statuses.
+
+    The backend (embeddings.py) only knows buckets: it reports a bucket when
+    its first objects enter a forward pass (``bucket_started``) and once all
+    its objects are stored (``bucket_done``). A client can own several
+    buckets of the job, hence:
+      - the client goes Running when the first of its buckets starts;
+      - it goes Completed (Error if one of its buckets failed) when the last
+        of its buckets is done.
+    Until then it stays Launched (Initializing during a RiVault launch).
+    Each bucket's own STATUS line follows too (``set_work_status``): Pending,
+    Running at its first forward pass, Done (Error) once stored.
+    Called from the pool thread only.
+    """
+
+    def __init__(self, items, client_sets, group_callbacks, buckets_cfg,
+                 set_work_status=None):
+        self._paths = [item["path_to_bucket"] for item in items]
+        self._set_work_status = set_work_status  # (path_to_bucket, status)
+        self._client_sets = client_sets  # bucket index -> its clients
+        self._callbacks = group_callbacks  # client -> status callback
+        self._buckets_cfg = buckets_cfg
+        self._buckets_left: dict = {}  # client -> number of its buckets not done
+        for clients in client_sets:
+            for cid in clients:
+                self._buckets_left[cid] = self._buckets_left.get(cid, 0) + 1
+        self._buckets_done: set = set()
+        self._running: set = set()
+        self._failed: set = set()
+        self._finished: set = set()
+
+    def bucket_started(self, bucket) -> None:
+        self._work_status(bucket, ThreadStatus.RUNNING)
+        for cid in self._client_sets[bucket]:
+            self._set_running(cid)
+
+    def bucket_done(self, bucket, ok) -> None:
+        self._buckets_done.add(bucket)
+        self._buckets_cfg.update_num_objects(self._paths[bucket])
+        self._work_status(bucket, ThreadStatus.DONE if ok else ThreadStatus.ERROR)
+        for cid in self._client_sets[bucket]:
+            if not ok:
+                self._failed.add(cid)
+            self._buckets_left[cid] -= 1
+            if self._buckets_left[cid] == 0:  # its last bucket: the client is done
+                self._finish(cid)
+
+    def finish(self, results) -> None:
+        """After the batch, close what no report closed: buckets without
+        objects, and clients of the group that own no bucket here."""
+        for bucket, ok in enumerate(results):
+            if bucket not in self._buckets_done:
+                self.bucket_done(bucket, ok)
+        for cid in self._callbacks:
+            if cid not in self._finished:
+                self._finish(cid)
+
+    def _set_running(self, cid) -> None:
+        if cid not in self._running:
+            self._running.add(cid)
+            self._send(cid, TaskStatus.RUNNING)
+
+    def _finish(self, cid) -> None:
+        self._set_running(cid)  # always Launched -> Running -> Completed/Error
+        self._finished.add(cid)
+        self._send(cid, TaskStatus.ERROR if cid in self._failed else TaskStatus.COMPLETED)
+
+    def _send(self, cid, status) -> None:
+        cb = self._callbacks.get(cid)
         if cb:
             cb(status)
+
+    def _work_status(self, bucket, status) -> None:
+        if self._set_work_status:
+            self._set_work_status(self._paths[bucket], status)
 
 
 def _release_phase_for_group(active_threads, items) -> None:
@@ -380,8 +446,8 @@ def process_model_group(
 
     Handles Rivault model launch (when needed), acquires per-bucket
     reentrant locks, runs a single ``compute_and_store_batch`` call, fires
-    per-client status callbacks, and optionally updates the thread-dict
-    status when done.
+    per-client status callbacks as each client's objects are computed and
+    stored, and optionally updates the thread-dict status when done.
 
     ``items`` is the list of per-bucket dicts produced by
     ``prepare_model_groups``; this function pops ``reentrant_lock``,
@@ -393,7 +459,11 @@ def process_model_group(
     # The Queued entries these items had while they waited in the dispatcher
     # go first: the Running entry registered next records STATUS without them.
     active_threads.drop_queued_works(items)
-    active_threads.update_thread_dict(buckets_cfg, _submitted_counts(items), key)
+    # Each bucket gets its own status (Pending until its first forward pass):
+    # this job serves many clients, its own status says nothing about one.
+    active_threads.update_thread_dict(
+        buckets_cfg, _submitted_counts(items), key, work_status=ThreadStatus.PENDING
+    )
     _annotate_skipped(active_threads, items, key)
 
     model_name = getattr(items[0].get("model"), "model_name", str(items[0].get("model")))
@@ -404,10 +474,8 @@ def process_model_group(
         sorted(group_callbacks.keys()),
     )
 
-    # Signal RUNNING to all clients in this group.
-    for cb in group_callbacks.values():
-        cb(TaskStatus.RUNNING)
-
+    # No RUNNING here: each client goes to Running when its objects enter a
+    # forward pass, and to Completed when they are stored (_GroupStatus).
     model = items[0]["model"]
 
     # --- Optional Rivault model launch ---
@@ -418,9 +486,12 @@ def process_model_group(
 
     # --- Extract and acquire per-bucket locks ---
     reentrant_locks, client_sets = _pop_locks_and_clients(items)
-    results = _compute_group_batch(embedding_backend, items, reentrant_locks)
-
-    _report_group_results(items, results, client_sets, group_callbacks, buckets_cfg)
+    status = _GroupStatus(
+        items, client_sets, group_callbacks, buckets_cfg,
+        set_work_status=lambda path, st: active_threads.set_work_status(path, st, key),
+    )
+    results = _compute_group_batch(embedding_backend, items, reentrant_locks, status)
+    status.finish(results)
 
     # --- Thread-dict lifecycle ---
     if update_when_done:

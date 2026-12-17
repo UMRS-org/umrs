@@ -80,6 +80,7 @@ from umrs.shared.loaded_config_profiles import (
     set_current_user_config,
 )
 from umrs.shared.modality import modality_category, resolve_modality_task
+from umrs.shared.pretty_print import format_table
 from umrs.shared.sql_helpers import create_db_name, metadata_dict
 from umrs.shared.utils import utc_to_local
 from umrs.shared.warnings import operation_ignored_warning, print_warning_structured
@@ -3020,16 +3021,46 @@ def merge_metadata(base_metadata, override_meta_dict):
     return merged
 
 
+def _format_task_table(tasks, total=None):
+    """The tasks of the client (STATUS ``tasks``), one row per task: the
+    per-task view, next to the per-thread one. *total* (``tasks_total``):
+    how many the client has in all, when the server sent only a part."""
+    title = "Tasks"
+    if total is not None and total > len(tasks):
+        title = f"Tasks ({len(tasks)} of {total}: the newest, and those in progress)"
+    rows = [
+        [
+            task.get("id"),
+            task.get("cmd"),
+            task.get("status"),
+            str(task.get("submitted_at", ""))[:19],  # to the second, no zone
+            str(task.get("updated_at", ""))[:19],
+        ]
+        for task in tasks
+    ]
+    return format_table(
+        title,
+        ["Task ID", "Command", "Status", "Submitted", "Last Update"],
+        rows,
+        empty_message="No task",
+    )
+
+
+def _status_error_text(response_payload):
+    """✗ line of a failed STATUS; RELOAD has no status (it is synchronous)."""
+    message = response_payload.get("message", "status unavailable")
+    if message == f"No status for '{TaskCmd.RELOAD}'":
+        message = (
+            f"No status for '{TaskCmd.RELOAD}'. Reload is synchronous; use "
+            "'umrs status all' for a summary or "
+            "'umrs bucket list' to verify onboarding."
+        )
+    return f"{_red('✗')} {message}"
+
+
 def format_status_text(response_payload, default_key):
     if response_payload.get("status") != "ok":
-        message = response_payload.get("message", "status unavailable")
-        if message == "No status for 'reload'":
-            message = (
-                "No status for 'reload'. Reload is synchronous; use "
-                "'umrs status all' for a summary or "
-                "'umrs bucket list' to verify onboarding."
-            )
-        return f"{_red('✗')} {message}"
+        return _status_error_text(response_payload)
 
     client_label = response_payload.get("client")
     lines = []
@@ -3075,6 +3106,11 @@ def format_status_text(response_payload, default_key):
             lines.pop()
     else:
         return f"{_red('✗')} Unexpected status payload"
+
+    tasks = response_payload.get("tasks")
+    if tasks is not None:  # None: the server sent no task list
+        lines.append("")
+        lines.append(f"  {_format_task_table(tasks, response_payload.get('tasks_total'))}")
 
     return "\n".join(lines)
 
@@ -3124,9 +3160,12 @@ def _probe_remote_buckets(username: str, user_cfg: dict | None) -> dict:
         result["warning"] = f"S3 connection failed: {exc}"
         return result
 
+    username_prefix = _normalise_recovery_part(username) + "."
     remote_names: dict[str, int] = {}
     for item in response.get("Buckets", []):
         bname = item.get("Name", "")
+        if not bname.startswith(username_prefix):
+            continue  # not this user's: never displayed, no need to count it
         try:
             count, _ = _bucket_object_stats(s3, bname)
         except Exception:
@@ -5844,6 +5883,52 @@ def _action_status(ctx):
     return 0
 
 
+# Lifecycle order for the task counters (others follow, by name).
+_TASK_STATUS_ORDER = (
+    "Submitted", "Launched", "Initializing", "Running", "Completed",
+    "Error", "Aborted", "Overridden",
+)
+
+
+_RUN_TASKS_LABEL = "Tasks since server start:"
+
+
+def _format_task_counts(counts) -> str:
+    """STATUS_ALL counters (cmd -> status -> n) as one line:
+    ``Tasks since server start: PROCESS_OBJECTS Launched 98, Running 2``."""
+    if not counts:
+        return f"{_RUN_TASKS_LABEL} none"
+    rank = {status: i for i, status in enumerate(_TASK_STATUS_ORDER)}
+    parts = []
+    for cmd in sorted(counts):
+        by_status = counts[cmd]
+        ordered = sorted(by_status, key=lambda st: (rank.get(st, len(rank)), st))
+        parts.append(f"{cmd} " + ", ".join(f"{st} {by_status[st]}" for st in ordered))
+    return f"{_RUN_TASKS_LABEL} " + " | ".join(parts)
+
+
+def _sum_task_counts(clients) -> dict:
+    """The per-client counters added up over every client."""
+    total: dict = {}
+    for entry in clients.values():
+        for cmd, by_status in (entry.get("run_task_counts") or {}).items():
+            into = total.setdefault(cmd, {})
+            for status, n in by_status.items():
+                into[status] = into.get(status, 0) + n
+    return total
+
+
+def _client_status_block(client_id, entry):
+    """One client's thread table and its task counters, for status all."""
+    per_client = {"status": "ok", "client": client_id, "summaries": entry.get("summaries", {})}
+    block = format_status_text(per_client, TaskCmd.PROCESS_OBJECTS)
+    # A client without thread table (no bucket here) still gets its name.
+    lines = [block if block.strip() else _section(client_id)]
+    if "run_task_counts" in entry:
+        lines.append(f"  {_format_task_counts(entry['run_task_counts'])}")
+    return "\n".join(lines)
+
+
 def format_status_all_text(parsed):
     """Render a STATUS_ALL response as human-readable text."""
     if parsed.get("status") != "ok":
@@ -5858,18 +5943,18 @@ def format_status_all_text(parsed):
     if generated_at:
         header_line += f"  {_dim('(' + utc_to_local(generated_at) + ')')}"
 
-    blocks = [header_line, ""]
-    for client_id in sorted(clients.keys()):
-        if client_id == "system":
-            continue
-        entry = clients[client_id]
-        per_client = {"status": "ok", "client": client_id, "summaries": entry.get("summaries", {})}
-        blocks.append(format_status_text(per_client, "process_objects"))
-        blocks.append("")
-
-    if blocks and blocks[-1] == "":
-        blocks.pop()
-    return "\n".join(blocks)
+    blocks = [header_line]
+    # All clients together, then each client's own counters under its block;
+    # the tasks created since the server started, the period the thread
+    # tables cover (the whole history is in each client's ``status``).
+    has_counts = any("run_task_counts" in entry for entry in clients.values())
+    if has_counts:
+        blocks.append(_format_task_counts(_sum_task_counts(clients)))
+    client_blocks = [
+        _client_status_block(client_id, clients[client_id])
+        for client_id in sorted(clients) if client_id != "system"
+    ]
+    return "\n\n".join(["\n".join(blocks), *client_blocks])
 
 
 def _action_status_all(ctx):

@@ -14,7 +14,7 @@ import logging
 import os
 import queue
 import threading
-from dataclasses import dataclass, field
+from collections import defaultdict
 from typing import NamedTuple
 
 import numpy as np
@@ -268,46 +268,47 @@ def compute_and_store_embedding(
             pass
 
 
-def compute_and_store_embedding_batch(items, store_fn=None):
-    """Batch variant: one model across multiple (bucket, keys) items.
+def compute_and_store_embedding_batch(items, store_fn=None, on_bucket_start=None,
+                                      on_bucket_done=None):
+    """Batch variant: one model across multiple buckets.
 
-    Each item in `items` is a dict with keys:
+    Each element of ``items`` describes one bucket to process (its S3 keys,
+    its table, ...), as a dict with keys:
         path_to_bucket, s3_keys, data_base, table_name, model, device,
         modality_name, s3_connection, output_bucket, task, skip_existing,
         indexing_job_id, model_version, model_path
 
-    All items must share the same model. Returns a list of per-item exit bools
-    (True = success). With ``UMRS_INFERENCE_BATCH_SIZE`` > 0 each forward
-    pass holds at most that many objects and the S3 load of the next batch
-    overlaps the compute of the current one (``_pipelined_embed``).
+    All buckets must share the same model. Returns a list of per-bucket exit
+    bools (True = success), in the order of ``items``.
+
+    The objects of all buckets are cut into slices of at most
+    ``UMRS_INFERENCE_BATCH_SIZE`` objects (one slice when it is 0); each slice
+    gets one forward pass and is stored before the next one (see
+    ``_pipelined_embed``). ``on_bucket_start(b)`` is called just before the
+    first objects of bucket ``b`` (its index in ``items``) go into a forward
+    pass, ``on_bucket_done(b, ok)`` once all its objects are stored: the
+    caller turns these into the clients' Running and Completed statuses.
     """
     if not items:
         return []
 
     model = items[0]["model"]
     if is_direct_compute(model, items[0]["modality_name"], items[0].get("task")):
-        return _process_direct_batch(items, store_fn)
+        return _process_direct_batch(items, store_fn, on_bucket_start, on_bucket_done)
 
     batch_size = inference_batch_size()
-    t_wall0 = _time.perf_counter()
-    per_item, t_io, t_compute = _embed_items(items, model, batch_size)
-    t_wall = _time.perf_counter() - t_wall0
-
-    n_objects = sum(len(data.checksums) for data in per_item)
-    if n_objects == 0:
-        return [False] * len(items)
-    _log_embed_timing(model, n_objects, batch_size, t_wall, t_io, t_compute)
-
     # Route through the sanctioned fallback (single boundary-tagged point).
     store_fn = _resolve_store_fn(store_fn)
-    return [
-        _store_batch_slice(
-            store_fn, item, data.embeddings, data.checksums, data.metadata,
-            [None] * len(item["s3_keys"]), data.sizes, data.has_zero,
-            model.model_name,
-        )
-        for item, data in zip(items, per_item)
-    ]
+    t_wall0 = _time.perf_counter()
+    ok, n_objects, t_io, t_compute = _pipelined_embed(
+        items, model, batch_size, store_fn, on_bucket_start, on_bucket_done,
+    )
+    if n_objects == 0:
+        return [False] * len(items)
+    # wall = load + compute + store of the whole job.
+    _log_embed_timing(model, n_objects, batch_size, _time.perf_counter() - t_wall0,
+                      t_io, t_compute)
+    return ok
 
 
 def _log_embed_timing(model, n_objects, batch_size, t_wall, t_io, t_compute):
@@ -325,10 +326,13 @@ def _log_embed_timing(model, n_objects, batch_size, t_wall, t_io, t_compute):
     )
 
 
-def _process_direct_batch(items, store_fn):
-    """Direct-compute models manage their own I/O; process per-item."""
+def _process_direct_batch(items, store_fn, on_bucket_start=None, on_bucket_done=None):
+    """Direct-compute models manage their own I/O; process bucket by bucket
+    (a bucket starts and is done around its own compute_and_store call)."""
     results = []
-    for item in items:
+    for bucket, item in enumerate(items):
+        if on_bucket_start:
+            on_bucket_start(bucket)
         try:
             compute_and_store_embedding(
                 item["path_to_bucket"], item["s3_keys"], item["data_base"],
@@ -341,21 +345,24 @@ def _process_direct_batch(items, store_fn):
         except Exception:
             logger.exception("compute_and_store_embedding_batch: item failed")
             results.append(False)
+        if on_bucket_done:
+            on_bucket_done(bucket, results[-1])
     return results
 
 
 # ---------------------------------------------------------------------------
-# Standard-path compute: sequential (one pass) or pipelined (capped passes).
+# Standard-path compute: the buckets' objects, slice by slice.
 # ---------------------------------------------------------------------------
 
-# Batches loaded ahead of the one being computed (bounds memory).
+# Slices loaded ahead of the one being computed (bounds memory).
 _PREFETCH_DEPTH = 2
 
 
 class _Segment(NamedTuple):
-    """Consecutive keys of one item, loaded from S3 in one call."""
+    """The keys of one bucket that fall in one slice, loaded from S3 in one call."""
 
-    item_idx: int
+    bucket: int  # index of the bucket in ``items``
+    keys: list
     objects: list
     metadata: list
     checksums: list
@@ -363,39 +370,12 @@ class _Segment(NamedTuple):
     has_zero: bool
 
 
-@dataclass
-class _ItemData:
-    """Everything one item needs for its store call, in key order."""
-
-    embeddings: list = field(default_factory=list)
-    checksums: list = field(default_factory=list)
-    metadata: list = field(default_factory=list)
-    sizes: list = field(default_factory=list)
-    has_zero: bool = False
-
-    def add(self, segment: _Segment, embeddings) -> None:
-        self.embeddings.extend(embeddings)
-        self.checksums.extend(segment.checksums)
-        self.metadata.extend(segment.metadata)
-        self.sizes.extend(segment.sizes)
-        self.has_zero = self.has_zero or segment.has_zero
-
-
-def _load_segment(items, item_idx, keys) -> _Segment:
-    item = items[item_idx]
+def _load_segment(items, bucket, keys) -> _Segment:
+    item = items[bucket]
     loaded = load_data_from_s3(
         item["s3_connection"], item["path_to_bucket"], keys, item["modality_name"],
     )
-    return _Segment(item_idx, *loaded)
-
-
-def _distribute(per_item, segments, embeddings) -> None:
-    """Hand each segment its rows of ``embeddings`` (same order as loaded)."""
-    offset = 0
-    for segment in segments:
-        count = len(segment.objects)
-        per_item[segment.item_idx].add(segment, embeddings[offset:offset + count])
-        offset += count
+    return _Segment(bucket, list(keys), *loaded)
 
 
 def _compute(model, segments):
@@ -408,41 +388,48 @@ def _compute(model, segments):
     return embeddings, _time.perf_counter() - t0
 
 
-def _embed_items(items, model, batch_size):
-    """Returns ``(per_item, io_seconds, compute_seconds)``."""
-    if batch_size > 0:
-        return _pipelined_embed(items, model, batch_size)
-    return _sequential_embed(items, model)
-
-
-def _sequential_embed(items, model):
-    """Load every item, then one forward pass over all objects."""
-    t0 = _time.perf_counter()
-    segments = [
-        _load_segment(items, idx, item["s3_keys"]) for idx, item in enumerate(items)
-    ]
-    t_io = _time.perf_counter() - t0
-    embeddings, t_compute = _compute(model, segments)
-    per_item = [_ItemData() for _ in items]
-    _distribute(per_item, segments, embeddings)
-    return per_item, t_io, t_compute
-
-
 def _iter_key_batches(items, batch_size):
-    """Flatten every item's keys, then cut them into ``batch_size`` slices."""
-    flat = [(idx, key) for idx, item in enumerate(items) for key in item["s3_keys"]]
-    for start in range(0, len(flat), batch_size):
-        yield flat[start:start + batch_size]
+    """Put the keys of all buckets end to end, bucket after bucket, as
+    ``(bucket, key)`` pairs, and cut them into slices of ``batch_size``
+    (a single slice when ``batch_size`` is 0). A bucket can hence span
+    several consecutive slices, and a slice can hold several buckets."""
+    flat = [(bucket, key) for bucket, item in enumerate(items) for key in item["s3_keys"]]
+    if not flat:
+        return
+    size = batch_size if batch_size > 0 else len(flat)
+    for start in range(0, len(flat), size):
+        yield flat[start:start + size]
+
+
+def _buckets_starting_and_ending(batches):
+    """For each slice number n, the buckets that start in slice n (their
+    first object is in it) and those that end in slice n (their last object
+    is in it: once slice n is stored, the bucket is done).
+
+    Example, slices of 64 over buckets A, B, C of 40 objects each:
+    slice 0 = A0-A39 + B0-B23, slice 1 = B24-B39 + C0-C39, hence
+    starting = {0: [A, B], 1: [C]} and ending = {0: [A], 1: [B, C]}.
+    """
+    starting, ending = defaultdict(list), defaultdict(list)
+    last_slice = {}  # bucket -> last slice seen holding it
+    for n, batch in enumerate(batches):
+        for bucket, _key in batch:
+            if bucket not in last_slice:
+                starting[n].append(bucket)  # first slice holding this bucket
+            last_slice[bucket] = n  # overwritten until its last slice
+    for bucket, n in last_slice.items():
+        ending[n].append(bucket)
+    return starting, ending
 
 
 def _group_runs(key_batch):
-    """``[(idx, key), ...]`` -> ``[(idx, [keys])]`` for consecutive equal idx."""
+    """``[(bucket, key), ...]`` -> ``[(bucket, [keys])]`` for consecutive equal buckets."""
     runs: list[tuple[int, list]] = []
-    for idx, key in key_batch:
-        if runs and runs[-1][0] == idx:
+    for bucket, key in key_batch:
+        if runs and runs[-1][0] == bucket:
             runs[-1][1].append(key)
         else:
-            runs.append((idx, [key]))
+            runs.append((bucket, [key]))
     return runs
 
 
@@ -533,17 +520,55 @@ class _Prefetcher:
                 return
 
 
-def _pipelined_embed(items, model, batch_size):
-    """Overlap the S3 load of batch N+1 with the forward pass of batch N."""
-    per_item = [_ItemData() for _ in items]
-    t_compute = 0.0
+def _pipelined_embed(items, model, batch_size, store_fn, on_bucket_start, on_bucket_done):
+    """Compute and store the buckets slice by slice.
+
+    Returns ``(ok, n_objects, io_seconds, compute_seconds)``, ``ok`` being one
+    bool per bucket. For each slice, in order:
+      1. the buckets that start in this slice are reported (``on_bucket_start``);
+      2. one forward pass over the slice's objects; meanwhile the prefetch
+         thread (``_Prefetcher``) already loads the next slice from S3;
+      3. the slice's embeddings are stored, bucket by bucket (one segment
+         per bucket present in the slice);
+      4. the buckets that end in this slice are reported (``on_bucket_done``):
+         all their objects are now stored.
+    """
     batches = list(_iter_key_batches(items, batch_size))
+    buckets_starting, buckets_ending = _buckets_starting_and_ending(batches)
+    ok = [True] * len(items)
+    n_objects = 0
+    t_compute = 0.0
     with _Prefetcher(lambda batch: _load_key_batch(items, batch), batches) as prefetch:
-        for segments in prefetch:
+        for n, segments in enumerate(prefetch):
+            # 1. Buckets starting here: their clients go Running.
+            for bucket in buckets_starting[n]:
+                if on_bucket_start:
+                    on_bucket_start(bucket)
+
+            # 2. One forward pass over the whole slice.
             embeddings, seconds = _compute(model, segments)
             t_compute += seconds
-            _distribute(per_item, segments, embeddings)
-    return per_item, prefetch.io_seconds, t_compute
+
+            # 3. Store the slice: the embeddings come back in the order the
+            #    segments were loaded, each segment takes its own rows.
+            offset = 0
+            for segment in segments:
+                count = len(segment.objects)
+                rows = list(embeddings[offset:offset + count])
+                offset += count
+                n_objects += count
+                stored = _store_batch_slice(
+                    store_fn, items[segment.bucket], rows, segment.keys,
+                    segment.checksums, segment.metadata, [None] * count,
+                    segment.sizes, segment.has_zero, model.model_name,
+                )
+                ok[segment.bucket] = ok[segment.bucket] and stored
+
+            # 4. Buckets ending here are fully stored: report them.
+            for bucket in buckets_ending[n]:
+                if on_bucket_done:
+                    on_bucket_done(bucket, ok[bucket])
+    return ok, n_objects, prefetch.io_seconds, t_compute
 
 
 def _job_metadata_fields(idj, mv, mp, embeddings) -> dict:
@@ -573,16 +598,17 @@ def _stamp_job_metadata(metadata, item, embeddings) -> None:
         md.update(extra)
 
 
-def _store_batch_slice(store_fn, item, embeddings, checksums, metadata, saved,
+def _store_batch_slice(store_fn, item, embeddings, keys, checksums, metadata, saved,
                        sizes, has_zero, model_name) -> bool:
-    """Zero-stamp when needed, stamp job metadata, store one item's slice."""
+    """Zero-stamp when needed, stamp job metadata, store one item's slice
+    (``keys``: the slice's S3 keys, in the order of ``embeddings``)."""
     if has_zero:
         zero_out_embeddings_for_empty_objects(embeddings, sizes, item["modality_name"])
     _stamp_job_metadata(metadata, item, embeddings)
     try:
         store_fn(
             item["data_base"], embeddings, item["table_name"],
-            item["path_to_bucket"], item["s3_keys"], saved,
+            item["path_to_bucket"], keys, saved,
             item["modality_name"], checksums, model_name,
             metadata_list=metadata,
         )

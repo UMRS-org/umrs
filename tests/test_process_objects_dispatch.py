@@ -16,7 +16,7 @@ from umrs.server import processing
 from umrs.server.commands import process_objects
 from umrs.shared.buckets import BucketsCfg, ServerBucketEntry
 
-_KEY = "process_objects"
+_KEY = "PROCESS_OBJECTS"
 TIMEOUT = 5.0
 
 
@@ -34,10 +34,14 @@ class _Backend:
         self.started = threading.Semaphore(0)
         self.release = threading.Event()
 
-    def compute_and_store_batch(self, items):
+    def compute_and_store_batch(self, items, on_bucket_start=None, on_bucket_done=None):
         self.jobs.append([dict(item) for item in items])
+        for bucket in range(len(items)):  # as the real backend: Running at its forward pass
+            on_bucket_start(bucket)
         self.started.release()
         assert self.release.wait(TIMEOUT)
+        for bucket in range(len(items)):
+            on_bucket_done(bucket, True)
         return [True] * len(items)
 
 
