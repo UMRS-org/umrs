@@ -314,6 +314,7 @@ All commands accept `-c <config>` (config file), `--server-ip <ip>`, `--output j
 
 ## See Also
 
+- [Run a workflow from the command line or from Python](python_client.md) — over HTTPS, with one command
 - [Admin Guide](admin_guide.md) — deployment and administration
 - [UMRS Overview](umrs_overview.md) — architecture details
 - [Demo: Text Embedding](../demos/01_text_embedding/README.md)
