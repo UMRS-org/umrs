@@ -10,6 +10,7 @@ import pytest
 from umrs.client import transport as transport_module
 from umrs.client import workflow_http
 from umrs.client.transport import HTTPResult, TransportConfig
+from umrs.shared import connection_profiles
 
 _GATEWAY = "https://gateway.example/site"
 _EXECUTION = {"execution_id": "wf-1", "workflow_name": "wf", "status": "running", "progress": 0.5}
@@ -39,7 +40,7 @@ def gateway(monkeypatch):
 @pytest.fixture
 def umrs(monkeypatch, tmp_path, capsys):
     """Run one ``umrs`` command line; ZeroMQ and the CURVE session are forbidden."""
-    for name in ("UMRS_JWT_TOKEN", "UMRS_API_KEY"):
+    for name in ("UMRS_JWT_TOKEN", "UMRS_API_KEY", "UMRS_SERVER_HOST", "UMRS_CONTROL_PORT"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     profile = tmp_path / "site.json"
@@ -329,6 +330,96 @@ def test_a_refused_read_is_an_error(umrs, gateway, argv):
         assert part in out
 
 
+_NAMED_SERVERS = [
+    (["--server-ip", "127.0.0.2"], {}),
+    (["--control-port", "6666"], {}),
+    ([], {"UMRS_SERVER_HOST": "127.0.0.2"}),
+    ([], {"UMRS_CONTROL_PORT": "6666"}),
+]
+
+
+@pytest.mark.parametrize(("flags", "environment"), _NAMED_SERVERS)
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["workflow", "run", "wf"],
+        ["workflow", "cancel", "wf-1"],
+        ["workflow", "list"],
+        ["job", "list"],
+        ["endpoint", "list"],
+    ],
+)
+def test_a_named_zeromq_server_is_never_replaced_by_the_gateway(
+    umrs, gateway, monkeypatch, argv, flags, environment
+):
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    def zeromq(_connection):
+        raise SystemExit("ZeroMQ")
+
+    monkeypatch.setattr(client_umrs, "_bootstrap_curve_session_or_exit", zeromq)
+
+    code, _out = umrs.command(*flags, *argv)
+
+    assert code == "ZeroMQ"
+    assert gateway.sent == []
+
+
+@pytest.mark.parametrize(
+    ("address", "environment"),
+    [
+        ((None, None), {}),
+        (("127.0.0.2", None), {}),
+        ((None, 6666), {}),
+        ((None, None), {"UMRS_SERVER_HOST": "127.0.0.2"}),
+        ((None, None), {"UMRS_CONTROL_PORT": "6666"}),
+    ],
+)
+def test_a_named_server_is_what_the_connection_uses(monkeypatch, tmp_path, address, environment):
+    """``names_control_server`` follows the sources of ``resolve_connection``."""
+    monkeypatch.setenv("UMRS_CONFIG", str(tmp_path))
+    for name in ("UMRS_SERVER_HOST", "UMRS_CONTROL_PORT"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    sources = connection_profiles.resolve_connection(None, *address).sources
+
+    named = any(
+        sources[key].startswith(("flag:", "env:")) for key in ("server_host", "control_port")
+    )
+    assert connection_profiles.names_control_server(*address) is named
+
+
+@pytest.mark.parametrize(("flags", "environment"), _NAMED_SERVERS)
+def test_bucket_status_refuses_a_named_zeromq_server(
+    umrs, gateway, monkeypatch, flags, environment
+):
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    code, out = umrs.command(*flags, "bucket", "status", "b")
+
+    assert code == 1
+    assert "not a ZeroMQ server" in out
+    assert gateway.sent == []
+
+
+@pytest.mark.parametrize(
+    ("argv", "sent"),
+    [
+        (["job", "list", "--limit", "2000", "--offset", "-1"], "limit=1000&offset=0"),
+        (["endpoint", "list", "--limit", "2000"], "limit=1000&offset=0"),
+        (["workflow", "executions", "--limit", "501"], "limit=50"),
+        (["workflow", "executions", "--limit", "0"], "limit=50"),
+    ],
+)
+def test_list_limits_are_those_of_zeromq(umrs, gateway, argv, sent):
+    umrs.command(*argv)
+
+    assert gateway.sent[0].full_url.endswith(sent)
+
+
 def test_job_status_json_keeps_the_job_state_inside_the_job(umrs, gateway):
     gateway.answer = HTTPResult(200, _JOBS[1])
 
@@ -407,6 +498,12 @@ def test_an_open_queue_keeps_the_zeromq_handler(monkeypatch):
         ({"details": {"code": "x.y"}, "message": "No", "error_id": "e"}, "No", "x.y"),
         ({"detail": "<html>"}, "The gateway answered HTTP 502 without a message.", None),
         ({}, "The gateway answered HTTP 502 without a message.", None),
+        (
+            {"detail": [{"loc": ["query", "limit"], "msg": "Too large"}, {"msg": "Bad"}, "x"]},
+            "limit: Too large; request: Bad",
+            None,
+        ),
+        ({"detail": []}, "The gateway answered HTTP 502 without a message.", None),
     ],
 )
 def test_error_bodies_become_one_message_and_code(body, message, code):

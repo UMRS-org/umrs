@@ -329,6 +329,11 @@ port. The token decides who you are and which project you work in. A failed
 request is not sent again over ZeroMQ. `bucket status` needs the gateway; the
 other commands use ZeroMQ when the profile has no gateway address.
 
+If you name a ZeroMQ server yourself, these commands go to that server and
+never to the gateway of the profile. You name one with `--server-ip`,
+`--control-port`, `UMRS_SERVER_HOST` or `UMRS_CONTROL_PORT`. `bucket status`
+then ends with an error, because it has no ZeroMQ form.
+
 ## See Also
 
 - [Run a workflow from the command line or from Python](python_client.md) — over HTTPS, with one command

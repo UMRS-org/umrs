@@ -502,6 +502,22 @@ def resolve_profile_name(
     return None, None
 
 
+def names_control_server(
+    explicit_server_ip: str | None, explicit_control_port: int | None
+) -> bool:
+    """Whether a flag or the environment names the ZeroMQ server.
+
+    ``resolve_connection`` then takes the host or port from there, and only
+    the rest (the gateway address too) from the profile.
+    """
+    return bool(
+        explicit_server_ip
+        or explicit_control_port is not None
+        or os.environ.get("UMRS_SERVER_HOST")
+        or os.environ.get("UMRS_CONTROL_PORT")
+    )
+
+
 def resolve_connection(
     explicit_profile_name: str | None = None,
     explicit_server_ip: str | None = None,
@@ -643,6 +659,7 @@ __all__ = [
     "import_connection_profile",
     "load_connection_profile",
     "load_connection_profile_file",
+    "names_control_server",
     "parse_data_port_range",
     "resolve_connection",
     "resolve_profile_name",

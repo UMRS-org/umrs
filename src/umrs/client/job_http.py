@@ -14,6 +14,7 @@ from umrs.client.transport import GatewayTransport
 
 _JOBS = "/umrs/jobs"
 _ENDPOINT_JOB = "endpoint_provision"
+_MAX_ROWS = 1000  # more is refused by the route; the ZeroMQ handler caps it too
 
 
 def _only_project(reply: dict[str, Any], project: str | None) -> dict[str, Any]:
@@ -43,8 +44,8 @@ def list_jobs(
         "project_id": project,
         "status": status,
         "job_type": job_type,
-        "limit": limit,
-        "offset": offset,
+        "limit": min(limit, _MAX_ROWS),
+        "offset": max(offset, 0),
     }
     reply = data_reply(transport.request("GET", _JOBS, params=params), "jobs")
     return _only_project(reply, project) if reply["status"] == "ok" else reply

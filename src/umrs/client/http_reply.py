@@ -19,12 +19,25 @@ def _text(*values: Any) -> str | None:
     return None
 
 
+def _validation_text(detail: Any) -> str | None:
+    """The refused fields of a FastAPI 422: ``limit: Input should be ...``."""
+    rows = detail if isinstance(detail, list) else []
+    parts = []
+    for row in rows:
+        if not isinstance(row, dict) or not _text(row.get("msg")):
+            continue
+        field = (row.get("loc") or ["request"])[-1]
+        parts.append(f"{field}: {row['msg']}")
+    return "; ".join(parts) or None
+
+
 def _error_fields(body: Any) -> tuple[str | None, str | None]:
     """``(message, code)`` of an error body: the UMRS envelope or a FastAPI detail."""
     fields = body if isinstance(body, dict) else {}
     detail = fields.get("details") or fields.get("detail")
     nested = detail if isinstance(detail, dict) else {}
     message = _text(fields.get("message"), nested.get("message"), detail)
+    message = message or _validation_text(detail)
     code = _text(nested.get("code"), fields.get("error_id"), fields.get("error"))
     return message, code
 
