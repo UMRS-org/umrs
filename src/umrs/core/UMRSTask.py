@@ -1,3 +1,4 @@
+import itertools
 import json
 import logging
 import textwrap
@@ -15,6 +16,12 @@ logger = logging.getLogger(__name__)
 
 # A task with one of these statuses is finished: no longer "uncompleted".
 _FINISHED_STATUSES = (TaskStatus.COMPLETED, TaskStatus.OVERRIDDEN)
+
+# Work is queued or running for a task with one of these statuses. An Error
+# or Aborted task is uncompleted but not in progress: nothing more will come.
+_IN_PROGRESS_STATUSES = (
+    TaskStatus.SUBMITTED, TaskStatus.LAUNCHED, TaskStatus.INITIALIZING, TaskStatus.RUNNING,
+)
 
 # A restart sets a task with one of these statuses to Aborted.
 _ABORTED_AT_RESTART = (
@@ -34,6 +41,14 @@ def _task_dict(row) -> dict:
         "submitted_at": str(row[5]) if row[5] else "-",
         "updated_at": str(row[6]) if row[6] else "-",
     }
+
+
+def _set_member(ids, task_id, member) -> None:
+    """Put *task_id* in the set *ids*, or take it out."""
+    if member:
+        ids.add(task_id)
+    else:
+        ids.discard(task_id)
 
 
 def _move_count(counts, client, old, task) -> None:
@@ -62,10 +77,12 @@ class UMRSTask:
         # Kept up to date by each write, read as they are by STATUS_ALL (no
         # walk over the tasks on the control loop):
         #   _uncompleted: client_id -> ids of its uncompleted tasks;
+        #   _in_progress: client_id -> ids of its tasks in progress;
         #   _counts: client_id -> cmd -> status -> number of tasks;
         #   _run_counts: the same, for the tasks created since the server
         #   started (_run_ids), the period the thread STATUS covers.
         self._uncompleted: dict[str, set[int]] = {}
+        self._in_progress: dict[str, set[int]] = {}
         self._counts: dict[str, dict[str, dict[str, int]]] = {}
         self._run_ids: set[int] = set()
         self._run_counts: dict[str, dict[str, dict[str, int]]] = {}
@@ -106,10 +123,12 @@ class UMRSTask:
         with self._tasks_lock:
             self._tasks.clear()
             self._uncompleted.clear()
+            self._in_progress.clear()
             self._counts.clear()
             self._run_ids.clear()
             self._run_counts.clear()
-        for row in rows:
+        # By id: a client's tasks are then kept oldest first (all_tasks).
+        for row in sorted(rows, key=lambda row: row[0]):
             self._remember(row)
 
     def _remember(self, row, *, created=False) -> None:
@@ -130,11 +149,14 @@ class UMRSTask:
             for counts in counters:
                 _move_count(counts, client, old, task)
             tasks[task["id"]] = task
-            uncompleted = self._uncompleted.setdefault(client, set())
-            if task["status"] in _FINISHED_STATUSES:
-                uncompleted.discard(task["id"])
-            else:
-                uncompleted.add(task["id"])
+            _set_member(
+                self._uncompleted.setdefault(client, set()),
+                task["id"], task["status"] not in _FINISHED_STATUSES,
+            )
+            _set_member(
+                self._in_progress.setdefault(client, set()),
+                task["id"], task["status"] in _IN_PROGRESS_STATUSES,
+            )
 
     def _put_conn(self, conn):
         self.db_pool.putconn(conn)
@@ -583,15 +605,38 @@ class UMRSTask:
             for r in rows
         ]
 
-    def all_tasks(self, client_id) -> list:
-        """Every task of the client, by id, without payload; from memory (no
-        SQL, safe on the ZMQ control loop). Sent by STATUS."""
+    def all_tasks(self, client_id, limit=0) -> list:
+        """The tasks of the client, by id, without payload; from memory (no
+        SQL, safe on the ZMQ control loop). Sent by STATUS.
+
+        With *limit* > 0: its *limit* newest tasks, plus the older ones still
+        in progress (never hidden). The table is never pruned, hence the
+        whole list grows for as long as the client uses the server."""
         with self._tasks_lock:
-            tasks = [
-                {k: v for k, v in task.items() if k != "payload"}
-                for task in self._tasks.get(client_id, {}).values()
+            tasks = self._tasks.get(client_id, {})
+            ids = set(tasks)
+            if 0 < limit < len(tasks):
+                # Newest first: a client's tasks are kept in creation order.
+                ids = set(itertools.islice(reversed(tasks), limit))
+                ids |= self._in_progress.get(client_id, set())
+            selected = [
+                {k: v for k, v in tasks[task_id].items() if k != "payload"}
+                for task_id in ids
             ]
-        return sorted(tasks, key=lambda task: task["id"])
+        return sorted(selected, key=lambda task: task["id"])
+
+    def count_tasks(self, client_id) -> int:
+        """How many tasks the client has in all (STATUS: ``tasks_total``)."""
+        with self._tasks_lock:
+            return len(self._tasks.get(client_id, {}))
+
+    def has_tasks_in_progress(self, client_id) -> bool:
+        """True while work is queued or running for the client (Submitted,
+        Launched, Initializing, Running); from memory. An Error or Aborted
+        task does not count: it never ends, and the data-queue reaper would
+        keep the client's port for ever."""
+        with self._tasks_lock:
+            return bool(self._in_progress.get(client_id))
 
     def task_counts(self, run_only=False) -> dict:
         """client_id -> cmd -> status -> number of tasks, as kept by each

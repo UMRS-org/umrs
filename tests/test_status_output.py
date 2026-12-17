@@ -207,6 +207,15 @@ def test_format_status_text_lists_the_tasks_next_to_the_threads():
     assert "2026-12-12 16:12:21" in row and ".727588" not in row
 
 
+def test_format_status_text_says_when_the_task_list_is_a_part():
+    task = {"id": 8333, "cmd": "PROCESS_OBJECTS", "status": "Running"}
+    base = {"status": "ok", "client": "alice", "summaries": {}, "tasks": [task]}
+    part = format_status_text({**base, "tasks_total": 4310}, "all")
+    assert "[Tasks (1 of 4310: the newest, and those in progress)]" in part
+    assert "[Tasks]" in format_status_text({**base, "tasks_total": 1}, "all")
+    assert "[Tasks]" in format_status_text(base, "all")  # a server that sends no total
+
+
 def test_format_status_text_task_list_empty_or_absent():
     base = {"status": "ok", "client": "alice", "summaries": {}}
     assert "No task" in format_status_text({**base, "tasks": []}, "all")

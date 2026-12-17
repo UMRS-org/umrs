@@ -13,6 +13,7 @@ import time
 from umrs.core.TaskCmdStatus import TaskCmd
 from umrs.shared.auth import AuthContext, UserRole, create_auth_context_from_request
 from umrs.shared.connection_profiles import DataPortRange, parse_data_port_range
+from umrs.shared.env_knobs import env_int
 
 try:
     import zmq
@@ -156,6 +157,12 @@ def _remember(cache, key, value) -> None:
     cache.move_to_end(key)
     while len(cache) > _IDENTITY_CACHE_MAX:
         cache.popitem(last=False)
+
+
+def _status_tasks_limit() -> int:
+    """Most tasks one STATUS reply lists: ``UMRS_STATUS_TASKS_LIMIT``
+    (default 100; 0: all of them)."""
+    return env_int("UMRS_STATUS_TASKS_LIMIT", 100, lo=0)
 
 
 def _status_body(client_id, field, value, message_if_empty):
@@ -322,7 +329,7 @@ class MessageQueue:
     def _queue_is_reapable(
         self, client_id, entry, now: float, idle_ttl_s: float
     ) -> bool:
-        """Idle-TTL + uncompleted-task guard for one client entry (never reap work)."""
+        """Idle-TTL + task-in-progress guard for one client entry (never reap work)."""
         port = entry.get("port")
         data_queue = entry.get("data_queue")
         if port is None or data_queue is None:
@@ -335,9 +342,9 @@ class MessageQueue:
         if self.task_manager is None:
             return True
         try:
-            uncompleted = self.task_manager.tasks_status.all_uncompleted_task(
-                client_id, "all"
-            )
+            # In progress, not "uncompleted": an old Error or Aborted task
+            # never ends and would keep the port for ever.
+            in_progress = self.task_manager.tasks_status.has_tasks_in_progress(client_id)
         except Exception as exc:  # noqa: BLE001 — doubt means keep the queue
             logger.warning(
                 "Data-queue reaper: status lookup failed for %s (%s); keeping",
@@ -345,7 +352,7 @@ class MessageQueue:
                 exc,
             )
             return False
-        return not uncompleted
+        return not in_progress
 
     def reap_idle_data_queues(self, idle_ttl_s: float | None = None) -> list:
         """Release ports held by idle client data queues (server role).
@@ -358,9 +365,10 @@ class MessageQueue:
         data-plane activity is older than the TTL and hands their ports
         back to the pool.
 
-        A queue is NEVER reaped while its client has uncompleted tasks
+        A queue is NEVER reaped while its client has tasks in progress
         (any command): cancelling an in-flight PROCESS_OBJECTS burst
-        would drop S3 events mid-upload.
+        would drop S3 events mid-upload. A task that ended in Error or was
+        Aborted by a restart does not hold the queue.
 
         TTL: ``idle_ttl_s`` argument, else ``UMRS_DATA_QUEUE_IDLE_TTL_S``
         (default 90 s).  Returns the list of reaped client ids.
@@ -1946,19 +1954,20 @@ class MessageQueue:
 
     def _collect_status_extras(self, client_id, status_key):
         """(uncompleted_key_list, tasks, pool_metrics) — all optional,
-        failure-tolerant. ``tasks``: every task of the client, whatever its
-        status; read from memory, no SQL."""
+        failure-tolerant. ``tasks``: ``{"tasks": [...], "tasks_total": n}``,
+        the client's newest tasks (``_status_tasks_limit``) and those in
+        progress, whatever their status; read from memory, no SQL."""
         uncompleted_key_list = None
         tasks = None
         pool_metrics = None
         if self.task_manager is not None:
             try:
-                uncompleted_key_list = (
-                    self.task_manager.tasks_status.all_uncompleted_task(
-                        client_id, status_key
-                    )
-                )
-                tasks = self.task_manager.tasks_status.all_tasks(client_id)
+                tasks_status = self.task_manager.tasks_status
+                uncompleted_key_list = tasks_status.all_uncompleted_task(client_id, status_key)
+                tasks = {
+                    "tasks": tasks_status.all_tasks(client_id, limit=_status_tasks_limit()),
+                    "tasks_total": tasks_status.count_tasks(client_id),
+                }
             except Exception as e:
                 logger.warning(
                     "Could not fetch uncompleted tasks for STATUS (pool exhausted?): %s",
@@ -1989,7 +1998,7 @@ class MessageQueue:
             )
         payload["uncompleted_key_list"] = uncompleted_key_list
         if tasks is not None:
-            payload["tasks"] = tasks
+            payload.update(tasks)  # "tasks" and "tasks_total"
         if pool_metrics is not None:
             payload["pool"] = pool_metrics
         return json.dumps(payload, ensure_ascii=False)
