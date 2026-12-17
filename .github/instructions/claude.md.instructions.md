@@ -61,6 +61,10 @@ or restarting a service by ad-hoc SSH is forbidden (ADR-019 amendment).
 
 ## Workflow
 
+Review lanes and the plan checkpoint (2026-12-13): [../../AGENTS.md](../../AGENTS.md).
+Under `src/`, `protocol/`, `packages/`, `deploy/`, `docker/`, `scripts/` and
+`ratchets/`, the plan in step 1 is approved by the owner before the first edit.
+
 1. **Plan first** for non-trivial tasks (3+ steps or a design decision);
    write the plan to `tasks/todo.md` with checkable items; name the gap rows.
 2. **Subagents** for research and parallel exploration; one task per subagent.
