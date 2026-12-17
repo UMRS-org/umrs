@@ -37,6 +37,7 @@ from umrs.client.control_commands import (
     configure_status_parser,
     configure_workflow_executions_parser,
     configure_workflow_list_parser,
+    configure_workflow_logs_parser,
     configure_workflow_run_parser,
     parse_duration_seconds,
     parse_json_object_arg,
@@ -7205,7 +7206,7 @@ def _action_bucket(ctx):
                     "Bucket creation requires client-full transport stack.\n"
                     + _CLIENT_FULL_HINT
                 )
-            bucket_name = ctx.args.bucket_create_name  # set by argparse as 'name'
+            bucket_name = ctx.args.name
             s3_mod.create_bucket(bucket_name)
             print(f"✓ Bucket '{bucket_name}' created")
             return 0
@@ -8361,6 +8362,10 @@ def main():
         default=50,
         help="Maximum number of error log lines to show (default: 50)",
     )
+
+    # workflow logs -- stream execution logs
+    wlog_p = wf_sub.add_parser("logs", help="Show workflow execution logs")
+    configure_workflow_logs_parser(wlog_p)
 
     # workflow visualize -- render the workflow DAG
     wvis_p = wf_sub.add_parser(
