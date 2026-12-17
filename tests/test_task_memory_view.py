@@ -328,3 +328,119 @@ def test_start_aborts_running_tasks_and_keeps_aborted_and_error_ones():
     assert table.rows[2][6] == old  # already Aborted: its date is kept
     assert table.rows[3][6] == old
     assert table.rows[4][6] == old  # Error: its status and date are kept
+
+
+# --- tasks in progress: what the data-queue reaper asks ----------------------
+
+
+def test_only_queued_or_running_work_is_in_progress():
+    tasks, _ = _tasks()
+    assert tasks.has_tasks_in_progress("alice") is False
+    tid = tasks.add_task("alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.SUBMITTED)
+    for status in (TaskStatus.SUBMITTED, TaskStatus.LAUNCHED, TaskStatus.INITIALIZING,
+                   TaskStatus.RUNNING):
+        tasks.update_status(tid, status)
+        assert tasks.has_tasks_in_progress("alice") is True
+    for status in (TaskStatus.ERROR, TaskStatus.ABORTED, TaskStatus.NO_SUCH_BUCKET,
+                   TaskStatus.COMPLETED):
+        tasks.update_status(tid, status)
+        assert tasks.has_tasks_in_progress("alice") is False
+
+
+def test_the_reaper_releases_the_queue_of_a_client_with_only_old_failed_tasks():
+    """An Error or Aborted task stays "uncompleted" for ever: it must not
+    keep the client's data port (the pool would run out again)."""
+    import time
+    from types import SimpleNamespace
+
+    from umrs.core.MessageQueue import MessageQueue
+
+    old = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    tasks, _ = _tasks([
+        (1, "alice", TaskCmd.PROCESS_OBJECTS, "3", TaskStatus.RUNNING, old, old),  # -> Aborted
+        (2, "bob", TaskCmd.PROCESS_OBJECTS, "5", TaskStatus.ERROR, old, old),
+    ])
+    busy = tasks.add_task("carol", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.SUBMITTED)
+    tasks.update_status(busy, TaskStatus.RUNNING)
+    assert tasks.all_uncompleted_task("alice", TaskCmd.ALL)  # still listed by STATUS
+    assert tasks.all_uncompleted_task("bob", TaskCmd.ALL)
+
+    mq = MessageQueue.__new__(MessageQueue)
+    mq.role, mq.type = "server", "control"
+    mq.task_manager = SimpleNamespace(tasks_status=tasks)
+    idle = time.monotonic() - 3600
+    closed = []
+    mq.client_dictionary = {
+        who: {
+            "port": 50091 + n,
+            "data_queue": SimpleNamespace(
+                last_activity_monotonic=idle, close=lambda who=who: closed.append(who)
+            ),
+        }
+        for n, who in enumerate(("alice", "bob", "carol"))
+    }
+
+    assert sorted(mq.reap_idle_data_queues(idle_ttl_s=90)) == ["alice", "bob"]
+    assert sorted(closed) == ["alice", "bob"]
+    assert mq.client_dictionary["carol"]["port"] == 50093  # work in progress: kept
+
+
+# --- STATUS lists a bounded number of tasks ----------------------------------
+
+
+def _many_tasks(n_done):
+    """*n_done* Completed tasks after one old task still Running (id 1)."""
+    tasks, _ = _tasks()
+    first = tasks.add_task("alice", TaskCmd.UPDATE, "{}", TaskStatus.SUBMITTED)
+    tasks.update_status(first, TaskStatus.RUNNING)
+    for _ in range(n_done):
+        tid = tasks.add_task("alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.SUBMITTED)
+        tasks.update_status(tid, TaskStatus.COMPLETED)
+    return tasks, first
+
+
+def test_a_limit_keeps_the_newest_tasks_and_those_in_progress():
+    tasks, first = _many_tasks(10)
+    assert tasks.count_tasks("alice") == 11
+    assert [t["id"] for t in tasks.all_tasks("alice")] == list(range(1, 12))  # no limit: all
+    # the 3 newest, and the old one still running
+    assert [t["id"] for t in tasks.all_tasks("alice", limit=3)] == [first, 9, 10, 11]
+    assert len(tasks.all_tasks("alice", limit=50)) == 11  # fewer than the limit: all
+    assert tasks.all_tasks("nobody", limit=3) == []
+
+
+def test_the_newest_tasks_are_those_with_the_highest_ids_after_a_restart():
+    old = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    rows = [
+        (i, "alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.COMPLETED, old, old)
+        for i in (7, 2, 9, 4, 1)  # the table returns its rows in no given order
+    ]
+    tasks, _ = _tasks(rows)
+    assert [t["id"] for t in tasks.all_tasks("alice", limit=2)] == [7, 9]
+
+
+def test_status_reply_lists_at_most_the_limit_and_gives_the_total(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from umrs.core.MessageQueue import MessageQueue
+
+    tasks, first = _many_tasks(10)
+    mq = MessageQueue.__new__(MessageQueue)
+    mq.status_store = {"alice": {"PROCESS_OBJECTS": {"summary": "idle"}}}
+    mq.task_manager = SimpleNamespace(tasks_status=tasks, active_threads=None)
+
+    monkeypatch.setenv("UMRS_STATUS_TASKS_LIMIT", "4")
+    reply = json.loads(mq._get_status_payload("alice", TaskCmd.ALL))
+    assert [t["id"] for t in reply["tasks"]] == [first, 8, 9, 10, 11]
+    assert reply["tasks_total"] == 11
+
+    monkeypatch.setenv("UMRS_STATUS_TASKS_LIMIT", "0")  # 0: every task
+    assert len(json.loads(mq._get_status_payload("alice", TaskCmd.ALL))["tasks"]) == 11
+
+    monkeypatch.delenv("UMRS_STATUS_TASKS_LIMIT")  # default: 100
+    for _ in range(120):
+        tid = tasks.add_task("alice", TaskCmd.PROCESS_OBJECTS, "{}", TaskStatus.SUBMITTED)
+        tasks.update_status(tid, TaskStatus.COMPLETED)
+    reply = json.loads(mq._get_status_payload("alice", TaskCmd.ALL))
+    assert len(reply["tasks"]) == 101 and reply["tasks_total"] == 131

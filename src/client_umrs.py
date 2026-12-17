@@ -3021,9 +3021,13 @@ def merge_metadata(base_metadata, override_meta_dict):
     return merged
 
 
-def _format_task_table(tasks):
-    """Every task of the client (STATUS ``tasks``), one row per task: the
-    per-task view, next to the per-thread one."""
+def _format_task_table(tasks, total=None):
+    """The tasks of the client (STATUS ``tasks``), one row per task: the
+    per-task view, next to the per-thread one. *total* (``tasks_total``):
+    how many the client has in all, when the server sent only a part."""
+    title = "Tasks"
+    if total is not None and total > len(tasks):
+        title = f"Tasks ({len(tasks)} of {total}: the newest, and those in progress)"
     rows = [
         [
             task.get("id"),
@@ -3035,7 +3039,7 @@ def _format_task_table(tasks):
         for task in tasks
     ]
     return format_table(
-        "Tasks",
+        title,
         ["Task ID", "Command", "Status", "Submitted", "Last Update"],
         rows,
         empty_message="No task",
@@ -3106,7 +3110,7 @@ def format_status_text(response_payload, default_key):
     tasks = response_payload.get("tasks")
     if tasks is not None:  # None: the server sent no task list
         lines.append("")
-        lines.append(f"  {_format_task_table(tasks)}")
+        lines.append(f"  {_format_task_table(tasks, response_payload.get('tasks_total'))}")
 
     return "\n".join(lines)
 
