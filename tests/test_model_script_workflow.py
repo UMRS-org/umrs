@@ -323,6 +323,22 @@ def test_a_store_that_does_not_answer_is_no_fault_of_the_entry(client, bucket):
     assert "example.test" not in response.text
 
 
+def test_a_project_with_its_own_store_is_read_there(client, bucket, monkeypatch):
+    """The same rule as for the run, so both see the same script."""
+    asked: list[str] = []
+
+    def bound(project: str, **_kwargs) -> SimpleNamespace:
+        asked.append(project)
+        return SimpleNamespace(get_client=lambda: Bucket(bucket.objects))
+
+    monkeypatch.setattr("umrs.shared.storage.project_storage.project_s3_config", bound)
+    model_id = _register(client)
+    bucket.broken = True  # the default store
+    response = _workflow(client, model_id, headers={"X-Verified-Project-ID": "p1"})
+    assert response.status_code == 200, response.text
+    assert asked == ["p1"]
+
+
 def test_a_secret_in_the_schema_is_refused_like_in_an_upload(client):
     token = "hf_" + "a" * 34
     parameters = {"type": "object", "properties": {"t": {"default": token}}}

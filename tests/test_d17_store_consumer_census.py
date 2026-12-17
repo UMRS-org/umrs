@@ -32,6 +32,7 @@ STORE_CONSUMER_CENSUS = {
     # ADR-077/115 fail-closed followers, including the D17-b ingestion fix.
     "api/buckets.py": "follows_binding",
     "api/files.py": "follows_binding",
+    "api/model_workflow.py": "follows_binding",
     "jobs/data_ingestion.py": "follows_binding",
     "jobs/workflow_run.py": "follows_binding",
     # The eight knowledge-plane modules remain server-default (D17-d not started).
@@ -70,6 +71,7 @@ STORE_CONSUMER_CENSUS = {
 BINDING_FOLLOWER_RESOLVERS = {
     "api/buckets.py": "resolve_bucket_store",
     "api/files.py": "resolve_bucket_store",
+    "api/model_workflow.py": "resolve_bucket_store",
     "jobs/data_ingestion.py": "resolve_bucket_store",
     "jobs/workflow_run.py": "project_s3_config",
 }
