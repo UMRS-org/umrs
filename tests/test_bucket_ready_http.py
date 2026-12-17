@@ -1,5 +1,5 @@
 """``POST /umrs/buckets/{bucket}/ready``: PROCESS_OBJECTS over HTTPS, with the
-same dispatch as over ZeroMQ, and an optional size check before any task."""
+same dispatch as over ZeroMQ, after a look at every object in the store."""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ import pytest
 from botocore.exceptions import ClientError
 from pipeline_http_fakes import IMAGES, OWNER, bucket_entry, client, make_pipeline
 from umrs.api import buckets as buckets_api
-from umrs.core.MessageQueue import MAX_PROCESS_OBJECTS
+from umrs.api.typed_errors import PlatformError, raise_typed
+from umrs.core.thread_pool import ServerOverloadedError
+from umrs.server import rivault_launcher
 from umrs.server.commands import process_objects
 from umrs.server.commands.process_objects import ProcessObjectsBatchHandler
 
@@ -21,6 +23,8 @@ TIMEOUT = 5
 
 class Store:
     """``head_object`` for ``{key: size}``; counts the HEADs in flight."""
+
+    meta = SimpleNamespace(endpoint_url="http://pipeline-store:9000")
 
     def __init__(self, sizes):
         self.sizes = sizes
@@ -160,7 +164,45 @@ def test_a_failed_dispatch_ends_the_task_in_error(pipeline, monkeypatch):
     assert pipeline.tasks.finished.wait(TIMEOUT)
     _join_dispatch_threads()
     assert pipeline.tasks.rows[0]["statuses"] == ["Submitted", "Error"]
-    assert _status()["submitted"] == 0
+    body = _status()  # not the Done of the seven objects indexed before
+    assert (body["status"], body["status_source"], body["submitted"]) == ("Error", "live", 0)
+
+
+def test_a_full_server_shows_the_bucket_in_error_until_a_later_success(pipeline, monkeypatch):
+    def _full(*_args, **_kwargs):
+        raise ServerOverloadedError("pool full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline.threads.pool, "submit", _full)
+        assert _post(_keys("a/1.png")).status_code == 202
+        assert pipeline.tasks.finished.wait(TIMEOUT)
+        _join_dispatch_threads()
+    assert pipeline.tasks.rows[0]["statuses"][-1] == "Error"
+    assert _status()["status"] == "Error"
+
+    pipeline.tasks.finished.clear()
+    pipeline.backend.release.set()
+    assert _post(_keys("a/1.png")).status_code == 202
+    assert pipeline.tasks.finished.wait(TIMEOUT)
+    _join_dispatch_threads()
+    pipeline.threads.waitall()
+    assert _status()["status"] == "Done"
+
+
+def test_a_failed_launch_shows_the_bucket_in_error(pipeline, monkeypatch):
+    def _no_node(_model):
+        raise RuntimeError("no node")
+
+    model = pipeline.cfg.get(IMAGES).model
+    monkeypatch.setattr(model, "type", "rivault")
+    monkeypatch.setattr(model, "model", {}, raising=False)
+    monkeypatch.setattr(rivault_launcher, "launch_rivault_model", _no_node)
+    assert _post(_keys("a/1.png")).status_code == 202
+    assert pipeline.tasks.finished.wait(TIMEOUT)
+    _join_dispatch_threads()
+    pipeline.threads.waitall()
+    body = _status()
+    assert (body["status"], body["submitted"], body["waiting"]) == ("Error", 0, 0)
 
 
 def test_a_status_failure_does_not_stop_the_request(pipeline, monkeypatch):
@@ -191,20 +233,53 @@ def test_no_thread_left_closes_the_task(pipeline, monkeypatch):
     monkeypatch.setattr(process_objects, "threading", SimpleNamespace(Thread=_NoThread))
     assert _post(_keys("a/1.png")).status_code == 503
     assert pipeline.tasks.rows[0]["statuses"] == ["Submitted", "Error"]
-    assert _status()["submitted"] == 0
+    assert _status()["status"] == "Error"
 
 
-# -- sizes ---------------------------------------------------------------------
+# -- what is in the store ------------------------------------------------------
 
 
-def test_declared_sizes_are_checked_and_the_rest_is_not(pipeline, store):
-    objects = [{"key": "a/1.png", "size": 10, "sha256": SHA}, {"key": "a/other.png"}]
+def test_every_object_is_looked_up_and_declared_sizes_are_compared(pipeline, store):
+    objects = [{"key": "a/1.png", "size": 10, "sha256": SHA}, {"key": "a/2.png"}]
     response = _post(objects)
     assert response.status_code == 202, response.text
     body = response.json()
     assert (body["accepted"], body["sizes_checked"]) == (2, 1)
     assert body["sha256_verified"] is False
-    assert store.heads == ["a/1.png"]
+    assert sorted(store.heads) == ["a/1.png", "a/2.png"]
+
+
+def test_a_missing_object_without_a_size_is_refused_too(pipeline):
+    detail = _refused(_post(_keys("a/1.png", "typo.png")), pipeline, 409, "files.object_mismatch")
+    assert detail.endswith("'typo.png' is missing")
+
+
+def test_a_project_with_its_own_store_is_refused(pipeline, store, monkeypatch):
+    """The files routes write to the project's store, the pipeline reads its
+    own: it would index an older object of the same name."""
+    bound = SimpleNamespace(endpoint_url="http://project-store:9000")
+    asked = []
+
+    def _bound_store(bucket, project, _default):
+        asked.append((bucket, project))
+        return bound
+
+    monkeypatch.setattr(buckets_api, "bucket_store", _bound_store)
+    detail = _refused(_post(_keys("a/1.png")), pipeline, 409, "files.pipeline_not_configured")
+    assert "its own object store" in detail
+    assert asked == [(IMAGES, "default")]
+    assert store.heads == []
+
+    bound.endpoint_url = "http://Pipeline-store:9000/"  # bound to the pipeline's own store
+    assert _post(_keys("a/1.png")).status_code == 202
+
+
+def test_an_unreadable_project_binding_is_refused(pipeline, monkeypatch):
+    def _unreadable(*_args):
+        raise_typed(PlatformError.projects("unavailable", "binding registry unreadable"))
+
+    monkeypatch.setattr(buckets_api, "bucket_store", _unreadable)
+    _refused(_post(_keys("a/1.png")), pipeline, 503, "projects.unavailable")
 
 
 def test_a_wrong_size_or_a_missing_object_refuses_the_whole_request(pipeline):
@@ -234,7 +309,7 @@ def test_a_store_that_does_not_answer_is_not_a_missing_object(pipeline, store):
     assert len(store.heads) <= 11  # the first failure stops the rest
 
 
-def test_sizes_are_read_by_a_bounded_number_of_threads(pipeline, store):
+def test_objects_are_looked_up_by_a_bounded_number_of_threads(pipeline, store):
     store.sizes = {f"k{i}": i for i in range(200)}
     assert _post([{"key": k, "size": n} for k, n in store.sizes.items()]).status_code == 202
     assert len(store.heads) == 200
@@ -250,6 +325,12 @@ def test_a_bucket_without_pipeline_settings_is_409(pipeline, bucket):
     _refused(_post(_keys("k"), bucket), pipeline, 409, "files.pipeline_not_configured")
 
 
+def test_a_bucket_the_pipeline_does_not_index_is_409(pipeline):
+    pipeline.cfg.get(IMAGES).store_embeddings_flag = False
+    _refused(_post(_keys("a/1.png")), pipeline, 409, "files.pipeline_not_configured")
+    assert _status()["pipeline_configured"] is False
+
+
 def test_another_users_bucket_is_not_found(pipeline):
     _refused(_post(_keys("k"), user="bob"), pipeline, 404, "files.not_found")
 
@@ -263,13 +344,9 @@ def test_another_users_bucket_is_not_found(pipeline):
         (_keys("k "), "files.object_list_invalid"),
         (_keys("a/../b"), "files.traversal"),
         (_keys(""), "files.traversal"),
-        (_keys(*(f"k{i}" for i in range(MAX_PROCESS_OBJECTS + 1))), "files.object_list_invalid"),
-        (
-            [{"key": "k", "size": 1}, *_keys(*(f"k{i}" for i in range(1000)))],
-            "files.object_list_invalid",
-        ),
+        (_keys(*(f"k{i}" for i in range(1001))), "files.object_list_invalid"),
     ],
-    ids=["empty", "twice", "slash", "space", "traversal", "no-key", "long", "long-with-size"],
+    ids=["empty", "twice", "slash", "space", "traversal", "no-key", "long"],
 )
 def test_a_bad_list_is_refused(pipeline, store, objects, code):
     _refused(_post(objects), pipeline, 400, code)

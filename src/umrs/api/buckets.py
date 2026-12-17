@@ -74,11 +74,13 @@ class BucketListResponse(BaseModel):
 
 
 class BucketStatus(BaseModel):
-    """The object pipeline's view of one bucket. Without pipeline settings
-    for it, only ``bucket`` and ``pipeline_configured`` carry a value."""
+    """The object pipeline's view of one bucket. When the pipeline does not
+    index it, only ``bucket`` and ``pipeline_configured`` carry a value."""
 
     bucket: str
-    pipeline_configured: bool
+    pipeline_configured: bool = Field(
+        ..., description="false: the pipeline does not index this bucket"
+    )
     status: str | None = Field(
         None, description="Idle | Queued | Pending | Running | Done | Error"
     )
@@ -419,9 +421,10 @@ def pipeline_status(
 
 
 def _pipeline_for(bucket: str, caller: CallerIdentity) -> tuple[Any, Any]:
-    """``(pipeline context, the bucket's settings or None)`` for a caller who
-    may use *bucket*. Another user's bucket reads like a missing one, so a
-    name cannot be probed."""
+    """``(pipeline context, the bucket's settings)`` for a caller who may use
+    *bucket*; no settings (None) when the pipeline does not index it. Another
+    user's bucket reads like a missing one, so a name cannot be probed."""
+    from umrs.server.processing import objects_are_processed
     from umrs.server.step_staging import bucket_owned_by
 
     if not bucket_owned_by(bucket, caller.user_id):
@@ -433,7 +436,10 @@ def _pipeline_for(bucket: str, caller: CallerIdentity) -> tuple[Any, Any]:
                 "pipeline_unavailable", "The object pipeline does not run in this server"
             )
         )
-    return ctx, ctx.buckets_cfg.get(bucket)
+    entry = ctx.buckets_cfg.get(bucket)
+    if entry is None or not objects_are_processed(entry.store_embeddings_flag, entry.model):
+        return ctx, None
+    return ctx, entry
 
 
 # A plain ``def``: it runs in a worker thread, never on the event loop.
@@ -461,9 +467,9 @@ def get_bucket_status(
     )
 
 
-#: Most objects of one request when at least one gives its size: each size
-#: costs one HEAD, and the caller waits for all of them.
-MAX_CHECKED_OBJECTS = 1000
+#: Most objects of one request: each costs one HEAD, and the caller waits for
+#: all of them.
+MAX_READY_OBJECTS = 1000
 #: Offending keys named in one refusal.
 MAX_NAMED_MISMATCHES = 20
 
@@ -472,23 +478,14 @@ def _refuse_list(message: str) -> NoReturn:
     raise_typed(PlatformError.files("object_list_invalid", message))
 
 
-def _check_list_length(objects: list[ReadyObject]) -> None:
-    from umrs.core.MessageQueue import MAX_PROCESS_OBJECTS
-
-    checked = any(obj.size is not None for obj in objects)
-    limit = MAX_CHECKED_OBJECTS if checked else MAX_PROCESS_OBJECTS
-    if not 1 <= len(objects) <= limit:
-        _refuse_list(
-            f"{len(objects)} objects: send 1 to {MAX_PROCESS_OBJECTS} in one request,"
-            f" or 1 to {MAX_CHECKED_OBJECTS} when an object gives its size"
-        )
-
-
 def _ready_keys(objects: list[ReadyObject]) -> list[str]:
     """The keys of a well-formed list. A key the files routes would change
     (leading "/", surrounding spaces) is refused: the store may hold another
     object under the changed name."""
-    _check_list_length(objects)
+    if not 1 <= len(objects) <= MAX_READY_OBJECTS:
+        _refuse_list(
+            f"{len(objects)} objects: send 1 to {MAX_READY_OBJECTS} in one request"
+        )
     keys = [obj.key for obj in objects]
     changed = next((key for key in keys if _raw_key(key) != key), None)
     if changed is not None:
@@ -502,7 +499,7 @@ def _mismatch(obj: ReadyObject, head: dict[str, Any] | None) -> str | None:
     """Why the stored object is not the declared one, else None."""
     if head is None:
         return f"{obj.key!r} is missing"
-    if head.get("ContentLength") != obj.size:
+    if obj.size is not None and head.get("ContentLength") != obj.size:
         return f"{obj.key!r} has {head.get('ContentLength')} bytes, not {obj.size}"
     return None
 
@@ -525,25 +522,46 @@ def _stored_heads(s3: Any, bucket: str, keys: list[str]) -> dict[str, dict[str, 
         )
 
 
-def _check_sizes(s3: Any, bucket: str, objects: list[ReadyObject]) -> int:
-    """Compare each declared size with the store; the number of objects
-    checked. One mismatch refuses the whole request."""
-    declared = [obj for obj in objects if obj.size is not None]
-    if not declared:
-        return 0
-    heads = _stored_heads(s3, bucket, [obj.key for obj in declared])
-    wrong = [text for obj in declared if (text := _mismatch(obj, heads[obj.key]))]
+def _check_stored(s3: Any, bucket: str, objects: list[ReadyObject]) -> None:
+    """Every object is in the store, with its declared size if it has one. One
+    that is not refuses the whole request."""
+    heads = _stored_heads(s3, bucket, [obj.key for obj in objects])
+    wrong = [text for obj in objects if (text := _mismatch(obj, heads[obj.key]))]
     if wrong:
         more = len(wrong) - MAX_NAMED_MISMATCHES
         raise_typed(
             PlatformError.files(
                 "object_mismatch",
-                f"{len(wrong)} of {len(declared)} objects differ from the store,"
+                f"{len(wrong)} of {len(objects)} objects differ from the store,"
                 f" nothing was started: {'; '.join(wrong[:MAX_NAMED_MISMATCHES])}"
                 + (f"; and {more} more" if more > 0 else ""),
             )
         )
-    return len(declared)
+
+
+def _refuse_other_store(entry: Any, bucket: str, caller: CallerIdentity) -> None:
+    """Refuse when the caller's project keeps its objects in another store
+    (ADR-077 binding) than the one the pipeline reads. The files routes write
+    to the project's store (``bucket_store``): the pipeline would miss the
+    object there, or index an older one of the same name."""
+    default = get_s3_config()
+    store = bucket_store(bucket, caller.project_id, default)
+    if store is default or _same_endpoint(
+        store.endpoint_url, entry.s3_connection.meta.endpoint_url
+    ):
+        return
+    raise_typed(
+        PlatformError.files(
+            "pipeline_not_configured",
+            f"Project {caller.project_id!r} keeps bucket {bucket!r} in its own"
+            " object store, which the pipeline does not read:"
+            " its objects cannot be indexed",
+        )
+    )
+
+
+def _same_endpoint(one: str, other: str) -> bool:
+    return one.rstrip("/").lower() == other.rstrip("/").lower()
 
 
 # A plain ``def``: the HEADs and the task INSERT may wait, so it runs in a
@@ -555,8 +573,8 @@ def mark_objects_ready(
     caller: CallerIdentity = Depends(get_verified_caller),
 ) -> BucketReadyResponse:
     """Start indexing stored objects of the bucket: ``PROCESS_OBJECTS`` over
-    HTTPS. The answer comes before the work; GET .../status shows its
-    progress. Every check runs before a task exists.
+    HTTPS. Every object is looked up in the store before a task exists. The
+    answer comes before the work; GET .../status shows its progress.
     # auth: verified
     """
     from umrs.core.TaskCmdStatus import TaskStatus
@@ -567,12 +585,13 @@ def mark_objects_ready(
         raise_typed(
             PlatformError.files(
                 "pipeline_not_configured",
-                f"The pipeline has no settings for bucket {bucket!r}:"
+                f"The pipeline has no settings to index bucket {bucket!r}:"
                 " its objects cannot be indexed",
             )
         )
+    _refuse_other_store(entry, bucket, caller)
     keys = _ready_keys(body.objects)
-    sizes_checked = _check_sizes(entry.s3_connection, bucket, body.objects)
+    _check_stored(entry.s3_connection, bucket, body.objects)
     try:
         task_id = submit_object_list(ctx, caller.user_id, bucket, keys)
     except Exception as exc:
@@ -587,6 +606,6 @@ def mark_objects_ready(
         task_id=task_id,
         bucket=bucket,
         accepted=len(keys),
-        sizes_checked=sizes_checked,
+        sizes_checked=sum(obj.size is not None for obj in body.objects),
         status=TaskStatus.SUBMITTED,
     )

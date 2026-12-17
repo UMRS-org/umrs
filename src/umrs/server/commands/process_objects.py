@@ -132,22 +132,27 @@ def submit_object_list(
     entries = [(client_id, [f"s3://{bucket}/{key}" for key in keys])]
     queued = [{"path_to_bucket": bucket, "s3_keys": keys}]
     _show_queued(ctx, queued)
+    sent: list[str] = []
+
+    def _report(status: str) -> None:
+        sent.append(status)
+        callback(status)
 
     def _dispatch() -> None:
         try:
-            _dispatch_entries(ctx, entries, {client_id: callback})
+            _dispatch_entries(ctx, entries, {client_id: _report})
         except Exception:
             logger.exception("[PROCESS] task %s of %s failed", task_id, client_id)
-            callback(TaskStatus.ERROR)
+            _report(TaskStatus.ERROR)
         finally:
-            _drop_queued(ctx, queued)
+            _close_queued(ctx, queued, failed=TaskStatus.ERROR in sent)
 
     thread = threading.Thread(target=_dispatch, name="process-objects-list", daemon=True)
     try:
         thread.start()
     except RuntimeError:  # no thread left: close the task, the caller reports it
         callback(TaskStatus.ERROR)
-        _drop_queued(ctx, queued)
+        _close_queued(ctx, queued, failed=True)
         raise
     return task_id
 
@@ -165,10 +170,12 @@ def _show_queued(ctx: HandlerContext, items) -> None:
         logger.warning("[PROCESS] STATUS for a new request failed", exc_info=True)
 
 
-def _drop_queued(ctx: HandlerContext, items) -> None:
-    """Remove the entry of ``_show_queued``: the dispatched work has its own."""
+def _close_queued(ctx: HandlerContext, items, *, failed: bool) -> None:
+    """End the entry of ``_show_queued``: removed when the work was dispatched
+    (it has its own entry), in Error when it was not."""
     threads = ctx.task_manager.active_threads
-    threads.record_status_for_users_by_key(threads.drop_queued_works(items), _KEY)
+    close = threads.fail_queued_works if failed else threads.drop_queued_works
+    threads.record_status_for_users_by_key(close(items), _KEY)
 
 
 class ProcessObjectsBatchHandler(CommandHandler):

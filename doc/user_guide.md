@@ -152,8 +152,9 @@ the platform gateway). `status` is `Idle`, `Queued`, `Pending`, `Running`,
 `Done` or `Error`. `objects_indexed` counts the objects in the bucket's table;
 `submitted`, `already_indexed` and `waiting` count the objects of unfinished
 work. `failed` is always `null`: the server keeps no such count.
-`pipeline_configured: false` means the pipeline has no settings for the bucket,
-so its objects are not indexed.
+`pipeline_configured: false` means the pipeline does not index the bucket.
+`Error` means that the last work failed for at least one object: the server log
+names it, and the other objects of the bucket are indexed when they could be.
 
 Indexing can be started over HTTPS too, for objects that are already stored:
 `POST /umrs/buckets/<bucket>/ready` (`POST /gw/buckets/<bucket>/ready`) with
@@ -164,10 +165,10 @@ Indexing can be started over HTTPS too, for objects that are already stored:
 
 It does what `PROCESS_OBJECTS` does over ZeroMQ. The answer is 202 with a
 `task_id`, before the work runs; the bucket status shows the progress. One
-request takes up to 40960 objects. `size` is optional: when at least one object
-gives it, the request takes up to 1000 objects, the server compares each given
-size with the store, and one missing object or wrong size refuses the whole
-request. `sha256` is accepted, but the server neither checks nor stores it.
+request takes up to 1000 objects. The server looks up each of them in the store
+and compares the `size` when it is given: one missing object or wrong size
+refuses the whole request. A project with its own object store cannot use this
+route: the pipeline does not read that store. `sha256` is accepted, but the server neither checks nor stores it.
 Sending the same list twice starts two tasks; objects that are already indexed
 are skipped in plain embedding buckets only.
 
