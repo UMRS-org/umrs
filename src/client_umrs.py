@@ -380,40 +380,43 @@ def _info_zmq_status(connection) -> str:
     return _kv("server", f"{_red('● not responding')}  {where}")
 
 
-def _session_seconds_left(path) -> float:
-    data = _json.loads(path.read_text(encoding="utf-8"))
-    return data.get("expires_at", 0) - time.time()
+def _unused_session_state(path) -> str:
+    """Why ``umrs`` does not use this session file."""
+    data = _read_session_file(path) or {}
+    expires_at = data.get("expires_at")
+    if not isinstance(expires_at, (int, float)):
+        return _red("damaged")
+    left = expires_at - time.time()
+    if left <= 0:
+        return _red("expired")
+    if left <= 60:
+        return _yellow("expiring soon")
+    reason = _dim("(another login or server, or the server lost it)")
+    return f"{_yellow('not usable')}  {reason}"
 
 
-def _shown_curve_session():
-    """``(path, seconds left)`` of the file in use; no seconds when there is none.
-
-    A live file wins, in reading order. Else the first one that exists.
-    """
-    own, legacy = _curve_session_path(), _legacy_curve_session_path()
-    found = [
-        (path, _session_seconds_left(path)) for path in (own, legacy) if path.is_file()
-    ]
-    live = [entry for entry in found if entry[1] > 60]
-    return (live or found or [(own, None)])[0]
-
-
-def _info_curve_session() -> list[str]:
-    """The CURVE session lines of ``umrs info``."""
-    try:
-        path, left = _shown_curve_session()
-    except (OSError, ValueError, TypeError, AttributeError) as exc:
-        return [_kv("status", f"{_red('error')}  {_dim(str(exc)[:60])}")]
-    if left is None:
-        lines = [_kv("status", _dim("no session file"))]
-    elif left > 60:
+def _info_curve_session(connection) -> list[str]:
+    """The CURVE session lines of ``umrs info``: the file a command would use,
+    else every file there is and why it is not used."""
+    path, data, _keys = _first_saved_session(connection, _resolve_session_jwt(connection))
+    if path is not None:
+        left = data["expires_at"] - time.time()
         ttl = f"{int(left)}s ({int(left / 3600)}h {int((left % 3600) / 60)}m)"
-        lines = [_kv("status", _green("active")), _kv("ttl", ttl)]
-    elif left > 0:
-        lines = [_kv("status", _yellow("expiring soon")), _kv("ttl", f"{int(left)}s")]
-    else:
-        lines = [_kv("status", _red("expired"))]
-    return [*lines, _kv("file", _dim(str(path)))]
+        return [
+            _kv("status", _green("active")),
+            _kv("ttl", ttl),
+            _kv("file", _dim(str(path))),
+        ]
+    own = _curve_session_path()
+    states = [
+        (_unused_session_state(found), found)
+        for found in (own, _legacy_curve_session_path())
+        if found.is_file()
+    ] or [(_dim("no session file"), own)]
+    lines = []
+    for state, shown in states:
+        lines += [_kv("status", state), _kv("file", _dim(str(shown)))]
+    return lines
 
 
 def _handle_info(args):
@@ -483,7 +486,7 @@ def _handle_info(args):
     # --- CURVE session ---
     lines.append("")
     lines.append(_section("CURVE Session"))
-    lines.extend(_info_curve_session())
+    lines.extend(_info_curve_session(connection))
 
     # --- HTTP Gateway ---
     lines.append("")
@@ -7078,17 +7081,44 @@ def _saved_session_keys(data, connection, jwt_token: str) -> tuple[str, str, str
     return server_pk, client_pk, client_sk
 
 
-def _first_saved_session(connection, jwt_token: str):
-    """``(path, keys)`` of the first usable session file; ``(None, None)`` without one."""
-    for path in (_curve_session_path(), _legacy_curve_session_path()):
-        try:
-            data = _json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):  # missing or damaged: the next file may be good
-            continue
-        keys = _saved_session_keys(data, connection, jwt_token)
-        if keys is not None:
-            return path, keys
-    return None, None
+# In the umrs session file: the public key of an r4 session the server lost.
+_LOST_SESSION_FIELD = "lost_client_public_key"
+
+
+def _read_session_file(path) -> dict | None:
+    """The saved session; None when the file is missing or damaged."""
+    try:
+        data = _json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _first_saved_session(connection, jwt_token: str | None):
+    """``(path, data, keys)`` of the first usable session file, the umrs one
+    before the one of r4; three times None without one."""
+    if not jwt_token:
+        return None, None, None
+    own = _read_session_file(_curve_session_path())
+    keys = _saved_session_keys(own, connection, jwt_token)
+    if keys is not None:
+        return _curve_session_path(), own, keys
+    legacy = _read_session_file(_legacy_curve_session_path())
+    keys = _saved_session_keys(legacy, connection, jwt_token)
+    if keys is None or keys[1] == (own or {}).get(_LOST_SESSION_FIELD):
+        return None, None, None
+    return _legacy_curve_session_path(), legacy, keys
+
+
+def _lost_legacy_key(connection, jwt_token: str) -> str | None:
+    """The public key of the r4 session this login would fall back to.
+
+    Asked when the server did not answer an existing session. The r4 file is
+    not ours to delete, so the umrs file remembers not to use this key again.
+    """
+    legacy = _read_session_file(_legacy_curve_session_path())
+    keys = _saved_session_keys(legacy, connection, jwt_token)
+    return keys[1] if keys else None
 
 
 def _maybe_load_saved_curve_session(connection=None, jwt_token: str | None = None) -> bool:
@@ -7106,9 +7136,7 @@ def _maybe_load_saved_curve_session(connection=None, jwt_token: str | None = Non
     try:
         if jwt_token is None and connection is not None:
             jwt_token = _resolve_session_jwt(connection)
-        if not jwt_token:
-            return False
-        session_path, keys = _first_saved_session(connection, jwt_token)
+        session_path, _data, keys = _first_saved_session(connection, jwt_token)
         if keys is None:
             return False
         os.environ["UMRS_ZMQ_AUTH_TYPE"] = "session"
@@ -7152,12 +7180,15 @@ def _resolve_session_jwt(connection) -> str | None:
     return jwt_token or None
 
 
-def _persist_curve_session(info, gateway_url: str, jwt_token: str | None = None) -> None:
+def _persist_curve_session(
+    info, gateway_url: str, jwt_token: str | None = None, lost_key: str | None = None
+) -> None:
     """Persist a freshly-bootstrapped CURVE session to the umrs settings folder.
 
     Matches the on-disk format written by ``r4 login`` (including the
     ``subject`` of ``jwt_token``) so later client invocations by the same
-    identity reuse it. The file of r4 is left alone. The secret key is 0600 from the first byte: a private
+    identity reuse it. The file of r4 is left alone; ``lost_key`` is its
+    session when the server lost it, and is kept on later writes. The secret key is 0600 from the first byte: a private
     temp file, then one rename (before 2026-10-21: written under the umask,
     world-readable, and chmod'ed afterwards). Best-effort: failures are
     swallowed (the in-process env vars set by ``bootstrap_curve_session``
@@ -7177,6 +7208,10 @@ def _persist_curve_session(info, gateway_url: str, jwt_token: str | None = None)
             "umrs_base_url": gateway_url.rstrip("/"),
             "subject": _session_subject(jwt_token) if jwt_token else "",
         }
+        before = _read_session_file(session_path) or {}
+        lost_key = lost_key or before.get(_LOST_SESSION_FIELD)
+        if lost_key:
+            payload[_LOST_SESSION_FIELD] = lost_key
         _write_private_file(session_path, _json.dumps(payload, indent=2))
     except Exception:
         pass
@@ -7225,7 +7260,9 @@ def _force_refresh_curve_session(connection) -> bool:
             gateway_url=gateway_url,
             jwt_token=jwt_token,
         )
-        _persist_curve_session(info, gateway_url, jwt_token)
+        _persist_curve_session(
+            info, gateway_url, jwt_token, _lost_legacy_key(connection, jwt_token)
+        )
         import logging as _logging
 
         _logging.getLogger(__name__).debug(

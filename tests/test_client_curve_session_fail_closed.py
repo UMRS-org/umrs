@@ -311,6 +311,47 @@ def test_after_a_forced_refresh_the_old_r4_session_is_not_used_again(
     assert _session_file(tmp_path, "r4").read_bytes() == before
 
 
+def test_a_lost_r4_session_stays_unused_after_another_login(client, tmp_path, monkeypatch):
+    """alice's refresh, then a command of bob: the umrs file is bob's now."""
+    _saved_session(tmp_path, _jwt("alice"), folder="r4", key="L")
+    with mock.patch(
+        "umrs.client.session_bootstrap.bootstrap_curve_session",
+        side_effect=[_Info("new"), _Info("bob"), _Info("again")],
+    ) as register:
+        monkeypatch.setenv("UMRS_JWT_TOKEN", _jwt("alice"))
+        assert client._force_refresh_curve_session(_Conn()) is True
+        monkeypatch.setenv("UMRS_JWT_TOKEN", _jwt("bob"))
+        client._maybe_bootstrap_curve_session(_Conn())
+        monkeypatch.setenv("UMRS_JWT_TOKEN", _jwt("alice"))
+        client._maybe_bootstrap_curve_session(_Conn())
+
+    assert register.call_count == 3
+    saved = json.loads(_session_file(tmp_path).read_text())
+    assert saved["session_id"] == "again"
+
+
+def test_a_new_r4_login_after_a_lost_session_is_used(client, tmp_path, monkeypatch):
+    _saved_session(tmp_path, _jwt("alice"), folder="r4", key="L")
+    monkeypatch.setenv("UMRS_JWT_TOKEN", _jwt("alice"))
+    with mock.patch(
+        "umrs.client.session_bootstrap.bootstrap_curve_session", return_value=_Info("new")
+    ):
+        client._force_refresh_curve_session(_Conn())
+    own = json.loads(_session_file(tmp_path).read_text())
+    _session_file(tmp_path).write_text(json.dumps({**own, "expires_at": 1}))
+    login = _saved_session(tmp_path, _jwt("alice"), folder="r4", key="M")
+    login["client_public_key"] = "Q" * 40
+    _session_file(tmp_path, "r4").write_text(json.dumps(login))
+
+    assert client._maybe_load_saved_curve_session(_Conn()) is True
+    assert os.environ["UMRS_ZMQ_CURVE_CLIENT_SECRET_KEY"] == "M" * 40
+
+
+def _info_text(client, monkeypatch, sub: str = "alice") -> str:
+    monkeypatch.setenv("UMRS_JWT_TOKEN", _jwt(sub))
+    return "\n".join(client._info_curve_session(_Conn()))
+
+
 @pytest.mark.parametrize(
     ("folders", "shown", "state"),
     [
@@ -319,22 +360,58 @@ def test_after_a_forced_refresh_the_old_r4_session_is_not_used_again(
         (["umrs", "r4"], "umrs", "active"),
     ],
 )
-def test_info_names_the_session_file_in_use(client, tmp_path, folders, shown, state):
+def test_info_names_the_session_file_in_use(client, tmp_path, monkeypatch, folders, shown, state):
     for folder in folders:
         _saved_session(tmp_path, _jwt("alice"), folder=folder)
 
-    text = "\n".join(client._info_curve_session())
+    text = _info_text(client, monkeypatch)
 
     assert str(_session_file(tmp_path, shown)) in text
     assert state in text
+    assert text.count("curve-session.json") == 1
 
 
-def test_info_shows_a_live_r4_session_over_an_expired_umrs_one(client, tmp_path):
+@pytest.mark.parametrize(("damaged", "good"), [("umrs", "r4"), ("r4", "umrs")])
+def test_info_shows_the_good_file_next_to_a_damaged_one(
+    client, tmp_path, monkeypatch, damaged, good
+):
+    _saved_session(tmp_path, _jwt("alice"), folder=damaged)
+    _session_file(tmp_path, damaged).write_text("{")
+    _saved_session(tmp_path, _jwt("alice"), folder=good)
+
+    text = _info_text(client, monkeypatch)
+
+    assert "active" in text
+    assert str(_session_file(tmp_path, good)) in text
+
+
+def test_info_names_the_file_of_this_login_not_of_another(client, tmp_path, monkeypatch):
+    _saved_session(tmp_path, _jwt("bob"))
     _saved_session(tmp_path, _jwt("alice"), folder="r4")
-    data = _saved_session(tmp_path, _jwt("alice"))
-    _session_file(tmp_path).write_text(json.dumps({**data, "expires_at": 1}))
 
-    assert str(_session_file(tmp_path, "r4")) in "\n".join(client._info_curve_session())
+    text = _info_text(client, monkeypatch)
+
+    assert str(_session_file(tmp_path, "r4")) in text
+    assert str(_session_file(tmp_path)) not in text
+
+
+@pytest.mark.parametrize(
+    ("change", "state"),
+    [
+        ({"expires_at": 1}, "expired"),
+        ({"expires_at": None}, "damaged"),
+        ({"umrs_base_url": "https://other.example"}, "not usable"),
+    ],
+)
+def test_info_says_why_a_file_is_not_used(client, tmp_path, monkeypatch, change, state):
+    data = _saved_session(tmp_path, _jwt("alice"))
+    _session_file(tmp_path).write_text(json.dumps({**data, **change}))
+
+    text = _info_text(client, monkeypatch)
+
+    assert state in text
+    assert "active" not in text
+    assert str(_session_file(tmp_path)) in text
 
 
 # Exact subject parity with the R4 client is tested in r4/tests without making
