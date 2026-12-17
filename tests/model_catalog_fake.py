@@ -49,9 +49,13 @@ class _Cursor:
         if "model_policies" in text:
             return  # this table is not modelled
         verb = text.split(" ", 1)[0]
-        {"INSERT": self._insert, "SELECT": self._select, "UPDATE": self._update}[verb](
-            text, list(params)
-        )
+        verbs = {
+            "INSERT": self._insert,
+            "SELECT": self._select,
+            "UPDATE": self._update,
+            "DELETE": self._delete,
+        }
+        verbs[verb](text, list(params))
 
     def _insert(self, text: str, params: list[Any]) -> None:
         names = re.search(r"\(([^)]*)\) VALUES", text).group(1)
@@ -63,6 +67,9 @@ class _Cursor:
         row |= {"created_at": _NOW, "updated_at": _NOW}
         self._rows[row["model_id"]] = row
         self._result = [(_NOW, _NOW)]
+
+    def _delete(self, _text: str, params: list[Any]) -> None:
+        del self._rows[params[0]]
 
     def _select(self, text: str, params: list[Any]) -> None:
         listed = re.search(r"SELECT (?:DISTINCT )?(.*?) FROM", text).group(1)

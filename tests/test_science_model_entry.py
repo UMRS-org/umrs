@@ -391,9 +391,9 @@ def test_register_over_https_sends_the_script(monkeypatch, script_yaml):
 
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
     monkeypatch.setattr(client_umrs, "_get_gateway_url_from_ctx", lambda _c: "http://gw.example")
-    monkeypatch.setattr(client_umrs, "_get_api_key_from_profile", lambda _c: None)
+    monkeypatch.setattr(client_umrs, "_resolve_session_jwt", lambda _c: None)
     args = _args("--type", "science", "--script-file", script_yaml)
-    ctx = SimpleNamespace(args=args, control_mq=None)
+    ctx = SimpleNamespace(args=args, control_mq=None, connection=None)
     assert client_umrs._register_model(ctx, None)["status"] == "ok"
     assert sent[0]["model_type"] == "science"
     assert sent[0]["script"] == SCRIPT

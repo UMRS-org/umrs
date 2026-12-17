@@ -184,9 +184,7 @@ def test_a_later_run_does_not_change_the_input_of_a_waiting_one(
 # -- run -----------------------------------------------------------------------
 
 
-def test_the_default_bucket_fits_also_with_long_names(
-    gateway, client, files, catalog, monkeypatch
-):
+def test_the_default_bucket_fits_also_with_long_names(gateway, client, files, catalog, monkeypatch):
     """A model that can be registered can be run: no name is cut or refused."""
     user, project = "firstname.lastname@example.org", "ocean-temps"
     real = buckets_api.bucket_name
@@ -202,7 +200,9 @@ def test_the_default_bucket_fits_also_with_long_names(
         lambda: client.run_model(name, data=files.data),
         lambda: client.register_model("m", files.model, SCRIPT),
     ):
-        with pytest.raises(UMRSError, match=r"longer than 56 characters\. Name a bucket .* --bucket"):
+        with pytest.raises(
+            UMRSError, match=r"longer than 56 characters\. Name a bucket .* --bucket"
+        ):
             call()
 
 
@@ -345,6 +345,16 @@ def test_a_named_bucket_is_used_and_the_same_files_are_sent_once(gateway, client
     assert MODELS not in gateway.store.buckets
 
 
+def test_the_token_of_the_environment_is_enough_to_replace_a_model(umrs, catalog, register):
+    """``list`` and ``delete`` read only the saved token, unlike ``run``."""
+    assert register()[0] == 0
+    code, out, _err = umrs.command("model", "list")
+    assert (code, "linear-demo" in out) == (0, True), out
+    code, out, _err = umrs.command("model", "delete", "linear-demo", "--force")
+    assert (code, catalog.rows) == (0, {}), out
+    assert register()[0] == 0
+
+
 def test_what_is_left_out_is_named(gateway, client, files, register):
     """Also from Python, where nobody listens to the progress. A link out of
     the folder inside a hidden folder is no problem."""
@@ -434,9 +444,8 @@ def test_a_wrong_mix_of_places_is_refused(umrs, gateway, files, extra, message):
     assert gateway.requests == []
 
 
-def test_a_path_may_still_follow_the_options(umrs, catalog, monkeypatch):
+def test_a_path_may_still_follow_the_options(umrs, catalog):
     """As before ``--from``: it must not make argparse refuse this order."""
-    monkeypatch.setattr(run_tests.client_umrs, "_get_api_key_from_profile", lambda _c: TOKEN)
     line = ("model", "register", "m", "--type", "llm", "/models/m")
     code, out, _err = umrs.command(*line)
     assert code == 0, out

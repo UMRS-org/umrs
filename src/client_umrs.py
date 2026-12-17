@@ -4066,7 +4066,7 @@ def _register_model(ctx, api) -> dict:
             "model register requires either a ZMQ connection or a gateway_url in the connection profile"
         )
     return _http_model_register(
-        gateway_url, **fields, api_key=_get_api_key_from_profile(ctx)
+        gateway_url, **fields, api_key=_resolve_session_jwt(ctx.connection)
     )
 
 
@@ -4095,7 +4095,7 @@ def _action_model(ctx):
                         )
                     )
                     return 1
-                api_key = _get_api_key_from_profile(ctx)
+                api_key = _resolve_session_jwt(ctx.connection)
                 parsed = _http_model_list(gateway_url, api_key, scope=args.scope)
             else:
                 parsed = api.list_models(scope=args.scope)
@@ -4163,7 +4163,7 @@ def _action_model(ctx):
                     )
                 )
                 return 1
-            api_key = _get_api_key_from_profile(ctx)
+            api_key = _resolve_session_jwt(ctx.connection)
             is_model_id = args.name.startswith("mdl-")
             if not args.force:
                 if is_model_id:
