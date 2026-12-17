@@ -11,10 +11,12 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, BinaryIO, Protocol
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_CHUNK = 1024 * 1024
 
 
 def validate_gateway_url(value: str) -> str:
@@ -138,6 +140,35 @@ def _response_result(response: Any, status: int) -> HTTPResult:
     )
 
 
+def _copied_result(response: Any, sink: BinaryIO) -> HTTPResult:
+    """Copy a successful body into *sink* piece by piece.
+
+    A body shorter than its declared length is a failure, not a small file.
+    A write error of *sink* is the caller's: it is raised as it is.
+    """
+    headers = response.headers or {}
+    copied = 0
+    while True:
+        try:
+            chunk = response.read(_CHUNK)
+        except (OSError, http.client.HTTPException) as exc:
+            return _connection_failed(exc, headers)
+        if not chunk:
+            break
+        sink.write(chunk)
+        copied += len(chunk)
+    declared = headers.get("content-length")
+    if declared is not None and int(declared) != copied:
+        short = OSError(f"the reply ended after {copied} of {declared} bytes")
+        return _connection_failed(short, headers)
+    return HTTPResult(
+        response.status,
+        {"size": copied},
+        headers.get("x-platform-error-code"),
+        headers.get("x-request-id"),
+    )
+
+
 class GatewayTransport:
     """One request at a time; an HTTP error is a result, not an exception.
 
@@ -165,9 +196,18 @@ class GatewayTransport:
         *,
         params: dict[str, Any] | None = None,
         json_body: Any = None,
-        content: bytes | None = None,
+        content: bytes | Iterable[bytes] | None = None,
         content_type: str | None = None,
+        content_length: int | None = None,
+        sink: BinaryIO | None = None,
+        timeout: float | None = None,
     ) -> HTTPResult:
+        """Send one request.
+
+        For large files: *content* may be an iterable of byte blocks when
+        *content_length* names its size, and *sink* receives the body of a
+        successful reply. *timeout* replaces the configured one.
+        """
         route = gateway_path(path, self.config.api_prefix)
         url = self.config.gateway_url + route
         query = {
@@ -182,13 +222,19 @@ class GatewayTransport:
             content_type = "application/json"
         if content_type:
             headers["Content-Type"] = content_type
+        if content_length is not None:
+            headers["Content-Length"] = str(content_length)
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
-        return self._open(request)
+        return self._open(request, timeout or self.config.timeout, sink)
 
-    def _open(self, request: urllib.request.Request) -> HTTPResult:
+    def _open(
+        self,
+        request: urllib.request.Request,
+        timeout: float,
+        sink: BinaryIO | None = None,
+    ) -> HTTPResult:
         try:
-            with self._opener.open(request, timeout=self.config.timeout) as response:
-                return _response_result(response, response.status)
+            response = self._opener.open(request, timeout=timeout)
         except urllib.error.HTTPError as exc:
             return _response_result(exc, exc.code)
         except (
@@ -198,3 +244,7 @@ class GatewayTransport:
             http.client.HTTPException,
         ) as exc:
             return _connection_failed(exc)
+        with response:
+            if sink is not None:
+                return _copied_result(response, sink)
+            return _response_result(response, response.status)
