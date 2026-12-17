@@ -8,6 +8,10 @@ provisioned ones of their user config). The caller then moves data with the
 files API (``bucket=``) and names the bucket in a workflow's ``bucket``
 param; the HPC lane stages it because the ownership record matches the run
 owner (ADR-074 D-5). No credential or presigned URL is ever returned.
+
+``GET /umrs/buckets/{bucket}/status`` says whether the object pipeline has
+indexed a bucket, from the same status store the ZeroMQ ``STATUS`` command
+reads (parent ADR-128 D-1).
 """
 
 from __future__ import annotations
@@ -66,6 +70,51 @@ class BucketInfo(BaseModel):
 
 class BucketListResponse(BaseModel):
     buckets: list[BucketInfo] = Field(default_factory=list)
+
+
+class BucketStatus(BaseModel):
+    """The object pipeline's view of one bucket. Without pipeline settings
+    for it, only ``bucket`` and ``pipeline_configured`` carry a value."""
+
+    bucket: str
+    pipeline_configured: bool
+    status: str | None = Field(
+        None, description="Idle | Queued | Pending | Running | Done | Error"
+    )
+    updated_at: str | None = None
+    status_source: str | None = Field(
+        None,
+        description=(
+            "live: from the work done since the server started;"
+            " table_count: no such work, from the number of indexed objects"
+        ),
+    )
+    objects_indexed: int | None = Field(
+        None, description="Distinct objects in the bucket's table"
+    )
+    submitted: int | None = Field(None, description="Objects of the unfinished work")
+    already_indexed: int | None = Field(
+        None, description="Of those, the ones skipped because they are indexed"
+    )
+    waiting: int | None = Field(
+        None, description="Objects to process in work that has not started to run"
+    )
+    failed: int | None = Field(
+        None, description="Always null: the server keeps no such count"
+    )
+
+
+# The live pipeline (a ``HandlerContext``), set by the server process. None in
+# tools and tests that build the same app with no pipeline behind it.
+_pipeline_ctx: Any = None
+
+
+def set_pipeline_context(ctx: Any) -> None:
+    """Publish (or clear) the live pipeline to the bucket routes. *ctx* is a
+    ``HandlerContext`` with ``control_mq=None``: HTTP code runs on its own
+    threads and must never touch a ZeroMQ socket."""
+    global _pipeline_ctx
+    _pipeline_ctx = ctx
 
 
 def _ensure_bucket(s3: Any, name: str) -> None:
@@ -267,3 +316,111 @@ async def set_bucket_access(
     updated = await asyncio.to_thread(store.get, entry.bucket)
     assert updated is not None  # set_access would have failed otherwise
     return BucketInfo(**updated.to_dict(), kind="personal")
+
+
+# -- object pipeline (parent ADR-128 D-1) --------------------------------------
+
+#: Work statuses that are not final, the one to report first.
+_ACTIVE_STATUSES = ("Running", "Pending", "Queued")
+#: ``thread_id`` of the rows written at server start (not work done since).
+_STARTUP_THREAD_ID = "snapshot"
+
+
+def _bucket_works(entries: list[dict[str, Any]], bucket: str) -> list[dict[str, Any]]:
+    """The works of *bucket* in the owner's PROCESS_OBJECTS status entries,
+    each with its own status, else the one of its job."""
+    return [
+        {
+            **work,
+            "status": work.get("status") or entry.get("status"),
+            "updated_at": work.get("updated_at") or entry.get("updated_at") or "",
+        }
+        for entry in entries
+        if entry.get("thread_id") != _STARTUP_THREAD_ID
+        for work in entry.get("work", [])
+        if work.get("bucket") == bucket
+    ]
+
+
+def _current_work(works: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The work that gives the bucket its status: Running, else Pending, else
+    Queued, else the one finished last (an old Error never hides a newer
+    Done)."""
+    for status in _ACTIVE_STATUSES:
+        active = [w for w in works if w["status"] == status]
+        if active:
+            return max(active, key=lambda w: w["updated_at"])
+    return max(works, key=lambda w: w["updated_at"], default=None)
+
+
+def _total(works: list[dict[str, Any]], field: str) -> int:
+    counts = (work.get(field) for work in works)
+    return sum(count for count in counts if isinstance(count, int))
+
+
+def pipeline_status(
+    entries: list[dict[str, Any]], bucket: str, objects_indexed: int
+) -> dict[str, Any]:
+    """Status and object counts of one bucket, from the status entries of its
+    owner and the number of objects its table holds."""
+    works = _bucket_works(entries, bucket)
+    current = _current_work(works)
+    if current is None:
+        status, updated_at = ("Done" if objects_indexed > 0 else "Idle"), None
+    else:
+        status, updated_at = current["status"], current["updated_at"] or None
+    unfinished = [w for w in works if w["status"] in _ACTIVE_STATUSES]
+    not_started = [w for w in unfinished if w["status"] != "Running"]
+    return {
+        "status": status,
+        "updated_at": updated_at,
+        "status_source": "table_count" if current is None else "live",
+        "objects_indexed": objects_indexed,
+        "submitted": _total(unfinished, "nb_objects"),
+        "already_indexed": _total(unfinished, "nb_skipped_indexed"),
+        "waiting": _total(not_started, "nb_objects")
+        - _total(not_started, "nb_skipped_indexed"),
+    }
+
+
+def _pipeline_for(bucket: str, caller: CallerIdentity) -> tuple[Any, Any]:
+    """``(pipeline context, the bucket's settings or None)`` for a caller who
+    may use *bucket*. Another user's bucket reads like a missing one, so a
+    name cannot be probed."""
+    from umrs.server.step_staging import bucket_owned_by
+
+    if not bucket_owned_by(bucket, caller.user_id):
+        raise_typed(PlatformError.files("not_found", f"Bucket {bucket!r} not found"))
+    ctx = _pipeline_ctx
+    if ctx is None:
+        raise_typed(
+            PlatformError.files(
+                "pipeline_unavailable", "The object pipeline does not run in this server"
+            )
+        )
+    return ctx, ctx.buckets_cfg.get(bucket)
+
+
+# A plain ``def``: it runs in a worker thread, never on the event loop.
+@router.get("/{bucket}/status", response_model=BucketStatus)
+def get_bucket_status(
+    bucket: str,
+    caller: CallerIdentity = Depends(get_verified_caller),
+) -> BucketStatus:
+    """Whether the object pipeline has indexed the bucket, with object counts
+    (owner, or a caller its access list admits).
+    # auth: verified
+    """
+    from umrs.core.TaskCmdStatus import TaskCmd
+
+    ctx, entry = _pipeline_for(bucket, caller)
+    if entry is None:
+        return BucketStatus(bucket=bucket, pipeline_configured=False)
+    # Status entries are kept per bucket owner, who may not be the caller.
+    store = ctx.task_manager.active_threads.get_status_store()
+    recorded = store.get(entry.s3_username, {}).get(TaskCmd.PROCESS_OBJECTS, {})
+    return BucketStatus(
+        bucket=bucket,
+        pipeline_configured=True,
+        **pipeline_status(recorded.get("data", []), bucket, entry.num_objects),
+    )

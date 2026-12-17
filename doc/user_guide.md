@@ -146,6 +146,15 @@ umrs -c conf_umrs.json --output text status all
 
 Wait until all tasks show `"Done"` before exporting results.
 
+The status of one bucket is also available over HTTPS:
+`GET /umrs/buckets/<bucket>/status` (`GET /gw/buckets/<bucket>/status` through
+the platform gateway). `status` is `Idle`, `Queued`, `Pending`, `Running`,
+`Done` or `Error`. `objects_indexed` counts the objects in the bucket's table;
+`submitted`, `already_indexed` and `waiting` count the objects of unfinished
+work. `failed` is always `null`: the server keeps no such count.
+`pipeline_configured: false` means the pipeline has no settings for the bucket,
+so its objects are not indexed.
+
 ## 7. Export Embeddings
 
 Once processing is complete, export computed embeddings:

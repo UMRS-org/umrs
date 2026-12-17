@@ -623,6 +623,9 @@ FILES_ERRORS = {
     "files.prefix_write_denied": 403,
     "files.create_only_exists": 409,
     "files.create_only_unavailable": 503,
+    # ADR-128 D-1 (2026-12-18): bucket status over HTTPS in a server that runs
+    # no object pipeline.
+    "files.pipeline_unavailable": 503,
 }
 
 HPCACCESS_ERRORS = {

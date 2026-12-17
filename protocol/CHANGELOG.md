@@ -3,6 +3,13 @@
 Error codes are append-only: a code is retired before it is removed, and
 removals happen only at a major version (see `errors.py`).
 
+## Unreleased
+
+### Added
+
+- `files.pipeline_unavailable` (503): the server that answered runs no object
+  pipeline (`GET /umrs/buckets/{bucket}/status`).
+
 ## 0.3.0 — 2026-11-30
 
 ### Retired
