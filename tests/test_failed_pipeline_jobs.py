@@ -8,14 +8,17 @@ import io
 import threading
 from types import SimpleNamespace
 
+import boto3
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
+from PIL import Image
 from umrs.core.ephemeral_store import EphemeralStore
 from umrs.core.thread_pool import PoolConfig, ThreadPoolManager
 from umrs.core.UMRSThreads import UMRSThreads
 from umrs.inference.embeddings import compute_and_store_embedding_batch
 from umrs.server import processing, rivault_launcher
 from umrs.shared.buckets import BucketsCfg, ServerBucketEntry
+from umrs.shared.storage.s3 import is_store_failure
 
 KEY = "PROCESS_OBJECTS"
 TIMEOUT = 5.0
@@ -26,6 +29,7 @@ class _S3:
 
     def __init__(self, *keys):
         self.keys = keys
+        self.bodies: dict[str, bytes] = {}
         self.asked: list[str] = []
         self.error: Exception | None = None
 
@@ -35,7 +39,7 @@ class _S3:
             raise self.error
         if Key not in self.keys:
             raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        body = f"{Bucket}/{Key}".encode()
+        body = self.bodies.get(Key, f"{Bucket}/{Key}".encode())
         return {"ETag": '"e"', "ContentLength": len(body), "Body": io.BytesIO(body)}
 
 
@@ -51,6 +55,9 @@ class _Model:
     def compute_embeddings(self, objects):
         if self.error is not None:
             raise self.error
+        for obj in objects:
+            if isinstance(obj, Image.Image):
+                obj.convert("RGB")  # as the image models do
         return [[1.0] for _ in objects]
 
 
@@ -165,18 +172,76 @@ def test_a_missing_key_does_not_stop_the_other_user_of_the_job(site):
     assert site.backend.stored == ["bob/k2", "alice/k1", "bob/k1"]
 
 
+def _jpeg() -> bytes:
+    buffer = io.BytesIO()
+    Image.effect_noise((64, 64), 50).convert("RGB").save(buffer, "JPEG")
+    return buffer.getvalue()
+
+
+def test_a_truncated_image_does_not_stop_the_other_user_of_the_job(site):
+    """It opens (the header is whole) and fails when its pixels are decoded."""
+    for user, s3 in site.stores.items():
+        site.cfg.get(user).modality_name = "image"
+        s3.bodies = {"k1": _jpeg(), "k2": _jpeg()}
+    whole = _jpeg()
+    cut = whole[: len(whole) // 2]
+    assert Image.open(io.BytesIO(cut)).size == (64, 64)
+    site.stores["alice"].bodies["k1"] = cut
+    alice, bob = _merged(site, ["k1", "k2"])
+    assert (alice[-1], bob[-1]) == ("Error", "Completed")
+    assert (_works(site, "alice"), _works(site, "bob")) == (["Error"], ["Done", "Done"])
+    assert site.backend.stored == ["bob/k2", "alice/k2", "bob/k1"]
+
+
 def test_a_request_with_only_missing_keys_ends_in_error(site):
     statuses = _send(site, "alice", "gone")
     _finish(site)
     assert (statuses[-1], _works(site, "alice")) == ("Error", ["Error"])
 
 
-def test_a_store_that_does_not_answer_is_asked_once_per_bucket(site, monkeypatch):
+def _http_error(status, code):
+    response = {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}
+    return ClientError(response, "GetObject")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        EndpointConnectionError(endpoint_url="http://store"),
+        _http_error(502, "502"),  # a proxy's page: no S3 code in it
+        _http_error(504, "504"),
+        _http_error(503, "SlowDown"),
+        _http_error(404, "NoSuchBucket"),
+    ],
+    ids=["no-connection", "502", "504", "slow-down", "no-bucket"],
+)
+def test_a_store_that_does_not_answer_is_asked_once_per_bucket(site, monkeypatch, error):
     monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", "2")
-    site.stores["alice"].error = EndpointConnectionError(endpoint_url="http://store")
+    site.stores["alice"].error = error
     alice, bob = _merged(site, [f"k{i}" for i in range(20)])
     assert (alice[-1], bob[-1]) == ("Error", "Completed")
     assert len(site.stores["alice"].asked) == 1
+
+
+def test_an_invalid_key_concerns_that_key_only(site):
+    """``s3://alice/``: the client refuses the empty key and sends nothing."""
+    client = boto3.client(
+        "s3", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="x"
+    )
+    with pytest.raises(Exception, match="Invalid length for parameter Key") as caught:
+        client.get_object(Bucket="alice", Key="")
+    assert not is_store_failure(caught.value)
+
+    s3 = site.stores["alice"]
+    found = s3.get_object
+
+    def _get_object(Bucket, Key):  # noqa: N803 — boto3 signature
+        return found(Bucket, Key) if Key else client.get_object(Bucket=Bucket, Key=Key)
+
+    s3.get_object = _get_object
+    alice, bob = _merged(site, ["", "k1"])
+    assert (alice[-1], bob[-1]) == ("Error", "Completed")
+    assert site.backend.stored == ["bob/k2", "alice/k1", "bob/k1"]
 
 
 def test_a_job_that_raises_closes_every_task_and_bucket(site):

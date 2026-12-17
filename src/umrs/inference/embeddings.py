@@ -18,6 +18,7 @@ from collections import defaultdict
 from typing import NamedTuple
 
 import numpy as np
+from PIL import Image
 
 os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
 import ast  # To safely convert strings to lists
@@ -435,6 +436,38 @@ class _SegmentLoader:
         return _Segment(bucket, [], [], [], [], [], False, complete=False)
 
 
+def _decode_images(items, segment) -> _Segment:
+    """Decode the segment's images; one that cannot be decoded is logged and
+    left out. ``Image.open`` reads only the header, so a truncated file would
+    raise inside the forward pass and end the job for every bucket in it.
+
+    Done just before the forward pass, not while loading: the slices loaded
+    ahead stay compressed in memory. The model does not decode again (PIL
+    keeps the pixels)."""
+    bad = set()
+    for n, obj in enumerate(segment.objects):
+        if not isinstance(obj, Image.Image):
+            continue
+        try:
+            obj.load()
+        except Exception:  # whatever the decoder raises: one object
+            logger.warning("object %s/%s cannot be decoded, not indexed",
+                           items[segment.bucket]["path_to_bucket"], segment.keys[n],
+                           exc_info=True)
+            bad.add(n)
+    if not bad:
+        return segment
+
+    def _kept(values):
+        return [value for n, value in enumerate(values) if n not in bad]
+
+    return segment._replace(
+        keys=_kept(segment.keys), objects=_kept(segment.objects),
+        metadata=_kept(segment.metadata), checksums=_kept(segment.checksums),
+        sizes=_kept(segment.sizes), complete=False,
+    )
+
+
 def _compute(model, segments):
     """One forward pass over the segments' objects -> (embeddings, seconds)."""
     objects = [obj for segment in segments for obj in segment.objects]
@@ -599,8 +632,10 @@ def _pipelined_embed(items, model, batch_size, store_fn, on_bucket_start, on_buc
                     on_bucket_start(bucket)
 
             # 2. One forward pass over the whole slice.
-            embeddings, seconds = _compute(model, segments)
-            t_compute += seconds
+            t0 = _time.perf_counter()
+            segments = [_decode_images(items, segment) for segment in segments]
+            embeddings, _seconds = _compute(model, segments)
+            t_compute += _time.perf_counter() - t0
 
             # 3. Store the slice: the embeddings come back in the order the
             #    segments were loaded, each segment takes its own rows.
