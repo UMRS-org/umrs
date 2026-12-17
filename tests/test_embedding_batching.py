@@ -3,13 +3,14 @@
 Port of upstream c321d4f3, 898aac2d, 5894c924, e7b09f59, 384be72f and the
 core part of 30ad54f4: the backend's one entry point is the batch path,
 ``UMRS_INFERENCE_BATCH_SIZE`` caps each forward pass, the S3 load of batch
-N+1 overlaps the compute of batch N, a loader failure reaches the caller and
-no prefetch thread outlives the call. Hermetic: S3 loads and the model are
+N+1 overlaps the compute of batch N, an object that cannot be read fails its bucket
+only and no prefetch thread outlives the call. Hermetic: S3 loads and the model are
 fakes; nothing touches the network or a database.
 """
 
 from __future__ import annotations
 
+import io
 import logging
 import math
 import threading
@@ -17,6 +18,7 @@ import time
 from concurrent.futures import Future
 
 import pytest
+from PIL import Image
 from umrs.inference import embedding_backend, embeddings
 
 _PREFETCH_THREAD = "umrs-embed-prefetch"
@@ -258,21 +260,87 @@ def test_pipeline_preserves_order_under_jittery_io(monkeypatch):
     assert _stored_per_bucket(store) == [_expected_store(i) for i in items]
 
 
-def test_loader_failure_propagates_and_leaves_no_thread(monkeypatch):
+def test_a_store_that_fails_gives_up_its_bucket_only(monkeypatch):
+    """The failure used to end the whole job, the buckets of other users too."""
     monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", "2")
 
     def on_load(n, bucket, keys):
-        if n == 2:
+        if bucket == "a" and n >= 2:
             raise ConnectionError("s3 down")
+
+    loader = _Loader(on_load)
+    monkeypatch.setattr(embeddings, "load_data_from_s3", loader)
+    model, store, done = _FakeModel(), _Store(), []
+
+    results = embeddings.compute_and_store_embedding_batch(
+        [_item("a", 8, model), _item("b", 2, model)], store_fn=store,
+        on_bucket_done=lambda i, ok: done.append((i, ok)),
+    )
+
+    assert results == [False, True]
+    assert done == [(0, False), (1, True)]
+    # Slices are stored as they are computed: the first one of "a" is kept.
+    assert [(c["bucket"], c["keys"]) for c in store.calls] == [
+        ("a", ["k0", "k1"]), ("b", ["k0", "k1"]),
+    ]
+    assert [bucket for bucket, _keys in loader.calls] == ["a", "a", "b"]  # asked once more only
+    assert _prefetch_threads() == []
+
+
+def test_an_unreadable_object_fails_its_bucket_and_the_rest_is_stored(monkeypatch):
+    monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", "0")
+
+    def on_load(_n, bucket, keys):
+        if bucket == "a" and "k1" in keys:
+            raise ValueError("not an image")
 
     monkeypatch.setattr(embeddings, "load_data_from_s3", _Loader(on_load))
     model, store = _FakeModel(), _Store()
 
-    with pytest.raises(ConnectionError, match="s3 down"):
-        embeddings.compute_and_store_embedding_batch([_item("a", 8, model)], store_fn=store)
-    # Slices are stored as they are computed: the first one is kept, no later one.
-    assert [c["keys"] for c in store.calls] == [["k0", "k1"]]
-    assert _prefetch_threads() == []
+    results = embeddings.compute_and_store_embedding_batch(
+        [_item("a", 3, model), _item("b", 2, model)], store_fn=store
+    )
+
+    assert results == [False, True]
+    assert len(model.calls) == 1
+    assert [(c["bucket"], c["keys"], c["embeddings"], c["checksums"]) for c in store.calls] == [
+        ("a", ["k0", "k2"], ["emb:a/k0", "emb:a/k2"], ["etag-k0", "etag-k2"]),
+        ("b", ["k0", "k1"], ["emb:b/k0", "emb:b/k1"], ["etag-k0", "etag-k1"]),
+    ]
+
+
+def test_images_are_decoded_once_and_not_ahead_of_their_slice(monkeypatch):
+    """The slices loaded ahead hold compressed files: decoded images are many
+    times larger."""
+    monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", "2")
+    buffer = io.BytesIO()
+    Image.new("RGB", (16, 16)).save(buffer, "JPEG")
+    decoded, seen, second_loaded = [], [], threading.Event()
+    get_decoder = Image._getdecoder
+
+    def _counted(*args, **kwargs):
+        decoded.append(1)
+        return get_decoder(*args, **kwargs)
+
+    def _load(_s3, _bucket, keys, _modality):
+        images = [Image.open(io.BytesIO(buffer.getvalue())) for _ in keys]
+        if "k2" in keys:
+            second_loaded.set()
+        return images, [{} for _ in keys], list(keys), [1] * len(keys), False
+
+    class _ImageModel(_FakeModel):
+        def compute_embeddings(self, objects):
+            assert second_loaded.wait(timeout=5)
+            seen.append(len(decoded))
+            return [image.convert("RGB").size for image in objects]
+
+    monkeypatch.setattr(Image, "_getdecoder", _counted)
+    monkeypatch.setattr(embeddings, "load_data_from_s3", _load)
+    items = [_item("a", 4, _ImageModel())]
+
+    assert embeddings.compute_and_store_embedding_batch(items, store_fn=_Store()) == [True]
+    assert seen == [2, 4]
+    assert len(decoded) == 4
 
 
 def test_model_failure_stops_a_blocked_loader(monkeypatch):

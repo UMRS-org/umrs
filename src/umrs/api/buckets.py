@@ -8,17 +8,22 @@ provisioned ones of their user config). The caller then moves data with the
 files API (``bucket=``) and names the bucket in a workflow's ``bucket``
 param; the HPC lane stages it because the ownership record matches the run
 owner (ADR-074 D-5). No credential or presigned URL is ever returned.
+
+``GET /umrs/buckets/{bucket}/status`` says whether the object pipeline has
+indexed a bucket, from the same status store the ZeroMQ ``STATUS`` command
+reads; ``POST /umrs/buckets/{bucket}/ready`` starts indexing a list of stored
+objects, as ``PROCESS_OBJECTS`` does over ZeroMQ (parent ADR-128 D-1).
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import Any, NoReturn
 
 from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from umrs.shared.storage.s3_config import get_s3_config
 from umrs.shared.storage.user_buckets import (
@@ -30,7 +35,7 @@ from umrs.shared.storage.user_buckets import (
 
 from ._access import checked_access, resource_caller
 from ._verified_headers import CallerIdentity, get_verified_caller
-from .files import bucket_store
+from .files import _raw_key, bucket_store
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -66,6 +71,87 @@ class BucketInfo(BaseModel):
 
 class BucketListResponse(BaseModel):
     buckets: list[BucketInfo] = Field(default_factory=list)
+
+
+class BucketStatus(BaseModel):
+    """The object pipeline's view of one bucket. When the pipeline does not
+    index it, only ``bucket`` and ``pipeline_configured`` carry a value."""
+
+    bucket: str
+    pipeline_configured: bool = Field(
+        ..., description="false: the pipeline does not index this bucket"
+    )
+    status: str | None = Field(
+        None, description="Idle | Queued | Pending | Running | Done | Error"
+    )
+    updated_at: str | None = None
+    status_source: str | None = Field(
+        None,
+        description=(
+            "live: from the work done since the server started;"
+            " table_count: no such work, from the number of indexed objects"
+        ),
+    )
+    objects_indexed: int | None = Field(
+        None, description="Distinct objects in the bucket's table"
+    )
+    submitted: int | None = Field(None, description="Objects of the unfinished work")
+    already_indexed: int | None = Field(
+        None, description="Of those, the ones skipped because they are indexed"
+    )
+    waiting: int | None = Field(
+        None, description="Objects to process in work that has not started to run"
+    )
+    failed: int | None = Field(
+        None, description="Always null: the server keeps no such count"
+    )
+
+
+class ReadyObject(BaseModel):
+    # An unknown field is refused: a misspelt ``size`` must not skip the check.
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = Field(..., max_length=1024, description="Object key inside the bucket")
+    size: int | None = Field(
+        None, ge=0, description="Size in bytes; checked against the store when given"
+    )
+    sha256: str | None = Field(
+        None,
+        pattern=r"^[0-9a-fA-F]{64}$",
+        description="Accepted for later use; the server neither checks nor stores it",
+    )
+
+
+class BucketReadyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    objects: list[ReadyObject]
+
+
+class BucketReadyResponse(BaseModel):
+    task_id: int
+    bucket: str
+    accepted: int = Field(..., description="Objects handed to the pipeline")
+    sizes_checked: int = Field(
+        ..., description="Of those, the ones whose size was checked in the store"
+    )
+    sha256_verified: bool = Field(
+        False, description="Always false: the server does not read the objects here"
+    )
+    status: str
+
+
+# The live pipeline (a ``HandlerContext``), set by the server process. None in
+# tools and tests that build the same app with no pipeline behind it.
+_pipeline_ctx: Any = None
+
+
+def set_pipeline_context(ctx: Any) -> None:
+    """Publish (or clear) the live pipeline to the bucket routes. *ctx* is a
+    ``HandlerContext`` with ``control_mq=None``: HTTP code runs on its own
+    threads and must never touch a ZeroMQ socket."""
+    global _pipeline_ctx
+    _pipeline_ctx = ctx
 
 
 def _ensure_bucket(s3: Any, name: str) -> None:
@@ -267,3 +353,259 @@ async def set_bucket_access(
     updated = await asyncio.to_thread(store.get, entry.bucket)
     assert updated is not None  # set_access would have failed otherwise
     return BucketInfo(**updated.to_dict(), kind="personal")
+
+
+# -- object pipeline (parent ADR-128 D-1) --------------------------------------
+
+#: Work statuses that are not final, the one to report first.
+_ACTIVE_STATUSES = ("Running", "Pending", "Queued")
+#: ``thread_id`` of the rows written at server start (not work done since).
+_STARTUP_THREAD_ID = "snapshot"
+
+
+def _bucket_works(entries: list[dict[str, Any]], bucket: str) -> list[dict[str, Any]]:
+    """The works of *bucket* in the owner's PROCESS_OBJECTS status entries,
+    each with its own status, else the one of its job."""
+    return [
+        {
+            **work,
+            "status": work.get("status") or entry.get("status"),
+            "updated_at": work.get("updated_at") or entry.get("updated_at") or "",
+        }
+        for entry in entries
+        if entry.get("thread_id") != _STARTUP_THREAD_ID
+        for work in entry.get("work", [])
+        if work.get("bucket") == bucket
+    ]
+
+
+def _current_work(works: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The work that gives the bucket its status: Running, else Pending, else
+    Queued, else the one finished last (an old Error never hides a newer
+    Done)."""
+    for status in _ACTIVE_STATUSES:
+        active = [w for w in works if w["status"] == status]
+        if active:
+            return max(active, key=lambda w: w["updated_at"])
+    return max(works, key=lambda w: w["updated_at"], default=None)
+
+
+def _total(works: list[dict[str, Any]], field: str) -> int:
+    counts = (work.get(field) for work in works)
+    return sum(count for count in counts if isinstance(count, int))
+
+
+def pipeline_status(
+    entries: list[dict[str, Any]], bucket: str, objects_indexed: int
+) -> dict[str, Any]:
+    """Status and object counts of one bucket, from the status entries of its
+    owner and the number of objects its table holds."""
+    works = _bucket_works(entries, bucket)
+    current = _current_work(works)
+    if current is None:
+        status, updated_at = ("Done" if objects_indexed > 0 else "Idle"), None
+    else:
+        status, updated_at = current["status"], current["updated_at"] or None
+    unfinished = [w for w in works if w["status"] in _ACTIVE_STATUSES]
+    not_started = [w for w in unfinished if w["status"] != "Running"]
+    return {
+        "status": status,
+        "updated_at": updated_at,
+        "status_source": "table_count" if current is None else "live",
+        "objects_indexed": objects_indexed,
+        "submitted": _total(unfinished, "nb_objects"),
+        "already_indexed": _total(unfinished, "nb_skipped_indexed"),
+        "waiting": _total(not_started, "nb_objects")
+        - _total(not_started, "nb_skipped_indexed"),
+    }
+
+
+def _pipeline_for(bucket: str, caller: CallerIdentity) -> tuple[Any, Any]:
+    """``(pipeline context, the bucket's settings)`` for a caller who may use
+    *bucket*; no settings (None) when the pipeline does not index it. Another
+    user's bucket reads like a missing one, so a name cannot be probed."""
+    from umrs.server.processing import objects_are_processed
+    from umrs.server.step_staging import bucket_owned_by
+
+    if not bucket_owned_by(bucket, caller.user_id):
+        raise_typed(PlatformError.files("not_found", f"Bucket {bucket!r} not found"))
+    ctx = _pipeline_ctx
+    if ctx is None:
+        raise_typed(
+            PlatformError.files(
+                "pipeline_unavailable", "The object pipeline does not run in this server"
+            )
+        )
+    entry = ctx.buckets_cfg.get(bucket)
+    if entry is None or not objects_are_processed(entry.store_embeddings_flag, entry.model):
+        return ctx, None
+    return ctx, entry
+
+
+# A plain ``def``: it runs in a worker thread, never on the event loop.
+@router.get("/{bucket}/status", response_model=BucketStatus)
+def get_bucket_status(
+    bucket: str,
+    caller: CallerIdentity = Depends(get_verified_caller),
+) -> BucketStatus:
+    """Whether the object pipeline has indexed the bucket, with object counts
+    (owner, or a caller its access list admits).
+    # auth: verified
+    """
+    from umrs.core.TaskCmdStatus import TaskCmd
+
+    ctx, entry = _pipeline_for(bucket, caller)
+    if entry is None:
+        return BucketStatus(bucket=bucket, pipeline_configured=False)
+    # Status entries are kept per bucket owner, who may not be the caller.
+    store = ctx.task_manager.active_threads.get_status_store()
+    recorded = store.get(entry.s3_username, {}).get(TaskCmd.PROCESS_OBJECTS, {})
+    return BucketStatus(
+        bucket=bucket,
+        pipeline_configured=True,
+        **pipeline_status(recorded.get("data", []), bucket, entry.num_objects),
+    )
+
+
+#: Most objects of one request: each costs one HEAD, and the caller waits for
+#: all of them.
+MAX_READY_OBJECTS = 1000
+#: Offending keys named in one refusal.
+MAX_NAMED_MISMATCHES = 20
+
+
+def _refuse_list(message: str) -> NoReturn:
+    raise_typed(PlatformError.files("object_list_invalid", message))
+
+
+def _ready_keys(objects: list[ReadyObject]) -> list[str]:
+    """The keys of a well-formed list. A key the files routes would change
+    (leading "/", surrounding spaces) is refused: the store may hold another
+    object under the changed name."""
+    if not 1 <= len(objects) <= MAX_READY_OBJECTS:
+        _refuse_list(
+            f"{len(objects)} objects: send 1 to {MAX_READY_OBJECTS} in one request"
+        )
+    keys = [obj.key for obj in objects]
+    changed = next((key for key in keys if _raw_key(key) != key), None)
+    if changed is not None:
+        _refuse_list(f"Key {changed!r} starts with '/' or has spaces around it")
+    if len(set(keys)) != len(keys):
+        _refuse_list("The same key is in the list more than once")
+    return keys
+
+
+def _mismatch(obj: ReadyObject, head: dict[str, Any] | None) -> str | None:
+    """Why the stored object is not the declared one, else None."""
+    if head is None:
+        return f"{obj.key!r} is missing"
+    if obj.size is not None and head.get("ContentLength") != obj.size:
+        return f"{obj.key!r} has {head.get('ContentLength')} bytes, not {obj.size}"
+    return None
+
+
+def _stored_heads(s3: Any, bucket: str, keys: list[str]) -> dict[str, dict[str, Any] | None]:
+    """The store's answer per key (None: no such object). One failed HEAD
+    refuses the request: an unread object must not count as missing."""
+    from umrs.server.indexed_prefilter import HeadPhaseAborted, head_objects
+
+    try:
+        return head_objects(s3, bucket, keys, max_failures=1)
+    except HeadPhaseAborted as exc:
+        logger.warning("ready: sizes in bucket %s not checked: %s", bucket, exc)
+        raise_typed(
+            PlatformError.files(
+                "bucket_unreachable",
+                f"The store did not answer for bucket {bucket!r}; nothing was started",
+            ),
+            cause=exc,
+        )
+
+
+def _check_stored(s3: Any, bucket: str, objects: list[ReadyObject]) -> None:
+    """Every object is in the store, with its declared size if it has one. One
+    that is not refuses the whole request."""
+    heads = _stored_heads(s3, bucket, [obj.key for obj in objects])
+    wrong = [text for obj in objects if (text := _mismatch(obj, heads[obj.key]))]
+    if wrong:
+        more = len(wrong) - MAX_NAMED_MISMATCHES
+        raise_typed(
+            PlatformError.files(
+                "object_mismatch",
+                f"{len(wrong)} of {len(objects)} objects differ from the store,"
+                f" nothing was started: {'; '.join(wrong[:MAX_NAMED_MISMATCHES])}"
+                + (f"; and {more} more" if more > 0 else ""),
+            )
+        )
+
+
+def _refuse_other_store(entry: Any, bucket: str, caller: CallerIdentity) -> None:
+    """Refuse when the caller's project keeps its objects in another store
+    (ADR-077 binding) than the one the pipeline reads. The files routes write
+    to the project's store (``bucket_store``): the pipeline would miss the
+    object there, or index an older one of the same name."""
+    default = get_s3_config()
+    store = bucket_store(bucket, caller.project_id, default)
+    if store is default or _same_endpoint(
+        store.endpoint_url, entry.s3_connection.meta.endpoint_url
+    ):
+        return
+    raise_typed(
+        PlatformError.files(
+            "pipeline_not_configured",
+            f"Project {caller.project_id!r} keeps bucket {bucket!r} in its own"
+            " object store, which the pipeline does not read:"
+            " its objects cannot be indexed",
+        )
+    )
+
+
+def _same_endpoint(one: str, other: str) -> bool:
+    return one.rstrip("/").lower() == other.rstrip("/").lower()
+
+
+# A plain ``def``: the HEADs and the task INSERT may wait, so it runs in a
+# worker thread, never on the event loop.
+@router.post("/{bucket}/ready", response_model=BucketReadyResponse, status_code=202)
+def mark_objects_ready(
+    bucket: str,
+    body: BucketReadyRequest,
+    caller: CallerIdentity = Depends(get_verified_caller),
+) -> BucketReadyResponse:
+    """Start indexing stored objects of the bucket: ``PROCESS_OBJECTS`` over
+    HTTPS. Every object is looked up in the store before a task exists. The
+    answer comes before the work; GET .../status shows its progress.
+    # auth: verified
+    """
+    from umrs.core.TaskCmdStatus import TaskStatus
+    from umrs.server.commands.process_objects import submit_object_list
+
+    ctx, entry = _pipeline_for(bucket, caller)
+    if entry is None:
+        raise_typed(
+            PlatformError.files(
+                "pipeline_not_configured",
+                f"The pipeline has no settings to index bucket {bucket!r}:"
+                " its objects cannot be indexed",
+            )
+        )
+    _refuse_other_store(entry, bucket, caller)
+    keys = _ready_keys(body.objects)
+    _check_stored(entry.s3_connection, bucket, body.objects)
+    try:
+        task_id = submit_object_list(ctx, caller.user_id, bucket, keys)
+    except Exception as exc:
+        logger.exception("ready: no task for bucket %s", bucket)
+        raise_typed(
+            PlatformError.files(
+                "pipeline_unavailable", "The request could not be recorded; send it again"
+            ),
+            cause=exc,
+        )
+    return BucketReadyResponse(
+        task_id=task_id,
+        bucket=bucket,
+        accepted=len(keys),
+        sizes_checked=sum(obj.size is not None for obj in body.objects),
+        status=TaskStatus.SUBMITTED,
+    )

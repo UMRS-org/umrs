@@ -82,3 +82,38 @@ def test_works_without_their_own_status_keep_the_entry_status(threads):
     worker.start()
     worker.join()
     assert _client(threads, "alice") == ("Running", [None])
+
+
+def test_an_older_view_is_never_stored_last(threads, monkeypatch):
+    """A writer that computed its view before the bucket was Done stored it
+    after the Done one: STATUS then said Running until the user's next job."""
+    threads.update_thread_dict(_Cfg(), {"a": 1}, KEY, "job", work_status=ThreadStatus.RUNNING)
+    has_view, store_it = threading.Event(), threading.Event()
+    to_json = threads._json_safe_thread_status
+
+    def _slow(view):
+        if threading.current_thread().name == "slow":
+            has_view.set()
+            store_it.wait(5)
+        return to_json(view)
+
+    def _finish():
+        with threads.lock:
+            entry = threads.thread_dict["job"]
+            entry["work"][0]["status"] = ThreadStatus.DONE
+            threads.thread_dict["job"] = entry
+        threads.record_status_for_users_by_key(["alice"], KEY)
+
+    monkeypatch.setattr(threads, "_json_safe_thread_status", _slow)
+    slow = threading.Thread(
+        target=threads.record_status_for_users_by_key, args=(["alice"], KEY), name="slow"
+    )
+    slow.start()
+    assert has_view.wait(5)
+    finish = threading.Thread(target=_finish)
+    finish.start()
+    finish.join(0.5)  # the old code stored Done here, then the older view over it
+    store_it.set()
+    slow.join(5)
+    finish.join(5)
+    assert _client(threads, "alice") == ("Done", ["Done"])

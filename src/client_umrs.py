@@ -2740,6 +2740,21 @@ def _login_username(args) -> str | None:
     return None
 
 
+def _write_login_file(path: Path, text: str) -> None:
+    """Write login data with owner-only permissions before writing any bytes."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def _write_login_profile(args, api_key, gateway_url, username) -> tuple[str, Path]:
     # Login verification may be HTTP-only, but the persistent UMRS profile is
     # hybrid: umrs-front contracts require direct/ssh_tunnel + gateway_url.
@@ -2778,14 +2793,12 @@ def _write_login_profile(args, api_key, gateway_url, username) -> tuple[str, Pat
                 }
             ],
         }
-    with open(profile_path, "w", encoding="utf-8") as handle:
-        _json.dump(profile_data, handle, indent=2, ensure_ascii=False)
-        handle.write("\n")
-    profile_path.chmod(0o600)
+    _write_login_file(
+        profile_path, _json.dumps(profile_data, indent=2, ensure_ascii=False) + "\n"
+    )
     set_current_profile_name(profile_name)
     token_path = profile_path.with_suffix(".token")
-    token_path.write_text(api_key + "\n", encoding="utf-8")
-    token_path.chmod(0o600)
+    _write_login_file(token_path, api_key + "\n")
     return profile_name, profile_path
 
 

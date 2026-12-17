@@ -7,6 +7,16 @@ removals happen only at a major version (see `errors.py`).
 
 ### Added
 
+- `files.pipeline_unavailable` (503): the server that answered runs no object
+  pipeline, or could not record the request
+  (`GET /umrs/buckets/{bucket}/status`, `POST /umrs/buckets/{bucket}/ready`).
+- `files.pipeline_not_configured` (409): the pipeline does not index the
+  bucket: it has no settings for it, or the caller's project keeps its objects
+  in another store (`POST /umrs/buckets/{bucket}/ready`, as the next two).
+- `files.object_list_invalid` (400): the object list is empty, too long,
+  repeats a key or holds a key the server would have to change.
+- `files.object_mismatch` (409): an object is missing from the store or has
+  another size than declared; nothing was started.
 - `result_manifest`: `ResultManifest` (`schema_version` 1) and its parts. It
   describes what a run produced as references to native files: bucket, key,
   ETag, size, media type, role and checksum state. UMRS answers it at

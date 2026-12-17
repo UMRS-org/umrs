@@ -2,10 +2,11 @@
 
 The ZMQ loop turns each PROCESS_OBJECTS request into a one-client
 PROCESS_OBJECTS_BATCH payload, so this is the only handler needed for
-ingestion. Each request gets its own task_id and status callback. The
-handler's thread hands its model groups to the ModelBatchDispatcher, which
-merges the groups waiting for the same model into one inference job (the
-dynamic batching).
+ingestion over ZeroMQ. ``submit_object_list`` is the same request with its
+object list at hand (HTTPS). Each request gets its own task_id and status
+callback. The handler's thread hands its model groups to the
+ModelBatchDispatcher, which merges the groups waiting for the same model into
+one inference job (the dynamic batching).
 """
 
 from __future__ import annotations
@@ -114,6 +115,67 @@ def _launch_batch_threads(
         logger.warning("Rejecting PROCESS_OBJECTS_BATCH: %s", exc)
         for cb in active_callbacks.values():
             cb(TaskStatus.ERROR)
+
+
+def submit_object_list(
+    ctx: HandlerContext, client_id: str, bucket: str, keys: list[str]
+) -> int:
+    """PROCESS_OBJECTS for keys the caller already holds; returns the task id.
+
+    The same task and the same dispatch as over ZeroMQ, without its data
+    queue: *ctx* needs no ``control_mq``. Returns once the task row exists and
+    STATUS shows the bucket as Queued; the rest runs in a thread.
+    """
+    task_id, callback = CommandHandler._make_task(
+        ctx, TaskCmd.PROCESS_OBJECTS, (client_id, len(keys))
+    )
+    entries = [(client_id, [f"s3://{bucket}/{key}" for key in keys])]
+    queued = [{"path_to_bucket": bucket, "s3_keys": keys}]
+    _show_queued(ctx, queued)
+    sent: list[str] = []
+
+    def _report(status: str) -> None:
+        sent.append(status)
+        callback(status)
+
+    def _dispatch() -> None:
+        try:
+            _dispatch_entries(ctx, entries, {client_id: _report})
+        except Exception:
+            logger.exception("[PROCESS] task %s of %s failed", task_id, client_id)
+            _report(TaskStatus.ERROR)
+        finally:
+            _close_queued(ctx, queued, failed=TaskStatus.ERROR in sent)
+
+    thread = threading.Thread(target=_dispatch, name="process-objects-list", daemon=True)
+    try:
+        thread.start()
+    except RuntimeError:  # no thread left: close the task, the caller reports it
+        callback(TaskStatus.ERROR)
+        _close_queued(ctx, queued, failed=True)
+        raise
+    return task_id
+
+
+def _show_queued(ctx: HandlerContext, items) -> None:
+    """STATUS shows *items* as Queued while the pre-filter reads the database
+    and the store. Without it a caller who asks right after the request sees
+    the bucket's old status, Done for example. A failure here only costs that
+    entry, never the request."""
+    try:
+        ctx.task_manager.active_threads.register_queued_work(
+            ctx.buckets_cfg, items, _KEY
+        )
+    except Exception:
+        logger.warning("[PROCESS] STATUS for a new request failed", exc_info=True)
+
+
+def _close_queued(ctx: HandlerContext, items, *, failed: bool) -> None:
+    """End the entry of ``_show_queued``: removed when the work was dispatched
+    (it has its own entry), in Error when it was not."""
+    threads = ctx.task_manager.active_threads
+    close = threads.fail_queued_works if failed else threads.drop_queued_works
+    threads.record_status_for_users_by_key(close(items), _KEY)
 
 
 class ProcessObjectsBatchHandler(CommandHandler):
