@@ -184,7 +184,8 @@ KNOWN_CAPABILITY_TAGS: frozenset = frozenset(
 
 # Allowed values for ``StepSpec.model_type``. Mirrors
 # ``umrs.model_registry.models.ModelType`` but redeclared as plain strings to
-# avoid pulling registry deps into pipeline_sdk.
+# avoid pulling registry deps into pipeline_sdk. A step's ``model_type`` picks a
+# served endpoint, so ``science`` (one script run in a step) is not a value here.
 KNOWN_MODEL_TYPES: frozenset = frozenset({"llm", "vision", "embedding"})
 
 

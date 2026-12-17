@@ -1298,6 +1298,18 @@
             "title": "Scope",
             "type": "string"
           },
+          "script": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Script"
+          },
           "serving_profile": {
             "additionalProperties": true,
             "title": "Serving Profile",
@@ -1373,14 +1385,15 @@
         "type": "string"
       },
       "ModelType": {
-        "description": "Type of model for inference.\n\n- LLM: Large language model for text generation (vLLM)\n- EMBEDDING: Embedding model for vector representations\n- VISION: Vision model for image analysis (SAM3, HMAE, etc.; BentoML)\n- RERANKER: Cross-encoder reranker / scorer (vLLM pooling runner)\n- OCR: Document OCR model (e.g. PaddleOCR-VL; vLLM, page -> text)\n- VLM: Vision-language model (vLLM; chat with image inputs)\n\nAdded 2026-11-02 (ADR-106 service tier): ``reranker``, ``ocr`` and\n``vlm``. Their behaviour comes from the sets below, not from scattered\nstring checks.",
+        "description": "Type of model for inference.\n\n- LLM: Large language model for text generation (vLLM)\n- EMBEDDING: Embedding model for vector representations\n- VISION: Vision model for image analysis (SAM3, HMAE, etc.; BentoML)\n- RERANKER: Cross-encoder reranker / scorer (vLLM pooling runner)\n- OCR: Document OCR model (e.g. PaddleOCR-VL; vLLM, page -> text)\n- VLM: Vision-language model (vLLM; chat with image inputs)\n- SCIENCE: One Python script that runs in a workflow step; never served\n\nAdded 2026-11-02 (ADR-106 service tier): ``reranker``, ``ocr`` and\n``vlm``. Their behaviour comes from the sets below, not from scattered\nstring checks.",
         "enum": [
           "llm",
           "embedding",
           "vision",
           "reranker",
           "ocr",
-          "vlm"
+          "vlm",
+          "science"
         ],
         "title": "ModelType",
         "type": "string"
