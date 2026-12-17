@@ -380,6 +380,42 @@ def _info_zmq_status(connection) -> str:
     return _kv("server", f"{_red('● not responding')}  {where}")
 
 
+def _session_seconds_left(path) -> float:
+    data = _json.loads(path.read_text(encoding="utf-8"))
+    return data.get("expires_at", 0) - time.time()
+
+
+def _shown_curve_session():
+    """``(path, seconds left)`` of the file in use; no seconds when there is none.
+
+    A live file wins, in reading order. Else the first one that exists.
+    """
+    own, legacy = _curve_session_path(), _legacy_curve_session_path()
+    found = [
+        (path, _session_seconds_left(path)) for path in (own, legacy) if path.is_file()
+    ]
+    live = [entry for entry in found if entry[1] > 60]
+    return (live or found or [(own, None)])[0]
+
+
+def _info_curve_session() -> list[str]:
+    """The CURVE session lines of ``umrs info``."""
+    try:
+        path, left = _shown_curve_session()
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        return [_kv("status", f"{_red('error')}  {_dim(str(exc)[:60])}")]
+    if left is None:
+        lines = [_kv("status", _dim("no session file"))]
+    elif left > 60:
+        ttl = f"{int(left)}s ({int(left / 3600)}h {int((left % 3600) / 60)}m)"
+        lines = [_kv("status", _green("active")), _kv("ttl", ttl)]
+    elif left > 0:
+        lines = [_kv("status", _yellow("expiring soon")), _kv("ttl", f"{int(left)}s")]
+    else:
+        lines = [_kv("status", _red("expired"))]
+    return [*lines, _kv("file", _dim(str(path)))]
+
+
 def _handle_info(args):
     """Show transport, auth, and S3 status at a glance."""
     import configparser as _cp
@@ -447,37 +483,7 @@ def _handle_info(args):
     # --- CURVE session ---
     lines.append("")
     lines.append(_section("CURVE Session"))
-    try:
-        import time as _time
-        from pathlib import Path as _Path
-
-        xdg = os.environ.get("XDG_CONFIG_HOME")
-        curve_path = (
-            _Path(xdg, "r4") if xdg else _Path.home() / ".config" / "r4"
-        ) / "curve-session.json"
-        if curve_path.is_file():
-            data = _json.loads(curve_path.read_text(encoding="utf-8"))
-            expires_at = data.get("expires_at", 0)
-            ttl = expires_at - _time.time()
-            if ttl > 60:
-                lines.append(_kv("status", _green("active")))
-                lines.append(
-                    _kv(
-                        "ttl",
-                        f"{int(ttl)}s ({int(ttl / 3600)}h {int((ttl % 3600) / 60)}m)",
-                    )
-                )
-            elif ttl > 0:
-                lines.append(_kv("status", _yellow("expiring soon")))
-                lines.append(_kv("ttl", f"{int(ttl)}s"))
-            else:
-                lines.append(_kv("status", _red("expired")))
-            lines.append(_kv("file", _dim(str(curve_path))))
-        else:
-            lines.append(_kv("status", _dim("no session file")))
-            lines.append(_kv("file", _dim(str(curve_path))))
-    except Exception as exc:
-        lines.append(_kv("status", f"{_red('error')}  {_dim(str(exc)[:60])}"))
+    lines.extend(_info_curve_session())
 
     # --- HTTP Gateway ---
     lines.append("")
@@ -7002,7 +7008,17 @@ _ACTION_HANDLERS = {
 
 
 def _curve_session_path():
-    """``~/.config/r4/curve-session.json`` (shared with ``r4 login``)."""
+    """``curve-session.json`` in the umrs settings folder."""
+    from umrs.shared.config import get_resolved_umrs_cfg_dir
+
+    return Path(get_resolved_umrs_cfg_dir()) / "curve-session.json"
+
+
+def _legacy_curve_session_path():
+    """``~/.config/r4/curve-session.json``: read only, never written here.
+
+    ``r4 login`` writes it, and so did ``umrs`` before 2026-12-18.
+    """
     from pathlib import Path as _Path
 
     xdg = os.environ.get("XDG_CONFIG_HOME")
@@ -7062,8 +7078,21 @@ def _saved_session_keys(data, connection, jwt_token: str) -> tuple[str, str, str
     return server_pk, client_pk, client_sk
 
 
+def _first_saved_session(connection, jwt_token: str):
+    """``(path, keys)`` of the first usable session file; ``(None, None)`` without one."""
+    for path in (_curve_session_path(), _legacy_curve_session_path()):
+        try:
+            data = _json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):  # missing or damaged: the next file may be good
+            continue
+        keys = _saved_session_keys(data, connection, jwt_token)
+        if keys is not None:
+            return path, keys
+    return None, None
+
+
 def _maybe_load_saved_curve_session(connection=None, jwt_token: str | None = None) -> bool:
-    """Try to load a saved CURVE session from ``~/.config/r4/curve-session.json``.
+    """Try to load a saved CURVE session: the umrs file, then the one of r4.
 
     If a live (>60s remaining) session registered by the identity
     ``jwt_token`` speaks for (resolved from ``connection`` when not given)
@@ -7075,15 +7104,11 @@ def _maybe_load_saved_curve_session(connection=None, jwt_token: str | None = Non
     has already established one.  No r4 package import — reads the JSON directly.
     """
     try:
-        import json as _json
-
         if jwt_token is None and connection is not None:
             jwt_token = _resolve_session_jwt(connection)
-        session_path = _curve_session_path()
-        if not jwt_token or not session_path.is_file():
+        if not jwt_token:
             return False
-        data = _json.loads(session_path.read_text(encoding="utf-8"))
-        keys = _saved_session_keys(data, connection, jwt_token)
+        session_path, keys = _first_saved_session(connection, jwt_token)
         if keys is None:
             return False
         os.environ["UMRS_ZMQ_AUTH_TYPE"] = "session"
@@ -7128,11 +7153,11 @@ def _resolve_session_jwt(connection) -> str | None:
 
 
 def _persist_curve_session(info, gateway_url: str, jwt_token: str | None = None) -> None:
-    """Persist a freshly-bootstrapped CURVE session to ``~/.config/r4/curve-session.json``.
+    """Persist a freshly-bootstrapped CURVE session to the umrs settings folder.
 
     Matches the on-disk format written by ``r4 login`` (including the
-    ``subject`` of ``jwt_token``) so later client/r4 invocations by the same
-    identity reuse it. The secret key is 0600 from the first byte: a private
+    ``subject`` of ``jwt_token``) so later client invocations by the same
+    identity reuse it. The file of r4 is left alone. The secret key is 0600 from the first byte: a private
     temp file, then one rename (before 2026-10-21: written under the umask,
     world-readable, and chmod'ed afterwards). Best-effort: failures are
     swallowed (the in-process env vars set by ``bootstrap_curve_session``
@@ -7332,8 +7357,8 @@ def _fail_closed_session(reason: str) -> NoReturn:
 def _maybe_bootstrap_curve_session(connection) -> None:
     """Bootstrap a CURVE session if the connection uses session-mode ZMQ auth.
 
-    First tries to reuse a saved session from ``~/.config/r4/curve-session.json``
-    (written by ``r4 login``) registered by the same identity at the same
+    First tries to reuse a saved session (the umrs file, then the one
+    ``r4 login`` writes) registered by the same identity at the same
     deployment. Otherwise registers a new session via HTTP.
 
     This is a no-op when no gateway_url is configured (direct ZMQ or static

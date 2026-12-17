@@ -82,6 +82,7 @@ class _Info:
 def client(tmp_path, monkeypatch):
     for name in _ZMQ_ENV:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("UMRS_CONFIG", raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     return importlib.import_module("client_umrs")
 
@@ -185,7 +186,7 @@ def test_session_file_is_never_on_disk_wider_than_0600(client, tmp_path, monkeyp
     real_chmod, real_replace = os.chmod, os.replace
 
     def snapshot() -> None:
-        for path in Path(tmp_path, "r4").glob("*"):
+        for path in tmp_path.rglob("*"):
             if path.is_file() and secret in path.read_text(errors="replace"):
                 seen.append((path.name, stat.S_IMODE(path.stat().st_mode)))
 
@@ -203,30 +204,38 @@ def test_session_file_is_never_on_disk_wider_than_0600(client, tmp_path, monkeyp
     info.client_secret_key = secret
     client._persist_curve_session(info, GW)
     snapshot()
-    final = Path(tmp_path, "r4", "curve-session.json")
+    final = _session_file(tmp_path)
     assert stat.S_IMODE(final.stat().st_mode) == 0o600
     assert seen and all(mode == 0o600 for _, mode in seen), seen
     assert [p.name for p in final.parent.iterdir()] == ["curve-session.json"]
+    assert not Path(tmp_path, "r4").exists()
 
 
-def _saved_session(tmp_path, owner_jwt: str, sid: str = "alice-session") -> dict:
+def _session_file(tmp_path, folder: str = "umrs") -> Path:
+    return Path(tmp_path, folder, "curve-session.json")
+
+
+def _saved_session(
+    tmp_path, owner_jwt: str, sid: str = "alice-session", folder: str = "umrs", key: str = "A"
+) -> dict:
     data = {
         "session_id": sid,
         "server_public_key": "S" * 40,
         "client_public_key": "P" * 40,
-        "client_secret_key": "A" * 40,
+        "client_secret_key": key * 40,
         "expires_at": time.time() + 3600,
         "umrs_base_url": GW,
         "subject": _subject(owner_jwt),
     }
-    path = Path(tmp_path, "r4", "curve-session.json")
+    path = _session_file(tmp_path, folder)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data))
     return data
 
 
-def test_another_identitys_session_is_not_reused(client, tmp_path, monkeypatch):
-    _saved_session(tmp_path, _jwt("alice"))  # r4 login as alice left this
+@pytest.mark.parametrize("folder", ["umrs", "r4"])
+def test_another_identitys_session_is_not_reused(client, tmp_path, monkeypatch, folder):
+    _saved_session(tmp_path, _jwt("alice"), folder=folder)  # a login as alice left this
     monkeypatch.setenv("UMRS_JWT_TOKEN", _jwt("bob"))
     with mock.patch(
         "umrs.client.session_bootstrap.bootstrap_curve_session", return_value=_Info("bob-session")
@@ -234,13 +243,14 @@ def test_another_identitys_session_is_not_reused(client, tmp_path, monkeypatch):
         client._maybe_bootstrap_curve_session(_Conn())
     register.assert_called_once()
     assert os.environ.get("UMRS_ZMQ_CURVE_CLIENT_SECRET_KEY") != "A" * 40
-    saved = json.loads(Path(tmp_path, "r4", "curve-session.json").read_text())
+    saved = json.loads(_session_file(tmp_path).read_text())
     assert saved["session_id"] == "bob-session"
     assert saved["subject"] == _subject(_jwt("bob"))
 
 
-def test_the_same_identitys_session_is_reused(client, tmp_path, monkeypatch):
-    _saved_session(tmp_path, _jwt("alice"))
+@pytest.mark.parametrize("folder", ["umrs", "r4"])
+def test_the_same_identitys_session_is_reused(client, tmp_path, monkeypatch, folder):
+    _saved_session(tmp_path, _jwt("alice"), folder=folder)
     monkeypatch.setenv("UMRS_JWT_TOKEN", _jwt("alice"))
     with mock.patch("umrs.client.session_bootstrap.bootstrap_curve_session") as register:
         client._maybe_bootstrap_curve_session(_Conn())
@@ -248,12 +258,83 @@ def test_the_same_identitys_session_is_reused(client, tmp_path, monkeypatch):
     assert os.environ["UMRS_ZMQ_CURVE_CLIENT_SECRET_KEY"] == "A" * 40
 
 
-def test_a_session_registered_at_another_deployment_is_not_reused(client, tmp_path, monkeypatch):
-    data = _saved_session(tmp_path, _jwt("alice"))
+@pytest.mark.parametrize("folder", ["umrs", "r4"])
+def test_a_session_registered_at_another_deployment_is_not_reused(
+    client, tmp_path, monkeypatch, folder
+):
+    data = _saved_session(tmp_path, _jwt("alice"), folder=folder)
     data["umrs_base_url"] = "https://other.example/ai4s"
-    Path(tmp_path, "r4", "curve-session.json").write_text(json.dumps(data))
+    _session_file(tmp_path, folder).write_text(json.dumps(data))
     monkeypatch.setenv("UMRS_JWT_TOKEN", _jwt("alice"))
     assert client._maybe_load_saved_curve_session(_Conn()) is False
+
+
+def test_umrs_config_names_the_session_folder(client, tmp_path, monkeypatch):
+    monkeypatch.setenv("UMRS_CONFIG", str(tmp_path / "settings"))
+
+    client._persist_curve_session(_Info("s"), GW, _jwt("alice"))
+
+    assert [p.name for p in (tmp_path / "settings").iterdir()] == ["curve-session.json"]
+
+
+def test_the_umrs_file_is_read_before_the_r4_file(client, tmp_path, monkeypatch):
+    _saved_session(tmp_path, _jwt("alice"), folder="r4", key="L")
+    _saved_session(tmp_path, _jwt("alice"), key="N")
+
+    assert client._maybe_load_saved_curve_session(_Conn(), _jwt("alice")) is True
+    assert os.environ["UMRS_ZMQ_CURVE_CLIENT_SECRET_KEY"] == "N" * 40
+
+
+def test_a_damaged_umrs_file_does_not_hide_the_r4_file(client, tmp_path, monkeypatch):
+    _saved_session(tmp_path, _jwt("alice"), folder="r4", key="L")
+    _saved_session(tmp_path, _jwt("alice"))
+    _session_file(tmp_path).write_text("{")
+
+    assert client._maybe_load_saved_curve_session(_Conn(), _jwt("alice")) is True
+    assert os.environ["UMRS_ZMQ_CURVE_CLIENT_SECRET_KEY"] == "L" * 40
+
+
+def test_after_a_forced_refresh_the_old_r4_session_is_not_used_again(
+    client, tmp_path, monkeypatch
+):
+    """The server lost the session of the r4 file, which is still live by its time."""
+    _saved_session(tmp_path, _jwt("alice"), folder="r4", key="L")
+    before = _session_file(tmp_path, "r4").read_bytes()
+    monkeypatch.setenv("UMRS_JWT_TOKEN", _jwt("alice"))
+    with mock.patch(
+        "umrs.client.session_bootstrap.bootstrap_curve_session", return_value=_Info("new")
+    ):
+        assert client._force_refresh_curve_session(_Conn()) is True
+
+    assert client._maybe_load_saved_curve_session(_Conn()) is True
+    assert os.environ["UMRS_ZMQ_CURVE_CLIENT_SECRET_KEY"] == "N" * 40
+    assert _session_file(tmp_path, "r4").read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("folders", "shown", "state"),
+    [
+        ([], "umrs", "no session file"),
+        (["r4"], "r4", "active"),
+        (["umrs", "r4"], "umrs", "active"),
+    ],
+)
+def test_info_names_the_session_file_in_use(client, tmp_path, folders, shown, state):
+    for folder in folders:
+        _saved_session(tmp_path, _jwt("alice"), folder=folder)
+
+    text = "\n".join(client._info_curve_session())
+
+    assert str(_session_file(tmp_path, shown)) in text
+    assert state in text
+
+
+def test_info_shows_a_live_r4_session_over_an_expired_umrs_one(client, tmp_path):
+    _saved_session(tmp_path, _jwt("alice"), folder="r4")
+    data = _saved_session(tmp_path, _jwt("alice"))
+    _session_file(tmp_path).write_text(json.dumps({**data, "expires_at": 1}))
+
+    assert str(_session_file(tmp_path, "r4")) in "\n".join(client._info_curve_session())
 
 
 # Exact subject parity with the R4 client is tested in r4/tests without making
