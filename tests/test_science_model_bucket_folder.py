@@ -178,8 +178,21 @@ def test_without_a_folder_the_path_is_required_and_checked_as_before(client, mod
 # -- change, publish, copy -------------------------------------------------------
 
 
-def _patch(client, model_id: str, **body):
-    return client.patch(f"/umrs/models/{model_id}", params=ALICE, json=body)
+def _patch(client, model_id: str, who=ALICE, **body):
+    return client.patch(f"/umrs/models/{model_id}", params=who, json=body)
+
+
+def test_an_administrator_cannot_put_a_folder_into_the_entry_of_another_person(client, catalog):
+    """The same rule as for a new entry: that person would run the script."""
+    model_id = _created(client)["model_id"]
+    register_bucket_registry(None)
+    everywhere = SimpleNamespace(owner_of=lambda _b: None, can_access=lambda *_a: True)
+    user_buckets.set_user_bucket_store(everywhere)
+    response = _patch(client, model_id, ADMIN, model_ref=_in("root.demo.models"))
+    assert response.status_code == 403, response.text
+    assert response.headers["x-platform-error-code"] == "models.forbidden"
+    assert catalog.rows[model_id]["model_ref_json"] == FOLDER
+    assert _patch(client, model_id, ADMIN, description="d").status_code == 200
 
 
 def test_patch_moves_the_entry_to_a_new_folder(client, catalog):

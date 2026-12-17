@@ -973,7 +973,7 @@ def _check_model_creation_quota(project_id: str | None) -> None:
 def _requested_folder(
     raw: dict[str, Any] | None, owner_id: str | None, ctx: AccessContext
 ) -> ModelRef | None:
-    """The bucket folder a new entry names, if any. The caller must be allowed
+    """The bucket folder a request names, if any. The caller must be allowed
     to read it, and cannot put it into the entry of another person: that person
     would then run a script from a bucket they never named."""
     from ..server.model_bucket import bucket_folder_or_none
@@ -984,7 +984,7 @@ def _requested_folder(
             ctx.user_id,
             "new_model",
             "create",
-            "A model in a bucket folder can be registered only for yourself",
+            "Only the owner of a model can name a bucket folder for it",
         )
     return folder
 
@@ -1207,6 +1207,19 @@ async def stage_model(
         )
 
 
+def _changes_of_entry(
+    request: ModelUpdateRequest, model_id: str, ctx: AccessContext, store: ModelStore
+) -> tuple[ModelCapabilities | None, ModelRef | None]:
+    """The new capabilities and bucket folder: both depend on the stored entry."""
+    if request.capabilities is None and request.model_ref is None:
+        return None, None
+    stored = store.get_model(model_id, ctx)
+    return (
+        capabilities_from_request(request.capabilities, stored.capabilities),
+        _requested_folder(request.model_ref, stored.owner_id, ctx),
+    )
+
+
 @router.patch("/{model_id}", response_model=ModelResponse)
 async def update_model(
     model_id: str,
@@ -1223,19 +1236,12 @@ async def update_model(
     are sent change; ``script`` and ``model_ref`` are replaced as a whole, and
     need the right to upload workflows on this site.
     """
-    from ..server.model_bucket import bucket_folder_or_none
-
     claims.check_may_register(
         ctx, ModelScope.USER.value, request.script, request.model_ref
     )
     try:
         status_enum = ModelStatus(request.status) if request.status else None
-        current_capabilities = (
-            store.get_model(model_id, ctx).capabilities
-            if request.capabilities is not None
-            else None
-        )
-        capabilities = capabilities_from_request(request.capabilities, current_capabilities)
+        capabilities, model_ref = _changes_of_entry(request, model_id, ctx, store)
 
         model = store.update_model(
             model_id=model_id,
@@ -1245,7 +1251,7 @@ async def update_model(
             status=status_enum,
             capabilities=capabilities,
             script=model_script_or_none(request.script),
-            model_ref=bucket_folder_or_none(request.model_ref, ctx.user_id),
+            model_ref=model_ref,
         )
 
         return ModelResponse.from_entry(model)
