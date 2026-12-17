@@ -543,11 +543,15 @@ class ModelStore:
         model_id: str,
         ctx: AccessContext,
         description: str | None = None,
-        serving_profile: ServingProfile | None = None,
+        serving_profile_changes: dict[str, Any] | None = None,
         status: ModelStatus | None = None,
         capabilities: ModelCapabilities | None = None,
     ) -> ModelEntry:
-        """Update model metadata."""
+        """Update model metadata.
+
+        ``serving_profile_changes`` holds only the serving fields to change;
+        the stored value of every other field is kept.
+        """
         model = self.get_model(model_id)
         self.acl.enforce_write(model, ctx)
 
@@ -558,9 +562,12 @@ class ModelStore:
             updates.append("description = %s")
             params.append(description)
 
-        if serving_profile is not None:
+        if serving_profile_changes is not None:
             updates.append("serving_profile = %s")
-            params.append(json.dumps(serving_profile.to_dict()))
+            profile = ServingProfile.from_dict(
+                {**model.serving_profile.to_dict(), **serving_profile_changes}
+            )
+            params.append(json.dumps(profile.to_dict()))
 
         if status is not None:
             updates.append("status = %s")

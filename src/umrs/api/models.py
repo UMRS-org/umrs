@@ -272,7 +272,7 @@ class ModelUpdateRequest(BaseModel):
 
     description: str | None = Field(None, description="New description")
     serving_profile: ServingProfileRequest | None = Field(
-        None, description="New serving profile"
+        None, description="Serving fields to change; a field left out is kept"
     )
     status: str | None = Field(None, description="New status: available, deprecated")
     capabilities: CapabilitiesRequest | None = Field(
@@ -632,6 +632,19 @@ def serving_profile_from_request(
         output_format=req.output_format,
         co_located=req.co_located,
     )
+
+
+def serving_profile_changes(
+    req: ServingProfileRequest | None,
+) -> dict[str, Any] | None:
+    """The serving fields a PATCH names, and only those.
+
+    A field the request leaves out is not reset to its default (2026-12-18):
+    the request model does not even know ``pipeline_parallel_size``,
+    ``api_base`` and ``recommended_node_count``, so every PATCH erased them.
+    An explicit ``null`` still clears an optional field.
+    """
+    return None if req is None else req.model_dump(exclude_unset=True)
 
 
 def capabilities_from_request(
@@ -1138,10 +1151,10 @@ async def update_model(
     """
     Update model metadata.
 
-    Only description, serving_profile, and status can be updated.
+    Only description, serving_profile, capabilities and status can be updated.
+    Inside ``serving_profile`` only the fields that are sent change.
     """
     try:
-        serving_profile = serving_profile_from_request(request.serving_profile)
         status_enum = ModelStatus(request.status) if request.status else None
         capabilities = capabilities_from_request(request.capabilities)
 
@@ -1149,7 +1162,7 @@ async def update_model(
             model_id=model_id,
             ctx=ctx,
             description=request.description,
-            serving_profile=serving_profile,
+            serving_profile_changes=serving_profile_changes(request.serving_profile),
             status=status_enum,
             capabilities=capabilities,
         )
