@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import tracemalloc
 from pathlib import Path
@@ -283,6 +284,66 @@ def test_two_keys_for_one_local_file_are_refused(transport, gateway, tmp_path):
 
     with pytest.raises(UMRSError, match="same local file"):
         files_http.download_prefix(transport, BUCKET, "p", tmp_path)
+
+
+def test_names_that_are_one_file_here_do_not_replace_each_other(transport, gateway, tmp_path):
+    """Both are copied where case matters; else the second one is an error."""
+    gateway.store.objects = {(BUCKET, "runs/1/Out.csv"): b"1", (BUCKET, "runs/1/out.csv"): b"2"}
+    (tmp_path / "Case").touch()
+    case_matters = not (tmp_path / "case").exists()
+    expected = contextlib.nullcontext() if case_matters else pytest.raises(UMRSError)
+
+    with expected as refused:
+        files_http.download_prefix(transport, BUCKET, "runs/1/", tmp_path / "out")
+
+    assert (tmp_path / "out" / "Out.csv").read_bytes() == b"1"
+    assert case_matters or refused.value.code == "unsafe_path"
+
+
+def test_the_other_files_are_copied_when_two_names_are_one_file(
+    transport, gateway, monkeypatch, tmp_path
+):
+    """The same on every system: the identity of a file ignores case here."""
+    for number, name in enumerate(["Out.csv", "out.csv", "z.csv"]):
+        gateway.store.objects[(BUCKET, f"runs/1/{name}")] = b"%d" % number
+    monkeypatch.setattr(files_http, "_file_id", lambda path: (0, hash(str(path).lower())))
+    seen = []
+
+    with pytest.raises(UMRSError, match="'runs/1/out.csv'") as refused:
+        files_http.download_prefix(
+            transport, BUCKET, "runs/1/", tmp_path / "out", on_file=seen.append
+        )
+
+    assert refused.value.code == "unsafe_path"
+    assert [path.name for path in seen] == ["Out.csv", "z.csv"]
+
+
+def test_a_second_download_replaces_the_files_of_the_first(transport, gateway, tmp_path):
+    gateway.store.objects[(BUCKET, "runs/1/a")] = b"1"
+    files_http.download_prefix(transport, BUCKET, "runs/1/", tmp_path)
+    gateway.store.objects[(BUCKET, "runs/1/a")] = b"2"
+
+    files_http.download_prefix(transport, BUCKET, "runs/1/", tmp_path)
+
+    assert (tmp_path / "a").read_bytes() == b"2"
+
+
+def test_a_subfolder_that_cannot_be_read_is_an_error(monkeypatch, tmp_path):
+    (tmp_path / "a").write_text("1", encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    scandir = os.scandir
+
+    def refuse_sub(path):
+        if str(path).endswith("sub"):
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", refuse_sub)
+
+    with pytest.raises(UMRSError, match="sub") as refused:
+        files_http.local_files(tmp_path)
+
+    assert refused.value.code == "input_unreadable"
 
 
 def test_local_files_of_a_folder_are_relative_to_it(tmp_path):

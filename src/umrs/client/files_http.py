@@ -64,7 +64,10 @@ def list_objects(
 
 
 def _list_page(transport: GatewayTransport, params: dict[str, str]) -> dict[str, Any]:
-    result = send(lambda: transport.request("GET", "/umrs/files/list", params=params))
+    result = send(
+        lambda: transport.request("GET", "/umrs/files/list", params=params),
+        passing=PASSING_FAILURES,
+    )
     return checked(result, "objects", f"Could not list the bucket {params['bucket']!r}")
 
 
@@ -77,9 +80,20 @@ def local_files(
     """``(local file, key)`` for one file, or for every file in a folder.
 
     The folder's own name is not part of the keys. A link that leaves the
-    folder is refused: it could send a file nobody meant to send.
+    folder is refused: it could send a file nobody meant to send. So is an
+    empty path: Python reads it as the current folder.
     """
-    path = Path(source).expanduser()
+    if not os.fspath(source).strip():
+        raise UMRSError("The path of the input is empty", code="input_missing")
+    try:
+        return _local_files(Path(source).expanduser(), prefix)
+    except OSError as exc:
+        raise UMRSError(
+            f"Could not read {source}: {exc}", code="input_unreadable"
+        ) from exc
+
+
+def _local_files(path: Path, prefix: str) -> list[tuple[Path, str]]:
     if path.is_file():
         return [(path, prefix + path.name)]
     if not path.is_dir():
@@ -90,9 +104,14 @@ def local_files(
     return files
 
 
+def _raise(error: OSError) -> None:
+    """``os.walk`` leaves out a folder it cannot read unless this stops it."""
+    raise error
+
+
 def _walk(folder: Path) -> Iterator[Path]:
     root = folder.resolve()
-    for current, folders, names in os.walk(folder):
+    for current, folders, names in os.walk(folder, onerror=_raise):
         folders.sort()
         for name in sorted(
             [*names, *(n for n in folders if (Path(current) / n).is_symlink())]
@@ -301,12 +320,38 @@ def download_prefix(
     *,
     on_file: Callable[[Path], None] | None = None,
 ) -> list[Path]:
-    """Copy the folder *prefix* of *bucket* into the local folder *dest*."""
+    """Copy the folder *prefix* of *bucket* into the local folder *dest*.
+
+    Two names can be one file on this computer (``A.csv`` and ``a.csv`` where
+    case is ignored). The second one is not copied over the first: all other
+    files are copied, then this raises.
+    """
     folder = f"{prefix.strip('/')}/" if prefix.strip("/") else ""
     root = Path(dest).expanduser()
     targets = _planned_targets(list_objects(transport, bucket, folder), root, folder)
+    written: dict[tuple[int, int] | None, str] = {}
+    clashes: list[str] = []
     for target, key in targets.items():
+        earlier = written.get(_file_id(target))
+        if earlier is not None:
+            clashes.append(f"{key!r} (the same as {earlier!r})")
+            continue
         download_object(transport, bucket, key, target)
+        written[_file_id(target)] = key
         if on_file is not None:
             on_file(target)
+    if clashes:
+        raise UMRSError(
+            f"Not copied, because {root} cannot hold both names: {', '.join(clashes)}",
+            code="unsafe_path",
+        )
     return list(targets)
+
+
+def _file_id(path: Path) -> tuple[int, int] | None:
+    """The identity of an existing file, whatever name it is reached by."""
+    try:
+        state = path.lstat()
+    except OSError:
+        return None
+    return state.st_dev, state.st_ino
