@@ -84,6 +84,9 @@ class PersonalBuckets:
     def can_access(self, _bucket, _user):
         return False
 
+    def pipeline_of(self, _bucket):
+        return None
+
 
 def bucket_entry(bucket: str, num_objects: int = 0, **changes) -> ServerBucketEntry:
     values = {

@@ -111,6 +111,13 @@ class BucketPipeline(BaseModel):
             " kept, but not used: index the objects again"
         ),
     )
+    objects_unfinished: int = Field(
+        0,
+        description=(
+            "Objects still waiting or being indexed with the settings before"
+            " these ones: send them again too"
+        ),
+    )
     message: str
 
 
@@ -519,6 +526,28 @@ def _pipeline_or_refuse() -> Any:
     return _pipeline_ctx
 
 
+def _entry_of(buckets_cfg: Any, bucket: str) -> Any:
+    """The pipeline entry of *bucket*, None without one. Saved settings that
+    are not in use yet are loaded now; "no settings" would be wrong for them."""
+    entry = buckets_cfg.get(bucket)
+    if entry is not None:
+        return entry
+    from umrs.server.bucket_pipeline import StoredSettingsUnusable, restore_bucket
+
+    try:
+        return restore_bucket(buckets_cfg, get_user_bucket_store(), bucket)
+    except StoredSettingsUnusable as exc:
+        raise_typed(
+            PlatformError.files(
+                "pipeline_unavailable",
+                f"The pipeline settings saved for bucket {bucket!r} are not loaded"
+                " in this server now. Try again in a minute; if it stays so, send"
+                " PUT .../pipeline again",
+            ),
+            cause=exc,
+        )
+
+
 def _pipeline_for(bucket: str, caller: CallerIdentity) -> tuple[Any, Any]:
     """``(pipeline context, the bucket's settings)`` for a caller who may use
     *bucket*; no settings (None) when the pipeline does not index it. Another
@@ -529,10 +558,18 @@ def _pipeline_for(bucket: str, caller: CallerIdentity) -> tuple[Any, Any]:
     if not bucket_owned_by(bucket, caller.user_id):
         raise_typed(PlatformError.files("not_found", f"Bucket {bucket!r} not found"))
     ctx = _pipeline_or_refuse()
-    entry = ctx.buckets_cfg.get(bucket)
+    entry = _entry_of(ctx.buckets_cfg, bucket)
     if entry is None or not objects_are_processed(entry.store_embeddings_flag, entry.model):
         return ctx, None
     return ctx, entry
+
+
+def _recorded_entries(ctx: Any, owner: str) -> list[dict[str, Any]]:
+    """PROCESS_OBJECTS status entries, kept per bucket owner."""
+    from umrs.core.TaskCmdStatus import TaskCmd
+
+    store = ctx.task_manager.active_threads.get_status_store()
+    return store.get(owner, {}).get(TaskCmd.PROCESS_OBJECTS, {}).get("data", [])
 
 
 # A plain ``def``: it runs in a worker thread, never on the event loop.
@@ -545,20 +582,18 @@ def get_bucket_status(
     (owner, or a caller its access list admits).
     # auth: verified
     """
-    from umrs.core.TaskCmdStatus import TaskCmd
-
     ctx, entry = _pipeline_for(bucket, caller)
     if entry is None:
         return BucketStatus(bucket=bucket, pipeline_configured=False)
-    # Status entries are kept per bucket owner, who may not be the caller.
-    store = ctx.task_manager.active_threads.get_status_store()
-    recorded = store.get(entry.s3_username, {}).get(TaskCmd.PROCESS_OBJECTS, {})
     return BucketStatus(
         bucket=bucket,
         pipeline_configured=True,
         **_settings_view(entry),
         **pipeline_status(
-            recorded.get("data", []), bucket, entry.num_objects, entry.table_name
+            _recorded_entries(ctx, entry.s3_username),  # the caller may be another
+            bucket,
+            entry.num_objects,
+            entry.table_name,
         ),
     )
 
@@ -816,15 +851,41 @@ def _apply_settings(bucket: str, settings: dict[str, str], caller: CallerIdentit
         )
 
 
-def _settings_message(applied: Any) -> str:
+def _unfinished_before(bucket: str, entry: Any) -> int:
+    """Objects of unfinished work that goes to another table than the one of
+    *entry*. Read after *entry* is live: work that starts now uses it."""
+    entries = _recorded_entries(_pipeline_or_refuse(), entry.s3_username)
+    return _total(
+        [
+            work
+            for work in _bucket_works(entries, bucket, None)
+            if work["status"] in _ACTIVE_STATUSES
+            and work.get("table_name") != entry.table_name
+        ],
+        "nb_objects",
+    )
+
+
+def _settings_message(applied: Any, unfinished: int) -> str:
     if not applied.changed:
         return "The pipeline used these settings already; nothing was changed."
-    if not applied.objects_set_aside:
+    if applied.already_used:
+        return (
+            "This server used these settings already, but other ones were saved by"
+            " another server. These are saved now: the other server uses them"
+            " after its next reload."
+        )
+    earlier = []
+    if applied.objects_set_aside:
+        earlier.append(f"{applied.objects_set_aside} objects were indexed")
+    if unfinished:
+        earlier.append(f"{unfinished} objects are still being indexed")
+    if not earlier:
         return "Objects sent to POST .../ready are indexed with these settings."
     return (
-        f"{applied.objects_set_aside} objects were indexed with the settings before"
-        " these ones. Their rows are kept, but not used: send the objects to"
-        " POST .../ready to index them again."
+        f"{' and '.join(earlier)} with the settings before these ones. Their rows"
+        " are kept, but not used: send the objects to POST .../ready to index"
+        " them again."
     )
 
 
@@ -832,6 +893,7 @@ def _set_pipeline(
     bucket: str, settings: dict[str, str], caller: CallerIdentity
 ) -> BucketPipeline:
     applied = _apply_settings(bucket, settings, caller)
+    unfinished = _unfinished_before(bucket, applied.entry)
     if applied.changed:
         from .audit_events import emit_audit
 
@@ -847,7 +909,8 @@ def _set_pipeline(
         changed=applied.changed,
         objects_indexed=applied.entry.num_objects,
         objects_set_aside=applied.objects_set_aside,
-        message=_settings_message(applied),
+        objects_unfinished=unfinished,
+        message=_settings_message(applied, unfinished),
     )
 
 

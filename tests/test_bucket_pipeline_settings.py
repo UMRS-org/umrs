@@ -8,8 +8,10 @@ test builds an entry in a real PostgreSQL.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
+import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -17,7 +19,7 @@ import pytest
 from botocore.exceptions import ClientError
 from pipeline_http_fakes import OWNER, Backend, bucket_entry, client, make_pipeline
 from umrs.api import buckets as buckets_api
-from umrs.server import bucket_pipeline, maintenance, sql
+from umrs.server import bucket_pipeline, maintenance, provisioning, sql
 from umrs.shared.buckets import BucketsCfg
 from umrs.shared.storage import user_buckets as ub
 
@@ -53,7 +55,20 @@ class Rows(ub.UserBucketStore):
 
     def set_pipeline(self, bucket, settings):
         self._raise()
+        before = self.pipelines.get(bucket)
         self.pipelines[bucket] = dict(settings)
+        return before != settings
+
+    def pipeline_of(self, bucket):
+        self._raise()
+        settings = self.pipelines.get(bucket)
+        return (self.rows[bucket].owner_id, settings) if settings is not None else None
+
+    def clear_pipelines(self, buckets=None, *, owner=None):
+        self._raise()
+        for bucket in list(self.pipelines):
+            if bucket in (buckets or []) or self.rows[bucket].owner_id == owner:
+                del self.pipelines[bucket]
 
     def list_pipelines(self):
         self._raise()
@@ -126,6 +141,7 @@ class Server:
         monkeypatch.setattr(bucket_pipeline, "create_db", self._create_db)
         monkeypatch.setattr(bucket_pipeline, "configure_table", self._configure_table)
         monkeypatch.setattr(bucket_pipeline, "_ready_roles", set())
+        monkeypatch.setattr(bucket_pipeline, "_retry_at", {})
         monkeypatch.setattr(bucket_pipeline, "get_s3_config", lambda: self.store)
         monkeypatch.setattr(buckets_api, "get_s3_config", lambda: self.store)
         self.start()
@@ -158,7 +174,7 @@ class Server:
         self.start(entries)
         bucket_pipeline.add_stored_buckets(self.cfg)
 
-    def reload(self, entries=None):
+    def reload(self, entries=None, *, fails=False):
         """The real reload, with *entries* as the content of the config files."""
         fresh = SimpleNamespace(buckets_cfg=BucketsCfg(), user_config_map={})
         for bucket, entry in (entries or {}).items():
@@ -167,7 +183,18 @@ class Server:
         patch("umrs.server.json_config.load_server_cfg_file", lambda _f: ("", [], {}))
         patch(maintenance, "_provision_all_users", lambda *_a: (fresh, []))
         outcome = maintenance.reload_configuration("conf", self.cfg, {}, log_output=False)
-        assert "error" not in outcome, outcome
+        assert ("error" in outcome) is fails, outcome
+        return outcome
+
+    def break_models(self):
+        """The model hub is down until the answer is called."""
+        load = bucket_pipeline.load_model
+
+        def _down(*_args, **_kwargs):
+            raise RuntimeError("hub down")
+
+        self.monkeypatch.setattr(bucket_pipeline, "load_model", _down)
+        return lambda: self.monkeypatch.setattr(bucket_pipeline, "load_model", load)
 
     def index(self, *keys):
         self.tasks.finished.clear()
@@ -215,6 +242,7 @@ def test_create_ready_done_without_a_config_file(server):
         "changed": True,
         "objects_indexed": 0,
         "objects_set_aside": 0,
+        "objects_unfinished": 0,
         "message": "Objects sent to POST .../ready are indexed with these settings.",
     }
     assert (_status()["status"], _status()["settings_source"]) == ("Idle", "api")
@@ -306,6 +334,153 @@ def test_a_config_file_entry_wins_and_the_answer_says_so(server):
     assert _status()["settings_source"] == "api"
 
 
+def _user_file(bucket_alias="photos"):
+    return {
+        "fullname": "A",
+        "username": OWNER,
+        "config_file_path": "/x",
+        "s3_configuration_file": "/x",
+        "experiences": [
+            {
+                "xp_name": "proj",
+                "sql_username": OWNER,
+                "modalities": [
+                    {
+                        "modality": "image",
+                        "s3": {"bucket_alias": bucket_alias},
+                        "model": {"model_name": "m"},
+                        "sql": {"table_name": "t", "store_embeddings": "yes", "meta_data": []},
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def test_a_config_file_entry_that_fails_still_wins(server, monkeypatch):
+    """The real provisioning of a file whose model does not load."""
+    _create(modality="text_file")
+
+    def _down(*_args, **_kwargs):
+        raise RuntimeError("hub down")
+
+    for name, value in {
+        "create_s3_sql_users": lambda *_a: None,
+        "connect_to_s3": lambda *_a: (server.store, "x"),
+        "create_db": lambda *_a: (server.tables, "d"),
+        "configure_bucket": lambda *_a, **_k: BUCKET,
+        "load_model": _down,
+    }.items():
+        monkeypatch.setattr(provisioning, name, value)
+    monkeypatch.setattr(
+        "umrs.server.json_config.load_server_cfg_file", lambda _f: ("", [_user_file()], {})
+    )
+    outcome = maintenance.reload_configuration("conf", server.cfg, {}, log_output=False)
+    assert "hub down" in outcome["error"]
+    assert _status()["pipeline_configured"] is False
+    _refused(_put(modality="text"), 409, "files.pipeline_in_config_file")
+
+    server.reload()  # the file no longer names the bucket
+    assert _status()["settings_source"] == "api"
+
+
+# -- settings that could not be loaded -----------------------------------------
+
+
+def test_settings_not_loaded_at_the_start_are_loaded_later(server, monkeypatch):
+    _create(modality="image")
+    server.index("a.png")
+    repair = server.break_models()
+    server.restart()
+    ready = client().post(f"{URL}/ready", json={"objects": [{"key": "b.png"}]})
+    for answer in (client().get(f"{URL}/status"), ready):
+        detail = _refused(answer, 503, "files.pipeline_unavailable")
+        assert "saved" in detail and "hub down" not in detail
+
+    repair()
+    # A status is polled: it does not try the model again at once.
+    _refused(client().get(f"{URL}/status"), 503, "files.pipeline_unavailable")
+    monkeypatch.setattr(bucket_pipeline, "_retry_at", {})
+    assert (_status()["status"], _status()["objects_indexed"]) == ("Done", 1)
+
+
+def test_rows_not_read_at_the_start_are_read_later(server):
+    _create(modality="image")
+    server.rows.error = OSError("database down")
+    server.restart()
+    server.rows.error = None
+    assert _status()["settings_source"] == "api"
+
+
+def test_a_request_does_not_wait_for_the_model_of_another_one(server):
+    _create(modality="image")
+    server.start()
+    with bucket_pipeline._LOAD_LOCK:
+        _refused(client().get(f"{URL}/status"), 503, "files.pipeline_unavailable")
+    assert _status()["pipeline_configured"] is True
+
+
+def test_a_reload_that_cannot_load_new_settings_keeps_the_bucket_and_says_so(server):
+    _create(modality="image")
+    server.index("a.png")
+    server.rows.pipelines[BUCKET] = bucket_pipeline.checked_settings("text_file")
+    repair = server.break_models()
+    outcome = server.reload(fails=True)
+    assert BUCKET in outcome["error"] and "hub down" in outcome["error"]
+    assert (_status()["modality"], _status()["objects_indexed"]) == ("image", 1)
+    repair()
+    server.reload()
+    assert _status()["modality"] == "text_file"
+
+
+# -- purge ---------------------------------------------------------------------
+
+
+def _purge(server, *buckets):
+    return json.loads(
+        maintenance.handle_purge_buckets(
+            "PURGE_BUCKETS", OWNER, json.dumps({"buckets": buckets}), "conf", server.cfg
+        )
+    )
+
+
+@pytest.fixture
+def purgeable(server, monkeypatch, tmp_path):
+    (tmp_path / "admin.s3cfg").write_text("")
+    monkeypatch.setattr(
+        "umrs.shared.json_config.load_server_cfg_file",
+        lambda _f: (str(tmp_path / "admin.s3cfg"), [], {}),
+    )
+    monkeypatch.setattr(
+        "umrs.shared.storage.backends.get_backend",
+        lambda: SimpleNamespace(remove_bucket=lambda b, _c: server.store.buckets.discard(b)),
+    )
+    monkeypatch.setattr(maintenance, "_remove_purged_experiences_from_user_config", lambda *_a: [])
+    return server
+
+
+def test_a_purged_bucket_loses_its_settings_for_good(purgeable):
+    server = purgeable
+    _create(modality="image")
+    client().post("/umrs/buckets", json={**NEW, "alias": "other", "modality": "image"})
+    assert _purge(server, f"{BUCKET}-output")["status"] == "ok"
+    assert _status()["pipeline_configured"] is True  # only the results are gone
+
+    assert _purge(server, BUCKET)["status"] == "ok"
+    for again in (lambda: None, server.reload, server.restart):
+        again()
+        assert _status()["pipeline_configured"] is False
+        assert list(server.cfg.keys()) == ["alice.proj.other"]
+
+
+def test_a_purge_that_keeps_the_settings_says_so(purgeable):
+    _create(modality="image")
+    purgeable.rows.error = OSError("database down")
+    answer = _purge(purgeable, BUCKET)
+    assert (answer["status"], answer["deleted"]) == ("partial", [BUCKET])
+    assert "settings were kept" in answer["errors"][0]["error"]
+
+
 def test_a_bucket_known_only_from_a_config_file_says_so_to_its_owner(server):
     server.start({"alice.xp.images": bucket_entry("alice.xp.images")})
     url = "/umrs/buckets/alice.xp.images"
@@ -383,6 +558,55 @@ def test_other_settings_keep_the_indexed_rows_and_say_what_to_do(server):
 
     back = _put(modality="text_file", model="e5-base-v2").json()
     assert (back["objects_indexed"], back["objects_set_aside"]) == (2, 1)
+
+
+def _wait(condition):
+    deadline = time.monotonic() + TIMEOUT
+    while not condition():
+        assert time.monotonic() < deadline, _status()
+        time.sleep(0.01)
+
+
+def _ready(key):
+    answer = client().post(f"{URL}/ready", json={"objects": [{"key": key}]})
+    assert answer.status_code == 202, answer.text
+
+
+def test_work_of_the_earlier_settings_is_counted_and_never_shown_as_the_new(server):
+    """One job runs and two wait when the settings change: they all write to
+    the earlier table, so the new index is not "Done"."""
+    _create(modality="text_file", model="e5-base-v2")
+    backend, old = server.ctx.embedding_backend, server.cfg.get(BUCKET)
+    backend.release.clear()
+    _ready("a.txt")
+    assert backend.started.acquire(timeout=TIMEOUT)
+    for key in ("b.txt", "c.txt"):
+        _ready(key)
+    _wait(lambda: (_status()["submitted"], _status()["waiting"]) == (3, 2))
+
+    body = _put(modality="text_file", model="all-mpnet-base-v2").json()
+    assert (body["objects_set_aside"], body["objects_unfinished"]) == (0, 3)
+    assert "3 objects are still being indexed" in body["message"]
+    assert "index them again" in body["message"]
+
+    backend.release.set()
+    _wait(lambda: len(server.tables.rows[old.table_name]) == 3)
+    _wait(lambda: sum(row["statuses"][-1] == "Completed" for row in server.tasks.rows) == 3)
+    body = _status()
+    assert (body["status"], body["objects_indexed"]) == ("Idle", 0)
+    assert server.tables.rows[server.cfg.get(BUCKET).table_name] == set()
+
+
+def test_the_same_settings_replace_the_ones_another_server_saved(server, monkeypatch):
+    events = []
+    monkeypatch.setattr("umrs.api.audit_events.emit_audit", lambda name, **_k: events.append(name))
+    _create(modality="image")
+    server.rows.pipelines[BUCKET] = bucket_pipeline.checked_settings("text")
+    body = _put().json()
+    assert body["changed"] is True
+    assert "other server" in body["message"] and "reload" in body["message"]
+    assert events == ["bucket.pipeline_changed"] * 2
+    assert _put().json()["changed"] is False and len(events) == 2
 
 
 def test_the_same_settings_again_change_nothing(server):
@@ -491,6 +715,7 @@ def test_settings_that_cannot_be_saved_are_not_used(server):
     _create()
     server.rows.error = ub.UserBucketError("no database")
     _refused(_put(), 503, "files.bucket_registry_unavailable")
+    server.rows.error = None
     assert _status()["pipeline_configured"] is False
 
 
@@ -521,6 +746,15 @@ def test_sql_names_fit_and_do_not_show_the_owner():
 
 
 # -- PostgreSQL ----------------------------------------------------------------
+
+
+def _check_clear_pipelines(store, bucket, owner, settings):
+    for mine in ({"buckets": [bucket]}, {"owner": owner}):
+        store.clear_pipelines(["no.such.bucket"], owner="nobody")
+        assert store.pipeline_of(bucket) == (owner, settings)
+        store.clear_pipelines(**mine)
+        assert store.pipeline_of(bucket) is None
+        assert store.set_pipeline(bucket, settings) is True
 
 
 @pytest.mark.skipif(
@@ -568,6 +802,7 @@ def test_the_entry_and_the_row_in_a_real_database(monkeypatch):
         assert entry.table_name == applied.entry.table_name
         assert (entry.num_objects, entry.store_embeddings_flag) == (0, True)
         assert entry.data_base.has_column(entry.table_name, "chunk_start")
+        _check_clear_pipelines(store, bucket, owner, settings)
     finally:
         sql.drop_db(f"buckets_{role}")
         sql.drop_db_user(role)

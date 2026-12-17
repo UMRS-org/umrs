@@ -268,23 +268,63 @@ class UserBucketStore:
             self._owners.pop(input_bucket_of(bucket), None)
         return updated
 
-    def set_pipeline(self, bucket: str, settings: dict[str, str]) -> None:
-        """Save the object pipeline settings of *bucket* (checked upstream)."""
+    def set_pipeline(self, bucket: str, settings: dict[str, str]) -> bool:
+        """Save the object pipeline settings of *bucket* (checked upstream);
+        False when the same ones were saved already."""
 
-        def work(conn: Any) -> bool:
+        def work(conn: Any) -> bool | None:
             cur = conn.cursor()
+            cur.execute(
+                "SELECT pipeline FROM user_buckets WHERE bucket = %s FOR UPDATE",
+                (bucket,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
             cur.execute(
                 "UPDATE user_buckets SET pipeline = %s::jsonb WHERE bucket = %s",
                 (json.dumps(settings), bucket),
             )
             conn.commit()
-            return cur.rowcount == 1
+            return row[0] != settings
 
-        if not _borrowed(self._pool(), work, absent=False):
+        changed = _borrowed(self._pool(), work, absent=None)
+        if changed is None:
             raise UserBucketError(
                 "the pipeline settings were not saved: no bucket record, no"
                 " Postgres store, or migration 0156 is missing"
             )
+        return changed
+
+    def pipeline_of(self, bucket: str) -> tuple[str, dict[str, str]] | None:
+        """``(owner, settings)`` of a bucket with settings, else None."""
+
+        def work(conn: Any) -> tuple[str, dict[str, str]] | None:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT owner_id, pipeline FROM user_buckets "
+                "WHERE bucket = %s AND pipeline IS NOT NULL",
+                (bucket,),
+            )
+            row = cur.fetchone()
+            return (row[0], row[1]) if row else None
+
+        return _borrowed(self._pool(), work, absent=None)
+
+    def clear_pipelines(
+        self, buckets: list[str] | None = None, *, owner: str | None = None
+    ) -> None:
+        """Forget the settings of *buckets*, and of every bucket of *owner*."""
+
+        def work(conn: Any) -> None:
+            conn.cursor().execute(
+                "UPDATE user_buckets SET pipeline = NULL "
+                "WHERE (bucket = ANY(%s) OR owner_id = %s) AND pipeline IS NOT NULL",
+                (list(buckets or []), owner),
+            )
+            conn.commit()
+
+        _borrowed(self._pool(), work, absent=None)
 
     def list_pipelines(self) -> list[tuple[str, str, dict[str, str]]]:
         """``(bucket, owner, settings)`` of every bucket with settings."""

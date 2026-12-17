@@ -196,13 +196,20 @@ Then upload, and start indexing with `POST .../ready` as above. Good to know:
 
 - Only the owner can set this. Any other value is refused with 400 and the
   allowed names. A model of your own still needs a configuration file.
-- The settings survive a reload and a restart of the server. A server that
-  shares the database with it sees them after its own reload.
-- An entry for the same bucket in a configuration file wins. `PUT` then answers
-  409 and changes nothing; `settings_source` is `config_file`.
+- The settings survive a reload and a restart of the server. Another server on
+  the same database sees a change after its own reload.
+- When the settings are saved but could not be loaded at a start (the model hub
+  was down, for example), `status` and `ready` answer 503. The server tries
+  again at a later request, at most once a minute.
+- An entry for the same bucket in a configuration file wins, also when the
+  server could not set it up. `PUT` then answers 409 and changes nothing;
+  `settings_source` is `config_file`.
 - You can change the settings later. The new index starts empty: the answer
-  gives in `objects_set_aside` how many objects you have to index again. The
-  old rows are kept, and used again if you go back to the old settings.
+  gives in `objects_set_aside` how many objects you have to index again, and in
+  `objects_unfinished` how many are still being indexed with the old settings.
+  Send those again too. The old rows are kept, and used again if you go back to
+  the old settings.
+- Purging the bucket (`umrs bucket purge`) also removes its settings.
 - When the bucket was created but its settings were not set, the error says so.
   Send only the `PUT` then.
 - A project with its own object store cannot use this: the pipeline does not

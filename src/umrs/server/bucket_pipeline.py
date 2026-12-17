@@ -5,9 +5,10 @@ A user config file gives the object pipeline its buckets
 file: its owner picks a modality and one of the :data:`PRESETS`, kept in the
 ``user_buckets`` row. This module checks the choice, builds the same
 ``ServerBucketEntry`` as a config file does, and puts it in the live
-configuration: at once (:func:`apply_settings`), and again at start and at
-every reload (:func:`add_stored_buckets`). A config file entry for the same
-bucket always wins.
+configuration: at once (:func:`apply_settings`), again at start and at every
+reload (:func:`add_stored_buckets`), and when somebody asks for a bucket whose
+settings could not be used then (:func:`restore_bucket`). A config file entry
+for the same bucket always wins, also one that could not be set up.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import contextlib
 import hashlib
 import logging
 import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -25,6 +27,7 @@ from umrs.inference.loading import load_model
 from umrs.server.sql import configure_table, create_db, create_db_user
 from umrs.shared.buckets import BucketsCfg, ServerBucketEntry
 from umrs.shared.modality import DEFAULT_TASK
+from umrs.shared.sql_helpers import API_BUCKETS_XP
 from umrs.shared.storage.s3_config import get_s3_config
 from umrs.shared.storage.user_buckets import UserBucketStore, get_user_bucket_store
 
@@ -38,6 +41,10 @@ CONFIGURATION_LOCK = threading.RLock()
 _LOAD_LOCK = threading.Lock()
 #: How long an API request waits for a reload, or for another request.
 LOCK_WAIT_S = 60.0
+#: After stored settings failed to load, requests for the bucket do not try
+#: again for this long: a status is polled, and a model may take minutes.
+RETRY_AFTER_S = 60.0
+_retry_at: dict[str, float] = {}
 
 
 class SettingsError(ValueError):
@@ -50,6 +57,10 @@ class ConfigFileWins(RuntimeError):
 
 class PipelineSetupError(RuntimeError):
     """The server could not set up the bucket now; nothing was changed."""
+
+
+class StoredSettingsUnusable(RuntimeError):
+    """The bucket has saved settings, but this server does not use them yet."""
 
 
 @dataclass(frozen=True)
@@ -135,7 +146,8 @@ def _digest(*parts: str) -> str:
 
 def owner_role(owner: str) -> str:
     """SQL role of an owner's API buckets. A digest: the owner's name may hold
-    any character, and two names must never share a role or a database."""
+    any character, and two names must never share a role or a database. No
+    config file may name it (``sql_helpers.reserved_for_api_buckets``)."""
     return f"ub_{_digest(owner)[:24]}"
 
 
@@ -170,7 +182,7 @@ def _owner_database(owner: str) -> tuple[Any, str]:
     if role not in _ready_roles:
         create_db_user(role)
         _ready_roles.add(role)
-    return create_db(role, "buckets")
+    return create_db(role, API_BUCKETS_XP)
 
 
 def build_entry(
@@ -220,13 +232,16 @@ def build_entry(
 class Applied:
     entry: ServerBucketEntry
     changed: bool
+    #: This server used the settings already. With ``changed``: other ones were
+    #: saved, by another server on the same database.
+    already_used: bool = False
     #: Objects indexed with the settings before these ones; their rows are kept.
     objects_set_aside: int = 0
 
 
 @contextlib.contextmanager
-def _held(lock: Any) -> Iterator[None]:
-    if not lock.acquire(timeout=LOCK_WAIT_S):
+def _held(lock: Any, wait_s: float | None = None) -> Iterator[None]:
+    if not lock.acquire(timeout=LOCK_WAIT_S if wait_s is None else wait_s):
         raise PipelineSetupError("The server is busy with its configuration")
     try:
         yield
@@ -236,10 +251,16 @@ def _held(lock: Any) -> Iterator[None]:
 
 def _live_api_entry(buckets_cfg: BucketsCfg, bucket: str) -> Any:
     """The live entry that came from the API, None without an entry."""
-    live = buckets_cfg.get(bucket)
-    if live is not None and live.api_settings is None:
+    if _in_config_file(buckets_cfg, bucket):
         raise ConfigFileWins(bucket)
-    return live
+    return buckets_cfg.get(bucket)
+
+
+def _in_config_file(buckets_cfg: BucketsCfg, bucket: str) -> bool:
+    entry = buckets_cfg.get(bucket)
+    return bucket in buckets_cfg.config_file_buckets or (
+        entry is not None and entry.api_settings is None
+    )
 
 
 def apply_settings(
@@ -258,11 +279,12 @@ def apply_settings(
         with _held(CONFIGURATION_LOCK):
             live = _live_api_entry(buckets_cfg, bucket)
             if live is not None and live.api_settings == settings:
-                store.set_pipeline(bucket, settings)
-                return Applied(live, changed=False)
+                changed = store.set_pipeline(bucket, settings)
+                return Applied(live, changed=changed, already_used=True)
             entry = build_entry(bucket, owner, settings, s3)
             store.set_pipeline(bucket, settings)
             buckets_cfg.publish(bucket, entry)
+            _retry_at.pop(bucket, None)
     return Applied(
         entry, changed=True, objects_set_aside=live.num_objects if live else 0
     )
@@ -271,21 +293,42 @@ def apply_settings(
 # -- start and reload ----------------------------------------------------------
 
 
-def add_stored_buckets(target: BucketsCfg, live: BucketsCfg | None = None) -> None:
+def add_stored_buckets(
+    target: BucketsCfg, live: BucketsCfg | None = None
+) -> list[dict[str, Any]]:
     """Add the buckets configured through the API to *target*, which holds the
     ones of the config files. *live* is the configuration being replaced: its
     entries are used again when their settings did not change. One bucket that
-    fails is logged and left out; it never stops a start or a reload. The
-    caller holds ``CONFIGURATION_LOCK`` when other threads run."""
+    fails never stops a start or a reload: it keeps its live entry if it has
+    one, and the answer lists it, in the form of ``configure_user``'s modality
+    errors. The caller holds ``CONFIGURATION_LOCK`` when other threads run."""
     kept = _api_entries(live) if live is not None else {}
     rows, s3 = _stored_rows(kept)
+    failures = []
     for bucket, owner, settings in rows:
-        if target.get(bucket) is not None:
+        if _in_config_file(target, bucket):
             logger.info("Bucket %s: the config file wins over its API settings", bucket)
             continue
-        entry = _restored_entry(bucket, owner, settings, s3, kept.get(bucket))
+        entry = kept.get(bucket)
+        try:
+            entry = _restored_entry(bucket, owner, settings, s3, entry)
+        except Exception as exc:
+            logger.warning(
+                "Bucket %s: its pipeline settings do not work", bucket, exc_info=True
+            )
+            failures.append(_failure(bucket, owner, exc))
         if entry is not None:
             target.store(bucket, entry)
+    return failures
+
+
+def _failure(bucket: str, owner: str, exc: Exception) -> dict[str, Any]:
+    return {
+        "username": owner,
+        "xp_name": bucket,
+        "modality": "settings made through the API",
+        "error": str(exc),
+    }
 
 
 def _api_entries(buckets_cfg: BucketsCfg) -> dict[str, ServerBucketEntry]:
@@ -307,20 +350,73 @@ def _stored_rows(kept: dict[str, ServerBucketEntry]) -> tuple[list[tuple], Any]:
         return [(b, e.s3_username, e.api_settings) for b, e in kept.items()], None
 
 
+def _checked_row(stored: Any) -> dict[str, str]:
+    if not {"modality", "model", "task"} <= set(stored):
+        raise SettingsError("The stored settings are incomplete")
+    return checked_settings(stored["modality"], stored["model"], stored["task"])
+
+
 def _restored_entry(
     bucket: str, owner: str, stored: Any, s3: Any, kept: ServerBucketEntry | None
-) -> ServerBucketEntry | None:
+) -> ServerBucketEntry:
     """The entry of one stored row: *kept* when it has the same settings."""
-    try:
-        settings = checked_settings(stored["modality"], stored["model"], stored["task"])
-        if kept is not None and kept.api_settings == settings:
-            return kept
-        return build_entry(bucket, owner, settings, s3)
-    except Exception:
-        logger.warning(
-            "Bucket %s: its pipeline settings do not work", bucket, exc_info=True
-        )
+    settings = _checked_row(stored)
+    if kept is not None and kept.api_settings == settings:
+        return kept
+    return build_entry(bucket, owner, settings, s3)
+
+
+# -- later ---------------------------------------------------------------------
+
+
+def restore_bucket(
+    buckets_cfg: BucketsCfg, store: UserBucketStore, bucket: str
+) -> ServerBucketEntry | None:
+    """The entry of a bucket that is not in the live configuration but has
+    saved settings: the model hub or the database was down at the start, or
+    another server saved them. None without saved settings, and for a bucket of
+    a config file. :class:`StoredSettingsUnusable` when they do not load now;
+    it answers at once while another request loads a model."""
+    if _in_config_file(buckets_cfg, bucket):
         return None
+    try:
+        stored = store.pipeline_of(bucket)
+        if stored is None:
+            return None
+        if time.monotonic() < _retry_at.get(bucket, 0.0):
+            raise PipelineSetupError("they failed to load a short time ago")
+        with _held(_LOAD_LOCK, 0.0):
+            _retry_at[bucket] = time.monotonic() + RETRY_AFTER_S
+            _load_preset(_checked_row(stored[1]))
+            entry = _publish_stored(buckets_cfg, store, bucket)
+            _retry_at.pop(bucket, None)
+            return entry
+    except Exception as exc:
+        logger.warning("Bucket %s: saved settings not in use: %s", bucket, exc)
+        raise StoredSettingsUnusable(bucket) from exc
+
+
+def _publish_stored(
+    buckets_cfg: BucketsCfg, store: UserBucketStore, bucket: str
+) -> ServerBucketEntry | None:
+    """The end of :func:`restore_bucket`. The row is read again: it may have
+    changed or gone while the model was loaded."""
+    with _held(CONFIGURATION_LOCK):
+        entry, stored = buckets_cfg.get(bucket), store.pipeline_of(bucket)
+        if entry is None and stored is not None:
+            s3 = get_s3_config().get_client()
+            entry = _restored_entry(bucket, *stored, s3, None)
+            buckets_cfg.publish(bucket, entry)
+    return entry
+
+
+def forget_buckets(buckets_cfg: BucketsCfg | None, buckets: list[str]) -> None:
+    """Drop the API settings of deleted *buckets*, so that no start or reload
+    brings them back. Their rows in the database stay."""
+    with _held(CONFIGURATION_LOCK):
+        get_user_bucket_store().clear_pipelines(buckets)
+        if buckets_cfg is not None:
+            buckets_cfg.withdraw(_api_entries(buckets_cfg).keys() & set(buckets))
 
 
 __all__ = [
@@ -331,9 +427,13 @@ __all__ = [
     "PipelineSetupError",
     "Preset",
     "SettingsError",
+    "StoredSettingsUnusable",
     "add_stored_buckets",
     "apply_settings",
     "build_entry",
     "checked_settings",
+    "forget_buckets",
+    "owner_role",
     "presets_for",
+    "restore_bucket",
 ]
