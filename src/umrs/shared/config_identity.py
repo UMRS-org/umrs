@@ -7,6 +7,7 @@ start of the server, a reload and the RAG service all use it.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Container, Iterable
 from typing import Any
@@ -218,6 +219,32 @@ def database_names(config: dict[str, Any]) -> set[str]:
     }
 
 
+def long_names_in_use(users: Iterable[dict[str, Any]]) -> set[str]:
+    """Database names over ``NAME_BYTES`` that no second user of *users* shares
+    once PostgreSQL cuts them. They worked before ``experience_problems``
+    refused them, so a config file keeps one that is its own after the cut."""
+    names = [
+        (name, user["username"]) for user in users for name in database_names(user)
+    ]
+    owners: dict[str, set[str]] = {}
+    for name, username in names:
+        owners.setdefault(stored_name(name), set()).add(username)
+    return {name for name, _ in names if len(owners[stored_name(name)]) == 1}
+
+
+def default_experience(username: str) -> tuple[str, str]:
+    """``(xp_name, sql_username)`` of the experience a new config file gets.
+    The username is the role when the database name fits in ``NAME_BYTES``;
+    a long username gets a short role made from it, and a shorter xp_name when
+    that is not enough."""
+    if not too_long(create_db_name(username, "default", username)):
+        return "default", username
+    role = "u" + hashlib.sha256(username.encode("utf-8")).hexdigest()[:8]
+    if not too_long(create_db_name(role, "default", username)):
+        return "default", role
+    return "d", role
+
+
 __all__ = [
     "METADATA_TYPES",
     "NAME_BYTES",
@@ -225,7 +252,9 @@ __all__ = [
     "ConfigRefused",
     "config_problems",
     "database_names",
+    "default_experience",
     "experience_problems",
+    "long_names_in_use",
     "metadata_columns",
     "stored_name",
     "too_long",

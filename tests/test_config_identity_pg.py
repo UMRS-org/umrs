@@ -111,7 +111,8 @@ def _configure(*users):
     for user in users:
         provisioning._create_roles(user, errors)
         provisioning.configure_user(user, server, errors)
-    return server.buckets_cfg, errors + old_databases.old_database_notices(users, present)
+    old_databases.log_old_databases(list(users), present)
+    return server.buckets_cfg, errors
 
 
 # -- roles ---------------------------------------------------------------------
@@ -137,6 +138,58 @@ def test_a_role_with_more_rights_is_left_as_it_is(pg, right):
         with pytest.raises(ConfigRefused, match=role):
             change()
     assert pg.admin(query, params=(role,)) == before
+    assert pg.databases() == set()
+
+
+@pytest.fixture
+def platform_role(pg):
+    """A role of the platform, made here when the database has none."""
+    made = []
+
+    def role(name):
+        if not pg.admin("SELECT 1 FROM pg_roles WHERE rolname = %s", params=(name,)):
+            pg.admin("CREATE ROLE {} NOLOGIN", name)
+            made.append(name)
+        return name
+
+    yield role
+    for name in made:
+        pg.admin("DROP ROLE {}", name)
+
+
+@pytest.mark.parametrize("group", ["umrs_audit_reader", "umrs_infer", "umrs_api"])
+def test_a_member_of_a_platform_role_is_left_as_it_is(pg, platform_role, group):
+    role = f"w_{TAG}"
+    pg.admin("CREATE ROLE {} LOGIN PASSWORD 'own' IN ROLE {}", role, platform_role(group))
+    query = "SELECT rolpassword FROM pg_authid WHERE rolname = %s"
+    before = pg.admin(query, params=(role,))
+    for change in (
+        lambda: sql.create_db_user(role),
+        lambda: sql.create_db(role, f"xp_{TAG}", "alice"),
+        lambda: sql.drop_db_user(role),
+    ):
+        with pytest.raises(ConfigRefused, match="member of a role"):
+            change()
+    assert pg.admin(query, params=(role,)) == before
+    assert pg.databases() == set()
+
+
+@pytest.mark.parametrize(
+    "variable",
+    [
+        "UMRS_SECURITY_WATCH_READER_DSN",
+        "UMRS_SECURITY_WATCH_EDGE_READER_DSN",
+        "UMRS_RAG_DATABASE_URL",
+    ],
+)
+def test_the_login_of_a_platform_service_is_left_as_it_is(pg, monkeypatch, variable):
+    role = f"svc_{TAG}"
+    pg.admin("CREATE ROLE {} LOGIN PASSWORD 'own'", role)
+    monkeypatch.setenv(variable, f"postgresql://{role}:own@db/umrs")
+    with pytest.raises(ConfigRefused, match="role of the server"):
+        sql.create_db_user(role)
+    buckets, errors = _configure(_user("alice", _experience("xp", role)))
+    assert list(buckets.keys()) == [] and "platform" in errors[0]["error"]
     assert pg.databases() == set()
 
 
@@ -226,6 +279,18 @@ def test_a_long_name_opens_a_database_that_exists_and_makes_no_new_one(pg):
         sql.drop_db(stored_name(long))
 
 
+def test_a_deprovision_removes_a_database_with_a_long_name(pg, monkeypatch):
+    monkeypatch.setattr(provisioning, "_forget_api_buckets", lambda _user: [])
+    role, xp_name = f"a_{TAG}", "y" * 50
+    sql.create_db_user(role)
+    long = f"{xp_name}_{role}_alice"
+    pg.admin("CREATE DATABASE {} OWNER {}", long, role)
+    user = _user("alice", _experience(xp_name, role))
+    assert provisioning.deprovision_user(user, "") == []
+    assert pg.databases() == set()
+    assert pg.admin("SELECT 1 FROM pg_roles WHERE rolname = %s", params=(role,)) == []
+
+
 # -- old databases -------------------------------------------------------------
 
 
@@ -252,58 +317,117 @@ def _start_twice(pg, old):
     return started
 
 
-def test_an_old_database_is_used_only_after_its_assignment(pg, old):
-    buckets, notices = _start_twice(pg, old)  # it is said at every start
+def test_an_old_database_is_used_only_after_its_assignment(pg, old, caplog):
+    buckets, errors = _start_twice(pg, old)  # the administrator reads it at every start
     assert [entry.num_objects for _bucket, entry in buckets.items()] == [0, 0]
-    assert [n["username"] for n in notices] == ["dave", "alice"]
-    assert notices[0]["notice"] and f"'{old.name}'" in notices[0]["error"]
+    assert errors == []
+    assert f"Old database '{old.name}'" in caplog.text
+    assert "dave/xp, alice/xp" in caplog.text
     assert _rows(old.name) == 1
 
 
-def test_an_assigned_old_database_is_the_one_of_its_owner(pg, old):
+def test_an_assigned_old_database_is_the_one_of_its_owner(pg, old, caplog):
     user = _user("alice", _experience("xp", old.role))
     _configure(user)  # a start made an empty database meanwhile
     with pytest.raises(old_databases.AssignError, match="Stop the UMRS servers"):
-        old_databases.assign_old_database(old.name, "alice")
+        old_databases.assign_old_database(old.name, "alice", [user])
     assert _rows(old.name) == 1
     pg.stop()
-    assert old_databases.assign_old_database(old.name, "alice") == f"{old.name}_alice"
-    buckets, notices = _configure(user)
+    assert old_databases.assign_old_database(old.name, "alice", [user]) == f"{old.name}_alice"
+    caplog.clear()
+    buckets, _errors = _configure(user)
     assert buckets.get("alice.xp.photos").num_objects == 1
-    assert notices == []
+    assert "Old database" not in caplog.text
     assert pg.databases() == {f"{old.name}_alice"}
 
 
 def test_newer_rows_are_never_lost(pg, old):
-    _configure(_user("alice", _experience("xp", old.role)))
+    user = _user("alice", _experience("xp", old.role))
+    _configure(user)
     target = f"{old.name}_alice"
     _add_row(target)
     pg.admin("INSERT INTO photos (s3_object) VALUES ('b')", dbname=target)
     with pytest.raises(old_databases.AssignError, match="--set-aside"):
-        old_databases.assign_old_database(old.name, "alice")
-    old_databases.assign_old_database(old.name, "alice", set_aside=True, disconnect=True)
+        old_databases.assign_old_database(old.name, "alice", [user])
+    old_databases.assign_old_database(old.name, "alice", [user], set_aside=True, disconnect=True)
     (aside,) = pg.databases() - {target}
     assert (_rows(target), _rows(aside)) == (1, 2)
 
 
 def test_only_an_old_database_can_be_assigned(pg, old):
+    users = [_user("alice", _experience("xp", old.role))]
     used = sql.admin_connection(old.name)  # by a server of another site
     with used, pytest.raises(old_databases.AssignError, match="being accessed"):
-        old_databases.assign_old_database(old.name, "alice", disconnect=True)
-    for name, match in ((f"no_{TAG}", "no database"), ("postgres", "in use")):
+        old_databases.assign_old_database(old.name, "alice", users, disconnect=True)
+    for name, match in ((f"no_{TAG}", "spells"), ("postgres", "in use")):
         with pytest.raises(old_databases.AssignError, match=match):
-            old_databases.assign_old_database(name, "alice")
+            old_databases.assign_old_database(name, "alice", users)
+    mine = _user(TAG, _experience("xp", "a"))  # its database is called like the old one
     with pytest.raises(old_databases.AssignError, match="in use"):
-        old_databases.assign_old_database(old.name, "alice", frozenset({old.name}))
-    with pytest.raises(old_databases.AssignError, match="longer than"):
-        old_databases.assign_old_database(old.name, "u" * 60)
+        old_databases.assign_old_database(old.name, "alice", [*users, mine])
     assert pg.databases() == {old.name}
 
 
-def test_old_databases_are_not_looked_up_without_a_server(monkeypatch):
+def test_a_database_owned_by_another_role_is_not_an_old_one(pg, old):
+    """Alice's config spells ``xp_<role>`` with a role that does not own it."""
+    other = f"b_{TAG}"
+    sql.create_db_user(other)
+    pg.admin("ALTER DATABASE {} OWNER TO {}", old.name, other)
+    users = [_user("alice", _experience("xp", old.role))]
+    assert old_databases.find_old_databases(users, frozenset()) == []
+    with pytest.raises(old_databases.AssignError, match="owned by the role"):
+        old_databases.assign_old_database(old.name, "alice", users)
+    assert pg.databases() == {old.name} and _rows(old.name) == 1
+
+
+def test_a_database_of_a_platform_service_is_not_an_old_one(pg, old, monkeypatch):
+    monkeypatch.setenv("UMRS_REGISTRY_POSTGRES_DSN", f"postgresql://r@db/{old.name}")
+    users = [_user("alice", _experience("xp", old.role))]
+    assert old_databases.find_old_databases(users, frozenset()) == []
+    with pytest.raises(old_databases.AssignError, match="in use"):
+        old_databases.assign_old_database(old.name, "alice", users)
+
+
+def test_an_old_database_with_a_long_new_name_can_be_assigned(pg):
+    role = f"a_{TAG}"
+    sql.create_db_user(role)
+    xp_name = "x" * 40
+    data_base, name = sql.create_db(role, xp_name)
+    sql.configure_table(
+        data_base,
+        {"table_name": "photos", "store_embeddings": "yes", "meta_data": []},
+        "image",
+        MODEL,
+    )
+    _add_row(name)
+    pg.stop()
+    user = _user("alice.longer-name", _experience(xp_name, role))
+    target = old_databases.assign_old_database(name, "alice.longer-name", [user])
+    assert target == stored_name(f"{name}_alice.longer-name")
+    buckets, errors = _configure(user)
+    assert errors == []
+    assert [entry.num_objects for _bucket, entry in buckets.items()] == [1]
+
+
+def test_a_long_new_name_another_user_shares_is_not_assigned(pg):
+    role = f"a_{TAG}"
+    sql.create_db_user(role)
+    _data_base, name = sql.create_db(role, "x" * 40)
+    pg.stop()
+    users = [
+        _user(username, _experience("x" * 40, role))
+        for username in ("alice.longer-name1", "alice.longer-name2")
+    ]
+    with pytest.raises(old_databases.AssignError, match="longer than"):
+        old_databases.assign_old_database(name, "alice.longer-name1", users)
+    assert pg.databases() == {name}
+
+
+def test_old_databases_are_not_looked_up_without_a_server(monkeypatch, caplog):
     def _down(*_a):
         raise psycopg2.OperationalError("down")
 
     monkeypatch.setattr(old_databases, "admin_connection", _down)
     user = _user("alice", _experience("xp", "r"))
-    assert old_databases.old_database_notices([user], frozenset()) == []
+    old_databases.log_old_databases([user], frozenset())
+    assert "not looked up" in caplog.text

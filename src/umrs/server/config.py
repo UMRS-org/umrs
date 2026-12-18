@@ -1,6 +1,5 @@
 import contextlib
 import os
-from urllib.parse import urlsplit
 
 from umrs.shared.config import get_resolved_umrs_subdir
 
@@ -67,6 +66,28 @@ def get_umrs_server_db_user() -> str:
     return _UMRS_SERVER_DB_USER
 
 
+#: Connection strings of the platform's own services, URL or ``key=value`` form.
+_SERVICE_DSN_VARIABLES = (
+    "DATABASE_URL",
+    "UMRS_REGISTRY_POSTGRES_DSN",
+    "UMRS_RAG_DATABASE_URL",
+    "UMRS_SECURITY_WATCH_READER_DSN",
+    "UMRS_SECURITY_WATCH_EDGE_READER_DSN",
+)
+
+
+def _service_dsn_parts() -> list[dict[str, str]]:
+    """``user``, ``dbname`` and the rest of each service connection string."""
+    from psycopg2.extensions import parse_dsn
+
+    parts = []
+    for variable in _SERVICE_DSN_VARIABLES:
+        value = os.environ.get(variable, "").strip()
+        with contextlib.suppress(Exception):  # unset or not a connection string
+            parts.append(parse_dsn(value) if value else {})
+    return parts
+
+
 def database_service_roles() -> frozenset[str]:
     """The roles this deployment is configured to connect as: no experience of a
     user config file may use one (``umrs.shared.config_identity``)."""
@@ -75,12 +96,18 @@ def database_service_roles() -> frozenset[str]:
         os.environ.get("DB_SUPERUSER"),
         os.environ.get("POSTGRES_USER"),
         os.environ.get("LITELLM_POSTGRES_USER"),
-        urlsplit(os.environ.get("DATABASE_URL", "")).username,
-        urlsplit(os.environ.get("UMRS_REGISTRY_POSTGRES_DSN", "")).username,
+        *(parts.get("user") for parts in _service_dsn_parts()),
     }
     with contextlib.suppress(ValueError):  # no password is configured
         roles.add(get_db_config()["superuser"])
     return frozenset(role for role in roles if role)
+
+
+def database_service_names() -> frozenset[str]:
+    """The databases this deployment is configured to use itself."""
+    names = {get_umrs_server_db_name(), os.environ.get("POSTGRES_DB")}
+    names |= {parts.get("dbname") for parts in _service_dsn_parts()}
+    return frozenset(name for name in names if name)
 
 
 def get_umrs_server_db_name() -> str:
@@ -95,6 +122,7 @@ __all__ = [
     "ENABLE_PRETTY_PRINT",
     "RIVAULT_REMOTE_PORT",
     "VISION_STACK",
+    "database_service_names",
     "database_service_roles",
     "get_db_config",
     "get_default_db_subdir",

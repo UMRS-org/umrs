@@ -22,6 +22,7 @@ from umrs.admin.user_store import (
     UserStoreError,
 )
 from umrs.shared.config import default_s3cfg_path
+from umrs.shared.config_identity import default_experience
 
 from .databases import add_config_check_parser, add_database_parsers
 from .http_admin import (
@@ -199,14 +200,15 @@ def _confirm(prompt: str, assume_yes: bool) -> bool:
 
 def _build_client_config_template(username: str, fullname: str = "") -> dict:
     """Return a minimal client config dict (experiences/modalities/buckets)."""
+    xp_name, sql_username = default_experience(username)
     return {
         "username": username,
         "fullname": fullname,
         "s3_configuration_file": default_s3cfg_path(username),
         "experiences": [
             {
-                "xp_name": "default",
-                "sql_username": username,
+                "xp_name": xp_name,
+                "sql_username": sql_username,
                 "modalities": [
                     {
                         "modality_name": "text",
@@ -896,7 +898,12 @@ def _delete_deprovision(
 
     # RS-0 S-2: end what the account holds while its record still exists.
     _disable_and_cascade(store, args.username)
-    deprovision_user(user_cfg, admin_s3_cfg or "")
+    others = [other.to_json() for other in store.list() if other.username != rec.username]
+    left = deprovision_user(user_cfg, admin_s3_cfg or "", others)
+    if left:
+        print("error: not removed:\n  " + "\n  ".join(left), file=sys.stderr)
+        print("The user record is kept; run the command again after the fix.", file=sys.stderr)
+        return 1
 
     path = store.delete(args.username)
     _remove_client_template(store, args.username)

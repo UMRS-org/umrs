@@ -103,8 +103,23 @@ def _templates():
     from umrs.cli.admin.main import _build_client_config_template as admin_template
 
     for build in (admin_template, client_template):
-        for username in ("alice", "first.last", "first-last", "u0001"):
+        for username in ("alice", "first.last", "first-last", "u0001", *LONG_USERNAMES):
             yield build.__module__, build(username, "Full Name")
+
+
+#: Valid usernames whose database name is too long with ``default`` and the
+#: username as role.
+LONG_USERNAMES = ("firstname.lastname-institute", "a" * 40, "b" * 51)
+
+
+def test_a_new_user_keeps_the_usual_experience_when_its_name_fits():
+    from umrs.shared.config_identity import default_experience
+
+    assert default_experience("first.last") == ("default", "first.last")
+    for username in LONG_USERNAMES:
+        xp_name, role = default_experience(username)
+        assert role != username and role == default_experience(username)[1]
+        assert config_problems(config(experience(xp_name, role), username=username)) == []
 
 
 def test_every_config_of_the_repository_is_accepted():
@@ -151,6 +166,31 @@ def test_a_role_that_is_not_for_experiences_is_refused(role):
     problems = config_problems(config(experience(sql_username=role)), ["site_admin"])
     assert len(problems) == 1
     assert "'notes'" in problems[0] and repr(role) in problems[0]
+
+
+@pytest.mark.parametrize(
+    "variable",
+    [
+        "UMRS_SECURITY_WATCH_READER_DSN",
+        "UMRS_SECURITY_WATCH_EDGE_READER_DSN",
+        "UMRS_RAG_DATABASE_URL",
+        "UMRS_REGISTRY_POSTGRES_DSN",
+        "DATABASE_URL",
+    ],
+)
+@pytest.mark.parametrize(
+    "dsn", ["postgresql://svc_login:pw@db:5432/svc_db", "host=db user=svc_login dbname=svc_db"]
+)
+def test_the_roles_of_the_platform_services_are_refused(monkeypatch, variable, dsn):
+    from umrs.server.config import database_service_names, database_service_roles
+
+    monkeypatch.setenv(variable, dsn)
+    assert {"svc_login"} <= database_service_roles()
+    assert {"svc_db"} <= database_service_names()
+    (problem,) = config_problems(
+        config(experience(sql_username="svc_login")), database_service_roles()
+    )
+    assert "role of the database server or the platform" in problem
 
 
 @pytest.mark.parametrize("xp_name", ["", " a", "a/b", 'a"b', "a\nb", "日本"])
@@ -345,8 +385,8 @@ def server(monkeypatch, tmp_path):
         old_databases,
         "find_old_databases",
         lambda users, present: [
-            entry
-            for name, entry in old_databases._spelled_by(users, present).items()
+            old_databases.OldDatabase(name, spelled[0][2], [s[:2] for s in spelled])
+            for name, spelled in old_databases._spelled_by(users, present).items()
             if name in state.old
         ],
     )
@@ -453,7 +493,8 @@ def _recorded(buckets_cfg):
     return {user: value for (user, key), value in recorded.items() if key == "RELOAD"}
 
 
-def test_each_user_finds_their_own_problem_in_the_status(server):
+def test_each_user_finds_their_own_problem_in_the_status(server, caplog):
+    """An old database is for the administrator to assign: no user is told."""
     server.old = {"hers_lab"}
     started = server.start(
         config(REFUSED[0], username="dave"),
@@ -461,12 +502,10 @@ def test_each_user_finds_their_own_problem_in_the_status(server):
         config(experience("fine"), username="bob"),
     )
     status = _recorded(started)
-    assert set(status) == {"dave", "alice"}
+    assert set(status) == {"dave"}
     assert "'postgres'" in status["dave"]["error"]
-    assert "error" not in status["alice"]
-    assert "older database 'hers_lab'" in status["alice"]["summary"]
-    assert "assign hers_lab --user alice" in status["alice"]["summary"]
-    assert "postgres" not in status["alice"]["summary"]
+    assert "hers_lab" not in json.dumps(status)
+    assert "assign hers_lab --user USERNAME" in caplog.text
 
 
 def test_the_http_reload_fails_only_for_the_user_concerned(server, monkeypatch):
@@ -482,7 +521,7 @@ def test_the_http_reload_fails_only_for_the_user_concerned(server, monkeypatch):
         "umrs.shared.pretty_print.pretty_print_cfg_for_user", lambda *_a, **_k: "buckets"
     )
     hers = ops._build_reload_response(outcome, "alice", [])
-    assert hers["status"] == "ok" and "hers_lab" in hers["summary"]
+    assert hers["status"] == "ok" and "hers_lab" not in json.dumps(hers)
     theirs = ops._build_reload_response(outcome, "dave", [])
     assert theirs["status"] == "error" and "'postgres'" in theirs["error"]
     everything = ops._build_reload_response(outcome, None, [])
@@ -557,3 +596,14 @@ def test_an_old_database_needs_a_known_user_and_a_yes(server, monkeypatch, capsy
     assert main([*assign, "alice", "--yes"]) == 0
     assert done == [("hers_lab", "alice")]
     assert "hers_lab_alice" in capsys.readouterr().out
+
+
+def test_only_a_database_the_user_config_spells_is_assigned(server, monkeypatch, capsys):
+    from umrs.cli.admin.main import main
+
+    called = []
+    monkeypatch.setattr(old_databases, "assign_old_database", lambda *a, **_k: called.append(a))
+    conf = server.write(config(experience("hers")))
+    assign = ["--config", conf, "database", "assign", "front_cluster", "--user", "alice"]
+    assert main([*assign, "--yes"]) == 1
+    assert called == [] and "spells" in capsys.readouterr().err

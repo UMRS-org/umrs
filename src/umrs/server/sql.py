@@ -14,12 +14,14 @@ from psycopg2 import sql
 
 from umrs.core.TaskCmdStatus import TaskStatus
 from umrs.server.config import (
+    database_service_roles,
     get_db_config,
     get_umrs_server_db_name,
     get_umrs_server_db_user,
 )
 from umrs.shared.buckets import BucketsCfg
 from umrs.shared.config_identity import (
+    SERVICE_ROLES,
     ConfigRefused,
     metadata_columns,
     too_long,
@@ -435,7 +437,8 @@ def db_user_exists(conn, username):
         return exists
 
 
-#: What a role holds that no role of an experience needs, as one text.
+#: What a role holds that no role of an experience needs, as one text. The
+#: parameter is the roles of the server and the platform, in lower case.
 _ROLE_RIGHTS = """
     SELECT concat_ws(', ',
         CASE WHEN r.rolsuper THEN 'SUPERUSER' END,
@@ -443,23 +446,30 @@ _ROLE_RIGHTS = """
         CASE WHEN r.rolcreatedb THEN 'CREATEDB' END,
         CASE WHEN r.rolreplication THEN 'REPLICATION' END,
         CASE WHEN r.rolbypassrls THEN 'BYPASSRLS' END,
-        CASE WHEN r.rolname IN (current_user, session_user, %s)
+        CASE WHEN r.rolname IN (current_user, session_user)
+               OR lower(r.rolname) = ANY(%(service)s::text[])
              THEN 'it is a role of the server' END,
         CASE WHEN NOT r.rolsuper AND EXISTS (
             SELECT 1 FROM pg_roles g
             WHERE g.oid <> r.oid AND pg_has_role(r.oid, g.oid, 'MEMBER')
               AND (g.rolsuper OR g.rolcreaterole OR g.rolcreatedb
-                   OR g.rolreplication OR g.rolbypassrls OR g.rolname ~ '^pg_')
+                   OR g.rolreplication OR g.rolbypassrls OR g.rolname ~ '^pg_'
+                   OR lower(g.rolname) = ANY(%(service)s::text[]))
         ) THEN 'it is a member of a role with more rights' END)
-    FROM pg_roles r WHERE r.rolname = %s;
+    FROM pg_roles r WHERE r.rolname = %(role)s;
 """
+
+
+def _service_roles() -> list[str]:
+    roles = SERVICE_ROLES | database_service_roles() | {get_umrs_server_db_user()}
+    return sorted({role.casefold() for role in roles})
 
 
 def _require_plain_role(conn, username) -> None:
     """:class:`ConfigRefused` when *username* exists and can do more than own the
     databases of experiences. Nothing is changed."""
     with conn.cursor() as cur:
-        cur.execute(_ROLE_RIGHTS, (get_umrs_server_db_user(), username))
+        cur.execute(_ROLE_RIGHTS, {"service": _service_roles(), "role": username})
         row = cur.fetchone()
     if row and row[0]:
         raise ConfigRefused(

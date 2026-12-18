@@ -64,6 +64,7 @@ from umrs.shared.config import (
     default_s3cfg_path,
     get_default_docker_s3cfg,
 )
+from umrs.shared.config_identity import default_experience
 from umrs.shared.connection_profiles import (
     discover_connection_profiles,
     get_profile_path,
@@ -939,14 +940,15 @@ def _print_config_candidates_text(discovered, *, show_server=False):
 
 def _build_user_config_template(username: str, fullname: str) -> dict:
     """Return a minimal user config dict that passes client_schema validation."""
+    xp_name, sql_username = default_experience(username)
     return {
         "username": username,
         "fullname": fullname,
         "s3_configuration_file": default_s3cfg_path(username),
         "experiences": [
             {
-                "xp_name": "default",
-                "sql_username": username,
+                "xp_name": xp_name,
+                "sql_username": sql_username,
                 "modalities": [
                     {
                         "modality_name": "text",

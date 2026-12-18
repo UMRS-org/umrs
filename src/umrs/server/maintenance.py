@@ -11,12 +11,12 @@ from umrs.server.bucket_pipeline import (
     forget_buckets,
 )
 from umrs.server.config import database_service_roles
-from umrs.server.old_databases import old_database_notices, present_databases
+from umrs.server.old_databases import log_old_databases, present_databases
 from umrs.server.provisioning import ServerCfg, configure_user, refused_experience
 from umrs.server.sql import check_S3_object_status_in_db
 from umrs.shared.config_identity import (
-    database_names,
     experience_problems,
+    long_names_in_use,
     stored_name,
 )
 from umrs.shared.pretty_print import (
@@ -489,23 +489,11 @@ def _buckets_named_by(xp, username) -> set[str]:
     }
 
 
-def _long_names_in_use(users) -> set[str]:
-    """Database names over 63 bytes that no second user shares. PostgreSQL cuts
-    them, the username first. They worked before ``experience_problems``
-    refused them, so a config file on disk keeps one that is its own after the
-    cut; ``create_db`` makes no new one."""
-    names = [(name, user["username"]) for user in users for name in database_names(user)]
-    owners: dict[str, set[str]] = {}
-    for name, username in names:
-        owners.setdefault(stored_name(name), set()).add(username)
-    return {name for name, _ in names if len(owners[stored_name(name)]) == 1}
-
-
 def drop_refused_experiences(users) -> list[dict[str, Any]]:
     """Take the experiences the server must not use (``experience_problems``)
     out of *users*; one error entry for each."""
     roles = database_service_roles()
-    in_use = _long_names_in_use(users)
+    in_use = long_names_in_use(users)
     errors = []
     for user in users:
         username, kept = user["username"], []
@@ -618,13 +606,10 @@ def format_modality_errors(modality_errors: list[dict[str, Any]]) -> str:
 def configuration_outcome(
     summary: str, config_errors: list[dict[str, Any]]
 ) -> dict[str, Any]:
-    """The outcome of a start or a reload. Only a failure makes it an error: a
-    notice (an old database nobody owns) is in the summary alone."""
-    failed = [e for e in config_errors if not e.get("notice")]
-    notices = [e for e in config_errors if e.get("notice")]
+    """The outcome of a start or a reload: an error when an experience or a
+    modality failed."""
+    failed = list(config_errors)
     outcome: dict[str, Any] = {"summary": summary}
-    if notices:
-        outcome["summary"] += f"\n\n⚠️ Please note:\n{format_modality_errors(notices)}"
     if failed:
         error_lines = format_modality_errors(failed)
         outcome["summary"] += (
@@ -665,7 +650,7 @@ def _reload_configuration(configure_file, buckets_cfg, user_config_map, log_outp
         new_server_cfg.buckets_cfg.config_file_buckets |= duplicates
         errors += modality_errors
         errors += add_stored_buckets(new_server_cfg.buckets_cfg, live=buckets_cfg)
-        errors += old_database_notices(new_users, present)
+        log_old_databases(new_users, present)
         new_server_cfg.buckets_cfg.config_errors = errors
 
         buckets_cfg.replace_cfg(new_server_cfg.buckets_cfg)

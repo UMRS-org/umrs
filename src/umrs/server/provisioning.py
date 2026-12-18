@@ -20,7 +20,13 @@ from umrs.inference.loading import load_model
 from umrs.server.sql import configure_table, create_db, create_db_user
 from umrs.shared.buckets import BucketsCfg, ServerBucketEntry
 from umrs.shared.cache_paths import find_model_cache
-from umrs.shared.config_identity import ConfigRefused
+from umrs.shared.config_identity import (
+    ConfigRefused,
+    database_names,
+    long_names_in_use,
+    stored_name,
+    too_long,
+)
 from umrs.shared.modality import resolve_modality_task
 from umrs.shared.pretty_print import pretty_print_thread_status
 from umrs.shared.sql_helpers import API_BUCKETS_XP, create_db_name
@@ -515,37 +521,63 @@ def _provisioned_buckets(user_cfg) -> list[str]:
     return buckets
 
 
-def _remove_each(what, remove, names) -> None:
+def _remove_each(what, remove, names) -> list[str]:
     """``remove(name)`` for each of *names*; one that fails is logged and does
-    not stop the others."""
+    not stop the others. What was not removed, one line each."""
+    left = []
     for name in names:
         try:
             remove(name)
         except Exception as e:
-            logger.info(f"  Warning: failed to remove {what} '{name}': {e}")
+            left.append(f"{what} '{name}': {e}")
+            logger.info(f"  Warning: failed to remove {left[-1]}")
+    return left
 
 
-def _drop_databases(db_names, sql_usernames) -> None:
-    """Drop the databases, then the roles that owned them."""
+def _drop_databases(db_names, sql_usernames) -> list[str]:
+    """Drop the databases, then the roles that owned them; what is left."""
     from umrs.server.sql import drop_db, drop_db_user
 
-    _remove_each("database", drop_db, db_names)
-    _remove_each("DB user", drop_db_user, sql_usernames)
+    left = _remove_each("database", drop_db, db_names)
+    return left + _remove_each("DB user", drop_db_user, sql_usernames)
 
 
-def _forget_api_buckets(username: str) -> None:
+def _experience_databases(user_cfg, other_users) -> tuple[list[str], list[str]]:
+    """The databases of the experiences of *user_cfg* by the names PostgreSQL
+    keeps, and one line for each that is not certainly the user's: a long name
+    that another config file of *other_users* names too once it is cut."""
+    in_use = long_names_in_use([user_cfg, *other_users])
+    names, left = [], []
+    for name in sorted(database_names(user_cfg)):
+        if too_long(name) and name not in in_use:
+            left.append(f"database '{stored_name(name)}': another config file names it")
+        else:
+            names.append(stored_name(name))
+    return names, left
+
+
+def _experience_roles(user_cfg, other_users) -> set[str]:
+    """The roles of the experiences of *user_cfg* that no other user's
+    experience uses."""
+    roles = {xp["sql_username"] for xp in user_cfg.get("experiences", [])}
+    for other in other_users:
+        roles -= {xp.get("sql_username") for xp in other.get("experiences", [])}
+    return roles
+
+
+def _forget_api_buckets(username: str) -> list[str]:
     """Remove what ``bucket_pipeline`` keeps for the user's API buckets: the
     settings first, or a server that starts now would make the rest again."""
     from umrs.server.bucket_pipeline import owner_role
     from umrs.shared.storage.user_buckets import get_user_bucket_store
 
-    _remove_each(
+    left = _remove_each(
         "API bucket settings of",
         lambda owner: get_user_bucket_store().clear_pipelines(owner=owner),
         [username],
     )
     role = owner_role(username)
-    _drop_databases([create_db_name(role, API_BUCKETS_XP)], [role])
+    return left + _drop_databases([create_db_name(role, API_BUCKETS_XP)], [role])
 
 
 def _remove_from_object_store(username, bucket_names, admin_s3_configuration_file):
@@ -566,7 +598,7 @@ def _remove_from_object_store(username, bucket_names, admin_s3_configuration_fil
     )
 
 
-def deprovision_user(user_cfg, admin_s3_configuration_file):
+def deprovision_user(user_cfg, admin_s3_configuration_file, other_users=()) -> list[str]:
     """Full teardown of a user's provisioned resources.
 
     Removes:
@@ -577,6 +609,9 @@ def deprovision_user(user_cfg, admin_s3_configuration_file):
       buckets themselves)
     - Object-store identity and attached policies (backend adapter, ADR-055)
     - User S3 config file (~/.s3cfg_<username>)
+
+    *other_users*: the config files of the other users. A role one of them uses
+    stays. What is left of the databases and roles, one line each.
     """
     from umrs.shared.config import default_s3cfg_path
 
@@ -585,12 +620,9 @@ def deprovision_user(user_cfg, admin_s3_configuration_file):
         f"######################\nDeprovisioning {username}\n######################"
     )
 
-    experiences = user_cfg.get("experiences", [])
-    _drop_databases(
-        [create_db_name(xp["sql_username"], xp["xp_name"], username) for xp in experiences],
-        {xp["sql_username"] for xp in experiences},
-    )
-    _forget_api_buckets(username)
+    databases, left = _experience_databases(user_cfg, other_users)
+    left += _drop_databases(databases, _experience_roles(user_cfg, other_users))
+    left += _forget_api_buckets(username)
     _remove_from_object_store(
         username, _provisioned_buckets(user_cfg), admin_s3_configuration_file
     )
@@ -604,6 +636,7 @@ def deprovision_user(user_cfg, admin_s3_configuration_file):
         logger.info(f"==> Removed S3 config file: {user_s3_cfg}")
 
     logger.info(f"==> Deprovisioning of '{username}' complete.")
+    return left
 
 
 __all__ = [

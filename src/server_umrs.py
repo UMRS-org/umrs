@@ -52,7 +52,7 @@ from umrs.server.model_path_validator import enforce_model_paths
 from umrs.server.model_registry_handler import (
     build_durable_model_backend_from_env,
 )
-from umrs.server.old_databases import old_database_notices, present_databases
+from umrs.server.old_databases import log_old_databases, present_databases
 from umrs.server.provisioning import (
     ServerCfg,
     configure_user,
@@ -318,7 +318,7 @@ def perform_initial_config(
     )
     server_cfg.buckets_cfg.config_file_buckets |= duplicates
     config_errors += add_stored_buckets(server_cfg.buckets_cfg)
-    config_errors += old_database_notices(users, present)
+    log_old_databases(users, present)
     server_cfg.buckets_cfg.config_errors = config_errors
     _print_config_errors(config_errors)
 

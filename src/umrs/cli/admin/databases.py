@@ -54,7 +54,7 @@ def cmd_list_old(args: argparse.Namespace, _store: UserStore) -> int:
     users = _config_users(args)
     found = find_old_databases(users, present_databases(users))
     for old in found:
-        print(old.name)
+        print(f"{old.name} (owned by the role {old.owner})")
         for username, xp_name in old.used_by:
             print(f"    named by the experience {xp_name!r} of {username}")
     if not found:
@@ -62,46 +62,33 @@ def cmd_list_old(args: argparse.Namespace, _store: UserStore) -> int:
     return EXIT_OK
 
 
-def _confirmed(
-    args: argparse.Namespace, target: str, users: list[dict[str, Any]]
-) -> bool:
-    from umrs.cli.admin.main import _confirm
-    from umrs.shared.config_identity import database_names
-
-    named = any(
-        user["username"] == args.user and target in database_names(user)
-        for user in users
-    )
-    if not named:
-        print(
-            f"warning: no experience in the config file of {args.user} opens {target}",
-            file=sys.stderr,
-        )
-    return _confirm(
-        f"Give all rows of {args.name!r} to {args.user!r}, as {target!r}?", args.yes
-    )
-
-
 def cmd_assign(args: argparse.Namespace, _store: UserStore) -> int:
+    from umrs.cli.admin.main import _confirm
     from umrs.server.old_databases import (
         AssignError,
         assign_old_database,
-        assigned_name,
-        present_databases,
+        assign_targets,
     )
 
     users = _config_users(args)
     if args.user not in {user["username"] for user in users}:
         print(f"error: no config file for user {args.user!r}", file=sys.stderr)
         return EXIT_USAGE
-    if not _confirmed(args, assigned_name(args.name, args.user), users):
-        print("aborted", file=sys.stderr)
-        return EXIT_PROBLEMS
     try:
+        targets = assign_targets(args.name, args.user, users)
+        if not targets:
+            raise AssignError(f"no experience of {args.user!r} spells {args.name!r}")
+        if not _confirm(
+            f"Give all rows of {args.name!r} to {args.user!r}, as"
+            f" {' or '.join(sorted(set(targets.values())))}?",
+            args.yes,
+        ):
+            print("aborted", file=sys.stderr)
+            return EXIT_PROBLEMS
         target = assign_old_database(
             args.name,
             args.user,
-            present_databases(users),
+            users,
             set_aside=args.set_aside,
             disconnect=args.disconnect,
         )
