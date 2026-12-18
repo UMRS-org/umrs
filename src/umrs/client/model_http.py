@@ -15,7 +15,8 @@ _PAGE = 1000
 #: a workflow name (``umrs.model_registry.script_workflow``).
 MODEL_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,122}")
 #: The form of a model id (``umrs.model_registry.models``). ``model delete``
-#: takes such a word as an id, so no model this client registers has it as name.
+#: takes such a word as an id, so no model this client registers has it as name
+#: (``check_not_an_id``).
 MODEL_ID_RE = re.compile(r"mdl-[0-9a-f]{12}")
 
 
@@ -31,12 +32,17 @@ def check_name(name: str) -> str:
             "letters, digits, '.', '_' or '-'",
             code="model_name_invalid",
         )
-    if is_model_id(name):
+    check_not_an_id(name)
+    return name
+
+
+def check_not_an_id(name: str) -> None:
+    """Refuse a name of the id form; the server strips a name."""
+    if is_model_id(name.strip()):
         raise UMRSError(
             f"The model name {name!r} cannot be used: it has the form of a model id",
             code="model_name_invalid",
         )
-    return name
 
 
 def register(transport: GatewayTransport, entry: dict[str, Any]) -> dict[str, Any]:

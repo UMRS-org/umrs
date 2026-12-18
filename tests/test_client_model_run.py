@@ -486,6 +486,17 @@ def test_a_name_that_starts_like_an_id_is_deleted_by_its_name(umrs, files, catal
     assert catalog.rows == {}
 
 
+@pytest.mark.parametrize("name", ["mdl-0123456789ab", " mdl-0123456789ab"])
+def test_register_without_a_folder_refuses_a_name_of_the_id_form(umrs, catalog, name):
+    """``model delete`` would take that name as an id."""
+    code, out, _err = umrs.command(
+        "--output", "json", "model", "register", name, "/models/m", "--type", "llm",
+    )  # fmt: skip
+    assert code == 1, out
+    assert "the form of a model id" in json.loads(out)["message"]
+    assert catalog.rows == {}
+
+
 def test_delete_never_guesses_between_two_projects():
     rows = [
         {"model_id": f"mdl-{n}", "name": "m", "scope": "project", "project_id": f"p{n}"}

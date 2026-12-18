@@ -104,10 +104,10 @@ def register_model(
     args: argparse.Namespace, config: GatewayConfig, bucket: str | None
 ) -> dict[str, Any]:
     """Call ``Session.register_model``; returns the reply of the command."""
-    fields = register_fields(args)
-    del fields["path"], fields["model_type"]  # --from says both
 
     def work(session: Session) -> dict[str, Any]:
+        fields = register_fields(args)
+        del fields["path"], fields["model_type"]  # --from says both
         entry = session.register_model(
             folder=args.from_folder, bucket=bucket, on_progress=_say, **fields
         )

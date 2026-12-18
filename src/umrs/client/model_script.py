@@ -13,6 +13,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from umrs.client import model_http
+
 MAX_FILE_BYTES = 256 * 1024
 
 
@@ -59,6 +61,8 @@ def _check_place(args: argparse.Namespace) -> None:
 def register_fields(args: argparse.Namespace) -> dict[str, Any]:
     """What ``model register`` sends, over ZeroMQ and over HTTP alike."""
     _check_place(args)
+    # ``model delete`` would take a name of the id form as an id.
+    model_http.check_not_an_id(args.name)
     script_file = getattr(args, "script_file", None)
     if bool(script_file) != (args.model_type == "science"):
         raise ValueError("--type science and --script-file go together")
