@@ -36,12 +36,14 @@ from umrs.server.commands import HandlerContext, build_registry
 from umrs.server.commands.base import make_status_callback
 from umrs.server.config import ENABLE_PRETTY_PRINT
 from umrs.server.durable_job_runtime import start_durable_job_runtime_from_env
+from umrs.server.file_handling import persist_uploaded_user_config
 from umrs.server.job_tracking_handler import build_durable_job_backend_from_env
 from umrs.server.json_config import load_server_cfg_file
 from umrs.server.maintenance import (
     check_duplicated_database,
     check_objects,
     filter_outcome,
+    format_modality_errors,
     recompute_all_objects,
     reload_configuration,
     update_objects,
@@ -50,6 +52,7 @@ from umrs.server.model_path_validator import enforce_model_paths
 from umrs.server.model_registry_handler import (
     build_durable_model_backend_from_env,
 )
+from umrs.server.old_databases import old_database_notices, present_databases
 from umrs.server.provisioning import (
     ServerCfg,
     configure_user,
@@ -207,11 +210,16 @@ def _configure_users_or_exit(users, server_cfg, control_mq, allow_modality_error
 
     ``configure_user`` records modality errors and carries on, which hot
     reload needs. At startup this would leave a server that looks ready but
-    lacks modalities, so exit unless ``--allow-modality-errors`` is set.
+    lacks modalities, so exit unless ``--allow-modality-errors`` is set. A
+    refused name, role or table in a config file (``ConfigRefused``) never stops
+    it: that costs only the experience. Returns all errors.
     """
+    all_errors = []
     for user in users:
-        errors = []
-        configure_user(user, server_cfg, modality_errors=errors)
+        found = []
+        configure_user(user, server_cfg, modality_errors=found)
+        all_errors += found
+        errors = [e for e in found if not e.get("refused")]
         if not errors or allow_modality_errors:
             continue
         details = "\n".join(
@@ -225,6 +233,15 @@ def _configure_users_or_exit(users, server_cfg, control_mq, allow_modality_error
             "Fix the error(s) above, or use --allow-modality-errors to start "
             "without these modalities."
         )
+    return all_errors
+
+
+def _print_config_errors(config_errors) -> None:
+    """What the server does not use of the config files, where nobody misses it."""
+    if config_errors:
+        bar = "!" * 70
+        print(f"\n{bar}\nCONFIGURATION: {len(config_errors)} problem(s)")
+        print(f"{format_modality_errors(config_errors)}\n{bar}", flush=True)
 
 
 def _print_task_table(task_manager) -> None:
@@ -250,7 +267,9 @@ def perform_initial_config(
     admin_s3_configuration_file, users, server_cfg = load_server_cfg_file(
         configure_file
     )
-    duplicates = check_duplicated_database(users)
+    config_errors = []
+    present = present_databases(users)
+    duplicates = check_duplicated_database(users, config_errors)
     print("Configuration loaded successfully.")
 
     # Task 10: model path boot check — fail fast if paths are inaccessible
@@ -291,12 +310,17 @@ def perform_initial_config(
 
     if not skip_create_users:
         for user in users:
-            create_s3_sql_users(user, admin_s3_configuration_file)
+            create_s3_sql_users(user, admin_s3_configuration_file, config_errors)
 
     server_cfg = ServerCfg()
-    _configure_users_or_exit(users, server_cfg, control_mq, allow_modality_errors)
+    config_errors += _configure_users_or_exit(
+        users, server_cfg, control_mq, allow_modality_errors
+    )
     server_cfg.buckets_cfg.config_file_buckets |= duplicates
-    add_stored_buckets(server_cfg.buckets_cfg)
+    config_errors += add_stored_buckets(server_cfg.buckets_cfg)
+    config_errors += old_database_notices(users, present)
+    server_cfg.buckets_cfg.config_errors = config_errors
+    _print_config_errors(config_errors)
 
     import torch
 
@@ -389,48 +413,6 @@ def _handle_maintenance_command(
             update_status_callback=update_status_callback,
         )
     raise ValueError(f"unknown maintenance command in recovery: {cmd!r}")
-
-
-def _persist_uploaded_user_config(
-    tmp_path, configure_file, user_config_map, expected_username=None
-):
-    """Recovery-path FILE persist (2026-09-23 repair: same drop as above).
-
-    The upload handler already registered the user at upload time; recovery
-    only re-persists the file. Identity check: the file's username must
-    match the task owner when one is expected. Returns (ok, username, dest).
-    """
-    try:
-        with open(tmp_path, encoding="utf-8") as fh:
-            data = json.load(fh)
-    except Exception as exc:  # noqa: BLE001 — server loop must survive per-command failures
-        print(f"Warning: cannot parse uploaded config {tmp_path!r}: {exc}")
-        return False, None, None
-    username = str(data.get("username") or "").strip()
-    if not username:
-        print(f"Warning: uploaded file {tmp_path!r} missing 'username'; ignoring")
-        return False, None, None
-    if expected_username and username != expected_username:
-        print(
-            f"Warning: uploaded config username {username!r} does not match "
-            f"task owner {expected_username!r}; left in place"
-        )
-        return False, username, None
-    try:
-        from pathlib import Path
-
-        from umrs.admin.user_store import resolve_server_user_files_dir
-
-        dest_dir = Path(resolve_server_user_files_dir())
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = dest_dir / f"{username}.json"
-        dest.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    except Exception as exc:  # noqa: BLE001 — server loop must survive per-command failures
-        print(f"Warning: cannot persist user config for {username!r}: {exc}")
-        return False, username, None
-    if isinstance(user_config_map, dict):
-        user_config_map[username] = data
-    return True, username, str(dest)
 
 
 def server_event_loop(
@@ -694,14 +676,15 @@ def _recover_maintenance(
 
 
 def _recover_uploaded_files(files, client_id, configure_file, user_config_map):
-    """Recovery of a FILE task: persist again the uploaded files still there."""
+    """Recovery of a FILE task: persist again the uploaded files still there,
+    with the checks of the upload."""
     for file in files:
         if not os.path.exists(file):
             print(f"Trying to recover file: {file}, but it no longer exists. Skipping.")
             continue
         print(f"Recovering file: {file}")
 
-        ok, uname, dest = _persist_uploaded_user_config(
+        ok, uname, dest = persist_uploaded_user_config(
             file,
             configure_file,
             user_config_map,

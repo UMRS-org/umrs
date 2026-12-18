@@ -1,4 +1,6 @@
+import contextlib
 import os
+from urllib.parse import urlsplit
 
 from umrs.shared.config import get_resolved_umrs_subdir
 
@@ -65,6 +67,22 @@ def get_umrs_server_db_user() -> str:
     return _UMRS_SERVER_DB_USER
 
 
+def database_service_roles() -> frozenset[str]:
+    """The roles this deployment is configured to connect as: no experience of a
+    user config file may use one (``umrs.shared.config_identity``)."""
+    roles = {
+        get_umrs_server_db_user(),
+        os.environ.get("DB_SUPERUSER"),
+        os.environ.get("POSTGRES_USER"),
+        os.environ.get("LITELLM_POSTGRES_USER"),
+        urlsplit(os.environ.get("DATABASE_URL", "")).username,
+        urlsplit(os.environ.get("UMRS_REGISTRY_POSTGRES_DSN", "")).username,
+    }
+    with contextlib.suppress(ValueError):  # no password is configured
+        roles.add(get_db_config()["superuser"])
+    return frozenset(role for role in roles if role)
+
+
 def get_umrs_server_db_name() -> str:
     return os.environ.get("DB_UMRS_NAME", _UMRS_SERVER_DB_NAME)
 
@@ -77,6 +95,7 @@ __all__ = [
     "ENABLE_PRETTY_PRINT",
     "RIVAULT_REMOTE_PORT",
     "VISION_STACK",
+    "database_service_roles",
     "get_db_config",
     "get_default_db_subdir",
     "get_jens_rivault_slurm_script",

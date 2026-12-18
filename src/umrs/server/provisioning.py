@@ -20,6 +20,7 @@ from umrs.inference.loading import load_model
 from umrs.server.sql import configure_table, create_db, create_db_user
 from umrs.shared.buckets import BucketsCfg, ServerBucketEntry
 from umrs.shared.cache_paths import find_model_cache
+from umrs.shared.config_identity import ConfigRefused
 from umrs.shared.modality import resolve_modality_task
 from umrs.shared.pretty_print import pretty_print_thread_status
 from umrs.shared.sql_helpers import API_BUCKETS_XP, create_db_name
@@ -194,18 +195,51 @@ def _resolve_s3cfg_path(user_cfg):
     return shared
 
 
-def create_s3_sql_users(user_cfg, admin_s3_configuration_file):
+def refused_experience(username: str, xp_name: str, problem: object) -> dict:
+    """An entry of the modality errors for an experience of a config file that
+    the server does not use. It never stops the start (``server_umrs``)."""
+    logger.warning(
+        "Experience %r of user %r is not used: %s", xp_name, username, problem
+    )
+    return {
+        "username": username,
+        "xp_name": xp_name,
+        "modality": "experience",
+        "error": f"NOT USED: {problem}",
+        "refused": True,
+    }
+
+
+def _note(errors: list | None, entry: dict) -> None:
+    if errors is not None:
+        errors.append(entry)
+
+
+def _create_roles(user_cfg, errors: list | None) -> None:
+    """The SQL role of each experience. One whose role is refused leaves
+    *user_cfg*; the others stay."""
+    kept = []
+    for xp in user_cfg["experiences"]:
+        try:
+            create_db_user(xp["sql_username"])
+        except ConfigRefused as exc:
+            _note(errors, refused_experience(user_cfg["username"], xp["xp_name"], exc))
+            continue
+        kept.append(xp)
+    user_cfg["experiences"] = kept
+
+
+def create_s3_sql_users(user_cfg, admin_s3_configuration_file, errors=None):
     fullname = user_cfg["fullname"]
     username = user_cfg["username"]
     logger.info(
         f"###################### Creating {fullname} ({username}) ######################"
     )
 
+    _create_roles(user_cfg, errors)
     bucket_list = []
     for xp in user_cfg["experiences"]:
         xp_name = xp["xp_name"]
-        sql_username = xp["sql_username"]
-        create_db_user(sql_username)
         for modality in xp["modalities"]:
             raw_modality_name = modality.get("modality_name") or modality.get(
                 "modality"
@@ -246,11 +280,23 @@ def is_client_configured(client_id, server_cfg):
     )
 
 
+def _record_config_errors(active_threads, buckets_cfg) -> None:
+    from umrs.server.maintenance import filter_outcome
+
+    errors = getattr(buckets_cfg, "config_errors", ())  # a plain mapping has none
+    for username in {error["username"] for error in errors}:
+        filter_outcome(
+            active_threads, {}, buckets_cfg, TaskCmd.RELOAD, username=username
+        )
+
+
 def reconcile_status_on_startup(active_threads, buckets_cfg):
     """Write initial PROCESS_OBJECTS status entries based on pgvector counts.
 
     They go under the key the processing threads use, which replace them
-    with the live status once a user's first job starts."""
+    with the live status once a user's first job starts. The users whose config
+    file has a problem find it under RELOAD, as after a reload."""
+    _record_config_errors(active_threads, buckets_cfg)
 
     user_entries: dict[str, list[tuple[str, ServerBucketEntry]]] = {}
     for path_to_bucket, entry in buckets_cfg.items():
@@ -381,6 +427,49 @@ def _configure_modality_bucket(
     return bucket_alias, path_to_bucket, num_objects, bucket_entry
 
 
+def _configure_modality(
+    user_cfg, xp, modality, s3_connection, bucket_location, data_base, buckets_cfg
+) -> None:
+    xp_name, username = xp["xp_name"], user_cfg["username"]
+    buckets_cfg.add_config_file_bucket(
+        make_path_to_bucket_string(xp_name, modality["s3"]["bucket_alias"], username)
+    )
+    bucket_alias, path_to_bucket, num_objects, bucket_entry = (
+        _configure_modality_bucket(
+            user_cfg,
+            username,
+            xp_name,
+            xp["sql_username"],
+            modality,
+            s3_connection,
+            bucket_location,
+            data_base,
+        )
+    )
+    buckets_cfg.store(path_to_bucket, bucket_entry)
+    logger.info(f"\t\t\t==>Bucket alias: {bucket_alias} ({num_objects} objects)")
+
+
+def _modality_error(username, xp_name, modality, exc) -> dict:
+    """The entry of the modality errors for *exc*, which is being handled."""
+    import traceback
+
+    mod_name = modality.get("modality_name") or modality.get("modality", "?")
+    logger.info(
+        f"\t\t\tWARNING: Failed to configure modality '{mod_name}' "
+        f"in experience '{xp_name}': {exc}"
+    )
+    traceback.print_exc()
+    return {
+        "username": username,
+        "xp_name": xp_name,
+        "modality": mod_name,
+        "error": str(exc),
+        "traceback": traceback.format_exc(),
+        "refused": isinstance(exc, ConfigRefused),
+    }
+
+
 def configure_user(
     user_cfg, server_cfg: ServerCfg, modality_errors: list | None = None
 ):
@@ -400,53 +489,18 @@ def configure_user(
     for xp in user_cfg["experiences"]:
         xp_name = xp["xp_name"]
         logger.info(f"\t==> Experience: {xp_name}")
-        sql_username = xp["sql_username"]
-        data_base, _db_name = create_db(sql_username, xp_name, username)
+        try:
+            data_base, _db_name = create_db(xp["sql_username"], xp_name, username)
+        except ConfigRefused as exc:
+            _note(modality_errors, refused_experience(username, xp_name, exc))
+            continue
         for modality in xp["modalities"]:
             try:
-                buckets_cfg.add_config_file_bucket(
-                    make_path_to_bucket_string(
-                        xp_name, modality["s3"]["bucket_alias"], username
-                    )
-                )
-                bucket_alias, path_to_bucket, num_objects, bucket_entry = (
-                    _configure_modality_bucket(
-                        user_cfg,
-                        username,
-                        xp_name,
-                        sql_username,
-                        modality,
-                        s3_connection,
-                        bucket_location,
-                        data_base,
-                    )
-                )
-                buckets_cfg.store(path_to_bucket, bucket_entry)
-                logger.info(
-                    f"\t\t\t==>Bucket alias: {bucket_alias} ({num_objects} objects)"
+                _configure_modality(
+                    user_cfg, xp, modality, s3_connection, bucket_location, data_base, buckets_cfg
                 )
             except Exception as e:
-                import traceback
-
-                mod_name = modality.get("modality_name") or modality.get(
-                    "modality", "?"
-                )
-                err_msg = (
-                    f"Failed to configure modality '{mod_name}' "
-                    f"in experience '{xp_name}': {e}"
-                )
-                logger.info(f"\t\t\tWARNING: {err_msg}")
-                traceback.print_exc()
-                if modality_errors is not None:
-                    modality_errors.append(
-                        {
-                            "username": username,
-                            "xp_name": xp_name,
-                            "modality": mod_name,
-                            "error": str(e),
-                            "traceback": traceback.format_exc(),
-                        }
-                    )
+                _note(modality_errors, _modality_error(username, xp_name, modality, e))
 
 
 def _provisioned_buckets(user_cfg) -> list[str]:
@@ -559,4 +613,5 @@ __all__ = [
     "deprovision_user",
     "is_client_configured",
     "reconcile_status_on_startup",
+    "refused_experience",
 ]

@@ -23,6 +23,7 @@ from umrs.admin.user_store import (
 )
 from umrs.shared.config import default_s3cfg_path
 
+from .databases import add_config_check_parser, add_database_parsers
 from .http_admin import (
     ADMIN_JWT_ENV,
     add_http_admin_args,
@@ -2839,6 +2840,17 @@ def build_parser() -> argparse.ArgumentParser:
     cfg_show_p = config_sub.add_parser("show", help="Show active server config paths")
     cfg_show_p.add_argument("--json", action="store_true")
     cfg_show_p.set_defaults(func=_cmd_config_show)
+    add_config_check_parser(config_sub)
+
+    database_p = sub.add_parser(
+        "database",
+        help="Old experience databases: list them, give one to its owner",
+        description=(
+            "An old database has no username in its name. The server never takes "
+            "one over by itself; an administrator gives it to its owner."
+        ),
+    )
+    add_database_parsers(database_p.add_subparsers(dest="action", required=True))
 
     boot_p = sub.add_parser(
         "bootstrap",

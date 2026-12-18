@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
-from umrs.server import bucket_pipeline, provisioning, sql
+from umrs.server import bucket_pipeline, old_databases, provisioning, sql
 from umrs.server.file_handling import persist_uploaded_user_config
 from umrs.server.maintenance import check_duplicated_database
 from umrs.shared.sql_helpers import create_db_name, reserved_for_api_buckets
@@ -93,6 +93,13 @@ def test_an_upload_that_names_them_is_refused(tmp_path):
         )
         assert ok is accepted
         assert (stored.read_text() == "before") is not accepted
+
+
+def test_their_database_is_never_taken_for_an_old_one():
+    users = [_user(_experience("buckets", ROLE))]
+    assert old_databases._spelled_by(users, frozenset()) == {}
+    with pytest.raises(old_databases.AssignError, match="in use"):
+        old_databases.assign_old_database(DATABASE, "mallory")
 
 
 # -- connections ---------------------------------------------------------------

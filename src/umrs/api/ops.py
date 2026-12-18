@@ -919,6 +919,7 @@ def _persist_user_config_for_reload(
     log = logging.getLogger(__name__)
     tmp_fd = None
     tmp_path: str | None = None
+    reasons: list[str] = []
     try:
         tmp_fd, tmp_path = tempfile.mkstemp(
             prefix="umrs_user_config_",
@@ -933,10 +934,11 @@ def _persist_user_config_for_reload(
             _reload_configure_file,
             _reload_user_config_map,
             expected_username=x_user_id,
+            reasons=reasons,
         )
         if not ok:
             persist_errors.append(
-                f"Failed to persist uploaded config for '{x_user_id}'."
+                ": ".join([f"Failed to persist uploaded config for '{x_user_id}'", *reasons])
             )
     except Exception as exc:
         err_detail = f"{exc}\n{traceback.format_exc()}"
@@ -964,27 +966,42 @@ def _build_reload_response(
     x_user_id: str | None,
     persist_errors: list[str],
 ) -> dict[str, Any]:
-    """Build the reload endpoint response from the reload outcome."""
+    """Build the reload endpoint response from the reload outcome. A user gets
+    their own buckets and errors; those of others do not fail their reload."""
+    reloaded = "error" not in outcome or "modality_errors" in outcome
+    if reloaded and x_user_id and _reload_buckets_cfg is not None:
+        outcome = _own_outcome(x_user_id)
+    summary = outcome.get("summary", "Reload complete")
+    errors = [*persist_errors, *filter(None, [outcome.get("error")])]
     if persist_errors or "error" in outcome:
-        summary = outcome.get("summary", "")
-        error_text = "\n".join(persist_errors + [outcome.get("error", "")]).strip()
         return {
             "status": "error",
             "summary": summary,
-            "error": error_text or "Reload failed",
+            "error": "\n".join(errors) or "Reload failed",
         }
-
-    summary = outcome.get("summary", "Reload complete")
-    if x_user_id and _reload_buckets_cfg is not None:
-        from umrs.shared.pretty_print import pretty_print_cfg_for_user
-
-        summary = pretty_print_cfg_for_user(
-            _reload_buckets_cfg,
-            x_user_id,
-            print_output=False,
-        )
-
     return {"status": "ok", "summary": summary}
+
+
+def _record_reload(outcome: dict[str, Any]) -> None:
+    """A solved problem of a config file leaves the status, a new one gets in."""
+    from umrs.api import buckets
+    from umrs.core.TaskCmdStatus import TaskCmd
+    from umrs.server.maintenance import filter_outcome
+
+    live = buckets._pipeline_ctx
+    if live is not None:
+        threads = live.task_manager.active_threads
+        filter_outcome(threads, outcome, _reload_buckets_cfg, TaskCmd.RELOAD)
+
+
+def _own_outcome(username: str) -> dict[str, Any]:
+    from umrs.server.maintenance import configuration_outcome
+    from umrs.shared.pretty_print import pretty_print_cfg_for_user
+
+    summary = pretty_print_cfg_for_user(
+        _reload_buckets_cfg, username, print_output=False
+    )
+    return configuration_outcome(summary, _reload_buckets_cfg.errors_of(username))
 
 
 @router.post(
@@ -1030,6 +1047,7 @@ def ops_reload(
             log_output=True,
         )
 
+        _record_reload(outcome)
         return _build_reload_response(outcome, x_user_id, persist_errors)
     except Exception as exc:
         import traceback

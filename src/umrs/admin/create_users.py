@@ -5,7 +5,9 @@ import json
 import os
 import sys
 
+from umrs.server.config import database_service_roles
 from umrs.server.sql import create_db
+from umrs.shared.config_identity import config_problems
 from umrs.shared.storage.s3 import (
     connect_to_s3,
     make_path_to_bucket_string,
@@ -53,6 +55,9 @@ def create_sql_users(user_cfg, sql_admin):
         f"######################\nCreating {fullname} ({username})\n######################"
     )
 
+    problems = config_problems(user_cfg, database_service_roles())
+    if problems:
+        sys.exit(f"Configuration of '{username}' refused: {'; '.join(problems)}")
     for xp in user_cfg["experiences"]:
         xp_name = xp["xp_name"]
         print(f"\t==> Experience: {xp_name}")
