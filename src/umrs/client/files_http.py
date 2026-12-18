@@ -26,6 +26,15 @@ _UPLOAD_TIMEOUT = 7200.0
 _DOWNLOAD_TIMEOUT = 600.0
 
 
+def transfer_policy(transport: GatewayTransport) -> dict[str, Any]:
+    """Return the file-transfer modes allowed by the site."""
+    result = send(
+        lambda: transport.request("GET", "/umrs/files/transfer-policy"),
+        passing=PASSING_FAILURES,
+    )
+    return checked(result, "modes_allowed", "Could not read the file transfer policy")
+
+
 def create_bucket(
     transport: GatewayTransport, project: str, alias: str
 ) -> dict[str, Any]:

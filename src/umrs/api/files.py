@@ -56,6 +56,7 @@ from umrs.data_catalog.provenance import (
     release_create_only,
     reserve_create_only,
 )
+from umrs.orchestrator.site_config import get_site_config
 from umrs.shared.storage.s3_config import S3Config, get_s3_config
 from umrs.shared.storage.s3_presign import (
     generate_presigned_get,
@@ -429,6 +430,18 @@ def _charge_upload_quota(
         raise
     finally:
         pool.putconn(conn)
+
+
+@router.get("/transfer-policy", summary="Read the site's file transfer policy")
+async def get_transfer_policy(
+    project_id: str = Depends(get_project_id),
+) -> dict[str, Any]:
+    """Return the transfer modes this site allows and its default mode."""
+    transfer = get_site_config().data_transfer
+    return {
+        "modes_allowed": transfer.modes_allowed,
+        "default_mode": transfer.default_mode,
+    }
 
 
 @router.post(
