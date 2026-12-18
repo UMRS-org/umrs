@@ -696,7 +696,7 @@ class ModelStore:
         """Delete a model catalog entry and return the deleted entry."""
         model = self.get_model(model_id)
         if ctx:
-            self.acl.enforce_write(model, ctx)
+            self.acl.enforce_delete(model, ctx)
 
         with self.conn.cursor() as cur:
             cur.execute(

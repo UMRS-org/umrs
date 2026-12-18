@@ -32,6 +32,14 @@ def _decoded(column: str, value: Any) -> Any:
     return value
 
 
+#: The columns that make a name unique, by scope (``schema.py``).
+_UNIQUE = {
+    "system": ("scope", "name"),
+    "project": ("scope", "project_id", "name"),
+    "user": ("scope", "owner_id", "name"),
+}
+
+
 class _Cursor:
     def __init__(self, rows: dict[str, dict[str, Any]]) -> None:
         self._rows = rows
@@ -61,7 +69,7 @@ class _Cursor:
         names = re.search(r"\(([^)]*)\) VALUES", text).group(1)
         columns = [name.strip() for name in names.split(",")]
         row = {c: _decoded(c, v) for c, v in zip(columns, params, strict=True)}
-        place = ("scope", "owner_id", "project_id", "name")
+        place = _UNIQUE[row["scope"]]
         if any(all(old[c] == row[c] for c in place) for old in self._rows.values()):
             raise psycopg2.errors.UniqueViolation
         row |= {"created_at": _NOW, "updated_at": _NOW}

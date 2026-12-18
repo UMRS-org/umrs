@@ -261,6 +261,30 @@ def test_another_member_cannot_change_the_script_of_my_model(client, catalog):
     assert "Only the owner can change" in response.json()["detail"]
 
 
+def test_a_member_cannot_delete_a_model_with_a_script_and_take_its_name(client, catalog):
+    """Deleting and registering again would change what the name runs."""
+    bob = {"user_id": "bob", "project_memberships": "p1"}
+    published = _published(client)
+    mine = _created(client, name="mine", scope="project", project_id="p1")["model_id"]
+    for model_id, who in ((published, "an administrator"), (mine, "the owner")):
+        response = client.delete(f"/umrs/models/{model_id}", params=bob)
+        assert response.status_code == 403, response.text
+        assert f"Only {who} can delete a model with a script" in response.json()["detail"]
+    assert {published, mine} <= set(catalog.rows)
+    taken = _post(client, bob, scope="project", project_id="p1", model_ref=_in(FOREIGN))
+    assert taken.status_code == 409, taken.text
+    assert client.delete(f"/umrs/models/{mine}", params=ALICE).status_code == 204
+    assert client.delete(f"/umrs/models/{published}", params=ADMIN).status_code == 204
+    assert not {published, mine} & set(catalog.rows)
+
+
+def test_a_member_still_deletes_a_project_model_without_a_script(client, catalog):
+    served = {"model_type": "llm", "script": None, "model_ref": None, "storage_ref": "/models/m"}
+    model_id = _created(client, scope="project", project_id="p1", **served)["model_id"]
+    bob = {"user_id": "bob", "project_memberships": "p1"}
+    assert client.delete(f"/umrs/models/{model_id}", params=bob).status_code == 204
+
+
 def test_patch_moves_the_entry_to_a_new_folder(client, catalog):
     model_id = _created(client)["model_id"]
     assert _place(_patch(client, model_id, description="new").json()["model_ref"]) == FOLDER
