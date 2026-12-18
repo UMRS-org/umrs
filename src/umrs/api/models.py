@@ -212,7 +212,8 @@ LOCAL_SHA256_HELP = (
     "Only with model_ref: the SHA-256 the client computed for each file of the "
     "local folder it sent there, by name in the folder. A recorded SHA-256 of "
     "a file that another person uploaded is then taken when it is the same; "
-    "otherwise registration reads the file"
+    "otherwise registration reads the file. The folder must then hold exactly "
+    "these files with these SHA-256, or registration is refused"
 )
 
 

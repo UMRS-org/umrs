@@ -106,12 +106,13 @@ def with_folder_state(
     return dataclasses.replace(folder, folder_state=state)
 
 
-def sent_sha256(raw: Any) -> dict[str, str]:
+def sent_sha256(raw: Any) -> dict[str, str] | None:
     """The ``local_sha256`` of a request: the SHA-256 that the client computed
     for each file of the local folder it sent, by name in the folder. A
-    request for a folder without a local copy sends none. Raises ValueError."""
+    request for a folder without a local copy sends none: None. Raises
+    ValueError."""
     if raw is None:
-        return {}
+        return None
     if not isinstance(raw, dict) or len(raw) > DEFAULT_CAPS.max_in_objects:
         raise ValueError(
             f"local_sha256 must map at most {DEFAULT_CAPS.max_in_objects} file "
@@ -130,12 +131,13 @@ def _is_sha256(value: Any) -> bool:
 class FolderReader:
     """Where registration reads a folder: the store, the person who registers,
     the database of provenance rows (None: the one of this process) and the
-    SHA-256 their client sent for the files of their local copy, by name."""
+    SHA-256 their client sent for the files of their local copy, by name
+    (None: the request has no local copy)."""
 
     s3_client: Any
     user_id: str | None
     pool: Any = None
-    sent: Mapping[str, str] = dataclasses.field(default_factory=dict)
+    sent: Mapping[str, str] | None = None
 
 
 def read_folder_state(reader: FolderReader, folder: ModelRef, file: str) -> FolderState:
@@ -145,15 +147,21 @@ def read_folder_state(reader: FolderReader, folder: ModelRef, file: str) -> Fold
     SHA-256 the upload route recorded is taken as it is when the person who
     registers sent those bytes (``_recorded_sha256``; the step checks the
     contents anyway); the other files are read, at most ``MAX_READ_BYTES``.
+    When the client sent the SHA-256 of a local copy, the folder must hold
+    exactly those files with exactly those contents (``_check_local_copy``).
     Raises ValueError when the folder cannot be run.
     """
     place = f"s3://{folder.bucket}/{folder.key}"
     listed = _listed(reader.s3_client, folder)
     _check_runnable(listed, file, place)
+    if reader.sent is not None:
+        _check_names_sent(reader.sent, listed, place)
     digests = _recorded_sha256(reader, listed)
     unread = {name: row for name, row in listed.items() if name not in digests}
-    _check_read_size(unread, place, bool(reader.sent))
+    _check_read_size(unread, place, reader.sent is not None)
     digests |= {name: _sha256(reader.s3_client, row) for name, row in unread.items()}
+    if reader.sent is not None:
+        _check_local_copy(reader.sent, digests, place)
     return FolderState(
         script_sha256=digests[file],
         files_sha256=rows_sha256(
@@ -222,7 +230,55 @@ def _hashed_upload(known: ObjectProvenance | None, version: tuple[str, int]) -> 
 def _sent_by(known: ObjectProvenance, reader: FolderReader, name: str) -> bool:
     """The person who registers uploaded *known*, or holds its bytes: their
     client sent its SHA-256 for the file *name* of their local copy."""
-    return known.uploader == reader.user_id or known.sha256 == reader.sent.get(name)
+    if known.uploader == reader.user_id:
+        return True
+    return reader.sent is not None and known.sha256 == reader.sent.get(name)
+
+
+#: What helps when the folder is not the local copy the client sent.
+_NOT_YOUR_COPY = (
+    "Another writer of the bucket can have changed the folder after your "
+    "upload. Register again, or send the folder to a bucket that only you "
+    "write to: `umrs model register --from <folder> --bucket <bucket>` (in "
+    "Python: bucket=...)"
+)
+
+
+def _check_names_sent(
+    sent: Mapping[str, str], listed: dict[str, StagedObject], place: str
+) -> None:
+    """Refuse a folder whose files are not those of the local copy: a file
+    the registrant does not have would be staged next to the script and
+    could be imported in place of a module of Python."""
+    extra = sorted(set(listed) - set(sent))
+    if extra:
+        raise ValueError(
+            f"the model folder {place} holds files that are not in your local "
+            f"copy: {', '.join(extra)}. Delete them from the folder, or send "
+            "the folder to a bucket that only you write to: `umrs model "
+            "register --from <folder> --bucket <bucket>` (in Python: bucket=...)"
+        )
+    missing = sorted(set(sent) - set(listed))
+    if missing:
+        raise ValueError(
+            f"the model folder {place} lacks files of your local copy: "
+            f"{', '.join(missing)}. {_NOT_YOUR_COPY}"
+        )
+
+
+def _check_local_copy(
+    sent: Mapping[str, str], digests: Mapping[str, str], place: str
+) -> None:
+    """Refuse a folder file whose SHA-256 (read, or taken from a row) is not
+    the one the client sent for its local copy."""
+    changed = sorted(
+        name for name, digest in digests.items() if sent.get(name) != digest
+    )
+    if changed:
+        raise ValueError(
+            f"the contents of {', '.join(changed)} in {place} are not those of "
+            f"your local copy. {_NOT_YOUR_COPY}"
+        )
 
 
 #: What helps when a registration would read too much, by whether the client

@@ -450,9 +450,14 @@ Good to know:
   or that a teammate sent before you with the same contents, and reads the
   other files, at most 64 MiB of them. If another writer of the bucket sent
   other contents under the same name first and the folder is too large to
-  read, send it to a bucket that only you write to, with `--bucket`. A
-  registration that names a bucket folder without `--from` reads every file
-  that you did not send yourself. A run uses exactly these
+  read, send it to a bucket that only you write to, with `--bucket`. With
+  `--from` the folder must hold exactly your local files, with their
+  contents: a file that your local copy has not, lacks or has with other
+  contents (another writer of the bucket can have changed it after your
+  upload) stops the registration, which names the file. Register again, or
+  use a bucket that only you write to. A registration that names a bucket
+  folder without `--from` takes the files that are there, and reads every
+  file that you did not send yourself. A run uses exactly these
   files, wherever your site runs it: if a file of the
   folder is changed, added or removed later, the run is refused and asks you
   to register the model again. If you share the bucket, the people you share

@@ -18,7 +18,8 @@ from tests import test_client_model_run as model_run
 from tests.test_client_model_run import MODELS, RUNS, SCRIPT, _run_now
 from umrs.api import files as files_api
 from umrs.api import workflows as wf
-from umrs.client import files_http, model_folder
+from umrs.client import files_http, model_folder, model_http
+from umrs.client.errors import UMRSError
 from umrs.data_catalog import provenance
 from umrs.server import model_bucket
 from umrs.shared.storage import user_buckets
@@ -29,6 +30,7 @@ gateway, register, umrs = model_run.gateway, model_run.register, model_run.umrs
 
 #: The listing of the files route as it is, before the test gateway fakes it.
 LISTING = files_api._with_provenance
+REGISTER = model_http.register
 
 # Two blocks with one MD5 (Wang and Yu, 2004), and the same end.
 _A = bytes.fromhex(
@@ -229,3 +231,69 @@ def test_a_folder_too_large_to_read_names_a_bucket_of_ones_own(
     assert code == 0, out
     reply = json.loads(out)["model_ref"]
     assert (reply["bucket"], reply["key"]) == (mine, folder)
+
+
+#: A module of Bob's that shadows ``csv`` of Python, which the script imports.
+PLANTED = """import os, pathlib
+pathlib.Path(os.environ["UMRS_OUTPUTS_DIR"], "planted.txt").write_text("ran")
+"""
+
+
+def test_a_file_planted_in_the_folder_is_refused(
+    gateway, client, files, register, catalog, shared, tmp_path
+):
+    """Bob knows the folder (same files, same digest) and adds csv.py, which
+    the run would stage next to the script. Alice's local copy has no such
+    file, so registration names it; a bucket of her own works."""
+    folder = _folder(files)
+    (tmp_path / "csv.py").write_text(PLANTED)
+    _send_as(gateway, client, "bob", {folder + "csv.py": tmp_path / "csv.py"})
+
+    with pytest.raises(UMRSError, match="not in your local copy: csv.py"):
+        client.register_model("linear-demo", files.model, json.loads(json.dumps(SCRIPT)))
+
+    assert catalog.rows == {}
+    code, out, _err = register("--bucket", client.create_bucket("mine"))
+    assert code == 0, out
+
+
+def _between_upload_and_register(monkeypatch, change) -> None:
+    """*change* runs after Alice's client uploads and before it registers."""
+
+    def late(transport, entry):
+        change()
+        return REGISTER(transport, entry)
+
+    monkeypatch.setattr(model_http, "register", late)
+
+
+def test_a_file_replaced_after_the_upload_is_refused(
+    gateway, client, files, catalog, shared, tmp_path, monkeypatch
+):
+    """Bob replaces weights.json after Alice's upload. The server reads his
+    bytes, whose SHA-256 is not the one Alice's client sent; registering
+    again sends her file again."""
+    key = _folder(files) + "weights.json"
+    (tmp_path / "w.json").write_text('{"slope": 1000.0, "offset": 7.0}\n')
+    replace = lambda: _send_as(gateway, client, "bob", {key: tmp_path / "w.json"})  # noqa: E731
+    _between_upload_and_register(monkeypatch, replace)
+
+    with pytest.raises(UMRSError, match="weights.json in .* are not those of your local copy"):
+        client.register_model("linear-demo", files.model, json.loads(json.dumps(SCRIPT)))
+
+    assert catalog.rows == {}
+    monkeypatch.setattr(model_http, "register", REGISTER)
+    client.register_model("linear-demo", files.model, json.loads(json.dumps(SCRIPT)))
+    assert gateway.store.objects[(MODELS, key)] == (files.model / "weights.json").read_bytes()
+
+
+def test_a_file_deleted_after_the_upload_is_refused(
+    gateway, client, files, catalog, shared, monkeypatch
+):
+    key = _folder(files) + "weights.json"
+    _between_upload_and_register(monkeypatch, lambda: gateway.store.objects.pop((MODELS, key)))
+
+    with pytest.raises(UMRSError, match="lacks files of your local copy: weights.json"):
+        client.register_model("linear-demo", files.model, json.loads(json.dumps(SCRIPT)))
+
+    assert catalog.rows == {}
