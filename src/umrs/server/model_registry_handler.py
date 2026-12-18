@@ -356,7 +356,7 @@ def _validate_register_request(
     model_ref = _recorded_folder(
         bucket_folder_or_none(payload.get("model_ref"), access_ctx.user_id),
         payload,
-        project_id,
+        (access_ctx.user_id, project_id),
     )
     return {
         "access_ctx": access_ctx,
@@ -372,17 +372,24 @@ def _validate_register_request(
 
 
 def _recorded_folder(
-    folder: ModelRef | None, payload: dict[str, Any], project_id: str | None
+    folder: ModelRef | None,
+    payload: dict[str, Any],
+    caller: tuple[str, str | None],
 ) -> ModelRef | None:
-    """*folder* with the state of its files, as an HTTPS registration records it."""
+    """*folder* with the state of its files, as an HTTPS registration records
+    it; *caller* is the user id and the project id."""
     from botocore.exceptions import BotoCoreError, ClientError
 
     from umrs.shared.storage.project_storage import ProjectStorageUnavailable
 
     script = model_script_or_none(payload.get("script"))
     try:
+        user_id, project_id = caller
         return with_folder_state(
-            folder, script, lambda place: _folder_client(place, project_id)
+            folder,
+            script,
+            lambda place: _folder_client(place, project_id),
+            user_id=user_id,
         )
     except (BotoCoreError, ClientError, ProjectStorageUnavailable) as exc:
         raise ValueError("The model folder cannot be read now") from exc

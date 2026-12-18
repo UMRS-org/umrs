@@ -1037,7 +1037,7 @@ async def create_model(
         _check_model_creation_quota(request.project_id)
         folder = _requested_folder(request.model_ref, owner_id, ctx, request.name)
         folder = await run_in_threadpool(
-            recorded_folder, folder, script, claims.project_id, pool
+            recorded_folder, folder, script, (ctx.user_id, claims.project_id), pool
         )
 
         model = store.create_model(
@@ -1288,7 +1288,7 @@ async def update_model(
             request, model_id, ctx, store, script
         )
         model_ref = await run_in_threadpool(
-            recorded_folder, folder, runs, claims.project_id, pool
+            recorded_folder, folder, runs, (ctx.user_id, claims.project_id), pool
         )
 
         model = store.update_model(

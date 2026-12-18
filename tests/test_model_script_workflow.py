@@ -487,8 +487,9 @@ def _uploaded(name: str, body: bytes) -> provenance.ObjectProvenance:
     md5 = step_tests.etag(body).strip('"')
     sha = step_tests.sha256(body)
     return provenance.ObjectProvenance(
-        BUCKET, FOLDER + name, md5, len(body), sha, "verified", None, "local_upload"
-    )
+        BUCKET, FOLDER + name, md5, len(body), sha, "verified", None, "local_upload",
+        uploader="alice",
+    )  # fmt: skip
 
 
 @pytest.fixture
@@ -518,27 +519,45 @@ def test_registration_takes_the_sha256_recorded_at_upload(client, catalog, reads
 
 @pytest.mark.parametrize(
     "change",
-    [{"etag": "0" * 32}, {"size": 12345}, {"sha256_state": "mismatch"}, {"sha256": None}],
+    [
+        {"etag": "0" * 32},
+        {"size": 12345},
+        {"sha256_state": "mismatch"},
+        {"sha256": None},
+        {"uploader": "mallory"},
+        {"uploader": None},
+    ],
 )
-def test_a_file_without_a_recorded_sha256_is_read_within_a_bound(
-    client, catalog, reads, change
-):
-    """Another version, or a hash that failed a check, does not count."""
+def test_a_file_without_a_recorded_sha256_is_read_within_a_bound(client, catalog, reads, change):
+    """Another version, a hash that failed a check, or the upload of another
+    person does not count."""
     client.app.state.umrs_db_pool = Recorded(**{"weights/w.txt": change})
     response = client.post("/umrs/models", params=ALICE, json=BODY)
     assert response.status_code == 400, response.text
     detail = response.json()["detail"]
-    assert "no SHA-256 for 1 files" in detail
+    assert "no SHA-256 of your upload for 1 files" in detail
     assert "largest weights/w.txt" in detail
     assert "reads at most 0 bytes during a registration" in detail
     assert (reads, catalog.rows) == ([], {})
+
+
+def test_another_writer_cannot_pin_the_sha256_of_other_bytes(client, catalog, reads, monkeypatch):
+    """A writer of the bucket uploads other bytes with the same ETag (the MD5)
+    and size first; the row of that upload stays, and its SHA-256 must not
+    become the one of the model. The file is read instead."""
+    monkeypatch.setattr(model_bucket, "MAX_READ_BYTES", 1024)
+    other = {"uploader": "mallory", "sha256": "e" * 64}
+    client.app.state.umrs_db_pool = Recorded(**{"weights/w.txt": other})
+    model_id = _register(client)
+    assert reads == [FOLDER + "weights/w.txt"]
+    assert catalog.rows[model_id]["model_ref_json"]["folder_state"] == STATE.to_dict()
 
 
 def test_zeromq_registration_takes_the_recorded_sha256_too(bucket, reads, monkeypatch):
     monkeypatch.setattr(model_bucket, "provenance_pool", Recorded, raising=False)
     folder = ModelRef.s3(BUCKET, FOLDER)
     script = ModelScript.from_dict(SCRIPT)
-    recorded = model_bucket.with_folder_state(folder, script, lambda _f: bucket)
+    recorded = model_bucket.with_folder_state(folder, script, lambda _f: bucket, user_id="alice")
     assert (recorded.folder_state, reads) == (STATE, [])
 
 

@@ -18,7 +18,11 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
-from umrs.data_catalog.provenance import lookup_many_best_effort, provenance_pool
+from umrs.data_catalog.provenance import (
+    ObjectProvenance,
+    lookup_many_best_effort,
+    provenance_pool,
+)
 from umrs.model_registry.models import FolderState, ModelRef, ModelRefType
 from umrs.model_registry.script_contract import ModelScript, folder_prefix
 from umrs.model_registry.store import BucketNotReadableError
@@ -79,38 +83,50 @@ def with_folder_state(
     folder: ModelRef | None,
     script: ModelScript | None,
     client_of: Callable[[ModelRef], Any],
+    *,
+    user_id: str | None,
     pool: Any = None,
 ) -> ModelRef | None:
     """*folder* with the state of its files now, when *script* runs from it.
 
     Every registration of a script model calls this (HTTPS and ZeroMQ), so a
     run uses exactly the files that were there. *client_of* gives the client
-    of the store that holds the folder; *pool* the database of provenance
-    rows (default: the one of this process).
+    of the store that holds the folder; *user_id* is the person who registers;
+    *pool* the database of provenance rows (default: the one of this process).
     """
     if folder is None or script is None or folder.ref_type is not ModelRefType.S3_REF:
         return folder
-    state = read_folder_state(client_of(folder), folder, script.file, pool)
+    reader = FolderReader(client_of(folder), user_id, pool)
+    state = read_folder_state(reader, folder, script.file)
     return dataclasses.replace(folder, folder_state=state)
 
 
-def read_folder_state(
-    s3_client: Any, folder: ModelRef, file: str, pool: Any = None
-) -> FolderState:
+@dataclasses.dataclass(frozen=True)
+class FolderReader:
+    """Where registration reads a folder: the store, the person who registers
+    and the database of provenance rows (None: the one of this process)."""
+
+    s3_client: Any
+    user_id: str | None
+    pool: Any = None
+
+
+def read_folder_state(reader: FolderReader, folder: ModelRef, file: str) -> FolderState:
     """The SHA-256 of every file of the model *folder*; *file* is its script.
 
     Registration records the result, so a run uses exactly these files. The
-    SHA-256 the upload route recorded for a file is taken as it is (the step
-    checks the contents anyway); the other files are read, at most
-    ``MAX_READ_BYTES``. Raises ValueError when the folder cannot be run.
+    SHA-256 the upload route recorded when the person who registers sent the
+    file is taken as it is (the step checks the contents anyway); the other
+    files are read, at most ``MAX_READ_BYTES``. Raises ValueError when the
+    folder cannot be run.
     """
     place = f"s3://{folder.bucket}/{folder.key}"
-    listed = _listed(s3_client, folder)
+    listed = _listed(reader.s3_client, folder)
     _check_runnable(listed, file, place)
-    digests = _recorded_sha256(pool or provenance_pool(), listed)
+    digests = _recorded_sha256(reader, listed)
     unread = {name: row for name, row in listed.items() if name not in digests}
     _check_read_size(unread, place)
-    digests |= {name: _sha256(s3_client, row) for name, row in unread.items()}
+    digests |= {name: _sha256(reader.s3_client, row) for name, row in unread.items()}
     return FolderState(
         script_sha256=digests[file],
         files_sha256=rows_sha256(
@@ -137,23 +153,43 @@ def _check_runnable(listed: dict[str, StagedObject], file: str, place: str) -> N
         raise ValueError(exc.message) from exc
 
 
-def _recorded_sha256(pool: Any, listed: dict[str, StagedObject]) -> dict[str, str]:
-    """The SHA-256 the server recorded for the listed version of each file,
-    by name: one query. A file without one is missing from the answer."""
+def _recorded_sha256(
+    reader: FolderReader, listed: dict[str, StagedObject]
+) -> dict[str, str]:
+    """The SHA-256 the server recorded for the listed version of each file
+    when the person who registers uploaded it, by name: one query. A file
+    without one is missing from the answer.
+
+    A row names a version by its ETag, the MD5 of the bytes, and the first
+    row of a version stays. Another writer of the bucket could upload other
+    bytes with the same MD5 and size first; the row of that upload must not
+    name what the model runs, so the file is read instead.
+    """
+    if not reader.user_id:
+        return {}
     versions = {name: row.etag.strip('"') for name, row in listed.items()}
     refs = [
         (row.bucket, row.key, versions[name])
         for name, row in listed.items()
         if versions[name]
     ]
-    found = lookup_many_best_effort(pool, refs)
+    found = lookup_many_best_effort(reader.pool or provenance_pool(), refs)
     recorded = {}
     for name, row in listed.items():
         known = found.get((row.bucket, row.key))
-        if known and known.sha256_state in _HASHED_STATES and known.sha256:
-            if (known.etag, known.size) == (versions[name], row.size):
-                recorded[name] = known.sha256
+        if _hashed_upload(known, reader.user_id, (versions[name], row.size)):
+            recorded[name] = known.sha256
     return recorded
+
+
+def _hashed_upload(
+    known: ObjectProvenance | None, user_id: str, version: tuple[str, int]
+) -> bool:
+    """*known* is a SHA-256 the server computed for *version* (ETag, size)
+    of a file that *user_id* uploaded."""
+    if known is None or known.uploader != user_id or not known.sha256:
+        return False
+    return known.sha256_state in _HASHED_STATES and (known.etag, known.size) == version
 
 
 def _check_read_size(unread: dict[str, StagedObject], place: str) -> None:
@@ -162,7 +198,7 @@ def _check_read_size(unread: dict[str, StagedObject], place: str) -> None:
         return
     largest = max(unread, key=lambda name: unread[name].size)
     raise ValueError(
-        f"the server has no SHA-256 for {len(unread)} files of {place} "
+        f"the server has no SHA-256 of your upload for {len(unread)} files of {place} "
         f"({size} bytes, largest {largest}), and reads at most "
         f"{MAX_READ_BYTES} bytes during a registration. Upload the files "
         "through UMRS, for example with `umrs model register --from <folder>`: "

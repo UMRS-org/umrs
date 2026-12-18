@@ -110,12 +110,20 @@ def folder_pool(request: Request) -> Any:
 
 
 def recorded_folder(
-    folder: ModelRef | None, script: ModelScript | None, project_id: str, pool: Any
+    folder: ModelRef | None,
+    script: ModelScript | None,
+    caller: tuple[str, str],
+    pool: Any,
 ) -> ModelRef | None:
-    """``with_folder_state`` for a request of *project_id*."""
+    """``with_folder_state`` for a request of *caller* (user id, project id)."""
+    user_id, project_id = caller
     try:
         return with_folder_state(
-            folder, script, lambda place: folder_client(place, project_id), pool
+            folder,
+            script,
+            lambda place: folder_client(place, project_id),
+            user_id=user_id,
+            pool=pool,
         )
     except (BotoCoreError, ClientError) as exc:
         _store_unavailable(exc)

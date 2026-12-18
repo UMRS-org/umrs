@@ -445,8 +445,8 @@ Good to know:
 
 - Register sends the folder to your bucket `models`; `--bucket` names another
   one of yours. The server records the SHA-256 of each file as it receives
-  it. Register then records the folder; it reads only files that reached the
-  bucket another way, and at most 64 MiB of them. A run uses exactly these
+  it. Register then records the folder; it reads only files that you did not
+  send this way yourself, and at most 64 MiB of them. A run uses exactly these
   files, wherever your site runs it: if a file of the
   folder is changed, added or removed later, the run is refused and asks you
   to register the model again. If you share the bucket, the people you share
