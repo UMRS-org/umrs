@@ -1,0 +1,286 @@
+"""Job cancellation and endpoint reads over HTTPS, without any services."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import client_umrs
+import pytest
+from umrs.client import transport as transport_module
+from umrs.client.transport import HTTPResult, TransportConfig
+from umrs.jobs.models import Job, JobStatus, JobType, RestartPolicy
+from umrs.jobs.store import InvalidTransitionError
+from umrs.server.job_tracking_handler import DurableJobCommandBackend
+
+_GATEWAY = "https://gateway.example/site"
+
+
+class _Gateway:
+    def __init__(self):
+        self.sent = []
+        self.answer = HTTPResult(200, {})
+
+    def open(self, _transport, request):
+        self.sent.append(request)
+        return self.answer
+
+
+@pytest.fixture
+def gateway(monkeypatch):
+    fake = _Gateway()
+    monkeypatch.setattr(
+        transport_module.GatewayTransport,
+        "_open",
+        lambda self, req: fake.open(self, req),
+    )
+    return fake
+
+
+@pytest.fixture
+def umrs(monkeypatch):
+    connection = SimpleNamespace(
+        gateway_url=_GATEWAY,
+        profile_name="test",
+        profile_path=None,
+        server_host=None,
+        control_port=None,
+    )
+    monkeypatch.setattr(
+        client_umrs,
+        "resolve_connection",
+        lambda **_kwargs: connection,
+    )
+    monkeypatch.setattr(client_umrs, "_try_read_r4_token", lambda _name: "token")
+    monkeypatch.setattr(
+        client_umrs,
+        "_https_transport",
+        lambda ctx: transport_module.GatewayTransport(
+            TransportConfig(ctx.connection.gateway_url, "token")
+        ),
+    )
+    for name in ("MessageQueue", "_bootstrap_curve_session_or_exit"):
+        monkeypatch.setattr(
+            client_umrs, name, lambda *_args, **_kwargs: pytest.fail("ZeroMQ was opened")
+        )
+
+    class Runner:
+        def command(self, *argv):
+            from io import StringIO
+            from unittest.mock import patch
+
+            stdout = StringIO()
+            with (
+                patch("sys.argv", ["umrs", *argv]),
+                patch("sys.stdout", stdout),
+                pytest.raises(SystemExit) as stopped,
+            ):
+                client_umrs.main()
+            return stopped.value.code, stdout.getvalue()
+
+    return Runner()
+
+
+def test_job_cancel_uses_the_job_route_and_zeromq_message(umrs, gateway):
+    gateway.answer = HTTPResult(
+        200,
+        {
+            "job_id": "job/1",
+            "action": "cancel",
+            "success": True,
+            "message": "Cancellation requested for job job/1",
+        },
+    )
+
+    code, out = umrs.command("job", "cancel", "job/1")
+
+    assert code == 0
+    assert "Cancellation requested for job job/1" in out
+    assert len(gateway.sent) == 1
+    request = gateway.sent[0]
+    assert request.method == "POST"
+    assert request.full_url == f"{_GATEWAY}/gw/jobs/job%2F1/cancel"
+    assert request.data is None
+
+
+def test_endpoint_status_has_the_zeromq_job_shape(umrs, gateway):
+    job = {
+        "job_id": "endpoint-1",
+        "job_type": "endpoint_provision",
+        "status": "running",
+        "project_id": "project-1",
+        "attempts": [],
+    }
+    gateway.answer = HTTPResult(200, job)
+
+    code, out = umrs.command("--output", "json", "endpoint", "status", "endpoint-1")
+
+    reply = json.loads(out)
+    assert code == 0
+    assert reply["status"] == "ok"
+    assert reply["job"] == job
+    assert reply["endpoint"] == job
+    assert len(gateway.sent) == 1
+    request = gateway.sent[0]
+    assert request.method == "GET"
+    assert request.full_url == f"{_GATEWAY}/gw/jobs/endpoint-1"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["job", "cancel", "job-1"],
+        ["endpoint", "status", "endpoint-1"],
+    ],
+)
+def test_a_network_error_does_not_retry_or_fall_back(
+    umrs, gateway, monkeypatch, argv
+):
+    gateway.answer = HTTPResult(0, {"message": "connection timed out"})
+    handler = "_action_job" if argv[0] == "job" else "_action_endpoint"
+    monkeypatch.setattr(
+        client_umrs,
+        handler,
+        lambda _ctx: pytest.fail("an HTTPS failure must not fall back to ZeroMQ"),
+    )
+
+    code, out = umrs.command(*argv)
+
+    assert code == 1
+    assert len(gateway.sent) == 1
+    assert "Could not reach the gateway: connection timed out" in out
+    if argv[0] == "job":
+        assert "cancellation request may have been carried out" in out
+        assert "umrs job status job-1" in out
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["job", "cancel", "job-1"],
+        ["endpoint", "status", "endpoint-1"],
+    ],
+)
+def test_a_refusal_does_not_retry_or_fall_back(umrs, gateway, monkeypatch, argv):
+    gateway.answer = HTTPResult(
+        403,
+        {"message": "Not allowed."},
+        "jobs.not_found",
+        "request-1",
+    )
+    handler = "_action_job" if argv[0] == "job" else "_action_endpoint"
+    monkeypatch.setattr(
+        client_umrs,
+        handler,
+        lambda _ctx: pytest.fail("an HTTPS refusal must not fall back to ZeroMQ"),
+    )
+
+    code, out = umrs.command(*argv)
+
+    assert code == 1
+    assert len(gateway.sent) == 1
+    for text in ("Not allowed.", "jobs.not_found", "403", "request-1"):
+        assert text in out
+
+
+def _action_args(action: str, subcommand: str, **changes):
+    values = {
+        "action": action,
+        "job_action": subcommand if action == "job" else None,
+        "endpoint_action": subcommand if action == "endpoint" else None,
+        "server_ip": None,
+        "control_port": None,
+    }
+    values.update(changes)
+    return SimpleNamespace(**values)
+
+
+@pytest.mark.parametrize(
+    ("action", "subcommand", "has_https_route"),
+    [
+        ("job", "cancel", True),
+        ("endpoint", "status", True),
+        ("endpoint", "stop", False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("gateway_url", "accepted"),
+    [
+        (_GATEWAY, True),
+        ("http://127.0.0.1:8080", True),
+        ("http://gateway.example", False),
+        (None, False),
+    ],
+)
+def test_only_equivalent_actions_use_an_accepted_gateway(
+    action, subcommand, has_https_route, gateway_url, accepted
+):
+    args = _action_args(action, subcommand)
+
+    assert client_umrs._action_can_skip_zmq(args, gateway_url) is (
+        has_https_route and accepted
+    )
+
+
+@pytest.mark.parametrize(
+    ("action", "subcommand"),
+    [("job", "cancel"), ("endpoint", "status"), ("endpoint", "stop")],
+)
+def test_a_named_server_keeps_zeromq(action, subcommand):
+    args = _action_args(action, subcommand, server_ip="127.0.0.2")
+
+    assert client_umrs._is_https_action(args, _GATEWAY) is False
+    assert client_umrs._action_can_skip_zmq(args, _GATEWAY) is False
+
+
+def test_completed_endpoint_stop_needs_the_zeromq_cleanup_job():
+    """The generic HTTPS cancel route cannot reproduce this state transition."""
+    store = MagicMock()
+    provision = Job(
+        job_id="provision-1",
+        project_id="project-1",
+        user_id="owner",
+        job_type=JobType.ENDPOINT_PROVISION,
+        spec={},
+        idempotency_key="provision-key",
+        status=JobStatus.COMPLETED,
+    )
+    cleanup = Job(
+        job_id="cleanup-1",
+        project_id=provision.project_id,
+        user_id=provision.user_id,
+        job_type=JobType.CLEANUP,
+        spec={"target": "endpoint", "job_id": provision.job_id},
+        idempotency_key="endpoint-cleanup:provision-1",
+    )
+    store.cancel_job.side_effect = InvalidTransitionError("already terminal")
+    store.create_job.return_value = cleanup.job_id
+    store.get_job.side_effect = lambda job_id: {
+        provision.job_id: provision,
+        cleanup.job_id: cleanup,
+    }[job_id]
+    store.get_attempts_for_job.return_value = []
+
+    reply = json.loads(
+        DurableJobCommandBackend(store).cancel(
+            "owner", json.dumps({"job_id": provision.job_id})
+        )
+    )
+
+    assert reply["status"] == "ok"
+    assert reply["target_job_id"] == provision.job_id
+    assert reply["job"]["job_id"] == cleanup.job_id
+    assert reply["job"]["job_type"] == "cleanup"
+    assert reply["job"]["spec"] == {"target": "endpoint", "job_id": provision.job_id}
+    store.create_job.assert_called_once_with(
+        project_id=provision.project_id,
+        user_id=provision.user_id,
+        job_type=JobType.CLEANUP,
+        spec={"target": "endpoint", "job_id": provision.job_id},
+        max_attempts=1,
+        restart_policy=RestartPolicy.NEVER,
+    )
+    store.cancel_job.assert_called_once_with(
+        provision.job_id, reason="cancelled by owner"
+    )
