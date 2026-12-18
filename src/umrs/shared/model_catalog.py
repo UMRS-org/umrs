@@ -39,4 +39,13 @@ def save_catalog(catalog: dict[str, Any]) -> None:
         json.dump(catalog, fh, indent=2, ensure_ascii=False, default=str)
 
 
-__all__ = ["load_catalog", "save_catalog"]
+def entry_location(entry: dict[str, Any]) -> str:
+    """Where the files of a catalog entry are, as text: its path, or the
+    ``s3://`` form of its bucket folder."""
+    ref = entry.get("model_ref") or {}
+    if not entry.get("storage_ref") and ref.get("type") == "s3_ref":
+        return f"s3://{ref['bucket']}/{ref['key']}"
+    return str(entry.get("storage_ref") or "")
+
+
+__all__ = ["entry_location", "load_catalog", "save_catalog"]

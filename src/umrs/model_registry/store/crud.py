@@ -27,6 +27,7 @@ from ..models import (
     ModelStatus,
     ModelType,
     ServingProfile,
+    check_model_place,
     check_script_for_type,
     generate_model_id,
     generate_policy_id,
@@ -195,7 +196,8 @@ class ModelStore:
         Create a new model entry.
 
         Raises:
-            ValueError: If the script block and the model type do not match
+            ValueError: If the script block or the bucket folder and the model
+                type do not match
             PermissionDeniedError: If user cannot create in scope
             PathNotAllowedError: If storage path is not allowed
             DuplicateModelError: If model name already exists in scope
@@ -204,9 +206,10 @@ class ModelStore:
             self.acl.enforce_create(scope, ctx, project_id)
         check_script_for_type(model_type, script)
 
-        self.path_validator.validate_scope_path(
-            storage_ref, scope, owner_id, project_id
-        )
+        if not check_model_place(model_type, storage_ref, model_ref):
+            self.path_validator.validate_scope_path(
+                storage_ref, scope, owner_id, project_id
+            )
 
         model_id = generate_model_id()
         serving_profile = serving_profile or ServingProfile()
@@ -562,11 +565,13 @@ class ModelStore:
         status: ModelStatus | None = None,
         capabilities: ModelCapabilities | None = None,
         script: ModelScript | None = None,
+        model_ref: ModelRef | None = None,
     ) -> ModelEntry:
         """Update model metadata.
 
         A value that is None leaves the stored one alone; ``script`` replaces
-        the whole script block of a science model.
+        the whole script block of a science model, and ``model_ref`` (a bucket
+        folder) replaces the place of its files, be it a folder or a path.
         ``serving_profile_changes`` holds only the serving fields to change;
         the stored value of every other field is kept.
         """
@@ -599,6 +604,11 @@ class ModelStore:
             check_script_for_type(model.model_type, script)
             updates.append("script = %s")
             params.append(_script_json(script))
+
+        if model_ref is not None:
+            check_model_place(model.model_type, "", model_ref)
+            updates.extend(("storage_ref = %s", "model_ref_json = %s"))
+            params.extend(("", json.dumps(model_ref.to_dict())))
 
         if not updates:
             return model

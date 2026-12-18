@@ -27,7 +27,7 @@ from typing import Any
 
 import psycopg2
 from fastapi import APIRouter, Depends, Header, Query, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..jobs.models import JobType, RestartPolicy
 from ..jobs.store import DuplicateJobError, JobStore
@@ -37,6 +37,8 @@ from ..model_registry.models import (
     ModelCapabilities,
     ModelEntry,
     ModelPolicy,
+    ModelRef,
+    ModelRefType,
     ModelScope,
     ModelStatus,
     ModelType,
@@ -196,7 +198,12 @@ SCRIPT_HELP = (
     "Required for type science, refused for every other type. The model is one "
     "Python script that runs in a workflow step: {file, input: {prefix}, "
     "output: {globs}, image, resources: {gpu_count, timeout_seconds}, "
-    "parameters}. file is a path inside storage_ref"
+    "parameters}. file is a path inside the model folder"
+)
+MODEL_REF_HELP = (
+    "Only for type science, in place of storage_ref: the bucket folder with the "
+    'script and the model files, {"type": "s3_ref", "bucket": "<bucket>", '
+    '"key": "<folder>/"}. The caller must be allowed to read the bucket'
 )
 
 
@@ -207,7 +214,11 @@ class ModelCreateRequest(BaseModel):
         ..., min_length=1, max_length=256, description="Model name (unique per scope)"
     )
     scope: str = Field(..., description="Scope: system, project, user")
-    storage_ref: str = Field(..., description="Filesystem path to model weights")
+    storage_ref: str | None = Field(
+        None,
+        description="Filesystem path to model weights; required without model_ref",
+    )
+    model_ref: dict[str, Any] | None = Field(None, description=MODEL_REF_HELP)
     model_type: str = Field("llm", description=MODEL_TYPE_HELP)
 
     owner_id: str | None = Field(
@@ -247,6 +258,12 @@ class ModelCreateRequest(BaseModel):
             }
         }
     )
+
+    @model_validator(mode="after")
+    def _names_a_place(self) -> "ModelCreateRequest":
+        if self.storage_ref is None and self.model_ref is None:
+            raise ValueError("storage_ref is required")
+        return self
 
 
 class ModelStageRequest(BaseModel):
@@ -295,6 +312,13 @@ class ModelUpdateRequest(BaseModel):
         description=(
             "New script block of a science model; it replaces the whole block. "
             "Left out or null: the stored block stays"
+        ),
+    )
+    model_ref: dict[str, Any] | None = Field(
+        None,
+        description=(
+            f"{MODEL_REF_HELP}. It replaces the stored folder or path. "
+            "Left out or null: the stored one stays"
         ),
     )
 
@@ -944,6 +968,25 @@ def _check_model_creation_quota(project_id: str | None) -> None:
         _check_model_quota(project_id_for_quota, "models")
 
 
+def _requested_folder(
+    raw: dict[str, Any] | None, owner_id: str | None, ctx: AccessContext
+) -> ModelRef | None:
+    """The bucket folder a new entry names, if any. The caller must be allowed
+    to read it, and cannot put it into the entry of another person: that person
+    would then run a script from a bucket they never named."""
+    from ..server.model_bucket import bucket_folder_or_none
+
+    folder = bucket_folder_or_none(raw, ctx.user_id)
+    if folder is not None and owner_id not in (None, ctx.user_id):
+        raise PermissionDeniedError(
+            ctx.user_id,
+            "new_model",
+            "create",
+            "A model in a bucket folder can be registered only for yourself",
+        )
+    return folder
+
+
 @router.post("", response_model=ModelResponse, status_code=status.HTTP_201_CREATED)
 async def create_model(
     request: ModelCreateRequest,
@@ -953,7 +996,8 @@ async def create_model(
     """
     Register a new model in the catalog (U-813).
 
-    The model files must already exist at storage_ref.
+    The model files must already exist at storage_ref, or in the bucket folder
+    model_ref of a science model.
     For downloading models, use POST /umrs/models/stage instead.
     """
     try:
@@ -971,7 +1015,8 @@ async def create_model(
         model = store.create_model(
             name=request.name,
             scope=scope,
-            storage_ref=request.storage_ref,
+            storage_ref=request.storage_ref or "",
+            model_ref=_requested_folder(request.model_ref, owner_id, ctx),
             model_type=model_type,
             owner_id=owner_id,
             project_id=request.project_id,
@@ -1167,10 +1212,12 @@ async def update_model(
     """
     Update model metadata.
 
-    Only description, serving_profile, capabilities, status and script can be
-    updated. Inside ``serving_profile`` only the fields that are sent change;
-    ``script`` is replaced as a whole.
+    Only description, serving_profile, capabilities, status, script and
+    model_ref can be updated. Inside ``serving_profile`` only the fields that
+    are sent change; ``script`` and ``model_ref`` are replaced as a whole.
     """
+    from ..server.model_bucket import bucket_folder_or_none
+
     try:
         status_enum = ModelStatus(request.status) if request.status else None
         current_capabilities = (
@@ -1188,6 +1235,7 @@ async def update_model(
             status=status_enum,
             capabilities=capabilities,
             script=model_script_or_none(request.script),
+            model_ref=bucket_folder_or_none(request.model_ref, ctx.user_id),
         )
 
         return ModelResponse.from_entry(model)
@@ -1533,10 +1581,13 @@ async def publish_model(
     store: ModelStore = Depends(get_model_store),
 ) -> ModelResponse:
     """Publish a user-scoped model to project scope by creating a project copy."""
+    from ..server.model_bucket import check_folder_readable
+
     try:
         source_model = store.get_model(model_id, ctx)
 
         _check_publish_allowed(source_model, request, ctx)
+        check_folder_readable(source_model.model_ref, ctx.user_id)
 
         published_name = request.new_name or source_model.name
         published_model = store.create_model(
@@ -1551,6 +1602,7 @@ async def publish_model(
             serving_profile=source_model.serving_profile,
             status=source_model.status,
             model_ref=source_model.model_ref,
+            script=source_model.script,
             execution_authority_default=source_model.execution_authority_default,
             ctx=ctx,
         )
@@ -1830,6 +1882,19 @@ def _check_download_target_scope(store, model_name: str, request, ctx) -> None:
             )
 
 
+def _refuse_bucket_copy(source_model: ModelEntry) -> None:
+    """The copy job reads a path; a model in a bucket folder has none."""
+    ref = source_model.model_ref
+    if ref is not None and ref.ref_type is ModelRefType.S3_REF:
+        raise_typed(
+            PlatformError.models(
+                "bad_request",
+                f"Model '{source_model.name}' is in a bucket folder; "
+                "only a model at a path can be copied",
+            ),
+        )
+
+
 def _download_target_storage_ref(
     target_scope: ModelScope, target_name: str, request, ctx
 ) -> str:
@@ -1876,6 +1941,7 @@ async def download_model_to_user_space(
         # Check policy access and target scope permissions
         _check_download_target_scope(store, model_name, request, ctx)
         job_partition = _caller_job_partition(caller_project_id, caller)
+        _refuse_bucket_copy(source_model)
 
         target_scope = ModelScope(request.target_scope)
         target_name = request.custom_name or f"{model_name}-copy"
