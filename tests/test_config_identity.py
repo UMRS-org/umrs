@@ -227,6 +227,13 @@ SERVICE_DSNS = [
     "host=db user=svc_login dbname=svc_db",
     "host=db port=5432 user = 'svc_login' password='a b\\'c' dbname=svc_db",
     "dbname=svc_db options='-c search_path=x' user=svc_login",
+    # A query parameter comes after the user before ``@``, and wins.
+    "postgresql://other:pw@db/svc_db?%75ser=svc_login",
+    "postgresql:///svc_db?%75%73%65%72=svc_login",
+    # A backslash makes the next character plain, in quotes or not.
+    "host=db user=svc\\_login dbname=svc\\_db",
+    "host=db dbname=svc_db user=svc_login\\",
+    "host=db password=a\\ user=other user=svc_login dbname=svc_db",
 ]
 
 
@@ -241,6 +248,24 @@ def test_every_form_of_a_service_connection_string_names_its_role(monkeypatch, d
         config(experience(sql_username="svc_login")), database_service_roles()
     )
     assert problems and "role of the database server or the platform" in problems[0]
+
+
+#: The forms above that libpq itself reads: no driver, no bad escape, no unknown key.
+LIBPQ_DSNS = [
+    dsn
+    for dsn in SERVICE_DSNS
+    if not dsn.startswith(("postgresql+", "postgres://"))
+    and not any(key in dsn for key in ("search_path=catalog", "PGUSER"))
+]
+
+
+@pytest.mark.parametrize("dsn", LIBPQ_DSNS)
+def test_the_role_libpq_connects_as_is_read(dsn):
+    from umrs.server.config import dsn_keywords
+
+    extensions = pytest.importorskip("psycopg2.extensions")
+    role = extensions.parse_dsn(dsn)["user"]
+    assert ("user", role) in dsn_keywords(dsn)
 
 
 @pytest.mark.parametrize(

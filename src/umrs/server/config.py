@@ -80,19 +80,24 @@ _SERVICE_DSN_VARIABLES = (
     "UMRS_SECURITY_WATCH_EDGE_READER_DSN",
 )
 _URL_SCHEME = re.compile(r"\s*([A-Za-z][A-Za-z0-9+.-]*)://")
-_KEYWORD = re.compile(r"([A-Za-z_]\w*)\s*=\s*('(?:[^'\\]|\\.)*'?|[^\s']*)")
+#: ``key = value``: a value in quotes, or one that ends at white space. In both,
+#: a backslash makes the next character plain, as libpq reads them.
+_KEYWORD = re.compile(
+    r"([A-Za-z_]\w*)[ \t\n\r\f\v]*=[ \t\n\r\f\v]*"
+    r"(?:'((?:[^'\\]|\\.)*)'?|((?:[^ \t\n\r\f\v\\]|\\.?)*))",
+    re.ASCII | re.DOTALL,
+)
+_ESCAPED = re.compile(r"\\(.?)", re.DOTALL)
 _USER_KEYS = frozenset({"user", "username", "pguser"})
 _DBNAME_KEYS = frozenset({"dbname", "database", "pgdatabase"})
 
 
 def _keyword_pairs(dsn: str) -> list[tuple[str, str]]:
-    """The ``key=value`` pairs of *dsn*, quoted values without their quotes."""
-    pairs = []
-    for key, value in _KEYWORD.findall(dsn):
-        if value.startswith("'"):
-            value = re.sub(r"\\(.)", r"\1", value[1:].removesuffix("'"))
-        pairs.append((key.casefold(), value))
-    return pairs
+    """The ``key=value`` pairs of *dsn*, values without their quotes and escapes."""
+    return [
+        (key.casefold(), _ESCAPED.sub(r"\1", quoted or plain))
+        for key, quoted, plain in _KEYWORD.findall(dsn)
+    ]
 
 
 def _authorities(rest: str) -> set[str]:
@@ -106,7 +111,7 @@ def _authorities(rest: str) -> set[str]:
 def _url_pairs(rest: str) -> list[tuple[str, str]]:
     """The keywords of a URL without its scheme: the user before ``@`` (split at
     the first and at the last one), the database and every query parameter, each
-    value percent-decoded with and without ``+`` as a space."""
+    key and value percent-decoded with and without ``+`` as a space."""
     pairs = [
         ("user", userinfo.partition(":")[0])
         for authority in _authorities(rest)
@@ -117,9 +122,9 @@ def _url_pairs(rest: str) -> list[tuple[str, str]]:
     parameters = (parameter.partition("=") for parameter in query.split("&"))
     pairs += [(key.casefold(), value) for key, _, value in parameters]
     return [
-        (key, plain)
+        (decode(key).casefold(), decode(value))
         for key, value in pairs
-        for plain in {unquote(value), unquote_plus(value)}
+        for decode in (unquote, unquote_plus)
     ]
 
 
