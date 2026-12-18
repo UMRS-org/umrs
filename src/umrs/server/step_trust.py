@@ -8,8 +8,9 @@ every platform credential in reach.
 A step is *uploaded code* when its entrypoint module lives in the workflow's
 uploaded source tree (the worker puts that tree first on ``sys.path``, so any
 top-level name it carries is the tree's), or when it is a platform template
-that runs a caller-chosen command or binary (``ShellStep``, ``VideoStep``).
-Everything else is code the operator installed in the server image.
+that runs a caller-chosen command, binary or script (``ShellStep``,
+``VideoStep``, ``ModelScriptStep``). Such a template is known by its class
+name alone, so another import path to it changes nothing. Everything else is code the operator installed in the server image.
 
 The site policy for that code lives here too: whether the hardened HPC lane
 is available, the site's opt-in to the local staged podman lane (ADR-091),
@@ -33,8 +34,8 @@ from umrs.shared.uploaded_code import load_site_env as _load_site_env
 logger = logging.getLogger(__name__)
 
 
-#: Platform templates whose config names the command/binary they run.
-_CALLER_COMMAND_CLASSES = frozenset({"ShellStep", "VideoStep"})
+#: Platform templates whose config names the command/binary/script they run.
+_CALLER_COMMAND_CLASSES = frozenset({"ShellStep", "VideoStep", "ModelScriptStep"})
 #: The lanes that run a step on a connected HPC (the ADR-061 ``gpu-job`` lane).
 HPC_LANES = frozenset({"slurm", "slurm-remote"})
 #: ADR-091: the local staged podman lane for uploaded code
@@ -69,7 +70,7 @@ def _module_in_tree(module_name: str, source_path: str | None) -> bool:
 
 def is_uploaded_step(entrypoint: str, source_path: str | None) -> bool:
     module_name, _, class_name = entrypoint.partition(":")
-    if class_name in _CALLER_COMMAND_CLASSES and module_name.startswith("umrs."):
+    if class_name in _CALLER_COMMAND_CLASSES:
         return True
     return _module_in_tree(module_name, source_path)
 
