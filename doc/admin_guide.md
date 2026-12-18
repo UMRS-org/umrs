@@ -439,14 +439,24 @@ server starts, prints the problem under `CONFIGURATION`, and the user finds it
 with `umrs status` and in the answer to `umrs reload`.
 
 - `sql_username`: letters, digits, `_`, `-` and `.`, at most 63. Not the
-  configured superuser, `postgres`, `pg_*` or another role of the platform. A
-  role that exists must not hold `SUPERUSER`, `CREATEROLE`, `CREATEDB`,
-  `REPLICATION` or `BYPASSRLS`, also not through a role it is a member of.
+  configured superuser, `postgres`, `pg_*` or another role of the platform:
+  `umrs`, `umrs_api`, `umrs_infer`, `umrs_audit_reader`, `litellm`, and every
+  role named in `DATABASE_URL`, `UMRS_REGISTRY_POSTGRES_DSN`,
+  `UMRS_RAG_DATABASE_URL`, `UMRS_SECURITY_WATCH_READER_DSN` or
+  `UMRS_SECURITY_WATCH_EDGE_READER_DSN`. A role that exists must not hold
+  `SUPERUSER`, `CREATEROLE`, `CREATEDB`, `REPLICATION` or `BYPASSRLS`, and must
+  not be a member of a role that does, of a `pg_*` role or of a role of the
+  platform. A user config file may name only its own database identities.
 - `xp_name`: letters, digits, spaces, `_`, `-` and `.`.
 - The database is named `<xp_name>_<sql_username>_<username>`, at most 63 bytes.
   PostgreSQL cuts a longer name, the username first. A longer name in a file
   from before this check still opens the database it has, unless two users
-  have the same name after the cut.
+  have the same name after the cut. `admin user add` picks a shorter
+  `sql_username` (and `xp_name`) for a long username, so the name fits.
+  `admin user delete --deprovision` drops a database with a longer name by the
+  name PostgreSQL keeps. It keeps the user record, and says what is left, when
+  a database or role could not be removed. A role that another user's
+  experience names stays.
 - `meta_data`: plain column names, and the types `TEXT`, `VARCHAR`, `CHAR`,
   `INT`, `INTEGER`, `SMALLINT`, `BIGINT`, `REAL`, `FLOAT`, `DOUBLE PRECISION`,
   `NUMERIC`, `DECIMAL`, `BOOLEAN`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`,
@@ -463,13 +473,21 @@ umrs-server admin config check
 
 Databases from before July 2026 are named `<xp_name>_<sql_username>`. Nothing in them
 says whose they are, so the server does not use them and leaves them as they
-are. The experience then starts with a new, empty database, and the server says
-so at every start until you give the old one to its owner:
+are. The experience then starts with a new, empty database. An old database is
+one that the `sql_username` of an experience owns and that the experience spells
+the old way; databases of the platform's own services never are. The server logs
+each at every start for the administrator, not for the users. An old database
+is assigned to its owner by an administrator, after checking with them:
 
 ```bash
 umrs-server admin database list-old
 umrs-server admin database assign xp_lab --user alice
 ```
+
+`list-old` prints the role that owns each one and the experiences of that role
+that spell it. `assign` accepts only such an experience of the given user. When
+the new name is longer than 63 bytes it uses the name PostgreSQL keeps, unless
+another config file has the same name after the cut.
 
 `assign` renames the database. Stop the UMRS servers and the RAG service first,
 or add `--disconnect` and restart them afterwards. When the user has indexed
