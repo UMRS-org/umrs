@@ -208,7 +208,6 @@ def test_a_model_script_never_runs_on_a_site_without_a_staged_lane(monkeypatch, 
         "model_files": {
             "bucket": "alice.proj.data",
             "prefix": "models/m/",
-            "python_sha256": "0" * 64,
             "files_sha256": "0" * 64,
         },
         "input_prefix": "inputs/",

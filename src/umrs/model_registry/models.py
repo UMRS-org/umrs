@@ -17,6 +17,7 @@ These dataclasses mirror the database schema and provide type safety.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -202,6 +203,44 @@ class ModelRefType(Enum):
     HF_REPO_REF = "hf_repo_ref"  # HuggingFace repository
 
 
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class FolderState:
+    """What the bucket folder of a script model held when it was registered.
+
+    The server reads every file once at registration. ``POST .../workflow``
+    refuses a folder whose listing is no longer the same, and the step
+    refuses staged files with other contents (2026-12-18, plan step B2).
+    """
+
+    #: SHA-256 of the script.
+    script_sha256: str
+    #: ``rows_sha256`` of ``(name, size, SHA-256)`` of every file.
+    files_sha256: str
+    #: ``rows_sha256`` of ``(name, size, ETag)`` of every file, as listed.
+    listing_sha256: str
+
+    def __post_init__(self) -> None:
+        for name, value in self.to_dict().items():
+            if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+                raise ValueError(f"folder_state.{name} is not a SHA-256")
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "script_sha256": self.script_sha256,
+            "files_sha256": self.files_sha256,
+            "listing_sha256": self.listing_sha256,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> FolderState | None:
+        if data is None:
+            return None
+        return cls(data["script_sha256"], data["files_sha256"], data["listing_sha256"])
+
+
 @dataclass
 class ModelRef:
     """
@@ -236,6 +275,9 @@ class ModelRef:
     repo_id: str | None = None
     revision: str | None = None  # Git ref (branch, tag, commit)
 
+    # For the s3_ref of a script model: set by the server at registration
+    folder_state: FolderState | None = None
+
     def __post_init__(self) -> None:
         """Validate model ref after initialization."""
         if isinstance(self.ref_type, str):
@@ -267,15 +309,20 @@ class ModelRef:
             if self.subpath:
                 data["subpath"] = self.subpath
         elif self.ref_type == ModelRefType.S3_REF:
-            data["bucket"] = self.bucket
-            data["key"] = self.key
-            if self.endpoint_url:
-                data["endpoint_url"] = self.endpoint_url
+            data.update(self._s3_fields())
         elif self.ref_type == ModelRefType.HF_REPO_REF:
             data["repo_id"] = self.repo_id
             if self.revision:
                 data["revision"] = self.revision
 
+        return data
+
+    def _s3_fields(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"bucket": self.bucket, "key": self.key}
+        if self.endpoint_url:
+            data["endpoint_url"] = self.endpoint_url
+        if self.folder_state:
+            data["folder_state"] = self.folder_state.to_dict()
         return data
 
     @classmethod
@@ -293,6 +340,7 @@ class ModelRef:
             endpoint_url=data.get("endpoint_url"),
             repo_id=data.get("repo_id"),
             revision=data.get("revision"),
+            folder_state=FolderState.from_dict(data.get("folder_state")),
         )
 
     @classmethod

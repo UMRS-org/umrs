@@ -28,6 +28,7 @@ from typing import Any
 
 import psycopg2
 from fastapi import APIRouter, Depends, Header, Query, status
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..jobs.models import JobType, RestartPolicy
@@ -45,7 +46,7 @@ from ..model_registry.models import (
     ModelType,
     ServingProfile,
 )
-from ..model_registry.script_contract import model_script_or_none
+from ..model_registry.script_contract import ModelScript, model_script_or_none
 from ..model_registry.store import (
     AccessContext,
     DuplicateModelError,
@@ -58,7 +59,7 @@ from ..shared.config import get_resolved_model_staging_root
 from ._scope_identity import get_caller_scope
 from ._verified_headers import get_verified_memberships
 from .jobs import get_job_store
-from .model_workflow import UploadClaims, upload_claims
+from .model_workflow import UploadClaims, recorded_folder, upload_claims
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -971,22 +972,38 @@ def _check_model_creation_quota(project_id: str | None) -> None:
 
 
 def _requested_folder(
-    raw: dict[str, Any] | None, owner_id: str | None, ctx: AccessContext
+    raw: dict[str, Any] | None, owner_id: str | None, ctx: AccessContext, name: str
 ) -> ModelRef | None:
-    """The bucket folder a request names, if any. The caller must be allowed
-    to read it, and cannot put it into the entry of another person: that person
-    would then run a script from a bucket they never named."""
+    """The bucket folder a new entry *name* names, if any. The caller must be
+    allowed to read it, and cannot put it into the entry of another person:
+    that person would then run a script from a bucket they never named."""
     from ..server.model_bucket import bucket_folder_or_none
 
     folder = bucket_folder_or_none(raw, ctx.user_id)
     if folder is not None and owner_id not in (None, ctx.user_id):
         raise PermissionDeniedError(
             ctx.user_id,
-            "new_model",
+            name,
             "create",
             "Only the owner of a model can name a bucket folder for it",
         )
     return folder
+
+
+def _check_may_change_code(stored: ModelEntry, ctx: AccessContext) -> None:
+    """Who may change what an entry runs (its script or its folder): its owner,
+    and an administrator for an entry without one, such as a published entry.
+    Everyone who uses the entry runs that code."""
+    if stored.owner_id is None and ctx.is_admin:
+        return
+    if stored.owner_id is None or stored.owner_id != ctx.user_id:
+        who = "the owner" if stored.owner_id else "an administrator"
+        raise PermissionDeniedError(
+            ctx.user_id,
+            stored.name,
+            "update",
+            f"Only {who} can change the script or the bucket folder of this model",
+        )
 
 
 @router.post("", response_model=ModelResponse, status_code=status.HTTP_201_CREATED)
@@ -1006,6 +1023,7 @@ async def create_model(
     """
     claims.check_may_register(ctx, request.scope, request.script)
     try:
+        script = model_script_or_none(request.script)
         scope = ModelScope(request.scope)
         model_type = ModelType(request.model_type)
         serving_profile = serving_profile_from_request(request.serving_profile)
@@ -1016,12 +1034,16 @@ async def create_model(
             owner_id = None
 
         _check_model_creation_quota(request.project_id)
+        folder = _requested_folder(request.model_ref, owner_id, ctx, request.name)
+        folder = await run_in_threadpool(
+            recorded_folder, folder, script, claims.project_id
+        )
 
         model = store.create_model(
             name=request.name,
             scope=scope,
             storage_ref=request.storage_ref or "",
-            model_ref=_requested_folder(request.model_ref, owner_id, ctx),
+            model_ref=folder,
             model_type=model_type,
             owner_id=owner_id,
             project_id=request.project_id,
@@ -1029,7 +1051,7 @@ async def create_model(
             description=request.description,
             serving_profile=serving_profile,
             capabilities=capabilities,
-            script=model_script_or_none(request.script),
+            script=script,
             ctx=ctx,
         )
 
@@ -1208,16 +1230,34 @@ async def stage_model(
 
 
 def _changes_of_entry(
-    request: ModelUpdateRequest, model_id: str, ctx: AccessContext, store: ModelStore
-) -> tuple[ModelCapabilities | None, ModelRef | None]:
-    """The new capabilities and bucket folder: both depend on the stored entry."""
-    if request.capabilities is None and request.model_ref is None:
-        return None, None
+    request: ModelUpdateRequest,
+    model_id: str,
+    ctx: AccessContext,
+    store: ModelStore,
+    script: ModelScript | None,
+) -> tuple[ModelCapabilities | None, ModelRef | None, ModelScript | None]:
+    """The new capabilities, and the bucket folder with the script that runs
+    from it, when the request changes either: all depend on the stored entry."""
+    from ..server.model_bucket import bucket_folder_or_none
+
+    if request.capabilities is None and not _changes_code(request):
+        return None, None, None
     stored = store.get_model(model_id, ctx)
-    return (
-        capabilities_from_request(request.capabilities, stored.capabilities),
-        _requested_folder(request.model_ref, stored.owner_id, ctx),
-    )
+    capabilities = capabilities_from_request(request.capabilities, stored.capabilities)
+    if not _changes_code(request):
+        return capabilities, None, None
+    _check_may_change_code(stored, ctx)
+    folder = bucket_folder_or_none(request.model_ref, ctx.user_id)
+    return capabilities, folder or _bucket_folder(stored), script or stored.script
+
+
+def _bucket_folder(entry: ModelEntry) -> ModelRef | None:
+    ref = entry.model_ref
+    return ref if ref is not None and ref.ref_type is ModelRefType.S3_REF else None
+
+
+def _changes_code(request: ModelUpdateRequest) -> bool:
+    return request.script is not None or request.model_ref is not None
 
 
 @router.patch("/{model_id}", response_model=ModelResponse)
@@ -1241,7 +1281,13 @@ async def update_model(
     )
     try:
         status_enum = ModelStatus(request.status) if request.status else None
-        capabilities, model_ref = _changes_of_entry(request, model_id, ctx, store)
+        script = model_script_or_none(request.script)
+        capabilities, folder, runs = _changes_of_entry(
+            request, model_id, ctx, store, script
+        )
+        model_ref = await run_in_threadpool(
+            recorded_folder, folder, runs, claims.project_id
+        )
 
         model = store.update_model(
             model_id=model_id,
@@ -1250,7 +1296,7 @@ async def update_model(
             serving_profile_changes=serving_profile_changes(request.serving_profile),
             status=status_enum,
             capabilities=capabilities,
-            script=model_script_or_none(request.script),
+            script=script,
             model_ref=model_ref,
         )
 

@@ -89,9 +89,13 @@ folder in `model_ref` instead of `storage_ref` (`POST /umrs/models`):
 ```
 
 - The bucket must be yours or shared with you.
-- The folder must end with `/`. UMRS does not check that the files are there.
-- `PATCH /umrs/models/{id}` with a new `model_ref` moves the entry to another
-  folder.
+- The folder must end with `/` and hold the script. The server reads every
+  file of it once and records it in `model_ref.folder_state`. A folder with
+  compiled Python (`.pyc`, `__pycache__`) is refused.
+- `PATCH /umrs/models/{id}` with a `model_ref` moves the entry to another
+  folder, or records the same folder again after its files changed. Only the
+  owner of the model may do this, or change its `script`; for a model without
+  an owner, such as a published one, only an administrator.
 
 To run such a model, ask for its workflow. The server makes it, stores it for
 you and answers its name and version:
@@ -108,9 +112,13 @@ POST /umrs/models/{id}/workflow
   the usual workflow request. Its parameters are `bucket`, the list of files
   under the name of the input folder (here `inputs`), and, if the script takes
   any, its own parameters under `parameters`.
-- The same model gives the same version. A changed entry, or any changed file in
-  the folder, gives a new one, so ask again before each run. A version whose
-  folder has changed since then refuses to run.
+- The same model gives the same version. A changed entry gives a new one, so
+  ask again before each run.
+- A run uses exactly the files that were recorded. If a file of the folder was
+  changed, added or removed since, this request is refused and asks you to
+  register the model again. A version made before refuses to run: before the
+  script starts, the step compares every staged file with the record, on
+  every kind of site.
 - You must be allowed to read the model and its bucket. The model must be in a
   bucket folder, not at a path. Its name may hold only letters, digits, `.`,
   `_` and `-`.

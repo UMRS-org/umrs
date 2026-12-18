@@ -28,7 +28,7 @@ from umrs.model_registry.script_workflow import (
     FolderState,
     build_script_workflow,
 )
-from umrs.pipeline_sdk.staged_s3 import parse_stage_inputs
+from umrs.pipeline_sdk.staged_s3 import parse_stage_inputs, rows_sha256
 from umrs.pipeline_sdk.templates.model_script_step import ModelScriptStep
 from umrs.pipeline_sdk.workflow import WorkflowDefinition
 from umrs.server import file_handling, model_bucket, model_registry_handler
@@ -43,7 +43,8 @@ from umrs_protocol.workflow_package import workflow_package_problems
 BUCKET, FOLDER = step_tests.IN, step_tests.PREFIX
 SHA = step_tests.sha256(step_tests.MODEL["run_model.py"])
 FILES = step_tests.model_files(step_tests.MODEL)
-STATE = FolderState(SHA, FILES["python_sha256"], FILES["files_sha256"])
+LISTED = rows_sha256((name, len(b), step_tests.etag(b)) for name, b in step_tests.MODEL.items())
+STATE = FolderState(SHA, FILES["files_sha256"], LISTED)
 SCRIPT = {
     "file": "run_model.py",
     "input": {"prefix": "inputs/"},
@@ -164,6 +165,17 @@ def test_the_schema_of_a_script_names_no_other_document(key, place):
         _built(parameters={"type": "object", place: part})
 
 
+@pytest.mark.parametrize("keyword", ["const", "enum", "default", "examples"])
+def test_a_reference_in_data_names_nothing(keyword):
+    """Such a value is data; a property with the name of the keyword is not."""
+    value = [{"$ref": "x"}] if keyword in ("enum", "examples") else {"$ref": "x"}
+    own = {"type": "object", "properties": {"a": {keyword: value}}}
+    assert _built(parameters=own)["parameter_schema"]
+    named = {"type": "object", "properties": {keyword: {"$ref": "http://x.example/s"}}}
+    with pytest.raises(ValueError, match="must start with '#'"):
+        _built(parameters=named)
+
+
 def test_the_check_of_a_run_opens_no_file(tmp_path):
     """An uploaded workflow can name one too. The schema then cannot be used,
     and the old rule for such a schema applies: only required names count."""
@@ -208,12 +220,17 @@ class Bucket(step_tests.Store):
 
     broken = False
 
-    def get_object(self, *, Bucket, Key, **_):
+    def list_objects_v2(self, *, Bucket, **kwargs):
+        if self.broken:
+            raise EndpointConnectionError(endpoint_url="https://store.example.test")
+        return super().list_objects_v2(Bucket=Bucket, **kwargs)
+
+    def get_object(self, *, Bucket, Key, **kwargs):
         if self.broken:
             raise EndpointConnectionError(endpoint_url="https://store.example.test")
         if (Bucket, Key) not in self.objects:
             raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        return super().get_object(Bucket=Bucket, Key=Key)
+        return super().get_object(Bucket=Bucket, Key=Key, **kwargs)
 
 
 @pytest.fixture
@@ -223,7 +240,9 @@ def bucket(monkeypatch) -> Bucket:
     registry.store(BUCKET, SimpleNamespace(s3_username="alice", output_path_to_bucket=None))
     register_bucket_registry(registry)
     store = Bucket(step_tests._store().objects)
-    monkeypatch.setattr(files, "get_s3_config", lambda: SimpleNamespace(get_client=lambda: store))
+    config = SimpleNamespace(get_client=lambda: store)
+    monkeypatch.setattr(files, "get_s3_config", lambda: config)
+    monkeypatch.setattr("umrs.shared.storage.s3_config.get_s3_config", lambda: config)
     yield store
     register_bucket_registry(None)
 
@@ -265,17 +284,92 @@ def test_the_same_entry_twice_gives_the_same_version(client):
     assert _versions() == [first.json()["version"]]
 
 
-@pytest.mark.parametrize("name", ["run_model.py", "scaling.py", "weights/w.txt", "new.py"])
-def test_a_changed_file_gives_a_new_version(client, bucket, name):
+def test_registration_records_the_files_of_the_folder(client, catalog):
     """The state is that of the stored files; the client sends none."""
+    model_id = _register(client)
+    stored = catalog.rows[model_id]["model_ref_json"]["folder_state"]
+    assert stored == {"script_sha256": SHA, "files_sha256": FILES["files_sha256"]} | {
+        "listing_sha256": LISTED
+    }
+
+
+@pytest.mark.parametrize("name", ["run_model.py", "scaling.py", "weights/w.txt", "new.py"])
+def test_a_folder_changed_after_registration_runs_only_after_a_new_one(client, bucket, name):
+    """Who may write to the bucket cannot change what the next run executes."""
     model_id = _register(client)
     first = _workflow(client, model_id).json()
     key = (BUCKET, FOLDER + name)
     bucket.objects[key] = bucket.objects.get(key, b"") + b"\n"
+    refused = _workflow(client, model_id)
+    assert refused.status_code == 400, refused.text
+    assert "changed after registration. Register the model again" in refused.json()["detail"]
+    assert _versions() == [first["version"]]
+    again = client.patch(f"/umrs/models/{model_id}", params=ALICE, json={"model_ref": REF})
+    assert again.status_code == 200, again.text
     changed = _workflow(client, model_id).json()
     assert changed["status"] == "ok"
-    assert changed["source_sha256"] != first["source_sha256"]
     assert _versions() == [first["version"], changed["version"]]
+
+
+def test_an_entry_without_recorded_files_is_not_run(client, catalog):
+    model_id = _register(client)
+    del catalog.rows[model_id]["model_ref_json"]["folder_state"]
+    refused = _workflow(client, model_id)
+    assert refused.status_code == 400
+    assert "were not recorded. Register the model again" in refused.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "name", ["__pycache__/scaling.cpython-311.pyc", "scaling.pyc", "deep/__pycache__/x"]
+)
+def test_a_folder_with_compiled_python_is_not_registered(client, bucket, catalog, name):
+    bucket.objects[(BUCKET, FOLDER + name)] = b"\x00"
+    response = client.post("/umrs/models", params=ALICE, json=BODY)
+    assert response.status_code == 400, response.text
+    assert "holds compiled Python" in response.json()["detail"]
+    assert catalog.rows == {}
+
+
+def test_a_file_that_grows_after_the_listing_is_read_no_further(client, bucket, catalog):
+    """Registration reads each file once, never past the listed size."""
+    reads: list[int] = []
+    real = bucket.get_object
+
+    def longer(**kwargs):
+        got = real(**kwargs)
+        body = got["Body"]
+
+        class Endless:
+            def read(self, n=-1):
+                reads.append(n)
+                return body.read(n) or b"x" * n
+
+            def close(self):
+                body.close()
+
+        return got | {"Body": Endless()}
+
+    bucket.get_object = longer
+    response = client.post("/umrs/models", params=ALICE, json=BODY)
+    assert response.status_code == 400, response.text
+    assert "changed while it was read" in response.json()["detail"]
+    assert catalog.rows == {}
+    assert max(reads) <= 1024 * 1024 and len(reads) < 10
+
+
+def test_a_file_replaced_while_it_is_registered_is_refused(client, bucket, catalog, monkeypatch):
+    """The listed version is read, or none."""
+    page = Bucket.list_objects_v2
+
+    def listing(self, *, Bucket, **kwargs):
+        result = page(self, Bucket=Bucket, **kwargs)
+        self.objects[(BUCKET, FOLDER + "weights/w.txt")] = b"9"  # after the listing
+        return result
+
+    monkeypatch.setattr(Bucket, "list_objects_v2", listing)
+    response = client.post("/umrs/models", params=ALICE, json=BODY)
+    assert response.status_code == 400, response.text
+    assert "weights/w.txt changed while it was read" in response.json()["detail"]
 
 
 def test_the_stored_version_runs_the_script(client, bucket, tmp_path, monkeypatch):
@@ -320,7 +414,6 @@ def test_a_reader_of_entry_and_bucket_gets_a_workflow_of_their_own(client, catal
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
-        ({"script": SCRIPT | {"file": "other.py"}}, "has no script 'other.py'"),
         ({"script": SCRIPT | {"input": {"prefix": "bucket/"}}}, "has another meaning"),
         ({"model_ref": None, "storage_ref": "/models/linear-demo"}, "is at a path"),
         (
@@ -337,23 +430,34 @@ def test_an_entry_that_cannot_run_says_why(client, changes, message):
     assert message in response.json()["detail"]
 
 
-@pytest.mark.parametrize(
-    ("limit", "message"),
-    [("MAX_PYTHON_BYTES", "are larger than 1 bytes"), ("MAX_PYTHON_FILES", "more than 1 Python")],
-)
-def test_more_code_than_the_server_reads_is_refused(client, monkeypatch, limit, message):
-    monkeypatch.setattr(model_bucket, limit, 1)
-    response = _workflow(client, _register(client))
+def test_a_folder_without_the_script_is_not_registered(client, catalog):
+    response = client.post(
+        "/umrs/models", params=ALICE, json=BODY | {"script": SCRIPT | {"file": "other.py"}}
+    )
+    assert response.status_code == 400, response.text
+    assert "has no script 'other.py'" in response.json()["detail"]
+    assert catalog.rows == {}
+
+
+def test_more_than_a_run_may_copy_is_not_registered(client, catalog, monkeypatch):
+    """Registration reads every file once: at most what one run may stage."""
+    monkeypatch.setattr(
+        model_bucket, "DEFAULT_CAPS", replace(model_bucket.DEFAULT_CAPS, max_in_bytes=1)
+    )
+    response = client.post("/umrs/models", params=ALICE, json=BODY)
     assert response.status_code == 400
-    assert message in response.json()["detail"]
+    assert "the per-step cap is 1" in response.json()["detail"]
+    assert catalog.rows == {}
 
 
 def test_a_bucket_that_is_gone_is_named(client, bucket, monkeypatch):
+    model_id = _register(client)
+
     def gone(**_kwargs):
         raise ClientError({"Error": {"Code": "NoSuchBucket"}}, "ListObjectsV2")
 
     monkeypatch.setattr(bucket, "list_objects_v2", gone)
-    response = _workflow(client, _register(client))
+    response = _workflow(client, model_id)
     assert response.status_code == 400
     assert BUCKET in response.json()["detail"]
 

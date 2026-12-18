@@ -1854,7 +1854,11 @@ def stream_argv(
 
 def check_model_gpu(entrypoint: str, ctx: StepContext) -> None:
     """Both staged lanes: a script model gets the GPU it needs, or is refused."""
-    refusal = model_gpu_refusal(entrypoint, ctx.metadata.get(EXECUTOR_GPU_METADATA_KEY))
+    refusal = model_gpu_refusal(
+        entrypoint,
+        ctx.metadata.get(EXECUTOR_GPU_METADATA_KEY),
+        gives_gpu=_env("UMRS_STEP_GPU", "0") == "1",
+    )
     if refusal:
         raise StepExecutionError("setup", refusal)
 

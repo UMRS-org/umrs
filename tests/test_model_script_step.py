@@ -9,12 +9,15 @@ workflow runner, and over a folder laid out by the HPC gate's own code.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
+import marshal
 import sys
 import time
 from pathlib import Path
 
 import pytest
 import test_podman_staged_lane as podman_lane
+from botocore.exceptions import ClientError
 from step_lane_harness import FakeS3, make_cluster
 from test_step_worker_json_payload import SUBPROCESS_WORKER, _run_worker_process
 from umrs.pipeline_sdk.staged_s3 import StagedS3Client, rows_sha256
@@ -81,25 +84,31 @@ def etag(body: bytes) -> str:
     return f'"{hashlib.md5(body, usedforsecurity=False).hexdigest()}"'
 
 
-def model_files(files: dict[str, bytes], tag=etag) -> dict:
+def model_files(files: dict[str, bytes]) -> dict:
     """The ``model_files`` block for a folder that holds *files*."""
-    python = [(name, sha256(body)) for name, body in files.items() if name.endswith(".py")]
-    return {
-        "bucket": IN,
-        "prefix": PREFIX,
-        "python_sha256": rows_sha256(python),
-        "files_sha256": rows_sha256((name, len(b), tag(b)) for name, b in files.items()),
-    }
+    rows = ((name, len(body), sha256(body)) for name, body in files.items())
+    return {"bucket": IN, "prefix": PREFIX, "files_sha256": rows_sha256(rows)}
 
 
 class Store(FakeS3):
-    """A listing with ETags, which the fake of the lanes leaves out."""
+    """A listing with ETags, which the fake of the lanes leaves out, and a GET
+    that reads only the version it names, as a real store does."""
 
     def list_objects_v2(self, *, Bucket, **kwargs):
         page = super().list_objects_v2(Bucket=Bucket, **kwargs)
         for row in page["Contents"]:
             row["ETag"] = etag(self.objects[(Bucket, row["Key"])])
         return page
+
+    def head_object(self, *, Bucket, Key, **_):
+        return super().head_object(Bucket=Bucket, Key=Key) | {
+            "ETag": etag(self.objects[(Bucket, Key)])
+        }
+
+    def get_object(self, *, Bucket, Key, IfMatch=None, **_):
+        if IfMatch not in (None, etag(self.objects[(Bucket, Key)])):
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "GetObject")
+        return super().get_object(Bucket=Bucket, Key=Key)
 
 
 def _config(**changes) -> dict:
@@ -228,8 +237,8 @@ def test_a_model_that_needs_a_gpu_does_not_run_without_one(tmp_path, monkeypatch
         monkeypatch.setenv("UMRS_STEP_GPU", site)
     record, store = _run_workflow(tmp_path, monkeypatch, GPU_STEP)
     assert record.status == "failed"
-    assert "this site gives steps no GPU" in (record.error or "")
-    with pytest.raises(StepExecutionError, match="this site gives steps no GPU"):
+    assert "this lane gives steps no GPU" in (record.error or "")
+    with pytest.raises(StepExecutionError, match="this lane gives steps no GPU"):
         _run_on_helper(tmp_path, monkeypatch, store, **{EXECUTOR_GPU_METADATA_KEY: True})
     assert _outputs(store) == {}
 
@@ -239,6 +248,16 @@ def test_a_site_with_gpus_runs_it(tmp_path, monkeypatch):
     record, store = _run_workflow(tmp_path, monkeypatch, GPU_STEP)
     assert record.status == "succeeded", record.error
     assert _outputs(store) == EXPECTED
+
+
+def test_the_podman_lane_refuses_a_count_it_cannot_promise(tmp_path, monkeypatch):
+    """It gives a step the GPUs of its computer; it ran 8 GPUs' worth on one."""
+    monkeypatch.setenv("UMRS_STEP_GPU", "1")
+    step = {**_step(), "routing_hints": {"gpu": True, "gpu_count": 2}}
+    record, store = _run_workflow(tmp_path, monkeypatch, step)
+    assert record.status == "failed"
+    assert "needs 2 GPUs (resources.gpu_count); the local podman lane" in (record.error or "")
+    assert _outputs(store) == {}
 
 
 def test_another_script_than_the_registered_one_fails_the_run(tmp_path, monkeypatch):
@@ -261,7 +280,27 @@ def test_a_folder_that_changed_after_the_workflow_was_made_fails_the_run(
 ):
     record, store = _run_workflow(tmp_path, monkeypatch, _step(), {name: body})
     assert record.status == "failed"
-    assert "changed after this workflow was made" in (record.error or "")
+    assert "changed after the model was registered" in (record.error or "")
+    assert _outputs(store) == {}
+
+
+def test_a_file_replaced_after_the_listing_fails_the_run(tmp_path, monkeypatch):
+    """The copy reads the version the listing named, not a newer one."""
+    key = (IN, PREFIX + "weights/w.txt")
+    listed_tag = etag(MODEL["weights/w.txt"])
+    page = Store.list_objects_v2
+
+    def listing(self, *, Bucket, **kwargs):
+        result = page(self, Bucket=Bucket, **kwargs)
+        for row in result["Contents"]:
+            if (Bucket, row["Key"]) == key:
+                row["ETag"] = listed_tag  # the listing saw the old file
+        return result
+
+    monkeypatch.setattr(Store, "list_objects_v2", listing)
+    record, store = _run_workflow(tmp_path, monkeypatch, _step(), {"weights/w.txt": b"9"})
+    assert record.status == "failed"
+    assert "weights/w.txt changed since it was planned" in (record.error or "")
     assert _outputs(store) == {}
 
 
@@ -324,7 +363,7 @@ class Staged:
         config = {
             "output_globs": ["outputs/*"],
             "script_sha256": sha256(text.encode()),
-            "model_files": model_files(self.model, tag=lambda _body: ""),
+            "model_files": model_files(self.model),
             **changes,
         }
         manifest = {"objects": self.objects, "output_bucket": OUT}
@@ -450,13 +489,59 @@ def test_a_process_left_behind_does_not_hold_the_step(staged):
     assert time.monotonic() - start < 30
 
 
-def test_without_etags_the_python_files_are_still_checked(staged):
-    """The lane of signed runs gives none."""
-    staged.add(PREFIX + "helper.py", b"x = 2")
-    made_for = model_files({"run_model.py": LIST_INPUTS.encode(), "helper.py": b"x = 1"})
-    with pytest.raises(RuntimeError, match="changed after this workflow was made"):
-        staged.run(LIST_INPUTS, model_files=made_for)
+@pytest.mark.parametrize(
+    ("name", "registered", "staged_body"),
+    [
+        ("helper.py", b"x = 1", b"x = 2"),
+        ("w.bin", b"original", b"CHANGED!"),  # a file that is no Python as well
+        ("w.bin", b"original", None),  # a file that is gone
+        ("extra.txt", None, b"new"),  # a file that was not there
+    ],
+)
+def test_without_etags_every_file_is_still_checked(staged, name, registered, staged_body):
+    """The lane of signed runs gives none, and the step reads the bytes."""
+    if staged_body is not None:
+        staged.add(PREFIX + name, staged_body)
+    made_for = {"run_model.py": LIST_INPUTS.encode()}
+    made_for |= {name: registered} if registered is not None else {}
+    with pytest.raises(RuntimeError, match="changed after the model was registered"):
+        staged.run(LIST_INPUTS, model_files=model_files(made_for))
     assert list((staged.root / "out" / OUT).iterdir()) == []
+
+
+def _unchecked_pyc(source: bytes) -> bytes:
+    """Bytecode that Python loads without looking at the source next to it."""
+    code = compile(source, "helper.py", "exec")
+    flags = (0b01).to_bytes(4, "little")  # hash based, source not checked
+    return importlib.util.MAGIC_NUMBER + flags + b"\0" * 8 + marshal.dumps(code)
+
+
+IMPORT_HELPER = """
+import os, pathlib, helper
+pathlib.Path("outputs/seen").write_text(f"{helper.x} {os.environ['PYTHONDONTWRITEBYTECODE']}")
+"""
+
+
+@pytest.mark.parametrize("place", ["__pycache__/helper.{tag}.pyc", "helper.pyc"])
+def test_compiled_python_in_the_model_folder_is_refused(staged, place):
+    """Also when the digest of the workflow names it: Python could load it in
+    place of the checked source."""
+    pyc = _unchecked_pyc(b"x = 'planted'")
+    name = place.format(tag=sys.implementation.cache_tag)
+    staged.add(PREFIX + "helper.py", b"x = 1")
+    staged.add(PREFIX + name, pyc)
+    made_for = {"run_model.py": IMPORT_HELPER.encode(), "helper.py": b"x = 1", name: pyc}
+    with pytest.raises(RuntimeError, match=r"holds compiled Python \(.*\.pyc\)"):
+        staged.run(IMPORT_HELPER, model_files=model_files(made_for))
+    assert list((staged.root / "out" / OUT).iterdir()) == []
+
+
+def test_the_script_reads_and_writes_no_bytecode_beside_the_model(staged):
+    staged.add(PREFIX + "helper.py", b"x = 1")
+    made_for = {"run_model.py": IMPORT_HELPER.encode(), "helper.py": b"x = 1"}
+    staged.run(IMPORT_HELPER, model_files=model_files(made_for))
+    assert (staged.root / "out" / OUT / "seen").read_text() == "1 1"
+    assert not list(staged.root.rglob("*.pyc"))
 
 
 def test_a_folder_without_the_script_is_named(staged):
@@ -479,7 +564,7 @@ def test_a_folder_without_the_script_is_named(staged):
         ({"model_files": {"bucket": IN, "prefix": ""}}, "model_files.prefix"),
         ({"model_files": {"bucket": IN, "prefix": "/"}}, "model_files.prefix"),
         ({"model_files": {"bucket": IN, "prefix": "models/x"}}, "ends with '/'"),
-        ({"model_files": {"bucket": IN, "prefix": PREFIX}}, "python_sha256"),
+        ({"model_files": {"bucket": IN, "prefix": PREFIX}}, "files_sha256"),
         ({"model_files": model_files(MODEL) | {"files_sha256": "x"}}, "files_sha256"),
         ({"input_prefix": "a/../b/"}, "input_prefix: .*'..' segment"),
         ({"output_globs": []}, "output_globs"),

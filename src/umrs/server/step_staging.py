@@ -689,11 +689,20 @@ def _file_info(name: str, size: int) -> tarfile.TarInfo:
     return info
 
 
+def if_match(obj: StagedObject) -> dict[str, str]:
+    """The arguments of a GET that reads only the listed version of *obj*."""
+    return {"IfMatch": obj.etag} if obj.etag else {}
+
+
 def _add_object(tar: tarfile.TarFile, obj: StagedObject, s3_client: Any) -> None:
     label = f"staged input s3://{obj.bucket}/{obj.key}"
     try:
-        response = s3_client.get_object(Bucket=obj.bucket, Key=obj.key)
+        response = s3_client.get_object(Bucket=obj.bucket, Key=obj.key, **if_match(obj))
     except Exception as exc:  # any fetch failure fails the step by name
+        if "PreconditionFailed" in str(exc):
+            raise StepExecutionError(
+                "setup", f"{label} changed since it was planned"
+            ) from exc
         raise StepExecutionError("setup", f"{label} could not be read: {exc}") from exc
     length = response.get("ContentLength")
     if length is not None and int(length) != obj.size:

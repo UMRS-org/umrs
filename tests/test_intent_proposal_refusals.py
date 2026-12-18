@@ -93,3 +93,20 @@ def test_endpoint_key_refused_on_user_account(tmp_path):
     model_type were refused, so a model-only step with a block passed."""
     step = {**A, "model": "qwen-vl", "endpoint": {"serve": "1h"}}
     assert _refused(_request(tmp_path, [step], gpu_arch="x86_64")) == "endpoint_not_supported"
+
+
+MODEL = "umrs.pipeline_sdk.templates.model_script_step:ModelScriptStep"
+
+
+@pytest.mark.parametrize("entrypoint", [MODEL, "mod:B"])
+def test_a_script_model_that_needs_a_gpu_is_refused_without_one(tmp_path, entrypoint):
+    """The rule of the other staged lanes; another step still runs on the CPU."""
+    req = _request(tmp_path, [GPU_B | {"entrypoint": entrypoint, "depends_on": []}], "x86_64")
+    req.profile["gpu"]["enabled"] = False
+    if entrypoint != MODEL:
+        assert build_intent(req, s3=None, now=1_800_000_000)["steps"][0]["gpus"] == 0
+        return
+    with pytest.raises(IntentInvalid) as exc:
+        build_intent(req, s3=None, now=1_800_000_000)
+    assert exc.value.reason == "resource_not_allowed"
+    assert "this lane gives steps no GPU" in str(exc.value)

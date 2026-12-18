@@ -46,7 +46,7 @@ from umrs.model_registry.store import (
     release_connection,
 )
 from umrs.server.file_handling import verified_users_may_upload
-from umrs.server.model_bucket import bucket_folder_or_none
+from umrs.server.model_bucket import bucket_folder_or_none, with_folder_state
 from umrs.shared.auth import create_auth_context_from_request
 from umrs.shared.config import get_resolved_umrs_subdir
 
@@ -352,7 +352,11 @@ def _validate_register_request(
     if not name:
         raise ValueError("Model name is required")
     path = payload.get("path", "").strip()
-    model_ref = bucket_folder_or_none(payload.get("model_ref"), access_ctx.user_id)
+    model_ref = _recorded_folder(
+        bucket_folder_or_none(payload.get("model_ref"), access_ctx.user_id),
+        payload,
+        project_id,
+    )
     return {
         "access_ctx": access_ctx,
         "name": name,
@@ -364,6 +368,35 @@ def _validate_register_request(
         "project_id": project_id,
         "scope": scope,
     }
+
+
+def _recorded_folder(
+    folder: ModelRef | None, payload: dict[str, Any], project_id: str | None
+) -> ModelRef | None:
+    """*folder* with the state of its files, as an HTTPS registration records it."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from umrs.shared.storage.project_storage import ProjectStorageUnavailable
+
+    script = model_script_or_none(payload.get("script"))
+    try:
+        return with_folder_state(
+            folder, script, lambda place: _folder_client(place, project_id)
+        )
+    except (BotoCoreError, ClientError, ProjectStorageUnavailable) as exc:
+        raise ValueError("The model folder cannot be read now") from exc
+
+
+def _folder_client(folder: ModelRef, project_id: str | None) -> Any:
+    """The store that holds *folder* for *project_id*: the rule of the run."""
+    from umrs.shared.storage import s3_config
+    from umrs.shared.storage.project_storage import resolve_bucket_store
+
+    default = s3_config.get_s3_config()
+    store = resolve_bucket_store(
+        str(folder.bucket), project_id or None, default=default
+    )
+    return (store or default).get_client()
 
 
 def _validated_path(

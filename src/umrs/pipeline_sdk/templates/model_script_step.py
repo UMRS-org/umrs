@@ -26,17 +26,20 @@ Config (workflow.json ``steps[].config``)::
       "script": "run_model.py",                # path in the model folder
       "script_sha256": "<64 hex digits>",      # another script is refused
       "model_files": {"bucket": "alice.lab.data", "prefix": "models/linear-demo/<digest>/",
-                      "python_sha256": "<64 hex digits>",  # another state of the
-                      "files_sha256": "<64 hex digits>"},  # folder is refused
+                      "files_sha256": "<64 hex digits>"},  # other files are refused
       "input_prefix": "inputs/",               # cut off the input keys, with all before it
       "output_globs": ["outputs/*_pred.npy"],  # each must match a file
       "timeout_seconds": 600,                  # optional; else the step's own limit
       "parameters": {"scale": 2}               # normally from the run parameters
     }
 
-The two digests are those of ``umrs.model_registry.script_workflow.FolderState``.
-A lane that stages without ETags (the signed runs of a person's own HPC
-account) checks only the Python files; the signature names all other files.
+The digests are those of ``umrs.model_registry.models.FolderState``, which the
+server records when the model is registered. Before the script starts, the
+step hashes every staged model file. A missing, added or changed file fails
+the run, on every lane, with or without ETags. Compiled Python (``.pyc``,
+``__pycache__``) in the model folder fails it too, and the script runs with
+``PYTHONDONTWRITEBYTECODE=1`` and an empty ``PYTHONPYCACHEPREFIX``: Python
+neither reads nor writes bytecode next to the model files.
 
 ``inputs/a/x.csv`` and ``input-1/inputs/a/x.csv`` are both ``a/x.csv`` for the
 script. An input key without the folder ``inputs/`` keeps only its file name.
@@ -70,6 +73,10 @@ from umrs.pipeline_sdk.staged_s3 import (
     normalize_key,
     rows_sha256,
 )
+
+# The server's rule (``umrs.server.model_bucket``), which this package cannot import.
+_COMPILED = ".pyc"
+_PYCACHE = "__pycache__"
 from umrs.pipeline_sdk.step import Step, StepContext, StepResult
 
 logger = logging.getLogger(__name__)
@@ -117,8 +124,15 @@ def _sha256(raw: Any, what: str) -> str:
 
 
 def _file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
     with open(path, "rb") as handle:
-        return hashlib.sha256(handle.read()).hexdigest()
+        while block := handle.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _is_compiled(name: str) -> bool:
+    return name.endswith(_COMPILED) or _PYCACHE in name.split("/")
 
 
 def _output_globs(raw: Any) -> list[str]:
@@ -288,7 +302,6 @@ class ModelScriptStep(Step):
         self.script_sha256 = _sha256(config.get("script_sha256"), "script_sha256")
         self.model_bucket = check_bucket_name(model.get("bucket"))
         self.model_prefix = _folder(model.get("prefix"), "model_files.prefix")
-        self.python_sha256 = _sha256(model.get("python_sha256"), "python_sha256")
         self.files_sha256 = _sha256(model.get("files_sha256"), "files_sha256")
         self.input_prefix = _folder(config.get("input_prefix"), "input_prefix")
         self.output_globs = _output_globs(config.get("output_globs"))
@@ -337,7 +350,7 @@ class ModelScriptStep(Step):
         with open(os.path.join(work, "params.json"), "w", encoding="utf-8") as handle:
             json.dump(self.parameters, handle)
         self._check_script(os.path.join(work, "model", self.script))
-        self._check_folder(client, os.path.join(work, "model"), model)
+        self._check_folder(os.path.join(work, "model"), [name for name, _ in model])
         logger.info("model script %s: %d input file(s)", self.script, count)
 
     def _input_name(self, key: str) -> str:
@@ -359,32 +372,25 @@ class ModelScriptStep(Step):
                 f"SHA-256 is {found}, the workflow names {self.script_sha256}"
             )
 
-    def _check_folder(
-        self, client: StagedS3Client, folder: str, model: list[tuple[str, str]]
-    ) -> None:
+    def _check_folder(self, folder: str, names: list[str]) -> None:
         """A helper file or a weight file changes the result like the script."""
-        names = [name for name, _path in model]
-        rows = [(name, *self._size_and_etag(client, name)) for name in names]
-        python = [
-            (name, _file_sha256(os.path.join(folder, name)))
-            for name in names
-            if name.endswith(".py")
-        ]
-        same = rows_sha256(python) == self.python_sha256
-        if any(etag for _name, _size, etag in rows):
-            same = same and rows_sha256(rows) == self.files_sha256
-        if not same:
+        place = f"s3://{self.model_bucket}/{self.model_prefix}"
+        compiled = sorted(name for name in names if _is_compiled(name))
+        if compiled:
             raise RuntimeError(
-                f"the model folder s3://{self.model_bucket}/{self.model_prefix} "
-                "changed after this workflow was made. Start the model again: the "
-                "server then makes a workflow for the files that are there now"
+                f"the model folder {place} holds compiled Python ({compiled[0]}), "
+                "which the script could load in place of a checked file"
             )
-
-    def _size_and_etag(self, client: StagedS3Client, name: str) -> tuple[int, str]:
-        head = client.head_object(
-            Bucket=self.model_bucket, Key=self.model_prefix + name
-        )
-        return head["ContentLength"], head["ETag"]
+        rows = [
+            (name, os.path.getsize(path), _file_sha256(path))
+            for name in names
+            for path in [os.path.join(folder, name)]
+        ]
+        if rows_sha256(rows) != self.files_sha256:
+            raise RuntimeError(
+                f"the model folder {place} changed after the model was registered. "
+                "Register the model again to run the files that are there now"
+            )
 
     def _run_script(self, work: str, outputs: str) -> None:
         env = {
@@ -394,6 +400,9 @@ class ModelScriptStep(Step):
             "UMRS_OUTPUTS_DIR": outputs,
             "UMRS_PARAMS_FILE": os.path.join(work, "params.json"),
             "PYTHONUNBUFFERED": "1",
+            # Bytecode only from an empty folder of its own, and none written.
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPYCACHEPREFIX": os.path.join(work, "bytecode"),
         }
         script = os.path.join(work, "model", self.script)
         code, tail = _run_once([sys.executable, script], work, env, self.timeout)

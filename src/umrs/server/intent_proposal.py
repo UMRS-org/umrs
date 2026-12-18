@@ -282,8 +282,23 @@ def _time(step: dict[str, Any], part: dict[str, Any]) -> int:
     return max(_MIN_TIME, limit)
 
 
+def _check_model_gpu(step: dict[str, Any], profile: dict[str, Any]) -> None:
+    """The rule of the other staged lanes: a script model gets its GPU or is
+    refused. Here the account's profile says whether steps get one."""
+    from umrs.server.step_trust import model_gpu_refusal
+
+    refusal = model_gpu_refusal(
+        str(step.get("entrypoint") or ""),
+        _hints(step).get("gpu"),
+        gives_gpu=bool(profile["gpu"]["enabled"]),
+    )
+    if refusal:
+        raise IntentInvalid("resource_not_allowed", refusal)
+
+
 def _resources(req: ProposalRequest, step: dict[str, Any]) -> dict[str, Any]:
     profile = req.profile
+    _check_model_gpu(step, profile)
     gpus = int(_hints(step).get("gpu_count") or 1) if _needs_gpu(step, profile) else 0
     name = _partition(profile, gpus)
     part = profile["partitions"][name]

@@ -12,14 +12,15 @@ is the same act as uploading a workflow, so the same site rule decides who may.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, Depends, Header
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
-from ..model_registry.models import ModelEntry
+from ..model_registry.models import ModelEntry, ModelRef
+from ..model_registry.script_contract import ModelScript
 from ..model_registry.script_workflow import build_script_workflow, script_and_folder
 from ..model_registry.store import (
     AccessContext,
@@ -28,7 +29,11 @@ from ..model_registry.store import (
     PermissionDeniedError,
 )
 from ..server.file_handling import UploadOutcome, store_generated_workflow
-from ..server.model_bucket import check_folder_readable, stored_folder_state
+from ..server.model_bucket import (
+    check_folder_readable,
+    unchanged_folder_state,
+    with_folder_state,
+)
 from ..server.workflow_registry_handler import (
     ensure_catalog_layout,
     register_workflow,
@@ -84,20 +89,41 @@ def upload_claims(
     )
 
 
-def _build(entry: ModelEntry, user_id: str, project_id: str) -> dict[str, Any]:
-    """The workflow of *entry*, for the files that are in its folder now."""
+def folder_client(folder: ModelRef, project_id: str) -> Any:
+    """The client of the store that holds *folder* for the caller's project:
+    the rule of the run, so both read the same files."""
     from .files import bucket_store, get_s3_config
 
-    script, folder = script_and_folder(entry)
-    check_folder_readable(folder, user_id)
-    store = bucket_store(folder.bucket, project_id or None, get_s3_config())
+    return bucket_store(folder.bucket, project_id or None, get_s3_config()).get_client()
+
+
+def _store_unavailable(exc: Exception) -> NoReturn:
+    raise_typed(
+        PlatformError.models("unavailable", "The model folder cannot be read now"),
+        cause=exc,
+    )
+
+
+def recorded_folder(
+    folder: ModelRef | None, script: ModelScript | None, project_id: str
+) -> ModelRef | None:
+    """``with_folder_state`` for a request of *project_id*."""
     try:
-        state = stored_folder_state(store.get_client(), folder, script.file)
-    except (BotoCoreError, ClientError) as exc:
-        raise_typed(
-            PlatformError.models("unavailable", "The model folder cannot be read now"),
-            cause=exc,
+        return with_folder_state(
+            folder, script, lambda place: folder_client(place, project_id)
         )
+    except (BotoCoreError, ClientError) as exc:
+        _store_unavailable(exc)
+
+
+def _build(entry: ModelEntry, user_id: str, project_id: str) -> dict[str, Any]:
+    """The workflow of *entry*, if its folder still holds the registered files."""
+    _script, folder = script_and_folder(entry)
+    check_folder_readable(folder, user_id)
+    try:
+        state = unchanged_folder_state(folder_client(folder, project_id), folder)
+    except (BotoCoreError, ClientError) as exc:
+        _store_unavailable(exc)
     return build_script_workflow(entry, state)
 
 
@@ -181,9 +207,10 @@ def register(router: APIRouter) -> None:
         """Make the workflow that runs the script of a science model.
 
         For anyone who may read the entry and its bucket; both are checked on
-        each request. The workflow is stored for the caller as
-        ``model.<model name>``. The same entry and folder give the same
-        version. Start exactly the version in the answer.
+        each request. The folder must still list the files recorded when the
+        model was registered; else the answer asks to register it again. The
+        workflow is stored for the caller as ``model.<model name>``. The same
+        entry gives the same version. Start exactly the version in the answer.
         """
         try:
             entry = store.get_model(model_id, ctx)

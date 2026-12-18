@@ -76,22 +76,28 @@ def is_uploaded_step(entrypoint: str, source_path: str | None) -> bool:
     return _module_in_tree(module_name, source_path)
 
 
-def model_gpu_refusal(entrypoint: str, gpu_hint: Any) -> str | None:
-    """Why a script model that needs a GPU may not run here, or None.
+def model_gpu_refusal(entrypoint: str, gpu_hint: Any, *, gives_gpu: bool) -> str | None:
+    """Why a script model that needs a GPU may not run on a lane, or None.
 
-    A site without ``UMRS_STEP_GPU=1`` gives steps none. Another uploaded step
-    then runs without one; the entry of a model says what one run *needs*, so
-    a slow or other result must not look like a good one (2026-12-18).
+    One rule for every staged lane: a script model gets the GPUs its entry
+    asks for (``resources.gpu_count``), or the run is refused. *gives_gpu*:
+    the lane gives steps a GPU (``UMRS_STEP_GPU=1``; on the gated lane, the
+    profile of the account). Each lane checks the count itself: a Slurm lane
+    needs a partition with that many GPUs per job, and the local podman lane
+    refuses more than one. Another uploaded step still runs without a GPU,
+    as before (2026-12-18).
     """
     needs_gpu = str(gpu_hint).strip().lower() in _TRUE
-    if entrypoint.partition(":")[2] != MODEL_SCRIPT_CLASS or not needs_gpu:
-        return None
-    if os.environ.get("UMRS_STEP_GPU", "").strip() == "1":
+    if not is_model_script(entrypoint) or not needs_gpu or gives_gpu:
         return None
     return (
-        "the model needs a GPU (resources.gpu_count), and this site gives steps "
+        "the model needs a GPU (resources.gpu_count), and this lane gives steps "
         "no GPU; nothing was run"
     )
+
+
+def is_model_script(entrypoint: str) -> bool:
+    return entrypoint.partition(":")[2] == MODEL_SCRIPT_CLASS
 
 
 def workflow_has_uploaded_code(
