@@ -19,7 +19,7 @@ import os
 import re
 import time
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -495,14 +495,21 @@ class Session:
         values: dict[str, Any],
         tell: Progress,
         *,
-        model: bool,
+        model: bool = False,
     ) -> None:
         declared = run_inputs.declared_inputs(self._definition(name))
+        if model:  # the model folder is staged as code, never sent to
+            declared = replace(declared, s3_prefixes=())
+        if isinstance(data, Mapping):
+            data = {place: run_inputs.as_paths(paths) for place, paths in data.items()}
+        else:
+            data = run_inputs.as_paths(data)
         groups = run_inputs.input_groups(data, declared)
         run_inputs.refuse_param_conflicts(groups, values)
         # A wrong path stops here, before a bucket is made.
         files = _local_inputs(groups, model)
         bucket = self._ensure_bucket(_MODEL_RUNS if model else name, values, tell)
+        groups = run_inputs.input_groups(data, declared, bucket)
         sent: set[str] = set()
         for group, local in zip(groups, files, strict=True):
             if model:
@@ -512,7 +519,7 @@ class Session:
             sent.update(keys)
             if group.param:
                 values[group.param] = run_inputs.param_value(group, keys, declared)
-        self._check_prefixes(bucket, declared.prefixes, sent)
+        self._check_prefixes(bucket, _prefixes_in(bucket, declared), sent)
 
     def _definition(self, name: str) -> dict[str, Any]:
         path = f"/umrs/workflows/{quote(name, safe='')}/package"
@@ -563,6 +570,15 @@ class Session:
 
 def _silent(_message: str) -> None:
     return None
+
+
+def _prefixes_in(bucket: str, declared: run_inputs.Declared) -> tuple[str, ...]:
+    """The declared input folders that lie in *bucket*, as keys in it."""
+    return tuple(
+        prefix.removeprefix(f"s3://{bucket}/")
+        for prefix in (*declared.prefixes, *declared.s3_prefixes)
+        if not prefix.startswith("s3://") or prefix.startswith(f"s3://{bucket}/")
+    )
 
 
 def _local_inputs(
