@@ -78,6 +78,30 @@ def run(
     return _reply(config, work)
 
 
+def results(args: argparse.Namespace, config: GatewayConfig) -> dict[str, Any]:
+    """Download the files of a finished run; returns the reply to print."""
+
+    def work(session: Session) -> dict[str, Any]:
+        execution = session.status(args.execution_id)
+        state = str(execution.get("status") or "unknown")
+        if state != "succeeded":
+            reason = execution.get("error") or "the server gave no reason"
+            raise UMRSError(
+                f"The run {args.execution_id} is {state}: {reason}", code="run_not_finished"
+            )
+        values = session.results(args.execution_id)
+        files = session.download(args.execution_id, args.download)
+        result = RunResult(
+            args.execution_id,
+            state,
+            results=dict(values.get("results") or {}),
+            files=files,
+        )
+        return _result_reply(result)
+
+    return _reply(config, work)
+
+
 def run_model(
     args: argparse.Namespace,
     config: GatewayConfig,
