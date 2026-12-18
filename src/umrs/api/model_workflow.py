@@ -114,6 +114,7 @@ def recorded_folder(
     script: ModelScript | None,
     caller: tuple[str, str],
     pool: Any,
+    local_sha256: Any = None,
 ) -> ModelRef | None:
     """``with_folder_state`` for a request of *caller* (user id, project id)."""
     user_id, project_id = caller
@@ -124,6 +125,7 @@ def recorded_folder(
             lambda place: folder_client(place, project_id),
             user_id=user_id,
             pool=pool,
+            local_sha256=local_sha256,
         )
     except (BotoCoreError, ClientError) as exc:
         _store_unavailable(exc)

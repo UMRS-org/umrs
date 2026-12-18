@@ -181,16 +181,23 @@ class Session:
         return keys
 
     def _send_apart(
-        self, bucket: str, files: dict[str, Path], place: str, tell: Progress
+        self,
+        bucket: str,
+        files: dict[str, Path],
+        place: str,
+        tell: Progress,
+        digests: dict[str, str] | None = None,
     ) -> tuple[str, list[str]]:
         """Send *files* to a folder of their own: *place* and their digest.
 
         Files with other contents go to another folder, so nothing that is
         sent later replaces them. Returns the folder and the keys. Each file
         is read at most twice: for its digest, and to send it. A file that
-        changes in between stops the call.
+        changes in between stops the call. *digests*: ``file_digests`` of
+        *files*, if they were read already.
         """
-        digests = model_folder.file_digests(files)
+        if digests is None:
+            digests = model_folder.file_digests(files)
         folder = f"{place}{model_folder.folder_digest(digests)}/"
         sent = {folder + key: path for key, path in files.items()}
         known = {folder + key: digest for key, digest in digests.items()}
@@ -427,7 +434,9 @@ class Session:
         *bucket*, else of your bucket ``models``. The digest comes from the
         file names and contents, so a changed model gets a new folder. The
         server reads the folder once and records it: a run uses exactly these
-        files, and is refused after a change until you register again.
+        files, and is refused after a change until you register again. The
+        SHA-256 of each file is sent too, so files that a teammate sent
+        to the same folder before need not be read again.
 
         Hidden files are left out, with a warning that names them. A file that
         looks like a secret stops the call before anything is sent.
@@ -437,7 +446,10 @@ class Session:
         local = model_folder.read_folder(folder, str(script.get("file")))
         _warn_left_out(local.left_out, stacklevel=3)
         place = bucket or self._default_bucket(_MODELS, project_id)
-        prefix, _keys = self._send_apart(place, local.files, f"models/{name}/", tell)
+        digests = model_folder.file_digests(local.files)
+        prefix, _keys = self._send_apart(
+            place, local.files, f"models/{name}/", tell, digests
+        )
         entry = {
             "name": name,
             "scope": scope,
@@ -447,6 +459,9 @@ class Session:
             "project_id": project_id,
             "description": description,
             "huggingface_id": huggingface_id,
+            # The server then takes the SHA-256 it recorded for a file that a
+            # teammate sent, when it is the one of the file here.
+            "local_sha256": digests,
         }
         return model_http.register(self._transport, entry)
 

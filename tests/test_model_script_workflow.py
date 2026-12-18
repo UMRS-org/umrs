@@ -535,9 +535,10 @@ def test_a_file_without_a_recorded_sha256_is_read_within_a_bound(client, catalog
     response = client.post("/umrs/models", params=ALICE, json=BODY)
     assert response.status_code == 400, response.text
     detail = response.json()["detail"]
-    assert "no SHA-256 of your upload for 1 files" in detail
+    assert "no SHA-256 it can take for 1 files" in detail
     assert "largest weights/w.txt" in detail
     assert "reads at most 0 bytes during a registration" in detail
+    assert "Register from a local copy of the folder: `umrs model register --from" in detail
     assert (reads, catalog.rows) == ([], {})
 
 
@@ -551,6 +552,46 @@ def test_another_writer_cannot_pin_the_sha256_of_other_bytes(client, catalog, re
     model_id = _register(client)
     assert reads == [FOLDER + "weights/w.txt"]
     assert catalog.rows[model_id]["model_ref_json"]["folder_state"] == STATE.to_dict()
+
+
+SENT = {name: step_tests.sha256(body) for name, body in step_tests.MODEL.items()}
+
+
+def test_the_upload_of_a_teammate_counts_when_the_client_sent_the_same_sha256(
+    client, catalog, reads
+):
+    """The folder is named by its content, so a teammate who sent the same
+    files first owns the rows. The SHA-256 of the local files proves that the
+    person who registers holds those very bytes."""
+    client.app.state.umrs_db_pool = Recorded(**{name: {"uploader": "bob"} for name in SENT})
+    model_id = _register(client, local_sha256=SENT)
+    assert reads == []
+    assert catalog.rows[model_id]["model_ref_json"]["folder_state"] == STATE.to_dict()
+
+
+def test_a_sent_sha256_cannot_take_the_row_of_other_bytes(client, catalog, reads, monkeypatch):
+    """A writer of the bucket sent other bytes with the same MD5 and size
+    first: the SHA-256 of that row is not the one of the local file, so the
+    file is read, and a folder too large to read names a bucket of one's own."""
+    other = {"uploader": "mallory", "sha256": "e" * 64}
+    client.app.state.umrs_db_pool = Recorded(**{"weights/w.txt": other})
+    response = client.post("/umrs/models", params=ALICE, json=BODY | {"local_sha256": SENT})
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert "another writer of the bucket can have sent other contents" in detail
+    assert "`umrs model register --from <folder> --bucket <bucket>`" in detail
+    monkeypatch.setattr(model_bucket, "MAX_READ_BYTES", 1024)
+    model_id = _register(client, local_sha256=SENT)
+    assert reads == [FOLDER + "weights/w.txt"]
+    assert catalog.rows[model_id]["model_ref_json"]["folder_state"] == STATE.to_dict()
+
+
+@pytest.mark.parametrize("sent", [{"run_model.py": "E" * 64}, {"run_model.py": "e" * 63}])
+def test_a_malformed_local_sha256_is_refused(client, catalog, sent):
+    response = client.post("/umrs/models", params=ALICE, json=BODY | {"local_sha256": sent})
+    assert response.status_code == 400, response.text
+    assert "64 hex digits" in response.json()["detail"]
+    assert catalog.rows == {}
 
 
 def test_zeromq_registration_takes_the_recorded_sha256_too(bucket, reads, monkeypatch):

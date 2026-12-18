@@ -85,6 +85,8 @@ class _StoreConfig:
 class _BucketRows:
     def __init__(self) -> None:
         self.rows: dict[str, user_buckets.UserBucket] = {}
+        #: The ADR-080 access list of a bucket: the other people who may use it.
+        self.members: dict[str, set[str]] = {}
 
     def add(self, entry: user_buckets.UserBucket) -> bool:
         self.rows[entry.bucket] = entry
@@ -98,7 +100,8 @@ class _BucketRows:
         return row.owner_id if row else None
 
     def can_access(self, bucket: str, user_id: str) -> bool:
-        return self.owner_of(bucket) == user_id
+        members = self.members.get(user_buckets.input_bucket_of(bucket), set())
+        return self.owner_of(bucket) == user_id or user_id in members
 
 
 class Gateway:
@@ -106,6 +109,8 @@ class Gateway:
 
     def __init__(self) -> None:
         self.url = ""
+        self.user = "alice"  # the person the gateway names for each request
+        self.app: FastAPI | None = None
         self.store = MemoryStore()
         self.requests: list[tuple[str, str]] = []
         self.started: list[dict[str, Any]] = []
@@ -181,7 +186,7 @@ def _edge(app: FastAPI, gateway: Gateway) -> None:
         request.scope["path"] = path.replace("/gw/", "/umrs/", 1)
         request.scope["headers"] = [
             *request.scope["headers"],
-            (b"x-user-id", b"alice"),
+            (b"x-user-id", gateway.user.encode()),
             (b"x-verified-project-id", b"demo"),
             (b"x-project-id", b"demo"),
         ]
@@ -233,7 +238,7 @@ def running_gateway(
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         gateway.url = f"http://127.0.0.1:{listener.getsockname()[1]}"
-        app = _app(gateway, more_routes)
+        app = gateway.app = _app(gateway, more_routes)
         server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
         thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         thread.start()

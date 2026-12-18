@@ -208,6 +208,12 @@ MODEL_REF_HELP = (
     'script and the model files, {"type": "s3_ref", "bucket": "<bucket>", '
     '"key": "<folder>/"}. The caller must be allowed to read the bucket'
 )
+LOCAL_SHA256_HELP = (
+    "Only with model_ref: the SHA-256 the client computed for each file of the "
+    "local folder it sent there, by name in the folder. A recorded SHA-256 of "
+    "a file that another person uploaded is then taken when it is the same; "
+    "otherwise registration reads the file"
+)
 
 
 class ModelCreateRequest(BaseModel):
@@ -242,6 +248,7 @@ class ModelCreateRequest(BaseModel):
         None, description="Model capabilities"
     )
     script: dict[str, Any] | None = Field(None, description=SCRIPT_HELP)
+    local_sha256: dict[str, str] | None = Field(None, description=LOCAL_SHA256_HELP)
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -1037,7 +1044,12 @@ async def create_model(
         _check_model_creation_quota(request.project_id)
         folder = _requested_folder(request.model_ref, owner_id, ctx, request.name)
         folder = await run_in_threadpool(
-            recorded_folder, folder, script, (ctx.user_id, claims.project_id), pool
+            recorded_folder,
+            folder,
+            script,
+            (ctx.user_id, claims.project_id),
+            pool,
+            request.local_sha256,
         )
 
         model = store.create_model(
