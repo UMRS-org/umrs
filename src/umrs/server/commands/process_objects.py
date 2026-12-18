@@ -72,6 +72,7 @@ def _report_fully_skipped(ctx: HandlerContext, result, client_callbacks) -> None
             ctx.buckets_cfg,
             result.fully_skipped(),
             _KEY,
+            tables=result.tables,
         )
     except Exception:
         logger.warning(

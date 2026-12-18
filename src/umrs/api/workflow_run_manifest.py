@@ -251,14 +251,22 @@ def _native_ref(
 ) -> tuple[str, str] | None:
     """Where a declared output is. A run whose outputs are held wrote to no
     bucket, also when its parameters name one (the server had no usable store
-    settings): its keys are under the in-memory bucket. None: not held, so
-    not known to exist."""
+    settings): its own-bucket keys are under the in-memory bucket. A declared
+    output in another bucket is already a native reference when the run's
+    owner may read that bucket. None: not held or not readable, so not known
+    to exist."""
+    from ..server.step_staging import bucket_owned_by
     from .workflows import _run_buckets
 
     if not held or ref in held:
         return ref
     memory = (_run_buckets(None)[1], ref[1])
     own_bucket = ref[0] == _run_buckets(run.params)[1]
+    if not own_bucket:
+        # The route admits the run's owner (or an admin); a declaration must
+        # not make an otherwise unreadable bucket visible in the manifest.
+        owner = getattr(run.record, "user_id", None) or run.execution.get("user_id")
+        return ref if bucket_owned_by(ref[0], str(owner or "")) else None
     return memory if own_bucket and memory in held else None
 
 

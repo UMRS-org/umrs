@@ -107,6 +107,9 @@ def test_owner_sees_queued_work_with_counts(pipeline):
     assert body == {
         "bucket": IMAGES,
         "pipeline_configured": True,
+        "settings_source": "config_file",
+        "modality": "image",
+        "model": "clip",
         "status": "Queued",
         "status_source": "live",
         "objects_indexed": 7,

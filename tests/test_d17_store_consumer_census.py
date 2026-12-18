@@ -55,6 +55,9 @@ STORE_CONSUMER_CENSUS = {
     "jobs/batch_infer.py": "server_default",
     "jobs/model_eval.py": "server_default",
     "plugins/runner.py": "server_default",
+    # The object pipeline reads the server's store only: the buckets API refuses
+    # pipeline settings in a project bound to another store.
+    "server/bucket_pipeline.py": "server_default",
     # The shared definition itself matches the environment marker.
     "shared/storage/s3_config.py": "config_definition",
     # These workers construct their own clients from injected process settings.

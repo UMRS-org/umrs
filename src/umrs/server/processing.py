@@ -1,5 +1,6 @@
 """S3 object processing pipeline: embedding computation and storage."""
 
+import contextlib
 import logging
 import os
 import threading
@@ -299,6 +300,17 @@ def _submitted_counts(items) -> dict[str, int]:
     )
 
 
+def _tables_written(items) -> dict[str, str]:
+    """The table each bucket's objects go to, for STATUS. Each item took it
+    from the settings of its time, which may have changed while it waited. Of
+    several items of one bucket the last one counts: it is the newest."""
+    return {
+        item["path_to_bucket"]: item["table_name"]
+        for item in items
+        if item.get("table_name")
+    }
+
+
 def _skipped_counts(items) -> dict[str, int]:
     return _sum_per_bucket(
         (item["path_to_bucket"], item["_skipped_indexed"])
@@ -366,7 +378,10 @@ class _GroupStatus:
 
     def bucket_done(self, bucket, ok) -> None:
         self._buckets_done.add(bucket)
-        self._buckets_cfg.update_num_objects(self.paths[bucket])
+        # KeyError: the bucket was purged meanwhile. The job goes on, it may
+        # hold buckets of other users.
+        with contextlib.suppress(KeyError):
+            self._buckets_cfg.update_num_objects(self.paths[bucket])
         self._close_work(bucket, ok)
         for cid in self._client_sets[bucket]:
             if not ok:
@@ -516,7 +531,11 @@ def process_model_group(
     # Each bucket gets its own status (Pending until its first forward pass):
     # this job serves many clients, its own status says nothing about one.
     active_threads.update_thread_dict(
-        buckets_cfg, _submitted_counts(items), key, work_status=ThreadStatus.PENDING
+        buckets_cfg,
+        _submitted_counts(items),
+        key,
+        work_status=ThreadStatus.PENDING,
+        tables=_tables_written(items),
     )
     _annotate_skipped(active_threads, items, key)
 

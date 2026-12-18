@@ -22,7 +22,7 @@ from umrs.server.config import (
 from umrs.shared.buckets import BucketsCfg
 from umrs.shared.pg import BlockingThreadedConnectionPool
 from umrs.shared.pg_settings import pg_connect_kwargs
-from umrs.shared.sql_helpers import create_db_name, metadata_dict
+from umrs.shared.sql_helpers import create_db_name, is_api_buckets_db, metadata_dict
 
 # Per-process cache of per-experience DataBase/connection-pool objects, keyed
 # by db_name. create_db() is called on every server start AND on every
@@ -521,8 +521,16 @@ def _adopt_legacy_database(cur, db_name: str, legacy_db_name: str) -> bool:
 
     Best-effort: on any failure the caller falls through and creates a fresh
     database, leaving the legacy one untouched for manual migration.
-    Returns True when the legacy database was adopted.
+    Returns True when the legacy database was adopted. The database of an
+    owner's API buckets is never one: any config file can spell its name.
     """
+    if is_api_buckets_db(legacy_db_name):
+        logger.warning(
+            "Database '%s' belongs to API buckets; not adopted as '%s'",
+            legacy_db_name,
+            db_name,
+        )
+        return False
     cur.execute("SELECT 1 FROM pg_database WHERE datname = %s;", (legacy_db_name,))
     if not cur.fetchone():
         return False
@@ -950,200 +958,185 @@ def enable_table_notifications(conn, table_name: str):
                 raise
 
 
-def configure_table(data_base, sql_cfg, modality_name, model):
-    conn = data_base.get_conn()
+_TEXT_COLUMNS = (
+    {"name": "_content", "type": "TEXT"},
+    {"name": "chunk_start", "type": "BIGINT"},
+    {"name": "chunk_end", "type": "BIGINT"},
+    {"name": "chunk_md5", "type": "TEXT"},
+)
 
-    table_name = sql_cfg["table_name"].lower()
-    (f"\t\t\t--> Configuring table '{table_name}'...")
-    table_columns = []
-    column = {"name": "id", "type": "SERIAL PRIMARY KEY"}
-    table_columns.append(column)
-    column = {"name": "s3_object", "type": "TEXT"}
-    table_columns.append(column)
-    column = {"name": "checksum", "type": "TEXT"}
-    table_columns.append(column)
-    store_embeddings_flag = False
-    column = {"name": "date", "type": "DATE"}
-    table_columns.append(column)
-    column = {"name": "time", "type": "TIME"}
-    table_columns.append(column)
+
+def _wanted_columns(sql_cfg, model, is_text: bool) -> list[dict]:
+    """The columns of an embedding table, without its UNIQUE constraint."""
+    columns = [
+        {"name": "id", "type": "SERIAL PRIMARY KEY"},
+        {"name": "s3_object", "type": "TEXT"},
+        {"name": "checksum", "type": "TEXT"},
+        {"name": "date", "type": "DATE"},
+        {"name": "time", "type": "TIME"},
+    ]
     if sql_cfg["store_embeddings"] == "yes":
-        store_embeddings_flag = True
-        vector_size = model.embedding_vector_size
-        column = {"name": "embedding", "type": f"VECTOR({vector_size})"}
-        table_columns.append(column)
-        column = {"name": "model", "type": "TEXT"}
-        table_columns.append(column)
+        columns.append(
+            {"name": "embedding", "type": f"VECTOR({model.embedding_vector_size})"}
+        )
+        columns.append({"name": "model", "type": "TEXT"})
+    if model.return_type == "file":
+        columns.append({"name": "saved_s3_object", "type": "TEXT"})
+    elif model.return_type not in (None, "embedding", "raw"):
+        logger.info(
+            f"WARNING: Unknown return type '{model.return_type}' — no extra columns or notifications added"
+        )
+    columns.extend(sql_cfg["meta_data"])
+    if is_text:
+        columns.extend(_TEXT_COLUMNS)
+    return columns
 
-    if model.return_type is not None:
-        if model.return_type == "file":
-            column = {"name": "saved_s3_object", "type": "TEXT"}
-            table_columns.append(column)
-        elif model.return_type in ("embedding", "raw"):
-            pass  # no extra column needed
-        else:
-            logger.info(
-                f"WARNING: Unknown return type '{model.return_type}' — no extra columns added"
+
+def _create_hnsw_index(cur, table_name) -> None:
+    cur.execute(
+        sql.SQL(
+            "CREATE INDEX IF NOT EXISTS {} ON {} USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);"
+        ).format(
+            sql.Identifier(f"idx_{table_name}_embedding_hnsw"),
+            sql.Identifier(table_name),
+        )
+    )
+
+
+def _create_indexes(conn, cur, table_name, store_embeddings) -> None:
+    """Helpful indexes (IF NOT EXISTS is idempotent; safe after a race too)."""
+    try:
+        for column in ("s3_object", "checksum"):
+            cur.execute(
+                sql.SQL("CREATE INDEX IF NOT EXISTS {} ON {} ({});").format(
+                    sql.Identifier(f"idx_{table_name}_{column}"),
+                    sql.Identifier(table_name),
+                    sql.Identifier(column),
+                )
             )
+        if store_embeddings:
+            _create_hnsw_index(cur, table_name)
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logger.info(
+            f"\t\t\t--> Warning: failed creating indexes on '{table_name}': {e}"
+        )
 
-    for column in sql_cfg["meta_data"]:
-        table_columns.append(column)
 
-    if modality_name in ("text", "text_file", "text file"):
-        columns_to_add = [
-            {"name": "_content", "type": "TEXT"},
-            {"name": "chunk_start", "type": "BIGINT"},
-            {"name": "chunk_end", "type": "BIGINT"},
-            {"name": "chunk_md5", "type": "TEXT"},
-        ]
-        table_columns.extend(columns_to_add)
-        table_columns.append({"name": "UNIQUE(s3_object, chunk_start)", "type": ""})
-    else:
-        table_columns.append({"name": "UNIQUE(s3_object)", "type": ""})
-
-    metadata = metadata_dict(sql_cfg)
-
-    ensure_pgvector_enabled(conn)
-    cur = conn.cursor()
-
-    # Check if table exists
+def _create_table_if_missing(conn, cur, table_name, columns, unique, store_embeddings):
     cur.execute(
         "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = %s);",
         (table_name,),
     )
-    table_exists = cur.fetchone()[0]
-
-    if not table_exists:
-        # Create table if it doesn't exist
-        column_defs = ", ".join(
-            [f"{column['name']} {column['type']}" for column in table_columns]
-        )
-        create_query = sql.SQL("CREATE TABLE {} ({});").format(
-            sql.Identifier(table_name), sql.SQL(column_defs)
-        )
-        try:
-            cur.execute(create_query)
-            conn.commit()
-            logger.info(f"\t\t\t--> Table '{table_name}' created successfully.")
-        except (psycopg2.errors.UniqueViolation, psycopg2.errors.DuplicateTable):
-            # Sequence or table already exists (leftover from partial creation or race)
-            conn.rollback()
-            logger.info(
-                f"\t\t\t--> Table '{table_name}' already exists (concurrent creation)."
-            )
-            table_exists = True
-        # Create helpful indexes (IF NOT EXISTS is idempotent; safe after race too)
-        try:
-            cur.execute(
-                sql.SQL("CREATE INDEX IF NOT EXISTS {} ON {} (s3_object);").format(
-                    sql.Identifier(f"idx_{table_name}_s3_object"),
-                    sql.Identifier(table_name),
-                )
-            )
-            cur.execute(
-                sql.SQL("CREATE INDEX IF NOT EXISTS {} ON {} (checksum);").format(
-                    sql.Identifier(f"idx_{table_name}_checksum"),
-                    sql.Identifier(table_name),
-                )
-            )
-            if store_embeddings_flag:
-                cur.execute(
-                    sql.SQL(
-                        "CREATE INDEX IF NOT EXISTS {} ON {} USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);"
-                    ).format(
-                        sql.Identifier(f"idx_{table_name}_embedding_hnsw"),
-                        sql.Identifier(table_name),
-                    )
-                )
-            conn.commit()
-        except Exception as e:
-            conn.rollback()
-            logger.info(
-                f"\t\t\t--> Warning: failed creating indexes on '{table_name}': {e}"
-            )
-
-    # enable notification for table that generate something so the server can listen to such notifications
-    if model.return_type is not None:
-        if model.return_type == "file":
-            enable_table_notifications(conn, table_name)
-        elif model.return_type in ("embedding", "raw"):
-            pass  # no notifications needed
-        else:
-            logger.info(
-                f"WARNING: Unknown return type '{model.return_type}' — skipping notifications"
-            )
-
-    else:
-        # Validate existing table schema
+    if cur.fetchone()[0]:
+        return
+    column_defs = ", ".join(
+        [f"{column['name']} {column['type']}" for column in columns]
+        + [f"UNIQUE({unique})"]
+    )
+    try:
         cur.execute(
-            "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = %s;",
-            (table_name,),
+            sql.SQL("CREATE TABLE {} ({});").format(
+                sql.Identifier(table_name), sql.SQL(column_defs)
+            )
         )
-        existing_columns = {row[0]: row[1] for row in cur.fetchall()}
+        conn.commit()
+        logger.info(f"\t\t\t--> Table '{table_name}' created successfully.")
+    except (psycopg2.errors.UniqueViolation, psycopg2.errors.DuplicateTable):
+        # Sequence or table already exists (leftover from partial creation or race)
+        conn.rollback()
+        logger.info(
+            f"\t\t\t--> Table '{table_name}' already exists (concurrent creation)."
+        )
+    _create_indexes(conn, cur, table_name, store_embeddings)
 
-        # Remove UNIQUE constraint rows
-        real_columns = [
-            col
-            for col in table_columns
-            if not col["name"].upper().startswith("UNIQUE(")
-        ]
 
-        # Verify required columns exist in the table (metadata columns must also exist)
-        core_required = real_columns
-        for column in core_required:
-            if column["name"] not in existing_columns:
-                sys.exit(
-                    f"Missing column: {column['name']} ({column['type']}) in '{table_name}'.\nExisting columns: {list(existing_columns.keys())}"
-                )
+def _ensure_hnsw_index(conn, cur, table_name) -> None:
+    """The HNSW index of a table made before the index existed (upgrades)."""
+    hnsw_idx_name = f"idx_{table_name}_embedding_hnsw"
+    cur.execute(
+        "SELECT 1 FROM pg_indexes WHERE tablename = %s AND indexname = %s;",
+        (table_name, hnsw_idx_name),
+    )
+    if cur.fetchone() is not None:
+        return
+    try:
+        _create_hnsw_index(cur, table_name)
+        conn.commit()
+        logger.info(
+            f"\t\t\t--> Created HNSW index '{hnsw_idx_name}' on '{table_name}'."
+        )
+    except Exception as e:
+        conn.rollback()
+        logger.info(
+            f"\t\t\t--> Warning: failed creating HNSW index on '{table_name}': {e}"
+        )
 
-        table_vector_size = get_vector_size(cur, table_name)
-        if sql_cfg.get("store_embeddings") == "yes":
-            expected_size = getattr(model, "embedding_vector_size", None)
-            if expected_size is not None and table_vector_size != expected_size:
-                sys.exit(
-                    f"Error: SQL configuration mismatch!\nExpected vector size {expected_size} per model, found {table_vector_size} in database for table '{table_name}'."
-                )
-            msg_size = expected_size if expected_size is not None else table_vector_size
-            logger.info(
-                f"\t\t\t--> Table '{table_name}' already exists with {len(existing_columns)} columns. Embedding vector size: {msg_size}"
-            )
-            # Ensure HNSW index exists (handles upgrades of existing deployments)
-            hnsw_idx_name = f"idx_{table_name}_embedding_hnsw"
-            cur.execute(
-                "SELECT 1 FROM pg_indexes WHERE tablename = %s AND indexname = %s;",
-                (table_name, hnsw_idx_name),
-            )
-            if cur.fetchone() is None:
-                try:
-                    cur.execute(
-                        sql.SQL(
-                            "CREATE INDEX IF NOT EXISTS {} ON {} USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);"
-                        ).format(
-                            sql.Identifier(hnsw_idx_name),
-                            sql.Identifier(table_name),
-                        )
-                    )
-                    conn.commit()
-                    logger.info(
-                        f"\t\t\t--> Created HNSW index '{hnsw_idx_name}' on '{table_name}'."
-                    )
-                except Exception as e:
-                    conn.rollback()
-                    logger.info(
-                        f"\t\t\t--> Warning: failed creating HNSW index on '{table_name}': {e}"
-                    )
-        else:
-            logger.info(
-                f"\t\t\t--> Table '{table_name}' already exists with {len(existing_columns)} columns. Embeddings not stored."
+
+def _check_table(conn, cur, table_name, columns, sql_cfg, model) -> None:
+    """Exit unless the table has every wanted column (metadata columns too)
+    and vectors of the model's size."""
+    cur.execute(
+        "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = %s;",
+        (table_name,),
+    )
+    existing_columns = {row[0]: row[1] for row in cur.fetchall()}
+    for column in columns:
+        if column["name"] not in existing_columns:
+            sys.exit(
+                f"Missing column: {column['name']} ({column['type']}) in '{table_name}'.\nExisting columns: {list(existing_columns.keys())}"
             )
 
-    columns = get_table_columns_and_types(conn, table_name)
-    data_base.add_table(table_name, columns)
+    described = f"\t\t\t--> Table '{table_name}' already exists with {len(existing_columns)} columns."
+    if sql_cfg["store_embeddings"] != "yes":
+        logger.info(f"{described} Embeddings not stored.")
+        return
+    table_vector_size = get_vector_size(cur, table_name)
+    expected_size = getattr(model, "embedding_vector_size", None)
+    if expected_size not in (None, table_vector_size):
+        sys.exit(
+            f"Error: SQL configuration mismatch!\nExpected vector size {expected_size} per model, found {table_vector_size} in database for table '{table_name}'."
+        )
+    logger.info(f"{described} Embedding vector size: {table_vector_size}")
+    _ensure_hnsw_index(conn, cur, table_name)
 
-    # Cleanup
-    cur.close()
-    data_base.put_conn(conn)
-    return table_name, store_embeddings_flag, metadata
+
+def _set_up_table(conn, data_base, table_name, sql_cfg, modality_name, model) -> None:
+    is_text = modality_name in ("text", "text_file", "text file")
+    columns = _wanted_columns(sql_cfg, model, is_text)
+    ensure_pgvector_enabled(conn)
+    with conn.cursor() as cur:
+        _create_table_if_missing(
+            conn,
+            cur,
+            table_name,
+            columns,
+            unique="s3_object, chunk_start" if is_text else "s3_object",
+            store_embeddings=sql_cfg["store_embeddings"] == "yes",
+        )
+        if model.return_type is None:
+            _check_table(conn, cur, table_name, columns, sql_cfg, model)
+        elif model.return_type == "file":
+            # the server listens to the table the model's results go to
+            enable_table_notifications(conn, table_name)
+    data_base.add_table(table_name, get_table_columns_and_types(conn, table_name))
+
+
+def configure_table(data_base, sql_cfg, modality_name, model):
+    """Create the embedding table of a bucket, or check the one that exists;
+    ``(table name, whether it stores embeddings, metadata)``. Exits when the
+    existing table does not fit. Whatever happens, the pool gets its
+    connection back: a server that goes on after a failure still needs it."""
+    table_name = sql_cfg["table_name"].lower()
+    conn = data_base.get_conn()
+    ready = False
+    try:
+        _set_up_table(conn, data_base, table_name, sql_cfg, modality_name, model)
+        ready = True
+    finally:
+        data_base.put_conn(conn, close=not ready)
+    return table_name, sql_cfg["store_embeddings"] == "yes", metadata_dict(sql_cfg)
 
 
 def is_string_type(sql_type):

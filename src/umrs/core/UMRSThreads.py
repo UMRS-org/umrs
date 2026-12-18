@@ -7,6 +7,7 @@ import threading
 import time
 from concurrent.futures import Future
 from datetime import datetime
+from types import MappingProxyType
 
 from umrs.core.ephemeral_store import EphemeralStore
 from umrs.core.model_batch_dispatcher import RIVAULT, ModelBatchDispatcher, group_kind
@@ -114,13 +115,19 @@ def _nb_objects(s3_keys):
     return len(s3_keys) if s3_keys is not None else "N/A"
 
 
-def _work_entry(bucket_fields, path_to_bucket, s3_keys, key) -> dict:
-    """One STATUS work for a bucket, its user the bucket owner."""
+#: No table given: each work records the one of its bucket's live settings.
+_LIVE_TABLES = MappingProxyType({})
+
+
+def _work_entry(bucket_fields, path_to_bucket, s3_keys, key, table=None) -> dict:
+    """One STATUS work for a bucket, its user the bucket owner. *table* is the
+    one the job writes to, when it is known: the bucket's settings may have
+    changed since the job took its own."""
     owner, table_name, modality_name, db_name = bucket_fields
     return {
         "user": owner,
         "data_base": db_name,
-        "table_name": table_name,
+        "table_name": table or table_name,
         "modality_name": modality_name,
         "bucket": path_to_bucket,
         "work_type": key,
@@ -302,7 +309,7 @@ class UMRSThreads:
         ``download_results`` reads as "nothing in progress". The entry's key
         travels on the group's first item; ``drop_queued_works`` removes it.
         """
-        from umrs.server.processing import _submitted_counts
+        from umrs.server.processing import _submitted_counts, _tables_written
 
         queued_key = f"queued-{next(self._queued_seq)}"
         self.update_thread_dict(
@@ -311,6 +318,7 @@ class UMRSThreads:
             key,
             thread_ident=queued_key,
             work_status=ThreadStatus.QUEUED,
+            tables=_tables_written(items),
         )
         items[0][_QUEUED_KEY] = queued_key
 
@@ -712,6 +720,7 @@ class UMRSThreads:
         *,
         user=None,
         work_status=None,
+        tables=_LIVE_TABLES,
     ):
         """Register the thread's works (one per bucket) as Running.
 
@@ -719,6 +728,8 @@ class UMRSThreads:
         (KNN by an ADR-080 shared-bucket member: their STATUS, not the owner's).
         With *work_status*, each work also gets its own status (then moved by
         ``set_work_status``): a client's STATUS reads its works, not the entry.
+        *tables* gives the table each bucket's objects go to, else the one of
+        its live settings is recorded.
         """
         array_of_works = []
         for path_to_bucket in keys_per_bucket:
@@ -730,7 +741,11 @@ class UMRSThreads:
                 )
                 continue
             work = _work_entry(
-                result, path_to_bucket, keys_per_bucket[path_to_bucket], key
+                result,
+                path_to_bucket,
+                keys_per_bucket[path_to_bucket],
+                key,
+                table=tables.get(path_to_bucket),
             )
             if user:
                 work["user"] = user
@@ -794,9 +809,12 @@ class UMRSThreads:
         self.record_status_for_users_by_key(users, key)
         return users
 
-    def record_skipped_work(self, buckets_cfg, skipped_per_bucket, key) -> None:
+    def record_skipped_work(
+        self, buckets_cfg, skipped_per_bucket, key, *, tables
+    ) -> None:
         """A finished STATUS entry for buckets whose every object was skipped
-        as already indexed (no pool thread runs for them).
+        as already indexed (no pool thread runs for them). *tables* gives the
+        table each bucket's objects were found in.
 
         The entry is closed whatever fails after it was registered (review
         U1): the collector thread exits, so nothing else would mark it Done.
@@ -804,7 +822,9 @@ class UMRSThreads:
         if not skipped_per_bucket:
             return
         try:
-            self.update_thread_dict(buckets_cfg, dict(skipped_per_bucket), key)
+            self.update_thread_dict(
+                buckets_cfg, dict(skipped_per_bucket), key, tables=tables
+            )
             self.annotate_works("nb_skipped_indexed", skipped_per_bucket, key)
         finally:
             self._finish_own_entry(key)

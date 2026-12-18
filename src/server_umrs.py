@@ -31,6 +31,7 @@ from umrs.core.thread_pool import PoolConfig, ThreadPoolManager
 from umrs.core.zmq_security import ZMQSecurityConfig
 from umrs.inference.embedding_backend import LocalEmbeddingBackend
 from umrs.orchestrator.site_config import resolve_site_config_path
+from umrs.server.bucket_pipeline import add_stored_buckets
 from umrs.server.commands import HandlerContext, build_registry
 from umrs.server.commands.base import make_status_callback
 from umrs.server.config import ENABLE_PRETTY_PRINT
@@ -249,7 +250,7 @@ def perform_initial_config(
     admin_s3_configuration_file, users, server_cfg = load_server_cfg_file(
         configure_file
     )
-    check_duplicated_database(users)
+    duplicates = check_duplicated_database(users)
     print("Configuration loaded successfully.")
 
     # Task 10: model path boot check — fail fast if paths are inaccessible
@@ -294,6 +295,8 @@ def perform_initial_config(
 
     server_cfg = ServerCfg()
     _configure_users_or_exit(users, server_cfg, control_mq, allow_modality_errors)
+    server_cfg.buckets_cfg.config_file_buckets |= duplicates
+    add_stored_buckets(server_cfg.buckets_cfg)
 
     import torch
 

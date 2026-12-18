@@ -372,10 +372,21 @@ class BatchInferBackend:
         """Run the loop with cancel-bus + row-boundary honesty."""
         try:
             rows, s3_key = await self._drive_rows(ctx)
+            payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + (
+                "\n" if rows else ""
+            )
+            size_bytes = len(payload.encode("utf-8"))
             ctx.progress = {
                 **ctx.progress,
                 "status": "completed",
                 "s3_key": s3_key,
+                "size_bytes": size_bytes,
+            }
+        except asyncio.CancelledError:
+            ctx.progress = {
+                **ctx.progress,
+                "status": "cancelled",
+                "cancel_reason": "cancelled mid-loop",
             }
         except DownloadCancelledError as exc:
             ctx.progress = {
@@ -392,11 +403,13 @@ class BatchInferBackend:
             }
         finally:
             self._handles.pop(ctx.attempt_id, None)
-            await self.batch_registry.remove(ctx.attempt_id)
 
 
 class BatchInferStatusChecker(BackendStatusChecker):
     """Read the batch registry's progress into terminal-or-running verdicts."""
+
+    def __init__(self, batch_registry: BatchTaskRegistry | None = None) -> None:
+        self.batch_registry = batch_registry
 
     @property
     def job_type(self) -> JobType:
@@ -407,16 +420,23 @@ class BatchInferStatusChecker(BackendStatusChecker):
         attempt: JobAttempt,
         job: Job,
     ) -> AttemptCheckResult:
-        registry = get_batch_registry()
+        registry = (
+            self.batch_registry
+            if self.batch_registry is not None
+            else get_batch_registry()
+        )
         ctx = await registry.get(attempt.attempt_id)
         progress = (ctx.progress or {}) if ctx else {}
         state = progress.get("status")
         if state == "completed":
+            await registry.remove(attempt.attempt_id)
             return AttemptCheckResult.succeeded(metrics=dict(progress))
         if state == "cancelled":
+            await registry.remove(attempt.attempt_id)
             reason = progress.get("cancel_reason", "")
-            return AttemptCheckResult.failed(f"cancelled: {reason}")
+            return AttemptCheckResult(status="cancelled", exit_reason=f"cancelled: {reason}")
         if state == "failed":
+            await registry.remove(attempt.attempt_id)
             return AttemptCheckResult.failed(progress.get("error") or "")
         if state in (None, "running", ""):
             # In-flight or not yet told its first progress row.

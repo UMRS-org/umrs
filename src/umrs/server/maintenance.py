@@ -5,6 +5,11 @@ import time
 from typing import Any
 
 from umrs.core.TaskCmdStatus import TaskCmd, TaskStatus
+from umrs.server.bucket_pipeline import (
+    add_stored_buckets,
+    configuration_held,
+    forget_buckets,
+)
 from umrs.server.provisioning import ServerCfg, configure_user
 from umrs.server.sql import check_S3_object_status_in_db
 from umrs.shared.pretty_print import (
@@ -12,8 +17,8 @@ from umrs.shared.pretty_print import (
     pretty_print_check,
     pretty_print_recompute,
 )
-from umrs.shared.sql_helpers import create_db_name
-from umrs.shared.storage.s3 import list_s3_bucket
+from umrs.shared.sql_helpers import create_db_name, reserved_for_api_buckets
+from umrs.shared.storage.s3 import list_s3_bucket, make_path_to_bucket_string
 
 logger = logging.getLogger(__name__)
 
@@ -229,15 +234,10 @@ def check_objects(
     if update_status_callback:
         update_status_callback(TaskStatus.RUNNING)
 
-    perform_update = False
-    check_dict = {}
-    for path_to_bucket, entry in buckets_cfg.items():
-        # skip none matching username
-        if username is not None and username != entry.s3_username:
-            continue
+    def _check_bucket(path_to_bucket, entry):
         nb_not_found, nb_match, nb_mismatch, nb_error = 0, 0, 0, 0
         s3_objects, total_size, checksums = list_s3_bucket(
-            entry.s3_connection, path_to_bucket
+            entry.s3_connection, path_to_bucket, raise_errors=True
         )
         status = check_S3_object_status_in_db(
             path_to_bucket, s3_objects, checksums, buckets_cfg
@@ -255,11 +255,7 @@ def check_objects(
             else:
                 logger.info(f"Error: {status[i]['message']}")
                 nb_error += 1
-
-        if len(s3_objects) != nb_match:
-            perform_update = True
-
-        check_dict[path_to_bucket] = {
+        return {
             "bucket_alias": entry.bucket_alias,
             "nb_objects": len(s3_objects),
             "modality_name": entry.modality_name,
@@ -272,37 +268,116 @@ def check_objects(
             "Errors": nb_error,
         }
 
-    if active_threads.is_worker_thread():
+    def _outcome(check_dict, perform_update, failed):
+        summary = pretty_print_check(check_dict, print_output=False)
+        if log_output:
+            logger.info(summary)
+        if perform_update:
+            note = (
+                "\n⚠️ Warning: The database is not fully consistent with the "
+                "objects stored in S3.\n→ To recompute and update the missing or "
+                "mismatched entries, restart the server with the `--force-update` option."
+            )
+        else:
+            note = (
+                "\n ✅ No problem: The database is fully consistent with the "
+                "objects stored in S3."
+            )
+        if log_output:
+            logger.info(note)
+        outcome = {
+            "summary": summary + note,
+            "data": check_dict,
+            "requires_update": perform_update,
+        }
+        if failed:
+            outcome["error"] = (
+                f"Could not check {len(failed)} bucket(s): {', '.join(failed)}."
+                " The server log gives the cause."
+            )
+            outcome["summary"] += f"\nError: {outcome['error']}\n"
+        return outcome
+
+    worker_closed = False
+
+    def _close_worker():
+        nonlocal worker_closed
+        if worker_closed or not active_threads.is_worker_thread():
+            return
         active_threads.update_status_to_done()
+        active_threads.record_status_for_users_by_key(
+            _concerned_users(username, buckets_cfg), key
+        )
         active_threads.remove_from_running_list()
+        worker_closed = True
 
-    summary = pretty_print_check(check_dict, print_output=False)
-    if log_output:
-        logger.info(summary)
-    if perform_update:
-        note = (
-            "\n⚠️ Warning: The database is not fully consistent with the "
-            "objects stored in S3.\n→ To recompute and update the missing or "
-            "mismatched entries, restart the server with the `--force-update` option."
-        )
-    else:
-        note = (
-            "\n ✅ No problem: The database is fully consistent with the "
-            "objects stored in S3."
-        )
-    if log_output:
-        logger.info(note)
-    summary_with_note = summary + note
-    outcome = {
-        "summary": summary_with_note,
-        "data": check_dict,
-        "requires_update": perform_update,
-    }
-    filter_outcome(active_threads, outcome, buckets_cfg, key, username=username)
+    def _run():
+        perform_update = False
+        check_dict = {}
+        failed = []
+        failed_by_user = {}
+        for path_to_bucket, entry in buckets_cfg.items():
+            # skip none matching username
+            if username is not None and username != entry.s3_username:
+                continue
+            try:
+                row = _check_bucket(path_to_bucket, entry)
+            except Exception:
+                logger.exception("bucket %s was not checked", path_to_bucket)
+                failed.append(path_to_bucket)
+                failed_by_user.setdefault(entry.s3_username, []).append(path_to_bucket)
+                check_dict[path_to_bucket] = {
+                    "bucket_alias": entry.bucket_alias,
+                    "nb_objects": 0,
+                    "modality_name": entry.modality_name,
+                    "s3_username": entry.s3_username,
+                    "total_size_MB": 0,
+                    "model": entry.model,
+                    "matches": 0,
+                    "Mismatches": 0,
+                    "Not_found": 0,
+                    "Errors": 1,
+                    "status": TaskStatus.ERROR,
+                }
+                perform_update = True
+                continue
+            perform_update = perform_update or row["nb_objects"] != row["matches"]
+            check_dict[path_to_bucket] = row
 
-    # execute callback to update task status to completed
+        _close_worker()
+        outcome = _outcome(check_dict, perform_update, sorted(failed))
+        if failed_by_user:
+            def _record_status(user, status_key, filtered_outcome):
+                user_failed = sorted(failed_by_user.get(user, ()))
+                if user_failed:
+                    filtered_outcome = dict(filtered_outcome)
+                    filtered_outcome["error"] = (
+                        f"Could not check {len(user_failed)} bucket(s): "
+                        f"{', '.join(user_failed)}. The server log gives the cause."
+                    )
+                    filtered_outcome["summary"] += (
+                        f"\nError: {filtered_outcome['error']}\n"
+                    )
+                active_threads.record_status(user, status_key, filtered_outcome)
+
+            class _OutcomeRecorder:
+                record_status = staticmethod(_record_status)
+
+            status_recorder = _OutcomeRecorder()
+        else:
+            status_recorder = active_threads
+        filter_outcome(status_recorder, outcome, buckets_cfg, key, username=username)
+        return TaskStatus.ERROR if failed else TaskStatus.COMPLETED
+
+    try:
+        final_status = _run()
+    except Exception:
+        logger.exception("CHECK failed")
+        final_status = TaskStatus.ERROR
+    finally:
+        _close_worker()
     if update_status_callback:
-        update_status_callback(TaskStatus.COMPLETED)
+        update_status_callback(final_status)
 
 
 # ---------------------------------------------------------------------------
@@ -392,7 +467,15 @@ def _filter_outcome_for_client(cmd, outcome, client_id, buckets_cfg):
 # ---------------------------------------------------------------------------
 
 
-def check_duplicated_database(users):
+def _buckets_named_by(xp, username) -> set[str]:
+    """The input buckets of an experience of a user config file."""
+    return {
+        make_path_to_bucket_string(xp["xp_name"], m["s3"]["bucket_alias"], username)
+        for m in xp.get("modalities", [])
+    }
+
+
+def check_duplicated_database(users) -> frozenset[str]:
     """Quarantine experiences whose database name collides with another's.
 
     Each experience resolves to a Postgres database named
@@ -411,14 +494,32 @@ def check_duplicated_database(users):
     The ``users`` list is mutated in place: colliding experiences are dropped
     from the affected users' ``experiences`` lists so downstream provisioning
     never double-provisions a database.
+
+    An experience that names the role or the database of somebody's API buckets
+    (``server/bucket_pipeline.py``) is dropped too: it would open their data.
+
+    Returns the buckets of the duplicates. A config file names them, so
+    settings made through the API must not replace it
+    (``BucketsCfg.config_file_buckets``). Those of a reserved experience are
+    left out: such a file must not turn off anybody's API bucket.
     """
     database_owner: dict[str, str] = {}
+    named: set[str] = set()
     for user in users:
         username = user["username"]
         kept_experiences = []
         for xp in user["experiences"]:
             sql_username = xp["sql_username"]
             xp_name = xp["xp_name"]
+            if reserved_for_api_buckets(sql_username, xp_name, username):
+                logger.warning(
+                    "Skipping experience '%s' of user '%s': its database name or"
+                    " sql_username '%s' is reserved for API buckets",
+                    xp_name,
+                    username,
+                    sql_username,
+                )
+                continue
             db_name = create_db_name(sql_username, xp_name, username)
             prior_owner = database_owner.get(db_name)
             if prior_owner is not None:
@@ -432,10 +533,12 @@ def check_duplicated_database(users):
                     db_name,
                     prior_owner,
                 )
+                named |= _buckets_named_by(xp, username)
                 continue
             database_owner[db_name] = username
             kept_experiences.append(xp)
         user["experiences"] = kept_experiences
+    return frozenset(named)
 
 
 def _close_buckets_connections(buckets_cfg):
@@ -472,7 +575,15 @@ def _format_modality_errors(modality_errors: list[dict[str, Any]]) -> str:
 
 
 def reload_configuration(configure_file, buckets_cfg, user_config_map, log_output=True):
-    """Hot-reload server configuration from disk."""
+    """Hot-reload server configuration from disk. Buckets configured through
+    the API come back from their stored settings."""
+    with configuration_held(buckets_cfg, -1):
+        return _reload_configuration(
+            configure_file, buckets_cfg, user_config_map, log_output
+        )
+
+
+def _reload_configuration(configure_file, buckets_cfg, user_config_map, log_output):
     from umrs.server.json_config import load_server_cfg_file
 
     if log_output:
@@ -483,11 +594,15 @@ def reload_configuration(configure_file, buckets_cfg, user_config_map, log_outpu
         )
     try:
         new_admin_s3_cfg, new_users, _ = load_server_cfg_file(configure_file)
-        check_duplicated_database(new_users)
+        duplicates = check_duplicated_database(new_users)
         _close_buckets_connections(buckets_cfg)
 
         new_server_cfg, modality_errors = _provision_all_users(
             new_users, new_admin_s3_cfg
+        )
+        new_server_cfg.buckets_cfg.config_file_buckets |= duplicates
+        modality_errors += add_stored_buckets(
+            new_server_cfg.buckets_cfg, live=buckets_cfg
         )
 
         buckets_cfg.replace_cfg(new_server_cfg.buckets_cfg)
@@ -596,11 +711,104 @@ def handle_maintenance_command(
 # ---------------------------------------------------------------------------
 
 
+def _purge_error(message: str) -> str:
+    import json
+
+    return json.dumps({"status": "error", "message": message})
+
+
+def _purge_request(payload_str: str, client_id: str) -> list[str]:
+    """The buckets a purge names; ``ValueError`` when one may not be purged."""
+    import json
+
+    from umrs.server.step_staging import bucket_purgeable_by
+
+    try:
+        payload = json.loads(payload_str) if payload_str else {}
+    except Exception as exc:
+        raise ValueError(f"Invalid payload: {exc}") from exc
+    requested_buckets: list[str] = payload.get("buckets", [])
+    if not requested_buckets:
+        raise ValueError("No buckets specified")
+    # Validate every requested bucket belongs to this user
+    for bname in requested_buckets:
+        if not bucket_purgeable_by(bname, client_id):
+            logger.warning(
+                "PURGE_BUCKETS denied: user=%s tried to delete bucket=%s (not theirs)",
+                client_id,
+                bname,
+            )
+            raise ValueError(
+                f"Bucket '{bname}' does not belong to user '{client_id}'"
+            )
+    return requested_buckets
+
+
+def _admin_s3_config_path(configure_file: str) -> str:
+    """The admin S3 config (the mc alias); ``ValueError`` without one."""
+    import os
+
+    from umrs.shared.json_config import load_server_cfg_file
+
+    try:
+        admin_s3_cfg_file, _users, _cfg = load_server_cfg_file(configure_file)
+    except Exception as exc:
+        raise ValueError(f"Server config load failed: {exc}") from exc
+    admin_cfg_path = os.path.expanduser(admin_s3_cfg_file)
+    if not os.path.isfile(admin_cfg_path):
+        raise ValueError("Admin S3 config not found on server")
+    return admin_cfg_path
+
+
+def _remove_buckets(buckets: list[str], admin_cfg_path: str):
+    """``(deleted buckets, errors)``."""
+    from umrs.shared.storage.backends import get_backend
+
+    backend = get_backend()
+    deleted = []
+    errors = []
+    for bname in buckets:
+        try:
+            backend.remove_bucket(bname, admin_cfg_path)
+            deleted.append(bname)
+        except Exception as exc:
+            errors.append({"bucket": bname, "error": str(exc)})
+    return deleted, errors
+
+
+def _forget_purged(
+    deleted: list[str], client_id: str, configure_file: str, buckets_cfg
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Take the purged buckets out of the user config file and the stored API
+    settings, so reload does not recreate them. ``(removed experiences,
+    errors)``."""
+    if not deleted:
+        return [], []
+    removed_experiences = []
+    try:
+        removed_experiences = _remove_purged_experiences_from_user_config(
+            deleted,
+            client_id,
+            client_id.lower().replace("_", "-") + ".",
+            configure_file,
+        )
+    except Exception as exc:
+        logger.warning("Could not update user config after purge: %s", exc)
+    try:
+        forget_buckets(buckets_cfg, deleted)
+    except Exception as exc:
+        logger.warning("Pipeline settings kept after purge", exc_info=True)
+        error = f"deleted, but its pipeline settings were kept; purge again: {exc}"
+        return removed_experiences, [{"bucket": b, "error": error} for b in deleted]
+    return removed_experiences, []
+
+
 def handle_purge_buckets(
     cmd: str,
     client_id: str,
     payload_str: str,
     configure_file: str = "",
+    buckets_cfg=None,
 ) -> str:
     """Delete user-owned extra S3 buckets via admin credentials.
 
@@ -613,6 +821,9 @@ def handle_purge_buckets(
            does not exclude configured ones.
          - Admin credentials are used server-side; the user never sees them.
 
+       A purged bucket also loses the pipeline settings made through the API,
+       in the database and in *buckets_cfg*, the live configuration.
+
        Payload JSON:
            {"buckets": ["bucket-name-1", "bucket-name-2"]}
 
@@ -620,79 +831,18 @@ def handle_purge_buckets(
     [...]}
     """
     import json
-    import os
 
     try:
-        payload = json.loads(payload_str) if payload_str else {}
-    except Exception as exc:
-        return json.dumps({"status": "error", "message": f"Invalid payload: {exc}"})
+        requested_buckets = _purge_request(payload_str, client_id)
+        admin_cfg_path = _admin_s3_config_path(configure_file)
+    except ValueError as exc:
+        return _purge_error(str(exc))
 
-    requested_buckets: list[str] = payload.get("buckets", [])
-    if not requested_buckets:
-        return json.dumps({"status": "error", "message": "No buckets specified"})
-
-    from umrs.server.step_staging import bucket_purgeable_by
-
-    # Bucket-name prefix of this user (the experience clean-up below keys on it)
-    username_prefix = client_id.lower().replace("_", "-") + "."
-
-    # Validate every requested bucket belongs to this user
-    for bname in requested_buckets:
-        if not bucket_purgeable_by(bname, client_id):
-            logger.warning(
-                "PURGE_BUCKETS denied: user=%s tried to delete bucket=%s (not theirs)",
-                client_id,
-                bname,
-            )
-            return json.dumps(
-                {
-                    "status": "error",
-                    "message": f"Bucket '{bname}' does not belong to user '{client_id}'",
-                }
-            )
-
-    # Load admin S3 config to get the mc alias
-    from umrs.shared.json_config import load_server_cfg_file
-
-    try:
-        admin_s3_cfg_file, _users, _cfg = load_server_cfg_file(configure_file)
-    except Exception as exc:
-        return json.dumps(
-            {"status": "error", "message": f"Server config load failed: {exc}"}
-        )
-
-    admin_cfg_path = os.path.expanduser(admin_s3_cfg_file)
-    if not os.path.isfile(admin_cfg_path):
-        return json.dumps(
-            {"status": "error", "message": "Admin S3 config not found on server"}
-        )
-
-    from umrs.shared.storage.backends import get_backend
-
-    backend = get_backend()
-
-    deleted = []
-    errors = []
-    for bname in requested_buckets:
-        try:
-            backend.remove_bucket(bname, admin_cfg_path)
-            deleted.append(bname)
-        except Exception as exc:
-            errors.append({"bucket": bname, "error": str(exc)})
-
-    # Remove orphaned experiences from the server-side user config so
-    # reload does not recreate the purged buckets.
-    removed_experiences = []
-    if deleted:
-        try:
-            removed_experiences = _remove_purged_experiences_from_user_config(
-                deleted,
-                client_id,
-                username_prefix,
-                configure_file,
-            )
-        except Exception as exc:
-            logger.warning("Could not update user config after purge: %s", exc)
+    deleted, errors = _remove_buckets(requested_buckets, admin_cfg_path)
+    removed_experiences, kept = _forget_purged(
+        deleted, client_id, configure_file, buckets_cfg
+    )
+    errors += kept
 
     status = "ok" if not errors else ("partial" if deleted else "error")
     result = {"status": status, "deleted": deleted, "errors": errors}

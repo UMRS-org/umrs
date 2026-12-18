@@ -795,7 +795,11 @@ class ModelStore:
             if scope == ModelScope.PROJECT:
                 cur.execute(
                     """
-                    SELECT * FROM model_catalog_entries
+                    SELECT model_id, name, scope, owner_id, project_id,
+                           storage_ref, model_type, huggingface_id, description,
+                           serving_profile, status, model_ref_json, execution_authority_default,
+                           created_at, updated_at, capabilities, runtime_config, script
+                    FROM model_catalog_entries
                     WHERE name = %s AND scope = %s AND project_id = %s
                     """,
                     (name, scope.value, project_id),
@@ -803,7 +807,11 @@ class ModelStore:
             elif scope == ModelScope.SYSTEM:
                 cur.execute(
                     """
-                    SELECT * FROM model_catalog_entries
+                    SELECT model_id, name, scope, owner_id, project_id,
+                           storage_ref, model_type, huggingface_id, description,
+                           serving_profile, status, model_ref_json, execution_authority_default,
+                           created_at, updated_at, capabilities, runtime_config, script
+                    FROM model_catalog_entries
                     WHERE name = %s AND scope = %s
                     """,
                     (name, scope.value),
@@ -813,7 +821,7 @@ class ModelStore:
 
             row = cur.fetchone()
             if row:
-                return self._row_to_entry(row, cur.description)
+                return ModelEntry.from_row(row)
         return None
 
     # -------------------------------------------------------------------------

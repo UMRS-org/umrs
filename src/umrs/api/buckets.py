@@ -13,6 +13,10 @@ owner (ADR-074 D-5). No credential or presigned URL is ever returned.
 indexed a bucket, from the same status store the ZeroMQ ``STATUS`` command
 reads; ``POST /umrs/buckets/{bucket}/ready`` starts indexing a list of stored
 objects, as ``PROCESS_OBJECTS`` does over ZeroMQ (parent ADR-128 D-1).
+
+``PUT /umrs/buckets/{bucket}/pipeline`` gives a personal bucket its pipeline
+settings, so no user config file is needed (parent ADR-128, step A3);
+``POST /umrs/buckets`` with ``modality`` does it in the same request.
 """
 
 from __future__ import annotations
@@ -21,8 +25,8 @@ import asyncio
 import logging
 from typing import Any, NoReturn
 
-from botocore.exceptions import ClientError
-from fastapi import APIRouter, Depends, Request
+from botocore.exceptions import BotoCoreError, ClientError
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from umrs.shared.storage.s3_config import get_s3_config
@@ -46,6 +50,16 @@ router = APIRouter(prefix="/umrs/buckets", tags=["buckets"])
 class CreateBucketRequest(BaseModel):
     project: str = Field(..., description="Your project / experiment name, e.g. opossum")
     alias: str = Field(..., description="Short bucket alias, e.g. videos")
+    modality: str | None = Field(
+        None,
+        description=(
+            "Data type, e.g. text_file or image: the object pipeline can then"
+            " index the bucket"
+        ),
+    )
+    model: str | None = Field(
+        None, description="Model preset for the modality; default: the server's choice"
+    )
 
 
 class BucketAccessUpdate(BaseModel):
@@ -69,6 +83,50 @@ class BucketInfo(BaseModel):
     kind: str = "personal"  # personal (ADR-079) | provisioned (user config) | shared (ADR-080)
 
 
+class BucketPipelineRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    modality: str = Field(..., description="Data type, e.g. text_file or image")
+    model: str | None = Field(
+        None, description="Model preset for the modality; default: the server's choice"
+    )
+    task: str | None = Field(None, description="Default: the task of the model preset")
+
+
+class BucketPipeline(BaseModel):
+    bucket: str
+    modality: str
+    task: str
+    model: str = Field(..., description="Model preset")
+    changed: bool = Field(
+        ..., description="false: the pipeline used these settings already"
+    )
+    objects_indexed: int = Field(
+        ..., description="Distinct objects indexed with these settings"
+    )
+    objects_set_aside: int = Field(
+        0,
+        description=(
+            "Objects indexed with the settings before these ones. Their rows are"
+            " kept, but not used: index the objects again"
+        ),
+    )
+    objects_unfinished: int = Field(
+        0,
+        description=(
+            "Objects still waiting or being indexed with the settings before"
+            " these ones: send them again too"
+        ),
+    )
+    message: str
+
+
+class CreatedBucket(BucketInfo):
+    pipeline: BucketPipeline | None = Field(
+        None, description="The settings made by this request; null without modality"
+    )
+
+
 class BucketListResponse(BaseModel):
     buckets: list[BucketInfo] = Field(default_factory=list)
 
@@ -80,6 +138,13 @@ class BucketStatus(BaseModel):
     bucket: str
     pipeline_configured: bool = Field(
         ..., description="false: the pipeline does not index this bucket"
+    )
+    settings_source: str | None = Field(
+        None, description="api (PUT .../pipeline) | config_file (it wins over the API)"
+    )
+    modality: str | None = None
+    model: str | None = Field(
+        None, description="Model preset (api), or the model's name (config_file)"
     )
     status: str | None = Field(
         None, description="Idle | Queued | Pending | Running | Done | Error"
@@ -181,26 +246,20 @@ def _provisioned_owner(name: str) -> str | None:
     return step_staging._registered_owner(registry, name)
 
 
-@router.post("", response_model=BucketInfo, status_code=201)
-async def create_bucket(
-    body: CreateBucketRequest,
-    caller: CallerIdentity = Depends(get_verified_caller),
-) -> BucketInfo:
-    """Create (or re-confirm) the caller's ``<user>.<project>.<alias>``.
-    # auth: verified
-    """
-    try:
-        name = bucket_name(caller.user_id, body.project, body.alias)
-    except UserBucketError as exc:
-        raise_typed(PlatformError.files("bucket_name_invalid", str(exc)), cause=exc)
+def _refuse_taken(name: str, owner: str | None, caller: CallerIdentity) -> None:
+    if owner is not None and owner != caller.user_id:
+        raise_typed(
+            PlatformError.files("bucket_taken", f"Bucket {name!r} belongs to another user")
+        )
+
+
+async def _create_pair(entry: UserBucket, caller: CallerIdentity) -> None:
+    """The bucket and its ``-output`` pair, with the ownership row."""
+    name = entry.bucket
     store = get_user_bucket_store()
-    entry = UserBucket(name, caller.user_id, body.project.strip(), body.alias.strip())
     existing = await asyncio.to_thread(store.get, name)
-    if existing is not None and existing.owner_id != caller.user_id:
-        raise_typed(PlatformError.files("bucket_taken", f"Bucket {name!r} belongs to another user"))
-    provisioned = _provisioned_owner(name)
-    if provisioned is not None and provisioned != caller.user_id:
-        raise_typed(PlatformError.files("bucket_taken", f"Bucket {name!r} belongs to another user"))
+    _refuse_taken(name, existing.owner_id if existing else None, caller)
+    _refuse_taken(name, _provisioned_owner(name), caller)
     # ADR-115 D-3 / ADR-079 amendment: in a bound project the pair is made
     # on the bound store, where the runner and the files routes look for it.
     s3 = bucket_store(name, caller.project_id, get_s3_config()).get_client()
@@ -215,7 +274,33 @@ async def create_bucket(
             await asyncio.to_thread(store.add, entry)
         except UserBucketError as exc:
             raise_typed(PlatformError.files("bucket_registry_unavailable", str(exc)), cause=exc)
-    return BucketInfo(**entry.to_dict(), kind="personal")
+
+
+@router.post("", response_model=CreatedBucket, status_code=201)
+async def create_bucket(
+    body: CreateBucketRequest,
+    caller: CallerIdentity = Depends(get_verified_caller),
+) -> CreatedBucket:
+    """Create (or re-confirm) the caller's ``<user>.<project>.<alias>``. With
+    ``modality``, also set its pipeline settings (PUT .../pipeline): what the
+    server can refuse beforehand is refused before the bucket is made.
+    # auth: verified
+    """
+    try:
+        name = bucket_name(caller.user_id, body.project, body.alias)
+    except UserBucketError as exc:
+        raise_typed(PlatformError.files("bucket_name_invalid", str(exc)), cause=exc)
+    settings = _settings_of_create(body)
+    if settings is not None:
+        await asyncio.to_thread(_refuse_no_pipeline, name, caller)
+    entry = UserBucket(name, caller.user_id, body.project.strip(), body.alias.strip())
+    await _create_pair(entry, caller)
+    created = CreatedBucket(**entry.to_dict(), kind="personal")
+    if settings is not None:
+        created.pipeline = await asyncio.to_thread(
+            _set_pipeline_of_new_bucket, name, settings, caller
+        )
+    return created
 
 
 def _provisioned_rows(user_id: str, seen: set[str]) -> list[BucketInfo]:
@@ -363,19 +448,27 @@ _ACTIVE_STATUSES = ("Running", "Pending", "Queued")
 _STARTUP_THREAD_ID = "snapshot"
 
 
-def _bucket_works(entries: list[dict[str, Any]], bucket: str) -> list[dict[str, Any]]:
+def _dated_work(work: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **work,
+        "status": work.get("status") or entry.get("status"),
+        "updated_at": work.get("updated_at") or entry.get("updated_at") or "",
+    }
+
+
+def _bucket_works(
+    entries: list[dict[str, Any]], bucket: str, table: str | None
+) -> list[dict[str, Any]]:
     """The works of *bucket* in the owner's PROCESS_OBJECTS status entries,
-    each with its own status, else the one of its job."""
+    each with its own status, else the one of its job. A work that wrote to
+    another table than *table* ran with older settings and says nothing."""
     return [
-        {
-            **work,
-            "status": work.get("status") or entry.get("status"),
-            "updated_at": work.get("updated_at") or entry.get("updated_at") or "",
-        }
+        _dated_work(work, entry)
         for entry in entries
         if entry.get("thread_id") != _STARTUP_THREAD_ID
         for work in entry.get("work", [])
         if work.get("bucket") == bucket
+        and table in (None, work.get("table_name", table))
     ]
 
 
@@ -396,11 +489,14 @@ def _total(works: list[dict[str, Any]], field: str) -> int:
 
 
 def pipeline_status(
-    entries: list[dict[str, Any]], bucket: str, objects_indexed: int
+    entries: list[dict[str, Any]],
+    bucket: str,
+    objects_indexed: int,
+    table: str | None = None,
 ) -> dict[str, Any]:
     """Status and object counts of one bucket, from the status entries of its
     owner and the number of objects its table holds."""
-    works = _bucket_works(entries, bucket)
+    works = _bucket_works(entries, bucket, table)
     current = _current_work(works)
     if current is None:
         status, updated_at = ("Done" if objects_indexed > 0 else "Idle"), None
@@ -420,6 +516,42 @@ def pipeline_status(
     }
 
 
+def _pipeline_or_refuse() -> Any:
+    if _pipeline_ctx is None:
+        raise_typed(
+            PlatformError.files(
+                "pipeline_unavailable", "The object pipeline does not run in this server"
+            )
+        )
+    return _pipeline_ctx
+
+
+def _entry_of(buckets_cfg: Any, bucket: str) -> Any:
+    """The pipeline entry of *bucket*, None without one. Saved settings that
+    are not in use yet are loaded now; "no settings" would be wrong for them."""
+    from umrs.server.bucket_pipeline import (
+        StoredSettingsUnusable,
+        live_entry,
+        restore_bucket,
+    )
+
+    entry = live_entry(buckets_cfg, bucket)
+    if entry is not None:
+        return entry
+    try:
+        return restore_bucket(buckets_cfg, get_user_bucket_store(), bucket)
+    except StoredSettingsUnusable as exc:
+        raise_typed(
+            PlatformError.files(
+                "pipeline_unavailable",
+                f"The pipeline settings saved for bucket {bucket!r} are not loaded"
+                " in this server now. Try again in a minute; if it stays so, send"
+                " PUT .../pipeline again",
+            ),
+            cause=exc,
+        )
+
+
 def _pipeline_for(bucket: str, caller: CallerIdentity) -> tuple[Any, Any]:
     """``(pipeline context, the bucket's settings)`` for a caller who may use
     *bucket*; no settings (None) when the pipeline does not index it. Another
@@ -429,17 +561,19 @@ def _pipeline_for(bucket: str, caller: CallerIdentity) -> tuple[Any, Any]:
 
     if not bucket_owned_by(bucket, caller.user_id):
         raise_typed(PlatformError.files("not_found", f"Bucket {bucket!r} not found"))
-    ctx = _pipeline_ctx
-    if ctx is None:
-        raise_typed(
-            PlatformError.files(
-                "pipeline_unavailable", "The object pipeline does not run in this server"
-            )
-        )
-    entry = ctx.buckets_cfg.get(bucket)
+    ctx = _pipeline_or_refuse()
+    entry = _entry_of(ctx.buckets_cfg, bucket)
     if entry is None or not objects_are_processed(entry.store_embeddings_flag, entry.model):
         return ctx, None
     return ctx, entry
+
+
+def _recorded_entries(ctx: Any, owner: str) -> list[dict[str, Any]]:
+    """PROCESS_OBJECTS status entries, kept per bucket owner."""
+    from umrs.core.TaskCmdStatus import TaskCmd
+
+    store = ctx.task_manager.active_threads.get_status_store()
+    return store.get(owner, {}).get(TaskCmd.PROCESS_OBJECTS, {}).get("data", [])
 
 
 # A plain ``def``: it runs in a worker thread, never on the event loop.
@@ -452,19 +586,30 @@ def get_bucket_status(
     (owner, or a caller its access list admits).
     # auth: verified
     """
-    from umrs.core.TaskCmdStatus import TaskCmd
-
     ctx, entry = _pipeline_for(bucket, caller)
     if entry is None:
         return BucketStatus(bucket=bucket, pipeline_configured=False)
-    # Status entries are kept per bucket owner, who may not be the caller.
-    store = ctx.task_manager.active_threads.get_status_store()
-    recorded = store.get(entry.s3_username, {}).get(TaskCmd.PROCESS_OBJECTS, {})
     return BucketStatus(
         bucket=bucket,
         pipeline_configured=True,
-        **pipeline_status(recorded.get("data", []), bucket, entry.num_objects),
+        **_settings_view(entry),
+        **pipeline_status(
+            _recorded_entries(ctx, entry.s3_username),  # the caller may be another
+            bucket,
+            entry.num_objects,
+            entry.table_name,
+        ),
     )
+
+
+def _settings_view(entry: Any) -> dict[str, Any]:
+    """Where the settings of a pipeline entry come from, and what they are."""
+    settings = entry.api_settings
+    return {
+        "settings_source": "config_file" if settings is None else "api",
+        "modality": entry.modality_name,
+        "model": settings["model"] if settings else getattr(entry.model, "model_name", None),
+    }
 
 
 #: Most objects of one request: each costs one HEAD, and the caller waits for
@@ -539,16 +684,14 @@ def _check_stored(s3: Any, bucket: str, objects: list[ReadyObject]) -> None:
         )
 
 
-def _refuse_other_store(entry: Any, bucket: str, caller: CallerIdentity) -> None:
+def _refuse_other_store(endpoint_url: str, bucket: str, caller: CallerIdentity) -> None:
     """Refuse when the caller's project keeps its objects in another store
-    (ADR-077 binding) than the one the pipeline reads. The files routes write
+    (ADR-077 binding) than *endpoint_url*, the one the pipeline reads. The files routes write
     to the project's store (``bucket_store``): the pipeline would miss the
     object there, or index an older one of the same name."""
     default = get_s3_config()
     store = bucket_store(bucket, caller.project_id, default)
-    if store is default or _same_endpoint(
-        store.endpoint_url, entry.s3_connection.meta.endpoint_url
-    ):
+    if store is default or _same_endpoint(store.endpoint_url, endpoint_url):
         return
     raise_typed(
         PlatformError.files(
@@ -589,7 +732,7 @@ def mark_objects_ready(
                 " its objects cannot be indexed",
             )
         )
-    _refuse_other_store(entry, bucket, caller)
+    _refuse_other_store(entry.s3_connection.meta.endpoint_url, bucket, caller)
     keys = _ready_keys(body.objects)
     _check_stored(entry.s3_connection, bucket, body.objects)
     try:
@@ -609,3 +752,205 @@ def mark_objects_ready(
         sizes_checked=sum(obj.size is not None for obj in body.objects),
         status=TaskStatus.SUBMITTED,
     )
+
+
+# -- pipeline settings (parent ADR-128, step A3) -------------------------------
+
+
+def _checked_settings(
+    modality: str, model: str | None, task: str | None = None
+) -> dict[str, str]:
+    from umrs.server.bucket_pipeline import SettingsError, checked_settings
+
+    try:
+        return checked_settings(modality, model, task)
+    except SettingsError as exc:
+        raise_typed(
+            PlatformError.files("pipeline_settings_invalid", str(exc)), cause=exc
+        )
+
+
+def _settings_of_create(body: CreateBucketRequest) -> dict[str, str] | None:
+    """The pipeline settings a create request asks for, None without any."""
+    if body.modality is not None:
+        return _checked_settings(body.modality, body.model)
+    if body.model is not None:
+        raise_typed(
+            PlatformError.files(
+                "pipeline_settings_invalid", "model needs modality in the same request"
+            )
+        )
+    return None
+
+
+def _refuse_config_file(bucket: str) -> NoReturn:
+    raise_typed(
+        PlatformError.files(
+            "pipeline_in_config_file",
+            f"A user config file sets the pipeline of bucket {bucket!r}. It wins"
+            " over settings sent here: nothing was changed. Change the file, or"
+            " remove the bucket from it and reload",
+        )
+    )
+
+
+def _refuse_not_owned(bucket: str, caller: CallerIdentity) -> None:
+    """Only the owner of a personal bucket sets its pipeline. Anybody else
+    gets the answer for a missing bucket, a caller it is shared with too."""
+    entry = get_user_bucket_store().get(bucket)
+    if entry is not None and entry.owner_id == caller.user_id:
+        return
+    if entry is None and _provisioned_owner(bucket) == caller.user_id:
+        _refuse_config_file(bucket)
+    raise_typed(PlatformError.files("not_found", f"Bucket {bucket!r} not found"))
+
+
+def _refuse_no_pipeline(bucket: str, caller: CallerIdentity) -> None:
+    """Refuse when no pipeline could index *bucket*, whatever its settings."""
+    _pipeline_or_refuse()
+    _refuse_other_store(get_s3_config().endpoint_url, bucket, caller)
+
+
+def _reachable_client(bucket: str) -> Any:
+    """The client of the server's store, once it answered for *bucket*."""
+    s3 = get_s3_config().get_client()
+    try:
+        s3.head_bucket(Bucket=bucket)
+    except (BotoCoreError, ClientError) as exc:
+        logger.warning("pipeline settings: bucket %s not reachable: %s", bucket, exc)
+        raise_typed(
+            PlatformError.files(
+                "bucket_unreachable",
+                f"Bucket {bucket!r} could not be reached in the server's object"
+                " store; its pipeline settings were not changed",
+            ),
+            cause=exc,
+        )
+    return s3
+
+
+def _apply_settings(bucket: str, settings: dict[str, str], caller: CallerIdentity) -> Any:
+    """``bucket_pipeline.apply_settings`` with its errors as typed answers."""
+    from umrs.server import bucket_pipeline
+
+    buckets_cfg = _pipeline_or_refuse().buckets_cfg
+    s3 = _reachable_client(bucket)
+    try:
+        return bucket_pipeline.apply_settings(
+            buckets_cfg, get_user_bucket_store(), bucket, caller.user_id, settings, s3
+        )
+    except bucket_pipeline.ConfigFileWins:
+        _refuse_config_file(bucket)
+    except UserBucketError as exc:
+        raise_typed(PlatformError.files("bucket_registry_unavailable", str(exc)), cause=exc)
+    except Exception as exc:
+        logger.exception("pipeline settings of bucket %s not applied", bucket)
+        raise_typed(
+            PlatformError.files(
+                "pipeline_unavailable",
+                f"The pipeline of bucket {bucket!r} could not be set up;"
+                " its settings were not changed. Send the request again",
+            ),
+            cause=exc,
+        )
+
+
+def _unfinished_before(bucket: str, entry: Any) -> int:
+    """Objects of unfinished work that goes to another table than the one of
+    *entry*. Read after *entry* is live: work that starts now uses it."""
+    entries = _recorded_entries(_pipeline_or_refuse(), entry.s3_username)
+    return _total(
+        [
+            work
+            for work in _bucket_works(entries, bucket, None)
+            if work["status"] in _ACTIVE_STATUSES
+            and work.get("table_name") != entry.table_name
+        ],
+        "nb_objects",
+    )
+
+
+def _settings_message(applied: Any, unfinished: int) -> str:
+    if not applied.changed:
+        return "The pipeline used these settings already; nothing was changed."
+    if applied.already_used:
+        return (
+            "This server used these settings already, but other ones were saved by"
+            " another server. These are saved now: the other server uses them"
+            " after its next reload."
+        )
+    earlier = []
+    if applied.objects_set_aside:
+        earlier.append(f"{applied.objects_set_aside} objects were indexed")
+    if unfinished:
+        earlier.append(f"{unfinished} objects are still being indexed")
+    if not earlier:
+        return "Objects sent to POST .../ready are indexed with these settings."
+    return (
+        f"{' and '.join(earlier)} with the settings before these ones. Their rows"
+        " are kept, but not used: send the objects to POST .../ready to index"
+        " them again."
+    )
+
+
+def _set_pipeline(
+    bucket: str, settings: dict[str, str], caller: CallerIdentity
+) -> BucketPipeline:
+    applied = _apply_settings(bucket, settings, caller)
+    unfinished = _unfinished_before(bucket, applied.entry)
+    if applied.changed:
+        from .audit_events import emit_audit
+
+        emit_audit(
+            "bucket.pipeline_changed",
+            actor=caller.user_id,
+            project_id=caller.project_id or "",
+            details={"bucket": bucket, **settings},
+        )
+    return BucketPipeline(
+        bucket=bucket,
+        **settings,
+        changed=applied.changed,
+        objects_indexed=applied.entry.num_objects,
+        objects_set_aside=applied.objects_set_aside,
+        objects_unfinished=unfinished,
+        message=_settings_message(applied, unfinished),
+    )
+
+
+def _set_pipeline_of_new_bucket(
+    bucket: str, settings: dict[str, str], caller: CallerIdentity
+) -> BucketPipeline:
+    """The second part of a create request: its errors say that the first
+    part, the bucket, is done."""
+    try:
+        return _set_pipeline(bucket, settings, caller)
+    except HTTPException as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=(
+                f"Bucket {bucket!r} exists and can be used, but its pipeline"
+                f" settings were not set: {exc.detail}. To set only them, use"
+                f" PUT /umrs/buckets/{bucket}/pipeline"
+            ),
+            headers=exc.headers,
+        ) from exc
+
+
+# A plain ``def``: it may load a model, so it runs in a worker thread.
+@router.put("/{bucket}/pipeline", response_model=BucketPipeline)
+def set_bucket_pipeline(
+    bucket: str,
+    body: BucketPipelineRequest,
+    caller: CallerIdentity = Depends(get_verified_caller),
+) -> BucketPipeline:
+    """Set how the object pipeline indexes a personal bucket: modality, and a
+    model from the server's list (owner only; audited). The settings survive a
+    reload and a restart. Other settings start an empty index; the rows of the
+    earlier one are kept.
+    # auth: verified
+    """
+    _refuse_not_owned(bucket, caller)
+    settings = _checked_settings(body.modality, body.model, body.task)
+    _refuse_no_pipeline(bucket, caller)
+    return _set_pipeline(bucket, settings, caller)

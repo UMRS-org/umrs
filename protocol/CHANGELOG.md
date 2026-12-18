@@ -17,6 +17,11 @@ removals happen only at a major version (see `errors.py`).
   repeats a key or holds a key the server would have to change.
 - `files.object_mismatch` (409): an object is missing from the store or has
   another size than declared; nothing was started.
+- `files.pipeline_settings_invalid` (400): the modality, model or task is not
+  on the server's list; the answer names the allowed ones
+  (`PUT /umrs/buckets/{bucket}/pipeline`, `POST /umrs/buckets`, as the next).
+- `files.pipeline_in_config_file` (409): a user config file configures the
+  bucket and wins; nothing was changed.
 - `result_manifest`: `ResultManifest` (`schema_version` 1) and its parts. It
   describes what a run produced as references to native files: bucket, key,
   ETag, size, media type, role and checksum state. UMRS answers it at
