@@ -430,6 +430,54 @@ Integer knobs below that are not an integer, or fall outside their bounds, keep 
 
 The server opens all its PostgreSQL connections at startup and keeps them: worker pool size + 15 for the task pool, and 4 for the shared pool of each process. Size PostgreSQL `max_connections` accordingly. A thread that needs a connection while all are in use waits for one (warning after 10 s, `PoolError` after 60 s) instead of failing at once.
 
+### Database names in user config files
+
+The server checks every experience of a user config file at the upload, the
+start and a reload. The RAG service does the same at its start. An upload with a
+problem is refused. A problem in a file on disk costs only that experience: the
+server starts, prints the problem under `CONFIGURATION`, and the user finds it
+with `umrs status` and in the answer to `umrs reload`.
+
+- `sql_username`: letters, digits, `_`, `-` and `.`, at most 63. Not the
+  configured superuser, `postgres`, `pg_*` or another role of the platform. A
+  role that exists must not hold `SUPERUSER`, `CREATEROLE`, `CREATEDB`,
+  `REPLICATION` or `BYPASSRLS`, also not through a role it is a member of.
+- `xp_name`: letters, digits, spaces, `_`, `-` and `.`.
+- The database is named `<xp_name>_<sql_username>_<username>`, at most 63 bytes.
+  PostgreSQL cuts a longer name, the username first. A longer name in a file
+  from before this check still opens the database it has, unless two users
+  have the same name after the cut.
+- `meta_data`: plain column names, and the types `TEXT`, `VARCHAR`, `CHAR`,
+  `INT`, `INTEGER`, `SMALLINT`, `BIGINT`, `REAL`, `FLOAT`, `DOUBLE PRECISION`,
+  `NUMERIC`, `DECIMAL`, `BOOLEAN`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`,
+  `JSON`, `JSONB` and `UUID`. A length is allowed for text and numeric types.
+  Defaults and constraints are not.
+
+Check the files before an update; this reads them and changes nothing:
+
+```bash
+umrs-server admin config check
+```
+
+### Old databases without a username
+
+Databases from before July 2026 are named `<xp_name>_<sql_username>`. Nothing in them
+says whose they are, so the server does not use them and leaves them as they
+are. The experience then starts with a new, empty database, and the server says
+so at every start until you give the old one to its owner:
+
+```bash
+umrs-server admin database list-old
+umrs-server admin database assign xp_lab --user alice
+```
+
+`assign` renames the database. Stop the UMRS servers and the RAG service first,
+or add `--disconnect` and restart them afterwards. When the user has indexed
+objects into the new database already, nothing is changed unless you add
+`--set-aside`, which keeps that database under another name. Nothing else uses
+an old database, so connections to it mean that a server with other config files
+shares this PostgreSQL: assign it there.
+
 ## Monitoring and Troubleshooting
 
 ### Expected Launch Log Summary
