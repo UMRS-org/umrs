@@ -37,6 +37,7 @@ from umrs.client.control_commands import (
     configure_status_parser,
     configure_workflow_executions_parser,
     configure_workflow_list_parser,
+    configure_workflow_logs_parser,
     configure_workflow_run_parser,
     parse_duration_seconds,
     parse_json_object_arg,
@@ -3830,11 +3831,23 @@ def _is_gateway_bucket_list(args) -> bool:
 def _is_gateway_workflow_action(args) -> bool:
     if args.action != "workflow":
         return False
+    if _names_zmq_server(args):
+        return getattr(args, "workflow_action", None) == "export"
     return getattr(args, "workflow_action", None) in {"upload", "export"}
+
+
+def _is_named_gateway_only_action(args) -> bool:
+    if not _names_zmq_server(args):
+        return False
+    if _is_gateway_bucket_list(args):
+        return True
+    return args.action == "workflow" and args.workflow_action == "export"
 
 
 def _is_gateway_model_action(args) -> bool:
     if args.action != "model":
+        return False
+    if _names_zmq_server(args) and args.model_action == "list":
         return False
     return getattr(args, "model_action", None) in {"list", "register", "delete"}
 
@@ -3899,6 +3912,12 @@ def _is_bucket_status(args) -> bool:
     return getattr(args, "bucket_action", None) == "status"
 
 
+def _is_lightweight_action(args) -> bool:
+    if args.action in {"ping", "list_buckets"}:
+        return True
+    return args.action == "reload" and not _names_zmq_server(args)
+
+
 def _action_can_skip_zmq(args, gateway_url: str | None) -> bool:
     """Whether this action already has a local or HTTP implementation."""
     if _is_local_workflow_validation(args) or _is_run_with_files(args):
@@ -3906,8 +3925,8 @@ def _action_can_skip_zmq(args, gateway_url: str | None) -> bool:
     if _is_bucket_status(args):
         return True
     if not gateway_url:
-        return False
-    if args.action in {"ping", "reload", "list_buckets"}:
+        return _is_named_gateway_only_action(args)
+    if _is_lightweight_action(args):
         return True
     if _is_gateway_bucket_list(args) or _is_gateway_workflow_action(args):
         return True
@@ -4842,6 +4861,15 @@ def _action_https_entry(ctx) -> int:
     """HTTPS when ``main`` opened no queue for it; else the ZeroMQ handler."""
     if _is_run_with_files(ctx.args):
         return _action_run_with_files(ctx)
+    if _names_zmq_server(ctx.args) and _is_gateway_bucket_list(ctx.args):
+        print(
+            api_json(
+                status="error",
+                message=_named_server_refusal("bucket list"),
+                output_format=ctx.args.output,
+            )
+        )
+        return 1
     over_https, over_zmq = {
         "workflow": (_action_workflow_https, _action_workflow),
         "job": (_action_job_https, _action_job),
@@ -5013,6 +5041,8 @@ def _action_workflow_export(ctx) -> int:
     )
 
     args = ctx.args
+    if _names_zmq_server(args):
+        return _export_error(ctx, _named_server_refusal("workflow export"))
     _close_control_mq(ctx)
     gateway_url = _get_gateway_url_from_ctx(ctx)
     if not gateway_url:
@@ -5756,7 +5786,7 @@ def _dispatch_workflow_upload(ctx, tmp_zip_path, client_id, workflow_name):
     """
     gateway_url = _get_gateway_url_from_ctx(ctx)
     api_key = _get_api_key_from_profile(ctx)
-    if gateway_url and api_key:
+    if gateway_url and api_key and not _names_zmq_server(ctx.args):
         return _upload_workflow_via_gateway(
             ctx, gateway_url, api_key, tmp_zip_path, client_id, workflow_name
         )
@@ -6410,7 +6440,7 @@ def _zmq_maintenance(ctx):
 
 def _action_maintenance(ctx):
     gateway_url = _get_gateway_url_from_ctx(ctx)
-    if gateway_url and ctx.args.action == "reload":
+    if gateway_url and ctx.args.action == "reload" and not _names_zmq_server(ctx.args):
         return _http_maintenance_reload(ctx, gateway_url)
     return _zmq_maintenance(ctx)
 
@@ -7177,6 +7207,14 @@ def _action_s3_transfer(ctx):
 # === Umbrella command handlers ===
 
 
+def _named_server_refusal(command: str) -> str:
+    return (
+        f"{command} asks the gateway of the profile, not a ZeroMQ server. "
+        "Leave out --server-ip, --control-port, UMRS_SERVER_HOST and "
+        "UMRS_CONTROL_PORT, or choose another --profile."
+    )
+
+
 def _bucket_status_refusal(args) -> str:
     if _names_zmq_server(args):
         return (
@@ -7205,7 +7243,7 @@ def _action_bucket(ctx):
                     "Bucket creation requires client-full transport stack.\n"
                     + _CLIENT_FULL_HINT
                 )
-            bucket_name = ctx.args.bucket_create_name  # set by argparse as 'name'
+            bucket_name = ctx.args.name
             s3_mod.create_bucket(bucket_name)
             print(f"✓ Bucket '{bucket_name}' created")
             return 0
@@ -8361,6 +8399,10 @@ def main():
         default=50,
         help="Maximum number of error log lines to show (default: 50)",
     )
+
+    # workflow logs -- stream execution logs
+    wlog_p = wf_sub.add_parser("logs", help="Show workflow execution logs")
+    configure_workflow_logs_parser(wlog_p)
 
     # workflow visualize -- render the workflow DAG
     wvis_p = wf_sub.add_parser(

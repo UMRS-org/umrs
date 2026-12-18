@@ -7,7 +7,9 @@ name: UMRS CI
 on:
   pull_request:
   push:
-    branches: [main]
+    # devel too: the parent repository links to devel commits and needs
+    # their ci-success (2026-12-18).
+    branches: [main, devel]
   workflow_dispatch:
 
 permissions:

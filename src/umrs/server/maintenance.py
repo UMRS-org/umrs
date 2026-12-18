@@ -241,15 +241,10 @@ def check_objects(
     if update_status_callback:
         update_status_callback(TaskStatus.RUNNING)
 
-    perform_update = False
-    check_dict = {}
-    for path_to_bucket, entry in buckets_cfg.items():
-        # skip none matching username
-        if username is not None and username != entry.s3_username:
-            continue
+    def _check_bucket(path_to_bucket, entry):
         nb_not_found, nb_match, nb_mismatch, nb_error = 0, 0, 0, 0
         s3_objects, total_size, checksums = list_s3_bucket(
-            entry.s3_connection, path_to_bucket
+            entry.s3_connection, path_to_bucket, raise_errors=True
         )
         status = check_S3_object_status_in_db(
             path_to_bucket, s3_objects, checksums, buckets_cfg
@@ -267,11 +262,7 @@ def check_objects(
             else:
                 logger.info(f"Error: {status[i]['message']}")
                 nb_error += 1
-
-        if len(s3_objects) != nb_match:
-            perform_update = True
-
-        check_dict[path_to_bucket] = {
+        return {
             "bucket_alias": entry.bucket_alias,
             "nb_objects": len(s3_objects),
             "modality_name": entry.modality_name,
@@ -284,37 +275,116 @@ def check_objects(
             "Errors": nb_error,
         }
 
-    if active_threads.is_worker_thread():
+    def _outcome(check_dict, perform_update, failed):
+        summary = pretty_print_check(check_dict, print_output=False)
+        if log_output:
+            logger.info(summary)
+        if perform_update:
+            note = (
+                "\n⚠️ Warning: The database is not fully consistent with the "
+                "objects stored in S3.\n→ To recompute and update the missing or "
+                "mismatched entries, restart the server with the `--force-update` option."
+            )
+        else:
+            note = (
+                "\n ✅ No problem: The database is fully consistent with the "
+                "objects stored in S3."
+            )
+        if log_output:
+            logger.info(note)
+        outcome = {
+            "summary": summary + note,
+            "data": check_dict,
+            "requires_update": perform_update,
+        }
+        if failed:
+            outcome["error"] = (
+                f"Could not check {len(failed)} bucket(s): {', '.join(failed)}."
+                " The server log gives the cause."
+            )
+            outcome["summary"] += f"\nError: {outcome['error']}\n"
+        return outcome
+
+    worker_closed = False
+
+    def _close_worker():
+        nonlocal worker_closed
+        if worker_closed or not active_threads.is_worker_thread():
+            return
         active_threads.update_status_to_done()
+        active_threads.record_status_for_users_by_key(
+            _concerned_users(username, buckets_cfg), key
+        )
         active_threads.remove_from_running_list()
+        worker_closed = True
 
-    summary = pretty_print_check(check_dict, print_output=False)
-    if log_output:
-        logger.info(summary)
-    if perform_update:
-        note = (
-            "\n⚠️ Warning: The database is not fully consistent with the "
-            "objects stored in S3.\n→ To recompute and update the missing or "
-            "mismatched entries, restart the server with the `--force-update` option."
-        )
-    else:
-        note = (
-            "\n ✅ No problem: The database is fully consistent with the "
-            "objects stored in S3."
-        )
-    if log_output:
-        logger.info(note)
-    summary_with_note = summary + note
-    outcome = {
-        "summary": summary_with_note,
-        "data": check_dict,
-        "requires_update": perform_update,
-    }
-    filter_outcome(active_threads, outcome, buckets_cfg, key, username=username)
+    def _run():
+        perform_update = False
+        check_dict = {}
+        failed = []
+        failed_by_user = {}
+        for path_to_bucket, entry in buckets_cfg.items():
+            # skip none matching username
+            if username is not None and username != entry.s3_username:
+                continue
+            try:
+                row = _check_bucket(path_to_bucket, entry)
+            except Exception:
+                logger.exception("bucket %s was not checked", path_to_bucket)
+                failed.append(path_to_bucket)
+                failed_by_user.setdefault(entry.s3_username, []).append(path_to_bucket)
+                check_dict[path_to_bucket] = {
+                    "bucket_alias": entry.bucket_alias,
+                    "nb_objects": 0,
+                    "modality_name": entry.modality_name,
+                    "s3_username": entry.s3_username,
+                    "total_size_MB": 0,
+                    "model": entry.model,
+                    "matches": 0,
+                    "Mismatches": 0,
+                    "Not_found": 0,
+                    "Errors": 1,
+                    "status": TaskStatus.ERROR,
+                }
+                perform_update = True
+                continue
+            perform_update = perform_update or row["nb_objects"] != row["matches"]
+            check_dict[path_to_bucket] = row
 
-    # execute callback to update task status to completed
+        _close_worker()
+        outcome = _outcome(check_dict, perform_update, sorted(failed))
+        if failed_by_user:
+            def _record_status(user, status_key, filtered_outcome):
+                user_failed = sorted(failed_by_user.get(user, ()))
+                if user_failed:
+                    filtered_outcome = dict(filtered_outcome)
+                    filtered_outcome["error"] = (
+                        f"Could not check {len(user_failed)} bucket(s): "
+                        f"{', '.join(user_failed)}. The server log gives the cause."
+                    )
+                    filtered_outcome["summary"] += (
+                        f"\nError: {filtered_outcome['error']}\n"
+                    )
+                active_threads.record_status(user, status_key, filtered_outcome)
+
+            class _OutcomeRecorder:
+                record_status = staticmethod(_record_status)
+
+            status_recorder = _OutcomeRecorder()
+        else:
+            status_recorder = active_threads
+        filter_outcome(status_recorder, outcome, buckets_cfg, key, username=username)
+        return TaskStatus.ERROR if failed else TaskStatus.COMPLETED
+
+    try:
+        final_status = _run()
+    except Exception:
+        logger.exception("CHECK failed")
+        final_status = TaskStatus.ERROR
+    finally:
+        _close_worker()
     if update_status_callback:
-        update_status_callback(TaskStatus.COMPLETED)
+        update_status_callback(final_status)
 
 
 # ---------------------------------------------------------------------------
