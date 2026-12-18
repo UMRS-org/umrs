@@ -6,11 +6,13 @@ import os
 import re
 import shutil
 import struct
+import tempfile
 import uuid
 import zipfile
 from dataclasses import dataclass
 from typing import Any
 
+from umrs.model_registry.script_workflow import WORKFLOW_NAME_PREFIX
 from umrs.server.config import database_service_roles
 from umrs.server.workflow_versions import (
     invalid_version_message,
@@ -147,9 +149,23 @@ class _UploadRefused(Exception):
         self.code = code
 
 
+def verified_users_may_upload() -> bool:
+    """``UMRS_WORKFLOW_UPLOAD_ROLE``: ``verified`` (default, ADR-079 D-1) lets
+    any gateway-verified user upload user-scope workflows; ``workflow_author``
+    restores the ADR-027 role gate."""
+    policy = os.environ.get("UMRS_WORKFLOW_UPLOAD_ROLE", "verified").strip().lower()
+    return policy != "workflow_author"
+
+
 def workflow_name_refusal(workflow_name: object) -> str | None:
     """Why *workflow_name* cannot name an uploaded workflow, or None."""
     if isinstance(workflow_name, str) and WORKFLOW_NAME_RE.fullmatch(workflow_name):
+        if workflow_name.startswith(WORKFLOW_NAME_PREFIX):
+            return (
+                f"Invalid workflow_name {workflow_name[:80]!r}: names that start "
+                f"with {WORKFLOW_NAME_PREFIX!r} are kept for workflows the server "
+                "makes from a registered model"
+            )
         return None
     return (
         f"Invalid workflow_name {str(workflow_name)[:80]!r}: 1-128 characters of "
@@ -163,10 +179,7 @@ def _within(root: str, path: str) -> bool:
     return os.path.commonpath([root, path]) == root
 
 
-def _precheck_upload(zip_path: str, workflow_name: object) -> None:
-    refusal = workflow_name_refusal(workflow_name)
-    if refusal:
-        raise _UploadRefused(refusal)
+def _precheck_upload(zip_path: str) -> None:
     if not os.path.isfile(zip_path):
         raise _UploadRefused(f"Uploaded file not found: {zip_path}")
     size = os.path.getsize(zip_path)
@@ -288,8 +301,8 @@ def _refuse_secrets(zf) -> None:
     """A bundle that carries a credential is refused before anything is
     written (2026-12-04): a workflow is code other people may be given, and
     the server keeps every version. The refusal names the file, the line
-    and the kind, never the value (``umrs.server.bundle_secret_scan``)."""
-    from umrs.server.bundle_secret_scan import first_secret, refusal_message
+    and the kind, never the value (``umrs.shared.secret_scan``)."""
+    from umrs.shared.secret_scan import first_secret, refusal_message
 
     finding = first_secret(zf)
     if finding is not None:
@@ -579,9 +592,27 @@ def upload_workflow_bundle(
     existing version is refused (``workflows.version_exists``). The uploaded
     zip is always removed.
     """
+    refusal = workflow_name_refusal(workflow_name)
+    if refusal:
+        _discard_upload(None, zip_path)
+        return UploadOutcome(False, message=refusal)
+    return _store_bundle(client_id, zip_path, workflow_name)
+
+
+def store_generated_workflow(client_id: str, workflow: dict[str, Any]) -> UploadOutcome:
+    """Store a workflow the server made (a registered model's script) with the
+    checks and the immutability of an upload. Only such a workflow may have a
+    name that starts with ``model.``; the caller has checked the name."""
+    with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as raw:
+        with zipfile.ZipFile(raw, "w") as zf:
+            zf.writestr("workflow.json", json.dumps(workflow))
+    return _store_bundle(client_id, raw.name, workflow["name"])
+
+
+def _store_bundle(client_id: str, zip_path: str, workflow_name: str) -> UploadOutcome:
     staging: str | None = None
     try:
-        _precheck_upload(zip_path, workflow_name)
+        _precheck_upload(zip_path)
         name_dir = _upload_dest(client_id, workflow_name)
         staging = _staging_dir(name_dir)
         advice, version = _extract_to(zip_path, staging)

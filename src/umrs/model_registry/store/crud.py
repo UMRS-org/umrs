@@ -27,6 +27,7 @@ from ..models import (
     ModelStatus,
     ModelType,
     ServingProfile,
+    check_model_name,
     check_model_place,
     check_script_for_type,
     generate_model_id,
@@ -204,6 +205,7 @@ class ModelStore:
         """
         if ctx:
             self.acl.enforce_create(scope, ctx, project_id)
+        check_model_name(name)
         check_script_for_type(model_type, script)
 
         if not check_model_place(model_type, storage_ref, model_ref):
@@ -696,7 +698,7 @@ class ModelStore:
         """Delete a model catalog entry and return the deleted entry."""
         model = self.get_model(model_id)
         if ctx:
-            self.acl.enforce_write(model, ctx)
+            self.acl.enforce_delete(model, ctx)
 
         with self.conn.cursor() as cur:
             cur.execute(
@@ -1135,6 +1137,7 @@ class ModelStore:
         Atomic operation that creates both model entry and policy.
         """
         _require_admin(ctx, name, "create_system_model")
+        check_model_name(name)
         check_script_for_type(model_type, script)
 
         self.path_validator.validate(storage_ref)

@@ -72,12 +72,13 @@ def workflow_author_trusted(
     """ADR-027: whether the presented workflow-author claim is trusted.
 
     Fail-closed: strict mode requires a valid wf-claim signature; absent
-    headers never mint author claims. Non-strict (compat) mode trusts the
+    headers never mint author claims. A signed ``false`` is a person without
+    the role: the gateway signs it for everyone. Non-strict (compat) mode trusts the
     presented flag as-is (the compat deployments carry no sig carrier).
     """
-    if not strict:
-        return (presented_author or "").strip().lower() == "true"
     author = (presented_author or "").strip().lower() == "true"
+    if not (strict and author):
+        return author
     return verify_workflow_author_claim(
         secret,
         presented_author_hmac,

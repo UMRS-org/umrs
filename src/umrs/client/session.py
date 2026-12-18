@@ -8,7 +8,8 @@ Experimental: names, arguments and return values may still change.
     result = session.run("count-words", data="./texts", download="./out")
     print(result.run_id, result.files)
 
-``umrs workflow run NAME --data PATH --download DIR`` calls :meth:`Session.run`.
+``umrs workflow run NAME --data PATH --download DIR`` calls :meth:`Session.run`,
+and ``umrs model run`` calls :meth:`Session.run_model`.
 Every failure is a :class:`~umrs.client.errors.UMRSError`.
 """
 
@@ -26,7 +27,13 @@ from urllib.parse import quote
 
 from umrs_protocol.workflows import WORKFLOW_TERMINAL_STATUSES
 
-from umrs.client import files_http, run_inputs, workflow_http
+from umrs.client import (
+    files_http,
+    model_folder,
+    model_http,
+    run_inputs,
+    workflow_http,
+)
 from umrs.client.errors import PASSING_FAILURES, UMRSError, checked, send
 from umrs.client.run_inputs import DataArgument, PathLike
 from umrs.client.settings import api_prefix_from_environment, resolve_gateway
@@ -41,6 +48,14 @@ _SHORTEST_TIMEOUT = 1.0
 # the wait.
 _POLL_ATTEMPTS = 9
 
+# The buckets of the model folders and of the runs of every model. A bucket
+# name holds the user and the project too, so its length decides whether it
+# can be made. Both have the same length: a model that can be registered with
+# the default bucket can also be run with it.
+_MODELS = "models"
+_MODEL_RUNS = "m-runs"
+_LEFT_OUT = "Hidden files and caches are not sent: "
+
 Progress = Callable[[str], None]
 
 
@@ -53,6 +68,8 @@ class RunResult:
     bucket: str | None = None
     results: dict[str, Any] = field(default_factory=dict)
     files: list[Path] = field(default_factory=list)
+    #: What was started. A script model has ``<workflow>@<version>`` here.
+    workflow: str = ""
 
 
 def connect(
@@ -117,6 +134,15 @@ class Session:
             )
         return str(files_http.create_bucket(self._transport, place, alias)["bucket"])
 
+    def _default_bucket(self, alias: str, project: str | None) -> str:
+        """The bucket for a call that names none."""
+        try:
+            return self.create_bucket(alias, project)
+        except UMRSError as exc:
+            if exc.code == "files.bucket_name_invalid":
+                exc.add_hint("Name a bucket you have with --bucket (in Python: bucket)")
+            raise
+
     def upload(
         self, bucket: str, paths: PathLike | Iterable[PathLike], prefix: str = ""
     ) -> list[str]:
@@ -125,25 +151,57 @@ class Session:
         A file the server already holds with the same SHA-256 is not sent again.
         """
         folder = f"{prefix.strip('/')}/" if prefix.strip("/") else ""
-        return self._upload(bucket, run_inputs.as_paths(paths), folder, _silent)
+        files = _one_key_each(run_inputs.as_paths(paths), folder)
+        return self._send(bucket, files, _silent)
 
-    def _upload(
-        self, bucket: str, paths: tuple[PathLike, ...], folder: str, tell: Progress
+    def _send(
+        self,
+        bucket: str,
+        files: dict[str, Path],
+        tell: Progress,
+        digests: dict[str, str] | None = None,
     ) -> list[str]:
-        files = _one_key_each(paths, folder)
+        """*digests*: the SHA-256 of files that were read already, by key."""
         listed = files_http.list_objects(
-            self._transport, bucket, folder, provenance=True
+            self._transport, bucket, os.path.commonprefix(list(files)), provenance=True
         )
         stored = {str(item.get("key")): item for item in listed}
+        known = digests or {}
         keys = []
         for key, path in files.items():
-            if files_http.is_stored(path, stored.get(key)):
+            if files_http.is_stored(path, stored.get(key), known.get(key)):
                 tell(f"already there: {key}")
                 keys.append(key)
                 continue
-            keys.append(files_http.upload_file(self._transport, bucket, path, key))
+            sent = files_http.upload_file(
+                self._transport, bucket, path, key, known.get(key)
+            )
+            keys.append(sent)
             tell(f"uploaded: {key}")
         return keys
+
+    def _send_apart(
+        self,
+        bucket: str,
+        files: dict[str, Path],
+        place: str,
+        tell: Progress,
+        digests: dict[str, str] | None = None,
+    ) -> tuple[str, list[str]]:
+        """Send *files* to a folder of their own: *place* and their digest.
+
+        Files with other contents go to another folder, so nothing that is
+        sent later replaces them. Returns the folder and the keys. Each file
+        is read at most twice: for its digest, and to send it. A file that
+        changes in between stops the call. *digests*: ``file_digests`` of
+        *files*, if they were read already.
+        """
+        if digests is None:
+            digests = model_folder.file_digests(files)
+        folder = f"{place}{model_folder.folder_digest(digests)}/"
+        sent = {folder + key: path for key, path in files.items()}
+        known = {folder + key: digest for key, digest in digests.items()}
+        return folder, self._send(bucket, sent, tell, known)
 
     def download(self, run_id: str, dest: PathLike) -> list[Path]:
         """Copy the output files of a run into the local folder *dest*."""
@@ -304,20 +362,34 @@ class Session:
         A run that fails or is cancelled raises :class:`UMRSError` with code
         ``run_failed`` and the ``run_id``.
         """
-        tell = on_progress or _silent
         values = dict(params or {})
+        tell = on_progress or _silent
+        return self._run(name, data, download, values, timeout, tell)
+
+    def _run(
+        self,
+        name: str,
+        data: DataArgument | None,
+        download: PathLike | None,
+        values: dict[str, Any],
+        timeout: float | None,
+        tell: Progress,
+        *,
+        model: bool = False,
+    ) -> RunResult:
         folder = None if download is None else _local_folder(download)
         if data is not None:
-            self._send_inputs(name, data, values, tell)
+            self._send_inputs(name, data, values, tell, model=model)
         elif folder is not None:
             self._ensure_bucket(name, values, tell)
         run_id = self.start(name, values)
         tell(f"run {run_id}: started")
         try:
-            return self._finish(run_id, values.get("bucket"), folder, timeout, tell)
+            result = self._finish(run_id, values.get("bucket"), folder, timeout, tell)
         except UMRSError as exc:
             exc.run_id = run_id
             raise
+        return replace(result, workflow=name)
 
     def _finish(
         self,
@@ -340,34 +412,129 @@ class Session:
         )
         return RunResult(run_id, state, bucket, dict(values["results"] or {}), files)
 
+    # -- models that are one script -------------------------------------------
+
+    def register_model(
+        self,
+        name: str,
+        folder: PathLike,
+        script: dict[str, Any],
+        *,
+        bucket: str | None = None,
+        scope: str = "user",
+        project_id: str | None = None,
+        description: str | None = None,
+        huggingface_id: str | None = None,
+        on_progress: Progress | None = None,
+    ) -> dict[str, Any]:
+        """Send the local *folder* of a model and register it; returns the entry.
+
+        *script* is the script block: which file runs, where its input is and
+        what it writes. The files go to ``models/<name>/<digest>/`` of
+        *bucket*, else of your bucket ``models``. The digest comes from the
+        file names and contents, so a changed model gets a new folder. The
+        server reads the folder once and records it: a run uses exactly these
+        files, and is refused after a change until you register again. The
+        SHA-256 of each file is sent too, so files that a teammate sent
+        to the same folder before need not be read again.
+
+        Hidden files are left out, with a warning that names them. A file that
+        looks like a secret stops the call before anything is sent.
+        """
+        tell = on_progress or _silent
+        model_http.check_name(name)
+        local = model_folder.read_folder(folder, str(script.get("file")))
+        _warn_left_out(local.left_out, stacklevel=3)
+        place = bucket or self._default_bucket(_MODELS, project_id)
+        digests = model_folder.file_digests(local.files)
+        prefix, _keys = self._send_apart(
+            place, local.files, f"models/{name}/", tell, digests
+        )
+        entry = {
+            "name": name,
+            "scope": scope,
+            "model_type": "science",
+            "model_ref": {"type": "s3_ref", "bucket": place, "key": prefix},
+            "script": script,
+            "project_id": project_id,
+            "description": description,
+            "huggingface_id": huggingface_id,
+            # The server then takes the SHA-256 it recorded for a file that a
+            # teammate sent, when it is the one of the file here.
+            "local_sha256": digests,
+        }
+        return model_http.register(self._transport, entry)
+
+    def run_model(
+        self,
+        name: str,
+        data: DataArgument | None = None,
+        download: PathLike | None = None,
+        params: dict[str, Any] | None = None,
+        *,
+        bucket: str | None = None,
+        timeout: float | None = None,
+        on_progress: Progress | None = None,
+    ) -> RunResult:
+        """Run the registered script model *name* (or its id) once.
+
+        The server makes the workflow of the model, and exactly that version
+        is started. *params* are the parameters of the script.
+        *bucket* is your bucket for input and output, else your bucket
+        ``m-runs``. All other arguments are those of :meth:`run`.
+
+        The input goes to a folder of its own in the bucket, named by its
+        content. So a later run never changes the input of this one. Hidden
+        files inside a folder are left out, with a warning that names them.
+        """
+        if data is None:
+            raise UMRSError(
+                "A model reads files. Say which: data=... in Python, --data PATH "
+                "in the command",
+                code="input_missing",
+            )
+        workflow = model_http.workflow_of(self._transport, name)
+        tell = on_progress or _silent
+        tell(f"workflow: {workflow}")
+        values: dict[str, Any] = {"parameters": dict(params or {})}
+        if bucket:
+            values["bucket"] = bucket
+        return self._run(workflow, data, download, values, timeout, tell, model=True)
+
     # -- the input of a run --------------------------------------------------
 
     def _send_inputs(
-        self, name: str, data: DataArgument, values: dict[str, Any], tell: Progress
+        self,
+        name: str,
+        data: DataArgument,
+        values: dict[str, Any],
+        tell: Progress,
+        *,
+        model: bool = False,
     ) -> None:
         declared = run_inputs.declared_inputs(self._definition(name))
+        if model:  # the model folder is staged as code, never sent to
+            declared = replace(declared, s3_prefixes=())
         if isinstance(data, Mapping):
             data = {place: run_inputs.as_paths(paths) for place, paths in data.items()}
         else:
             data = run_inputs.as_paths(data)
         groups = run_inputs.input_groups(data, declared)
         run_inputs.refuse_param_conflicts(groups, values)
-        for group in groups:  # a wrong path stops here, before a bucket is made
-            _one_key_each(group.paths, group.prefix)
-        bucket = self._ensure_bucket(name, values, tell)
+        # A wrong path stops here, before a bucket is made.
+        files = _local_inputs(groups, model)
+        bucket = self._ensure_bucket(_MODEL_RUNS if model else name, values, tell)
         groups = run_inputs.input_groups(data, declared, bucket)
         sent: set[str] = set()
-        for group in groups:
-            keys = self._upload(bucket, group.paths, group.prefix, tell)
+        for group, local in zip(groups, files, strict=True):
+            if model:
+                _folder, keys = self._send_apart(bucket, local, "input-", tell)
+            else:
+                keys = self._send(bucket, local, tell)
             sent.update(keys)
             if group.param:
                 values[group.param] = run_inputs.param_value(group, keys, declared)
-        prefixes = tuple(
-            prefix.removeprefix(f"s3://{bucket}/")
-            for prefix in (*declared.prefixes, *declared.s3_prefixes)
-            if not prefix.startswith("s3://") or prefix.startswith(f"s3://{bucket}/")
-        )
-        self._check_prefixes(bucket, prefixes, sent)
+        self._check_prefixes(bucket, _prefixes_in(bucket, declared), sent)
 
     def _definition(self, name: str) -> dict[str, Any]:
         path = f"/umrs/workflows/{quote(name, safe='')}/package"
@@ -380,7 +547,7 @@ class Session:
         given = str(values.get("bucket") or "").strip()
         if not given:
             alias = re.sub(r"[^a-z0-9-]+", "-", name.split("@")[0].lower()).strip("-")
-            given = self.create_bucket(alias, values.get("project_id"))
+            given = self._default_bucket(alias, values.get("project_id"))
         values["bucket"] = given
         tell(f"bucket: {given}")
         return given
@@ -406,7 +573,7 @@ class Session:
                 warnings.warn(
                     f"{bucket}/{prefix} also holds {len(older)} file(s) that are not part of "
                     "this call. The run reads them too",
-                    stacklevel=4,
+                    stacklevel=5,
                 )
 
     def _token_project(self) -> str | None:
@@ -420,11 +587,70 @@ def _silent(_message: str) -> None:
     return None
 
 
-def _one_key_each(paths: tuple[PathLike, ...], folder: str) -> dict[str, Path]:
+def _prefixes_in(bucket: str, declared: run_inputs.Declared) -> tuple[str, ...]:
+    """The declared input folders that lie in *bucket*, as keys in it."""
+    return tuple(
+        prefix.removeprefix(f"s3://{bucket}/")
+        for prefix in (*declared.prefixes, *declared.s3_prefixes)
+        if not prefix.startswith("s3://") or prefix.startswith(f"s3://{bucket}/")
+    )
+
+
+def _local_inputs(
+    groups: list[run_inputs.InputGroup], model: bool
+) -> list[dict[str, Path]]:
+    """``key -> local file`` of each group. A model run leaves out the hidden
+    files inside a folder, and names them as ``register`` does."""
+    if not model:
+        return [_one_key_each(group.paths, group.prefix) for group in groups]
+    left_out: list[str] = []
+    files = [_visible_files(group, left_out) for group in groups]
+    _warn_left_out(left_out, stacklevel=6)
+    return files
+
+
+def _visible_files(
+    group: run_inputs.InputGroup, left_out: list[str]
+) -> dict[str, Path]:
+    hidden: list[Path] = []
+    try:
+        files = _one_key_each(
+            group.paths, group.prefix, model_folder.leave_out_hidden(hidden)
+        )
+    except UMRSError as exc:
+        if hidden:
+            names = ", ".join(_shown(path, group.paths) for path in hidden)
+            exc.add_hint(f"{_LEFT_OUT}{names}. To send one, name the file itself")
+        raise
+    left_out.extend(_shown(path, group.paths) for path in hidden)
+    return files
+
+
+def _shown(path: Path, sources: tuple[PathLike, ...]) -> str:
+    """*path* inside the folder the user named, as ``register`` shows it."""
+    for source in sources:
+        root = Path(source).expanduser()
+        if path.is_relative_to(root):
+            return path.relative_to(root).as_posix()
+    return str(path)
+
+
+def _warn_left_out(names: Iterable[str], stacklevel: int) -> None:
+    """A warning, so that it is seen without ``on_progress``."""
+    listed = ", ".join(names)
+    if listed:
+        warnings.warn(f"{_LEFT_OUT}{listed}", stacklevel=stacklevel)
+
+
+def _one_key_each(
+    paths: tuple[PathLike, ...],
+    folder: str,
+    skip: Callable[[Path], bool] = files_http.keep_all,
+) -> dict[str, Path]:
     """``key -> local file``; two files for one key would lose one of them."""
     files: dict[str, Path] = {}
     for source in paths:
-        for path, key in files_http.local_files(source, folder):
+        for path, key in files_http.local_files(source, folder, skip):
             if key in files:
                 raise UMRSError(
                     f"{files[key]} and {path} would both be stored as {key}",

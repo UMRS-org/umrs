@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -32,6 +33,32 @@ ADMIN = {"user_id": "root", "is_admin": "true"}
 
 def _in(bucket: str) -> dict:
     return FOLDER | {"bucket": bucket}
+
+
+def _place(ref: dict | None) -> dict | None:
+    """The folder of a stored or answered ``model_ref``, without its state."""
+    return {k: v for k, v in ref.items() if k != "folder_state"} if ref else ref
+
+
+class Folders:
+    """Every folder of every bucket holds the script of ``SCRIPT``."""
+
+    body = b"print('run')\n"
+
+    def list_objects_v2(self, *, Prefix, **_kwargs):  # noqa: N803
+        row = {"Key": Prefix + SCRIPT["file"], "Size": len(self.body), "ETag": '"e"'}
+        return {"Contents": [row], "IsTruncated": False}
+
+    def get_object(self, **_kwargs):
+        return {"Body": io.BytesIO(self.body)}
+
+
+@pytest.fixture(autouse=True)
+def folders(monkeypatch):
+    """Registration reads the folder, over HTTPS and over ZeroMQ."""
+    config = SimpleNamespace(get_client=Folders)
+    monkeypatch.setattr("umrs.api.files.get_s3_config", lambda: config)
+    monkeypatch.setattr("umrs.shared.storage.s3_config.get_s3_config", lambda: config)
 
 
 @pytest.fixture(autouse=True)
@@ -79,11 +106,12 @@ def _created(client, **changes) -> dict:
 def test_create_get_and_list_return_the_folder(client, catalog, bucket):
     model = _created(client, model_ref=_in(bucket))
     row = catalog.rows[model["model_id"]]
-    assert (row["storage_ref"], row["model_ref_json"]) == ("", _in(bucket))
+    assert (row["storage_ref"], _place(row["model_ref_json"])) == ("", _in(bucket))
+    assert row["model_ref_json"]["folder_state"]["listing_sha256"]
     one = client.get(f"/umrs/models/{model['model_id']}", params=ALICE).json()
     listed = client.get("/umrs/models", params=ALICE).json()["models"][0]
     for answer in (model, one, listed):
-        assert (answer["storage_ref"], answer["model_ref"]) == ("", _in(bucket))
+        assert (answer["storage_ref"], _place(answer["model_ref"])) == ("", _in(bucket))
         assert answer["script"] == SCRIPT
 
 
@@ -178,24 +206,100 @@ def test_without_a_folder_the_path_is_required_and_checked_as_before(client, mod
 # -- change, publish, copy -------------------------------------------------------
 
 
-def _patch(client, model_id: str, **body):
-    return client.patch(f"/umrs/models/{model_id}", params=ALICE, json=body)
+def _patch(client, model_id: str, who=ALICE, **body):
+    return client.patch(f"/umrs/models/{model_id}", params=who, json=body)
+
+
+def test_an_administrator_cannot_put_a_folder_into_the_entry_of_another_person(client, catalog):
+    """The same rule as for a new entry: that person would run the script."""
+    model_id = _created(client)["model_id"]
+    register_bucket_registry(None)
+    everywhere = SimpleNamespace(owner_of=lambda _b: None, can_access=lambda *_a: True)
+    user_buckets.set_user_bucket_store(everywhere)
+    response = _patch(client, model_id, ADMIN, model_ref=_in("root.demo.models"))
+    assert response.status_code == 403, response.text
+    assert response.headers["x-platform-error-code"] == "models.forbidden"
+    assert _place(catalog.rows[model_id]["model_ref_json"]) == FOLDER
+    assert _patch(client, model_id, ADMIN, description="d").status_code == 200
+
+
+def _published(client) -> str:
+    """Alice's model, published to project p1: an entry without an owner."""
+    model_id = _created(client)["model_id"]
+    url = f"/umrs/models/{model_id}/publish"
+    response = client.post(url, params=ALICE, json={"target_project_id": "p1"})
+    assert response.status_code == 201, response.text
+    assert response.json()["owner_id"] is None
+    return response.json()["model_id"]
+
+
+@pytest.mark.parametrize("change", [{"model_ref": _in(SHARED)}, {"script": SCRIPT}])
+def test_a_member_cannot_change_what_a_published_model_runs(client, catalog, change):
+    """Every member of the project runs it; only an administrator may."""
+    published = _published(client)
+    bob = {"user_id": "bob", "project_memberships": "p1"}
+    user_buckets.set_user_bucket_store(
+        SimpleNamespace(owner_of=lambda _b: None, can_access=lambda *_a: True)
+    )
+    before = dict(catalog.rows[published])
+    for who in (bob, ALICE):
+        response = _patch(client, published, who, **change)
+        assert response.status_code == 403, response.text
+        detail = response.json()["detail"]
+        assert f"cannot update model '{before['name']}'" in detail
+        assert "Only an administrator can change" in detail
+    assert catalog.rows[published] == before
+    assert _patch(client, published, bob, description="d").status_code == 200
+    assert _patch(client, published, ADMIN, **change).status_code == 200
+
+
+def test_another_member_cannot_change_the_script_of_my_model(client, catalog):
+    model_id = _created(client, scope="project", project_id="p1")["model_id"]
+    bob = {"user_id": "bob", "project_memberships": "p1"}
+    response = _patch(client, model_id, bob, script=SCRIPT)
+    assert response.status_code == 403, response.text
+    assert "Only the owner can change" in response.json()["detail"]
+
+
+def test_a_member_cannot_delete_a_model_with_a_script_and_take_its_name(client, catalog):
+    """Deleting and registering again would change what the name runs."""
+    bob = {"user_id": "bob", "project_memberships": "p1"}
+    published = _published(client)
+    mine = _created(client, name="mine", scope="project", project_id="p1")["model_id"]
+    for model_id, who in ((published, "an administrator"), (mine, "the owner")):
+        response = client.delete(f"/umrs/models/{model_id}", params=bob)
+        assert response.status_code == 403, response.text
+        assert f"Only {who} can delete a model with a script" in response.json()["detail"]
+    assert {published, mine} <= set(catalog.rows)
+    taken = _post(client, bob, scope="project", project_id="p1", model_ref=_in(FOREIGN))
+    assert taken.status_code == 409, taken.text
+    assert client.delete(f"/umrs/models/{mine}", params=ALICE).status_code == 204
+    assert client.delete(f"/umrs/models/{published}", params=ADMIN).status_code == 204
+    assert not {published, mine} & set(catalog.rows)
+
+
+def test_a_member_still_deletes_a_project_model_without_a_script(client, catalog):
+    served = {"model_type": "llm", "script": None, "model_ref": None, "storage_ref": "/models/m"}
+    model_id = _created(client, scope="project", project_id="p1", **served)["model_id"]
+    bob = {"user_id": "bob", "project_memberships": "p1"}
+    assert client.delete(f"/umrs/models/{model_id}", params=bob).status_code == 204
 
 
 def test_patch_moves_the_entry_to_a_new_folder(client, catalog):
     model_id = _created(client)["model_id"]
-    assert _patch(client, model_id, description="new").json()["model_ref"] == FOLDER
-    assert _patch(client, model_id, model_ref=None).json()["model_ref"] == FOLDER
+    assert _place(_patch(client, model_id, description="new").json()["model_ref"]) == FOLDER
+    assert _place(_patch(client, model_id, model_ref=None).json()["model_ref"]) == FOLDER
     moved = FOLDER | {"key": "models/linear-demo/ba9876543210/"}
     response = _patch(client, model_id, model_ref=moved)
     assert response.status_code == 200, response.text
-    assert response.json()["model_ref"] == catalog.rows[model_id]["model_ref_json"] == moved
+    assert response.json()["model_ref"] == catalog.rows[model_id]["model_ref_json"]
+    assert _place(response.json()["model_ref"]) == moved
 
 
 def test_patch_moves_an_entry_from_a_path_to_a_folder(client, catalog):
     model_id = _created(client, model_ref=None, storage_ref="/models/linear-demo")["model_id"]
     answer = _patch(client, model_id, model_ref=FOLDER).json()
-    assert (answer["storage_ref"], answer["model_ref"]) == ("", FOLDER)
+    assert (answer["storage_ref"], _place(answer["model_ref"])) == ("", FOLDER)
     assert catalog.rows[model_id]["storage_ref"] == ""
 
 
@@ -206,7 +310,7 @@ def test_patch_moves_an_entry_from_a_path_to_a_folder(client, catalog):
 def test_patch_follows_the_same_rules(client, catalog, model_ref, status):
     model_id = _created(client)["model_id"]
     assert _patch(client, model_id, model_ref=model_ref).status_code == status
-    assert catalog.rows[model_id]["model_ref_json"] == FOLDER
+    assert _place(catalog.rows[model_id]["model_ref_json"]) == FOLDER
 
 
 def test_patch_keeps_a_served_model_at_its_path(client, catalog):
@@ -223,7 +327,8 @@ def test_publish_copies_the_folder_and_the_script(client):
     url = f"/umrs/models/{model_id}/publish"
     response = client.post(url, params=ALICE, json={"target_project_id": "p1"})
     assert response.status_code == 201, response.text
-    assert (response.json()["model_ref"], response.json()["script"]) == (FOLDER, SCRIPT)
+    assert (_place(response.json()["model_ref"]), response.json()["script"]) == (FOLDER, SCRIPT)
+    assert response.json()["model_ref"]["folder_state"]  # the state goes with it
     register_bucket_registry(BucketsCfg())  # the bucket is gone, or no longer alice's
     again = client.post(url, params=ALICE, json={"target_project_id": "p1", "new_name": "b"})
     assert again.status_code == 403
@@ -279,7 +384,22 @@ def test_register_and_list_over_zeromq(register):
     assert answer["status"] == "ok", answer
     assert answer["message"].endswith(f"registered at s3://{MINE}/{FOLDER['key']}")
     for entry in (answer["model"], listed[0]):
-        assert (entry["storage_ref"], entry["model_ref"]) == ("", FOLDER)
+        assert (entry["storage_ref"], _place(entry["model_ref"])) == ("", FOLDER)
+        assert entry["model_ref"]["folder_state"]["script_sha256"]
+
+
+@pytest.mark.parametrize("register", ["postgres"], indirect=True)
+def test_the_member_who_registers_a_project_model_over_zeromq_owns_it(
+    register, client, monkeypatch
+):
+    """As over HTTPS: the member who registered it may delete it, another may not."""
+    monkeypatch.setenv("UMRS_MODEL_PROJECT_MEMBERSHIPS", '{"alice": ["p1"]}')
+    answer, _listed = register(scope="project", project_id="p1")
+    assert answer["model"]["owner_id"] == "alice", answer
+    url = f"/umrs/models/{answer['model']['model_id']}"
+    bob = {"user_id": "bob", "project_memberships": "p1"}
+    assert client.delete(url, params=bob).status_code == 403
+    assert client.delete(url, params=ALICE).status_code == 204
 
 
 @pytest.mark.parametrize(
@@ -291,6 +411,7 @@ def test_register_and_list_over_zeromq(register):
         ({"path": "/models/linear-demo"}, "not both"),
         ({"model_type": "embedding", "script": None}, "needs model type 'science'"),
         ({"model_ref": None}, "Model path is required"),
+        ({"name": "mdl-0123456789ab"}, "the form of a model id"),
     ],
 )
 def test_zeromq_follows_the_same_rules(register, changes, message):

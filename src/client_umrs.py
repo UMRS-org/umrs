@@ -33,7 +33,9 @@ from umrs.client.control_commands import (
     configure_model_download_parser,
     configure_model_list_parser,
     configure_model_register_parser,
+    configure_model_run_parser,
     configure_ping_parser,
+    configure_run_files_parser,
     configure_status_parser,
     configure_workflow_executions_parser,
     configure_workflow_list_parser,
@@ -3514,6 +3516,57 @@ def _http_model_list(
         return {"status": "error", "message": str(e)}
 
 
+def _model_to_delete(models: list[dict], name: str, scope: str) -> dict:
+    """The one model with the id *name*, or with that name in *scope*.
+
+    Project scope can show one name for each project of the caller: an
+    ambiguous name raises ValueError, so that no other model is deleted."""
+    found = [m for m in models if m.get("model_id") == name] or [
+        m for m in models if m.get("name") == name and m.get("scope") == scope
+    ]
+    if not found:
+        raise ValueError(f"Model '{name}' not found in {scope} scope")
+    _refuse_second_model(found, name)
+    return found[0]
+
+
+def _refuse_second_model(found: list[dict], name: str) -> None:
+    if len(found) < 2:
+        return
+    listed = ", ".join(
+        f"{m.get('model_id')} (project {m.get('project_id')})" for m in found
+    )
+    raise ValueError(f"More than one model '{name}'. Use an id: {listed}")
+
+
+def _http_model_id(
+    gateway_url: str, api_key: str | None, name: str, scope: str
+) -> tuple[str, dict | None]:
+    """The id of the model to delete, or the error answer.
+
+    An id is taken as it is: the server answers 404 for an unknown one, on
+    whatever page of the list it would be. A name is looked up in the list.
+    """
+    from umrs.shared.model_ids import is_model_id
+
+    if is_model_id(name):
+        return name, None
+    list_result = _http_model_list(gateway_url, api_key, scope=scope)
+    if list_result.get("status") != "ok":
+        return "", list_result
+    try:
+        match = _model_to_delete(list_result.get("models", []), name, scope)
+    except ValueError as exc:
+        return "", {"status": "error", "message": str(exc)}
+    model_id = match.get("model_id") or match.get("id")
+    if not model_id:
+        return "", {
+            "status": "error",
+            "message": f"Model '{name}' has no model_id — cannot delete via HTTP",
+        }
+    return str(model_id), None
+
+
 def _http_model_delete(
     gateway_url: str,
     *,
@@ -3531,26 +3584,9 @@ def _http_model_delete(
     import urllib.parse
     import urllib.request
 
-    # Resolve name+scope to model_id via list
-    list_result = _http_model_list(gateway_url, api_key, scope=scope)
-    if list_result.get("status") != "ok":
-        return list_result
-    matches = [
-        m
-        for m in list_result.get("models", [])
-        if m.get("name") == name and m.get("scope") == scope
-    ]
-    if not matches:
-        return {
-            "status": "error",
-            "message": f"Model '{name}' not found in {scope} scope",
-        }
-    model_id = matches[0].get("model_id") or matches[0].get("id")
-    if not model_id:
-        return {
-            "status": "error",
-            "message": f"Model '{name}' has no model_id — cannot delete via HTTP",
-        }
+    model_id, failed = _http_model_id(gateway_url, api_key, name, scope)
+    if failed:
+        return failed
 
     url = f"{gateway_url.rstrip('/')}/gw/models/{model_id}"
     if delete_files:
@@ -3907,11 +3943,26 @@ def _is_run_with_files(args) -> bool:
     )
 
 
+def _is_model_with_files(args) -> bool:
+    """``model run`` and ``model register --from``: they have no ZeroMQ version."""
+    if args.action != "model":
+        return False
+    return args.model_action == "run" or (
+        getattr(args, "from_folder", None) is not None
+    )
+
+
 def _is_bucket_status(args) -> bool:
     """It has no ZeroMQ form: without an HTTPS gateway it only prints an error."""
     if args.action != "bucket":
         return False
     return getattr(args, "bucket_action", None) == "status"
+
+
+def _is_https_only(args) -> bool:
+    return (
+        _is_run_with_files(args) or _is_bucket_status(args) or _is_model_with_files(args)
+    )
 
 
 def _is_lightweight_action(args) -> bool:
@@ -3922,9 +3973,7 @@ def _is_lightweight_action(args) -> bool:
 
 def _action_can_skip_zmq(args, gateway_url: str | None) -> bool:
     """Whether this action already has a local or HTTP implementation."""
-    if _is_local_workflow_validation(args) or _is_run_with_files(args):
-        return True
-    if _is_bucket_status(args):
+    if _is_local_workflow_validation(args) or _is_https_only(args):
         return True
     if not gateway_url:
         return _is_named_gateway_only_action(args)
@@ -4071,8 +4120,22 @@ def _register_model(ctx, api) -> dict:
             "model register requires either a ZMQ connection or a gateway_url in the connection profile"
         )
     return _http_model_register(
-        gateway_url, **fields, api_key=_get_api_key_from_profile(ctx)
+        gateway_url, **fields, api_key=_resolve_session_jwt(ctx.connection)
     )
+
+
+def _registered_name(name: str) -> str:
+    """*name* for a model that ``model download`` or ``model upload``
+    registers, checked before anything is fetched or copied."""
+    from umrs.client.model_http import check_not_an_id
+
+    check_not_an_id(name)
+    return name
+
+
+def _download_name(args) -> str:
+    """The name ``model download`` registers: --name, else the repository's."""
+    return _registered_name(args.name or args.repo_id.split("/")[-1])
 
 
 def _action_model(ctx):
@@ -4100,12 +4163,12 @@ def _action_model(ctx):
                         )
                     )
                     return 1
-                api_key = _get_api_key_from_profile(ctx)
+                api_key = _resolve_session_jwt(ctx.connection)
                 parsed = _http_model_list(gateway_url, api_key, scope=args.scope)
             else:
                 parsed = api.list_models(scope=args.scope)
         elif model_action == "download":
-            target_name = args.name or args.repo_id.split("/")[-1]
+            target_name = _download_name(args)
             if args.server_side:
                 parsed = api.download_model_server_side(
                     repo_id=args.repo_id,
@@ -4168,10 +4231,11 @@ def _action_model(ctx):
                     )
                 )
                 return 1
-            api_key = _get_api_key_from_profile(ctx)
-            is_model_id = args.name.startswith("mdl-")
+            api_key = _resolve_session_jwt(ctx.connection)
+            from umrs.shared.model_ids import is_model_id
+
             if not args.force:
-                if is_model_id:
+                if is_model_id(args.name):
                     prompt_msg = f"Delete model '{args.name}'? (y/N): "
                 else:
                     prompt_msg = (
@@ -4206,7 +4270,7 @@ def _action_model(ctx):
                 from umrs.shared.config import get_default_umrs_cfg_dir
 
                 staging_root = os.path.join(get_default_umrs_cfg_dir(), "models")
-            target_path = os.path.join(staging_root, args.name)
+            target_path = os.path.join(staging_root, _registered_name(args.name))
             if os.path.exists(target_path):
                 if args.force:
                     shutil.rmtree(target_path)
@@ -4758,18 +4822,18 @@ def _print_run_with_files(parsed: dict) -> None:
         print(f"{_bold('Files')}: {len(parsed['files'])} downloaded")
 
 
-def _run_with_files_refusal(ctx) -> dict | None:
+def _run_with_files_refusal(ctx, what: str = "--data and --download") -> dict | None:
     """Why this command line cannot run over HTTPS; None when it can."""
     if _names_zmq_server(ctx.args):
         message = (
-            "--data and --download use the gateway of the profile, not a ZeroMQ "
-            "server. Leave out --server-ip, --control-port, UMRS_SERVER_HOST and "
+            f"{what} use the gateway of the profile, not a ZeroMQ server. "
+            "Leave out --server-ip, --control-port, UMRS_SERVER_HOST and "
             "UMRS_CONTROL_PORT, or choose another --profile."
         )
         return {"status": "error", "message": message, "code": "server_not_used"}
     if not _get_gateway_url_from_ctx(ctx):
         message = (
-            "--data and --download need a profile with an HTTPS gateway address. "
+            f"{what} need a profile with an HTTPS gateway address. "
             "Run `umrs login <token> --gateway-url <address>`"
         )
         return {"status": "error", "message": message, "code": "not_configured"}
@@ -4788,6 +4852,38 @@ def _action_run_with_files(ctx) -> int:
         return run_command.run(ctx.args, transport.config, _workflow_run_params(ctx))
 
     return _run_https_command(ctx, request, _print_run_with_files)
+
+
+def _print_model_from_folder(parsed: dict) -> None:
+    folder = parsed["model_ref"]
+    print(f"{_green('✓')} {parsed['message']}")
+    print(_kv("files", f"s3://{folder['bucket']}/{folder['key']}"))
+
+
+def _action_model_with_files(ctx) -> int:
+    """``umrs model run``, and ``umrs model register --from FOLDER``."""
+    from umrs.client import run_command
+
+    args = ctx.args
+    runs = args.model_action == "run"
+    show = _print_run_with_files if runs else _print_model_from_folder
+    refusal = _run_with_files_refusal(ctx, "umrs model run and register --from")
+    if refusal is not None:
+        return _show_https_reply(ctx, refusal, show)
+
+    def request(transport):
+        bucket = _resolve_workflow_bucket(ctx, args.bucket)
+        if not runs:
+            return run_command.register_model(args, transport.config, bucket)
+        params = parse_json_object_arg(args.params, field_name="params")
+        return run_command.run_model(args, transport.config, params, bucket)
+
+    return _run_https_command(ctx, request, show)
+
+
+def _action_model_entry(ctx) -> int:
+    handler = _action_model_with_files if _is_model_with_files(ctx.args) else _action_model
+    return handler(ctx)
 
 
 def _action_job_https(ctx) -> int:
@@ -7388,7 +7484,7 @@ def _action_project(ctx):
 # Action dispatch table — maps CLI action name to handler function
 _ACTION_HANDLERS = {
     "ping": _action_ping,
-    "model": _action_model,
+    "model": _action_model_entry,
     "job": _action_https_entry,
     "endpoint": _action_https_entry,
     "monitor": _action_monitor,
@@ -8192,13 +8288,19 @@ def main():
 
     # --- Model registry commands ---
     model_p = subparsers.add_parser(
-        "model", help="Model registry commands (register, list, download, upload)"
+        "model", help="Model registry commands (register, run, list, download, upload)"
     )
     model_sub = model_p.add_subparsers(dest="model_action", required=True)
 
     # model register
     mr_p = model_sub.add_parser("register", help="Register a local model with UMRS")
-    configure_model_register_parser(mr_p)
+    configure_model_register_parser(mr_p, from_folder=True)
+
+    # model run (HTTPS only)
+    mrun_p = model_sub.add_parser(
+        "run", help="Run a registered script model on your files"
+    )
+    configure_model_run_parser(mrun_p)
 
     # model list
     ml_p = model_sub.add_parser("list", help="List registered models")
@@ -8369,21 +8471,7 @@ def main():
         "run", help="Trigger execution of a registered workflow on the server"
     )
     configure_workflow_run_parser(wr_p)
-    wr_p.add_argument(
-        "--data",
-        action="append",
-        default=[],
-        metavar="[DEST=]PATH",
-        help="Local file or folder to send as input (repeatable). It goes where the "
-        "workflow declares its input; with more than one, name it: images/=./scans. "
-        "Needs an HTTPS gateway address. The command then waits for the run",
-    )
-    wr_p.add_argument(
-        "--download",
-        default=None,
-        metavar="DIR",
-        help="Wait for the run, then copy its output files into DIR",
-    )
+    configure_run_files_parser(wr_p)
 
     # workflow status
     wst_p = wf_sub.add_parser("status", help="Show execution status for a workflow run")

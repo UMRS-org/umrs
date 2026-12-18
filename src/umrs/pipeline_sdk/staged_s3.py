@@ -33,7 +33,7 @@ import json
 import os
 import re
 import shutil
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -142,6 +142,12 @@ def split_s3_ref(
     else:
         bucket, key = default_bucket, ref
     return bucket, check_key_text(key, allow_empty=allow_empty_key)
+
+
+def rows_sha256(rows: Iterable[tuple[Any, ...]]) -> str:
+    """One digest of *rows* in any order. The server makes it of a folder in
+    a bucket, and a step makes it again of the files it was given."""
+    return hashlib.sha256(json.dumps(sorted(rows)).encode()).hexdigest()
 
 
 def _string_list(raw: Any, what: str) -> list[str]:

@@ -13,11 +13,11 @@ def _session_for_declaration(declaration, uploads, checks):
         "steps": [{"stage_inputs": {"prefixes": [declaration]}}]
     }
 
-    def upload(bucket, paths, prefix, _tell):
-        uploads.append((bucket, prefix))
+    def send(bucket, files, _tell, _digests=None):
+        uploads.extend((bucket, key.rpartition("/")[0] + "/") for key in files)
         return []
 
-    client._upload = upload
+    client._send = send
     client._check_prefixes = lambda bucket, prefixes, _sent: checks.append(
         (bucket, prefixes)
     )

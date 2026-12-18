@@ -39,6 +39,11 @@ class UMRSError(Exception):
         self.request_id = request_id
         self.run_id = run_id
 
+    def add_hint(self, hint: str) -> None:
+        """Say after the reason what the person can do."""
+        self.message = f"{self.message.rstrip('.')}. {hint}"
+        self.args = (self.message,)
+
 
 def checked(result: HTTPResult, key: str, action: str) -> dict[str, Any]:
     """The body of a good answer, which must hold *key*; else :class:`UMRSError`."""

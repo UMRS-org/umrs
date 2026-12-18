@@ -7,6 +7,7 @@ Provides:
 - GET /umrs/models/{model_id} - Get model details
 - POST /umrs/models - Register a new model
 - POST /umrs/models/stage - Request model download (creates job)
+- POST /umrs/models/{model_id}/workflow - The workflow that runs a script model
 - POST /umrs/models/{name}/download - Download to user space (U-818)
 - DELETE /umrs/models/{model_id} - Delete model entry
 
@@ -27,6 +28,7 @@ from typing import Any
 
 import psycopg2
 from fastapi import APIRouter, Depends, Header, Query, status
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..jobs.models import JobType, RestartPolicy
@@ -44,7 +46,7 @@ from ..model_registry.models import (
     ModelType,
     ServingProfile,
 )
-from ..model_registry.script_contract import model_script_or_none
+from ..model_registry.script_contract import ModelScript, model_script_or_none
 from ..model_registry.store import (
     AccessContext,
     DuplicateModelError,
@@ -57,6 +59,7 @@ from ..shared.config import get_resolved_model_staging_root
 from ._scope_identity import get_caller_scope
 from ._verified_headers import get_verified_memberships
 from .jobs import get_job_store
+from .model_workflow import UploadClaims, folder_pool, recorded_folder, upload_claims
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -205,6 +208,13 @@ MODEL_REF_HELP = (
     'script and the model files, {"type": "s3_ref", "bucket": "<bucket>", '
     '"key": "<folder>/"}. The caller must be allowed to read the bucket'
 )
+LOCAL_SHA256_HELP = (
+    "Only with model_ref: the SHA-256 the client computed for each file of the "
+    "local folder it sent there, by name in the folder. A recorded SHA-256 of "
+    "a file that another person uploaded is then taken when it is the same; "
+    "otherwise registration reads the file. The folder must then hold exactly "
+    "these files with these SHA-256, or registration is refused"
+)
 
 
 class ModelCreateRequest(BaseModel):
@@ -239,6 +249,7 @@ class ModelCreateRequest(BaseModel):
         None, description="Model capabilities"
     )
     script: dict[str, Any] | None = Field(None, description=SCRIPT_HELP)
+    local_sha256: dict[str, str] | None = Field(None, description=LOCAL_SHA256_HELP)
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -969,22 +980,38 @@ def _check_model_creation_quota(project_id: str | None) -> None:
 
 
 def _requested_folder(
-    raw: dict[str, Any] | None, owner_id: str | None, ctx: AccessContext
+    raw: dict[str, Any] | None, owner_id: str | None, ctx: AccessContext, name: str
 ) -> ModelRef | None:
-    """The bucket folder a new entry names, if any. The caller must be allowed
-    to read it, and cannot put it into the entry of another person: that person
-    would then run a script from a bucket they never named."""
+    """The bucket folder a new entry *name* names, if any. The caller must be
+    allowed to read it, and cannot put it into the entry of another person:
+    that person would then run a script from a bucket they never named."""
     from ..server.model_bucket import bucket_folder_or_none
 
     folder = bucket_folder_or_none(raw, ctx.user_id)
     if folder is not None and owner_id not in (None, ctx.user_id):
         raise PermissionDeniedError(
             ctx.user_id,
-            "new_model",
+            name,
             "create",
-            "A model in a bucket folder can be registered only for yourself",
+            "Only the owner of a model can name a bucket folder for it",
         )
     return folder
+
+
+def _check_may_change_code(stored: ModelEntry, ctx: AccessContext) -> None:
+    """Who may change what an entry runs (its script or its folder): its owner,
+    and an administrator for an entry without one, such as a published entry.
+    Everyone who uses the entry runs that code."""
+    if stored.owner_id is None and ctx.is_admin:
+        return
+    if stored.owner_id is None or stored.owner_id != ctx.user_id:
+        who = "the owner" if stored.owner_id else "an administrator"
+        raise PermissionDeniedError(
+            ctx.user_id,
+            stored.name,
+            "update",
+            f"Only {who} can change the script or the bucket folder of this model",
+        )
 
 
 @router.post("", response_model=ModelResponse, status_code=status.HTTP_201_CREATED)
@@ -992,6 +1019,8 @@ async def create_model(
     request: ModelCreateRequest,
     ctx: AccessContext = Depends(get_access_context),
     store: ModelStore = Depends(get_model_store),
+    claims: UploadClaims = Depends(upload_claims),
+    pool: Any = Depends(folder_pool),
 ) -> ModelResponse:
     """
     Register a new model in the catalog (U-813).
@@ -999,8 +1028,11 @@ async def create_model(
     The model files must already exist at storage_ref, or in the bucket folder
     model_ref of a science model.
     For downloading models, use POST /umrs/models/stage instead.
+    A model with a script needs the right to upload workflows on this site.
     """
+    claims.check_may_register(ctx, request.scope, request.script)
     try:
+        script = model_script_or_none(request.script)
         scope = ModelScope(request.scope)
         model_type = ModelType(request.model_type)
         serving_profile = serving_profile_from_request(request.serving_profile)
@@ -1011,12 +1043,21 @@ async def create_model(
             owner_id = None
 
         _check_model_creation_quota(request.project_id)
+        folder = _requested_folder(request.model_ref, owner_id, ctx, request.name)
+        folder = await run_in_threadpool(
+            recorded_folder,
+            folder,
+            script,
+            (ctx.user_id, claims.project_id),
+            pool,
+            request.local_sha256,
+        )
 
         model = store.create_model(
             name=request.name,
             scope=scope,
             storage_ref=request.storage_ref or "",
-            model_ref=_requested_folder(request.model_ref, owner_id, ctx),
+            model_ref=folder,
             model_type=model_type,
             owner_id=owner_id,
             project_id=request.project_id,
@@ -1024,7 +1065,7 @@ async def create_model(
             description=request.description,
             serving_profile=serving_profile,
             capabilities=capabilities,
-            script=model_script_or_none(request.script),
+            script=script,
             ctx=ctx,
         )
 
@@ -1202,30 +1243,66 @@ async def stage_model(
         )
 
 
+def _changes_of_entry(
+    request: ModelUpdateRequest,
+    model_id: str,
+    ctx: AccessContext,
+    store: ModelStore,
+    script: ModelScript | None,
+) -> tuple[ModelCapabilities | None, ModelRef | None, ModelScript | None]:
+    """The new capabilities, and the bucket folder with the script that runs
+    from it, when the request changes either: all depend on the stored entry."""
+    from ..server.model_bucket import bucket_folder_or_none
+
+    if request.capabilities is None and not _changes_code(request):
+        return None, None, None
+    stored = store.get_model(model_id, ctx)
+    capabilities = capabilities_from_request(request.capabilities, stored.capabilities)
+    if not _changes_code(request):
+        return capabilities, None, None
+    _check_may_change_code(stored, ctx)
+    folder = bucket_folder_or_none(request.model_ref, ctx.user_id)
+    return capabilities, folder or _bucket_folder(stored), script or stored.script
+
+
+def _bucket_folder(entry: ModelEntry) -> ModelRef | None:
+    ref = entry.model_ref
+    return ref if ref is not None and ref.ref_type is ModelRefType.S3_REF else None
+
+
+def _changes_code(request: ModelUpdateRequest) -> bool:
+    return request.script is not None or request.model_ref is not None
+
+
 @router.patch("/{model_id}", response_model=ModelResponse)
 async def update_model(
     model_id: str,
     request: ModelUpdateRequest,
     ctx: AccessContext = Depends(get_access_context),
     store: ModelStore = Depends(get_model_store),
+    claims: UploadClaims = Depends(upload_claims),
+    pool: Any = Depends(folder_pool),
 ) -> ModelResponse:
     """
     Update model metadata.
 
     Only description, serving_profile, capabilities, status, script and
     model_ref can be updated. Inside ``serving_profile`` only the fields that
-    are sent change; ``script`` and ``model_ref`` are replaced as a whole.
+    are sent change; ``script`` and ``model_ref`` are replaced as a whole, and
+    need the right to upload workflows on this site.
     """
-    from ..server.model_bucket import bucket_folder_or_none
-
+    claims.check_may_register(
+        ctx, ModelScope.USER.value, request.script, request.model_ref
+    )
     try:
         status_enum = ModelStatus(request.status) if request.status else None
-        current_capabilities = (
-            store.get_model(model_id, ctx).capabilities
-            if request.capabilities is not None
-            else None
+        script = model_script_or_none(request.script)
+        capabilities, folder, runs = _changes_of_entry(
+            request, model_id, ctx, store, script
         )
-        capabilities = capabilities_from_request(request.capabilities, current_capabilities)
+        model_ref = await run_in_threadpool(
+            recorded_folder, folder, runs, (ctx.user_id, claims.project_id), pool
+        )
 
         model = store.update_model(
             model_id=model_id,
@@ -1234,8 +1311,8 @@ async def update_model(
             serving_profile_changes=serving_profile_changes(request.serving_profile),
             status=status_enum,
             capabilities=capabilities,
-            script=model_script_or_none(request.script),
-            model_ref=bucket_folder_or_none(request.model_ref, ctx.user_id),
+            script=script,
+            model_ref=model_ref,
         )
 
         return ModelResponse.from_entry(model)
@@ -1579,6 +1656,7 @@ async def publish_model(
     request: ModelPublishRequest,
     ctx: AccessContext = Depends(get_access_context),
     store: ModelStore = Depends(get_model_store),
+    claims: UploadClaims = Depends(upload_claims),
 ) -> ModelResponse:
     """Publish a user-scoped model to project scope by creating a project copy."""
     from ..server.model_bucket import check_folder_readable
@@ -1588,6 +1666,7 @@ async def publish_model(
 
         _check_publish_allowed(source_model, request, ctx)
         check_folder_readable(source_model.model_ref, ctx.user_id)
+        claims.check_may_register(ctx, ModelScope.PROJECT.value, source_model.script)
 
         published_name = request.new_name or source_model.name
         published_model = store.create_model(
@@ -2522,3 +2601,9 @@ async def deactivate_model_version(
         )
     except PermissionDeniedError as e:
         raise_typed(PlatformError.models("forbidden", str(e)), cause=e)
+
+
+# 2026-12-18 (plan step B2): POST /{model_id}/workflow (``model_workflow``).
+from .model_workflow import register as _register_workflow_route
+
+_register_workflow_route(router)

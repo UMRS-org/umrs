@@ -175,6 +175,51 @@ def _strings(value: Any) -> Iterator[str]:
             pending.extend(item)
 
 
+#: Keywords whose value is data, not a schema: a "$ref" in it names nothing.
+_DATA_KEYWORDS = frozenset({"const", "enum", "default", "examples"})
+#: Keywords whose value maps names to schemas: a name is never a keyword.
+_SCHEMA_MAPS = frozenset(
+    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+)
+
+
+def _schemas(value: Any) -> Iterator[dict[str, Any]]:
+    """Every schema inside the schema *value*, itself included."""
+    pending: list[tuple[Any, bool]] = [(value, True)]
+    while pending:
+        item, is_schema = pending.pop()
+        if isinstance(item, dict) and is_schema:
+            yield item
+        pending.extend(_parts(item, is_schema))
+
+
+def _parts(item: Any, is_schema: bool) -> list[tuple[Any, bool]]:
+    """What *item* holds, each with whether it is a schema."""
+    if isinstance(item, list):
+        return [(part, is_schema) for part in item]
+    if not isinstance(item, dict):
+        return []
+    if not is_schema:  # a map of names to schemas
+        return [(part, True) for part in item.values()]
+    return [
+        (part, key not in _SCHEMA_MAPS)
+        for key, part in item.items()
+        if key not in _DATA_KEYWORDS
+    ]
+
+
+def _refuse_outside_references(schema: dict[str, Any]) -> None:
+    """A reference to another document: the server must not open it."""
+    for item in _schemas(schema):
+        for key in ("$ref", "$dynamicRef"):
+            target = item.get(key)
+            if isinstance(target, str) and not target.startswith("#"):
+                raise ValueError(
+                    f"script.parameters: {key} {target[:80]!r} must start with '#'; "
+                    "only a part of the same schema can be named"
+                )
+
+
 def _plain_json(raw: Mapping[str, Any]) -> dict[str, Any]:
     """A JSON copy of *raw*. The size is checked here, before the costly check."""
     try:
@@ -210,6 +255,7 @@ def _parameters(raw: Any) -> dict[str, Any] | None:
         raise ValueError(
             f"script.parameters is not a valid JSON Schema: {detail}"
         ) from exc
+    _refuse_outside_references(schema)
     return schema
 
 

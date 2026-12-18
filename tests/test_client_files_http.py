@@ -380,7 +380,7 @@ def test_no_input_is_an_error(tmp_path, name):
 
 def test_only_a_verified_hash_means_already_stored(tmp_path):
     path = _write(tmp_path / "a", b"one")
-    digest = files_http._file_sha256(path)
+    digest = files_http.file_sha256(path)
     verified = {"size": 3, "provenance": {"sha256": digest, "sha256_state": "verified"}}
     pending = {"size": 3, "provenance": {"sha256": digest, "sha256_state": "pending"}}
     other = {"size": 3, "provenance": {"sha256": "0" * 64, "sha256_state": "verified"}}

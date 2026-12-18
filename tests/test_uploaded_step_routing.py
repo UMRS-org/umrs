@@ -205,7 +205,11 @@ def test_a_model_script_never_runs_on_a_site_without_a_staged_lane(monkeypatch, 
     config = {
         "script": "run.py",
         "script_sha256": "0" * 64,
-        "model_files": {"bucket": "alice.proj.data", "prefix": "models/m/"},
+        "model_files": {
+            "bucket": "alice.proj.data",
+            "prefix": "models/m/",
+            "files_sha256": "0" * 64,
+        },
         "input_prefix": "inputs/",
         "output_globs": ["outputs/*"],
     }

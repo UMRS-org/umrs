@@ -123,6 +123,7 @@ from .step_staging import (
     stage_in,
     verify_stage_summary,
 )
+from .step_trust import model_gpu_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -526,6 +527,7 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
             return self._execute_gated(gated, entrypoint, config, ctx)
         self._check_lane()
         image = self._lane_image(ctx)
+        check_model_gpu(entrypoint, ctx)
         partitions = self._lane_partitions(ctx)
         plan = build_stage_plan(ctx, caps=self.caps)
         source_dir = self._resolve_source_dir(ctx)
@@ -1848,6 +1850,17 @@ def stream_argv(
             timer.cancel()
         err.seek(0)
         return _Stream(value, error, stdout, err.read(64 * 1024), returncode)
+
+
+def check_model_gpu(entrypoint: str, ctx: StepContext) -> None:
+    """Both staged lanes: a script model gets the GPU it needs, or is refused."""
+    refusal = model_gpu_refusal(
+        entrypoint,
+        ctx.metadata.get(EXECUTOR_GPU_METADATA_KEY),
+        gives_gpu=_env("UMRS_STEP_GPU", "0") == "1",
+    )
+    if refusal:
+        raise StepExecutionError("setup", refusal)
 
 
 def _gpu_count(ctx: StepContext) -> int:

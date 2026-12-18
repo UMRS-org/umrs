@@ -41,6 +41,7 @@ from fastapi.responses import StreamingResponse
 from jsonschema.exceptions import SchemaError, ValidationError
 from jsonschema.validators import Draft202012Validator, validator_for
 from pydantic import BaseModel, Field, model_validator
+from referencing import Registry
 from referencing.exceptions import Unresolvable
 from umrs_protocol.endpoint_policy import ENDPOINT_OVERRIDES_KEY
 
@@ -52,6 +53,7 @@ from ..server.file_handling import (
     MAX_UPLOAD_BYTES,
     UploadOutcome,
     upload_workflow_bundle,
+    verified_users_may_upload,
     workflow_name_refusal,
 )
 from ..server.job_tracking_handler import DurableJobCommandBackend
@@ -522,15 +524,17 @@ def _schema_violations(
     params: dict[str, Any], schema: dict[str, Any]
 ) -> list[dict[str, str]] | None:
     """Up to ``_MAX_SCHEMA_ERRORS`` ``{path, message}`` rows; ``None`` when the
-    workflow's own schema cannot be used (invalid, or an unresolvable $ref)."""
+    workflow's own schema cannot be used (invalid, or an unresolvable $ref).
+
+    The schema is a user's. The empty registry keeps jsonschema from opening
+    what a ``$ref`` names: by default it reads ``file://`` and ``http://``."""
     validator_cls = validator_for(schema, default=Draft202012Validator)
     try:
         validator_cls.check_schema(schema)
         checked = _regex_free(schema)
         view = _coerced_view(params, checked)
-        found = list(
-            islice(validator_cls(checked).iter_errors(view), _MAX_SCHEMA_ERRORS)
-        )
+        validator = validator_cls(checked, registry=Registry())
+        found = list(islice(validator.iter_errors(view), _MAX_SCHEMA_ERRORS))
     except (SchemaError, Unresolvable, RecursionError) as exc:
         logger.warning(
             "Workflow parameter_schema is not valid JSON Schema (%s); "
@@ -893,14 +897,6 @@ def require_verified_workflow_identity(
 _require_verified_workflow_identity = require_verified_workflow_identity
 
 
-def _verified_users_may_upload() -> bool:
-    """``UMRS_WORKFLOW_UPLOAD_ROLE``: ``verified`` (default, ADR-079 D-1) lets
-    any gateway-verified user upload user-scope workflows; ``workflow_author``
-    restores the ADR-027 role gate."""
-    policy = os.environ.get("UMRS_WORKFLOW_UPLOAD_ROLE", "verified").strip().lower()
-    return policy != "workflow_author"
-
-
 def _scope_policy_decides(
     scope: str, is_admin: bool, headers_present: bool, deny: Any
 ) -> bool:
@@ -910,7 +906,7 @@ def _scope_policy_decides(
     never runs in the server (ADR-074) and runs only for its owner (D-8)."""
     if scope == "system" and not is_admin:
         deny("system scope requires admin")
-    return headers_present and _verified_users_may_upload()
+    return headers_present and verified_users_may_upload()
 
 
 def _enforce_workflow_upload_role(

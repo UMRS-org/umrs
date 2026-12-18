@@ -13,6 +13,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+import psycopg2
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from umrs.api.models import get_model_store, router
@@ -29,6 +30,14 @@ def _decoded(column: str, value: Any) -> Any:
     if column in JSON_COLUMNS and isinstance(value, str):
         return json.loads(value)
     return value
+
+
+#: The columns that make a name unique, by scope (``schema.py``).
+_UNIQUE = {
+    "system": ("scope", "name"),
+    "project": ("scope", "project_id", "name"),
+    "user": ("scope", "owner_id", "name"),
+}
 
 
 class _Cursor:
@@ -48,17 +57,27 @@ class _Cursor:
         if "model_policies" in text:
             return  # this table is not modelled
         verb = text.split(" ", 1)[0]
-        {"INSERT": self._insert, "SELECT": self._select, "UPDATE": self._update}[verb](
-            text, list(params)
-        )
+        verbs = {
+            "INSERT": self._insert,
+            "SELECT": self._select,
+            "UPDATE": self._update,
+            "DELETE": self._delete,
+        }
+        verbs[verb](text, list(params))
 
     def _insert(self, text: str, params: list[Any]) -> None:
         names = re.search(r"\(([^)]*)\) VALUES", text).group(1)
         columns = [name.strip() for name in names.split(",")]
         row = {c: _decoded(c, v) for c, v in zip(columns, params, strict=True)}
+        place = _UNIQUE[row["scope"]]
+        if any(all(old[c] == row[c] for c in place) for old in self._rows.values()):
+            raise psycopg2.errors.UniqueViolation
         row |= {"created_at": _NOW, "updated_at": _NOW}
         self._rows[row["model_id"]] = row
         self._result = [(_NOW, _NOW)]
+
+    def _delete(self, _text: str, params: list[Any]) -> None:
+        del self._rows[params[0]]
 
     def _select(self, text: str, params: list[Any]) -> None:
         listed = re.search(r"SELECT (?:DISTINCT )?(.*?) FROM", text).group(1)

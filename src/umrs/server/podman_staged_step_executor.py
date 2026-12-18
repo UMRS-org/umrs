@@ -59,11 +59,13 @@ from .remote_slurm_step_executor import (
     _INTERNAL_METADATA_KEYS,
     _PLATFORM_CONFIG_KEYS,
     REPLY_CAP_BYTES,
+    _gpu_count,
     _routed_keys,
     _stable_parents,
     _step_timeout,
     _upstream_parents,
     _without,
+    check_model_gpu,
     safe_segment,
 )
 from .slurm_step_executor import (
@@ -96,6 +98,7 @@ from .step_staging import (
 from .step_trust import (
     PODMAN_STAGED_LANE,
     allowed_step_images,
+    is_model_script,
     podman_lane_opted_in,
 )
 
@@ -472,6 +475,21 @@ class _Binding:
     gated: Any = None
 
 
+def _check_model_gpu_count(
+    entrypoint: str, ctx: StepContext, devices: tuple[str, ...]
+) -> None:
+    """This lane gives a step every GPU of its computer and cannot count them,
+    so a script model that needs more than one runs on a Slurm lane only."""
+    wanted = _gpu_count(ctx)
+    if devices and is_model_script(entrypoint) and wanted > 1:
+        raise StepExecutionError(
+            "setup",
+            f"the model needs {wanted} GPUs (resources.gpu_count); the local "
+            "podman lane gives a model at most 1 that it can promise; nothing "
+            "was run",
+        )
+
+
 @dataclass
 class PodmanStagedStepExecutor:
     """Run uploaded step code in one hardened, staged podman container."""
@@ -538,7 +556,9 @@ class PodmanStagedStepExecutor:
         self._check_lane(ctx)
         step_user()  # a malformed UMRS_STEP_USER refuses before staging
         image = self._lane_image(ctx)
+        check_model_gpu(entrypoint, ctx)
         gpu = self._gpu_devices(ctx)
+        _check_model_gpu_count(entrypoint, ctx, gpu)
         plan = build_stage_plan(ctx, caps=self.caps)
         source_dir = SlurmStepExecutor._resolve_source_dir(ctx)
         payload = staged_payload(entrypoint, config, ctx)

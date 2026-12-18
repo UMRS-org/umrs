@@ -13,6 +13,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from umrs.client import model_http
+
 MAX_FILE_BYTES = 256 * 1024
 
 
@@ -43,8 +45,24 @@ def read_script_file(path: str) -> dict[str, Any]:
     return data
 
 
+def _check_place(args: argparse.Namespace) -> None:
+    folder = getattr(args, "from_folder", None)
+    if bool(args.path) == bool(folder):
+        raise ValueError(
+            "Say where the model is: a PATH on the server, or --from FOLDER to send "
+            "a local folder"
+        )
+    if folder and args.model_type != "science":
+        raise ValueError("--from is only for --type science")
+    if getattr(args, "bucket", None) and not folder:
+        raise ValueError("--bucket goes with --from")
+
+
 def register_fields(args: argparse.Namespace) -> dict[str, Any]:
     """What ``model register`` sends, over ZeroMQ and over HTTP alike."""
+    _check_place(args)
+    # ``model delete`` would take a name of the id form as an id.
+    model_http.check_not_an_id(args.name)
     script_file = getattr(args, "script_file", None)
     if bool(script_file) != (args.model_type == "science"):
         raise ValueError("--type science and --script-file go together")

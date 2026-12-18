@@ -84,9 +84,45 @@ def configure_maintenance_parser(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def configure_model_register_parser(parser: argparse.ArgumentParser) -> None:
+class _InPlaceOfPath(argparse.Action):
+    """``--from``: the argument ``path`` is then not needed.
+
+    ``nargs="?"`` for ``path`` would refuse ``NAME --type llm PATH``, which
+    works today.
+    """
+
+    path: argparse.Action
+
+    def __call__(self, _parser, namespace, values, _option=None):
+        self.path.required = False
+        setattr(namespace, self.dest, values)
+
+
+def configure_model_register_parser(
+    parser: argparse.ArgumentParser, *, from_folder: bool = False
+) -> None:
+    """*from_folder* adds ``--from``, which needs HTTPS."""
     parser.add_argument("name", help="Model name (e.g., e5-base-v2)")
-    parser.add_argument("path", help="Filesystem path to model weights")
+    path = parser.add_argument("path", help="Filesystem path to model weights")
+    if from_folder:
+        source = parser.add_argument(
+            "--from",
+            action=_InPlaceOfPath,
+            dest="from_folder",
+            default=None,
+            metavar="FOLDER",
+            help=(
+                "In place of PATH: send this local folder with the script and the "
+                "model files to your bucket (needs --type science and an HTTPS "
+                "gateway address)"
+            ),
+        )
+        source.path = path  # type: ignore[attr-defined]
+        parser.add_argument(
+            "--bucket",
+            default=None,
+            help="Your bucket for --from (default: your bucket 'models')",
+        )
     parser.add_argument(
         "--type",
         choices=MODEL_TYPE_CHOICES,
@@ -119,6 +155,40 @@ def configure_model_register_parser(parser: argparse.ArgumentParser) -> None:
         "--huggingface-id",
         default=None,
         help="HuggingFace repo ID (for reference)",
+    )
+
+
+def configure_run_files_parser(parser: argparse.ArgumentParser) -> None:
+    """``--data`` and ``--download`` of the commands that run something."""
+    parser.add_argument(
+        "--data",
+        action="append",
+        default=[],
+        metavar="[DEST=]PATH",
+        help="Local file or folder to send as input (repeatable). It goes where the "
+        "workflow declares its input; with more than one, name it: images/=./scans. "
+        "Needs an HTTPS gateway address. The command then waits for the run",
+    )
+    parser.add_argument(
+        "--download",
+        default=None,
+        metavar="DIR",
+        help="Wait for the run, then copy its output files into DIR",
+    )
+
+
+def configure_model_run_parser(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("name", help="Name or id of a registered script model")
+    configure_run_files_parser(parser)
+    parser.add_argument(
+        "--params",
+        default=WORKFLOW_PARAMS_DEFAULT,
+        help="JSON object with the parameters of the script",
+    )
+    parser.add_argument(
+        "--bucket",
+        default=None,
+        help="Your bucket for input and output (default: your bucket 'm-runs')",
     )
 
 
@@ -719,7 +789,9 @@ __all__ = [
     "configure_model_download_parser",
     "configure_model_list_parser",
     "configure_model_register_parser",
+    "configure_model_run_parser",
     "configure_ping_parser",
+    "configure_run_files_parser",
     "configure_status_parser",
     "configure_workflow_cancel_parser",
     "configure_workflow_errors_parser",
