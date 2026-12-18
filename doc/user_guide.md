@@ -505,7 +505,7 @@ Good to know:
 | `umrs model run <name> --data <path> --download <dir>` | Run your registered model script ([more](#12-run-your-own-model-script)) |
 | `umrs workflow executions` | List your runs, newest first |
 | `umrs workflow status <execution id>` | Show one run and its steps |
-| `umrs workflow results <execution id>` | Show the results and the result files of a run |
+| `umrs workflow results <execution id> [--download <dir>]` | Show the results of a run, optionally downloading its files |
 | `umrs workflow cancel <execution id>` | Stop a run |
 | `umrs job list`, `umrs job status <job id>`, `umrs job cancel <job id>` | Show or cancel your jobs |
 | `umrs endpoint list`, `umrs endpoint status <job id>` | List endpoint jobs, or show one |

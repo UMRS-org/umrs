@@ -3943,6 +3943,14 @@ def _is_run_with_files(args) -> bool:
     )
 
 
+def _is_results_with_download(args) -> bool:
+    """``workflow results --download`` has no ZeroMQ version."""
+    return args.action == "workflow" and (
+        getattr(args, "workflow_action", None) == "results"
+        and getattr(args, "download", None) is not None
+    )
+
+
 def _is_model_with_files(args) -> bool:
     """``model run`` and ``model register --from``: they have no ZeroMQ version."""
     if args.action != "model":
@@ -3961,7 +3969,10 @@ def _is_bucket_status(args) -> bool:
 
 def _is_https_only(args) -> bool:
     return (
-        _is_run_with_files(args) or _is_bucket_status(args) or _is_model_with_files(args)
+        _is_run_with_files(args)
+        or _is_results_with_download(args)
+        or _is_bucket_status(args)
+        or _is_model_with_files(args)
     )
 
 
@@ -4854,6 +4865,20 @@ def _action_run_with_files(ctx) -> int:
     return _run_https_command(ctx, request, _print_run_with_files)
 
 
+def _action_results_with_download(ctx) -> int:
+    """``umrs workflow results ID --download DIR``."""
+    from umrs.client import run_command
+
+    refusal = _run_with_files_refusal(ctx, "--download")
+    if refusal is not None:
+        return _show_https_reply(ctx, refusal, _print_run_with_files)
+    return _run_https_command(
+        ctx,
+        lambda transport: run_command.results(ctx.args, transport.config),
+        _print_run_with_files,
+    )
+
+
 def _print_model_from_folder(parsed: dict) -> None:
     folder = parsed["model_ref"]
     print(f"{_green('✓')} {parsed['message']}")
@@ -4973,6 +4998,8 @@ def _action_https_entry(ctx) -> int:
     """HTTPS when ``main`` opened no queue for it; else the ZeroMQ handler."""
     if _is_run_with_files(ctx.args):
         return _action_run_with_files(ctx)
+    if _is_results_with_download(ctx.args):
+        return _action_results_with_download(ctx)
     if _names_zmq_server(ctx.args) and _is_gateway_bucket_list(ctx.args):
         print(
             api_json(
@@ -8486,6 +8513,11 @@ def main():
         "results", help="Fetch results for a completed workflow run"
     )
     wres_p.add_argument("execution_id", help="Execution ID to fetch results for")
+    wres_p.add_argument(
+        "--download",
+        metavar="DIR",
+        help="Copy the output files of the finished run into DIR",
+    )
 
     # workflow cancel
     wcan_p = wf_sub.add_parser("cancel", help="Cancel a running workflow execution")
