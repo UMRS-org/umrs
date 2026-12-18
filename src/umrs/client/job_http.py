@@ -1,4 +1,4 @@
-"""Job and endpoint reads over HTTPS, in the reply shape of the command.
+"""Job and endpoint HTTPS calls, in the reply shape of the command.
 
 ``umrs endpoint list`` shows the jobs that provision endpoints, with the
 filters of ``umrs job list``. So both read the jobs route.
@@ -57,6 +57,28 @@ def get_job(transport: GatewayTransport, job_id: str) -> dict[str, Any]:
     reply = data_reply(result, "job_id")
     # The body is the job itself, and its "status" is the state of the job.
     return {"status": "ok", "job": result.body} if "job_id" in reply else reply
+
+
+def cancel_job(transport: GatewayTransport, job_id: str) -> dict[str, Any]:
+    """Cancel one owned job, without repeating an uncertain request."""
+    result = transport.request(
+        "POST", f"{_JOBS}/{quote(job_id, safe='')}/cancel"
+    )
+    reply = data_reply(result, "job_id")
+    if result.status == 0:
+        reply["message"] += (
+            " The cancellation request may have been carried out. "
+            f"Check `umrs job status {job_id}` before trying again."
+        )
+    return reply
+
+
+def get_endpoint(transport: GatewayTransport, job_id: str) -> dict[str, Any]:
+    """One endpoint provision job, under the key the command printer reads."""
+    reply = get_job(transport, job_id)
+    if reply["status"] == "ok":
+        reply["endpoint"] = reply["job"]
+    return reply
 
 
 def list_endpoints(transport: GatewayTransport, **filters: Any) -> dict[str, Any]:
