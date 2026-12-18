@@ -388,6 +388,20 @@ def test_register_and_list_over_zeromq(register):
         assert entry["model_ref"]["folder_state"]["script_sha256"]
 
 
+@pytest.mark.parametrize("register", ["postgres"], indirect=True)
+def test_the_member_who_registers_a_project_model_over_zeromq_owns_it(
+    register, client, monkeypatch
+):
+    """As over HTTPS: the member who registered it may delete it, another may not."""
+    monkeypatch.setenv("UMRS_MODEL_PROJECT_MEMBERSHIPS", '{"alice": ["p1"]}')
+    answer, _listed = register(scope="project", project_id="p1")
+    assert answer["model"]["owner_id"] == "alice", answer
+    url = f"/umrs/models/{answer['model']['model_id']}"
+    bob = {"user_id": "bob", "project_memberships": "p1"}
+    assert client.delete(url, params=bob).status_code == 403
+    assert client.delete(url, params=ALICE).status_code == 204
+
+
 @pytest.mark.parametrize(
     ("changes", "message"),
     [

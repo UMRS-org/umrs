@@ -106,8 +106,9 @@ class DurableModelCommandBackend:
                     storage_ref=validated["normalized_path"],
                     model_ref=validated["model_ref"],
                     model_type=model_type,
+                    # As over HTTPS: the caller owns a user or project model.
                     owner_id=validated["access_ctx"].user_id
-                    if scope == ModelScope.USER
+                    if scope != ModelScope.SYSTEM
                     else None,
                     project_id=validated["project_id"]
                     if scope == ModelScope.PROJECT
