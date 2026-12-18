@@ -14,6 +14,13 @@ _PAGE = 1000
 #: The rule of the server for a model that can run: its name becomes a part of
 #: a workflow name (``umrs.model_registry.script_workflow``).
 MODEL_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,122}")
+#: The form of a model id (``umrs.model_registry.models``). ``model delete``
+#: takes such a word as an id, so no model this client registers has it as name.
+MODEL_ID_RE = re.compile(r"mdl-[0-9a-f]{12}")
+
+
+def is_model_id(word: str) -> bool:
+    return MODEL_ID_RE.fullmatch(word) is not None
 
 
 def check_name(name: str) -> str:
@@ -22,6 +29,11 @@ def check_name(name: str) -> str:
         raise UMRSError(
             f"The model name {name[:80]!r} cannot be used: it needs 1 to 122 "
             "letters, digits, '.', '_' or '-'",
+            code="model_name_invalid",
+        )
+    if is_model_id(name):
+        raise UMRSError(
+            f"The model name {name!r} cannot be used: it has the form of a model id",
             code="model_name_invalid",
         )
     return name

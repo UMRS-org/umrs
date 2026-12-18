@@ -467,6 +467,25 @@ def test_delete_by_id_needs_no_list(umrs, catalog, register, monkeypatch):
     assert catalog.rows == {}
 
 
+def test_a_name_that_starts_like_an_id_is_deleted_by_its_name(umrs, files, catalog):
+    def register(name):
+        return umrs.command(
+            "--output", "json", "model", "register", name, "--type", "science",
+            "--script-file", str(files.entry), "--from", str(files.model),
+        )  # fmt: skip
+
+    assert register("mdl-demo")[0] == 0
+    message = json.loads(register("mdl-demo")[1])["message"]
+    command = re.search(r"`umrs (.*)`", message).group(1).split()
+    code, out, _err = umrs.command(*command, "--force")
+    assert code == 0, out
+    assert catalog.rows == {}
+    code, out, _err = register("mdl-0123456789ab")
+    assert (code, json.loads(out)["code"]) == (1, "model_name_invalid")
+    assert "the form of a model id" in json.loads(out)["message"]
+    assert catalog.rows == {}
+
+
 def test_delete_never_guesses_between_two_projects():
     rows = [
         {"model_id": f"mdl-{n}", "name": "m", "scope": "project", "project_id": f"p{n}"}
