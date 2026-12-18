@@ -42,6 +42,9 @@
     "database": {
       "$ref": "#/$defs/database"
     },
+    "data_transfer": {
+      "$ref": "#/$defs/data_transfer"
+    },
     "knowledge": {
       "$ref": "#/$defs/knowledge"
     },
@@ -371,6 +374,22 @@
         "superuser_password": { "type": "string" },
         "user_password": { "type": "string" },
         "registry_dsn": { "type": "string" }
+      }
+    },
+    "data_transfer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "modes_allowed": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "enum": ["relay", "direct"] }
+        },
+        "default_mode": {
+          "type": "string",
+          "enum": ["relay", "direct"]
+        }
       }
     },
     "step_executor": {
