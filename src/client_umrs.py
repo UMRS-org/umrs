@@ -66,6 +66,7 @@ from umrs.shared.config import (
     default_s3cfg_path,
     get_default_docker_s3cfg,
 )
+from umrs.shared.config_identity import default_experience
 from umrs.shared.connection_profiles import (
     discover_connection_profiles,
     get_profile_path,
@@ -941,14 +942,15 @@ def _print_config_candidates_text(discovered, *, show_server=False):
 
 def _build_user_config_template(username: str, fullname: str) -> dict:
     """Return a minimal user config dict that passes client_schema validation."""
+    xp_name, sql_username = default_experience(username)
     return {
         "username": username,
         "fullname": fullname,
         "s3_configuration_file": default_s3cfg_path(username),
         "experiences": [
             {
-                "xp_name": "default",
-                "sql_username": username,
+                "xp_name": xp_name,
+                "sql_username": sql_username,
                 "modalities": [
                     {
                         "modality_name": "text",
@@ -3895,8 +3897,8 @@ _HTTPS_ACTIONS = {
         "workflow_action",
         {"run", "status", "results", "cancel", "list", "executions"},
     ),
-    "job": ("job_action", {"list", "status"}),
-    "endpoint": ("endpoint_action", {"list"}),
+    "job": ("job_action", {"list", "status", "cancel"}),
+    "endpoint": ("endpoint_action", {"list", "status"}),
     "bucket": ("bucket_action", {"status"}),
 }
 
@@ -4885,10 +4887,16 @@ def _action_model_entry(ctx) -> int:
 
 
 def _action_job_https(ctx) -> int:
-    """``umrs job list | status`` over HTTPS."""
+    """``umrs job list | status | cancel`` over HTTPS."""
     from umrs.client import job_http
 
     args = ctx.args
+    if args.job_action == "cancel":
+        return _run_https_command(
+            ctx,
+            lambda transport: job_http.cancel_job(transport, args.job_id),
+            _print_workflow_cancel,
+        )
     if args.job_action == "status":
         return _run_https_command(
             ctx, lambda transport: job_http.get_job(transport, args.job_id), _print_job_status
@@ -4908,10 +4916,16 @@ def _action_job_https(ctx) -> int:
 
 
 def _action_endpoint_https(ctx) -> int:
-    """``umrs endpoint list`` over HTTPS."""
+    """``umrs endpoint list | status`` over HTTPS."""
     from umrs.client import job_http
 
     args = ctx.args
+    if args.endpoint_action == "status":
+        return _run_https_command(
+            ctx,
+            lambda transport: job_http.get_endpoint(transport, args.job_id),
+            _print_job_status,
+        )
     return _run_https_command(
         ctx,
         lambda transport: job_http.list_endpoints(

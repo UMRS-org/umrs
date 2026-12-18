@@ -10,14 +10,21 @@ from umrs.server.bucket_pipeline import (
     configuration_held,
     forget_buckets,
 )
-from umrs.server.provisioning import ServerCfg, configure_user
+from umrs.server.config import database_service_roles
+from umrs.server.old_databases import log_old_databases, present_databases
+from umrs.server.provisioning import ServerCfg, configure_user, refused_experience
 from umrs.server.sql import check_S3_object_status_in_db
+from umrs.shared.config_identity import (
+    experience_problems,
+    long_names_in_use,
+    stored_name,
+)
 from umrs.shared.pretty_print import (
     pretty_print_cfg,
     pretty_print_check,
     pretty_print_recompute,
 )
-from umrs.shared.sql_helpers import create_db_name, reserved_for_api_buckets
+from umrs.shared.sql_helpers import create_db_name
 from umrs.shared.storage.s3 import list_s3_bucket, make_path_to_bucket_string
 
 logger = logging.getLogger(__name__)
@@ -386,10 +393,12 @@ def check_objects(
 
 
 def _concerned_users(username, buckets_cfg):
-    """*username*, or every user with a bucket for None."""
+    """*username*, or for None every user with a bucket or an error in the
+    config file."""
     if username is not None:
         return {username}
-    return {entry.s3_username for entry in buckets_cfg.values()}
+    users = {entry.s3_username for entry in buckets_cfg.values()}
+    return users | {error["username"] for error in buckets_cfg.config_errors}
 
 
 def filter_outcome(active_threads, outcome, buckets_cfg, key, username=None):
@@ -414,6 +423,34 @@ def _filter_dict_by_user(data_dict, client_id):
     }
 
 
+def _needs_update(entry) -> bool:
+    """Whether one bucket of a CHECK has anything to index again."""
+    mism, not_found, errs, matches, nb_objects = (
+        int(entry.get(key, 0))
+        for key in ("Mismatches", "Not_found", "Errors", "matches", "nb_objects")
+    )
+    return mism > 0 or not_found > 0 or errs > 0 or matches != nb_objects
+
+
+def _check_outcome(outcome, client_id):
+    full = outcome.get("data", {}) if isinstance(outcome, dict) else {}
+    filtered = _filter_dict_by_user(full, client_id)
+    return {
+        "summary": pretty_print_check(filtered, print_output=False),
+        "data": filtered,
+        # scoped to this client's subset
+        "requires_update": any(_needs_update(entry) for entry in filtered.values()),
+    }
+
+
+def _reload_outcome(client_id, buckets_cfg):
+    """The live configuration of one user: their buckets, and what the server
+    does not use of their config file."""
+    store = buckets_cfg.build_dict_for_user(client_id)
+    summary = pretty_print_cfg({"buckets_cfg": store}, print_output=False)
+    return configuration_outcome(summary, buckets_cfg.errors_of(client_id))
+
+
 def _filter_outcome_for_client(cmd, outcome, client_id, buckets_cfg):
     """Filter an operation outcome so it only contains information for *client_id*.
 
@@ -429,33 +466,10 @@ def _filter_outcome_for_client(cmd, outcome, client_id, buckets_cfg):
             return _indexing_outcome(filtered, update=(cmd == TaskCmd.UPDATE))
 
         if cmd == TaskCmd.CHECK:
-            full = outcome.get("data", {}) if isinstance(outcome, dict) else {}
-            filtered = _filter_dict_by_user(full, client_id)
-            summary = pretty_print_check(filtered, print_output=False)
-            # Recompute requires_update flag scoped to this client's subset
-            requires_update = False
-            for entry in filtered.values():
-                mism = int(entry.get("Mismatches", 0))
-                not_found = int(entry.get("Not_found", 0))
-                errs = int(entry.get("Errors", 0))
-                matches = int(entry.get("matches", 0))
-                nb_objects = int(entry.get("nb_objects", 0))
-                if mism > 0 or not_found > 0 or errs > 0 or matches != nb_objects:
-                    requires_update = True
-                    break
-            return {
-                "summary": summary,
-                "data": filtered,
-                "requires_update": requires_update,
-            }
+            return _check_outcome(outcome, client_id)
 
         if cmd == TaskCmd.RELOAD:
-            # Derive a per-user configuration view from the live buckets_cfg
-            filtered_store = buckets_cfg.build_dict_for_user(client_id)
-            summary = pretty_print_cfg(
-                {"buckets_cfg": filtered_store}, print_output=False
-            )
-            return {"summary": summary}
+            return _reload_outcome(client_id, buckets_cfg)
     except Exception as e:
         # If filtering fails for any reason, fall back to original outcome
         logger.info(f"Warning: failed to filter outcome for client '{client_id}': {e}")
@@ -475,7 +489,28 @@ def _buckets_named_by(xp, username) -> set[str]:
     }
 
 
-def check_duplicated_database(users) -> frozenset[str]:
+def drop_refused_experiences(users) -> list[dict[str, Any]]:
+    """Take the experiences the server must not use (``experience_problems``)
+    out of *users*; one error entry for each."""
+    roles = database_service_roles()
+    in_use = long_names_in_use(users)
+    errors = []
+    for user in users:
+        username, kept = user["username"], []
+        for xp in user["experiences"]:
+            problems = experience_problems(xp, username, roles, in_use)
+            if problems:
+                found = refused_experience(username, xp["xp_name"], "; ".join(problems))
+                errors.append(found)
+            else:
+                kept.append(xp)
+        user["experiences"] = kept
+    return errors
+
+
+def check_duplicated_database(
+    users, errors: list[dict[str, Any]] | None = None
+) -> frozenset[str]:
     """Quarantine experiences whose database name collides with another's.
 
     Each experience resolves to a Postgres database named
@@ -495,14 +530,17 @@ def check_duplicated_database(users) -> frozenset[str]:
     from the affected users' ``experiences`` lists so downstream provisioning
     never double-provisions a database.
 
-    An experience that names the role or the database of somebody's API buckets
-    (``server/bucket_pipeline.py``) is dropped too: it would open their data.
+    An experience with a name the server must not use is dropped first
+    (``drop_refused_experiences``), with an entry in *errors*.
 
     Returns the buckets of the duplicates. A config file names them, so
     settings made through the API must not replace it
-    (``BucketsCfg.config_file_buckets``). Those of a reserved experience are
+    (``BucketsCfg.config_file_buckets``). Those of a refused experience are
     left out: such a file must not turn off anybody's API bucket.
     """
+    refused = drop_refused_experiences(users)
+    if errors is not None:
+        errors += refused
     database_owner: dict[str, str] = {}
     named: set[str] = set()
     for user in users:
@@ -511,16 +549,7 @@ def check_duplicated_database(users) -> frozenset[str]:
         for xp in user["experiences"]:
             sql_username = xp["sql_username"]
             xp_name = xp["xp_name"]
-            if reserved_for_api_buckets(sql_username, xp_name, username):
-                logger.warning(
-                    "Skipping experience '%s' of user '%s': its database name or"
-                    " sql_username '%s' is reserved for API buckets",
-                    xp_name,
-                    username,
-                    sql_username,
-                )
-                continue
-            db_name = create_db_name(sql_username, xp_name, username)
+            db_name = stored_name(create_db_name(sql_username, xp_name, username))
             prior_owner = database_owner.get(db_name)
             if prior_owner is not None:
                 logger.warning(
@@ -561,17 +590,33 @@ def _provision_all_users(
     new_server_cfg = ServerCfg()
     modality_errors: list[dict[str, Any]] = []
     for u in new_users:
-        create_s3_sql_users(u, new_admin_s3_cfg)
+        create_s3_sql_users(u, new_admin_s3_cfg, modality_errors)
         configure_user(u, new_server_cfg, modality_errors=modality_errors)
     return new_server_cfg, modality_errors
 
 
-def _format_modality_errors(modality_errors: list[dict[str, Any]]) -> str:
+def format_modality_errors(modality_errors: list[dict[str, Any]]) -> str:
     """Format per-modality provisioning errors for display."""
     return "\n".join(
         f"- {e['username']}/{e['xp_name']}/{e['modality']}: {e['error']}"
         for e in modality_errors
     )
+
+
+def configuration_outcome(
+    summary: str, config_errors: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """The outcome of a start or a reload: an error when an experience or a
+    modality failed."""
+    failed = list(config_errors)
+    outcome: dict[str, Any] = {"summary": summary}
+    if failed:
+        error_lines = format_modality_errors(failed)
+        outcome["summary"] += (
+            f"\n\n❌ {len(failed)} modality(s) failed to provision:\n{error_lines}"
+        )
+        outcome |= {"error": error_lines, "modality_errors": failed}
+    return outcome
 
 
 def reload_configuration(configure_file, buckets_cfg, user_config_map, log_output=True):
@@ -594,38 +639,32 @@ def _reload_configuration(configure_file, buckets_cfg, user_config_map, log_outp
         )
     try:
         new_admin_s3_cfg, new_users, _ = load_server_cfg_file(configure_file)
-        duplicates = check_duplicated_database(new_users)
+        errors: list[dict[str, Any]] = []
+        present = present_databases(new_users)
+        duplicates = check_duplicated_database(new_users, errors)
         _close_buckets_connections(buckets_cfg)
 
         new_server_cfg, modality_errors = _provision_all_users(
             new_users, new_admin_s3_cfg
         )
         new_server_cfg.buckets_cfg.config_file_buckets |= duplicates
-        modality_errors += add_stored_buckets(
-            new_server_cfg.buckets_cfg, live=buckets_cfg
-        )
+        errors += modality_errors
+        errors += add_stored_buckets(new_server_cfg.buckets_cfg, live=buckets_cfg)
+        log_old_databases(new_users, present)
+        new_server_cfg.buckets_cfg.config_errors = errors
 
         buckets_cfg.replace_cfg(new_server_cfg.buckets_cfg)
         user_config_map.clear()
         user_config_map.update(new_server_cfg.user_config_map)
-        summary = pretty_print_cfg(new_server_cfg, print_output=False)
-        if modality_errors:
-            error_lines = _format_modality_errors(modality_errors)
-            summary += (
-                f"\n\n❌ {len(modality_errors)} modality(s) failed to provision:\n"
-                f"{error_lines}"
-            )
-            if log_output:
-                logger.info(summary)
-            return {
-                "summary": summary,
-                "error": error_lines,
-                "modality_errors": modality_errors,
-            }
+        outcome = configuration_outcome(
+            pretty_print_cfg(new_server_cfg, print_output=False),
+            buckets_cfg.config_errors,
+        )
         if log_output:
-            logger.info(summary)
-            logger.info("\n✅ Reload complete.")
-        return {"summary": summary}
+            logger.info(outcome["summary"])
+            if "error" not in outcome:
+                logger.info("\n✅ Reload complete.")
+        return outcome
     except Exception as e:
         error_msg = f"\n❌ Reload failed: {e}"
         if log_output:

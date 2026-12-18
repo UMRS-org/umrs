@@ -22,6 +22,7 @@ from pipeline_http_fakes import OWNER, Backend, bucket_entry, client, make_pipel
 from umrs.api import buckets as buckets_api
 from umrs.server import bucket_pipeline, indexed_prefilter, maintenance, provisioning, sql
 from umrs.shared.buckets import BucketsCfg
+from umrs.shared.config_identity import ConfigRefused
 from umrs.shared.storage import user_buckets as ub
 
 CODE = "x-platform-error-code"
@@ -876,7 +877,7 @@ def test_a_create_whose_second_part_fails_says_which_part_is_done(server, monkey
     assert BUCKET in server.rows.rows and server.rows.pipelines == {}
 
 
-@pytest.mark.parametrize("failure", [SystemExit("no such column"), OSError("down")])
+@pytest.mark.parametrize("failure", [ConfigRefused("no such column"), OSError("down")])
 def test_settings_that_cannot_be_set_up_are_not_saved(server, monkeypatch, failure):
     _create(modality="text")
 

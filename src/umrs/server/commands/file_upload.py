@@ -7,7 +7,8 @@ left in place with a log note rather than raising an error.
 
 An empty payload is accepted (logged as a warning) and still marked
 COMPLETED — matching the original behaviour where the status update was
-unconditional and outside the ``if payload`` branch.
+unconditional and outside the ``if payload`` branch. A user config that names
+what it must not (``umrs.shared.config_identity``) ends the task as ERROR.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ class FileHandler(CommandHandler):
 
         client_id, files = payload if isinstance(payload, tuple) else (None, payload)
 
+        refused: list[str] = []
         for file in files:
             logger.info("Received file: %s", file)
             ok, uname, dest = _persist_uploaded_user_config(
@@ -46,6 +48,7 @@ class FileHandler(CommandHandler):
                 ctx.configure_file,
                 ctx.user_config_map,
                 expected_username=client_id,
+                reasons=refused,
             )
             if ok:
                 logger.info("User config persisted for '%s' -> %s", uname, dest)
@@ -55,4 +58,4 @@ class FileHandler(CommandHandler):
                     file,
                 )
 
-        update_status(TaskStatus.COMPLETED)
+        update_status(TaskStatus.ERROR if refused else TaskStatus.COMPLETED)

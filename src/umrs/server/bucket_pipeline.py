@@ -26,6 +26,7 @@ from typing import Any
 from umrs.inference.loading import load_model
 from umrs.server.sql import configure_table, create_db, create_db_user
 from umrs.shared.buckets import BucketsCfg, ServerBucketEntry
+from umrs.shared.config_identity import ConfigRefused
 from umrs.shared.modality import DEFAULT_TASK
 from umrs.shared.sql_helpers import API_BUCKETS_XP
 from umrs.shared.storage.s3_config import get_s3_config
@@ -209,7 +210,7 @@ def build_entry(
         table, store_embeddings, metadata = configure_table(
             data_base, sql_cfg, settings["modality"], model
         )
-    except SystemExit as exc:  # its answer to a table that does not fit
+    except ConfigRefused as exc:  # its answer to a table that does not fit
         raise PipelineSetupError(str(exc)) from exc
     return ServerBucketEntry(
         bucket_alias=alias,

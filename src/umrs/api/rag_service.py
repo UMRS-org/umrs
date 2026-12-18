@@ -42,6 +42,7 @@ from umrs.rag.search import (
     SearchResult,
 )
 from umrs.server.json_config import load_server_cfg_file
+from umrs.server.maintenance import check_duplicated_database
 from umrs.server.provisioning import ServerCfg, configure_user
 from umrs.shared.config import (
     get_resolved_json_server_path,
@@ -186,6 +187,7 @@ def _build_cfg_store(configure_file: str) -> dict[str, Any]:
     # RAG service from starting for everyone else. ``connect_to_s3`` calls
     # ``sys.exit(-1)`` on auth failure, so catch SystemExit as well.
     server_cfg = ServerCfg()
+    check_duplicated_database(users)  # as the server does, before any is opened
     for user in users:
         try:
             configure_user(user, server_cfg)

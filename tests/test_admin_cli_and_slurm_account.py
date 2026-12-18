@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -303,9 +304,13 @@ class TestAdminCLI:
 
         captured: dict[str, Any] = {}
 
-        def fake_deprovision_user(user_cfg: dict[str, Any], admin_s3_cfg: str) -> None:
+        def fake_deprovision_user(
+            user_cfg: dict[str, Any], admin_s3_cfg: str, others: list
+        ) -> list[str]:
             captured["user_cfg"] = user_cfg
             captured["admin_s3_cfg"] = admin_s3_cfg
+            captured["others"] = others
+            return []
 
         d = tmp_path / "ufiles"
         store = UserStore(d)
@@ -329,6 +334,7 @@ class TestAdminCLI:
                 "s3_configuration_file": "~/.s3cfg_alice",
             },
         )
+        store.create("bob")
 
         monkeypatch.setitem(
             sys.modules,
@@ -352,6 +358,29 @@ class TestAdminCLI:
         assert captured["admin_s3_cfg"] == ""
         assert "deprovisioned and deleted" in out
         assert not (d / "alice.json").exists()
+        assert captured["others"][0]["username"] == "bob"
+
+    def test_user_delete_deprovision_keeps_the_record_when_something_is_left(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import importlib
+
+        left = ["database 'xp_r_carol': busy"]
+        monkeypatch.setitem(
+            sys.modules,
+            "umrs.server.provisioning",
+            SimpleNamespace(deprovision_user=lambda *_a: left),
+        )
+        admin_main_module = importlib.import_module("umrs.cli.admin.main")
+        monkeypatch.setattr(admin_main_module, "_maybe_signal_reload", lambda _args: None)
+        d = tmp_path / "ufiles"
+        UserStore(d).create("carol")
+        assert _run(d, "user", "delete", "carol", "--purge", "--deprovision", "-y") == 1
+        assert "xp_r_carol" in capsys.readouterr().err
+        assert (d / "carol.json").exists()
 
     def test_user_add_duplicate_returns_error(self, tmp_path: Path) -> None:
         d = tmp_path / "ufiles"
