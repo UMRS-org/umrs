@@ -95,6 +95,18 @@ def apply_wrapper_code_source_defaults(
 
 
 HPC_ACCESS_MODES = ("service_account", "user_account")
+DATA_TRANSFER_MODES = ("relay", "direct")
+
+
+@dataclass
+class DataTransferConfig:
+    """``data_transfer``: the site's allowed file-transfer modes."""
+
+    modes_allowed: list[str] = field(default_factory=lambda: ["relay"])
+    default_mode: str = "relay"
+
+    def allows(self, mode: str) -> bool:
+        return mode in self.modes_allowed
 
 
 @dataclass
@@ -495,6 +507,7 @@ class SiteConfig:
     vllm: VllmConfig = field(default_factory=VllmConfig)
     step_executor: StepExecutorConfig = field(default_factory=StepExecutorConfig)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
+    data_transfer: DataTransferConfig = field(default_factory=DataTransferConfig)
     partition_profiles: dict[str, PartitionProfile] = field(default_factory=dict)
     strict_secrets: bool = False  # Fail provisioning when required secrets missing
     # U3 S3 (ADR-117 §6): enabled UMRS extensions; None = not configured
@@ -1097,6 +1110,46 @@ def _parse_hpc_access(value: Any, extra: Any) -> HpcAccessConfig:
     return cfg
 
 
+def _data_transfer_default_mode(
+    data: dict[str, Any], modes: list[str], where: str
+) -> str:
+    """Resolve and validate ``default_mode`` for a data-transfer block."""
+    default = data.get("default_mode")
+    if "default_mode" not in data and len(modes) == 1:
+        default = modes[0]
+    if not isinstance(default, str) or default not in modes:
+        raise ValueError(
+            f"site.yaml {where}.default_mode {default!r} is not in modes_allowed {modes}"
+        )
+    return default
+
+
+def _parse_data_transfer(value: Any) -> DataTransferConfig:
+    """Parse and validate the top-level ``data_transfer`` block."""
+    where = "data_transfer"
+    if value is None:
+        return DataTransferConfig()
+    data = _hpc_mapping(value, where, frozenset({"modes_allowed", "default_mode"}))
+    raw_modes = data.get("modes_allowed")
+    modes = _hpc_str_list(raw_modes, f"{where}.modes_allowed")
+    if raw_modes is not None and len(modes) != len(raw_modes):
+        raise ValueError(
+            f"site.yaml {where}.modes_allowed must contain non-empty modes"
+        )
+    if not modes:
+        raise ValueError(f"site.yaml {where}.modes_allowed must be a non-empty list")
+    if len(modes) != len(set(modes)):
+        raise ValueError(f"site.yaml {where}.modes_allowed must not repeat modes")
+    bad = [mode for mode in modes if mode not in DATA_TRANSFER_MODES]
+    if bad:
+        raise ValueError(
+            f"site.yaml {where}.modes_allowed has unknown mode(s) {bad}; "
+            f"allowed: {list(DATA_TRANSFER_MODES)}"
+        )
+    default = _data_transfer_default_mode(data, modes, where)
+    return DataTransferConfig(modes_allowed=modes, default_mode=default)
+
+
 _WIDEST_ACCESS = ("owner", "project", "any")
 
 
@@ -1166,6 +1219,7 @@ def _parse_raw(raw: dict[str, Any]) -> SiteConfig:
             StepExecutorConfig, raw.get("step_executor", {})
         ),
         database=_dict_to_dataclass(DatabaseConfig, raw.get("database", {})),
+        data_transfer=_parse_data_transfer(raw.get("data_transfer")),
         partition_profiles=profiles,
         extra=raw.get("extra", {}),
         extensions=_parse_extensions(raw.get("extensions")),
