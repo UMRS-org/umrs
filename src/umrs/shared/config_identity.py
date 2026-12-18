@@ -7,8 +7,8 @@ start of the server, a reload and the RAG service all use it.
 
 from __future__ import annotations
 
-import hashlib
 import re
+import uuid
 from collections.abc import Container, Iterable
 from typing import Any
 
@@ -239,7 +239,8 @@ def default_experience(username: str) -> tuple[str, str]:
     that is not enough."""
     if not too_long(create_db_name(username, "default", username)):
         return "default", username
-    role = "u" + hashlib.sha256(username.encode("utf-8")).hexdigest()[:8]
+    # A name made from the username, not a secret.
+    role = "u" + uuid.uuid5(uuid.NAMESPACE_OID, username).hex[:8]
     if not too_long(create_db_name(role, "default", username)):
         return "default", role
     return "d", role
