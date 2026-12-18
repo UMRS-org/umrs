@@ -22,7 +22,7 @@ from umrs.admin.user_store import (
     UserStoreError,
 )
 from umrs.shared.config import default_s3cfg_path
-from umrs.shared.config_identity import default_experience
+from umrs.shared.config_identity import ConfigRefused, default_experience
 
 from .databases import add_config_check_parser, add_database_parsers
 from .http_admin import (
@@ -3031,7 +3031,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     handler = cast(Callable[[argparse.Namespace, UserStore], int], func)
     try:
         rc = int(handler(args, store) or 0)
-    except UserStoreError as exc:
+    except (UserStoreError, ConfigRefused) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     _mirror_user_write(args, store)

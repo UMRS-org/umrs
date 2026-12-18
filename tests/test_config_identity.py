@@ -109,7 +109,7 @@ def _templates():
 
 #: Valid usernames whose database name is too long with ``default`` and the
 #: username as role.
-LONG_USERNAMES = ("firstname.lastname-institute", "a" * 40, "b" * 51)
+LONG_USERNAMES = ("firstname.lastname-institute", "a" * 40, "b" * 51, "c" * 52, "d" * 59)
 
 
 def test_a_new_user_keeps_the_usual_experience_when_its_name_fits():
@@ -120,6 +120,24 @@ def test_a_new_user_keeps_the_usual_experience_when_its_name_fits():
         xp_name, role = default_experience(username)
         assert role != username and role == default_experience(username)[1]
         assert config_problems(config(experience(xp_name, role), username=username)) == []
+
+
+@pytest.mark.parametrize("username", ["e" * 60, "f" * 63])
+def test_no_account_is_made_for_a_username_no_database_name_fits(
+    username, tmp_path, capsys
+):
+    from client_umrs import _build_user_config_template
+    from umrs.cli.admin.main import main
+    from umrs.shared.config_identity import default_experience
+
+    for build in (default_experience, lambda name: _build_user_config_template(name, "")):
+        with pytest.raises(ConfigRefused, match="at most 59 bytes"):
+            build(username)
+    files = tmp_path / "users"
+    add = ["--user-files-dir", str(files), "--no-reload", "user", "add", username]
+    assert main(add) == 2
+    assert "too long" in capsys.readouterr().err
+    assert not list(tmp_path.rglob(f"{username}*"))
 
 
 def test_every_config_of_the_repository_is_accepted():
@@ -191,6 +209,68 @@ def test_the_roles_of_the_platform_services_are_refused(monkeypatch, variable, d
         config(experience(sql_username="svc_login")), database_service_roles()
     )
     assert "role of the database server or the platform" in problem
+
+
+#: The forms of a connection string the services accept, each with the role
+#: ``svc_login`` in it.
+SERVICE_DSNS = [
+    "postgresql://svc_login:pw@db:5432/svc_db?search_path=catalog",
+    "postgresql+psycopg2://svc_login:pw@db/svc_db",
+    "postgresql+asyncpg://svc_login:pw@db/svc_db?server_settings=x",
+    "postgres://svc_login:100%pure@db/svc_db",
+    "postgresql://svc%5Flogin:pw@db/svc_db",
+    "postgresql://svc_login:p@ss@db/svc_db",
+    "postgresql://svc_login@h1:5432,h2:5433/svc_db?target_session_attrs=any",
+    "postgresql://db/svc_db?user=svc_login",
+    "postgresql://:pw@db/svc_db?sslmode=require&user=svc_login",
+    "postgresql:///svc_db?host=/run/postgresql&PGUSER=svc_login",
+    "host=db user=svc_login dbname=svc_db",
+    "host=db port=5432 user = 'svc_login' password='a b\\'c' dbname=svc_db",
+    "dbname=svc_db options='-c search_path=x' user=svc_login",
+]
+
+
+@pytest.mark.parametrize("dsn", SERVICE_DSNS)
+def test_every_form_of_a_service_connection_string_names_its_role(monkeypatch, dsn):
+    from umrs.server.config import database_service_names, database_service_roles
+
+    monkeypatch.setenv("UMRS_RAG_DATABASE_URL", dsn)
+    assert "svc_login" in database_service_roles()
+    assert "svc_db" in database_service_names()
+    problems = config_problems(
+        config(experience(sql_username="svc_login")), database_service_roles()
+    )
+    assert problems and "role of the database server or the platform" in problems[0]
+
+
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "postgresql://db/svc_db",
+        "postgresql+asyncpg://db:5432/svc_db?ssl=true",
+        "host=db dbname=svc_db",
+        "service=svc",
+        "not a connection string",
+    ],
+)
+def test_a_service_connection_string_without_a_user_refuses_every_experience(
+    server, monkeypatch, dsn
+):
+    from umrs.server.config import database_service_roles
+
+    monkeypatch.setenv("UMRS_DB_URL", dsn)
+    (problem,) = config_problems(config(experience()), database_service_roles())
+    assert "reads no user in the connection string of UMRS_DB_URL" in problem
+    started = server.start(config(experience("mine")), config(experience(), username="bob"))
+    assert list(started.keys()) == []
+    assert [e["username"] for e in started.config_errors] == ["alice", "bob"]
+
+
+def test_the_connection_string_of_another_database_names_no_role(monkeypatch):
+    from umrs.server.config import database_service_roles
+
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///var/lib/x.db")
+    assert config_problems(config(experience()), database_service_roles()) == []
 
 
 @pytest.mark.parametrize("xp_name", ["", " a", "a/b", 'a"b', "a\nb", "日本"])

@@ -193,6 +193,39 @@ def test_the_login_of_a_platform_service_is_left_as_it_is(pg, monkeypatch, varia
     assert pg.databases() == set()
 
 
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "postgresql://{role}:own@db/umrs?search_path=catalog",
+        "postgresql+psycopg2://{role}:own@db/umrs",
+        "postgresql://{role}:100%own@db/umrs",
+        "postgresql://db/umrs?user={role}",
+        "host=db user={role} dbname=umrs",
+    ],
+)
+def test_a_plain_login_named_by_a_service_is_left_as_it_is(pg, monkeypatch, dsn):
+    role = f"svc_{TAG}"
+    pg.admin("CREATE ROLE {} LOGIN PASSWORD 'own'", role)
+    monkeypatch.setenv("UMRS_RAG_DATABASE_URL", dsn.format(role=role))
+    query = "SELECT rolpassword FROM pg_authid WHERE rolname = %s"
+    before = pg.admin(query, params=(role,))
+    for change in (lambda: sql.create_db_user(role), lambda: sql.drop_db_user(role)):
+        with pytest.raises(ConfigRefused, match="role of the server"):
+            change()
+    assert pg.admin(query, params=(role,)) == before
+
+
+def test_no_role_is_changed_while_a_service_user_cannot_be_read(pg, monkeypatch):
+    role = f"a_{TAG}"
+    sql.create_db_user(role)
+    monkeypatch.setenv("UMRS_DB_URL", "postgresql://db/umrs?sslmode=disable")
+    with pytest.raises(ConfigRefused, match="reads no user .* UMRS_DB_URL"):
+        sql.create_db_user(role)
+    buckets, errors = _configure(_user("alice", _experience("xp", role)))
+    assert list(buckets.keys()) == [] and "reads no user" in errors[0]["error"]
+    assert pg.databases() == set()
+
+
 def test_the_role_of_the_server_is_left_as_it_is(pg, monkeypatch):
     with pytest.raises(ConfigRefused, match="role of the server"):
         sql.create_db_user(pg.url.username)
@@ -421,6 +454,73 @@ def test_a_long_new_name_another_user_shares_is_not_assigned(pg):
     with pytest.raises(old_databases.AssignError, match="longer than"):
         old_databases.assign_old_database(name, "alice.longer-name1", users)
     assert pg.databases() == {name}
+
+
+def _comment(database):
+    query = "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = %s"
+    return [row[0] for row in sql_admin_rows(query, database)]
+
+
+def sql_admin_rows(query, *params):
+    with sql.admin_connection() as conn, conn.cursor() as cur:
+        cur.execute(query, params)
+        return cur.fetchall()
+
+
+def test_a_server_marks_the_databases_it_uses(pg, old):
+    _configure(_user("alice", _experience("xp", old.role)))
+    assert _comment(f"{old.name}_alice") == [sql.CURRENT_DATABASE_MARK]
+    assert _comment(old.name) == [None]
+    pg.stop()
+    target = old_databases.assign_old_database(
+        old.name, "alice", [_user("alice", _experience("xp", old.role))], set_aside=True
+    )
+    assert _comment(target) == [sql.CURRENT_DATABASE_MARK]
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_database_of_another_server_is_never_an_old_one(pg, marked):
+    """Two servers share the PostgreSQL. On server 2, Bob's database is
+    ``default_<bob>_<bob>``. On server 1, Alice names Bob's role and the xp_name
+    ``default_<bob>``: the old name of her experience is Bob's database."""
+    bob = f"b{TAG}"
+    _configure(_user(bob, _experience("default", bob)))  # server 2
+    pg.stop()
+    live = f"default_{bob}_{bob}"
+    _add_row(live)
+    if not marked:  # made by a server from before the marks
+        pg.admin("COMMENT ON DATABASE {} IS NULL", live)
+    server_1 = [_user("alice", _experience(f"default_{bob}", bob))]
+    present = old_databases.present_databases(server_1)
+    assert old_databases.find_old_databases(server_1, present) == []
+    with pytest.raises(old_databases.AssignError, match="may be in use by a server"):
+        old_databases.assign_old_database(live, "alice", server_1)
+    _configure(*server_1)
+    assert live in pg.databases() and _rows(live) == 1
+
+
+def test_a_marked_or_connected_database_is_not_offered(pg, old):
+    users = [_user("alice", _experience("xp", old.role))]
+    with sql.admin_connection(old.name):  # a server of another site uses it
+        assert old_databases.find_old_databases(users, frozenset()) == []
+    pg.admin("COMMENT ON DATABASE {} IS %s", old.name, params=(sql.CURRENT_DATABASE_MARK,))
+    assert old_databases.find_old_databases(users, frozenset()) == []
+    with pytest.raises(old_databases.AssignError, match="marked it"):
+        old_databases.assign_old_database(old.name, "alice", users)
+    assert pg.databases() == {old.name}
+
+
+def test_a_name_postgresql_may_have_cut_is_not_an_old_one(pg):
+    role = f"a_{TAG}"
+    sql.create_db_user(role)
+    # 61 bytes: a cut keeps whole characters, so a cut name may be that short
+    xp_name = "z" * (old_databases.NAME_BYTES - 3 - len(role))
+    _data_base, name = sql.create_db(role, xp_name)
+    pg.stop()
+    users = [_user("alice", _experience(xp_name, role))]
+    assert old_databases.find_old_databases(users, frozenset()) == []
+    with pytest.raises(old_databases.AssignError, match="cut by PostgreSQL"):
+        old_databases.assign_old_database(name, "alice", users)
 
 
 def test_old_databases_are_not_looked_up_without_a_server(monkeypatch, caplog):

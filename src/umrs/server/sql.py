@@ -25,6 +25,7 @@ from umrs.shared.config_identity import (
     ConfigRefused,
     metadata_columns,
     too_long,
+    unreadable_services,
 )
 from umrs.shared.pg import BlockingThreadedConnectionPool
 from umrs.shared.pg_settings import pg_connect_kwargs
@@ -460,17 +461,25 @@ _ROLE_RIGHTS = """
 """
 
 
-def _service_roles() -> list[str]:
-    roles = SERVICE_ROLES | database_service_roles() | {get_umrs_server_db_user()}
-    return sorted({role.casefold() for role in roles})
+def _service_roles() -> frozenset[str]:
+    return SERVICE_ROLES | database_service_roles() | {get_umrs_server_db_user()}
 
 
 def _require_plain_role(conn, username) -> None:
     """:class:`ConfigRefused` when *username* exists and can do more than own the
-    databases of experiences. Nothing is changed."""
+    databases of experiences, or may be the role of a service. Nothing is
+    changed."""
+    roles = _service_roles()
+    service = sorted({role.casefold() for role in roles})
     with conn.cursor() as cur:
-        cur.execute(_ROLE_RIGHTS, {"service": _service_roles(), "role": username})
+        cur.execute(_ROLE_RIGHTS, {"service": service, "role": username})
         row = cur.fetchone()
+    unreadable = ", ".join(unreadable_services(roles))
+    if row and unreadable:
+        raise ConfigRefused(
+            f"the database role {username!r} may be the one of a service: the"
+            f" server reads no user in the connection string of {unreadable}"
+        )
     if row and row[0]:
         raise ConfigRefused(
             f"the database role {username!r} is not used for experiences: {row[0]}."
@@ -608,10 +617,30 @@ def _enable_pgvector(cfg: dict, db_name: str) -> None:
         conn_new.close()
 
 
-def _prepare_database(cfg: dict, db_name: str, sql_username: str) -> None:
-    """Make the database of an experience unless it is there. A name that
-    PostgreSQL cuts (``NAME_BYTES``) is used for a database that exists, and
-    never for a new one."""
+#: The comment of every database a server uses for an experience of a user. Such
+#: a database is never an old one (``server/old_databases.py``), also for the
+#: other servers that share the PostgreSQL.
+CURRENT_DATABASE_MARK = "umrs: database of an experience in use"
+
+
+def mark_current_database(cur, db_name: str) -> None:
+    """Comment *db_name* with ``CURRENT_DATABASE_MARK``."""
+    try:
+        cur.execute(
+            sql.SQL("COMMENT ON DATABASE {} IS %s;").format(sql.Identifier(db_name)),
+            (CURRENT_DATABASE_MARK,),
+        )
+    except psycopg2.errors.InsufficientPrivilege as exc:
+        logger.warning("Database '%s' is not marked as in use: %s", db_name, exc)
+
+
+def _prepare_database(
+    cfg: dict, db_name: str, sql_username: str, current: bool
+) -> None:
+    """Make the database of an experience unless it is there, and mark it when it
+    is a *current* one (named with its username). A name that PostgreSQL cuts
+    (``NAME_BYTES``) is used for a database that exists, and never for a new
+    one."""
     with admin_connection() as conn, conn.cursor() as cur:
         _require_plain_role(conn, sql_username)
         cur.execute("SELECT 1 FROM pg_database WHERE datname = %s;", (db_name,))
@@ -622,6 +651,8 @@ def _prepare_database(cfg: dict, db_name: str, sql_username: str) -> None:
                 " use a shorter xp_name or sql_username"
             )
         _create_database_if_missing(cur, db_name, sql_username, exists)
+        if current:
+            mark_current_database(cur, db_name)
     _enable_pgvector(cfg, db_name)
 
 
@@ -646,7 +677,7 @@ def create_db(sql_username, xp_name, username=None):
 
     logger.info(f"\t\t-->  Configuring database '{db_name}'...")
     cfg = get_db_config()
-    _prepare_database(cfg, db_name, sql_username)
+    _prepare_database(cfg, db_name, sql_username, current=bool(username))
 
     DB_USER_PASSWORD = cfg["user_password"]
     db_pool = pg_pool.ThreadedConnectionPool(  # thread-safe (ejeannot exhaustion fix)

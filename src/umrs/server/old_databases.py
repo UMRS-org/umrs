@@ -6,11 +6,19 @@ it is, so the server never takes one over by itself and tells only the
 administrator about it. An old database is one that the role of an experience
 owns and that the experience spells the old way. An administrator gives each one
 to its owner: ``umrs-server admin database assign NAME --user USERNAME``.
+
+Several servers may share one PostgreSQL, and a server does not know the config
+files of the others. So a database that may be in use by any of them is never an
+old one: a database a server marked as in use (``CURRENT_DATABASE_MARK``), one
+whose name may be the current name of a database of its owner role
+(``<xp_name>_<role>_<username>``, or a name PostgreSQL may have cut), and, in
+the list, one that has a connection now.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -19,7 +27,13 @@ import psycopg2
 from psycopg2 import sql
 
 from umrs.server.config import database_service_names
-from umrs.server.sql import _server_bootstrap_lock, admin_connection, drop_db
+from umrs.server.sql import (
+    CURRENT_DATABASE_MARK,
+    _server_bootstrap_lock,
+    admin_connection,
+    drop_db,
+    mark_current_database,
+)
 from umrs.shared.config_identity import (
     NAME_BYTES,
     database_names,
@@ -79,14 +93,50 @@ def _spelled_by(
     return spelled
 
 
-def _owners(cur: Any, names: list[str]) -> dict[str, str]:
-    """The owner of each database of *names* that exists."""
-    cur.execute(
-        "SELECT datname, pg_get_userbyid(datdba) FROM pg_database"
-        " WHERE datname = ANY(%s::name[]);",
-        (names,),
-    )
-    return dict(cur.fetchall())
+@dataclass(frozen=True)
+class _Facts:
+    owner: str
+    #: Marked as in use by a server (``CURRENT_DATABASE_MARK``).
+    marked: bool
+    #: Somebody is connected to it now.
+    connected: bool
+
+
+_FACTS = """
+    SELECT d.datname, pg_get_userbyid(d.datdba),
+           shobj_description(d.oid, 'pg_database') IS NOT DISTINCT FROM %(mark)s,
+           EXISTS (SELECT 1 FROM pg_stat_activity a
+                   WHERE a.datid = d.oid AND a.pid <> pg_backend_pid())
+    FROM pg_database d WHERE d.datname = ANY(%(names)s::name[]);
+"""
+
+
+def _facts(cur: Any, names: list[str]) -> dict[str, _Facts]:
+    """What decides whether each database of *names* that exists is an old one."""
+    cur.execute(_FACTS, {"mark": CURRENT_DATABASE_MARK, "names": names})
+    return {name: _Facts(*facts) for name, *facts in cur.fetchall()}
+
+
+def _may_be_current_name(name: str, owner: str) -> bool:
+    """True when *name* may be the name a server uses now for a database of
+    *owner*: ``<xp_name>_<owner>_<username>``, or a name PostgreSQL may have cut
+    (a cut keeps whole characters, so it is at most 3 bytes short)."""
+    if len(name.encode("utf-8")) > NAME_BYTES - 4:
+        return True
+    role = re.escape(owner.lower().replace(" ", "_"))
+    return re.fullmatch(f".+_{role}_.+", name.lower(), re.DOTALL) is not None
+
+
+def _in_use_reason(name: str, facts: _Facts) -> str | None:
+    """Why the database *name* may be in use by a server; None when it is not."""
+    if facts.marked:
+        return "a server marked it as the database of an experience in use"
+    if _may_be_current_name(name, facts.owner):
+        return (
+            f"its name may be the one of a database in use of the role"
+            f" '{facts.owner}' (<xp_name>_<role>_<username>, or cut by PostgreSQL)"
+        )
+    return None
 
 
 def find_old_databases(
@@ -99,12 +149,14 @@ def find_old_databases(
     if not spelled:
         return []
     with admin_connection() as conn, conn.cursor() as cur:
-        owners = _owners(cur, list(spelled))
+        facts = _facts(cur, list(spelled))
     found = []
-    for name, owner in sorted(owners.items()):
-        used_by = [(user, xp) for user, xp, role in spelled[name] if role == owner]
+    for name, fact in sorted(facts.items()):
+        if fact.connected or _in_use_reason(name, fact):
+            continue
+        used_by = [(user, xp) for user, xp, role in spelled[name] if role == fact.owner]
         if used_by:
-            found.append(OldDatabase(name, owner, used_by))
+            found.append(OldDatabase(name, fact.owner, used_by))
     return found
 
 
@@ -186,17 +238,23 @@ def _aside_name(target: str) -> str:
 
 def _checked_target(conn: Any, old: str, targets: dict[str, str]) -> str:
     """The target of the role that owns *old*. :class:`AssignError` when no
-    experience of that role spells it."""
+    experience of that role spells it, or when a server may use it now."""
     with conn.cursor() as cur:
-        owner = _owners(cur, [old]).get(old)
-    if owner is None:
+        facts = _facts(cur, [old]).get(old)
+    if facts is None:
         raise AssignError(f"There is no database '{old}'")
-    if owner not in targets:
+    if facts.owner not in targets:
         raise AssignError(
-            f"'{old}' is owned by the role '{owner}'; no experience of the user"
+            f"'{old}' is owned by the role '{facts.owner}'; no experience of the user"
             " with that role spells it, so it is not an old database of the user"
         )
-    return targets[owner]
+    reason = _in_use_reason(old, facts)
+    if reason:
+        raise AssignError(
+            f"'{old}' may be in use by a server, so it is not an old database:"
+            f" {reason}. An administrator who knows whose it is renames it by hand"
+        )
+    return targets[facts.owner]
 
 
 def _checked_aside(conn: Any, old: str, target: str, set_aside: bool) -> str | None:
@@ -215,7 +273,7 @@ def _checked_aside(conn: Any, old: str, target: str, set_aside: bool) -> str | N
 
 
 def _rename(conn: Any, pairs: list[tuple[str, str]]) -> None:
-    """All renames, or none."""
+    """All renames, or none. The last new name is marked as in use."""
     conn.autocommit = False
     try:
         with conn, conn.cursor() as cur:
@@ -233,6 +291,8 @@ def _rename(conn: Any, pairs: list[tuple[str, str]]) -> None:
         ) from exc
     finally:
         conn.autocommit = True
+    with conn.cursor() as cur:
+        mark_current_database(cur, pairs[-1][1])
 
 
 def _disconnect(conn: Any, db_name: str) -> None:

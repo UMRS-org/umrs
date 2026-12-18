@@ -34,6 +34,11 @@ SERVICE_ROLES = frozenset(
     }
 )
 
+#: Put before the variable of a service connection string whose user the server
+#: cannot read (``umrs.server.config.database_service_roles``). No role has this
+#: name. While one is there, no experience is used: its role may be that user.
+UNREADABLE_ROLE = "?unreadable:"
+
 #: Types a metadata column may have: the ones of the demos and documents, and
 #: the plain types PostgreSQL reports for a table (a client that recovers a lost
 #: experience writes these).
@@ -99,7 +104,22 @@ def _is_service_role(role: str, service_roles: Iterable[str]) -> bool:
     return name in known or name.startswith("pg_")
 
 
+def unreadable_services(service_roles: Iterable[str]) -> list[str]:
+    """The variables of the service connection strings with no user to read."""
+    return sorted(
+        role.removeprefix(UNREADABLE_ROLE)
+        for role in service_roles
+        if role.startswith(UNREADABLE_ROLE)
+    )
+
+
 def _role_problem(role: str, service_roles: Iterable[str]) -> str | None:
+    unreadable = unreadable_services(service_roles)
+    if unreadable:
+        return (
+            f"the server reads no user in the connection string of {', '.join(unreadable)};"
+            " it uses no experience until an administrator names the user there"
+        )
     if not _SQL_USERNAME.fullmatch(role) or too_long(role):
         return (
             f"sql_username {role!r} is not a plain name (letters, digits, '_',"
@@ -232,24 +252,37 @@ def long_names_in_use(users: Iterable[dict[str, Any]]) -> set[str]:
     return {name for name, _ in names if len(owners[stored_name(name)]) == 1}
 
 
+#: The longest username that still gets a database: ``d_u_<username>``.
+MAX_USERNAME_BYTES = NAME_BYTES - len("d_u_")
+
+
 def default_experience(username: str) -> tuple[str, str]:
     """``(xp_name, sql_username)`` of the experience a new config file gets.
-    The username is the role when the database name fits in ``NAME_BYTES``;
-    a long username gets a short role made from it, and a shorter xp_name when
-    that is not enough."""
+    The username is the role when the database name fits in ``NAME_BYTES``.
+    A longer username gets a short role made from it, then the xp_name ``d``
+    and a role as short as it must be. :class:`ConfigRefused` for a username
+    over ``MAX_USERNAME_BYTES``: no database name fits it."""
     if not too_long(create_db_name(username, "default", username)):
         return "default", username
     # A name made from the username, not a secret.
     role = "u" + uuid.uuid5(uuid.NAMESPACE_OID, username).hex[:8]
     if not too_long(create_db_name(role, "default", username)):
         return "default", role
-    return "d", role
+    for size in range(len(role), 0, -1):
+        if not too_long(create_db_name(role[:size], "d", username)):
+            return "d", role[:size]
+    raise ConfigRefused(
+        f"the username {username!r} is too long: a database name fits a username"
+        f" of at most {MAX_USERNAME_BYTES} bytes"
+    )
 
 
 __all__ = [
+    "MAX_USERNAME_BYTES",
     "METADATA_TYPES",
     "NAME_BYTES",
     "SERVICE_ROLES",
+    "UNREADABLE_ROLE",
     "ConfigRefused",
     "config_problems",
     "database_names",
@@ -259,4 +292,5 @@ __all__ = [
     "metadata_columns",
     "stored_name",
     "too_long",
+    "unreadable_services",
 ]
