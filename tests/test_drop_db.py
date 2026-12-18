@@ -56,9 +56,9 @@ def test_drop_db_noop_when_absent():
 
 
 def test_drop_db_user_drops_existing_role():
-    cur = MagicMock()
     conn = MagicMock()
-    conn.cursor.return_value = cur
+    cur = conn.cursor.return_value.__enter__.return_value
+    cur.fetchone.return_value = ("",)  # it holds no special right
     with (
         patch.object(server_sql, "get_db_config", return_value=_fake_cfg()),
         patch.object(server_sql.psycopg2, "connect", return_value=conn),

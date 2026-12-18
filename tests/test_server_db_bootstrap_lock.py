@@ -32,7 +32,9 @@ class _Cursor:
         self._last = str(query)
         self._log.append((self._last, params))
 
-    def fetchone(self) -> tuple[int] | None:
+    def fetchone(self) -> tuple[int | str] | None:
+        if "rolsuper" in self._last:
+            return ("",)  # the role holds no special right
         exists = "pg_database" in self._last or "pg_roles" in self._last
         return (1,) if exists else None
 

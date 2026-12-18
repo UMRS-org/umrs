@@ -2,7 +2,6 @@
 import contextlib
 import json
 import logging
-import sys
 import threading
 import time
 from datetime import datetime
@@ -20,9 +19,14 @@ from umrs.server.config import (
     get_umrs_server_db_user,
 )
 from umrs.shared.buckets import BucketsCfg
+from umrs.shared.config_identity import (
+    ConfigRefused,
+    metadata_columns,
+    too_long,
+)
 from umrs.shared.pg import BlockingThreadedConnectionPool
 from umrs.shared.pg_settings import pg_connect_kwargs
-from umrs.shared.sql_helpers import create_db_name, is_api_buckets_db, metadata_dict
+from umrs.shared.sql_helpers import create_db_name, metadata_dict
 
 # Per-process cache of per-experience DataBase/connection-pool objects, keyed
 # by db_name. create_db() is called on every server start AND on every
@@ -404,12 +408,65 @@ def wait_table_modification_on_db(
     )
 
 
+@contextlib.contextmanager
+def admin_connection(dbname="postgres"):
+    """An autocommit connection as the superuser the server is configured with."""
+    cfg = get_db_config()
+    conn = psycopg2.connect(
+        dbname=dbname,
+        user=cfg["superuser"],
+        password=cfg["superuser_password"],
+        host=cfg["host"],
+        port=cfg["port"],
+        **pg_connect_kwargs("admin"),
+    )
+    conn.autocommit = True
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 def db_user_exists(conn, username):
     with conn.cursor() as cur:
         # Check if the username exists
         cur.execute("SELECT 1 FROM pg_roles where rolname = %s;", (username,))
         exists = cur.fetchone()
         return exists
+
+
+#: What a role holds that no role of an experience needs, as one text.
+_ROLE_RIGHTS = """
+    SELECT concat_ws(', ',
+        CASE WHEN r.rolsuper THEN 'SUPERUSER' END,
+        CASE WHEN r.rolcreaterole THEN 'CREATEROLE' END,
+        CASE WHEN r.rolcreatedb THEN 'CREATEDB' END,
+        CASE WHEN r.rolreplication THEN 'REPLICATION' END,
+        CASE WHEN r.rolbypassrls THEN 'BYPASSRLS' END,
+        CASE WHEN r.rolname IN (current_user, session_user, %s)
+             THEN 'it is a role of the server' END,
+        CASE WHEN NOT r.rolsuper AND EXISTS (
+            SELECT 1 FROM pg_roles g
+            WHERE g.oid <> r.oid AND pg_has_role(r.oid, g.oid, 'MEMBER')
+              AND (g.rolsuper OR g.rolcreaterole OR g.rolcreatedb
+                   OR g.rolreplication OR g.rolbypassrls OR g.rolname ~ '^pg_')
+        ) THEN 'it is a member of a role with more rights' END)
+    FROM pg_roles r WHERE r.rolname = %s;
+"""
+
+
+def _require_plain_role(conn, username) -> None:
+    """:class:`ConfigRefused` when *username* exists and can do more than own the
+    databases of experiences. Nothing is changed."""
+    with conn.cursor() as cur:
+        cur.execute(_ROLE_RIGHTS, (get_umrs_server_db_user(), username))
+        row = cur.fetchone()
+    if row and row[0]:
+        raise ConfigRefused(
+            f"the database role {username!r} is not used for experiences: {row[0]}."
+            " Use another sql_username; for a role made for experiences an"
+            " administrator takes these rights away"
+        )
 
 
 _ROLE_DDL = {
@@ -426,53 +483,34 @@ def create_db_user(username):
     roles, so it takes the servers' bootstrap lock (ops-watch #559,
     2026-10-23: concurrent ALTER USER on one role failed "tuple concurrently
     updated" and umrs-server-octopus crashed at start).
+
+    A role with more rights than an experience needs is left as it is
+    (:class:`ConfigRefused`).
     """
     cfg = get_db_config()
-    conn = psycopg2.connect(
-        dbname="postgres",
-        user=cfg["superuser"],
-        password=cfg["superuser_password"],
-        host=cfg["host"],
-        port=cfg["port"],
-        **pg_connect_kwargs("admin"),
-    )
-    conn.autocommit = True
-    try:
+    with admin_connection() as conn:
         with _server_bootstrap_lock(conn):
             exists = bool(db_user_exists(conn, username))
+            if exists:
+                _require_plain_role(conn, username)
             with conn.cursor() as cur:
                 cur.execute(
                     _ROLE_DDL[exists].format(sql.Identifier(username)),
                     (cfg["user_password"],),
                 )
         logger.info(f"==> User '{username}' {'exist' if exists else 'created'} in DB")
-    finally:
-        conn.close()
 
 
 def drop_db_user(username):
     """Drop a per-experience SQL role (`admin user delete --deprovision`)."""
-    cfg = get_db_config()
-    conn = psycopg2.connect(
-        dbname="postgres",
-        user=cfg["superuser"],
-        password=cfg["superuser_password"],
-        host=cfg["host"],
-        port=cfg["port"],
-        **pg_connect_kwargs("admin"),
-    )
-    conn.autocommit = True
-    try:
-        cur = conn.cursor()
+    with admin_connection() as conn:
         if not db_user_exists(conn, username):
             logger.info(f"==> User '{username}' absent in DB (drop no-op)")
-            cur.close()
             return
-        cur.execute(sql.SQL("DROP USER {};").format(sql.Identifier(username)))
+        _require_plain_role(conn, username)
+        with conn.cursor() as cur:
+            cur.execute(sql.SQL("DROP USER {};").format(sql.Identifier(username)))
         logger.info(f"==> User '{username}' dropped from DB")
-        cur.close()
-    finally:
-        conn.close()
 
 
 def drop_db(db_name):
@@ -480,7 +518,11 @@ def drop_db(db_name):
 
     Evicts the cached pool for this database first (else the process would
     keep serving a dropped DB), terminates live sessions to it, then drops.
+    Never under a name longer than PostgreSQL keeps: the database it names is
+    not certain. An administrator drops such a database by its stored name.
     """
+    if too_long(db_name):
+        raise ConfigRefused(f"{db_name!r} is too long to be dropped by its name")
     cfg = get_db_config()
     with _db_pool_cache_lock:
         cached = _db_pool_cache.pop(db_name, None)
@@ -514,41 +556,6 @@ def drop_db(db_name):
         cur.close()
     finally:
         conn.close()
-
-
-def _adopt_legacy_database(cur, db_name: str, legacy_db_name: str) -> bool:
-    """One-time rename of an un-namespaced legacy database onto ``db_name``.
-
-    Best-effort: on any failure the caller falls through and creates a fresh
-    database, leaving the legacy one untouched for manual migration.
-    Returns True when the legacy database was adopted. The database of an
-    owner's API buckets is never one: any config file can spell its name.
-    """
-    if is_api_buckets_db(legacy_db_name):
-        logger.warning(
-            "Database '%s' belongs to API buckets; not adopted as '%s'",
-            legacy_db_name,
-            db_name,
-        )
-        return False
-    cur.execute("SELECT 1 FROM pg_database WHERE datname = %s;", (legacy_db_name,))
-    if not cur.fetchone():
-        return False
-    try:
-        cur.execute(
-            sql.SQL("ALTER DATABASE {} RENAME TO {};").format(
-                sql.Identifier(legacy_db_name), sql.Identifier(db_name)
-            )
-        )
-    except Exception as e:
-        logger.warning(
-            f"\t\t-->  Could not migrate legacy database "
-            f"'{legacy_db_name}' -> '{db_name}': {e}. Creating a fresh "
-            f"database; legacy data left in place for manual migration."
-        )
-        return False
-    logger.info(f"\t\t-->  Migrated legacy database '{legacy_db_name}' -> '{db_name}'.")
-    return True
 
 
 def _create_database_if_missing(cur, db_name: str, db_user: str, exists) -> None:
@@ -591,7 +598,27 @@ def _enable_pgvector(cfg: dict, db_name: str) -> None:
         conn_new.close()
 
 
+def _prepare_database(cfg: dict, db_name: str, sql_username: str) -> None:
+    """Make the database of an experience unless it is there. A name that
+    PostgreSQL cuts (``NAME_BYTES``) is used for a database that exists, and
+    never for a new one."""
+    with admin_connection() as conn, conn.cursor() as cur:
+        _require_plain_role(conn, sql_username)
+        cur.execute("SELECT 1 FROM pg_database WHERE datname = %s;", (db_name,))
+        exists = cur.fetchone()
+        if not exists and too_long(db_name):
+            raise ConfigRefused(
+                f"the name of the new database {db_name!r} is too long;"
+                " use a shorter xp_name or sql_username"
+            )
+        _create_database_if_missing(cur, db_name, sql_username, exists)
+    _enable_pgvector(cfg, db_name)
+
+
 def create_db(sql_username, xp_name, username=None):
+    """The pool of an experience's database, made when it is missing. A database
+    with the older name, without *username*, is never touched here: see
+    ``server/old_databases.py``."""
     db_name = create_db_name(sql_username, xp_name, username)
 
     # Reuse an already-open pool for this database within this process
@@ -607,39 +634,9 @@ def create_db(sql_username, xp_name, username=None):
         logger.info(f"\t\t-->  Reusing existing connection pool for '{db_name}'.")
         return cached, db_name
 
-    legacy_db_name = create_db_name(sql_username, xp_name)
     logger.info(f"\t\t-->  Configuring database '{db_name}'...")
     cfg = get_db_config()
-    DB_NAME = db_name  # Replace with the target database
-    DB_USER = sql_username  # Replace with the target user
-
-    # Connect to PostgreSQL default database (`postgres`)
-    conn = psycopg2.connect(
-        dbname="postgres",
-        user=cfg["superuser"],
-        password=cfg["superuser_password"],
-        host=cfg["host"],
-        port=cfg["port"],
-        **pg_connect_kwargs("admin"),
-    )
-    conn.autocommit = True  # Enable auto-commit mode
-    cur = conn.cursor()
-
-    # Check if the database exists
-    cur.execute("SELECT 1 FROM pg_database WHERE datname = %s;", (DB_NAME,))
-    exists = cur.fetchone()
-
-    # One-time migration to per-user namespaced databases: if the new
-    # (username-namespaced) database does not yet exist but a legacy
-    # un-namespaced database does, adopt it by renaming (best-effort).
-    if not exists and username and legacy_db_name != db_name:
-        exists = _adopt_legacy_database(cur, db_name, legacy_db_name)
-
-    _create_database_if_missing(cur, DB_NAME, DB_USER, exists)
-    _enable_pgvector(cfg, DB_NAME)
-    # Clean up and then create a pool to the target DB as the application user
-    cur.close()
-    conn.close()
+    _prepare_database(cfg, db_name, sql_username)
 
     DB_USER_PASSWORD = cfg["user_password"]
     db_pool = pg_pool.ThreadedConnectionPool(  # thread-safe (ejeannot exhaustion fix)
@@ -977,7 +974,7 @@ def _wanted_columns(sql_cfg, model, is_text: bool) -> list[dict]:
     ]
     if sql_cfg["store_embeddings"] == "yes":
         columns.append(
-            {"name": "embedding", "type": f"VECTOR({model.embedding_vector_size})"}
+            {"name": "embedding", "type": f"VECTOR({int(model.embedding_vector_size)})"}
         )
         columns.append({"name": "model", "type": "TEXT"})
     if model.return_type == "file":
@@ -986,7 +983,7 @@ def _wanted_columns(sql_cfg, model, is_text: bool) -> list[dict]:
         logger.info(
             f"WARNING: Unknown return type '{model.return_type}' — no extra columns or notifications added"
         )
-    columns.extend(sql_cfg["meta_data"])
+    columns.extend(metadata_columns(sql_cfg))
     if is_text:
         columns.extend(_TEXT_COLUMNS)
     return columns
@@ -1031,14 +1028,15 @@ def _create_table_if_missing(conn, cur, table_name, columns, unique, store_embed
     )
     if cur.fetchone()[0]:
         return
-    column_defs = ", ".join(
-        [f"{column['name']} {column['type']}" for column in columns]
-        + [f"UNIQUE({unique})"]
-    )
+    # The types are constants of this module, or of METADATA_TYPES.
+    column_defs = [
+        sql.SQL("{} {}").format(sql.Identifier(column["name"]), sql.SQL(column["type"]))
+        for column in columns
+    ] + [sql.SQL(f"UNIQUE({unique})")]
     try:
         cur.execute(
             sql.SQL("CREATE TABLE {} ({});").format(
-                sql.Identifier(table_name), sql.SQL(column_defs)
+                sql.Identifier(table_name), sql.SQL(", ").join(column_defs)
             )
         )
         conn.commit()
@@ -1075,8 +1073,8 @@ def _ensure_hnsw_index(conn, cur, table_name) -> None:
 
 
 def _check_table(conn, cur, table_name, columns, sql_cfg, model) -> None:
-    """Exit unless the table has every wanted column (metadata columns too)
-    and vectors of the model's size."""
+    """:class:`ConfigRefused` unless the table has every wanted column (metadata
+    columns too) and vectors of the model's size."""
     cur.execute(
         "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = %s;",
         (table_name,),
@@ -1084,7 +1082,7 @@ def _check_table(conn, cur, table_name, columns, sql_cfg, model) -> None:
     existing_columns = {row[0]: row[1] for row in cur.fetchall()}
     for column in columns:
         if column["name"] not in existing_columns:
-            sys.exit(
+            raise ConfigRefused(
                 f"Missing column: {column['name']} ({column['type']}) in '{table_name}'.\nExisting columns: {list(existing_columns.keys())}"
             )
 
@@ -1095,7 +1093,7 @@ def _check_table(conn, cur, table_name, columns, sql_cfg, model) -> None:
     table_vector_size = get_vector_size(cur, table_name)
     expected_size = getattr(model, "embedding_vector_size", None)
     if expected_size not in (None, table_vector_size):
-        sys.exit(
+        raise ConfigRefused(
             f"Error: SQL configuration mismatch!\nExpected vector size {expected_size} per model, found {table_vector_size} in database for table '{table_name}'."
         )
     logger.info(f"{described} Embedding vector size: {table_vector_size}")
@@ -1125,9 +1123,10 @@ def _set_up_table(conn, data_base, table_name, sql_cfg, modality_name, model) ->
 
 def configure_table(data_base, sql_cfg, modality_name, model):
     """Create the embedding table of a bucket, or check the one that exists;
-    ``(table name, whether it stores embeddings, metadata)``. Exits when the
-    existing table does not fit. Whatever happens, the pool gets its
-    connection back: a server that goes on after a failure still needs it."""
+    ``(table name, whether it stores embeddings, metadata)``.
+    :class:`ConfigRefused` when the existing table does not fit. Whatever
+    happens, the pool gets its connection back: a server that goes on after a
+    failure still needs it."""
     table_name = sql_cfg["table_name"].lower()
     conn = data_base.get_conn()
     ready = False

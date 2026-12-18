@@ -95,20 +95,6 @@ def test_an_upload_that_names_them_is_refused(tmp_path):
         assert (stored.read_text() == "before") is not accepted
 
 
-def test_their_database_is_never_adopted_as_a_legacy_one():
-    class Cursor:
-        statements: list = []
-
-        def execute(self, *args):
-            self.statements.append(args)
-
-        def fetchone(self):
-            return (1,)
-
-    assert sql._adopt_legacy_database(Cursor(), f"{DATABASE}_mallory", DATABASE) is False
-    assert Cursor.statements == []
-
-
 # -- connections ---------------------------------------------------------------
 
 
