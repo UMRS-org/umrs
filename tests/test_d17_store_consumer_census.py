@@ -35,6 +35,7 @@ STORE_CONSUMER_CENSUS = {
     "api/model_workflow.py": "follows_binding",
     "jobs/data_ingestion.py": "follows_binding",
     "jobs/workflow_run.py": "follows_binding",
+    "server/model_registry_handler.py": "follows_binding",
     # The eight knowledge-plane modules remain server-default (D17-d not started).
     "api/bundle_restore.py": "server_default",
     "api/knowledge.py": "server_default",
@@ -77,6 +78,7 @@ BINDING_FOLLOWER_RESOLVERS = {
     "api/model_workflow.py": "resolve_bucket_store",
     "jobs/data_ingestion.py": "resolve_bucket_store",
     "jobs/workflow_run.py": "project_s3_config",
+    "server/model_registry_handler.py": "resolve_bucket_store",
 }
 
 
