@@ -65,6 +65,12 @@ class BucketsCfg:
         #: Server side: every bucket the user config files name, also one that
         #: could not be set up. Settings from the API never replace these.
         self.config_file_buckets: frozenset[str] = frozenset()
+        #: Server side: what the last start or reload could not use of the config
+        #: files, and what their users should know, as ``configure_user`` lists it.
+        self.config_errors: list[dict[str, Any]] = []
+
+    def errors_of(self, username: str) -> list[dict[str, Any]]:
+        return [e for e in self.config_errors if e["username"] == username]
 
     def add_config_file_bucket(self, key: str):
         self.config_file_buckets |= {key}
@@ -136,6 +142,7 @@ class BucketsCfg:
                 f"Cannot replace {type(self).__name__} with {type(other).__name__}"
             )
         self.config_file_buckets = other.config_file_buckets
+        self.config_errors = list(other.config_errors)
         self._store = other._store.copy()
 
     def items(self):

@@ -22,7 +22,9 @@ from umrs.admin.user_store import (
     UserStoreError,
 )
 from umrs.shared.config import default_s3cfg_path
+from umrs.shared.config_identity import ConfigRefused, default_experience
 
+from .databases import add_config_check_parser, add_database_parsers
 from .http_admin import (
     ADMIN_JWT_ENV,
     add_http_admin_args,
@@ -198,14 +200,15 @@ def _confirm(prompt: str, assume_yes: bool) -> bool:
 
 def _build_client_config_template(username: str, fullname: str = "") -> dict:
     """Return a minimal client config dict (experiences/modalities/buckets)."""
+    xp_name, sql_username = default_experience(username)
     return {
         "username": username,
         "fullname": fullname,
         "s3_configuration_file": default_s3cfg_path(username),
         "experiences": [
             {
-                "xp_name": "default",
-                "sql_username": username,
+                "xp_name": xp_name,
+                "sql_username": sql_username,
                 "modalities": [
                     {
                         "modality_name": "text",
@@ -895,7 +898,12 @@ def _delete_deprovision(
 
     # RS-0 S-2: end what the account holds while its record still exists.
     _disable_and_cascade(store, args.username)
-    deprovision_user(user_cfg, admin_s3_cfg or "")
+    others = [other.to_json() for other in store.list() if other.username != rec.username]
+    left = deprovision_user(user_cfg, admin_s3_cfg or "", others)
+    if left:
+        print("error: not removed:\n  " + "\n  ".join(left), file=sys.stderr)
+        print("The user record is kept; run the command again after the fix.", file=sys.stderr)
+        return 1
 
     path = store.delete(args.username)
     _remove_client_template(store, args.username)
@@ -2839,6 +2847,17 @@ def build_parser() -> argparse.ArgumentParser:
     cfg_show_p = config_sub.add_parser("show", help="Show active server config paths")
     cfg_show_p.add_argument("--json", action="store_true")
     cfg_show_p.set_defaults(func=_cmd_config_show)
+    add_config_check_parser(config_sub)
+
+    database_p = sub.add_parser(
+        "database",
+        help="Old experience databases: list them, give one to its owner",
+        description=(
+            "An old database has no username in its name. The server never takes "
+            "one over by itself; an administrator gives it to its owner."
+        ),
+    )
+    add_database_parsers(database_p.add_subparsers(dest="action", required=True))
 
     boot_p = sub.add_parser(
         "bootstrap",
@@ -3012,7 +3031,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     handler = cast(Callable[[argparse.Namespace, UserStore], int], func)
     try:
         rc = int(handler(args, store) or 0)
-    except UserStoreError as exc:
+    except (UserStoreError, ConfigRefused) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     _mirror_user_write(args, store)

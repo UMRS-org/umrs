@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
-from umrs.server import bucket_pipeline, provisioning, sql
+from umrs.server import bucket_pipeline, old_databases, provisioning, sql
 from umrs.server.file_handling import persist_uploaded_user_config
 from umrs.server.maintenance import check_duplicated_database
 from umrs.shared.sql_helpers import create_db_name, reserved_for_api_buckets
@@ -95,18 +95,11 @@ def test_an_upload_that_names_them_is_refused(tmp_path):
         assert (stored.read_text() == "before") is not accepted
 
 
-def test_their_database_is_never_adopted_as_a_legacy_one():
-    class Cursor:
-        statements: list = []
-
-        def execute(self, *args):
-            self.statements.append(args)
-
-        def fetchone(self):
-            return (1,)
-
-    assert sql._adopt_legacy_database(Cursor(), f"{DATABASE}_mallory", DATABASE) is False
-    assert Cursor.statements == []
+def test_their_database_is_never_taken_for_an_old_one():
+    users = [_user(_experience("buckets", ROLE))]
+    assert old_databases._spelled_by(users, frozenset()) == {}
+    with pytest.raises(old_databases.AssignError, match="in use"):
+        old_databases.assign_old_database(DATABASE, "mallory", users)
 
 
 # -- connections ---------------------------------------------------------------
@@ -158,13 +151,54 @@ def test_a_deprovisioned_user_loses_the_database_role_and_settings(monkeypatch):
     ]
 
 
+def _drops(monkeypatch):
+    done = []
+    monkeypatch.setattr(sql, "drop_db", lambda name: done.append(("db", name)))
+    monkeypatch.setattr(sql, "drop_db_user", lambda name: done.append(("role", name)))
+    monkeypatch.setattr(provisioning, "_forget_api_buckets", lambda _user: [])
+    return done
+
+
+def test_a_long_database_name_is_dropped_by_the_name_postgresql_keeps(monkeypatch):
+    done = _drops(monkeypatch)
+    user = _user(_experience("y" * 50, "sqluser"), username="alice")
+    assert provisioning.deprovision_user(user, "") == []
+    assert done == [("db", f"{'y' * 50}_sqluser_alic"), ("role", "sqluser")]
+
+
+def test_a_database_another_config_file_names_stays(monkeypatch):
+    done = _drops(monkeypatch)
+    user = _user(_experience("y" * 50, "sqluser"), username="alice")
+    other = _user(_experience("y" * 50, "sqluser"), username="alicia")
+    left = provisioning.deprovision_user(user, "", [other])
+    assert done == [] and "another config file names it" in left[0]
+
+
+def test_a_role_another_user_uses_stays(monkeypatch):
+    done = _drops(monkeypatch)
+    user = _user(_experience("xp", "lab"), _experience("two", "own"), username="alice")
+    provisioning.deprovision_user(user, "", [_user(_experience("xp", "lab"))])
+    assert ("role", "lab") not in done and ("role", "own") in done
+
+
+def test_what_is_not_removed_is_reported(monkeypatch):
+    def _fail(name):
+        raise RuntimeError("busy")
+
+    monkeypatch.setattr(sql, "drop_db", _fail)
+    monkeypatch.setattr(sql, "drop_db_user", lambda _name: None)
+    monkeypatch.setattr(provisioning, "_forget_api_buckets", lambda _user: [])
+    user = _user(_experience("xp", "sqluser"), username="alice")
+    assert provisioning.deprovision_user(user, "") == ["database 'xp_sqluser_alice': busy"]
+
+
 def test_a_deprovision_removes_every_bucket_of_the_config_file(monkeypatch, tmp_path):
     with_output = _experience("xp", "s")
     with_output["modalities"][0]["s3"]["need_output_bucket"] = True
     (tmp_path / "admin").write_text("")
     removed = []
     for name in ("_drop_databases", "_forget_api_buckets"):
-        monkeypatch.setattr(provisioning, name, lambda *_a: None)
+        monkeypatch.setattr(provisioning, name, lambda *_a: [])
     monkeypatch.setattr(
         "umrs.shared.storage.backends.get_backend",
         lambda: SimpleNamespace(
