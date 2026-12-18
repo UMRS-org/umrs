@@ -20,6 +20,7 @@ from tests.model_catalog_fake import FakeCatalog, catalog_client, catalog_store
 from tests.test_upload_workflow_name import _zip
 from umrs.api import audit_events, files, governance
 from umrs.api.workflows import _PLATFORM_INJECTED_PARAMS, _validate_params_against_schema
+from umrs.data_catalog import provenance
 from umrs.model_registry.models import ModelEntry, ModelRef, ModelScope, ModelType
 from umrs.model_registry.script_contract import ModelScript
 from umrs.model_registry.script_workflow import (
@@ -448,6 +449,97 @@ def test_more_than_a_run_may_copy_is_not_registered(client, catalog, monkeypatch
     assert response.status_code == 400
     assert "the per-step cap is 1" in response.json()["detail"]
     assert catalog.rows == {}
+
+
+class Recorded:
+    """The database where the upload route records the SHA-256 of each file:
+    a pool, its connection and its cursor at once."""
+
+    def __init__(self, **changes: dict) -> None:
+        self.rows = [
+            replace(_uploaded(name, body), **changes.get(name, {}))
+            for name, body in step_tests.MODEL.items()
+        ]
+
+    def getconn(self) -> Recorded:
+        return self
+
+    def putconn(self, _conn: Recorded) -> None:
+        return None
+
+    def cursor(self) -> Recorded:
+        return self
+
+    def __enter__(self) -> Recorded:
+        return self
+
+    def __exit__(self, *_exc: object) -> bool:
+        return False
+
+    def execute(self, _sql: str, _params: tuple) -> None:
+        return None
+
+    def fetchall(self) -> list[tuple]:
+        return [tuple(getattr(row, c) for c in provenance._COLUMNS) for row in self.rows]
+
+
+def _uploaded(name: str, body: bytes) -> provenance.ObjectProvenance:
+    md5 = step_tests.etag(body).strip('"')
+    sha = step_tests.sha256(body)
+    return provenance.ObjectProvenance(
+        BUCKET, FOLDER + name, md5, len(body), sha, "verified", None, "local_upload"
+    )
+
+
+@pytest.fixture
+def reads(bucket, monkeypatch) -> list[str]:
+    """The keys registration reads, with a cap of 0 bytes for that."""
+    read: list[str] = []
+    real = bucket.get_object
+
+    def counted(**kwargs):
+        read.append(kwargs["Key"])
+        return real(**kwargs)
+
+    monkeypatch.setattr(bucket, "get_object", counted)
+    monkeypatch.setattr(model_bucket, "MAX_READ_BYTES", 0, raising=False)
+    return read
+
+
+def test_registration_takes_the_sha256_recorded_at_upload(client, catalog, reads):
+    """A large model registers in about the time of one query."""
+    client.app.state.umrs_db_pool = Recorded()
+    model_id = _register(client)
+    assert reads == []
+    state = catalog.rows[model_id]["model_ref_json"]["folder_state"]
+    assert state == STATE.to_dict()
+    assert _workflow(client, model_id).json()["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"etag": "0" * 32}, {"size": 12345}, {"sha256_state": "mismatch"}, {"sha256": None}],
+)
+def test_a_file_without_a_recorded_sha256_is_read_within_a_bound(
+    client, catalog, reads, change
+):
+    """Another version, or a hash that failed a check, does not count."""
+    client.app.state.umrs_db_pool = Recorded(**{"weights/w.txt": change})
+    response = client.post("/umrs/models", params=ALICE, json=BODY)
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert "no SHA-256 for 1 files" in detail
+    assert "largest weights/w.txt" in detail
+    assert "reads at most 0 bytes during a registration" in detail
+    assert (reads, catalog.rows) == ([], {})
+
+
+def test_zeromq_registration_takes_the_recorded_sha256_too(bucket, reads, monkeypatch):
+    monkeypatch.setattr(model_bucket, "provenance_pool", Recorded, raising=False)
+    folder = ModelRef.s3(BUCKET, FOLDER)
+    script = ModelScript.from_dict(SCRIPT)
+    recorded = model_bucket.with_folder_state(folder, script, lambda _f: bucket)
+    assert (recorded.folder_state, reads) == (STATE, [])
 
 
 def test_a_bucket_that_is_gone_is_named(client, bucket, monkeypatch):

@@ -444,8 +444,10 @@ print(result.files)
 Good to know:
 
 - Register sends the folder to your bucket `models`; `--bucket` names another
-  one of yours. The server then reads every file once and records it. A run
-  uses exactly these files, wherever your site runs it: if a file of the
+  one of yours. The server records the SHA-256 of each file as it receives
+  it. Register then records the folder; it reads only files that reached the
+  bucket another way, and at most 64 MiB of them. A run uses exactly these
+  files, wherever your site runs it: if a file of the
   folder is changed, added or removed later, the run is refused and asks you
   to register the model again. If you share the bucket, the people you share
   it with can read the model and change its files; a changed file runs only
@@ -457,7 +459,8 @@ Good to know:
   files in a `--data` folder are left out too. To send one, name the file
   itself.
 - After a change, run `umrs model delete linear-demo` and register it again.
-  For a model of a project, add `--scope project`.
+  For a model of a project, add `--scope project`. Only its owner, or an
+  administrator, can delete a model with a script.
   The changed model gets a new folder. The old files stay in the bucket.
 - `--data` is needed. The input goes into your bucket `m-runs`,
   or into the one you name with `--bucket`. Each set of input files gets its

@@ -18,6 +18,7 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
+from umrs.data_catalog.provenance import lookup_many_best_effort, provenance_pool
 from umrs.model_registry.models import FolderState, ModelRef, ModelRefType
 from umrs.model_registry.script_contract import ModelScript, folder_prefix
 from umrs.model_registry.store import BucketNotReadableError
@@ -35,6 +36,11 @@ from .step_staging import (
 
 _FIELDS = {"type", "bucket", "key"}
 _BLOCK = 1024 * 1024
+#: The bytes a registration reads itself, in the files whose SHA-256 the
+#: server did not record when they were uploaded. It runs inside the request.
+MAX_READ_BYTES = 64 * 1024 * 1024
+#: Rows of ``object_provenance`` whose SHA-256 the server computed itself.
+_HASHED_STATES = ("verified", "pending")
 
 
 def _bucket_folder(raw: Any) -> ModelRef:
@@ -73,28 +79,50 @@ def with_folder_state(
     folder: ModelRef | None,
     script: ModelScript | None,
     client_of: Callable[[ModelRef], Any],
+    pool: Any = None,
 ) -> ModelRef | None:
     """*folder* with the state of its files now, when *script* runs from it.
 
     Every registration of a script model calls this (HTTPS and ZeroMQ), so a
     run uses exactly the files that were there. *client_of* gives the client
-    of the store that holds the folder.
+    of the store that holds the folder; *pool* the database of provenance
+    rows (default: the one of this process).
     """
     if folder is None or script is None or folder.ref_type is not ModelRefType.S3_REF:
         return folder
-    state = read_folder_state(client_of(folder), folder, script.file)
+    state = read_folder_state(client_of(folder), folder, script.file, pool)
     return dataclasses.replace(folder, folder_state=state)
 
 
-def read_folder_state(s3_client: Any, folder: ModelRef, file: str) -> FolderState:
-    """Read every file of the model *folder* once; *file* is its script.
+def read_folder_state(
+    s3_client: Any, folder: ModelRef, file: str, pool: Any = None
+) -> FolderState:
+    """The SHA-256 of every file of the model *folder*; *file* is its script.
 
-    Registration records the result, so a run uses exactly these files. A
-    folder with compiled Python is refused: Python could load it in place of
-    a checked ``.py`` file. Raises ValueError when the folder cannot be run.
+    Registration records the result, so a run uses exactly these files. The
+    SHA-256 the upload route recorded for a file is taken as it is (the step
+    checks the contents anyway); the other files are read, at most
+    ``MAX_READ_BYTES``. Raises ValueError when the folder cannot be run.
     """
     place = f"s3://{folder.bucket}/{folder.key}"
     listed = _listed(s3_client, folder)
+    _check_runnable(listed, file, place)
+    digests = _recorded_sha256(pool or provenance_pool(), listed)
+    unread = {name: row for name, row in listed.items() if name not in digests}
+    _check_read_size(unread, place)
+    digests |= {name: _sha256(s3_client, row) for name, row in unread.items()}
+    return FolderState(
+        script_sha256=digests[file],
+        files_sha256=rows_sha256(
+            (name, row.size, digests[name]) for name, row in listed.items()
+        ),
+        listing_sha256=_listing_sha256(listed),
+    )
+
+
+def _check_runnable(listed: dict[str, StagedObject], file: str, place: str) -> None:
+    """Refuse a folder without the script *file*, or with compiled Python:
+    Python could load it in place of a checked ``.py`` file."""
     if file not in listed:
         raise ValueError(f"the model folder {place} has no script {file!r}")
     compiled = sorted(name for name in listed if is_compiled_python(name))
@@ -107,13 +135,38 @@ def read_folder_state(s3_client: Any, folder: ModelRef, file: str) -> FolderStat
         _check_totals(list(listed.values()), DEFAULT_CAPS)
     except StepExecutionError as exc:
         raise ValueError(exc.message) from exc
-    digests = {name: _sha256(s3_client, row) for name, row in listed.items()}
-    return FolderState(
-        script_sha256=digests[file],
-        files_sha256=rows_sha256(
-            (name, row.size, digests[name]) for name, row in listed.items()
-        ),
-        listing_sha256=_listing_sha256(listed),
+
+
+def _recorded_sha256(pool: Any, listed: dict[str, StagedObject]) -> dict[str, str]:
+    """The SHA-256 the server recorded for the listed version of each file,
+    by name: one query. A file without one is missing from the answer."""
+    versions = {name: row.etag.strip('"') for name, row in listed.items()}
+    refs = [
+        (row.bucket, row.key, versions[name])
+        for name, row in listed.items()
+        if versions[name]
+    ]
+    found = lookup_many_best_effort(pool, refs)
+    recorded = {}
+    for name, row in listed.items():
+        known = found.get((row.bucket, row.key))
+        if known and known.sha256_state in _HASHED_STATES and known.sha256:
+            if (known.etag, known.size) == (versions[name], row.size):
+                recorded[name] = known.sha256
+    return recorded
+
+
+def _check_read_size(unread: dict[str, StagedObject], place: str) -> None:
+    size = sum(row.size for row in unread.values())
+    if size <= MAX_READ_BYTES:
+        return
+    largest = max(unread, key=lambda name: unread[name].size)
+    raise ValueError(
+        f"the server has no SHA-256 for {len(unread)} files of {place} "
+        f"({size} bytes, largest {largest}), and reads at most "
+        f"{MAX_READ_BYTES} bytes during a registration. Upload the files "
+        "through UMRS, for example with `umrs model register --from <folder>`: "
+        "the upload records their SHA-256"
     )
 
 

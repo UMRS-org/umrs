@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any, NoReturn
 
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Header, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
@@ -104,13 +104,18 @@ def _store_unavailable(exc: Exception) -> NoReturn:
     )
 
 
+def folder_pool(request: Request) -> Any:
+    """The database where the upload route records the SHA-256 of a file."""
+    return wf._provenance_pool(request)
+
+
 def recorded_folder(
-    folder: ModelRef | None, script: ModelScript | None, project_id: str
+    folder: ModelRef | None, script: ModelScript | None, project_id: str, pool: Any
 ) -> ModelRef | None:
     """``with_folder_state`` for a request of *project_id*."""
     try:
         return with_folder_state(
-            folder, script, lambda place: folder_client(place, project_id)
+            folder, script, lambda place: folder_client(place, project_id), pool
         )
     except (BotoCoreError, ClientError) as exc:
         _store_unavailable(exc)

@@ -59,7 +59,7 @@ from ..shared.config import get_resolved_model_staging_root
 from ._scope_identity import get_caller_scope
 from ._verified_headers import get_verified_memberships
 from .jobs import get_job_store
-from .model_workflow import UploadClaims, recorded_folder, upload_claims
+from .model_workflow import UploadClaims, folder_pool, recorded_folder, upload_claims
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -1012,6 +1012,7 @@ async def create_model(
     ctx: AccessContext = Depends(get_access_context),
     store: ModelStore = Depends(get_model_store),
     claims: UploadClaims = Depends(upload_claims),
+    pool: Any = Depends(folder_pool),
 ) -> ModelResponse:
     """
     Register a new model in the catalog (U-813).
@@ -1036,7 +1037,7 @@ async def create_model(
         _check_model_creation_quota(request.project_id)
         folder = _requested_folder(request.model_ref, owner_id, ctx, request.name)
         folder = await run_in_threadpool(
-            recorded_folder, folder, script, claims.project_id
+            recorded_folder, folder, script, claims.project_id, pool
         )
 
         model = store.create_model(
@@ -1267,6 +1268,7 @@ async def update_model(
     ctx: AccessContext = Depends(get_access_context),
     store: ModelStore = Depends(get_model_store),
     claims: UploadClaims = Depends(upload_claims),
+    pool: Any = Depends(folder_pool),
 ) -> ModelResponse:
     """
     Update model metadata.
@@ -1286,7 +1288,7 @@ async def update_model(
             request, model_id, ctx, store, script
         )
         model_ref = await run_in_threadpool(
-            recorded_folder, folder, runs, claims.project_id
+            recorded_folder, folder, runs, claims.project_id, pool
         )
 
         model = store.update_model(
