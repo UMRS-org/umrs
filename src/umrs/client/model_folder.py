@@ -3,8 +3,8 @@
 The folder is stored on the server and can be shared with other people, so
 nothing is sent or left out without a word:
 
-- Hidden files and folders, ``__pycache__`` and what is no real file are left
-  out, and named.
+- Hidden files and folders, ``__pycache__``, ``.pyc`` files and what is no
+  real file are left out, and named.
 - A file that looks like a secret, or a link to a hidden file, stops the call.
   So does a link that leaves the folder (``files_http``).
 """
@@ -62,16 +62,19 @@ def leave_out_hidden(left_out: list[Path]) -> Callable[[Path], bool]:
     return skip
 
 
-def folder_digest(files: Mapping[str, Path]) -> str:
-    """12 hex digits made from the names and the contents of *files*."""
+def file_digests(files: Mapping[str, Path]) -> dict[str, str]:
+    """The SHA-256 of each of *files*, by key: each file is read once."""
     try:
-        rows = [
-            [key, files_http.file_sha256(path)] for key, path in sorted(files.items())
-        ]
+        return {key: files_http.file_sha256(path) for key, path in files.items()}
     except OSError as exc:
         raise UMRSError(
-            f"Could not read the model folder: {exc}", code="input_unreadable"
+            f"Could not read a file to send: {exc}", code="input_unreadable"
         ) from exc
+
+
+def folder_digest(digests: Mapping[str, str]) -> str:
+    """12 hex digits made from the names and the contents (*file_digests*)."""
+    rows = [[key, digest] for key, digest in sorted(digests.items())]
     return hashlib.sha256(json.dumps(rows).encode()).hexdigest()[:12]
 
 
@@ -82,6 +85,8 @@ def _is_hidden(path: PurePath) -> bool:
 def _is_left_out(path: Path) -> bool:
     if path.name.startswith(".") or path.name == "__pycache__":
         return True
+    if path.suffix == ".pyc":
+        return True  # the server refuses compiled Python in a model folder
     return not (path.is_symlink() or path.is_file() or path.is_dir())
 
 

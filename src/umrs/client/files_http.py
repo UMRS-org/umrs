@@ -202,8 +202,18 @@ def _multipart_head(boundary: str, fields: dict[str, str], filename: str) -> byt
     return "".join(lines).encode("utf-8", errors="surrogateescape")
 
 
-def upload_file(transport: GatewayTransport, bucket: str, path: Path, key: str) -> str:
-    """Send one file to *key* of *bucket*; returns the key the server used."""
+def upload_file(
+    transport: GatewayTransport,
+    bucket: str,
+    path: Path,
+    key: str,
+    sha256: str | None = None,
+) -> str:
+    """Send one file to *key* of *bucket*; returns the key the server used.
+
+    *sha256*: what the file held when it was read before; other bytes stop
+    the call.
+    """
     try:
         body = _UploadBody(path, {"bucket": bucket, "key": key})
     except OSError as exc:
@@ -220,6 +230,10 @@ def upload_file(transport: GatewayTransport, bucket: str, path: Path, key: str) 
         )
     )
     stored = checked(result, "key", f"Could not upload {path} to {bucket}/{key}")
+    if sha256 not in (None, body.sha256):
+        raise UMRSError(
+            f"{path} changed while it was sent. Start again", code="input_changed"
+        )
     if stored.get("sha256") not in (None, body.sha256):
         raise UMRSError(
             f"The server stored other bytes than {path} holds", code="upload_mismatch"
@@ -235,11 +249,14 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def is_stored(path: Path, stored: dict[str, Any] | None) -> bool:
+def is_stored(
+    path: Path, stored: dict[str, Any] | None, sha256: str | None = None
+) -> bool:
     """Whether the server already holds these bytes.
 
     Only a SHA-256 that the server computed itself counts. Two files of one
-    size are often different, so the size alone proves nothing.
+    size are often different, so the size alone proves nothing. *sha256* is
+    that of the file, if it was read already.
     """
     record = (stored or {}).get("provenance") or {}
     if record.get("sha256_state") != "verified" or not record.get("sha256"):
@@ -247,7 +264,7 @@ def is_stored(path: Path, stored: dict[str, Any] | None) -> bool:
     try:
         if (stored or {}).get("size") != path.stat().st_size:
             return False
-        return bool(record["sha256"] == file_sha256(path))
+        return bool(record["sha256"] == (sha256 or file_sha256(path)))
     except OSError:  # the upload that follows names the problem
         return False
 

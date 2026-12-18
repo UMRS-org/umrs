@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import test_model_script_step as step_tests
+from botocore.exceptions import ClientError
 from tests import test_client_run_command as run_tests
 from tests.client_gateway_support import TOKEN, MemoryStore, running_gateway
 from tests.model_catalog_fake import FakeCatalog, catalog_store
@@ -26,11 +27,12 @@ from umrs.client.errors import UMRSError
 from umrs.client.model_script import register_fields
 from umrs.client.transport import HTTPResult
 from umrs.model_registry.script_workflow import _MODEL_NAME_RE
+from umrs.shared.storage import user_buckets
 
 umrs = run_tests.umrs  # the command line, as in the tests of `workflow run`
 
 GUIDE = Path(__file__).parents[1] / "doc" / "user_guide.md"
-MODELS, RUNS = "alice.demo.models", "alice.demo.model-runs"
+MODELS, RUNS = "alice.demo.models", "alice.demo.m-runs"
 
 
 SCRIPT = {
@@ -50,7 +52,9 @@ class Store(MemoryStore):
     """What the copy into and out of the sandbox needs as well."""
 
     def head_object(self, Bucket, Key):  # noqa: N803 - the names of boto3
-        return super().head_object(Bucket, Key) | {"ETag": '"e"'}
+        return super().head_object(Bucket, Key) | {
+            "ETag": step_tests.etag(self.objects[(Bucket, Key)])
+        }
 
     def list_objects_v2(self, *, Bucket, **kwargs):  # noqa: N803
         page = super().list_objects_v2(Bucket=Bucket, **kwargs)
@@ -60,6 +64,11 @@ class Store(MemoryStore):
 
     def put_object(self, *, Bucket, Key, Body, **_):  # noqa: N803
         self.objects[(Bucket, Key)] = Body if isinstance(Body, bytes) else Body.read()
+
+    def get_object(self, Bucket, Key, IfMatch=None):  # noqa: N803
+        if IfMatch not in (None, step_tests.etag(self.objects[(Bucket, Key)])):
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "GetObject")
+        return super().get_object(Bucket, Key)
 
 
 @pytest.fixture
@@ -193,7 +202,7 @@ def test_the_default_bucket_fits_also_with_long_names(gateway, client, files, ca
     name = "n" * 122
     client.register_model(name, files.model, SCRIPT)
     assert client.run_model(name, data=files.data).status == "succeeded"
-    assert gateway.dispatched[0].params["bucket"].endswith(".ocean-temps.model-runs")
+    assert gateway.dispatched[0].params["bucket"].endswith(".ocean-temps.m-runs")
 
     monkeypatch.setattr(session.Session, "_token_project", lambda _self: "p" * 42)
     for call in (
@@ -215,8 +224,7 @@ def test_hidden_files_of_an_input_folder_are_left_out_and_named(
         (files.data / name).write_text("A=1")
     code, out, err = umrs.command("model", "run", "linear-demo", "--data", str(files.data))
     assert code == 0, out
-    left_out = ", ".join(str(files.data / name) for name in (".DS_Store", ".env"))
-    assert f"warning: Hidden files and caches are not sent: {left_out}\n" in err
+    assert "warning: Hidden files and caches are not sent: .DS_Store, .env\n" in err
     sent = gateway.store.keys(RUNS)
     assert [key.rsplit("/", 1)[-1] for key in sent] == ["a.csv"]
     with pytest.warns(UserWarning, match="Hidden files") as caught:
@@ -224,6 +232,49 @@ def test_hidden_files_of_an_input_folder_are_left_out_and_named(
     assert caught[0].filename == __file__
     client.run_model("linear-demo", data=files.data / ".env")
     assert gateway.dispatched[-1].params["inputs"][0].endswith("/inputs/.env")
+
+
+def test_a_folder_of_only_hidden_files_says_what_was_left_out(umrs, files, register):
+    register()
+    hidden = files.data.parent / "hidden"
+    (hidden / ".git").mkdir(parents=True)
+    (hidden / ".env").write_text("A=1")
+    (hidden / ".git" / "HEAD").write_text("x")
+    code, out, _err = umrs.command("model", "run", "linear-demo", "--data", str(hidden))
+    assert code == 1
+    named = out.split("holds no files. Hidden files and caches are not sent: ")[1]
+    assert sorted(named.split(". ")[0].split(", ")) == [".env", ".git"]
+    assert "To send one, name the file itself" in out
+
+
+def test_each_input_file_is_read_at_most_twice(gateway, client, files, register, monkeypatch):
+    """Once for its digest and once to send it; a second run sends nothing."""
+    register()
+    target, opened, real = files.data / "a.csv", [], Path.open
+
+    def counting(self, *args, **kwargs):
+        if self == target:
+            opened.append(self)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counting)
+    client.run_model("linear-demo", data=files.data)
+    first = len(opened)
+    client.run_model("linear-demo", data=files.data)
+    assert (first, len(opened) - first) == (2, 1)
+
+
+def test_register_refuses_a_name_exactly_when_run_would():
+    """Both default buckets have the user and the project in their name."""
+    for length in range(1, 60):
+        fits = []
+        for alias in (session._MODELS, session._MODEL_RUNS):
+            try:
+                user_buckets.bucket_name("firstname.lastname@example.org", "p" * length, alias)
+                fits.append(True)
+            except user_buckets.UserBucketError:
+                fits.append(False)
+        assert fits[0] == fits[1], length
 
 
 def test_the_same_input_is_sent_once(gateway, client, files, register):
@@ -244,7 +295,15 @@ def _change(gateway, text: bytes) -> bytes:
     return old
 
 
-def test_exactly_the_answered_version_is_started(gateway, client, files, register):
+def _register_again(client, catalog) -> None:
+    """What the owner does after a change of the folder: record it anew."""
+    ((model_id, row),) = catalog.rows.items()
+    ref = {key: row["model_ref_json"][key] for key in ("type", "bucket", "key")}
+    path = f"/umrs/models/{model_id}"
+    assert client._transport.request("PATCH", path, json_body={"model_ref": ref}).ok
+
+
+def test_exactly_the_answered_version_is_started(gateway, client, catalog, files, register):
     """Also when the catalog holds a higher one: versions have no order."""
     register()
     old = None
@@ -252,6 +311,9 @@ def test_exactly_the_answered_version_is_started(gateway, client, files, registe
     for text in (None, b"# other\n", None):
         if text or old:
             old = _change(gateway, text or old)
+            with pytest.raises(UMRSError, match="changed after registration. Register"):
+                client.run_model("linear-demo", data=files.data)
+            _register_again(client, catalog)
         result = client.run_model("linear-demo", data=files.data)
         started.append(gateway.dispatched[-1].entry["version"])
         assert result.workflow == f"model.linear-demo@{started[-1]}"
@@ -330,7 +392,9 @@ def test_the_folder_goes_to_a_place_named_by_its_content(gateway, catalog, files
     reply = json.loads(out)
     prefix = reply["model_ref"]["key"]
     assert (code, reply["status"], reply["model_status"]) == (0, "ok", "available")
+    recorded = reply["model_ref"].pop("folder_state")
     assert reply["model_ref"] == {"type": "s3_ref", "bucket": MODELS, "key": prefix}
+    assert set(recorded) == {"script_sha256", "files_sha256", "listing_sha256"}
     assert re.fullmatch(r"models/linear-demo/[0-9a-f]{12}/", prefix)
     names = ("deep/w.bin", "run_model.py", "weights.json")
     assert gateway.store.keys(MODELS) == [prefix + name for name in names]
@@ -341,12 +405,13 @@ def test_the_folder_goes_to_a_place_named_by_its_content(gateway, catalog, files
 def test_the_digest_follows_names_and_contents(files):
     def digest():
         found = model_folder.read_folder(files.model, "run_model.py")
-        return model_folder.folder_digest(found.files)
+        return model_folder.folder_digest(model_folder.file_digests(found.files))
 
     first = digest()
     os.utime(files.model / "weights.json", (1, 1))
     (files.model / "__pycache__").mkdir()
     (files.model / "__pycache__" / "x.pyc").write_bytes(b"1")
+    (files.model / "stray.pyc").write_bytes(b"1")  # the server would refuse it
     assert digest() == first
     (files.model / "weights.json").rename(files.model / "w.json")
     renamed = digest()
@@ -382,6 +447,22 @@ def test_the_advice_after_a_conflict_deletes_the_model_in_the_way(umrs, catalog,
 
 def test_delete_takes_an_id(umrs, catalog, register):
     model_id = json.loads(register(*PROJECT)[1])["model_id"]
+    assert umrs.command("model", "delete", model_id, "--force")[0] == 0
+    assert catalog.rows == {}
+
+
+def test_delete_by_id_needs_no_list(umrs, catalog, register, monkeypatch):
+    """The list has pages; an id is deleted wherever it would be."""
+    model_id = json.loads(register()[1])["model_id"]
+
+    def no_list(*_args, **_kwargs):
+        raise AssertionError("an id is not looked up in the list")
+
+    monkeypatch.setattr(run_tests.client_umrs, "_http_model_list", no_list)
+    code, out, _err = umrs.command("model", "delete", "mdl-000000000000", "--force")
+    assert code == 1
+    assert "not found in user scope" not in out
+    assert "Model not found: mdl-000000000000" in out
     assert umrs.command("model", "delete", model_id, "--force")[0] == 0
     assert catalog.rows == {}
 
@@ -467,13 +548,15 @@ def test_a_missing_script_and_a_bad_name_stop_before_anything_is_sent(umrs, gate
 def test_a_file_that_changes_while_it_is_sent_registers_nothing(
     gateway, catalog, files, client, monkeypatch
 ):
-    send = session.Session._send
+    """Between the digest that names the folder and the upload."""
+    digests = model_folder.file_digests
 
-    def send_and_change(self, *args):
-        send(self, *args)
+    def read_and_change(found):
+        known = digests(found)
         (files.model / "weights.json").write_text("{}")
+        return known
 
-    monkeypatch.setattr(session.Session, "_send", send_and_change)
+    monkeypatch.setattr(model_folder, "file_digests", read_and_change)
     with pytest.raises(UMRSError) as caught:
         client.register_model("m", files.model, {"file": "run_model.py"})
     assert caught.value.code == "input_changed"

@@ -3537,6 +3537,32 @@ def _refuse_second_model(found: list[dict], name: str) -> None:
     raise ValueError(f"More than one model '{name}'. Use an id: {listed}")
 
 
+def _http_model_id(
+    gateway_url: str, api_key: str | None, name: str, scope: str
+) -> tuple[str, dict | None]:
+    """The id of the model to delete, or the error answer.
+
+    An id is taken as it is: the server answers 404 for an unknown one, on
+    whatever page of the list it would be. A name is looked up in the list.
+    """
+    if name.startswith("mdl-"):
+        return name, None
+    list_result = _http_model_list(gateway_url, api_key, scope=scope)
+    if list_result.get("status") != "ok":
+        return "", list_result
+    try:
+        match = _model_to_delete(list_result.get("models", []), name, scope)
+    except ValueError as exc:
+        return "", {"status": "error", "message": str(exc)}
+    model_id = match.get("model_id") or match.get("id")
+    if not model_id:
+        return "", {
+            "status": "error",
+            "message": f"Model '{name}' has no model_id — cannot delete via HTTP",
+        }
+    return str(model_id), None
+
+
 def _http_model_delete(
     gateway_url: str,
     *,
@@ -3554,21 +3580,9 @@ def _http_model_delete(
     import urllib.parse
     import urllib.request
 
-    # Resolve name+scope to model_id via list
-    is_id = name.startswith("mdl-")
-    list_result = _http_model_list(gateway_url, api_key, scope=None if is_id else scope)
-    if list_result.get("status") != "ok":
-        return list_result
-    try:
-        match = _model_to_delete(list_result.get("models", []), name, scope)
-    except ValueError as exc:
-        return {"status": "error", "message": str(exc)}
-    model_id = match.get("model_id") or match.get("id")
-    if not model_id:
-        return {
-            "status": "error",
-            "message": f"Model '{name}' has no model_id — cannot delete via HTTP",
-        }
+    model_id, failed = _http_model_id(gateway_url, api_key, name, scope)
+    if failed:
+        return failed
 
     url = f"{gateway_url.rstrip('/')}/gw/models/{model_id}"
     if delete_files:

@@ -48,9 +48,13 @@ _SHORTEST_TIMEOUT = 1.0
 # the wait.
 _POLL_ATTEMPTS = 9
 
-# One bucket for the runs of every model. Its name has to fit: the user and
-# the project are parts of a bucket name too, and a model name can be long.
-_MODEL_RUNS = "model-runs"
+# The buckets of the model folders and of the runs of every model. A bucket
+# name holds the user and the project too, so its length decides whether it
+# can be made. Both have the same length: a model that can be registered with
+# the default bucket can also be run with it.
+_MODELS = "models"
+_MODEL_RUNS = "m-runs"
+_LEFT_OUT = "Hidden files and caches are not sent: "
 
 Progress = Callable[[str], None]
 
@@ -150,18 +154,29 @@ class Session:
         files = _one_key_each(run_inputs.as_paths(paths), folder)
         return self._send(bucket, files, _silent)
 
-    def _send(self, bucket: str, files: dict[str, Path], tell: Progress) -> list[str]:
+    def _send(
+        self,
+        bucket: str,
+        files: dict[str, Path],
+        tell: Progress,
+        digests: dict[str, str] | None = None,
+    ) -> list[str]:
+        """*digests*: the SHA-256 of files that were read already, by key."""
         listed = files_http.list_objects(
             self._transport, bucket, os.path.commonprefix(list(files)), provenance=True
         )
         stored = {str(item.get("key")): item for item in listed}
+        known = digests or {}
         keys = []
         for key, path in files.items():
-            if files_http.is_stored(path, stored.get(key)):
+            if files_http.is_stored(path, stored.get(key), known.get(key)):
                 tell(f"already there: {key}")
                 keys.append(key)
                 continue
-            keys.append(files_http.upload_file(self._transport, bucket, path, key))
+            sent = files_http.upload_file(
+                self._transport, bucket, path, key, known.get(key)
+            )
+            keys.append(sent)
             tell(f"uploaded: {key}")
         return keys
 
@@ -171,17 +186,15 @@ class Session:
         """Send *files* to a folder of their own: *place* and their digest.
 
         Files with other contents go to another folder, so nothing that is
-        sent later replaces them. Returns the folder and the keys.
+        sent later replaces them. Returns the folder and the keys. Each file
+        is read at most twice: for its digest, and to send it. A file that
+        changes in between stops the call.
         """
-        digest = model_folder.folder_digest(files)
-        folder = f"{place}{digest}/"
+        digests = model_folder.file_digests(files)
+        folder = f"{place}{model_folder.folder_digest(digests)}/"
         sent = {folder + key: path for key, path in files.items()}
-        keys = self._send(bucket, sent, tell)
-        if model_folder.folder_digest(files) != digest:
-            raise UMRSError(
-                "A file changed while it was sent. Start again", code="input_changed"
-            )
-        return folder, keys
+        known = {folder + key: digest for key, digest in digests.items()}
+        return folder, self._send(bucket, sent, tell, known)
 
     def download(self, run_id: str, dest: PathLike) -> list[Path]:
         """Copy the output files of a run into the local folder *dest*."""
@@ -412,7 +425,9 @@ class Session:
         *script* is the script block: which file runs, where its input is and
         what it writes. The files go to ``models/<name>/<digest>/`` of
         *bucket*, else of your bucket ``models``. The digest comes from the
-        file names and contents, so a changed model gets a new folder.
+        file names and contents, so a changed model gets a new folder. The
+        server reads the folder once and records it: a run uses exactly these
+        files, and is refused after a change until you register again.
 
         Hidden files are left out, with a warning that names them. A file that
         looks like a secret stops the call before anything is sent.
@@ -421,7 +436,7 @@ class Session:
         model_http.check_name(name)
         local = model_folder.read_folder(folder, str(script.get("file")))
         _warn_left_out(local.left_out, stacklevel=3)
-        place = bucket or self._default_bucket("models", project_id)
+        place = bucket or self._default_bucket(_MODELS, project_id)
         prefix, _keys = self._send_apart(place, local.files, f"models/{name}/", tell)
         entry = {
             "name": name,
@@ -451,7 +466,7 @@ class Session:
         The server makes the workflow of the model, and exactly that version
         is started. *params* are the parameters of the script.
         *bucket* is your bucket for input and output, else your bucket
-        ``model-runs``. All other arguments are those of :meth:`run`.
+        ``m-runs``. All other arguments are those of :meth:`run`.
 
         The input goes to a folder of its own in the bucket, named by its
         content. So a later run never changes the input of this one. Hidden
@@ -486,10 +501,7 @@ class Session:
         groups = run_inputs.input_groups(data, declared)
         run_inputs.refuse_param_conflicts(groups, values)
         # A wrong path stops here, before a bucket is made.
-        left_out: list[Path] = []
-        skip = model_folder.leave_out_hidden(left_out) if model else files_http.keep_all
-        files = [_one_key_each(group.paths, group.prefix, skip) for group in groups]
-        _warn_left_out(map(str, left_out), stacklevel=5)
+        files = _local_inputs(groups, model)
         bucket = self._ensure_bucket(_MODEL_RUNS if model else name, values, tell)
         sent: set[str] = set()
         for group, local in zip(groups, files, strict=True):
@@ -553,13 +565,50 @@ def _silent(_message: str) -> None:
     return None
 
 
+def _local_inputs(
+    groups: list[run_inputs.InputGroup], model: bool
+) -> list[dict[str, Path]]:
+    """``key -> local file`` of each group. A model run leaves out the hidden
+    files inside a folder, and names them as ``register`` does."""
+    if not model:
+        return [_one_key_each(group.paths, group.prefix) for group in groups]
+    left_out: list[str] = []
+    files = [_visible_files(group, left_out) for group in groups]
+    _warn_left_out(left_out, stacklevel=6)
+    return files
+
+
+def _visible_files(
+    group: run_inputs.InputGroup, left_out: list[str]
+) -> dict[str, Path]:
+    hidden: list[Path] = []
+    try:
+        files = _one_key_each(
+            group.paths, group.prefix, model_folder.leave_out_hidden(hidden)
+        )
+    except UMRSError as exc:
+        if hidden:
+            names = ", ".join(_shown(path, group.paths) for path in hidden)
+            exc.add_hint(f"{_LEFT_OUT}{names}. To send one, name the file itself")
+        raise
+    left_out.extend(_shown(path, group.paths) for path in hidden)
+    return files
+
+
+def _shown(path: Path, sources: tuple[PathLike, ...]) -> str:
+    """*path* inside the folder the user named, as ``register`` shows it."""
+    for source in sources:
+        root = Path(source).expanduser()
+        if path.is_relative_to(root):
+            return path.relative_to(root).as_posix()
+    return str(path)
+
+
 def _warn_left_out(names: Iterable[str], stacklevel: int) -> None:
     """A warning, so that it is seen without ``on_progress``."""
     listed = ", ".join(names)
     if listed:
-        warnings.warn(
-            f"Hidden files and caches are not sent: {listed}", stacklevel=stacklevel
-        )
+        warnings.warn(f"{_LEFT_OUT}{listed}", stacklevel=stacklevel)
 
 
 def _one_key_each(

@@ -401,18 +401,22 @@ print(result.files)
 Good to know:
 
 - Register sends the folder to your bucket `models`; `--bucket` names another
-  one of yours. If you share that bucket, the people you share it with can
-  read and also change the model. A run uses the files that are in the folder
-  when you start it. If one changes after that, the run fails and says so.
-- Hidden files (such as `.env` or `.git`) and `__pycache__` are not sent, and
-  the command lists them. A file that looks like a key or a token stops the
-  command. So does a link that leads out of the folder or to a hidden file.
-  Hidden files in a `--data` folder are left out too. To send one, name the
-  file itself.
+  one of yours. The server then reads every file once and records it. A run
+  uses exactly these files, wherever your site runs it: if a file of the
+  folder is changed, added or removed later, the run is refused and asks you
+  to register the model again. If you share the bucket, the people you share
+  it with can read the model and change its files; a changed file runs only
+  after you register again.
+- Hidden files (such as `.env` or `.git`), `__pycache__` and `.pyc` files are
+  not sent, and the command lists them. The server refuses a model folder with
+  compiled Python. A file that looks like a key or a token stops the command.
+  So does a link that leads out of the folder or to a hidden file. Hidden
+  files in a `--data` folder are left out too. To send one, name the file
+  itself.
 - After a change, run `umrs model delete linear-demo` and register it again.
   For a model of a project, add `--scope project`.
   The changed model gets a new folder. The old files stay in the bucket.
-- `--data` is needed. The input goes into your bucket `model-runs`,
+- `--data` is needed. The input goes into your bucket `m-runs`,
   or into the one you name with `--bucket`. Each set of input files gets its
   own folder there, so a run reads only the files you give it, not those of
   an earlier or a later run.
@@ -420,9 +424,12 @@ Good to know:
   has numpy, pandas, pillow, opencv, pyyaml and jsonschema. For other
   libraries ask your administrator for an image and name it as `image:` in
   `entry.yaml`.
-- With `gpu_count: 1` or more the model runs only where the site gives steps a
-  GPU; elsewhere the run is refused. On a site that runs steps on the server
-  itself, the script sees every GPU of that computer, whatever the number.
+- With `gpu_count: 1` or more the model runs only where it gets that many
+  GPUs; elsewhere the run is refused, and nothing runs. This holds on every
+  kind of site: on a cluster a partition must give `gpu_count` GPUs per job,
+  under your own HPC account your account's profile must give steps GPUs, and
+  on a site that runs steps on the server itself a model may ask for one GPU
+  at most (its script then sees every GPU of that computer).
 - Model and input together may have at most 32 GiB, and one file 8 GiB.
 - A pattern in `output` that matches no file makes the run fail.
 - If your site runs steps under your own HPC account, `umrs` alone cannot
