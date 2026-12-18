@@ -3545,7 +3545,7 @@ def _http_model_id(
     An id is taken as it is: the server answers 404 for an unknown one, on
     whatever page of the list it would be. A name is looked up in the list.
     """
-    from umrs.client.model_http import is_model_id
+    from umrs.shared.model_ids import is_model_id
 
     if is_model_id(name):
         return name, None
@@ -4122,6 +4122,20 @@ def _register_model(ctx, api) -> dict:
     )
 
 
+def _registered_name(name: str) -> str:
+    """*name* for a model that ``model download`` or ``model upload``
+    registers, checked before anything is fetched or copied."""
+    from umrs.client.model_http import check_not_an_id
+
+    check_not_an_id(name)
+    return name
+
+
+def _download_name(args) -> str:
+    """The name ``model download`` registers: --name, else the repository's."""
+    return _registered_name(args.name or args.repo_id.split("/")[-1])
+
+
 def _action_model(ctx):
     from umrs.shared.model_catalog import entry_location
 
@@ -4152,7 +4166,7 @@ def _action_model(ctx):
             else:
                 parsed = api.list_models(scope=args.scope)
         elif model_action == "download":
-            target_name = args.name or args.repo_id.split("/")[-1]
+            target_name = _download_name(args)
             if args.server_side:
                 parsed = api.download_model_server_side(
                     repo_id=args.repo_id,
@@ -4216,7 +4230,7 @@ def _action_model(ctx):
                 )
                 return 1
             api_key = _resolve_session_jwt(ctx.connection)
-            from umrs.client.model_http import is_model_id
+            from umrs.shared.model_ids import is_model_id
 
             if not args.force:
                 if is_model_id(args.name):
@@ -4254,7 +4268,7 @@ def _action_model(ctx):
                 from umrs.shared.config import get_default_umrs_cfg_dir
 
                 staging_root = os.path.join(get_default_umrs_cfg_dir(), "models")
-            target_path = os.path.join(staging_root, args.name)
+            target_path = os.path.join(staging_root, _registered_name(args.name))
             if os.path.exists(target_path):
                 if args.force:
                     shutil.rmtree(target_path)

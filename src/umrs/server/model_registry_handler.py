@@ -31,6 +31,7 @@ from umrs.model_registry.models import (
     ModelScope,
     ModelType,
     ServingProfile,
+    check_model_name,
     check_model_place,
     check_script_for_type,
 )
@@ -352,6 +353,7 @@ def _validate_register_request(
 
     if not name:
         raise ValueError("Model name is required")
+    check_model_name(name)
     path = payload.get("path", "").strip()
     model_ref = _recorded_folder(
         bucket_folder_or_none(payload.get("model_ref"), access_ctx.user_id),

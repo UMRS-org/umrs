@@ -497,6 +497,59 @@ def test_register_without_a_folder_refuses_a_name_of_the_id_form(umrs, catalog, 
     assert catalog.rows == {}
 
 
+ID_FORM = "mdl-0123456789ab"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("download", "org/some-model", "--name", ID_FORM),
+        ("download", "org/some-model", "--name", ID_FORM, "--server-side"),
+        ("download", f"org/{ID_FORM}"),
+        ("upload", "{model}", "--name", ID_FORM),
+    ],
+)
+def test_download_and_upload_refuse_a_name_of_the_id_form(umrs, files, tmp_path, monkeypatch, argv):
+    """They register the model too: before anything is fetched, copied or sent."""
+    sent = []
+
+    class Control:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def register_model(self, **fields):
+            sent.append(fields["name"])
+            return {"status": "ok"}
+
+        download_model_server_side = register_model
+
+    cli = run_tests.client_umrs
+    monkeypatch.setattr(cli, "UMRSControlAPI", Control)
+    monkeypatch.setattr(cli, "_bootstrap_curve_session_or_exit", lambda _connection: None)
+    queue = run_tests.SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(cli, "_open_control_queue", lambda _connection: queue)
+    umrs.connection.server_host, umrs.connection.control_port = "server.test", 1
+    staging = tmp_path / "staging"
+    (staging / ID_FORM).mkdir(parents=True)  # never downloaded: it is there
+    (staging / ID_FORM / "w.bin").write_bytes(b"w")
+    argv = tuple(word.format(model=files.model) for word in argv)
+    code, out, _err = umrs.command(
+        "--output", "json", "--no-check-server", "model", *argv, "--staging-dir", str(staging),
+    )  # fmt: skip
+    assert code == 1, out
+    assert "the form of a model id" in out
+    assert sent == []
+
+
+def test_the_server_refuses_a_name_of_the_id_form(gateway, client, catalog):
+    """For every client, also an older one."""
+    body = {"name": f" {ID_FORM}", "scope": "user", "storage_ref": "/models/m"}
+    refused = client._transport.request("POST", "/umrs/models", json_body=body)
+    assert refused.status == 400
+    assert "the form of a model id" in json.dumps(refused.body)
+    assert catalog.rows == {}
+
+
 def test_delete_never_guesses_between_two_projects():
     rows = [
         {"model_id": f"mdl-{n}", "name": "m", "scope": "project", "project_id": f"p{n}"}

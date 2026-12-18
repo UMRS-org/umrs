@@ -411,6 +411,7 @@ def test_the_member_who_registers_a_project_model_over_zeromq_owns_it(
         ({"path": "/models/linear-demo"}, "not both"),
         ({"model_type": "embedding", "script": None}, "needs model type 'science'"),
         ({"model_ref": None}, "Model path is required"),
+        ({"name": "mdl-0123456789ab"}, "the form of a model id"),
     ],
 )
 def test_zeromq_follows_the_same_rules(register, changes, message):

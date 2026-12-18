@@ -29,6 +29,7 @@ from typing import Any
 from umrs.model_registry.capabilities import ModelCapabilities
 from umrs.model_registry.runtime_config import RuntimeConfig
 from umrs.model_registry.script_contract import ModelScript, stored_script_or_none
+from umrs.shared.model_ids import id_form_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -393,8 +394,15 @@ class ModelRef:
 
 
 def generate_model_id() -> str:
-    """Generate a unique model ID."""
+    """Generate a unique model ID (the form ``umrs.shared.model_ids`` knows)."""
     return f"mdl-{uuid.uuid4().hex[:12]}"
+
+
+def check_model_name(name: str) -> None:
+    """Refuse a new name of the id form: commands read such a word as an id."""
+    refusal = id_form_refusal(name)
+    if refusal:
+        raise ValueError(refusal)
 
 
 # ModelCapabilities is now defined in umrs.model_registry.capabilities (Phase 5).
