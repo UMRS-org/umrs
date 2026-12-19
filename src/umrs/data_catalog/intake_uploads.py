@@ -9,6 +9,14 @@ Manifest lifecycle::
 
     uploading -> assembled   (successful complete)
              -> failed       (assembly error, error_note set)
+             -> aborted      (owner DELETE; the quota reservation is released)
+
+Wave I-1 (alpha plan 2026-12-20, ADR-115 D-5, ADR-128 D-2/A6): a manifest is
+also *the upload record*: an owned bucket and raw key, the declared size and
+SHA-256, the part size, an optional batch, the transfer mode, the bytes it
+reserved in the disk ledger, and an optional origin (ADR-131 D-4). A manifest
+made by the legacy ``target_key``/``expected_parts`` form has no declared
+SHA-256 (:attr:`IntakeUploadManifest.is_record` is false).
 """
 
 from __future__ import annotations
@@ -26,6 +34,7 @@ logger = logging.getLogger(__name__)
 STATUS_UPLOADING = "uploading"
 STATUS_ASSEMBLED = "assembled"
 STATUS_FAILED = "failed"
+STATUS_ABORTED = "aborted"
 
 _STORE_BACKEND_ENV = "UMRS_INTAKE_UPLOAD_STORE_BACKEND"
 
@@ -49,6 +58,23 @@ class IntakeUploadManifest:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     assembled_at: float | None = None
+    # -- the upload record (wave I-1, migration 0157) --
+    size_declared: int | None = None
+    sha256_declared: str = ""
+    part_size: int | None = None
+    content_type: str | None = None
+    batch_id: str | None = None
+    mode: str = "relay"
+    origin: dict[str, Any] | None = None
+    reserved_bytes: int = 0
+    client_relpath: str | None = None
+    root_label: str | None = None
+    client_mtime: float | None = None
+
+    @property
+    def is_record(self) -> bool:
+        """Made by the I-1 create form (owner is a user, bytes reserved)."""
+        return bool(self.sha256_declared)
 
     def missing_parts(self) -> list[int]:
         have = set(self.received_parts)
@@ -75,6 +101,20 @@ class IntakeUploadManifest:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "assembled_at": self.assembled_at,
+            "state": self.status,
+            "bucket": self.target_bucket,
+            "key": self.target_key,
+            "size": self.size_declared,
+            "sha256_declared": self.sha256_declared or None,
+            "part_size": self.part_size,
+            "content_type": self.content_type,
+            "batch_id": self.batch_id,
+            "mode": self.mode,
+            "origin": dict(self.origin) if self.origin else None,
+            "reserved_bytes": self.reserved_bytes,
+            "client_relpath": self.client_relpath,
+            "root_label": self.root_label,
+            "client_mtime": self.client_mtime,
         }
 
 
@@ -88,6 +128,55 @@ def new_manifest(
         target_key=target_key,
         expected_parts=expected_parts,
     )
+
+
+# ── List filters ──────────────────────────────────────────────────────────────
+
+#: list() filter -> manifest attribute (and table column).
+_FILTER_COLUMNS = {
+    "project_id": "project_id",
+    "owner": "owner",
+    "bucket": "target_bucket",
+    "batch_id": "batch_id",
+    "status": "status",
+    "key_prefix": "key_prefix",  # a prefix match on target_key
+}
+
+
+def list_filters(**given: Any) -> dict[str, Any]:
+    """The non-empty filters of one ``list()`` call, keyed by column; an
+    unknown filter is a TypeError (column names never come from a caller)."""
+    filters: dict[str, Any] = {}
+    for name, value in given.items():
+        if name not in _FILTER_COLUMNS:
+            raise TypeError(f"unknown intake manifest filter {name!r}")
+        if value not in (None, ""):
+            filters[_FILTER_COLUMNS[name]] = value
+    return filters
+
+
+def _matches(manifest: IntakeUploadManifest, filters: dict[str, Any]) -> bool:
+    for column, value in filters.items():
+        if column == "key_prefix":
+            if not manifest.target_key.startswith(value):
+                return False
+        elif getattr(manifest, column) != value:
+            return False
+    return True
+
+
+def _where(filters: dict[str, Any]) -> tuple[str, list[Any]]:
+    """WHERE clause and parameters; column names come from this module only."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    for column, value in filters.items():
+        if column == "key_prefix":
+            clauses.append("left(target_key, length(%s)) = %s")
+            params.extend([value, value])
+        else:
+            clauses.append(f"{column} = %s")
+            params.append(value)
+    return (" WHERE " + " AND ".join(clauses) if clauses else ""), params
 
 
 # ── In-memory store ───────────────────────────────────────────────────────────
@@ -114,16 +203,84 @@ class InMemoryIntakeUploadStore:
         return True
 
     def list(
-        self, *, project_id: str | None = None, limit: int = 50
+        self, *, project_id: str | None = None, limit: int = 50, **filters: Any
     ) -> list[IntakeUploadManifest]:
-        manifests = list(self._manifests.values())
-        if project_id:
-            manifests = [m for m in manifests if m.project_id == project_id]
+        """Newest first; filters: ``owner``, ``bucket``, ``batch_id``,
+        ``status``, ``key_prefix`` (and ``project_id``)."""
+        wanted = list_filters(project_id=project_id, **filters)
+        manifests = [m for m in self._manifests.values() if _matches(m, wanted)]
         manifests.sort(key=lambda m: m.created_at, reverse=True)
         return manifests[:limit]
 
 
 # ── Postgres store ────────────────────────────────────────────────────────────
+
+_COLUMNS = (
+    "manifest_id",
+    "project_id",
+    "owner",
+    "target_key",
+    "target_bucket",
+    "expected_parts",
+    "received_parts",
+    "parts_detail",
+    "status",
+    "final_etag",
+    "size_bytes",
+    "error_note",
+    "created_at",
+    "updated_at",
+    "assembled_at",
+    # 0157 (wave I-1): the upload record
+    "size_declared",
+    "sha256_declared",
+    "part_size",
+    "content_type",
+    "batch_id",
+    "mode",
+    "origin",
+    "reserved_bytes",
+    "client_relpath",
+    "root_label",
+    "client_mtime",
+)
+_SELECT = f"SELECT {', '.join(_COLUMNS)} FROM intake_upload_manifests"
+_INSERT = (
+    "INSERT INTO intake_upload_manifests "
+    "(manifest_id, project_id, owner, target_key, target_bucket, expected_parts, "
+    "received_parts, parts_detail, status, created_at, updated_at, size_declared, "
+    "sha256_declared, part_size, content_type, batch_id, mode, origin, "
+    "reserved_bytes, client_relpath, root_label, client_mtime) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, to_timestamp(%s), "
+    "to_timestamp(%s), %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)"
+)
+
+
+def _insert_params(manifest: IntakeUploadManifest) -> tuple[Any, ...]:
+    return (
+        manifest.manifest_id,
+        manifest.project_id,
+        manifest.owner,
+        manifest.target_key,
+        manifest.target_bucket,
+        manifest.expected_parts,
+        json.dumps(manifest.received_parts),
+        json.dumps(manifest.parts_detail),
+        manifest.status,
+        manifest.created_at,
+        manifest.updated_at,
+        manifest.size_declared,
+        manifest.sha256_declared or None,
+        manifest.part_size,
+        manifest.content_type,
+        manifest.batch_id,
+        manifest.mode,
+        json.dumps(manifest.origin) if manifest.origin is not None else None,
+        manifest.reserved_bytes,
+        manifest.client_relpath,
+        manifest.root_label,
+        manifest.client_mtime,
+    )
 
 
 class PgIntakeUploadStore:
@@ -136,27 +293,7 @@ class PgIntakeUploadStore:
         conn = self._pool.getconn()
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    """INSERT INTO intake_upload_manifests
-                       (manifest_id, project_id, owner, target_key, target_bucket,
-                        expected_parts, received_parts, parts_detail, status,
-                        created_at, updated_at)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s,
-                               to_timestamp(%s), to_timestamp(%s))""",
-                    (
-                        manifest.manifest_id,
-                        manifest.project_id,
-                        manifest.owner,
-                        manifest.target_key,
-                        manifest.target_bucket,
-                        manifest.expected_parts,
-                        json.dumps(manifest.received_parts),
-                        json.dumps(manifest.parts_detail),
-                        manifest.status,
-                        manifest.created_at,
-                        manifest.updated_at,
-                    ),
-                )
+                cur.execute(_INSERT, _insert_params(manifest))
             conn.commit()
             return manifest.manifest_id
         finally:
@@ -166,14 +303,7 @@ class PgIntakeUploadStore:
         conn = self._pool.getconn()
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT manifest_id, project_id, owner, target_key,
-                              target_bucket, expected_parts, received_parts,
-                              parts_detail, status, final_etag, size_bytes,
-                              error_note, created_at, updated_at, assembled_at
-                       FROM intake_upload_manifests WHERE manifest_id = %s""",
-                    (manifest_id,),
-                )
+                cur.execute(f"{_SELECT} WHERE manifest_id = %s", (manifest_id,))
                 row = cur.fetchone()
         finally:
             self._pool.putconn(conn)
@@ -189,7 +319,8 @@ class PgIntakeUploadStore:
                     """UPDATE intake_upload_manifests
                        SET received_parts = %s::jsonb, parts_detail = %s::jsonb,
                            status = %s, final_etag = %s, size_bytes = %s,
-                           error_note = %s, updated_at = to_timestamp(%s),
+                           error_note = %s, reserved_bytes = %s,
+                           updated_at = to_timestamp(%s),
                            assembled_at = CASE WHEN %s IS NULL THEN NULL
                                                ELSE to_timestamp(%s) END
                        WHERE manifest_id = %s""",
@@ -200,6 +331,7 @@ class PgIntakeUploadStore:
                         manifest.final_etag,
                         manifest.size_bytes,
                         manifest.error_note,
+                        manifest.reserved_bytes,
                         manifest.updated_at,
                         manifest.assembled_at,
                         manifest.assembled_at,
@@ -213,58 +345,46 @@ class PgIntakeUploadStore:
             self._pool.putconn(conn)
 
     def list(
-        self, *, project_id: str | None = None, limit: int = 50
+        self, *, project_id: str | None = None, limit: int = 50, **filters: Any
     ) -> list[IntakeUploadManifest]:
+        """Newest first; the same filters as the in-memory store."""
+        where, params = _where(list_filters(project_id=project_id, **filters))
         conn = self._pool.getconn()
         try:
             with conn.cursor() as cur:
-                if project_id:
-                    cur.execute(
-                        """SELECT manifest_id, project_id, owner, target_key,
-                                  target_bucket, expected_parts, received_parts,
-                                  parts_detail, status, final_etag, size_bytes,
-                                  error_note, created_at, updated_at, assembled_at
-                           FROM intake_upload_manifests
-                           WHERE project_id = %s
-                           ORDER BY created_at DESC LIMIT %s""",
-                        (project_id, limit),
-                    )
-                else:
-                    cur.execute(
-                        """SELECT manifest_id, project_id, owner, target_key,
-                                  target_bucket, expected_parts, received_parts,
-                                  parts_detail, status, final_etag, size_bytes,
-                                  error_note, created_at, updated_at, assembled_at
-                           FROM intake_upload_manifests
-                           ORDER BY created_at DESC LIMIT %s""",
-                        (limit,),
-                    )
+                cur.execute(
+                    f"{_SELECT}{where} ORDER BY created_at DESC LIMIT %s",
+                    (*params, limit),
+                )
                 rows = cur.fetchall()
         finally:
             self._pool.putconn(conn)
         return [_manifest_from_row(row) for row in rows]
 
 
+def _json_value(value: Any, empty: Any) -> Any:
+    if value is None:
+        return empty
+    return json.loads(value) if isinstance(value, str) else value
+
+
+def _optional_epoch(value: Any) -> float | None:
+    return _ts_to_epoch(value) if value else None
+
+
 def _manifest_from_row(row: Any) -> IntakeUploadManifest:
-    received = row[6] if isinstance(row[6], list) else json.loads(row[6] or "[]")
-    detail = row[7] if isinstance(row[7], dict) else json.loads(row[7] or "{}")
-    return IntakeUploadManifest(
-        manifest_id=row[0],
-        project_id=row[1],
-        owner=row[2] or "",
-        target_key=row[3],
-        target_bucket=row[4] or "",
-        expected_parts=row[5],
-        received_parts=list(received),
-        parts_detail=dict(detail),
-        status=row[8],
-        final_etag=row[9],
-        size_bytes=row[10],
-        error_note=row[11],
-        created_at=_ts_to_epoch(row[12]),
-        updated_at=_ts_to_epoch(row[13]),
-        assembled_at=_ts_to_epoch(row[14]) if row[14] else None,
-    )
+    values = dict(zip(_COLUMNS, row, strict=True))
+    values["received_parts"] = list(_json_value(values["received_parts"], []))
+    values["parts_detail"] = dict(_json_value(values["parts_detail"], {}))
+    values["origin"] = _json_value(values["origin"], None)
+    for text in ("owner", "target_bucket", "sha256_declared"):
+        values[text] = values[text] or ""
+    values["mode"] = values["mode"] or "relay"
+    values["reserved_bytes"] = int(values["reserved_bytes"] or 0)
+    values["created_at"] = _ts_to_epoch(values["created_at"])
+    values["updated_at"] = _ts_to_epoch(values["updated_at"])
+    values["assembled_at"] = _optional_epoch(values["assembled_at"])
+    return IntakeUploadManifest(**values)
 
 
 def _ts_to_epoch(value: Any) -> float:

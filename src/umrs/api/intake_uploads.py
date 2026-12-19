@@ -9,6 +9,14 @@ Chunked upload flow (intake-side counterpart of the presigned single-upload):
    assemble server-side into the final object, write catalog ingestion, and
    mark the manifest assembled.
 
+Wave I-1 (2026-12-20): ``POST /manifests`` also takes the upload-record body
+the clients send (``_intake_record``): owned bucket, raw key, declared size
+and SHA-256, part size, batch, transfer mode, origin; the declared size is
+reserved in the disk ledger. ``GET /manifests`` lists the caller's records
+and ``DELETE /manifests/{id}`` aborts one and releases its reservation.
+The ``target_key``/``expected_parts`` form stays until waves I-2/I-3 replace
+the presign and complete legs that still use it.
+
 Resume semantics: manifests persist; re-PREAGING an uploaded part re-PUTs
 only that part; ``complete`` is idempotent (returns the stored result when
 the manifest is already assembled). Per-part provenance lives in the
@@ -25,9 +33,9 @@ from pathlib import Path
 from typing import Any
 
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi import Path as FPath
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from umrs.data_catalog.intake_uploads import (
     IntakeUploadManifest,
@@ -36,8 +44,9 @@ from umrs.data_catalog.intake_uploads import (
 )
 from umrs.shared.storage.s3_presign import generate_presigned_put
 
-from ..knowledge.access_scope import project_writable, writable_project_for
+from ..knowledge.access_scope import writable_project_for
 from ..shared.storage.s3_config import S3Config, get_s3_config
+from . import _intake_record as record
 from ._scope_identity import request_caller_scope
 from .files import get_project_id, validate_key
 from .typed_errors import PlatformError, raise_typed
@@ -66,19 +75,25 @@ def _part_key(target_key: str, manifest_id: str, part_no: int) -> str:
     )
 
 
-class CreateManifestRequest(BaseModel):
-    """Manifest creation body."""
+class CreateManifestRequest(record.RecordFields):
+    """Manifest creation body: the upload record (``record.RecordFields``),
+    or the legacy ``target_key`` + ``expected_parts`` form."""
 
-    target_key: str = Field(
-        ..., min_length=1, description="Project-scoped target object key"
+    target_key: str | None = Field(
+        default=None, min_length=1, description="Legacy: project-scoped target key"
     )
-    expected_parts: int = Field(
-        ..., ge=1, le=_MAX_PARTS, description="Total part count"
+    expected_parts: int | None = Field(
+        default=None, ge=1, le=_MAX_PARTS, description="Legacy: total part count"
     )
     filename: str | None = Field(default=None, description="Original filename hint")
     project_id: str | None = Field(
         default=None, description="Project override (MVP mode)"
     )
+
+    @model_validator(mode="after")
+    def _one_form(self) -> CreateManifestRequest:
+        record.check_form(self)
+        return self
 
 
 class RecordPartRequest(BaseModel):
@@ -88,16 +103,19 @@ class RecordPartRequest(BaseModel):
     size_bytes: int = Field(default=0, ge=0)
 
 
-def _require_manifest(manifest_id: str, request: Request) -> IntakeUploadManifest:
-    """The manifest, when the caller may write its project.
+def _require_manifest(
+    manifest_id: str, request: Request, *, write: bool = True
+) -> IntakeUploadManifest:
+    """The manifest, when the caller may use it (``record.may_access``).
 
     The manifest-id routes took no identity: anyone holding an id could read
     it, presign PUTs into its project's storage, record parts and complete it
-    (H-1, 2026-10-17). Another project's manifest reads as not found.
+    (H-1, 2026-10-17). Another project's manifest, or another user's upload
+    record, reads as not found.
     """
     manifest = _get_store().get(manifest_id)
     caller = request_caller_scope(request)
-    if manifest is None or not project_writable(manifest.project_id, caller):
+    if manifest is None or not record.may_access(manifest, caller, write=write):
         raise_typed(
             PlatformError.intake("not_found", f"Manifest '{manifest_id}' not found"),
         )
@@ -131,9 +149,8 @@ def create_manifest(
     ``body.project_id`` won over the caller's project, even in strict mode
     (H-1, 2026-10-17).
     """
-    scoped_project = writable_project_for(
-        body.project_id or "", request_caller_scope(request)
-    )
+    caller = request_caller_scope(request)
+    scoped_project = writable_project_for(body.project_id or "", caller)
     if scoped_project is None:
         raise_typed(
             PlatformError.intake(
@@ -141,12 +158,28 @@ def create_manifest(
             ),
         )
     scoped_project = scoped_project or project_id
-    target_key = validate_key(body.target_key, scoped_project)
     config = get_s3_config()
+    if body.target_key is None:
+        return record.create_record(
+            body,
+            request,
+            caller=caller,
+            project_id=scoped_project,
+            store=_get_store(),
+            default_store=config,
+        )
+    return _create_legacy(body, scoped_project, config)
+
+
+def _create_legacy(
+    body: CreateManifestRequest, scoped_project: str, config: S3Config
+) -> dict[str, Any]:
+    """The pre-I-1 form: a project-namespaced key in the default bucket."""
+    target_key = validate_key(str(body.target_key), scoped_project)
     manifest = new_manifest(
         project_id=scoped_project,
         target_key=target_key,
-        expected_parts=body.expected_parts,
+        expected_parts=int(body.expected_parts or 1),
         owner=scoped_project,
     )
     manifest.target_bucket = config.bucket
@@ -161,11 +194,41 @@ def create_manifest(
     return {"status": "ok", "manifest": manifest.to_dict()}
 
 
+@router.get("/manifests", response_model=dict[str, Any])
+def list_manifests(
+    request: Request,
+    bucket: str | None = Query(None, max_length=63),
+    prefix: str | None = Query(None, max_length=1024),
+    status: str | None = Query(None, max_length=32),
+    batch_id: str | None = Query(None, max_length=128),
+    owner: str | None = Query(None, max_length=128, description="Admins only"),
+    limit: int = Query(100, ge=1, le=500),
+) -> dict[str, Any]:
+    """The caller's upload records, newest first (resume aid, wave I-1)."""
+    manifests = _get_store().list(
+        owner=record.list_owner(request_caller_scope(request), owner),
+        bucket=bucket,
+        key_prefix=prefix,
+        status=status,
+        batch_id=batch_id,
+        limit=limit,
+    )
+    return {"status": "ok", "manifests": [m.to_dict() for m in manifests]}
+
+
 @router.get("/manifests/{manifest_id}", response_model=dict[str, Any])
 def get_manifest(request: Request, manifest_id: str = FPath(...)) -> dict[str, Any]:
-    """Manifest status with missing-part derivation (resume aid)."""
-    manifest = _require_manifest(manifest_id, request)
+    """Manifest status: state, part size, received and missing parts."""
+    manifest = _require_manifest(manifest_id, request, write=False)
     return {"status": "ok", "manifest": manifest.to_dict()}
+
+
+@router.delete("/manifests/{manifest_id}", response_model=dict[str, Any])
+def abort_manifest(request: Request, manifest_id: str = FPath(...)) -> dict[str, Any]:
+    """Abort an open upload; its disk-ledger reservation is released."""
+    manifest = _require_manifest(manifest_id, request)
+    pool = getattr(request.app.state, "umrs_db_pool", None)
+    return record.abort(_get_store(), pool, manifest)
 
 
 @router.post(

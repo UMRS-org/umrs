@@ -452,6 +452,9 @@ INTAKE_ERRORS = {
     "intake.conflict": 409,
     "intake.forbidden": 403,
     "intake.not_found": 404,
+    # Wave I-1 (2026-12-20, ADR-128 D-2): the upload asked for a transfer mode
+    # the site does not allow; it is refused, never switched to another mode.
+    "intake.transfer_mode_not_allowed": 409,
 }
 
 KNOWLEDGEGUARD_ERRORS = {

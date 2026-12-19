@@ -7,6 +7,10 @@ removals happen only at a major version (see `errors.py`).
 
 ### Added
 
+- `intake.transfer_mode_not_allowed` (409): the upload asked for a transfer
+  mode (`relay` or `direct`) the site's `data_transfer` setting does not
+  allow; the server never switches it to another mode
+  (`POST /umrs/uploads/manifests`).
 - `files.pipeline_unavailable` (503): the server that answered runs no object
   pipeline, or could not record the request
   (`GET /umrs/buckets/{bucket}/status`, `POST /umrs/buckets/{bucket}/ready`).
