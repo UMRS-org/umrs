@@ -646,6 +646,9 @@ class ConnectInfoResponse(BaseModel):
     # allowlist, so the workstation classifies sources exactly as the
     # venue-start and lease gates do (UMRS_INSTITUTIONAL_PROVIDER_HOSTS).
     institutional_provider_hosts: list[str] = []
+    # ADR-062 amendment 2 / DEC-037: whether public-provider calls can use
+    # this server's inference relay.
+    public_via_proxy: bool = False
     # ADR-106 D-9: the service-tier role aliases this front serves
     # (role -> "svc-<role>") plus an ordered "fallback" list. Absent when the
     # front's roster carries no role alias.
@@ -708,6 +711,7 @@ def ops_connect_info(
             "tunnel_mode": tunnel_mode,
         },
         "institutional_provider_hosts": sorted(institutional_provider_hosts()),
+        "public_via_proxy": bool(os.environ.get("UMRS_INFER_HOST")),
     }
 
     # A presented tuple is verified (forged -> 401) even though connect-info
