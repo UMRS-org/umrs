@@ -2706,6 +2706,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_site_accounts_parser(sub)
 
+    # D-47: inspect and reassign the legacy empty-venue job lane.
+    from .empty_venue import add_empty_venue_parser
+
+    add_empty_venue_parser(sub)
+
     # ADR-098 D-4 (SH-H1a): the session/MCP hosts registry (site database).
     from .hosts import add_hosts_parser
 

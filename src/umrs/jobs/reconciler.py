@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from umrs.metrics import METRICS
 
 from .models import AttemptStatus, Job, JobStatus, JobType
-from .store import JobStore, JobStoreError
+from .store import JobStore, JobStoreError, claim_venue_scope
 
 logger = logging.getLogger(__name__)
 
@@ -141,8 +141,11 @@ class Reconciler:
                 # Venue-scoped like claim_next_jobs: the fronts share umrs_db,
                 # and another front's live attempts carry another instance id
                 # too (ops-watch #587/#588, 2026-10-27).
+                venue_scope = claim_venue_scope(
+                    getattr(self.job_store, "site_name", ""), "j.venue"
+                )
                 cur.execute(
-                    """
+                    f"""
                     SELECT
                         a.attempt_id,
                         a.job_id,
@@ -151,7 +154,7 @@ class Reconciler:
                     FROM job_attempts a
                     JOIN jobs j ON j.job_id = a.job_id
                     WHERE a.status IN (%s, %s, %s)
-                      AND (j.venue = '' OR j.venue = %s)
+                      AND {venue_scope}
                       AND (a.umrs_instance_id IS NULL OR a.umrs_instance_id != %s)
                     ORDER BY a.created_at ASC
                 """,

@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import time
 import uuid
 from contextlib import contextmanager
@@ -308,6 +309,24 @@ def configured_site_name() -> str:
             "an unscoped site"
         ) from exc
     return str(getattr(site, "name", "") or "").strip()
+
+
+def claim_venue_scope(
+    site_name: str, column: str = "venue", *, parenthesized: bool = True
+) -> str:
+    """Return the SQL predicate for jobs this server may claim.
+
+    Empty-venue rows are the legacy shared lane.  A named site can opt out of
+    that lane with ``UMRS_CLAIM_EMPTY_VENUE=0``; unnamed servers retain it so
+    a standalone deployment can still drain old rows.  ``column`` is supplied
+    only by the queries in this module and the reconciler.  ``parenthesized``
+    is false when the caller already supplies the surrounding OR group.
+    """
+    if site_name and os.getenv("UMRS_CLAIM_EMPTY_VENUE", "1") == "0":
+        scope = f"{column} = %s"
+    else:
+        scope = f"{column} = '' OR {column} = %s"
+    return f"({scope})" if parenthesized else scope
 
 
 #: Parent spec keys a fan-out child inherits when it does not set them.
@@ -932,7 +951,7 @@ class JobStore:
 
         Returns job_ids of jobs that are:
         - status = QUEUED AND next_run_at <= now
-        - venue = '' (shared) OR venue = this scheduler's site_name
+        - venue = '' (shared, unless disabled) OR venue = this scheduler's site_name
         - not an extension job type this process has no lane for (U3 S3b, D8:
           the row stays QUEUED for a front with the extension)
         - ordered by priority DESC, next_run_at ASC
@@ -942,12 +961,13 @@ class JobStore:
 
         with self._get_conn() as conn, conn.cursor() as cur:
             # Use FOR UPDATE SKIP LOCKED for concurrent schedulers
+            venue_scope = claim_venue_scope(self.site_name)
             cur.execute(
-                """
+                f"""
                     SELECT job_id FROM jobs
                     WHERE status = %s
                       AND next_run_at <= %s
-                      AND (venue = '' OR venue = %s)
+                      AND {venue_scope}
                       AND NOT (job_type = ANY(%s::text[]))
                     ORDER BY priority DESC, next_run_at ASC
                     LIMIT %s
@@ -1086,11 +1106,12 @@ class JobStore:
             self._get_conn() as conn,
             conn.cursor(cursor_factory=RealDictCursor) as cur,
         ):
+            venue_scope = claim_venue_scope(self.site_name, "j.venue")
             cur.execute(
-                """
+                f"""
                 SELECT j.* FROM jobs j
                 WHERE j.job_type = %s
-                  AND (j.venue = '' OR j.venue = %s)
+                  AND {venue_scope}
                   AND (
                       NOT (j.status = ANY(%s))
                       OR EXISTS (
@@ -1113,14 +1134,16 @@ class JobStore:
         """
         states = ["provisioning", "running", "paused"]
         with self._get_conn() as conn, conn.cursor() as cur:
+            venue_scope = claim_venue_scope(
+                self.site_name, "j.venue", parenthesized=False
+            )
             cur.execute(
-                """
+                f"""
                 SELECT s.session_id FROM companion_venue_sessions s
                 LEFT JOIN jobs j ON j.job_id = s.job_id
                 WHERE s.state = ANY(%s)
                   AND (
-                      s.job_id = '' OR j.job_id IS NULL
-                      OR j.venue = '' OR j.venue = %s
+                      s.job_id = '' OR j.job_id IS NULL OR {venue_scope}
                   )
                 ORDER BY s.started_at ASC
                 """,
@@ -1255,12 +1278,13 @@ class JobStore:
             self._get_conn() as conn,
             conn.cursor(cursor_factory=RealDictCursor) as cur,
         ):
+            venue_scope = claim_venue_scope(self.site_name, "j.venue")
             cur.execute(
-                """
+                f"""
                     SELECT a.* FROM job_attempts a
                     JOIN jobs j ON j.job_id = a.job_id
                     WHERE a.status IN (%s, %s)
-                      AND (j.venue = '' OR j.venue = %s)
+                      AND {venue_scope}
                     ORDER BY a.created_at ASC
                 """,
                 (
