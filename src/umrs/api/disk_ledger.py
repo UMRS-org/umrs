@@ -7,6 +7,10 @@ uploader ONCE; a re-upload of the same hash under the same user is free).
 Detour accounting deliberately does NOT exist (ambient rows still count).
 The module guards ONE write point per lane (multipart upload receipts and
 s3-staged durable uploads downstream of it).
+
+Reservations (wave I-1, alpha plan decision A6, ADR-128): an intake upload
+reserves its declared size at create (``user_disk_reservations``, migration
+0157); abort releases it and completion settles it into a charge.
 """
 
 from __future__ import annotations
@@ -51,6 +55,16 @@ class DiskLedger:
         raise typed quota.disk_bytes_exceeded (never a silent overshoot).
 
         Re-uploads of the same hash cost nothing (named dedup contract)."""
+        charged = self._charge_rows(
+            user_id, content_hash=content_hash, byte_size=byte_size
+        )
+        self._conn.commit()
+        return charged
+
+    def _charge_rows(
+        self, user_id: str, *, content_hash: str, byte_size: int
+    ) -> dict[str, int]:
+        """:meth:`charge` without the commit (shared with :meth:`settle`)."""
         if self._hash_charged(user_id, content_hash):
             usage = self.usage(user_id)
             return {"charged": 0, "usage": usage, "limit": disk_bytes_max()}
@@ -76,8 +90,94 @@ class DiskLedger:
                ON CONFLICT (content_hash, user_id) DO NOTHING""",
             (user_id, content_hash, byte_size),
         )
-        self._conn.commit()
         return {"charged": byte_size, "usage": usage + byte_size, "limit": limit}
+
+    # -- reservations (alpha plan decision A6, wave I-1; migration 0157) ------
+    #
+    # An intake upload reserves its declared size when it is created, so no
+    # byte moves before the quota check. A reservation counts against the
+    # limit of later reservations; it is released on abort (or TTL) and
+    # settled into a charge at completion.
+
+    def reserved(self, user_id: str) -> int:
+        """Bytes the user holds in open reservations."""
+        cur = self._conn.cursor()
+        cur.execute(
+            "SELECT COALESCE(SUM(bytes), 0) FROM user_disk_reservations "
+            "WHERE user_id = %s",
+            (user_id,),
+        )
+        row = cur.fetchone()
+        return int(row[0]) if row else 0
+
+    def reserve(
+        self, user_id: str, *, reservation_id: str, byte_size: int
+    ) -> dict[str, int]:
+        """Hold ``byte_size`` for one upload, or raise typed
+        quota.disk_bytes_exceeded when usage plus open reservations plus this
+        one exceed the limit. One reservation per id (a repeat holds nothing
+        more). Serialized per user with a transaction-scoped advisory lock."""
+        byte_size = max(0, int(byte_size or 0))
+        cur = self._conn.cursor()
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"disk:{user_id}",))
+        held = self.usage(user_id) + self.reserved(user_id)
+        limit = disk_bytes_max()
+        if limit > 0 and held + byte_size > limit:
+            self._rollback()
+            raise_typed_quota(
+                limit=limit, usage=held, byte_size=byte_size, user_id=user_id
+            )
+        cur.execute(
+            """INSERT INTO user_disk_reservations (reservation_id, user_id, bytes)
+               VALUES (%s, %s, %s)
+               ON CONFLICT (reservation_id) DO NOTHING""",
+            (reservation_id, user_id, byte_size),
+        )
+        self._conn.commit()
+        return {"reserved": byte_size, "held": held + byte_size, "limit": limit}
+
+    def _delete_reservation(self, reservation_id: str) -> int:
+        cur = self._conn.cursor()
+        cur.execute(
+            "DELETE FROM user_disk_reservations WHERE reservation_id = %s "
+            "RETURNING bytes",
+            (reservation_id,),
+        )
+        row = cur.fetchone()
+        return int(row[0]) if row else 0
+
+    def release(self, reservation_id: str) -> int:
+        """Drop one reservation (abort, TTL); the bytes it held, 0 if none."""
+        released = self._delete_reservation(reservation_id)
+        self._conn.commit()
+        return released
+
+    def settle(
+        self,
+        user_id: str,
+        *,
+        reservation_id: str,
+        content_hash: str,
+        byte_size: int,
+    ) -> dict[str, int]:
+        """Turn a reservation into a charge of the stored bytes, in one
+        transaction: the reservation goes, :meth:`charge` runs (hash-dedup
+        included). A refused charge rolls back, so the reservation stays."""
+        released = self._delete_reservation(reservation_id)
+        try:
+            charged = self._charge_rows(
+                user_id, content_hash=content_hash, byte_size=byte_size
+            )
+        except Exception:
+            self._rollback()
+            raise
+        self._conn.commit()
+        return {**charged, "released": released}
+
+    def _rollback(self) -> None:
+        rollback = getattr(self._conn, "rollback", None)
+        if rollback is not None:
+            rollback()
 
 
 def raise_typed_quota(*, limit: int, usage: int, byte_size: int, user_id: str) -> None:
