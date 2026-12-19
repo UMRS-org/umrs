@@ -58,12 +58,6 @@ class FakeS3Client:
         self.objects.pop(Key, None)
         self.etags.pop(Key, None)
 
-    def generate_presigned_url(self, *, ClientMethod: str, Params: dict, ExpiresIn: int) -> str:
-        return (
-            f"http://fake-s3/{Params['Bucket']}/{Params['Key']}"
-            f"?method={ClientMethod}&sig=x&expires={ExpiresIn}"
-        )
-
 
 class _FakeConfig:
     bucket = TEST_BUCKET
@@ -150,44 +144,26 @@ class TestManifestLifecycle:
         resp = client.get("/umrs/uploads/manifests/ul-nope", headers=_headers())
         assert resp.status_code == 404
 
-    def test_presign_part_yields_signed_url(self, client):
+    def test_the_presign_route_is_gone(self, client):
+        """Wave I-2 (ADR-115 D-5): no presigned part URL is handed out."""
         manifest_id = _create(client)
         resp = client.post(
             f"/umrs/uploads/manifests/{manifest_id}/parts/1/presign",
             headers=_headers(),
         )
-        assert resp.status_code == 200
-        payload = resp.json()
-        assert payload["part"] == 1
-        assert payload["url"]
-        assert "part-00001" in payload["part_key"]
+        assert resp.status_code == 404
+        assert "url" not in resp.text
 
-    def test_presign_part_beyond_expected_is_400(self, client):
-        manifest_id = _create(client, parts=1)
-        resp = client.post(
-            f"/umrs/uploads/manifests/{manifest_id}/parts/2/presign",
-            headers=_headers(),
-        )
-        assert resp.status_code == 400
-
-    def test_record_part_dedups_and_sorts(self, client):
+    def test_a_legacy_manifest_takes_no_relay_parts(self, client, s3):
+        """Wave I-2: client-confirmed parts are gone (POST is 405), and the
+        relay PUT needs an upload record (declared size and SHA-256)."""
         manifest_id = _create(client)
-        for body in (
-            {"etag": "e2", "size_bytes": 10, "_n": 2},
-            {"etag": "e1", "size_bytes": 8, "_n": 1},
-            {"etag": "e1b", "size_bytes": 9, "_n": 1},
-        ):
-            n = body.pop("_n")
-            resp = client.post(
-                f"/umrs/uploads/manifests/{manifest_id}/parts/{n}",
-                json=body,
-                headers=_headers(),
-            )
-            assert resp.status_code == 200
-        final = client.get(f"/umrs/uploads/manifests/{manifest_id}", headers=_headers())
-        manifest = final.json()["manifest"]
-        assert manifest["received_parts"] == [1, 2]
-        assert manifest["parts_detail"]["1"] == {"etag": "e1b", "size_bytes": 9}
+        path = f"/umrs/uploads/manifests/{manifest_id}/parts/1"
+        confirm = client.post(path, json={"etag": "e1", "size_bytes": 8}, headers=_headers())
+        assert confirm.status_code == 405
+        put = client.put(path, content=b"x", headers={**_headers(), "X-Part-SHA256": "0" * 64})
+        assert put.status_code == 409
+        assert s3.put_calls == []
 
     def test_complete_missing_parts_409(self, client):
         manifest_id = _create(client)
@@ -234,17 +210,12 @@ class TestCompleteFlow:
         target = "proj-a/inputs/big-dataset.tiff"
         _seed_parts(s3, target, manifest_id)
         client.post(f"/umrs/uploads/manifests/{manifest_id}/complete", headers=_headers())
-        resp = client.post(
+        resp = client.put(
             f"/umrs/uploads/manifests/{manifest_id}/parts/1",
-            json={"etag": "x", "size_bytes": 1},
-            headers=_headers(),
+            content=b"x",
+            headers={**_headers(), "X-Part-SHA256": "0" * 64},
         )
         assert resp.status_code == 409
-        presign = client.post(
-            f"/umrs/uploads/manifests/{manifest_id}/parts/1/presign",
-            headers=_headers(),
-        )
-        assert presign.status_code == 409
 
 
 # ── ADR-051 D-3 remaining-lane metering (2026-09-16) ─────────────────────────

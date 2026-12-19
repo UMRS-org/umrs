@@ -455,6 +455,13 @@ INTAKE_ERRORS = {
     # Wave I-1 (2026-12-20, ADR-128 D-2): the upload asked for a transfer mode
     # the site does not allow; it is refused, never switched to another mode.
     "intake.transfer_mode_not_allowed": 409,
+    # Wave I-2 (2026-12-20, ADR-115 D-5): a relay part whose bytes do not hash
+    # to its X-Part-SHA256 header, a part larger than the record's part size,
+    # a part of the wrong size, and an object store that did not answer.
+    "intake.part_sha256_mismatch": 400,
+    "intake.part_too_large": 413,
+    "intake.part_size_mismatch": 400,
+    "intake.store_unavailable": 503,
 }
 
 KNOWLEDGEGUARD_ERRORS = {

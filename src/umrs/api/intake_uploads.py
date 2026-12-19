@@ -1,32 +1,39 @@
 """I3: Resumable/batch intake upload routes.
 
-Chunked upload flow (intake-side counterpart of the presigned single-upload):
+Chunked upload flow:
 
-1. ``POST /umrs/uploads/manifests`` — create a manifest (target key + part count)
-2. ``POST /umrs/uploads/manifests/{id}/parts/{n}/presign`` — presigned PUT for part N
-3. ``POST /umrs/uploads/manifests/{id}/parts/{n}`` — record a confirmed part
-4. ``POST /umrs/uploads/manifests/{id}/complete`` — verify all parts via HEAD,
+1. ``POST /umrs/uploads/manifests`` — create the upload record (wave I-1)
+2. ``PUT /umrs/uploads/manifests/{id}/parts/{n}`` — one part, header
+   ``X-Part-SHA256``, streamed through UMRS into a native S3 multipart upload
+   in the record's bucket (wave I-2, ``_intake_parts``)
+3. ``POST /umrs/uploads/manifests/{id}/complete`` — verify all parts via HEAD,
    assemble server-side into the final object, write catalog ingestion, and
-   mark the manifest assembled.
+   mark the manifest assembled (legacy leg; wave I-3 replaces it).
 
 Wave I-1 (2026-12-20): ``POST /manifests`` also takes the upload-record body
 the clients send (``_intake_record``): owned bucket, raw key, declared size
 and SHA-256, part size, batch, transfer mode, origin; the declared size is
 reserved in the disk ledger. ``GET /manifests`` lists the caller's records
 and ``DELETE /manifests/{id}`` aborts one and releases its reservation.
-The ``target_key``/``expected_parts`` form stays until waves I-2/I-3 replace
-the presign and complete legs that still use it.
 
-Resume semantics: manifests persist; re-PREAGING an uploaded part re-PUTs
-only that part; ``complete`` is idempotent (returns the stored result when
-the manifest is already assembled). Per-part provenance lives in the
+Wave I-2 (2026-12-20): the presign-part route and the client-confirmed
+``POST …/parts/{n}`` route are removed (ADR-115 D-5; ADR-128 D-2 keeps the
+relay as the default mode, and direct-mode part capabilities are A5d work).
+No intake answer carries an object-store URL. Parts arrive only through the
+relay ``PUT``; ``DELETE`` also aborts the record's S3 multipart upload. The
+legacy ``target_key``/``expected_parts`` form takes no relay parts; its
+complete leg stays until wave I-3.
+
+Resume semantics: manifests persist; ``GET /manifests/{id}`` lists received
+and missing parts, so a client sends only the missing ones; ``complete`` is
+idempotent (returns the stored result when the manifest is already
+assembled). Per-part provenance (S3 ETag, size, SHA-256) lives in the
 manifest's ``parts_detail``.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 import tempfile
 import time
 from pathlib import Path
@@ -35,17 +42,18 @@ from typing import Any
 from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi import Path as FPath
-from pydantic import BaseModel, Field, model_validator
+from pydantic import Field, model_validator
+from starlette.concurrency import run_in_threadpool
 
 from umrs.data_catalog.intake_uploads import (
     IntakeUploadManifest,
     build_default_store,
     new_manifest,
 )
-from umrs.shared.storage.s3_presign import generate_presigned_put
 
 from ..knowledge.access_scope import writable_project_for
 from ..shared.storage.s3_config import S3Config, get_s3_config
+from . import _intake_parts as parts
 from . import _intake_record as record
 from ._scope_identity import request_caller_scope
 from .files import get_project_id, validate_key
@@ -96,22 +104,15 @@ class CreateManifestRequest(record.RecordFields):
         return self
 
 
-class RecordPartRequest(BaseModel):
-    """Part confirmation body."""
-
-    etag: str = Field(default="", max_length=128)
-    size_bytes: int = Field(default=0, ge=0)
-
-
 def _require_manifest(
     manifest_id: str, request: Request, *, write: bool = True
 ) -> IntakeUploadManifest:
     """The manifest, when the caller may use it (``record.may_access``).
 
     The manifest-id routes took no identity: anyone holding an id could read
-    it, presign PUTs into its project's storage, record parts and complete it
-    (H-1, 2026-10-17). Another project's manifest, or another user's upload
-    record, reads as not found.
+    it, presign PUTs into its project's storage (that route is gone since
+    wave I-2), record parts and complete it (H-1, 2026-10-17). Another
+    project's manifest, or another user's upload record, reads as not found.
     """
     manifest = _get_store().get(manifest_id)
     caller = request_caller_scope(request)
@@ -225,80 +226,31 @@ def get_manifest(request: Request, manifest_id: str = FPath(...)) -> dict[str, A
 
 @router.delete("/manifests/{manifest_id}", response_model=dict[str, Any])
 def abort_manifest(request: Request, manifest_id: str = FPath(...)) -> dict[str, Any]:
-    """Abort an open upload; its disk-ledger reservation is released."""
+    """Abort an open upload: its S3 multipart upload is aborted (wave I-2)
+    and its disk-ledger reservation released."""
     manifest = _require_manifest(manifest_id, request)
     pool = getattr(request.app.state, "umrs_db_pool", None)
-    return record.abort(_get_store(), pool, manifest)
-
-
-@router.post(
-    "/manifests/{manifest_id}/parts/{part_no}/presign", response_model=dict[str, Any]
-)
-def presign_part(
-    request: Request,
-    manifest_id: str = FPath(...),
-    part_no: int = FPath(..., ge=1),
-) -> dict[str, Any]:
-    """Presigned PUT URL for one part (client uploads the chunk here)."""
-    manifest = _require_manifest(manifest_id, request)
-    _require_uploading(manifest)
-    if part_no > manifest.expected_parts:
-        raise_typed(
-            PlatformError.intake(
-                "bad_request",
-                f"part {part_no} exceeds expected_parts={manifest.expected_parts}",
-            ),
-        )
     config = get_s3_config()
-    part_key = _part_key(manifest.target_key, manifest.manifest_id, part_no)
-    url = generate_presigned_put(
-        config.get_client(),
-        config.bucket,
-        part_key,
-        ttl=int(os.getenv("UMRS_PRESIGNED_URL_TTL_SEC", "3600")),
-        use_external_endpoint=False,
-    )
-    return {
-        "status": "ok",
-        "manifest_id": manifest.manifest_id,
-        "part": part_no,
-        "part_key": part_key,
-        "url": url,
-        "expires_in": int(os.getenv("UMRS_PRESIGNED_URL_TTL_SEC", "3600")),
-    }
+    s3_upload_id = manifest.s3_upload_id
+    parts.abort_multipart(manifest, config)
+    result = record.abort(_get_store(), pool, manifest)
+    parts.abort_late_multipart(_get_store(), manifest_id, s3_upload_id, config)
+    return result
 
 
-@router.post("/manifests/{manifest_id}/parts/{part_no}", response_model=dict[str, Any])
-def record_part(
-    body: RecordPartRequest,
+@router.put("/manifests/{manifest_id}/parts/{part_no}", response_model=dict[str, Any])
+async def put_part(
     request: Request,
     manifest_id: str = FPath(...),
-    part_no: int = FPath(..., ge=1),
+    part_no: int = FPath(...),
+    x_part_sha256: str | None = Header(None),
 ) -> dict[str, Any]:
-    """Record a confirmed part upload (post-PUT handshake + provenance)."""
-    manifest = _require_manifest(manifest_id, request)
-    _require_uploading(manifest)
-    if part_no > manifest.expected_parts:
-        raise_typed(
-            PlatformError.intake(
-                "bad_request",
-                f"part {part_no} exceeds expected_parts={manifest.expected_parts}",
-            ),
-        )
-    if part_no not in manifest.received_parts:
-        manifest.received_parts.append(part_no)
-        manifest.received_parts.sort()
-    manifest.parts_detail[str(part_no)] = {
-        "etag": body.etag,
-        "size_bytes": body.size_bytes,
-    }
-    _get_store().save(manifest)
-    return {
-        "status": "ok",
-        "manifest_id": manifest.manifest_id,
-        "received_parts": manifest.received_parts,
-        "missing_parts": manifest.missing_parts(),
-    }
+    """One relay part of an upload record (wave I-2; ``_intake_parts``)."""
+    manifest = await run_in_threadpool(_require_manifest, manifest_id, request)
+    store = await run_in_threadpool(_get_store)
+    return await parts.receive_part(
+        request, manifest, part_no, x_part_sha256, store=store, default=get_s3_config()
+    )
 
 
 def _head_part(client: Any, bucket: str, part_key: str) -> dict[str, Any] | None:
