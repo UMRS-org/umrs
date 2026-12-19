@@ -7650,6 +7650,7 @@ name = "umrs"
 version = "0.3.2"
 source = { editable = "." }
 dependencies = [
+    { name = "defusedxml", marker = "python_full_version >= '3.11.5'" },
     { name = "jsonschema", marker = "python_full_version >= '3.11.5'" },
     { name = "umrs-protocol", marker = "python_full_version >= '3.11.5'" },
 ]
@@ -7845,6 +7846,7 @@ requires-dist = [
     { name = "boto3", marker = "extra == 'client'" },
     { name = "boto3", marker = "extra == 'client-full'" },
     { name = "charset-normalizer", marker = "extra == 'client-full'" },
+    { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "docling", marker = "extra == 'kg-ingest'", specifier = ">=2.150" },
     { name = "fastapi", marker = "extra == 'api-test'" },
     { name = "fastapi", marker = "extra == 'server-core'" },
