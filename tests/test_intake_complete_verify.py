@@ -1,0 +1,580 @@
+"""Wave I-3 (alpha plan 2026-12-20): complete, verify, ingest; the janitor.
+
+``POST /umrs/uploads/manifests/{id}/complete`` on an upload record completes
+the S3 multipart upload with the part ETags S3 returned, writes a pending
+provenance row, queues ``OBJECT_VERIFY`` with the declared SHA-256 and
+answers ``verifying``. The verdict (the provenance row ``OBJECT_VERIFY``
+writes) settles the reservation and ingests on ``verified`` (no per-file
+``on: ingest`` trigger for a record with a ``batch_id``), or deletes the
+object and releases the reservation on ``mismatch``. The janitor expires
+idle uploads. Every step is idempotent across repeats and restarts.
+
+Hermetic: the recording S3 stand-in and the fake ledger database of the
+wave I-1/I-2 tests (here also holding provenance rows), the in-memory
+manifest store, a stub job store and stubbed ingestion/trigger seams.
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import pytest
+from botocore.exceptions import ClientError
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from test_intake_relay_parts import PART, PARTS, WHOLE, FakeS3, _Config, _sha
+from test_intake_upload_record import OWNED, _FakeDb, _headers, _NoBindings
+from umrs.api import _intake_janitor as janitor_mod
+from umrs.api.disk_ledger import DiskLedger
+from umrs.data_catalog import provenance
+from umrs.data_catalog.intake_uploads import (
+    InMemoryIntakeUploadStore,
+    PgIntakeUploadStore,
+)
+from umrs.jobs.models import JobType
+from umrs.jobs.store import DuplicateJobError, InvalidTransitionError
+
+KEY = "intake/local/root/cam-a/clip.mp4"
+FINAL_ETAG = "final-etag-5"
+SHA = _sha(WHOLE)
+
+
+# -- stand-ins ------------------------------------------------------------------------
+
+
+class S3(FakeS3):
+    """FakeS3 plus completion, HEAD and DELETE of whole objects."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.objects: dict[str, dict] = {}
+        self.metadata: dict[str, dict] = {}
+
+    def create_multipart_upload(self, *, Bucket, Key, **extra):
+        created = super().create_multipart_upload(Bucket=Bucket, Key=Key, **extra)
+        self.metadata[created["UploadId"]] = dict(extra.get("Metadata") or {})
+        return created
+
+    def complete_multipart_upload(self, *, Bucket, Key, UploadId, MultipartUpload):
+        self._maybe_fail("complete")
+        named = [(p["PartNumber"], p["ETag"]) for p in MultipartUpload["Parts"]]
+        self.calls.append(("complete", Bucket, Key, UploadId, named))
+        if UploadId not in self.open:
+            raise ClientError({"Error": {"Code": "NoSuchUpload"}}, "CompleteMultipartUpload")
+        self.open.discard(UploadId)
+        self.objects[Key] = {"ETag": f'"{FINAL_ETAG}"', "Metadata": self.metadata[UploadId]}
+        return {"ETag": f'"{FINAL_ETAG}"'}
+
+    def head_object(self, *, Key, **_kw):
+        if Key not in self.objects:
+            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+        return dict(self.objects[Key])
+
+    def delete_object(self, *, Bucket, Key):
+        self.calls.append(("delete", Bucket, Key))
+        self.objects.pop(Key, None)
+
+
+class Db(_FakeDb):
+    """The I-1 fake ledger database, with provenance rows by version."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: dict[tuple, list] = {}
+
+    def _handlers(self):
+        return (
+            ("INSERT INTO object_provenance", self._insert_row),
+            ("FROM object_provenance", self._select_rows),
+            *super()._handlers()[1:],
+        )
+
+    def _insert_row(self, params):
+        values = list(params[: len(provenance._COLUMNS)])
+        self.rows.setdefault(tuple(values[:3]), values)
+        return []
+
+    def _select_rows(self, params):
+        if isinstance(params[0], list):
+            wanted = lambda b, k, _e: b in params[0] and k in params[1]  # noqa: E731
+        else:
+            wanted = lambda b, k, e: (b, k) == params[:2] and params[2] in ("", e)  # noqa: E731
+        return [tuple(row) for ref, row in self.rows.items() if wanted(*ref)]
+
+    def row(self, key: str = KEY) -> dict:
+        return dict(
+            zip(provenance._COLUMNS, self.rows[("alice-data", key, FINAL_ETAG)], strict=True)
+        )
+
+    def verdict(self, state: str, sha256: str = SHA, key: str = KEY) -> None:
+        """What OBJECT_VERIFY writes on the object version's row."""
+        found = self.rows[("alice-data", key, FINAL_ETAG)]
+        found[4], found[5] = sha256, state
+
+
+class Jobs:
+    """The durable job store's create/enqueue contract."""
+
+    def __init__(self) -> None:
+        self.created: list[tuple] = []
+        self.enqueued: list[str] = []
+        self.keys: dict[str, str] = {}
+        self.down = False
+
+    def create_job(self, *, project_id, user_id, job_type, spec, idempotency_key, **_kw):
+        if self.down:
+            raise RuntimeError("job store down")
+        if idempotency_key in self.keys:
+            raise DuplicateJobError(self.keys[idempotency_key])
+        job_id = self.keys[idempotency_key] = f"verify-{len(self.created) + 1}"
+        self.created.append((job_type, spec, project_id, user_id))
+        return job_id
+
+    def enqueue_job(self, job_id):
+        if job_id in self.enqueued:
+            raise InvalidTransitionError("queued already")
+        self.enqueued.append(job_id)
+
+
+class Ingest:
+    """The ingestion seams of ``trigger_post_upload_ingestion``; a repeat of
+    the same object version is a duplicate job, as in the real job store."""
+
+    def __init__(self) -> None:
+        self.jobs: list[dict] = []
+        self.dispatched: list[dict] = []
+
+    def enqueue(self, **kw):
+        if kw in self.jobs:
+            raise DuplicateJobError("ingest-1")
+        self.jobs.append(kw)
+        return "ingest-1"
+
+    def dispatch(self, **kw):
+        self.dispatched.append(kw)
+
+
+# -- the app ----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def s3() -> S3:
+    return S3()
+
+
+@pytest.fixture
+def store() -> InMemoryIntakeUploadStore:
+    return InMemoryIntakeUploadStore()
+
+
+@pytest.fixture
+def db() -> Db:
+    return Db()
+
+
+@pytest.fixture
+def jobs(monkeypatch) -> Jobs:
+    import umrs.api._intake_complete as complete_mod
+
+    found = Jobs()
+    monkeypatch.setattr(complete_mod, "job_store", lambda: found)
+    return found
+
+
+@pytest.fixture
+def ingest(monkeypatch) -> Ingest:
+    import umrs.api.catalog_store as catalog_store
+    import umrs.data_catalog.triggers as triggers
+
+    found = Ingest()
+    monkeypatch.setattr(triggers, "_enqueue_ingestion_job", found.enqueue)
+    monkeypatch.setattr(triggers, "_dispatch_workflow_triggers", found.dispatch)
+    monkeypatch.setattr(catalog_store, "get_optional_catalog_meta_store", lambda: None)
+    return found
+
+
+def _site(tmp_path: Path, monkeypatch) -> None:
+    from umrs.orchestrator.site_config import reset_site_config
+
+    site = tmp_path / "site.yaml"
+    site.write_text("name: intake-test\n", encoding="utf-8")
+    monkeypatch.setenv("UMRS_SITE_CONFIG", str(site))
+    reset_site_config()
+
+
+@pytest.fixture
+def client(store, s3, db, jobs, ingest, tmp_path, monkeypatch) -> TestClient:
+    import umrs.api._intake_record as record_mod
+    import umrs.api.intake_uploads as mod
+    import umrs.server.step_staging as staging
+    from umrs.orchestrator.site_config import reset_site_config
+    from umrs.shared.storage import project_storage
+
+    _site(tmp_path, monkeypatch)
+    monkeypatch.setenv("UMRS_AUTH_MODE", "mvp")
+    monkeypatch.setenv("UMRS_USER_DISK_BYTES_MAX", str(1 << 30))
+    monkeypatch.setattr(record_mod, "MIN_PART_SIZE", 16)
+    monkeypatch.setattr(mod, "_store", store)
+    monkeypatch.setattr(mod, "get_s3_config", lambda: _Config(s3))
+    monkeypatch.setattr(staging, "bucket_owned_by", lambda b, u: (b, u) in OWNED)
+    project_storage.set_project_storage_resolver(_NoBindings())
+    app = FastAPI()
+    app.include_router(mod.router)
+    app.state.umrs_db_pool = db
+    yield TestClient(app)
+    project_storage.set_project_storage_resolver(None)
+    reset_site_config()
+
+
+def _create(client, **overrides) -> str:
+    body = {
+        "bucket": "alice-data",
+        "key": KEY,
+        "size": len(WHOLE),
+        "sha256_declared": SHA,
+        "part_size": PART,
+        "content_type": "video/mp4",
+        "client_relpath": "cam-a/clip.mp4",
+        "root_label": "root",
+        **overrides,
+    }
+    resp = client.post("/umrs/uploads/manifests", json=body, headers=_headers())
+    assert resp.status_code == 200, resp.text
+    return resp.json()["manifest"]["manifest_id"]
+
+
+def _send(client, manifest_id: str, numbers=range(1, len(PARTS) + 1)) -> None:
+    for n in numbers:
+        headers = {**_headers(), "X-Part-SHA256": _sha(PARTS[n - 1])}
+        path = f"/umrs/uploads/manifests/{manifest_id}/parts/{n}"
+        assert client.put(path, content=PARTS[n - 1], headers=headers).status_code == 200
+
+
+def _complete(client, manifest_id: str):
+    return client.post(f"/umrs/uploads/manifests/{manifest_id}/complete", headers=_headers())
+
+
+def _uploaded(client, **overrides) -> str:
+    """A record with every part sent and completed."""
+    manifest_id = _create(client, **overrides)
+    _send(client, manifest_id)
+    resp = _complete(client, manifest_id)
+    assert resp.status_code == 200, resp.text
+    return manifest_id
+
+
+def _pass(store, db, s3, now: float | None = None) -> dict:
+    return janitor_mod.run_pass(store, db, _Config(s3), now=now)
+
+
+# -- complete ---------------------------------------------------------------------------
+
+
+def test_complete_names_each_part_by_the_etag_s3_returned(client, store, s3):
+    manifest_id = _create(client)
+    _send(client, manifest_id)
+    recorded = store.get(manifest_id).parts_detail
+    assert _complete(client, manifest_id).status_code == 200
+    named = [(n, f'"{recorded[str(n)]["etag"]}"') for n in range(1, len(PARTS) + 1)]
+    assert s3.ops("complete") == [("complete", "alice-data", KEY, "s3-upload-1", named)]
+    assert s3.objects[KEY]["Metadata"] == {"upload_manifest_id": manifest_id}
+
+
+def test_complete_answers_verifying_and_queues_object_verify(client, store, db, jobs, ingest):
+    manifest_id = _create(client)
+    _send(client, manifest_id)
+    body = _complete(client, manifest_id).json()
+    assert (body["status"], body["etag"], body["verify_job_id"]) == (
+        "verifying",
+        FINAL_ETAG,
+        "verify-1",
+    )
+    spec = {"bucket": "alice-data", "key": KEY, "sha256": SHA}
+    job_type, sent, _project, user = jobs.created[0]
+    assert (job_type, {k: sent[k] for k in spec}, user) == (JobType.OBJECT_VERIFY, spec, "alice")
+    assert (jobs.enqueued, store.get(manifest_id).status) == (["verify-1"], "verifying")
+    assert db.reserved_by("alice") == len(WHOLE)
+    assert ingest.jobs == []
+
+
+def test_complete_writes_a_pending_local_upload_row(client, db):
+    manifest_id = _uploaded(client)
+    row = db.row()
+    assert (row["sha256"], row["sha256_state"], row["source_kind"]) == (
+        None,
+        "pending",
+        "local_upload",
+    )
+    assert (row["size"], row["uploader"], row["content_type"]) == (len(WHOLE), "alice", "video/mp4")
+    assert '"intake_upload": "' + manifest_id in row["source_ref"]
+
+
+def test_an_origin_makes_a_source_import_row_with_its_lane(client, db):
+    origin = {"kind": "webdav", "source_id": "nc-1", "remote_path": "/cam-a/clip.mp4"}
+    _uploaded(client, origin=origin)
+    row = db.row()
+    assert row["source_kind"] == "source_import"
+    for fragment in ('"kind": "webdav"', '"source_id": "nc-1"', '"lane": "client"'):
+        assert fragment in row["source_ref"]
+
+
+def test_complete_twice_answers_the_same_state(client, s3, jobs):
+    manifest_id = _uploaded(client)
+    again = _complete(client, manifest_id)
+    assert again.status_code == 200
+    assert (again.json()["status"], again.json()["idempotent"]) == ("verifying", True)
+    assert (len(s3.ops("complete")), len(jobs.created)) == (1, 1)
+
+
+def test_complete_with_missing_parts_is_409_listing_them(client, store, s3):
+    manifest_id = _create(client)
+    _send(client, manifest_id, (1, 2, 4))
+    resp = _complete(client, manifest_id)
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["missing_parts"] == [3, 5]
+    assert (s3.ops("complete"), store.get(manifest_id).status) == ([], "uploading")
+
+
+def test_a_complete_that_stopped_before_its_answer_is_finished_by_a_repeat(client, store, jobs):
+    """S3 completed, then the job store failed: the record stays uploading
+    (503), and the repeat finds the object by its metadata."""
+    manifest_id = _create(client)
+    _send(client, manifest_id)
+    jobs.down = True
+    assert _complete(client, manifest_id).status_code == 503
+    assert store.get(manifest_id).status == "uploading"
+    jobs.down = False
+    resp = _complete(client, manifest_id)
+    assert (resp.status_code, resp.json()["status"], resp.json()["etag"]) == (
+        200,
+        "verifying",
+        FINAL_ETAG,
+    )
+
+
+def test_a_completed_record_cannot_be_aborted(client, db):
+    manifest_id = _uploaded(client)
+    resp = client.delete(f"/umrs/uploads/manifests/{manifest_id}", headers=_headers())
+    assert resp.status_code == 409
+    assert db.reserved_by("alice") == len(WHOLE)
+
+
+# -- the verdict ---------------------------------------------------------------------------
+
+
+def test_verified_settles_once_and_fires_the_trigger(client, store, s3, db, ingest):
+    manifest_id = _uploaded(client)
+    db.verdict("verified")
+    assert _pass(store, db, s3)["verdicts"] == 1
+    _pass(store, db, s3)
+    assert (
+        client.get(f"/umrs/uploads/manifests/{manifest_id}", headers=_headers()).status_code == 200
+    )
+    assert (db.state.usage, db.state.reservations) == ({"alice": len(WHOLE)}, {})
+    assert (store.get(manifest_id).status, store.get(manifest_id).reserved_bytes) == ("verified", 0)
+    assert [job["object_etag"] for job in ingest.jobs] == [FINAL_ETAG]
+    assert [d["s3_key"] for d in ingest.dispatched] == [KEY]
+
+
+def test_reading_the_record_takes_up_the_verdict(client, db, ingest):
+    manifest_id = _uploaded(client)
+    db.verdict("verified")
+    state = client.get(f"/umrs/uploads/manifests/{manifest_id}", headers=_headers()).json()
+    assert state["manifest"]["status"] == "verified"
+    assert len(ingest.dispatched) == 1
+
+
+def test_a_batch_record_fires_no_per_file_trigger(client, store, s3, db, ingest):
+    manifest_id = _uploaded(client, batch_id="batch-7")
+    db.verdict("verified")
+    _pass(store, db, s3)
+    assert store.get(manifest_id).status == "verified"
+    assert (len(ingest.jobs), ingest.dispatched) == (1, [])
+
+
+def test_mismatch_deletes_the_object_and_releases(client, store, s3, db, ingest):
+    manifest_id = _uploaded(client)
+    db.verdict("mismatch", sha256="c" * 64)
+    _pass(store, db, s3)
+    assert (s3.ops("delete"), KEY in s3.objects) == ([("delete", "alice-data", KEY)], False)
+    assert (db.state.reservations, db.state.usage) == ({}, {})
+    assert store.get(manifest_id).status == "mismatch"
+    assert db.row()["sha256_state"] == "mismatch"
+    assert (ingest.jobs, ingest.dispatched) == ([], [])
+
+
+def test_a_mismatch_leaves_a_newer_version_in_place(client, store, s3, db):
+    manifest_id = _uploaded(client)
+    s3.objects[KEY]["ETag"] = '"someone-elses"'
+    db.verdict("mismatch", sha256="c" * 64)
+    _pass(store, db, s3)
+    assert (s3.ops("delete"), store.get(manifest_id).status) == ([], "mismatch")
+
+
+def test_no_verdict_yet_leaves_the_record_verifying(client, store, s3, db, ingest):
+    manifest_id = _uploaded(client)
+    assert _pass(store, db, s3)["verdicts"] == 0
+    db.verdict("verified", sha256="d" * 64)  # an older row with other bytes
+    _pass(store, db, s3)
+    assert (store.get(manifest_id).status, db.reserved_by("alice")) == ("verifying", len(WHOLE))
+    assert ingest.jobs == []
+
+
+def test_a_restart_after_the_settle_settles_once(client, store, s3, db, ingest, monkeypatch):
+    """The settle committed, the process stopped before the state move: the
+    next pass settles nothing more and fires the trigger once."""
+    manifest_id = _uploaded(client)
+    db.verdict("verified")
+    real = store.transition
+    monkeypatch.setattr(store, "transition", lambda *_a, **_kw: 1 / 0)
+    _pass(store, db, s3)
+    assert store.get(manifest_id).status == "verifying"
+    monkeypatch.setattr(store, "transition", real)
+    _pass(store, db, s3)
+    assert (db.state.usage, db.state.reservations) == ({"alice": len(WHOLE)}, {})
+    assert (store.get(manifest_id).status, len(ingest.dispatched)) == ("verified", 1)
+
+
+# -- the ledger ----------------------------------------------------------------------------
+
+
+def test_settle_and_release_twice_are_no_ops(db):
+    ledger = DiskLedger(db)
+    ledger.reserve("alice", reservation_id="ul-1", byte_size=100)
+    assert (
+        ledger.settle("alice", reservation_id="ul-1", content_hash="h1", byte_size=90)["charged"]
+        == 90
+    )
+    second = ledger.settle("alice", reservation_id="ul-1", content_hash="h2", byte_size=90)
+    assert (second["charged"], ledger.usage("alice")) == (0, 90)
+    ledger.reserve("alice", reservation_id="ul-2", byte_size=50)
+    assert (ledger.release("ul-2"), ledger.release("ul-2")) == (50, 0)
+    late = ledger.settle("alice", reservation_id="ul-2", content_hash="h3", byte_size=50)
+    assert (late["charged"], ledger.usage("alice")) == (0, 90)
+
+
+# -- the TTL janitor -----------------------------------------------------------------------
+
+
+def test_the_janitor_expires_an_idle_upload(client, store, s3, db, monkeypatch):
+    monkeypatch.setenv(janitor_mod.TTL_ENV, "1")
+    manifest_id = _create(client)
+    _send(client, manifest_id, (1, 2))
+    assert _pass(store, db, s3, now=time.time() + 2 * 3600)["expired"] == 1
+    assert s3.ops("abort") == [("abort", "alice-data", KEY, "s3-upload-1")]
+    assert (db.state.reservations, store.get(manifest_id).status) == ({}, "expired")
+    assert store.get(manifest_id).reserved_bytes == 0
+    assert _complete(client, manifest_id).status_code == 409
+
+
+def test_the_janitor_leaves_an_active_upload(client, store, s3, db):
+    manifest_id = _create(client)
+    _send(client, manifest_id, (1,))
+    assert _pass(store, db, s3, now=time.time() + 71 * 3600)["expired"] == 0
+    assert (store.get(manifest_id).status, s3.ops("abort")) == ("uploading", [])
+
+
+def test_an_upload_s3_forgot_expires_too(client, store, s3, db):
+    manifest_id = _create(client)
+    _send(client, manifest_id, (1,))
+    s3.open.clear()  # the store's lifecycle rule aborted it already
+    _pass(store, db, s3, now=time.time() + 73 * 3600)
+    assert (store.get(manifest_id).status, db.state.reservations) == ("expired", {})
+
+
+def test_a_failed_expiry_cleanup_is_finished_by_a_later_pass(client, store, s3, db):
+    manifest_id = _create(client)
+    _send(client, manifest_id, (1,))
+    s3.fail["abort"] = "InternalError"
+    _pass(store, db, s3, now=time.time() + 73 * 3600)
+    assert (store.get(manifest_id).status, db.reserved_by("alice")) == ("expired", len(WHOLE))
+    del s3.fail["abort"]
+    assert _pass(store, db, s3)["expired_cleaned"] == 1
+    assert (db.state.reservations, store.get(manifest_id).reserved_bytes) == ({}, 0)
+
+
+def test_the_ttl_falls_back_to_72_hours(monkeypatch):
+    for value, hours in (("", 72), ("junk", 72), ("-1", 72), ("0.5", 0.5)):
+        monkeypatch.setenv(janitor_mod.TTL_ENV, value)
+        assert janitor_mod.ttl_seconds() == hours * 3600
+
+
+# -- wiring ---------------------------------------------------------------------------------
+
+
+def test_the_orchestrator_janitor_runs_injected_passes():
+    import asyncio
+
+    from umrs.orchestrator.janitor import Janitor, JanitorConfig
+
+    janitor, ran = Janitor(config=JanitorConfig()), []
+    janitor.add_periodic_pass("broken", lambda: 1 / 0)
+    janitor.add_periodic_pass("intake", lambda: ran.append("intake"))
+    asyncio.run(janitor._run_periodic_passes())
+    assert ran == ["intake"]
+
+
+def test_wire_janitor_registers_the_intake_pass(monkeypatch, store, s3, db):
+    import umrs.api.intake_uploads as mod
+
+    monkeypatch.setattr(mod, "_store", store)
+    monkeypatch.setattr(mod, "get_s3_config", lambda: _Config(s3))
+    passes: dict = {}
+    fake = type("J", (), {"add_periodic_pass": lambda _s, n, w: passes.update({n: w})})()
+    janitor_mod.wire_janitor(fake, lambda: db)
+    assert passes["intake_uploads"]() == {"expired": 0, "expired_cleaned": 0, "verdicts": 0}
+
+
+# -- schema and stores ----------------------------------------------------------------------
+
+
+def test_source_import_is_a_provenance_kind_by_migration():
+    from umrs import migrations
+
+    sql = next(migrations.MIGRATIONS_DIR.glob("0159_*.sql")).read_text(encoding="utf-8")
+    for kind in ("source_import", "local_upload", "nextcloud", "step_output", "legacy"):
+        assert f"'{kind}'" in sql
+    assert "source_import" in provenance.SOURCE_KINDS
+
+
+class _Pool:
+    def __init__(self) -> None:
+        self.calls: list = []
+
+    def getconn(self):
+        return self
+
+    def putconn(self, _conn) -> None:
+        return None
+
+    def cursor(self):
+        pool = self
+
+        class _Cur:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return None
+
+            def execute(self, sql, params=()):
+                pool.calls.append((" ".join(sql.split()), params))
+
+            def fetchone(self):
+                return ("ul-1",)
+
+        return _Cur()
+
+    def commit(self) -> None:
+        return None
+
+
+def test_the_pg_transition_is_one_guarded_update():
+    pool = _Pool()
+    assert PgIntakeUploadStore(pool).transition("ul-1", "uploading", status="expired") is True
+    sql, params = pool.calls[0]
+    assert sql.endswith("WHERE manifest_id = %s AND status = %s RETURNING manifest_id")
+    assert params == ("expired", "ul-1", "uploading")
+    with pytest.raises(TypeError):
+        PgIntakeUploadStore(pool).transition("ul-1", "uploading", owner="mallory")

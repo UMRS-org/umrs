@@ -23,6 +23,18 @@ record's bucket. ``s3_upload_id`` (migration 0158) names that upload; it is
 set once (:meth:`claim_upload_id`). Each received part is added on its own
 (:meth:`record_part`), so two parts sent at once never overwrite each other's
 entry in ``parts_detail``.
+
+Wave I-3 (2026-12-20): completion, verification and the TTL janitor
+(``umrs.api._intake_complete``, ``_intake_verify``, ``_intake_janitor``) move
+a record through the states migration 0157 already allows::
+
+    uploading -> verifying   (complete: S3 multipart completed, OBJECT_VERIFY queued)
+              -> expired     (TTL janitor: S3 upload aborted, reservation released)
+    verifying -> verified    (the reservation settled, then ingest)
+              -> mismatch    (the object deleted, the reservation released)
+
+Every such move is a compare-and-set (:meth:`transition`): two processes, or a
+restart in between, move a record once.
 """
 
 from __future__ import annotations
@@ -42,6 +54,10 @@ STATUS_UPLOADING = "uploading"
 STATUS_ASSEMBLED = "assembled"
 STATUS_FAILED = "failed"
 STATUS_ABORTED = "aborted"
+STATUS_VERIFYING = "verifying"
+STATUS_VERIFIED = "verified"
+STATUS_MISMATCH = "mismatch"
+STATUS_EXPIRED = "expired"
 
 _STORE_BACKEND_ENV = "UMRS_INTAKE_UPLOAD_STORE_BACKEND"
 
@@ -248,6 +264,30 @@ class InMemoryIntakeUploadStore:
             manifest.updated_at = time.time()
             return True
 
+    def transition(self, manifest_id: str, from_status: str, **changes: Any) -> bool:
+        """Apply *changes* only while the record is *from_status* (wave I-3)."""
+        _transition_sets(changes)
+        with self._lock:
+            manifest = self._manifests.get(manifest_id)
+            if manifest is None or manifest.status != from_status:
+                return False
+            for name, value in changes.items():
+                setattr(manifest, name, value)
+            manifest.updated_at = time.time()
+            return True
+
+    def stale(
+        self, *, status: str, before: float, limit: int = 100
+    ) -> list[IntakeUploadManifest]:
+        """Records in *status* untouched since *before*, oldest first."""
+        found = [
+            m
+            for m in self._manifests.values()
+            if m.status == status and m.updated_at < before
+        ]
+        found.sort(key=lambda m: m.updated_at)
+        return found[:limit]
+
 
 # ── Postgres store ────────────────────────────────────────────────────────────
 
@@ -413,6 +453,30 @@ class PgIntakeUploadStore:
         params = (str(part_no), json.dumps(detail), part_no, manifest_id, str(part_no))
         return self._write_returning(_RECORD_PART, params) is not None
 
+    def transition(self, manifest_id: str, from_status: str, **changes: Any) -> bool:
+        """Apply *changes* in one UPDATE guarded by ``status = from_status``
+        (wave I-3); False when the record is gone or in another state."""
+        sql = (
+            "UPDATE intake_upload_manifests SET "
+            f"{', '.join(_transition_sets(changes))}, updated_at = now() "
+            "WHERE manifest_id = %s AND status = %s RETURNING manifest_id"
+        )
+        params = (*changes.values(), manifest_id, from_status)
+        return self._write_returning(sql, params) is not None
+
+    def stale(
+        self, *, status: str, before: float, limit: int = 100
+    ) -> list[IntakeUploadManifest]:
+        """Records in *status* untouched since *before*, oldest first."""
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(_STALE, (status, before, limit))
+                rows = cur.fetchall()
+        finally:
+            self._pool.putconn(conn)
+        return [_manifest_from_row(row) for row in rows]
+
     def _write_returning(self, sql: str, params: tuple[Any, ...]) -> Any:
         conn = self._pool.getconn()
         try:
@@ -441,6 +505,30 @@ _RECORD_PART = """UPDATE intake_upload_manifests
         updated_at = now()
     WHERE manifest_id = %s AND status = 'uploading' AND NOT (parts_detail ? %s)
     RETURNING manifest_id"""
+
+
+_STALE = (
+    f"{_SELECT} WHERE status = %s AND updated_at < to_timestamp(%s) "
+    "ORDER BY updated_at LIMIT %s"
+)
+
+#: The columns a transition may set (column names never come from a caller).
+_TRANSITION_COLUMNS = {
+    "status": "status = %s",
+    "final_etag": "final_etag = %s",
+    "size_bytes": "size_bytes = %s",
+    "reserved_bytes": "reserved_bytes = %s",
+    "error_note": "error_note = %s",
+    "assembled_at": "assembled_at = to_timestamp(%s)",
+}
+
+
+def _transition_sets(changes: dict[str, Any]) -> list[str]:
+    """The SET clauses of *changes*; an unknown column is a TypeError."""
+    unknown = set(changes) - set(_TRANSITION_COLUMNS)
+    if unknown or not changes:
+        raise TypeError(f"bad intake transition columns {sorted(unknown)}")
+    return [_TRANSITION_COLUMNS[name] for name in changes]
 
 
 def _json_value(value: Any, empty: Any) -> Any:
@@ -497,6 +585,14 @@ def build_default_store(db_pool: Any = None) -> Any:
 
 
 __all__ = [
+    "STATUS_ABORTED",
+    "STATUS_ASSEMBLED",
+    "STATUS_EXPIRED",
+    "STATUS_FAILED",
+    "STATUS_MISMATCH",
+    "STATUS_UPLOADING",
+    "STATUS_VERIFIED",
+    "STATUS_VERIFYING",
     "InMemoryIntakeUploadStore",
     "IntakeUploadManifest",
     "PgIntakeUploadStore",

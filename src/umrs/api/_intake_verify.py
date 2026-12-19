@@ -1,0 +1,234 @@
+"""The verdict on a completed intake upload (wave I-3 of the alpha plan, 2026-12-20).
+
+``OBJECT_VERIFY`` (``umrs.jobs.object_verify``) re-reads the object and
+records its verdict on the object version's provenance row, in Postgres.
+:func:`reconcile` reads that verdict for one ``verifying`` record and
+finishes it; the TTL janitor pass (``_intake_janitor``) runs it for every
+``verifying`` record, and ``GET /manifests/{id}`` for the record it reads:
+
+* ``verified`` with the declared SHA-256: the reservation is settled into a
+  charge (decision A6: reserve at create, settle on success), the normal
+  ingest path runs (catalog stub, ``DATA_INGESTION``) and ``on: ingest``
+  workflow triggers fire, except for a record with a ``batch_id`` (ADR-115
+  D-6: the batch owns them); the record becomes ``verified``;
+* ``mismatch``: the object version is deleted, the reservation released, the
+  record becomes ``mismatch``; the provenance row stays ``mismatch``; nothing
+  is ingested or triggered;
+* no verdict yet (``pending``, or a verified row with another hash, which the
+  queued verify turns into ``mismatch``): nothing.
+
+A reconciler rather than a hook in the job: the verdict and the record are
+both in Postgres, so a restart between them loses nothing, and the jobs layer
+may not import the API (``.importlinter``). The state move is a
+compare-and-set that comes last; settle and release are keyed on the
+reservation, so a restart or a second process settles or releases once. The
+ingest runs before the move: a repeat finds the ``DATA_INGESTION`` job of
+this object version already there (its idempotency key), and
+``trigger_post_upload_ingestion`` then fires no trigger again.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+from pathlib import PurePosixPath
+from typing import Any
+
+from botocore.exceptions import ClientError
+from fastapi import HTTPException
+
+from umrs.data_catalog.intake_uploads import (
+    STATUS_MISMATCH,
+    STATUS_VERIFIED,
+    STATUS_VERIFYING,
+    IntakeUploadManifest,
+)
+from umrs.data_catalog.provenance import lookup
+from umrs.shared.storage.s3_config import S3Config
+
+from . import _intake_parts as parts
+from . import _intake_record as record
+from .disk_ledger import DiskLedger
+
+logger = logging.getLogger(__name__)
+
+_ABSENT = frozenset({"404", "NoSuchKey", "NotFound"})
+MISMATCH_NOTE = "the stored bytes do not hash to the declared SHA-256"
+
+
+def verdict(pool: Any, manifest: IntakeUploadManifest) -> str | None:
+    """``verified``, ``mismatch`` or None (no verdict yet, no database)."""
+    if pool is None or not manifest.final_etag:
+        return None
+    conn = pool.getconn()
+    try:
+        row = lookup(
+            conn, manifest.target_bucket, manifest.target_key, manifest.final_etag
+        )
+    finally:
+        pool.putconn(conn)
+    if row.sha256_state == "mismatch":
+        return STATUS_MISMATCH
+    if row.sha256_state == "verified" and row.sha256 == manifest.sha256_declared:
+        return STATUS_VERIFIED
+    return None
+
+
+# -- verified ---------------------------------------------------------------------------
+
+
+def settle(pool: Any, manifest: IntakeUploadManifest) -> int:
+    """Settle the reservation into a charge of the verified bytes; the bytes
+    still reserved afterwards. A refused charge (the limit was lowered since
+    create) keeps the reservation, which goes on counting against the quota."""
+    if pool is None:
+        return 0
+    conn = pool.getconn()
+    try:
+        DiskLedger(conn).settle(
+            manifest.owner,
+            reservation_id=manifest.manifest_id,
+            content_hash=manifest.sha256_declared,
+            byte_size=int(manifest.size_bytes or manifest.size_declared or 0),
+        )
+    except HTTPException:
+        logger.warning(
+            "intake %s: the settle was refused; the reservation stays",
+            manifest.manifest_id,
+        )
+        return int(manifest.reserved_bytes)
+    except Exception:
+        with contextlib.suppress(Exception):
+            conn.rollback()
+        raise
+    finally:
+        pool.putconn(conn)
+    return 0
+
+
+def ingest(manifest: IntakeUploadManifest) -> str | None:
+    """The normal ingest path; per-file ``on: ingest`` triggers only when the
+    record has no batch (ADR-115 D-6)."""
+    from umrs.data_catalog import triggers
+
+    return triggers.trigger_post_upload_ingestion(
+        None,  # unused by the trigger; the ingestion job resolves the store
+        manifest.target_bucket,
+        s3_key=manifest.target_key,
+        object_etag=str(manifest.final_etag),
+        project_id=manifest.project_id,
+        owner=manifest.owner or manifest.project_id,
+        filename=PurePosixPath(manifest.target_key).name,
+        dispatch_triggers=not manifest.batch_id,
+    )
+
+
+def on_verified(store: Any, pool: Any, manifest: IntakeUploadManifest) -> bool:
+    """Settle, ingest, then ``verifying`` -> ``verified``."""
+    kept = settle(pool, manifest)
+    ingest(manifest)
+    return bool(
+        store.transition(
+            manifest.manifest_id,
+            STATUS_VERIFYING,
+            status=STATUS_VERIFIED,
+            reserved_bytes=kept,
+        )
+    )
+
+
+# -- mismatch ---------------------------------------------------------------------------
+
+
+def stored_etag(client: Any, manifest: IntakeUploadManifest) -> str | None:
+    """The live ETag at the record's key; None when no object is there. Any
+    other store failure raises (the pass tries again)."""
+    try:
+        head = client.head_object(
+            Bucket=manifest.target_bucket, Key=manifest.target_key
+        )
+    except ClientError as exc:
+        if parts._store_error(exc) in _ABSENT:
+            return None
+        raise
+    return str(head.get("ETag") or "").strip('"') or None
+
+
+def drop_version(client: Any, manifest: IntakeUploadManifest) -> bool:
+    """Delete the record's object version; a newer write at the key stays."""
+    live = stored_etag(client, manifest)
+    if live is None:
+        return False
+    if live != manifest.final_etag:
+        logger.warning(
+            "intake %s: %s/%s holds a newer version; left in place",
+            manifest.manifest_id,
+            manifest.target_bucket,
+            manifest.target_key,
+        )
+        return False
+    client.delete_object(Bucket=manifest.target_bucket, Key=manifest.target_key)
+    return True
+
+
+def on_mismatch(
+    store: Any, pool: Any, manifest: IntakeUploadManifest, default: S3Config
+) -> bool:
+    """Delete the object, release the reservation, then ``verifying`` ->
+    ``mismatch``. No ingest and no trigger."""
+    drop_version(parts.store_client(manifest, default), manifest)
+    record.release(pool, manifest)
+    return bool(
+        store.transition(
+            manifest.manifest_id,
+            STATUS_VERIFYING,
+            status=STATUS_MISMATCH,
+            reserved_bytes=0,
+            error_note=MISMATCH_NOTE,
+        )
+    )
+
+
+# -- the reconciler ---------------------------------------------------------------------
+
+
+def reconcile(
+    store: Any, pool: Any, manifest: IntakeUploadManifest, default: S3Config
+) -> str | None:
+    """Finish one ``verifying`` record on its verdict; the state it reached
+    (None while there is no verdict)."""
+    if manifest.status != STATUS_VERIFYING:
+        return None
+    found = verdict(pool, manifest)
+    if found == STATUS_VERIFIED:
+        on_verified(store, pool, manifest)
+    elif found == STATUS_MISMATCH:
+        on_mismatch(store, pool, manifest, default)
+    return found
+
+
+def reconcile_quietly(
+    store: Any, pool: Any, manifest: IntakeUploadManifest, default: S3Config
+) -> IntakeUploadManifest:
+    """:func:`reconcile` for a read: the record as it is afterwards; a
+    failure is logged and the janitor pass tries again."""
+    try:
+        reconcile(store, pool, manifest, default)
+    except Exception:  # a read never fails on the reconciler
+        logger.warning(
+            "intake %s: verdict not taken up", manifest.manifest_id, exc_info=True
+        )
+    return store.get(manifest.manifest_id) or manifest
+
+
+__all__ = [
+    "MISMATCH_NOTE",
+    "drop_version",
+    "ingest",
+    "on_mismatch",
+    "on_verified",
+    "reconcile",
+    "reconcile_quietly",
+    "settle",
+    "verdict",
+]

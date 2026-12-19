@@ -48,6 +48,9 @@ STORE_CONSUMER_CENSUS = {
     # Other server-side readers and maintenance commands use the default store.
     "api/catalog.py": "server_default",
     "api/intake_uploads.py": "server_default",
+    # Wave I-3: the janitor pass hands the same default to the record's bucket
+    # resolver as the intake routes do.
+    "api/_intake_janitor.py": "server_default",
     "api/jobs.py": "server_default",
     "api/projects.py": "server_default",
     "api/vision.py": "server_default",

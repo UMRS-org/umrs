@@ -19,7 +19,8 @@ ADR-115 D-5): ``bucket``, a raw ``key``, ``size``, ``sha256_declared``,
 
 The record is owned by the creating user: only they read, list, write or
 abort it; an admin may read it. Abort releases the reservation. Parts
-(wave I-2), completion and verification (I-3) and lookup (I-4) are not here.
+(wave I-2, ``_intake_parts``), completion and verification (I-3,
+``_intake_complete``, ``_intake_verify``) and lookup (I-4) are not here.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from umrs.data_catalog.intake_uploads import (
     STATUS_ABORTED,
-    STATUS_ASSEMBLED,
+    STATUS_EXPIRED,
     STATUS_UPLOADING,
     IntakeUploadManifest,
 )
@@ -368,16 +369,26 @@ def may_access(
 
 
 def abort(store: Any, pool: Any, manifest: IntakeUploadManifest) -> dict[str, Any]:
-    """Abort an open upload and release its reservation (idempotent)."""
-    if manifest.status == STATUS_ASSEMBLED:
+    """Abort an open upload and release its reservation (idempotent).
+
+    Only an ``uploading`` record is aborted; an aborted or expired one answers
+    as it is. A completed one (``verifying`` and after, wave I-3, or a legacy
+    ``assembled``) is 409: its reservation belongs to the verification."""
+    if manifest.status in (STATUS_ABORTED, STATUS_EXPIRED):
+        return {
+            "status": manifest.status,
+            "manifest": manifest.to_dict(),
+            "released_bytes": 0,
+        }
+    if manifest.status != STATUS_UPLOADING:
         raise_typed(
-            PlatformError.intake("conflict", "an assembled upload cannot be aborted")
+            PlatformError.intake(
+                "conflict", f"a {manifest.status} upload cannot be aborted"
+            )
         )
-    released = 0
-    if manifest.status != STATUS_ABORTED:
-        released = release(pool, manifest)
-        manifest.status = STATUS_ABORTED
-        store.save(manifest)
+    released = release(pool, manifest)
+    manifest.status = STATUS_ABORTED
+    store.save(manifest)
     return {
         "status": STATUS_ABORTED,
         "manifest": manifest.to_dict(),

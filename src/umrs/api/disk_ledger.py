@@ -10,7 +10,9 @@ s3-staged durable uploads downstream of it).
 
 Reservations (wave I-1, alpha plan decision A6, ADR-128): an intake upload
 reserves its declared size at create (``user_disk_reservations``, migration
-0157); abort releases it and completion settles it into a charge.
+0157); abort, TTL expiry or a verify mismatch releases it, and a verified
+upload settles it into a charge (wave I-3). Both are keyed on the reservation
+id, so a repeat (a restart, a second process) changes nothing.
 """
 
 from __future__ import annotations
@@ -136,7 +138,8 @@ class DiskLedger:
         self._conn.commit()
         return {"reserved": byte_size, "held": held + byte_size, "limit": limit}
 
-    def _delete_reservation(self, reservation_id: str) -> int:
+    def _delete_reservation(self, reservation_id: str) -> int | None:
+        """The bytes the deleted reservation held; None when there was none."""
         cur = self._conn.cursor()
         cur.execute(
             "DELETE FROM user_disk_reservations WHERE reservation_id = %s "
@@ -144,13 +147,14 @@ class DiskLedger:
             (reservation_id,),
         )
         row = cur.fetchone()
-        return int(row[0]) if row else 0
+        return int(row[0]) if row else None
 
     def release(self, reservation_id: str) -> int:
-        """Drop one reservation (abort, TTL); the bytes it held, 0 if none."""
+        """Drop one reservation (abort, TTL, mismatch); the bytes it held, 0
+        if none (a second release is a no-op)."""
         released = self._delete_reservation(reservation_id)
         self._conn.commit()
-        return released
+        return released or 0
 
     def settle(
         self,
@@ -162,8 +166,15 @@ class DiskLedger:
     ) -> dict[str, int]:
         """Turn a reservation into a charge of the stored bytes, in one
         transaction: the reservation goes, :meth:`charge` runs (hash-dedup
-        included). A refused charge rolls back, so the reservation stays."""
+        included). A refused charge rolls back, so the reservation stays.
+
+        Keyed on the reservation (wave I-3): with no reservation (settled or
+        released already, by this or another process) nothing is charged, so
+        a second settle after a restart is a no-op."""
         released = self._delete_reservation(reservation_id)
+        if released is None:
+            self._conn.commit()
+            return {"charged": 0, "released": 0, "limit": disk_bytes_max()}
         try:
             charged = self._charge_rows(
                 user_id, content_hash=content_hash, byte_size=byte_size
