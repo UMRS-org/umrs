@@ -223,13 +223,13 @@ def test_owned_bucket_upload_records_provenance_too(monkeypatch) -> None:
     r = client.post(
         "/umrs/files/upload",
         files={"file": ("a.mp4", BODY, "video/mp4")},
-        data={"bucket": "alice.p.a", "key": "intake/a.mp4"},
+        data={"bucket": "alice.p.a", "key": "uploads/a.mp4"},
         headers={"X-User-ID": "alice"},
     )
     assert r.status_code == 200, r.text
     assert r.json()["sha256"] == SHA
     [row] = pool.rows()
-    assert (row["bucket"], row["key"], row["uploader"]) == ("alice.p.a", "intake/a.mp4", "alice")
+    assert (row["bucket"], row["key"], row["uploader"]) == ("alice.p.a", "uploads/a.mp4", "alice")
 
 
 # ── step-lane collection ────────────────────────────────────────────────────

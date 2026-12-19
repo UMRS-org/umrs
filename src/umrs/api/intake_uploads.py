@@ -32,6 +32,10 @@ the whole object, charge at complete) is removed with it: its parts could
 only arrive through the presign route removed in wave I-2, so a legacy
 manifest's complete is now 409.
 
+Wave I-4 (2026-12-20): ``POST /umrs/uploads/lookup`` answers, for up to
+1000 local files, ``present_verified``, ``in_progress``, ``present_changed``
+or ``absent`` in a bucket the caller may use (``_intake_lookup``).
+
 Resume semantics: manifests persist; ``GET /manifests/{id}`` lists received
 and missing parts, so a client sends only the missing ones; ``complete`` is
 idempotent (it answers the record's state once it is completed). Per-part
@@ -58,6 +62,7 @@ from umrs.data_catalog.intake_uploads import (
 from ..knowledge.access_scope import writable_project_for
 from ..shared.storage.s3_config import S3Config, get_s3_config
 from . import _intake_complete as complete
+from . import _intake_lookup as lookup
 from . import _intake_parts as parts
 from . import _intake_record as record
 from . import _intake_verify as verify
@@ -257,4 +262,17 @@ def complete_manifest(
         store=_get_store(),
         pool=getattr(request.app.state, "umrs_db_pool", None),
         default=get_s3_config(),
+    )
+
+
+@router.post("/lookup", response_model=dict[str, Any])
+def lookup_uploads(body: lookup.LookupRequest, request: Request) -> dict[str, Any]:
+    """Which local files the caller's bucket already holds (wave I-4,
+    ``_intake_lookup``): one state per item, in the request order; a bucket
+    the caller may not use is 403, more than 1000 items 422."""
+    return lookup.lookup(
+        body,
+        request_caller_scope(request),
+        store=_get_store(),
+        pool=getattr(request.app.state, "umrs_db_pool", None),
     )

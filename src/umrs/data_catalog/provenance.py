@@ -522,6 +522,16 @@ CREATE_ONLY_PREFIXES = ("reviews/",)
 SERVER_ONLY = "server_only"
 CREATE_ONLY = "create_only"
 
+#: The intake area (ADR-115 D-6, O-8: write-once originals), in every bucket:
+#: written only through an upload record (``/umrs/uploads/manifests``), which
+#: verifies the bytes; the single-request files upload refuses it (wave I-4).
+INTAKE_PREFIX = "intake/"
+
+
+def intake_key(key: str) -> bool:
+    """Whether *key* (as the store names it) is under :data:`INTAKE_PREFIX`."""
+    return str(key or "").lstrip("/").startswith(INTAKE_PREFIX)
+
 
 def output_prefix_rule(bucket: str, key: str) -> str | None:
     """:data:`SERVER_ONLY`, :data:`CREATE_ONLY` or None for a client write of
@@ -769,6 +779,7 @@ __all__ = [
     "CREATE_ONLY",
     "CREATE_ONLY_PREFIXES",
     "DEFAULT_CONTENT_TYPE",
+    "INTAKE_PREFIX",
     "OUTPUT_BUCKET_SUFFIX",
     "RESERVED_ETAG",
     "SERVER_ONLY",
@@ -783,6 +794,7 @@ __all__ = [
     "VerifyOutcome",
     "content_type_for",
     "hashed",
+    "intake_key",
     "legacy_record",
     "live_etag",
     "lookup",
