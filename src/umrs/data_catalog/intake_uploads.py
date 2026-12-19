@@ -17,6 +17,12 @@ SHA-256, the part size, an optional batch, the transfer mode, the bytes it
 reserved in the disk ledger, and an optional origin (ADR-131 D-4). A manifest
 made by the legacy ``target_key``/``expected_parts`` form has no declared
 SHA-256 (:attr:`IntakeUploadManifest.is_record` is false).
+
+Wave I-2 (2026-12-20): relay parts go into a native S3 multipart upload in the
+record's bucket. ``s3_upload_id`` (migration 0158) names that upload; it is
+set once (:meth:`claim_upload_id`). Each received part is added on its own
+(:meth:`record_part`), so two parts sent at once never overwrite each other's
+entry in ``parts_detail``.
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -70,6 +77,8 @@ class IntakeUploadManifest:
     client_relpath: str | None = None
     root_label: str | None = None
     client_mtime: float | None = None
+    # -- the S3 multipart upload of the relay parts (wave I-2, migration 0158) --
+    s3_upload_id: str | None = None
 
     @property
     def is_record(self) -> bool:
@@ -187,6 +196,7 @@ class InMemoryIntakeUploadStore:
 
     def __init__(self) -> None:
         self._manifests: dict[str, IntakeUploadManifest] = {}
+        self._lock = threading.Lock()
 
     def create(self, manifest: IntakeUploadManifest) -> str:
         self._manifests[manifest.manifest_id] = manifest
@@ -211,6 +221,32 @@ class InMemoryIntakeUploadStore:
         manifests = [m for m in self._manifests.values() if _matches(m, wanted)]
         manifests.sort(key=lambda m: m.created_at, reverse=True)
         return manifests[:limit]
+
+    def claim_upload_id(self, manifest_id: str, upload_id: str) -> str | None:
+        """Set the S3 upload id once; the id the record holds afterwards
+        (None when the record is gone or no longer uploading)."""
+        with self._lock:
+            manifest = self._manifests.get(manifest_id)
+            if manifest is None or manifest.status != STATUS_UPLOADING:
+                return None
+            manifest.s3_upload_id = manifest.s3_upload_id or upload_id
+            return manifest.s3_upload_id
+
+    def record_part(
+        self, manifest_id: str, part_no: int, detail: dict[str, Any]
+    ) -> bool:
+        """Add one received part; False when the part is already recorded or
+        the record is gone or no longer uploading."""
+        with self._lock:
+            manifest = self._manifests.get(manifest_id)
+            if manifest is None or manifest.status != STATUS_UPLOADING:
+                return False
+            if str(part_no) in manifest.parts_detail:
+                return False
+            manifest.parts_detail[str(part_no)] = dict(detail)
+            manifest.received_parts = sorted({*manifest.received_parts, part_no})
+            manifest.updated_at = time.time()
+            return True
 
 
 # ── Postgres store ────────────────────────────────────────────────────────────
@@ -243,6 +279,8 @@ _COLUMNS = (
     "client_relpath",
     "root_label",
     "client_mtime",
+    # 0158 (wave I-2): the S3 multipart upload of the relay parts
+    "s3_upload_id",
 )
 _SELECT = f"SELECT {', '.join(_COLUMNS)} FROM intake_upload_manifests"
 _INSERT = (
@@ -360,6 +398,49 @@ class PgIntakeUploadStore:
         finally:
             self._pool.putconn(conn)
         return [_manifest_from_row(row) for row in rows]
+
+    def claim_upload_id(self, manifest_id: str, upload_id: str) -> str | None:
+        """Set the S3 upload id once (the row lock makes it one winner); the
+        id the record holds afterwards, None when it is not uploading."""
+        row = self._write_returning(_CLAIM_UPLOAD_ID, (upload_id, manifest_id))
+        return None if row is None else row[0]
+
+    def record_part(
+        self, manifest_id: str, part_no: int, detail: dict[str, Any]
+    ) -> bool:
+        """Add one received part in a single UPDATE; False when the part is
+        already recorded or the record is not uploading."""
+        params = (str(part_no), json.dumps(detail), part_no, manifest_id, str(part_no))
+        return self._write_returning(_RECORD_PART, params) is not None
+
+    def _write_returning(self, sql: str, params: tuple[Any, ...]) -> Any:
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                row = cur.fetchone()
+            conn.commit()
+            return row
+        finally:
+            self._pool.putconn(conn)
+
+
+_CLAIM_UPLOAD_ID = """UPDATE intake_upload_manifests
+    SET s3_upload_id = COALESCE(s3_upload_id, %s), updated_at = now()
+    WHERE manifest_id = %s AND status = 'uploading'
+    RETURNING s3_upload_id"""
+
+_RECORD_PART = """UPDATE intake_upload_manifests
+    SET parts_detail = parts_detail || jsonb_build_object(%s::text, %s::jsonb),
+        received_parts = (
+            SELECT jsonb_agg(n ORDER BY n) FROM (
+                SELECT DISTINCT value::int AS n
+                FROM jsonb_array_elements_text(received_parts || to_jsonb(%s::int))
+            ) AS parts
+        ),
+        updated_at = now()
+    WHERE manifest_id = %s AND status = 'uploading' AND NOT (parts_detail ? %s)
+    RETURNING manifest_id"""
 
 
 def _json_value(value: Any, empty: Any) -> Any:

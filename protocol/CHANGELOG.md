@@ -7,6 +7,12 @@ removals happen only at a major version (see `errors.py`).
 
 ### Added
 
+- `intake.part_sha256_mismatch` (400), `intake.part_too_large` (413),
+  `intake.part_size_mismatch` (400) and `intake.store_unavailable` (503): a
+  relay part (`PUT /umrs/uploads/manifests/{id}/parts/{n}`) whose bytes do
+  not hash to its `X-Part-SHA256` header, that is larger than the record's
+  part size, whose size is not the one its position needs, or that the object
+  store did not take; nothing is recorded for the part.
 - `intake.transfer_mode_not_allowed` (409): the upload asked for a transfer
   mode (`relay` or `direct`) the site's `data_transfer` setting does not
   allow; the server never switches it to another mode
