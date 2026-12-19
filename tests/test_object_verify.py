@@ -319,6 +319,26 @@ def test_runs_in_an_input_bucket_is_an_ordinary_key(monkeypatch) -> None:
     assert r.status_code == 200, r.text
 
 
+# ── the intake area (ADR-115 O-8, wave I-4) ─────────────────────────────────
+
+
+@pytest.mark.parametrize("bucket", [OUT, "alice.p.a"])
+@pytest.mark.parametrize("key", ["intake/local/root/a.mp4", "/intake/a.mp4"])
+def test_a_client_upload_under_intake_is_409_before_any_store_call(
+    monkeypatch, bucket, key
+) -> None:
+    s3, pool = _S3(), _Pool()
+    r = _save(_app(monkeypatch, s3, pool), key, bucket=bucket, create_only="true")
+    assert (r.status_code, r.headers.get(ERROR_CODE)) == (409, "files.intake_prefix_reserved")
+    assert (s3.calls, s3.objects, pool.db.rows) == ([], {}, {})
+
+
+@pytest.mark.parametrize("key", ["intakes/a.mp4", "data/intake/a.mp4"])
+def test_a_key_that_only_resembles_intake_is_ordinary(monkeypatch, key) -> None:
+    r = _save(_app(monkeypatch, _S3(), _Pool()), key, bucket="alice.p.a")
+    assert r.status_code == 200, r.text
+
+
 def test_a_presigned_put_under_runs_or_reviews_is_refused(monkeypatch) -> None:
     s3 = _S3()
     client = TestClient(_app(monkeypatch, s3, _Pool(), project="runs"))
@@ -431,10 +451,10 @@ def test_a_failed_put_gives_the_key_back(monkeypatch) -> None:
 
 def test_create_only_true_makes_any_key_write_once(monkeypatch) -> None:
     app = _app(monkeypatch, _S3(), _Pool())
-    first = _save(app, "intake/a.mp4", create_only="true")
+    first = _save(app, "inbox/a.mp4", create_only="true")
     assert first.status_code == 201, first.text
-    assert _save(app, "intake/a.mp4", create_only="true").status_code == 409
-    assert _save(app, "intake/b.mp4").status_code == 200
+    assert _save(app, "inbox/a.mp4", create_only="true").status_code == 409
+    assert _save(app, "inbox/b.mp4").status_code == 200
 
 
 def test_reads_never_see_a_reservation_row() -> None:

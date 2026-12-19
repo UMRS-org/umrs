@@ -7,6 +7,12 @@ removals happen only at a major version (see `errors.py`).
 
 ### Added
 
+- `files.intake_prefix_reserved` (409): `POST /umrs/files/upload` named a key
+  under `intake/`; that area is written only through an upload record
+  (`POST /umrs/uploads/manifests`), whose bytes the server verifies (ADR-115
+  O-8). `POST /umrs/uploads/lookup` (new) adds no code: a bucket the caller
+  may not use is `files.bucket_denied` (403), more than 1000 items is the
+  request-validation 422.
 - `intake.part_sha256_mismatch` (400), `intake.part_too_large` (413),
   `intake.part_size_mismatch` (400) and `intake.store_unavailable` (503): a
   relay part (`PUT /umrs/uploads/manifests/{id}/parts/{n}`) whose bytes do

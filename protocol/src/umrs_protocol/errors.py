@@ -636,6 +636,9 @@ FILES_ERRORS = {
     "files.prefix_write_denied": 403,
     "files.create_only_exists": 409,
     "files.create_only_unavailable": 503,
+    # Wave I-4 (2026-12-20, ADR-115 O-8): the single-request upload named a key
+    # under intake/, which only an upload record (/umrs/uploads/manifests) writes.
+    "files.intake_prefix_reserved": 409,
     # ADR-128 D-1 (2026-12-18): bucket status and "data ready" over HTTPS. The
     # server runs no object pipeline; the pipeline does not index the bucket; the
     # object list is empty, too long or repeats a key; an object is missing

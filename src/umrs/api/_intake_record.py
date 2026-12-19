@@ -20,7 +20,8 @@ ADR-115 D-5): ``bucket``, a raw ``key``, ``size``, ``sha256_declared``,
 The record is owned by the creating user: only they read, list, write or
 abort it; an admin may read it. Abort releases the reservation. Parts
 (wave I-2, ``_intake_parts``), completion and verification (I-3,
-``_intake_complete``, ``_intake_verify``) and lookup (I-4) are not here.
+``_intake_complete``, ``_intake_verify``) and lookup (I-4, ``_intake_lookup``)
+are not here.
 """
 
 from __future__ import annotations
