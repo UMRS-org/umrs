@@ -586,15 +586,17 @@ def test_settle_turns_the_reservation_into_a_charge(db, monkeypatch):
     assert again["charged"] == 0 and ledger.usage("alice") == 590
 
 
-def test_a_refused_settle_keeps_the_reservation(db, monkeypatch):
+def test_a_settle_charges_admitted_bytes_over_a_lowered_limit(db, monkeypatch):
+    # The reservation admitted the bytes; lowering the limit afterwards must
+    # not leave the reservation held for ever (it did before 2026-12-20).
     monkeypatch.setenv("UMRS_USER_DISK_BYTES_MAX", "1000")
     ledger = DiskLedger(db)
     ledger.reserve("alice", reservation_id="ul-1", byte_size=600)
     monkeypatch.setenv("UMRS_USER_DISK_BYTES_MAX", "100")
-    with pytest.raises(Exception, match="disk budget exceeded"):
-        ledger.settle("alice", reservation_id="ul-1", content_hash="h1", byte_size=600)
-    assert db.state.reservations == {"ul-1": ("alice", 600)}
-    assert ledger.usage("alice") == 0
+    settled = ledger.settle("alice", reservation_id="ul-1", content_hash="h1", byte_size=600)
+    assert settled["charged"] == 600
+    assert db.state.reservations == {}
+    assert ledger.usage("alice") == 600
 
 
 def test_reserve_is_once_per_id_and_release_reports_the_bytes(db):

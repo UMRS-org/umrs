@@ -415,6 +415,11 @@ class Janitor:
         self._release_hook: ReleaseHook | None = None
         self.deprovision_fn: Callable[[str], Awaitable[Any]] | None = None
         self._release_retry: set[str] = set()
+        # Wave I-3 (alpha plan 2026-12-20): passes of other subsystems run on
+        # every cycle, injected at sidecar boot like the run-state oracle
+        # (the orchestrator never imports the API): the intake upload TTL and
+        # verify reconciler (``umrs.api._intake_janitor``).
+        self._periodic_passes: dict[str, Callable[[], Any]] = {}
 
     @property
     def registry(self) -> EndpointRegistry:
@@ -502,6 +507,19 @@ class Janitor:
         if self.config.enable_stuck_cleanup:
             result.stuck_cleaned = await self._cleanup_stuck()
 
+    def add_periodic_pass(self, name: str, work: Callable[[], Any]) -> None:
+        """Run *work* (blocking; in a worker thread) on every cycle; a second
+        pass of the same name replaces the first."""
+        self._periodic_passes[name] = work
+
+    async def _run_periodic_passes(self) -> None:
+        """Each injected pass in turn; a failing one never stops the others."""
+        for name, work in list(self._periodic_passes.items()):
+            try:
+                await asyncio.to_thread(work)
+            except Exception as exc:  # noqa: BLE001 - never break the other passes
+                logger.warning("janitor pass %s failed: %s", name, exc)
+
     def add_cleanup_callback(self, callback: Callable[[str], None]):
         """Add callback to be called when an endpoint is cleaned up."""
         self._cleanup_callbacks.append(callback)
@@ -545,6 +563,8 @@ class Janitor:
     async def _cleanup(self) -> CleanupResult:
         """Run all cleanup tasks."""
         result = CleanupResult()
+        # First, so an endpoint pass that raises never starves them.
+        await self._run_periodic_passes()
 
         if self.config.enable_engine_probe:
             probe_result = await self._probe_ready_engines()

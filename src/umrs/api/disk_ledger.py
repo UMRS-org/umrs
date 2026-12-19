@@ -10,7 +10,9 @@ s3-staged durable uploads downstream of it).
 
 Reservations (wave I-1, alpha plan decision A6, ADR-128): an intake upload
 reserves its declared size at create (``user_disk_reservations``, migration
-0157); abort releases it and completion settles it into a charge.
+0157); abort, TTL expiry or a verify mismatch releases it, and a verified
+upload settles it into a charge (wave I-3). Both are keyed on the reservation
+id, so a repeat (a restart, a second process) changes nothing.
 """
 
 from __future__ import annotations
@@ -62,16 +64,23 @@ class DiskLedger:
         return charged
 
     def _charge_rows(
-        self, user_id: str, *, content_hash: str, byte_size: int
+        self,
+        user_id: str,
+        *,
+        content_hash: str,
+        byte_size: int,
+        enforce_limit: bool = True,
     ) -> dict[str, int]:
-        """:meth:`charge` without the commit (shared with :meth:`settle`)."""
+        """:meth:`charge` without the commit (shared with :meth:`settle`).
+        ``enforce_limit=False`` is for bytes the limit already admitted (a
+        reservation): they are charged even if the limit was lowered since."""
         if self._hash_charged(user_id, content_hash):
             usage = self.usage(user_id)
             return {"charged": 0, "usage": usage, "limit": disk_bytes_max()}
         cur = self._conn.cursor()
         usage = self.usage(user_id)
         limit = disk_bytes_max()
-        if limit > 0 and usage + byte_size > limit:
+        if enforce_limit and limit > 0 and usage + byte_size > limit:
             raise_typed_quota(
                 limit=limit, usage=usage, byte_size=byte_size, user_id=user_id
             )
@@ -136,7 +145,8 @@ class DiskLedger:
         self._conn.commit()
         return {"reserved": byte_size, "held": held + byte_size, "limit": limit}
 
-    def _delete_reservation(self, reservation_id: str) -> int:
+    def _delete_reservation(self, reservation_id: str) -> int | None:
+        """The bytes the deleted reservation held; None when there was none."""
         cur = self._conn.cursor()
         cur.execute(
             "DELETE FROM user_disk_reservations WHERE reservation_id = %s "
@@ -144,13 +154,14 @@ class DiskLedger:
             (reservation_id,),
         )
         row = cur.fetchone()
-        return int(row[0]) if row else 0
+        return int(row[0]) if row else None
 
     def release(self, reservation_id: str) -> int:
-        """Drop one reservation (abort, TTL); the bytes it held, 0 if none."""
+        """Drop one reservation (abort, TTL, mismatch); the bytes it held, 0
+        if none (a second release is a no-op)."""
         released = self._delete_reservation(reservation_id)
         self._conn.commit()
-        return released
+        return released or 0
 
     def settle(
         self,
@@ -162,11 +173,23 @@ class DiskLedger:
     ) -> dict[str, int]:
         """Turn a reservation into a charge of the stored bytes, in one
         transaction: the reservation goes, :meth:`charge` runs (hash-dedup
-        included). A refused charge rolls back, so the reservation stays."""
+        included). The bytes were admitted when they were reserved, so a
+        limit lowered since does not refuse them (a refusal would leave the
+        reservation held for ever); a database error rolls back.
+
+        Keyed on the reservation (wave I-3): with no reservation (settled or
+        released already, by this or another process) nothing is charged, so
+        a second settle after a restart is a no-op."""
         released = self._delete_reservation(reservation_id)
+        if released is None:
+            self._conn.commit()
+            return {"charged": 0, "released": 0, "limit": disk_bytes_max()}
         try:
             charged = self._charge_rows(
-                user_id, content_hash=content_hash, byte_size=byte_size
+                user_id,
+                content_hash=content_hash,
+                byte_size=byte_size,
+                enforce_limit=False,
             )
         except Exception:
             self._rollback()

@@ -1120,6 +1120,20 @@ def _wire_run_release() -> None:
         logger.warning("run release: oracle not wired", exc_info=True)
 
 
+def _wire_intake_janitor(application: Any) -> None:
+    """Wave I-3: the janitor expires idle intake uploads and takes up the
+    verdicts of completed ones (``umrs.api._intake_janitor``)."""
+    try:
+        from umrs.api._intake_janitor import wire_janitor
+        from umrs.orchestrator.janitor import get_janitor
+
+        wire_janitor(
+            get_janitor(), lambda: getattr(application.state, "umrs_db_pool", None)
+        )
+    except Exception:  # boot must survive; uploads then wait for the next boot
+        logger.warning("intake janitor: not wired", exc_info=True)
+
+
 def _stop_lifespan_runners(
     application: Any, security_watch: Any, hosts: Any, account_sweep: Any
 ) -> None:
@@ -1243,6 +1257,7 @@ def _create_app():
         # start outlive the call (umrs.server.main_loop).
         set_main_loop(asyncio.get_running_loop())
         _wire_run_release()
+        _wire_intake_janitor(application)
         start_janitor()
         logger.info("Janitor started via lifespan hook")
         from umrs.server.endpoint_relay import start_endpoint_relay, stop_endpoint_relay

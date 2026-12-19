@@ -61,8 +61,18 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+#: ``source_import`` (migration 0159, wave I-3): bytes an ADR-131 D-4 import
+#: brought through the intake; ``source_ref`` holds the origin and its lane.
+#: ``nextcloud`` stays readable for old rows.
 SOURCE_KINDS = frozenset(
-    {"local_upload", "nextcloud", "step_output", "review_record", "legacy"}
+    {
+        "local_upload",
+        "nextcloud",
+        "source_import",
+        "step_output",
+        "review_record",
+        "legacy",
+    }
 )
 SHA256_STATES = frozenset({"pending", "verified", "mismatch"})
 DEFAULT_CONTENT_TYPE = "application/octet-stream"
