@@ -1678,6 +1678,33 @@ def _attempt_for_job(store: JobStore, job_id: str, attempt_id: str) -> Any:
     )
 
 
+def _reject_user_jwt_for_attempt_credentials(
+    authorization: str | None = Header(None),
+) -> None:
+    """Keep user JWTs away from the compute-only credential routes.
+
+    The gateway authenticates venue/attempt credentials before forwarding the
+    request. Those credentials are opaque bearer tokens (unlike a user's
+    three-part JWT), so an opaque token remains on the existing compute path.
+    Injected test callers and in-process callers have no bearer header and
+    retain the route's normal job-access check.
+    """
+    if not authorization:
+        return
+    scheme, _, token = authorization.strip().partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not token:
+        return
+    parts = token.split(".")
+    if len(parts) == 3 and all(parts):
+        raise_typed(
+            PlatformError.jobs(
+                "forbidden",
+                "Attempt credentials are available only to venue/attempt-token callers",
+            )
+        )
+
+
 def _load_or_mint_credentials(
     store: JobStore, job_id: str, attempt_id: str, attempt_no: int
 ) -> dict[str, Any]:
@@ -1744,6 +1771,7 @@ async def mint_attempt_credentials_route(
         "503, never an ambient-credential fallback. The token itself is never "
         "persisted or logged (round-1 mint record is the audit trail)."
     ),
+    dependencies=[Depends(_reject_user_jwt_for_attempt_credentials)],
 )
 async def mint_attempt_sts_credentials(
     job_id: str,
@@ -1819,6 +1847,7 @@ class AttemptPresignBody(BaseModel):
         "(403 outside). TTL is bounded by the minted credential TTL "
         "(default 900s — not the ambient one-hour flat TTL)."
     ),
+    dependencies=[Depends(_reject_user_jwt_for_attempt_credentials)],
 )
 async def presign_for_attempt(
     job_id: str,
