@@ -79,8 +79,9 @@ def verdict(pool: Any, manifest: IntakeUploadManifest) -> str | None:
 
 def settle(pool: Any, manifest: IntakeUploadManifest) -> int:
     """Settle the reservation into a charge of the verified bytes; the bytes
-    still reserved afterwards. A refused charge (the limit was lowered since
-    create) keeps the reservation, which goes on counting against the quota."""
+    still reserved afterwards (0 once settled). A lowered limit does not
+    refuse admitted bytes (``DiskLedger.settle``); a refusal here would come
+    only from a typed error and keeps the reservation for the next pass."""
     if pool is None:
         return 0
     conn = pool.getconn()
