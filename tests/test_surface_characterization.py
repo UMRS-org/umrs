@@ -189,6 +189,7 @@ def test_lane_assignments_match_record(app):
         "mcp": "v1beta",
         "rag": "v1beta",
         "uploads": "v1beta",
+        "media": "v1beta",  # alpha M-3 playable derivative discovery
         "companion": "v1beta",
         "chat": "v1beta",
         "catalog": "v1beta",
