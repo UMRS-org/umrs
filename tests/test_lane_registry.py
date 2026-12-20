@@ -59,6 +59,7 @@ CLASSIFIED_FIXED: dict[str, SurfaceLane] = {
     "mcp": SurfaceLane.BETA,
     "rag": SurfaceLane.BETA,
     "uploads": SurfaceLane.BETA,
+    "media": SurfaceLane.BETA,  # alpha M-3 playable derivative discovery
     "companion": SurfaceLane.BETA,
     "chat": SurfaceLane.BETA,
     "catalog": SurfaceLane.BETA,

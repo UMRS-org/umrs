@@ -423,6 +423,41 @@ def lookup_many_best_effort(
     )
 
 
+_SELECT_DERIVATIVES = (
+    f"SELECT {', '.join(_COLUMNS)} FROM ("
+    f"SELECT DISTINCT ON (bucket, key) {', '.join(_COLUMNS)}, created_at "
+    "FROM object_provenance "
+    f"WHERE etag <> '{RESERVED_ETAG}' "
+    "ORDER BY bucket, key, created_at DESC"
+    ") newest WHERE derivative_of = %s ORDER BY created_at DESC"
+)
+
+
+def lookup_derivatives(conn: Any, derivative_of: str) -> list[ObjectProvenance]:
+    """Rows whose lineage names *derivative_of*, newest first.
+
+    Deduplicate object versions before applying the lineage predicate: an
+    older derivative must not describe a key whose newest row is unrelated.
+    The caller checks each row's verification and access scope: this query is
+    the indexed candidate lookup, not an authorization decision.
+    """
+    with conn.cursor() as cur:
+        cur.execute(_SELECT_DERIVATIVES, (derivative_of,))
+        return [_row_from(found) for found in cur.fetchall()]
+
+
+def lookup_derivatives_best_effort(
+    pool: Any, derivative_of: str
+) -> list[ObjectProvenance]:
+    """Read derivative candidates, or none when provenance is unavailable."""
+    return _on_pooled(
+        pool,
+        lambda conn: lookup_derivatives(conn, derivative_of),
+        [],
+        "a derivative lookup",
+    )
+
+
 _SELECT_EXECUTION = (
     f"SELECT {', '.join(_COLUMNS)} FROM ("
     f"SELECT DISTINCT ON (bucket, key) {', '.join(_COLUMNS)}, created_at "
@@ -848,6 +883,8 @@ __all__ = [
     "legacy_record",
     "live_etag",
     "lookup",
+    "lookup_derivatives",
+    "lookup_derivatives_best_effort",
     "lookup_many",
     "lookup_many_best_effort",
     "output_prefix_rule",

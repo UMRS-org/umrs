@@ -1220,6 +1220,7 @@ def _create_app():
     from umrs.api.llm import router as llm_router
     from umrs.api.loop import router as loops_router
     from umrs.api.mcp import router as mcp_router
+    from umrs.api.media import router as media_router
     from umrs.api.models import router as models_router
     from umrs.api.ops import router as ops_router
     from umrs.api.pipelines import router as pipelines_router
@@ -1378,6 +1379,7 @@ def _create_app():
     app.include_router(llm_router)
     app.include_router(loops_router)
     app.include_router(mcp_router)
+    app.include_router(media_router)
     # NOTE: no separate policy_router — policy endpoints live on the models
     # router itself; mounting it twice was a duplicate-registration of every
     # /umrs/models route (route_inventory captured 19 dupes, belt red 2026-09-16).
