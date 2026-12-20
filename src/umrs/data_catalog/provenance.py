@@ -7,7 +7,9 @@ paths only, and they hash the bytes as they pass through the server:
 
 * the files upload route (``umrs.api.files``): ``source_kind=local_upload``;
 * step-lane output collection (``umrs.server.step_staging.collect_out``):
-  ``source_kind=step_output`` with the execution id and step.
+  ``source_kind=step_output`` with the execution id and step; a verified
+  playable copy also gets ``derivative_of`` (the source sha256, alpha M-2:
+  ``umrs.data_catalog.derivative_manifest``).
 
 A row is written ``verified`` only when the server itself hashed every byte
 it stored and the stored version's ETag is the MD5 of those bytes. An
@@ -96,6 +98,7 @@ _COLUMNS = (
     "project_id",
     "execution_id",
     "step",
+    "derivative_of",
 )
 
 
@@ -116,6 +119,9 @@ class ObjectProvenance:
     project_id: str | None = None
     execution_id: str | None = None
     step: str | None = None
+    #: The source's sha256 when this object is a verified playable copy of
+    #: it (ADR-115 D-2/D-8; written only by step collection, M-2).
+    derivative_of: str | None = None
 
     @property
     def legacy(self) -> bool:
@@ -492,17 +498,29 @@ def provenance_row(
 
 
 def record_step_outputs(
-    s3_client: Any, outputs: list[HashedObject], *, execution_id: str, step: str
+    s3_client: Any,
+    outputs: list[HashedObject],
+    *,
+    execution_id: str,
+    step: str,
+    origins: dict[str, dict[str, Any]] | None = None,
 ) -> int:
     """Provenance for a step's collected outputs through the process pool;
-    the number of rows written (0 with no pool installed)."""
+    the number of rows written (0 with no pool installed). *origins* adds
+    fields per object key (``derivative_of`` and ``source_ref`` for a
+    playable copy, ``umrs.data_catalog.derivative_manifest``)."""
     pool = provenance_pool()
     if pool is None or not outputs:
         return 0
     written = 0
     for obj in outputs:
         row = provenance_row(
-            s3_client, obj, "step_output", execution_id=execution_id, step=step
+            s3_client,
+            obj,
+            "step_output",
+            execution_id=execution_id,
+            step=step,
+            **(origins or {}).get(obj.key, {}),
         )
         written += bool(row is not None and record_best_effort(pool, row))
     return written

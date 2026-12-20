@@ -21,7 +21,9 @@ existing SSH path (the login-node helper, ``umrs_step_helper.py``):
    ``runs/<run_id>/<step>/<key>`` in the run's output bucket, hashing each
    one (SHA-256) on the way and setting its ContentType from the extension;
    each upload then gets a ``step_output`` provenance row (ADR-115 D-2,
-   slice MB-S2a) and the step one ``data.step_output`` audit row. Outputs
+   slice MB-S2a) and the step one ``data.step_output`` audit row. A
+   playable copy whose sibling manifest checks out against a verified
+   source also gets ``derivative_of`` (alpha M-2). Outputs
    bound for the run's in-memory store live in server memory, so they share
    one small whole-run budget and are stored in one batch.
 4. :func:`rewrite_output_keys` — the reply's ``output_keys`` must each be a
@@ -46,11 +48,18 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO
 
+from umrs.data_catalog.derivative_manifest import (
+    MANIFEST_SUFFIX,
+    MAX_MANIFEST_BYTES,
+    VERIFIED,
+    derivative_origins,
+)
 from umrs.data_catalog.provenance import (
     HashedObject,
     Sha256Reader,
     content_type_for,
     hashed,
+    provenance_pool,
     record_step_outputs,
 )
 from umrs.pipeline_sdk.staged_s3 import (
@@ -910,6 +919,8 @@ class _Collected:
     pending: dict[str, bytes] = field(default_factory=dict)
     #: Uploaded outputs with their server-computed SHA-256 (provenance).
     stored: list[HashedObject] = field(default_factory=list)
+    #: The bytes of small ``*.manifest.json`` outputs, as stored (D-80).
+    manifests: dict[str, bytes] = field(default_factory=dict)
 
     def hint(self) -> str:
         return buffered_hint(self.caps) if self.buffered else ""
@@ -1005,10 +1016,21 @@ def _collect_members(
         if state.buffered:
             state.pending[physical] = fileobj.read()
         else:
+            fileobj = _keep_manifest(fileobj, member.size, state, physical)
             state.stored.append(
                 _upload(s3_client, fileobj, state.dest_bucket, physical, key)
             )
         state.mapping[key] = physical
+
+
+def _keep_manifest(fileobj: Any, size: int, state: _Collected, physical: str) -> Any:
+    """A small ``*.manifest.json`` is read whole, kept and stored from those
+    bytes, so the manifest checked is the one stored; anything else streams."""
+    if not physical.endswith(MANIFEST_SUFFIX) or size > MAX_MANIFEST_BYTES:
+        return fileobj
+    raw = fileobj.read(MAX_MANIFEST_BYTES + 1)
+    state.manifests[physical] = raw
+    return io.BytesIO(raw)
 
 
 def _store_buffered(s3_client: Any, state: _Collected) -> None:
@@ -1077,9 +1099,11 @@ def _record_outputs(s3_client: Any, state: _Collected, run_id: str, step: str) -
         return
     from umrs.audit.security_events import emit_data
 
+    origins = _derivatives(state)
     rows = record_step_outputs(
-        s3_client, state.stored, execution_id=run_id, step=step
+        s3_client, state.stored, execution_id=run_id, step=step, origins=origins
     )
+    checks = [origin["source_ref"]["derivative_check"] for origin in origins.values()]
     emit_data(
         "data.step_output",
         bucket=state.dest_bucket,
@@ -1088,7 +1112,19 @@ def _record_outputs(s3_client: Any, state: _Collected, run_id: str, step: str) -
         files=len(state.stored),
         bytes=sum(obj.size for obj in state.stored),
         provenance_rows=rows,
+        derivatives=checks.count(VERIFIED),
+        derivatives_refused=[check for check in checks if check != VERIFIED],
     )
+
+
+def _derivatives(state: _Collected) -> dict[str, dict[str, Any]]:
+    """``derivative_of`` and the check's verdict for each collected playable
+    copy with a sibling manifest (alpha M-2); none without a database,
+    where no row is written anyway."""
+    pool = provenance_pool()
+    if pool is None:
+        return {}
+    return derivative_origins(state.stored, state.manifests, state.dest_bucket, pool)
 
 
 # ── key mapping ─────────────────────────────────────────────────────────────

@@ -82,7 +82,8 @@ class _Provenance:
     def add(self, bucket, key, sha256, size, state="verified", kind="local_upload"):
         self.rows.insert(
             0,
-            (bucket, key, "etag-1", size, sha256, state, None, kind, "{}", "x", "p", None, None),
+            # ... execution_id, step, derivative_of (alpha M-2)
+            (bucket, key, "etag-1", size, sha256, state, None, kind, "{}", "x", "p", None, None, None),
         )
 
 
