@@ -1316,6 +1316,11 @@ def _create_app():
 
     app.add_middleware(CorrelationIDMiddleware)
 
+    # H-4a: trust the edge venue only with the signed gateway identity.
+    from umrs.api.request_venue import RequestVenueMiddleware
+
+    app.add_middleware(RequestVenueMiddleware)
+
     # JSON bodies above UMRS_MAX_JSON_BODY_BYTES (default 64 MiB) are a 413
     # before they are read (2026-10-21: a 300 MB body took ~1 GB of RSS).
     from umrs.server.body_limit import JsonBodyLimitMiddleware
