@@ -31,7 +31,7 @@ from umrs.shared.schema_ledger import (
 
 logger = logging.getLogger(__name__)
 
-AUDIT_STORE_SCHEMA_VERSION = 1
+AUDIT_STORE_SCHEMA_VERSION = 2
 
 CREATE_AUDIT_EVENTS_TABLE = """
 CREATE TABLE IF NOT EXISTS audit_events (
@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
     actor VARCHAR(128) NOT NULL DEFAULT '',
     project_id VARCHAR(128) NOT NULL DEFAULT '',
     request_id VARCHAR(128) NOT NULL DEFAULT '',
+    venue VARCHAR(64) NOT NULL DEFAULT '',
     outcome VARCHAR(32) NOT NULL DEFAULT 'success',
     scope VARCHAR(32) NOT NULL DEFAULT '',
     details JSONB DEFAULT '{}',
@@ -53,6 +54,7 @@ CREATE_AUDIT_INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_audit_events_ts ON audit_events(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_events_request_id ON audit_events(request_id)
     WHERE request_id != '';
+CREATE INDEX IF NOT EXISTS idx_audit_events_venue ON audit_events(venue);
 CREATE INDEX IF NOT EXISTS idx_audit_events_event ON audit_events(event);
 CREATE INDEX IF NOT EXISTS idx_audit_events_actor ON audit_events(actor)
     WHERE actor != '';
@@ -116,9 +118,9 @@ def _ensure_audit_schema_locked(conn) -> None:
     """Bootstrap DDL, forward steps and the ledger upsert (slow path)."""
     cur = conn.cursor()
     try:
-        # Bootstrap tables
+        # Bootstrap tables. Indexes are created after migrations so an
+        # existing version-1 table gains venue before its venue index.
         cur.execute(CREATE_AUDIT_EVENTS_TABLE)
-        cur.execute(CREATE_AUDIT_INDEXES)
         cur.execute(CREATE_AUDIT_SCHEMA_VERSION_TABLE)
         conn.commit()
 
@@ -134,6 +136,8 @@ def _ensure_audit_schema_locked(conn) -> None:
             _apply_audit_migrations(
                 conn, cur, stored_version, AUDIT_STORE_SCHEMA_VERSION
             )
+
+        cur.execute(CREATE_AUDIT_INDEXES)
 
         # Upsert version
         cur.execute(
@@ -166,8 +170,7 @@ def _apply_audit_migrations(conn, cur, from_version: int, to_version: int) -> No
     """
     migrations: dict[int, str] = {
         # Version 1: initial schema (tables already created above)
-        # Future example:
-        # 2: "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS severity VARCHAR(16) DEFAULT 'info'",
+        2: "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS venue VARCHAR(64) NOT NULL DEFAULT ''",
     }
 
     for version in range(from_version + 1, to_version + 1):
@@ -203,6 +206,7 @@ class AuditStore:
             record.get("actor", ""),
             record.get("project_id", ""),
             record.get("request_id", ""),
+            record.get("venue", ""),
             record.get("outcome", "success"),
             record.get("scope", ""),
             json.dumps(record.get("details", {}), default=str),
@@ -212,8 +216,8 @@ class AuditStore:
             cur.execute(
                 "INSERT INTO audit_events "
                 "(event_id, schema_version, ts, event, actor, project_id, "
-                " request_id, outcome, scope, details) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                " request_id, venue, outcome, scope, details) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
                 "ON CONFLICT (event_id) DO NOTHING",
                 params,
             )
@@ -263,7 +267,7 @@ class AuditStore:
 
         sql = (
             f"SELECT event_id, schema_version, ts, event, actor, project_id, "
-            f"request_id, outcome, scope, details "
+            f"request_id, venue, outcome, scope, details "
             f"FROM audit_events WHERE {where} "
             f"ORDER BY ts DESC LIMIT %s"
         )
@@ -278,21 +282,7 @@ class AuditStore:
             logger.debug("Audit query failed", exc_info=True)
             return []
 
-        return [
-            {
-                "event_id": r[0],
-                "schema_version": r[1],
-                "ts": r[2],
-                "event": r[3],
-                "actor": r[4],
-                "project_id": r[5],
-                "request_id": r[6],
-                "outcome": r[7],
-                "scope": r[8],
-                "details": r[9] if isinstance(r[9], dict) else {},
-            }
-            for r in rows
-        ]
+        return [_audit_row_to_record(r) for r in rows]
 
     def count(self) -> int:
         """Return total number of persisted audit events."""
@@ -322,3 +312,23 @@ class AuditStore:
         except Exception:
             logger.warning("Audit retention cleanup failed", exc_info=True)
             return 0
+
+
+def _audit_row_to_record(r: Any) -> dict[str, Any]:
+    """Decode current rows and the pre-venue shape used by old readers."""
+    has_venue = len(r) > 10
+    offset = 1 if has_venue else 0
+    details = r[9 + offset]
+    return {
+        "event_id": r[0],
+        "schema_version": r[1],
+        "ts": r[2],
+        "event": r[3],
+        "actor": r[4],
+        "project_id": r[5],
+        "request_id": r[6],
+        "venue": r[7] if has_venue else "",
+        "outcome": r[7 + offset],
+        "scope": r[8 + offset],
+        "details": details if isinstance(details, dict) else {},
+    }
