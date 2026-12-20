@@ -16,6 +16,7 @@ manifest store, a stub job store and stubbed ingestion/trigger seams.
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -86,9 +87,25 @@ class Db(_FakeDb):
     def _handlers(self):
         return (
             ("INSERT INTO object_provenance", self._insert_row),
+            ("UPDATE object_provenance", self._adopt_legacy),
             ("FROM object_provenance", self._select_rows),
             *super()._handlers()[1:],
         )
+
+    def _adopt_legacy(self, params):
+        """``provenance.adopt_legacy``: only a legacy row takes the origin."""
+        kind, ref, uploader, project, *version = params
+        found = self.rows.get(tuple(version))
+        if found is not None and found[7] == "legacy":
+            merged = {**json.loads(found[8]), **json.loads(ref)}
+            found[7:11] = [kind, json.dumps(merged), found[9] or uploader, found[10] or project]
+        return []
+
+    def attested_legacy(self, key: str = KEY) -> None:
+        """What OBJECT_VERIFY writes for an object with no provenance row."""
+        values = ["alice-data", key, FINAL_ETAG, len(WHOLE), SHA, "verified", "video/mp4"]
+        ref = json.dumps({"verified_by": "object_verify", "reason": None})
+        self.rows[tuple(values[:3])] = [*values, "legacy", ref, None, None, None, None]
 
     def _insert_row(self, params):
         values = list(params[: len(provenance._COLUMNS)])
@@ -317,6 +334,93 @@ def test_an_origin_makes_a_source_import_row_with_its_lane(client, db):
     assert row["source_kind"] == "source_import"
     for fragment in ('"kind": "webdav"', '"source_id": "nc-1"', '"lane": "client"'):
         assert fragment in row["source_ref"]
+
+
+ORIGIN_KEYS = ("kind", "source_id", "lane", "remote_path", "remote_version", "remote_checksum")
+
+
+def test_source_ref_holds_every_origin_key(client, db):
+    """Wave S-2: the ADR-131 D-4 shape, null where the origin was silent."""
+    manifest_id = _uploaded(client, origin={"kind": "webdav", "remote_path": "/cam-a/c.mp4"})
+    ref = json.loads(db.row()["source_ref"])
+    assert {key: ref[key] for key in ORIGIN_KEYS} == {
+        "kind": "webdav",
+        "source_id": None,
+        "lane": "client",
+        "remote_path": "/cam-a/c.mp4",
+        "remote_version": None,
+        "remote_checksum": None,
+    }
+    assert ref["intake_upload"] == manifest_id
+
+
+def test_a_server_lane_origin_is_recorded_as_server(client, db):
+    _uploaded(client, origin={"kind": "webdav", "lane": "server", "remote_path": "/c.mp4"})
+    assert json.loads(db.row()["source_ref"])["lane"] == "server"
+
+
+def test_a_lost_pending_row_still_leaves_the_origin(client, store, s3, db, ingest, monkeypatch):
+    """Wave S-2: completion's provenance write is best effort. When it was
+    lost, OBJECT_VERIFY attests the object as legacy; the ingest that
+    follows the verdict gives that row the record's origin."""
+    import umrs.api._intake_complete as complete_mod
+
+    monkeypatch.setattr(complete_mod, "record_best_effort", lambda _pool, _row: False)
+    origin = {"kind": "webdav", "source_id": "nc-1", "remote_path": "/cam-a/clip.mp4"}
+    manifest_id = _uploaded(client, origin=origin)
+    db.attested_legacy()
+    _pass(store, db, s3)
+    row = db.row()
+    assert (store.get(manifest_id).status, row["source_kind"]) == ("verified", "source_import")
+    ref = json.loads(row["source_ref"])
+    assert {k: ref[k] for k in ("kind", "source_id", "lane", "remote_path")} == {
+        **origin,
+        "lane": "client",
+    }
+    assert (ref["verified_by"], ref["intake_upload"], row["uploader"]) == (
+        "object_verify",
+        manifest_id,
+        "alice",
+    )
+    assert len(ingest.jobs) == 1
+
+
+def test_a_fault_keeping_the_origin_does_not_strand_a_verified_upload(
+    client, store, s3, db, ingest, monkeypatch
+):
+    """Keeping the origin runs after the settle; a database fault there is
+    logged and the verified upload still ingests."""
+    import umrs.api._intake_verify as verify_mod
+
+    def broken(_conn, _row):
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(verify_mod, "adopt_legacy", broken)
+    manifest_id = _uploaded(client, origin={"kind": "webdav", "remote_path": "/c.mp4"})
+    db.verdict("verified")
+    _pass(store, db, s3)
+    assert (store.get(manifest_id).status, len(ingest.jobs)) == ("verified", 1)
+
+
+def test_the_verdict_keeps_the_origin_of_the_pending_row(client, store, s3, db):
+    _uploaded(client, origin={"kind": "webdav", "remote_path": "/c.mp4"})
+    db.verdict("verified")
+    _pass(store, db, s3)
+    _pass(store, db, s3)
+    assert db.row()["source_kind"] == "source_import"
+    assert json.loads(db.row()["source_ref"])["remote_path"] == "/c.mp4"
+
+
+@pytest.mark.parametrize(("batch_id", "dispatched"), [(None, 1), ("batch-7", 0)])
+def test_an_origin_changes_no_batch_or_trigger_rule(
+    client, store, s3, db, ingest, batch_id, dispatched
+):
+    """ADR-131 D-4: batches and on: ingest triggers whatever the origin."""
+    overrides = {"batch_id": batch_id} if batch_id else {}
+    _uploaded(client, origin={"kind": "webdav", "remote_path": "/c.mp4"}, **overrides)
+    db.verdict("verified")
+    _pass(store, db, s3)
+    assert (len(ingest.jobs), len(ingest.dispatched)) == (1, dispatched)
 
 
 def test_complete_twice_answers_the_same_state(client, s3, jobs):

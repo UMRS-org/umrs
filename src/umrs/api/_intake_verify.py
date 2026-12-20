@@ -7,7 +7,8 @@ finishes it; the TTL janitor pass (``_intake_janitor``) runs it for every
 ``verifying`` record, and ``GET /manifests/{id}`` for the record it reads:
 
 * ``verified`` with the declared SHA-256: the reservation is settled into a
-  charge (decision A6: reserve at create, settle on success), the normal
+  charge (decision A6: reserve at create, settle on success), the record's
+  origin is kept on the verified provenance row (``keep_origin``), the normal
   ingest path runs (catalog stub, ``DATA_INGESTION``) and ``on: ingest``
   workflow triggers fire, except for a record with a ``batch_id`` (ADR-115
   D-6: the batch owns them); the record becomes ``verified``;
@@ -43,9 +44,10 @@ from umrs.data_catalog.intake_uploads import (
     STATUS_VERIFYING,
     IntakeUploadManifest,
 )
-from umrs.data_catalog.provenance import lookup
+from umrs.data_catalog.provenance import adopt_legacy, lookup
 from umrs.shared.storage.s3_config import S3Config
 
+from . import _intake_complete as complete
 from . import _intake_parts as parts
 from . import _intake_record as record
 from .disk_ledger import DiskLedger
@@ -124,9 +126,40 @@ def ingest(manifest: IntakeUploadManifest) -> str | None:
     )
 
 
+def keep_origin(pool: Any, manifest: IntakeUploadManifest) -> None:
+    """The record's origin on the verified row (ADR-131 D-4, wave S-2).
+
+    Completion writes it on the pending row, best effort; when that write
+    was lost, ``OBJECT_VERIFY`` attested the object as ``legacy`` and this
+    gives the row the record's ``source_kind`` and ``source_ref``
+    (``source_import`` with the origin, else ``local_upload``). A row that
+    has an origin keeps it (``provenance.adopt_legacy``); repeats are
+    no-ops. Best effort like every other provenance write here: a database
+    fault is logged and the verified upload still ingests (it runs after the
+    settle, so raising would strand a verified record in ``verifying``)."""
+    if pool is None or not manifest.final_etag:
+        return
+    row = complete.provenance_of(manifest, manifest.final_etag)
+    conn = pool.getconn()
+    try:
+        adopt_legacy(conn, row)
+        conn.commit()
+    except Exception:
+        with contextlib.suppress(Exception):
+            conn.rollback()
+        logger.warning(
+            "intake %s: origin not kept on provenance",
+            manifest.manifest_id,
+            exc_info=True,
+        )
+    finally:
+        pool.putconn(conn)
+
+
 def on_verified(store: Any, pool: Any, manifest: IntakeUploadManifest) -> bool:
-    """Settle, ingest, then ``verifying`` -> ``verified``."""
+    """Settle, keep the origin, ingest, then ``verifying`` -> ``verified``."""
     kept = settle(pool, manifest)
+    keep_origin(pool, manifest)
     ingest(manifest)
     return bool(
         store.transition(
@@ -226,6 +259,7 @@ __all__ = [
     "MISMATCH_NOTE",
     "drop_version",
     "ingest",
+    "keep_origin",
     "on_mismatch",
     "on_verified",
     "reconcile",
