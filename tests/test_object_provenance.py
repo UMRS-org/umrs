@@ -294,6 +294,58 @@ def test_unknown_source_kind_is_refused() -> None:
         provenance.record(_Conn(), bad)
 
 
+class _RowCursor(_Cursor):
+    def fetchone(self) -> tuple[Any, ...]:  # type: ignore[override]
+        return self._conn.found
+
+
+class _RowConn(_Conn):
+    """A connection whose SELECT answers one stored row."""
+
+    def __init__(self, found: tuple[Any, ...]) -> None:
+        super().__init__()
+        self.found = found
+
+    def cursor(self) -> _Cursor:
+        return _RowCursor(self)
+
+
+def test_an_old_nextcloud_row_stays_readable() -> None:
+    """ADR-131 D-4: ``nextcloud`` rows read back as they are."""
+    ref = '{"remote_path": "/cam-a/clip.mp4"}'
+    found = (BUCKET, "k", "e", 3, SHA, "verified", None, "nextcloud", ref, "alice", "p")
+    row = provenance.lookup(_RowConn((*found, None, None)), BUCKET, "k", "e")
+    assert (row.source_kind, row.legacy) == ("nextcloud", False)
+    assert row.source_ref == {"remote_path": "/cam-a/clip.mp4"}
+    assert {"nextcloud", "source_import"} <= provenance.SOURCE_KINDS
+
+
+def _imported(**over: Any) -> provenance.ObjectProvenance:
+    base = provenance.legacy_record(BUCKET, "intake/a.mp4", "e1")
+    origin = {"kind": "webdav", "lane": "client", "remote_path": "/a.mp4"}
+    fields = {"source_kind": "source_import", "source_ref": origin, "uploader": "alice"}
+    return provenance.ObjectProvenance(**{**base.as_dict(), **fields, **over})
+
+
+def test_adopt_legacy_gives_the_origin_to_a_legacy_row_only() -> None:
+    """Wave S-2: one guarded UPDATE of the version's row; a row that has an
+    origin (any kind but ``legacy``) is never rewritten."""
+    conn = _Conn()
+    provenance.adopt_legacy(conn, _imported())
+    ((sql, params),) = conn.executed
+    assert sql.startswith("UPDATE object_provenance SET source_kind = %s")
+    assert sql.endswith("WHERE bucket = %s AND key = %s AND etag = %s AND source_kind = 'legacy'")
+    assert "source_ref || %s::jsonb" in sql
+    assert params[0] == "source_import"
+    assert params[1] == '{"kind": "webdav", "lane": "client", "remote_path": "/a.mp4"}'
+    assert params[2:] == ("alice", None, BUCKET, "intake/a.mp4", "e1")
+
+
+def test_adopt_legacy_refuses_an_unknown_kind() -> None:
+    with pytest.raises(ValueError, match="source_kind"):
+        provenance.adopt_legacy(_Conn(), _imported(source_kind="client_said_so"))
+
+
 def test_no_etag_means_no_row() -> None:
     obj = provenance.HashedObject(BUCKET, "missing", 1, SHA, "text/plain")
     assert provenance.provenance_row(_S3(), obj, "local_upload") is None
@@ -454,6 +506,17 @@ def test_the_first_provenance_of_a_version_wins(scratch) -> None:
     provenance.record(scratch, _row(source_kind="local_upload", uploader="mallory"))
     found = provenance.lookup(scratch, BUCKET, "runs/wf-1/s/a.mp4", "e1")
     assert found.source_kind == "step_output" and found.uploader is None
+
+
+@pytest.mark.integration
+def test_adopt_legacy_on_postgres(scratch) -> None:
+    legacy = _row(source_kind="legacy", source_ref={"verified_by": "object_verify"})
+    provenance.record(scratch, legacy)
+    provenance.adopt_legacy(scratch, _row(source_kind="local_upload", source_ref={"a": 1}))
+    provenance.adopt_legacy(scratch, _row(source_kind="step_output", uploader="mallory"))
+    found = provenance.lookup(scratch, BUCKET, "runs/wf-1/s/a.mp4", "e1")
+    assert (found.source_kind, found.uploader) == ("local_upload", None)
+    assert found.source_ref == {"verified_by": "object_verify", "a": 1}
 
 
 @pytest.mark.integration

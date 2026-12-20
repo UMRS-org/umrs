@@ -59,6 +59,15 @@ COMPLETED = (STATUS_VERIFYING, STATUS_VERIFIED, STATUS_MISMATCH)
 _PART_REFUSALS = ("InvalidPart", "InvalidPartOrder", "EntityTooSmall")
 #: Lane of an origin that names none: the bytes came through a client.
 DEFAULT_LANE = "client"
+#: The origin in ``source_ref`` (ADR-131 D-4): always these keys.
+ORIGIN_KEYS = (
+    "kind",
+    "source_id",
+    "lane",
+    "remote_path",
+    "remote_version",
+    "remote_checksum",
+)
 
 
 def _refuse(message: Any) -> NoReturn:
@@ -187,9 +196,9 @@ def finish_multipart(client: Any, manifest: IntakeUploadManifest) -> str:
 
 
 def source_of(manifest: IntakeUploadManifest) -> tuple[str, dict[str, Any]]:
-    """``(source_kind, source_ref)``: ``source_import`` with the origin and
-    its lane when the record has an origin (ADR-131 D-4), else
-    ``local_upload``."""
+    """``(source_kind, source_ref)``: ``source_import`` with every origin
+    key (``ORIGIN_KEYS``, null when the origin left it out) and its lane
+    when the record has an origin (ADR-131 D-4), else ``local_upload``."""
     ref: dict[str, Any] = {
         "intake_upload": manifest.manifest_id,
         "batch_id": manifest.batch_id,
@@ -198,8 +207,8 @@ def source_of(manifest: IntakeUploadManifest) -> tuple[str, dict[str, Any]]:
     }
     if not manifest.origin:
         return "local_upload", ref
-    origin = dict(manifest.origin)
-    origin["lane"] = origin.get("lane") or DEFAULT_LANE
+    origin = {key: manifest.origin.get(key) for key in ORIGIN_KEYS}
+    origin["lane"] = origin["lane"] or DEFAULT_LANE
     return "source_import", {**ref, **origin}
 
 
@@ -328,6 +337,7 @@ def complete_record(
 
 __all__ = [
     "COMPLETED",
+    "ORIGIN_KEYS",
     "answer",
     "complete_record",
     "drop_if_ours",
