@@ -159,6 +159,7 @@ def _provenance(bucket, key, sha256, size, state="verified") -> tuple:
         "proj-a",
         None,
         None,
+        None,  # derivative_of (alpha M-2)
     )
 
 

@@ -105,7 +105,8 @@ class Db(_FakeDb):
         """What OBJECT_VERIFY writes for an object with no provenance row."""
         values = ["alice-data", key, FINAL_ETAG, len(WHOLE), SHA, "verified", "video/mp4"]
         ref = json.dumps({"verified_by": "object_verify", "reason": None})
-        self.rows[tuple(values[:3])] = [*values, "legacy", ref, None, None, None, None]
+        # ... uploader, project_id, execution_id, step, derivative_of
+        self.rows[tuple(values[:3])] = [*values, "legacy", ref, None, None, None, None, None]
 
     def _insert_row(self, params):
         values = list(params[: len(provenance._COLUMNS)])
