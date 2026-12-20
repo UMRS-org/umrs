@@ -273,6 +273,37 @@ def record_best_effort(pool: Any, row: ObjectProvenance) -> bool:
         pool.putconn(conn)
 
 
+_ADOPT_LEGACY = (
+    "UPDATE object_provenance SET source_kind = %s, "
+    "source_ref = source_ref || %s::jsonb, "
+    "uploader = COALESCE(uploader, %s), project_id = COALESCE(project_id, %s) "
+    "WHERE bucket = %s AND key = %s AND etag = %s AND source_kind = 'legacy'"
+)
+
+
+def adopt_legacy(conn: Any, row: ObjectProvenance) -> None:
+    """Give *row*'s origin (``source_kind``, ``source_ref``, uploader,
+    project) to a ``legacy`` row of the same object version, on *conn* (the
+    caller commits). A writer whose own row was lost (a best-effort
+    :func:`record` that failed, then ``OBJECT_VERIFY`` attested the object
+    as legacy) still leaves its origin; a row with an origin is never
+    rewritten."""
+    _check(row)
+    with conn.cursor() as cur:
+        cur.execute(
+            _ADOPT_LEGACY,
+            (
+                row.source_kind,
+                json.dumps(row.source_ref, default=str),
+                row.uploader,
+                row.project_id,
+                row.bucket,
+                row.key,
+                row.etag,
+            ),
+        )
+
+
 def _rollback(conn: Any) -> None:
     try:
         conn.rollback()
@@ -810,6 +841,7 @@ __all__ = [
     "ObjectUnreadable",
     "Sha256Reader",
     "VerifyOutcome",
+    "adopt_legacy",
     "content_type_for",
     "hashed",
     "intake_key",

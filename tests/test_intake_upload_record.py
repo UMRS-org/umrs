@@ -494,18 +494,92 @@ def test_the_origin_is_kept(client, store):
     assert kept.origin == origin
 
 
+def _origin(**overrides) -> dict:
+    return {"kind": "webdav", "remote_path": "/cam-a/clip.mp4", **overrides}
+
+
 @pytest.mark.parametrize(
     "origin",
     [
-        {"kind": "webdav", "password": "x"},  # unknown key
-        {"kind": "webdav", "lane": "sideways"},
+        _origin(password="x"),  # unknown key
+        _origin(lane="sideways"),
         {"kind": ""},
         {"source_id": "src-1"},  # no kind
-        {"kind": "webdav", "remote_version": "v" * 300},
+        _origin(remote_version="v" * 300),
     ],
 )
 def test_a_malformed_origin_is_422(client, origin):
     assert _create(client, origin=origin).status_code == 422
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        {"kind": "webdav"},  # no remote path
+        _origin(remote_path=""),
+        _origin(remote_path="C:\\data\\clip.mp4"),
+        _origin(remote_path="C:/data/clip.mp4"),
+        _origin(remote_path="cam-a\\clip.mp4"),
+        _origin(remote_path="~/clip.mp4"),
+        _origin(remote_path="file:///home/alice/clip.mp4"),
+        _origin(remote_path="https://dav.example.org/clip.mp4"),
+        _origin(remote_path="/cam-a/../../etc/passwd"),
+        _origin(remote_path="./cam-a/clip.mp4"),
+        _origin(remote_path="/cam-a/clip\x00.mp4"),
+        _origin(remote_path="/" + "a" * 1024),
+        _origin(kind="WebDAV"),
+        _origin(kind="web dav"),
+        _origin(source_id="nc/lab"),
+        _origin(source_id="nc lab"),
+        _origin(source_id=""),
+        _origin(lane="Client"),
+        _origin(lane=None),
+        _origin(remote_version="v1\nX-Injected: 1"),
+        _origin(remote_checksum=""),
+    ],
+)
+def test_an_origin_that_is_not_a_remote_file_is_422_and_nothing_is_kept(client, store, db, origin):
+    """Wave S-2: strict origin. Before it, each of these was kept."""
+    resp = _create(client, origin=origin)
+    assert resp.status_code == 422, resp.text
+    assert (store.list(), db.state.reservations) == ([], {})
+
+
+def test_a_refused_remote_path_says_why(client):
+    resp = _create(client, origin=_origin(remote_path="C:\\clip.mp4"))
+    assert resp.status_code == 422
+    assert "remote_path contains a backslash" in resp.text
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/cam-a/clip.mp4", "cam-a/clip.mp4", "/My Data/clip (1).mp4", "/a/b:c.mp4", "/ü/x.mp4"],
+)
+def test_a_path_on_the_source_is_accepted(client, path):
+    resp = _create(client, origin=_origin(remote_path=path, lane="server"))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["manifest"]["origin"]["remote_path"] == path
+
+
+def test_an_origin_without_a_lane_is_kept_as_client(client, store):
+    resp = _create(client, origin=_origin())
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["manifest"]["origin"] == {**_origin(), "lane": "client"}
+    (kept,) = store.list()
+    assert kept.origin["lane"] == "client"
+
+
+def test_the_origin_does_not_enter_deduplication(client, store, db):
+    """The same bytes from another origin resume the open record (SHA-256
+    and size decide), and verified bytes answer already_present."""
+    first = _create(client, origin=_origin(source_id="nc-1")).json()["manifest"]
+    again = _create(client, origin=_origin(source_id="nc-2", remote_path="/b.mp4"))
+    assert (again.json()["resumed"], len(store.list())) == (True, 1)
+    assert again.json()["manifest"]["manifest_id"] == first["manifest_id"]
+    body = _client_body()
+    db.provenance = [_provenance(body["bucket"], body["key"], SHA, body["size"])]
+    present = _create(client, key=body["key"], origin=_origin(source_id="nc-3"))
+    assert present.json()["status"] == "already_present"
 
 
 # -- owner-only reads, list, abort ------------------------------------------------------

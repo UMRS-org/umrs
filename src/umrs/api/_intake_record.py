@@ -5,11 +5,17 @@
 ADR-115 D-5): ``bucket``, a raw ``key``, ``size``, ``sha256_declared``,
 ``client_relpath``, ``root_label``, ``client_mtime``, an optional
 ``batch_id``, and optionally ``part_size``, ``content_type``, ``mode``
-(ADR-128 D-2) and ``origin`` (ADR-131 D-4). Before anything is stored:
+(ADR-128 D-2) and ``origin`` (ADR-131 D-4; :class:`UploadOrigin` shows the
+wire shape). Before anything is stored:
 
 * the bucket must be one the caller owns or is shared (ADR-079/080), else 403;
   server-only and create-only prefixes are refused as for a presigned write;
 * the bucket's store must resolve (ADR-115 D-3; an unreadable binding is 503);
+* an ``origin`` has known keys only, a ``lane`` of ``client`` or ``server``
+  and a ``remote_path`` that is a path on the source, else 422 (wave S-2);
+  it never enters de-duplication (``already_present``, resume), which keys
+  on the declared SHA-256 and size: a repeated create resumes the open
+  record and keeps that record's origin;
 * the transfer mode must be one the site allows (``data_transfer``), else
   409 ``intake.transfer_mode_not_allowed``; relay is the default;
 * when provenance already holds a ``verified`` row of the same bucket, key,
@@ -28,11 +34,12 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 import uuid
 from typing import Any, Literal
 
 from fastapi import HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from umrs.data_catalog.intake_uploads import (
     STATUS_ABORTED,
@@ -65,18 +72,74 @@ RECORD_FIELDS = ("bucket", "key", "size", "sha256_declared")
 LEGACY_FIELDS = ("target_key", "expected_parts")
 
 
+#: ``origin.kind``: an adapter kind name (``webdav``), lower case.
+ORIGIN_KIND_PATTERN = r"^[a-z][a-z0-9_-]*$"
+#: ``origin.source_id``: the source record's id; no spaces, no slashes.
+ORIGIN_SOURCE_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+#: A leading ``name:`` (a drive letter ``C:`` or a URL scheme ``file:``).
+_SCHEME_OR_DRIVE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+def _has_control(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def remote_path_problem(value: str) -> str | None:
+    """Why *value* is not a remote path, else None. A remote path is the
+    file's POSIX path on its source (``/projects/cam-a/clip.mp4``, or
+    relative to the source root): never a local path (``C:\\``, ``~/``),
+    a URL, a ``.``/``..`` segment or a control character."""
+    segments = value.split("/")
+    checks = (
+        (_has_control(value), "contains a control character"),
+        ("\\" in value, "contains a backslash; a remote path uses '/'"),
+        (value.startswith("~"), "is a local home path"),
+        (bool(_SCHEME_OR_DRIVE.match(value)), "is a drive or URL, not a path"),
+        (any(s in (".", "..") for s in segments), "has a '.' or '..' segment"),
+    )
+    return next((f"remote_path {why}" for failed, why in checks if failed), None)
+
+
 class UploadOrigin(BaseModel):
-    """Where the bytes came from (ADR-131 D-4), kept for provenance at
-    completion (wave I-3). Known keys only, short strings."""
+    """Where the bytes came from (ADR-131 D-4), kept on the record and
+    written into the object's provenance (``source_kind = source_import``,
+    ``source_ref``) at completion. Known keys only, bounded strings::
+
+        "origin": {
+          "kind": "webdav",                    # required, adapter kind
+          "source_id": "nc-lab",               # optional, the source's id
+          "lane": "client",                    # "client" (default) | "server"
+          "remote_path": "/cam-a/clip.mp4",    # required, path on the source
+          "remote_version": "5f1e2a7c",        # optional, ETag or mtime
+          "remote_checksum": "SHA256:ab12..."  # optional, the remote's checksum
+        }
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    kind: str = Field(..., min_length=1, max_length=64)
-    source_id: str | None = Field(default=None, max_length=128)
-    lane: Literal["server", "client"] | None = None
-    remote_path: str | None = Field(default=None, max_length=1024)
-    remote_version: str | None = Field(default=None, max_length=256)
-    remote_checksum: str | None = Field(default=None, max_length=256)
+    kind: str = Field(..., min_length=1, max_length=64, pattern=ORIGIN_KIND_PATTERN)
+    source_id: str | None = Field(
+        default=None, min_length=1, max_length=128, pattern=ORIGIN_SOURCE_ID_PATTERN
+    )
+    lane: Literal["client", "server"] = "client"
+    remote_path: str = Field(..., min_length=1, max_length=1024)
+    remote_version: str | None = Field(default=None, min_length=1, max_length=256)
+    remote_checksum: str | None = Field(default=None, min_length=1, max_length=256)
+
+    @field_validator("remote_path")
+    @classmethod
+    def _a_remote_path(cls, value: str) -> str:
+        problem = remote_path_problem(value)
+        if problem:
+            raise ValueError(problem)
+        return value
+
+    @field_validator("remote_version", "remote_checksum")
+    @classmethod
+    def _printable(cls, value: str | None) -> str | None:
+        if value is not None and _has_control(value):
+            raise ValueError("contains a control character")
+        return value
 
 
 class RecordFields(BaseModel):
@@ -416,5 +479,6 @@ __all__ = [
     "list_owner",
     "may_access",
     "plan_parts",
+    "remote_path_problem",
     "require_mode",
 ]
