@@ -314,7 +314,8 @@ def test_an_old_nextcloud_row_stays_readable() -> None:
     """ADR-131 D-4: ``nextcloud`` rows read back as they are."""
     ref = '{"remote_path": "/cam-a/clip.mp4"}'
     found = (BUCKET, "k", "e", 3, SHA, "verified", None, "nextcloud", ref, "alice", "p")
-    row = provenance.lookup(_RowConn((*found, None, None)), BUCKET, "k", "e")
+    # ... execution_id, step, derivative_of (alpha M-2)
+    row = provenance.lookup(_RowConn((*found, None, None, None)), BUCKET, "k", "e")
     assert (row.source_kind, row.legacy) == ("nextcloud", False)
     assert row.source_ref == {"remote_path": "/cam-a/clip.mp4"}
     assert {"nextcloud", "source_import"} <= provenance.SOURCE_KINDS
