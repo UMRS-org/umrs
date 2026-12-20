@@ -134,7 +134,9 @@ def keep_origin(pool: Any, manifest: IntakeUploadManifest) -> None:
     gives the row the record's ``source_kind`` and ``source_ref``
     (``source_import`` with the origin, else ``local_upload``). A row that
     has an origin keeps it (``provenance.adopt_legacy``); repeats are
-    no-ops."""
+    no-ops. Best effort like every other provenance write here: a database
+    fault is logged and the verified upload still ingests (it runs after the
+    settle, so raising would strand a verified record in ``verifying``)."""
     if pool is None or not manifest.final_etag:
         return
     row = complete.provenance_of(manifest, manifest.final_etag)
@@ -145,7 +147,11 @@ def keep_origin(pool: Any, manifest: IntakeUploadManifest) -> None:
     except Exception:
         with contextlib.suppress(Exception):
             conn.rollback()
-        raise
+        logger.warning(
+            "intake %s: origin not kept on provenance",
+            manifest.manifest_id,
+            exc_info=True,
+        )
     finally:
         pool.putconn(conn)
 

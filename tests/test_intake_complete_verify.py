@@ -385,6 +385,23 @@ def test_a_lost_pending_row_still_leaves_the_origin(client, store, s3, db, inges
     assert len(ingest.jobs) == 1
 
 
+def test_a_fault_keeping_the_origin_does_not_strand_a_verified_upload(
+    client, store, s3, db, ingest, monkeypatch
+):
+    """Keeping the origin runs after the settle; a database fault there is
+    logged and the verified upload still ingests."""
+    import umrs.api._intake_verify as verify_mod
+
+    def broken(_conn, _row):
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(verify_mod, "adopt_legacy", broken)
+    manifest_id = _uploaded(client, origin={"kind": "webdav", "remote_path": "/c.mp4"})
+    db.verdict("verified")
+    _pass(store, db, s3)
+    assert (store.get(manifest_id).status, len(ingest.jobs)) == ("verified", 1)
+
+
 def test_the_verdict_keeps_the_origin_of_the_pending_row(client, store, s3, db):
     _uploaded(client, origin={"kind": "webdav", "remote_path": "/c.mp4"})
     db.verdict("verified")
