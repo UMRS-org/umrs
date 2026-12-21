@@ -3814,11 +3814,16 @@ def _dedupe_in_flight(
 
 
 def _enforce_failure_cap(
-    request, project_id: str, *, is_admin: bool, requesting_user: str | None
+    request,
+    project_id: str,
+    *,
+    venue: str,
+    is_admin: bool,
+    requesting_user: str | None,
 ) -> None:
-    """Refuse a provision whose last attempts here all failed (429)."""
+    """Refuse a provision whose last attempts at ``venue`` all failed (429)."""
     key = provision_failure_cap.AttemptKey(
-        project_id, request.model, request.variant, _current_cluster_name()
+        project_id, request.model, request.variant, venue
     )
     refusal = provision_failure_cap.check(key)
     if refusal is None:
@@ -4004,6 +4009,7 @@ async def provision_endpoint(
     _enforce_failure_cap(
         request,
         effective_project_id,
+        venue=_current_cluster_name(),
         is_admin=is_admin,
         requesting_user=requesting_user,
     )

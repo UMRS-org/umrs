@@ -36,7 +36,11 @@ from .endpoint_registry import (
     get_registry,
 )
 from .factory import get_orchestrator, resolve_configured_backend_name
-from .provision_failure_cap import REAPED_STUCK_MARK, record_reaped_stuck
+from .provision_failure_cap import (
+    REAPED_STUCK_MARK,
+    current_venue,
+    record_reaped_stuck,
+)
 from .run_release_pass import ReleaseHook, RunStateFn
 from .serve_window import is_hard_deadline
 
@@ -393,8 +397,12 @@ class Janitor:
         config: JanitorConfig | None = None,
         registry: EndpointRegistry | None = None,
         backend: OrchestratorBackend | None = None,
+        venue: str | None = None,
     ):
         self.config = config or JanitorConfig.from_env()
+        # The venue whose failed attempts this janitor records (H-3a); None:
+        # this server's own, resolved at each reap as before.
+        self._venue = venue
         self._registry = registry
         self._backend = backend
         self._task: asyncio.Task | None = None
@@ -1054,7 +1062,10 @@ class Janitor:
             endpoint.job_id, {REAPED_STUCK_MARK: datetime.now(timezone.utc).isoformat()}
         )
         record_reaped_stuck(
-            endpoint, error, min_starting_sec=self.config.stuck_timeout_sec
+            endpoint,
+            error,
+            venue=current_venue() if self._venue is None else self._venue,
+            min_starting_sec=self.config.stuck_timeout_sec,
         )
         # ADR-058 D-4: a reaped provisioning row must also tombstone its
         # durable lineage, else a still-QUEUED durable attempt can fire
