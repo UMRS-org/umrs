@@ -1,4 +1,4 @@
-"""Pipeline state of one bucket over HTTPS."""
+"""Bucket state and sharing over HTTPS."""
 
 from __future__ import annotations
 
@@ -19,3 +19,18 @@ def bucket_status(transport: GatewayTransport, bucket: str) -> dict[str, Any]:
     if "pipeline_configured" not in reply:
         return reply
     return {"status": "ok", "bucket_status": result.body}
+
+
+def get_bucket_access(transport: GatewayTransport, bucket: str) -> dict[str, Any]:
+    """Read the bucket's ADR-080 access list."""
+    path = f"/umrs/buckets/{quote(bucket, safe='')}/access"
+    return data_reply(transport.request("GET", path), "access")
+
+
+def set_bucket_access(
+    transport: GatewayTransport, bucket: str, access: list[str]
+) -> dict[str, Any]:
+    """Replace the bucket's ADR-080 access list; ``[]`` means owner only."""
+    path = f"/umrs/buckets/{quote(bucket, safe='')}/access"
+    result = transport.request("PUT", path, json_body={"access": list(access)})
+    return data_reply(result, "access")

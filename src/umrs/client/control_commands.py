@@ -365,6 +365,27 @@ def configure_endpoint_stop_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("job_id", help="Endpoint provision job ID to stop")
 
 
+def configure_bucket_access_parser(parser: argparse.ArgumentParser) -> None:
+    """Show or replace a bucket's ADR-080 access list."""
+    parser.add_argument("bucket", help="Bucket name, e.g. <you>.<project>.<alias>")
+    parser.add_argument(
+        "--set",
+        dest="access_set",
+        action="append",
+        default=None,
+        metavar="SCOPE",
+        help=(
+            "Grant user:<id>, project:<id>, circle:<project>/<id>, or system; "
+            "repeat for several scopes"
+        ),
+    )
+    parser.add_argument(
+        "--private",
+        action="store_true",
+        help="Remove every access entry (owner only)",
+    )
+
+
 def configure_quota_parser(parser: argparse.ArgumentParser) -> None:
     """Add the read-only ``quota show`` command."""
     quota_sub = parser.add_subparsers(dest="quota_action", required=True)
@@ -785,6 +806,7 @@ __all__ = [
     "build_control_command_parser",
     "configure_admin_token_parser",
     "configure_admin_user_parser",
+    "configure_bucket_access_parser",
     "configure_endpoint_list_parser",
     "configure_endpoint_status_parser",
     "configure_endpoint_stop_parser",

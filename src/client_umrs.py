@@ -22,6 +22,7 @@ from umrs.client.control_api import UMRSControlAPI
 from umrs.client.control_commands import (
     MODEL_SCOPE_CHOICES,
     MODEL_TYPE_CHOICES,
+    configure_bucket_access_parser,
     configure_endpoint_list_parser,
     configure_endpoint_status_parser,
     configure_endpoint_stop_parser,
@@ -3909,7 +3910,7 @@ _HTTPS_ACTIONS = {
     ),
     "job": ("job_action", {"list", "status", "cancel"}),
     "endpoint": ("endpoint_action", {"list", "status"}),
-    "bucket": ("bucket_action", {"status"}),
+    "bucket": ("bucket_action", {"status", "access"}),
     "quota": ("quota_action", {"show"}),
     "project": ("project_action", {"list", "info"}),
 }
@@ -3989,6 +3990,7 @@ def _is_https_only(args) -> bool:
         or _is_model_with_files(args)
         or args.action == "quota"
         or _is_caller_project_action(args)
+        or getattr(args, "bucket_action", None) == "access"
     )
 
 
@@ -5000,9 +5002,34 @@ def _print_bucket_status(parsed: dict) -> None:
         print(_kv(key, _dim("not known") if value is None else str(value)))
 
 
+def _print_bucket_access(parsed: dict) -> None:
+    """The owner and access list, as ``r4 bucket access`` shows them."""
+    scopes = parsed.get("access") or []
+    owner = parsed.get("owner") or parsed.get("owner_id") or "?"
+    print(f"{parsed.get('bucket', '?')}  owner: {owner}")
+    print("  access: " + (", ".join(scopes) if scopes else "owner only"))
+
+
 def _action_bucket_https(ctx) -> int:
-    """``umrs bucket status`` (the route has no ZeroMQ form)."""
+    """``umrs bucket status | access`` (the routes have no ZeroMQ form)."""
     from umrs.client import bucket_http
+
+    args = ctx.args
+    if args.bucket_action == "access":
+        access = [] if args.private else (list(args.access_set or ()) or None)
+        if access is None:
+            return _run_https_command(
+                ctx,
+                lambda transport: bucket_http.get_bucket_access(transport, args.bucket),
+                _print_bucket_access,
+            )
+        return _run_https_command(
+            ctx,
+            lambda transport: bucket_http.set_bucket_access(
+                transport, args.bucket, access
+            ),
+            _print_bucket_access,
+        )
 
     bucket = _resolve_workflow_bucket(ctx, ctx.args.name)
     return _run_https_command(
@@ -7440,15 +7467,13 @@ def _named_server_refusal(command: str) -> str:
     )
 
 
-def _bucket_status_refusal(args) -> str:
+def _bucket_https_refusal(args) -> str:
+    action = getattr(args, "bucket_action", "status")
+    command = f"bucket {action}"
     if _names_zmq_server(args):
-        return (
-            "bucket status asks the gateway of the profile, not a ZeroMQ server. "
-            "Leave out --server-ip, --control-port, UMRS_SERVER_HOST and "
-            "UMRS_CONTROL_PORT, or choose another --profile."
-        )
+        return _named_server_refusal(command)
     return (
-        "bucket status needs an https gateway address in the "
+        f"{command} needs an https gateway address in the "
         "connection profile. Run `umrs login <token>` to set one."
     )
 
@@ -7488,12 +7513,12 @@ def _action_bucket(ctx):
         except Exception as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
-    elif action == "status":
+    elif action in {"status", "access"}:
         print(
             api_json(
                 status="error",
                 action="bucket",
-                message=_bucket_status_refusal(ctx.args),
+                message=_bucket_https_refusal(ctx.args),
                 output_format=ctx.args.output,
             )
         )
@@ -8201,6 +8226,11 @@ def main():
         "status", help="Show what the pipeline did with a bucket (HTTPS)"
     )
     bs_p.add_argument("name", help="Bucket alias or full bucket name")
+
+    ba_p = bucket_sub.add_parser(
+        "access", help="Show or set who may use a bucket (HTTPS)"
+    )
+    configure_bucket_access_parser(ba_p)
 
     # === Data transfer commands ===
     data_p = subparsers.add_parser("data", help="Data transfer (upload, download)")
