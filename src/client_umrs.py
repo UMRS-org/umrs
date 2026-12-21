@@ -3891,6 +3891,15 @@ def _is_gateway_model_action(args) -> bool:
     return getattr(args, "model_action", None) in {"list", "register", "delete"}
 
 
+def _is_caller_project_action(args) -> bool:
+    """Project reads without an admin token."""
+    return (
+        args.action == "project"
+        and getattr(args, "project_action", None) in {"list", "info"}
+        and not (getattr(args, "admin_token", None) or os.environ.get("UMRS_ADMIN_TOKEN"))
+    )
+
+
 # Commands with an HTTPS route: action -> (argument that names the
 # subcommand, subcommands). They use it when the profile has an HTTPS gateway.
 _HTTPS_ACTIONS = {
@@ -3902,6 +3911,7 @@ _HTTPS_ACTIONS = {
     "endpoint": ("endpoint_action", {"list", "status"}),
     "bucket": ("bucket_action", {"status"}),
     "quota": ("quota_action", {"show"}),
+    "project": ("project_action", {"list", "info"}),
 }
 
 
@@ -3929,6 +3939,8 @@ def _is_https_action(args, gateway_url: str | None) -> bool:
     and a run must not start or stop on a server the user did not name.
     """
     if _names_zmq_server(args):
+        return False
+    if args.action == "project" and not _is_caller_project_action(args):
         return False
     argument, subcommands = _HTTPS_ACTIONS.get(args.action, ("", set()))
     if getattr(args, argument, None) not in subcommands:
@@ -3976,6 +3988,7 @@ def _is_https_only(args) -> bool:
         or _is_bucket_status(args)
         or _is_model_with_files(args)
         or args.action == "quota"
+        or _is_caller_project_action(args)
     )
 
 
@@ -5015,6 +5028,55 @@ def _action_quota_https(ctx) -> int:
     return _run_https_command(ctx, quota_http.units, _print_quota_units)
 
 
+def _print_project_list(parsed: dict) -> None:
+    projects = parsed.get("projects", [])
+    if not projects:
+        print("(no projects)")
+        return
+    print(f"{'PROJECT ID':<30}{'NAME':<30}{'STATUS':<10}")
+    print("-" * 70)
+    for project in projects:
+        print(
+            f"{project.get('project_id', ''):<30}"
+            f"{project.get('name', ''):<30}"
+            f"{project.get('status', ''):<10}"
+        )
+
+
+def _print_project_info(parsed: dict) -> None:
+    print(_json.dumps(parsed.get("project", {}), indent=2, default=str))
+
+
+def _action_project_https(ctx) -> int:
+    """Read the caller's own projects through the HTTPS gateway."""
+    command = f"project {ctx.args.project_action}"
+    if _names_zmq_server(ctx.args):
+        message = _named_server_refusal(command)
+    elif not _is_https_gateway(_get_gateway_url_from_ctx(ctx)):
+        message = f"{command} needs an https gateway address in the selected profile."
+    else:
+        from umrs.client import project_http
+
+        if ctx.args.project_action == "list":
+            return _run_https_command(
+                ctx, project_http.list_projects, _print_project_list
+            )
+        return _run_https_command(
+            ctx,
+            lambda transport: project_http.get_project(transport, ctx.args.project_id),
+            _print_project_info,
+        )
+    print(
+        api_json(
+            status="error",
+            action="project",
+            message=message,
+            output_format=ctx.args.output,
+        )
+    )
+    return 1
+
+
 def _action_https_entry(ctx) -> int:
     """HTTPS when ``main`` opened no queue for it; else the ZeroMQ handler."""
     if _is_run_with_files(ctx.args):
@@ -5036,9 +5098,11 @@ def _action_https_entry(ctx) -> int:
         "endpoint": (_action_endpoint_https, _action_endpoint),
         "bucket": (_action_bucket_https, _action_bucket),
         "quota": (_action_quota_https, _action_quota),
+        "project": (_action_project_https, _action_project),
     }[ctx.args.action]
-    if ctx.control_mq is None and _is_https_action(
-        ctx.args, _get_gateway_url_from_ctx(ctx)
+    if ctx.control_mq is None and (
+        _is_https_action(ctx.args, _get_gateway_url_from_ctx(ctx))
+        or _is_caller_project_action(ctx.args)
     ):
         return over_https(ctx)
     return over_zmq(ctx)
@@ -7555,7 +7619,7 @@ _ACTION_HANDLERS = {
     "bucket": _action_https_entry,
     "quota": _action_https_entry,
     "data": _action_data,
-    "project": _action_project,
+    "project": _action_https_entry,
     # Legacy flat commands (backward compat)
     "list_buckets": _action_list_buckets,
     "purge_remote_buckets": _action_purge_remote_buckets,
