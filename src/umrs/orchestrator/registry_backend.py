@@ -769,14 +769,16 @@ class PostgresBackend(RegistryBackend):
             return False
 
 
-def _postgres_backend() -> PostgresBackend:
+def _postgres_backend(venue: str | None = None) -> PostgresBackend:
     """The Postgres backend: shared hub table (ADR-060 U-1) or the
     per-cluster DSN; a reader (``UMRS_REGISTRY_READ_ONLY``) gets a
-    read-only backend scoped by ``_reader_venue``."""
+    read-only backend scoped by ``_reader_venue``. An explicit venue takes
+    precedence over either venue default."""
     read_only = _registry_read_only()
     reader: dict[str, Any] = {"read_only": True} if read_only else {}
     if _shared_registry_enabled():
-        venue = _reader_venue() if read_only else _shared_registry_venue()
+        if venue is None:
+            venue = _reader_venue() if read_only else _shared_registry_venue()
         logger.info(
             "Using shared PostgreSQL registry backend (umrs_db, venue=%r, "
             "read_only=%s) — ADR-060 U-1",
@@ -788,15 +790,21 @@ def _postgres_backend() -> PostgresBackend:
     if not dsn:
         raise ValueError("UMRS_REGISTRY_POSTGRES_DSN required for postgres backend")
     logger.info("Using PostgreSQL registry backend (read_only=%s)", read_only)
+    if venue is not None:
+        reader["venue"] = venue
     return PostgresBackend(dsn, **reader)
 
 
-def get_backend(backend_type: str | None = None) -> RegistryBackend:
+def get_backend(
+    backend_type: str | None = None, venue: str | None = None
+) -> RegistryBackend:
     """
     Get the appropriate registry backend based on configuration.
 
     Args:
         backend_type: Override backend type. If None, auto-detect from environment.
+        venue: Optional venue scope for Postgres reads and writes. Without it,
+            the existing site/read-only venue resolution is used.
 
     Environment variables:
         UMRS_REGISTRY_BACKEND: "memory" | "postgres" | "redis"
@@ -816,7 +824,7 @@ def get_backend(backend_type: str | None = None) -> RegistryBackend:
         return InMemoryBackend()
 
     elif backend_type == "postgres":
-        return _postgres_backend()
+        return _postgres_backend(venue=venue)
 
     elif backend_type == "redis":
         raise NotImplementedError("Redis backend not yet implemented")
