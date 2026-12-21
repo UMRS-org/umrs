@@ -3146,6 +3146,8 @@ class ExecutionOutput(BaseModel):
     #: The ``object_provenance`` row (else the legacy record) for objects in
     #: the run's own bucket pair; None for any other bucket.
     provenance: dict[str, Any] | None = None
+    #: Verified playable copies of this output, from this run's outputs only.
+    playback_candidates: list[dict[str, str]] = Field(default_factory=list)
 
 
 class ExecutionOutputsResponse(BaseModel):
@@ -3224,12 +3226,42 @@ def _joined_provenance(
     own = set(_run_buckets(record.params))
     refs = [(o.bucket, o.key, "") for o in outputs if o.bucket in own]
     found = lookup_many_best_effort(pool, refs)
-    return [
-        o.model_copy(update={"provenance": found[(o.bucket, o.key)].as_dict()})
-        if (o.bucket, o.key) in found
-        else o
-        for o in outputs
-    ]
+    return _with_playback_candidates(
+        [
+            o.model_copy(update={"provenance": found[(o.bucket, o.key)].as_dict()})
+            if (o.bucket, o.key) in found
+            else o
+            for o in outputs
+        ]
+    )
+
+
+def _output_provenance(output: ExecutionOutput) -> dict[str, Any]:
+    return output.provenance or {}
+
+
+def _with_playback_candidates(outputs: list[ExecutionOutput]) -> list[ExecutionOutput]:
+    """Attach verified derivatives declared by the same run's output rows."""
+    candidates: dict[str, list[dict[str, str]]] = {}
+    for output in outputs:
+        provenance = _output_provenance(output)
+        derivative_of = provenance.get("derivative_of")
+        if derivative_of and provenance.get("sha256_state") == "verified":
+            candidates.setdefault(str(derivative_of), []).append(
+                {"bucket": output.bucket, "key": output.key, "kind": "derivative"}
+            )
+
+    result = []
+    for output in outputs:
+        provenance = _output_provenance(output)
+        source_sha256 = str(provenance.get("sha256") or "")
+        playable = [
+            candidate
+            for candidate in candidates.get(source_sha256, [])
+            if (candidate["bucket"], candidate["key"]) != (output.bucket, output.key)
+        ]
+        result.append(output.model_copy(update={"playback_candidates": playable}))
+    return result
 
 
 def outputs_from_rows(pool: Any, job: Any) -> list[ExecutionOutput]:
@@ -3246,15 +3278,17 @@ def outputs_from_rows(pool: Any, job: Any) -> list[ExecutionOutput]:
     rows = rows_of_execution_best_effort(
         pool, execution_id, list(_run_buckets(spec.get("params")))
     )
-    return [
-        ExecutionOutput(
-            step=str(row.step or ""),
-            bucket=row.bucket,
-            key=row.key,
-            provenance=row.as_dict(),
-        )
-        for row in rows
-    ]
+    return _with_playback_candidates(
+        [
+            ExecutionOutput(
+                step=str(row.step or ""),
+                bucket=row.bucket,
+                key=row.key,
+                provenance=row.as_dict(),
+            )
+            for row in rows
+        ]
+    )
 
 
 def _provenance_pool(request: Request) -> Any:
