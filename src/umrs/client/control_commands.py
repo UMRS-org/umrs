@@ -426,6 +426,22 @@ def configure_quota_parser(parser: argparse.ArgumentParser) -> None:
     quota_sub.add_parser("show", help="Show the caller's quota units (HTTPS)")
 
 
+def configure_hpc_parser(parser: argparse.ArgumentParser) -> None:
+    """The caller's own HPC account: read it, link and unlink projects."""
+    hpc_sub = parser.add_subparsers(dest="hpc_action", required=True)
+    hpc_sub.add_parser("show", help="Show your HPC account and project links")
+    link = hpc_sub.add_parser("link", help="Link a project to your allocation")
+    link.add_argument("project_id", metavar="PROJECT", help="Project identifier")
+    link.add_argument(
+        "--account",
+        required=True,
+        metavar="ALLOCATION",
+        help="Allocation (Slurm account) the site lists for your login",
+    )
+    unlink = hpc_sub.add_parser("unlink", help="Remove the link of a project")
+    unlink.add_argument("project_id", metavar="PROJECT", help="Project identifier")
+
+
 _LONG_DURATION_RE = re.compile(
     r"(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)"
 )
@@ -848,6 +864,7 @@ __all__ = [
     "configure_endpoint_stop_parser",
     "configure_endpoint_up_parser",
     "configure_grant_parser",
+    "configure_hpc_parser",
     "configure_job_cancel_parser",
     "configure_job_submit_parser",
     "configure_maintenance_parser",
