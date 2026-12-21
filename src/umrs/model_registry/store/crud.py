@@ -42,7 +42,7 @@ from ..versions import (
 )
 from .acl import AccessContext, ACLEnforcer
 from .errors import DuplicateModelError, ModelNotFoundError, PermissionDeniedError
-from .path_validator import PathValidator
+from .path_validator import PathValidator, validate_model_folder
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,29 @@ def _require_admin(ctx: AccessContext | None, target: str, action: str) -> None:
 def _script_json(script: ModelScript | None) -> str | None:
     """The stored ``script`` value; SQL NULL (not JSON null) without one."""
     return json.dumps(script.to_dict()) if script else None
+
+
+def _approved_own_model_path(
+    validator: PathValidator,
+    storage_ref: str,
+    scope: ModelScope,
+    owner_id: str | None,
+    project_id: str | None,
+    ctx: AccessContext | None,
+) -> str:
+    """Apply the site's own-model roots, or retain legacy scope validation."""
+    if scope is not ModelScope.USER or ctx is None or ctx.is_admin:
+        validator.validate_scope_path(storage_ref, scope, owner_id, project_id)
+        return storage_ref
+
+    from umrs.orchestrator.site_config import get_site_config
+
+    # Configuration errors propagate: a malformed policy must not fail open.
+    policy = get_site_config().model_folders
+    if policy is None:
+        validator.validate_scope_path(storage_ref, scope, owner_id, project_id)
+        return storage_ref
+    return validate_model_folder(storage_ref, policy.approved_roots, ctx.user_id)
 
 
 def _initial_capabilities(
@@ -209,8 +232,8 @@ class ModelStore:
         check_script_for_type(model_type, script)
 
         if not check_model_place(model_type, storage_ref, model_ref):
-            self.path_validator.validate_scope_path(
-                storage_ref, scope, owner_id, project_id
+            storage_ref = _approved_own_model_path(
+                self.path_validator, storage_ref, scope, owner_id, project_id, ctx
             )
 
         model_id = generate_model_id()
@@ -1277,8 +1300,13 @@ class ModelStore:
         model = self._model_for_version_write(model_id, ctx)
         # Same scope rule as create_model: a version cannot point the model
         # at another user's or project's files.
-        self.path_validator.validate_scope_path(
-            storage_ref, model.scope, model.owner_id, model.project_id
+        storage_ref = _approved_own_model_path(
+            self.path_validator,
+            storage_ref,
+            model.scope,
+            model.owner_id,
+            model.project_id,
+            ctx,
         )
 
         version_id = ModelVersion.generate_version_id()
