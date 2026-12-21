@@ -28,6 +28,7 @@ from umrs.client.control_commands import (
     configure_endpoint_stop_parser,
     configure_endpoint_up_parser,
     configure_grant_parser,
+    configure_hpc_parser,
     configure_job_cancel_parser,
     configure_job_list_parser,
     configure_job_status_parser,
@@ -3914,6 +3915,7 @@ _HTTPS_ACTIONS = {
     "grant": ("grant_action", {"create", "list", "mine", "revoke"}),
     "bucket": ("bucket_action", {"status", "access"}),
     "quota": ("quota_action", {"show"}),
+    "hpc": ("hpc_action", {"show", "link", "unlink"}),
     "project": ("project_action", {"list", "info"}),
 }
 
@@ -3990,7 +3992,7 @@ def _is_https_only(args) -> bool:
         or _is_results_with_download(args)
         or _is_bucket_status(args)
         or _is_model_with_files(args)
-        or args.action in {"grant", "quota"}
+        or args.action in {"grant", "quota", "hpc"}
         or _is_caller_project_action(args)
         or getattr(args, "bucket_action", None) == "access"
     )
@@ -5115,6 +5117,29 @@ def _action_grant_https(ctx) -> int:
     return 1
 
 
+def _print_hpc(parsed: dict) -> None:
+    """The answer without the ``ok`` of the reply shape."""
+    shown = {key: value for key, value in parsed.items() if key != "status"}
+    print(_json.dumps(shown, indent=2, default=str))
+
+
+def _hpc_request(args, transport):
+    from umrs.client import hpc_http
+
+    if args.hpc_action == "link":
+        return hpc_http.link(transport, args.project_id, args.account)
+    if args.hpc_action == "unlink":
+        return hpc_http.unlink(transport, args.project_id)
+    return hpc_http.show(transport)
+
+
+def _action_hpc_https(ctx) -> int:
+    """The caller's own HPC account: HTTPS only."""
+    return _run_https_command(
+        ctx, lambda transport: _hpc_request(ctx.args, transport), _print_hpc
+    )
+
+
 def _print_project_list(parsed: dict) -> None:
     projects = parsed.get("projects", [])
     if not projects:
@@ -5187,6 +5212,7 @@ def _action_https_entry(ctx) -> int:
         "endpoint": (_action_endpoint_https, _action_endpoint),
         "bucket": (_action_bucket_https, _action_bucket),
         "quota": (_action_quota_https, _action_quota),
+        "hpc": (_action_hpc_https, _refuse_hpc_without_https),
         "project": (_action_project_https, _action_project),
     }[ctx.args.action]
     if ctx.control_mq is None and (
@@ -7540,17 +7566,26 @@ def _bucket_https_refusal(args) -> str:
     )
 
 
-def _action_quota(ctx):
-    """Refuse a ZeroMQ fallback: quota units are exposed only by HTTPS."""
+def _refuse_without_https(ctx, command: str) -> int:
+    """There is no ZeroMQ form of *command* to fall back to."""
     if _names_zmq_server(ctx.args):
-        message = _named_server_refusal("quota show")
+        message = _named_server_refusal(command)
     else:
         message = (
-            "quota show needs an https gateway address in the "
+            f"{command} needs an https gateway address in the "
             "connection profile. Run `umrs login <token>` to set one."
         )
     print(api_json(status="error", message=message, output_format=ctx.args.output))
     return 1
+
+
+def _action_quota(ctx):
+    """Refuse a ZeroMQ fallback: quota units are exposed only by HTTPS."""
+    return _refuse_without_https(ctx, "quota show")
+
+
+def _refuse_hpc_without_https(ctx) -> int:
+    return _refuse_without_https(ctx, f"hpc {ctx.args.hpc_action}")
 
 
 def _action_bucket(ctx):
@@ -7705,6 +7740,7 @@ _ACTION_HANDLERS = {
     # New umbrella handlers
     "bucket": _action_https_entry,
     "quota": _action_https_entry,
+    "hpc": _action_https_entry,
     "grant": _action_https_entry,
     "data": _action_data,
     "project": _action_https_entry,
@@ -8437,6 +8473,12 @@ def main():
     # === Caller quota (HTTPS only) ===
     quota_p = subparsers.add_parser("quota", help="Show the caller's quota (HTTPS)")
     configure_quota_parser(quota_p)
+
+    # === The caller's own HPC account (HTTPS only) ===
+    hpc_p = subparsers.add_parser(
+        "hpc", help="Show your HPC account, link projects to it (HTTPS)"
+    )
+    configure_hpc_parser(hpc_p)
 
     # === Asset grants (HTTPS only) ===
     grant_p = subparsers.add_parser("grant", help="Share assets with grants (HTTPS)")
