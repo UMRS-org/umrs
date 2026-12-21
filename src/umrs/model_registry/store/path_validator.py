@@ -35,6 +35,22 @@ def _approved_model_roots(templates: list[str], user_id: str) -> list[Path]:
     return [root for root in roots if root is not None and root.is_absolute()]
 
 
+def _below_approved_root(path: str, roots: list[Path]) -> str:
+    """Return the normalized *path* when it is strictly below one of *roots*.
+
+    Callers use the returned value for every filesystem access, so nothing
+    outside an approved root is ever looked at.
+    """
+    if not os.path.isabs(path) or ".." in Path(path).parts:
+        raise ValueError("the path must be absolute and contain no '..'")
+    normalized = os.path.normpath(path)
+    for root in roots:
+        prefix = os.path.join(os.path.normpath(root), "")
+        if normalized.startswith(prefix) and normalized != prefix:
+            return normalized
+    raise ValueError("the path is not strictly below an approved root")
+
+
 def _path_has_symlink_component(path: Path) -> bool:
     """Check every existing component without following a symlink."""
     current = Path(path.anchor)
@@ -84,13 +100,9 @@ def validate_model_folder(path: str, approved_roots: list[str], user_id: str) ->
     an lstat-style component check and a bounded, non-following content walk.
     """
     try:
-        if not os.path.isabs(path) or ".." in Path(path).parts:
-            raise ValueError("the path must be absolute and contain no '..'")
-        normalized = os.path.normpath(path)
-        candidate = Path(normalized)
         roots = _approved_model_roots(approved_roots, user_id)
-        if not any(candidate != root and root in candidate.parents for root in roots):
-            raise ValueError("the path is not strictly below an approved root")
+        normalized = _below_approved_root(path, roots)
+        candidate = Path(normalized)
         # lstat also sees a dangling link, which exists() and strict realpath
         # alone would mistake for an API-invisible path.
         if _path_has_symlink_component(candidate):

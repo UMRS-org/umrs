@@ -159,6 +159,20 @@ def test_an_unsafe_caller_id_has_no_approved_root(monkeypatch: pytest.MonkeyPatc
         _create(store, "/approved/alice/bob/models/model", ctx)
 
 
+@pytest.mark.parametrize(
+    "path",
+    ["/approved/alice/models-other/model", "/approved/alice/models", "/approved/alice/models/"],
+)
+def test_a_sibling_of_a_root_and_the_root_itself_are_refused(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    _configure(monkeypatch, ["/approved/{user_id}/models"])
+    store = _store(["/*"])
+
+    with pytest.raises(PathNotAllowedError):
+        _create(store, path)
+
+
 def test_a_missing_server_path_is_accepted_lexically(monkeypatch: pytest.MonkeyPatch) -> None:
     _configure(monkeypatch, ["/not-mounted/{user_id}/models"])
     store = _store(["/not-mounted/{owner_id}/models/*"])
