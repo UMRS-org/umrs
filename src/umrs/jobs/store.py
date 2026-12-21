@@ -396,13 +396,19 @@ class JobStore:
     Supports Postgres advisory locks for Invariant C (no concurrent attempts).
     """
 
-    def __init__(self, db_pool, umrs_instance_id: str | None = None):
+    def __init__(
+        self,
+        db_pool,
+        umrs_instance_id: str | None = None,
+        site_name: str | None = None,
+    ):
         """
         Initialize JobStore.
 
         Args:
             db_pool: psycopg2 connection pool
             umrs_instance_id: Unique ID for this UMRS instance (for crash detection)
+            site_name: Venue for this store; defaults to the configured site name
         """
         self.db_pool = db_pool
         self.umrs_instance_id = umrs_instance_id or str(uuid.uuid4())
@@ -412,7 +418,9 @@ class JobStore:
         # and an unscoped one wrote venue '' — claimable by every umrs-front
         # server sharing umrs_db (rccs runs refused by ai4s/octopus, R3
         # 2026-10-02). "" (no site.yaml) keeps the pre-venue ANY-claim lane.
-        self.site_name: str = configured_site_name()
+        self.site_name: str = (
+            configured_site_name() if site_name is None else site_name
+        )
         # WP-10 r2: optional venue-side VectorVersionStore for manifest
         # model-pin enrichment. Boot code may set this on a real venue; it
         # stays None anywhere the venue store is not wired and the manifest
