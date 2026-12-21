@@ -45,6 +45,9 @@
     "data_transfer": {
       "$ref": "#/$defs/data_transfer"
     },
+    "model_folders": {
+      "$ref": "#/$defs/model_folders"
+    },
     "knowledge": {
       "$ref": "#/$defs/knowledge"
     },
@@ -389,6 +392,23 @@
         "default_mode": {
           "type": "string",
           "enum": ["relay", "direct"]
+        }
+      }
+    },
+    "model_folders": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approved_roots"],
+      "properties": {
+        "approved_roots": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^/"
+          }
         }
       }
     },

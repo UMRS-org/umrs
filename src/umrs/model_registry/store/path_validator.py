@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 from ..models import ModelScope
 from .errors import PathNotAllowedError
@@ -20,6 +21,85 @@ DEFAULT_ALLOWED_PATHS = [
     "/models/*",  # Development/Docker paths
     "/home/{owner_id}/models/*",  # Home directory models (dev)
 ]
+
+_MODEL_FOLDER_WALK_LIMIT = 10_000
+
+
+def _approved_model_roots(templates: list[str], user_id: str) -> list[Path]:
+    """Expand only this caller's placeholder; other users' roots never match."""
+    from umrs.orchestrator.caller_roots import _expand_mount_root, _safe_path_segment
+
+    if not _safe_path_segment(user_id):
+        return []
+    roots = [_expand_mount_root(root, {"user_id": user_id}) for root in templates]
+    return [root for root in roots if root is not None and root.is_absolute()]
+
+
+def _path_has_symlink_component(path: Path) -> bool:
+    """Check every existing component without following a symlink."""
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        current /= part
+        try:
+            if current.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _model_folder_has_symlink(path: Path) -> bool:
+    """Find a symlink in a bounded, non-following walk of a model folder."""
+    visited = 0
+    for directory, subdirectories, files in os.walk(path, followlinks=False):
+        visited += 1 + len(subdirectories) + len(files)
+        if visited > _MODEL_FOLDER_WALK_LIMIT:
+            return True
+        if any(
+            (Path(directory) / name).is_symlink() for name in subdirectories + files
+        ):
+            return True
+    return False
+
+
+def _visible_model_folder(path: Path) -> str:
+    """Resolve a visible folder only after all of its symlink checks pass."""
+    if _path_has_symlink_component(path):
+        raise ValueError("a path component is a symlink")
+    real = os.path.realpath(path, strict=True)
+    if real != os.path.normpath(path):
+        raise ValueError("realpath differs from the normalized path")
+    if not path.is_dir():
+        raise ValueError("the path is not a directory")
+    if _model_folder_has_symlink(path):
+        raise ValueError("the model folder contains a symlink")
+    return real
+
+
+def validate_model_folder(path: str, approved_roots: list[str], user_id: str) -> str:
+    """Return the path to store when *path* is below this caller's roots.
+
+    A path not mounted on the API host is checked lexically; the compute-node
+    launcher remains responsible for its realpath check. Visible folders get
+    an lstat-style component check and a bounded, non-following content walk.
+    """
+    try:
+        if not os.path.isabs(path) or ".." in Path(path).parts:
+            raise ValueError("the path must be absolute and contain no '..'")
+        normalized = os.path.normpath(path)
+        candidate = Path(normalized)
+        roots = _approved_model_roots(approved_roots, user_id)
+        if not any(candidate != root and root in candidate.parents for root in roots):
+            raise ValueError("the path is not strictly below an approved root")
+        # lstat also sees a dangling link, which exists() and strict realpath
+        # alone would mistake for an API-invisible path.
+        if _path_has_symlink_component(candidate):
+            raise ValueError("a path component is a symlink")
+        if not candidate.exists():
+            return normalized
+        return _visible_model_folder(candidate)
+    except (OSError, ValueError) as exc:
+        raise PathNotAllowedError(path, approved_roots) from exc
 
 
 def _append_unique(patterns: list[str], candidate: str | None) -> None:

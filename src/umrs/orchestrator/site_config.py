@@ -110,6 +110,13 @@ class DataTransferConfig:
 
 
 @dataclass
+class ModelFoldersConfig:
+    """``model_folders``: approved roots for user-owned model folders."""
+
+    approved_roots: list[str] = field(default_factory=list)
+
+
+@dataclass
 class ServiceAccountAccess:
     """``scheduler.hpc_access.service_account`` (ADR-112 D-1).
 
@@ -508,6 +515,8 @@ class SiteConfig:
     step_executor: StepExecutorConfig = field(default_factory=StepExecutorConfig)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
     data_transfer: DataTransferConfig = field(default_factory=DataTransferConfig)
+    # None keeps the legacy path validator; a block opts into caller roots.
+    model_folders: ModelFoldersConfig | None = None
     partition_profiles: dict[str, PartitionProfile] = field(default_factory=dict)
     strict_secrets: bool = False  # Fail provisioning when required secrets missing
     # U3 S3 (ADR-117 §6): enabled UMRS extensions; None = not configured
@@ -1150,6 +1159,25 @@ def _parse_data_transfer(value: Any) -> DataTransferConfig:
     return DataTransferConfig(modes_allowed=modes, default_mode=default)
 
 
+def _parse_model_folders(value: Any) -> ModelFoldersConfig | None:
+    """Parse the optional approved roots for user-owned model folders."""
+    where = "model_folders"
+    if value is None:
+        return None
+    data = _hpc_mapping(value, where, frozenset({"approved_roots"}))
+    raw_roots = data.get("approved_roots")
+    roots = _hpc_str_list(raw_roots, f"{where}.approved_roots")
+    if not roots or len(roots) != len(raw_roots or []):
+        raise ValueError(f"site.yaml {where}.approved_roots must be a non-empty list")
+    if len(set(roots)) != len(roots):
+        raise ValueError(f"site.yaml {where}.approved_roots must contain unique paths")
+    if any(not os.path.isabs(root) for root in roots):
+        raise ValueError(
+            f"site.yaml {where}.approved_roots must contain absolute paths"
+        )
+    return ModelFoldersConfig(approved_roots=roots)
+
+
 _WIDEST_ACCESS = ("owner", "project", "any")
 
 
@@ -1220,6 +1248,7 @@ def _parse_raw(raw: dict[str, Any]) -> SiteConfig:
         ),
         database=_dict_to_dataclass(DatabaseConfig, raw.get("database", {})),
         data_transfer=_parse_data_transfer(raw.get("data_transfer")),
+        model_folders=_parse_model_folders(raw.get("model_folders")),
         partition_profiles=profiles,
         extra=raw.get("extra", {}),
         extensions=_parse_extensions(raw.get("extensions")),
