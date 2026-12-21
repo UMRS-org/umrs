@@ -27,6 +27,7 @@ from umrs.client.control_commands import (
     configure_endpoint_status_parser,
     configure_endpoint_stop_parser,
     configure_endpoint_up_parser,
+    configure_grant_parser,
     configure_job_cancel_parser,
     configure_job_list_parser,
     configure_job_status_parser,
@@ -3910,6 +3911,7 @@ _HTTPS_ACTIONS = {
     ),
     "job": ("job_action", {"list", "status", "cancel"}),
     "endpoint": ("endpoint_action", {"list", "status"}),
+    "grant": ("grant_action", {"create", "list", "mine", "revoke"}),
     "bucket": ("bucket_action", {"status", "access"}),
     "quota": ("quota_action", {"show"}),
     "project": ("project_action", {"list", "info"}),
@@ -3988,7 +3990,7 @@ def _is_https_only(args) -> bool:
         or _is_results_with_download(args)
         or _is_bucket_status(args)
         or _is_model_with_files(args)
-        or args.action == "quota"
+        or args.action in {"grant", "quota"}
         or _is_caller_project_action(args)
         or getattr(args, "bucket_action", None) == "access"
     )
@@ -5055,6 +5057,64 @@ def _action_quota_https(ctx) -> int:
     return _run_https_command(ctx, quota_http.units, _print_quota_units)
 
 
+def _print_grants(parsed: dict) -> None:
+    """Print the complete grant reply, including its version and expiry fields."""
+    reply = parsed["grant"] if "grant" in parsed else parsed.get("grants", [])
+    print(_json.dumps(reply, indent=2, default=str))
+
+
+def _print_grant_revocation(parsed: dict) -> None:
+    print(_json.dumps({"revoked": parsed.get("revoked")}, indent=2))
+
+
+def _grant_request(ctx, transport):
+    from umrs.client import grant_http
+
+    args = ctx.args
+    if args.grant_action == "create":
+        return grant_http.create_grant(
+            transport,
+            asset_kind=args.asset_kind,
+            asset_id=args.asset_id,
+            grantee_kind=args.grantee_kind,
+            grantee_id=args.grantee_id,
+            version_pin=args.version_pin,
+            expires_at=args.expires_at,
+        )
+    if args.grant_action == "list":
+        return grant_http.list_grants(transport, args.asset_kind, args.asset_id)
+    if args.grant_action == "mine":
+        return grant_http.my_grants(transport)
+    return grant_http.revoke_grant(transport, args.grant_id)
+
+
+def _action_grant_https(ctx) -> int:
+    """Create, list, read or revoke an asset grant over HTTPS only."""
+    command = f"grant {ctx.args.grant_action}"
+    if _names_zmq_server(ctx.args):
+        message = _named_server_refusal(command)
+    elif not _is_https_gateway(_get_gateway_url_from_ctx(ctx)):
+        message = f"{command} needs an https gateway address in the selected profile."
+    else:
+        show = (
+            _print_grant_revocation
+            if ctx.args.grant_action == "revoke"
+            else _print_grants
+        )
+        return _run_https_command(
+            ctx, lambda transport: _grant_request(ctx, transport), show
+        )
+    print(
+        api_json(
+            status="error",
+            action="grant",
+            message=message,
+            output_format=ctx.args.output,
+        )
+    )
+    return 1
+
+
 def _print_project_list(parsed: dict) -> None:
     projects = parsed.get("projects", [])
     if not projects:
@@ -5110,6 +5170,8 @@ def _action_https_entry(ctx) -> int:
         return _action_run_with_files(ctx)
     if _is_results_with_download(ctx.args):
         return _action_results_with_download(ctx)
+    if ctx.args.action == "grant":
+        return _action_grant_https(ctx)
     if _names_zmq_server(ctx.args) and _is_gateway_bucket_list(ctx.args):
         print(
             api_json(
@@ -7643,6 +7705,7 @@ _ACTION_HANDLERS = {
     # New umbrella handlers
     "bucket": _action_https_entry,
     "quota": _action_https_entry,
+    "grant": _action_https_entry,
     "data": _action_data,
     "project": _action_https_entry,
     # Legacy flat commands (backward compat)
@@ -8374,6 +8437,10 @@ def main():
     # === Caller quota (HTTPS only) ===
     quota_p = subparsers.add_parser("quota", help="Show the caller's quota (HTTPS)")
     configure_quota_parser(quota_p)
+
+    # === Asset grants (HTTPS only) ===
+    grant_p = subparsers.add_parser("grant", help="Share assets with grants (HTTPS)")
+    configure_grant_parser(grant_p)
 
     # === STATUS_ALL (ejeannot batch lane) ===
     subparsers.add_parser(

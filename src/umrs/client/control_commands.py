@@ -19,6 +19,8 @@ MODEL_TYPE_CHOICES = (
 MODEL_SCOPE_CHOICES = ("system", "project", "user")
 WORKFLOW_SCOPE_CHOICES = ("system", "user")
 JOB_TYPE_CHOICES = ("endpoint_provision", "index_build", "cleanup")
+GRANT_ASSET_KIND_CHOICES = ("model", "knowledge_graph", "endpoint", "workflow")
+GRANTEE_KIND_CHOICES = ("user", "project", "circle")
 JOB_STATUS_FILTER_CHOICES = (
     "planned",
     "queued",
@@ -384,6 +386,38 @@ def configure_bucket_access_parser(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Remove every access entry (owner only)",
     )
+
+
+def configure_grant_parser(parser: argparse.ArgumentParser) -> None:
+    """Share an asset through the version-pinned grant routes."""
+    subparsers = parser.add_subparsers(dest="grant_action", required=True)
+
+    create = subparsers.add_parser("create", help="Share an asset")
+    create.add_argument("asset_kind", choices=GRANT_ASSET_KIND_CHOICES)
+    create.add_argument("asset_id", help="Asset identifier")
+    create.add_argument("grantee_kind", choices=GRANTEE_KIND_CHOICES)
+    create.add_argument(
+        "grantee_id", help="User, project, or project/circle identifier"
+    )
+    create.add_argument(
+        "--version-pin",
+        default=None,
+        help="Share only this asset version (default: follow the current version)",
+    )
+    create.add_argument(
+        "--expires-at",
+        default=None,
+        help="Optional expiry as an ISO-8601 timestamp",
+    )
+
+    list_parser = subparsers.add_parser("list", help="List grants on an asset")
+    list_parser.add_argument("asset_kind", choices=GRANT_ASSET_KIND_CHOICES)
+    list_parser.add_argument("asset_id", help="Asset identifier")
+
+    subparsers.add_parser("mine", help="List grants received by the caller")
+
+    revoke = subparsers.add_parser("revoke", help="Revoke a grant")
+    revoke.add_argument("grant_id", help="Grant identifier")
 
 
 def configure_quota_parser(parser: argparse.ArgumentParser) -> None:
@@ -790,6 +824,8 @@ def configure_admin_user_parser(
 
 __all__ = [
     "ENDPOINT_IDLE_TTL_DEFAULT",
+    "GRANTEE_KIND_CHOICES",
+    "GRANT_ASSET_KIND_CHOICES",
     "JOB_MAX_ATTEMPTS_DEFAULT",
     "JOB_PROJECT_DEFAULT",
     "JOB_SPEC_DEFAULT",
@@ -811,6 +847,7 @@ __all__ = [
     "configure_endpoint_status_parser",
     "configure_endpoint_stop_parser",
     "configure_endpoint_up_parser",
+    "configure_grant_parser",
     "configure_job_cancel_parser",
     "configure_job_submit_parser",
     "configure_maintenance_parser",
