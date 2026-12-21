@@ -35,6 +35,7 @@ from umrs.client.control_commands import (
     configure_model_register_parser,
     configure_model_run_parser,
     configure_ping_parser,
+    configure_quota_parser,
     configure_run_files_parser,
     configure_status_parser,
     configure_workflow_executions_parser,
@@ -3900,6 +3901,7 @@ _HTTPS_ACTIONS = {
     "job": ("job_action", {"list", "status", "cancel"}),
     "endpoint": ("endpoint_action", {"list", "status"}),
     "bucket": ("bucket_action", {"status"}),
+    "quota": ("quota_action", {"show"}),
 }
 
 
@@ -3973,6 +3975,7 @@ def _is_https_only(args) -> bool:
         or _is_results_with_download(args)
         or _is_bucket_status(args)
         or _is_model_with_files(args)
+        or args.action == "quota"
     )
 
 
@@ -4994,6 +4997,24 @@ def _action_bucket_https(ctx) -> int:
     )
 
 
+def _print_quota_units(parsed: dict) -> None:
+    """Pretty-print the caller's quota poles from ``/umrs/quota/units``."""
+    print(_section(f"Quota {parsed.get('user_id', '?')}"))
+    for name in ("cpu_process", "disk_bytes", "sessions", "tokens_today"):
+        pole = parsed.get(name)
+        if pole is None:
+            print(_kv(name, _dim("not known")))
+        else:
+            print(_kv(name, f"current={pole['current']} limit={pole['limit']}"))
+
+
+def _action_quota_https(ctx) -> int:
+    """``umrs quota show`` (the route has no ZeroMQ form)."""
+    from umrs.client import quota_http
+
+    return _run_https_command(ctx, quota_http.units, _print_quota_units)
+
+
 def _action_https_entry(ctx) -> int:
     """HTTPS when ``main`` opened no queue for it; else the ZeroMQ handler."""
     if _is_run_with_files(ctx.args):
@@ -5014,6 +5035,7 @@ def _action_https_entry(ctx) -> int:
         "job": (_action_job_https, _action_job),
         "endpoint": (_action_endpoint_https, _action_endpoint),
         "bucket": (_action_bucket_https, _action_bucket),
+        "quota": (_action_quota_https, _action_quota),
     }[ctx.args.action]
     if ctx.control_mq is None and _is_https_action(
         ctx.args, _get_gateway_url_from_ctx(ctx)
@@ -7367,6 +7389,19 @@ def _bucket_status_refusal(args) -> str:
     )
 
 
+def _action_quota(ctx):
+    """Refuse a ZeroMQ fallback: quota units are exposed only by HTTPS."""
+    if _names_zmq_server(ctx.args):
+        message = _named_server_refusal("quota show")
+    else:
+        message = (
+            "quota show needs an https gateway address in the "
+            "connection profile. Run `umrs login <token>` to set one."
+        )
+    print(api_json(status="error", message=message, output_format=ctx.args.output))
+    return 1
+
+
 def _action_bucket(ctx):
     """Dispatch bucket subcommands."""
     action = getattr(ctx.args, "bucket_action", None)
@@ -7518,6 +7553,7 @@ _ACTION_HANDLERS = {
     "workflow": _action_https_entry,
     # New umbrella handlers
     "bucket": _action_https_entry,
+    "quota": _action_https_entry,
     "data": _action_data,
     "project": _action_project,
     # Legacy flat commands (backward compat)
@@ -8240,6 +8276,10 @@ def main():
         default=False,
         help="Include full details (members, resources)",
     )
+
+    # === Caller quota (HTTPS only) ===
+    quota_p = subparsers.add_parser("quota", help="Show the caller's quota (HTTPS)")
+    configure_quota_parser(quota_p)
 
     # === STATUS_ALL (ejeannot batch lane) ===
     subparsers.add_parser(

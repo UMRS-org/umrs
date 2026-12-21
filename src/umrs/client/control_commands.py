@@ -365,6 +365,12 @@ def configure_endpoint_stop_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("job_id", help="Endpoint provision job ID to stop")
 
 
+def configure_quota_parser(parser: argparse.ArgumentParser) -> None:
+    """Add the read-only ``quota show`` command."""
+    quota_sub = parser.add_subparsers(dest="quota_action", required=True)
+    quota_sub.add_parser("show", help="Show the caller's quota units (HTTPS)")
+
+
 _LONG_DURATION_RE = re.compile(
     r"(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)"
 )
@@ -791,6 +797,7 @@ __all__ = [
     "configure_model_register_parser",
     "configure_model_run_parser",
     "configure_ping_parser",
+    "configure_quota_parser",
     "configure_run_files_parser",
     "configure_status_parser",
     "configure_workflow_cancel_parser",
