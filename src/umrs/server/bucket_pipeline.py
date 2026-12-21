@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
+import os
 import threading
 import time
 from collections.abc import Iterator
@@ -28,6 +29,7 @@ from umrs.server.sql import configure_table, create_db, create_db_user
 from umrs.shared.buckets import BucketsCfg, ServerBucketEntry
 from umrs.shared.config_identity import ConfigRefused
 from umrs.shared.modality import DEFAULT_TASK
+from umrs.shared.model_ids import is_model_id
 from umrs.shared.sql_helpers import API_BUCKETS_XP
 from umrs.shared.storage.s3_config import get_s3_config
 from umrs.shared.storage.user_buckets import UserBucketStore, get_user_bucket_store
@@ -118,10 +120,18 @@ def presets_for(modality: str) -> list[str]:
 
 
 def checked_settings(
-    modality: str, model: str | None = None, task: str | None = None
-) -> dict[str, str]:
-    """``{"modality", "task", "model"}`` as stored, or :class:`SettingsError`
-    with the allowed names."""
+    modality: str,
+    model: str | None = None,
+    task: str | None = None,
+    registered_model: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Checked preset or resolved registered-model settings, as stored."""
+    if registered_model is not None:
+        if model is not None:
+            raise SettingsError(
+                "Choose either a preset model or a registered model, not both"
+            )
+        return _checked_registered_settings(modality, registered_model, task)
     allowed = presets_for(modality)
     if not allowed:
         known = sorted(
@@ -144,6 +154,61 @@ def checked_settings(
     return {"modality": modality, "task": preset.task, "model": name}
 
 
+def _checked_registered_settings(
+    modality: Any, registered_model: Any, task: str | None
+) -> dict[str, object]:
+    """A resolved registry entry: no lookup and no other model form here."""
+    if modality not in _TEXT or task not in (None, DEFAULT_TASK):
+        raise SettingsError(
+            "A registered model is available only for text and text_file embedding"
+        )
+    if not isinstance(registered_model, dict) or set(registered_model) != {
+        "id",
+        "name",
+        "storage_ref",
+        "vector_size",
+    }:
+        raise SettingsError(
+            "A registered model needs exactly id, name, storage_ref and vector_size"
+        )
+    return {
+        "modality": modality,
+        "task": DEFAULT_TASK,
+        "registered_model": _checked_registered_model(registered_model),
+    }
+
+
+def _checked_registered_model(registered_model: dict[str, Any]) -> dict[str, object]:
+    model_id = registered_model["id"]
+    name = registered_model["name"]
+    storage_ref = registered_model["storage_ref"]
+    if not isinstance(model_id, str) or not is_model_id(model_id):
+        raise SettingsError("A registered model id must have the form mdl-xxxxxxxxxxxx")
+    if not isinstance(name, str) or not name.strip():
+        raise SettingsError("A registered model name must be a non-empty string")
+    if not isinstance(storage_ref, str) or not os.path.isabs(storage_ref):
+        raise SettingsError(
+            "A registered model storage_ref must be an absolute local folder"
+        )
+    vector_size = _checked_registered_vector_size(registered_model["vector_size"])
+    return {
+        "id": model_id,
+        "name": name,
+        "storage_ref": storage_ref,
+        "vector_size": vector_size,
+    }
+
+
+def _checked_registered_vector_size(vector_size: Any) -> int:
+    if (
+        isinstance(vector_size, bool)
+        or not isinstance(vector_size, int)
+        or vector_size <= 0
+    ):
+        raise SettingsError("A registered model vector_size must be a positive integer")
+    return vector_size
+
+
 # -- entry ---------------------------------------------------------------------
 
 
@@ -158,18 +223,24 @@ def owner_role(owner: str) -> str:
     return f"ub_{_digest(owner)[:24]}"
 
 
-def table_name(bucket: str, settings: dict[str, str]) -> str:
+def table_name(bucket: str, settings: dict[str, object]) -> str:
     """One table per bucket and settings. Other settings get another table, so
     the rows indexed before are kept and vectors of two models never mix. Short
     enough for the index names built on it (63 characters in PostgreSQL)."""
-    preset = PRESETS[settings["model"]]
-    digest = _digest(
-        bucket,
-        settings["modality"],
-        settings["task"],
-        preset.model_name,
-        str(preset.vector_size),
-    )
+    registered = settings.get("registered_model")
+    if registered is not None:
+        digest = _digest(
+            bucket, settings["modality"], settings["task"], registered["id"]
+        )
+    else:
+        preset = PRESETS[settings["model"]]
+        digest = _digest(
+            bucket,
+            settings["modality"],
+            settings["task"],
+            preset.model_name,
+            str(preset.vector_size),
+        )
     alias = bucket.rsplit(".", 1)[-1].replace("-", "_")
     return f"b_{alias[:16]}_{digest[:12]}"
 
@@ -177,6 +248,23 @@ def table_name(bucket: str, settings: dict[str, str]) -> str:
 def _load_preset(settings: dict[str, str]) -> Any:
     cfg = PRESETS[settings["model"]].model_cfg()
     return load_model(cfg, settings["modality"], task=settings["task"])
+
+
+def _load_registered(settings: dict[str, object]) -> Any:
+    registered = settings["registered_model"]
+    cfg = {
+        "model_name": registered["storage_ref"],
+        "model_type": "TransformerEncoder",
+        "vector_size": registered["vector_size"],
+        "return_type": None,
+    }
+    return load_model(cfg, settings["modality"], task=settings["task"])
+
+
+def _load_settings(settings: dict[str, object]) -> Any:
+    if "registered_model" in settings:
+        return _load_registered(settings)
+    return _load_preset(settings)
 
 
 _ready_roles: set[str] = set()
@@ -193,12 +281,12 @@ def _owner_database(owner: str) -> tuple[Any, str]:
 
 
 def build_entry(
-    bucket: str, owner: str, settings: dict[str, str], s3: Any
+    bucket: str, owner: str, settings: dict[str, object], s3: Any
 ) -> ServerBucketEntry:
     """The pipeline entry of a personal bucket, as ``configure_user`` builds
     the one of a config file. *s3* is the client of the bucket's store."""
     _owner, project, alias = bucket.split(".")
-    model = _load_preset(settings)
+    model = _load_settings(settings)
     role = owner_role(owner)
     data_base, db_name = _owner_database(owner)
     sql_cfg = {
@@ -302,7 +390,7 @@ def _in_config_file(buckets_cfg: BucketsCfg, bucket: str) -> bool:
 
 
 def _save_settings(
-    store: UserBucketStore, bucket: str, settings: dict[str, str]
+    store: UserBucketStore, bucket: str, settings: dict[str, object]
 ) -> bool:
     """``set_pipeline``, undone when a purge cleared the row just before."""
     changed = store.set_pipeline(bucket, settings)
@@ -316,14 +404,14 @@ def apply_settings(
     store: UserBucketStore,
     bucket: str,
     owner: str,
-    settings: dict[str, str],
+    settings: dict[str, object],
     s3: Any,
 ) -> Applied:
     """Save *settings* (from :func:`checked_settings`) and use them from now
     on. The entry is built first: settings that do not work are not saved."""
     _live_api_entry(buckets_cfg, bucket)
     with _held(_LOAD_LOCK):
-        _load_preset(settings)
+        _load_settings(settings)
         with configuration_held(buckets_cfg):
             live = _live_api_entry(buckets_cfg, bucket)
             if live is not None and live.api_settings == settings:
@@ -398,7 +486,15 @@ def _stored_rows(kept: dict[str, ServerBucketEntry]) -> tuple[list[tuple], Any]:
         return [(b, e.s3_username, e.api_settings) for b, e in kept.items()], None
 
 
-def _checked_row(stored: Any) -> dict[str, str]:
+def _checked_row(stored: Any) -> dict[str, object]:
+    if not isinstance(stored, dict):
+        raise SettingsError("The stored settings are incomplete")
+    if "registered_model" in stored:
+        if set(stored) != {"modality", "task", "registered_model"}:
+            raise SettingsError("The stored settings are incomplete")
+        return _checked_registered_settings(
+            stored.get("modality"), stored["registered_model"], stored.get("task")
+        )
     if not {"modality", "model", "task"} <= set(stored):
         raise SettingsError("The stored settings are incomplete")
     return checked_settings(stored["modality"], stored["model"], stored["task"])
@@ -445,7 +541,7 @@ def restore_bucket(
             raise PipelineSetupError("they failed to load a short time ago")
         with _held(_LOAD_LOCK, 0.0):
             _retry_at[bucket] = time.monotonic() + RETRY_AFTER_S
-            _load_preset(_checked_row(stored[1]))
+            _load_settings(_checked_row(stored[1]))
             entry = _publish_stored(buckets_cfg, store, bucket)
             _retry_at.pop(bucket, None)
             return entry
