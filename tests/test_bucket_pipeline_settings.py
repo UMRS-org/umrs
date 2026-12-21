@@ -244,6 +244,7 @@ def test_create_ready_done_without_a_config_file(server):
         "modality": "image",
         "task": "embedding",
         "model": "clip-vit-b-32",
+        "registered_model": None,
         "changed": True,
         "objects_indexed": 0,
         "objects_set_aside": 0,
