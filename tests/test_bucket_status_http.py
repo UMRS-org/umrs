@@ -110,6 +110,7 @@ def test_owner_sees_queued_work_with_counts(pipeline):
         "settings_source": "config_file",
         "modality": "image",
         "model": "clip",
+        "registered_model": None,
         "status": "Queued",
         "status_source": "live",
         "objects_indexed": 7,
