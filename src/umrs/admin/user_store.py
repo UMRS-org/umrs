@@ -237,7 +237,12 @@ def _now_iso() -> str:
 class UserStore:
     """File-backed CRUD over ``<user_files>/<username>.json``."""
 
-    def __init__(self, user_files_dir: str | Path | None = None):
+    def __init__(
+        self, user_files_dir: str | Path | None = None, *, venue: str | None = None
+    ):
+        """``venue`` scopes this store's ``users`` rows (H-3a); None: the
+        venue the PG lane was wired with, read at each call."""
+        self._venue = venue
         if user_files_dir is None:
             self._dir = Path(resolve_server_user_files_dir())
         else:
@@ -274,8 +279,12 @@ class UserStore:
             pass
         self._pg_upsert(data)
 
-    @staticmethod
-    def _pg_upsert(data: dict[str, Any]) -> None:
+    def _pg_get(self, username: str) -> UserRecord | None:
+        if self._venue is None:
+            return pg_get(username)
+        return pg_get(username, venue=self._venue)
+
+    def _pg_upsert(self, data: dict[str, Any]) -> None:
         """D--06 dual-write: JSON stays the recovery lane; PG mirrors."""
         if _PG_POOL is None:
             return
@@ -286,7 +295,7 @@ class UserStore:
                 cur = conn.cursor()
                 cur.execute(
                     _UPSERT_SQL,
-                    _pg_row(record),
+                    _pg_row(record, pg_venue() if self._venue is None else self._venue),
                 )
                 conn.commit()
             finally:
@@ -305,7 +314,7 @@ class UserStore:
         # D-06: PG-first when the lane is wired; JSON stays the fallback
         # (identical behavior unwired — every pre-0110 test rides that).
         if pg_lane_active():
-            record = pg_get(username)
+            record = self._pg_get(username)
             if record is not None:
                 return record
             # fall through to JSON: a row not yet synced (e.g. created by
@@ -484,7 +493,7 @@ class UserStore:
             return False
         if self.exists(name):
             return True
-        return pg_lane_active() and pg_get(name) is not None
+        return pg_lane_active() and self._pg_get(name) is not None
 
     def lookup_by_oidc_subject(self, subject: str) -> UserRecord | None:
         """Return the user whose ``oidc_subject`` matches *subject*, or None."""
@@ -604,7 +613,7 @@ def configure_user_store_pg(
             for record in store.list():
                 cur.execute(
                     _UPSERT_SQL,
-                    _pg_row(record),
+                    _pg_row(record, venue),
                 )
                 synced += 1
             conn.commit()
@@ -629,7 +638,7 @@ def mirror_record_to_pg(pool: Any, record: UserRecord, *, venue: str) -> None:
     conn = pool.getconn()
     try:
         cur = conn.cursor()
-        cur.execute(_UPSERT_SQL, (venue, *_pg_row(record)[1:]))
+        cur.execute(_UPSERT_SQL, _pg_row(record, venue))
         conn.commit()
     finally:
         pool.putconn(conn)
@@ -658,11 +667,11 @@ def site_venue() -> str:
         return ""
 
 
-def _pg_row(record: UserRecord) -> tuple:
+def _pg_row(record: UserRecord, venue: str) -> tuple:
     import json as _json
 
     return (
-        _PG_VENUE,
+        venue,
         record.username,
         record.fullname,
         record.email,
@@ -694,8 +703,10 @@ def _jsonb(value: Any, default: Any) -> Any:
     return value or default
 
 
-def pg_get(username: str) -> UserRecord | None:
-    """PG-first read; None when absent/unwired (the caller falls back)."""
+def pg_get(username: str, *, venue: str | None = None) -> UserRecord | None:
+    """PG-first read; None when absent/unwired (the caller falls back).
+
+    ``venue`` defaults to the one the lane was wired with."""
     if _PG_POOL is None:
         return None
     conn = _PG_POOL.getconn()
@@ -706,7 +717,7 @@ def pg_get(username: str) -> UserRecord | None:
             " slurm_accounts, projects, quota, oidc_subject, curve_public_key,"
             " curve_key_revoked_at, extras, created_at, last_updated"
             " FROM users WHERE venue = %s AND username = %s",
-            (_PG_VENUE, username),
+            (_PG_VENUE if venue is None else venue, username),
         )
         row = cur.fetchone()
     finally:
