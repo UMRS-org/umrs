@@ -1039,6 +1039,8 @@ async def create_model(
         capabilities = capabilities_from_request(request.capabilities)
         owner_id = request.owner_id or ctx.user_id
 
+        _check_user_model_owner(scope, owner_id, ctx, request.name)
+
         if scope == ModelScope.SYSTEM:
             owner_id = None
 
@@ -1109,6 +1111,19 @@ async def create_model(
         raise_typed(
             PlatformError.models("bad_request", str(e)),
             cause=e,
+        )
+
+
+def _check_user_model_owner(
+    scope: ModelScope, owner_id: str | None, ctx: AccessContext, name: str
+) -> None:
+    """Only administrators may register a user model for another person."""
+    if scope == ModelScope.USER and not ctx.is_admin and owner_id != ctx.user_id:
+        raise PermissionDeniedError(
+            ctx.user_id,
+            name,
+            "create",
+            "A user model must be owned by the caller",
         )
 
 
