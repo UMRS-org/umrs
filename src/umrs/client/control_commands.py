@@ -426,6 +426,42 @@ def configure_quota_parser(parser: argparse.ArgumentParser) -> None:
     quota_sub.add_parser("show", help="Show the caller's quota units (HTTPS)")
 
 
+def configure_vision_parser(parser: argparse.ArgumentParser) -> None:
+    """Add the HTTPS-only vision inference task commands."""
+    vision_sub = parser.add_subparsers(dest="vision_action", required=True)
+
+    submit = vision_sub.add_parser("submit", help="Submit an S3 image for inference")
+    submit.add_argument("image_uri", help="S3 URI or project-scoped image key")
+    submit.add_argument("--model", default=None, help="Vision endpoint model name")
+    submit.add_argument(
+        "--endpoint-id", default=None, help="Specific endpoint job identifier"
+    )
+    submit.add_argument("--adapter", default=None, help="Vision adapter name")
+    submit.add_argument(
+        "--config",
+        dest="inference_config",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Inference config entry (repeatable; a JSON object is also accepted)",
+    )
+    submit.add_argument(
+        "--config-json",
+        default=None,
+        help="Inference configuration as a JSON object",
+    )
+    submit.add_argument("--output-bucket", default=None, help="Output S3 bucket")
+    submit.add_argument("--ttl-sec", type=int, default=None, help="Presigned URL TTL")
+
+    for action in ("status", "get", "cancel"):
+        task = vision_sub.add_parser(action, help=f"{action.title()} a vision task")
+        task.add_argument("task_id", help="Vision inference task identifier")
+        task.add_argument("--model", default=None, help="Vision endpoint model name")
+        task.add_argument(
+            "--endpoint-id", default=None, help="Specific endpoint job identifier"
+        )
+
+
 def configure_hpc_parser(parser: argparse.ArgumentParser) -> None:
     """The caller's own HPC account: read it, link and unlink projects."""
     hpc_sub = parser.add_subparsers(dest="hpc_action", required=True)
@@ -743,6 +779,47 @@ def parse_json_object_arg(raw: str, *, field_name: str) -> dict[str, object]:
     return parsed
 
 
+def _parse_vision_scalar(value: str) -> object:
+    """Parse the scalar values accepted by ``r4 vision --config``."""
+    lowered = value.lower()
+    if lowered in {"true", "false"}:
+        return lowered == "true"
+    if lowered in {"null", "none"}:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        pass
+    try:
+        return float(value)
+    except ValueError:
+        return value
+
+
+def parse_vision_config(
+    entries: list[str] | str | None, config_json: str | None
+) -> dict[str, object]:
+    """Combine the JSON and repeatable KEY=VALUE vision config options."""
+    config = (
+        parse_json_object_arg(config_json, field_name="config-json")
+        if config_json
+        else {}
+    )
+    if isinstance(entries, str):
+        entries = [entries]
+    for item in entries or []:
+        if item.lstrip().startswith("{"):
+            config.update(parse_json_object_arg(item, field_name="config"))
+            continue
+        if "=" not in item:
+            raise ValueError(f"Invalid --config value {item!r}; expected KEY=VALUE")
+        key, value = item.split("=", 1)
+        if not key:
+            raise ValueError("Invalid --config value: the key must not be empty")
+        config[key] = _parse_vision_scalar(value)
+    return config
+
+
 def prepare_control_command_line(command_line: str) -> str:
     prepared = command_line
     for option_name in ("--params", "--spec"):
@@ -876,6 +953,7 @@ __all__ = [
     "configure_quota_parser",
     "configure_run_files_parser",
     "configure_status_parser",
+    "configure_vision_parser",
     "configure_workflow_cancel_parser",
     "configure_workflow_errors_parser",
     "configure_workflow_executions_parser",
@@ -889,5 +967,6 @@ __all__ = [
     "configure_workflow_visualize_parser",
     "parse_duration_seconds",
     "parse_json_object_arg",
+    "parse_vision_config",
     "prepare_control_command_line",
 ]
