@@ -80,7 +80,7 @@ from dataclasses import dataclass, field
 from typing import IO, Any
 
 # Gate v4 carries reviewed profile slurm.conf_server for configless Slurm.
-# Gate v5 runs steps on nodes whose podman ships no init binary (RIKYU).
+# Gate v5 runs steps on nodes whose podman ships no init binary.
 GATE_VERSION = "5"
 #: ``gate.json`` written by a B1 ("1") or B2 ("2") install keeps working after
 #: the upgrade (plan section 6 "C/D.0", K1).
@@ -3540,7 +3540,7 @@ _INIT_DIRS = (
 def _init_lines() -> list[str]:
     """``_step_init``: ``--init`` when this node has podman's init binary.
 
-    Some nodes ship podman without ``catatonit`` (RIKYU); ``podman run --init``
+    Some nodes ship podman without ``catatonit``; ``podman run --init``
     then fails before the step starts. The init only reaps orphans and forwards
     signals, and the pod's processes end with its first one, so such a node runs
     the step without it and says so. Every other posture flag stays."""
