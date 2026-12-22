@@ -364,9 +364,13 @@ def _claim_project_memberships(claims: dict[str, Any]) -> set[str]:
 
 
 def _claim_is_admin(claims: dict[str, Any] | None) -> bool:
-    if not claims:
+    """The token says admin and, under ``UMRS_VENUE_ADMIN=enforce``, so does
+    the caller's user record at this venue."""
+    if not claims or "admin" not in _claim_values(claims, "roles", "groups"):
         return False
-    return "admin" in set(_claim_values(claims, "roles", "groups"))
+    from umrs.admin.venue_admin import venue_admin_allowed
+
+    return venue_admin_allowed(claims.get("sub"), "bearer")
 
 
 def _claim_can_access_project(claims: dict[str, Any], project_id: str) -> bool:
