@@ -14,6 +14,7 @@ import umrs.api.vision as vision_api
 import umrs.api.vision_durable as vd
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from umrs.api._verified_headers import CallerIdentity, get_verified_caller
 from umrs.api.vision import router
 from umrs.orchestrator.endpoint_registry import EndpointRegistry, EndpointStatus
 
@@ -57,6 +58,7 @@ def app_client(monkeypatch):
     registry = _registry_with_vision_endpoint()
     app = FastAPI()
     app.include_router(router)
+    app.dependency_overrides[get_verified_caller] = lambda: CallerIdentity("alice", "project-a")
     app.dependency_overrides[vision_api.get_registry] = lambda: registry
     app.dependency_overrides[vision_api.get_s3_config] = _S3Config
 

@@ -41,12 +41,14 @@ from umrs.client.control_commands import (
     configure_quota_parser,
     configure_run_files_parser,
     configure_status_parser,
+    configure_vision_parser,
     configure_workflow_executions_parser,
     configure_workflow_list_parser,
     configure_workflow_logs_parser,
     configure_workflow_run_parser,
     parse_duration_seconds,
     parse_json_object_arg,
+    parse_vision_config,
 )
 from umrs.client.download_results import (
     classify_wait_reply,
@@ -3916,6 +3918,7 @@ _HTTPS_ACTIONS = {
     "bucket": ("bucket_action", {"status", "access"}),
     "quota": ("quota_action", {"show"}),
     "hpc": ("hpc_action", {"show", "link", "unlink"}),
+    "vision": ("vision_action", {"submit", "status", "get", "cancel"}),
     "project": ("project_action", {"list", "info"}),
 }
 
@@ -3992,7 +3995,7 @@ def _is_https_only(args) -> bool:
         or _is_results_with_download(args)
         or _is_bucket_status(args)
         or _is_model_with_files(args)
-        or args.action in {"grant", "quota", "hpc"}
+        or args.action in {"grant", "quota", "hpc", "vision"}
         or _is_caller_project_action(args)
         or getattr(args, "bucket_action", None) == "access"
     )
@@ -5140,6 +5143,39 @@ def _action_hpc_https(ctx) -> int:
     )
 
 
+def _print_vision(parsed: dict) -> None:
+    print(_json.dumps(parsed["reply"], indent=2, default=str))
+
+
+def _vision_request(args, transport):
+    from umrs.client import vision_http
+
+    if args.vision_action == "submit":
+        config = parse_vision_config(
+            getattr(args, "inference_config", []), getattr(args, "config_json", None)
+        )
+        return vision_http.submit(
+            transport,
+            args.image_uri,
+            model=args.model,
+            endpoint_id=args.endpoint_id,
+            adapter=args.adapter,
+            inference_config=config,
+            output_bucket=args.output_bucket,
+            ttl_sec=args.ttl_sec,
+        )
+    request = getattr(vision_http, args.vision_action)
+    return request(
+        transport, args.task_id, model=args.model, endpoint_id=args.endpoint_id
+    )
+
+
+def _action_vision_https(ctx) -> int:
+    return _run_https_command(
+        ctx, lambda transport: _vision_request(ctx.args, transport), _print_vision
+    )
+
+
 def _print_project_list(parsed: dict) -> None:
     projects = parsed.get("projects", [])
     if not projects:
@@ -5213,6 +5249,7 @@ def _action_https_entry(ctx) -> int:
         "bucket": (_action_bucket_https, _action_bucket),
         "quota": (_action_quota_https, _action_quota),
         "hpc": (_action_hpc_https, _refuse_hpc_without_https),
+        "vision": (_action_vision_https, _refuse_vision_without_https),
         "project": (_action_project_https, _action_project),
     }[ctx.args.action]
     if ctx.control_mq is None and (
@@ -7588,6 +7625,10 @@ def _refuse_hpc_without_https(ctx) -> int:
     return _refuse_without_https(ctx, f"hpc {ctx.args.hpc_action}")
 
 
+def _refuse_vision_without_https(ctx) -> int:
+    return _refuse_without_https(ctx, f"vision {ctx.args.vision_action}")
+
+
 def _action_bucket(ctx):
     """Dispatch bucket subcommands."""
     action = getattr(ctx.args, "bucket_action", None)
@@ -7741,6 +7782,7 @@ _ACTION_HANDLERS = {
     "bucket": _action_https_entry,
     "quota": _action_https_entry,
     "hpc": _action_https_entry,
+    "vision": _action_https_entry,
     "grant": _action_https_entry,
     "data": _action_data,
     "project": _action_https_entry,
@@ -8479,6 +8521,12 @@ def main():
         "hpc", help="Show your HPC account, link projects to it (HTTPS)"
     )
     configure_hpc_parser(hpc_p)
+
+    # === Vision inference tasks (HTTPS only) ===
+    vision_p = subparsers.add_parser(
+        "vision", help="Submit and inspect vision inference tasks (HTTPS)"
+    )
+    configure_vision_parser(vision_p)
 
     # === Asset grants (HTTPS only) ===
     grant_p = subparsers.add_parser("grant", help="Share assets with grants (HTTPS)")

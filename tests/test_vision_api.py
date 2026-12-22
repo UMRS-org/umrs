@@ -4,6 +4,7 @@ import httpx
 import umrs.api.vision as vision_api
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from umrs.api._verified_headers import CallerIdentity, get_verified_caller
 from umrs.api.vision import router
 from umrs.orchestrator.endpoint_registry import EndpointRegistry, EndpointStatus
 
@@ -59,6 +60,7 @@ def test_submit_inference_generates_internal_presigned_urls(monkeypatch):
 
     app = FastAPI()
     app.include_router(router)
+    app.dependency_overrides[get_verified_caller] = lambda: CallerIdentity("alice", "project-a")
     app.dependency_overrides[vision_api.get_registry] = lambda: registry
     app.dependency_overrides[vision_api.get_s3_config] = _S3Config
 
@@ -97,6 +99,7 @@ def test_submit_inference_requires_ready_vision_endpoint(monkeypatch):
     registry = EndpointRegistry()
     app = FastAPI()
     app.include_router(router)
+    app.dependency_overrides[get_verified_caller] = lambda: CallerIdentity("alice", "project-a")
     app.dependency_overrides[vision_api.get_registry] = lambda: registry
     app.dependency_overrides[vision_api.get_s3_config] = _S3Config
 

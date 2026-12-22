@@ -22,7 +22,7 @@ from fastapi import (
 from pydantic import BaseModel, Field
 
 from umrs.api import vision_durable
-from umrs.api.files import _header_str, get_project_id, validate_key
+from umrs.api.files import _header_str, validate_key
 from umrs.orchestrator.endpoint_access import is_owner_base
 from umrs.orchestrator.endpoint_registry import (
     EndpointRegistry,
@@ -37,11 +37,25 @@ from umrs.shared.storage.s3_presign import (
 )
 from umrs.vision_service.output_specs import describe_output_artifacts
 
+from ._verified_headers import CallerIdentity, get_verified_caller
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/umrs/vision", tags=["vision"])
+
+
+def _caller_project(caller: CallerIdentity, x_project_id: str | None) -> str:
+    """Use the verified project, and refuse a conflicting raw project header."""
+    requested = (x_project_id or "").strip()
+    if requested and requested != caller.project_id:
+        raise_typed(
+            PlatformError.verified(
+                "forbidden",
+                f"project_id '{requested}' is outside the caller's verified project",
+            )
+        )
+    return caller.project_id
 
 
 class VisionInferSubmitRequest(BaseModel):
@@ -256,13 +270,13 @@ def _response_from_downstream(response: httpx.Response) -> Response:
 async def submit_inference(
     request: VisionInferSubmitRequest,
     http_request: Request,
-    x_verified_project_id: str | None = Header(None),
     x_project_id: str | None = Header(None),
     x_user_id: str | None = Header(None),
+    caller: CallerIdentity = Depends(get_verified_caller),
     registry: EndpointRegistry = Depends(get_registry),
     config: S3Config = Depends(get_s3_config),
 ) -> VisionSubmitResponse:
-    project_id = get_project_id(None, x_verified_project_id, x_project_id)
+    project_id = _caller_project(caller, x_project_id)
     endpoint = _resolve_endpoint(
         registry,
         project_id,
@@ -351,9 +365,11 @@ async def get_inference_status(
     model: str | None = Query(None),
     endpoint_id: str | None = Query(None),
     job_id: str | None = Query(None),
-    project_id: str = Depends(get_project_id),
+    x_project_id: str | None = Header(None),
+    caller: CallerIdentity = Depends(get_verified_caller),
     registry: EndpointRegistry = Depends(get_registry),
 ) -> Response:
+    project_id = _caller_project(caller, x_project_id)
     endpoint = _resolve_endpoint(
         registry, project_id, endpoint_id=endpoint_id, model=model
     )
@@ -403,9 +419,11 @@ async def get_inference_result(
     task_id: str = Query(...),
     model: str | None = Query(None),
     endpoint_id: str | None = Query(None),
-    project_id: str = Depends(get_project_id),
+    x_project_id: str | None = Header(None),
+    caller: CallerIdentity = Depends(get_verified_caller),
     registry: EndpointRegistry = Depends(get_registry),
 ) -> Response:
+    project_id = _caller_project(caller, x_project_id)
     endpoint = _resolve_endpoint(
         registry, project_id, endpoint_id=endpoint_id, model=model
     )
@@ -423,9 +441,11 @@ async def cancel_inference(
     model: str | None = Query(None),
     endpoint_id: str | None = Query(None),
     job_id: str | None = Query(None),
-    project_id: str = Depends(get_project_id),
+    x_project_id: str | None = Header(None),
+    caller: CallerIdentity = Depends(get_verified_caller),
     registry: EndpointRegistry = Depends(get_registry),
 ) -> Response:
+    project_id = _caller_project(caller, x_project_id)
     endpoint = _resolve_endpoint(
         registry, project_id, endpoint_id=endpoint_id, model=model
     )
