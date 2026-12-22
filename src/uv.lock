@@ -7647,7 +7647,7 @@ wheels = [
 
 [[package]]
 name = "umrs"
-version = "0.3.2"
+version = "0.3.3"
 source = { editable = "." }
 dependencies = [
     { name = "defusedxml", marker = "python_full_version >= '3.11.5'" },
@@ -7896,7 +7896,7 @@ provides-extras = ["client", "otel", "client-full", "server-core", "server", "se
 
 [[package]]
 name = "umrs-protocol"
-version = "0.3.2"
+version = "0.3.3"
 source = { editable = "../protocol" }
 
 [package.metadata]
