@@ -574,18 +574,6 @@ class EndpointProvisionBackend(OrchestratorBackend):
             if isinstance(spec.get("egress_domains"), list)
             else None,
         )
-        # H-1 launcher leg (2026-10-19, same as the HTTP provision seam): a
-        # non-admin durable endpoint_provision carries its caller roots into
-        # the launch env; the launcher re-resolves every bind source and
-        # fails closed on any escape. tier=system (admin-only) skips the gate.
-        from umrs.orchestrator.caller_roots import apply_caller_roots_env
-
-        requested_env = apply_caller_roots_env(
-            requested_env,
-            tier=str(tier),
-            project_id=str(project_id),
-            user_id=job.user_id,
-        )
 
         # ── Resolve model from authoritative registry ────────────────────────
         # ADR-122 D-5: for the job's caller (own user model, the project's,
@@ -599,6 +587,21 @@ class EndpointProvisionBackend(OrchestratorBackend):
         _refuse_unserved_model(model_entry)
         if not model_path:
             model_path = model_entry.storage_ref
+
+        # H-1 launcher leg (2026-10-19, same as the HTTP provision seam): a
+        # non-admin durable endpoint_provision carries its caller roots into
+        # the launch env; the launcher re-resolves every bind source and
+        # fails closed on any escape. tier=system (admin-only) skips the gate.
+        from umrs.orchestrator.caller_roots import apply_caller_roots_env
+
+        requested_env = apply_caller_roots_env(
+            requested_env,
+            tier=str(tier),
+            project_id=str(project_id),
+            user_id=job.user_id,
+            model_entry=model_entry.to_dict(),
+            model_path=model_path,
+        )
 
         # ── Check certification (enforced per _CERTIFICATION_MODE) ──────────
         certification = _check_active_certification(
