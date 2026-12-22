@@ -39,6 +39,7 @@ from ..orchestrator.caller_roots import (
     caller_named_host_path,
     foreign_sources,
     model_path_in_scope,
+    own_model_folder_refusal,
 )
 from ..orchestrator.co_serve import primary_job_id
 from ..orchestrator.endpoint_access import (
@@ -148,6 +149,8 @@ def _authorize_model_entry_for_caller(
     entry: dict[str, Any] | None,
     user_id: str | None,
     project_id: str | None,
+    *,
+    is_admin: bool = False,
 ) -> None:
     """Enforce model-catalog scope on provisioning.
 
@@ -157,11 +160,16 @@ def _authorize_model_entry_for_caller(
     Enforcement is complete-identity: with full identity available we deny
     strict-scope mismatches (403). Legacy mvp deployments where identity is
     absent keep previous behavior but at WARNING visibility, not silently.
+
+    A non-admin's own model must also lie in a folder the site approves
+    (ADR-128 B5); *is_admin* skips only that check.
     """
     if not entry:
         return
     scope = str(entry.get("scope") or "system")
     if _scope_matches(entry, scope, user_id, project_id):
+        if not is_admin:
+            _refuse_unapproved_own_folder(entry, user_id, project_id)
         return
     if user_id is None and project_id is None:
         logger.warning(
@@ -179,6 +187,27 @@ def _authorize_model_entry_for_caller(
             ),
         ),
     )
+
+
+def _refuse_unapproved_own_folder(
+    entry: dict[str, Any], user_id: str | None, project_id: str | None
+) -> None:
+    """403 for the caller's own model whose stored folder the site does not
+    approve, or that no launch of this caller could bind on the node."""
+    reason = own_model_folder_refusal(
+        entry, project_id=project_id or "", user_id=user_id or ""
+    )
+    if reason:
+        raise_typed(
+            PlatformError.endpoints(
+                "forbidden",
+                (
+                    f"Model '{entry.get('name')}': {entry.get('storage_ref')} "
+                    f"{reason} (site.yaml model_folders.approved_roots); move the "
+                    "model to an approved folder of your own and register it again"
+                ),
+            ),
+        )
 
 
 def _refuse_unserved_entry(entry: dict[str, Any] | None) -> None:
@@ -3652,7 +3681,9 @@ class _ResolvedModel(NamedTuple):
         return serves_catalog_ref(endpoint, _entry_ref(self.entry))
 
 
-def _authorized_model_entry(request, requesting_user, project_id) -> _ResolvedModel:
+def _authorized_model_entry(
+    request, requesting_user, project_id, *, is_admin: bool = False
+) -> _ResolvedModel:
     """The catalog entry this caller's request names, scope-checked.
 
     ADR-122 D-5: resolved for the caller (own model first) and checked
@@ -3667,7 +3698,10 @@ def _authorized_model_entry(request, requesting_user, project_id) -> _ResolvedMo
     )
     try:
         _authorize_model_entry_for_caller(
-            model_entry, user_id=requesting_user, project_id=project_id
+            model_entry,
+            user_id=requesting_user,
+            project_id=project_id,
+            is_admin=is_admin,
         )
     except HTTPException as refusal:
         return _ResolvedModel(model_entry, refusal)
@@ -3965,7 +3999,9 @@ async def provision_endpoint(
     # the name resolves for this caller (own user model, project's, system).
     # A caller the scope refuses is answered only with an endpoint whose
     # access list admits them, else the 403 (in _access_and_warm_reuse).
-    resolved = _authorized_model_entry(request, requesting_user, effective_project_id)
+    resolved = _authorized_model_entry(
+        request, requesting_user, effective_project_id, is_admin=is_admin
+    )
     model_entry = resolved.entry
     access_base = provision_access_base(request, model_entry, requesting_user)
 
@@ -4180,6 +4216,8 @@ async def provision_endpoint(
         is_admin=is_admin,
         project_id=effective_project_id,
         user_id=requesting_user,
+        model_entry=model_entry,
+        model_path=resolved_model_path,
     )
 
     # Create provision request
