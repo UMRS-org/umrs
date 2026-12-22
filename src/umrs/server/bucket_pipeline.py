@@ -15,16 +15,20 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
 from umrs.inference.loading import load_model
+from umrs.model_registry.models import ModelEntry, ModelScope, ModelStatus, ModelType
+from umrs.model_registry.store import ModelNotFoundError
 from umrs.server.sql import configure_table, create_db, create_db_user
 from umrs.shared.buckets import BucketsCfg, ServerBucketEntry
 from umrs.shared.config_identity import ConfigRefused
@@ -60,6 +64,14 @@ class SettingsError(ValueError):
     """The requested settings are not on the server's list."""
 
 
+class _RegisteredModelUnusable(SettingsError):
+    """The current registry entry cannot restore a stored bucket."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
 class ConfigFileWins(RuntimeError):
     """A user config file already configures the bucket."""
 
@@ -69,7 +81,15 @@ class PipelineSetupError(RuntimeError):
 
 
 class StoredSettingsUnusable(RuntimeError):
-    """The bucket has saved settings, but this server does not use them yet."""
+    """The bucket has saved settings, but this server does not use them yet.
+
+    ``reason`` is set only for a registered model that is gone or no longer
+    usable. Transient failures keep the existing retry response instead.
+    """
+
+    def __init__(self, bucket: str, reason: str | None = None) -> None:
+        self.reason = reason
+        super().__init__(bucket)
 
 
 @dataclass(frozen=True)
@@ -207,6 +227,73 @@ def _checked_registered_vector_size(vector_size: Any) -> int:
     ):
         raise SettingsError("A registered model vector_size must be a positive integer")
     return vector_size
+
+
+def _registered_label(registered: dict[str, object]) -> str:
+    return f"Registered model {registered['name']!r} ({registered['id']})"
+
+
+def _registry_entry(registered: dict[str, object]) -> ModelEntry:
+    """The current entry, without user ACLs: only a system model qualifies."""
+    from umrs.api.models import get_optional_model_store
+
+    store = get_optional_model_store()
+    if store is None:
+        raise PipelineSetupError("the model registry is not set yet")
+    try:
+        return store.get_model(str(registered["id"]))
+    except ModelNotFoundError as exc:
+        raise _RegisteredModelUnusable(
+            f"{_registered_label(registered)} is no longer registered"
+        ) from exc
+
+
+def _registered_unusable_because(entry: ModelEntry) -> str | None:
+    """The same registry checks as the pipeline PUT route."""
+    if entry.scope != ModelScope.SYSTEM:
+        return "it is not a system model"
+    if entry.model_type != ModelType.EMBEDDING or entry.script is not None:
+        return "it is not an embedding model"
+    if entry.status != ModelStatus.AVAILABLE:
+        return f"its status is {entry.status.value}"
+    if entry.model_ref is not None or not os.path.isabs(entry.storage_ref):
+        return "it is not stored in a folder of this server"
+    return None
+
+
+def _current_vector_size(entry: ModelEntry, label: str) -> Any:
+    try:
+        text = Path(entry.storage_ref, "config.json").read_text(encoding="utf-8")
+        return json.loads(text)["hidden_size"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise _RegisteredModelUnusable(
+            f"{label} cannot be used: its config.json gives no hidden_size"
+        ) from exc
+
+
+def _resolve_registered_row(stored: dict[str, object]) -> dict[str, object]:
+    """Resolve a stored registered model again; never trust its old snapshot."""
+    settings = _checked_registered_settings(
+        stored.get("modality"), stored["registered_model"], stored.get("task")
+    )
+    registered = settings["registered_model"]
+    entry = _registry_entry(registered)
+    label = _registered_label(registered)
+    reason = _registered_unusable_because(entry)
+    if reason is not None:
+        raise _RegisteredModelUnusable(f"{label} cannot be used: {reason}")
+    current = {
+        "id": entry.model_id,
+        "name": entry.name,
+        "storage_ref": entry.storage_ref,
+        "vector_size": _current_vector_size(entry, label),
+    }
+    try:
+        return checked_settings(
+            settings["modality"], task=settings["task"], registered_model=current
+        )
+    except SettingsError as exc:
+        raise _RegisteredModelUnusable(f"{label} cannot be used: {exc}") from exc
 
 
 # -- entry ---------------------------------------------------------------------
@@ -435,27 +522,46 @@ def add_stored_buckets(
     """Add the buckets configured through the API to *target*, which holds the
     ones of the config files. *live* is the configuration being replaced: its
     entries are used again when their settings did not change. One bucket that
-    fails never stops a start or a reload: it keeps its live entry if it has
-    one, and the answer lists it, in the form of ``configure_user``'s modality
-    errors. The caller holds ``CONFIGURATION_LOCK`` when other threads run."""
+    fails never stops a start or a reload, and the answer lists it in the form
+    of ``configure_user``'s modality errors. A transient failure keeps its live
+    entry; a registered model that no longer qualifies does not. The caller
+    holds ``CONFIGURATION_LOCK`` when other threads run."""
     kept = _api_entries(live) if live is not None else {}
     rows, s3 = _stored_rows(kept)
     failures = []
     for bucket, owner, settings in rows:
-        if _in_config_file(target, bucket):
-            logger.info("Bucket %s: the config file wins over its API settings", bucket)
-            continue
-        entry = kept.get(bucket)
-        try:
-            entry = _restored_entry(bucket, owner, settings, s3, entry)
-        except Exception as exc:
-            logger.warning(
-                "Bucket %s: its pipeline settings do not work", bucket, exc_info=True
-            )
-            failures.append(_failure(bucket, owner, exc))
-        if entry is not None:
-            target.store(bucket, entry)
+        failure = _add_stored_bucket(target, kept, bucket, owner, settings, s3)
+        if failure is not None:
+            failures.append(failure)
     return failures
+
+
+def _add_stored_bucket(
+    target: BucketsCfg,
+    kept: dict[str, ServerBucketEntry],
+    bucket: str,
+    owner: str,
+    stored: Any,
+    s3: Any,
+) -> dict[str, Any] | None:
+    entry = kept.get(bucket)
+    if _in_config_file(target, bucket):
+        logger.info("Bucket %s: the config file wins over its API settings", bucket)
+        return None
+    try:
+        entry = _restored_entry(bucket, owner, stored, s3, entry)
+    except Exception as exc:
+        if isinstance(exc, _RegisteredModelUnusable):
+            entry = None
+        logger.warning(
+            "Bucket %s: its pipeline settings do not work", bucket, exc_info=True
+        )
+        failure = _failure(bucket, owner, exc)
+    else:
+        failure = None
+    if entry is not None:
+        target.store(bucket, entry)
+    return failure
 
 
 def _failure(bucket: str, owner: str, exc: Exception) -> dict[str, Any]:
@@ -500,11 +606,22 @@ def _checked_row(stored: Any) -> dict[str, object]:
     return checked_settings(stored["modality"], stored["model"], stored["task"])
 
 
+def _resolve_stored_row(settings: dict[str, object]) -> dict[str, object]:
+    if "registered_model" not in settings:
+        return settings
+    try:
+        return _resolve_registered_row(settings)
+    except _RegisteredModelUnusable:
+        raise
+    except SettingsError as exc:
+        raise _RegisteredModelUnusable(str(exc)) from exc
+
+
 def _restored_entry(
     bucket: str, owner: str, stored: Any, s3: Any, kept: ServerBucketEntry | None
 ) -> ServerBucketEntry:
     """The entry of one stored row: *kept* when it has the same settings."""
-    settings = _checked_row(stored)
+    settings = _resolve_stored_row(_checked_row(stored))
     if kept is not None and kept.api_settings == settings:
         return kept
     return build_entry(bucket, owner, settings, s3)
@@ -537,17 +654,19 @@ def restore_bucket(
         stored = store.pipeline_of(bucket)
         if stored is None:
             return None
+        settings = _resolve_stored_row(_checked_row(stored[1]))
         if time.monotonic() < _retry_at.get(bucket, 0.0):
             raise PipelineSetupError("they failed to load a short time ago")
         with _held(_LOAD_LOCK, 0.0):
             _retry_at[bucket] = time.monotonic() + RETRY_AFTER_S
-            _load_settings(_checked_row(stored[1]))
+            _load_settings(settings)
             entry = _publish_stored(buckets_cfg, store, bucket)
             _retry_at.pop(bucket, None)
             return entry
     except Exception as exc:
         logger.warning("Bucket %s: saved settings not in use: %s", bucket, exc)
-        raise StoredSettingsUnusable(bucket) from exc
+        reason = exc.reason if isinstance(exc, _RegisteredModelUnusable) else None
+        raise StoredSettingsUnusable(bucket, reason) from exc
 
 
 def _publish_stored(

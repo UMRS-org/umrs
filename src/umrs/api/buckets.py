@@ -173,11 +173,16 @@ class BucketListResponse(BaseModel):
 
 class BucketStatus(BaseModel):
     """The object pipeline's view of one bucket. When the pipeline does not
-    index it, only ``bucket`` and ``pipeline_configured`` carry a value."""
+    index it, ``reason`` says why when that is known."""
 
     bucket: str
     pipeline_configured: bool = Field(
         ..., description="false: the pipeline does not index this bucket"
+    )
+    reason: str | None = Field(
+        None,
+        description="Why saved registered-model settings are not in use",
+        exclude_if=lambda value: value is None,
     )
     settings_source: str | None = Field(
         None, description="api (PUT .../pipeline) | config_file (it wins over the API)"
@@ -588,7 +593,9 @@ def _pipeline_or_refuse() -> Any:
     return _pipeline_ctx
 
 
-def _entry_of(buckets_cfg: Any, bucket: str) -> Any:
+def _entry_of(
+    buckets_cfg: Any, bucket: str, *, with_reason: bool = False
+) -> tuple[Any, str | None] | Any:
     """The pipeline entry of *bucket*, None without one. Saved settings that
     are not in use yet are loaded now; "no settings" would be wrong for them."""
     from umrs.server.bucket_pipeline import (
@@ -599,10 +606,13 @@ def _entry_of(buckets_cfg: Any, bucket: str) -> Any:
 
     entry = live_entry(buckets_cfg, bucket)
     if entry is not None:
-        return entry
+        return (entry, None) if with_reason else entry
     try:
-        return restore_bucket(buckets_cfg, get_user_bucket_store(), bucket)
+        entry = restore_bucket(buckets_cfg, get_user_bucket_store(), bucket)
+        return (entry, None) if with_reason else entry
     except StoredSettingsUnusable as exc:
+        if with_reason and exc.reason is not None:
+            return None, exc.reason
         raise_typed(
             PlatformError.files(
                 "pipeline_unavailable",
@@ -650,9 +660,19 @@ def get_bucket_status(
     (owner, or a caller its access list admits).
     # auth: verified
     """
-    ctx, entry = _pipeline_for(bucket, caller)
+    from umrs.server.processing import objects_are_processed
+    from umrs.server.step_staging import bucket_owned_by
+
+    if not bucket_owned_by(bucket, caller.user_id):
+        raise_typed(PlatformError.files("not_found", f"Bucket {bucket!r} not found"))
+    ctx = _pipeline_or_refuse()
+    entry, reason = _entry_of(ctx.buckets_cfg, bucket, with_reason=True)
+    if entry is not None and not objects_are_processed(
+        entry.store_embeddings_flag, entry.model
+    ):
+        entry = None
     if entry is None:
-        return BucketStatus(bucket=bucket, pipeline_configured=False)
+        return BucketStatus(bucket=bucket, pipeline_configured=False, reason=reason)
     return BucketStatus(
         bucket=bucket,
         pipeline_configured=True,
