@@ -640,6 +640,9 @@ def list_my_projects(
         # ADR-097 Amendment D-8 (2026-10-23): the gateway refuses a disabled
         # account's tokens; null = the record could not be read.
         "disabled": standing.disabled,
+        # The caller's role in this venue's record ("" = no record, null =
+        # unreadable): the gateway's GATEWAY_VENUE_ADMIN reads it.
+        "role": standing.role,
     }
     if standing_only:
         return {**body, "standing_only": True}
@@ -657,11 +660,12 @@ def _record_projects(record: Any) -> list[str]:
 
 
 class Standing(NamedTuple):
-    """The caller's live standing: memberships (None = unreadable) and
-    whether the account is disabled (None = unreadable)."""
+    """The caller's live standing: memberships, whether the account is
+    disabled, and its role here ("" = no record). None = unreadable."""
 
     memberships: list[str] | None
     disabled: bool | None
+    role: str | None = None
 
 
 def _standing_record(user: str) -> Any:
@@ -679,11 +683,11 @@ def live_standing(store: ProjectStore, user: str) -> Standing:
     projects included: an older gateway that reads only ``memberships``
     then refuses every project but the token's own."""
     if not user:
-        return Standing([], False)
+        return Standing([], False, "")
     try:
         record = _standing_record(user)
         if record is not None and record.disabled:
-            return Standing([], True)
+            return Standing([], True, record.role)
         owned = _owned_projects(store, record, user)
         listed = [pid for pid in _record_projects(record) if not _retired(store, pid)]
     except Exception as exc:  # noqa: BLE001 — unreadable is not "none"
@@ -691,7 +695,8 @@ def live_standing(store: ProjectStore, user: str) -> Standing:
 
         warn_unreadable(logger, exc, "live memberships unreadable for %s", user)
         return Standing(None, None)
-    return Standing(sorted(set(owned) | set(listed)), False)
+    role = "" if record is None else record.role
+    return Standing(sorted(set(owned) | set(listed)), False, role)
 
 
 def _owned_projects(store: ProjectStore, record: Any, user: str) -> list[str]:

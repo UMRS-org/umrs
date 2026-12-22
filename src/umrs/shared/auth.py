@@ -892,7 +892,7 @@ def create_auth_context_from_request(
             from umrs.admin.user_store import UserStore  # lazy to avoid circular import
 
             record = UserStore().get(username)
-            if record.role == "admin":
+            if record.role == "admin" and not record.disabled:
                 role = UserRole.ADMIN
                 logger.info(f"Admin access granted for {username} (user record role)")
         except Exception:

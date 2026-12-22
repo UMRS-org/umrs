@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 
+from umrs.admin.venue_admin import session_is_admin
 from umrs.core.TaskCmdStatus import TaskCmd
 from umrs.shared.auth import AuthContext, UserRole, create_auth_context_from_request
 from umrs.shared.connection_profiles import DataPortRange, parse_data_port_range
@@ -851,7 +852,7 @@ class MessageQueue:
             entry = self._session_entry(provider, session_id) if session_id else None
             if entry is not None and (
                 _wire_client_id(entry.user_id) == self.owner_client_id
-                or entry.grants.is_admin
+                or session_is_admin(entry)
             ):
                 return _frame_bytes(frame)
             logger.warning(
@@ -1017,7 +1018,7 @@ class MessageQueue:
     def _session_is_admin(self, entry) -> bool:
         """The admin rule get_auth_context applies: the session's JWT grants,
         or an admin token this same session presented."""
-        if entry.grants.is_admin:
+        if session_is_admin(entry):
             return True
         sessions = getattr(self, "_auth_sessions", None) or {}
         token_ctx = sessions.get(f"session:{entry.session_id}")
@@ -1308,7 +1309,7 @@ class MessageQueue:
         claimed = splited_msg[1]
         if claimed == user:
             return splited_msg
-        if entry.grants.is_admin:
+        if session_is_admin(entry):
             logger.info(
                 "ZMQ %s: admin session %s acts as client_id %r", cmd, user, claimed
             )
@@ -1938,7 +1939,7 @@ class MessageQueue:
         """
         ctx = self._auth_sessions.get(self._auth_key(client_id))
         entry = self._current_session_entry
-        if entry is not None and entry.grants.is_admin and not (ctx and ctx.is_admin):
+        if entry is not None and not (ctx and ctx.is_admin) and session_is_admin(entry):
             return AuthContext(
                 user_id=client_id, username=client_id, role=UserRole.ADMIN
             )

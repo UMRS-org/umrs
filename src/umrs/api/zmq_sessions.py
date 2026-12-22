@@ -21,6 +21,7 @@ from typing import Any, NoReturn
 
 from fastapi import APIRouter, Depends, Header, status
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from .typed_errors import PlatformError
 
@@ -127,6 +128,7 @@ def _extract_jwt_identity(authorization: str | None = Header(None)) -> _JWTIdent
         roles = [str(r) for r in roles_claim]
     else:
         roles = ["user"]
+    roles = _venue_roles(str(user_id), roles)
 
     email = str(claims.get("email", ""))
 
@@ -135,6 +137,49 @@ def _extract_jwt_identity(authorization: str | None = Header(None)) -> _JWTIdent
         email=email,
         projects=projects,
         roles=roles,
+    )
+
+
+def _holds_admin(user_id: str, surface: str) -> bool:
+    """Whether ``user_id`` may hold admin here. An unreadable record under
+    ``enforce`` is a 503: a session keeps what it got when it opened, so a
+    short outage must not decide it."""
+    from umrs.admin import venue_admin
+
+    from .typed_errors import raise_typed
+
+    role = venue_admin.checked_role(user_id, surface)
+    if role == venue_admin.ADMIN or venue_admin.venue_admin_mode() != "enforce":
+        return True
+    if role == venue_admin.UNKNOWN:
+        raise_typed(
+            PlatformError.session(
+                "store_unavailable", "The user record is unreadable; try again"
+            )
+        )
+    return False
+
+
+def _venue_roles(user_id: str, roles: list[str]) -> list[str]:
+    """``roles`` without ``admin`` when this venue's record does not hold it."""
+    if "admin" not in roles or _holds_admin(user_id, "zmq_register"):
+        return roles
+    return [role for role in roles if role != "admin"] or ["user"]
+
+
+async def _refuse_stale_admin(entry: Any) -> None:
+    """A refresh copies the session's grants. When the role no longer holds,
+    the client registers again and gets what it holds now."""
+    from .typed_errors import raise_typed
+
+    if not entry.grants.has_role("admin"):
+        return
+    if await run_in_threadpool(_holds_admin, entry.user_id, "zmq_refresh"):
+        return
+    raise_typed(
+        PlatformError.session(
+            "forbidden", "This session's admin role no longer holds; register again"
+        )
     )
 
 
@@ -340,6 +385,7 @@ async def refresh_session(
         raise_typed(
             PlatformError.session("forbidden", "Cannot refresh another user's session")
         )
+    await _refuse_stale_admin(existing)
     updated = provider.refresh(session_id, body.ttl_seconds)
     if updated is None:
         raise_typed(

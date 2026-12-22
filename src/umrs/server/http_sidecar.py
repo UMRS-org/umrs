@@ -1311,6 +1311,14 @@ def _create_app():
 
     setup_otel(app, service_label="umrs-http-sidecar")
 
+    # A signed admin identity counts only with this venue's own record
+    # (UMRS_VENUE_ADMIN; read here so a misspelt mode stops the start).
+    from umrs.admin.venue_admin import venue_admin_mode
+    from umrs.api.venue_admin_gate import VenueAdminMiddleware
+
+    logger.info("venue admin check: %s", venue_admin_mode())
+    app.add_middleware(VenueAdminMiddleware)
+
     # Correlation ID middleware: extracts X-Request-ID from Gateway (NGINX)
     # or X-Correlation-ID from R4 SDK; makes it available via get_request_id().
     from umrs.server.correlation import CorrelationIDMiddleware
@@ -1514,19 +1522,20 @@ def _create_app_or_refuse():
     """Build the sidecar app on its daemon thread; None disables the sidecar.
 
     Any build failure leaves the daemon running without its sidecar, except
-    a database behind its migrations under ``UMRS_REQUIRE_MIGRATED=1``: that
-    stops the whole server process with exit code
+    a database behind its migrations under ``UMRS_REQUIRE_MIGRATED=1`` and a
+    misspelt ``UMRS_VENUE_ADMIN``: those stop the whole server process with exit code
     :data:`REFUSE_TO_START_EXIT_CODE`. The sidecar runs on a daemon thread, so
     raising here would stop only the thread; a SIGTERM to itself is ignored
     when the server is PID 1 in a container (no handler is installed, and the
     kernel drops default-action signals to a namespace's init), so it exits
     with ``os._exit`` after flushing the log.
     """
+    from umrs.admin.venue_admin import VenueAdminModeError
     from umrs.server.migration_guard import PendingMigrationsError
 
     try:
         return _create_app()
-    except PendingMigrationsError as exc:
+    except (PendingMigrationsError, VenueAdminModeError) as exc:
         logger.critical("UMRS server refuses to start: %s", exc)
         logging.shutdown()
         os._exit(REFUSE_TO_START_EXIT_CODE)
