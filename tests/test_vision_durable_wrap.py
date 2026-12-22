@@ -14,7 +14,7 @@ import umrs.api.vision as vision_api
 import umrs.api.vision_durable as vd
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from umrs.api._verified_headers import CallerIdentity, get_verified_caller
+from umrs.api._verified_headers import CallerIdentity
 from umrs.api.vision import router
 from umrs.orchestrator.endpoint_registry import EndpointRegistry, EndpointStatus
 
@@ -58,7 +58,9 @@ def app_client(monkeypatch):
     registry = _registry_with_vision_endpoint()
     app = FastAPI()
     app.include_router(router)
-    app.dependency_overrides[get_verified_caller] = lambda: CallerIdentity("alice", "project-a")
+    app.dependency_overrides[vision_api.get_vision_caller] = lambda: CallerIdentity(
+        "alice", "project-a"
+    )
     app.dependency_overrides[vision_api.get_registry] = lambda: registry
     app.dependency_overrides[vision_api.get_s3_config] = _S3Config
 
@@ -114,7 +116,7 @@ def test_submit_mints_running_job_and_returns_job_id(app_client, monkeypatch):
     assert kw["spec"]["endpoint_job_id"] == "job-vision"
 
 
-def test_submit_unknown_user_recorded_as_unknown(app_client, monkeypatch):
+def test_submit_records_the_signed_caller(app_client, monkeypatch):
     seen = {}
 
     def fake_admit(store, **kw):
@@ -130,11 +132,11 @@ def test_submit_unknown_user_recorded_as_unknown(app_client, monkeypatch):
     with TestClient(app_client) as client:
         resp = client.post(
             "/umrs/vision/infer/submit",
-            headers={"X-Project-ID": "project-a", "X-Verified-Project-ID": "project-a"},
+            headers={"X-User-ID": "someone-else"},
             json=_submit_body(),
         )
     assert resp.status_code == 200
-    assert seen["user_id"] == "unknown"
+    assert seen["user_id"] == "alice"
     assert resp.json()["job_id"] is None  # admit declined -> additive None
 
 

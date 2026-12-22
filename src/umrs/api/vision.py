@@ -45,9 +45,18 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/umrs/vision", tags=["vision"])
 
 
-def _caller_project(caller: CallerIdentity, x_project_id: str | None) -> str:
-    """Use the verified project, and refuse a conflicting raw project header."""
-    requested = (x_project_id or "").strip()
+def get_vision_caller(
+    x_user_id: str | None = Header(None),
+    x_verified_project_id: str | None = Header(None),
+    x_verified_is_admin: str | None = Header(None),
+    x_verified_hmac: str | None = Header(None),
+    x_project_id: str | None = Header(None),
+) -> CallerIdentity:
+    """The signed caller; a raw header that names another project is refused."""
+    caller = get_verified_caller(
+        x_user_id, x_verified_project_id, x_verified_is_admin, x_verified_hmac
+    )
+    requested = _header_str(x_project_id)
     if requested and requested != caller.project_id:
         raise_typed(
             PlatformError.verified(
@@ -55,7 +64,7 @@ def _caller_project(caller: CallerIdentity, x_project_id: str | None) -> str:
                 f"project_id '{requested}' is outside the caller's verified project",
             )
         )
-    return caller.project_id
+    return caller
 
 
 class VisionInferSubmitRequest(BaseModel):
@@ -270,13 +279,11 @@ def _response_from_downstream(response: httpx.Response) -> Response:
 async def submit_inference(
     request: VisionInferSubmitRequest,
     http_request: Request,
-    x_project_id: str | None = Header(None),
-    x_user_id: str | None = Header(None),
-    caller: CallerIdentity = Depends(get_verified_caller),
+    caller: CallerIdentity = Depends(get_vision_caller),
     registry: EndpointRegistry = Depends(get_registry),
     config: S3Config = Depends(get_s3_config),
 ) -> VisionSubmitResponse:
-    project_id = _caller_project(caller, x_project_id)
+    project_id = caller.project_id
     endpoint = _resolve_endpoint(
         registry,
         project_id,
@@ -317,7 +324,7 @@ async def submit_inference(
     durable_job, durable_attempt = vision_durable.admit(
         durable_store,
         project_id=project_id,
-        user_id=_header_str(x_user_id) or "unknown",
+        user_id=caller.user_id,
         spec={
             "endpoint_job_id": endpoint.job_id,
             "endpoint_model": endpoint.model,
@@ -365,11 +372,10 @@ async def get_inference_status(
     model: str | None = Query(None),
     endpoint_id: str | None = Query(None),
     job_id: str | None = Query(None),
-    x_project_id: str | None = Header(None),
-    caller: CallerIdentity = Depends(get_verified_caller),
+    caller: CallerIdentity = Depends(get_vision_caller),
     registry: EndpointRegistry = Depends(get_registry),
 ) -> Response:
-    project_id = _caller_project(caller, x_project_id)
+    project_id = caller.project_id
     endpoint = _resolve_endpoint(
         registry, project_id, endpoint_id=endpoint_id, model=model
     )
@@ -419,11 +425,10 @@ async def get_inference_result(
     task_id: str = Query(...),
     model: str | None = Query(None),
     endpoint_id: str | None = Query(None),
-    x_project_id: str | None = Header(None),
-    caller: CallerIdentity = Depends(get_verified_caller),
+    caller: CallerIdentity = Depends(get_vision_caller),
     registry: EndpointRegistry = Depends(get_registry),
 ) -> Response:
-    project_id = _caller_project(caller, x_project_id)
+    project_id = caller.project_id
     endpoint = _resolve_endpoint(
         registry, project_id, endpoint_id=endpoint_id, model=model
     )
@@ -441,11 +446,10 @@ async def cancel_inference(
     model: str | None = Query(None),
     endpoint_id: str | None = Query(None),
     job_id: str | None = Query(None),
-    x_project_id: str | None = Header(None),
-    caller: CallerIdentity = Depends(get_verified_caller),
+    caller: CallerIdentity = Depends(get_vision_caller),
     registry: EndpointRegistry = Depends(get_registry),
 ) -> Response:
-    project_id = _caller_project(caller, x_project_id)
+    project_id = caller.project_id
     endpoint = _resolve_endpoint(
         registry, project_id, endpoint_id=endpoint_id, model=model
     )
