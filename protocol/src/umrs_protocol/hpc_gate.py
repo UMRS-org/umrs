@@ -80,10 +80,11 @@ from dataclasses import dataclass, field
 from typing import IO, Any
 
 # Gate v4 carries reviewed profile slurm.conf_server for configless Slurm.
-GATE_VERSION = "4"
+# Gate v5 runs steps on nodes whose podman ships no init binary (RIKYU).
+GATE_VERSION = "5"
 #: ``gate.json`` written by a B1 ("1") or B2 ("2") install keeps working after
 #: the upgrade (plan section 6 "C/D.0", K1).
-GATE_CONFIG_VERSIONS = ("1", "2", "3", "4")
+GATE_CONFIG_VERSIONS = ("1", "2", "3", "4", "5")
 
 NAMESPACE_INTENT = "umrs-intent-v1@{domain}"
 NAMESPACE_GRANT = "umrs-grant-v1@{domain}"
@@ -3527,6 +3528,33 @@ def _image_lines(job: _Job) -> list[str]:
     return [*_image_function_lines(job), *calls, ""]
 
 
+#: Where podman looks for its ``--init`` binary besides ``PATH``.
+_INIT_DIRS = (
+    "/usr/libexec/podman",
+    "/usr/lib/podman",
+    "/usr/local/libexec/podman",
+    "/usr/local/lib/podman",
+)
+
+
+def _init_lines() -> list[str]:
+    """``_step_init``: ``--init`` when this node has podman's init binary.
+
+    Some nodes ship podman without ``catatonit`` (RIKYU); ``podman run --init``
+    then fails before the step starts. The init only reaps orphans and forwards
+    signals, and the pod's processes end with its first one, so such a node runs
+    the step without it and says so. Every other posture flag stays."""
+    found = " || ".join(f"-x {path}/catatonit" for path in _INIT_DIRS)
+    return [
+        "_step_init=(--init)",
+        f"if ! [[ {found} ]] && ! command -v catatonit >/dev/null 2>&1; then",
+        "    _step_init=()",
+        "    printf '[umrs-step] no podman init binary on %s; the step runs without --init\\n' \"$(hostname)\" >&2",
+        "fi",
+        "",
+    ]
+
+
 def _podman_run(job: _Job) -> list[str]:
     if job.cgroups_disabled:
         return ["podman", "--cgroup-manager=cgroupfs", "run"]
@@ -3535,7 +3563,8 @@ def _podman_run(job: _Job) -> list[str]:
 
 def _pod_posture(job: _Job, name: str, seccomp: bool = True) -> list[str]:
     podman = job.profile["podman"]
-    parts = [*POD_POSTURE[:2], f"--name {name}", *POD_POSTURE[2:]]
+    posture = ['"${_step_init[@]}"' if flag == "--init" else flag for flag in POD_POSTURE]
+    parts = [*posture[:2], f"--name {name}", *posture[2:]]
     parts += [f"-e {assignment}" for assignment in POD_BASE_ENV]
     if seccomp:
         parts.append('--security-opt seccomp="${_step_seccomp}"')
@@ -3838,7 +3867,7 @@ def render_job_script(
     lines = _directives(job) + _clean_env_lines(job) + _prologue(job)
     lines += _venue_paths(job) + _venue_owner_lines(job) + _container_conf_lines(job)
     lines += _adopt_runroot_lines() + _arch_lines(job) + _image_lines(job)
-    lines += _seccomp_lines(job) + _pids_lines(job) + _stale_lines() + _watch_lines(job)
+    lines += _init_lines() + _seccomp_lines(job) + _pids_lines(job) + _stale_lines() + _watch_lines(job)
     lines += _gpu_lines(job) + _endpoint_lines(job)
     lines += [" ".join(_pod_argv(job)) + " 2>&1 | _step_log >&2", ""]
     return "\n".join(lines)
