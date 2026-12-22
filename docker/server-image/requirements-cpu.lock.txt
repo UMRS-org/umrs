@@ -117,6 +117,7 @@ defusedxml==0.7.1 ; python_full_version >= '3.11.5'
     # via
     #   docling-core
     #   docling-slim
+    #   umrs
 dill==0.4.1 ; python_full_version >= '3.11.5'
     # via multiprocess
 distro==1.9.0 ; python_full_version >= '3.11.5'
