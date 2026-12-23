@@ -26,8 +26,7 @@ from umrs.knowledge import ocr as ocr_module
 from umrs.knowledge.agent_executor import UmrsAgentIterationExecutor
 from umrs.orchestrator import registry_route
 from umrs.orchestrator.endpoint_registry import EndpointRegistry, get_registry
-from umrs.shared import endpoint_locality
-from umrs.shared import project_providers
+from umrs.shared import endpoint_locality, project_providers
 
 _PUBLIC_URL = "https://api.public-provider.example/v1"
 _PDF = b"%PDF-1.4 scanned"
