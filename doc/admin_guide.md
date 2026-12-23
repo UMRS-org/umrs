@@ -508,6 +508,68 @@ objects into the new database already, nothing is changed unless you add
 an old database, so connections to it mean that a server with other config files
 shares this PostgreSQL: assign it there.
 
+### Which store holds the user accounts (`UMRS_USER_STORE_AUTHORITY`)
+
+A user account is stored twice: as a file `user_files/<username>.json` and as a
+row of the `users` table, one row per venue (`site.name`) and username.
+`UMRS_USER_STORE_AUTHORITY` says which of the two decides.
+
+| Value | What decides | The other store |
+|---|---|---|
+| unset or `json` (default) | the user files | the rows are a copy: written with every change, and copied from the files at every server start |
+| `pg` | the `users` rows of this server's venue | the files are an export: written after the row with every change, never read to decide anything |
+
+A server without a database stays on `json`. Set the same value for the server
+and for every `umrs-server admin` command (`--deploy-dir` reads the server's
+`.env`).
+
+With `pg`:
+
+- `exists`, `list`, `get`, the account keys of the ZeroMQ channel and the
+  admin commands read the rows of this venue. A user who has only a file is no
+  user, and a row of another venue is never read.
+- A change is written to the row first. When the database does not answer, the
+  change fails and no file is written.
+- When the database does not answer, a read fails with an error
+  (`UserStoreUnavailable`; the admin commands end with 3). It never falls back
+  to the files.
+- `user delete --purge` removes the row and the file.
+- The server does not start when the rows cannot be read, or when the files
+  and the rows differ. Its message lists the user ids and names the two
+  commands below. A server start no longer copies the files over the rows.
+- A file that says `disabled` still ends that user's sessions, so a disable
+  holds in either store.
+
+Compare the two stores, in either mode:
+
+```bash
+umrs-server admin user diff            # ends with 1 on drift, 3 without the database
+umrs-server admin user diff --venue site-a --json
+```
+
+It prints user ids and the names of the fields that differ, never a value. A
+disabled row without a file is listed as a closed record and is no drift:
+that is what `user delete --purge` leaves under `json`.
+
+Change from `json` to `pg`: run `user diff` while the server still runs on
+`json`; when it reports no drift, set `pg` and restart.
+
+Change from `pg` back to `json`: first write the rows as files, then set
+`json` and restart.
+
+```bash
+umrs-server admin user export --to-json
+```
+
+Each file is replaced in one step, in the format the `json` mode reads. A file
+without a row is renamed to `.<username>.json.set-aside-<time>`, so that an
+account deleted under `pg` does not come back. A venue without any row while
+files exist is refused: that is what a wrong site name looks like. Do not skip
+the export: a
+server start on `json` copies the files over the rows, and a file older than
+its row would undo a disable. Under `json` the command asks for `--force`,
+because there it overwrites the store that decides.
+
 ## Monitoring and Troubleshooting
 
 ### Expected Launch Log Summary
