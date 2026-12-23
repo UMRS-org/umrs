@@ -24,11 +24,13 @@ and exchanges wait.
 - A login needs an ID token of the configured provider, made for the configured
   client, carrying the nonce the issuer gave out for this login. A login can be
   completed once, within ten minutes.
+- Where security keys are accepted, a login with one needs the key's touch and
+  its PIN, confirmed under the key's own signature.
 - An identity that no record names, that two accounts share, or whose records
   are disabled is refused by name. Nobody gets an account or a project by
   logging in.
 - The database holds SHA-256 hashes of grants, nonces and used tokens. Audit
-  rows and logs hold none of them, and no token or code.
+  rows and logs hold none of them, and no token, code or signature.
 - Service tokens and the revocation of a person's logins are commands of the
   operator. No HTTP route offers them.
 
@@ -37,8 +39,8 @@ and exchanges wait.
 Run the issuer as its own system user. It needs no container socket, no SSH
 key and no environment file of a site server.
 
-1. **Migrate the database** with `umrs-server admin migrate`. Migration 0162
-   adds the issuer's tables.
+1. **Migrate the database** with `umrs-server admin migrate`. Migrations
+   0162 and 0163 add the issuer's tables.
 
 2. **Create a database role** that can do only what the issuer needs:
 
@@ -51,7 +53,8 @@ key and no environment file of a site server.
    GRANT INSERT, SELECT (event_id) ON audit_events TO umrs_issuer;
    ```
 
-   The issuer does not start when one of these rights is missing.
+   The issuer does not start when one of these rights is missing. Security
+   keys need one more; see below.
 
 3. **Create one key per site**, as the issuer's user:
 
@@ -125,6 +128,7 @@ message names it.
   },
   "second_factor": {"admins": "report", "everyone": "off"},
   "old_tokens": "off",
+  "security_keys": "off",
   "trusted_proxies": ["127.0.0.1"]
 }
 ```
@@ -133,7 +137,7 @@ message names it.
 |---|---|
 | `issuer` | The `iss` of every site token. Required. |
 | `sites.<name>` | `<name>` is the `name` in the site's `site.yaml`, under which its user records are stored. `key_file` is required; `other_key_file` is a second key to publish during a rotation; `label` and `path` are shown to clients. |
-| `provider` | An OpenID Connect provider that knows the issuer as a public client with PKCE. Leave it out only while `old_tokens` is `accept`. |
+| `provider` | An OpenID Connect provider that knows the issuer as a public client with PKCE. Leave it out only while `old_tokens` or `security_keys` is `accept`. |
 | `provider.redirect_uri` | The one address registered at the provider: `<login path>/callback`, or a local address if the provider calls the client itself. |
 | `provider.client_callback` | Where `/callback` sends the browser on: the client on the person's own machine. |
 | `provider.subject_claim` | The claim that holds the `oidc_subject` of the user records. Default `sub`. Choose only a claim that people cannot change and that is never given to somebody else. |
@@ -142,6 +146,7 @@ message names it.
 | `provider.requested_acr` | The `acr_values` to ask the provider for. Default: `accepted_acr`. |
 | `second_factor.admins`, `second_factor.everyone` | `off` (default), `report` or `enforce`. `everyone` includes administrators. |
 | `old_tokens` | `off` (default) or `accept`; see below. |
+| `security_keys` | `off` (default) or `accept`; see "Security keys". `issuer` has to be ASCII without blanks then. |
 | `trusted_proxies` | Addresses whose `X-Forwarded-For` is believed. Name the web server in front, or all clients share one request limit. |
 | `lifetimes` | `site_token_sec` (3600), `grant_sec` (604800), `admin_sec` (28800), `service_token_days` (30), `login_sec` (600). A file can shorten them, not lengthen them. |
 | `limits` | Requests per minute: `logins_per_address` (30), `logins_per_user` (10), `exchanges_per_address` (240), `exchanges_per_user` (60). `/callback` is counted apart, with the number of `logins_per_address`. |
@@ -219,6 +224,88 @@ An administrator's rights last eight hours from the login at the provider.
 After that the grant still gives tokens, without the admin role, until the
 person logs in again.
 
+## Security keys
+
+A person can log in with a FIDO2 security key and its PIN, without the
+provider. Such a login has a proven second factor. Give the issuer's role its
+right first, then set `security_keys` to `accept` and restart:
+
+```sql
+GRANT SELECT, INSERT, UPDATE ON login_keys TO umrs_issuer;
+```
+
+If the provider cannot prove a second factor, `second_factor` can be used
+without `accepted_acr` and `accepted_amr`: then only security keys prove one.
+
+**Make a key** on the person's machine, with OpenSSH 8.4 or newer:
+
+```bash
+ssh-keygen -t ed25519-sk -O verify-required -f ~/.ssh/id_umrs_login    # or ecdsa-sk
+```
+
+Only the types `sk-ssh-ed25519@openssh.com` and
+`sk-ecdsa-sha2-nistp256@openssh.com` are accepted. A plain SSH key is refused,
+also one with a passphrase, because the server cannot see that the passphrase
+was used. Use a key of its own for this, not the one that signs jobs.
+
+**Add it to the account** in one of two ways:
+
+- The person adds it with a login that proved a second factor at most 15
+  minutes ago. This does not depend on `second_factor`: from then on the key
+  itself counts as one. The new key signs too, with its PIN.
+- An administrator adds it, for somebody who has no such login. The command
+  believes the administrator about whose key it is, and that it was made on a
+  security key: take the file from the person directly.
+
+  ```bash
+  umrs-issuer add-key --user alice --public-key id_umrs_login.pub
+  umrs-issuer keys --user alice
+  umrs-issuer remove-key --user alice --fingerprint SHA256:...    # or --all
+  ```
+
+An account has at most five keys, and a key belongs to one account. It opens
+what the login that added it would open: after a change of the record's link the
+key has to be added again. A key that an administrator adds belongs to the
+subject that the enabled records name; where they name none, it opens every
+record of the username, like an older platform token.
+
+**Removing a key** ends every login that was made with a security key of that
+account, also those with another key. When no enabled record of the person is
+left at any site, the issuer removes the keys within 30 seconds, for good: add
+them again after enabling the account. Before you give a username to another
+person, remove its keys.
+
+**What is signed.** The client asks for a challenge, which is good for one try
+within five minutes and does not depend on who asks. It writes this text, each
+line ended by one line feed, and signs it with
+`ssh-keygen -Y sign -n umrs-login-v1`:
+
+```
+UMRS login
+issuer: https://login.example.org/umrs
+challenge: <the challenge>
+```
+
+To add a key the text is:
+
+```
+UMRS security key enrolment
+issuer: https://login.example.org/umrs
+account: <the username that /key-add-start named>
+challenge: <the challenge>
+```
+
+The client must take `issuer` from its own settings, not from the answer of the
+server it talks to, and compare it with `/info`. A signature that another
+server asked for is then refused here. It sends the signature file without its
+first and last line, as one line of base64.
+
+The issuer refuses a signature with another namespace, text or key, one without
+the flags for touch and PIN, and one with bytes left over. The key's counter
+has to rise with each login, except for keys that always send 0. A counter that
+does not rise can mean a copy of the key: the audit row says `counter` and names
+the account.
+
 ## Older platform tokens
 
 With `old_tokens: accept` and the deployment's `JWT_SECRET` in its environment,
@@ -247,7 +334,8 @@ withdrawn one by one: disable the account, or replace the site's key.
 ## End a login
 
 - The client logs out.
-- `umrs-issuer revoke --user alice` ends every login of a person.
+- `umrs-issuer revoke --user alice` ends every login of a person. Their security
+  keys stay; remove them with `umrs-issuer remove-key`.
 - `umrs-server admin user disable alice` at a site ends new tokens for that
   site at once. When no enabled record is left at any site, the issuer ends the
   person's grants within 30 seconds, for good: enabling the account later does
@@ -274,11 +362,17 @@ Requests are `POST` with a JSON object of at most 16 KiB; answers are JSON.
 
 | Route | Sends | Gets |
 |---|---|---|
-| `GET /info` | | `issuer`, `login_methods` (`provider`, `old_token`) |
+| `GET /info` | | `issuer`, `login_methods` (`provider`, `old_token`, `security_key`) |
 | `/start` | `{}` | `login` (secret, for the client only), `state`, `authorize_url`, `expires_in` |
 | `GET /callback` | the provider's answer | a redirect to `client_callback` with `code` and `state`, or `error` and `state` |
 | `/complete` | `login`, `state`, `code` | `grant`, `username`, `second_factor`, `expires_at` |
 | `/old-token` | `token` | as `/complete` |
+| `/key-start` | `{}` | `challenge`, `expires_in` |
+| `/key-complete` | `challenge`, `signature` | as `/complete` |
+| `/key-add-start` | `grant` | `username`, `challenge`, `expires_in` |
+| `/key-add` | `grant`, `challenge`, `signature` | `fingerprint` |
+| `/keys` | `grant` | `keys`: `fingerprint`, `added_by` (`person`, `operator`), `added_at`, `last_used_at` (or null) of every key |
+| `/key-remove` | `grant`, `fingerprint` | `logins_ended`, a number |
 | `/sites` | `grant` | `sites`: `name`, `label`, `path` and `account` of every site. `account` is `enabled`, `disabled`, `absent` or `not_linked`; only `enabled` gives a token |
 | `/site-token` | `grant`, `site` | `token`, `site`, `username`, `roles`, `expires_at` |
 | `/logout` | `grant` | `ended` |
@@ -296,6 +390,10 @@ A refusal has the header `x-platform-error-code` and the same word as
 | `login.old_token_refused`, `login.old_token_used` | 401, 409 | log in at the provider |
 | `login.grant_unknown`, `login.grant_expired`, `login.grant_revoked` | 401 | log in again |
 | `login.second_factor_required` | 403 | log in with a second factor |
+| `login.key_refused` | 401 | start the login again; the message says what the signature lacks |
+| `login.key_unknown` | 404 | add the key, or use another one |
+| `login.key_known`, `login.key_limit` | 409 | use the key, or remove one |
+| `login.login_too_old` | 403 | log in again, then add the key |
 | `login.identity_unknown`, `login.identity_ambiguous`, `login.account_disabled`, `login.account_absent` | 403 | ask an administrator |
 | `login.method_off` | 403 | use a way named by `/info` |
 | `login.site_unknown` | 404 | use a site named by `/sites` |
@@ -306,8 +404,9 @@ A refusal has the header `x-platform-error-code` and the same word as
 
 ## Audit rows
 
-`login.granted`, `login.refused`, `login.site_token`, `login.service_token` and
-`login.revoked` in `audit_events`. A site token's row and the token share the
+`login.granted`, `login.refused`, `login.site_token`, `login.service_token`,
+`login.revoked`, `login.key_added` and `login.key_removed` in `audit_events`. A
+security key is named by its fingerprint. A site token's row and the token share the
 `jti`. Requests over a limit give one row per minute. Refusals that name no
 person give at most ten rows a minute for one address. A row that cannot be
 stored does not hold back the answer: the log has the row, and a warning.

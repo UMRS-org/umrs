@@ -96,7 +96,9 @@ def migrated() -> Iterator[Database]:
 
 @pytest.fixture
 def database(migrated: Database) -> Database:
-    migrated.run("TRUNCATE users, login_starts, login_grants, login_used_tokens, audit_events")
+    migrated.run(
+        "TRUNCATE users, login_starts, login_grants, login_used_tokens, login_keys, audit_events"
+    )
     return migrated
 
 
@@ -131,7 +133,7 @@ class PostgresStore(IssuerStore):
         self._database.run("DELETE FROM users WHERE username = %s", username)
 
     def stored_text(self) -> str:
-        tables = ("login_starts", "login_grants", "login_used_tokens")
+        tables = ("login_starts", "login_grants", "login_used_tokens", "login_keys")
         return "\n".join(
             repr(row) for table in tables for row in self._database.run(f"SELECT * FROM {table}")
         )

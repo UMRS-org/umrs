@@ -116,6 +116,8 @@ class IssuerConfig:
     trusted_proxies: tuple[str, ...] = ()
     #: HS256 secret of the older platform tokens; "" when they are not accepted.
     old_token_secret: str = field(default="", repr=False)
+    #: A FIDO2 security key with its PIN proves a login (ADR-137 D-11).
+    security_keys: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> IssuerConfig:
@@ -130,7 +132,11 @@ class IssuerConfig:
         checked = self.second_factor.mode(admin=True) != "off"
         if not (checked and self.provider) or self.provider.requested_acr:
             return []
-        return ["a second factor is checked, but nothing asks for it: set requested_acr"]
+        if not self.provider.accepted_amr:  # only security keys are to prove it
+            return []
+        return [
+            "a second factor is checked, but nothing asks for it: set requested_acr"
+        ]
 
 
 # ── reading the file ────────────────────────────────────────────────────────
@@ -375,16 +381,16 @@ def _second_factor(section: _Section | None) -> SecondFactor:
 
 
 def _provider(
-    section: _Section | None, second_factor: SecondFactor
+    section: _Section | None, second_factor: SecondFactor, security_keys: bool
 ) -> ProviderSettings | None:
     if section is None:
         return None
     acr, amr = section.texts("accepted_acr"), section.texts("accepted_amr")
     requested = section.texts("requested_acr") or acr
     asked = second_factor.mode(admin=True) != "off"
-    if asked and not (acr or amr):
+    if asked and not (acr or amr or security_keys):
         raise ConfigError(
-            "second_factor needs provider.accepted_acr or provider.accepted_amr"
+            "second_factor needs provider.accepted_acr, provider.accepted_amr or security_keys"
         )
     found = ProviderSettings(
         issuer=_https(section, "issuer"),
@@ -425,13 +431,23 @@ def _trusted_proxies(section: _Section) -> tuple[str, ...]:
     return addresses
 
 
+def _security_keys(root: _Section, issuer: str) -> bool:
+    if root.choice("security_keys", ("off", "accept")) == "off":
+        return False
+    if not re.fullmatch(r"[\x21-\x7e]+", issuer):
+        raise root.fail("issuer", "ASCII without blanks: security keys sign it")
+    return True
+
+
 def _parse(document: object, env: Mapping[str, str]) -> IssuerConfig:
     root = _Section(document)
+    issuer = root.text("issuer")
+    security_keys = _security_keys(root, issuer)
     second_factor = _second_factor(root.section("second_factor"))
     config = IssuerConfig(
-        issuer=root.text("issuer"),
+        issuer=issuer,
         sites=_sites(root.section("sites")),
-        provider=_provider(root.section("provider"), second_factor),
+        provider=_provider(root.section("provider"), second_factor, security_keys),
         lifetimes=_lifetimes(root.section("lifetimes")),
         second_factor=second_factor,
         limits=_limits(root.section("limits")),
@@ -439,8 +455,11 @@ def _parse(document: object, env: Mapping[str, str]) -> IssuerConfig:
         old_token_secret=_old_token_secret(
             root.choice("old_tokens", ("off", "accept")), env
         ),
+        security_keys=security_keys,
     )
     root.done()
-    if config.provider is None and not config.old_token_secret:
-        raise ConfigError("nobody could log in: set provider, or old_tokens to accept")
+    if not (config.provider or config.old_token_secret or security_keys):
+        raise ConfigError(
+            "nobody could log in: set provider, or old_tokens or security_keys to accept"
+        )
     return config

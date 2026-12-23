@@ -23,6 +23,8 @@ Families (``event`` column):
     login.site_token          a site token was issued for a login grant
     login.service_token       an operator issued a service token for one site
     login.revoked             login grants ended before their time
+    login.key_added           a security key can now prove a person's login
+    login.key_removed         a security key cannot do so any more
     zmq.session_minted        a CURVE session (or account key) was registered
     zmq.session_revoked       a CURVE session ended before its TTL
     egress.denied             the egress policy refused a fetch
@@ -101,13 +103,20 @@ SECURITY_FAMILIES: dict[str, dict[str, str]] = {
         "count": "int",
     },
     # ADR-137: never a token, a grant, a nonce or a code. ``detail`` is one word.
-    "login.granted": {"method": "code", "second_factor": "code", "ttl_seconds": "int"},
+    # ``key`` is the fingerprint of a security key.
+    "login.granted": {
+        "method": "code",
+        "second_factor": "code",
+        "ttl_seconds": "int",
+        "key": "id",
+    },
     "login.refused": {
         "route": "route",
         "reason": "code",
         "detail": "code",
         "site": "id",
         "subject": "id",
+        "key": "id",
     },
     "login.site_token": {
         "site": "id",
@@ -124,6 +133,8 @@ SECURITY_FAMILIES: dict[str, dict[str, str]] = {
         "days": "int",
     },
     "login.revoked": {"username": "id", "reason": "code", "count": "int"},
+    "login.key_added": {"username": "id", "key": "id"},
+    "login.key_removed": {"username": "id", "key": "id", "reason": "code"},
     "zmq.session_minted": {
         "session_id": "id",
         "kind": "code",

@@ -1,4 +1,4 @@
-"""The issuer's database (migration 0162) and its read of the user records.
+"""The issuer's database (migrations 0162 and 0163) and its read of the user records.
 
 Every value that could be used is stored as a hash. Each call is one
 transaction. What must happen once is one statement whose row count decides,
@@ -42,6 +42,23 @@ class Grant:
     proven_at: float
     expires_at: float
     revoked: bool = False
+    created_at: float = 0.0
+
+
+@dataclass(frozen=True)
+class SecurityKey:
+    """An enrolled key. ``subject`` as in :class:`Grant`."""
+
+    fingerprint: str
+    username: str
+    subject: str
+    #: The key's own counter at its last use.
+    counter: int
+    #: ``person`` or ``operator``.
+    added_by: str
+    added_at: float = 0.0
+    last_used_at: float | None = None
+    revoked: bool = False
 
 
 _ACCOUNT = "venue, username, email, role, disabled, projects, oidc_subject"
@@ -66,7 +83,8 @@ ON CONFLICT DO NOTHING
 """
 _READ_GRANT = """
 SELECT username, subject, method, second_factor, extract(epoch FROM proven_at)::float8,
-       extract(epoch FROM expires_at)::float8, revoked_at IS NOT NULL
+       extract(epoch FROM expires_at)::float8, revoked_at IS NOT NULL,
+       extract(epoch FROM created_at)::float8
   FROM login_grants WHERE grant_hash = %s
 """
 _REVOKE = "UPDATE login_grants SET revoked_at = to_timestamp(%s), revoked_reason = %s"
@@ -81,6 +99,55 @@ _REVOKE_WITHOUT_ACCOUNT = f"""{_REVOKE}
                       AND u.venue = ANY(%s) AND NOT u.disabled)
 RETURNING username
 """
+_KEYS = """
+SELECT fingerprint, username, subject, sign_count, added_by,
+       extract(epoch FROM added_at)::float8, extract(epoch FROM last_used_at)::float8,
+       revoked_at IS NOT NULL
+  FROM login_keys
+"""
+_KEY = f"{_KEYS} WHERE fingerprint = %s"
+_KEYS_OF = f"{_KEYS} WHERE username = %s AND revoked_at IS NULL ORDER BY added_at"
+#: One at a time for each account, so that nobody gets past the most.
+_LOCK_KEYS_OF = "SELECT pg_advisory_xact_lock(hashtextextended('login_keys:' || %s, 0))"
+_COUNT_KEYS = (
+    "SELECT count(*) FROM login_keys WHERE username = %s AND revoked_at IS NULL"
+)
+# A removed key can come back, never with a lower counter. A live one stays
+# with its account.
+_ADD_KEY = """
+INSERT INTO login_keys AS old
+       (fingerprint, username, subject, sign_count, added_by, added_at)
+VALUES (%s, %s, %s, %s, %s, to_timestamp(%s))
+ON CONFLICT (fingerprint) DO UPDATE
+   SET username = EXCLUDED.username, subject = EXCLUDED.subject,
+       sign_count = greatest(old.sign_count, EXCLUDED.sign_count),
+       added_by = EXCLUDED.added_by, added_at = EXCLUDED.added_at,
+       last_used_at = NULL, revoked_at = NULL, revoked_reason = ''
+ WHERE old.revoked_at IS NOT NULL
+"""
+_USE_KEY = """
+UPDATE login_keys SET sign_count = %s, last_used_at = to_timestamp(%s)
+ WHERE fingerprint = %s AND username = %s AND revoked_at IS NULL
+   AND (sign_count < %s OR (sign_count = 0 AND %s = 0))
+"""
+_REMOVE_KEYS = (
+    "UPDATE login_keys SET revoked_at = to_timestamp(%s), revoked_reason = %s"
+)
+_REMOVE_KEYS_OF = f"""{_REMOVE_KEYS}
+ WHERE username = %s AND (%s::text IS NULL OR fingerprint = %s) AND revoked_at IS NULL
+RETURNING username, fingerprint
+"""
+_REMOVE_KEYS_WITHOUT_ACCOUNT = f"""{_REMOVE_KEYS}
+ WHERE revoked_at IS NULL
+   AND NOT EXISTS (SELECT 1 FROM users u
+                    WHERE u.username = login_keys.username
+                      AND u.venue = ANY(%s) AND NOT u.disabled)
+RETURNING username, fingerprint
+"""
+_REVOKE_KEY_LOGINS = f"""{_REVOKE}
+ WHERE username = %s AND method = 'security_key' AND revoked_at IS NULL
+   AND expires_at > to_timestamp(%s)
+"""
 #: What the issuer does with each table, beside reading the user records.
 _RIGHTS = {
     "login_starts": ("SELECT", "INSERT", "DELETE"),
@@ -88,11 +155,11 @@ _RIGHTS = {
     "login_used_tokens": ("SELECT", "INSERT"),
     "audit_events": ("INSERT",),
 }
+#: Asked for only when security keys are accepted.
+_KEY_RIGHTS = {"login_keys": ("SELECT", "INSERT", "UPDATE")}
 _MAY = "SELECT has_table_privilege(%s, %s)"
 #: The audit rows are written with ``ON CONFLICT (event_id)``.
-_MAY_WRITE_AUDIT = (
-    "SELECT has_column_privilege('audit_events', 'event_id', 'SELECT')"
-)
+_MAY_WRITE_AUDIT = "SELECT has_column_privilege('audit_events', 'event_id', 'SELECT')"
 
 
 def _account(row: Sequence[Any]) -> Account:
@@ -122,13 +189,16 @@ class IssuerStore:
 
         return int(self._calls.run(work, write=True))
 
-    def check(self) -> None:
+    def check(self, *, security_keys: bool = False) -> None:
         """Fail now, at the start, when a table or a right is missing. Without
         this an audit right that is missing would only lose the rows."""
         self._read(_ACCOUNTS_OF, (self._sites, ""))
+        wanted = {**_RIGHTS, **(_KEY_RIGHTS if security_keys else {})}
+        if security_keys:
+            self._read(_KEY, ("",))
         missing = [
             f"{right} on {table}"
-            for table, rights in _RIGHTS.items()
+            for table, rights in wanted.items()
             for right in rights
             if not self._read(_MAY, (table, right))[0][0]
         ]
@@ -163,10 +233,16 @@ class IssuerStore:
     # ── grants ──────────────────────────────────────────────────────────────
 
     def add_grant(
-        self, grant_hash: str, grant: Grant, now: float, used_token: str | None = None
+        self,
+        grant_hash: str,
+        grant: Grant,
+        now: float,
+        used_token: str | None = None,
+        used_key: tuple[str, int] | None = None,
     ) -> bool:
         """Store the grant. With ``used_token``, only when no login used that
-        token before; both are written, or neither."""
+        token before; with ``used_key`` (fingerprint, counter), only when the
+        key is still enrolled and its counter rose. All is written, or nothing."""
         values = (
             *(grant.username, grant.subject, grant.method, grant.second_factor),
             grant.proven_at,
@@ -175,6 +251,11 @@ class IssuerStore:
         def work(cur: Any) -> bool:
             if used_token is not None:
                 cur.execute(_USE_TOKEN, (used_token, now))
+                if cur.rowcount != 1:
+                    return False
+            if used_key is not None:
+                key, count = used_key
+                cur.execute(_USE_KEY, (count, now, key, grant.username, count, count))
                 if cur.rowcount != 1:
                     return False
             cur.execute(_ADD_GRANT, (grant_hash, *values, now, grant.expires_at))
@@ -191,6 +272,64 @@ class IssuerStore:
 
     def revoke_user(self, username: str, reason: str, now: float) -> int:
         return self._write(_REVOKE_USER, (now, reason, username, now))
+
+    # ── security keys ───────────────────────────────────────────────────────
+
+    def key(self, fingerprint: str) -> SecurityKey | None:
+        rows = self._read(_KEY, (fingerprint,))
+        return SecurityKey(*rows[0]) if rows else None
+
+    def keys_of(self, username: str) -> list[SecurityKey]:
+        return [SecurityKey(*row) for row in self._read(_KEYS_OF, (username,))]
+
+    def add_key(self, key: SecurityKey, most: int, now: float) -> str:
+        """``added``, ``known`` (some account has it) or ``full``."""
+
+        def work(cur: Any) -> str:
+            cur.execute(_LOCK_KEYS_OF, (key.username,))
+            cur.execute(_COUNT_KEYS, (key.username,))
+            if cur.fetchone()[0] >= most:
+                return "full"
+            values = (key.fingerprint, key.username, key.subject, key.counter)
+            cur.execute(_ADD_KEY, (*values, key.added_by, now))
+            return "added" if cur.rowcount == 1 else "known"
+
+        return str(self._calls.run(work, write=True))
+
+    def remove_keys(
+        self, username: str, fingerprint: str | None, reason: str, now: float
+    ) -> tuple[list[str], int]:
+        """Remove one key, or all with None, and end the account's logins by
+        security key. The removed fingerprints, and how many logins ended."""
+
+        def work(cur: Any) -> tuple[list[str], int]:
+            # The keys first: a login that is being stored holds its key's row.
+            cur.execute(
+                _REMOVE_KEYS_OF, (now, reason, username, fingerprint, fingerprint)
+            )
+            removed = [row[1] for row in cur.fetchall()]
+            if not removed:
+                return [], 0
+            cur.execute(_REVOKE_KEY_LOGINS, (now, "key_removed", username, now))
+            return removed, cur.rowcount
+
+        found: tuple[list[str], int] = self._calls.run(work, write=True)
+        return found
+
+    def sweep_keys(self, now: float) -> list[tuple[str, str]]:
+        """Remove the keys of people without an enabled record at any site;
+        each username and fingerprint."""
+
+        def work(cur: Any) -> list[tuple[str, str]]:
+            cur.execute(
+                _REMOVE_KEYS_WITHOUT_ACCOUNT, (now, "account_disabled", self._sites)
+            )
+            return [(row[0], row[1]) for row in cur.fetchall()]
+
+        rows: list[tuple[str, str]] = self._calls.run(work, write=True)
+        return rows
+
+    # ── cleaning up ─────────────────────────────────────────────────────────
 
     def sweep(self, now: float) -> list[str]:
         """End the grants of people without an enabled record at any site; the

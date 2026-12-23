@@ -9,6 +9,7 @@ process holds; the sites verify with the public halves
 - ``config``    the settings; any wrong value stops the start
 - ``keys``      the signing keys and the public key files
 - ``provider``  the institution's identity provider
+- ``security_key``  the signature of a FIDO2 key
 - ``store``     the database
 - ``service``   the decisions
 - ``app``       the HTTP routes
