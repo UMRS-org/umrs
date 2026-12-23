@@ -260,6 +260,95 @@ def test_a_signed_segment_has_one_spelling(site_key, index, extra):
     )
 
 
+def _resigned(private: Ed25519PrivateKey, token: str, index: int, respell) -> str:
+    """``token`` with one part respelt, signed over that spelling."""
+    parts = token.split(".")[:2]
+    parts[index] = respell(parts[index])
+    signed = ".".join(parts)
+    signature = base64.urlsafe_b64encode(private.sign(signed.encode())).rstrip(b"=")
+    return f"{signed}.{signature.decode()}"
+
+
+def _with_unused_bits(private: Ed25519PrivateKey, index: int) -> str:
+    """A token whose part ``index`` ends in a letter with unused bits."""
+
+    def token(size: int) -> str:
+        header = {"typ": "umrs-site+jwt", "alg": "EdDSA", "kid": "k1", "cty": "x" * size}
+        encoded = base64.urlsafe_b64encode(json.dumps(header).encode()).decode().rstrip("=")
+        return _resigned(private, _site_token(private, jti="j" * size), 0, lambda _: encoded)
+
+    return next(found for found in map(token, (1, 2, 3)) if len(found.split(".")[index]) % 4)
+
+
+@pytest.mark.parametrize("index", [0, 1], ids=["header", "claims"])
+def test_unused_bits_in_a_signed_segment_are_refused(site_key, index):
+    token = _with_unused_bits(site_key, index)
+    respelt = _resigned(site_key, token, index, _other_last_bits)
+    one, other = (
+        base64.urlsafe_b64decode(text.split(".")[index] + "==") for text in (token, respelt)
+    )
+    assert one == other and token != respelt
+    settings = site_tokens.SiteTokenSettings.from_env()
+    assert _outcome(token, settings, time.time()) is None
+    assert _outcome(respelt, settings, time.time()) == "bad_signature"
+
+
+def test_the_spelling_is_judged_after_the_key_and_before_the_claims(site_key):
+    settings = site_tokens.SiteTokenSettings.from_env()
+
+    def respelt(token: str) -> str | None:
+        odd = _resigned(site_key, token, 1, lambda encoded: encoded + "!")
+        return _outcome(odd, settings, time.time())
+
+    assert respelt(_site_token(site_key, "other")) == "unknown_key"
+    foreign = _site_token(site_key, iss="https://other.example")
+    assert _outcome(foreign, settings, time.time()) == "wrong_issuer"
+    assert respelt(foreign) == "bad_signature"
+
+
+# ── text that is not base64url, in every class ──────────────────────────────
+
+ODD_TEXT = pytest.mark.parametrize(
+    "text", ["\ud800", "\udc80", "\u00e9", "\0"], ids=["high", "low", "not ascii", "nul"]
+)
+
+
+def _spoilt(token: str, index: int, text: str) -> str:
+    parts = token.split(".")
+    parts[index] += text
+    return ".".join(parts)
+
+
+@ODD_TEXT
+@pytest.mark.parametrize("index", [1, 2], ids=["claims", "signature"])
+def test_odd_text_in_a_site_token_is_an_ordinary_refusal(site_key, index, text):
+    with pytest.raises(auth.JWTError) as refused:
+        auth.validate_jwt(_spoilt(_site_token(site_key), index, text), SECRET)
+    assert refused.value.reason == "bad_signature"
+
+
+@ODD_TEXT
+@pytest.mark.parametrize("index", [0, 1, 2], ids=["header", "claims", "signature"])
+@pytest.mark.parametrize("kind", ["site", "shared secret", "provider"])
+def test_odd_text_is_refused_in_every_class(site_key, provider, provider_key, kind, index, text):
+    """With and without the provider's key set; the answer can be encoded."""
+    token = {
+        "site": lambda: _site_token(site_key),
+        "shared secret": _legacy_token,
+        "provider": lambda: _provider_token(provider_key),
+    }[kind]()
+    with pytest.raises(auth.JWTError) as refused:
+        auth.validate_jwt(_spoilt(token, index, text), SECRET)
+    str(refused.value).encode()
+
+
+@ODD_TEXT
+@pytest.mark.parametrize("index", [0, 1, 2], ids=["header", "claims", "signature"])
+def test_odd_text_is_refused_without_a_provider(index, text):
+    with pytest.raises(auth.JWTError):
+        auth.validate_jwt(_spoilt(_legacy_token(), index, text), SECRET)
+
+
 @pytest.mark.parametrize("header", ["[" * 100_000, '"text"', "[]", "\\"])
 def test_a_malformed_header_is_an_ordinary_refusal(header):
     part = base64.urlsafe_b64encode(header.encode()).decode().rstrip("=")
@@ -356,6 +445,8 @@ def test_the_site_settings_come_together(site_key, monkeypatch, missing):
         ("JWT_SITE_MAX_TTL_SEC", "1h"),
         ("JWT_SITE_MAX_TTL_SEC", "0"),
         ("JWT_SITE_MAX_TTL_SEC", "9" * 5000),  # more digits than int() takes
+        ("JWT_SITE_MAX_TTL_SEC", "1" * 11),
+        ("JWT_SITE_MAX_TTL_SEC", "00000000060"),  # eleven digits, a small value
         ("JWT_SITE_MAX_TTL_SEC", "+5"),
         ("JWT_SITE_MAX_TTL_SEC", "1_000"),
         ("JWT_SITE_MAX_TTL_SEC", "\uff11\uff10\uff10"),  # full-width digits
@@ -377,6 +468,14 @@ def test_a_wrong_setting_stops_the_server(monkeypatch, name, value):
     monkeypatch.setenv(name, value)
     with pytest.raises(Exited, match=str(http_sidecar.REFUSE_TO_START_EXIT_CODE)):
         http_sidecar._create_app_or_refuse()
+
+
+@pytest.mark.parametrize(
+    ("value", "limit"), [("", 2678400), (" 60 ", 60), ("0000000060", 60), ("9" * 10, 9999999999)]
+)
+def test_the_longest_lifetime_has_at_most_ten_digits(value, limit):
+    settings = site_tokens.SiteTokenSettings.from_env({"JWT_SITE_MAX_TTL_SEC": value})
+    assert settings.max_ttl_sec == limit
 
 
 def _key(**changes) -> dict:
@@ -675,6 +774,22 @@ def test_a_provider_outage_is_a_503_at_the_routes(callers, monkeypatch, provider
             call(token)
         assert refused.value.status_code == 503
         assert refused.value.headers[ERROR_CODE_HEADER] == "auth.idp_keys_unavailable"
+
+
+@pytest.mark.parametrize("header", [{"kid": "\ud800"}, {"crit": ["\ud800"]}], ids=["kid", "crit"])
+def test_a_refusal_that_quotes_the_header_can_be_sent(callers, provider, header):
+    """JSON can spell a lone surrogate in ASCII, so it arrives over HTTP."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    _endpoints, zmq_sessions, _bearer = callers
+    app = FastAPI()
+    app.get("/who")(zmq_sessions._extract_jwt_identity)
+    encoded = base64.urlsafe_b64encode(json.dumps({"alg": "RS256", **header}).encode())
+    token = f"{encoded.decode().rstrip('=')}.e30.e30"
+    client = TestClient(app, raise_server_exceptions=False)
+    answer = client.get("/who", headers={"Authorization": f"Bearer {token}"})
+    assert answer.status_code == 401
 
 
 def test_a_zmq_session_reads_the_same_claims(callers):

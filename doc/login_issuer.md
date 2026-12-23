@@ -79,6 +79,10 @@ key and no environment file of a site server.
    umrs-issuer public-keys --site site-a --out /srv/public-keys/site-a/keys.json
    ```
 
+   `JWT_SITE_MAX_TTL_SEC` is the longest lifetime they accept, in seconds
+   (default 2678400, 31 days): a whole number above 0 of at most ten digits.
+   The site's server does not start with another value.
+
    The command replaces the file as a whole. Mount its directory into a
    container, not the file, or the container keeps seeing the old one.
 
@@ -159,12 +163,15 @@ or with `UMRS_ADMIN_CLI_DB=off`, a link, an unlink, a role or a disable does not
 reach the site's records in the database, and the command does not always say
 so. The issuer then goes on with the old record until the site's server starts
 again. The same holds when the command prints
-`warning: users row not updated`: correct the cause and run it again.
+`warning: users row not updated`: correct the cause and run it again. After
+that warning `set-role`, `set-oidc-subject`, `disable` and `delete` end with 1,
+so that a script sees it.
 
 **Deleting an account** (`user delete alice --purge`) removes its file only when
 the database record is disabled and unlinked. If that record cannot be written,
 the command keeps the file, says so and ends with 1: correct the cause and run
-it again. Where the command finds no database settings or no site name, it
+it again. With `--deprovision` it stops there before it removes any storage or
+database. Where the command finds no database settings or no site name, it
 cannot reach that record. It then deletes the file with a warning, and a later
 start of the server does not change the record. To close it, add the account
 again where both are found and delete it there. `umrs-issuer revoke` alone does

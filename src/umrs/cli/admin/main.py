@@ -63,20 +63,40 @@ _MUTATING_ACTIONS: frozenset = frozenset(
 )
 
 
-def _mirror_user_write(args: argparse.Namespace, store: UserStore) -> None:
+# These can take a right away, and the login issuer reads the database record
+# only (ADR-137): without that record they have not worked.
+_ROW_ACTIONS: frozenset = frozenset({"set-role", "set-oidc-subject"})
+
+
+def _mirror_user_write(args: argparse.Namespace, store: UserStore) -> int:
     """Mutating user ops reach the ``users`` row the server reads first
     (RS-0 S-2, 2026-10-22: they reached the JSON file only, so a disable,
-    re-enable or membership change waited for the server's next boot)."""
+    re-enable or membership change waited for the server's next boot).
+    1 when one of ``_ROW_ACTIONS`` could not write that row."""
     if getattr(args, "group", None) != "user":
-        return
-    if getattr(args, "action", None) not in _MUTATING_ACTIONS:
-        return
+        return 0
+    action = str(getattr(args, "action", ""))
+    if action not in _MUTATING_ACTIONS:
+        return 0
     username = getattr(args, "username", "") or ""
     if not username or not store.exists(username):
-        return
+        return 0
     from umrs.cli.admin.cascade import cli_db_pool, mirror_to_pg
 
-    mirror_to_pg(cli_db_pool(), store, username)
+    written = mirror_to_pg(cli_db_pool(), store, username)
+    return 0 if written else _row_not_written(action, username)
+
+
+def _row_not_written(action: str, username: str) -> int:
+    if action not in _ROW_ACTIONS:
+        return 0
+    print(
+        f"error: {action} has not reached the database, which still holds the old "
+        f"record of {username}. The user file is changed; run the command again "
+        "after the fix.",
+        file=sys.stderr,
+    )
+    return 1
 
 
 def _maybe_signal_reload(args: argparse.Namespace) -> None:
@@ -867,6 +887,17 @@ def _admin_s3_config_file() -> str | None:
         return json.load(f).get("admin_s3_configuration_file")
 
 
+def _admin_s3_config_or_warn() -> str:
+    path = _admin_s3_config_file() or ""
+    if not path:
+        print(
+            "warning: admin_s3_configuration_file not found in server config; "
+            "S3/MinIO cleanup will be skipped.",
+            file=sys.stderr,
+        )
+    return path
+
+
 def _delete_deprovision(
     args: argparse.Namespace, store: UserStore, rec: UserRecord
 ) -> int:
@@ -887,20 +918,18 @@ def _delete_deprovision(
     user_cfg = rec.to_json()
 
     # Resolve admin S3 config from the server config file.
-    admin_s3_cfg = _admin_s3_config_file()
-    if not admin_s3_cfg:
-        print(
-            "warning: admin_s3_configuration_file not found in server config; "
-            "S3/MinIO cleanup will be skipped.",
-            file=sys.stderr,
-        )
+    admin_s3_cfg = _admin_s3_config_or_warn()
 
     from umrs.server.provisioning import deprovision_user
 
     # RS-0 S-2: end what the account holds while its record still exists.
-    _disable_and_cascade(store, args.username)
+    # A failed cascade does not stop this: the server's sweep reads the row.
+    written, _ = _disable_record(store, args.username)
+    if not written:
+        _say_not_deleted(args.username)
+        return 1
     others = [other.to_json() for other in store.list() if other.username != rec.username]
-    left = deprovision_user(user_cfg, admin_s3_cfg or "", others)
+    left = deprovision_user(user_cfg, admin_s3_cfg, others)
     if left:
         print("error: not removed:\n  " + "\n  ".join(left), file=sys.stderr)
         print("The user record is kept; run the command again after the fix.", file=sys.stderr)
@@ -911,6 +940,15 @@ def _delete_deprovision(
         return 1
     print(f"deprovisioned and deleted {path}")
     return 0
+
+
+def _say_not_deleted(username: str) -> None:
+    print(
+        f"error: {username} is not deleted: the database still holds the "
+        "old record. The user file is kept, disabled; run the command again "
+        "after the fix.",
+        file=sys.stderr,
+    )
 
 
 def _remove_record(args: argparse.Namespace, store: UserStore) -> str:
@@ -930,12 +968,7 @@ def _remove_record(args: argparse.Namespace, store: UserStore) -> str:
     store.set_oidc_subject(args.username, "")
     pool = cli_db_pool()
     if not mirror_to_pg(pool, store, args.username):
-        print(
-            f"error: {args.username} is not deleted: the database still holds the "
-            "old record. The user file is kept, disabled; run the command again "
-            "after the fix.",
-            file=sys.stderr,
-        )
+        _say_not_deleted(args.username)
         return ""
     warn_row_out_of_reach(pool, args.username)
     path = store.delete(args.username)
@@ -974,15 +1007,21 @@ def _refuse_last_admin(store: UserStore, username: str) -> bool:
     return True
 
 
-def _disable_and_cascade(store: UserStore, username: str) -> int:
-    """Disable, mirror the row, end what the account holds (RS-0 S-2).
-    Not 0 when the row or the cascade failed."""
+def _disable_record(store: UserStore, username: str) -> tuple[bool, int]:
+    """Disable, mirror the row, end what the account holds (RS-0 S-2):
+    whether the row was written, and the exit code of the cascade."""
     from umrs.cli.admin.cascade import cascade_account, cli_db_pool, mirror_to_pg
 
     store.set_disabled(username, True)
     pool = cli_db_pool()
     written = mirror_to_pg(pool, store, username)
-    return cascade_account(pool, username) or int(not written)
+    return written, cascade_account(pool, username)
+
+
+def _disable_and_cascade(store: UserStore, username: str) -> int:
+    """Not 0 when the row or the cascade failed."""
+    written, rc = _disable_record(store, username)
+    return rc or int(not written)
 
 
 def _cmd_user_disable(args: argparse.Namespace, store: UserStore) -> int:
@@ -3092,10 +3131,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (UserStoreError, ConfigRefused) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    _mirror_user_write(args, store)
-    if rc == 0:
+    unwritten = _mirror_user_write(args, store)
+    if rc == 0:  # the user file is changed, whatever became of the row
         _maybe_signal_reload(args)
-    return rc
+    return max(rc, unwritten)
 
 
 __all__ = ["build_parser", "main"]
