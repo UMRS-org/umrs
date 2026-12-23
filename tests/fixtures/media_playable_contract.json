@@ -1,0 +1,76 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/umrs/media/playable",
+    "query": {
+      "bucket": "alice-data",
+      "key": "videos/source.mov"
+    }
+  },
+  "responses": {
+    "playable": {
+      "playable": true,
+      "status": "playable",
+      "original": {
+        "bucket": "alice-data",
+        "key": "videos/source.mov",
+        "content_type": "video/quicktime",
+        "etag": "etag-original",
+        "size": 1234,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "verification": {
+          "server_attested": true,
+          "manifest_sha256": null
+        }
+      },
+      "derivative": {
+        "bucket": "alice-data",
+        "key": "videos/source.mp4",
+        "content_type": "video/mp4",
+        "etag": "etag-copy",
+        "size": 456,
+        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "verification": {
+          "server_attested": true,
+          "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      }
+    },
+    "original_only": {
+      "playable": false,
+      "status": "not_playable",
+      "reason": "No verified playable copy is available.",
+      "reason_code": "no_playable_copy",
+      "original": {
+        "bucket": "alice-data",
+        "key": "videos/source.mov",
+        "content_type": "video/quicktime",
+        "etag": "etag-original",
+        "size": 1234,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "verification": {
+          "server_attested": true,
+          "manifest_sha256": null
+        }
+      }
+    },
+    "original_unattested": {
+      "playable": false,
+      "status": "not_playable",
+      "reason": "The source object has no verified SHA-256.",
+      "reason_code": "source_unverified",
+      "original": {
+        "bucket": "alice-data",
+        "key": "videos/source.mov",
+        "content_type": "video/quicktime",
+        "etag": "etag-original-3",
+        "size": 1234,
+        "sha256": null,
+        "verification": {
+          "server_attested": false,
+          "manifest_sha256": null
+        }
+      }
+    }
+  }
+}
