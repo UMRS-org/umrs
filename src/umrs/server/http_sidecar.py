@@ -1319,6 +1319,11 @@ def _create_app():
     logger.info("venue admin check: %s", venue_admin_mode())
     app.add_middleware(VenueAdminMiddleware)
 
+    # Token classes this server accepts (ADR-137); a wrong setting stops the start.
+    from umrs.shared.auth import check_jwt_settings
+
+    logger.info("token settings: %s", check_jwt_settings())
+
     from umrs.shared.hpc_user_work_access import user_work_record_mode
 
     logger.info("user work record check: %s", user_work_record_mode())
@@ -1526,10 +1531,10 @@ def _create_app_or_refuse():
     """Build the sidecar app on its daemon thread; None disables the sidecar.
 
     Any build failure leaves the daemon running without its sidecar, except
-    a database behind its migrations under ``UMRS_REQUIRE_MIGRATED=1`` and a
-    misspelt ``UMRS_VENUE_ADMIN`` or ``UMRS_USER_WORK_REQUIRES_RECORD``: those
-    stop the whole server process with exit code
-    :data:`REFUSE_TO_START_EXIT_CODE`. The sidecar runs on a daemon thread, so
+    a database behind its migrations under ``UMRS_REQUIRE_MIGRATED=1``, a
+    misspelt ``UMRS_VENUE_ADMIN`` or ``UMRS_USER_WORK_REQUIRES_RECORD`` and a
+    wrong ``JWT_*`` token setting: those stop the whole server process with exit
+    code :data:`REFUSE_TO_START_EXIT_CODE`. The sidecar runs on a daemon thread, so
     raising here would stop only the thread; a SIGTERM to itself is ignored
     when the server is PID 1 in a container (no handler is installed, and the
     kernel drops default-action signals to a namespace's init), so it exits
@@ -1538,6 +1543,7 @@ def _create_app_or_refuse():
     from umrs.admin.venue_admin import VenueAdminModeError
     from umrs.server.migration_guard import PendingMigrationsError
     from umrs.shared.hpc_user_work_access import UserWorkRecordModeError
+    from umrs.shared.site_tokens import JWTSettingsError
 
     try:
         return _create_app()
@@ -1545,6 +1551,7 @@ def _create_app_or_refuse():
         PendingMigrationsError,
         VenueAdminModeError,
         UserWorkRecordModeError,
+        JWTSettingsError,
     ) as exc:
         logger.critical("UMRS server refuses to start: %s", exc)
         logging.shutdown()

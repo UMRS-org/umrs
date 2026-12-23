@@ -13,16 +13,29 @@ Implements:
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import logging
 import os
 import re
 import secrets
+import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
+
+from .site_tokens import (
+    JWTSettingsError,
+    SiteTokenError,
+    SiteTokenSettings,
+    is_site_token,
+    load_site_keys,
+    verify_site_token,
+)
+from .token_policy import TokenPolicy, report_use
 
 logger = logging.getLogger(__name__)
 
@@ -929,7 +942,11 @@ def create_service_auth_context(service_name: str) -> AuthContext:
 
 
 class JWTError(Exception):
-    """Raised when JWT validation fails."""
+    """Raised when JWT validation fails; ``reason`` names a refusal by rule."""
+
+    def __init__(self, message: str, reason: str | None = None) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 def resolve_jwt_secret() -> str:
@@ -972,6 +989,15 @@ def resolve_jwt_secret() -> str:
 # Lazy-cached JWKS key set — populated on first RS256 request.
 _jwks_cache: dict | None = None
 
+# An unknown ``kid`` is unauthenticated input: it may cause one download in
+# this window, whoever sends it. The window is short after a failed download,
+# so that a brief provider error does not refuse valid users for long.
+_JWKS_REFETCH_SEC = 30.0
+_JWKS_RETRY_SEC = 1.0
+_jwks_fetched_at = float("-inf")
+_jwks_fetch_failed = False
+_jwks_lock = threading.Lock()
+
 
 def _resolve_jwks_url() -> str | None:
     """Return ``$JWT_JWKS_URL`` if configured, else ``None``."""
@@ -987,22 +1013,28 @@ def _fetch_jwks(url: str) -> dict:
         return json.loads(resp.read())
 
 
-def _find_jwks_key(jwks_data: dict, kid: str) -> dict | None:
+def _find_jwks_key(jwks_data: dict | None, kid: str) -> dict | None:
     """Return the JWK dict whose ``kid`` matches, or ``None``."""
-    for key_data in jwks_data.get("keys", []):
+    for key_data in (jwks_data or {}).get("keys", []):
         if key_data.get("kid") == kid:
             return key_data
     return None
 
 
+def _keys_unavailable(detail: str = "") -> JWTError:
+    """Undecided, not a bad token: the provider's key set could not be read."""
+    return JWTError(f"Could not load JWKS signing keys{detail}", "idp_keys_unavailable")
+
+
 def _load_jwks_document(jwks_url: str) -> dict:
-    """Load a JWKS object, preserving the caller's ``JWTError`` contract."""
+    """Load a usable key set, preserving the caller's ``JWTError`` contract."""
     try:
         document = _fetch_jwks(jwks_url)
-    except (OSError, ValueError) as exc:
-        raise JWTError("Could not load JWKS signing keys") from exc
-    if not isinstance(document, dict):
-        raise JWTError("JWKS endpoint did not return an object")
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise _keys_unavailable() from exc
+    keys = document.get("keys") if isinstance(document, dict) else None
+    if not isinstance(keys, list) or not keys or not all(isinstance(key, dict) for key in keys):
+        raise _keys_unavailable(": the endpoint returned no key set")
     return document
 
 
@@ -1016,13 +1048,40 @@ def _rs256_key(key_data: dict) -> Any:
         raise JWTError("Invalid RS256 JWKS key") from exc
 
 
+def _download_jwks(jwks_url: str) -> None:
+    """Replace the cached key set; a failure keeps it. Call with the lock held."""
+    global _jwks_cache, _jwks_fetched_at, _jwks_fetch_failed
+    _jwks_fetch_failed = True
+    try:
+        _jwks_cache = _load_jwks_document(jwks_url)
+        _jwks_fetch_failed = False
+    finally:
+        _jwks_fetched_at = time.monotonic()
+
+
+def _refetch_jwks_key(kid: str, jwks_url: str) -> dict | None:
+    """The key of a *kid* that is not cached, after at most one download.
+
+    Callers that arrive during a download wait for it and use its result.
+    """
+    with _jwks_lock:
+        key_data = _find_jwks_key(_jwks_cache, kid)
+        if key_data is not None:
+            return key_data
+        window = _JWKS_RETRY_SEC if _jwks_fetch_failed else _JWKS_REFETCH_SEC
+        if time.monotonic() - _jwks_fetched_at >= window:
+            _download_jwks(jwks_url)
+        elif _jwks_fetch_failed:
+            raise _keys_unavailable()
+        return _find_jwks_key(_jwks_cache, kid)
+
+
 def _get_jwks_signing_key(token: str, jwks_url: str) -> Any:
     """Return the RS256 key object that signed *token*.
 
-    Cache the JWKS document; re-fetch once when *kid* is missing.
+    Cache the JWKS document; re-fetch when *kid* is missing, at most once
+    every ``_JWKS_REFETCH_SEC``.
     """
-    global _jwks_cache
-
     import jwt
 
     header = jwt.get_unverified_header(token)
@@ -1030,55 +1089,125 @@ def _get_jwks_signing_key(token: str, jwks_url: str) -> Any:
     if not kid:
         raise JWTError("Token header missing 'kid' — cannot match JWKS key")
 
-    if _jwks_cache is None:
-        _jwks_cache = _load_jwks_document(jwks_url)
-
-    key_data = _find_jwks_key(_jwks_cache, kid)
-    if key_data is not None:
-        return _rs256_key(key_data)
-
-    # kid not found — refresh cache and retry once.
-    _jwks_cache = _load_jwks_document(jwks_url)
-    key_data = _find_jwks_key(_jwks_cache, kid)
-    if key_data is not None:
-        return _rs256_key(key_data)
-
-    raise JWTError(f"No JWKS key found for kid={kid}")
+    key_data = _find_jwks_key(_jwks_cache, kid) or _refetch_jwks_key(kid, jwks_url)
+    if key_data is None:
+        raise JWTError(f"No JWKS key found for kid={kid}")
+    return _rs256_key(key_data)
 
 
-def _resolve_key_and_algorithms(
-    token: str,
-    secret: str,
-) -> tuple[Any, list[str]]:
-    """Return ``(key, algorithms)`` for JWT decoding.
+def _provider_jwks_url(token: str) -> str | None:
+    """The key-set URL when *token* is the identity provider's, else ``None``.
 
     When ``$JWT_JWKS_URL`` is set, tokens that carry a ``kid`` header
     are validated against the JWKS endpoint (RS256).  Tokens without
     ``kid`` fall back to the HS256 shared secret so that API-key JWTs
     continue to work alongside OIDC tokens.
     """
-    jwks_url = _resolve_jwks_url()
-    if jwks_url:
-        import jwt
+    import jwt
 
-        try:
-            header = jwt.get_unverified_header(token)
-            if header.get("kid"):
-                return _get_jwks_signing_key(token, jwks_url), ["RS256"]
-        except jwt.PyJWTError:
-            pass
-        # No kid → fall through to HS256
-    return secret, ["HS256"]
+    jwks_url = _resolve_jwks_url()
+    if not jwks_url:
+        return None
+    try:
+        return jwks_url if jwt.get_unverified_header(token).get("kid") else None
+    except jwt.PyJWTError:
+        return None
+
+
+def _decode(
+    token: str,
+    key: Any,
+    algorithm: str,
+    *,
+    issuer: str | None = None,
+    audience: str | None = None,
+) -> dict[str, Any]:
+    """Check signature, expiry and, where given, issuer and audience."""
+    import jwt
+
+    options = {
+        "require": ["exp", "sub"],
+        "verify_iss": bool(issuer),
+        "verify_aud": bool(audience),
+    }
+    try:
+        return jwt.decode(
+            token,
+            key,
+            algorithms=[algorithm],
+            options=options,
+            issuer=issuer,
+            audience=audience,
+        )
+    except jwt.PyJWTError as exc:
+        raise JWTError(f"JWT validation failed: {exc}") from exc
+
+
+def _legacy_claims(token: str, secret: str, policy: TokenPolicy) -> dict[str, Any]:
+    """HS256 API-key tokens: issuer and audience are OIDC-specific, not checked."""
+    if policy.legacy_hs256 == "refuse":
+        raise JWTError("Shared-secret tokens are not accepted here", "legacy_hs256_refused")
+    claims = _decode(token, secret, "HS256")
+    if policy.legacy_hs256 == "report":
+        report_use("legacy_hs256", claims["sub"])
+    return claims
+
+
+def _check_provider_client(claims: dict[str, Any], policy: TokenPolicy) -> None:
+    if policy.idp_client_check == "off" or policy.client_allowed(claims):
+        return
+    if policy.idp_client_check == "enforce":
+        raise JWTError("The token was issued to another application", "idp_client_refused")
+    report_use("idp_client", claims["sub"])
+
+
+def _provider_claims(token: str, jwks_url: str, policy: TokenPolicy) -> dict[str, Any]:
+    """RS256 tokens of the identity provider, against its published keys."""
+    if policy.idp_direct == "refuse":
+        raise JWTError("Identity-provider tokens are not accepted here", "idp_direct_refused")
+    claims = _decode(
+        token,
+        _get_jwks_signing_key(token, jwks_url),
+        "RS256",
+        issuer=os.environ.get("JWT_ISSUER") or None,
+        audience=os.environ.get("JWT_AUDIENCE") or None,
+    )
+    _check_provider_client(claims, policy)
+    if policy.idp_direct == "report":
+        report_use("idp_direct", claims["sub"])
+    return claims
+
+
+def _site_claims(token: str) -> dict[str, Any]:
+    try:
+        return verify_site_token(token, SiteTokenSettings.from_env())
+    except SiteTokenError as exc:
+        logger.warning("site token refused: %s", exc.reason)
+        raise JWTError(str(exc), exc.reason) from exc
+
+
+def check_jwt_settings() -> str:
+    """Read every token setting and the key file at server start.
+
+    Returns one line for the log; :class:`JWTSettingsError` stops the start.
+    """
+    site, policy = SiteTokenSettings.from_env(), TokenPolicy.from_env()
+    load_site_keys(site)
+    return (
+        f"site={','.join(sorted(site.sites)) or 'off'} legacy_hs256={policy.legacy_hs256} "
+        f"idp_direct={policy.idp_direct} idp_client_check={policy.idp_client_check}"
+    )
 
 
 def validate_jwt(token: str, secret: str) -> dict[str, Any]:
     """Validate a JWT and return its claims.
 
-    Supports two modes:
+    The token's class is chosen first, and only that class's rules apply:
 
-    * **HS256** (default): Uses *secret* as HMAC-SHA256 key.
+    * **Site token** (``typ: umrs-site+jwt``): see :mod:`umrs.shared.site_tokens`.
     * **RS256 / JWKS**: When ``$JWT_JWKS_URL`` is set, validates
       against the public keys published at that URL (e.g. Okta).
+    * **HS256** (every other token): Uses *secret* as HMAC-SHA256 key.
 
     Args:
         token: The raw JWT string.
@@ -1091,49 +1220,24 @@ def validate_jwt(token: str, secret: str) -> dict[str, Any]:
         JWTError: On invalid signature, expiry, or malformed token.
     """
     try:
-        import jwt
-    except ImportError:
+        import jwt  # noqa: F401
+    except ImportError as exc:
         raise JWTError(
             "PyJWT is required for JWT validation. "
             "Install with: pip install 'PyJWT[crypto]>=2.15.0'"
-        )
-
-    key, algorithms = _resolve_key_and_algorithms(token, secret)
-    using_jwks = algorithms == ["RS256"]
-
-    if using_jwks:
-        issuer = os.environ.get("JWT_ISSUER") or None
-        audience = os.environ.get("JWT_AUDIENCE") or None
-        decode_options = {
-            "require": ["exp", "sub"],
-            "verify_iss": bool(issuer),
-            "verify_aud": bool(audience),
-        }
-        decode_kwargs: dict[str, Any] = {"options": decode_options}
-        if issuer:
-            decode_kwargs["issuer"] = issuer
-        if audience:
-            decode_kwargs["audience"] = audience
-    else:
-        # HS256 API-key tokens: skip issuer/audience (OIDC-specific)
-        decode_options = {
-            "require": ["exp", "sub"],
-            "verify_iss": False,
-            "verify_aud": False,
-        }
-        decode_kwargs = {"options": decode_options}
+        ) from exc
 
     try:
-        claims = jwt.decode(
-            token,
-            key,
-            algorithms=algorithms,
-            **decode_kwargs,
-        )
-    except jwt.PyJWTError as exc:
-        raise JWTError(f"JWT validation failed: {exc}") from exc
-
-    return claims
+        if is_site_token(token):
+            return _site_claims(token)
+        policy = TokenPolicy.from_env()
+    except JWTSettingsError as exc:
+        logger.error("token settings are invalid: %s", exc)
+        raise JWTError("Token settings are invalid on this server") from exc
+    jwks_url = _provider_jwks_url(token)
+    if jwks_url:
+        return _provider_claims(token, jwks_url, policy)
+    return _legacy_claims(token, secret, policy)
 
 
 def decode_jwt_claims_unsafe(token: str) -> dict[str, Any] | None:
