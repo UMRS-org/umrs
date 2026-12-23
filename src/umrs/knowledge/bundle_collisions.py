@@ -57,6 +57,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import struct
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
@@ -106,10 +107,35 @@ def _entries(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
     }
 
 
+def _contained(bundle_path: Path, name: str) -> Path | None:
+    """The real path of one bundle file, or None when it resolves outside
+    the bundle directory (a link, or a name with a path in it)."""
+    root = os.path.realpath(bundle_path)
+    full = os.path.realpath(os.path.join(root, name))
+    if not full.startswith(root + os.sep):
+        return None
+    return Path(full)
+
+
+def table_file(bundle_path: Path, name: str) -> Path:
+    """The path of one table file; a file that is not inside the bundle
+    directory refuses the bundle."""
+    path = _contained(Path(bundle_path), name)
+    if path is None:
+        raise BundleFormatError(
+            f"{name}: table file is outside the bundle directory "
+            "(refused before any write)"
+        )
+    return path
+
+
 def _entry_matches(bundle_path: Path, name: str, entry: dict[str, Any]) -> bool:
-    """A pinned entry names a plain file with the pinned content."""
-    path = bundle_path / name
-    if not name or Path(name).name != name or not path.is_file():
+    """A pinned entry names a plain file of the bundle with the pinned
+    content."""
+    if not name or Path(name).name != name:
+        return False
+    path = _contained(bundle_path, name)
+    if path is None or not path.is_file():
         return False
     return _sha256(path) == entry.get("sha256")
 
@@ -132,7 +158,7 @@ def uncovered_tables(
     pins = any(entry.get("sha256") for entry in entries.values())
     out = []
     for name in sorted(set(files)):
-        path = bundle_path / name
+        path = table_file(bundle_path, name)
         if not path.is_file() or path.stat().st_size == 0:
             continue
         entry = entries.get(name)
@@ -801,7 +827,9 @@ async def preflight(
     decisions = Decisions(target)
     async with _lookup_connection(pool) as conn:
         for view in views:
-            await _scan(view, bundle_path / view.file, conn, decisions, degraded)
+            await _scan(
+                view, table_file(bundle_path, view.file), conn, decisions, degraded
+            )
         await _find_foreign(conn, decisions, degraded)
     if decisions.collisions:
         raise BundleCollisionError(decisions.collisions)
@@ -839,5 +867,6 @@ __all__ = [
     "plane_views",
     "preflight",
     "require_table_integrity",
+    "table_file",
     "uncovered_tables",
 ]

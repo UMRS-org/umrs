@@ -550,6 +550,26 @@ async def test_a_table_added_after_signing_is_refused(
     assert not any((await _snapshot(pool)).values())
 
 
+@needs_db
+@pytest.mark.parametrize(
+    ("version", "refusal"),
+    [("1.0", "outside the bundle"), ("1.2", "does not match the manifest digest")],
+)
+async def test_a_table_file_that_leads_out_of_the_bundle_is_refused(
+    version: str, refusal: str, tmp_path: Path, pool: Any
+) -> None:
+    """A table file is content of the bundle directory: a link to a file
+    elsewhere is not read, whatever that file holds."""
+    bundle = _bundle(tmp_path, version)
+    outside = tmp_path / "elsewhere.jsonl"
+    outside.write_bytes((bundle / "edges.jsonl").read_bytes())
+    (bundle / "edges.jsonl").unlink()
+    (bundle / "edges.jsonl").symlink_to(outside)
+    with pytest.raises(BundleFormatError, match=refusal):
+        await _import(pool, bundle)
+    assert not any((await _snapshot(pool)).values())
+
+
 def _unpin(name: str) -> Callable[[dict[str, Any]], None]:
     def edit(manifest: dict[str, Any]) -> None:
         manifest["tables"][name].pop("sha256")

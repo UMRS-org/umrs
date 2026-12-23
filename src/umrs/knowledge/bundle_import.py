@@ -1360,14 +1360,14 @@ class KnowledgeImportEngine:
         own artifact row or stays out, counted (``bundle_a2l``)."""
         links = await bundle_a2l.restore_plane(
             bundle_a2l.LINKS,
-            bundle_path / _TABLE_FILES["a2l_links"],
+            bundle_collisions.table_file(bundle_path, _TABLE_FILES["a2l_links"]),
             self._pool(),
             project_id,
             self._insert_a2l_link,
         )
         refs = await bundle_a2l.restore_plane(
             bundle_a2l.REFS,
-            bundle_path / _TABLE_FILES["a2l_refs"],
+            bundle_collisions.table_file(bundle_path, _TABLE_FILES["a2l_refs"]),
             self._pool(),
             project_id,
             self._insert_a2l_ref,
