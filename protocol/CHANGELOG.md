@@ -21,6 +21,19 @@ removals happen only at a major version (see `errors.py`).
 - `intake.server_lane_refused` (403): an upload record whose `origin` says
   `lane: "server"`. Only the transfer worker may say so, and no caller is
   one yet (`POST /umrs/uploads/manifests`).
+- the `selection.*` family (ADR-115 D-7): the refusals of a workflow's
+  `selection` block and of the objects a run selects, on
+  `POST /umrs/workflows/upload` (`selection.invalid_declaration`, 400) and on
+  `.../trigger`, `.../plan`, `.../commit` and `.../intent-proposal`:
+  `selection.invalid`, `selection.manifest_reserved`, `selection.refs_required`,
+  `selection.duplicate_ref`, `selection.extension_refused` (400),
+  `selection.bucket_denied` (403), `selection.object_missing` (404),
+  `selection.input_unverified`, `selection.input_changed`,
+  `selection.digest_mismatch`, `selection.stem_collision`,
+  `selection.chunked_unavailable`, `selection.input_batch_unavailable` (409),
+  `selection.too_many_items`, `selection.too_large` (413). A commit whose
+  selected objects changed since the plan is the existing
+  `workflows.plan_stale`.
 - `auth.<reason>` for the refusal words of a bearer token (`auth.wrong_site`,
   `auth.expired`, `auth.bad_signature`, ...; all 401) and
   `auth.idp_keys_unavailable` (503), the one that did not judge the token

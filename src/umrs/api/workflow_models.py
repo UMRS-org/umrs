@@ -79,6 +79,13 @@ class WorkflowTriggerResponse(_OpenModel):
     source_sha256: str | None = Field(
         default=None, description="Digest of the files the run pinned"
     )
+    input_manifest_digest: str | None = Field(
+        default=None,
+        description=(
+            "sha256 of the input manifest the run is pinned to (ADR-115 D-7); "
+            "the manifest itself is params._input_manifest"
+        ),
+    )
     source_path: str | None = None
     steps: Number | None = Field(default=None, description="Declared step count")
     params: dict[str, Any] | None = None
@@ -180,6 +187,13 @@ class WorkflowExecution(_OpenModel):
     workflow_name: str | None = None
     workflow_version: str | None = None
     source_sha256: str | None = None
+    input_manifest_digest: str | None = Field(
+        default=None,
+        description=(
+            "sha256 of the input manifest the server froze for the run's "
+            "selection (ADR-115 D-7); null when the run selected nothing"
+        ),
+    )
     user_id: str | None = None
     status: str | None = None
     submitted_at: Number | None = None
@@ -277,6 +291,21 @@ class WorkflowPlanResponse(_OpenModel):
     signed: dict[str, Any] = Field(..., description="The exact dict the digest covers")
     workflow_name: str
     version: Any = None
+    input_manifest_digest: str | None = Field(
+        default=None,
+        description=(
+            "sha256 of `input_manifest`, signed with the plan (ADR-115 D-7); "
+            "null when the run selects nothing"
+        ),
+    )
+    input_manifest: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "The objects the run is pinned to, read by the server: "
+            "{version, param, form, digest, items: [{bucket, key, etag, "
+            "sha256, bytes}]}"
+        ),
+    )
     steps: list[WorkflowPlanStep]
     lane: str = Field(
         ..., description="The run's lane (the uploaded-code lane when any)"

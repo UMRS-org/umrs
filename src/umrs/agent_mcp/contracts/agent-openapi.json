@@ -2247,6 +2247,18 @@
             "description": "The standing grant the run executes under (ADR-112 wave C)",
             "title": "Grant Id"
           },
+          "input_manifest_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "sha256 of the input manifest the run is pinned to (ADR-115 D-7); the manifest itself is params._input_manifest",
+            "title": "Input Manifest Digest"
+          },
           "intent_id": {
             "anyOf": [
               {
@@ -2594,6 +2606,18 @@
               }
             ],
             "title": "Identity Provenance"
+          },
+          "input_manifest_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "sha256 of the input manifest the server froze for the run's selection (ADR-115 D-7); null when the run selected nothing",
+            "title": "Input Manifest Digest"
           },
           "params": {
             "anyOf": [
@@ -3006,6 +3030,31 @@
             ],
             "description": "The one standing grant of yours that covers this run (ADR-112 wave C), else null; a grant is not a per-run approval: plan and commit still apply",
             "title": "Grant Id"
+          },
+          "input_manifest": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The objects the run is pinned to, read by the server: {version, param, form, digest, items: [{bucket, key, etag, sha256, bytes}]}",
+            "title": "Input Manifest"
+          },
+          "input_manifest_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "sha256 of `input_manifest`, signed with the plan (ADR-115 D-7); null when the run selects nothing",
+            "title": "Input Manifest Digest"
           },
           "lane": {
             "description": "The run's lane (the uploaded-code lane when any)",
@@ -3503,6 +3552,18 @@
             ],
             "description": "The standing grant the run executes under (ADR-112 wave C)",
             "title": "Grant Id"
+          },
+          "input_manifest_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "sha256 of the input manifest the run is pinned to (ADR-115 D-7); the manifest itself is params._input_manifest",
+            "title": "Input Manifest Digest"
           },
           "intent_id": {
             "anyOf": [
