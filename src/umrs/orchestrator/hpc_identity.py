@@ -264,12 +264,13 @@ def _not_enrolled(name: str, why: str) -> HpcAccessRefused:
 
 
 def _not_linked(name: str, project_id: str | None, why: str) -> HpcAccessRefused:
-    project = str(project_id or "").strip() or "(none)"
+    project = str(project_id or "").strip()
     return HpcAccessRefused(
         "allocation_not_linked",
         name,
         f"Site {name} runs this work under your own account there, and {why} "
-        f"for project {project}: run 'r4 hpc link {name} {project} <allocation>'.",
+        f"for project {project or '(none)'}: run 'r4 hpc link --project "
+        f"{project or '<project>'} --account <allocation> --site {name}'.",
     )
 
 

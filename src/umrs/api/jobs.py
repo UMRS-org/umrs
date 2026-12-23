@@ -1042,8 +1042,8 @@ def _enforce_hpc_user_work(
     fan_out_jobs: list[dict[str, Any]] | None,
 ) -> None:
     """Typed 403 ``hpcaccess.*`` for user work on the site's login (an
-    ``hpc_script``, or a ``research_loop_job`` on a ``cluster:`` venue;
-    parent or fan-out child) the site's ``hpc_access`` does not admit
+    ``hpc_script``, a ``fine_tune``, or a ``research_loop_job`` on a
+    ``cluster:`` venue; parent or fan-out child) the site does not admit
     (ADR-112 A.3.2/A.3.3).
 
     *caller* is ``(user_id, verified project)``: the project is the

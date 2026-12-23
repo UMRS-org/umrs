@@ -26,16 +26,31 @@ under the platform login instead. Only the staged step lane has a gated
 path in B2 (``gated=True``); every other user-work lane that resolves to
 ``user_account`` refuses ``lane_not_gated`` before anything reaches the
 cluster.
+
+**A user record for the service account (ADR-137 D-13).**
+``UMRS_USER_WORK_REQUIRES_RECORD`` selects whether user work that resolves to
+the service account also needs the caller's own enabled user record here:
+
+- ``off`` (default): the site's ``hpc_access`` rules decide alone;
+- ``report``: nothing changes; each such use is logged with the record's state;
+- ``enforce``: an absent, disabled or unreadable record is ``not_enrolled``,
+  and so is a record found only by ``oidc_subject``: site accounts are kept
+  under the id the caller signs in with, so the service account pays only for
+  a caller who signs in with the record's own username.
+
+Platform lanes and ``user_account`` identities are not affected.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from collections.abc import Callable
 from typing import Any
 
 from umrs.orchestrator.hpc_identity import (
+    SERVICE_ACCOUNT,
     USER_ACCOUNT,
     Enrolment,
     HpcAccessRefused,
@@ -45,6 +60,11 @@ from umrs.orchestrator.hpc_identity import (
 )
 
 logger = logging.getLogger(__name__)
+
+RECORD_ENV = "UMRS_USER_WORK_REQUIRES_RECORD"
+RECORD_MODES = ("off", "report", "enforce")
+#: An enabled record found by ``oidc_subject``: the caller's id is not its username.
+OTHER_ID = "other_id"
 
 #: ``venue -> site account store`` (the B1 ``SiteAccountStore`` API); None
 #: builds one over a lazily created shared ``umrs_db`` pool. Tests install
@@ -173,6 +193,65 @@ def _lane_not_gated(identity: HpcIdentity) -> HpcAccessRefused:
     )
 
 
+class UserWorkRecordModeError(ValueError):
+    """``UMRS_USER_WORK_REQUIRES_RECORD`` is misspelt; the server does not start."""
+
+
+def user_work_record_mode() -> str:
+    """The configured mode. A misspelt one raises: it must never mean off."""
+    mode = os.environ.get(RECORD_ENV, "").strip().lower() or "off"
+    if mode not in RECORD_MODES:
+        raise UserWorkRecordModeError(
+            f"{RECORD_ENV} must be one of {', '.join(RECORD_MODES)}"
+        )
+    return mode
+
+
+def _record_state(user_id: str | None) -> tuple[str, bool]:
+    """The caller's record state here, and whether the service account may
+    run their work: the record is enabled and *user_id* is its username."""
+    from umrs.admin.venue_admin import ADMIN, USER, venue_standing
+
+    state, username = venue_standing(user_id)
+    if state not in (ADMIN, USER):
+        return state, False
+    return (state, True) if username == user_id else (OTHER_ID, False)
+
+
+def _record_refusal(site: str, state: str) -> HpcAccessRefused:
+    why = f"yours is {state}; nothing ran. Ask the site's administrator."
+    if state == OTHER_ID:
+        why = (
+            "you signed in with another id than that record's username; nothing "
+            "ran. Sign in with your UMRS account name."
+        )
+    return HpcAccessRefused(
+        "not_enrolled",
+        site,
+        f"Site {site} runs user work only for people with an enabled UMRS user "
+        f"record there, and {why}",
+    )
+
+
+def _check_service_account_record(identity: HpcIdentity, user_id: str | None) -> None:
+    """Under ``enforce``, refuse service-account work without an enabled record
+    of the caller's own username."""
+    mode = user_work_record_mode()
+    if mode == "off" or identity.mode != SERVICE_ACCOUNT:
+        return
+    state, allowed = _record_state(user_id)
+    logger.log(
+        logging.INFO if allowed else logging.WARNING,
+        "user_work_record mode=%s user=%r site=%s record=%s",
+        mode,
+        user_id,
+        identity.site,
+        state,
+    )
+    if not allowed and mode == "enforce":
+        raise _record_refusal(identity.site, state)
+
+
 def resolve_user_work(
     *,
     user_id: str | None,
@@ -199,6 +278,7 @@ def resolve_user_work(
     )
     if identity.mode == USER_ACCOUNT and not gated:
         raise _lane_not_gated(identity)
+    _check_service_account_record(identity, user_id)
     return identity
 
 
@@ -218,10 +298,10 @@ def resolve_job_user_work(job: Any, *, slurm_account: str | None = None) -> HpcI
 
 def is_user_work_job(job_type: Any, spec: Any) -> bool:
     """Whether a durable job of *job_type* with *spec* runs on the site's
-    login (ADR-112 D-2 USER_WORK): ``hpc_script``, and a
+    login (ADR-112 D-2 USER_WORK): ``hpc_script``, ``fine_tune``, and a
     ``research_loop_job`` on a ``cluster:<site>`` venue."""
     kind = str(getattr(job_type, "value", job_type) or "")
-    if kind == "hpc_script":
+    if kind in ("hpc_script", "fine_tune"):
         return True
     venue = str((spec or {}).get("venue") or "") if isinstance(spec, dict) else ""
     from umrs.jobs.venue_names import is_cluster_venue
@@ -241,6 +321,7 @@ def user_work_refusal(
 
 
 __all__ = [
+    "UserWorkRecordModeError",
     "current_site",
     "is_user_work_job",
     "read_enrolment",
@@ -251,5 +332,6 @@ __all__ = [
     "site_slurm_account",
     "user_in_project",
     "user_is_admin",
+    "user_work_record_mode",
     "user_work_refusal",
 ]

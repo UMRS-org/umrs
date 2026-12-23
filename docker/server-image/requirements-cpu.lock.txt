@@ -509,7 +509,7 @@ pylatexenc==2.11 ; python_full_version >= '3.11.5'
     # via docling-slim
 pyparsing==3.3.2 ; python_full_version >= '3.11.5'
     # via pip-requirements-parser
-pypdf==6.21.4 ; python_full_version >= '3.11.5'
+pypdf==7.4.2 ; python_full_version >= '3.11.5'
     # via umrs
 pypdfium2==5.15.2 ; python_full_version >= '3.11.5'
     # via docling-slim

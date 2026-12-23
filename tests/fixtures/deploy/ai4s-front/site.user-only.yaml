@@ -1,0 +1,8 @@
+# The same front with user work under the person's own account only (ADR-137 D-13).
+extends: site.yaml
+scheduler:
+  hpc_access:
+    modes_allowed: [user_account]
+    default_mode: user_account
+    service_account:
+      allowed_projects: []
