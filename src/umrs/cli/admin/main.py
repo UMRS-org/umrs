@@ -1460,6 +1460,23 @@ def _format_login_hint(
     return "\n".join(lines)
 
 
+#: The longest token the minting commands make. More is refused, not cut.
+MAX_TOKEN_DAYS = 365
+
+
+def _token_days(raw: str) -> int:
+    """argparse type of ``--days`` and ``--token-days``."""
+    try:
+        days = int(raw)
+    except ValueError:
+        days = 0
+    if not 1 <= days <= MAX_TOKEN_DAYS:
+        raise argparse.ArgumentTypeError(
+            f"{raw!r} is not a whole number of days from 1 to {MAX_TOKEN_DAYS}"
+        )
+    return days
+
+
 def _build_jwt_payload(
     user: str,
     email: str,
@@ -1863,9 +1880,9 @@ def _add_user_parsers(user_sub: argparse._SubParsersAction) -> None:
     add_p.add_argument(
         "--token-days",
         dest="token_days",
-        type=int,
+        type=_token_days,
         default=30,
-        help="Onboarding token validity in days (default: 30)",
+        help=f"Onboarding token validity in days, at most {MAX_TOKEN_DAYS} (default: 30)",
     )
     _add_gateway_url_args(
         add_p,
@@ -2075,13 +2092,16 @@ def _add_token_parsers(token_sub: argparse._SubParsersAction) -> None:
     )
     import os as _os
 
-    _default_days = int(_os.environ.get("UMRS_JWT_DEFAULT_DAYS", "30"))
     jwt_p.add_argument(
         "--days",
         "-d",
-        type=int,
-        default=_default_days,
-        help="Token validity in days. Default: 30 (or $UMRS_JWT_DEFAULT_DAYS)",
+        type=_token_days,
+        # A string: argparse holds a default to the same limit only then.
+        default=_os.environ.get("UMRS_JWT_DEFAULT_DAYS", "30"),
+        help=(
+            f"Token validity in days, at most {MAX_TOKEN_DAYS}. "
+            "Default: 30 (or $UMRS_JWT_DEFAULT_DAYS)"
+        ),
     )
     jwt_p.add_argument(
         "--secret",

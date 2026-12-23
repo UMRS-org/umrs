@@ -504,3 +504,40 @@ def test_admin_token_generate_hint_is_shell_safe(
     assert "umrs --admin-token umrs-admin-AbC_d-123 COMMAND" in out
     assert "export UMRS_ADMIN_TOKEN=umrs-admin-AbC_d-123" in out
     _assert_shell_safe(out)
+
+
+@pytest.mark.parametrize("days", ["366", "0", "-1", "1e3", "ten"])
+def test_a_token_longer_than_the_limit_is_refused(tmp_path, capsys, days):
+    with pytest.raises(SystemExit) as refused:
+        _run(tmp_path, "token", "generate-jwt", "--user", "alice", f"--days={days}")
+    assert refused.value.code == 2
+    seen = capsys.readouterr()
+    assert "from 1 to 365" in seen.err
+    assert seen.out == ""
+
+
+def test_an_onboarding_token_longer_than_the_limit_adds_no_user(tmp_path):
+    argv = ("user", "add", "alice", "--issue-token", "--token-days", "366")
+    with pytest.raises(SystemExit):
+        _run(tmp_path, *argv)
+    assert not (tmp_path / "ufiles" / "alice.json").exists()
+
+
+def test_the_default_days_setting_has_the_same_limit(tmp_path, monkeypatch, capsys):
+    argv = ("token", "generate-jwt", "--user", "alice", "--json")
+    monkeypatch.setenv("UMRS_JWT_DEFAULT_DAYS", "3650")
+    with pytest.raises(SystemExit):
+        _run(tmp_path, *argv)
+    assert "3650" in capsys.readouterr().err
+    monkeypatch.setenv("UMRS_JWT_DEFAULT_DAYS", "90")
+    assert _run(tmp_path, *argv) == 0
+    claims = _claims(json.loads(capsys.readouterr().out)["token"])
+    assert claims["exp"] - claims["iat"] == 90 * 86400
+
+
+@pytest.mark.parametrize("days", [1, 90, 365])
+def test_the_documented_lifetimes_still_work(tmp_path, capsys, days):
+    argv = ("token", "generate-jwt", "--user", "alice", "--days", str(days), "--json")
+    assert _run(tmp_path, *argv) == 0
+    claims = _claims(json.loads(capsys.readouterr().out)["token"])
+    assert claims["exp"] - claims["iat"] == days * 86400
