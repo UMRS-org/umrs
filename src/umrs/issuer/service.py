@@ -8,6 +8,7 @@ a grant, a nonce or a code.
 from __future__ import annotations
 
 import secrets
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -29,6 +30,9 @@ from .store import Account, Grant, IssuerStore
 GRANT_PREFIX = "umrs-grant-"
 #: Administrator rights that end this soon are left out of a new token.
 _SHORTEST_ADMIN_SEC = 60
+#: Logins that may wait for the provider at once. They hold a worker thread
+#: each, and exchanges need threads too when the provider hangs.
+PROVIDER_CALLS = 10
 
 
 @dataclass(frozen=True)
@@ -65,10 +69,57 @@ def _project_claims(account: Account) -> dict[str, Any]:
 
 
 def _one_person(accounts: list[Account], subject: str) -> bool:
-    """One username, and no record that names another provider subject."""
-    if len({account.username for account in accounts}) > 1:
-        return False
-    return not subject or all(account.subject in ("", subject) for account in accounts)
+    """One username, and one provider subject among all that are named."""
+    subjects = {subject, *(account.subject for account in accounts)} - {""}
+    return len({account.username for account in accounts}) <= 1 and len(subjects) <= 1
+
+
+def _opens(account: Account, records: list[Account], subject: str) -> bool:
+    """Whether a login opens ``account``, one of the ``records`` of its name.
+
+    The provider proves a ``subject``: the record itself has to name it. A
+    link at another site does not help, because the same name there can be
+    somebody else. A record that names nobody is opened by a subject equal to
+    the username. ``""`` is a login by an older token, which proved the
+    username. Either way no record may name another subject.
+    """
+    if subject and account.subject:
+        return account.subject == subject
+    named = account.username == subject or not subject
+    return named and _one_person(records, subject)
+
+
+def _opened(accounts: list[Account], subject: str) -> list[Account]:
+    return [
+        account
+        for account in accounts
+        if not account.disabled and _opens(account, accounts, subject)
+    ]
+
+
+#: How an account that gives no token is refused, by its state.
+_NO_TOKEN = {
+    "absent": (
+        "account_absent",
+        "You have no account at this site; ask its administrator",
+    ),
+    "disabled": ("account_disabled", "Your account at this site is disabled"),
+    "not_linked": (
+        "identity_ambiguous",
+        "This site's account of your name is not linked to your login; ask its administrator",
+    ),
+}
+
+
+def _state(site: str, records: dict[str, Account], subject: str | None) -> str:
+    """The word for clients: ``enabled`` or a key of ``_NO_TOKEN``. ``records``
+    are those of one username, by site."""
+    account = records.get(site)
+    if account is None:
+        return "absent"
+    if subject is not None and not _opens(account, [*records.values()], subject):
+        return "not_linked"
+    return "disabled" if account.disabled else "enabled"
 
 
 class Issuer:
@@ -85,6 +136,7 @@ class Issuer:
         self._provider = provider
         if provider is None and config.provider is not None:
             self._provider = Provider(config.provider)
+        self._provider_calls = threading.BoundedSemaphore(PROVIDER_CALLS)
         self._logins = RateLimit(config.limits.logins_per_user, clock)
         self._exchanges = RateLimit(config.limits.exchanges_per_user, clock)
 
@@ -108,8 +160,20 @@ class Issuer:
         }
 
     def complete(self, login: str, state: str, code: str) -> Login:
-        """The code of a login begun here, for a grant. One try per login: it
-        is used up before the provider is asked."""
+        """The code of a login begun here, for a grant."""
+        if not self._provider_calls.acquire(blocking=False):
+            raise Refusal(
+                "provider_unavailable",
+                "Too many logins wait for the identity provider; try again",
+                detail="busy",
+            )
+        try:
+            return self._complete(login, state, code)
+        finally:
+            self._provider_calls.release()
+
+    def _complete(self, login: str, state: str, code: str) -> Login:
+        """One try per login: it is used up before the provider is asked."""
         provider, login_secrets = self._asked_provider(), LoginSecrets(login)
         if not secrets.compare_digest(login_secrets.state.encode(), state.encode()):
             raise Refusal(
@@ -123,10 +187,10 @@ class Issuer:
         proven = provider.proven_login(
             provider.id_token(code, login_secrets), login_secrets, self._now()
         )
-        accounts = self._accounts_of_identity(proven.subject, linked=True)
+        subject, accounts = self._accounts_of_identity(proven.subject)
         grant = Grant(
             username=accounts[0].username,
-            subject=proven.subject,
+            subject=subject,
             method="provider",
             second_factor=proven.second_factor,
             proven_at=proven.proven_at,
@@ -138,19 +202,16 @@ class Issuer:
 
     def accept_old_token(self, token: str) -> Login:
         """Once per token, and never beyond its own expiry (D-17). It proves
-        the name only: roles and projects come from the records."""
+        its ``sub`` only: roles and projects come from the records."""
         if not self.config.old_token_secret:
             raise Refusal(
                 "method_off", "This issuer does not accept older platform tokens"
             )
-        claims = self._old_claims(token)
-        accounts, now = (
-            self._accounts_of_identity(claims["sub"], linked=False),
-            self._now(),
-        )
+        claims, now = self._old_claims(token), self._now()
+        subject, accounts = self._accounts_of_identity(claims["sub"], by_name=True)
         grant = Grant(
             username=accounts[0].username,
-            subject="",
+            subject=subject,
             method="old_token",
             second_factor=False,
             proven_at=now,
@@ -168,12 +229,15 @@ class Issuer:
         try:
             if is_site_token(token):
                 raise jwt.InvalidTokenError("a site token is no proof of login")
-            return jwt.decode(
+            claims = jwt.decode(
                 token,
                 self.config.old_token_secret,
                 algorithms=["HS256"],
                 options=options,
             )
+            if not claims["sub"]:  # "" would name every record without a link
+                raise jwt.InvalidTokenError("it names nobody")
+            return claims
         except jwt.PyJWTError as exc:
             raise Refusal(
                 "old_token_refused",
@@ -185,25 +249,28 @@ class Issuer:
 
     # ── who it is ───────────────────────────────────────────────────────────
 
-    def _accounts_of_identity(self, identity: str, *, linked: bool) -> list[Account]:
-        """The enabled records of the one person ``identity`` names, at least
-        one. ``linked``: it is a provider's subject, so a record that names
-        another subject is somebody else's."""
+    def _accounts_of_identity(
+        self, identity: str, *, by_name: bool = False
+    ) -> tuple[str, list[Account]]:
+        """The proven subject and the enabled records it opens, at least one.
+        ``by_name``: ``identity`` may be a username; then the subject is ``""``."""
         accounts = self._store.accounts_named(identity)
         if not accounts:
             message = "No UMRS account belongs to this login"
             raise Refusal("identity_unknown", message, subject=identity)
-        if not _one_person(accounts, identity if linked else ""):
+        is_name = any(account.username == identity for account in accounts)
+        subject = "" if by_name and is_name else identity
+        if not _one_person(accounts, subject):
             raise Refusal(
                 "identity_ambiguous",
                 "The user records do not agree on whose login this is; ask an administrator",
                 subject=identity,
             )
-        enabled = [account for account in accounts if not account.disabled]
+        enabled = _opened(accounts, subject)
         if not enabled:
             message = "This account is disabled"
             raise Refusal("account_disabled", message, user=accounts[0].username)
-        return enabled
+        return subject, enabled
 
     def _grant(
         self, grant: Grant, accounts: list[Account], used_token: str | None = None
@@ -264,19 +331,14 @@ class Issuer:
             raise Refusal("site_unknown", "There is no such site")
         return site
 
-    def _account(self, username: str, site: str, subject: str = "") -> Account:
+    def _account(self, username: str, site: str, subject: str | None) -> Account:
         """The enabled record of the target site; the others do not help.
-        ``subject`` is who logged in at the provider, if anybody did."""
-        account = self._store.accounts_of(username).get(site)
-        if account is None:
-            message = "You have no account at this site; ask its administrator"
-            raise Refusal("account_absent", message, user=username, site=site)
-        if account.disabled:
-            message = "Your account at this site is disabled"
-            raise Refusal("account_disabled", message, user=username, site=site)
-        if not _one_person([account], subject):
-            message = "The account of this name at this site is linked to another login"
-            raise Refusal("identity_ambiguous", message, user=username, site=site)
+        ``subject`` is that of the login, None when the operator asks."""
+        records = self._store.accounts_of(username)
+        account, state = records.get(site), _state(site, records, subject)
+        if account is None or state != "enabled":
+            code, message = _NO_TOKEN[state]
+            raise Refusal(code, message, user=username, site=site)
         return account
 
     def exchange(self, raw_grant: str, site_name: str) -> SiteToken:
@@ -322,12 +384,17 @@ class Issuer:
         return site.key.sign(claims), claims
 
     def sites(self, raw_grant: str) -> list[dict[str, str]]:
-        """The sites where this person has an enabled record."""
-        accounts = self._store.accounts_of(self._live_grant(raw_grant).username)
+        """Every site, with the state of this person's account there."""
+        grant = self._live_grant(raw_grant)
+        records = self._store.accounts_of(grant.username)
         return [
-            {"name": site.name, "label": site.label, "path": site.path}
+            {
+                "name": site.name,
+                "label": site.label,
+                "path": site.path,
+                "account": _state(site.name, records, grant.subject),
+            }
             for site in self.config.sites.values()
-            if site.name in accounts and not accounts[site.name].disabled
         ]
 
     # ── the end of a grant ──────────────────────────────────────────────────
@@ -362,7 +429,7 @@ class Issuer:
         if not 1 <= days <= most:
             raise Refusal("bad_request", f"A service token lasts 1 to {most} days")
         site = self._site(site_name)
-        account = self._account(username, site.name)
+        account = self._account(username, site.name, None)
         if admin and account.role != "admin":
             message = "The record at this site is not an administrator's"
             raise Refusal("bad_request", message, user=username, site=site.name)

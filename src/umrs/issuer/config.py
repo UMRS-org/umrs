@@ -1,8 +1,8 @@
 """The issuer's settings: one JSON file named by ``UMRS_ISSUER_CONFIG``.
 
 Nothing is guessed. An unknown name, a wrong type, a value out of range, a key
-file others can read: each raises :class:`ConfigError` and the issuer does not
-start. ``doc/login_issuer.md`` lists the settings.
+file others can read, a settings file others can change: each raises
+:class:`ConfigError` and the issuer does not start. ``doc/login_issuer.md`` lists the settings.
 
 Secrets are not in the file. The database is named by the usual ``DB_*`` or
 ``DATABASE_URL`` variables; ``JWT_SECRET`` is read only while older platform
@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from ipaddress import ip_network
@@ -79,7 +80,7 @@ class ProviderSettings:
     max_login_age_sec: int = HOUR
     accepted_acr: tuple[str, ...] = ()
     accepted_amr: tuple[str, ...] = ()
-    #: Sent as ``acr_values``: the accepted ones, when a second factor is asked for.
+    #: Sent as ``acr_values`` when a second factor is asked for.
     requested_acr: str = ""
 
 
@@ -124,6 +125,13 @@ class IssuerConfig:
             raise ConfigError(f"{CONFIG_ENV} must name the issuer's configuration file")
         return _parse(_read_json(Path(path)), env)
 
+    def warnings(self) -> list[str]:
+        """What is allowed and probably not meant; said by check and serve."""
+        checked = self.second_factor.mode(admin=True) != "off"
+        if not (checked and self.provider) or self.provider.requested_acr:
+            return []
+        return ["a second factor is checked, but nothing asks for it: set requested_acr"]
+
 
 # ── reading the file ────────────────────────────────────────────────────────
 
@@ -135,11 +143,24 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return found
 
 
+def _read_settings(path: Path) -> bytes:
+    """Who can change the file decides which provider is believed."""
+    with path.open("rb") as handle:
+        info = os.fstat(handle.fileno())
+        if info.st_uid not in (0, os.geteuid()):
+            raise ConfigError(f"{path} belongs to neither root nor the issuer's user")
+        if stat.S_IMODE(info.st_mode) & 0o022:
+            raise ConfigError(f"{path} can be changed by other users (chmod go-w)")
+        return handle.read()
+
+
 def _read_json(path: Path) -> object:
     try:
-        return json.loads(path.read_bytes(), object_pairs_hook=_no_duplicates)
+        raw = _read_settings(path)
     except OSError as exc:
         raise ConfigError(f"{path} is unreadable: {exc.strerror}") from exc
+    try:
+        return json.loads(raw, object_pairs_hook=_no_duplicates)
     except (ValueError, RecursionError) as exc:
         raise ConfigError(f"{path} is not usable JSON: {exc}") from exc
 
@@ -359,6 +380,7 @@ def _provider(
     if section is None:
         return None
     acr, amr = section.texts("accepted_acr"), section.texts("accepted_amr")
+    requested = section.texts("requested_acr") or acr
     asked = second_factor.mode(admin=True) != "off"
     if asked and not (acr or amr):
         raise ConfigError(
@@ -376,7 +398,7 @@ def _provider(
         max_login_age_sec=section.whole("max_login_age_sec", HOUR, 60, DAY),
         accepted_acr=acr,
         accepted_amr=amr,
-        requested_acr=" ".join(acr) if asked else "",
+        requested_acr=" ".join(requested) if asked else "",
     )
     section.done()
     return found

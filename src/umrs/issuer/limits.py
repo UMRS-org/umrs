@@ -1,10 +1,12 @@
-"""Requests per minute by one key. In memory: the issuer is one process."""
+"""Requests per minute and at once by one key. In memory: the issuer is one
+process."""
 
 from __future__ import annotations
 
 import threading
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from ipaddress import ip_address, ip_network
 
 from .refusal import Refusal
@@ -35,8 +37,8 @@ class RateLimit:
         self._counts: Counter[str] = Counter()
         self._lock = threading.Lock()
 
-    def check(self, key: str, *, user: str = "") -> None:
-        now = int(self._now())
+    def _count(self, key: str, now: int) -> int:
+        """This request's number in the current minute."""
         with self._lock:
             if now // _WINDOW_SEC != self._window:
                 self._window = now // _WINDOW_SEC
@@ -44,8 +46,15 @@ class RateLimit:
             full = len(self._counts) >= _MAX_KEYS and key not in self._counts
             if not full:
                 self._counts[key] += 1
-            count = self._counts[key]
-        if full or count > self._per_minute:
+            return self._per_minute + 2 if full else self._counts[key]
+
+    def allows(self, key: str) -> bool:
+        return self._count(key, int(self._now())) <= self._per_minute
+
+    def check(self, key: str, *, user: str = "") -> None:
+        now = int(self._now())
+        count = self._count(key, now)
+        if count > self._per_minute:
             raise Refusal(
                 "rate_limited",
                 "Too many requests; try again in a minute",
@@ -54,3 +63,28 @@ class RateLimit:
                 user=user,
                 retry_after=_WINDOW_SEC - now % _WINDOW_SEC,
             )
+
+
+class OpenRequests:
+    """Requests one address may have open at once. One event loop uses it."""
+
+    def __init__(self, most: int) -> None:
+        self._most = most
+        self._open: Counter[str] = Counter()
+
+    @contextmanager
+    def one_more(self, key: str) -> Iterator[None]:
+        if self._open[key] >= self._most:
+            raise Refusal(
+                "rate_limited",
+                "Too many requests at once; try again",
+                detail="at_once",
+                retry_after=1,
+            )
+        self._open[key] += 1
+        try:
+            yield
+        finally:
+            self._open[key] -= 1
+            if not self._open[key]:
+                del self._open[key]

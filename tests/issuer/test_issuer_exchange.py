@@ -99,7 +99,69 @@ def test_no_record_at_a_site_means_no_token(institution):
     grant = place.log_in(sub="bob").grant
     assert _name(place.issuer.exchange, grant, "site-b") == "account_absent"
     assert _name(place.issuer.exchange, grant, "site-c") == "site_unknown"
-    assert place.issuer.sites(grant) == [{"name": "site-a", "label": "SITE-A", "path": "/site-a"}]
+
+
+def test_every_site_is_listed_with_the_state_of_the_account(institution):
+    place = institution()
+
+    def states(grant: str) -> dict[str, str]:
+        return {site["name"]: site["account"] for site in place.issuer.sites(grant)}
+
+    alice, bob = place.log_in().grant, place.log_in(sub="bob").grant
+    assert states(alice) == {"site-a": "enabled", "site-b": "enabled"}
+    assert states(bob) == {"site-a": "enabled", "site-b": "absent"}
+    place.store.put(account("site-b", "alice", subject="subject-alice", disabled=True))
+    assert states(alice) == {"site-a": "enabled", "site-b": "disabled"}
+    place.store.put(account("site-b", "alice"))
+    assert states(alice) == {"site-a": "enabled", "site-b": "not_linked"}
+    assert place.issuer.sites(alice)[0] == {
+        "name": "site-a",
+        "label": "SITE-A",
+        "path": "/site-a",
+        "account": "enabled",
+    }
+
+
+def test_a_link_at_one_site_does_not_open_the_name_at_another(institution):
+    """The same name at two sites can be two people."""
+    place = institution()
+    place.store.put(
+        account("site-a", "tanaka", subject="subject-tanaka"),
+        account("site-b", "tanaka", role="admin"),
+        account("site-b", "bob", subject="subject-mallory"),
+    )
+    tanaka = place.log_in(sub="subject-tanaka").grant
+    assert place.issuer.exchange(tanaka, "site-a").roles == ["user"]
+    assert _name(place.issuer.exchange, tanaka, "site-b") == "identity_ambiguous"
+    mallory = place.log_in(sub="subject-mallory").grant  # "bob" of site-a is somebody else
+    assert _name(place.issuer.exchange, mallory, "site-a") == "identity_ambiguous"
+    assert place.issuer.exchange(mallory, "site-b").roles == ["user"]
+
+
+def test_the_second_factor_of_an_account_not_opened_is_not_asked(institution):
+    place = institution(second_factor={"admins": "enforce"})
+    place.store.put(
+        account("site-a", "tanaka", subject="subject-tanaka"),
+        account("site-b", "tanaka", role="admin"),
+    )
+    assert place.log_in(sub="subject-tanaka").username == "tanaka"
+
+
+def test_a_removed_link_ends_what_it_gave(institution):
+    place = institution()
+    grant = place.log_in().grant
+    place.store.put(account("site-a", "alice"))
+    assert _name(place.issuer.exchange, grant, "site-a") == "identity_ambiguous"
+    assert place.issuer.exchange(grant, "site-b")  # still linked there
+
+
+def test_a_username_as_subject_stops_when_a_record_names_somebody(institution):
+    place = institution()
+    grant = place.log_in(sub="bob").grant
+    assert place.issuer.exchange(grant, "site-a")
+    place.store.put(account("site-b", "bob", subject="subject-bob"))
+    for site in ("site-a", "site-b"):
+        assert _name(place.issuer.exchange, grant, site) == "identity_ambiguous"
 
 
 def test_an_account_linked_to_somebody_else_later_is_not_opened(institution):
@@ -262,6 +324,14 @@ def test_a_service_token_needs_an_enabled_record_there(institution):
     assert _name(make, "bob", "site-b", 1) == "account_absent"
     place.store.put(account("site-a", "alice", disabled=True))
     assert _name(make, "alice", "site-a", 1) == "account_disabled"
+
+
+def test_a_service_token_needs_no_link(institution):
+    """The operator names the record; nobody logged in."""
+    place = institution()
+    place.store.put(account("site-b", "bob", subject="subject-bob"))
+    assert place.issuer.service_token("bob", "site-a", 1).username == "bob"
+    assert place.issuer.service_token("bob", "site-b", 1).username == "bob"
 
 
 def test_a_service_token_is_admin_only_when_asked_and_recorded(institution):

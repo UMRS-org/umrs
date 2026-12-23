@@ -27,13 +27,19 @@ from starlette.routing import Route
 from umrs_protocol.errors import ERROR_CODE_HEADER
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
-from .limits import RateLimit, address_key
+from .limits import OpenRequests, RateLimit, address_key
 from .refusal import Refusal
 from .service import Issuer, Login, audit_refusal
 
 logger = logging.getLogger(__name__)
 
 MAX_BODY = 16 * 1024
+#: A request has to arrive within this time, however slowly it is sent.
+BODY_SEC = 10.0
+#: Requests of one address at once, far below what the server takes in all.
+OPEN_PER_ADDRESS = 20
+#: Audit rows a minute about one address whose requests name nobody.
+ANONYMOUS_ROWS = 10
 SWEEP_SEC = 30.0
 
 _HEADERS = {
@@ -54,12 +60,22 @@ Handler = Callable[[Issuer, dict[str, str]], dict[str, Any]]
 
 
 async def _body(request: Request) -> bytes:
-    body = b""
-    async for chunk in request.stream():
-        body += chunk
-        if len(body) > MAX_BODY:
-            raise Refusal("too_large", f"The request is larger than {MAX_BODY} bytes")
-    return body
+    async def read() -> bytes:
+        body = b""
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_BODY:
+                raise Refusal(
+                    "too_large", f"The request is larger than {MAX_BODY} bytes"
+                )
+        return body
+
+    try:
+        return await asyncio.wait_for(read(), BODY_SEC)
+    except asyncio.TimeoutError:
+        raise Refusal(
+            "bad_request", "The request did not arrive in time", detail="too_slow"
+        ) from None
 
 
 async def _fields(request: Request, names: tuple[str, ...]) -> dict[str, str]:
@@ -83,11 +99,28 @@ async def _fields(request: Request, names: tuple[str, ...]) -> dict[str, str]:
     return fields  # type: ignore[return-value]  # checked above
 
 
-def _refused(refusal: Refusal, route: str) -> Response:
-    if refusal.detail != "repeated":
-        audit_refusal(refusal, route)
+def _address(request: Request) -> str:
+    return address_key(request.client.host if request.client else "")
+
+
+def _worth_a_row(refusal: Refusal, request: Request) -> bool:
+    """One row a minute for a limit; a few when nobody is named, so that
+    nobody can fill the audit table without a login."""
+    if refusal.detail in ("first", "repeated"):
+        return refusal.detail == "first"
+    if refusal.user or refusal.subject:
+        return True
+    return bool(request.app.state.anonymous_rows.allows(_address(request)))
+
+
+def _refused(refusal: Refusal, request: Request) -> Response:
+    if _worth_a_row(refusal, request):
+        audit_refusal(refusal, request.url.path)
     error = refusal.error
     headers = {ERROR_CODE_HEADER: error.code}
+    if refusal.name in ("bad_request", "too_large", "rate_limited"):
+        # The rest of such a request may still be open; do not wait for it.
+        headers["connection"] = "close"
     if refusal.retry_after:
         headers["retry-after"] = str(refusal.retry_after)
     body = {"error_id": error.code, "message": error.message}
@@ -109,23 +142,23 @@ async def _guarded(
     try:
         return await work()
     except Refusal as refusal:
-        return await run_in_threadpool(_refused, refusal, route)
+        return await run_in_threadpool(_refused, refusal, request)
     except psycopg2.Error as exc:
-        return await run_in_threadpool(_refused, _database_refusal(exc), route)
+        return await run_in_threadpool(_refused, _database_refusal(exc), request)
     except Exception as exc:  # noqa: BLE001 — named by its type: a message could quote a secret
         logger.error("login issuer: %s failed with %s", route, type(exc).__name__)
-        return _refused(Refusal("failure", "The login service failed"), route)
+        return _refused(Refusal("failure", "The login service failed"), request)
 
 
 def _post(path: str, names: tuple[str, ...], group: str, handler: Handler) -> Route:
     async def endpoint(request: Request) -> Response:
         async def work() -> Response:
-            state = request.app.state
-            state.limits[group].check(
-                address_key(request.client.host if request.client else "")
-            )
-            fields = await _fields(request, names)
-            return JSONResponse(await run_in_threadpool(handler, state.issuer, fields))
+            state, address = request.app.state, _address(request)
+            state.limits[group].check(address)
+            with state.open.one_more(address):
+                fields = await _fields(request, names)
+                answer = await run_in_threadpool(handler, state.issuer, fields)
+            return JSONResponse(answer)
 
         return await _guarded(request, work)
 
@@ -160,6 +193,7 @@ async def _callback(request: Request) -> Response:
     machine. Only the client that began the login can use it."""
 
     async def work() -> Response:
+        request.app.state.limits["callbacks"].check(_address(request))
         provider = request.app.state.issuer.config.provider
         if provider is None or not provider.client_callback:
             raise Refusal("method_off", "This issuer has no callback")
@@ -279,8 +313,11 @@ def create_app(issuer: Issuer, clock: Callable[[], float] = time.time) -> Any:
     app.state.issuer = issuer
     app.state.limits = {
         "logins": RateLimit(limits.logins_per_address, clock),
+        "callbacks": RateLimit(limits.logins_per_address, clock),
         "exchanges": RateLimit(limits.exchanges_per_address, clock),
     }
+    app.state.open = OpenRequests(OPEN_PER_ADDRESS)
+    app.state.anonymous_rows = RateLimit(ANONYMOUS_ROWS, clock)
     wrapped: Any = _FixedHeaders(app)
     if issuer.config.trusted_proxies:
         # The client's address from X-Forwarded-For, believed only from these.

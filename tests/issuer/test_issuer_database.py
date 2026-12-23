@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import stat
+from urllib.parse import urlsplit
 
 import jwt
 import psycopg2
@@ -11,6 +12,7 @@ import pytest
 from issuer_fakes import CONFIG_ENV, account, read_config, settings
 from umrs import migrations
 from umrs.api import audit_events
+from umrs.api.audit_store import AuditStore
 from umrs.issuer import cli
 from umrs.issuer.store import IssuerStore
 
@@ -76,6 +78,43 @@ def test_a_database_without_the_tables_stops_the_start(database, pool):
     finally:
         database.run("ALTER TABLE login_grants_away RENAME TO login_grants")
     IssuerStore(pool, ["site-a"]).check()
+
+
+RIGHTS = [
+    ("SELECT, INSERT, DELETE", "login_starts"),
+    ("SELECT, INSERT, UPDATE, DELETE", "login_grants"),
+    ("SELECT, INSERT", "login_used_tokens"),
+    ("INSERT", "audit_events"),
+    ("SELECT (event_id)", "audit_events"),
+]
+
+
+@pytest.mark.parametrize(
+    ("right", "table"),
+    [(right, table) for rights, table in RIGHTS for right in rights.split(", ")],
+)
+def test_a_missing_right_stops_the_start(command, database, pool, capsys, right, table):
+    """An audit right too: without it the rows would only be lost."""
+    role = urlsplit(database.issuer_url).username
+    database.run(f"REVOKE {right} ON {table} FROM {role}")
+    try:
+        assert command("revoke", "--user", "alice") == cli.EXIT_CONFIG
+        assert f"{right} on {table}" in capsys.readouterr().err
+    finally:
+        database.run(f"GRANT {right} ON {table} TO {role}")
+    IssuerStore(pool, ["site-a"]).check()
+
+
+def test_an_audit_row_that_is_not_stored_is_a_warning(database, pool, caplog):
+    role = urlsplit(database.issuer_url).username
+    database.run(f"REVOKE INSERT ON audit_events FROM {role}")
+    try:
+        with caplog.at_level("WARNING"):
+            AuditStore(pool=pool).write({"event_id": "e1", "actor": "secret-value"})
+    finally:
+        database.run(f"GRANT INSERT ON audit_events TO {role}")
+    assert "Audit row not stored: InsufficientPrivilege" in caplog.text
+    assert "secret-value" not in caplog.text
 
 
 def test_old_rows_are_deleted_and_used_tokens_stay(database, pool):

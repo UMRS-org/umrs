@@ -97,6 +97,48 @@ def test_a_file_that_is_no_configuration_stops_the_start(tmp_path, text):
         IssuerConfig.from_env({})
 
 
+@pytest.mark.parametrize("mode", [0o660, 0o606, 0o666])
+def test_a_settings_file_others_can_change_stops_the_start(tmp_path, monkeypatch, capsys, mode):
+    read_config(tmp_path, settings(tmp_path))
+    path = tmp_path / "issuer.json"
+    path.chmod(mode)
+    monkeypatch.setenv(CONFIG_ENV, str(path))
+    assert cli.main(["check"]) == cli.EXIT_CONFIG
+    assert "changed by other users" in capsys.readouterr().err
+    path.chmod(0o644)
+    assert cli.main(["check"]) == 0
+
+
+def test_a_settings_file_of_another_user_stops_the_start(tmp_path, monkeypatch):
+    if os.geteuid() == 0:
+        pytest.skip("a file of root is accepted")
+    document, uid = settings(tmp_path), os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: uid + 1)
+    with pytest.raises(ConfigError, match="neither root"):
+        read_config(tmp_path, document)
+
+
+@pytest.mark.parametrize(
+    ("changes", "asked"),
+    [
+        ({}, "urn:example:2fa"),
+        ({"accepted_acr": []}, ""),
+        ({"accepted_acr": [], "requested_acr": ["urn:a", "urn:b"]}, "urn:a urn:b"),
+    ],
+)
+def test_a_second_factor_nobody_asks_for_is_said(tmp_path, monkeypatch, capsys, changes, asked):
+    provider = {**settings(tmp_path)["provider"], **changes}
+    document = settings(tmp_path, provider=provider, second_factor={"admins": "enforce"})
+    config = read_config(tmp_path, document)
+    assert config.provider.requested_acr == asked
+    monkeypatch.setenv(CONFIG_ENV, str(tmp_path / "issuer.json"))
+    assert cli.main(["check"]) == 0
+    assert ("warning: a second factor" in capsys.readouterr().out) == (not asked)
+    # Nothing is checked, so nothing is asked for and nothing is odd.
+    quiet = read_config(tmp_path, settings(tmp_path, provider=provider))
+    assert (quiet.provider.requested_acr, quiet.warnings()) == ("", [])
+
+
 def test_a_second_factor_needs_a_value_that_proves_it(tmp_path):
     provider = settings(tmp_path)["provider"]
     del provider["accepted_acr"], provider["accepted_amr"]
@@ -158,10 +200,11 @@ def test_a_key_file_open_to_others_stops_the_start(tmp_path, mode):
 
 
 def test_a_key_file_of_another_user_stops_the_start(tmp_path, monkeypatch):
-    document, uid = settings(tmp_path), os.geteuid()
+    settings(tmp_path)
+    uid = os.geteuid()
     monkeypatch.setattr(keys.os, "geteuid", lambda: uid + 1)
-    with pytest.raises(ConfigError, match="another user"):
-        read_config(tmp_path, document)
+    with pytest.raises(keys.KeyFileError, match="another user"):
+        keys.read_private_key(tmp_path / "site-a.key")
 
 
 @pytest.mark.parametrize(

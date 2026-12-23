@@ -22,6 +22,8 @@ from .config import ConfigError, IssuerConfig, Site
 from .keys import new_key, public_key_file, write_private_key
 from .refusal import Refusal
 
+logger = logging.getLogger(__name__)
+
 #: EX_CONFIG (sysexits.h), as the site server when it refuses to start.
 EXIT_CONFIG = 78
 
@@ -56,8 +58,10 @@ def _serve(_args: argparse.Namespace) -> int:
 
     from .app import create_app
 
-    port = _port()
-    app = create_app(_issuer(IssuerConfig.from_env()))
+    port, config = _port(), IssuerConfig.from_env()
+    app = create_app(_issuer(config))
+    for warning in config.warnings():
+        logger.warning(warning)
     uvicorn.run(
         app,
         host=os.environ.get("UMRS_ISSUER_HOST", "").strip() or "127.0.0.1",
@@ -83,6 +87,8 @@ def _check(_args: argparse.Namespace) -> int:
         f"second factor: administrators {factor.mode(True)}, everyone {factor.everyone}"
     )
     print(f"older platform tokens: {'accept' if config.old_token_secret else 'off'}")
+    for warning in config.warnings():
+        print(f"warning: {warning}")
     return 0
 
 

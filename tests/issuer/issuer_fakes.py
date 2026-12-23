@@ -70,6 +70,7 @@ def settings(tmp_path, **changes: Any) -> dict[str, Any]:
 def read_config(tmp_path, document: Any, **env: str) -> IssuerConfig:
     path = tmp_path / "issuer.json"
     path.write_text(document if isinstance(document, str) else json.dumps(document))
+    path.chmod(0o640)  # whatever the umask of the machine is
     return IssuerConfig.from_env({CONFIG_ENV: str(path), "JWT_SECRET": OLD_SECRET, **env})
 
 

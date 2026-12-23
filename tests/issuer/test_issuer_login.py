@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -15,6 +16,7 @@ from cryptography.hazmat.primitives.hashes import SHA256
 from issuer_fakes import EC_KEY, OLD_SECRET, OTHER_RSA_KEY, P384_KEY, RSA_KEY, account
 from jwt.utils import base64url_encode
 from umrs.issuer.refusal import Refusal
+from umrs.issuer.service import PROVIDER_CALLS
 from umrs.shared import auth
 
 DAY = 86400
@@ -213,6 +215,38 @@ def test_a_failing_provider_is_a_typed_refusal(institution, answer, name):
     assert _refusal(place.log_in).name == name
 
 
+def test_a_slow_provider_does_not_take_every_thread(institution, monkeypatch):
+    place = institution()
+    monkeypatch.setattr(place.issuer, "_provider_calls", threading.BoundedSemaphore(1))
+    waiting, go_on = threading.Event(), threading.Event()
+    exchange = place.issuer._provider.id_token
+
+    def slow(*args):
+        waiting.set()
+        assert go_on.wait(20)
+        return exchange(*args)
+
+    monkeypatch.setattr(place.issuer._provider, "id_token", slow)
+    grants = [place.issuer.start() for _ in range(2)]
+    codes = [place.provider.log_in(begun["authorize_url"]) for begun in grants]
+
+    def complete(index: int):
+        begun = grants[index]
+        return place.issuer.complete(begun["login"], begun["state"], codes[index])
+
+    with ThreadPoolExecutor(1) as threads:
+        first = threads.submit(complete, 0)
+        try:
+            assert waiting.wait(20)
+            refused = _refusal(complete, 1)
+        finally:
+            go_on.set()
+        assert first.result(20).username == "alice"
+    assert (refused.name, refused.detail) == ("provider_unavailable", "busy")
+    assert complete(1).username == "alice"  # refused before the login was used up
+    assert PROVIDER_CALLS < 40  # the worker threads of the server
+
+
 def test_unreadable_provider_keys_are_an_outage(institution, monkeypatch):
     def down(_url):
         raise OSError("down")
@@ -367,6 +401,7 @@ def test_a_long_old_token_gives_an_ordinary_grant(institution):
         ({"exp": 1000}, "expired"),
         ({"exp": None}, "invalid"),
         ({"sub": None}, "invalid"),
+        ({"sub": ""}, "invalid"),  # would name every record without a link
         ({"secret": "somebody-else-signed-this-0123456789"}, "invalid"),
         ({"algorithm": "HS512"}, "invalid"),
         ({"typ": "umrs-site+jwt"}, "invalid"),
@@ -397,6 +432,40 @@ def test_an_old_token_does_not_get_around_the_rules(institution, sub):
     assert _refusal(place.issuer.accept_old_token, token).name == wanted[sub]
     # Refused before it counted as used.
     assert _refusal(place.issuer.accept_old_token, token).name == wanted[sub]
+
+
+def test_an_old_token_does_not_choose_between_two_people(institution):
+    place = institution(old_tokens="accept")
+    place.store.put(
+        account("site-a", "carol", subject="subject-carol"),
+        account("site-b", "carol", subject="another-carol", role="admin"),
+    )
+    accept = place.issuer.accept_old_token
+    assert _refusal(accept, _old_token(sub="carol")).name == "identity_ambiguous"
+    place.store.put(account("site-b", "carol", role="admin"))
+    grant = accept(_old_token(sub="carol")).grant
+    # A disagreement that appears later counts as well.
+    place.store.put(account("site-b", "carol", subject="another-carol", role="admin"))
+    for site in ("site-a", "site-b"):
+        assert _refusal(place.issuer.exchange, grant, site).name == "identity_ambiguous"
+
+
+def test_an_old_token_opens_every_record_of_its_username(institution):
+    """Linking the records one by one logs nobody out (D-17)."""
+    place = institution(old_tokens="accept")
+    place.store.put(account("site-b", "bob"))
+    grant = place.issuer.accept_old_token(_old_token(sub="bob")).grant
+    place.store.put(account("site-b", "bob", subject="subject-bob"))
+    for site in ("site-a", "site-b"):
+        assert place.issuer.exchange(grant, site).username == "bob"
+
+
+def test_an_old_token_that_names_a_subject_opens_the_linked_record_only(institution):
+    place = institution(old_tokens="accept")
+    place.store.put(account("site-b", "bob", subject="subject-mallory"))
+    grant = place.issuer.accept_old_token(_old_token(sub="subject-mallory")).grant
+    assert place.issuer.exchange(grant, "site-b").roles == ["user"]
+    assert _refusal(place.issuer.exchange, grant, "site-a").name == "identity_ambiguous"
 
 
 # ── what is kept ────────────────────────────────────────────────────────────

@@ -13,6 +13,8 @@ from typing import Any
 
 from umrs.shared.pg_calls import PgCalls
 
+from .config import ConfigError
+
 #: A grant that ended is kept this long, so that it is refused by its own word.
 KEEP_ENDED_SEC = 30 * 86400
 
@@ -79,7 +81,18 @@ _REVOKE_WITHOUT_ACCOUNT = f"""{_REVOKE}
                       AND u.venue = ANY(%s) AND NOT u.disabled)
 RETURNING username
 """
-_TABLES = ("login_starts", "login_grants", "login_used_tokens")
+#: What the issuer does with each table, beside reading the user records.
+_RIGHTS = {
+    "login_starts": ("SELECT", "INSERT", "DELETE"),
+    "login_grants": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "login_used_tokens": ("SELECT", "INSERT"),
+    "audit_events": ("INSERT",),
+}
+_MAY = "SELECT has_table_privilege(%s, %s)"
+#: The audit rows are written with ``ON CONFLICT (event_id)``.
+_MAY_WRITE_AUDIT = (
+    "SELECT has_column_privilege('audit_events', 'event_id', 'SELECT')"
+)
 
 
 def _account(row: Sequence[Any]) -> Account:
@@ -110,10 +123,19 @@ class IssuerStore:
         return int(self._calls.run(work, write=True))
 
     def check(self) -> None:
-        """Fail now, at the start, when a table is missing or not readable."""
+        """Fail now, at the start, when a table or a right is missing. Without
+        this an audit right that is missing would only lose the rows."""
         self._read(_ACCOUNTS_OF, (self._sites, ""))
-        for table in _TABLES:
-            self._read(f"SELECT 1 FROM {table} LIMIT 0")
+        missing = [
+            f"{right} on {table}"
+            for table, rights in _RIGHTS.items()
+            for right in rights
+            if not self._read(_MAY, (table, right))[0][0]
+        ]
+        if not self._read(_MAY_WRITE_AUDIT)[0][0]:
+            missing.append("SELECT (event_id) on audit_events")
+        if missing:
+            raise ConfigError(f"the database role lacks {', '.join(missing)}")
 
     # ── user records ────────────────────────────────────────────────────────
 

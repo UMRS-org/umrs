@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from urllib.parse import parse_qs, urlsplit
 
@@ -9,6 +10,7 @@ import psycopg2
 import pytest
 from issuer_fakes import account
 from starlette.testclient import TestClient
+from umrs.issuer import app as issuer_app
 from umrs.issuer.app import create_app
 from umrs.issuer.limits import address_key
 
@@ -130,6 +132,76 @@ def test_a_body_without_a_length_is_limited_too(client):
     assert answer.status_code == 413
 
 
+def test_a_body_that_never_ends_is_given_up(client, monkeypatch):
+    monkeypatch.setattr(issuer_app, "BODY_SEC", 0.05)
+    http, _place = client()
+    status, headers = asyncio.run(_unfinished(http.app))
+    assert status == 400
+    assert headers[ERROR_CODE_HEADER.lower()] == "login.bad_request"
+    # Without this the server would keep the connection, and count it.
+    assert headers["connection"] == "close"
+
+
+def test_one_address_cannot_hold_every_place(client):
+    """Requests that are still arriving; another address is still served."""
+
+    async def scenario(app):
+        opened = asyncio.Event()
+        most = issuer_app.OPEN_PER_ADDRESS
+        held = [
+            asyncio.create_task(_unfinished(app, opened if index == most - 1 else None))
+            for index in range(most)
+        ]
+        await opened.wait()
+        refused = await _unfinished(app)
+        other = asyncio.create_task(_unfinished(app, second := asyncio.Event(), "192.0.2.9"))
+        await second.wait()
+        for task in (*held, other):
+            task.cancel()
+        await asyncio.gather(*held, other, return_exceptions=True)
+        again = asyncio.create_task(_unfinished(app, third := asyncio.Event()))
+        await third.wait()  # the places are free again
+        again.cancel()
+        return refused
+
+    http, _place = client()
+    status, headers = asyncio.run(asyncio.wait_for(scenario(http.app), 30))
+    assert (status, headers[ERROR_CODE_HEADER.lower()]) == (429, "login.rate_limited")
+    assert headers["retry-after"] == "1"
+
+
+async def _unfinished(app, waits=None, peer: str = "192.0.2.1"):
+    """A request whose body does not end; ``waits`` is set once the app waits."""
+    parts = [{"type": "http.request", "body": b"{", "more_body": True}]
+    sent = []
+
+    async def receive():
+        if parts:
+            return parts.pop()
+        if waits is not None:
+            waits.set()
+        await asyncio.Event().wait()
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "path": "/sites",
+        "raw_path": b"/sites",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json"), (b"content-length", b"100")],
+        "client": (peer, 5000),
+        "server": ("testserver", 80),
+        "scheme": "http",
+    }
+    await app(scope, receive, send)
+    headers = {name.decode().lower(): value.decode() for name, value in sent[0]["headers"]}
+    return sent[0]["status"], headers
+
+
 # ── the callback ────────────────────────────────────────────────────────────
 
 
@@ -193,6 +265,26 @@ def test_an_address_is_limited_and_told_when_to_come_back(client, audit):
     assert http.post("/sites", json={"grant": "g"}).status_code == 401  # counted apart
     place.clock.value += 60
     assert http.post("/start", json={}).status_code == 200
+
+
+def test_the_callback_is_limited_and_counted_apart(client, audit):
+    http, _place = client(limits={"logins_per_address": 2})
+    query = {"code": "c", "state": "s"}
+    answers = [http.get("/callback", params=query) for _ in range(4)]
+    assert [answer.status_code for answer in answers] == [303, 303, 429, 429]
+    assert [row["details"]["reason"] for row in audit] == ["rate_limited"]
+    assert http.post("/start", json={}).status_code == 200
+
+
+def test_a_caller_without_a_login_cannot_fill_the_audit_table(client, audit):
+    http, place = client()
+    for _ in range(300):
+        http.get("/callback")
+        http.post("/site-token", json={"grant": "g", "site": "site-a"})
+    # A few rows, and one for each limit.
+    assert len(audit) == issuer_app.ANONYMOUS_ROWS + 2
+    assert _log_in(http, place, sub="employee-77")["error_id"] == "login.identity_unknown"
+    assert audit[-1]["details"]["subject"] == "employee-77"  # a proven person is always named
 
 
 def test_the_address_behind_a_known_proxy_is_the_clients(client):

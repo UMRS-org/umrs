@@ -51,6 +51,8 @@ key and no environment file of a site server.
    GRANT INSERT, SELECT (event_id) ON audit_events TO umrs_issuer;
    ```
 
+   The issuer does not start when one of these rights is missing.
+
 3. **Create one key per site**, as the issuer's user:
 
    ```bash
@@ -60,7 +62,9 @@ key and no environment file of a site server.
    The file has mode 0600 and must stay the issuer's own. The issuer does not
    start with a key file that others can read, or with one key for two sites.
 
-4. **Write the configuration file** and check it:
+4. **Write the configuration file** and check it. It has to belong to root or
+   to the issuer's user, and nobody else may be able to change it: it names the
+   provider whose word is believed.
 
    ```bash
    export UMRS_ISSUER_CONFIG=/etc/umrs-issuer/issuer.json
@@ -84,6 +88,11 @@ key and no environment file of a site server.
    server ends TLS and passes one path of the login origin to it, without that
    prefix. Route the path straight to the issuer, not through a site's gateway.
    Run one process: the request limits are counted in its memory.
+
+   Set a time limit for request headers and bodies at that web server, and let
+   nothing else reach the issuer's port. The issuer itself waits ten seconds for
+   a body and serves 20 requests of one address at once. Beyond 200 connections
+   in all it answers a plain 503.
 
 A missing, wrong or unknown setting stops the start with exit code 78, and the
 message names it.
@@ -126,11 +135,12 @@ message names it.
 | `provider.subject_claim` | The claim that holds the `oidc_subject` of the user records. Default `sub`. Choose only a claim that people cannot change and that is never given to somebody else. |
 | `provider.max_login_age_sec` | How long ago the person may have logged in at the provider. Default 3600, at most 86400. |
 | `provider.accepted_acr`, `provider.accepted_amr` | The values that prove a second factor; see below. |
+| `provider.requested_acr` | The `acr_values` to ask the provider for. Default: `accepted_acr`. |
 | `second_factor.admins`, `second_factor.everyone` | `off` (default), `report` or `enforce`. `everyone` includes administrators. |
 | `old_tokens` | `off` (default) or `accept`; see below. |
 | `trusted_proxies` | Addresses whose `X-Forwarded-For` is believed. Name the web server in front, or all clients share one request limit. |
 | `lifetimes` | `site_token_sec` (3600), `grant_sec` (604800), `admin_sec` (28800), `service_token_days` (30), `login_sec` (600). A file can shorten them, not lengthen them. |
-| `limits` | Requests per minute: `logins_per_address` (30), `logins_per_user` (10), `exchanges_per_address` (240), `exchanges_per_user` (60). |
+| `limits` | Requests per minute: `logins_per_address` (30), `logins_per_user` (10), `exchanges_per_address` (240), `exchanges_per_user` (60). `/callback` is counted apart, with the number of `logins_per_address`. |
 
 ## Whose login it is
 
@@ -141,11 +151,15 @@ Set it at every site where the person has an account:
 umrs-server admin user set-oidc-subject alice 0123456
 ```
 
+A login opens only the records that name its subject. The same username at
+another site can be somebody else, so a record there without the link is not
+opened (`login.identity_ambiguous`), and `/sites` shows it as `not_linked`.
+Removing or changing the link of a record ends what earlier logins get there.
+
 A subject that equals a username is accepted for that account only when none
-of its records names a subject. Records of one username that name different
-subjects are refused (`login.identity_ambiguous`): one username is one person
-at every site. The audit row of a refused login holds the subject, so an
-administrator can link it.
+of its records names another subject. Records of one username that name
+different subjects are refused (`login.identity_ambiguous`). The audit row of a
+refused login holds the subject, so an administrator can link it.
 
 ## Second factor
 
@@ -153,6 +167,10 @@ The issuer asks the provider for a second factor and checks the signed answer.
 A login counts as proven when the ID token's `acr` is one of `accepted_acr`.
 Only when the token has no `acr`, one of its `amr` values must be in
 `accepted_amr`. List only values that mean two factors by themselves.
+
+With `accepted_amr` alone nothing is asked for, and only a provider that asks
+by itself lets people pass. Set `requested_acr` for the others.
+`umrs-issuer check` and the start warn about this.
 
 With `report`, logins without it pass and their audit rows say `missing`.
 With `enforce` they are refused (`login.second_factor_required`), and so are
@@ -171,6 +189,10 @@ the issuer takes a valid token of `umrs-server admin token generate-jwt` as
 proof of login, once per token. The grant ends no later than that token would
 have. Roles and projects come from the user records, not from the token. Use it
 to move people over, then set it to `off` and remove the secret.
+
+Such a token proves a username. It opens the records of that name at every
+site, linked or not, as long as they do not name different subjects. Before you
+give a username to another person, end its logins (see below).
 
 ## Service tokens
 
@@ -220,7 +242,7 @@ Requests are `POST` with a JSON object of at most 16 KiB; answers are JSON.
 | `GET /callback` | the provider's answer | a redirect to `client_callback` with `code` and `state`, or `error` and `state` |
 | `/complete` | `login`, `state`, `code` | `grant`, `username`, `second_factor`, `expires_at` |
 | `/old-token` | `token` | as `/complete` |
-| `/sites` | `grant` | `sites`: `name`, `label` and `path` of each site with an enabled account |
+| `/sites` | `grant` | `sites`: `name`, `label`, `path` and `account` of every site. `account` is `enabled`, `disabled`, `absent` or `not_linked`; only `enabled` gives a token |
 | `/site-token` | `grant`, `site` | `token`, `site`, `username`, `roles`, `expires_at` |
 | `/logout` | `grant` | `ended` |
 | `GET /health` | | `status` |
@@ -249,4 +271,6 @@ A refusal has the header `x-platform-error-code` and the same word as
 
 `login.granted`, `login.refused`, `login.site_token`, `login.service_token` and
 `login.revoked` in `audit_events`. A site token's row and the token share the
-`jti`. Requests over a limit give one row per minute.
+`jti`. Requests over a limit give one row per minute. Refusals that name no
+person give at most ten rows a minute for one address. A row that cannot be
+stored does not hold back the answer: the log has the row, and a warning.

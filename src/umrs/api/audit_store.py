@@ -224,7 +224,9 @@ class AuditStore:
 
         try:
             self._calls.run(_insert, write=True)
-        except Exception:
+        except Exception as exc:
+            # The message of a database error can quote the row: type only.
+            logger.warning("Audit row not stored: %s", type(exc).__name__)
             logger.debug("Audit write failed", exc_info=True)
 
     def query(
