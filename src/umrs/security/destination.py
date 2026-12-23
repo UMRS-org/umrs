@@ -47,6 +47,17 @@ def _resolve(hostname: str) -> list[str]:
     return sorted({str(info[4][0]) for info in infos})
 
 
+def _address_refusal(hostname: str, allowed: tuple[str, ...]) -> str | None:
+    try:
+        addresses = _resolve(hostname)
+    except OSError:
+        return f"{hostname} does not resolve"
+    for address in addresses:
+        if not (_is_global_unicast(address) or _in_listed_network(address, allowed)):
+            return f"{hostname} is not a public address ({address})"
+    return None
+
+
 def destination_refusal(url: str, allow: Iterable[str] = ()) -> str | None:
     """Why *url* may not be called, or None when it may."""
     allowed = tuple(allow)
@@ -56,12 +67,4 @@ def destination_refusal(url: str, allow: Iterable[str] = ()) -> str | None:
         return "not an http(s) URL with a host"
     if hostname in allowed:
         return None
-    try:
-        addresses = _resolve(hostname)
-    except OSError:
-        return f"{hostname} does not resolve"
-    for address in addresses:
-        if _is_global_unicast(address) or _in_listed_network(address, allowed):
-            continue
-        return f"{hostname} is not a public address ({address})"
-    return None
+    return _address_refusal(hostname, allowed)
