@@ -67,16 +67,24 @@ def role_of(record: object | None) -> str:
     return ADMIN if getattr(record, "role", "") == "admin" else USER
 
 
-def venue_role(identity: object) -> str:
-    """``role_of`` the caller's own record; ``unknown`` when unreadable."""
+def venue_standing(identity: object) -> tuple[str, str]:
+    """``role_of`` the caller's own record (``unknown`` when unreadable) and
+    that record's username ("" without one). The two names differ when the
+    record was found by ``oidc_subject``."""
     name = str(identity or "").strip()
     if not name:
-        return ABSENT
+        return ABSENT, ""
     try:
-        return role_of(read_record(name))
+        record = read_record(name)
     except Exception as exc:  # noqa: BLE001 — unreadable is neither yes nor no
         warn_unreadable(logger, exc, "role of %s unreadable", name)
-        return UNKNOWN
+        return UNKNOWN, ""
+    return role_of(record), str(getattr(record, "username", "") or "")
+
+
+def venue_role(identity: object) -> str:
+    """``role_of`` the caller's own record; ``unknown`` when unreadable."""
+    return venue_standing(identity)[0]
 
 
 def _first_in_window(key: tuple[str, str, str]) -> bool:
@@ -142,4 +150,5 @@ __all__ = [
     "venue_admin_allowed",
     "venue_admin_mode",
     "venue_role",
+    "venue_standing",
 ]
