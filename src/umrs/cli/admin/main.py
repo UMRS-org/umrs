@@ -75,7 +75,7 @@ def _mirror_user_write(args: argparse.Namespace, store: UserStore) -> int:
     1 when one of ``_ROW_ACTIONS`` could not write that row."""
     if getattr(args, "group", None) != "user":
         return 0
-    action = getattr(args, "action", None)
+    action = str(getattr(args, "action", ""))
     if action not in _MUTATING_ACTIONS:
         return 0
     username = getattr(args, "username", "") or ""
