@@ -32,6 +32,9 @@ STORE_CONSUMER_CENSUS = {
     # ADR-077/115 fail-closed followers, including the D17-b ingestion fix.
     "api/buckets.py": "follows_binding",
     "api/files.py": "follows_binding",
+    # Alpha M-3: one head_object per object through the file API's
+    # ``bucket_store`` (the download route's resolver).
+    "api/media.py": "follows_binding",
     "api/model_workflow.py": "follows_binding",
     "jobs/data_ingestion.py": "follows_binding",
     "jobs/workflow_run.py": "follows_binding",
@@ -78,6 +81,7 @@ STORE_CONSUMER_CENSUS = {
 BINDING_FOLLOWER_RESOLVERS = {
     "api/buckets.py": "resolve_bucket_store",
     "api/files.py": "resolve_bucket_store",
+    "api/media.py": "resolve_bucket_store",
     "api/model_workflow.py": "resolve_bucket_store",
     "jobs/data_ingestion.py": "resolve_bucket_store",
     "jobs/workflow_run.py": "project_s3_config",

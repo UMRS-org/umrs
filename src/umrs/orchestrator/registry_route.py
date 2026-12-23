@@ -114,7 +114,9 @@ def gate_rows(rows: Iterable[Any], project_id: str, *, pool: Any = None) -> list
     if not any(is_public_row(row) for row in rows):
         return rows
     data_class = endpoint_locality.project_data_class(project_id, pool)
-    return [row for row in rows if row_admitted(row, data_class)]
+    return [
+        row for row in rows if row_admitted(row, data_class, project_id=project_id, pool=pool)
+    ]
 
 
 def endpoint_admitted(endpoint: Any, project_id: str, *, pool: Any = None) -> bool:
@@ -228,7 +230,11 @@ def resolve_registry_endpoint(
 
 class _SettingRow:
     """A backend URL from a site setting, shaped as the registry row the gate
-    reads (``metadata.locality`` from the URL's host)."""
+    reads (``metadata.locality`` from the URL's host).
+
+    It has no ``host`` on purpose: ``row_destination`` is empty, so a
+    project's provider list (ADR-135 D-6, the project's own sources) never
+    admits a public host that a site setting names for every project."""
 
     def __init__(self, setting: str, url: str) -> None:
         self.model = setting

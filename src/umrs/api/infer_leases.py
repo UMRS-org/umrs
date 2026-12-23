@@ -17,7 +17,8 @@ through the generic ``/umrs/secrets`` API gains nothing):
 - the project is one the caller may write (``writable_project_for``);
 - every source is the caller's own sealed row, named by its name;
 - a public provider needs the project to read ``non_sensitive`` unless its
-  host is on the site's institutional allowlist (403, refused by name);
+  host is on the site's institutional allowlist or on the project's own
+  provider list (403, refused by name);
 - the lease is short (``ttl_seconds`` ≤ 3600, lifetime capped at issue, so a
   renewal cannot stretch it) and carries no egress IP: a workstation's
   address is not stable, the token and the session id are the binding.
@@ -43,6 +44,7 @@ from umrs.shared.project_data_class import (
     data_class_for_project,
     is_institutional_url,
 )
+from umrs.shared.project_providers import project_allows_host, source_destination
 
 from ._scope_identity import get_caller_scope
 from .typed_errors import PlatformError, raise_typed
@@ -151,15 +153,25 @@ def _needs_non_sensitive(meta: Any) -> bool:
 
 
 def _refuse_class(pool: Any, project: str, metas: list[Any]) -> None:
-    """ADR-062: a public provider only for a project that reads non_sensitive."""
-    public = [meta.name for meta in metas if _needs_non_sensitive(meta)]
+    """ADR-062: a public provider only for a project that reads non_sensitive,
+    or whose own provider list holds the source's exact host (read now; an
+    unreadable list allows nothing)."""
+    public = [meta for meta in metas if _needs_non_sensitive(meta)]
     if not public or data_class_for_project(pool, project) == "non_sensitive":
+        return
+    refused = [
+        meta.name
+        for meta in public
+        if not project_allows_host(pool, project, source_destination(meta))
+    ]
+    if not refused:
         return
     raise_typed(
         PlatformError.secretbroker(
             "forbidden",
-            f"source_class_refused: project {project!r} is not non_sensitive, so "
-            f"the public sources {public} are refused (ADR-062)",
+            f"source_class_refused: project {project!r} is not non_sensitive and "
+            f"its provider list does not hold their hosts, so the public sources "
+            f"{refused} are refused (ADR-062)",
             reason="source_class_refused",
         )
     )

@@ -29,6 +29,12 @@ removals happen only at a major version (see `errors.py`).
   mode (`relay` or `direct`) the site's `data_transfer` setting does not
   allow; the server never switches it to another mode
   (`POST /umrs/uploads/manifests`).
+- `files.direct_not_configured` (409): the site allows `direct` transfer but
+  names no object store address for clients, so no download capability is
+  issued and the client downloads through the relay
+  (`POST /umrs/files/download-capability`). `POST /umrs/files/presign`,
+  `/presign/batch` and the capability route answer the existing
+  `intake.transfer_mode_not_allowed` on a site that does not allow `direct`.
 - `files.pipeline_unavailable` (503): the server that answered runs no object
   pipeline, or could not record the request
   (`GET /umrs/buckets/{bucket}/status`, `POST /umrs/buckets/{bucket}/ready`).

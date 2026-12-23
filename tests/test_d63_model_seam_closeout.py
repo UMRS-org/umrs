@@ -27,6 +27,7 @@ from umrs.knowledge.agent_executor import UmrsAgentIterationExecutor
 from umrs.orchestrator import registry_route
 from umrs.orchestrator.endpoint_registry import EndpointRegistry, get_registry
 from umrs.shared import endpoint_locality
+from umrs.shared import project_providers
 
 _PUBLIC_URL = "https://api.public-provider.example/v1"
 _PDF = b"%PDF-1.4 scanned"
@@ -74,7 +75,28 @@ def classes(monkeypatch):
     for name in _SETTINGS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(registry_route, "_warned_settings", set(), raising=False)
+    # No project lists a provider host unless a test says so (``providers``).
+    monkeypatch.setattr(
+        project_providers, "allowed_provider_hosts", lambda _pool, _project: frozenset()
+    )
     return fake
+
+
+_LISTED = "api.listed-provider.example"
+
+
+@pytest.fixture()
+def providers(monkeypatch):
+    """p-sens lists one provider host (ADR-135 D-6, migration 0164); the
+    reader records the pool each gate hands it."""
+    asked: list[tuple[object, str]] = []
+
+    def _read(pool, project):
+        asked.append((pool, project))
+        return frozenset({_LISTED}) if project == "p-sens" else frozenset()
+
+    monkeypatch.setattr(project_providers, "allowed_provider_hosts", _read)
+    return asked
 
 
 @pytest.fixture()
@@ -385,3 +407,71 @@ def test_ocr_without_a_backend_says_so_and_keeps_the_bytes(registry, ocr_calls, 
 def test_ocr_stays_off_without_the_switch(monkeypatch):
     monkeypatch.delenv("KNOWLEDGE_OCR_ENABLED", raising=False)
     assert ocr_module.get_ocr_backend("p-sens") is None
+
+
+# ── the project's provider list (ADR-135 D-6) at the gated call sites ─────
+
+
+def _listed_row(reg, job, model="gpt-x", host=_LISTED, **meta):
+    """A public row dialled at ``host`` (the provider list matches the row's
+    own host)."""
+    reg.register("p-sens", model, job, host, 443, metadata={"locality": "public", **meta})
+    reg.mark_ready(job)
+
+
+@pytest.mark.parametrize("module", [batch_infer, model_eval])
+def test_job_picker_admits_a_listed_provider_host_only(registry, providers, classes, module):
+    _listed_row(registry, "j-listed")
+    assert module._resolve_ready_endpoint("p-sens", "gpt-x").job_id == "j-listed"
+    assert providers == [(classes, "p-sens")]
+    _listed_row(registry, "j-other", model="gpt-y", host="api.other-provider.example")
+    with pytest.raises(registry_route.RegistryRouteRefused):
+        module._resolve_ready_endpoint("p-sens", "gpt-y")
+
+
+def test_vision_pick_admits_a_listed_provider_host_only(registry, providers, classes):
+    _listed_row(registry, "j-listed", model="sam3", model_type="vision")
+    assert vision_api._resolve_endpoint(registry, "p-sens").job_id == "j-listed"
+    assert providers == [(classes, "p-sens")]
+    _listed_row(
+        registry, "j-other", model="sam4", model_type="vision", host="api.other-provider.example"
+    )
+    with pytest.raises(HTTPException) as caught:
+        vision_api._resolve_endpoint(registry, "p-sens", endpoint_id="j-other")
+    assert "source_class_refused" in caught.value.detail
+
+
+def test_active_discovery_shows_a_listed_provider_host_only(registry, providers, monkeypatch):
+    _listed_row(registry, "j-listed")
+    _listed_row(registry, "j-other", model="gpt-y", host="api.other-provider.example")
+    assert _active(registry, monkeypatch, "p-sens") == ["j-listed"]
+    assert _active(registry, monkeypatch, "p-sens", model="gpt-x") == ["j-listed"]
+    assert _active(registry, monkeypatch, "p-sens", model="gpt-y") == []
+    assert {project for _pool, project in providers} == {"p-sens"}
+
+
+def test_ocr_registry_row_admits_a_listed_provider_host_only(registry, providers, ocr_calls):
+    _listed_row(registry, "j-listed", model="ocr-x", model_type="ocr")
+    assert ocr_module.get_ocr_backend("p-sens").ocr("scan.pdf", _PDF) == "page text"
+    assert [call[0] for call in ocr_calls] == [f"http://{_LISTED}:443/v1"]
+    registry.remove("j-listed")
+    _listed_row(registry, "j-other", model="ocr-x", model_type="ocr", host="api.other.example")
+    ocr_calls.clear()
+    assert ocr_module.get_ocr_backend("p-sens").ocr("scan.pdf", _PDF) == ""
+    assert ocr_calls == []
+
+
+def test_a_setting_url_stays_refused_whatever_the_provider_list_says(
+    registry, providers, ocr_calls, monkeypatch
+):
+    """The list is the project's statement about its own sources (ADR-135
+    D-6). A site setting is the operator's, shared by every project: its
+    public host is not admitted by one project's list."""
+    listed = f"https://{_LISTED}/v1"
+    monkeypatch.setenv("UMRS_AGENT_LITELLM_URL", listed)
+    with pytest.raises(registry_route.RegistryRouteRefused):
+        registry_route.agent_url_exception("p-sens")
+    assert ka._extract_chat_endpoint("p-sens") is None
+    _legacy(monkeypatch, listed)
+    assert ocr_module.get_ocr_backend("p-sens").ocr("scan.pdf", _PDF) == ""
+    assert ocr_calls == []
