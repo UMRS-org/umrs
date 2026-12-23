@@ -41,6 +41,8 @@ def _configure(monkeypatch, jwks):
     monkeypatch.setenv("JWT_ISSUER", "https://idp.example/")
     monkeypatch.setenv("JWT_AUDIENCE", "r4-api")
     monkeypatch.setattr(auth, "_jwks_cache", jwks)
+    monkeypatch.setattr(auth, "_jwks_fetched_at", float("-inf"))
+    monkeypatch.setattr(auth, "_jwks_fetch_failed", False)
 
 
 def _rsa_material(kid):

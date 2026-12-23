@@ -220,6 +220,7 @@ def _checked_kid(token: str) -> str:
         or header.get("typ") != SITE_TOKEN_TYPE
         or header.get("alg") != "EdDSA"
         or "crit" in header
+        or "b64" in header
         or not _is_text(kid)
     ):
         raise SiteTokenError("bad_header")

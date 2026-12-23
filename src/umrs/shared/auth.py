@@ -989,9 +989,12 @@ def resolve_jwt_secret() -> str:
 _jwks_cache: dict | None = None
 
 # An unknown ``kid`` is unauthenticated input: it may cause one download in
-# this window, whoever sends it.
+# this window, whoever sends it. The window is short after a failed download,
+# so that a brief provider error does not refuse valid users for long.
 _JWKS_REFETCH_SEC = 30.0
+_JWKS_RETRY_SEC = 1.0
 _jwks_fetched_at = float("-inf")
+_jwks_fetch_failed = False
 _jwks_lock = threading.Lock()
 
 
@@ -1009,22 +1012,23 @@ def _fetch_jwks(url: str) -> dict:
         return json.loads(resp.read())
 
 
-def _find_jwks_key(jwks_data: dict, kid: str) -> dict | None:
+def _find_jwks_key(jwks_data: dict | None, kid: str) -> dict | None:
     """Return the JWK dict whose ``kid`` matches, or ``None``."""
-    for key_data in jwks_data.get("keys", []):
+    for key_data in (jwks_data or {}).get("keys", []):
         if key_data.get("kid") == kid:
             return key_data
     return None
 
 
 def _load_jwks_document(jwks_url: str) -> dict:
-    """Load a JWKS object, preserving the caller's ``JWTError`` contract."""
+    """Load a usable key set, preserving the caller's ``JWTError`` contract."""
     try:
         document = _fetch_jwks(jwks_url)
     except (OSError, ValueError) as exc:
         raise JWTError("Could not load JWKS signing keys") from exc
-    if not isinstance(document, dict):
-        raise JWTError("JWKS endpoint did not return an object")
+    keys = document.get("keys") if isinstance(document, dict) else None
+    if not isinstance(keys, list) or not keys or not all(isinstance(key, dict) for key in keys):
+        raise JWTError("Could not load JWKS signing keys: the endpoint returned no key set")
     return document
 
 
@@ -1038,15 +1042,32 @@ def _rs256_key(key_data: dict) -> Any:
         raise JWTError("Invalid RS256 JWKS key") from exc
 
 
-def _jwks_refetch_due() -> bool:
-    """Whether an unknown ``kid`` may download the key set now; claims the turn."""
-    global _jwks_fetched_at
-    now = time.monotonic()
+def _download_jwks(jwks_url: str) -> None:
+    """Replace the cached key set; a failure keeps it. Call with the lock held."""
+    global _jwks_cache, _jwks_fetched_at, _jwks_fetch_failed
+    _jwks_fetch_failed = True
+    try:
+        _jwks_cache = _load_jwks_document(jwks_url)
+        _jwks_fetch_failed = False
+    finally:
+        _jwks_fetched_at = time.monotonic()
+
+
+def _refetch_jwks_key(kid: str, jwks_url: str) -> dict | None:
+    """The key of a *kid* that is not cached, after at most one download.
+
+    Callers that arrive during a download wait for it and use its result.
+    """
     with _jwks_lock:
-        if now - _jwks_fetched_at < _JWKS_REFETCH_SEC:
-            return False
-        _jwks_fetched_at = now
-        return True
+        key_data = _find_jwks_key(_jwks_cache, kid)
+        if key_data is not None:
+            return key_data
+        window = _JWKS_RETRY_SEC if _jwks_fetch_failed else _JWKS_REFETCH_SEC
+        if time.monotonic() - _jwks_fetched_at >= window:
+            _download_jwks(jwks_url)
+        elif _jwks_fetch_failed:
+            raise JWTError("Could not load JWKS signing keys")
+        return _find_jwks_key(_jwks_cache, kid)
 
 
 def _get_jwks_signing_key(token: str, jwks_url: str) -> Any:
@@ -1055,8 +1076,6 @@ def _get_jwks_signing_key(token: str, jwks_url: str) -> Any:
     Cache the JWKS document; re-fetch when *kid* is missing, at most once
     every ``_JWKS_REFETCH_SEC``.
     """
-    global _jwks_cache, _jwks_fetched_at
-
     import jwt
 
     header = jwt.get_unverified_header(token)
@@ -1064,22 +1083,10 @@ def _get_jwks_signing_key(token: str, jwks_url: str) -> Any:
     if not kid:
         raise JWTError("Token header missing 'kid' — cannot match JWKS key")
 
-    if _jwks_cache is None:
-        _jwks_cache = _load_jwks_document(jwks_url)
-        _jwks_fetched_at = time.monotonic()
-
-    key_data = _find_jwks_key(_jwks_cache, kid)
-    if key_data is not None:
-        return _rs256_key(key_data)
-
-    # kid not found — refresh cache and retry once.
-    if _jwks_refetch_due():
-        _jwks_cache = _load_jwks_document(jwks_url)
-        key_data = _find_jwks_key(_jwks_cache, kid)
-        if key_data is not None:
-            return _rs256_key(key_data)
-
-    raise JWTError(f"No JWKS key found for kid={kid}")
+    key_data = _find_jwks_key(_jwks_cache, kid) or _refetch_jwks_key(kid, jwks_url)
+    if key_data is None:
+        raise JWTError(f"No JWKS key found for kid={kid}")
+    return _rs256_key(key_data)
 
 
 def _provider_jwks_url(token: str) -> str | None:

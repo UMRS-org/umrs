@@ -7,7 +7,9 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import jwt
@@ -65,6 +67,7 @@ def _clean(monkeypatch):
     monkeypatch.setattr(token_policy, "_logged_at", {})
     monkeypatch.setattr(auth, "_jwks_cache", None)
     monkeypatch.setattr(auth, "_jwks_fetched_at", float("-inf"))
+    monkeypatch.setattr(auth, "_jwks_fetch_failed", False)
 
 
 def _no_fetch(_url):
@@ -176,6 +179,19 @@ def test_a_shared_secret_token_cannot_claim_the_class(extra):
     with pytest.raises(auth.JWTError) as refused:
         auth.validate_jwt(token, SECRET)
     assert refused.value.reason == "site_tokens_disabled"
+
+
+def test_an_unencoded_payload_header_is_refused(site_key):
+    """RFC 7797 ``b64``: the signature is right, the header is not ours."""
+    claims = jwt.decode(_site_token(site_key), options={"verify_signature": False})
+    signed = b".".join(
+        base64.urlsafe_b64encode(json.dumps(part).encode()).rstrip(b"=")
+        for part in ({"typ": "umrs-site+jwt", "alg": "EdDSA", "kid": "k1", "b64": False}, claims)
+    )
+    signature = base64.urlsafe_b64encode(site_key.sign(signed)).rstrip(b"=")
+    token = b".".join((signed, signature)).decode()
+    settings = site_tokens.SiteTokenSettings.from_env()
+    assert _outcome(token, settings, time.time()) == "bad_header"
 
 
 @pytest.mark.parametrize("header", ["[" * 100_000, '"text"', "[]", "\\"])
@@ -447,6 +463,75 @@ def test_unknown_kids_cause_one_download_in_30_seconds(monkeypatch, provider, pr
     assert unknown(4) == 1
     clock.value += 30
     assert unknown(4) == 2
+    assert auth.validate_jwt(_provider_token(provider_key), SECRET)["sub"] == "alice"
+
+
+@pytest.fixture
+def rotated(monkeypatch, provider, provider_key):
+    """The provider replaced the cached key ``idp-1`` by ``idp-2`` an hour ago."""
+    clock = _Clock()
+    monkeypatch.setattr(auth, "time", clock)
+    auth.validate_jwt(_provider_token(provider_key), SECRET)
+    clock.value += 3600
+    provider.clear()
+    old = auth._jwks_cache["keys"][0]
+    return clock, {"keys": [{**old, "kid": "idp-2"}]}
+
+
+def _answers(monkeypatch, *documents) -> list[str]:
+    """The provider answers with these in turn, then with the last one again."""
+    fetches: list[str] = []
+
+    def fetch(url: str) -> object:
+        document = documents[min(len(fetches), len(documents) - 1)]
+        fetches.append(url)
+        if isinstance(document, Exception):
+            raise document
+        return document
+
+    monkeypatch.setattr(auth, "_fetch_jwks", fetch)
+    return fetches
+
+
+def test_users_at_a_rotation_wait_for_one_download(monkeypatch, provider_key, rotated):
+    _clock, new_keys = rotated
+    fetches, everyone = [], threading.Barrier(5)
+
+    def slow(url: str) -> dict:
+        fetches.append(url)
+        time.sleep(0.3)
+        return new_keys
+
+    def user(_index: int) -> str:
+        everyone.wait(timeout=10)
+        return auth.validate_jwt(_provider_token(provider_key, "idp-2"), SECRET)["sub"]
+
+    monkeypatch.setattr(auth, "_fetch_jwks", slow)
+    with ThreadPoolExecutor(5) as pool:
+        assert list(pool.map(user, range(5))) == ["alice"] * 5
+    assert len(fetches) == 1
+
+
+@pytest.mark.parametrize("failure", [OSError("down"), {"error": "busy"}, {"keys": []}])
+def test_a_failed_download_is_tried_again_soon(monkeypatch, provider_key, rotated, failure):
+    clock, new_keys = rotated
+    fetches = _answers(monkeypatch, failure, new_keys)
+    for _ in range(3):  # says that the keys are missing, not that the kid is wrong
+        with pytest.raises(auth.JWTError, match="Could not load JWKS"):
+            auth.validate_jwt(_provider_token(provider_key, "idp-2"), SECRET)
+    assert len(fetches) == 1
+    clock.value += auth._JWKS_RETRY_SEC
+    assert auth.validate_jwt(_provider_token(provider_key, "idp-2"), SECRET)["sub"] == "alice"
+
+
+@pytest.mark.parametrize(
+    "document",
+    [{"error": "busy"}, {"keys": []}, {"keys": None}, {"keys": ["text"]}, ["text"]],
+)
+def test_an_unusable_key_set_keeps_the_cached_keys(monkeypatch, provider_key, rotated, document):
+    _answers(monkeypatch, document)
+    with pytest.raises(auth.JWTError):
+        auth.validate_jwt(_provider_token(provider_key, "x"), SECRET)
     assert auth.validate_jwt(_provider_token(provider_key), SECRET)["sub"] == "alice"
 
 
