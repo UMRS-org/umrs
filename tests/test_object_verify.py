@@ -413,6 +413,10 @@ def test_two_concurrent_saves_to_one_review_key_one_201_one_409(monkeypatch) -> 
 
     s3.on_head = _wait_for_the_other
     app = _app(monkeypatch, s3, _Pool())
+    # FastAPI builds an included router's route list on the first request and
+    # not thread-safely: two first requests from two threads could get a 404.
+    # The server answers from one event loop, so only this test needs it built.
+    assert TestClient(app).get("/not-a-route").status_code == 404
     codes: list[int] = []
 
     def _one(body: bytes) -> None:
