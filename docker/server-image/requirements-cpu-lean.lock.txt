@@ -401,7 +401,7 @@ pyjwt==2.15.1 ; python_full_version >= '3.11.5'
     # via umrs
 pyparsing==3.3.2 ; python_full_version >= '3.11.5'
     # via pip-requirements-parser
-pypdf==6.21.4 ; python_full_version >= '3.11.5'
+pypdf==7.4.2 ; python_full_version >= '3.11.5'
     # via umrs
 python-dateutil==2.9.0.post0 ; python_full_version >= '3.11.5'
     # via
