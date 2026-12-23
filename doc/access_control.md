@@ -94,6 +94,49 @@ Current safeguards:
 - Slurm/Podman launch defaults are declared by each external `site.yaml`; the generic starting point is `deploy/templates/login-node/site.yaml`
   and `src/umrs/orchestrator/site_profiles/rccs-cloud.yaml`.
 
+## Where a Project's Data May Go for Inference
+
+*Added 2026-12-24.*
+
+Every project has a `data_class`, `sensitive` by default. A sensitive project
+uses the site's own models. It reaches a public provider only when the
+provider's host is on one of two lists:
+
+- the site's institutional list (`UMRS_INSTITUTIONAL_PROVIDER_HOSTS`), kept by
+  the operator for every project;
+- the project's own list (table `project_allowed_providers`, migration 0164),
+  kept by the project's owner or an admin.
+
+The owner changes the project's list with
+`PATCH /umrs/projects/{project_id}`, body
+`{"action": "allow_provider", "host": "api.example.com"}` or
+`{"action": "remove_provider", "host": "api.example.com"}`. A member is
+refused (403). Each change writes an audit event, `project.provider_allowed`
+or `project.provider_removed`, with the actor, the project and the host.
+`GET /umrs/projects/{project_id}` returns the list as `allowed_providers`.
+
+Rules for an entry:
+
+- It is one exact host name or a global IP address. A wildcard, a user name
+  or password, and a scheme other than http(s) are refused, and so are
+  `localhost`, single-label names and internal addresses.
+- A port is not part of an entry: `api.example.com:8443` is stored as
+  `api.example.com` and covers every port of that host.
+- The match is exact. A subdomain, a parent domain, an IP address for the
+  same name, a trailing dot, another spelling or a look-alike name does not
+  match.
+
+The list does not change the class. External literature search and every
+other use of the class behave as for any sensitive project.
+
+Every server check asks one function,
+`umrs.shared.project_providers.project_allows_host`: lease creation
+(`api/infer_leases.py`), the three checks of the inference proxy
+(`infer_proxy/app.py`) and the registry route
+(`shared/endpoint_locality.py`). The list is read on every request, so a
+removal applies to the next request, also on a lease issued earlier. A list
+that cannot be read allows nothing.
+
 ## Tests
 
 Focused coverage lives in:
@@ -104,3 +147,5 @@ Focused coverage lives in:
 - `tests/test_egress_audit_api.py`
 - `tests/test_mini_rivault_egress.py`
 - `tests/test_slurm_orchestration_authority.py`
+- `tests/test_project_provider_list.py`
+- `tests/test_project_provider_gates.py`

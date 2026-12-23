@@ -24,6 +24,7 @@ from fastapi import APIRouter, Depends, Request, status
 from pydantic import BaseModel, Field, field_validator
 
 from .jobs import CallerIdentity, get_caller_identity
+from .project_providers import PROVIDER_ACTIONS, change_provider_list, hosts_or_none
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -464,6 +465,15 @@ class ProjectPatchBody(BaseModel):
             "expands to ask_mode + pause_triggers; not combinable with them"
         ),
     )
+    host: str | None = Field(
+        default=None,
+        max_length=2048,
+        description=(
+            "With action='allow_provider' | 'remove_provider' — one exact "
+            "provider host (a port or path is dropped; no wildcard, userinfo "
+            "or non-http(s) scheme)"
+        ),
+    )
 
 
 def _store_dep(request: Request):
@@ -513,11 +523,12 @@ def _explicit_ask_policy(body: ProjectPatchBody) -> tuple[str, list[str]]:
 
 def _authorize_patch(row: dict[str, Any], action: str, identity: Any) -> None:
     """The PATCH action is known and the caller is the owner or an admin."""
-    if action not in ("retire", "set_data_class", "set_ask_policy"):
+    if action not in ("retire", "set_data_class", "set_ask_policy", *PROVIDER_ACTIONS):
         raise_typed(
             PlatformError.projects(
                 "bad_request",
-                "action must be 'retire', 'set_data_class' or 'set_ask_policy'",
+                "action must be 'retire', 'set_data_class', 'set_ask_policy', "
+                "'allow_provider' or 'remove_provider'",
             )
         )
     if not identity.is_admin and (identity.user_id or "") != row["owner_id"]:
@@ -774,7 +785,10 @@ def get_project(
     # auth: verified
     """
     row = _readable_project(store, project_id, identity)
-    return {"status": "ok", "project": _row_response(row)}
+    project = _row_response(row)
+    # None = the list could not be read (every gate then allows nothing).
+    project["allowed_providers"] = hosts_or_none(store._conn, project_id)
+    return {"status": "ok", "project": project}
 
 
 @router.patch("/{project_id}")
@@ -785,8 +799,9 @@ def patch_project(
     identity: CallerIdentity = Depends(get_caller_identity),
 ) -> dict[str, Any]:
     """Owner-or-admin actions: 'retire' (tombstone, never DELETE),
-    'set_data_class' (ADR-062) and 'set_ask_policy' (D-33 default; explicit
-    fields or an ADR-066 amendment 3 maturity stage).
+    'set_data_class' (ADR-062), 'set_ask_policy' (D-33 default; explicit
+    fields or an ADR-066 amendment 3 maturity stage) and 'allow_provider' /
+    'remove_provider' (the project's own provider hosts, migration 0164).
     # auth: verified
     """
     try:
@@ -796,6 +811,10 @@ def patch_project(
             PlatformError.projects("not_found", f"project {project_id} not found")
         )
     _authorize_patch(row, body.action, identity)
+    if body.action in PROVIDER_ACTIONS:
+        change = change_provider_list(store._conn, row, body.action, body.host, identity)
+        project = {**_row_response(row), "allowed_providers": change["allowed_providers"]}
+        return {"status": "ok", "project": project, "provider": change}
     if body.action == "set_ask_policy":
         ask_mode, triggers = _requested_ask_policy(body)
         row = store.set_ask_policy(project_id, ask_mode, triggers)

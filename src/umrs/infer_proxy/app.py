@@ -9,7 +9,10 @@ Starlette ASGI service. Per request:
      403 ``source_class_refused`` (no project claim → no gate) — unless
      the source's host is on the site's institutional-provider allowlist
      (``UMRS_INSTITUTIONAL_PROVIDER_HOSTS``, Rikyu by default; ADR-062
-     amendment 2026-10-15), which a sensitive project may use.
+     amendment 2026-10-15), which a sensitive project may use, or on the
+     project's own provider list (migration 0164; read on every request
+     through ``umrs.shared.project_providers.project_allows_host``, the one
+     function every gate asks; an unreadable list refuses).
   3. Path policy per provider kind; 403 path_denied with audit on miss.
   4. Unseal the provider key (private half lives only here).
   5. Re-resolve allow_host, reject non-global IPs; strip all inbound
@@ -68,6 +71,7 @@ from umrs.shared.project_data_class import (
     data_class_for_project,
     is_institutional_url,
 )
+from umrs.shared.project_providers import project_allows_host, source_destination
 from umrs.shared.site_source import SITE_PATH_PREFIX, SITE_SOURCE_ID
 
 from . import site_models
@@ -381,9 +385,11 @@ def _workstation_refusal(pool: Any, lease: Any, full: Any) -> str:
         return ""
     if is_institutional_url(getattr(full, "allow_host", "")):
         return ""
-    if data_class_for_project(pool, lease.project) != "non_sensitive":
-        return "source_class_refused"
-    return ""
+    if data_class_for_project(pool, lease.project) == "non_sensitive":
+        return ""
+    if project_allows_host(pool, lease.project, source_destination(full)):
+        return ""
+    return "source_class_refused"
 
 
 def _source_class_refused(pool: Any, lease: Any, full: Any) -> bool:
@@ -399,7 +405,10 @@ def _source_class_refused(pool: Any, lease: Any, full: Any) -> bool:
     # allowlist — Rikyu by default) is admitted for sensitive projects.
     if is_institutional_url(getattr(full, "allow_host", "")):
         return False
-    return data_class_for_project(pool, lease.project) == "sensitive"
+    if data_class_for_project(pool, lease.project) != "sensitive":
+        return False
+    # The project's own provider list, read now (unreadable = refused).
+    return not project_allows_host(pool, lease.project, source_destination(full))
 
 
 def _unseal_api_key(request: Request, full: Any) -> str:
@@ -850,7 +859,7 @@ async def _site_forward(request: Request, pool: Any, lease: Any, path: str) -> A
     started = time.monotonic()
     payload, model = site_models.request_model(await request.body())
     endpoint = site_models.resolve(registry, project, model)
-    _check_site_data_class(pool, project, endpoint)
+    _check_site_data_class(pool, project, endpoint, path)
     payload["model"] = site_models.served_name(endpoint)
     with_stream_usage(payload)  # a vLLM stream reports usage only when asked
     upstream = await _site_send(request, lease, endpoint, path, payload)
@@ -865,12 +874,23 @@ async def _site_forward(request: Request, pool: Any, lease: Any, path: str) -> A
     return _relayed(request, lease, upstream, meta)
 
 
-def _check_site_data_class(pool: Any, project: str, endpoint: Any) -> None:
-    """ADR-062: a sensitive project never reaches a public row."""
+def _check_site_data_class(pool: Any, project: str, endpoint: Any, path: str) -> None:
+    """ADR-062: a sensitive project reaches a public row only when the host
+    the relay dials for it is on the project's own provider list."""
     if not site_models.is_public_row(endpoint):
         return
-    if data_class_for_project(pool, project) == "sensitive":
+    if data_class_for_project(pool, project) != "sensitive":
+        return
+    if not project_allows_host(pool, project, _site_destination(endpoint, path)):
         raise site_models.SiteSourceRefused(403, "source_class_refused")
+
+
+def _site_destination(endpoint: Any, path: str) -> str:
+    """The URL :func:`_site_send` posts to (``""`` when the row has none)."""
+    try:
+        return site_models.upstream_url(endpoint, path)
+    except (TypeError, ValueError):
+        return ""
 
 
 async def _site_send(

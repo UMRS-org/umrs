@@ -97,7 +97,9 @@ def gate_rows(rows: Iterable[Any], project_id: str, *, pool: Any = None) -> list
     if not any(is_public_row(row) for row in rows):
         return rows
     data_class = endpoint_locality.project_data_class(project_id, pool)
-    return [row for row in rows if row_admitted(row, data_class)]
+    return [
+        row for row in rows if row_admitted(row, data_class, project_id=project_id, pool=pool)
+    ]
 
 
 def endpoint_admitted(endpoint: Any, project_id: str, *, pool: Any = None) -> bool:
