@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -194,6 +195,55 @@ def test_an_unencoded_payload_header_is_refused(site_key):
     assert _outcome(token, settings, time.time()) == "bad_header"
 
 
+def _parts(token: str, count: int) -> str:
+    return ".".join([*token.split("."), "e30", "e30"][:count])
+
+
+@pytest.mark.parametrize("count", [1, 2, 4, 5])
+def test_a_token_without_exactly_three_parts_is_refused(site_key, count):
+    settings = site_tokens.SiteTokenSettings.from_env()
+    assert _outcome(_site_token(site_key), settings, time.time()) is None
+    assert _outcome(_parts(_site_token(site_key), count), settings, time.time()) == "bad_header"
+
+
+def _other_last_bits(encoded: str) -> str:
+    """64 bytes leave four unused bits in the last character; set one."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    return encoded[:-1] + alphabet[alphabet.index(encoded[-1]) + 1]
+
+
+@pytest.mark.parametrize(
+    "respell",
+    [
+        _other_last_bits,
+        lambda encoded: encoded + "==",
+        lambda encoded: encoded + "\n",
+        lambda encoded: encoded[:9] + "!" + encoded[9:],
+        lambda encoded: encoded + "\u00e9",
+    ],
+    ids=["unused bits", "padding", "newline", "stray character", "not ascii"],
+)
+def test_a_signature_has_one_spelling(site_key, respell):
+    """The right signature bytes in another encoding are refused."""
+    signed, _, encoded = _site_token(site_key).rpartition(".")
+    settings = site_tokens.SiteTokenSettings.from_env()
+    assert _outcome(f"{signed}.{encoded}", settings, time.time()) is None
+    assert _outcome(f"{signed}.{respell(encoded)}", settings, time.time()) == "bad_signature"
+
+
+@pytest.mark.parametrize("mark", ["+", "/"])
+def test_the_standard_alphabet_is_refused(site_key, mark):
+    """``+`` and ``/`` are not base64url, whatever the decoder makes of them."""
+    settings = site_tokens.SiteTokenSettings.from_env()
+    url_mark = {"+": "-", "/": "_"}[mark]
+    tokens = (_site_token(site_key, jti=f"j-{index}") for index in range(1000))
+    signed, _, encoded = next(
+        parts for parts in (token.rpartition(".") for token in tokens) if url_mark in parts[2]
+    )
+    respelt = encoded.replace(url_mark, mark)
+    assert _outcome(f"{signed}.{respelt}", settings, time.time()) == "bad_signature"
+
+
 @pytest.mark.parametrize("header", ["[" * 100_000, '"text"', "[]", "\\"])
 def test_a_malformed_header_is_an_ordinary_refusal(header):
     part = base64.urlsafe_b64encode(header.encode()).decode().rstrip("=")
@@ -285,6 +335,9 @@ def test_the_site_settings_come_together(site_key, monkeypatch, missing):
         ("JWT_IDP_CLIENT_CHECK", "report"),
         ("JWT_SITE_MAX_TTL_SEC", "1h"),
         ("JWT_SITE_MAX_TTL_SEC", "0"),
+        ("JWT_SITE_MAX_TTL_SEC", "+5"),
+        ("JWT_SITE_MAX_TTL_SEC", "1_000"),
+        ("JWT_SITE_MAX_TTL_SEC", "\uff11\uff10\uff10"),  # full-width digits
         ("JWT_SITE_NAME", ","),
     ],
 )
@@ -391,7 +444,7 @@ def test_legacy_refuse_leaves_the_other_classes(monkeypatch, site_key, provider,
     monkeypatch.setenv("JWT_LEGACY_HS256", "refuse")
     with pytest.raises(auth.JWTError) as refused:
         auth.validate_jwt(_legacy_token(), SECRET)
-    assert refused.value.reason == "legacy_refused"
+    assert refused.value.reason == "legacy_hs256_refused"
     assert auth.validate_jwt(_site_token(site_key), SECRET)["sub"] == "alice"
     assert auth.validate_jwt(_provider_token(provider_key), SECRET)["sub"] == "alice"
 
@@ -447,7 +500,7 @@ def test_the_client_check(monkeypatch, provider, provider_key, caplog, claims, o
         return
     with pytest.raises(auth.JWTError) as refused:
         auth.validate_jwt(token, SECRET)
-    assert refused.value.reason == "wrong_client"
+    assert refused.value.reason == "idp_client_refused"
 
 
 def test_unknown_kids_cause_one_download_in_30_seconds(monkeypatch, provider, provider_key):
@@ -456,8 +509,9 @@ def test_unknown_kids_cause_one_download_in_30_seconds(monkeypatch, provider, pr
 
     def unknown(count: int) -> int:
         for index in range(count):
-            with pytest.raises(auth.JWTError, match="No JWKS key"):
+            with pytest.raises(auth.JWTError, match="No JWKS key") as refused:
                 auth.validate_jwt(_provider_token(provider_key, f"x{index}"), SECRET)
+            assert refused.value.reason is None  # the key set was read
         return len(provider)
 
     assert unknown(4) == 1
@@ -512,13 +566,17 @@ def test_users_at_a_rotation_wait_for_one_download(monkeypatch, provider_key, ro
     assert len(fetches) == 1
 
 
-@pytest.mark.parametrize("failure", [OSError("down"), {"error": "busy"}, {"keys": []}])
+@pytest.mark.parametrize(
+    "failure",
+    [OSError("down"), http.client.IncompleteRead(b"{"), {"error": "busy"}, {"keys": []}],
+)
 def test_a_failed_download_is_tried_again_soon(monkeypatch, provider_key, rotated, failure):
     clock, new_keys = rotated
     fetches = _answers(monkeypatch, failure, new_keys)
     for _ in range(3):  # says that the keys are missing, not that the kid is wrong
-        with pytest.raises(auth.JWTError, match="Could not load JWKS"):
+        with pytest.raises(auth.JWTError, match="Could not load JWKS") as refused:
             auth.validate_jwt(_provider_token(provider_key, "idp-2"), SECRET)
+        assert refused.value.reason == "idp_keys_unavailable"
     assert len(fetches) == 1
     clock.value += auth._JWKS_RETRY_SEC
     assert auth.validate_jwt(_provider_token(provider_key, "idp-2"), SECRET)["sub"] == "alice"
@@ -574,6 +632,19 @@ def test_a_token_of_another_site_is_a_401_at_the_routes(callers):
         with pytest.raises(HTTPException) as refused:
             call(foreign)
         assert refused.value.status_code == 401
+
+
+def test_a_provider_outage_is_a_401_at_the_routes(callers, monkeypatch, provider, provider_key):
+    from fastapi import HTTPException
+
+    endpoints, zmq_sessions, _bearer = callers
+    _answers(monkeypatch, OSError("down"))
+    token = f"Bearer {_provider_token(provider_key, roles=['admin'])}"
+    for call in (endpoints._caller_is_admin, zmq_sessions._extract_jwt_identity):
+        with pytest.raises(HTTPException) as refused:
+            call(token)
+        assert refused.value.status_code == 401
+        assert refused.value.__cause__.reason == "idp_keys_unavailable"
 
 
 def test_a_zmq_session_reads_the_same_claims(callers):

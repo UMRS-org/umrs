@@ -13,6 +13,7 @@ Implements:
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import logging
 import os
@@ -1020,15 +1021,20 @@ def _find_jwks_key(jwks_data: dict | None, kid: str) -> dict | None:
     return None
 
 
+def _keys_unavailable(detail: str = "") -> JWTError:
+    """Undecided, not a bad token: the provider's key set could not be read."""
+    return JWTError(f"Could not load JWKS signing keys{detail}", "idp_keys_unavailable")
+
+
 def _load_jwks_document(jwks_url: str) -> dict:
     """Load a usable key set, preserving the caller's ``JWTError`` contract."""
     try:
         document = _fetch_jwks(jwks_url)
-    except (OSError, ValueError) as exc:
-        raise JWTError("Could not load JWKS signing keys") from exc
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise _keys_unavailable() from exc
     keys = document.get("keys") if isinstance(document, dict) else None
     if not isinstance(keys, list) or not keys or not all(isinstance(key, dict) for key in keys):
-        raise JWTError("Could not load JWKS signing keys: the endpoint returned no key set")
+        raise _keys_unavailable(": the endpoint returned no key set")
     return document
 
 
@@ -1066,7 +1072,7 @@ def _refetch_jwks_key(kid: str, jwks_url: str) -> dict | None:
         if time.monotonic() - _jwks_fetched_at >= window:
             _download_jwks(jwks_url)
         elif _jwks_fetch_failed:
-            raise JWTError("Could not load JWKS signing keys")
+            raise _keys_unavailable()
         return _find_jwks_key(_jwks_cache, kid)
 
 
@@ -1140,7 +1146,7 @@ def _decode(
 def _legacy_claims(token: str, secret: str, policy: TokenPolicy) -> dict[str, Any]:
     """HS256 API-key tokens: issuer and audience are OIDC-specific, not checked."""
     if policy.legacy_hs256 == "refuse":
-        raise JWTError("Shared-secret tokens are not accepted here", "legacy_refused")
+        raise JWTError("Shared-secret tokens are not accepted here", "legacy_hs256_refused")
     claims = _decode(token, secret, "HS256")
     if policy.legacy_hs256 == "report":
         report_use("legacy_hs256", claims["sub"])
@@ -1151,7 +1157,7 @@ def _check_provider_client(claims: dict[str, Any], policy: TokenPolicy) -> None:
     if policy.idp_client_check == "off" or policy.client_allowed(claims):
         return
     if policy.idp_client_check == "enforce":
-        raise JWTError("The token was issued to another application", "wrong_client")
+        raise JWTError("The token was issued to another application", "idp_client_refused")
     report_use("idp_client", claims["sub"])
 
 

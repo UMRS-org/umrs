@@ -229,10 +229,15 @@ def _checked_kid(token: str) -> str:
 
 def _check_signature(token: str, key: Ed25519PublicKey) -> None:
     from cryptography.exceptions import InvalidSignature
+    from jwt.utils import base64url_encode
 
-    signed = token.rpartition(".")[0].encode("ascii", "replace")
+    signed, _, encoded = token.rpartition(".")
+    signature = _segment(token, 2) or b""
+    # One signature has one spelling: unpadded, no stray characters or bits.
+    if base64url_encode(signature) != encoded.encode("ascii", "replace"):
+        raise SiteTokenError("bad_signature")
     try:
-        key.verify(_segment(token, 2) or b"", signed)
+        key.verify(signature, signed.encode("ascii", "replace"))
     except InvalidSignature as exc:
         raise SiteTokenError("bad_signature") from exc
 
