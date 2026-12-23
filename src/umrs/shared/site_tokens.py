@@ -10,8 +10,10 @@ Settings, set together or not at all:
 - ``JWT_SITE_NAME``: this server's site, or a comma-separated list;
 - ``JWT_SITE_ISSUER``: the only accepted ``iss``.
 
-``JWT_SITE_MAX_TTL_SEC`` caps ``exp - iat`` (default 31 days). The gateway
-applies the same rules; both are tested with the same vectors.
+``JWT_SITE_MAX_TTL_SEC`` caps ``exp - iat`` (default 31 days): one to ten ASCII
+digits with a value above 0. Blanks around it are ignored, an empty value is
+the default, and anything else stops the start. The gateway applies the same
+rules; both are tested with the same vectors.
 """
 
 from __future__ import annotations

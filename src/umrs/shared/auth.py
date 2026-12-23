@@ -942,10 +942,13 @@ def create_service_auth_context(service_name: str) -> AuthContext:
 
 
 class JWTError(Exception):
-    """Raised when JWT validation fails; ``reason`` names a refusal by rule."""
+    """Raised when JWT validation fails; ``reason`` names a refusal by rule.
+
+    A message can quote the token's header, so a lone surrogate in it is
+    escaped: an answer that cannot be encoded would be a server error."""
 
     def __init__(self, message: str, reason: str | None = None) -> None:
-        super().__init__(message)
+        super().__init__(message.encode("utf-8", "backslashreplace").decode("utf-8"))
         self.reason = reason
 
 
@@ -1115,7 +1118,7 @@ def _provider_jwks_url(token: str) -> str | None:
         return None
     try:
         return jwks_url if jwt.get_unverified_header(token).get("kid") else None
-    except jwt.PyJWTError:
+    except (jwt.PyJWTError, UnicodeError):  # UnicodeError: a lone surrogate
         return None
 
 
@@ -1144,7 +1147,7 @@ def _decode(
             issuer=issuer,
             audience=audience,
         )
-    except jwt.PyJWTError as exc:
+    except (jwt.PyJWTError, UnicodeError) as exc:  # UnicodeError: a lone surrogate
         raise JWTError(f"JWT validation failed: {exc}") from exc
 
 

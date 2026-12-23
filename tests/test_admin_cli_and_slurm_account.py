@@ -382,6 +382,60 @@ class TestAdminCLI:
         assert "xp_r_carol" in capsys.readouterr().err
         assert (d / "carol.json").exists()
 
+    @pytest.mark.parametrize("failing", ["row", "cascade"])
+    def test_user_delete_deprovision_waits_for_the_row_only(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+    ) -> None:
+        """Nothing is removed while the database record is still enabled."""
+        from umrs.cli.admin import cascade
+
+        removed: list[str] = []
+        monkeypatch.setitem(
+            sys.modules,
+            "umrs.server.provisioning",
+            SimpleNamespace(deprovision_user=lambda cfg, *_a: removed.append(cfg["username"])),
+        )
+        monkeypatch.setattr(cascade, "mirror_to_pg", lambda *_a: failing != "row")
+        monkeypatch.setattr(cascade, "cascade_account", lambda *_a: int(failing == "cascade"))
+        d = tmp_path / "ufiles"
+        UserStore(d).create("carol")
+        rc = _run(d, "--no-reload", "user", "delete", "carol", "--purge", "--deprovision", "-y")
+        kept = failing == "row"
+        assert (rc, removed) == ((1, []) if kept else (0, ["carol"]))
+        assert (d / "carol.json").exists() == kept
+
+    @pytest.mark.parametrize(
+        ("command", "missed"),
+        [
+            (("set-role", "alice", "user"), 1),
+            (("set-oidc-subject", "alice"), 1),
+            (("add-to-project", "alice", "p1"), 0),
+            (("add", "bob"), 0),
+        ],
+        ids=lambda value: value[0] if isinstance(value, tuple) else "",
+    )
+    def test_a_right_taken_away_needs_the_row(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        command: tuple[str, ...],
+        missed: int,
+    ) -> None:
+        d = tmp_path / "ufiles"
+        UserStore(d).create("alice", role="admin", oidc_subject="s-1")
+        monkeypatch.setenv("UMRS_ADMIN_CLI_DB", "on")
+        for name in ("UMRS_DATA_CATALOG_DB", "DATABASE_URL"):
+            monkeypatch.setenv(name, "postgresql://u:x@127.0.0.1:1/none")
+        assert _run(d, "--no-reload", "user", *command) == missed
+        said = capsys.readouterr().err
+        assert "users row not updated" in said
+        assert ("run the command again" in said) == bool(missed)
+        # As before any database is set up: the user file is all there is.
+        monkeypatch.setenv("UMRS_ADMIN_CLI_DB", "off")
+        if command[0] != "add":
+            assert _run(d, "--no-reload", "user", *command) == 0
+
     def test_user_add_duplicate_returns_error(self, tmp_path: Path) -> None:
         d = tmp_path / "ufiles"
         assert _run(d, "user", "add", "alice") == 0

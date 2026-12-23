@@ -311,6 +311,28 @@ def test_a_disable_the_database_refuses_is_no_success(institution, admin, tmp_pa
     assert json.loads(file.read_text(encoding="utf-8"))["disabled"] is True
 
 
+@pytest.mark.parametrize("store", ["postgres"], indirect=True)
+def test_a_downgrade_or_unlink_the_database_missed_is_no_success(
+    institution, admin, database_away, tmp_path, capsys
+):
+    place = institution()
+    _carol(admin, tmp_path)
+    grant = place.log_in(sub="subject-carol").grant
+
+    def missed_then_run_again(*command) -> None:
+        database_away(True)
+        assert admin(*command) == 1
+        assert "run the command again" in capsys.readouterr().err
+        place.issuer.exchange(grant, "site-a")  # still the old record
+        database_away(False)
+        assert admin(*command) == 0
+
+    missed_then_run_again("set-role", "carol", "user")
+    assert place.issuer.exchange(grant, "site-a").roles == ["user"]
+    missed_then_run_again("set-oidc-subject", "carol")
+    assert _refused(place.issuer.exchange, grant, "site-a") == "identity_ambiguous"
+
+
 @pytest.mark.parametrize("missing", ["database", "site name"])
 def test_a_purge_that_cannot_reach_the_record_says_so(
     admin, database, tmp_path, monkeypatch, capsys, missing
