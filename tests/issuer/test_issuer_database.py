@@ -1,0 +1,164 @@
+"""Migration 0162, the issuer's role, and the commands against a database."""
+
+from __future__ import annotations
+
+import json
+import stat
+
+import jwt
+import psycopg2
+import pytest
+from issuer_fakes import CONFIG_ENV, account, read_config, settings
+from umrs import migrations
+from umrs.api import audit_events
+from umrs.issuer import cli
+from umrs.issuer.store import IssuerStore
+
+MIGRATION = migrations.MIGRATIONS_DIR / "0162_login_grants.sql"
+
+
+def test_0162_follows_0161_and_is_the_only_one_with_its_number():
+    versions = [version for version, _ in migrations.get_migration_files()]
+    assert versions.count("0162") == 1
+    assert dict(migrations.get_migration_files())["0162"] == MIGRATION
+    assert versions.index("0162") == versions.index("0161") + 1
+
+
+def test_0162_can_run_twice(database):
+    database.run(MIGRATION.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("value", ["umrs-grant-abc", "", "A" * 64, "a" * 63])
+@pytest.mark.parametrize(
+    "insert",
+    [
+        "INSERT INTO login_starts VALUES (%s, now())",
+        "INSERT INTO login_used_tokens VALUES (%s, now())",
+        "INSERT INTO login_grants (grant_hash, username, method, second_factor, proven_at,"
+        " created_at, expires_at) VALUES (%s, 'a', 'provider', false, now(), now(), now())",
+    ],
+)
+def test_the_tables_take_hashes_only(database, insert, value):
+    with pytest.raises(psycopg2.errors.CheckViolation):
+        database.run(insert, value)
+    database.run(insert, "a" * 64)
+
+
+def test_the_documented_role_can_do_no_more(database):
+    connection = psycopg2.connect(database.issuer_url)
+    connection.autocommit = True
+    refused = (
+        "UPDATE users SET role = 'admin'",
+        "INSERT INTO users (username) VALUES ('mallory')",
+        "SELECT curve_public_key FROM users",
+        "SELECT details FROM audit_events",
+        "DELETE FROM audit_events",
+        "DELETE FROM login_used_tokens",
+        "SELECT * FROM projects",
+        "CREATE TABLE more (id int)",
+    )
+    try:
+        for statement in refused:
+            with (
+                connection.cursor() as cursor,
+                pytest.raises(psycopg2.errors.InsufficientPrivilege),
+            ):
+                cursor.execute(statement)
+    finally:
+        connection.close()
+
+
+def test_a_database_without_the_tables_stops_the_start(database, pool):
+    database.run("ALTER TABLE login_grants RENAME TO login_grants_away")
+    try:
+        with pytest.raises(psycopg2.errors.UndefinedTable):
+            IssuerStore(pool, ["site-a"]).check()
+    finally:
+        database.run("ALTER TABLE login_grants_away RENAME TO login_grants")
+    IssuerStore(pool, ["site-a"]).check()
+
+
+def test_old_rows_are_deleted_and_used_tokens_stay(database, pool):
+    now = 2_000_000_000.0
+    for name, age_days in (("old", 31), ("recent", 29)):
+        database.run(
+            "INSERT INTO login_grants (grant_hash, username, method, second_factor, proven_at,"
+            " created_at, expires_at) VALUES (%s, %s, 'provider', false, now(), now(),"
+            " to_timestamp(%s))",
+            ("a" if name == "old" else "b") * 64,
+            name,
+            now - age_days * 86400,
+        )
+    database.run("INSERT INTO login_used_tokens VALUES (%s, to_timestamp(0))", "c" * 64)
+    IssuerStore(pool, ["site-a"]).sweep(now)
+    assert database.run("SELECT username FROM login_grants") == [("recent",)]
+    assert database.run("SELECT count(*) FROM login_used_tokens") == [(1,)]
+
+
+# ── the commands ────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def command(database, tmp_path, monkeypatch):
+    """``umrs-issuer`` as the issuer's role, with Alice at site-a."""
+    read_config(tmp_path, settings(tmp_path))
+    monkeypatch.setenv(CONFIG_ENV, str(tmp_path / "issuer.json"))
+    monkeypatch.setenv("DATABASE_URL", database.issuer_url)
+    monkeypatch.setattr(audit_events, "_audit_store", None)
+    alice = account("site-a", "alice")
+    database.run(
+        "INSERT INTO users (venue, username, projects) VALUES (%s, %s, %s)",
+        *(alice.site, alice.username, json.dumps(alice.projects)),
+    )
+    return lambda *argv: cli.main(list(argv))
+
+
+def test_a_service_token_goes_to_a_private_file_and_an_audit_row(
+    command, database, tmp_path, capsys
+):
+    out = tmp_path / "token"
+    argv = ("service-token", "--site", "site-a", "--user", "alice", "--days", "30")
+    assert command(*argv, "--out", str(out)) == 0
+    token = out.read_text().strip()
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    claims = jwt.decode(token, options={"verify_signature": False})
+    assert (claims["aud"], claims["sub"]) == ("site-a", "alice")
+    said = capsys.readouterr()
+    assert token not in said.out + said.err
+    rows = database.run("SELECT event, actor, details FROM audit_events")
+    assert [(event, actor, details["jti"]) for event, actor, details in rows] == [
+        ("login.service_token", "operator", claims["jti"])
+    ]
+    assert command(*argv, "--out", "-") == 0
+    assert capsys.readouterr().out.count(".") == 2
+
+
+def test_a_refused_service_token_writes_nothing(command, tmp_path, capsys):
+    out = tmp_path / "token"
+    argv = ("service-token", "--user", "alice", "--out", str(out))
+    assert command(*argv, "--site", "site-a", "--days", "31") == 1
+    assert "1 to 30 days" in capsys.readouterr().err
+    assert command(*argv, "--site", "site-b", "--days", "1") == 1
+    assert not out.exists()
+
+
+def test_revoke_ends_the_logins_of_one_user(command, database, capsys):
+    for mark, name in (("a", "alice"), ("b", "alice"), ("c", "bob")):
+        database.run(
+            "INSERT INTO login_grants (grant_hash, username, method, second_factor, proven_at,"
+            " created_at, expires_at) VALUES (%s, %s, 'provider', false, now(), now(),"
+            " now() + interval '1 day')",
+            mark * 64,
+            name,
+        )
+    assert command("revoke", "--user", "alice") == 0
+    assert "ended 2 login(s)" in capsys.readouterr().out
+    live = database.run("SELECT username FROM login_grants WHERE revoked_at IS NULL")
+    assert live == [("bob",)]
+
+
+def test_an_unreachable_database_is_named(command, monkeypatch, capsys):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:hidden@127.0.0.1:1/none")
+    assert command("revoke", "--user", "alice") == 1
+    said = capsys.readouterr().err
+    assert "database" in said and "hidden" not in said
