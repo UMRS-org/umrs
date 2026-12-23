@@ -691,6 +691,18 @@ class TestDisabledStanding:
         # `memberships` then refuses every project but the token's own
         assert body["memberships"] == []
 
+    def test_the_standing_names_the_role_here(self, users) -> None:
+        users.create("root", role="admin")
+        users.create("bob")
+        client = _client(ProjectStore(_Conn()))
+        roles = {
+            name: client.get("/umrs/projects?standing_only=true", headers=_headers(name)).json()[
+                "role"
+            ]
+            for name in ("root", "bob", "nobody")
+        }
+        assert roles == {"root": "admin", "bob": "user", "nobody": ""}
+
     def test_re_enabling_restores_the_standing(self, users) -> None:
         users.create("carol", projects=["default"])
         client = _client(ProjectStore(_Conn()))

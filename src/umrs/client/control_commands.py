@@ -7,10 +7,20 @@ import re
 from umrs.core.TaskCmdStatus import TaskCmd
 
 PING_TIMEOUT_MS_DEFAULT = 2000
-MODEL_TYPE_CHOICES = ("llm", "embedding", "vision", "reranker", "ocr", "vlm")
+MODEL_TYPE_CHOICES = (
+    "llm",
+    "embedding",
+    "vision",
+    "reranker",
+    "ocr",
+    "vlm",
+    "science",
+)
 MODEL_SCOPE_CHOICES = ("system", "project", "user")
 WORKFLOW_SCOPE_CHOICES = ("system", "user")
 JOB_TYPE_CHOICES = ("endpoint_provision", "index_build", "cleanup")
+GRANT_ASSET_KIND_CHOICES = ("model", "knowledge_graph", "endpoint", "workflow")
+GRANTEE_KIND_CHOICES = ("user", "project", "circle")
 JOB_STATUS_FILTER_CHOICES = (
     "planned",
     "queued",
@@ -76,15 +86,60 @@ def configure_maintenance_parser(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def configure_model_register_parser(parser: argparse.ArgumentParser) -> None:
+class _InPlaceOfPath(argparse.Action):
+    """``--from``: the argument ``path`` is then not needed.
+
+    ``nargs="?"`` for ``path`` would refuse ``NAME --type llm PATH``, which
+    works today.
+    """
+
+    path: argparse.Action
+
+    def __call__(self, _parser, namespace, values, _option=None):
+        self.path.required = False
+        setattr(namespace, self.dest, values)
+
+
+def configure_model_register_parser(
+    parser: argparse.ArgumentParser, *, from_folder: bool = False
+) -> None:
+    """*from_folder* adds ``--from``, which needs HTTPS."""
     parser.add_argument("name", help="Model name (e.g., e5-base-v2)")
-    parser.add_argument("path", help="Filesystem path to model weights")
+    path = parser.add_argument("path", help="Filesystem path to model weights")
+    if from_folder:
+        source = parser.add_argument(
+            "--from",
+            action=_InPlaceOfPath,
+            dest="from_folder",
+            default=None,
+            metavar="FOLDER",
+            help=(
+                "In place of PATH: send this local folder with the script and the "
+                "model files to your bucket (needs --type science and an HTTPS "
+                "gateway address)"
+            ),
+        )
+        source.path = path  # type: ignore[attr-defined]
+        parser.add_argument(
+            "--bucket",
+            default=None,
+            help="Your bucket for --from (default: your bucket 'models')",
+        )
     parser.add_argument(
         "--type",
         choices=MODEL_TYPE_CHOICES,
         default="llm",
         dest="model_type",
-        help="Model type",
+        help="Model type (science: one Python script, see --script-file)",
+    )
+    parser.add_argument(
+        "--script-file",
+        default=None,
+        metavar="FILE",
+        help=(
+            "YAML or JSON file with the script block of a science model: file, "
+            "input, output, image, resources, parameters (needs --type science)"
+        ),
     )
     parser.add_argument(
         "--scope",
@@ -102,6 +157,40 @@ def configure_model_register_parser(parser: argparse.ArgumentParser) -> None:
         "--huggingface-id",
         default=None,
         help="HuggingFace repo ID (for reference)",
+    )
+
+
+def configure_run_files_parser(parser: argparse.ArgumentParser) -> None:
+    """``--data`` and ``--download`` of the commands that run something."""
+    parser.add_argument(
+        "--data",
+        action="append",
+        default=[],
+        metavar="[DEST=]PATH",
+        help="Local file or folder to send as input (repeatable). It goes where the "
+        "workflow declares its input; with more than one, name it: images/=./scans. "
+        "Needs an HTTPS gateway address. The command then waits for the run",
+    )
+    parser.add_argument(
+        "--download",
+        default=None,
+        metavar="DIR",
+        help="Wait for the run, then copy its output files into DIR",
+    )
+
+
+def configure_model_run_parser(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("name", help="Name or id of a registered script model")
+    configure_run_files_parser(parser)
+    parser.add_argument(
+        "--params",
+        default=WORKFLOW_PARAMS_DEFAULT,
+        help="JSON object with the parameters of the script",
+    )
+    parser.add_argument(
+        "--bucket",
+        default=None,
+        help="Your bucket for input and output (default: your bucket 'm-runs')",
     )
 
 
@@ -276,6 +365,117 @@ def configure_endpoint_status_parser(parser: argparse.ArgumentParser) -> None:
 
 def configure_endpoint_stop_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("job_id", help="Endpoint provision job ID to stop")
+
+
+def configure_bucket_access_parser(parser: argparse.ArgumentParser) -> None:
+    """Show or replace a bucket's ADR-080 access list."""
+    parser.add_argument("bucket", help="Bucket name, e.g. <you>.<project>.<alias>")
+    parser.add_argument(
+        "--set",
+        dest="access_set",
+        action="append",
+        default=None,
+        metavar="SCOPE",
+        help=(
+            "Grant user:<id>, project:<id>, circle:<project>/<id>, or system; "
+            "repeat for several scopes"
+        ),
+    )
+    parser.add_argument(
+        "--private",
+        action="store_true",
+        help="Remove every access entry (owner only)",
+    )
+
+
+def configure_grant_parser(parser: argparse.ArgumentParser) -> None:
+    """Share an asset through the version-pinned grant routes."""
+    subparsers = parser.add_subparsers(dest="grant_action", required=True)
+
+    create = subparsers.add_parser("create", help="Share an asset")
+    create.add_argument("asset_kind", choices=GRANT_ASSET_KIND_CHOICES)
+    create.add_argument("asset_id", help="Asset identifier")
+    create.add_argument("grantee_kind", choices=GRANTEE_KIND_CHOICES)
+    create.add_argument(
+        "grantee_id", help="User, project, or project/circle identifier"
+    )
+    create.add_argument(
+        "--version-pin",
+        default=None,
+        help="Share only this asset version (default: follow the current version)",
+    )
+    create.add_argument(
+        "--expires-at",
+        default=None,
+        help="Optional expiry as an ISO-8601 timestamp",
+    )
+
+    list_parser = subparsers.add_parser("list", help="List grants on an asset")
+    list_parser.add_argument("asset_kind", choices=GRANT_ASSET_KIND_CHOICES)
+    list_parser.add_argument("asset_id", help="Asset identifier")
+
+    subparsers.add_parser("mine", help="List grants received by the caller")
+
+    revoke = subparsers.add_parser("revoke", help="Revoke a grant")
+    revoke.add_argument("grant_id", help="Grant identifier")
+
+
+def configure_quota_parser(parser: argparse.ArgumentParser) -> None:
+    """Add the read-only ``quota show`` command."""
+    quota_sub = parser.add_subparsers(dest="quota_action", required=True)
+    quota_sub.add_parser("show", help="Show the caller's quota units (HTTPS)")
+
+
+def configure_vision_parser(parser: argparse.ArgumentParser) -> None:
+    """Add the HTTPS-only vision inference task commands."""
+    vision_sub = parser.add_subparsers(dest="vision_action", required=True)
+
+    submit = vision_sub.add_parser("submit", help="Submit an S3 image for inference")
+    submit.add_argument("image_uri", help="S3 URI or project-scoped image key")
+    submit.add_argument("--model", default=None, help="Vision endpoint model name")
+    submit.add_argument(
+        "--endpoint-id", default=None, help="Specific endpoint job identifier"
+    )
+    submit.add_argument("--adapter", default=None, help="Vision adapter name")
+    submit.add_argument(
+        "--config",
+        dest="inference_config",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Inference config entry (repeatable; a JSON object is also accepted)",
+    )
+    submit.add_argument(
+        "--config-json",
+        default=None,
+        help="Inference configuration as a JSON object",
+    )
+    submit.add_argument("--output-bucket", default=None, help="Output S3 bucket")
+    submit.add_argument("--ttl-sec", type=int, default=None, help="Presigned URL TTL")
+
+    for action in ("status", "get", "cancel"):
+        task = vision_sub.add_parser(action, help=f"{action.title()} a vision task")
+        task.add_argument("task_id", help="Vision inference task identifier")
+        task.add_argument("--model", default=None, help="Vision endpoint model name")
+        task.add_argument(
+            "--endpoint-id", default=None, help="Specific endpoint job identifier"
+        )
+
+
+def configure_hpc_parser(parser: argparse.ArgumentParser) -> None:
+    """The caller's own HPC account: read it, link and unlink projects."""
+    hpc_sub = parser.add_subparsers(dest="hpc_action", required=True)
+    hpc_sub.add_parser("show", help="Show your HPC account and project links")
+    link = hpc_sub.add_parser("link", help="Link a project to your allocation")
+    link.add_argument("project_id", metavar="PROJECT", help="Project identifier")
+    link.add_argument(
+        "--account",
+        required=True,
+        metavar="ALLOCATION",
+        help="Allocation (Slurm account) the site lists for your login",
+    )
+    unlink = hpc_sub.add_parser("unlink", help="Remove the link of a project")
+    unlink.add_argument("project_id", metavar="PROJECT", help="Project identifier")
 
 
 _LONG_DURATION_RE = re.compile(
@@ -579,6 +779,47 @@ def parse_json_object_arg(raw: str, *, field_name: str) -> dict[str, object]:
     return parsed
 
 
+def _parse_vision_scalar(value: str) -> object:
+    """Parse the scalar values accepted by ``r4 vision --config``."""
+    lowered = value.lower()
+    if lowered in {"true", "false"}:
+        return lowered == "true"
+    if lowered in {"null", "none"}:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        pass
+    try:
+        return float(value)
+    except ValueError:
+        return value
+
+
+def parse_vision_config(
+    entries: list[str] | str | None, config_json: str | None
+) -> dict[str, object]:
+    """Combine the JSON and repeatable KEY=VALUE vision config options."""
+    config = (
+        parse_json_object_arg(config_json, field_name="config-json")
+        if config_json
+        else {}
+    )
+    if isinstance(entries, str):
+        entries = [entries]
+    for item in entries or []:
+        if item.lstrip().startswith("{"):
+            config.update(parse_json_object_arg(item, field_name="config"))
+            continue
+        if "=" not in item:
+            raise ValueError(f"Invalid --config value {item!r}; expected KEY=VALUE")
+        key, value = item.split("=", 1)
+        if not key:
+            raise ValueError("Invalid --config value: the key must not be empty")
+        config[key] = _parse_vision_scalar(value)
+    return config
+
+
 def prepare_control_command_line(command_line: str) -> str:
     prepared = command_line
     for option_name in ("--params", "--spec"):
@@ -676,6 +917,8 @@ def configure_admin_user_parser(
 
 __all__ = [
     "ENDPOINT_IDLE_TTL_DEFAULT",
+    "GRANTEE_KIND_CHOICES",
+    "GRANT_ASSET_KIND_CHOICES",
     "JOB_MAX_ATTEMPTS_DEFAULT",
     "JOB_PROJECT_DEFAULT",
     "JOB_SPEC_DEFAULT",
@@ -692,18 +935,25 @@ __all__ = [
     "build_control_command_parser",
     "configure_admin_token_parser",
     "configure_admin_user_parser",
+    "configure_bucket_access_parser",
     "configure_endpoint_list_parser",
     "configure_endpoint_status_parser",
     "configure_endpoint_stop_parser",
     "configure_endpoint_up_parser",
+    "configure_grant_parser",
+    "configure_hpc_parser",
     "configure_job_cancel_parser",
     "configure_job_submit_parser",
     "configure_maintenance_parser",
     "configure_model_download_parser",
     "configure_model_list_parser",
     "configure_model_register_parser",
+    "configure_model_run_parser",
     "configure_ping_parser",
+    "configure_quota_parser",
+    "configure_run_files_parser",
     "configure_status_parser",
+    "configure_vision_parser",
     "configure_workflow_cancel_parser",
     "configure_workflow_errors_parser",
     "configure_workflow_executions_parser",
@@ -717,5 +967,6 @@ __all__ = [
     "configure_workflow_visualize_parser",
     "parse_duration_seconds",
     "parse_json_object_arg",
+    "parse_vision_config",
     "prepare_control_command_line",
 ]

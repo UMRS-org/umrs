@@ -177,6 +177,24 @@ class ACLEnforcer:
                 f"Not authorized to modify {model.scope.value} models",
             )
 
+    def enforce_delete(self, model: ModelEntry, ctx: AccessContext) -> None:
+        """``enforce_write``, and a model with a script is deleted only by its
+        owner or an administrator. Every member may write a project model, and
+        could then register another script under the same name: everyone who
+        runs the model by its name would run that script (plan step B2)."""
+        self.enforce_write(model, ctx)
+        if model.script is None or ctx.is_admin:
+            return
+        if model.owner_id is None or model.owner_id != ctx.user_id:
+            who = "the owner" if model.owner_id else "an administrator"
+            raise PermissionDeniedError(
+                ctx.user_id,
+                model.name,
+                "delete",
+                f"Only {who} can delete a model with a script. "
+                "Everyone who uses it runs that script",
+            )
+
     def enforce_create(
         self,
         scope: ModelScope,

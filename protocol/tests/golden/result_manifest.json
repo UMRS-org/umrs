@@ -1,0 +1,94 @@
+{
+  "execution_id": "wf-0123456789ab",
+  "status": "failed",
+  "schema_version": 1,
+  "kind": "workflow_run",
+  "partial": true,
+  "project_id": "project-a",
+  "job_id": "job-0001",
+  "attempt_id": "att-0002",
+  "attempt_no": 2,
+  "started_at": "2026-12-18T01:00:00+00:00",
+  "finished_at": "2026-12-18T01:05:00+00:00",
+  "error": "segment: run() raised: out of memory",
+  "source": {
+    "name": "cell-segmentation",
+    "version": "1.2.0",
+    "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "models": [{"id": "sam3", "version": null}],
+  "steps": [
+    {
+      "name": "prepare",
+      "status": "succeeded",
+      "error": null,
+      "image": "registry.example/step:1",
+      "model": null
+    },
+    {
+      "name": "segment",
+      "status": "failed",
+      "error": "run() raised: out of memory",
+      "image": "registry.example/step:1",
+      "model": "sam3"
+    }
+  ],
+  "inputs": [
+    {
+      "bucket": "alice.p.cells",
+      "key": null,
+      "prefix": null,
+      "parameter": "bucket",
+      "step": null,
+      "version": null,
+      "etag": null,
+      "size_bytes": null
+    },
+    {
+      "bucket": "alice.p.cells",
+      "key": "raw/a.tif",
+      "prefix": null,
+      "parameter": "image",
+      "step": "prepare",
+      "version": null,
+      "etag": null,
+      "size_bytes": null
+    }
+  ],
+  "outputs": [
+    {
+      "bucket": "alice.p.cells-output",
+      "key": "runs/wf-0123456789ab/prepare/tiles.json",
+      "step": "prepare",
+      "role": "step_output",
+      "partial": false,
+      "storage": "object_store",
+      "version": null,
+      "etag": "9a0364b9e99bb480dd25e1f0284c8555",
+      "size_bytes": 4,
+      "media_type": "application/json",
+      "checksum": {
+        "value": "2222222222222222222222222222222222222222222222222222222222222222",
+        "state": "verified",
+        "algorithm": "sha256"
+      }
+    },
+    {
+      "bucket": "alice.p.cells-output",
+      "key": "runs/wf-0123456789ab/segment/mask.png",
+      "step": "segment",
+      "role": "step_output",
+      "partial": true,
+      "storage": null,
+      "version": null,
+      "etag": null,
+      "size_bytes": null,
+      "media_type": null,
+      "checksum": null
+    }
+  ],
+  "outputs_total": 2,
+  "next_cursor": null,
+  "truncated": [],
+  "warnings": [{"section": "outputs", "reason": "an example warning"}]
+}

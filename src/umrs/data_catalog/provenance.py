@@ -7,7 +7,9 @@ paths only, and they hash the bytes as they pass through the server:
 
 * the files upload route (``umrs.api.files``): ``source_kind=local_upload``;
 * step-lane output collection (``umrs.server.step_staging.collect_out``):
-  ``source_kind=step_output`` with the execution id and step.
+  ``source_kind=step_output`` with the execution id and step; a verified
+  playable copy also gets ``derivative_of`` (the source sha256, alpha M-2:
+  ``umrs.data_catalog.derivative_manifest``).
 
 A row is written ``verified`` only when the server itself hashed every byte
 it stored and the stored version's ETag is the MD5 of those bytes. An
@@ -61,8 +63,18 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+#: ``source_import`` (migration 0159, wave I-3): bytes an ADR-131 D-4 import
+#: brought through the intake; ``source_ref`` holds the origin and its lane.
+#: ``nextcloud`` stays readable for old rows.
 SOURCE_KINDS = frozenset(
-    {"local_upload", "nextcloud", "step_output", "review_record", "legacy"}
+    {
+        "local_upload",
+        "nextcloud",
+        "source_import",
+        "step_output",
+        "review_record",
+        "legacy",
+    }
 )
 SHA256_STATES = frozenset({"pending", "verified", "mismatch"})
 DEFAULT_CONTENT_TYPE = "application/octet-stream"
@@ -86,6 +98,7 @@ _COLUMNS = (
     "project_id",
     "execution_id",
     "step",
+    "derivative_of",
 )
 
 
@@ -106,6 +119,9 @@ class ObjectProvenance:
     project_id: str | None = None
     execution_id: str | None = None
     step: str | None = None
+    #: The source's sha256 when this object is a verified playable copy of
+    #: it (ADR-115 D-2/D-8; written only by step collection, M-2).
+    derivative_of: str | None = None
 
     @property
     def legacy(self) -> bool:
@@ -257,6 +273,37 @@ def record_best_effort(pool: Any, row: ObjectProvenance) -> bool:
         pool.putconn(conn)
 
 
+_ADOPT_LEGACY = (
+    "UPDATE object_provenance SET source_kind = %s, "
+    "source_ref = source_ref || %s::jsonb, "
+    "uploader = COALESCE(uploader, %s), project_id = COALESCE(project_id, %s) "
+    "WHERE bucket = %s AND key = %s AND etag = %s AND source_kind = 'legacy'"
+)
+
+
+def adopt_legacy(conn: Any, row: ObjectProvenance) -> None:
+    """Give *row*'s origin (``source_kind``, ``source_ref``, uploader,
+    project) to a ``legacy`` row of the same object version, on *conn* (the
+    caller commits). A writer whose own row was lost (a best-effort
+    :func:`record` that failed, then ``OBJECT_VERIFY`` attested the object
+    as legacy) still leaves its origin; a row with an origin is never
+    rewritten."""
+    _check(row)
+    with conn.cursor() as cur:
+        cur.execute(
+            _ADOPT_LEGACY,
+            (
+                row.source_kind,
+                json.dumps(row.source_ref, default=str),
+                row.uploader,
+                row.project_id,
+                row.bucket,
+                row.key,
+                row.etag,
+            ),
+        )
+
+
 def _rollback(conn: Any) -> None:
     try:
         conn.rollback()
@@ -376,6 +423,41 @@ def lookup_many_best_effort(
     )
 
 
+_SELECT_DERIVATIVES = (
+    f"SELECT {', '.join(_COLUMNS)} FROM ("
+    f"SELECT DISTINCT ON (bucket, key) {', '.join(_COLUMNS)}, created_at "
+    "FROM object_provenance "
+    f"WHERE etag <> '{RESERVED_ETAG}' "
+    "ORDER BY bucket, key, created_at DESC"
+    ") newest WHERE derivative_of = %s ORDER BY created_at DESC"
+)
+
+
+def lookup_derivatives(conn: Any, derivative_of: str) -> list[ObjectProvenance]:
+    """Rows whose lineage names *derivative_of*, newest first.
+
+    Deduplicate object versions before applying the lineage predicate: an
+    older derivative must not describe a key whose newest row is unrelated.
+    The caller checks each row's verification and access scope: this query is
+    the indexed candidate lookup, not an authorization decision.
+    """
+    with conn.cursor() as cur:
+        cur.execute(_SELECT_DERIVATIVES, (derivative_of,))
+        return [_row_from(found) for found in cur.fetchall()]
+
+
+def lookup_derivatives_best_effort(
+    pool: Any, derivative_of: str
+) -> list[ObjectProvenance]:
+    """Read derivative candidates, or none when provenance is unavailable."""
+    return _on_pooled(
+        pool,
+        lambda conn: lookup_derivatives(conn, derivative_of),
+        [],
+        "a derivative lookup",
+    )
+
+
 _SELECT_EXECUTION = (
     f"SELECT {', '.join(_COLUMNS)} FROM ("
     f"SELECT DISTINCT ON (bucket, key) {', '.join(_COLUMNS)}, created_at "
@@ -399,18 +481,24 @@ def rows_of_execution(
         return [_row_from(found) for found in cur.fetchall()]
 
 
+def rows_of_execution_or_none(
+    pool: Any, execution_id: str, buckets: list[str]
+) -> list[ObjectProvenance] | None:
+    """:func:`rows_of_execution` on a pooled connection; None when there is
+    no pool or the read failed, so a caller can say the rows are unknown."""
+    return _on_pooled(
+        pool,
+        lambda conn: rows_of_execution(conn, execution_id, buckets),
+        None,
+        f"the outputs of {execution_id}",
+    )
+
+
 def rows_of_execution_best_effort(
     pool: Any, execution_id: str, buckets: list[str]
 ) -> list[ObjectProvenance]:
-    """:func:`rows_of_execution` on a pooled connection; none on failure."""
-    return list(
-        _on_pooled(
-            pool,
-            lambda conn: rows_of_execution(conn, execution_id, buckets),
-            [],
-            f"the outputs of {execution_id}",
-        )
-    )
+    """:func:`rows_of_execution_or_none`; an empty list when unknown."""
+    return rows_of_execution_or_none(pool, execution_id, buckets) or []
 
 
 # ── the writers' one call each ──────────────────────────────────────────────
@@ -476,17 +564,29 @@ def provenance_row(
 
 
 def record_step_outputs(
-    s3_client: Any, outputs: list[HashedObject], *, execution_id: str, step: str
+    s3_client: Any,
+    outputs: list[HashedObject],
+    *,
+    execution_id: str,
+    step: str,
+    origins: dict[str, dict[str, Any]] | None = None,
 ) -> int:
     """Provenance for a step's collected outputs through the process pool;
-    the number of rows written (0 with no pool installed)."""
+    the number of rows written (0 with no pool installed). *origins* adds
+    fields per object key (``derivative_of`` and ``source_ref`` for a
+    playable copy, ``umrs.data_catalog.derivative_manifest``)."""
     pool = provenance_pool()
     if pool is None or not outputs:
         return 0
     written = 0
     for obj in outputs:
         row = provenance_row(
-            s3_client, obj, "step_output", execution_id=execution_id, step=step
+            s3_client,
+            obj,
+            "step_output",
+            execution_id=execution_id,
+            step=step,
+            **(origins or {}).get(obj.key, {}),
         )
         written += bool(row is not None and record_best_effort(pool, row))
     return written
@@ -505,6 +605,16 @@ CREATE_ONLY_PREFIXES = ("reviews/",)
 
 SERVER_ONLY = "server_only"
 CREATE_ONLY = "create_only"
+
+#: The intake area (ADR-115 D-6, O-8: write-once originals), in every bucket:
+#: written only through an upload record (``/umrs/uploads/manifests``), which
+#: verifies the bytes; the single-request files upload refuses it (wave I-4).
+INTAKE_PREFIX = "intake/"
+
+
+def intake_key(key: str) -> bool:
+    """Whether *key* (as the store names it) is under :data:`INTAKE_PREFIX`."""
+    return str(key or "").lstrip("/").startswith(INTAKE_PREFIX)
 
 
 def output_prefix_rule(bucket: str, key: str) -> str | None:
@@ -753,6 +863,7 @@ __all__ = [
     "CREATE_ONLY",
     "CREATE_ONLY_PREFIXES",
     "DEFAULT_CONTENT_TYPE",
+    "INTAKE_PREFIX",
     "OUTPUT_BUCKET_SUFFIX",
     "RESERVED_ETAG",
     "SERVER_ONLY",
@@ -765,11 +876,15 @@ __all__ = [
     "ObjectUnreadable",
     "Sha256Reader",
     "VerifyOutcome",
+    "adopt_legacy",
     "content_type_for",
     "hashed",
+    "intake_key",
     "legacy_record",
     "live_etag",
     "lookup",
+    "lookup_derivatives",
+    "lookup_derivatives_best_effort",
     "lookup_many",
     "lookup_many_best_effort",
     "output_prefix_rule",
@@ -782,6 +897,7 @@ __all__ = [
     "reserve_create_only",
     "rows_of_execution",
     "rows_of_execution_best_effort",
+    "rows_of_execution_or_none",
     "set_provenance_pool",
     "verify_object",
     "verify_object_pooled",

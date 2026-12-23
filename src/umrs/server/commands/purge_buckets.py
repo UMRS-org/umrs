@@ -39,6 +39,7 @@ class PurgeBucketsHandler(CommandHandler):
             client_id,
             payload_str,
             configure_file=ctx.configure_file,
+            buckets_cfg=ctx.buckets_cfg,
         )
         _send_reply(ctx, zmq_sender_id, response_json, "PURGE_BUCKETS")
         update_status(TaskStatus.COMPLETED)

@@ -1120,6 +1120,20 @@ def _wire_run_release() -> None:
         logger.warning("run release: oracle not wired", exc_info=True)
 
 
+def _wire_intake_janitor(application: Any) -> None:
+    """Wave I-3: the janitor expires idle intake uploads and takes up the
+    verdicts of completed ones (``umrs.api._intake_janitor``)."""
+    try:
+        from umrs.api._intake_janitor import wire_janitor
+        from umrs.orchestrator.janitor import get_janitor
+
+        wire_janitor(
+            get_janitor(), lambda: getattr(application.state, "umrs_db_pool", None)
+        )
+    except Exception:  # boot must survive; uploads then wait for the next boot
+        logger.warning("intake janitor: not wired", exc_info=True)
+
+
 def _stop_lifespan_runners(
     application: Any, security_watch: Any, hosts: Any, account_sweep: Any
 ) -> None:
@@ -1206,6 +1220,7 @@ def _create_app():
     from umrs.api.llm import router as llm_router
     from umrs.api.loop import router as loops_router
     from umrs.api.mcp import router as mcp_router
+    from umrs.api.media import router as media_router
     from umrs.api.models import router as models_router
     from umrs.api.ops import router as ops_router
     from umrs.api.pipelines import router as pipelines_router
@@ -1243,6 +1258,7 @@ def _create_app():
         # start outlive the call (umrs.server.main_loop).
         set_main_loop(asyncio.get_running_loop())
         _wire_run_release()
+        _wire_intake_janitor(application)
         start_janitor()
         logger.info("Janitor started via lifespan hook")
         from umrs.server.endpoint_relay import start_endpoint_relay, stop_endpoint_relay
@@ -1295,11 +1311,33 @@ def _create_app():
 
     setup_otel(app, service_label="umrs-http-sidecar")
 
+    # A signed admin identity counts only with this venue's own record
+    # (UMRS_VENUE_ADMIN; read here so a misspelt mode stops the start).
+    from umrs.admin.venue_admin import venue_admin_mode
+    from umrs.api.venue_admin_gate import VenueAdminMiddleware
+
+    logger.info("venue admin check: %s", venue_admin_mode())
+    app.add_middleware(VenueAdminMiddleware)
+
+    # Token classes this server accepts (ADR-137); a wrong setting stops the start.
+    from umrs.shared.auth import check_jwt_settings
+
+    logger.info("token settings: %s", check_jwt_settings())
+
+    from umrs.shared.hpc_user_work_access import user_work_record_mode
+
+    logger.info("user work record check: %s", user_work_record_mode())
+
     # Correlation ID middleware: extracts X-Request-ID from Gateway (NGINX)
     # or X-Correlation-ID from R4 SDK; makes it available via get_request_id().
     from umrs.server.correlation import CorrelationIDMiddleware
 
     app.add_middleware(CorrelationIDMiddleware)
+
+    # H-4a: trust the edge venue only with the signed gateway identity.
+    from umrs.api.request_venue import RequestVenueMiddleware
+
+    app.add_middleware(RequestVenueMiddleware)
 
     # JSON bodies above UMRS_MAX_JSON_BODY_BYTES (default 64 MiB) are a 413
     # before they are read (2026-10-21: a 300 MB body took ~1 GB of RSS).
@@ -1358,6 +1396,7 @@ def _create_app():
     app.include_router(llm_router)
     app.include_router(loops_router)
     app.include_router(mcp_router)
+    app.include_router(media_router)
     # NOTE: no separate policy_router — policy endpoints live on the models
     # router itself; mounting it twice was a duplicate-registration of every
     # /umrs/models route (route_inventory captured 19 dupes, belt red 2026-09-16).
@@ -1492,19 +1531,28 @@ def _create_app_or_refuse():
     """Build the sidecar app on its daemon thread; None disables the sidecar.
 
     Any build failure leaves the daemon running without its sidecar, except
-    a database behind its migrations under ``UMRS_REQUIRE_MIGRATED=1``: that
-    stops the whole server process with exit code
-    :data:`REFUSE_TO_START_EXIT_CODE`. The sidecar runs on a daemon thread, so
+    a database behind its migrations under ``UMRS_REQUIRE_MIGRATED=1``, a
+    misspelt ``UMRS_VENUE_ADMIN`` or ``UMRS_USER_WORK_REQUIRES_RECORD`` and a
+    wrong ``JWT_*`` token setting: those stop the whole server process with exit
+    code :data:`REFUSE_TO_START_EXIT_CODE`. The sidecar runs on a daemon thread, so
     raising here would stop only the thread; a SIGTERM to itself is ignored
     when the server is PID 1 in a container (no handler is installed, and the
     kernel drops default-action signals to a namespace's init), so it exits
     with ``os._exit`` after flushing the log.
     """
+    from umrs.admin.venue_admin import VenueAdminModeError
     from umrs.server.migration_guard import PendingMigrationsError
+    from umrs.shared.hpc_user_work_access import UserWorkRecordModeError
+    from umrs.shared.site_tokens import JWTSettingsError
 
     try:
         return _create_app()
-    except PendingMigrationsError as exc:
+    except (
+        PendingMigrationsError,
+        VenueAdminModeError,
+        UserWorkRecordModeError,
+        JWTSettingsError,
+    ) as exc:
         logger.critical("UMRS server refuses to start: %s", exc)
         logging.shutdown()
         os._exit(REFUSE_TO_START_EXIT_CODE)

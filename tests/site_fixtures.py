@@ -20,5 +20,10 @@ def site_file(site: str) -> Path:
     return DEPLOY / site / "site.yaml"
 
 
+def user_only_site_file(site: str) -> Path:
+    """The front with user work under the person's own account only."""
+    return DEPLOY / site / "site.user-only.yaml"
+
+
 def roster_file(site: str, name: str) -> Path:
     return DEPLOY / site / name

@@ -268,12 +268,15 @@ def _resumed_request(endpoint: RegisteredEndpoint) -> ProvisionRequest:
 
 
 def _record_attempt(
-    request: ProvisionRequest, job_id: str, *, ok: bool, error: str | None = None
+    request: ProvisionRequest,
+    job_id: str,
+    *,
+    venue: str,
+    ok: bool,
+    error: str | None = None,
 ) -> None:
-    """The attempt's outcome, for the failing re-provision cap."""
-    key = AttemptKey(
-        request.project_id, request.model, request.variant, current_venue()
-    )
+    """The attempt's outcome at ``venue``, for the failing re-provision cap."""
+    key = AttemptKey(request.project_id, request.model, request.variant, venue)
     record_attempt(
         key, job_id=job_id, ok=ok, error=error, actor=request.requesting_user or ""
     )
@@ -998,7 +1001,7 @@ class OrchestrationService:
                 self._mark_unless_stopping(job_id, EndpointStatus.READY)
                 # ADR-109 D-2: each co-serving's role probe, in the background.
                 start_co_served_probes(self, job_id)
-                _record_attempt(request, job_id, ok=True)
+                _record_attempt(request, job_id, venue=current_venue(), ok=True)
                 if progress:
                     progress("ready", {"models": readiness_result.models})
                 endpoint = self.registry.get_by_job_id(job_id)
@@ -1079,7 +1082,9 @@ class OrchestrationService:
         (``provision_path_counts``, re-review N6).
         """
         if got_far and provision_path_counts(self.registry.get_by_job_id(job_id)):
-            _record_attempt(request, job_id, ok=False, error=error)
+            _record_attempt(
+                request, job_id, venue=current_venue(), ok=False, error=error
+            )
         else:
             logger.info(
                 "provision attempt %s failed without counting toward the failure "

@@ -118,6 +118,16 @@ def test_default_user_account_without_a_link_refuses_by_name(enrolment, reason):
     assert _reason(site, enrolment, project="proj-z", admin=True) == reason
 
 
+@pytest.mark.parametrize(
+    ("project", "named"), [("proj-z", "proj-z"), ("", "<project>"), (None, "<project>")]
+)
+def test_the_missing_link_refusal_names_the_link_command(project, named):
+    with pytest.raises(HpcAccessRefused) as info:
+        _resolve(_site(default="user_account"), _with(ACTIVE_ACCOUNT), project=project)
+    command = f"'r4 hpc link --project {named} --account <allocation> --site site-x'"
+    assert command in info.value.detail
+
+
 @pytest.mark.parametrize("enrolment", [None, Enrolment(), _with(ACTIVE_ACCOUNT)])
 def test_default_service_account_without_a_link_keeps_the_wave_a_rules(enrolment):
     site = _site(default="service_account")

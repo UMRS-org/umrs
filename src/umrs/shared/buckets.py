@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Union
@@ -32,6 +33,9 @@ class ServerBucketEntry:
     # When True, the mini-rivault backend endpoint serving this bucket's model
     # is left warm after a processing batch instead of being auto-released.
     keep_endpoint: bool = False
+    # ``{"modality", "task", "model"}`` when the owner configured the bucket
+    # through the API; None for an entry of a user config file.
+    api_settings: dict[str, str] | None = None
 
 
 @dataclass
@@ -58,9 +62,32 @@ class BucketsCfg:
 
     def __init__(self):
         self._store: dict[str, BucketEntry] = {}
+        #: Server side: every bucket the user config files name, also one that
+        #: could not be set up. Settings from the API never replace these.
+        self.config_file_buckets: frozenset[str] = frozenset()
+        #: Server side: what the last start or reload could not use of the config
+        #: files, and what their users should know, as ``configure_user`` lists it.
+        self.config_errors: list[dict[str, Any]] = []
+
+    def errors_of(self, username: str) -> list[dict[str, Any]]:
+        return [e for e in self.config_errors if e["username"] == username]
+
+    def add_config_file_bucket(self, key: str):
+        self.config_file_buckets |= {key}
 
     def store(self, key: str, entry: BucketEntry):
         self._store[key] = entry
+
+    def publish(self, key: str, entry: BucketEntry):
+        """``store`` for a configuration other threads are reading: it swaps
+        the dict, as ``replace_cfg`` does, so no loop over the entries sees it
+        change. Writers hold ``bucket_pipeline.CONFIGURATION_LOCK``."""
+        self._store = {**self._store, key: entry}
+
+    def withdraw(self, keys: Iterable[str]):
+        """Take entries out, the way ``publish`` puts them in."""
+        gone = set(keys)
+        self._store = {k: v for k, v in self._store.items() if k not in gone}
 
     def get(
         self,
@@ -114,6 +141,8 @@ class BucketsCfg:
             raise TypeError(
                 f"Cannot replace {type(self).__name__} with {type(other).__name__}"
             )
+        self.config_file_buckets = other.config_file_buckets
+        self.config_errors = list(other.config_errors)
         self._store = other._store.copy()
 
     def items(self):

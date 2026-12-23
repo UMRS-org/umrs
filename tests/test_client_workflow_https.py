@@ -1,0 +1,512 @@
+"""``umrs`` commands over HTTPS, through ``main()``: workflow, job, endpoint, bucket."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import client_umrs
+import pytest
+from umrs.client import transport as transport_module
+from umrs.client import workflow_http
+from umrs.client.transport import HTTPResult, TransportConfig
+from umrs.shared import connection_profiles
+
+_GATEWAY = "https://gateway.example/site"
+_EXECUTION = {"execution_id": "wf-1", "workflow_name": "wf", "status": "running", "progress": 0.5}
+
+
+class _Gateway:
+    """Answers the next request and records what was sent."""
+
+    def __init__(self):
+        self.sent = []
+        self.answer = HTTPResult(200, {"status": "ok"})
+
+    def open(self, _transport, request):
+        self.sent.append(request)
+        return self.answer
+
+
+@pytest.fixture
+def gateway(monkeypatch):
+    fake = _Gateway()
+    monkeypatch.setattr(
+        transport_module.GatewayTransport, "_open", lambda self, req: fake.open(self, req)
+    )
+    return fake
+
+
+@pytest.fixture
+def umrs(monkeypatch, tmp_path, capsys):
+    """Run one ``umrs`` command line; ZeroMQ and the CURVE session are forbidden."""
+    for name in ("UMRS_JWT_TOKEN", "UMRS_API_KEY", "UMRS_SERVER_HOST", "UMRS_CONTROL_PORT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    profile = tmp_path / "site.json"
+    profile.with_suffix(".token").write_text("file-token\n", encoding="utf-8")
+    connection = SimpleNamespace(
+        gateway_url=_GATEWAY,
+        profile_name="site",
+        profile_path=str(profile),
+        server_host="127.0.0.1",
+        control_port=5555,
+        tunnel_mode=False,
+        health_check_timeout_ms=10,
+    )
+    config = SimpleNamespace(
+        user=SimpleNamespace(path=None, valid=False),
+        s3=SimpleNamespace(path=None, valid=False, source=None),
+    )
+    monkeypatch.setattr(client_umrs, "resolve_connection", lambda **_kw: connection)
+    monkeypatch.setattr(client_umrs, "resolve_loaded_config", lambda **_kw: config)
+    for name in ("MessageQueue", "_bootstrap_curve_session_or_exit"):
+        monkeypatch.setattr(client_umrs, name, lambda *_a, **_kw: pytest.fail("ZeroMQ was opened"))
+
+    def command(*argv):
+        monkeypatch.setattr(client_umrs.sys, "argv", ["umrs", *argv])
+        with pytest.raises(SystemExit) as stopped:
+            client_umrs.main()
+        return stopped.value.code, capsys.readouterr().out
+
+    return SimpleNamespace(command=command, connection=connection, profile=profile)
+
+
+def test_run_posts_the_parameters_with_the_token_and_no_actor(umrs, gateway, monkeypatch):
+    buckets = {"b": SimpleNamespace(path_to_bucket="me.xp.b")}
+    monkeypatch.setattr(
+        client_umrs,
+        "_resolve_workflow_bucket",
+        lambda _ctx, alias: buckets[alias].path_to_bucket,
+    )
+    gateway.answer = HTTPResult(
+        200, {"status": "ok", "execution_id": "wf-1", "workflow_name": "wf", "steps": 2}
+    )
+
+    code, out = umrs.command("workflow", "run", "wf", "--bucket", "b", "--params", '{"k": 1}')
+
+    assert code == 0
+    assert "wf-1" in out
+    request = gateway.sent[0]
+    assert (request.method, request.full_url) == ("POST", f"{_GATEWAY}/gw/workflows/wf/trigger")
+    assert json.loads(request.data) == {"parameters": {"k": 1, "bucket": "me.xp.b"}}
+    assert request.get_header("Authorization") == "Bearer file-token"
+    assert request.get_header("X-r4-actor") is None
+
+
+@pytest.mark.parametrize(
+    ("action", "method", "suffix", "body"),
+    [
+        ("status", "GET", "", {"status": "ok", "execution": _EXECUTION}),
+        (
+            "results",
+            "GET",
+            "/results",
+            {"status": "ok", "execution_id": "a/b", "execution_status": "succeeded"},
+        ),
+        ("cancel", "POST", "/cancel", {"status": "ok", "execution": _EXECUTION}),
+    ],
+)
+def test_execution_commands_use_their_route(umrs, gateway, action, method, suffix, body):
+    gateway.answer = HTTPResult(200, body)
+
+    code, _out = umrs.command("workflow", action, "a/b")
+
+    request = gateway.sent[0]
+    assert code == 0
+    assert request.method == method
+    assert request.full_url == f"{_GATEWAY}/gw/workflows/executions/a%2Fb{suffix}"
+
+
+def test_cancel_names_the_cancelled_run(umrs, gateway):
+    gateway.answer = HTTPResult(200, {"status": "ok", "execution": _EXECUTION})
+
+    assert "Execution 'wf-1' cancelled" in umrs.command("workflow", "cancel", "wf-1")[1]
+
+
+_RESULTS = {
+    "status": "ok",
+    "execution_id": "wf-1",
+    "execution_status": "succeeded",
+    "progress": 1.0,
+    "error": None,
+    "results": {"steps": {"a": {"n": 3}}, "final": {"score": 7}},
+    "artifacts": [{"key": "runs/wf-1/out.csv", "size_bytes": 12}],
+}
+
+
+def test_results_text_shows_status_results_and_artifacts(umrs, gateway):
+    gateway.answer = HTTPResult(200, _RESULTS)
+
+    code, out = umrs.command("workflow", "results", "wf-1")
+
+    assert code == 0
+    for part in ("succeeded", "steps", "final", "• runs/wf-1/out.csv"):
+        assert part in out
+
+
+def test_results_json_has_the_execution_object(umrs, gateway):
+    gateway.answer = HTTPResult(200, _RESULTS)
+
+    _code, out = umrs.command("--output", "json", "workflow", "results", "wf-1")
+
+    reply = json.loads(out)
+    assert reply["execution"] == {
+        "execution_id": "wf-1",
+        "status": "succeeded",
+        "progress": 1.0,
+        "error": None,
+        "results": _RESULTS["results"],
+        "artifacts": _RESULTS["artifacts"],
+    }
+    assert reply["artifacts"] == _RESULTS["artifacts"]
+
+
+def test_refusal_shows_code_message_and_request_id(umrs, gateway):
+    gateway.answer = HTTPResult(
+        403,
+        {"error_id": "auth.forbidden", "message": "This project requires a plan."},
+        "workflows.plan_required",
+        "req-7",
+    )
+
+    code, out = umrs.command("workflow", "run", "wf")
+
+    assert code == 1
+    assert len(gateway.sent) == 1
+    for part in ("This project requires a plan.", "workflows.plan_required", "403", "req-7"):
+        assert part in out
+
+
+def test_network_failure_is_an_error_and_not_retried(umrs, gateway):
+    gateway.answer = HTTPResult(0, {"error": "connection_failed", "message": "timed out"})
+
+    code, out = umrs.command("--output", "json", "workflow", "run", "wf")
+
+    reply = json.loads(out)
+    assert (code, len(gateway.sent)) == (1, 1)
+    assert (reply["code"], reply["http_status"]) == ("connection_failed", 0)
+    assert "Could not reach the gateway: timed out" in reply["message"]
+    assert "The run may have started." in reply["message"]
+
+
+@pytest.mark.parametrize("body", [{"detail": "<html>sign in</html>"}, [], {"status": "ok"}])
+def test_an_answer_that_is_not_umrs_data_is_an_error(umrs, gateway, body):
+    gateway.answer = HTTPResult(200, body)
+
+    code, out = umrs.command("workflow", "status", "wf-1")
+
+    assert code == 1
+    assert "unexpected_reply" in out
+
+
+def test_environment_token_wins_over_the_profile_token(umrs, gateway, monkeypatch):
+    monkeypatch.setenv("UMRS_JWT_TOKEN", "env-token\n")
+
+    umrs.command("workflow", "status", "wf-1")
+
+    assert gateway.sent[0].get_header("Authorization") == "Bearer env-token"
+
+
+def test_no_token_is_a_clear_error_and_sends_nothing(umrs, gateway):
+    umrs.profile.with_suffix(".token").unlink()
+
+    code, out = umrs.command("workflow", "run", "wf")
+
+    assert code == 1
+    assert "No token for the gateway of profile 'site'" in out
+    assert "umrs login" in out
+    assert gateway.sent == []
+
+
+def test_bad_params_are_an_error_before_any_request(umrs, gateway):
+    code, out = umrs.command("workflow", "run", "wf", "--params", "{bad")
+
+    assert code == 1
+    assert "Invalid JSON for params" in out
+    assert gateway.sent == []
+
+
+def test_a_broken_token_is_refused_without_printing_it():
+    with pytest.raises(ValueError, match="control character") as refused:
+        TransportConfig(_GATEWAY, "abc\ndef")
+
+    assert "abc" not in str(refused.value)
+
+
+@pytest.mark.parametrize("action", ["run", "status", "results", "cancel"])
+@pytest.mark.parametrize(
+    ("gateway_url", "skips"),
+    [
+        (_GATEWAY, True),
+        ("http://127.0.0.1:8080", True),
+        ("http://gateway.example", False),
+        (None, False),
+    ],
+)
+def test_only_a_safe_gateway_address_replaces_zeromq(action, gateway_url, skips):
+    args = SimpleNamespace(action="workflow", workflow_action=action)
+
+    assert client_umrs._action_can_skip_zmq(args, gateway_url) is skips
+
+
+_JOBS = [
+    {"job_id": "job-1", "status": "running", "job_type": "benchmark", "project_id": "p1"},
+    {"job_id": "job-2", "status": "failed", "job_type": "benchmark", "project_id": "p2"},
+]
+_WORKFLOWS = [
+    {"name": "mine", "user_id": "ann", "steps": []},
+    {"name": "shared", "user_id": "bob", "steps": []},
+]
+
+
+@pytest.mark.parametrize(
+    ("argv", "path", "body", "shown"),
+    [
+        (
+            ["workflow", "list", "--name", "m"],
+            "workflows?name=m",
+            {"status": "ok", "workflows": _WORKFLOWS},
+            ["mine", "shared"],
+        ),
+        (
+            ["workflow", "executions", "--status", "running"],
+            "workflows/executions?status=running&limit=50",
+            {"status": "ok", "count": 1, "executions": [_EXECUTION]},
+            ["wf-1", "50%"],
+        ),
+        (
+            ["job", "list", "--limit", "5"],
+            "jobs?limit=5&offset=0",
+            {"jobs": _JOBS, "total": 2, "limit": 5, "offset": 0},
+            ["job-1", "job-2"],
+        ),
+        (["job", "status", "a/b"], "jobs/a%2Fb", _JOBS[0], ["job-1", "running", "p1"]),
+        (
+            ["endpoint", "list"],
+            "jobs?job_type=endpoint_provision&limit=200&offset=0",
+            {"jobs": [{**_JOBS[0], "spec": {"model": "m-7"}}], "total": 1},
+            ["job-1", "m-7"],
+        ),
+        (
+            ["bucket", "status", "me.xp.b"],
+            "buckets/me.xp.b/status",
+            {"bucket": "me.xp.b", "pipeline_configured": True, "status": "Running", "waiting": 4},
+            ["me.xp.b", "Running", "4", "not known"],
+        ),
+    ],
+)
+def test_read_commands_use_their_route(umrs, gateway, argv, path, body, shown):
+    gateway.answer = HTTPResult(200, body)
+
+    code, out = umrs.command(*argv)
+
+    request = gateway.sent[0]
+    assert code == 0
+    assert (request.method, request.full_url) == ("GET", f"{_GATEWAY}/gw/{path}")
+    assert request.get_header("X-r4-actor") is None
+    for part in shown:
+        assert part in out
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["workflow", "list"],
+        ["workflow", "executions"],
+        ["job", "list"],
+        ["job", "status", "job-1"],
+        ["endpoint", "list"],
+        ["bucket", "status", "b"],
+    ],
+)
+def test_a_refused_read_is_an_error(umrs, gateway, argv):
+    gateway.answer = HTTPResult(404, {"message": "Not found."}, "files.not_found", "req-1")
+
+    code, out = umrs.command(*argv)
+
+    assert code == 1
+    for part in ("Not found.", "files.not_found", "404", "req-1"):
+        assert part in out
+
+
+_NAMED_SERVERS = [
+    (["--server-ip", "127.0.0.2"], {}),
+    (["--control-port", "6666"], {}),
+    ([], {"UMRS_SERVER_HOST": "127.0.0.2"}),
+    ([], {"UMRS_CONTROL_PORT": "6666"}),
+]
+
+
+@pytest.mark.parametrize(("flags", "environment"), _NAMED_SERVERS)
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["workflow", "run", "wf"],
+        ["workflow", "cancel", "wf-1"],
+        ["workflow", "list"],
+        ["job", "list"],
+        ["endpoint", "list"],
+    ],
+)
+def test_a_named_zeromq_server_is_never_replaced_by_the_gateway(
+    umrs, gateway, monkeypatch, argv, flags, environment
+):
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    def zeromq(_connection):
+        raise SystemExit("ZeroMQ")
+
+    monkeypatch.setattr(client_umrs, "_bootstrap_curve_session_or_exit", zeromq)
+
+    code, _out = umrs.command(*flags, *argv)
+
+    assert code == "ZeroMQ"
+    assert gateway.sent == []
+
+
+@pytest.mark.parametrize(
+    ("address", "environment"),
+    [
+        ((None, None), {}),
+        (("127.0.0.2", None), {}),
+        ((None, 6666), {}),
+        ((None, None), {"UMRS_SERVER_HOST": "127.0.0.2"}),
+        ((None, None), {"UMRS_CONTROL_PORT": "6666"}),
+    ],
+)
+def test_a_named_server_is_what_the_connection_uses(monkeypatch, tmp_path, address, environment):
+    """``names_control_server`` follows the sources of ``resolve_connection``."""
+    monkeypatch.setenv("UMRS_CONFIG", str(tmp_path))
+    for name in ("UMRS_SERVER_HOST", "UMRS_CONTROL_PORT"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    sources = connection_profiles.resolve_connection(None, *address).sources
+
+    named = any(
+        sources[key].startswith(("flag:", "env:")) for key in ("server_host", "control_port")
+    )
+    assert connection_profiles.names_control_server(*address) is named
+
+
+@pytest.mark.parametrize(("flags", "environment"), _NAMED_SERVERS)
+def test_bucket_status_refuses_a_named_zeromq_server(
+    umrs, gateway, monkeypatch, flags, environment
+):
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    code, out = umrs.command(*flags, "bucket", "status", "b")
+
+    assert code == 1
+    assert "not a ZeroMQ server" in out
+    assert gateway.sent == []
+
+
+@pytest.mark.parametrize(
+    ("argv", "sent"),
+    [
+        (["job", "list", "--limit", "2000", "--offset", "-1"], "limit=1000&offset=0"),
+        (["endpoint", "list", "--limit", "2000"], "limit=1000&offset=0"),
+        (["workflow", "executions", "--limit", "501"], "limit=50"),
+        (["workflow", "executions", "--limit", "0"], "limit=50"),
+    ],
+)
+def test_list_limits_are_those_of_zeromq(umrs, gateway, argv, sent):
+    umrs.command(*argv)
+
+    assert gateway.sent[0].full_url.endswith(sent)
+
+
+def test_job_status_json_keeps_the_job_state_inside_the_job(umrs, gateway):
+    gateway.answer = HTTPResult(200, _JOBS[1])
+
+    code, out = umrs.command("--output", "json", "job", "status", "job-2")
+
+    assert code == 0
+    assert json.loads(out) == {"status": "ok", "job": _JOBS[1]}
+
+
+def test_workflow_list_of_one_owner_shows_only_that_owner(umrs, gateway):
+    gateway.answer = HTTPResult(200, {"status": "ok", "count": 2, "workflows": _WORKFLOWS})
+
+    _code, out = umrs.command("--output", "json", "workflow", "list", "--user", "bob")
+
+    reply = json.loads(out)
+    assert "all_users=true" in gateway.sent[0].full_url
+    assert (reply["count"], reply["workflows"]) == (1, [_WORKFLOWS[1]])
+
+
+def test_job_list_of_one_project_shows_no_other_project(umrs, gateway):
+    gateway.answer = HTTPResult(200, {"jobs": _JOBS, "total": 2})
+
+    _code, out = umrs.command("--output", "json", "job", "list", "--project", "p1")
+
+    reply = json.loads(out)
+    assert "project_id=p1" in gateway.sent[0].full_url
+    assert (reply["total"], reply["jobs"]) == (1, [_JOBS[0]])
+
+
+def test_executions_refuse_a_project_the_token_decides(umrs, gateway):
+    code, out = umrs.command("workflow", "executions", "--project", "p2")
+
+    assert code == 1
+    assert "the token names the project" in out
+    assert gateway.sent == []
+
+
+def test_bucket_without_a_pipeline_says_so(umrs, gateway):
+    gateway.answer = HTTPResult(200, {"bucket": "b", "pipeline_configured": False, "status": None})
+
+    code, out = umrs.command("bucket", "status", "b")
+
+    assert code == 0
+    assert "No pipeline works on this bucket." in out
+
+
+@pytest.mark.parametrize("gateway_url", [None, "http://gateway.example"])
+def test_bucket_status_needs_an_https_gateway(umrs, gateway, gateway_url):
+    umrs.connection.gateway_url = gateway_url
+
+    code, out = umrs.command("bucket", "status", "b")
+
+    assert code == 1
+    assert "needs an https gateway address" in out
+    assert gateway.sent == []
+
+
+def test_an_open_queue_keeps_the_zeromq_handler(monkeypatch):
+    seen = []
+    monkeypatch.setattr(client_umrs, "_action_workflow", lambda ctx: seen.append(ctx) or 0)
+    ctx = SimpleNamespace(
+        args=SimpleNamespace(action="workflow", workflow_action="status"),
+        control_mq=object(),
+        connection=SimpleNamespace(gateway_url=_GATEWAY),
+    )
+
+    assert client_umrs._action_https_entry(ctx) == 0
+    assert seen == [ctx]
+
+
+@pytest.mark.parametrize(
+    ("body", "message", "code"),
+    [
+        ({"detail": "Not found"}, "Not found", None),
+        ({"detail": {"code": "x.y", "message": "No"}}, "No", "x.y"),
+        ({"details": {"code": "x.y"}, "message": "No", "error_id": "e"}, "No", "x.y"),
+        ({"detail": "<html>"}, "The gateway answered HTTP 502 without a message.", None),
+        ({}, "The gateway answered HTTP 502 without a message.", None),
+        (
+            {"detail": [{"loc": ["query", "limit"], "msg": "Too large"}, {"msg": "Bad"}, "x"]},
+            "limit: Too large; request: Bad",
+            None,
+        ),
+        ({"detail": []}, "The gateway answered HTTP 502 without a message.", None),
+    ],
+)
+def test_error_bodies_become_one_message_and_code(body, message, code):
+    reply = workflow_http.cli_reply("status", HTTPResult(502, body))
+
+    assert (reply["status"], reply["message"], reply["code"]) == ("error", message, code)

@@ -8,6 +8,7 @@ Re-exports all public names so ``from .store import …`` and
 from .acl import AccessContext, ACLEnforcer
 from .crud import ModelStore
 from .errors import (
+    BucketNotReadableError,
     DuplicateModelError,
     HiddenModelError,
     ModelNotFoundError,
@@ -21,6 +22,7 @@ __all__ = [
     "DEFAULT_ALLOWED_PATHS",
     "ACLEnforcer",
     "AccessContext",
+    "BucketNotReadableError",
     "DuplicateModelError",
     "HiddenModelError",
     "ModelNotFoundError",

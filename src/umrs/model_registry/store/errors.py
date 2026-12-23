@@ -65,6 +65,20 @@ class HiddenModelError(ModelNotFoundError, PermissionDeniedError):
         self.action = "read"
 
 
+class BucketNotReadableError(PermissionDeniedError):
+    """The bucket of a model folder is missing, or the caller may not read it.
+
+    One message for both, so the refusal does not tell which buckets exist."""
+
+    def __init__(self, user_id: str, bucket: str):
+        Exception.__init__(
+            self, f"Bucket '{bucket}' is not one of yours or shared with you"
+        )
+        self.user_id = user_id
+        self.model_id = bucket
+        self.action = "read"
+
+
 class PathNotAllowedError(Exception):
     """Raised when a storage path is not in the allowed directories."""
 

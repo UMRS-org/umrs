@@ -162,7 +162,7 @@ def test_persist_curve_session_writes_0600(_client_mod, tmp_path, monkeypatch):
 
     _client_mod._persist_curve_session(_Info(), "https://gw.example/rccs/")
 
-    session_file = tmp_path / "r4" / "curve-session.json"
+    session_file = tmp_path / "umrs" / "curve-session.json"
     assert session_file.is_file()
     data = json.loads(session_file.read_text())
     assert data["session_id"] == "sess-xyz"
@@ -201,5 +201,5 @@ def test_force_refresh_bootstraps_and_persists(_client_mod, tmp_path, monkeypatc
 
     assert ok is True
     m.assert_called_once()
-    session_file = tmp_path / "r4" / "curve-session.json"
+    session_file = tmp_path / "umrs" / "curve-session.json"
     assert json.loads(session_file.read_text())["session_id"] == "fresh-1"

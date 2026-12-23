@@ -80,13 +80,14 @@ def test_another_projects_manifest_reads_as_not_found(intake):
     mid = created["manifest_id"]
     alice = _headers("alice", "proj-a")
     assert intake.get(f"/umrs/uploads/manifests/{mid}", headers=alice).status_code == 404
-    assert intake.post(f"/umrs/uploads/manifests/{mid}/parts/1/presign", headers=alice).status_code == 404
-    record = intake.post(
-        f"/umrs/uploads/manifests/{mid}/parts/1", json={"etag": "e", "size_bytes": 1}, headers=alice
-    )
+    part = {**alice, "X-Part-SHA256": "0" * 64}
+    record = intake.put(f"/umrs/uploads/manifests/{mid}/parts/1", content=b"x", headers=part)
     assert record.status_code == 404
     assert intake.post(f"/umrs/uploads/manifests/{mid}/complete", headers=alice).status_code == 404
-    assert intake.get(f"/umrs/uploads/manifests/{mid}", headers=_headers("bob", "proj-b")).status_code == 200
+    assert (
+        intake.get(f"/umrs/uploads/manifests/{mid}", headers=_headers("bob", "proj-b")).status_code
+        == 200
+    )
 
 
 def test_manifest_routes_need_identity(intake):
@@ -137,7 +138,9 @@ def test_rag_profiles_deleted_for_a_verified_caller(pipelines):
 
 def test_rag_profiles_deleted_regardless_of_identity(pipelines):
     """No route, so no identity resolution (on the stubs: 401 in strict)."""
-    assert pipelines.get("/umrs/rag-profiles", headers={"X-Project-ID": "proj-b"}).status_code == 404
+    assert (
+        pipelines.get("/umrs/rag-profiles", headers={"X-Project-ID": "proj-b"}).status_code == 404
+    )
 
 
 # ── chat completions ─────────────────────────────────────────────────────────

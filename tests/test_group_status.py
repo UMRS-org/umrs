@@ -55,6 +55,17 @@ def test_a_failed_bucket_gives_error():
     assert seen == {"alice": [R, E], "bob": [R, E]}
 
 
+def test_a_bucket_purged_meanwhile_does_not_stop_the_job():
+    status, seen, buckets = _setup([{"alice"}, {"bob"}], ["alice", "bob"])
+
+    def _gone(path):
+        raise KeyError(path)
+
+    buckets.update_num_objects = _gone
+    status.finish([True, True])
+    assert seen == {"alice": [R, C], "bob": [R, C]}
+
+
 def test_finish_closes_what_the_callbacks_did_not():
     """A backend without callbacks, or a client without buckets."""
     status, seen, buckets = _setup([{"alice"}], ["alice", "carol"])

@@ -148,7 +148,7 @@ def test_merged_requests_for_one_bucket_add_up_in_status(stack):
     assert _skipped(stack) == {"b": 3}
 
 
-def test_failed_submission_drops_the_queued_entry(stack, monkeypatch):
+def test_failed_submission_ends_the_queued_entry_in_error(stack, monkeypatch):
     def refuse(*_args, **_kwargs):
         raise ServerOverloadedError("pool full")
 
@@ -160,7 +160,8 @@ def test_failed_submission_drops_the_queued_entry(stack, monkeypatch):
             break
         threading.Event().wait(0.02)
     assert stack.statuses[-1] == TaskStatus.ERROR
-    assert _status(stack) == []
+    # Only removed, the entry left STATUS with the bucket's earlier work, a Done.
+    assert _status(stack) == [(ThreadStatus.ERROR, "a", 1)]
 
 
 @pytest.mark.parametrize("error", [ServerOverloadedError("pool full"), RuntimeError("no worker")])

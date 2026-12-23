@@ -10,7 +10,14 @@ from io import BytesIO
 
 import boto3
 import urllib3
-from botocore.exceptions import ClientError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    FlexibleChecksumError,
+    IncompleteReadError,
+    ParamValidationError,
+    ResponseStreamingError,
+)
 from charset_normalizer import from_bytes, from_path
 from PIL import Image
 
@@ -347,7 +354,7 @@ def count_objects_in_bucket(s3, bucket_name, verbose=False):
         raise RuntimeError(f"Error accessing bucket '{bucket_name}': {e}") from e
 
 
-def list_s3_bucket(s3, bucket_name, prefix=""):
+def list_s3_bucket(s3, bucket_name, prefix="", raise_errors=False):
     """
     List all objects in an S3 bucket, optionally restricted to one subdirectory.
 
@@ -357,6 +364,9 @@ def list_s3_bucket(s3, bucket_name, prefix=""):
     bucket_name : str
     prefix : str
         e.g. "folder/subfolder/" — only files under this path are listed.
+    raise_errors : bool
+        Raise when the bucket cannot be listed. By default the error is
+        printed and the objects listed so far are returned.
 
     Returns
     -------
@@ -398,12 +408,46 @@ def list_s3_bucket(s3, bucket_name, prefix=""):
             else:
                 break
 
-    except s3.exceptions.NoSuchBucket:
-        print(f"Bucket not found: {bucket_name}")
     except Exception as e:
-        print(f"Error listing bucket '{bucket_name}': {e}")
+        if raise_errors:
+            raise
+        if isinstance(e, s3.exceptions.NoSuchBucket):
+            print(f"Bucket not found: {bucket_name}")
+        else:
+            print(f"Error listing bucket '{bucket_name}': {e}")
 
     return objects_list, total_size, checksums
+
+
+#: ``ClientError`` codes that concern the bucket or the store, whatever the
+#: HTTP status that came with them.
+_STORE_FAILURE_CODES = frozenset(
+    {"NoSuchBucket", "InternalError", "ServiceUnavailable", "SlowDown"}
+)
+#: ``BotoCoreError`` classes that concern one object: an invalid key (no
+#: request was sent), and a body that is cut or does not match its checksum.
+#: A cut body is ``ResponseStreamingError`` with urllib3 2, else
+#: ``IncompleteReadError``.
+_ONE_OBJECT_ERRORS = (
+    ParamValidationError,
+    FlexibleChecksumError,
+    IncompleteReadError,
+    ResponseStreamingError,
+)
+
+
+def is_store_failure(exc: BaseException) -> bool:
+    """The store or the whole bucket does not answer, so asking for the next
+    object is useless. False for an error of one object: missing, refused,
+    not a valid key or not readable as its type. Any HTTP 5xx counts as the
+    store: a proxy in front of it answers 502 or 504 with a page that holds no
+    S3 error code."""
+    if isinstance(exc, ClientError):
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") or 0
+        return status >= 500 or exc.response.get("Error", {}).get("Code") in _STORE_FAILURE_CODES
+    if isinstance(exc, _ONE_OBJECT_ERRORS):
+        return False
+    return isinstance(exc, (BotoCoreError, ConnectionError, TimeoutError))
 
 
 def load_data_from_s3(s3, path_to_bucket, s3_keys, modality_name):

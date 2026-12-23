@@ -107,6 +107,7 @@ def emit_audit(
     """
     effective_actor = actor or user_id
     effective_request_id = request_id or _get_correlation_id()
+    from .request_venue import current_request_venue
 
     record = {
         "schema_version": AUDIT_SCHEMA_VERSION,
@@ -116,6 +117,7 @@ def emit_audit(
         "actor": effective_actor,
         "project_id": project_id,
         "request_id": effective_request_id,
+        "venue": current_request_venue(),
         "outcome": outcome,
         "scope": scope,
         "details": details or {},

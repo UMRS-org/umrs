@@ -110,6 +110,8 @@ FAMILY_LANES: dict[str, SurfaceLane] = {
     # 410 since 2026-08-22 (owner decision), and its last client
     # (`r4 rag retriever` CRUD) stopped calling the same day.
     "uploads": SurfaceLane.BETA,
+    # Alpha M-3: browser-playable derivative discovery for companion clients.
+    "media": SurfaceLane.BETA,
     "companion": SurfaceLane.BETA,
     "chat": SurfaceLane.BETA,
     "catalog": SurfaceLane.BETA,

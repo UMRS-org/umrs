@@ -181,6 +181,7 @@ class TestSchemaDrift:
         "vllm": sc.VllmConfig,
         "step_executor": sc.StepExecutorConfig,
         "database": sc.DatabaseConfig,
+        "data_transfer": sc.DataTransferConfig,
         "partition_profile": sc.PartitionProfile,
     }
 

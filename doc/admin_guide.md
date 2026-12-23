@@ -430,6 +430,84 @@ Integer knobs below that are not an integer, or fall outside their bounds, keep 
 
 The server opens all its PostgreSQL connections at startup and keeps them: worker pool size + 15 for the task pool, and 4 for the shared pool of each process. Size PostgreSQL `max_connections` accordingly. A thread that needs a connection while all are in use waits for one (warning after 10 s, `PoolError` after 60 s) instead of failing at once.
 
+### Database names in user config files
+
+The server checks every experience of a user config file at the upload, the
+start and a reload. The RAG service does the same at its start. An upload with a
+problem is refused. A problem in a file on disk costs only that experience: the
+server starts, prints the problem under `CONFIGURATION`, and the user finds it
+with `umrs status` and in the answer to `umrs reload`.
+
+- `sql_username`: letters, digits, `_`, `-` and `.`, at most 63. Not the
+  configured superuser, `postgres`, `pg_*` or another role of the platform:
+  `umrs`, `umrs_api`, `umrs_infer`, `umrs_audit_reader`, `litellm`, and every
+  role named in `DB_USER`, `DATABASE_URL`, `UMRS_DB_URL`,
+  `UMRS_DATA_CATALOG_DB`, `UMRS_REGISTRY_POSTGRES_DSN`, `UMRS_RAG_DATABASE_URL`,
+  `UMRS_SECURITY_WATCH_READER_DSN` or `UMRS_SECURITY_WATCH_EDGE_READER_DSN`
+  (URL with any `postgres` or `postgresql+driver` scheme, or `key=value`). Each
+  of these connection strings must name its user. While one names none (for
+  example `postgresql://host/db`, or `service=name`), the server uses no
+  experience and says which variable to fix. A role that exists must not hold
+  `SUPERUSER`, `CREATEROLE`, `CREATEDB`, `REPLICATION` or `BYPASSRLS`, and must
+  not be a member of a role that does, of a `pg_*` role or of a role of the
+  platform. A user config file may name only its own database identities.
+- `xp_name`: letters, digits, spaces, `_`, `-` and `.`.
+- The database is named `<xp_name>_<sql_username>_<username>`, at most 63 bytes.
+  PostgreSQL cuts a longer name, the username first. A longer name in a file
+  from before this check still opens the database it has, unless two users
+  have the same name after the cut. `admin user add` picks a shorter
+  `sql_username` (and `xp_name`) for a long username, so the name fits. No
+  name fits a username over 59 bytes: `admin user add` and the client
+  template refuse it.
+  `admin user delete --deprovision` drops a database with a longer name by the
+  name PostgreSQL keeps. It keeps the user record, and says what is left, when
+  a database or role could not be removed. A role that another user's
+  experience names stays.
+- `meta_data`: plain column names, and the types `TEXT`, `VARCHAR`, `CHAR`,
+  `INT`, `INTEGER`, `SMALLINT`, `BIGINT`, `REAL`, `FLOAT`, `DOUBLE PRECISION`,
+  `NUMERIC`, `DECIMAL`, `BOOLEAN`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`,
+  `JSON`, `JSONB` and `UUID`. A length is allowed for text and numeric types.
+  Defaults and constraints are not.
+
+Check the files before an update; this reads them and changes nothing:
+
+```bash
+umrs-server admin config check
+```
+
+### Old databases without a username
+
+Databases from before July 2026 are named `<xp_name>_<sql_username>`. Nothing in them
+says whose they are, so the server does not use them and leaves them as they
+are. The experience then starts with a new, empty database. An old database is
+one that the `sql_username` of an experience owns and that the experience spells
+the old way; databases of the platform's own services never are. Several servers
+may share one PostgreSQL, so a database that may be in use by one of them is
+never an old one: a database a server marked as in use (each server comments
+every database of an experience it opens), one whose name may be a current name
+of its owner (`<xp_name>_<owner>_<anything>`, or 60 bytes and more, which
+PostgreSQL may have cut), and, in `list-old`, one that has a connection. Rename
+such a database by hand if you know it is old. The server logs
+each at every start for the administrator, not for the users. An old database
+is assigned to its owner by an administrator, after checking with them:
+
+```bash
+umrs-server admin database list-old
+umrs-server admin database assign xp_lab --user alice
+```
+
+`list-old` prints the role that owns each one and the experiences of that role
+that spell it. `assign` accepts only such an experience of the given user. When
+the new name is longer than 63 bytes it uses the name PostgreSQL keeps, unless
+another config file has the same name after the cut.
+
+`assign` renames the database. Stop the UMRS servers and the RAG service first,
+or add `--disconnect` and restart them afterwards. When the user has indexed
+objects into the new database already, nothing is changed unless you add
+`--set-aside`, which keeps that database under another name. Nothing else uses
+an old database, so connections to it mean that a server with other config files
+shares this PostgreSQL: assign it there.
+
 ## Monitoring and Troubleshooting
 
 ### Expected Launch Log Summary

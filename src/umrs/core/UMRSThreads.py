@@ -7,6 +7,7 @@ import threading
 import time
 from concurrent.futures import Future
 from datetime import datetime
+from types import MappingProxyType
 
 from umrs.core.ephemeral_store import EphemeralStore
 from umrs.core.model_batch_dispatcher import RIVAULT, ModelBatchDispatcher, group_kind
@@ -42,6 +43,13 @@ def _dispatch_key(model) -> str:
 # Status-payload keys copied verbatim into a status entry. ``s3cfg_content``
 # is deliberately absent (DEC-016): STATUS replies never carry credentials.
 _STATUS_PASSTHROUGH_FIELDS = ("last_updated_at", "requires_update", "error")
+
+
+# Held from the moment a status view is computed until it is stored. Without it
+# a writer that computed an older view could store it last, and a finished
+# bucket stayed "Running" until the user's next job. Never taken with
+# ``UMRSThreads.lock`` held: the view takes that lock itself.
+_STATUS_WRITE_LOCK = threading.RLock()
 
 
 def _sanitize_status_data(data):
@@ -107,13 +115,19 @@ def _nb_objects(s3_keys):
     return len(s3_keys) if s3_keys is not None else "N/A"
 
 
-def _work_entry(bucket_fields, path_to_bucket, s3_keys, key) -> dict:
-    """One STATUS work for a bucket, its user the bucket owner."""
+#: No table given: each work records the one of its bucket's live settings.
+_LIVE_TABLES = MappingProxyType({})
+
+
+def _work_entry(bucket_fields, path_to_bucket, s3_keys, key, table=None) -> dict:
+    """One STATUS work for a bucket, its user the bucket owner. *table* is the
+    one the job writes to, when it is known: the bucket's settings may have
+    changed since the job took its own."""
     owner, table_name, modality_name, db_name = bucket_fields
     return {
         "user": owner,
         "data_base": db_name,
-        "table_name": table_name,
+        "table_name": table or table_name,
         "modality_name": modality_name,
         "bucket": path_to_bucket,
         "work_type": key,
@@ -281,9 +295,9 @@ class UMRSThreads:
                 (self, items, callbacks, buckets_cfg, embedding_backend, key, users),
             )
         except Exception:
-            # No job will run: the groups are no longer queued either (the
-            # dispatcher sets their clients to Error).
-            self.record_status_for_users_by_key(self.drop_queued_works(items), key)
+            # No job will run: STATUS shows it, as the dispatcher sets the
+            # clients of these groups to Error.
+            self.record_status_for_users_by_key(self.fail_queued_works(items), key)
             raise
 
     def register_queued_work(self, buckets_cfg, items, key) -> None:
@@ -295,7 +309,7 @@ class UMRSThreads:
         ``download_results`` reads as "nothing in progress". The entry's key
         travels on the group's first item; ``drop_queued_works`` removes it.
         """
-        from umrs.server.processing import _submitted_counts
+        from umrs.server.processing import _submitted_counts, _tables_written
 
         queued_key = f"queued-{next(self._queued_seq)}"
         self.update_thread_dict(
@@ -304,6 +318,7 @@ class UMRSThreads:
             key,
             thread_ident=queued_key,
             work_status=ThreadStatus.QUEUED,
+            tables=_tables_written(items),
         )
         items[0][_QUEUED_KEY] = queued_key
 
@@ -316,6 +331,24 @@ class UMRSThreads:
             for queued_key in [item.pop(_QUEUED_KEY, None) for item in items]:
                 entry = self.thread_dict.pop(queued_key, None) if queued_key else None
                 users.update(w.get("user") for w in (entry or {}).get("work", []))
+        return sorted(user for user in users if user)
+
+    def fail_queued_works(self, items) -> list[str]:
+        """Close the Queued entries of *items* in Error: their job never ran.
+        Only removing them left STATUS with the bucket's work before this one,
+        a Done. Returns their users; the caller re-records STATUS."""
+        users = set()
+        now = self._now_iso()
+        with self.lock:
+            for queued_key in [item.pop(_QUEUED_KEY, None) for item in items]:
+                entry = self.thread_dict.get(queued_key) if queued_key else None
+                if entry is None:
+                    continue
+                entry.update(status=ThreadStatus.DONE, updated_at=now)
+                for work in entry["work"]:
+                    work.update(status=ThreadStatus.ERROR, updated_at=now)
+                    users.add(work.get("user"))
+                self.thread_dict[queued_key] = entry
         return sorted(user for user in users if user)
 
     def _deposit_model_groups(self, groups, buckets_cfg, embedding_backend, key) -> None:
@@ -565,6 +598,29 @@ class UMRSThreads:
 
         return thread_ident
 
+    def _launch_maintenance(
+        self, target, args, client_id, buckets_cfg, key, update_status_callback
+    ):
+        """Run a maintenance command on the pool; its worker's ident.
+
+        The worker registers its own STATUS entry before it starts. Registered
+        from here, after the submission, the entry of a quick command came
+        last: it replaced the stored outcome and stayed Running."""
+        keys_per_bucket = {
+            path_to_bucket: entry.num_objects
+            for path_to_bucket, entry in buckets_cfg.items()
+            if client_id is None or entry.s3_username == client_id
+        }
+
+        def _registered(*a):
+            self.update_thread_dict(buckets_cfg, keys_per_bucket, key)
+            return target(*a)
+
+        thread_ident, _future = self._submit_to_pool(
+            _registered, args, key, update_status_callback=update_status_callback
+        )
+        return thread_ident
+
     def launch_check_objects(
         self,
         client_id,
@@ -576,7 +632,7 @@ class UMRSThreads:
     ):
         from umrs.server.maintenance import check_objects
 
-        thread_ident, future = self._submit_to_pool(
+        return self._launch_maintenance(
             check_objects,
             (
                 self,
@@ -587,20 +643,11 @@ class UMRSThreads:
                 log_output,
                 update_status_callback,
             ),
+            client_id,
+            buckets_cfg,
             key,
-            update_status_callback=update_status_callback,
+            update_status_callback,
         )
-
-        keys_per_bucket = {}
-        for path_to_bucket, entry in buckets_cfg.items():
-            if client_id is None or entry.s3_username == client_id:
-                keys_per_bucket[path_to_bucket] = entry.num_objects
-
-        self.update_thread_dict(
-            buckets_cfg, keys_per_bucket, key, thread_ident=thread_ident
-        )
-
-        return thread_ident
 
     def launch_update_objects(
         self,
@@ -615,7 +662,7 @@ class UMRSThreads:
     ):
         from umrs.server.maintenance import update_objects
 
-        thread_ident, future = self._submit_to_pool(
+        return self._launch_maintenance(
             update_objects,
             (
                 self,
@@ -628,20 +675,11 @@ class UMRSThreads:
                 log_output,
                 update_status_callback,
             ),
+            client_id,
+            buckets_cfg,
             key,
-            update_status_callback=update_status_callback,
+            update_status_callback,
         )
-
-        keys_per_bucket = {}
-        for path_to_bucket, entry in buckets_cfg.items():
-            if client_id is None or entry.s3_username == client_id:
-                keys_per_bucket[path_to_bucket] = entry.num_objects
-
-        self.update_thread_dict(
-            buckets_cfg, keys_per_bucket, key, thread_ident=thread_ident
-        )
-
-        return thread_ident
 
     def launch_recompute_all_objects(
         self,
@@ -655,7 +693,7 @@ class UMRSThreads:
     ):
         from umrs.server.maintenance import recompute_all_objects
 
-        thread_ident, future = self._submit_to_pool(
+        return self._launch_maintenance(
             recompute_all_objects,
             (
                 self,
@@ -667,20 +705,11 @@ class UMRSThreads:
                 log_output,
                 update_status_callback,
             ),
+            client_id,
+            buckets_cfg,
             key,
-            update_status_callback=update_status_callback,
+            update_status_callback,
         )
-
-        keys_per_bucket = {}
-        for path_to_bucket, entry in buckets_cfg.items():
-            if client_id is None or entry.s3_username == client_id:
-                keys_per_bucket[path_to_bucket] = entry.num_objects
-
-        self.update_thread_dict(
-            buckets_cfg, keys_per_bucket, key, thread_ident=thread_ident
-        )
-
-        return thread_ident
 
     def update_thread_dict(
         self,
@@ -691,6 +720,7 @@ class UMRSThreads:
         *,
         user=None,
         work_status=None,
+        tables=_LIVE_TABLES,
     ):
         """Register the thread's works (one per bucket) as Running.
 
@@ -698,6 +728,8 @@ class UMRSThreads:
         (KNN by an ADR-080 shared-bucket member: their STATUS, not the owner's).
         With *work_status*, each work also gets its own status (then moved by
         ``set_work_status``): a client's STATUS reads its works, not the entry.
+        *tables* gives the table each bucket's objects go to, else the one of
+        its live settings is recorded.
         """
         array_of_works = []
         for path_to_bucket in keys_per_bucket:
@@ -709,7 +741,11 @@ class UMRSThreads:
                 )
                 continue
             work = _work_entry(
-                result, path_to_bucket, keys_per_bucket[path_to_bucket], key
+                result,
+                path_to_bucket,
+                keys_per_bucket[path_to_bucket],
+                key,
+                table=tables.get(path_to_bucket),
             )
             if user:
                 work["user"] = user
@@ -773,9 +809,12 @@ class UMRSThreads:
         self.record_status_for_users_by_key(users, key)
         return users
 
-    def record_skipped_work(self, buckets_cfg, skipped_per_bucket, key) -> None:
+    def record_skipped_work(
+        self, buckets_cfg, skipped_per_bucket, key, *, tables
+    ) -> None:
         """A finished STATUS entry for buckets whose every object was skipped
-        as already indexed (no pool thread runs for them).
+        as already indexed (no pool thread runs for them). *tables* gives the
+        table each bucket's objects were found in.
 
         The entry is closed whatever fails after it was registered (review
         U1): the collector thread exits, so nothing else would mark it Done.
@@ -783,7 +822,9 @@ class UMRSThreads:
         if not skipped_per_bucket:
             return
         try:
-            self.update_thread_dict(buckets_cfg, dict(skipped_per_bucket), key)
+            self.update_thread_dict(
+                buckets_cfg, dict(skipped_per_bucket), key, tables=tables
+            )
             self.annotate_works("nb_skipped_indexed", skipped_per_bucket, key)
         finally:
             self._finish_own_entry(key)
@@ -913,9 +954,10 @@ class UMRSThreads:
         # print(f"[{owner}]: {key} -> {entry}")
 
         # get owner dict or empty dict
-        owner_dict = self.status_store.get(owner, {})
-        owner_dict[key] = entry
-        self.status_store[owner] = owner_dict
+        with _STATUS_WRITE_LOCK:
+            owner_dict = self.status_store.get(owner, {})
+            owner_dict[key] = entry
+            self.status_store[owner] = owner_dict
 
     def _json_safe_thread_status(self, ts_dict):
         """Convert thread-keyed dict into a JSON-serializable list of thread info dicts, avoiding key collisions."""
@@ -942,17 +984,21 @@ class UMRSThreads:
         if self.status_store is None:
             return
         for user in users:
-            filtered = self.filter_thread_status_for_user(user, key)
-            # Include both Running and Done threads, preserving status column
-            summary = pretty_print_thread_status(
-                filtered, running_only=False, print_output=False
-            )
-            json_safe = self._json_safe_thread_status(filtered)
-            payload = {"summary": summary, "data": json_safe}
-            last_updated_at = self._derive_last_updated_at(json_safe)
-            if last_updated_at:
-                payload["last_updated_at"] = last_updated_at
-            self.record_status(user, key, payload)
+            with _STATUS_WRITE_LOCK:
+                self._record_current_view(user, key)
+
+    def _record_current_view(self, user, key):
+        filtered = self.filter_thread_status_for_user(user, key)
+        # Include both Running and Done threads, preserving status column
+        summary = pretty_print_thread_status(
+            filtered, running_only=False, print_output=False
+        )
+        json_safe = self._json_safe_thread_status(filtered)
+        payload = {"summary": summary, "data": json_safe}
+        last_updated_at = self._derive_last_updated_at(json_safe)
+        if last_updated_at:
+            payload["last_updated_at"] = last_updated_at
+        self.record_status(user, key, payload)
 
     def close(self):
         # Stop the dispatcher thread first: nothing is submitted to a pool

@@ -64,6 +64,8 @@ class PrefilterResult:
     skipped: dict[str, int] = field(default_factory=dict)
     done_clients: list[str] = field(default_factory=list)
     skipped_by_client: list[tuple[str, int]] = field(default_factory=list)
+    #: The table each bucket was looked up in: its settings may change meanwhile.
+    tables: dict[str, str] = field(default_factory=dict)
 
     def fully_skipped(self) -> dict[str, int]:
         """Buckets whose every submitted object was already indexed."""
@@ -80,10 +82,15 @@ def filter_already_indexed(buckets_cfg, client_entries) -> PrefilterResult:
     refused = _refused_clients(client_entries)
     candidates = _candidate_keys(client_entries, refused)
     skip: set[tuple[str, str]] = set()
+    tables: dict[str, str] = {}
     for bucket, keys in candidates.items():
-        indexed = _indexed_keys(buckets_cfg.get(bucket), bucket, sorted(keys))
+        entry = buckets_cfg.get(bucket)
+        indexed = _indexed_keys(entry, bucket, sorted(keys))
+        if indexed:
+            tables[bucket] = entry.table_name
         skip.update((bucket, key) for key in indexed)
     result = _split_entries(client_entries, refused, skip)
+    result.tables = tables
     result.submitted = {bucket: len(keys) for bucket, keys in candidates.items()}
     if skip:
         logger.info("[PROCESS] skipping %d already-indexed object(s): %s per client: %s",
@@ -207,7 +214,7 @@ def _head(s3, bucket, key, breaker: _Breaker):
     if breaker.tripped:
         return key, None
     try:
-        return key, s3.head_object(Bucket=bucket, Key=key)["ETag"].strip('"')
+        return key, s3.head_object(Bucket=bucket, Key=key)
     except Exception as exc:  # noqa: BLE001 — a missing/unreadable object is just not skipped
         if not _is_missing(exc):
             breaker.fail()
@@ -215,9 +222,20 @@ def _head(s3, bucket, key, breaker: _Breaker):
 
 
 def _head_etags(s3, bucket, keys) -> dict[str, str | None]:
-    """ETag per key; :class:`HeadPhaseAborted` past the deadline or the
-    failure limit (review U1: a dead store was asked about every key)."""
-    breaker = _Breaker(HEAD_MAX_FAILURES)
+    """ETag per key, None when the object is missing or could not be read."""
+    heads = head_objects(s3, bucket, keys, max_failures=HEAD_MAX_FAILURES)
+    return {
+        key: ((head or {}).get("ETag") or "").strip('"') or None
+        for key, head in heads.items()
+    }
+
+
+def head_objects(s3, bucket, keys, *, max_failures) -> dict[str, dict | None]:
+    """``head_object`` answer per key (None: no such object), at most
+    ``_HEAD_WORKERS`` at a time. :class:`HeadPhaseAborted` past the deadline or
+    after *max_failures* failed HEADs (review U1: a dead store was asked about
+    every key); below that limit a failed HEAD also reads None."""
+    breaker = _Breaker(max_failures)
     budget_s = head_budget_s()
     pool = ThreadPoolExecutor(max_workers=min(_HEAD_WORKERS, len(keys)))
     try:

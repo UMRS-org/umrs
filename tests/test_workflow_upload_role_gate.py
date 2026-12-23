@@ -145,6 +145,19 @@ def test_strict_author_sig_forged_denied(client, monkeypatch):
     assert _audits()[-1]["outcome"] == "denied"
 
 
+def test_strict_signed_not_author_denied(client, monkeypatch):
+    """The gateway signs ``false`` for a person without the role."""
+    from umrs_protocol.handshake_hmac import sign_workflow_author_claim
+
+    monkeypatch.setattr(workflows, "_strict_auth_mode", lambda: True)
+    monkeypatch.setenv("UMRS_HANDSHAKE_HMAC_SECRET", STRICT_SECRET)
+    sig = sign_workflow_author_claim(STRICT_SECRET, "alice", "proj-a", False)
+    headers = {**BASE, "X-Verified-Workflow-Author": "false"}
+    resp = _post(client, {**headers, "X-Verified-Workflow-Author-HMAC": sig})
+    assert resp.status_code == 403
+    assert _audits()[-1]["outcome"] == "denied"
+
+
 def test_strict_admin_without_author_claim_passes(client, monkeypatch):
     _stub_pipeline(monkeypatch)
     monkeypatch.setattr(workflows, "_strict_auth_mode", lambda: True)

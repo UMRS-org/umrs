@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "umrs"
-version = "0.3.2"
+version = "0.3.3"
 description = "UMRS — Unified Model Registry & Storage"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
@@ -20,9 +20,10 @@ requires-python = ">=3.10"
 # reservation): from a source checkout install it editable alongside umrs:
 # ``pip install -e ../protocol``.
 dependencies = [
+    "defusedxml>=0.7.1",  # safe WebDAV XML parsing in both client and server lanes
     "jsonschema>=4.18",  # referencing (ADR-105 S1 validation imports it)
     "pyyaml",  # packaged MCP skill frontmatter
-    "umrs-protocol>=0.3.2",
+    "umrs-protocol>=0.3.3",
 ]
 
 [project.optional-dependencies]
@@ -96,7 +97,7 @@ server-core = [
     "bentoml>=1.3.0",
     "opencv-python-headless",
     "sysv_ipc",
-    "pypdf>=4.0",
+    "pypdf>=7.2.0",
     "python-pptx>=1.0",
 ]
 # Full client transport plus the server runtime and ML stack.

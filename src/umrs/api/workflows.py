@@ -41,6 +41,7 @@ from fastapi.responses import StreamingResponse
 from jsonschema.exceptions import SchemaError, ValidationError
 from jsonschema.validators import Draft202012Validator, validator_for
 from pydantic import BaseModel, Field, model_validator
+from referencing import Registry
 from referencing.exceptions import Unresolvable
 from umrs_protocol.endpoint_policy import ENDPOINT_OVERRIDES_KEY
 
@@ -52,6 +53,7 @@ from ..server.file_handling import (
     MAX_UPLOAD_BYTES,
     UploadOutcome,
     upload_workflow_bundle,
+    verified_users_may_upload,
     workflow_name_refusal,
 )
 from ..server.job_tracking_handler import DurableJobCommandBackend
@@ -522,15 +524,17 @@ def _schema_violations(
     params: dict[str, Any], schema: dict[str, Any]
 ) -> list[dict[str, str]] | None:
     """Up to ``_MAX_SCHEMA_ERRORS`` ``{path, message}`` rows; ``None`` when the
-    workflow's own schema cannot be used (invalid, or an unresolvable $ref)."""
+    workflow's own schema cannot be used (invalid, or an unresolvable $ref).
+
+    The schema is a user's. The empty registry keeps jsonschema from opening
+    what a ``$ref`` names: by default it reads ``file://`` and ``http://``."""
     validator_cls = validator_for(schema, default=Draft202012Validator)
     try:
         validator_cls.check_schema(schema)
         checked = _regex_free(schema)
         view = _coerced_view(params, checked)
-        found = list(
-            islice(validator_cls(checked).iter_errors(view), _MAX_SCHEMA_ERRORS)
-        )
+        validator = validator_cls(checked, registry=Registry())
+        found = list(islice(validator.iter_errors(view), _MAX_SCHEMA_ERRORS))
     except (SchemaError, Unresolvable, RecursionError) as exc:
         logger.warning(
             "Workflow parameter_schema is not valid JSON Schema (%s); "
@@ -893,14 +897,6 @@ def require_verified_workflow_identity(
 _require_verified_workflow_identity = require_verified_workflow_identity
 
 
-def _verified_users_may_upload() -> bool:
-    """``UMRS_WORKFLOW_UPLOAD_ROLE``: ``verified`` (default, ADR-079 D-1) lets
-    any gateway-verified user upload user-scope workflows; ``workflow_author``
-    restores the ADR-027 role gate."""
-    policy = os.environ.get("UMRS_WORKFLOW_UPLOAD_ROLE", "verified").strip().lower()
-    return policy != "workflow_author"
-
-
 def _scope_policy_decides(
     scope: str, is_admin: bool, headers_present: bool, deny: Any
 ) -> bool:
@@ -910,7 +906,7 @@ def _scope_policy_decides(
     never runs in the server (ADR-074) and runs only for its owner (D-8)."""
     if scope == "system" and not is_admin:
         deny("system scope requires admin")
-    return headers_present and _verified_users_may_upload()
+    return headers_present and verified_users_may_upload()
 
 
 def _enforce_workflow_upload_role(
@@ -3150,6 +3146,8 @@ class ExecutionOutput(BaseModel):
     #: The ``object_provenance`` row (else the legacy record) for objects in
     #: the run's own bucket pair; None for any other bucket.
     provenance: dict[str, Any] | None = None
+    #: Verified playable copies of this output, from this run's outputs only.
+    playback_candidates: list[dict[str, str]] = Field(default_factory=list)
 
 
 class ExecutionOutputsResponse(BaseModel):
@@ -3195,14 +3193,24 @@ def _run_buckets(params: Any) -> tuple[str, str]:
     return bucket, f"{bucket}-output"
 
 
+def _step_bodies(record: Any) -> dict[str, Any]:
+    """Each step's ``{"output_keys": ...}``: ``results.steps``, then the
+    progress entry of a finished step that is not in it. The runner fills
+    ``results.steps`` at the end of a run and never for a cancelled one."""
+    bodies = dict((record.results or {}).get("steps") or {})
+    for name, step in dict(getattr(record, "steps", None) or {}).items():
+        bodies.setdefault(name, step.extra)
+    return bodies
+
+
 def declared_outputs(record: Any) -> list[ExecutionOutput]:
-    """The union of ``results.steps[*].output_keys`` in step order, each
-    object once (the first step that declared it). Nothing is listed or
-    HEAD-ed in the store: the run's own record says what it wrote."""
+    """The union of the steps' ``output_keys`` in step order, each object
+    once (the first step that declared it). Nothing is listed or HEAD-ed in
+    the store: the run's own record says what it wrote."""
     _input, output = _run_buckets(record.params)
     seen: set[tuple[str, str]] = set()
     outputs: list[ExecutionOutput] = []
-    for step, body in ((record.results or {}).get("steps") or {}).items():
+    for step, body in _step_bodies(record).items():
         outputs.extend(_step_outputs(step, body, output, seen))
     return outputs
 
@@ -3218,12 +3226,42 @@ def _joined_provenance(
     own = set(_run_buckets(record.params))
     refs = [(o.bucket, o.key, "") for o in outputs if o.bucket in own]
     found = lookup_many_best_effort(pool, refs)
-    return [
-        o.model_copy(update={"provenance": found[(o.bucket, o.key)].as_dict()})
-        if (o.bucket, o.key) in found
-        else o
-        for o in outputs
-    ]
+    return _with_playback_candidates(
+        [
+            o.model_copy(update={"provenance": found[(o.bucket, o.key)].as_dict()})
+            if (o.bucket, o.key) in found
+            else o
+            for o in outputs
+        ]
+    )
+
+
+def _output_provenance(output: ExecutionOutput) -> dict[str, Any]:
+    return output.provenance or {}
+
+
+def _with_playback_candidates(outputs: list[ExecutionOutput]) -> list[ExecutionOutput]:
+    """Attach verified derivatives declared by the same run's output rows."""
+    candidates: dict[str, list[dict[str, str]]] = {}
+    for output in outputs:
+        provenance = _output_provenance(output)
+        derivative_of = provenance.get("derivative_of")
+        if derivative_of and provenance.get("sha256_state") == "verified":
+            candidates.setdefault(str(derivative_of), []).append(
+                {"bucket": output.bucket, "key": output.key, "kind": "derivative"}
+            )
+
+    result = []
+    for output in outputs:
+        provenance = _output_provenance(output)
+        source_sha256 = str(provenance.get("sha256") or "")
+        playable = [
+            candidate
+            for candidate in candidates.get(source_sha256, [])
+            if (candidate["bucket"], candidate["key"]) != (output.bucket, output.key)
+        ]
+        result.append(output.model_copy(update={"playback_candidates": playable}))
+    return result
 
 
 def outputs_from_rows(pool: Any, job: Any) -> list[ExecutionOutput]:
@@ -3240,15 +3278,17 @@ def outputs_from_rows(pool: Any, job: Any) -> list[ExecutionOutput]:
     rows = rows_of_execution_best_effort(
         pool, execution_id, list(_run_buckets(spec.get("params")))
     )
-    return [
-        ExecutionOutput(
-            step=str(row.step or ""),
-            bucket=row.bucket,
-            key=row.key,
-            provenance=row.as_dict(),
-        )
-        for row in rows
-    ]
+    return _with_playback_candidates(
+        [
+            ExecutionOutput(
+                step=str(row.step or ""),
+                bucket=row.bucket,
+                key=row.key,
+                provenance=row.as_dict(),
+            )
+            for row in rows
+        ]
+    )
 
 
 def _provenance_pool(request: Request) -> Any:
@@ -3267,8 +3307,8 @@ async def get_execution_outputs(
     request: Request,
     identity: CallerIdentity = Depends(get_caller_identity),
 ) -> ExecutionOutputsResponse:
-    """The union of the run's ``results.steps[*].output_keys`` with each
-    object's provenance (sha256, state, origin). The client never guesses a
+    """The union of the run's step ``output_keys`` (a running or cancelled
+    run: those of its finished steps) with each object's provenance (sha256, state, origin). The client never guesses a
     ``runs/<id>/`` prefix. Visibility is the execution's (the same rule as
     ``/results``): another project's run is 403. A run known only as a
     durable job (its record lost to a restart) answers from its
@@ -3454,3 +3494,10 @@ async def approve_execution_gate(
         logger.warning("a2l gate decision conservation failed", exc_info=True)
 
     return {"status": "ok", "execution": _execution_payload(updated, linked_job)}
+
+
+# ADR-128 D-3 (step B4): GET /executions/{execution_id}/manifest, the run's
+# results as references, derived on read (``workflow_run_manifest``).
+from .workflow_run_manifest import register as _register_manifest_route
+
+_register_manifest_route(router)

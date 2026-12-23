@@ -147,6 +147,9 @@ ENDPOINTS_ERRORS = {
     # 2026-12-04 (ADR-122 amendment): a serving window above the site's
     # ceiling (scheduler.serve_max_sec); the detail names the ceiling.
     "endpoints.unprocessable": 422,
+    # 2026-12-18: the catalog entry is a science model (one script run in a
+    # workflow step); no endpoint can serve it. The detail names the model.
+    "endpoints.model_not_servable": 422,
 }
 
 MODELS_ERRORS = {
@@ -449,6 +452,16 @@ INTAKE_ERRORS = {
     "intake.conflict": 409,
     "intake.forbidden": 403,
     "intake.not_found": 404,
+    # Wave I-1 (2026-12-20, ADR-128 D-2): the upload asked for a transfer mode
+    # the site does not allow; it is refused, never switched to another mode.
+    "intake.transfer_mode_not_allowed": 409,
+    # Wave I-2 (2026-12-20, ADR-115 D-5): a relay part whose bytes do not hash
+    # to its X-Part-SHA256 header, a part larger than the record's part size,
+    # a part of the wrong size, and an object store that did not answer.
+    "intake.part_sha256_mismatch": 400,
+    "intake.part_too_large": 413,
+    "intake.part_size_mismatch": 400,
+    "intake.store_unavailable": 503,
 }
 
 KNOWLEDGEGUARD_ERRORS = {
@@ -623,6 +636,22 @@ FILES_ERRORS = {
     "files.prefix_write_denied": 403,
     "files.create_only_exists": 409,
     "files.create_only_unavailable": 503,
+    # Wave I-4 (2026-12-20, ADR-115 O-8): the single-request upload named a key
+    # under intake/, which only an upload record (/umrs/uploads/manifests) writes.
+    "files.intake_prefix_reserved": 409,
+    # ADR-128 D-1 (2026-12-18): bucket status and "data ready" over HTTPS. The
+    # server runs no object pipeline; the pipeline does not index the bucket; the
+    # object list is empty, too long or repeats a key; an object is missing
+    # from the store or has another size than declared.
+    "files.pipeline_unavailable": 503,
+    "files.pipeline_not_configured": 409,
+    "files.object_list_invalid": 400,
+    "files.object_mismatch": 409,
+    # ADR-128 step A3 (2026-12-18): pipeline settings of a personal bucket. A
+    # modality, model or task is not on the server's list; a user config file
+    # configures the bucket and wins.
+    "files.pipeline_settings_invalid": 400,
+    "files.pipeline_in_config_file": 409,
 }
 
 HPCACCESS_ERRORS = {

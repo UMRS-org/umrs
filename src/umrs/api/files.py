@@ -41,6 +41,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from umrs.data_catalog.provenance import (
     CREATE_ONLY,
     CREATE_ONLY_PREFIXES,
+    INTAKE_PREFIX,
     SERVER_ONLY,
     SERVER_ONLY_PREFIXES,
     HashedObject,
@@ -48,6 +49,7 @@ from umrs.data_catalog.provenance import (
     ObjectRef,
     Sha256Reader,
     hashed,
+    intake_key,
     legacy_record,
     lookup_many_best_effort,
     output_prefix_rule,
@@ -56,6 +58,7 @@ from umrs.data_catalog.provenance import (
     release_create_only,
     reserve_create_only,
 )
+from umrs.orchestrator.site_config import get_site_config
 from umrs.shared.storage.s3_config import S3Config, get_s3_config
 from umrs.shared.storage.s3_presign import (
     generate_presigned_get,
@@ -431,6 +434,18 @@ def _charge_upload_quota(
         pool.putconn(conn)
 
 
+@router.get("/transfer-policy", summary="Read the site's file transfer policy")
+async def get_transfer_policy(
+    project_id: str = Depends(get_project_id),
+) -> dict[str, Any]:
+    """Return the transfer modes this site allows and its default mode."""
+    transfer = get_site_config().data_transfer
+    return {
+        "modes_allowed": transfer.modes_allowed,
+        "default_mode": transfer.default_mode,
+    }
+
+
 @router.post(
     "/upload",
     response_model=UploadResponse,
@@ -440,7 +455,8 @@ def _charge_upload_quota(
         "presigned URLs. In an ``-output`` bucket, ``runs/`` is written by the "
         "server only (403) and ``reviews/`` is create-only: the save that "
         "creates the key gets 201, any later or concurrent one 409. "
-        "``create_only=true`` asks the same of any key (ADR-115 D-11)."
+        "``create_only=true`` asks the same of any key (ADR-115 D-11). A key "
+        "under ``intake/`` is 409: the upload record writes it (ADR-115 O-8)."
     ),
 )
 async def upload_file(
@@ -465,6 +481,7 @@ async def upload_file(
         target = _owned_bucket_target(file, bucket, key, x_user_id, project_id)
     else:
         target = _project_target(file, key, purpose, config, project_id)
+    _refuse_intake_key(target.key)
     target.create_only = _client_write_rule(target.bucket, target.key, create_only)
     body = await _write_upload(request, file, target, x_user_id, project_id)
     if target.create_only:
@@ -473,6 +490,20 @@ async def upload_file(
 
 
 # -- server-only and create-only prefixes (ADR-115 D-11, slice MB-S2c) --------
+
+
+def _refuse_intake_key(key: str) -> None:
+    """409 ``files.intake_prefix_reserved`` for a key under ``intake/``
+    (ADR-115 O-8, wave I-4): the intake area is written only through an upload
+    record, whose bytes the server verifies, never by this route."""
+    if intake_key(key):
+        raise_typed(
+            PlatformError.files(
+                "intake_prefix_reserved",
+                f"{key!r} is under {INTAKE_PREFIX!r}: upload it through "
+                "POST /umrs/uploads/manifests (`r4 intake push`), not this route",
+            )
+        )
 
 
 def _client_write_rule(bucket: str, key: str, create_only: bool = False) -> bool:

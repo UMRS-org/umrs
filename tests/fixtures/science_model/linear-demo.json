@@ -1,0 +1,14 @@
+{
+  "name": "linear-demo",
+  "scope": "user",
+  "storage_ref": "/models/linear-demo",
+  "model_type": "science",
+  "description": "Stand-in. Multiplies each input array by a stored matrix.",
+  "script": {
+    "file": "run_model.py",
+    "input": {"prefix": "inputs/"},
+    "output": {"globs": ["outputs/*_pred.npy", "outputs/summary.json"]},
+    "image": "",
+    "resources": {"gpu_count": 0, "timeout_seconds": 600}
+  }
+}

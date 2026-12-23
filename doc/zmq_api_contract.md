@@ -62,7 +62,7 @@ DEALER/ROUTER framing: The client sends single-frame messages; the server receiv
 6) RECOMPUTE / UPDATE / CHECK / RELOAD
 - Request: `<CMD>:<username>:0`
 - Response: `ACKNOWLEDGE`
-- Behavior: Server schedules the maintenance command and acknowledges immediately. The operation runs in a background thread.
+- Behavior: Server schedules the maintenance command and acknowledges immediately. The operation runs in a background thread. RECOMPUTE and UPDATE end in `Error` when an object was not indexed: their STATUS entry then has an `error` text with the buckets concerned, and each bucket in `data` has `status` `Done` or `Error`. The other objects and buckets are indexed.
 
 7) WAIT_OUTPUT
 - Request: `WAIT_OUTPUT:<username>:<bucket_name>;<timeout>`

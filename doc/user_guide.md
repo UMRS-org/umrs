@@ -146,6 +146,75 @@ umrs -c conf_umrs.json --output text status all
 
 Wait until all tasks show `"Done"` before exporting results.
 
+The status of one bucket is also available over HTTPS:
+`GET /umrs/buckets/<bucket>/status` (`GET /gw/buckets/<bucket>/status` through
+the platform gateway). `status` is `Idle`, `Queued`, `Pending`, `Running`,
+`Done` or `Error`. `objects_indexed` counts the objects in the bucket's table;
+`submitted`, `already_indexed` and `waiting` count the objects of unfinished
+work. `failed` is always `null`: the server keeps no such count.
+`pipeline_configured: false` means the pipeline does not index the bucket.
+`settings_source`, `modality` and `model` say how it does.
+`Error` means that the last work failed for at least one object: the server log
+names it, and the other objects of the bucket are indexed when they could be.
+
+Indexing can be started over HTTPS too, for objects that are already stored:
+`POST /umrs/buckets/<bucket>/ready` (`POST /gw/buckets/<bucket>/ready`) with
+
+```json
+{"objects": [{"key": "images/1.png", "size": 52311}, {"key": "images/2.png"}]}
+```
+
+It does what `PROCESS_OBJECTS` does over ZeroMQ. The answer is 202 with a
+`task_id`, before the work runs; the bucket status shows the progress. One
+request takes up to 1000 objects. The server looks up each of them in the store
+and compares the `size` when it is given: one missing object or wrong size
+refuses the whole request. A project with its own object store cannot use this
+route: the pipeline does not read that store. `sha256` is accepted, but the server neither checks nor stores it.
+Sending the same list twice starts two tasks; objects that are already indexed
+are skipped in plain embedding buckets only.
+
+### A bucket without a configuration file
+
+A bucket made over HTTPS needs no entry in your user configuration file. Give
+the data type (`modality`) when you create it:
+`POST /umrs/buckets` (`POST /gw/buckets`) with
+
+```json
+{"project": "proj", "alias": "photos", "modality": "image"}
+```
+
+For a bucket you already have, use `PUT /umrs/buckets/<bucket>/pipeline`
+(`PUT /gw/buckets/<bucket>/pipeline`) with `modality`, and `model` if you do not
+want the first one of this list:
+
+| `modality` | `model` |
+|---|---|
+| `text`, `text_file` | `e5-base-v2`, `all-mpnet-base-v2` |
+| `image` | `clip-vit-b-32` |
+
+Then upload, and start indexing with `POST .../ready` as above. Good to know:
+
+- Only the owner can set this. Any other value is refused with 400 and the
+  allowed names. A model of your own still needs a configuration file.
+- The settings survive a reload and a restart of the server. Another server on
+  the same database sees a change after its own reload.
+- When the settings are saved but could not be loaded at a start (the model hub
+  was down, for example), `status` and `ready` answer 503. The server tries
+  again at a later request, at most once a minute.
+- An entry for the same bucket in a configuration file wins, also when the
+  server could not set it up. `PUT` then answers 409 and changes nothing;
+  `settings_source` is `config_file`.
+- You can change the settings later. The new index starts empty: the answer
+  gives in `objects_set_aside` how many objects you have to index again, and in
+  `objects_unfinished` how many are still being indexed with the old settings.
+  Send those again too. The old rows are kept, and used again if you go back to
+  the old settings.
+- Purging the bucket (`umrs bucket purge`) also removes its settings.
+- When the bucket was created but its settings were not set, the error says so.
+  Send only the `PUT` then.
+- A project with its own object store cannot use this: the pipeline does not
+  read that store.
+
 ## 7. Export Embeddings
 
 Once processing is complete, export computed embeddings:
@@ -293,12 +362,153 @@ Inside the container, they are available at `/models/user/`.
 See [Demo 07](../demos/07_user_model/README.md) for a complete example
 (`example_adapters/grayscale_adapter.py`).
 
+## 12. Run Your Own Model Script
+
+Your model can be one Python script. You register it once. Then one command
+sends your files, runs the script on the server and brings the results back.
+You need a token and an HTTPS address ([set-up](python_client.md#before-the-first-run)).
+
+**1. Put the script and the model files in one folder**, here `linear-demo`.
+
+`linear-demo/weights.json`:
+
+```json
+{"slope": 2.0, "offset": 1.0}
+```
+
+`linear-demo/run_model.py`:
+
+```python
+"""Predict y = slope * x + offset for every CSV file of a run."""
+
+import csv
+import json
+import os
+from pathlib import Path
+
+model = Path(os.environ["UMRS_MODEL_DIR"])  # this folder, read-only
+inputs = Path(os.environ["UMRS_INPUTS_DIR"])  # the files of this run, read-only
+outputs = Path(os.environ["UMRS_OUTPUTS_DIR"])  # write your results here
+params = json.loads(Path(os.environ["UMRS_PARAMS_FILE"]).read_text())
+
+weights = json.loads((model / "weights.json").read_text())
+scale = params.get("scale", 1.0)
+
+for path in sorted(inputs.glob("*.csv")):
+    with path.open(newline="") as source:
+        xs = [float(row["x"]) for row in csv.DictReader(source)]
+    with (outputs / f"{path.stem}_pred.csv").open("w", newline="") as sink:
+        writer = csv.writer(sink)
+        writer.writerow(["x", "y"])
+        for x in xs:
+            writer.writerow([x, scale * (weights["slope"] * x + weights["offset"])])
+    print(f"{path.name}: {len(xs)} rows")
+```
+
+**2. Describe it** in a small file next to the folder, `entry.yaml`:
+
+```yaml
+file: run_model.py                    # the script, inside the folder
+input: {prefix: "inputs/"}            # where the input files go
+output: {globs: ["outputs/*_pred.csv"]}   # what the script must write
+resources: {gpu_count: 0, timeout_seconds: 600}
+parameters:                           # optional: what --params may hold
+  type: object
+  properties: {scale: {type: number}}
+  additionalProperties: false
+```
+
+**3. Register it once:**
+
+```bash
+umrs model register linear-demo --type science --script-file entry.yaml --from ./linear-demo
+```
+
+**4. Run it** on a file or a folder:
+
+```bash
+umrs model run linear-demo --data ./mydata --download ./results --params '{"scale": 10}'
+```
+
+The results are in `./results/model/`. The same from Python:
+
+```python
+import umrs.client
+
+result = umrs.client.connect().run_model(
+    "linear-demo", data="./mydata", download="./results", params={"scale": 10}
+)
+print(result.files)
+```
+
+Good to know:
+
+- Register sends the folder to your bucket `models`; `--bucket` names another
+  one of yours. The server records the SHA-256 of each file as it receives
+  it, and register sends the SHA-256 of your local files too. Register then
+  records the folder. It takes the recorded SHA-256 of a file that you sent,
+  or that a teammate sent before you with the same contents, and reads the
+  other files, at most 64 MiB of them. If another writer of the bucket sent
+  other contents under the same name first and the folder is too large to
+  read, send it to a bucket that only you write to, with `--bucket`. With
+  `--from` the folder must hold exactly your local files, with their
+  contents: a file that your local copy has not, lacks or has with other
+  contents (another writer of the bucket can have changed it after your
+  upload) stops the registration, which names the file. Register again, or
+  use a bucket that only you write to. A registration that names a bucket
+  folder without `--from` takes the files that are there, and reads every
+  file that you did not send yourself. A run uses exactly these
+  files, wherever your site runs it: if a file of the
+  folder is changed, added or removed later, the run is refused and asks you
+  to register the model again. If you share the bucket, the people you share
+  it with can read the model and change its files; a changed file runs only
+  after you register again.
+- Hidden files (such as `.env` or `.git`), `__pycache__` and `.pyc` files are
+  not sent, and the command lists them. The server refuses a model folder with
+  compiled Python. A file that looks like a key or a token stops the command.
+  So does a link that leads out of the folder or to a hidden file. Hidden
+  files in a `--data` folder are left out too. To send one, name the file
+  itself.
+- After a change, run `umrs model delete linear-demo` and register it again.
+  For a model of a project, add `--scope project`. Only its owner, or an
+  administrator, can delete a model with a script.
+  The changed model gets a new folder. The old files stay in the bucket.
+- `--data` is needed. The input goes into your bucket `m-runs`,
+  or into the one you name with `--bucket`. Each set of input files gets its
+  own folder there, so a run reads only the files you give it, not those of
+  an earlier or a later run.
+- The script has no network and cannot install anything. The standard image
+  has numpy, pandas, pillow, opencv, pyyaml and jsonschema. For other
+  libraries ask your administrator for an image and name it as `image:` in
+  `entry.yaml`.
+- With `gpu_count: 1` or more the model runs only where it gets that many
+  GPUs; elsewhere the run is refused, and nothing runs. This holds on every
+  kind of site: on a cluster a partition must give `gpu_count` GPUs per job,
+  under your own HPC account your account's profile must give steps GPUs, and
+  on a site that runs steps on the server itself a model may ask for one GPU
+  at most (its script then sees every GPU of that computer).
+- Model and input together may have at most 32 GiB, and one file 8 GiB.
+- A pattern in `output` that matches no file makes the run fail.
+- If your site runs steps under your own HPC account, `umrs` alone cannot
+  start the run yet.
+
 ## Quick Reference
 
 | Command | Description |
 |---------|-------------|
 | `umrs ping` | Check server readiness |
 | `umrs bucket list` | Show available bucket aliases |
+| `umrs bucket status <bucket>` | Show what the pipeline did with a bucket |
+| `umrs workflow list` | List the workflows you can run |
+| `umrs workflow run <name> [--params <json>]` | Start a workflow |
+| `umrs workflow run <name> --data <path> --download <dir>` | Send the input, run, wait and get the result files ([more](python_client.md)) |
+| `umrs model run <name> --data <path> --download <dir>` | Run your registered model script ([more](#12-run-your-own-model-script)) |
+| `umrs workflow executions` | List your runs, newest first |
+| `umrs workflow status <execution id>` | Show one run and its steps |
+| `umrs workflow results <execution id> [--download <dir>]` | Show the results of a run, optionally downloading its files |
+| `umrs workflow cancel <execution id>` | Stop a run |
+| `umrs job list`, `umrs job status <job id>`, `umrs job cancel <job id>` | Show or cancel your jobs |
+| `umrs endpoint list`, `umrs endpoint status <job id>` | List endpoint jobs, or show one |
 | `umrs data upload <file> <bucket>` | Upload single file |
 | `umrs data dir-upload <dir> <bucket>` | Upload directory |
 | `umrs status [target]` | Check processing status |
@@ -312,8 +522,24 @@ See [Demo 07](../demos/07_user_model/README.md) for a complete example
 
 All commands accept `-c <config>` (config file), `--server-ip <ip>`, `--output json|text`, and `-v` (verbose).
 
+The `workflow` commands above, `job list`, `job status`, `job cancel`,
+`endpoint list`, `endpoint status` and `bucket status` use HTTPS when the
+connection profile has an `https` gateway address and you have a token
+(`umrs login <token>`). They then need no ZeroMQ port. The token decides who
+you are and which project you work in. A failed request is not sent again over
+ZeroMQ. `bucket status` needs the gateway; the other commands use ZeroMQ when
+the profile has no gateway address.
+
+If you name a ZeroMQ server yourself, the workflow, job and endpoint commands
+above with a ZeroMQ form, plus `model list`, `workflow upload` and `reload`, go
+to that server and never to the gateway of the profile. You name one with
+`--server-ip`, `--control-port`, `UMRS_SERVER_HOST` or `UMRS_CONTROL_PORT`.
+`bucket status`, `bucket list` and `workflow export` then end with an error,
+because they have no ZeroMQ form.
+
 ## See Also
 
+- [Run a workflow from the command line or from Python](python_client.md) — over HTTPS, with one command
 - [Admin Guide](admin_guide.md) — deployment and administration
 - [UMRS Overview](umrs_overview.md) — architecture details
 - [Demo: Text Embedding](../demos/01_text_embedding/README.md)

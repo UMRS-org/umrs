@@ -3,7 +3,7 @@ Model Registry data models and enums.
 
 Defines:
 - ModelScope: system, project, user
-- ModelType: llm, embedding, vision
+- ModelType: llm, embedding, vision, reranker, ocr, vlm, science
 - ModelStatus: staging, available, deprecated
 - ExecutionAuthority: slurm, k8s, compose (U-807)
 - ModelRefType: filesystem_path, pvc_ref, s3_ref, hf_repo_ref (U-808)
@@ -17,7 +17,9 @@ These dataclasses mirror the database schema and provide type safety.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -26,6 +28,8 @@ from typing import Any
 # Re-export capabilities from the dedicated module (Phase 5)
 from umrs.model_registry.capabilities import ModelCapabilities
 from umrs.model_registry.runtime_config import RuntimeConfig
+from umrs.model_registry.script_contract import ModelScript, stored_script_or_none
+from umrs.shared.model_ids import id_form_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +81,7 @@ class ModelType(Enum):
     - RERANKER: Cross-encoder reranker / scorer (vLLM pooling runner)
     - OCR: Document OCR model (e.g. PaddleOCR-VL; vLLM, page -> text)
     - VLM: Vision-language model (vLLM; chat with image inputs)
+    - SCIENCE: One Python script that runs in a workflow step; never served
 
     Added 2026-11-02 (ADR-106 service tier): ``reranker``, ``ocr`` and
     ``vlm``. Their behaviour comes from the sets below, not from scattered
@@ -89,6 +94,7 @@ class ModelType(Enum):
     RERANKER = "reranker"
     OCR = "ocr"
     VLM = "vlm"
+    SCIENCE = "science"
 
 
 #: Every valid ``model_type`` value (the DB CHECK constraint mirrors it).
@@ -110,6 +116,48 @@ IMAGE_UNDERSTANDING_TYPES: frozenset[str] = frozenset({"vision", "vlm"})
 def normalized_model_type(value: object) -> str:
     """A metadata/registry ``model_type`` as a lowercase string; ``llm`` when unset."""
     return str(value or "llm").strip().lower() or "llm"
+
+
+def not_served_reason(name: object, model_type: object) -> str | None:
+    """Why no endpoint can be started for this entry, or None when one can."""
+    if normalized_model_type(model_type) != ModelType.SCIENCE.value:
+        return None
+    return (
+        f"Model '{name}' is a science model: it is one script that runs in a "
+        "workflow step, and it is not served as an endpoint"
+    )
+
+
+def check_script_for_type(model_type: ModelType, script: ModelScript | None) -> None:
+    """A science entry has a ``script`` block, and no other entry has one."""
+    is_science = model_type is ModelType.SCIENCE
+    if is_science and script is None:
+        raise ValueError("A model of type 'science' needs a script block")
+    if script is not None and not is_science:
+        raise ValueError(
+            f"A script block needs model type 'science', not '{model_type.value}'"
+        )
+
+
+def check_model_place(
+    model_type: ModelType, storage_ref: str, model_ref: ModelRef | None
+) -> bool:
+    """Whether an entry's files are in a bucket folder instead of at a path.
+
+    Raises ValueError unless only a science entry names a bucket folder, and
+    it names one of the two.
+    """
+    if model_ref is None or model_ref.ref_type is not ModelRefType.S3_REF:
+        return False
+    if model_type is not ModelType.SCIENCE:
+        raise ValueError(
+            f"A bucket folder needs model type 'science', not '{model_type.value}'"
+        )
+    if storage_ref:
+        raise ValueError(
+            "Name either a path (storage_ref) or a bucket folder (model_ref), not both"
+        )
+    return True
 
 
 class ModelStatus(Enum):
@@ -156,6 +204,44 @@ class ModelRefType(Enum):
     HF_REPO_REF = "hf_repo_ref"  # HuggingFace repository
 
 
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class FolderState:
+    """What the bucket folder of a script model held when it was registered.
+
+    The server reads every file once at registration. ``POST .../workflow``
+    refuses a folder whose listing is no longer the same, and the step
+    refuses staged files with other contents (2026-12-18, plan step B2).
+    """
+
+    #: SHA-256 of the script.
+    script_sha256: str
+    #: ``rows_sha256`` of ``(name, size, SHA-256)`` of every file.
+    files_sha256: str
+    #: ``rows_sha256`` of ``(name, size, ETag)`` of every file, as listed.
+    listing_sha256: str
+
+    def __post_init__(self) -> None:
+        for name, value in self.to_dict().items():
+            if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+                raise ValueError(f"folder_state.{name} is not a SHA-256")
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "script_sha256": self.script_sha256,
+            "files_sha256": self.files_sha256,
+            "listing_sha256": self.listing_sha256,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> FolderState | None:
+        if data is None:
+            return None
+        return cls(data["script_sha256"], data["files_sha256"], data["listing_sha256"])
+
+
 @dataclass
 class ModelRef:
     """
@@ -190,6 +276,9 @@ class ModelRef:
     repo_id: str | None = None
     revision: str | None = None  # Git ref (branch, tag, commit)
 
+    # For the s3_ref of a script model: set by the server at registration
+    folder_state: FolderState | None = None
+
     def __post_init__(self) -> None:
         """Validate model ref after initialization."""
         if isinstance(self.ref_type, str):
@@ -221,15 +310,20 @@ class ModelRef:
             if self.subpath:
                 data["subpath"] = self.subpath
         elif self.ref_type == ModelRefType.S3_REF:
-            data["bucket"] = self.bucket
-            data["key"] = self.key
-            if self.endpoint_url:
-                data["endpoint_url"] = self.endpoint_url
+            data.update(self._s3_fields())
         elif self.ref_type == ModelRefType.HF_REPO_REF:
             data["repo_id"] = self.repo_id
             if self.revision:
                 data["revision"] = self.revision
 
+        return data
+
+    def _s3_fields(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"bucket": self.bucket, "key": self.key}
+        if self.endpoint_url:
+            data["endpoint_url"] = self.endpoint_url
+        if self.folder_state:
+            data["folder_state"] = self.folder_state.to_dict()
         return data
 
     @classmethod
@@ -247,6 +341,7 @@ class ModelRef:
             endpoint_url=data.get("endpoint_url"),
             repo_id=data.get("repo_id"),
             revision=data.get("revision"),
+            folder_state=FolderState.from_dict(data.get("folder_state")),
         )
 
     @classmethod
@@ -299,8 +394,15 @@ class ModelRef:
 
 
 def generate_model_id() -> str:
-    """Generate a unique model ID."""
+    """Generate a unique model ID (the form ``umrs.shared.model_ids`` knows)."""
     return f"mdl-{uuid.uuid4().hex[:12]}"
+
+
+def check_model_name(name: str) -> None:
+    """Refuse a new name of the id form: commands read such a word as an id."""
+    refusal = id_form_refusal(name)
+    if refusal:
+        raise ValueError(refusal)
 
 
 # ModelCapabilities is now defined in umrs.model_registry.capabilities (Phase 5).
@@ -423,6 +525,20 @@ class ServingProfile:
         )
 
 
+#: ``ModelEntry`` fields that may be given in their stored form.
+_ENTRY_CONVERSIONS: tuple[tuple[str, type, Callable[[Any], Any]], ...] = (
+    ("scope", str, ModelScope),
+    ("model_type", str, ModelType),
+    ("status", str, ModelStatus),
+    ("serving_profile", dict, ServingProfile.from_dict),
+    ("capabilities", dict, ModelCapabilities.from_dict),
+    ("runtime_config", dict, RuntimeConfig.from_dict),
+    ("script", dict, ModelScript.from_stored),
+    ("execution_authority_default", str, ExecutionAuthority),
+    ("model_ref", dict, ModelRef.from_dict),
+)
+
+
 @dataclass
 class ModelEntry:
     """
@@ -442,7 +558,7 @@ class ModelEntry:
     project_id: str | None = None  # NULL for system/user models
 
     # Storage (legacy field for backwards compatibility)
-    storage_ref: str = ""  # Filesystem path to model weights
+    storage_ref: str = ""  # Filesystem path; "" with a bucket folder in model_ref
 
     # ModelRef abstraction (U-808) - preferred over storage_ref
     model_ref: ModelRef | None = None
@@ -462,6 +578,9 @@ class ModelEntry:
     # Runtime configuration (schema v6 — authoritative, replaces serve.slurm derivations)
     runtime_config: RuntimeConfig = field(default_factory=RuntimeConfig)
 
+    # The script of a science model (schema v11); None for every other type
+    script: ModelScript | None = None
+
     # Execution authority default (U-807)
     execution_authority_default: ExecutionAuthority = ExecutionAuthority.COMPOSE
 
@@ -474,25 +593,11 @@ class ModelEntry:
 
     def __post_init__(self) -> None:
         """Validate model entry after initialization."""
-        # Convert string enums if needed
-        if isinstance(self.scope, str):
-            self.scope = ModelScope(self.scope)
-        if isinstance(self.model_type, str):
-            self.model_type = ModelType(self.model_type)
-        if isinstance(self.status, str):
-            self.status = ModelStatus(self.status)
-        if isinstance(self.serving_profile, dict):
-            self.serving_profile = ServingProfile.from_dict(self.serving_profile)
-        if isinstance(self.capabilities, dict):
-            self.capabilities = ModelCapabilities.from_dict(self.capabilities)
-        if isinstance(self.runtime_config, dict):
-            self.runtime_config = RuntimeConfig.from_dict(self.runtime_config)
-        if isinstance(self.execution_authority_default, str):
-            self.execution_authority_default = ExecutionAuthority(
-                self.execution_authority_default
-            )
-        if isinstance(self.model_ref, dict):
-            self.model_ref = ModelRef.from_dict(self.model_ref)
+        # Convert string enums and stored JSON objects if needed
+        for name, raw_type, convert in _ENTRY_CONVERSIONS:
+            value = getattr(self, name)
+            if isinstance(value, raw_type):
+                setattr(self, name, convert(value))
 
         # Validate scope-ownership consistency
         if self.scope == ModelScope.SYSTEM:
@@ -531,6 +636,7 @@ class ModelEntry:
             "serving_profile": self.serving_profile.to_dict(),
             "capabilities": self.capabilities.to_dict(),
             "runtime_config": self.runtime_config.to_dict(),
+            "script": self.script.to_dict() if self.script else None,
             "execution_authority_default": self.execution_authority_default.value,
             "status": self.status.value,
             "created_at": self.created_at.isoformat() if self.created_at else None,
@@ -556,6 +662,7 @@ class ModelEntry:
             serving_profile=ServingProfile.from_dict(data.get("serving_profile", {})),
             capabilities=ModelCapabilities.from_dict(data.get("capabilities", {})),
             runtime_config=RuntimeConfig.from_dict(data.get("runtime_config", {})),
+            script=stored_script_or_none(data.get("script")),
             execution_authority_default=ExecutionAuthority(
                 data.get("execution_authority_default", "compose")
             ),
@@ -581,11 +688,12 @@ class ModelEntry:
         model_id, name, scope, owner_id, project_id, storage_ref,
         model_type, huggingface_id, description, serving_profile,
         status, model_ref_json, execution_authority_default,
-        created_at, updated_at, capabilities, runtime_config
+        created_at, updated_at, capabilities, runtime_config, script
         """
         model_ref_data = row[11]  # model_ref_json
         capabilities_data = row[15] if len(row) > 15 else None
         runtime_config_data = row[16] if len(row) > 16 else None
+        script_data = row[17] if len(row) > 17 else None
         return cls(
             model_id=row[0],
             name=row[1],
@@ -604,6 +712,7 @@ class ModelEntry:
             updated_at=row[14],
             capabilities=ModelCapabilities.from_dict(capabilities_data or {}),
             runtime_config=RuntimeConfig.from_dict(runtime_config_data or {}),
+            script=stored_script_or_none(script_data),
         )
 
 

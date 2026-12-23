@@ -2,7 +2,6 @@
 import contextlib
 import json
 import logging
-import sys
 import threading
 import time
 from datetime import datetime
@@ -15,11 +14,19 @@ from psycopg2 import sql
 
 from umrs.core.TaskCmdStatus import TaskStatus
 from umrs.server.config import (
+    database_service_roles,
     get_db_config,
     get_umrs_server_db_name,
     get_umrs_server_db_user,
 )
 from umrs.shared.buckets import BucketsCfg
+from umrs.shared.config_identity import (
+    SERVICE_ROLES,
+    ConfigRefused,
+    metadata_columns,
+    too_long,
+    unreadable_services,
+)
 from umrs.shared.pg import BlockingThreadedConnectionPool
 from umrs.shared.pg_settings import pg_connect_kwargs
 from umrs.shared.sql_helpers import create_db_name, metadata_dict
@@ -404,12 +411,81 @@ def wait_table_modification_on_db(
     )
 
 
+@contextlib.contextmanager
+def admin_connection(dbname="postgres"):
+    """An autocommit connection as the superuser the server is configured with."""
+    cfg = get_db_config()
+    conn = psycopg2.connect(
+        dbname=dbname,
+        user=cfg["superuser"],
+        password=cfg["superuser_password"],
+        host=cfg["host"],
+        port=cfg["port"],
+        **pg_connect_kwargs("admin"),
+    )
+    conn.autocommit = True
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 def db_user_exists(conn, username):
     with conn.cursor() as cur:
         # Check if the username exists
         cur.execute("SELECT 1 FROM pg_roles where rolname = %s;", (username,))
         exists = cur.fetchone()
         return exists
+
+
+#: What a role holds that no role of an experience needs, as one text. The
+#: parameter is the roles of the server and the platform, in lower case.
+_ROLE_RIGHTS = """
+    SELECT concat_ws(', ',
+        CASE WHEN r.rolsuper THEN 'SUPERUSER' END,
+        CASE WHEN r.rolcreaterole THEN 'CREATEROLE' END,
+        CASE WHEN r.rolcreatedb THEN 'CREATEDB' END,
+        CASE WHEN r.rolreplication THEN 'REPLICATION' END,
+        CASE WHEN r.rolbypassrls THEN 'BYPASSRLS' END,
+        CASE WHEN r.rolname IN (current_user, session_user)
+               OR lower(r.rolname) = ANY(%(service)s::text[])
+             THEN 'it is a role of the server' END,
+        CASE WHEN NOT r.rolsuper AND EXISTS (
+            SELECT 1 FROM pg_roles g
+            WHERE g.oid <> r.oid AND pg_has_role(r.oid, g.oid, 'MEMBER')
+              AND (g.rolsuper OR g.rolcreaterole OR g.rolcreatedb
+                   OR g.rolreplication OR g.rolbypassrls OR g.rolname ~ '^pg_'
+                   OR lower(g.rolname) = ANY(%(service)s::text[]))
+        ) THEN 'it is a member of a role with more rights' END)
+    FROM pg_roles r WHERE r.rolname = %(role)s;
+"""
+
+
+def _service_roles() -> frozenset[str]:
+    return SERVICE_ROLES | database_service_roles() | {get_umrs_server_db_user()}
+
+
+def _require_plain_role(conn, username) -> None:
+    """:class:`ConfigRefused` when *username* exists and can do more than own the
+    databases of experiences, or may be the role of a service. Nothing is
+    changed."""
+    roles = _service_roles()
+    service = sorted({role.casefold() for role in roles})
+    with conn.cursor() as cur:
+        cur.execute(_ROLE_RIGHTS, {"service": service, "role": username})
+        row = cur.fetchone()
+    unreadable = ", ".join(unreadable_services(roles))
+    if row and unreadable:
+        raise ConfigRefused(
+            f"the database role {username!r} may be the one of a service: the"
+            f" server reads no user in the connection string of {unreadable}"
+        )
+    if row and row[0]:
+        raise ConfigRefused(
+            f"the database role {username!r} is not used for experiences: {row[0]}."
+            " Use another sql_username; for a role made for experiences an"
+            " administrator takes these rights away"
+        )
 
 
 _ROLE_DDL = {
@@ -426,53 +502,34 @@ def create_db_user(username):
     roles, so it takes the servers' bootstrap lock (ops-watch #559,
     2026-10-23: concurrent ALTER USER on one role failed "tuple concurrently
     updated" and umrs-server-octopus crashed at start).
+
+    A role with more rights than an experience needs is left as it is
+    (:class:`ConfigRefused`).
     """
     cfg = get_db_config()
-    conn = psycopg2.connect(
-        dbname="postgres",
-        user=cfg["superuser"],
-        password=cfg["superuser_password"],
-        host=cfg["host"],
-        port=cfg["port"],
-        **pg_connect_kwargs("admin"),
-    )
-    conn.autocommit = True
-    try:
+    with admin_connection() as conn:
         with _server_bootstrap_lock(conn):
             exists = bool(db_user_exists(conn, username))
+            if exists:
+                _require_plain_role(conn, username)
             with conn.cursor() as cur:
                 cur.execute(
                     _ROLE_DDL[exists].format(sql.Identifier(username)),
                     (cfg["user_password"],),
                 )
         logger.info(f"==> User '{username}' {'exist' if exists else 'created'} in DB")
-    finally:
-        conn.close()
 
 
 def drop_db_user(username):
     """Drop a per-experience SQL role (`admin user delete --deprovision`)."""
-    cfg = get_db_config()
-    conn = psycopg2.connect(
-        dbname="postgres",
-        user=cfg["superuser"],
-        password=cfg["superuser_password"],
-        host=cfg["host"],
-        port=cfg["port"],
-        **pg_connect_kwargs("admin"),
-    )
-    conn.autocommit = True
-    try:
-        cur = conn.cursor()
+    with admin_connection() as conn:
         if not db_user_exists(conn, username):
             logger.info(f"==> User '{username}' absent in DB (drop no-op)")
-            cur.close()
             return
-        cur.execute(sql.SQL("DROP USER {};").format(sql.Identifier(username)))
+        _require_plain_role(conn, username)
+        with conn.cursor() as cur:
+            cur.execute(sql.SQL("DROP USER {};").format(sql.Identifier(username)))
         logger.info(f"==> User '{username}' dropped from DB")
-        cur.close()
-    finally:
-        conn.close()
 
 
 def drop_db(db_name):
@@ -480,7 +537,11 @@ def drop_db(db_name):
 
     Evicts the cached pool for this database first (else the process would
     keep serving a dropped DB), terminates live sessions to it, then drops.
+    Never under a name longer than PostgreSQL keeps: the database it names is
+    not certain. An administrator drops such a database by its stored name.
     """
+    if too_long(db_name):
+        raise ConfigRefused(f"{db_name!r} is too long to be dropped by its name")
     cfg = get_db_config()
     with _db_pool_cache_lock:
         cached = _db_pool_cache.pop(db_name, None)
@@ -514,33 +575,6 @@ def drop_db(db_name):
         cur.close()
     finally:
         conn.close()
-
-
-def _adopt_legacy_database(cur, db_name: str, legacy_db_name: str) -> bool:
-    """One-time rename of an un-namespaced legacy database onto ``db_name``.
-
-    Best-effort: on any failure the caller falls through and creates a fresh
-    database, leaving the legacy one untouched for manual migration.
-    Returns True when the legacy database was adopted.
-    """
-    cur.execute("SELECT 1 FROM pg_database WHERE datname = %s;", (legacy_db_name,))
-    if not cur.fetchone():
-        return False
-    try:
-        cur.execute(
-            sql.SQL("ALTER DATABASE {} RENAME TO {};").format(
-                sql.Identifier(legacy_db_name), sql.Identifier(db_name)
-            )
-        )
-    except Exception as e:
-        logger.warning(
-            f"\t\t-->  Could not migrate legacy database "
-            f"'{legacy_db_name}' -> '{db_name}': {e}. Creating a fresh "
-            f"database; legacy data left in place for manual migration."
-        )
-        return False
-    logger.info(f"\t\t-->  Migrated legacy database '{legacy_db_name}' -> '{db_name}'.")
-    return True
 
 
 def _create_database_if_missing(cur, db_name: str, db_user: str, exists) -> None:
@@ -583,7 +617,49 @@ def _enable_pgvector(cfg: dict, db_name: str) -> None:
         conn_new.close()
 
 
+#: The comment of every database a server uses for an experience of a user. Such
+#: a database is never an old one (``server/old_databases.py``), also for the
+#: other servers that share the PostgreSQL.
+CURRENT_DATABASE_MARK = "umrs: database of an experience in use"
+
+
+def mark_current_database(cur, db_name: str) -> None:
+    """Comment *db_name* with ``CURRENT_DATABASE_MARK``."""
+    try:
+        cur.execute(
+            sql.SQL("COMMENT ON DATABASE {} IS %s;").format(sql.Identifier(db_name)),
+            (CURRENT_DATABASE_MARK,),
+        )
+    except psycopg2.errors.InsufficientPrivilege as exc:
+        logger.warning("Database '%s' is not marked as in use: %s", db_name, exc)
+
+
+def _prepare_database(
+    cfg: dict, db_name: str, sql_username: str, current: bool
+) -> None:
+    """Make the database of an experience unless it is there, and mark it when it
+    is a *current* one (named with its username). A name that PostgreSQL cuts
+    (``NAME_BYTES``) is used for a database that exists, and never for a new
+    one."""
+    with admin_connection() as conn, conn.cursor() as cur:
+        _require_plain_role(conn, sql_username)
+        cur.execute("SELECT 1 FROM pg_database WHERE datname = %s;", (db_name,))
+        exists = cur.fetchone()
+        if not exists and too_long(db_name):
+            raise ConfigRefused(
+                f"the name of the new database {db_name!r} is too long;"
+                " use a shorter xp_name or sql_username"
+            )
+        _create_database_if_missing(cur, db_name, sql_username, exists)
+        if current:
+            mark_current_database(cur, db_name)
+    _enable_pgvector(cfg, db_name)
+
+
 def create_db(sql_username, xp_name, username=None):
+    """The pool of an experience's database, made when it is missing. A database
+    with the older name, without *username*, is never touched here: see
+    ``server/old_databases.py``."""
     db_name = create_db_name(sql_username, xp_name, username)
 
     # Reuse an already-open pool for this database within this process
@@ -599,39 +675,9 @@ def create_db(sql_username, xp_name, username=None):
         logger.info(f"\t\t-->  Reusing existing connection pool for '{db_name}'.")
         return cached, db_name
 
-    legacy_db_name = create_db_name(sql_username, xp_name)
     logger.info(f"\t\t-->  Configuring database '{db_name}'...")
     cfg = get_db_config()
-    DB_NAME = db_name  # Replace with the target database
-    DB_USER = sql_username  # Replace with the target user
-
-    # Connect to PostgreSQL default database (`postgres`)
-    conn = psycopg2.connect(
-        dbname="postgres",
-        user=cfg["superuser"],
-        password=cfg["superuser_password"],
-        host=cfg["host"],
-        port=cfg["port"],
-        **pg_connect_kwargs("admin"),
-    )
-    conn.autocommit = True  # Enable auto-commit mode
-    cur = conn.cursor()
-
-    # Check if the database exists
-    cur.execute("SELECT 1 FROM pg_database WHERE datname = %s;", (DB_NAME,))
-    exists = cur.fetchone()
-
-    # One-time migration to per-user namespaced databases: if the new
-    # (username-namespaced) database does not yet exist but a legacy
-    # un-namespaced database does, adopt it by renaming (best-effort).
-    if not exists and username and legacy_db_name != db_name:
-        exists = _adopt_legacy_database(cur, db_name, legacy_db_name)
-
-    _create_database_if_missing(cur, DB_NAME, DB_USER, exists)
-    _enable_pgvector(cfg, DB_NAME)
-    # Clean up and then create a pool to the target DB as the application user
-    cur.close()
-    conn.close()
+    _prepare_database(cfg, db_name, sql_username, current=bool(username))
 
     DB_USER_PASSWORD = cfg["user_password"]
     db_pool = pg_pool.ThreadedConnectionPool(  # thread-safe (ejeannot exhaustion fix)
@@ -950,200 +996,187 @@ def enable_table_notifications(conn, table_name: str):
                 raise
 
 
-def configure_table(data_base, sql_cfg, modality_name, model):
-    conn = data_base.get_conn()
+_TEXT_COLUMNS = (
+    {"name": "_content", "type": "TEXT"},
+    {"name": "chunk_start", "type": "BIGINT"},
+    {"name": "chunk_end", "type": "BIGINT"},
+    {"name": "chunk_md5", "type": "TEXT"},
+)
 
-    table_name = sql_cfg["table_name"].lower()
-    (f"\t\t\t--> Configuring table '{table_name}'...")
-    table_columns = []
-    column = {"name": "id", "type": "SERIAL PRIMARY KEY"}
-    table_columns.append(column)
-    column = {"name": "s3_object", "type": "TEXT"}
-    table_columns.append(column)
-    column = {"name": "checksum", "type": "TEXT"}
-    table_columns.append(column)
-    store_embeddings_flag = False
-    column = {"name": "date", "type": "DATE"}
-    table_columns.append(column)
-    column = {"name": "time", "type": "TIME"}
-    table_columns.append(column)
+
+def _wanted_columns(sql_cfg, model, is_text: bool) -> list[dict]:
+    """The columns of an embedding table, without its UNIQUE constraint."""
+    columns = [
+        {"name": "id", "type": "SERIAL PRIMARY KEY"},
+        {"name": "s3_object", "type": "TEXT"},
+        {"name": "checksum", "type": "TEXT"},
+        {"name": "date", "type": "DATE"},
+        {"name": "time", "type": "TIME"},
+    ]
     if sql_cfg["store_embeddings"] == "yes":
-        store_embeddings_flag = True
-        vector_size = model.embedding_vector_size
-        column = {"name": "embedding", "type": f"VECTOR({vector_size})"}
-        table_columns.append(column)
-        column = {"name": "model", "type": "TEXT"}
-        table_columns.append(column)
+        columns.append(
+            {"name": "embedding", "type": f"VECTOR({int(model.embedding_vector_size)})"}
+        )
+        columns.append({"name": "model", "type": "TEXT"})
+    if model.return_type == "file":
+        columns.append({"name": "saved_s3_object", "type": "TEXT"})
+    elif model.return_type not in (None, "embedding", "raw"):
+        logger.info(
+            f"WARNING: Unknown return type '{model.return_type}' — no extra columns or notifications added"
+        )
+    columns.extend(metadata_columns(sql_cfg))
+    if is_text:
+        columns.extend(_TEXT_COLUMNS)
+    return columns
 
-    if model.return_type is not None:
-        if model.return_type == "file":
-            column = {"name": "saved_s3_object", "type": "TEXT"}
-            table_columns.append(column)
-        elif model.return_type in ("embedding", "raw"):
-            pass  # no extra column needed
-        else:
-            logger.info(
-                f"WARNING: Unknown return type '{model.return_type}' — no extra columns added"
+
+def _create_hnsw_index(cur, table_name) -> None:
+    cur.execute(
+        sql.SQL(
+            "CREATE INDEX IF NOT EXISTS {} ON {} USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);"
+        ).format(
+            sql.Identifier(f"idx_{table_name}_embedding_hnsw"),
+            sql.Identifier(table_name),
+        )
+    )
+
+
+def _create_indexes(conn, cur, table_name, store_embeddings) -> None:
+    """Helpful indexes (IF NOT EXISTS is idempotent; safe after a race too)."""
+    try:
+        for column in ("s3_object", "checksum"):
+            cur.execute(
+                sql.SQL("CREATE INDEX IF NOT EXISTS {} ON {} ({});").format(
+                    sql.Identifier(f"idx_{table_name}_{column}"),
+                    sql.Identifier(table_name),
+                    sql.Identifier(column),
+                )
             )
+        if store_embeddings:
+            _create_hnsw_index(cur, table_name)
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logger.info(
+            f"\t\t\t--> Warning: failed creating indexes on '{table_name}': {e}"
+        )
 
-    for column in sql_cfg["meta_data"]:
-        table_columns.append(column)
 
-    if modality_name in ("text", "text_file", "text file"):
-        columns_to_add = [
-            {"name": "_content", "type": "TEXT"},
-            {"name": "chunk_start", "type": "BIGINT"},
-            {"name": "chunk_end", "type": "BIGINT"},
-            {"name": "chunk_md5", "type": "TEXT"},
-        ]
-        table_columns.extend(columns_to_add)
-        table_columns.append({"name": "UNIQUE(s3_object, chunk_start)", "type": ""})
-    else:
-        table_columns.append({"name": "UNIQUE(s3_object)", "type": ""})
-
-    metadata = metadata_dict(sql_cfg)
-
-    ensure_pgvector_enabled(conn)
-    cur = conn.cursor()
-
-    # Check if table exists
+def _create_table_if_missing(conn, cur, table_name, columns, unique, store_embeddings):
     cur.execute(
         "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = %s);",
         (table_name,),
     )
-    table_exists = cur.fetchone()[0]
-
-    if not table_exists:
-        # Create table if it doesn't exist
-        column_defs = ", ".join(
-            [f"{column['name']} {column['type']}" for column in table_columns]
-        )
-        create_query = sql.SQL("CREATE TABLE {} ({});").format(
-            sql.Identifier(table_name), sql.SQL(column_defs)
-        )
-        try:
-            cur.execute(create_query)
-            conn.commit()
-            logger.info(f"\t\t\t--> Table '{table_name}' created successfully.")
-        except (psycopg2.errors.UniqueViolation, psycopg2.errors.DuplicateTable):
-            # Sequence or table already exists (leftover from partial creation or race)
-            conn.rollback()
-            logger.info(
-                f"\t\t\t--> Table '{table_name}' already exists (concurrent creation)."
-            )
-            table_exists = True
-        # Create helpful indexes (IF NOT EXISTS is idempotent; safe after race too)
-        try:
-            cur.execute(
-                sql.SQL("CREATE INDEX IF NOT EXISTS {} ON {} (s3_object);").format(
-                    sql.Identifier(f"idx_{table_name}_s3_object"),
-                    sql.Identifier(table_name),
-                )
-            )
-            cur.execute(
-                sql.SQL("CREATE INDEX IF NOT EXISTS {} ON {} (checksum);").format(
-                    sql.Identifier(f"idx_{table_name}_checksum"),
-                    sql.Identifier(table_name),
-                )
-            )
-            if store_embeddings_flag:
-                cur.execute(
-                    sql.SQL(
-                        "CREATE INDEX IF NOT EXISTS {} ON {} USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);"
-                    ).format(
-                        sql.Identifier(f"idx_{table_name}_embedding_hnsw"),
-                        sql.Identifier(table_name),
-                    )
-                )
-            conn.commit()
-        except Exception as e:
-            conn.rollback()
-            logger.info(
-                f"\t\t\t--> Warning: failed creating indexes on '{table_name}': {e}"
-            )
-
-    # enable notification for table that generate something so the server can listen to such notifications
-    if model.return_type is not None:
-        if model.return_type == "file":
-            enable_table_notifications(conn, table_name)
-        elif model.return_type in ("embedding", "raw"):
-            pass  # no notifications needed
-        else:
-            logger.info(
-                f"WARNING: Unknown return type '{model.return_type}' — skipping notifications"
-            )
-
-    else:
-        # Validate existing table schema
+    if cur.fetchone()[0]:
+        return
+    # The types are constants of this module, or of METADATA_TYPES.
+    column_defs = [
+        sql.SQL("{} {}").format(sql.Identifier(column["name"]), sql.SQL(column["type"]))
+        for column in columns
+    ] + [sql.SQL(f"UNIQUE({unique})")]
+    try:
         cur.execute(
-            "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = %s;",
-            (table_name,),
+            sql.SQL("CREATE TABLE {} ({});").format(
+                sql.Identifier(table_name), sql.SQL(", ").join(column_defs)
+            )
         )
-        existing_columns = {row[0]: row[1] for row in cur.fetchall()}
+        conn.commit()
+        logger.info(f"\t\t\t--> Table '{table_name}' created successfully.")
+    except (psycopg2.errors.UniqueViolation, psycopg2.errors.DuplicateTable):
+        # Sequence or table already exists (leftover from partial creation or race)
+        conn.rollback()
+        logger.info(
+            f"\t\t\t--> Table '{table_name}' already exists (concurrent creation)."
+        )
+    _create_indexes(conn, cur, table_name, store_embeddings)
 
-        # Remove UNIQUE constraint rows
-        real_columns = [
-            col
-            for col in table_columns
-            if not col["name"].upper().startswith("UNIQUE(")
-        ]
 
-        # Verify required columns exist in the table (metadata columns must also exist)
-        core_required = real_columns
-        for column in core_required:
-            if column["name"] not in existing_columns:
-                sys.exit(
-                    f"Missing column: {column['name']} ({column['type']}) in '{table_name}'.\nExisting columns: {list(existing_columns.keys())}"
-                )
+def _ensure_hnsw_index(conn, cur, table_name) -> None:
+    """The HNSW index of a table made before the index existed (upgrades)."""
+    hnsw_idx_name = f"idx_{table_name}_embedding_hnsw"
+    cur.execute(
+        "SELECT 1 FROM pg_indexes WHERE tablename = %s AND indexname = %s;",
+        (table_name, hnsw_idx_name),
+    )
+    if cur.fetchone() is not None:
+        return
+    try:
+        _create_hnsw_index(cur, table_name)
+        conn.commit()
+        logger.info(
+            f"\t\t\t--> Created HNSW index '{hnsw_idx_name}' on '{table_name}'."
+        )
+    except Exception as e:
+        conn.rollback()
+        logger.info(
+            f"\t\t\t--> Warning: failed creating HNSW index on '{table_name}': {e}"
+        )
 
-        table_vector_size = get_vector_size(cur, table_name)
-        if sql_cfg.get("store_embeddings") == "yes":
-            expected_size = getattr(model, "embedding_vector_size", None)
-            if expected_size is not None and table_vector_size != expected_size:
-                sys.exit(
-                    f"Error: SQL configuration mismatch!\nExpected vector size {expected_size} per model, found {table_vector_size} in database for table '{table_name}'."
-                )
-            msg_size = expected_size if expected_size is not None else table_vector_size
-            logger.info(
-                f"\t\t\t--> Table '{table_name}' already exists with {len(existing_columns)} columns. Embedding vector size: {msg_size}"
-            )
-            # Ensure HNSW index exists (handles upgrades of existing deployments)
-            hnsw_idx_name = f"idx_{table_name}_embedding_hnsw"
-            cur.execute(
-                "SELECT 1 FROM pg_indexes WHERE tablename = %s AND indexname = %s;",
-                (table_name, hnsw_idx_name),
-            )
-            if cur.fetchone() is None:
-                try:
-                    cur.execute(
-                        sql.SQL(
-                            "CREATE INDEX IF NOT EXISTS {} ON {} USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);"
-                        ).format(
-                            sql.Identifier(hnsw_idx_name),
-                            sql.Identifier(table_name),
-                        )
-                    )
-                    conn.commit()
-                    logger.info(
-                        f"\t\t\t--> Created HNSW index '{hnsw_idx_name}' on '{table_name}'."
-                    )
-                except Exception as e:
-                    conn.rollback()
-                    logger.info(
-                        f"\t\t\t--> Warning: failed creating HNSW index on '{table_name}': {e}"
-                    )
-        else:
-            logger.info(
-                f"\t\t\t--> Table '{table_name}' already exists with {len(existing_columns)} columns. Embeddings not stored."
+
+def _check_table(conn, cur, table_name, columns, sql_cfg, model) -> None:
+    """:class:`ConfigRefused` unless the table has every wanted column (metadata
+    columns too) and vectors of the model's size."""
+    cur.execute(
+        "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = %s;",
+        (table_name,),
+    )
+    existing_columns = {row[0]: row[1] for row in cur.fetchall()}
+    for column in columns:
+        if column["name"] not in existing_columns:
+            raise ConfigRefused(
+                f"Missing column: {column['name']} ({column['type']}) in '{table_name}'.\nExisting columns: {list(existing_columns.keys())}"
             )
 
-    columns = get_table_columns_and_types(conn, table_name)
-    data_base.add_table(table_name, columns)
+    described = f"\t\t\t--> Table '{table_name}' already exists with {len(existing_columns)} columns."
+    if sql_cfg["store_embeddings"] != "yes":
+        logger.info(f"{described} Embeddings not stored.")
+        return
+    table_vector_size = get_vector_size(cur, table_name)
+    expected_size = getattr(model, "embedding_vector_size", None)
+    if expected_size not in (None, table_vector_size):
+        raise ConfigRefused(
+            f"Error: SQL configuration mismatch!\nExpected vector size {expected_size} per model, found {table_vector_size} in database for table '{table_name}'."
+        )
+    logger.info(f"{described} Embedding vector size: {table_vector_size}")
+    _ensure_hnsw_index(conn, cur, table_name)
 
-    # Cleanup
-    cur.close()
-    data_base.put_conn(conn)
-    return table_name, store_embeddings_flag, metadata
+
+def _set_up_table(conn, data_base, table_name, sql_cfg, modality_name, model) -> None:
+    is_text = modality_name in ("text", "text_file", "text file")
+    columns = _wanted_columns(sql_cfg, model, is_text)
+    ensure_pgvector_enabled(conn)
+    with conn.cursor() as cur:
+        _create_table_if_missing(
+            conn,
+            cur,
+            table_name,
+            columns,
+            unique="s3_object, chunk_start" if is_text else "s3_object",
+            store_embeddings=sql_cfg["store_embeddings"] == "yes",
+        )
+        if model.return_type is None:
+            _check_table(conn, cur, table_name, columns, sql_cfg, model)
+        elif model.return_type == "file":
+            # the server listens to the table the model's results go to
+            enable_table_notifications(conn, table_name)
+    data_base.add_table(table_name, get_table_columns_and_types(conn, table_name))
+
+
+def configure_table(data_base, sql_cfg, modality_name, model):
+    """Create the embedding table of a bucket, or check the one that exists;
+    ``(table name, whether it stores embeddings, metadata)``.
+    :class:`ConfigRefused` when the existing table does not fit. Whatever
+    happens, the pool gets its connection back: a server that goes on after a
+    failure still needs it."""
+    table_name = sql_cfg["table_name"].lower()
+    conn = data_base.get_conn()
+    ready = False
+    try:
+        _set_up_table(conn, data_base, table_name, sql_cfg, modality_name, model)
+        ready = True
+    finally:
+        data_base.put_conn(conn, close=not ready)
+    return table_name, sql_cfg["store_embeddings"] == "yes", metadata_dict(sql_cfg)
 
 
 def is_string_type(sql_type):

@@ -241,6 +241,8 @@ class AttemptMonitor:
                 self._apply_success(attempt, result)
             elif result.status == "failed":
                 self._apply_failure(attempt, result)
+            elif result.status == "cancelled":
+                self._apply_cancelled(attempt, result)
             elif result.status == "running":
                 self._apply_running(attempt, result)
             # unknown status - no action, wait for next cycle
@@ -391,6 +393,17 @@ class AttemptMonitor:
         except Exception as exc:  # noqa: BLE001
             logger.warning("result artifact lookup failed for job %s: %s", job_id, exc)
             return []
+
+    def _apply_cancelled(self, attempt: JobAttempt, result) -> None:
+        """Mark the job cancelled after its backend confirms cancellation."""
+        self._timeout_streaks.pop(attempt.attempt_id, None)
+        reason = (result.exit_reason or "cancelled").removeprefix("cancelled: ")
+        self.job_store.cancel_job(
+            attempt.job_id,
+            reason=reason,
+        )
+        METRICS.monitor_check("cancelled")
+        logger.info(f"Attempt {attempt.attempt_id} cancelled")
 
     def _apply_failure(self, attempt: JobAttempt, result) -> None:
         """Mark attempt failed (job store decides on requeue)."""

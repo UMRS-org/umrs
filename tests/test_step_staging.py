@@ -65,14 +65,20 @@ class _FakeS3:
         self.calls: list[tuple] = []
         self.bodies: list[_Body] = []
         self.uploads: dict[str, bytes] = {}
+        self.if_match: list[str | None] = []
+        #: Objects replaced after they were listed: the ETag that no longer holds.
+        self.changed: dict[tuple[str, str], str] = {}
 
     def head_object(self, *, Bucket, Key):
         self.calls.append(("head", Bucket, Key))
         data = self.objects[(Bucket, Key)]
         return {"ContentLength": len(data), "ETag": '"t"', "ContentType": "video/mp4"}
 
-    def get_object(self, *, Bucket, Key):
+    def get_object(self, *, Bucket, Key, IfMatch=None):
         self.calls.append(("get", Bucket, Key))
+        self.if_match.append(IfMatch)
+        if IfMatch is not None and self.changed.get((Bucket, Key)) == IfMatch:
+            raise RuntimeError("An error occurred (PreconditionFailed) when calling GetObject")
         body = _Body(self.objects[(Bucket, Key)], self.reads)
         self.bodies.append(body)
         return {"Body": body, "ContentLength": len(self.objects[(Bucket, Key)])}
@@ -377,6 +383,18 @@ def test_stage_in_refuses_an_object_that_changed_size():
         stage_in(plan, s3, io.BytesIO())
 
 
+def test_stage_in_reads_only_the_planned_version():
+    """A file replaced after the plan, with the same size, is no torn copy."""
+    s3 = _FakeS3({(IN, "v"): b"abc", (IN, "raw/a"): b"xyz"})
+    req = _req({"params": ["v"], "prefixes": [f"s3://{IN}/raw/"]}, {"v": "v"})
+    plan = build_stage_plan(_ctx(metadata={STAGE_REQUEST_METADATA_KEY: req}), s3)
+    stage_in(plan, s3, io.BytesIO())
+    assert sorted(s3.if_match) == ['"l"', '"t"']  # the listed and the looked-up tag
+    s3.changed[(IN, "raw/a")] = '"l"'
+    with pytest.raises(StepExecutionError, match="raw/a changed since it was planned"):
+        stage_in(plan, s3, io.BytesIO())
+
+
 def test_stage_in_refuses_a_body_shorter_than_its_length():
     s3 = _FakeS3({(IN, "v"): b"abc"})
     ctx = _ctx(metadata={STAGE_REQUEST_METADATA_KEY: _req({"params": ["v"]}, {"v": "v"})})
@@ -628,7 +646,7 @@ def test_a_prefix_that_cannot_be_listed_is_refused_by_name():
 
 def test_a_body_that_fails_mid_stream_is_refused_by_name():
     class _Flaky(_FakeS3):
-        def get_object(self, *, Bucket, Key):
+        def get_object(self, *, Bucket, Key, **_):
             class _Body:
                 def read(self, n=None):
                     if n == 0:

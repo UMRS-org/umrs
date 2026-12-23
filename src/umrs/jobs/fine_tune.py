@@ -208,8 +208,19 @@ class FineTuneBackend:
         return True
 
     async def submit_job(self, job: Job, attempt: JobAttempt) -> str:
-        """Submit the LoRA adapter training through the cluster wrapper."""
+        """Submit the LoRA adapter training through the cluster wrapper.
+
+        The training is user work on the site's login (ADR-112 D-2): the
+        owner's identity is resolved first, and a refusal raises before any
+        SSH."""
+        from umrs.shared.hpc_user_work_access import (
+            resolve_job_user_work,
+            site_slurm_account,
+        )
+
         spec = _validate_spec(job.spec or {})
+        identity = resolve_job_user_work(job, slurm_account=site_slurm_account())
+        attempt.metrics["hpc_identity"] = identity.to_metrics()
         ctx = FineTuneTaskContext(
             job_id=job.job_id,
             attempt_id=attempt.attempt_id,

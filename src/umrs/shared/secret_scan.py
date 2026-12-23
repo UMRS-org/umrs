@@ -1,4 +1,5 @@
-"""Upload-time secret barrier for workflow bundles (2026-12-04).
+"""Upload-time secret barrier for workflow bundles (2026-12-04) and for the
+folder of a script model (``umrs.client.model_folder``, 2026-12-18).
 
 A workflow bundle is code its owner may share and the server keeps every
 version of it, so a credential inside one is wrong in every project. This

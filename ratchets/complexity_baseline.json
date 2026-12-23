@@ -1234,12 +1234,6 @@
     },
     {
       "file": "src/umrs/server/maintenance.py",
-      "function": "handle_purge_buckets",
-      "complexity": 15,
-      "fingerprint": "88975219d9290a54ba46308393fbd59c2c9fc685def7242f270e5e54507133ae"
-    },
-    {
-      "file": "src/umrs/server/maintenance.py",
       "function": "recompute_all_objects",
       "complexity": 12,
       "fingerprint": "9b8971cb4a13914115bca5c3c9cc7a416bafd459c6a2818266de0836a5b3477c"
@@ -1249,12 +1243,6 @@
       "function": "update_objects",
       "complexity": 15,
       "fingerprint": "262ce2b341661c3490b180f6d1e07890d948af09079169ff4e0d2e8d5e909f55"
-    },
-    {
-      "file": "src/umrs/server/provisioning.py",
-      "function": "deprovision_user",
-      "complexity": 12,
-      "fingerprint": "3d4f6023653a9922b1ffe371a6a41a3878c6022ca4360166b9eaf031bc1a1d6d"
     },
     {
       "file": "src/umrs/server/rivault_launcher.py",
@@ -1297,12 +1285,6 @@
       "function": "release_backend_job",
       "complexity": 10,
       "fingerprint": "dfaf5b1b2e89ab29baf64a81549f10adafb29a2c54fd438ddebf72ca59dcec5c"
-    },
-    {
-      "file": "src/umrs/server/sql.py",
-      "function": "configure_table",
-      "complexity": 26,
-      "fingerprint": "2cc84bdb25c845bbdad59f40dba9988c558f551992a7c726f471718a791cca1d"
     },
     {
       "file": "src/umrs/server/sql.py",

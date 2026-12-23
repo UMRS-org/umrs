@@ -1033,8 +1033,7 @@ def _enforce_loop_project(
     scope = CallerScope(
         user_id=owner,
         project_id=(headers.get("x-verified-project-id") or "").strip(),
-        is_admin=(headers.get("x-verified-is-admin") or "").strip().lower()
-        in ("1", "true"),
+        is_admin=_signed_admin_flag(headers.get("x-verified-is-admin")),
     )
     if not project_writable(project_id, scope):
         raise_typed(
@@ -1058,6 +1057,13 @@ def _companion_session(request: Request) -> str:
     return sid if _COMPANION_SESSION_ID.match(sid) else ""
 
 
+def _signed_admin_flag(value: str | None) -> bool:
+    """The admin flag as the signature check reads it
+    (``require_verified_workflow_identity``): exactly ``true``. Any other
+    spelling was verified as "not admin"."""
+    return (value or "").strip() == "true"
+
+
 @dataclass(frozen=True)
 class _LoopCaller:
     user_id: str  # "" only outside strict mode (identity-less mvp caller)
@@ -1075,7 +1081,7 @@ def _loop_caller(
     user = _loop_owner(
         x_user_id, x_verified_project_id, x_verified_is_admin, x_verified_hmac
     )
-    admin = bool(user) and (x_verified_is_admin or "").strip().lower() in ("true", "1")
+    admin = bool(user) and _signed_admin_flag(x_verified_is_admin)
     return _LoopCaller(user_id=user, is_admin=admin)
 
 

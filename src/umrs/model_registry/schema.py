@@ -16,7 +16,7 @@ from umrs.shared.schema_ledger import current_ledger_version, schema_ddl_lock
 logger = logging.getLogger(__name__)
 
 # Schema version - increment when schema changes
-MODEL_REGISTRY_SCHEMA_VERSION = 10
+MODEL_REGISTRY_SCHEMA_VERSION = 11
 
 # SQL for creating the model_catalog_entries table (U-801)
 CREATE_MODEL_CATALOG_TABLE = """
@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS model_catalog_entries (
     owner_id VARCHAR(128),
     project_id VARCHAR(128),
     storage_ref TEXT NOT NULL,
-    model_type VARCHAR(32) NOT NULL CHECK (model_type IN ('llm', 'embedding', 'vision', 'reranker', 'ocr', 'vlm')),
+    model_type VARCHAR(32) NOT NULL CHECK (model_type IN ('llm', 'embedding', 'vision', 'reranker', 'ocr', 'vlm', 'science')),
     huggingface_id VARCHAR(256),
     description TEXT,
     serving_profile JSONB DEFAULT '{}',
@@ -49,11 +49,17 @@ COMMENT ON COLUMN model_catalog_entries.scope IS 'Visibility scope: system (all 
 COMMENT ON COLUMN model_catalog_entries.owner_id IS 'Owner user ID (required for user scope, NULL for system/project)';
 COMMENT ON COLUMN model_catalog_entries.project_id IS 'Project ID (required for project scope, NULL for system/user)';
 COMMENT ON COLUMN model_catalog_entries.storage_ref IS 'Filesystem path to model weights';
-COMMENT ON COLUMN model_catalog_entries.model_type IS 'Model type: llm, vlm, reranker or ocr (vLLM), embedding (vLLM pooling / SentenceTransformers), or vision (BentoML vision)';
+COMMENT ON COLUMN model_catalog_entries.model_type IS 'Model type: llm, vlm, reranker or ocr (vLLM), embedding (vLLM pooling / SentenceTransformers), vision (BentoML vision), or science (one script run in a workflow step, not served)';
 COMMENT ON COLUMN model_catalog_entries.huggingface_id IS 'Source HuggingFace model ID (e.g., Qwen/Qwen2.5-7B-Instruct)';
 COMMENT ON COLUMN model_catalog_entries.serving_profile IS 'vLLM/LiteLLM configuration (JSON)';
 COMMENT ON COLUMN model_catalog_entries.status IS 'Availability: staging (downloading), available (ready), deprecated (marked for removal)';
 """
+
+COMMENT_ON_SCRIPT = (
+    "COMMENT ON COLUMN model_catalog_entries.script IS "
+    "'Script block of a science model: file, input, output, image, resources, "
+    "parameters. NULL for every served model.'"
+)
 
 # Partial unique indexes for scope-specific uniqueness
 # PostgreSQL requires separate CREATE INDEX statements for partial indexes
@@ -453,7 +459,7 @@ def _create_tables(cur: psycopg2.extensions.cursor) -> None:
         owner_id VARCHAR(128),
         project_id VARCHAR(128),
         storage_ref TEXT NOT NULL,
-        model_type VARCHAR(32) NOT NULL CHECK (model_type IN ('llm', 'embedding', 'vision', 'reranker', 'ocr', 'vlm')),
+        model_type VARCHAR(32) NOT NULL CHECK (model_type IN ('llm', 'embedding', 'vision', 'reranker', 'ocr', 'vlm', 'science')),
         huggingface_id VARCHAR(256),
         description TEXT,
         serving_profile JSONB DEFAULT '{}',
@@ -469,6 +475,9 @@ def _create_tables(cur: psycopg2.extensions.cursor) -> None:
 
         -- Added in schema version 6
         runtime_config JSONB DEFAULT '{}',
+
+        -- Added in schema version 11
+        script JSONB DEFAULT NULL,
 
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -494,6 +503,7 @@ def _create_tables(cur: psycopg2.extensions.cursor) -> None:
         "'Authoritative runtime configuration (parser, kv-cache, eager mode, etc.). "
         "Replaces serve.slurm bash derivations.'"
     )
+    cur.execute(COMMENT_ON_SCRIPT)
 
     # Create indexes
     cur.execute(CREATE_INDEXES)
@@ -666,6 +676,31 @@ def _migrate_from_v8(cur: psycopg2.extensions.cursor, from_version: int) -> None
         _migrate_to_v9(cur)
     if from_version < 10:
         _migrate_to_v10(cur)
+    if from_version < 11:
+        _migrate_to_v11(cur)
+
+
+def _migrate_to_v11(cur: psycopg2.extensions.cursor) -> None:
+    """Version 11 (2026-12-18): the ``science`` type and its ``script`` block.
+
+    Additive: one nullable column and one more allowed type. No row changes.
+    """
+    logger.info("Running migration to version 11")
+    cur.execute("""
+        ALTER TABLE model_catalog_entries
+        DROP CONSTRAINT IF EXISTS model_catalog_entries_model_type_check
+    """)
+    cur.execute("""
+        ALTER TABLE model_catalog_entries
+        ADD CONSTRAINT model_catalog_entries_model_type_check
+        CHECK (model_type IN ('llm', 'embedding', 'vision', 'reranker', 'ocr', 'vlm', 'science'))
+    """)
+    cur.execute("""
+        ALTER TABLE model_catalog_entries
+        ADD COLUMN IF NOT EXISTS script JSONB DEFAULT NULL
+    """)
+    cur.execute(COMMENT_ON_SCRIPT)
+    logger.info("Migration to version 11 complete")
 
 
 def _migrate_to_v10(cur: psycopg2.extensions.cursor) -> None:

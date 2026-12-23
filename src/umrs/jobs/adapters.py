@@ -192,6 +192,16 @@ def _resolve_model_entry(
     return None
 
 
+def _refuse_unserved_model(entry: ModelEntry) -> None:
+    """The executor's own check, for a job the submit policy did not see (an
+    administrator's, or one queued before its model was registered again)."""
+    from umrs.model_registry.models import not_served_reason
+
+    reason = not_served_reason(entry.name, entry.model_type.value)
+    if reason:
+        raise RuntimeError(f"endpoints.model_not_servable: {reason}")
+
+
 def _resolve_registered_model(model_name: str) -> dict[str, Any] | None:
     """Resolve a model name from the UMRS catalog (backward-compat wrapper).
 
@@ -564,6 +574,20 @@ class EndpointProvisionBackend(OrchestratorBackend):
             if isinstance(spec.get("egress_domains"), list)
             else None,
         )
+
+        # ── Resolve model from authoritative registry ────────────────────────
+        # ADR-122 D-5: for the job's caller (own user model, the project's,
+        # then system), the entry the submit policy scope-checked.
+        model_entry = _resolve_model_entry(model_name, job.user_id, str(project_id))
+        if model_entry is None:
+            raise RuntimeError(
+                f"Model '{model_name}' not found in registry. "
+                "Register it first: umrs-server model register {model_name} <path>"
+            )
+        _refuse_unserved_model(model_entry)
+        if not model_path:
+            model_path = model_entry.storage_ref
+
         # H-1 launcher leg (2026-10-19, same as the HTTP provision seam): a
         # non-admin durable endpoint_provision carries its caller roots into
         # the launch env; the launcher re-resolves every bind source and
@@ -575,19 +599,9 @@ class EndpointProvisionBackend(OrchestratorBackend):
             tier=str(tier),
             project_id=str(project_id),
             user_id=job.user_id,
+            model_entry=model_entry.to_dict(),
+            model_path=model_path,
         )
-
-        # ── Resolve model from authoritative registry ────────────────────────
-        # ADR-122 D-5: for the job's caller (own user model, the project's,
-        # then system), the entry the submit policy scope-checked.
-        model_entry = _resolve_model_entry(model_name, job.user_id, str(project_id))
-        if model_entry is None:
-            raise RuntimeError(
-                f"Model '{model_name}' not found in registry. "
-                "Register it first: umrs-server model register {model_name} <path>"
-            )
-        if not model_path:
-            model_path = model_entry.storage_ref
 
         # ── Check certification (enforced per _CERTIFICATION_MODE) ──────────
         certification = _check_active_certification(

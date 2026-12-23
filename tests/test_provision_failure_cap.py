@@ -661,8 +661,8 @@ def test_a_starting_row_without_the_stamp_is_reaped_but_not_counted() -> None:
 def test_a_reap_counts_only_after_the_stuck_timeout_in_starting() -> None:
     janitor, registry = _stuck_janitor(EndpointStatus.STARTING, starting_for=timedelta(seconds=30))
     row = registry.get_by_job_id("8300")
-    assert cap.record_reaped_stuck(row, "stuck", min_starting_sec=600) is False
-    assert cap.record_reaped_stuck(row, "stuck", min_starting_sec=30) is True
+    assert cap.record_reaped_stuck(row, "stuck", venue="rccs", min_starting_sec=600) is False
+    assert cap.record_reaped_stuck(row, "stuck", venue="rccs", min_starting_sec=30) is True
     assert len(_attempt_events()) == 1
 
 

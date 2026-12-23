@@ -6,11 +6,14 @@ import os
 import re
 import shutil
 import struct
+import tempfile
 import uuid
 import zipfile
 from dataclasses import dataclass
 from typing import Any
 
+from umrs.model_registry.script_workflow import WORKFLOW_NAME_PREFIX
+from umrs.server.config import database_service_roles
 from umrs.server.workflow_versions import (
     invalid_version_message,
     is_semver,
@@ -25,6 +28,7 @@ from umrs.shared.config import (
     get_resolved_umrs_subdir,
     get_users_default_cfg_subdir,
 )
+from umrs.shared.config_identity import ConfigRefused, config_problems, database_names
 from umrs.shared.json_config import load_client_cfg_file
 
 logger = logging.getLogger(__name__)
@@ -145,9 +149,23 @@ class _UploadRefused(Exception):
         self.code = code
 
 
+def verified_users_may_upload() -> bool:
+    """``UMRS_WORKFLOW_UPLOAD_ROLE``: ``verified`` (default, ADR-079 D-1) lets
+    any gateway-verified user upload user-scope workflows; ``workflow_author``
+    restores the ADR-027 role gate."""
+    policy = os.environ.get("UMRS_WORKFLOW_UPLOAD_ROLE", "verified").strip().lower()
+    return policy != "workflow_author"
+
+
 def workflow_name_refusal(workflow_name: object) -> str | None:
     """Why *workflow_name* cannot name an uploaded workflow, or None."""
     if isinstance(workflow_name, str) and WORKFLOW_NAME_RE.fullmatch(workflow_name):
+        if workflow_name.startswith(WORKFLOW_NAME_PREFIX):
+            return (
+                f"Invalid workflow_name {workflow_name[:80]!r}: names that start "
+                f"with {WORKFLOW_NAME_PREFIX!r} are kept for workflows the server "
+                "makes from a registered model"
+            )
         return None
     return (
         f"Invalid workflow_name {str(workflow_name)[:80]!r}: 1-128 characters of "
@@ -161,10 +179,7 @@ def _within(root: str, path: str) -> bool:
     return os.path.commonpath([root, path]) == root
 
 
-def _precheck_upload(zip_path: str, workflow_name: object) -> None:
-    refusal = workflow_name_refusal(workflow_name)
-    if refusal:
-        raise _UploadRefused(refusal)
+def _precheck_upload(zip_path: str) -> None:
     if not os.path.isfile(zip_path):
         raise _UploadRefused(f"Uploaded file not found: {zip_path}")
     size = os.path.getsize(zip_path)
@@ -286,8 +301,8 @@ def _refuse_secrets(zf) -> None:
     """A bundle that carries a credential is refused before anything is
     written (2026-12-04): a workflow is code other people may be given, and
     the server keeps every version. The refusal names the file, the line
-    and the kind, never the value (``umrs.server.bundle_secret_scan``)."""
-    from umrs.server.bundle_secret_scan import first_secret, refusal_message
+    and the kind, never the value (``umrs.shared.secret_scan``)."""
+    from umrs.shared.secret_scan import first_secret, refusal_message
 
     finding = first_secret(zf)
     if finding is not None:
@@ -577,9 +592,27 @@ def upload_workflow_bundle(
     existing version is refused (``workflows.version_exists``). The uploaded
     zip is always removed.
     """
+    refusal = workflow_name_refusal(workflow_name)
+    if refusal:
+        _discard_upload(None, zip_path)
+        return UploadOutcome(False, message=refusal)
+    return _store_bundle(client_id, zip_path, workflow_name)
+
+
+def store_generated_workflow(client_id: str, workflow: dict[str, Any]) -> UploadOutcome:
+    """Store a workflow the server made (a registered model's script) with the
+    checks and the immutability of an upload. Only such a workflow may have a
+    name that starts with ``model.``; the caller has checked the name."""
+    with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as raw:
+        with zipfile.ZipFile(raw, "w") as zf:
+            zf.writestr("workflow.json", json.dumps(workflow))
+    return _store_bundle(client_id, raw.name, workflow["name"])
+
+
+def _store_bundle(client_id: str, zip_path: str, workflow_name: str) -> UploadOutcome:
     staging: str | None = None
     try:
-        _precheck_upload(zip_path, workflow_name)
+        _precheck_upload(zip_path)
         name_dir = _upload_dest(client_id, workflow_name)
         staging = _staging_dir(name_dir)
         advice, version = _extract_to(zip_path, staging)
@@ -647,93 +680,57 @@ def handle_upload_workflow(client_id, zip_path, workflow_name):
     return outcome.ok, outcome.dest, outcome.message
 
 
-def persist_uploaded_user_config(
-    tmp_path,
-    configure_file,
-    user_config_map,
-    expected_username=None,
-    *,
-    allow_create=False,
-):
-    """Persist an uploaded user config JSON.
-
-    When *allow_create* is ``False`` (the default) the function refuses to
-    create entries for usernames that are not already present in
-    *user_config_map*.  Only the admin-only ``ENROLL_USER`` path should
-    pass ``allow_create=True``.
-
-    Returns ``(success: bool, username: str | None, dest_path: str | None)``.
-    """
+def _stored_databases(stored_path: str | None) -> set[str]:
+    """The databases the stored config file of a user names."""
     try:
-        # Validate against client schema (strict) and obtain data
-        data = load_client_cfg_file(tmp_path)
-        username = data.get("username")
-        if not username:
-            logger.info(
-                f"Warning: uploaded file '{tmp_path}' missing 'username' field; "
-                f"ignoring"
-            )
-            return False, None, None
+        with open(os.path.expanduser(stored_path or ""), encoding="utf-8") as fh:
+            return database_names(json.load(fh))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set()
 
-        # Sanitize username to prevent path-traversal attacks
-        safe_username = sanitize_username(username)
-        if safe_username != username:
-            logger.warning(
-                "Rejecting unsafe username: %r (sanitized: %r)",
-                username,
-                safe_username,
-            )
-            logger.info(
-                f"Warning: uploaded file '{tmp_path}' contains unsafe "
-                f"username '{username}'; rejecting"
-            )
-            return False, None, None
 
-        # Rich identity validation (checks username match + flags admin claims)
-        if expected_username:
-            id_result = validate_config_identity(data, expected_username)
-            if not id_result.valid:
-                logger.info(
-                    f"Warning: uploaded config identity validation failed: "
-                    f"{'; '.join(id_result.errors)}; ignoring file"
-                )
-                return False, None, None
-            for w in id_result.warnings:
-                logger.warning("Config identity warning: %s", w)
-    except SystemExit:
-        # load_client_cfg_file may sys.exit() on validation error
-        logger.info(f"Warning: uploaded file '{tmp_path}' failed validation; ignoring")
-        return False, None, None
+def _upload_refusals(data, expected_username, stored_path) -> list[str]:
+    """Why an uploaded config must not be stored; empty when it may."""
+    username = data["username"]
+    if not username or sanitize_username(username) != username:
+        return [f"unsafe username {username!r}"]
+    refusals = []
+    if expected_username:
+        identity = validate_config_identity(data, expected_username)
+        for warning in identity.warnings:
+            logger.warning("Config identity warning: %s", warning)
+        refusals += identity.errors
+    return refusals + config_problems(
+        data, database_service_roles(), _stored_databases(stored_path)
+    )
+
+
+def _accepted_upload(tmp_path, expected_username, user_config_map) -> dict:
+    """The content of an uploaded config file; :class:`ConfigRefused` with the
+    reasons when it must not be stored."""
+    data = load_client_cfg_file(tmp_path)
+    stored_path = user_config_map.get(data["username"])
+    refusals = _upload_refusals(data, expected_username, stored_path)
+    if refusals:
+        raise ConfigRefused("; ".join(refusals))
+    return data
+
+
+def _new_config_path(configure_file, username) -> str | None:
+    """Where the config file of a new user goes."""
+    user_dir = os.path.join(
+        os.path.dirname(configure_file), get_users_default_cfg_subdir()
+    )
+    try:
+        os.makedirs(user_dir, exist_ok=True)
     except Exception as e:
-        logger.info(f"Warning: cannot parse uploaded config '{tmp_path}': {e}")
-        return False, None, None
+        logger.info(f"Warning: cannot ensure user files directory '{user_dir}': {e}")
+        return None
+    return os.path.join(user_dir, f"{username}.json")
 
-    # look up existing users configuration path
-    dest_path = user_config_map.get(username, None)
 
-    if not dest_path:
-        if not allow_create:
-            logger.info(
-                f"Rejected: user '{username}' is not enrolled on this server. "
-                f"An admin must run 'admin user add' first."
-            )
-            return False, username, None
-
-        # Destination path (canonical) — only reached when allow_create=True
-        umrs_dir = os.path.dirname(configure_file)
-        user_dir = os.path.join(umrs_dir, get_users_default_cfg_subdir())
-        try:
-            os.makedirs(user_dir, exist_ok=True)
-        except Exception as e:
-            logger.info(
-                f"Warning: cannot ensure user files directory '{user_dir}': {e}"
-            )
-            return False, username, None
-        dest_path = os.path.join(user_dir, f"{username}.json")
-
-    dest_path = os.path.expanduser(dest_path)
-
-    # Atomically replace the destination file
+def _store_config(tmp_path, dest_path, username) -> bool:
+    """Atomically replace the destination file with the upload."""
     try:
         with open(tmp_path, encoding="utf-8") as src:
             content = src.read()
@@ -747,8 +744,56 @@ def persist_uploaded_user_config(
         except Exception as e:
             logger.info(f"Warning: failed to clean up temp file '{tmp_path}': {e}")
         logger.info(f"Stored updated user config for '{username}' at '{dest_path}'")
+        return True
     except Exception as e:
         logger.info(f"Warning: failed to persist uploaded config to '{dest_path}': {e}")
+        return False
+
+
+def persist_uploaded_user_config(
+    tmp_path,
+    configure_file,
+    user_config_map,
+    expected_username=None,
+    *,
+    allow_create=False,
+    reasons: list[str] | None = None,
+):
+    """Persist an uploaded user config JSON.
+
+    When *allow_create* is ``False`` (the default) the function refuses to
+    create entries for usernames that are not already present in
+    *user_config_map*.  Only the admin-only ``ENROLL_USER`` path should
+    pass ``allow_create=True``.
+
+    A refused file changes nothing. *reasons* gets why, for a file that is a
+    user config but names what it must not.
+
+    Returns ``(success: bool, username: str | None, dest_path: str | None)``.
+    """
+    try:
+        data = _accepted_upload(tmp_path, expected_username, user_config_map)
+    except Exception as e:
+        logger.warning("Uploaded config '%s' refused: %s", tmp_path, e)
+        if reasons is not None and isinstance(e, ConfigRefused):
+            reasons.append(str(e))
+        return False, None, None
+    username = data["username"]
+
+    # look up existing users configuration path
+    dest_path = user_config_map.get(username, None)
+    if not dest_path and not allow_create:
+        logger.info(
+            f"Rejected: user '{username}' is not enrolled on this server. "
+            f"An admin must run 'admin user add' first."
+        )
+        return False, username, None
+    dest_path = dest_path or _new_config_path(configure_file, username)
+    if dest_path is None:
+        return False, username, None
+
+    dest_path = os.path.expanduser(dest_path)
+    if not _store_config(tmp_path, dest_path, username):
         return False, username, None
 
     # Ensure conf contains this user file path

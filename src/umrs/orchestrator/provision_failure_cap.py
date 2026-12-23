@@ -253,6 +253,7 @@ def record_reaped_stuck(
     endpoint: RegisteredEndpoint,
     error: str,
     *,
+    venue: str,
     min_starting_sec: float,
     now: datetime | None = None,
 ) -> bool:
@@ -267,7 +268,8 @@ def record_reaped_stuck(
     (the stuck timeout) by its own ``starting_at`` stamp (re-review N4,
     2026-10-23): ``created_at`` includes the queue wait, so a job that
     queued past the timeout and had just turned STARTING was counted. A row
-    without the stamp is not counted. Returns whether it was recorded.
+    without the stamp is not counted. ``venue`` is the one the attempt is
+    counted for. Returns whether it was recorded.
     """
     if endpoint.status != EndpointStatus.STARTING:
         return False
@@ -283,9 +285,7 @@ def record_reaped_stuck(
             int(min_starting_sec),
         )
         return False
-    key = AttemptKey(
-        endpoint.project_id, endpoint.model, endpoint.variant, current_venue()
-    )
+    key = AttemptKey(endpoint.project_id, endpoint.model, endpoint.variant, venue)
     actor = str(endpoint.metadata.get("requesting_user") or "")
     record_attempt(key, job_id=endpoint.job_id, ok=False, error=error, actor=actor)
     return True

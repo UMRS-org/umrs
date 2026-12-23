@@ -206,6 +206,10 @@ DATA_FAMILIES: dict[str, dict[str, str]] = {
         "files": "int",
         "bytes": "int",
         "provenance_rows": "int",
+        #: Playable copies recorded with ``derivative_of`` (alpha M-2), and
+        #: the reason codes of those kept as plain outputs.
+        "derivatives": "int",
+        "derivatives_refused": "codes",
     },
 }
 

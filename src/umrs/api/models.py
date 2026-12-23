@@ -7,6 +7,7 @@ Provides:
 - GET /umrs/models/{model_id} - Get model details
 - POST /umrs/models - Register a new model
 - POST /umrs/models/stage - Request model download (creates job)
+- POST /umrs/models/{model_id}/workflow - The workflow that runs a script model
 - POST /umrs/models/{name}/download - Download to user space (U-818)
 - DELETE /umrs/models/{model_id} - Delete model entry
 
@@ -27,20 +28,25 @@ from typing import Any
 
 import psycopg2
 from fastapi import APIRouter, Depends, Header, Query, status
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..jobs.models import JobType, RestartPolicy
 from ..jobs.store import DuplicateJobError, JobStore
 from ..knowledge.access_scope import CallerScope, project_writable, writable_project_for
 from ..model_registry.models import (
+    MODEL_TYPE_VALUES,
     ModelCapabilities,
     ModelEntry,
     ModelPolicy,
+    ModelRef,
+    ModelRefType,
     ModelScope,
     ModelStatus,
     ModelType,
     ServingProfile,
 )
+from ..model_registry.script_contract import ModelScript, model_script_or_none
 from ..model_registry.store import (
     AccessContext,
     DuplicateModelError,
@@ -53,6 +59,7 @@ from ..shared.config import get_resolved_model_staging_root
 from ._scope_identity import get_caller_scope
 from ._verified_headers import get_verified_memberships
 from .jobs import get_job_store
+from .model_workflow import UploadClaims, folder_pool, recorded_folder, upload_claims
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -189,6 +196,27 @@ class CapabilitiesRequest(BaseModel):
     )
 
 
+MODEL_TYPE_HELP = f"Type: {', '.join(MODEL_TYPE_VALUES)}"
+SCRIPT_HELP = (
+    "Required for type science, refused for every other type. The model is one "
+    "Python script that runs in a workflow step: {file, input: {prefix}, "
+    "output: {globs}, image, resources: {gpu_count, timeout_seconds}, "
+    "parameters}. file is a path inside the model folder"
+)
+MODEL_REF_HELP = (
+    "Only for type science, in place of storage_ref: the bucket folder with the "
+    'script and the model files, {"type": "s3_ref", "bucket": "<bucket>", '
+    '"key": "<folder>/"}. The caller must be allowed to read the bucket'
+)
+LOCAL_SHA256_HELP = (
+    "Only with model_ref: the SHA-256 the client computed for each file of the "
+    "local folder it sent there, by name in the folder. A recorded SHA-256 of "
+    "a file that another person uploaded is then taken when it is the same; "
+    "otherwise registration reads the file. The folder must then hold exactly "
+    "these files with these SHA-256, or registration is refused"
+)
+
+
 class ModelCreateRequest(BaseModel):
     """Request to register a new model."""
 
@@ -196,8 +224,12 @@ class ModelCreateRequest(BaseModel):
         ..., min_length=1, max_length=256, description="Model name (unique per scope)"
     )
     scope: str = Field(..., description="Scope: system, project, user")
-    storage_ref: str = Field(..., description="Filesystem path to model weights")
-    model_type: str = Field("llm", description="Type: llm, embedding, or vision")
+    storage_ref: str | None = Field(
+        None,
+        description="Filesystem path to model weights; required without model_ref",
+    )
+    model_ref: dict[str, Any] | None = Field(None, description=MODEL_REF_HELP)
+    model_type: str = Field("llm", description=MODEL_TYPE_HELP)
 
     owner_id: str | None = Field(
         None, description="Owner user ID (required for user scope)"
@@ -216,6 +248,8 @@ class ModelCreateRequest(BaseModel):
     capabilities: CapabilitiesRequest | None = Field(
         None, description="Model capabilities"
     )
+    script: dict[str, Any] | None = Field(None, description=SCRIPT_HELP)
+    local_sha256: dict[str, str] | None = Field(None, description=LOCAL_SHA256_HELP)
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -236,6 +270,12 @@ class ModelCreateRequest(BaseModel):
         }
     )
 
+    @model_validator(mode="after")
+    def _names_a_place(self) -> "ModelCreateRequest":
+        if self.storage_ref is None and self.model_ref is None:
+            raise ValueError("storage_ref is required")
+        return self
+
 
 class ModelStageRequest(BaseModel):
     """Request to download/stage a model (creates a job)."""
@@ -245,7 +285,7 @@ class ModelStageRequest(BaseModel):
         ..., min_length=1, max_length=256, description="Name for the model"
     )
     scope: str = Field("user", description="Target scope: project or user")
-    model_type: str = Field("llm", description="Type: llm, embedding, or vision")
+    model_type: str = Field("llm", description=MODEL_TYPE_HELP)
 
     project_id: str | None = Field(None, description="Project ID (for project scope)")
     description: str | None = Field(None, description="Model description")
@@ -272,11 +312,25 @@ class ModelUpdateRequest(BaseModel):
 
     description: str | None = Field(None, description="New description")
     serving_profile: ServingProfileRequest | None = Field(
-        None, description="New serving profile"
+        None, description="Serving fields to change; a field left out is kept"
     )
     status: str | None = Field(None, description="New status: available, deprecated")
     capabilities: CapabilitiesRequest | None = Field(
         None, description="Model capabilities"
+    )
+    script: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "New script block of a science model; it replaces the whole block. "
+            "Left out or null: the stored block stays"
+        ),
+    )
+    model_ref: dict[str, Any] | None = Field(
+        None,
+        description=(
+            f"{MODEL_REF_HELP}. It replaces the stored folder or path. "
+            "Left out or null: the stored one stays"
+        ),
     )
 
 
@@ -295,6 +349,7 @@ class ModelResponse(BaseModel):
     description: str | None
     serving_profile: dict[str, Any]
     capabilities: dict[str, Any] = {}
+    script: dict[str, Any] | None = None
     execution_authority_default: str = "compose"
     status: str
     created_at: str | None
@@ -318,6 +373,7 @@ class ModelResponse(BaseModel):
             description=entry.description,
             serving_profile=entry.serving_profile.to_dict(),
             capabilities=entry.capabilities.to_dict(),
+            script=entry.script.to_dict() if entry.script else None,
             execution_authority_default=entry.execution_authority_default.value,
             status=entry.status.value,
             created_at=entry.created_at.isoformat() if entry.created_at else None,
@@ -634,23 +690,30 @@ def serving_profile_from_request(
     )
 
 
+def serving_profile_changes(
+    req: ServingProfileRequest | None,
+) -> dict[str, Any] | None:
+    """The serving fields a PATCH names, and only those.
+
+    A field the request leaves out is not reset to its default (2026-12-18):
+    the request model does not even know ``pipeline_parallel_size``,
+    ``api_base`` and ``recommended_node_count``, so every PATCH erased them.
+    An explicit ``null`` still clears an optional field.
+    """
+    return None if req is None else req.model_dump(exclude_unset=True)
+
+
 def capabilities_from_request(
     req: CapabilitiesRequest | None,
+    current: ModelCapabilities | None = None,
 ) -> ModelCapabilities | None:
-    """Convert request to ModelCapabilities."""
+    """Convert request to ModelCapabilities, keeping unsent PATCH values."""
     if req is None:
         return None
-    return ModelCapabilities(
-        supports_tool_calling=req.supports_tool_calling,
-        supports_vision=req.supports_vision,
-        supports_structured_output=req.supports_structured_output,
-        supports_reasoning=req.supports_reasoning,
-        max_output_tokens=req.max_output_tokens,
-        max_position_embeddings=req.max_position_embeddings,
-        model_family=req.model_family,
-        reasoning_effort_levels=req.reasoning_effort_levels,
-        reasoning_effort_default=req.reasoning_effort_default,
-    )
+    values = req.model_dump(exclude_unset=current is not None)
+    if current is not None:
+        values = current.to_dict() | values
+    return ModelCapabilities.from_dict(values)
 
 
 def _resolve_job_project_id(
@@ -916,34 +979,87 @@ def _check_model_creation_quota(project_id: str | None) -> None:
         _check_model_quota(project_id_for_quota, "models")
 
 
+def _requested_folder(
+    raw: dict[str, Any] | None, owner_id: str | None, ctx: AccessContext, name: str
+) -> ModelRef | None:
+    """The bucket folder a new entry *name* names, if any. The caller must be
+    allowed to read it, and cannot put it into the entry of another person:
+    that person would then run a script from a bucket they never named."""
+    from ..server.model_bucket import bucket_folder_or_none
+
+    folder = bucket_folder_or_none(raw, ctx.user_id)
+    if folder is not None and owner_id not in (None, ctx.user_id):
+        raise PermissionDeniedError(
+            ctx.user_id,
+            name,
+            "create",
+            "Only the owner of a model can name a bucket folder for it",
+        )
+    return folder
+
+
+def _check_may_change_code(stored: ModelEntry, ctx: AccessContext) -> None:
+    """Who may change what an entry runs (its script or its folder): its owner,
+    and an administrator for an entry without one, such as a published entry.
+    Everyone who uses the entry runs that code."""
+    if stored.owner_id is None and ctx.is_admin:
+        return
+    if stored.owner_id is None or stored.owner_id != ctx.user_id:
+        who = "the owner" if stored.owner_id else "an administrator"
+        raise PermissionDeniedError(
+            ctx.user_id,
+            stored.name,
+            "update",
+            f"Only {who} can change the script or the bucket folder of this model",
+        )
+
+
 @router.post("", response_model=ModelResponse, status_code=status.HTTP_201_CREATED)
 async def create_model(
     request: ModelCreateRequest,
     ctx: AccessContext = Depends(get_access_context),
     store: ModelStore = Depends(get_model_store),
+    claims: UploadClaims = Depends(upload_claims),
+    pool: Any = Depends(folder_pool),
 ) -> ModelResponse:
     """
     Register a new model in the catalog (U-813).
 
-    The model files must already exist at storage_ref.
+    The model files must already exist at storage_ref, or in the bucket folder
+    model_ref of a science model.
     For downloading models, use POST /umrs/models/stage instead.
+    A model with a script needs the right to upload workflows on this site.
     """
+    claims.check_may_register(ctx, request.scope, request.script)
     try:
+        script = model_script_or_none(request.script)
         scope = ModelScope(request.scope)
         model_type = ModelType(request.model_type)
         serving_profile = serving_profile_from_request(request.serving_profile)
         capabilities = capabilities_from_request(request.capabilities)
         owner_id = request.owner_id or ctx.user_id
 
+        _check_user_model_owner(scope, owner_id, ctx, request.name)
+
         if scope == ModelScope.SYSTEM:
             owner_id = None
 
         _check_model_creation_quota(request.project_id)
+        folder = _requested_folder(request.model_ref, owner_id, ctx, request.name)
+        folder = await run_in_threadpool(
+            recorded_folder,
+            folder,
+            script,
+            (ctx.user_id, claims.project_id),
+            pool,
+            request.local_sha256,
+        )
 
         model = store.create_model(
             name=request.name,
             scope=scope,
-            storage_ref=request.storage_ref,
+            storage_ref=request.storage_ref or "",
+            model_ref=folder,
             model_type=model_type,
             owner_id=owner_id,
             project_id=request.project_id,
@@ -951,6 +1067,7 @@ async def create_model(
             description=request.description,
             serving_profile=serving_profile,
             capabilities=capabilities,
+            script=script,
             ctx=ctx,
         )
 
@@ -994,6 +1111,19 @@ async def create_model(
         raise_typed(
             PlatformError.models("bad_request", str(e)),
             cause=e,
+        )
+
+
+def _check_user_model_owner(
+    scope: ModelScope, owner_id: str | None, ctx: AccessContext, name: str
+) -> None:
+    """Only administrators may register a user model for another person."""
+    if scope == ModelScope.USER and not ctx.is_admin and owner_id != ctx.user_id:
+        raise PermissionDeniedError(
+            ctx.user_id,
+            name,
+            "create",
+            "A user model must be owned by the caller",
         )
 
 
@@ -1128,30 +1258,76 @@ async def stage_model(
         )
 
 
+def _changes_of_entry(
+    request: ModelUpdateRequest,
+    model_id: str,
+    ctx: AccessContext,
+    store: ModelStore,
+    script: ModelScript | None,
+) -> tuple[ModelCapabilities | None, ModelRef | None, ModelScript | None]:
+    """The new capabilities, and the bucket folder with the script that runs
+    from it, when the request changes either: all depend on the stored entry."""
+    from ..server.model_bucket import bucket_folder_or_none
+
+    if request.capabilities is None and not _changes_code(request):
+        return None, None, None
+    stored = store.get_model(model_id, ctx)
+    capabilities = capabilities_from_request(request.capabilities, stored.capabilities)
+    if not _changes_code(request):
+        return capabilities, None, None
+    _check_may_change_code(stored, ctx)
+    folder = bucket_folder_or_none(request.model_ref, ctx.user_id)
+    return capabilities, folder or _bucket_folder(stored), script or stored.script
+
+
+def _bucket_folder(entry: ModelEntry) -> ModelRef | None:
+    ref = entry.model_ref
+    return ref if ref is not None and ref.ref_type is ModelRefType.S3_REF else None
+
+
+def _changes_code(request: ModelUpdateRequest) -> bool:
+    return request.script is not None or request.model_ref is not None
+
+
 @router.patch("/{model_id}", response_model=ModelResponse)
 async def update_model(
     model_id: str,
     request: ModelUpdateRequest,
     ctx: AccessContext = Depends(get_access_context),
     store: ModelStore = Depends(get_model_store),
+    claims: UploadClaims = Depends(upload_claims),
+    pool: Any = Depends(folder_pool),
 ) -> ModelResponse:
     """
     Update model metadata.
 
-    Only description, serving_profile, and status can be updated.
+    Only description, serving_profile, capabilities, status, script and
+    model_ref can be updated. Inside ``serving_profile`` only the fields that
+    are sent change; ``script`` and ``model_ref`` are replaced as a whole, and
+    need the right to upload workflows on this site.
     """
+    claims.check_may_register(
+        ctx, ModelScope.USER.value, request.script, request.model_ref
+    )
     try:
-        serving_profile = serving_profile_from_request(request.serving_profile)
         status_enum = ModelStatus(request.status) if request.status else None
-        capabilities = capabilities_from_request(request.capabilities)
+        script = model_script_or_none(request.script)
+        capabilities, folder, runs = _changes_of_entry(
+            request, model_id, ctx, store, script
+        )
+        model_ref = await run_in_threadpool(
+            recorded_folder, folder, runs, (ctx.user_id, claims.project_id), pool
+        )
 
         model = store.update_model(
             model_id=model_id,
             ctx=ctx,
             description=request.description,
-            serving_profile=serving_profile,
+            serving_profile_changes=serving_profile_changes(request.serving_profile),
             status=status_enum,
             capabilities=capabilities,
+            script=script,
+            model_ref=model_ref,
         )
 
         return ModelResponse.from_entry(model)
@@ -1164,6 +1340,11 @@ async def update_model(
     except PermissionDeniedError as e:
         raise_typed(
             PlatformError.models("forbidden", str(e)),
+            cause=e,
+        )
+    except ValueError as e:
+        raise_typed(
+            PlatformError.models("bad_request", str(e)),
             cause=e,
         )
 
@@ -1490,12 +1671,17 @@ async def publish_model(
     request: ModelPublishRequest,
     ctx: AccessContext = Depends(get_access_context),
     store: ModelStore = Depends(get_model_store),
+    claims: UploadClaims = Depends(upload_claims),
 ) -> ModelResponse:
     """Publish a user-scoped model to project scope by creating a project copy."""
+    from ..server.model_bucket import check_folder_readable
+
     try:
         source_model = store.get_model(model_id, ctx)
 
         _check_publish_allowed(source_model, request, ctx)
+        check_folder_readable(source_model.model_ref, ctx.user_id)
+        claims.check_may_register(ctx, ModelScope.PROJECT.value, source_model.script)
 
         published_name = request.new_name or source_model.name
         published_model = store.create_model(
@@ -1510,6 +1696,7 @@ async def publish_model(
             serving_profile=source_model.serving_profile,
             status=source_model.status,
             model_ref=source_model.model_ref,
+            script=source_model.script,
             execution_authority_default=source_model.execution_authority_default,
             ctx=ctx,
         )
@@ -1616,7 +1803,7 @@ class SystemModelCreateRequest(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=256, description="Model name")
     storage_ref: str = Field(..., description="Filesystem path to model weights")
-    model_type: str = Field("llm", description="Type: llm, embedding, or vision")
+    model_type: str = Field("llm", description=MODEL_TYPE_HELP)
     huggingface_id: str | None = Field(None, description="Source HuggingFace model ID")
     description: str | None = Field(
         None, max_length=1000, description="Model description"
@@ -1624,6 +1811,7 @@ class SystemModelCreateRequest(BaseModel):
     serving_profile: ServingProfileRequest | None = Field(
         None, description="Serving configuration"
     )
+    script: dict[str, Any] | None = Field(None, description=SCRIPT_HELP)
     execution_authority_default: str = Field(
         "compose", description="Default authority: slurm, k8s, compose"
     )
@@ -1716,6 +1904,7 @@ async def create_system_model(
             denied_projects=request.denied_projects,
             max_concurrent_endpoints=request.max_concurrent_endpoints,
             priority=request.priority,
+            script=model_script_or_none(request.script),
             ctx=ctx,
         )
 
@@ -1787,6 +1976,19 @@ def _check_download_target_scope(store, model_name: str, request, ctx) -> None:
             )
 
 
+def _refuse_bucket_copy(source_model: ModelEntry) -> None:
+    """The copy job reads a path; a model in a bucket folder has none."""
+    ref = source_model.model_ref
+    if ref is not None and ref.ref_type is ModelRefType.S3_REF:
+        raise_typed(
+            PlatformError.models(
+                "bad_request",
+                f"Model '{source_model.name}' is in a bucket folder; "
+                "only a model at a path can be copied",
+            ),
+        )
+
+
 def _download_target_storage_ref(
     target_scope: ModelScope, target_name: str, request, ctx
 ) -> str:
@@ -1833,6 +2035,7 @@ async def download_model_to_user_space(
         # Check policy access and target scope permissions
         _check_download_target_scope(store, model_name, request, ctx)
         job_partition = _caller_job_partition(caller_project_id, caller)
+        _refuse_bucket_copy(source_model)
 
         target_scope = ModelScope(request.target_scope)
         target_name = request.custom_name or f"{model_name}-copy"
@@ -1852,6 +2055,7 @@ async def download_model_to_user_space(
             huggingface_id=source_model.huggingface_id,
             description=source_model.description or f"Copy of system/{model_name}",
             serving_profile=source_model.serving_profile,
+            script=source_model.script,
             execution_authority_default=source_model.execution_authority_default,
             status=ModelStatus.STAGING,
             ctx=ctx,
@@ -2412,3 +2616,9 @@ async def deactivate_model_version(
         )
     except PermissionDeniedError as e:
         raise_typed(PlatformError.models("forbidden", str(e)), cause=e)
+
+
+# 2026-12-18 (plan step B2): POST /{model_id}/workflow (``model_workflow``).
+from .model_workflow import register as _register_workflow_route
+
+_register_workflow_route(router)

@@ -49,6 +49,83 @@ umrs model register project-vit /shared/projects/spring8/models/vit \
     --type vision --scope project --description "ViT trained on Spring-8 data"
 ```
 
+#### A science model: one Python script
+
+A science model is a Python script that runs in a workflow step. It reads
+files, runs once and writes files. It is not served: `endpoint up` refuses it.
+Put the script next to the model files and describe it in a small file:
+
+```yaml
+# entry.yaml
+file: run_model.py               # inside the model folder
+input: {prefix: "inputs/"}       # where the input files are in the bucket
+output: {globs: ["outputs/*.npy"]}
+image: ""                        # empty = the platform step image
+resources: {gpu_count: 0, timeout_seconds: 600}
+```
+
+```bash
+umrs model register linear-demo /home/user/models/linear-demo \
+    --type science --script-file entry.yaml
+```
+
+To run the script, the folder must be in one of your buckets. With `--from`
+the command sends a local folder there and registers it. Then run it with one
+command ([user guide, section 12](../../doc/user_guide.md#12-run-your-own-model-script)):
+
+```bash
+umrs model register linear-demo --type science --script-file entry.yaml --from ./linear-demo
+umrs model run linear-demo --data ./mydata --download ./results
+```
+
+The rest of this part shows the same with HTTPS requests. Name the bucket
+folder in `model_ref` instead of `storage_ref` (`POST /umrs/models`):
+
+```json
+{"name": "linear-demo", "scope": "user", "model_type": "science",
+ "model_ref": {"type": "s3_ref", "bucket": "<your bucket>", "key": "models/linear-demo/v1/"},
+ "script": {"file": "run_model.py", "input": {"prefix": "inputs/"},
+            "output": {"globs": ["outputs/*.npy"]}}}
+```
+
+- The bucket must be yours or shared with you.
+- The folder must end with `/` and hold the script. The server reads every
+  file of it once and records it in `model_ref.folder_state`. A folder with
+  compiled Python (`.pyc`, `__pycache__`) is refused.
+- `PATCH /umrs/models/{id}` with a `model_ref` moves the entry to another
+  folder, or records the same folder again after its files changed. Only the
+  owner of the model may do this, or change its `script`; for a model without
+  an owner, such as a published one, only an administrator.
+
+To run such a model, ask for its workflow. The server makes it, stores it for
+you and answers its name and version:
+
+```
+POST /umrs/models/{id}/workflow
+{"status": "ok", "model_id": "...", "workflow_name": "model.linear-demo",
+ "version": "1.0.0-e3f9a2c41b7d", "source_sha256": "..."}
+```
+
+- Upload the input files to your bucket. Give each run its own folder, such as
+  `run-7/inputs/a.csv`: a run reads its files when it starts, not when you ask
+  for it. The script sees `inputs/a.csv`. Then start exactly this version with
+  the usual workflow request. Its parameters are `bucket`, the list of files
+  under the name of the input folder (here `inputs`), and, if the script takes
+  any, its own parameters under `parameters`.
+- The same model gives the same version. A changed entry gives a new one, so
+  ask again before each run.
+- A run uses exactly the files that were recorded. If a file of the folder was
+  changed, added or removed since, this request is refused and asks you to
+  register the model again. A version made before refuses to run: before the
+  script starts, the step compares every staged file with the record, on
+  every kind of site.
+- You must be allowed to read the model and its bucket. The model must be in a
+  bucket folder, not at a path. Its name may hold only letters, digits, `.`,
+  `_` and `-`.
+- Workflow names that start with `model.` are kept for these workflows. An
+  upload with such a name is refused.
+- Registering a script needs the same right as uploading a workflow.
+
 ### 3. List registered models
 
 ```bash

@@ -32,8 +32,10 @@ STORE_CONSUMER_CENSUS = {
     # ADR-077/115 fail-closed followers, including the D17-b ingestion fix.
     "api/buckets.py": "follows_binding",
     "api/files.py": "follows_binding",
+    "api/model_workflow.py": "follows_binding",
     "jobs/data_ingestion.py": "follows_binding",
     "jobs/workflow_run.py": "follows_binding",
+    "server/model_registry_handler.py": "follows_binding",
     # The eight knowledge-plane modules remain server-default (D17-d not started).
     "api/bundle_restore.py": "server_default",
     "api/knowledge.py": "server_default",
@@ -46,6 +48,9 @@ STORE_CONSUMER_CENSUS = {
     # Other server-side readers and maintenance commands use the default store.
     "api/catalog.py": "server_default",
     "api/intake_uploads.py": "server_default",
+    # Wave I-3: the janitor pass hands the same default to the record's bucket
+    # resolver as the intake routes do.
+    "api/_intake_janitor.py": "server_default",
     "api/jobs.py": "server_default",
     "api/projects.py": "server_default",
     "api/vision.py": "server_default",
@@ -54,6 +59,9 @@ STORE_CONSUMER_CENSUS = {
     "jobs/batch_infer.py": "server_default",
     "jobs/model_eval.py": "server_default",
     "plugins/runner.py": "server_default",
+    # The object pipeline reads the server's store only: the buckets API refuses
+    # pipeline settings in a project bound to another store.
+    "server/bucket_pipeline.py": "server_default",
     # The shared definition itself matches the environment marker.
     "shared/storage/s3_config.py": "config_definition",
     # These workers construct their own clients from injected process settings.
@@ -70,8 +78,10 @@ STORE_CONSUMER_CENSUS = {
 BINDING_FOLLOWER_RESOLVERS = {
     "api/buckets.py": "resolve_bucket_store",
     "api/files.py": "resolve_bucket_store",
+    "api/model_workflow.py": "resolve_bucket_store",
     "jobs/data_ingestion.py": "resolve_bucket_store",
     "jobs/workflow_run.py": "project_s3_config",
+    "server/model_registry_handler.py": "resolve_bucket_store",
 }
 
 

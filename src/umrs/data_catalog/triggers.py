@@ -21,12 +21,17 @@ def trigger_post_upload_ingestion(
     project_id: str,
     owner: str,
     filename: str | None = None,
+    dispatch_triggers: bool = True,
 ) -> str | None:
     """
     Write pending catalog stub and enqueue a DATA_INGESTION job.
 
     Returns job_id when enqueued, else None (job store unavailable or error).
     Never raises — upload path must remain successful.
+
+    ``dispatch_triggers=False`` (wave I-3, ADR-115 D-6): the object is
+    catalogued and ingested, but no per-file ``on: ingest`` workflow trigger
+    fires; an intake upload carrying a ``batch_id`` leaves them to its batch.
     """
     acl_scope = project_id
     try:
@@ -62,6 +67,8 @@ def trigger_post_upload_ingestion(
         logger.exception("Failed to enqueue DATA_INGESTION for %s", s3_key)
         return None
 
+    if not dispatch_triggers:
+        return job_id
     _dispatch_workflow_triggers(
         project_id=project_id,
         bucket=bucket,

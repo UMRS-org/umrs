@@ -3,12 +3,32 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
+import pytest
 from umrs import agent_manifest as manifest
+from umrs.agent_mcp import operations as mcp_operations
+from umrs.model_registry.models import MODEL_TYPE_VALUES
 
 
 def test_canonical_artifacts_match_the_umrs_app():
     assert manifest.drifted() == [], "run: python tools/umrs_agent_manifest.py --write"
+
+
+@pytest.mark.parametrize("name", [manifest.MANIFEST_NAME, manifest.OPENAPI_NAME])
+def test_the_packaged_copy_is_the_canonical_artifact(name):
+    """The MCP server reads the copy in its package, not ``contracts/``."""
+    packaged = Path(mcp_operations.__file__).parent / "contracts" / name
+    assert packaged.read_bytes() == (manifest.OUT_DIR / name).read_bytes(), (
+        f"copy contracts/umrs-http/v1/{name} to src/umrs/agent_mcp/contracts/"
+    )
+
+
+@pytest.mark.parametrize("model_type", MODEL_TYPE_VALUES)
+def test_the_mcp_model_list_accepts_every_model_type(model_type):
+    operations, _skipped = mcp_operations.build_operations(*mcp_operations.load_contract())
+    (listing,) = [row for row in operations if row.name == "model_list"]
+    assert mcp_operations.argument_problem(listing, {"model_type": model_type}) is None
 
 
 def test_canonical_allowlist_is_the_generation_input(tmp_path, monkeypatch):

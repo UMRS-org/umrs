@@ -3,6 +3,46 @@
 Error codes are append-only: a code is retired before it is removed, and
 removals happen only at a major version (see `errors.py`).
 
+## Unreleased
+
+### Added
+
+- `files.intake_prefix_reserved` (409): `POST /umrs/files/upload` named a key
+  under `intake/`; that area is written only through an upload record
+  (`POST /umrs/uploads/manifests`), whose bytes the server verifies (ADR-115
+  O-8). `POST /umrs/uploads/lookup` (new) adds no code: a bucket the caller
+  may not use is `files.bucket_denied` (403), more than 1000 items is the
+  request-validation 422.
+- `intake.part_sha256_mismatch` (400), `intake.part_too_large` (413),
+  `intake.part_size_mismatch` (400) and `intake.store_unavailable` (503): a
+  relay part (`PUT /umrs/uploads/manifests/{id}/parts/{n}`) whose bytes do
+  not hash to its `X-Part-SHA256` header, that is larger than the record's
+  part size, whose size is not the one its position needs, or that the object
+  store did not take; nothing is recorded for the part.
+- `intake.transfer_mode_not_allowed` (409): the upload asked for a transfer
+  mode (`relay` or `direct`) the site's `data_transfer` setting does not
+  allow; the server never switches it to another mode
+  (`POST /umrs/uploads/manifests`).
+- `files.pipeline_unavailable` (503): the server that answered runs no object
+  pipeline, or could not record the request
+  (`GET /umrs/buckets/{bucket}/status`, `POST /umrs/buckets/{bucket}/ready`).
+- `files.pipeline_not_configured` (409): the pipeline does not index the
+  bucket: it has no settings for it, or the caller's project keeps its objects
+  in another store (`POST /umrs/buckets/{bucket}/ready`, as the next two).
+- `files.object_list_invalid` (400): the object list is empty, too long,
+  repeats a key or holds a key the server would have to change.
+- `files.object_mismatch` (409): an object is missing from the store or has
+  another size than declared; nothing was started.
+- `files.pipeline_settings_invalid` (400): the modality, model or task is not
+  on the server's list; the answer names the allowed ones
+  (`PUT /umrs/buckets/{bucket}/pipeline`, `POST /umrs/buckets`, as the next).
+- `files.pipeline_in_config_file` (409): a user config file configures the
+  bucket and wins; nothing was changed.
+- `result_manifest`: `ResultManifest` (`schema_version` 1) and its parts. It
+  describes what a run produced as references to native files: bucket, key,
+  ETag, size, media type, role and checksum state. UMRS answers it at
+  `GET /umrs/workflows/executions/{execution_id}/manifest`.
+
 ## 0.3.0 — 2026-11-30
 
 ### Retired

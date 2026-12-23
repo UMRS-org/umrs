@@ -22,10 +22,13 @@ from umrs.client.control_api import UMRSControlAPI
 from umrs.client.control_commands import (
     MODEL_SCOPE_CHOICES,
     MODEL_TYPE_CHOICES,
+    configure_bucket_access_parser,
     configure_endpoint_list_parser,
     configure_endpoint_status_parser,
     configure_endpoint_stop_parser,
     configure_endpoint_up_parser,
+    configure_grant_parser,
+    configure_hpc_parser,
     configure_job_cancel_parser,
     configure_job_list_parser,
     configure_job_status_parser,
@@ -33,12 +36,19 @@ from umrs.client.control_commands import (
     configure_model_download_parser,
     configure_model_list_parser,
     configure_model_register_parser,
+    configure_model_run_parser,
     configure_ping_parser,
+    configure_quota_parser,
+    configure_run_files_parser,
     configure_status_parser,
+    configure_vision_parser,
+    configure_workflow_executions_parser,
     configure_workflow_list_parser,
+    configure_workflow_logs_parser,
     configure_workflow_run_parser,
     parse_duration_seconds,
     parse_json_object_arg,
+    parse_vision_config,
 )
 from umrs.client.download_results import (
     classify_wait_reply,
@@ -62,10 +72,12 @@ from umrs.shared.config import (
     default_s3cfg_path,
     get_default_docker_s3cfg,
 )
+from umrs.shared.config_identity import default_experience
 from umrs.shared.connection_profiles import (
     discover_connection_profiles,
     get_profile_path,
     import_connection_profile,
+    names_control_server,
     resolve_connection,
     set_current_profile_name,
 )
@@ -380,39 +392,65 @@ def _info_zmq_status(connection) -> str:
     return _kv("server", f"{_red('● not responding')}  {where}")
 
 
-def _handle_info(args):
-    """Show transport, auth, and S3 status at a glance."""
-    import configparser as _cp
+def _unused_session_state(path) -> str:
+    """Why ``umrs`` does not use this session file."""
+    data = _read_session_file(path) or {}
+    expires_at = data.get("expires_at")
+    if not isinstance(expires_at, (int, float)):
+        return _red("damaged")
+    left = expires_at - time.time()
+    if left <= 0:
+        return _red("expired")
+    if left <= 60:
+        return _yellow("expiring soon")
+    reason = _dim("(another login or server, or the server lost it)")
+    return f"{_yellow('not usable')}  {reason}"
 
-    lines: list[str] = []
 
-    # --- Connection profile ---
-    connection = resolve_connection(
-        explicit_profile_name=args.profile,
-        explicit_server_ip=args.server_ip,
-        explicit_control_port=args.control_port,
-    )
-    prof = connection.profile_name or "(none)"
-    lines.append(_section("Connection Profile"))
-    lines.append(_kv("profile", _bold(prof)))
-    lines.append(_kv("mode", connection.mode))
-    lines.append(_kv("profile_path", _dim(connection.profile_path or "n/a")))
+def _info_curve_session(connection) -> list[str]:
+    """The CURVE session lines of ``umrs info``: the file a command would use,
+    else every file there is and why it is not used."""
+    path, data, _keys = _first_saved_session(connection, _resolve_session_jwt(connection))
+    if path is not None:
+        left = data["expires_at"] - time.time()
+        ttl = f"{int(left)}s ({int(left / 3600)}h {int((left % 3600) / 60)}m)"
+        return [
+            _kv("status", _green("active")),
+            _kv("ttl", ttl),
+            _kv("file", _dim(str(path))),
+        ]
+    own = _curve_session_path()
+    states = [
+        (_unused_session_state(found), found)
+        for found in (own, _legacy_curve_session_path())
+        if found.is_file()
+    ] or [(_dim("no session file"), own)]
+    lines = []
+    for state, shown in states:
+        lines += [_kv("status", state), _kv("file", _dim(str(shown)))]
+    return lines
 
-    # --- Transport ---
-    lines.append("")
-    lines.append(_section("Transport"))
 
-    gateway_url = getattr(connection, "gateway_url", None)
-    zmq_host = connection.server_host
-    zmq_port = connection.control_port
+def _info_connection(connection) -> list[str]:
+    return [
+        _section("Connection Profile"),
+        _kv("profile", _bold(connection.profile_name or "(none)")),
+        _kv("mode", connection.mode),
+        _kv("profile_path", _dim(connection.profile_path or "n/a")),
+    ]
+
+
+def _info_transport(connection) -> list[str]:
     zmq_auth = getattr(connection, "zmq_auth_type", None) or "none"
-    tunnel = connection.tunnel_mode
-
-    lines.append(_kv("zmq_host", f"{zmq_host}:{zmq_port}"))
-    lines.append(_kv("zmq_auth_type", zmq_auth))
-    lines.append(_kv("tunnel_mode", str(tunnel).lower()))
-    lines.append(_kv("data_port_range", connection.data_port_range_label))
-
+    lines = [
+        _section("Transport"),
+        _kv("zmq_host", f"{connection.server_host}:{connection.control_port}"),
+        _kv("zmq_auth_type", zmq_auth),
+        _kv("tunnel_mode", str(connection.tunnel_mode).lower()),
+        _kv("data_port_range", connection.data_port_range_label),
+        "",
+    ]
+    gateway_url = getattr(connection, "gateway_url", None)
     # Which actions use which transport?
     gateway_actions = (
         {
@@ -421,11 +459,12 @@ def _handle_info(args):
             "bucket list",
             "model list/register/delete",
             "workflow upload/export",
+            "workflow run/status/results/cancel/list/executions (https address)",
+            "job list/status, endpoint list, bucket status (https address)",
         }
         if gateway_url
         else set()
     )
-    lines.append("")
     lines.append(
         _kv(
             "gateway_actions",
@@ -435,305 +474,254 @@ def _handle_info(args):
     lines.append(
         _kv("zmq_actions", _dim("direct-only actions (upload, jobs, endpoints, ...)"))
     )
+    return lines
 
-    # --- ZMQ reachability ---
-    lines.append("")
-    lines.append(_section("ZMQ Status"))
+
+def _info_zmq(connection) -> list[str]:
     try:
-        lines.append(_info_zmq_status(connection))
+        status = _info_zmq_status(connection)
     except (Exception, SystemExit) as exc:  # noqa: BLE001 — info is best-effort diagnostics
-        lines.append(_kv("server", f"{_red('● error')}  {_dim(str(exc)[:80])}"))
+        status = _kv("server", f"{_red('● error')}  {_dim(str(exc)[:80])}")
+    return [_section("ZMQ Status"), status]
 
-    # --- CURVE session ---
-    lines.append("")
-    lines.append(_section("CURVE Session"))
+
+def _info_gateway(connection) -> list[str]:
+    lines = [_section("HTTP Gateway")]
+    gateway_url = getattr(connection, "gateway_url", None)
+    if not gateway_url:
+        return [*lines, _kv("status", _dim("(no gateway_url configured)"))]
+    api_key = _get_api_key_from_profile_static(connection)
+    ping_result = _http_ping(gateway_url, api_key)
+    gw_ready = ping_result.get("server_ready", False)
+    if gw_ready:
+        lines.append(_kv("status", f"{_green('● reachable')}  {_dim(gateway_url)}"))
+    else:
+        msg = ping_result.get("message", "")
+        lines.append(
+            _kv("status", f"{_red('● not reachable')}  {_dim(gateway_url)}")
+        )
+        if msg:
+            lines.append(_kv("error", _dim(msg[:80])))
+    lines.append(
+        _kv("auth_token", _green("present") if api_key else _red("missing"))
+    )
+    return lines
+
+
+def _info_token(connection) -> tuple[str | None, str | None]:
+    """The saved token that umrs sends, and where it comes from."""
+    from umrs.client.settings import profile_token
+
+    saved = profile_token(getattr(connection, "profile_path", None))
+    if saved:
+        return saved, f"profile .token ({getattr(connection, 'profile_name', None)})"
+    token = _try_read_r4_token(connection)
+    return (token, "r4 login (tokens.json)") if token else (None, None)
+
+
+def _shown_claims(token: str) -> dict | None:
+    """The claims of a JWT that ``umrs info`` shows (not verified); None when
+    it cannot be decoded. The token itself goes no further."""
+    import base64
+
     try:
-        import time as _time
-        from pathlib import Path as _Path
+        part = token.split(".")[1]
+        claims = _json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        return {name: claims.get(name) for name in ("sub", "exp", "project_id")}
+    except Exception:  # noqa: BLE001 — an opaque key has no claims
+        return None
 
-        xdg = os.environ.get("XDG_CONFIG_HOME")
-        curve_path = (
-            _Path(xdg, "r4") if xdg else _Path.home() / ".config" / "r4"
-        ) / "curve-session.json"
-        if curve_path.is_file():
-            data = _json.loads(curve_path.read_text(encoding="utf-8"))
-            expires_at = data.get("expires_at", 0)
-            ttl = expires_at - _time.time()
-            if ttl > 60:
-                lines.append(_kv("status", _green("active")))
-                lines.append(
-                    _kv(
-                        "ttl",
-                        f"{int(ttl)}s ({int(ttl / 3600)}h {int((ttl % 3600) / 60)}m)",
-                    )
-                )
-            elif ttl > 0:
-                lines.append(_kv("status", _yellow("expiring soon")))
-                lines.append(_kv("ttl", f"{int(ttl)}s"))
-            else:
-                lines.append(_kv("status", _red("expired")))
-            lines.append(_kv("file", _dim(str(curve_path))))
-        else:
-            lines.append(_kv("status", _dim("no session file")))
-            lines.append(_kv("file", _dim(str(curve_path))))
-    except Exception as exc:
-        lines.append(_kv("status", f"{_red('error')}  {_dim(str(exc)[:60])}"))
 
-    # --- HTTP Gateway ---
-    lines.append("")
-    lines.append(_section("HTTP Gateway"))
-    if gateway_url:
-        api_key = _get_api_key_from_profile_static(connection)
-        ping_result = _http_ping(gateway_url, api_key)
-        gw_ready = ping_result.get("server_ready", False)
-        if gw_ready:
-            lines.append(_kv("status", f"{_green('● reachable')}  {_dim(gateway_url)}"))
-        else:
-            msg = ping_result.get("message", "")
-            lines.append(
-                _kv("status", f"{_red('● not reachable')}  {_dim(gateway_url)}")
-            )
-            if msg:
-                lines.append(_kv("error", _dim(msg[:80])))
-        lines.append(
-            _kv("auth_token", _green("present") if api_key else _red("missing"))
-        )
-    else:
-        lines.append(_kv("status", _dim("(no gateway_url configured)")))
+def _info_expiry(ends) -> str:
+    if not ends:
+        return _dim("no expiry")
+    if not isinstance(ends, (int, float)):
+        return _red("not readable")
+    ttl = ends - time.time()
+    return f"{int(ttl)}s remaining" if ttl > 0 else _red("expired")
 
-    # --- Auth / JWT ---
-    lines.append("")
-    lines.append(_section("Auth"))
-    profile_name = getattr(connection, "profile_name", None)
 
-    # Collect all token sources
-    jwt = None
-    jwt_source = None
+def _info_claims(claims: dict | None) -> list[str]:
+    if claims is None:
+        return [_kv("claims", _dim("(decode failed)"))]
+    lines = [
+        _kv("subject", claims["sub"] or "?"),
+        _kv("expires", _info_expiry(claims["exp"])),
+    ]
+    if claims["project_id"]:
+        lines.append(_kv("project", claims["project_id"]))
+    return lines
 
-    # 1) r4 tokens.json (legacy per-profile store)
-    r4_token = _try_read_r4_token(profile_name)
-    if r4_token:
-        jwt = r4_token
-        jwt_source = f"tokens.json (profile={profile_name})"
 
-    # 2) r4 sources.json (active source api_key)
-    if not jwt:
-        try:
-            from pathlib import Path as _Path
+def _info_token_file(connection) -> list[str]:
+    from pathlib import Path as _Path
 
-            xdg = os.environ.get("XDG_CONFIG_HOME")
-            sources_path = (
-                _Path(xdg, "r4") if xdg else _Path.home() / ".config" / "r4"
-            ) / "sources.json"
-            if sources_path.is_file():
-                src_data = _json.loads(sources_path.read_text(encoding="utf-8"))
-                active = src_data.get("active")
-                for src in src_data.get("sources", []):
-                    if src.get("name") == active:
-                        ak = src.get("api_key")
-                        if ak:
-                            jwt = ak
-                            jwt_source = f"sources.json (source={active})"
-                        break
-        except Exception:
-            pass
-
-    # 3) Profile .token file
-    profile_token = None
-    profile_token_path = None
     profile_path = getattr(connection, "profile_path", None)
-    if profile_path:
-        from pathlib import Path as _Path
+    if not profile_path:
+        return []
+    token_path = _Path(profile_path).with_suffix(".token")
+    if not token_path.is_file():
+        return [_kv("profile_token", _dim("(not found)"))]
+    return [_kv("profile_token", _green("found") + f"  {_dim(str(token_path))}")]
 
-        token_path = _Path(profile_path).with_suffix(".token")
-        if token_path.is_file():
-            profile_token = token_path.read_text(encoding="utf-8").strip()
-            profile_token_path = str(token_path)
-            if not jwt:
-                jwt = profile_token
-                jwt_source = f"profile .token ({profile_name})"
 
-    # Display token sources
-    if jwt_source:
-        lines.append(_kv("token", _green("present") + f"  {_dim(jwt_source)}"))
-    else:
-        lines.append(_kv("token", _red("not found")))
+def _info_auth(connection) -> list[str]:
+    """The saved login. Only its source and decoded claims are shown; of a key
+    on R4's active row, which umrs does not send, only that it is there."""
+    from umrs.client.r4_login import r4_row_with_key
 
-    # Show JWT claims from whichever token we found
-    if jwt:
+    token, source = _info_token(connection)
+    claims = _info_claims(_shown_claims(token)) if token else []
+    row = None if token else r4_row_with_key()
+    source = f"sources.json (source={row})" if row else source
+    state = f"{_green('present')}  {_dim(source)}" if source else _red("not found")
+    return [
+        _section("Auth"),
+        _kv("token", state),
+        *claims,
+        *_info_token_file(connection),
+    ]
+
+
+def _info_user_and_s3cfg(config_state) -> tuple[dict | None, str | None]:
+    """The user configuration and the path of the S3 configuration."""
+    s3_path = config_state.s3.path if config_state.s3.valid else None
+    user = None
+    s3cfg_path = None
+    if config_state.user.valid and config_state.user.path:
         try:
-            import base64
+            user = load_client_cfg_file(config_state.user.path)
+            if s3_path:
+                user = apply_s3_config_override(user, s3_path)
+            s3cfg_path = user.get("s3_configuration_file")
+        except Exception:  # noqa: BLE001 — info is best-effort diagnostics
+            pass
+    return user, s3cfg_path or s3_path or None
 
-            payload_b64 = jwt.split(".")[1]
-            padding = 4 - len(payload_b64) % 4
-            payload_b64 += "=" * padding
-            claims = _json.loads(base64.urlsafe_b64decode(payload_b64))
-            sub = claims.get("sub", "?")
-            exp = claims.get("exp")
-            if exp:
-                import time as _time
 
-                ttl = exp - _time.time()
-                exp_str = f"{int(ttl)}s remaining" if ttl > 0 else _red("expired")
-            else:
-                exp_str = _dim("no expiry")
-            lines.append(_kv("subject", sub))
-            lines.append(_kv("expires", exp_str))
-            project = claims.get("project_id")
-            if project:
-                lines.append(_kv("project", project))
-        except Exception:
-            lines.append(_kv("claims", _dim("(decode failed)")))
+def _info_s3_error(err_msg: str, endpoint: str) -> str:
+    if "SignatureDoesNotMatch" in err_msg:
+        hint = "SignatureDoesNotMatch — secret_key may be stale"
+        return _kv("connectivity", f"{_red('● auth failed')}  {_dim(hint)}")
+    if "ConnectTimeoutError" in err_msg or "timed out" in err_msg.lower():
+        return _kv("connectivity", f"{_red('● timeout')}  {_dim(endpoint)}")
+    return _kv("connectivity", f"{_red('● error')}  {_dim(err_msg[:80])}")
 
-    # List all token files found
-    if profile_token_path:
-        lines.append(
-            _kv("profile_token", _green("found") + f"  {_dim(profile_token_path)}")
-        )
-    elif profile_path:
-        lines.append(_kv("profile_token", _dim("(not found)")))
 
-    # --- S3 / MinIO ---
-    lines.append("")
-    lines.append(_section("S3 / MinIO"))
-    lines.append(_kv("minio_url", connection.minio_url))
+def _info_s3_buckets(cfg, endpoint: str) -> str:
+    """Quick S3 connectivity test."""
+    import boto3
+    from botocore.config import Config as BotoConfig
 
-    # Find s3cfg
+    s3_client = boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        aws_access_key_id=cfg.get("default", "access_key", fallback="?"),
+        aws_secret_access_key=cfg.get("default", "secret_key", fallback=""),
+        config=BotoConfig(
+            signature_version="s3v4",
+            connect_timeout=5,
+            read_timeout=5,
+            retries={"max_attempts": 1},
+        ),
+        region_name=cfg.get("default", "bucket_location", fallback="us-east-1"),
+        verify=cfg.getboolean("default", "check_ssl_certificate", fallback=True),
+    )
+    count = len(s3_client.list_buckets().get("Buckets", []))
+    return _kv("connectivity", f"{_green('● ok')}  {_dim(f'{count} bucket(s)')}")
+
+
+def _info_s3(connection, s3cfg_path: str | None) -> list[str]:
+    import configparser as _cp
+
+    lines = [_section("S3 / MinIO"), _kv("minio_url", connection.minio_url)]
+    if not s3cfg_path:
+        return [*lines, _kv("s3cfg", _dim("(no s3cfg discovered)"))]
+    expanded = os.path.expanduser(s3cfg_path)
+    if not os.path.exists(expanded):
+        return [*lines, _kv("s3cfg", f"{_red('missing')}  {_dim(expanded)}")]
+    lines.append(_kv("s3cfg", _green("found") + f"  {_dim(expanded)}"))
+    endpoint = ""
+    try:
+        cfg = _cp.ConfigParser(inline_comment_prefixes=("#", ";"))
+        cfg.read(expanded)
+        host_base = cfg.get("default", "host_base", fallback="?")
+        use_https = cfg.getboolean("default", "use_https", fallback=False)
+        endpoint = f"{'https' if use_https else 'http'}://{host_base}"
+        lines.append(_kv("host_base", host_base))
+        lines.append(_kv("access_key", cfg.get("default", "access_key", fallback="?")))
+        lines.append(_kv("use_https", str(use_https).lower()))
+        lines.append(_info_s3_buckets(cfg, endpoint))
+    except Exception as exc:  # noqa: BLE001 — info is best-effort diagnostics
+        lines.append(_info_s3_error(str(exc), endpoint))
+    return lines
+
+
+def _info_user(config_state, user: dict | None) -> list[str]:
+    lines = [_section("User Config")]
+    if not (config_state.user.valid and config_state.user.path):
+        return [*lines, _kv("user_config", _dim("(not found)"))]
+    lines.append(_kv("user_config", _dim(config_state.user.path)))
+    if user:
+        lines.append(_kv("username", user.get("username", "?")))
+        lines.append(_kv("experiences", str(len(user.get("experiences", [])))))
+    return lines
+
+
+def _info_json(connection, s3cfg_path: str | None) -> str:
+    info = {
+        "profile": connection.profile_name or "(none)",
+        "mode": connection.mode,
+        "zmq": {
+            "host": connection.server_host,
+            "control_port": connection.control_port,
+            "auth_type": getattr(connection, "zmq_auth_type", None) or "none",
+            "tunnel_mode": connection.tunnel_mode,
+            "data_port_range": connection.data_port_range_label,
+        },
+        "gateway_url": getattr(connection, "gateway_url", None),
+        "minio_url": connection.minio_url,
+        "s3cfg": s3cfg_path,
+    }
+    return api_json(**info, output_format="json")
+
+
+def _handle_info(args):
+    """Show transport, auth, and S3 status at a glance."""
+    connection = resolve_connection(
+        explicit_profile_name=args.profile,
+        explicit_server_ip=args.server_ip,
+        explicit_control_port=args.control_port,
+    )
     config_state = resolve_loaded_config(
         explicit_server_config_path=args.server_conf,
         explicit_user_config_path=args.conf,
         explicit_s3_config_path=args.s3cfg,
     )
-    s3cfg_path = None
-    user = None
-    if config_state.user.valid and config_state.user.path:
-        try:
-            user = load_client_cfg_file(config_state.user.path)
-            if config_state.s3.valid and config_state.s3.path:
-                user = apply_s3_config_override(user, config_state.s3.path)
-            s3cfg_path = user.get("s3_configuration_file")
-        except Exception:
-            pass
-    if not s3cfg_path and config_state.s3.valid and config_state.s3.path:
-        s3cfg_path = config_state.s3.path
-
-    if s3cfg_path:
-        expanded = os.path.expanduser(s3cfg_path)
-        if os.path.exists(expanded):
-            lines.append(_kv("s3cfg", _green("found") + f"  {_dim(expanded)}"))
-            # Try to read and test connection
-            try:
-                cfg = _cp.ConfigParser(inline_comment_prefixes=("#", ";"))
-                cfg.read(expanded)
-                host_base = cfg.get("default", "host_base", fallback="?")
-                access_key = cfg.get("default", "access_key", fallback="?")
-                use_https = cfg.getboolean("default", "use_https", fallback=False)
-                lines.append(_kv("host_base", host_base))
-                lines.append(_kv("access_key", access_key))
-                lines.append(_kv("use_https", str(use_https).lower()))
-
-                # Quick S3 connectivity test
-                protocol = "https" if use_https else "http"
-                secret_key = cfg.get("default", "secret_key", fallback="")
-                import boto3
-                from botocore.config import Config as BotoConfig
-
-                s3_client = boto3.client(
-                    "s3",
-                    endpoint_url=f"{protocol}://{host_base}",
-                    aws_access_key_id=access_key,
-                    aws_secret_access_key=secret_key,
-                    config=BotoConfig(
-                        signature_version="s3v4",
-                        connect_timeout=5,
-                        read_timeout=5,
-                        retries={"max_attempts": 1},
-                    ),
-                    region_name=cfg.get(
-                        "default", "bucket_location", fallback="us-east-1"
-                    ),
-                    verify=cfg.getboolean(
-                        "default", "check_ssl_certificate", fallback=True
-                    ),
-                )
-                buckets = s3_client.list_buckets()
-                count = len(buckets.get("Buckets", []))
-                lines.append(
-                    _kv(
-                        "connectivity",
-                        f"{_green('● ok')}  {_dim(f'{count} bucket(s)')}",
-                    )
-                )
-            except Exception as exc:
-                err_msg = str(exc)
-                if "SignatureDoesNotMatch" in err_msg:
-                    lines.append(
-                        _kv(
-                            "connectivity",
-                            f"{_red('● auth failed')}  {_dim('SignatureDoesNotMatch — secret_key may be stale')}",
-                        )
-                    )
-                elif "ConnectTimeoutError" in err_msg or "timed out" in err_msg.lower():
-                    lines.append(
-                        _kv(
-                            "connectivity",
-                            f"{_red('● timeout')}  {_dim(f'{protocol}://{host_base}')}",
-                        )
-                    )
-                else:
-                    lines.append(
-                        _kv("connectivity", f"{_red('● error')}  {_dim(err_msg[:80])}")
-                    )
-        else:
-            lines.append(_kv("s3cfg", f"{_red('missing')}  {_dim(expanded)}"))
-    else:
-        lines.append(_kv("s3cfg", _dim("(no s3cfg discovered)")))
-
-    # --- User Config ---
-    lines.append("")
-    lines.append(_section("User Config"))
-    if config_state.user.valid and config_state.user.path:
-        lines.append(_kv("user_config", _dim(config_state.user.path)))
-        if user:
-            lines.append(_kv("username", user.get("username", "?")))
-            xps = user.get("experiences", [])
-            lines.append(_kv("experiences", str(len(xps))))
-    else:
-        lines.append(_kv("user_config", _dim("(not found)")))
-
+    user, s3cfg_path = _info_user_and_s3cfg(config_state)
+    sections = (
+        _info_connection(connection),
+        _info_transport(connection),
+        _info_zmq(connection),
+        [_section("CURVE Session"), *_info_curve_session(connection)],
+        _info_gateway(connection),
+        _info_auth(connection),
+        _info_s3(connection, s3cfg_path),
+        _info_user(config_state, user),
+    )
     if args.output == "json":
-        # Structured JSON output
-        info = {
-            "profile": prof,
-            "mode": connection.mode,
-            "zmq": {
-                "host": zmq_host,
-                "control_port": zmq_port,
-                "auth_type": zmq_auth,
-                "tunnel_mode": tunnel,
-                "data_port_range": connection.data_port_range_label,
-            },
-            "gateway_url": gateway_url,
-            "minio_url": connection.minio_url,
-            "s3cfg": s3cfg_path,
-        }
-        print(api_json(**info, output_format="json"))
+        print(_info_json(connection, s3cfg_path))
     else:
-        print("\n".join(lines))
+        print("\n\n".join("\n".join(lines) for lines in sections))
     return 0
 
 
 def _get_api_key_from_profile_static(connection) -> str | None:
-    """Read JWT from profile token file or r4 tokens (no ctx needed)."""
-    profile_path = getattr(connection, "profile_path", None)
-    if profile_path:
-        from pathlib import Path as _Path
+    """The profile's own token file, else the environment, else the r4 login."""
+    from umrs.client.settings import profile_token
 
-        token_path = _Path(profile_path).with_suffix(".token")
-        if token_path.is_file():
-            return token_path.read_text(encoding="utf-8").strip()
-    profile_name = getattr(connection, "profile_name", None)
-    return _try_read_r4_token(profile_name)
+    saved = profile_token(getattr(connection, "profile_path", None))
+    return saved or _resolve_session_jwt(connection)
 
 
 def _resolve_control_client_id(user_cfg=None):
@@ -925,14 +913,15 @@ def _print_config_candidates_text(discovered, *, show_server=False):
 
 def _build_user_config_template(username: str, fullname: str) -> dict:
     """Return a minimal user config dict that passes client_schema validation."""
+    xp_name, sql_username = default_experience(username)
     return {
         "username": username,
         "fullname": fullname,
         "s3_configuration_file": default_s3cfg_path(username),
         "experiences": [
             {
-                "xp_name": "default",
-                "sql_username": username,
+                "xp_name": xp_name,
+                "sql_username": sql_username,
                 "modalities": [
                     {
                         "modality_name": "text",
@@ -2727,6 +2716,21 @@ def _login_username(args) -> str | None:
     return None
 
 
+def _write_login_file(path: Path, text: str) -> None:
+    """Write login data with owner-only permissions before writing any bytes."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def _write_login_profile(args, api_key, gateway_url, username) -> tuple[str, Path]:
     # Login verification may be HTTP-only, but the persistent UMRS profile is
     # hybrid: umrs-front contracts require direct/ssh_tunnel + gateway_url.
@@ -2765,14 +2769,12 @@ def _write_login_profile(args, api_key, gateway_url, username) -> tuple[str, Pat
                 }
             ],
         }
-    with open(profile_path, "w", encoding="utf-8") as handle:
-        _json.dump(profile_data, handle, indent=2, ensure_ascii=False)
-        handle.write("\n")
-    profile_path.chmod(0o600)
+    _write_login_file(
+        profile_path, _json.dumps(profile_data, indent=2, ensure_ascii=False) + "\n"
+    )
     set_current_profile_name(profile_name)
     token_path = profile_path.with_suffix(".token")
-    token_path.write_text(api_key + "\n", encoding="utf-8")
-    token_path.chmod(0o600)
+    _write_login_file(token_path, api_key + "\n")
     return profile_name, profile_path
 
 
@@ -3485,6 +3487,57 @@ def _http_model_list(
         return {"status": "error", "message": str(e)}
 
 
+def _model_to_delete(models: list[dict], name: str, scope: str) -> dict:
+    """The one model with the id *name*, or with that name in *scope*.
+
+    Project scope can show one name for each project of the caller: an
+    ambiguous name raises ValueError, so that no other model is deleted."""
+    found = [m for m in models if m.get("model_id") == name] or [
+        m for m in models if m.get("name") == name and m.get("scope") == scope
+    ]
+    if not found:
+        raise ValueError(f"Model '{name}' not found in {scope} scope")
+    _refuse_second_model(found, name)
+    return found[0]
+
+
+def _refuse_second_model(found: list[dict], name: str) -> None:
+    if len(found) < 2:
+        return
+    listed = ", ".join(
+        f"{m.get('model_id')} (project {m.get('project_id')})" for m in found
+    )
+    raise ValueError(f"More than one model '{name}'. Use an id: {listed}")
+
+
+def _http_model_id(
+    gateway_url: str, api_key: str | None, name: str, scope: str
+) -> tuple[str, dict | None]:
+    """The id of the model to delete, or the error answer.
+
+    An id is taken as it is: the server answers 404 for an unknown one, on
+    whatever page of the list it would be. A name is looked up in the list.
+    """
+    from umrs.shared.model_ids import is_model_id
+
+    if is_model_id(name):
+        return name, None
+    list_result = _http_model_list(gateway_url, api_key, scope=scope)
+    if list_result.get("status") != "ok":
+        return "", list_result
+    try:
+        match = _model_to_delete(list_result.get("models", []), name, scope)
+    except ValueError as exc:
+        return "", {"status": "error", "message": str(exc)}
+    model_id = match.get("model_id") or match.get("id")
+    if not model_id:
+        return "", {
+            "status": "error",
+            "message": f"Model '{name}' has no model_id — cannot delete via HTTP",
+        }
+    return str(model_id), None
+
+
 def _http_model_delete(
     gateway_url: str,
     *,
@@ -3502,26 +3555,9 @@ def _http_model_delete(
     import urllib.parse
     import urllib.request
 
-    # Resolve name+scope to model_id via list
-    list_result = _http_model_list(gateway_url, api_key, scope=scope)
-    if list_result.get("status") != "ok":
-        return list_result
-    matches = [
-        m
-        for m in list_result.get("models", [])
-        if m.get("name") == name and m.get("scope") == scope
-    ]
-    if not matches:
-        return {
-            "status": "error",
-            "message": f"Model '{name}' not found in {scope} scope",
-        }
-    model_id = matches[0].get("model_id") or matches[0].get("id")
-    if not model_id:
-        return {
-            "status": "error",
-            "message": f"Model '{name}' has no model_id — cannot delete via HTTP",
-        }
+    model_id, failed = _http_model_id(gateway_url, api_key, name, scope)
+    if failed:
+        return failed
 
     url = f"{gateway_url.rstrip('/')}/gw/models/{model_id}"
     if delete_files:
@@ -3551,6 +3587,21 @@ def _http_model_delete(
         return {"status": "error", "message": str(e)}
 
 
+def _registered_envelope(result: Any, *, name: str, scope: str) -> Any:
+    """The CLI answer for a registered model."""
+    if not isinstance(result, dict):
+        return result
+    # Preserve the model's own 'status' field (e.g. 'available') under a
+    # different key, and set the envelope status to 'ok'.
+    model_status = result.pop("status", None)
+    envelope = {"status": "ok", **result}
+    if model_status is not None:
+        envelope["model_status"] = model_status
+    model_name = result.get("name", name)
+    envelope["message"] = f"Model '{model_name}' registered ({scope} scope)"
+    return envelope
+
+
 def _http_model_register(
     gateway_url: str,
     *,
@@ -3561,6 +3612,7 @@ def _http_model_register(
     project_id: str | None = None,
     description: str | None = None,
     huggingface_id: str | None = None,
+    script: dict | None = None,
     api_key: str | None = None,
 ) -> dict:
     """Register a model via the HTTP gateway endpoint (POST /gw/models)."""
@@ -3574,12 +3626,13 @@ def _http_model_register(
         "model_type": model_type,
         "scope": scope,
     }
-    if project_id:
-        body["project_id"] = project_id
-    if description:
-        body["description"] = description
-    if huggingface_id:
-        body["huggingface_id"] = huggingface_id
+    optional = {
+        "project_id": project_id,
+        "description": description,
+        "huggingface_id": huggingface_id,
+        "script": script,
+    }
+    body.update({key: value for key, value in optional.items() if value})
     data = _json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST")
     req.add_header("Content-Type", "application/json")
@@ -3588,17 +3641,7 @@ def _http_model_register(
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             result = _json.loads(resp.read().decode("utf-8"))
-            if isinstance(result, dict):
-                # Preserve the model's own 'status' field (e.g. 'available')
-                # under a different key, and set the envelope status to 'ok'.
-                model_status = result.pop("status", None)
-                envelope = {"status": "ok", **result}
-                if model_status is not None:
-                    envelope["model_status"] = model_status
-                model_name = result.get("name", name)
-                envelope["message"] = f"Model '{model_name}' registered ({scope} scope)"
-                return envelope
-            return result
+            return _registered_envelope(result, name=name, scope=scope)
     except urllib.error.HTTPError as e:
         try:
             err_body = e.read().decode("utf-8", errors="replace")
@@ -3702,38 +3745,19 @@ def _http_upload_workflow(
         return {"status": "error", "message": str(e)}
 
 
-def _try_read_r4_token(profile_name: str | None) -> str | None:
-    """Read a JWT from r4's token store (stdlib only, no r4 import).
+def _try_read_r4_token(connection) -> str | None:
+    """The token of the r4 login made for this connection's gateway.
 
-    Falls back to r4's ``~/.config/r4/tokens.json`` when the umrs
-    ``.token`` file doesn't exist — sharing credentials across tools.
+    Used when the profile has no ``.token`` file. The files of r4 are read;
+    r4 is not imported.
     """
-    if not profile_name:
-        profile_name = "default"
-    try:
-        from pathlib import Path as _Path
+    from umrs.client.r4_login import r4_login_token
 
-        xdg = os.environ.get("XDG_CONFIG_HOME")
-        r4_dir = _Path(xdg, "r4") if xdg else _Path.home() / ".config" / "r4"
-        tokens_path = r4_dir / "tokens.json"
-        if not tokens_path.is_file():
-            return None
-        import json as _json
-
-        data = _json.loads(tokens_path.read_text(encoding="utf-8"))
-        entry = data.get(profile_name, {})
-        token = entry.get("access_token")
-        if not token:
-            return None
-        # Check expiry if present (with 60s buffer)
-        import time as _time
-
-        expires_at = entry.get("expires_at")
-        if expires_at and _time.time() > (expires_at - 60):
-            return None
-        return token
-    except Exception:
-        return None
+    return r4_login_token(
+        getattr(connection, "gateway_url", None),
+        getattr(connection, "profile_name", None),
+        same_name=True,
+    )
 
 
 def _get_gateway_url_from_ctx(ctx) -> str | None:
@@ -3743,18 +3767,8 @@ def _get_gateway_url_from_ctx(ctx) -> str | None:
 
 
 def _get_api_key_from_profile(ctx) -> str | None:
-    """Read the JWT from the profile's token file, falling back to r4 tokens."""
-    conn = ctx.connection
-    profile_path = getattr(conn, "profile_path", None)
-    if profile_path:
-        from pathlib import Path as _Path
-
-        token_path = _Path(profile_path).with_suffix(".token")
-        if token_path.is_file():
-            return token_path.read_text(encoding="utf-8").strip()
-    # Fall back to r4 token store
-    profile_name = getattr(conn, "profile_name", None)
-    return _try_read_r4_token(profile_name)
+    """The token of this connection; see ``_get_api_key_from_profile_static``."""
+    return _get_api_key_from_profile_static(ctx.connection)
 
 
 # ---------------------------------------------------------------------------
@@ -3797,26 +3811,149 @@ def _is_gateway_bucket_list(args) -> bool:
 def _is_gateway_workflow_action(args) -> bool:
     if args.action != "workflow":
         return False
+    if _names_zmq_server(args):
+        return getattr(args, "workflow_action", None) == "export"
     return getattr(args, "workflow_action", None) in {"upload", "export"}
+
+
+def _is_named_gateway_only_action(args) -> bool:
+    if not _names_zmq_server(args):
+        return False
+    if _is_gateway_bucket_list(args):
+        return True
+    return args.action == "workflow" and args.workflow_action == "export"
 
 
 def _is_gateway_model_action(args) -> bool:
     if args.action != "model":
         return False
+    if _names_zmq_server(args) and args.model_action == "list":
+        return False
     return getattr(args, "model_action", None) in {"list", "register", "delete"}
+
+
+def _is_caller_project_action(args) -> bool:
+    """Project reads without an admin token."""
+    return (
+        args.action == "project"
+        and getattr(args, "project_action", None) in {"list", "info"}
+        and not (getattr(args, "admin_token", None) or os.environ.get("UMRS_ADMIN_TOKEN"))
+    )
+
+
+# Commands with an HTTPS route: action -> (argument that names the
+# subcommand, subcommands). They use it when the profile has an HTTPS gateway.
+_HTTPS_ACTIONS = {
+    "workflow": (
+        "workflow_action",
+        {"run", "status", "results", "cancel", "list", "executions"},
+    ),
+    "job": ("job_action", {"list", "status", "cancel"}),
+    "endpoint": ("endpoint_action", {"list", "status"}),
+    "grant": ("grant_action", {"create", "list", "mine", "revoke"}),
+    "bucket": ("bucket_action", {"status", "access"}),
+    "quota": ("quota_action", {"show"}),
+    "hpc": ("hpc_action", {"show", "link", "unlink"}),
+    "vision": ("vision_action", {"submit", "status", "get", "cancel"}),
+    "project": ("project_action", {"list", "info"}),
+}
+
+
+def _is_https_gateway(gateway_url: str | None) -> bool:
+    """An address the token may be sent to: https, or http on this machine."""
+    from umrs.client.transport import validate_gateway_url
+
+    try:
+        validate_gateway_url(gateway_url or "")
+    except ValueError:
+        return False
+    return True
+
+
+def _names_zmq_server(args) -> bool:
+    return names_control_server(
+        getattr(args, "server_ip", None), getattr(args, "control_port", None)
+    )
+
+
+def _is_https_action(args, gateway_url: str | None) -> bool:
+    """Whether this command goes to the gateway of the profile.
+
+    Never when the user names a ZeroMQ server: it can be another deployment,
+    and a run must not start or stop on a server the user did not name.
+    """
+    if _names_zmq_server(args):
+        return False
+    if args.action == "project" and not _is_caller_project_action(args):
+        return False
+    argument, subcommands = _HTTPS_ACTIONS.get(args.action, ("", set()))
+    if getattr(args, argument, None) not in subcommands:
+        return False
+    return _is_https_gateway(gateway_url)
+
+
+def _is_run_with_files(args) -> bool:
+    """``workflow run`` with --data or --download: it has no ZeroMQ version."""
+    if getattr(args, "workflow_action", None) != "run":
+        return False
+    return bool(getattr(args, "data", None)) or (
+        getattr(args, "download", None) is not None
+    )
+
+
+def _is_results_with_download(args) -> bool:
+    """``workflow results --download`` has no ZeroMQ version."""
+    return args.action == "workflow" and (
+        getattr(args, "workflow_action", None) == "results"
+        and getattr(args, "download", None) is not None
+    )
+
+
+def _is_model_with_files(args) -> bool:
+    """``model run`` and ``model register --from``: they have no ZeroMQ version."""
+    if args.action != "model":
+        return False
+    return args.model_action == "run" or (
+        getattr(args, "from_folder", None) is not None
+    )
+
+
+def _is_bucket_status(args) -> bool:
+    """It has no ZeroMQ form: without an HTTPS gateway it only prints an error."""
+    if args.action != "bucket":
+        return False
+    return getattr(args, "bucket_action", None) == "status"
+
+
+def _is_https_only(args) -> bool:
+    return (
+        _is_run_with_files(args)
+        or _is_results_with_download(args)
+        or _is_bucket_status(args)
+        or _is_model_with_files(args)
+        or args.action in {"grant", "quota", "hpc", "vision"}
+        or _is_caller_project_action(args)
+        or getattr(args, "bucket_action", None) == "access"
+    )
+
+
+def _is_lightweight_action(args) -> bool:
+    if args.action in {"ping", "list_buckets"}:
+        return True
+    return args.action == "reload" and not _names_zmq_server(args)
 
 
 def _action_can_skip_zmq(args, gateway_url: str | None) -> bool:
     """Whether this action already has a local or HTTP implementation."""
-    if _is_local_workflow_validation(args):
+    if _is_local_workflow_validation(args) or _is_https_only(args):
         return True
     if not gateway_url:
-        return False
-    if args.action in {"ping", "reload", "list_buckets"}:
+        return _is_named_gateway_only_action(args)
+    if _is_lightweight_action(args):
         return True
     if _is_gateway_bucket_list(args) or _is_gateway_workflow_action(args):
         return True
-    return _is_gateway_model_action(args)
+    return _is_gateway_model_action(args) or _is_https_action(args, gateway_url)
 
 
 def _action_ping(ctx):
@@ -3942,7 +4079,40 @@ def _action_ping(ctx):
     return 1
 
 
+def _register_model(ctx, api) -> dict:
+    """``umrs model register``: over ZeroMQ, or HTTP on a gateway-only profile."""
+    from umrs.client.model_script import register_fields
+
+    fields = register_fields(ctx.args)
+    if ctx.control_mq is not None:
+        return api.register_model(**fields)
+    gateway_url = _get_gateway_url_from_ctx(ctx)
+    if not gateway_url:
+        raise ValueError(
+            "model register requires either a ZMQ connection or a gateway_url in the connection profile"
+        )
+    return _http_model_register(
+        gateway_url, **fields, api_key=_resolve_session_jwt(ctx.connection)
+    )
+
+
+def _registered_name(name: str) -> str:
+    """*name* for a model that ``model download`` or ``model upload``
+    registers, checked before anything is fetched or copied."""
+    from umrs.client.model_http import check_not_an_id
+
+    check_not_an_id(name)
+    return name
+
+
+def _download_name(args) -> str:
+    """The name ``model download`` registers: --name, else the repository's."""
+    return _registered_name(args.name or args.repo_id.split("/")[-1])
+
+
 def _action_model(ctx):
+    from umrs.shared.model_catalog import entry_location
+
     args = ctx.args
     client_id = _resolve_control_client_id(ctx.user)
     api = UMRSControlAPI(ctx.control_mq, client_id, admin_token=ctx.admin_token)
@@ -3950,41 +4120,7 @@ def _action_model(ctx):
     exit_code = 0
     try:
         if model_action == "register":
-            if ctx.control_mq is None:
-                # ZMQ not available (gateway-only mode) — use HTTP fallback
-                gateway_url = _get_gateway_url_from_ctx(ctx)
-                if not gateway_url:
-                    print(
-                        api_json(
-                            status="error",
-                            action="model",
-                            message="model register requires either a ZMQ connection or a gateway_url in the connection profile",
-                            output_format=args.output,
-                        )
-                    )
-                    return 1
-                api_key = _get_api_key_from_profile(ctx)
-                parsed = _http_model_register(
-                    gateway_url,
-                    name=args.name,
-                    path=args.path,
-                    model_type=args.model_type,
-                    scope=args.scope,
-                    project_id=args.project_id,
-                    description=args.description,
-                    huggingface_id=args.huggingface_id,
-                    api_key=api_key,
-                )
-            else:
-                parsed = api.register_model(
-                    name=args.name,
-                    path=args.path,
-                    model_type=args.model_type,
-                    scope=args.scope,
-                    project_id=args.project_id,
-                    description=args.description,
-                    huggingface_id=args.huggingface_id,
-                )
+            parsed = _register_model(ctx, api)
         elif model_action == "list":
             if ctx.control_mq is None:
                 # ZMQ not available (gateway-only mode) — use HTTP fallback
@@ -3999,12 +4135,12 @@ def _action_model(ctx):
                         )
                     )
                     return 1
-                api_key = _get_api_key_from_profile(ctx)
+                api_key = _resolve_session_jwt(ctx.connection)
                 parsed = _http_model_list(gateway_url, api_key, scope=args.scope)
             else:
                 parsed = api.list_models(scope=args.scope)
         elif model_action == "download":
-            target_name = args.name or args.repo_id.split("/")[-1]
+            target_name = _download_name(args)
             if args.server_side:
                 parsed = api.download_model_server_side(
                     repo_id=args.repo_id,
@@ -4067,10 +4203,11 @@ def _action_model(ctx):
                     )
                 )
                 return 1
-            api_key = _get_api_key_from_profile(ctx)
-            is_model_id = args.name.startswith("mdl-")
+            api_key = _resolve_session_jwt(ctx.connection)
+            from umrs.shared.model_ids import is_model_id
+
             if not args.force:
-                if is_model_id:
+                if is_model_id(args.name):
                     prompt_msg = f"Delete model '{args.name}'? (y/N): "
                 else:
                     prompt_msg = (
@@ -4105,7 +4242,7 @@ def _action_model(ctx):
                 from umrs.shared.config import get_default_umrs_cfg_dir
 
                 staging_root = os.path.join(get_default_umrs_cfg_dir(), "models")
-            target_path = os.path.join(staging_root, args.name)
+            target_path = os.path.join(staging_root, _registered_name(args.name))
             if os.path.exists(target_path):
                 if args.force:
                     shutil.rmtree(target_path)
@@ -4170,7 +4307,7 @@ def _action_model(ctx):
                                         _fmt_cell(m["name"], 30),
                                         _fmt_cell(m.get("model_type", ""), 10),
                                         _fmt_cell(scope_str, 8),
-                                        _dim(m.get("storage_ref", "")),
+                                        _dim(entry_location(m)),
                                     ]
                                 )
                             )
@@ -4195,6 +4332,62 @@ def _action_model(ctx):
         if ctx.control_mq is not None:
             ctx.control_mq.close()
     return exit_code
+
+
+def _print_job_list(parsed: dict) -> None:
+    """Pretty-print the ``job list`` response."""
+    jobs = parsed.get("jobs", [])
+    if not jobs:
+        print(f"  {_dim('No jobs found.')}")
+    else:
+        print(_section("Jobs"))
+        print(
+            "  "
+            + "  ".join(
+                [
+                    _fmt_cell("Job ID", 18, style=_bold),
+                    _fmt_cell("Status", 10, style=_bold),
+                    _fmt_cell("Type", 18, style=_bold),
+                    _bold("Project"),
+                ]
+            )
+        )
+        print(f"  {_dim('-' * 70)}")
+        for job in jobs:
+            st = job.get("status", "")
+            if st in ("completed", "done"):
+                st_str = _green(st)
+            elif st in ("failed", "cancelled"):
+                st_str = _red(st)
+            elif st in ("running",):
+                st_str = _cyan(st)
+            else:
+                st_str = _yellow(st)
+            print(
+                f"  {job.get('job_id', ''):18s}  "
+                f"{st_str}  "
+                f"{job.get('job_type', ''):18s}  "
+                f"{_dim(job.get('project_id', ''))}"
+            )
+
+
+def _print_job_status(parsed: dict) -> None:
+    """Pretty-print the ``job status`` response."""
+    job = parsed.get("job", {})
+    st = job.get("status", "")
+    if st in ("completed", "done"):
+        st_str = _green(st)
+    elif st in ("failed", "cancelled"):
+        st_str = _red(st)
+    elif st in ("running",):
+        st_str = _cyan(st)
+    else:
+        st_str = _yellow(st)
+    print(_section("Job Details"))
+    print(_kv("job_id", _bold(job.get("job_id", ""))))
+    print(_kv("status", st_str))
+    print(_kv("job_type", job.get("job_type", "")))
+    print(_kv("project_id", job.get("project_id", "")))
 
 
 def _action_job(ctx):
@@ -4246,55 +4439,9 @@ def _action_job(ctx):
         else:
             if parsed.get("status") == "ok":
                 if job_action == "list":
-                    jobs = parsed.get("jobs", [])
-                    if not jobs:
-                        print(f"  {_dim('No jobs found.')}")
-                    else:
-                        print(_section("Jobs"))
-                        print(
-                            "  "
-                            + "  ".join(
-                                [
-                                    _fmt_cell("Job ID", 18, style=_bold),
-                                    _fmt_cell("Status", 10, style=_bold),
-                                    _fmt_cell("Type", 18, style=_bold),
-                                    _bold("Project"),
-                                ]
-                            )
-                        )
-                        print(f"  {_dim('-' * 70)}")
-                        for job in jobs:
-                            st = job.get("status", "")
-                            if st in ("completed", "done"):
-                                st_str = _green(st)
-                            elif st in ("failed", "cancelled"):
-                                st_str = _red(st)
-                            elif st in ("running",):
-                                st_str = _cyan(st)
-                            else:
-                                st_str = _yellow(st)
-                            print(
-                                f"  {job.get('job_id', ''):18s}  "
-                                f"{st_str}  "
-                                f"{job.get('job_type', ''):18s}  "
-                                f"{_dim(job.get('project_id', ''))}"
-                            )
+                    _print_job_list(parsed)
                 elif job_action == "status":
-                    job = parsed.get("job", {})
-                    st = job.get("status", "")
-                    if st in ("completed", "done"):
-                        st_str = _green(st)
-                    elif st in ("failed", "cancelled"):
-                        st_str = _red(st)
-                    elif st in ("running",):
-                        st_str = _cyan(st)
-                    else:
-                        st_str = _yellow(st)
-                    print(_section("Job Details"))
-                    print(_kv("job_id", _bold(job.get("job_id", ""))))
-                    print(_kv("status", st_str))
-                    print(_kv("job_type", job.get("job_type", "")))
-                    print(_kv("project_id", job.get("project_id", "")))
+                    _print_job_status(parsed)
                 else:
                     print(f"{_green('✓')} {parsed.get('message', 'OK')}")
             else:
@@ -4312,6 +4459,56 @@ def _action_job(ctx):
     finally:
         ctx.control_mq.close()
     return exit_code
+
+
+def _print_endpoint_list(parsed: dict) -> None:
+    """Pretty-print the ``endpoint list`` response."""
+    endpoints = parsed.get("endpoints") or parsed.get("jobs", [])
+    if not endpoints:
+        print(f"  {_dim('No endpoint jobs found.')}")
+    else:
+        print(_section("Endpoints"))
+        print(
+            "  "
+            + "  ".join(
+                [
+                    _fmt_cell("Job ID", 18, style=_bold),
+                    _fmt_cell("Status", 10, style=_bold),
+                    _fmt_cell("Model", 24, style=_bold),
+                    _fmt_cell("Idle TTL", 8, style=_bold),
+                    _bold("Backend"),
+                ]
+            )
+        )
+        print(f"  {_dim('-' * 92)}")
+        for job in endpoints:
+            spec = job.get("spec") or {}
+            status = job.get("status", "")
+            if status in ("failed", "cancelled"):
+                status_str = _red(status)
+            elif status == "running":
+                status_str = _cyan(status)
+            elif status == "completed":
+                status_str = _green(status)
+            else:
+                status_str = _yellow(status)
+            print(
+                "  "
+                + "  ".join(
+                    [
+                        _fmt_cell(job.get("job_id", ""), 18),
+                        _fmt_cell(status_str, 10),
+                        _fmt_cell(spec.get("model", ""), 24),
+                        _fmt_cell(
+                            _format_duration_label(
+                                spec.get("idle_ttl_sec")
+                            ),
+                            8,
+                        ),
+                        _dim(_endpoint_backend_ref(job) or "-"),
+                    ]
+                )
+            )
 
 
 def _action_endpoint(ctx):
@@ -4367,52 +4564,7 @@ def _action_endpoint(ctx):
         else:
             if parsed.get("status") == "ok":
                 if endpoint_action == "list":
-                    endpoints = parsed.get("endpoints") or parsed.get("jobs", [])
-                    if not endpoints:
-                        print(f"  {_dim('No endpoint jobs found.')}")
-                    else:
-                        print(_section("Endpoints"))
-                        print(
-                            "  "
-                            + "  ".join(
-                                [
-                                    _fmt_cell("Job ID", 18, style=_bold),
-                                    _fmt_cell("Status", 10, style=_bold),
-                                    _fmt_cell("Model", 24, style=_bold),
-                                    _fmt_cell("Idle TTL", 8, style=_bold),
-                                    _bold("Backend"),
-                                ]
-                            )
-                        )
-                        print(f"  {_dim('-' * 92)}")
-                        for job in endpoints:
-                            spec = job.get("spec") or {}
-                            status = job.get("status", "")
-                            if status in ("failed", "cancelled"):
-                                status_str = _red(status)
-                            elif status == "running":
-                                status_str = _cyan(status)
-                            elif status == "completed":
-                                status_str = _green(status)
-                            else:
-                                status_str = _yellow(status)
-                            print(
-                                "  "
-                                + "  ".join(
-                                    [
-                                        _fmt_cell(job.get("job_id", ""), 18),
-                                        _fmt_cell(status_str, 10),
-                                        _fmt_cell(spec.get("model", ""), 24),
-                                        _fmt_cell(
-                                            _format_duration_label(
-                                                spec.get("idle_ttl_sec")
-                                            ),
-                                            8,
-                                        ),
-                                        _dim(_endpoint_backend_ref(job) or "-"),
-                                    ]
-                                )
-                            )
+                    _print_endpoint_list(parsed)
                 elif endpoint_action == "status":
                     job = parsed.get("endpoint") or parsed.get("job", {})
                     spec = job.get("spec") or {}
@@ -4517,6 +4669,531 @@ def _action_monitor(ctx):
     finally:
         ctx.control_mq.close()
     return 0
+
+
+def _https_transport(ctx):
+    """The shared HTTPS transport for this profile; None when it has no token."""
+    from umrs.client.transport import GatewayTransport, TransportConfig
+
+    token = (_resolve_session_jwt(ctx.connection) or "").strip()
+    if not token:
+        return None
+    return GatewayTransport(TransportConfig(_get_gateway_url_from_ctx(ctx), token))
+
+
+def _missing_token_reply(ctx) -> dict:
+    profile = getattr(ctx.connection, "profile_name", None) or "default"
+    return {
+        "status": "error",
+        "message": (
+            f"No token for the gateway of profile '{profile}'. "
+            "Run `umrs login <token>`, or set UMRS_JWT_TOKEN."
+        ),
+        "code": "token_missing",
+    }
+
+
+def _print_https_error(parsed: dict) -> None:
+    print(f"{_red('✗')} {parsed.get('message', 'unknown error')}")
+    for label, key in (
+        ("code", "code"),
+        ("HTTP status", "http_status"),
+        ("request id", "request_id"),
+    ):
+        if parsed.get(key):
+            print(f"  {label}: {parsed[key]}")
+
+
+def _run_https_command(ctx, request, show) -> int:
+    """One command over HTTPS: ``request(transport)`` gives the reply to print.
+
+    A refusal or a network failure ends the command. It is not tried again
+    over ZeroMQ: a run could start twice.
+    """
+    try:
+        transport = _https_transport(ctx)
+        parsed = request(transport) if transport else _missing_token_reply(ctx)
+    except ValueError as exc:
+        parsed = {"status": "error", "message": str(exc)}
+    return _show_https_reply(ctx, parsed, show)
+
+
+def _show_https_reply(ctx, parsed: dict, show) -> int:
+    ok = parsed.get("status") == "ok"
+    if ctx.args.output == "json":
+        print(_json.dumps(parsed, ensure_ascii=False))
+    elif ok:
+        show(parsed)
+    else:
+        _print_https_error(parsed)
+    return 0 if ok else 1
+
+
+def _workflow_run_params(ctx) -> dict:
+    args = ctx.args
+    params = (
+        parse_json_object_arg(args.params, field_name="params") if args.params else {}
+    )
+    bucket = _resolve_workflow_bucket(ctx, args.bucket)
+    return {**params, "bucket": bucket} if bucket else params
+
+
+def _print_workflow_cancel(parsed: dict) -> None:
+    print(f"{_green('✓')} {parsed['message']}")
+
+
+def _workflow_https_result(transport, ctx):
+    """Send the request of one ``umrs workflow`` subcommand."""
+    from umrs.client import workflow_http
+
+    args = ctx.args
+    action = args.workflow_action
+    if action == "run":
+        params = _workflow_run_params(ctx)
+        return workflow_http.run(transport, args.workflow_name, params)
+    if action == "list":
+        return workflow_http.list_workflows(
+            transport, scope=args.scope, user=args.user, name=args.name
+        )
+    if action == "executions":
+        if args.project_id:
+            raise ValueError("--project has no use over HTTPS: the token names the project.")
+        return workflow_http.executions(
+            transport, user=args.user, status=args.status, limit=args.limit
+        )
+    return getattr(workflow_http, action)(transport, args.execution_id)
+
+
+def _action_workflow_https(ctx) -> int:
+    """The ``umrs workflow`` subcommands of ``_HTTPS_ACTIONS``."""
+    from umrs.client import workflow_http
+
+    action = ctx.args.workflow_action
+    show = {
+        "run": _print_workflow_run,
+        "status": _print_workflow_status,
+        "results": _print_workflow_results,
+        "cancel": _print_workflow_cancel,
+        "list": _print_workflow_list,
+        "executions": _print_workflow_executions,
+    }[action]
+    return _run_https_command(
+        ctx,
+        lambda transport: workflow_http.cli_reply(
+            action, _workflow_https_result(transport, ctx)
+        ),
+        show,
+    )
+
+
+def _print_run_with_files(parsed: dict) -> None:
+    _print_workflow_results(parsed)
+    if parsed["bucket"]:
+        print(f"{_bold('Bucket')}: {parsed['bucket']}")
+    if parsed["files"]:
+        print(f"{_bold('Files')}: {len(parsed['files'])} downloaded")
+
+
+def _run_with_files_refusal(ctx, what: str = "--data and --download") -> dict | None:
+    """Why this command line cannot run over HTTPS; None when it can."""
+    if _names_zmq_server(ctx.args):
+        message = (
+            f"{what} use the gateway of the profile, not a ZeroMQ server. "
+            "Leave out --server-ip, --control-port, UMRS_SERVER_HOST and "
+            "UMRS_CONTROL_PORT, or choose another --profile."
+        )
+        return {"status": "error", "message": message, "code": "server_not_used"}
+    if not _get_gateway_url_from_ctx(ctx):
+        message = (
+            f"{what} need a profile with an HTTPS gateway address. "
+            "Run `umrs login <token> --gateway-url <address>`"
+        )
+        return {"status": "error", "message": message, "code": "not_configured"}
+    return None
+
+
+def _action_run_with_files(ctx) -> int:
+    """``umrs workflow run NAME --data PATH --download DIR``."""
+    from umrs.client import run_command
+
+    refusal = _run_with_files_refusal(ctx)
+    if refusal is not None:
+        return _show_https_reply(ctx, refusal, _print_run_with_files)
+
+    def request(transport):
+        return run_command.run(ctx.args, transport.config, _workflow_run_params(ctx))
+
+    return _run_https_command(ctx, request, _print_run_with_files)
+
+
+def _action_results_with_download(ctx) -> int:
+    """``umrs workflow results ID --download DIR``."""
+    from umrs.client import run_command
+
+    refusal = _run_with_files_refusal(ctx, "--download")
+    if refusal is not None:
+        return _show_https_reply(ctx, refusal, _print_run_with_files)
+    return _run_https_command(
+        ctx,
+        lambda transport: run_command.results(ctx.args, transport.config),
+        _print_run_with_files,
+    )
+
+
+def _print_model_from_folder(parsed: dict) -> None:
+    folder = parsed["model_ref"]
+    print(f"{_green('✓')} {parsed['message']}")
+    print(_kv("files", f"s3://{folder['bucket']}/{folder['key']}"))
+
+
+def _action_model_with_files(ctx) -> int:
+    """``umrs model run``, and ``umrs model register --from FOLDER``."""
+    from umrs.client import run_command
+
+    args = ctx.args
+    runs = args.model_action == "run"
+    show = _print_run_with_files if runs else _print_model_from_folder
+    refusal = _run_with_files_refusal(ctx, "umrs model run and register --from")
+    if refusal is not None:
+        return _show_https_reply(ctx, refusal, show)
+
+    def request(transport):
+        bucket = _resolve_workflow_bucket(ctx, args.bucket)
+        if not runs:
+            return run_command.register_model(args, transport.config, bucket)
+        params = parse_json_object_arg(args.params, field_name="params")
+        return run_command.run_model(args, transport.config, params, bucket)
+
+    return _run_https_command(ctx, request, show)
+
+
+def _action_model_entry(ctx) -> int:
+    handler = _action_model_with_files if _is_model_with_files(ctx.args) else _action_model
+    return handler(ctx)
+
+
+def _action_job_https(ctx) -> int:
+    """``umrs job list | status | cancel`` over HTTPS."""
+    from umrs.client import job_http
+
+    args = ctx.args
+    if args.job_action == "cancel":
+        return _run_https_command(
+            ctx,
+            lambda transport: job_http.cancel_job(transport, args.job_id),
+            _print_workflow_cancel,
+        )
+    if args.job_action == "status":
+        return _run_https_command(
+            ctx, lambda transport: job_http.get_job(transport, args.job_id), _print_job_status
+        )
+    return _run_https_command(
+        ctx,
+        lambda transport: job_http.list_jobs(
+            transport,
+            project=args.project,
+            status=args.status,
+            job_type=args.job_type,
+            limit=args.limit,
+            offset=args.offset,
+        ),
+        _print_job_list,
+    )
+
+
+def _action_endpoint_https(ctx) -> int:
+    """``umrs endpoint list | status`` over HTTPS."""
+    from umrs.client import job_http
+
+    args = ctx.args
+    if args.endpoint_action == "status":
+        return _run_https_command(
+            ctx,
+            lambda transport: job_http.get_endpoint(transport, args.job_id),
+            _print_job_status,
+        )
+    return _run_https_command(
+        ctx,
+        lambda transport: job_http.list_endpoints(
+            transport,
+            project=args.project,
+            status=args.status,
+            limit=args.limit,
+            offset=args.offset,
+        ),
+        _print_endpoint_list,
+    )
+
+
+def _print_bucket_status(parsed: dict) -> None:
+    """Pretty-print the ``bucket status`` response."""
+    state = parsed["bucket_status"]
+    print(_section(f"Bucket {state.get('bucket', '?')}"))
+    if not state.get("pipeline_configured"):
+        print(f"  {_dim('No pipeline works on this bucket.')}")
+        return
+    for key in (
+        "status",
+        "updated_at",
+        "objects_indexed",
+        "submitted",
+        "already_indexed",
+        "waiting",
+        "failed",
+    ):
+        value = state.get(key)
+        print(_kv(key, _dim("not known") if value is None else str(value)))
+
+
+def _print_bucket_access(parsed: dict) -> None:
+    """The owner and access list, as ``r4 bucket access`` shows them."""
+    scopes = parsed.get("access") or []
+    owner = parsed.get("owner") or parsed.get("owner_id") or "?"
+    print(f"{parsed.get('bucket', '?')}  owner: {owner}")
+    print("  access: " + (", ".join(scopes) if scopes else "owner only"))
+
+
+def _action_bucket_https(ctx) -> int:
+    """``umrs bucket status | access`` (the routes have no ZeroMQ form)."""
+    from umrs.client import bucket_http
+
+    args = ctx.args
+    if args.bucket_action == "access":
+        access = [] if args.private else (list(args.access_set or ()) or None)
+        if access is None:
+            return _run_https_command(
+                ctx,
+                lambda transport: bucket_http.get_bucket_access(transport, args.bucket),
+                _print_bucket_access,
+            )
+        return _run_https_command(
+            ctx,
+            lambda transport: bucket_http.set_bucket_access(
+                transport, args.bucket, access
+            ),
+            _print_bucket_access,
+        )
+
+    bucket = _resolve_workflow_bucket(ctx, ctx.args.name)
+    return _run_https_command(
+        ctx, lambda transport: bucket_http.bucket_status(transport, bucket), _print_bucket_status
+    )
+
+
+def _print_quota_units(parsed: dict) -> None:
+    """Pretty-print the caller's quota poles from ``/umrs/quota/units``."""
+    print(_section(f"Quota {parsed.get('user_id', '?')}"))
+    for name in ("cpu_process", "disk_bytes", "sessions", "tokens_today"):
+        pole = parsed.get(name)
+        if pole is None:
+            print(_kv(name, _dim("not known")))
+        else:
+            print(_kv(name, f"current={pole['current']} limit={pole['limit']}"))
+
+
+def _action_quota_https(ctx) -> int:
+    """``umrs quota show`` (the route has no ZeroMQ form)."""
+    from umrs.client import quota_http
+
+    return _run_https_command(ctx, quota_http.units, _print_quota_units)
+
+
+def _print_grants(parsed: dict) -> None:
+    """Print the complete grant reply, including its version and expiry fields."""
+    reply = parsed["grant"] if "grant" in parsed else parsed.get("grants", [])
+    print(_json.dumps(reply, indent=2, default=str))
+
+
+def _print_grant_revocation(parsed: dict) -> None:
+    print(_json.dumps({"revoked": parsed.get("revoked")}, indent=2))
+
+
+def _grant_request(ctx, transport):
+    from umrs.client import grant_http
+
+    args = ctx.args
+    if args.grant_action == "create":
+        return grant_http.create_grant(
+            transport,
+            asset_kind=args.asset_kind,
+            asset_id=args.asset_id,
+            grantee_kind=args.grantee_kind,
+            grantee_id=args.grantee_id,
+            version_pin=args.version_pin,
+            expires_at=args.expires_at,
+        )
+    if args.grant_action == "list":
+        return grant_http.list_grants(transport, args.asset_kind, args.asset_id)
+    if args.grant_action == "mine":
+        return grant_http.my_grants(transport)
+    return grant_http.revoke_grant(transport, args.grant_id)
+
+
+def _action_grant_https(ctx) -> int:
+    """Create, list, read or revoke an asset grant over HTTPS only."""
+    command = f"grant {ctx.args.grant_action}"
+    if _names_zmq_server(ctx.args):
+        message = _named_server_refusal(command)
+    elif not _is_https_gateway(_get_gateway_url_from_ctx(ctx)):
+        message = f"{command} needs an https gateway address in the selected profile."
+    else:
+        show = (
+            _print_grant_revocation
+            if ctx.args.grant_action == "revoke"
+            else _print_grants
+        )
+        return _run_https_command(
+            ctx, lambda transport: _grant_request(ctx, transport), show
+        )
+    print(
+        api_json(
+            status="error",
+            action="grant",
+            message=message,
+            output_format=ctx.args.output,
+        )
+    )
+    return 1
+
+
+def _print_hpc(parsed: dict) -> None:
+    """The answer without the ``ok`` of the reply shape."""
+    shown = {key: value for key, value in parsed.items() if key != "status"}
+    print(_json.dumps(shown, indent=2, default=str))
+
+
+def _hpc_request(args, transport):
+    from umrs.client import hpc_http
+
+    if args.hpc_action == "link":
+        return hpc_http.link(transport, args.project_id, args.account)
+    if args.hpc_action == "unlink":
+        return hpc_http.unlink(transport, args.project_id)
+    return hpc_http.show(transport)
+
+
+def _action_hpc_https(ctx) -> int:
+    """The caller's own HPC account: HTTPS only."""
+    return _run_https_command(
+        ctx, lambda transport: _hpc_request(ctx.args, transport), _print_hpc
+    )
+
+
+def _print_vision(parsed: dict) -> None:
+    print(_json.dumps(parsed["reply"], indent=2, default=str))
+
+
+def _vision_request(args, transport):
+    from umrs.client import vision_http
+
+    if args.vision_action == "submit":
+        config = parse_vision_config(
+            getattr(args, "inference_config", []), getattr(args, "config_json", None)
+        )
+        return vision_http.submit(
+            transport,
+            args.image_uri,
+            model=args.model,
+            endpoint_id=args.endpoint_id,
+            adapter=args.adapter,
+            inference_config=config,
+            output_bucket=args.output_bucket,
+            ttl_sec=args.ttl_sec,
+        )
+    request = getattr(vision_http, args.vision_action)
+    return request(
+        transport, args.task_id, model=args.model, endpoint_id=args.endpoint_id
+    )
+
+
+def _action_vision_https(ctx) -> int:
+    return _run_https_command(
+        ctx, lambda transport: _vision_request(ctx.args, transport), _print_vision
+    )
+
+
+def _print_project_list(parsed: dict) -> None:
+    projects = parsed.get("projects", [])
+    if not projects:
+        print("(no projects)")
+        return
+    print(f"{'PROJECT ID':<30}{'NAME':<30}{'STATUS':<10}")
+    print("-" * 70)
+    for project in projects:
+        print(
+            f"{project.get('project_id', ''):<30}"
+            f"{project.get('name', ''):<30}"
+            f"{project.get('status', ''):<10}"
+        )
+
+
+def _print_project_info(parsed: dict) -> None:
+    print(_json.dumps(parsed.get("project", {}), indent=2, default=str))
+
+
+def _action_project_https(ctx) -> int:
+    """Read the caller's own projects through the HTTPS gateway."""
+    command = f"project {ctx.args.project_action}"
+    if _names_zmq_server(ctx.args):
+        message = _named_server_refusal(command)
+    elif not _is_https_gateway(_get_gateway_url_from_ctx(ctx)):
+        message = f"{command} needs an https gateway address in the selected profile."
+    else:
+        from umrs.client import project_http
+
+        if ctx.args.project_action == "list":
+            return _run_https_command(
+                ctx, project_http.list_projects, _print_project_list
+            )
+        return _run_https_command(
+            ctx,
+            lambda transport: project_http.get_project(transport, ctx.args.project_id),
+            _print_project_info,
+        )
+    print(
+        api_json(
+            status="error",
+            action="project",
+            message=message,
+            output_format=ctx.args.output,
+        )
+    )
+    return 1
+
+
+def _action_https_entry(ctx) -> int:
+    """HTTPS when ``main`` opened no queue for it; else the ZeroMQ handler."""
+    if _is_run_with_files(ctx.args):
+        return _action_run_with_files(ctx)
+    if _is_results_with_download(ctx.args):
+        return _action_results_with_download(ctx)
+    if ctx.args.action == "grant":
+        return _action_grant_https(ctx)
+    if _names_zmq_server(ctx.args) and _is_gateway_bucket_list(ctx.args):
+        print(
+            api_json(
+                status="error",
+                message=_named_server_refusal("bucket list"),
+                output_format=ctx.args.output,
+            )
+        )
+        return 1
+    over_https, over_zmq = {
+        "workflow": (_action_workflow_https, _action_workflow),
+        "job": (_action_job_https, _action_job),
+        "endpoint": (_action_endpoint_https, _action_endpoint),
+        "bucket": (_action_bucket_https, _action_bucket),
+        "quota": (_action_quota_https, _action_quota),
+        "hpc": (_action_hpc_https, _refuse_hpc_without_https),
+        "vision": (_action_vision_https, _refuse_vision_without_https),
+        "project": (_action_project_https, _action_project),
+    }[ctx.args.action]
+    if ctx.control_mq is None and (
+        _is_https_action(ctx.args, _get_gateway_url_from_ctx(ctx))
+        or _is_caller_project_action(ctx.args)
+    ):
+        return over_https(ctx)
+    return over_zmq(ctx)
 
 
 def _action_workflow(ctx):
@@ -4677,6 +5354,8 @@ def _action_workflow_export(ctx) -> int:
     )
 
     args = ctx.args
+    if _names_zmq_server(args):
+        return _export_error(ctx, _named_server_refusal("workflow export"))
     _close_control_mq(ctx)
     gateway_url = _get_gateway_url_from_ctx(ctx)
     if not gateway_url:
@@ -4814,7 +5493,7 @@ def _print_workflow_results(parsed: dict) -> None:
     if artifacts:
         print(f"\n{_bold('Artifacts')}:")
         for a in artifacts:
-            print(f"  • {a}")
+            print(f"  • {a.get('key', a) if isinstance(a, dict) else a}")
 
 
 def _print_workflow_errors(parsed: dict) -> None:
@@ -5420,7 +6099,7 @@ def _dispatch_workflow_upload(ctx, tmp_zip_path, client_id, workflow_name):
     """
     gateway_url = _get_gateway_url_from_ctx(ctx)
     api_key = _get_api_key_from_profile(ctx)
-    if gateway_url and api_key:
+    if gateway_url and api_key and not _names_zmq_server(ctx.args):
         return _upload_workflow_via_gateway(
             ctx, gateway_url, api_key, tmp_zip_path, client_id, workflow_name
         )
@@ -6074,7 +6753,7 @@ def _zmq_maintenance(ctx):
 
 def _action_maintenance(ctx):
     gateway_url = _get_gateway_url_from_ctx(ctx)
-    if gateway_url and ctx.args.action == "reload":
+    if gateway_url and ctx.args.action == "reload" and not _names_zmq_server(ctx.args):
         return _http_maintenance_reload(ctx, gateway_url)
     return _zmq_maintenance(ctx)
 
@@ -6841,6 +7520,51 @@ def _action_s3_transfer(ctx):
 # === Umbrella command handlers ===
 
 
+def _named_server_refusal(command: str) -> str:
+    return (
+        f"{command} asks the gateway of the profile, not a ZeroMQ server. "
+        "Leave out --server-ip, --control-port, UMRS_SERVER_HOST and "
+        "UMRS_CONTROL_PORT, or choose another --profile."
+    )
+
+
+def _bucket_https_refusal(args) -> str:
+    action = getattr(args, "bucket_action", "status")
+    command = f"bucket {action}"
+    if _names_zmq_server(args):
+        return _named_server_refusal(command)
+    return (
+        f"{command} needs an https gateway address in the "
+        "connection profile. Run `umrs login <token>` to set one."
+    )
+
+
+def _refuse_without_https(ctx, command: str) -> int:
+    """There is no ZeroMQ form of *command* to fall back to."""
+    if _names_zmq_server(ctx.args):
+        message = _named_server_refusal(command)
+    else:
+        message = (
+            f"{command} needs an https gateway address in the "
+            "connection profile. Run `umrs login <token>` to set one."
+        )
+    print(api_json(status="error", message=message, output_format=ctx.args.output))
+    return 1
+
+
+def _action_quota(ctx):
+    """Refuse a ZeroMQ fallback: quota units are exposed only by HTTPS."""
+    return _refuse_without_https(ctx, "quota show")
+
+
+def _refuse_hpc_without_https(ctx) -> int:
+    return _refuse_without_https(ctx, f"hpc {ctx.args.hpc_action}")
+
+
+def _refuse_vision_without_https(ctx) -> int:
+    return _refuse_without_https(ctx, f"vision {ctx.args.vision_action}")
+
+
 def _action_bucket(ctx):
     """Dispatch bucket subcommands."""
     action = getattr(ctx.args, "bucket_action", None)
@@ -6856,16 +7580,26 @@ def _action_bucket(ctx):
                     "Bucket creation requires client-full transport stack.\n"
                     + _CLIENT_FULL_HINT
                 )
-            bucket_name = ctx.args.bucket_create_name  # set by argparse as 'name'
+            bucket_name = ctx.args.name
             s3_mod.create_bucket(bucket_name)
             print(f"✓ Bucket '{bucket_name}' created")
             return 0
         except Exception as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
+    elif action in {"status", "access"}:
+        print(
+            api_json(
+                status="error",
+                action="bucket",
+                message=_bucket_https_refusal(ctx.args),
+                output_format=ctx.args.output,
+            )
+        )
+        return 1
     else:
         print(
-            "Unknown bucket action. Use: bucket list|purge|create",
+            "Unknown bucket action. Use: bucket list|status|purge|create",
             file=sys.stderr,
         )
         return 1
@@ -6975,15 +7709,19 @@ def _action_project(ctx):
 # Action dispatch table — maps CLI action name to handler function
 _ACTION_HANDLERS = {
     "ping": _action_ping,
-    "model": _action_model,
-    "job": _action_job,
-    "endpoint": _action_endpoint,
+    "model": _action_model_entry,
+    "job": _action_https_entry,
+    "endpoint": _action_https_entry,
     "monitor": _action_monitor,
-    "workflow": _action_workflow,
+    "workflow": _action_https_entry,
     # New umbrella handlers
-    "bucket": _action_bucket,
+    "bucket": _action_https_entry,
+    "quota": _action_https_entry,
+    "hpc": _action_https_entry,
+    "vision": _action_https_entry,
+    "grant": _action_https_entry,
     "data": _action_data,
-    "project": _action_project,
+    "project": _action_https_entry,
     # Legacy flat commands (backward compat)
     "list_buckets": _action_list_buckets,
     "purge_remote_buckets": _action_purge_remote_buckets,
@@ -7002,7 +7740,17 @@ _ACTION_HANDLERS = {
 
 
 def _curve_session_path():
-    """``~/.config/r4/curve-session.json`` (shared with ``r4 login``)."""
+    """``curve-session.json`` in the umrs settings folder."""
+    from umrs.shared.config import get_resolved_umrs_cfg_dir
+
+    return Path(get_resolved_umrs_cfg_dir()) / "curve-session.json"
+
+
+def _legacy_curve_session_path():
+    """``~/.config/r4/curve-session.json``: read only, never written here.
+
+    ``r4 login`` writes it, and so did ``umrs`` before 2026-12-18.
+    """
     from pathlib import Path as _Path
 
     xdg = os.environ.get("XDG_CONFIG_HOME")
@@ -7062,8 +7810,48 @@ def _saved_session_keys(data, connection, jwt_token: str) -> tuple[str, str, str
     return server_pk, client_pk, client_sk
 
 
+# In the umrs session file: the public key of an r4 session the server lost.
+_LOST_SESSION_FIELD = "lost_client_public_key"
+
+
+def _read_session_file(path) -> dict | None:
+    """The saved session; None when the file is missing or damaged."""
+    try:
+        data = _json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _first_saved_session(connection, jwt_token: str | None):
+    """``(path, data, keys)`` of the first usable session file, the umrs one
+    before the one of r4; three times None without one."""
+    if not jwt_token:
+        return None, None, None
+    own = _read_session_file(_curve_session_path())
+    keys = _saved_session_keys(own, connection, jwt_token)
+    if keys is not None:
+        return _curve_session_path(), own, keys
+    legacy = _read_session_file(_legacy_curve_session_path())
+    keys = _saved_session_keys(legacy, connection, jwt_token)
+    if keys is None or keys[1] == (own or {}).get(_LOST_SESSION_FIELD):
+        return None, None, None
+    return _legacy_curve_session_path(), legacy, keys
+
+
+def _lost_legacy_key(connection, jwt_token: str) -> str | None:
+    """The public key of the r4 session this login would fall back to.
+
+    Asked when the server did not answer an existing session. The r4 file is
+    not ours to delete, so the umrs file remembers not to use this key again.
+    """
+    legacy = _read_session_file(_legacy_curve_session_path())
+    keys = _saved_session_keys(legacy, connection, jwt_token)
+    return keys[1] if keys else None
+
+
 def _maybe_load_saved_curve_session(connection=None, jwt_token: str | None = None) -> bool:
-    """Try to load a saved CURVE session from ``~/.config/r4/curve-session.json``.
+    """Try to load a saved CURVE session: the umrs file, then the one of r4.
 
     If a live (>60s remaining) session registered by the identity
     ``jwt_token`` speaks for (resolved from ``connection`` when not given)
@@ -7075,15 +7863,9 @@ def _maybe_load_saved_curve_session(connection=None, jwt_token: str | None = Non
     has already established one.  No r4 package import — reads the JSON directly.
     """
     try:
-        import json as _json
-
         if jwt_token is None and connection is not None:
             jwt_token = _resolve_session_jwt(connection)
-        session_path = _curve_session_path()
-        if not jwt_token or not session_path.is_file():
-            return False
-        data = _json.loads(session_path.read_text(encoding="utf-8"))
-        keys = _saved_session_keys(data, connection, jwt_token)
+        session_path, _data, keys = _first_saved_session(connection, jwt_token)
         if keys is None:
             return False
         os.environ["UMRS_ZMQ_AUTH_TYPE"] = "session"
@@ -7110,29 +7892,27 @@ def _is_session_mode(connection) -> bool:
 def _resolve_session_jwt(connection) -> str | None:
     """Resolve a JWT for CURVE session registration.
 
-    Order: env vars → profile ``.token`` file → r4 tokens store.
+    Order: env vars → profile ``.token`` file → the r4 login for this gateway.
     """
     jwt_token = os.environ.get("UMRS_JWT_TOKEN") or os.environ.get("UMRS_API_KEY")
     if not jwt_token:
-        profile_path = getattr(connection, "profile_path", None)
-        if profile_path:
-            from pathlib import Path as _Path
+        from umrs.client.settings import profile_token
 
-            token_path = _Path(profile_path).with_suffix(".token")
-            if token_path.is_file():
-                jwt_token = token_path.read_text(encoding="utf-8").strip()
+        jwt_token = profile_token(getattr(connection, "profile_path", None))
     if not jwt_token:
-        profile_name = getattr(connection, "profile_name", None)
-        jwt_token = _try_read_r4_token(profile_name)
+        jwt_token = _try_read_r4_token(connection)
     return jwt_token or None
 
 
-def _persist_curve_session(info, gateway_url: str, jwt_token: str | None = None) -> None:
-    """Persist a freshly-bootstrapped CURVE session to ``~/.config/r4/curve-session.json``.
+def _persist_curve_session(
+    info, gateway_url: str, jwt_token: str | None = None, lost_key: str | None = None
+) -> None:
+    """Persist a freshly-bootstrapped CURVE session to the umrs settings folder.
 
     Matches the on-disk format written by ``r4 login`` (including the
-    ``subject`` of ``jwt_token``) so later client/r4 invocations by the same
-    identity reuse it. The secret key is 0600 from the first byte: a private
+    ``subject`` of ``jwt_token``) so later client invocations by the same
+    identity reuse it. The file of r4 is left alone; ``lost_key`` is its
+    session when the server lost it, and is kept on later writes. The secret key is 0600 from the first byte: a private
     temp file, then one rename (before 2026-10-21: written under the umask,
     world-readable, and chmod'ed afterwards). Best-effort: failures are
     swallowed (the in-process env vars set by ``bootstrap_curve_session``
@@ -7152,6 +7932,10 @@ def _persist_curve_session(info, gateway_url: str, jwt_token: str | None = None)
             "umrs_base_url": gateway_url.rstrip("/"),
             "subject": _session_subject(jwt_token) if jwt_token else "",
         }
+        before = _read_session_file(session_path) or {}
+        lost_key = lost_key or before.get(_LOST_SESSION_FIELD)
+        if lost_key:
+            payload[_LOST_SESSION_FIELD] = lost_key
         _write_private_file(session_path, _json.dumps(payload, indent=2))
     except Exception:
         pass
@@ -7200,7 +7984,9 @@ def _force_refresh_curve_session(connection) -> bool:
             gateway_url=gateway_url,
             jwt_token=jwt_token,
         )
-        _persist_curve_session(info, gateway_url, jwt_token)
+        _persist_curve_session(
+            info, gateway_url, jwt_token, _lost_legacy_key(connection, jwt_token)
+        )
         import logging as _logging
 
         _logging.getLogger(__name__).debug(
@@ -7332,8 +8118,8 @@ def _fail_closed_session(reason: str) -> NoReturn:
 def _maybe_bootstrap_curve_session(connection) -> None:
     """Bootstrap a CURVE session if the connection uses session-mode ZMQ auth.
 
-    First tries to reuse a saved session from ``~/.config/r4/curve-session.json``
-    (written by ``r4 login``) registered by the same identity at the same
+    First tries to reuse a saved session (the umrs file, then the one
+    ``r4 login`` writes) registered by the same identity at the same
     deployment. Otherwise registers a new session via HTTP.
 
     This is a no-op when no gateway_url is configured (direct ZMQ or static
@@ -7512,6 +8298,16 @@ def main():
         help="Bucket name to create",
     )
 
+    bs_p = bucket_sub.add_parser(
+        "status", help="Show what the pipeline did with a bucket (HTTPS)"
+    )
+    bs_p.add_argument("name", help="Bucket alias or full bucket name")
+
+    ba_p = bucket_sub.add_parser(
+        "access", help="Show or set who may use a bucket (HTTPS)"
+    )
+    configure_bucket_access_parser(ba_p)
+
     # === Data transfer commands ===
     data_p = subparsers.add_parser("data", help="Data transfer (upload, download)")
     data_sub = data_p.add_subparsers(dest="data_action", required=True)
@@ -7651,6 +8447,26 @@ def main():
         help="Include full details (members, resources)",
     )
 
+    # === Caller quota (HTTPS only) ===
+    quota_p = subparsers.add_parser("quota", help="Show the caller's quota (HTTPS)")
+    configure_quota_parser(quota_p)
+
+    # === The caller's own HPC account (HTTPS only) ===
+    hpc_p = subparsers.add_parser(
+        "hpc", help="Show your HPC account, link projects to it (HTTPS)"
+    )
+    configure_hpc_parser(hpc_p)
+
+    # === Vision inference tasks (HTTPS only) ===
+    vision_p = subparsers.add_parser(
+        "vision", help="Submit and inspect vision inference tasks (HTTPS)"
+    )
+    configure_vision_parser(vision_p)
+
+    # === Asset grants (HTTPS only) ===
+    grant_p = subparsers.add_parser("grant", help="Share assets with grants (HTTPS)")
+    configure_grant_parser(grant_p)
+
     # === STATUS_ALL (ejeannot batch lane) ===
     subparsers.add_parser(
         "status-all",
@@ -7725,13 +8541,19 @@ def main():
 
     # --- Model registry commands ---
     model_p = subparsers.add_parser(
-        "model", help="Model registry commands (register, list, download, upload)"
+        "model", help="Model registry commands (register, run, list, download, upload)"
     )
     model_sub = model_p.add_subparsers(dest="model_action", required=True)
 
     # model register
     mr_p = model_sub.add_parser("register", help="Register a local model with UMRS")
-    configure_model_register_parser(mr_p)
+    configure_model_register_parser(mr_p, from_folder=True)
+
+    # model run (HTTPS only)
+    mrun_p = model_sub.add_parser(
+        "run", help="Run a registered script model on your files"
+    )
+    configure_model_run_parser(mrun_p)
 
     # model list
     ml_p = model_sub.add_parser("list", help="List registered models")
@@ -7788,7 +8610,8 @@ def main():
     mu_p.add_argument("--name", required=True, help="Model name for registration")
     mu_p.add_argument(
         "--type",
-        choices=MODEL_TYPE_CHOICES,
+        # A science model needs a script block: use `model register` for it.
+        choices=[name for name in MODEL_TYPE_CHOICES if name != "science"],
         default="embedding",
         dest="model_type",
         help="Model type",
@@ -7901,16 +8724,26 @@ def main():
         "run", help="Trigger execution of a registered workflow on the server"
     )
     configure_workflow_run_parser(wr_p)
+    configure_run_files_parser(wr_p)
 
     # workflow status
     wst_p = wf_sub.add_parser("status", help="Show execution status for a workflow run")
     wst_p.add_argument("execution_id", help="Execution ID to inspect")
+
+    # workflow executions
+    wex_p = wf_sub.add_parser("executions", help="List your workflow runs, newest first")
+    configure_workflow_executions_parser(wex_p)
 
     # workflow results
     wres_p = wf_sub.add_parser(
         "results", help="Fetch results for a completed workflow run"
     )
     wres_p.add_argument("execution_id", help="Execution ID to fetch results for")
+    wres_p.add_argument(
+        "--download",
+        metavar="DIR",
+        help="Copy the output files of the finished run into DIR",
+    )
 
     # workflow cancel
     wcan_p = wf_sub.add_parser("cancel", help="Cancel a running workflow execution")
@@ -7928,6 +8761,10 @@ def main():
         default=50,
         help="Maximum number of error log lines to show (default: 50)",
     )
+
+    # workflow logs -- stream execution logs
+    wlog_p = wf_sub.add_parser("logs", help="Show workflow execution logs")
+    configure_workflow_logs_parser(wlog_p)
 
     # workflow visualize -- render the workflow DAG
     wvis_p = wf_sub.add_parser(

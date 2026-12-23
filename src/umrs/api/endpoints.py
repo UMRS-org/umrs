@@ -32,13 +32,14 @@ from fastapi import (
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from ..model_registry.capabilities import endpoint_limit_metadata
-from ..model_registry.models import MODELS_PROBE_TYPES
+from ..model_registry.models import MODELS_PROBE_TYPES, not_served_reason
 from ..orchestrator import provision_failure_cap
 from ..orchestrator.caller_roots import (
     apply_caller_roots_env,
     caller_named_host_path,
     foreign_sources,
     model_path_in_scope,
+    own_model_folder_refusal,
 )
 from ..orchestrator.co_serve import primary_job_id
 from ..orchestrator.endpoint_access import (
@@ -148,6 +149,8 @@ def _authorize_model_entry_for_caller(
     entry: dict[str, Any] | None,
     user_id: str | None,
     project_id: str | None,
+    *,
+    is_admin: bool = False,
 ) -> None:
     """Enforce model-catalog scope on provisioning.
 
@@ -157,11 +160,16 @@ def _authorize_model_entry_for_caller(
     Enforcement is complete-identity: with full identity available we deny
     strict-scope mismatches (403). Legacy mvp deployments where identity is
     absent keep previous behavior but at WARNING visibility, not silently.
+
+    A non-admin's own model must also lie in a folder the site approves
+    (ADR-128 B5); *is_admin* skips only that check.
     """
     if not entry:
         return
     scope = str(entry.get("scope") or "system")
     if _scope_matches(entry, scope, user_id, project_id):
+        if not is_admin:
+            _refuse_unapproved_own_folder(entry, user_id, project_id)
         return
     if user_id is None and project_id is None:
         logger.warning(
@@ -179,6 +187,38 @@ def _authorize_model_entry_for_caller(
             ),
         ),
     )
+
+
+def _refuse_unapproved_own_folder(
+    entry: dict[str, Any], user_id: str | None, project_id: str | None
+) -> None:
+    """403 for the caller's own model whose stored folder the site does not
+    approve, or that no launch of this caller could bind on the node."""
+    reason = own_model_folder_refusal(
+        entry, project_id=project_id or "", user_id=user_id or ""
+    )
+    if reason:
+        raise_typed(
+            PlatformError.endpoints(
+                "forbidden",
+                (
+                    f"Model '{entry.get('name')}': {entry.get('storage_ref')} "
+                    f"{reason} (site.yaml model_folders.approved_roots); move the "
+                    "model to an approved folder of your own and register it again"
+                ),
+            ),
+        )
+
+
+def _refuse_unserved_entry(entry: dict[str, Any] | None) -> None:
+    """422 for a catalog entry that is never served: a science model is one
+    script run in a workflow step (2026-12-18). Without this check its type
+    would fall through to vLLM, the default of every non-vision type."""
+    reason = not_served_reason(
+        (entry or {}).get("name"), (entry or {}).get("model_type")
+    )
+    if reason:
+        raise_typed(PlatformError.endpoints("model_not_servable", reason))
 
 
 def _scope_matches(
@@ -324,9 +364,13 @@ def _claim_project_memberships(claims: dict[str, Any]) -> set[str]:
 
 
 def _claim_is_admin(claims: dict[str, Any] | None) -> bool:
-    if not claims:
+    """The token says admin and, under ``UMRS_VENUE_ADMIN=enforce``, so does
+    the caller's user record at this venue."""
+    if not claims or "admin" not in _claim_values(claims, "roles", "groups"):
         return False
-    return "admin" in set(_claim_values(claims, "roles", "groups"))
+    from umrs.admin.venue_admin import venue_admin_allowed
+
+    return venue_admin_allowed(claims.get("sub"), "bearer")
 
 
 def _claim_can_access_project(claims: dict[str, Any], project_id: str) -> bool:
@@ -2054,7 +2098,10 @@ async def get_active_endpoints(
     ),
     model_type: str | None = Query(
         None,
-        description="Filter by ModelType: 'llm', 'vision', or 'embedding'.",
+        description=(
+            "Filter by the served model's type: llm, embedding, vision, "
+            "reranker, ocr or vlm. A science model has no endpoint."
+        ),
     ),
     project_id: str = Depends(get_project_id),
     registry: EndpointRegistry = Depends(get_registry),
@@ -3638,7 +3685,9 @@ class _ResolvedModel(NamedTuple):
         return serves_catalog_ref(endpoint, _entry_ref(self.entry))
 
 
-def _authorized_model_entry(request, requesting_user, project_id) -> _ResolvedModel:
+def _authorized_model_entry(
+    request, requesting_user, project_id, *, is_admin: bool = False
+) -> _ResolvedModel:
     """The catalog entry this caller's request names, scope-checked.
 
     ADR-122 D-5: resolved for the caller (own model first) and checked
@@ -3653,10 +3702,14 @@ def _authorized_model_entry(request, requesting_user, project_id) -> _ResolvedMo
     )
     try:
         _authorize_model_entry_for_caller(
-            model_entry, user_id=requesting_user, project_id=project_id
+            model_entry,
+            user_id=requesting_user,
+            project_id=project_id,
+            is_admin=is_admin,
         )
     except HTTPException as refusal:
         return _ResolvedModel(model_entry, refusal)
+    _refuse_unserved_entry(model_entry)
     return _ResolvedModel(model_entry, None)
 
 
@@ -3799,11 +3852,16 @@ def _dedupe_in_flight(
 
 
 def _enforce_failure_cap(
-    request, project_id: str, *, is_admin: bool, requesting_user: str | None
+    request,
+    project_id: str,
+    *,
+    venue: str,
+    is_admin: bool,
+    requesting_user: str | None,
 ) -> None:
-    """Refuse a provision whose last attempts here all failed (429)."""
+    """Refuse a provision whose last attempts at ``venue`` all failed (429)."""
     key = provision_failure_cap.AttemptKey(
-        project_id, request.model, request.variant, _current_cluster_name()
+        project_id, request.model, request.variant, venue
     )
     refusal = provision_failure_cap.check(key)
     if refusal is None:
@@ -3945,7 +4003,9 @@ async def provision_endpoint(
     # the name resolves for this caller (own user model, project's, system).
     # A caller the scope refuses is answered only with an endpoint whose
     # access list admits them, else the 403 (in _access_and_warm_reuse).
-    resolved = _authorized_model_entry(request, requesting_user, effective_project_id)
+    resolved = _authorized_model_entry(
+        request, requesting_user, effective_project_id, is_admin=is_admin
+    )
     model_entry = resolved.entry
     access_base = provision_access_base(request, model_entry, requesting_user)
 
@@ -3989,6 +4049,7 @@ async def provision_endpoint(
     _enforce_failure_cap(
         request,
         effective_project_id,
+        venue=_current_cluster_name(),
         is_admin=is_admin,
         requesting_user=requesting_user,
     )
@@ -4159,6 +4220,8 @@ async def provision_endpoint(
         is_admin=is_admin,
         project_id=effective_project_id,
         user_id=requesting_user,
+        model_entry=model_entry,
+        model_path=resolved_model_path,
     )
 
     # Create provision request
@@ -4433,29 +4496,39 @@ async def deprovision_endpoint(
 # ---------------------------------------------------------------------------
 
 
-def _registered_entry_for_path(model_path: str) -> dict[str, Any] | None:
-    """The catalog entry whose storage_ref is *model_path* (the upgrade route
+def _registered_entries_for_path(model_path: str) -> list[dict[str, Any]]:
+    """The catalog entries whose storage_ref is *model_path* (the upgrade route
     names a path, not a model); a missing or failing store reads as none."""
     from .models import get_optional_model_store
 
     store = get_optional_model_store()
     if store is None:
-        return None
+        return []
     from ..model_registry.store import AccessContext
 
     try:
         entries = store.list_models(AccessContext(user_id="", is_admin=True), limit=500)
     except Exception as exc:  # noqa: BLE001 — fail closed: the path must then be the caller's
         logger.warning("Model store lookup for %s failed: %s", model_path, exc)
-        return None
+        return []
     rows = [entry.to_dict() for entry in entries]
-    return _pick_first_by_scope(
-        [
-            row
-            for row in rows
-            if row.get("storage_ref") and not caller_named_host_path(model_path, row)
-        ]
-    )
+    return [
+        row
+        for row in rows
+        if row.get("storage_ref") and not caller_named_host_path(model_path, row)
+    ]
+
+
+def _registered_entry_for_path(model_path: str) -> dict[str, Any] | None:
+    return _pick_first_by_scope(_registered_entries_for_path(model_path))
+
+
+def _refuse_unserved_path(model_path: str) -> None:
+    """422 when the catalog knows *model_path* only as a model that is never
+    served. A script may lie next to the weights of a served model."""
+    entries = _registered_entries_for_path(model_path)
+    if all(not_served_reason(e.get("name"), e.get("model_type")) for e in entries):
+        _refuse_unserved_entry(_pick_first_by_scope(entries))
 
 
 def _upgrade_model_path(
@@ -4604,6 +4677,7 @@ async def upgrade_endpoint(
         project_id=project_id,
         user_id=requesting_user,
     )
+    _refuse_unserved_path(new_model_path)
 
     _refuse_upgrade_conflict(endpoint, job_id)
 
