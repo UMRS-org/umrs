@@ -42,6 +42,8 @@ def tables(tmp_path, monkeypatch):
     store.create("gone", role="admin")
     store.set_disabled("gone", True)
     store.set_oidc_subject("alice", "0012345")
+    store.set_oidc_subject("ops", "0067890")
+    store.set_oidc_subject("gone", "0099999")
     shared = {"accounts": {}, "links": {}}
     monkeypatch.setattr(
         access, "_store_factory", lambda venue: InMemorySiteAccountStore(venue, shared)
@@ -96,7 +98,7 @@ def _link(tables, site, user, project) -> None:
 
 def test_the_default_is_off_and_leaves_the_site_rules_alone(monkeypatch):
     site = _at(monkeypatch, site_file("rccs-front"))
-    monkeypatch.setattr(venue_admin, "venue_role", lambda _u: pytest.fail("record read"))
+    monkeypatch.setattr(venue_admin, "read_record", lambda _u: pytest.fail("record read"))
     assert access.user_work_record_mode() == "off"
     ident = access.resolve_user_work(user_id="alice", project_id="default")
     assert ident.login == site.extra["ssh_user"]
@@ -132,14 +134,14 @@ def test_a_misspelt_mode_stops_the_server(monkeypatch):
 
 @pytest.mark.parametrize("front", SERVICE_DEFAULT_FRONTS)
 @pytest.mark.parametrize("gated", [False, True])
-@pytest.mark.parametrize("user", ["nobody", "gone", "", None])
+@pytest.mark.parametrize("user", ["nobody", "gone", "0099999", "", None])
 def test_enforce_refuses_a_caller_without_an_enabled_record(monkeypatch, front, gated, user):
     _enforced(monkeypatch, front)
     assert _code(user, gated=gated) == "hpcaccess.not_enrolled"
 
 
-@pytest.mark.parametrize("user", ["alice", "0012345", "ops"])
-def test_enforce_admits_an_enabled_record_by_name_or_idp_subject(monkeypatch, user):
+@pytest.mark.parametrize("user", ["alice", "ops"])
+def test_enforce_admits_an_enabled_record_by_its_username(monkeypatch, user):
     site = _enforced(monkeypatch)
     ident = access.resolve_user_work(user_id=user, project_id="default")
     assert (ident.mode, ident.login) == ("service_account", site.extra["ssh_user"])
@@ -153,13 +155,63 @@ def test_enforce_refuses_when_the_record_store_is_unreadable(monkeypatch):
     assert "unknown" in refused.detail
 
 
-@pytest.mark.parametrize(("user", "state"), [("nobody", "absent"), ("alice", "user")])
+@pytest.mark.parametrize(
+    ("user", "state"), [("nobody", "absent"), ("alice", "user"), ("0012345", "other_id")]
+)
 def test_report_only_logs_the_record_state(monkeypatch, caplog, user, state):
     _at(monkeypatch, site_file("rccs-front"))
     monkeypatch.setenv(ENV, "report")
     with caplog.at_level(logging.INFO, logger=access.logger.name):
         assert _code(user) is None
     assert f"mode=report user={user!r} site=rccs-front record={state}" in caplog.text
+
+
+@pytest.mark.parametrize("front", SERVICE_DEFAULT_FRONTS)
+@pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.parametrize("subject", ["0012345", "0067890"])
+def test_the_service_account_never_pays_for_a_record_found_by_subject(
+    tables, monkeypatch, front, gated, subject
+):
+    site = _enforced(monkeypatch, front)
+    _link(tables, site, "alice", "proj-a")
+    refused = access.user_work_refusal(user_id=subject, project_id="proj-a", gated=gated)
+    assert refused is not None and refused.code == "hpcaccess.not_enrolled"
+    assert "Sign in with your UMRS account name" in refused.detail
+
+
+def test_a_subject_admin_is_refused_on_an_undeclared_site_too(monkeypatch):
+    site = _enforced(monkeypatch)
+    site.scheduler.hpc_access = None
+    assert _code("ops") is None
+    assert _code("0067890") == "hpcaccess.not_enrolled"
+
+
+@pytest.mark.parametrize("mode", ["off", "report"])
+@pytest.mark.parametrize("subject", ["0012345", "0067890"])
+def test_off_and_report_leave_a_caller_known_by_subject_alone(monkeypatch, mode, subject):
+    site = _at(monkeypatch, site_file("rccs-front"))
+    monkeypatch.setenv(ENV, mode)
+    ident = access.resolve_user_work(user_id=subject, project_id="default")
+    assert (ident.mode, ident.login) == ("service_account", site.extra["ssh_user"])
+
+
+@pytest.mark.parametrize("path_of", [site_file, user_only_site_file])
+@pytest.mark.parametrize("user", ["alice", "0012345", "ops", "0067890"])
+def test_an_account_under_the_callers_own_id_keeps_its_login(tables, monkeypatch, path_of, user):
+    monkeypatch.setenv(ENV, "enforce")
+    site = _at(monkeypatch, path_of("rccs-front"))
+    _link(tables, site, user, "proj-a")
+    ident = access.resolve_user_work(user_id=user, project_id="proj-a", gated=True)
+    assert (ident.mode, ident.login, ident.principal) == ("user_account", "alice_hpc", user)
+
+
+@pytest.mark.parametrize("subject", ["0012345", "0067890"])
+def test_a_listed_project_on_a_user_only_front_needs_the_username_too(monkeypatch, subject):
+    monkeypatch.setenv(ENV, "enforce")
+    site = _at(monkeypatch, user_only_site_file("rccs-front"))
+    site.scheduler.hpc_access.service_account.allowed_projects = ["shared-demo"]
+    assert _code("alice", "shared-demo") is None
+    assert _code(subject, "shared-demo") == "hpcaccess.not_enrolled"
 
 
 def test_enforce_leaves_a_persons_own_account_alone(tables, monkeypatch):
@@ -176,7 +228,7 @@ def test_enforce_leaves_a_persons_own_account_alone(tables, monkeypatch):
 @pytest.mark.parametrize("front", FRONTS)
 @pytest.mark.parametrize("gated", [False, True])
 @pytest.mark.parametrize("project", ["proj-a", "default", None, "shared-demo"])
-@pytest.mark.parametrize("user", ["alice", "ops", "shared-demo-user"])
+@pytest.mark.parametrize("user", ["alice", "0012345", "ops", "0067890", "shared-demo-user"])
 def test_a_user_only_front_refuses_everyone_without_an_account(
     monkeypatch, front, gated, project, user
 ):
@@ -256,7 +308,10 @@ def test_admission_refuses_an_unregistered_identity_in_the_default_project(monke
     refused = _create(monkeypatch, "9999999", "default")
     assert refused.status_code == 403, refused.text
     assert refused.headers["x-platform-error-code"] == "hpcaccess.not_enrolled"
-    admitted = _create(monkeypatch, "0012345", "default")
+    by_subject = _create(monkeypatch, "0012345", "default")
+    assert by_subject.status_code == 403, by_subject.text
+    assert "UMRS account name" in by_subject.text
+    admitted = _create(monkeypatch, "alice", "default")
     assert admitted.status_code == 201, admitted.text
 
 

@@ -33,10 +33,12 @@ the service account also needs the caller's own enabled user record here:
 
 - ``off`` (default): the site's ``hpc_access`` rules decide alone;
 - ``report``: nothing changes; each such use is logged with the record's state;
-- ``enforce``: an absent, disabled or unreadable record is ``not_enrolled``.
+- ``enforce``: an absent, disabled or unreadable record is ``not_enrolled``,
+  and so is a record found only by ``oidc_subject``: site accounts are kept
+  under the id the caller signs in with, so the service account pays only for
+  a caller who signs in with the record's own username.
 
-A person is found by username or by ``oidc_subject``. Platform lanes and
-``user_account`` identities are not affected.
+Platform lanes and ``user_account`` identities are not affected.
 """
 
 from __future__ import annotations
@@ -61,6 +63,8 @@ logger = logging.getLogger(__name__)
 
 RECORD_ENV = "UMRS_USER_WORK_REQUIRES_RECORD"
 RECORD_MODES = ("off", "report", "enforce")
+#: An enabled record found by ``oidc_subject``: the caller's id is not its username.
+OTHER_ID = "other_id"
 
 #: ``venue -> site account store`` (the B1 ``SiteAccountStore`` API); None
 #: builds one over a lazily created shared ``umrs_db`` pool. Tests install
@@ -203,32 +207,49 @@ def user_work_record_mode() -> str:
     return mode
 
 
+def _record_state(user_id: str | None) -> tuple[str, bool]:
+    """The caller's record state here, and whether the service account may
+    run their work: the record is enabled and *user_id* is its username."""
+    from umrs.admin.venue_admin import ADMIN, USER, venue_standing
+
+    state, username = venue_standing(user_id)
+    if state not in (ADMIN, USER):
+        return state, False
+    return (state, True) if username == user_id else (OTHER_ID, False)
+
+
+def _record_refusal(site: str, state: str) -> HpcAccessRefused:
+    why = f"yours is {state}; nothing ran. Ask the site's administrator."
+    if state == OTHER_ID:
+        why = (
+            "you signed in with another id than that record's username; nothing "
+            "ran. Sign in with your UMRS account name."
+        )
+    return HpcAccessRefused(
+        "not_enrolled",
+        site,
+        f"Site {site} runs user work only for people with an enabled UMRS user "
+        f"record there, and {why}",
+    )
+
+
 def _check_service_account_record(identity: HpcIdentity, user_id: str | None) -> None:
-    """Under ``enforce``, refuse service-account work without an enabled record."""
+    """Under ``enforce``, refuse service-account work without an enabled record
+    of the caller's own username."""
     mode = user_work_record_mode()
     if mode == "off" or identity.mode != SERVICE_ACCOUNT:
         return
-    from umrs.admin.venue_admin import ADMIN, USER, venue_role
-
-    state = venue_role(user_id)
-    enabled = state in (ADMIN, USER)
+    state, allowed = _record_state(user_id)
     logger.log(
-        logging.INFO if enabled else logging.WARNING,
+        logging.INFO if allowed else logging.WARNING,
         "user_work_record mode=%s user=%r site=%s record=%s",
         mode,
         user_id,
         identity.site,
         state,
     )
-    if enabled or mode != "enforce":
-        return
-    raise HpcAccessRefused(
-        "not_enrolled",
-        identity.site,
-        f"Site {identity.site} runs user work only for people with an enabled "
-        f"UMRS user record there, and yours is {state}; nothing ran. Ask the "
-        f"site's administrator.",
-    )
+    if not allowed and mode == "enforce":
+        raise _record_refusal(identity.site, state)
 
 
 def resolve_user_work(
