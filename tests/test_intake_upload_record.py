@@ -556,9 +556,39 @@ def test_a_refused_remote_path_says_why(client):
     ["/cam-a/clip.mp4", "cam-a/clip.mp4", "/My Data/clip (1).mp4", "/a/b:c.mp4", "/ü/x.mp4"],
 )
 def test_a_path_on_the_source_is_accepted(client, path):
-    resp = _create(client, origin=_origin(remote_path=path, lane="server"))
+    resp = _create(client, origin=_origin(remote_path=path))
     assert resp.status_code == 200, resp.text
     assert resp.json()["manifest"]["origin"]["remote_path"] == path
+
+
+@pytest.mark.parametrize("admin", [False, True])
+def test_a_caller_may_not_claim_the_server_lane(client, store, db, admin):
+    """Wave S-4: ``lane: server`` says the site's transfer worker fetched the
+    bytes. Before it, any caller's claim was kept and written to provenance."""
+    resp = client.post(
+        "/umrs/uploads/manifests",
+        json=_client_body(origin=_origin(lane="server")),
+        headers=_headers("alice", admin=admin),
+    )
+    assert resp.status_code == 403, resp.text
+    assert resp.headers[ERROR_HEADER] == "intake.server_lane_refused"
+    detail = resp.json()["detail"]
+    assert (detail["error"], detail["lane"]) == ("server_lane_refused", "server")
+    assert (store.list(), db.state.reservations) == ([], {})
+
+
+def test_the_client_lane_is_unchanged(client, store, db):
+    """Stated or not, ``client`` creates the record and reserves as before."""
+    stated = _create(client, origin=_origin(lane="client"))
+    second = {"key": "intake/local/root/b.mp4", "sha256_declared": OTHER_SHA}
+    silent = _create(client, origin=_origin(), **second)
+    plain = _create(client, key="intake/local/root/c.mp4", sha256_declared="c" * 64)
+    assert [r.status_code for r in (stated, silent, plain)] == [200, 200, 200]
+    kept = {**_origin(), "lane": "client"}
+    assert [r.json()["manifest"]["origin"] for r in (stated, silent)] == [kept, kept]
+    assert plain.json()["manifest"].get("origin") is None
+    assert len(store.list()) == 3
+    assert db.reserved_by("alice") == 3 * 150 * MIB
 
 
 def test_an_origin_without_a_lane_is_kept_as_client(client, store):

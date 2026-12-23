@@ -7,6 +7,20 @@ removals happen only at a major version (see `errors.py`).
 
 ### Added
 
+- the `sources.*` family: external data sources (`/umrs/sources`, ADR-131).
+  Besides the usual `unauthorized` (401), `bad_request` (400), `forbidden`
+  (403), `not_found` (404), `conflict` (409), `unavailable` (503) and
+  `failure` (500): `sources.server_lane_off` (409, the site has no `sources`
+  setting), `sources.kind_not_allowed` and `sources.host_not_allowed` (409,
+  the setting does not list the kind or the exact host),
+  `sources.sealing_unavailable` (503, the server has no transfer recipient
+  key; nothing is stored unsealed), `sources.client_lane_source` (409, an
+  import asked of a source the client fetches) and
+  `sources.server_lane_unavailable` (503, the import was valid and allowed
+  but no transfer worker runs on this server).
+- `intake.server_lane_refused` (403): an upload record whose `origin` says
+  `lane: "server"`. Only the transfer worker may say so, and no caller is
+  one yet (`POST /umrs/uploads/manifests`).
 - `auth.<reason>` for the refusal words of a bearer token (`auth.wrong_site`,
   `auth.expired`, `auth.bad_signature`, ...; all 401) and
   `auth.idp_keys_unavailable` (503), the one that did not judge the token

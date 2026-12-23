@@ -25,7 +25,8 @@ from urllib.parse import urlsplit
 from .keys import KeyFileError, SigningKey, read_private_key
 
 CONFIG_ENV = "UMRS_ISSUER_CONFIG"
-DEVELOPMENT_SECRET = "dev-secret-change-in-production"
+# The well-known development value, named so that the issuer can refuse it.
+KNOWN_DEVELOPMENT_VALUE = "dev-secret-change-in-production"
 
 MODES = ("off", "report", "enforce")
 HOUR, DAY = 3600, 86400
@@ -414,7 +415,7 @@ def _old_token_secret(mode: str, env: Mapping[str, str]) -> str:
     if mode == "off":
         return ""
     secret = env.get("JWT_SECRET", "")
-    if secret in ("", DEVELOPMENT_SECRET):
+    if secret in ("", KNOWN_DEVELOPMENT_VALUE):
         raise ConfigError("old_tokens needs the deployment's JWT_SECRET")
     return secret
 
