@@ -42,9 +42,17 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from umrs.pipeline_sdk.workflow import StepSpec
+from umrs.security.destination import destination_refusal, parse_allowlist
 from umrs.shared.compat_names import PLATFORM_GATEWAY_NAMES, platform_gateway_url
 
 logger = logging.getLogger(__name__)
+
+
+# Step config keys that name where a built-in step sends its request, and the
+# operator's list of internal hosts / networks a workflow may pin (comma-
+# separated host names and CIDRs; public addresses need no entry).
+PINNED_DESTINATION_KEYS = ("api_base", "whisper_url")
+PINNED_ALLOWLIST_ENV = "UMRS_STEP_DESTINATION_ALLOWLIST"
 
 
 class StepRoutingError(RuntimeError):
@@ -821,10 +829,12 @@ class StepRouter:
             return self._mock_decision(step)
 
         config = step.config or {}
+        self._refuse_blocked_pins(config)
 
-        # 2. Explicit api_base on the step config -> trust it. Workflow
-        # authors who pin api_base have already opted out of routing;
-        # affinity is silently bypassed.
+        # 2. Explicit api_base on the step config. Workflow authors who pin
+        # api_base have opted out of routing; affinity is silently bypassed.
+        # The pin has passed _refuse_blocked_pins (2026-12-23): until then it
+        # was trusted as written.
         if config.get("api_base"):
             api_base = str(config["api_base"])
             return RoutingDecision(
@@ -1093,6 +1103,26 @@ class StepRouter:
 
     def _env_api_key(self) -> str | None:
         return self.default_api_key or os.environ.get("OPENAI_API_KEY")
+
+    def _refuse_blocked_pins(self, config: dict[str, Any]) -> None:
+        """A workflow-pinned destination must be the platform's own base, a
+        public address, or one the operator listed (``PINNED_ALLOWLIST_ENV``).
+
+        Built-in steps run in the server process on the front's host network:
+        an unchecked pin let any workflow author send requests to loopback or
+        the site network (2026-12-23)."""
+        allow = parse_allowlist(os.environ.get(PINNED_ALLOWLIST_ENV))
+        for key in PINNED_DESTINATION_KEYS:
+            url = str(config.get(key) or "")
+            if not url or self._is_platform_base(url):
+                continue
+            refusal = destination_refusal(url, allow)
+            if refusal:
+                raise StepRoutingError(
+                    f"step config {key} is not an allowed destination: {refusal}. "
+                    f"Drop {key} to use the platform's routing, or ask the operator "
+                    f"to list the host in {PINNED_ALLOWLIST_ENV}."
+                )
 
     def _explicit_key(self, config: dict[str, Any], api_base: str) -> str | None:
         """The step's own key, else the platform key — but the platform key

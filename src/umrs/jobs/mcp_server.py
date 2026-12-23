@@ -43,8 +43,14 @@ def validate_mcp_server_spec(spec: dict) -> dict:
     if server_id and server_name:
         raise ValueError("mcp_server spec takes server_id or server_name, not both")
     if not project_id:
-        raise ValueError("mcp_server.project_required: mcp_server spec requires project_id")
-    return {"server_id": server_id, "server_name": server_name, "project_id": project_id}
+        raise ValueError(
+            "mcp_server.project_required: mcp_server spec requires project_id"
+        )
+    return {
+        "server_id": server_id,
+        "server_name": server_name,
+        "project_id": project_id,
+    }
 
 
 def _job_scoped_spec(job: Job) -> dict:
@@ -98,12 +104,36 @@ class McpServerBackend:
         return f"{_REF_PREFIX}id={getattr(server, 'server_id', '')}"
 
 
-async def _probe_server(url: str) -> tuple[bool, str]:
-    """One HTTP probe of the server's health endpoint; (ok, named detail)."""
-    import httpx
+def _is_ip(host: str) -> bool:
+    import ipaddress
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+async def _probe_server(url: str) -> tuple[bool, str]:
+    """One HTTP probe of the server's health endpoint; (ok, named detail)."""
+    import urllib.parse
+
+    import httpx
+
+    from ..mcp import egress
+
+    # Same rule as a proxied call (mcp/egress.py): never probe a non-public
+    # address a registered name or literal points at (2026-12-23).
+    host = urllib.parse.urlparse(url).hostname or ""
+    refusal = (
+        egress.address_refusal(host)
+        if _is_ip(host)
+        else await egress.resolve_refusal(host)
+    )
+    if refusal:
+        return False, "blocked address"
+    try:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
             response = await client.get(f"{url.rstrip('/')}/health")
         return response.status_code < 500, f"http {response.status_code}"
     except Exception as exc:  # noqa: BLE001 — the probe names its class
@@ -156,7 +186,9 @@ class McpServerStatusChecker(BackendStatusChecker):
                 "mcp_server submitted without a registry-resolved instance"
             )
         server_id = ref[len(_REF_PREFIX) + len("id=") :]
-        url, refusal = self._server_url(server_id, project_key(getattr(job, "project_id", None)))
+        url, refusal = self._server_url(
+            server_id, project_key(getattr(job, "project_id", None))
+        )
         if refusal is not None:
             return refusal
         ok, detail = await _probe_server(url)
