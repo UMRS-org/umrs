@@ -721,11 +721,7 @@ def _get_api_key_from_profile_static(connection) -> str | None:
     from umrs.client.settings import profile_token
 
     saved = profile_token(getattr(connection, "profile_path", None))
-    return saved or _environment_jwt() or _try_read_r4_token(connection)
-
-
-def _environment_jwt() -> str | None:
-    return os.environ.get("UMRS_JWT_TOKEN") or os.environ.get("UMRS_API_KEY") or None
+    return saved or _resolve_session_jwt(connection)
 
 
 def _resolve_control_client_id(user_cfg=None):
@@ -7898,7 +7894,14 @@ def _resolve_session_jwt(connection) -> str | None:
 
     Order: env vars → profile ``.token`` file → the r4 login for this gateway.
     """
-    return _environment_jwt() or _get_api_key_from_profile_static(connection)
+    jwt_token = os.environ.get("UMRS_JWT_TOKEN") or os.environ.get("UMRS_API_KEY")
+    if not jwt_token:
+        from umrs.client.settings import profile_token
+
+        jwt_token = profile_token(getattr(connection, "profile_path", None))
+    if not jwt_token:
+        jwt_token = _try_read_r4_token(connection)
+    return jwt_token or None
 
 
 def _persist_curve_session(
