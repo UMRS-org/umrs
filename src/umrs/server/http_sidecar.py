@@ -1233,6 +1233,7 @@ def _create_app():
     from umrs.api.security_incidents import router as security_incidents_router
     from umrs.api.skills import router as skills_router
     from umrs.api.source_grants import router as source_grants_router
+    from umrs.api.sources import router as data_sources_router
     from umrs.api.traces import router as traces_router
     from umrs.api.usage import router as usage_router
     from umrs.api.user_sources import router as user_sources_router
@@ -1426,6 +1427,7 @@ def _create_app():
     # R0/R1 secrets surfaces (enveloped identity enforced router-wide, G-6).
     app.include_router(secret_broker_router)
     app.include_router(user_sources_router)
+    app.include_router(data_sources_router)
     app.include_router(source_grants_router)
     # ADR-062 amendment 2 (S-D37-3): workstation leases for umrs-infer.
     from umrs.api.infer_leases import router as infer_leases_router

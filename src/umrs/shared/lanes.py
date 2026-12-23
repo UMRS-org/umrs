@@ -110,6 +110,9 @@ FAMILY_LANES: dict[str, SurfaceLane] = {
     # 410 since 2026-08-22 (owner decision), and its last client
     # (`r4 rag retriever` CRUD) stopped calling the same day.
     "uploads": SurfaceLane.BETA,
+    # ADR-131 wave S-4 (2026-12-24): external data sources, the record and
+    # its routes; user-facing and still growing (the transfer worker's wave).
+    "sources": SurfaceLane.BETA,
     # Alpha M-3: browser-playable derivative discovery for companion clients.
     "media": SurfaceLane.BETA,
     "companion": SurfaceLane.BETA,
