@@ -135,9 +135,11 @@ class _Config:
 
 @pytest.fixture
 def files(strict, monkeypatch):
+    from transfer_site import site_allows
     from umrs.api import files as files_mod
     from umrs.server import step_staging
 
+    site_allows(monkeypatch, "relay", "direct")  # presign is direct transfer
     s3 = _S3()
     project_config = _Config("proj-store", s3)
     monkeypatch.setattr(files_mod, "get_s3_config", lambda: _Config("r4-data", s3))

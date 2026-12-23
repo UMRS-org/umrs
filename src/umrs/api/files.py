@@ -70,6 +70,12 @@ from umrs.shared.warnings import (
     check_download_ready,
 )
 
+from ._direct_download import (
+    DownloadCapabilityRequest,
+    DownloadCapabilityResponse,
+    issue_download_capability,
+    require_direct,
+)
 from ._ranged_download import DownloadAsk, stream_object
 from .typed_errors import PlatformError, raise_typed
 
@@ -825,7 +831,11 @@ async def generate_presigned_url(
     For download operations, if job_id is provided, validates that
     the job's task has completed before generating the URL.
     If blocking=true, waits until the download is ready or timeout.
+
+    A signed store URL is direct transfer (ADR-128 D-2): a site whose
+    ``data_transfer`` setting does not allow it refuses by name.
     """
+    require_direct()
     return await _generate_presigned_url_impl(
         request, project_id, config, x_user_id=x_user_id
     )
@@ -1040,6 +1050,7 @@ async def generate_presigned_urls_batch(
     x_user_id: str | None = Header(None),
 ) -> PresignBatchResponse:
     """Generate multiple presigned URLs."""
+    require_direct()  # the whole batch, not one error per item
 
     results = []
     errors = []
@@ -1287,6 +1298,30 @@ def _download_ask(
     )
 
 
+def _download_target(
+    path: str,
+    bucket: str | None,
+    project_id: str,
+    config: S3Config,
+    user_id: str | None,
+) -> tuple[S3Config, str, str]:
+    """``(store, bucket, key)`` of an object the caller may read, else the
+    typed refusal: the one access rule of the relay download and of the
+    download capability. No store call happens here."""
+    bucket_name = bucket or config.bucket
+    if bucket and bucket_name not in _cross_bucket_allowlist(config):
+        _require_owned_bucket(bucket_name, user_id)
+        store = bucket_store(bucket_name, project_id, get_s3_config())
+        return store, bucket_name, _raw_key(path)
+    if bucket_name not in _cross_bucket_allowlist(config):
+        raise_typed(
+            PlatformError.files(
+                "bucket_denied", f"Bucket not in download allowlist: {bucket_name}"
+            )
+        )
+    return config, bucket_name, _resolve_download_key(path, bucket_name, project_id, config)
+
+
 @router.api_route(
     "/download/{path:path}",
     methods=["GET", "HEAD"],
@@ -1322,19 +1357,40 @@ async def download_file_stream(
     Authorization (allowlist, ``_require_owned_bucket``) runs before any S3
     call; a ranged request never reaches the store before it passes."""
     ask = _download_ask(method, range_header, if_range, disposition)
-    bucket_name = bucket or config.bucket
-    if bucket and bucket_name not in _cross_bucket_allowlist(config):
-        _require_owned_bucket(bucket_name, x_user_id)
-        store = bucket_store(bucket_name, project_id, get_s3_config())
-        return stream_object(store.get_client(), bucket_name, _raw_key(path), ask)
-    if bucket_name not in _cross_bucket_allowlist(config):
-        raise_typed(
-            PlatformError.files(
-                "bucket_denied", f"Bucket not in download allowlist: {bucket_name}"
-            )
-        )
-    key = _resolve_download_key(path, bucket_name, project_id, config)
-    return stream_object(config.get_client(), bucket_name, key, ask)
+    store, bucket_name, key = _download_target(
+        path, bucket, project_id, config, x_user_id
+    )
+    return stream_object(store.get_client(), bucket_name, key, ask)
+
+
+@router.post(
+    "/download-capability",
+    response_model=DownloadCapabilityResponse,
+    summary="A short-lived direct GET for one object (ADR-128 D-2)",
+    description=(
+        "Where the site allows `direct` transfer: one presigned `GET` for "
+        "exactly one object the caller may read through "
+        "`/umrs/files/download` (same access rule, same 403 and 404). "
+        "Otherwise 409 `intake.transfer_mode_not_allowed`, or 409 "
+        "`files.direct_not_configured` where the site names no store address "
+        "for clients; the client then downloads through the relay."
+    ),
+)
+async def create_download_capability(
+    body: DownloadCapabilityRequest,
+    response: Response,
+    project_id: str = Depends(get_project_id),
+    config: S3Config = Depends(get_project_s3_config),
+    x_user_id: str | None = Header(None),
+) -> DownloadCapabilityResponse:
+    """Policy first, then the relay's access check, then one store ``HEAD``;
+    the URL is a bearer capability and is never logged."""
+    require_direct()
+    store, bucket_name, key = _download_target(
+        body.key, body.bucket, project_id, config, x_user_id
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return issue_download_capability(store, bucket_name, key, body.ttl_sec)
 
 
 def _list_fields(fields: str | None) -> frozenset[str]:
