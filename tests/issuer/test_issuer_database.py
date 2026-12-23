@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import stat
+import sys
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import jwt
@@ -248,3 +250,84 @@ def test_the_subject_of_a_deleted_account_can_be_given_to_another(institution, a
     assert admin("add", "dave", "--oidc-subject", "subject-carol") == 0
     assert "users row not updated" not in capsys.readouterr().err
     assert place.log_in(sub="subject-carol").username == "dave"
+
+
+@pytest.fixture
+def database_away(database, monkeypatch):
+    """``database_away(True)``: the admin command cannot reach the database."""
+
+    def switch(away: bool) -> None:
+        url = "postgresql://u:x@127.0.0.1:1/none" if away else database.url
+        for name in ("UMRS_DATA_CATALOG_DB", "DATABASE_URL"):
+            monkeypatch.setenv(name, url)
+
+    return switch
+
+
+def _carol(admin, tmp_path):
+    """An administrator with a login link; returns her user file."""
+    assert admin("add", "carol", "--role", "admin", "--oidc-subject", "subject-carol") == 0
+    assert admin("add", "erin", "--role", "admin") == 0
+    return tmp_path / "user_files" / "carol.json"
+
+
+@pytest.mark.parametrize("more", [(), ("--deprovision",)])
+@pytest.mark.parametrize("store", ["postgres"], indirect=True)
+def test_a_purge_waits_for_the_database_record(
+    institution, admin, database_away, tmp_path, monkeypatch, capsys, more
+):
+    """Without the file nothing would write the row again, and it opens logins."""
+    # Its imports are heavy, and there is nothing to deprovision here.
+    nothing_left = SimpleNamespace(deprovision_user=lambda *_: [])
+    monkeypatch.setitem(sys.modules, "umrs.server.provisioning", nothing_left)
+    place = institution()
+    file = _carol(admin, tmp_path)
+    grant = place.log_in(sub="subject-carol").grant
+    delete = ("delete", "carol", "--purge", *more, "-y")
+    database_away(True)
+    assert admin(*delete) == 1
+    said = capsys.readouterr()
+    assert file.is_file()
+    assert "run the command again" in said.err
+    assert "deleted" not in said.out
+    database_away(False)
+    assert admin(*delete) == 0
+    assert not file.exists()
+    assert _refused(place.log_in, sub="subject-carol") == "identity_unknown"
+    assert _refused(place.issuer.exchange, grant, "site-a") == "identity_ambiguous"
+
+
+@pytest.mark.parametrize("store", ["postgres"], indirect=True)
+def test_a_disable_the_database_refuses_is_no_success(institution, admin, tmp_path, monkeypatch):
+    institution()
+    file = _carol(admin, tmp_path)
+
+    def refuse(*_args, **_kwargs):
+        raise psycopg2.OperationalError("refused")
+
+    monkeypatch.setattr("umrs.admin.user_store.mirror_record_to_pg", refuse)
+    for command in ("disable", "delete"):
+        assert admin(command, "carol") == 1
+    assert json.loads(file.read_text(encoding="utf-8"))["disabled"] is True
+
+
+@pytest.mark.parametrize("missing", ["database", "site name"])
+def test_a_purge_that_cannot_reach_the_record_says_so(
+    admin, database, tmp_path, monkeypatch, capsys, missing
+):
+    """And the way out that the guide gives closes the record."""
+    record = "SELECT disabled, oidc_subject FROM users WHERE (venue, username) = ('site-a', 'carol')"
+    file = _carol(admin, tmp_path)
+    if missing == "database":
+        monkeypatch.setenv("UMRS_ADMIN_CLI_DB", "off")
+    else:
+        (tmp_path / "site.yaml").write_text("name: ''\n", encoding="utf-8")
+    assert admin("delete", "carol", "--purge", "-y") == 0
+    assert not file.exists()
+    assert f"no {missing} is configured here" in capsys.readouterr().err
+    assert database.run(record) == [(False, "subject-carol")]
+    monkeypatch.setenv("UMRS_ADMIN_CLI_DB", "on")
+    (tmp_path / "site.yaml").write_text("name: site-a\n", encoding="utf-8")
+    assert admin("add", "carol") == 0
+    assert admin("delete", "carol", "--purge", "-y") == 0
+    assert database.run(record) == [(True, "")]

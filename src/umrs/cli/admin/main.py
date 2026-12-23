@@ -840,13 +840,13 @@ def _cmd_user_delete(args: argparse.Namespace, store: UserStore) -> int:
     if args.purge:
         return _delete_purge(args, store, rec)
     # Soft delete: mark disabled. Preserve job/audit history (Decision 1).
-    _disable_and_cascade(store, args.username)
+    rc = _disable_and_cascade(store, args.username)
     print(f"soft-deleted (disabled) user {rec.username}")
     print("Use `--purge` to remove the JSON file and revoke filesystem presence.")
     print(
         "Use `--purge --deprovision` to also remove S3 buckets, Postgres databases, and MinIO IAM user."
     )
-    return 0
+    return rc
 
 
 def _admin_s3_config_file() -> str | None:
@@ -907,6 +907,8 @@ def _delete_deprovision(
         return 1
 
     path = _remove_record(args, store)
+    if not path:
+        return 1
     print(f"deprovisioned and deleted {path}")
     return 0
 
@@ -914,11 +916,28 @@ def _delete_deprovision(
 def _remove_record(args: argparse.Namespace, store: UserStore) -> str:
     """Remove the JSON file and what refers to it. The ``users`` row stays,
     disabled, without its login subject: kept there, the subject could not be
-    given to another account of this site (unique index of 0113)."""
-    from umrs.cli.admin.cascade import cli_db_pool, mirror_to_pg
+    given to another account of this site (unique index of 0113).
+
+    "" when the row could not be written. The file is then kept: without it no
+    command and no server start would write that row again, and an enabled row
+    opens logins at the issuer (ADR-137)."""
+    from umrs.cli.admin.cascade import (
+        cli_db_pool,
+        mirror_to_pg,
+        warn_row_out_of_reach,
+    )
 
     store.set_oidc_subject(args.username, "")
-    mirror_to_pg(cli_db_pool(), store, args.username)
+    pool = cli_db_pool()
+    if not mirror_to_pg(pool, store, args.username):
+        print(
+            f"error: {args.username} is not deleted: the database still holds the "
+            "old record. The user file is kept, disabled; run the command again "
+            "after the fix.",
+            file=sys.stderr,
+        )
+        return ""
+    warn_row_out_of_reach(pool, args.username)
     path = store.delete(args.username)
     _remove_client_template(store, args.username)
     _maybe_unregister_from_server_config(args, store, args.username)
@@ -935,6 +954,8 @@ def _delete_purge(args: argparse.Namespace, store: UserStore, rec: UserRecord) -
     # RS-0 S-2: once the file is gone the sweep has no record to act on.
     _disable_and_cascade(store, args.username)
     path = _remove_record(args, store)
+    if not path:
+        return 1
     print(f"deleted {path}")
     return 0
 
@@ -954,13 +975,14 @@ def _refuse_last_admin(store: UserStore, username: str) -> bool:
 
 
 def _disable_and_cascade(store: UserStore, username: str) -> int:
-    """Disable, mirror the row, end what the account holds (RS-0 S-2)."""
+    """Disable, mirror the row, end what the account holds (RS-0 S-2).
+    Not 0 when the row or the cascade failed."""
     from umrs.cli.admin.cascade import cascade_account, cli_db_pool, mirror_to_pg
 
     store.set_disabled(username, True)
     pool = cli_db_pool()
-    mirror_to_pg(pool, store, username)
-    return cascade_account(pool, username)
+    written = mirror_to_pg(pool, store, username)
+    return cascade_account(pool, username) or int(not written)
 
 
 def _cmd_user_disable(args: argparse.Namespace, store: UserStore) -> int:

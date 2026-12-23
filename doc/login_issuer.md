@@ -161,6 +161,15 @@ so. The issuer then goes on with the old record until the site's server starts
 again. The same holds when the command prints
 `warning: users row not updated`: correct the cause and run it again.
 
+**Deleting an account** (`user delete alice --purge`) removes its file only when
+the database record is disabled and unlinked. If that record cannot be written,
+the command keeps the file, says so and ends with 1: correct the cause and run
+it again. Where the command finds no database settings or no site name, it
+cannot reach that record. It then deletes the file with a warning, and a later
+start of the server does not change the record. To close it, add the account
+again where both are found and delete it there. `umrs-issuer revoke` alone does
+not help: the person can log in again.
+
 **Give every record a project** (`umrs-server admin user add-to-project alice
 <project>`) before you move people over, or set `JWT_DEFAULT_PROJECT` at the
 site's gateway. A site token names the projects of the record and no others.
@@ -176,7 +185,11 @@ Removing or changing the link of a record ends what earlier logins get there.
 A subject that equals a username is accepted for that account only when none
 of its records names another subject. Records of one username that name
 different subjects are refused (`login.identity_ambiguous`). The audit row of a
-refused login holds the subject, so an administrator can link it.
+refused login holds the subject, so an administrator can link it. A subject is
+stored as `<redacted>` when it has other characters than ASCII letters, digits
+and `._:@+/-` (for example `|`), is longer than 96 characters, starts like a
+secret (for example `sk-`) or contains an IP address. Take it from the
+provider's user administration then.
 
 ## Second factor
 
