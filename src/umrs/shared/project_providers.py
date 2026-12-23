@@ -36,7 +36,11 @@ import ipaddress
 import logging
 from typing import Any
 
-from umrs.security.provider_url import _is_global_unicast
+from umrs.security.provider_url import (
+    FORBIDDEN_HOST_EXACT,
+    FORBIDDEN_HOST_SUFFIXES,
+    _is_global_unicast,
+)
 from umrs.shared.project_data_class import (
     _allowlist_entry_host,
     _canonical_host,
@@ -91,14 +95,30 @@ def provider_entry_host(entry: Any) -> str:
 
 
 def _is_public_host(host: str) -> bool:
-    """A global IP literal, or a name of two labels or more whose last label
-    starts with a letter (``0x7f.0.0.1`` and ``127.1`` are numbers to some
-    resolvers, not names)."""
+    """A global IP literal, or a public-looking name."""
     try:
-        ipaddress.ip_address(host)
+        address = ipaddress.ip_address(host)
     except ValueError:
-        return "." in host and host.rsplit(".", 1)[1][:1].isalpha()
-    return _is_global_unicast(host)
+        return _is_public_name(host)
+    # ``is_global`` also excludes shared address space (100.64.0.0/10).
+    return "%" not in host and address.is_global and _is_global_unicast(host)
+
+
+def _is_public_name(host: str) -> bool:
+    """Two labels or more, the last one starting with a letter (``0x7f.0.0.1``
+    and ``127.1`` are numbers to some resolvers, not names), and not one of
+    the infrastructure names a provider URL may never use."""
+    if host in FORBIDDEN_HOST_EXACT or host.endswith(FORBIDDEN_HOST_SUFFIXES):
+        return False
+    return "." in host and host.rsplit(".", 1)[1][:1].isalpha()
+
+
+def _is_stored_form(host: str) -> bool:
+    """True when *host* is what :func:`provider_entry_host` would store."""
+    try:
+        return provider_entry_host(host) == host
+    except ProviderEntryError:
+        return False
 
 
 def _parsed_target(target: Any) -> Any:
@@ -146,7 +166,9 @@ def source_destination(source: Any) -> str:
 def allowed_provider_hosts(pool: Any, project: str) -> frozenset[str]:
     """The project's list, read now (no cache: a removal takes effect at once).
 
-    Raises :class:`ProviderListUnreadable` when it cannot be read.
+    A stored row that the API would not have written (an internal name or
+    address, a wildcard: a row inserted by hand) is left out. Raises
+    :class:`ProviderListUnreadable` when the list cannot be read.
     """
     if pool is None or not project:
         raise ProviderListUnreadable("no database pool or no project")
@@ -155,7 +177,8 @@ def allowed_provider_hosts(pool: Any, project: str) -> frozenset[str]:
         try:
             cur = conn.cursor()
             cur.execute(_SELECT_HOSTS, (project,))
-            return frozenset(str(row[0]) for row in cur.fetchall())
+            hosts = [str(row[0]) for row in cur.fetchall()]
+            return frozenset(host for host in hosts if _is_stored_form(host))
         finally:
             pool.putconn(conn)
     except Exception as exc:

@@ -173,6 +173,34 @@ class TestOwnerChangesTheList:
         assert got.status_code == 200
         assert got.json()["project"]["allowed_providers"] is None
 
+    def test_a_committed_change_is_audited_even_if_the_read_back_fails(
+        self, conn, audit_events
+    ) -> None:
+        original = conn.commit
+
+        def commit_then_break() -> None:
+            original()
+            conn.broken = True
+
+        conn.commit = commit_then_break
+        resp = _patch(conn, "allow_provider", HOST)
+        assert resp.status_code == 200
+        assert resp.json()["provider"]["allowed_providers"] is None
+        assert ("proj-s", HOST) in conn.providers
+        assert [event for event, _kw in audit_events] == ["project.provider_allowed"]
+
+    def test_the_project_row_is_locked_for_the_change(self, conn) -> None:
+        seen: list[str] = []
+        original = conn._handle
+
+        def recording(sql, params, cur) -> None:
+            seen.append(sql)
+            original(sql, params, cur)
+
+        conn._handle = recording
+        _patch(conn, "allow_provider", HOST)
+        assert any("FROM projects" in sql and "FOR UPDATE" in sql for sql in seen)
+
     def test_the_list_is_capped(self, conn, audit_events) -> None:
         for n in range(pp.MAX_PROVIDER_HOSTS):
             conn.providers[("proj-s", f"h{n}.example.org")] = "alice"
@@ -231,6 +259,12 @@ REFUSED_ENTRIES = [
     "10.4.0.7",
     "169.254.169.254",
     "::1",
+    "db.internal",
+    "a.localhost",
+    "host.containers.internal",
+    "printer.local",
+    "100.64.0.1",  # shared address space
+    "2606:4700::1111%eth0",  # a scoped address
     "0x7f.0.0.1",  # a number to some resolvers, not a name
     "127.1",
     "2130706433",
@@ -337,6 +371,12 @@ class TestReader:
     @pytest.mark.parametrize("project", ["", None])
     def test_no_project_allows_nothing(self, project) -> None:
         assert not pp.project_allows_host(_Pool({"": {HOST}}), project, f"https://{HOST}")
+
+    @pytest.mark.parametrize("stored", ["localhost", "10.4.0.7", "relay.internal", "A.Example.com"])
+    def test_a_hand_written_row_the_api_would_refuse_is_left_out(self, stored) -> None:
+        pool = _Pool({"proj-s": {stored, HOST}})
+        assert pp.allowed_provider_hosts(pool, "proj-s") == frozenset({HOST})
+        assert not pp.project_allows_host(pool, "proj-s", f"http://{stored}:8000")
 
     def test_a_stored_wildcard_row_matches_nothing(self) -> None:
         """A row written past the API (the CHECK forbids it) is still inert."""

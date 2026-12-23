@@ -38,6 +38,7 @@ _INSERT = (
     "INSERT INTO project_allowed_providers (project_id, host, added_by)"
     " VALUES (%s, %s, %s) ON CONFLICT (project_id, host) DO NOTHING"
 )
+_LOCK = "SELECT project_id FROM projects WHERE project_id = %s FOR UPDATE"
 _DELETE = "DELETE FROM project_allowed_providers WHERE project_id = %s AND host = %s"
 
 
@@ -120,28 +121,37 @@ def _audit(action: str, row: dict[str, Any], identity: Any, host: str, changed: 
     )
 
 
+def _apply(conn: Any, project_id: str, action: str, host: str, actor: str) -> bool:
+    """One change in one transaction; the project row is locked so that two
+    changes at once cannot both pass the size check."""
+    try:
+        conn.cursor().execute(_LOCK, (project_id,))
+        if action == "allow_provider":
+            changed = _allow(conn, project_id, host, actor)
+        else:
+            changed = _remove(conn, project_id, host)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return changed
+
+
 def change_provider_list(
     conn: Any, row: dict[str, Any], action: str, raw_host: Any, identity: Any
 ) -> dict[str, Any]:
     """Apply one action and audit it; the changed host and the list after it.
 
     A refused entry (400) changes nothing and emits nothing. Repeating an
-    action is not an error: ``changed`` is then false.
+    action is not an error: ``changed`` is then false. The audit event is
+    written as soon as the change is committed, before the list is read back
+    (``allowed_providers`` is ``None`` when that read fails).
     """
     host = _entry_host(raw_host)
-    project_id = row["project_id"]
     actor = (identity.user_id or "").strip()
-    try:
-        if action == "allow_provider":
-            changed = _allow(conn, project_id, host, actor)
-        else:
-            changed = _remove(conn, project_id, host)
-        conn.commit()
-        hosts = list_hosts(conn, project_id)
-    except Exception:
-        conn.rollback()
-        raise
+    changed = _apply(conn, row["project_id"], action, host, actor)
     _audit(action, row, identity, host, changed)
+    hosts = hosts_or_none(conn, row["project_id"])
     return {"action": action, "host": host, "changed": changed, "allowed_providers": hosts}
 
 
