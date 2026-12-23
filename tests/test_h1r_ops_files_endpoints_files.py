@@ -114,11 +114,13 @@ def no_sleep(monkeypatch):
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
+    from transfer_site import site_allows
     from umrs.api.error_responses import structured_warning_exception_handler
     from umrs.api.files import get_project_s3_config, router
     from umrs.shared.warnings import UMRSWarningError
 
+    site_allows(monkeypatch, "relay", "direct")  # presign is direct transfer
     app = FastAPI()
     app.include_router(router)
     app.add_exception_handler(UMRSWarningError, structured_warning_exception_handler)

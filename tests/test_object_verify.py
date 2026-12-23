@@ -35,6 +35,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from transfer_site import site_allows
 from umrs.api import audit_events, files
 from umrs.data_catalog import provenance
 from umrs.jobs import adapters
@@ -340,6 +341,7 @@ def test_a_key_that_only_resembles_intake_is_ordinary(monkeypatch, key) -> None:
 
 
 def test_a_presigned_put_under_runs_or_reviews_is_refused(monkeypatch) -> None:
+    site_allows(monkeypatch, "relay", "direct")  # presign is direct transfer
     s3 = _S3()
     client = TestClient(_app(monkeypatch, s3, _Pool(), project="runs"))
     for project in ("runs", "reviews"):
@@ -354,6 +356,7 @@ def test_a_presigned_put_under_runs_or_reviews_is_refused(monkeypatch) -> None:
 
 
 def test_a_presigned_get_under_runs_still_works(monkeypatch) -> None:
+    site_allows(monkeypatch, "relay", "direct")  # presign is direct transfer
     client = TestClient(_app(monkeypatch, _S3(), _Pool(), project="runs"))
     r = client.post(
         "/umrs/files/presign",

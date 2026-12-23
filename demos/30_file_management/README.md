@@ -63,6 +63,12 @@ curl -sf "${UMRS_URL}/umrs/files/${FILE_KEY}/metadata" \
 
 ### Step 3: Generate a presigned download URL
 
+*(2026-12-24: steps 3 and 4 hand out a store URL, which is direct transfer.
+They answer only where the site's `site.yaml` `data_transfer.modes_allowed`
+lists `direct`; a site without that block is relay only and answers 409
+`intake.transfer_mode_not_allowed`. Download through
+`GET /umrs/files/download/<key>` there.)*
+
 ```bash
 curl -sf -X POST "${UMRS_URL}/umrs/files/presign" \
   -H "Content-Type: application/json" \

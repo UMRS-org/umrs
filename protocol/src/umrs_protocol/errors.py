@@ -704,6 +704,9 @@ FILES_ERRORS = {
     # configures the bucket and wins.
     "files.pipeline_settings_invalid": 400,
     "files.pipeline_in_config_file": 409,
+    # ADR-128 D-2 (2026-12-24): the site allows direct transfer but names no
+    # object store address for clients; the client downloads through the relay.
+    "files.direct_not_configured": 409,
 }
 
 HPCACCESS_ERRORS = {
