@@ -13,7 +13,9 @@ from issuer_fakes import CONFIG_ENV, account, read_config, settings
 from umrs import migrations
 from umrs.api import audit_events
 from umrs.api.audit_store import AuditStore
+from umrs.cli.admin.main import main as admin_main
 from umrs.issuer import cli
+from umrs.issuer.refusal import Refusal
 from umrs.issuer.store import IssuerStore
 
 MIGRATION = migrations.MIGRATIONS_DIR / "0162_login_grants.sql"
@@ -201,3 +203,48 @@ def test_an_unreachable_database_is_named(command, monkeypatch, capsys):
     assert command("revoke", "--user", "alice") == 1
     said = capsys.readouterr().err
     assert "database" in said and "hidden" not in said
+
+
+# ── the site's admin command and the issuer ─────────────────────────────────
+
+
+@pytest.fixture
+def admin(database, tmp_path, monkeypatch):
+    """``umrs-server admin user`` as the guide wants it run at site-a."""
+    site = tmp_path / "site.yaml"
+    site.write_text("name: site-a\n", encoding="utf-8")
+    monkeypatch.setenv("UMRS_SITE_CONFIG", str(site))
+    monkeypatch.setenv("UMRS_ADMIN_CLI_DB", "on")
+    for name in ("UMRS_DATA_CATALOG_DB", "DATABASE_URL"):
+        monkeypatch.setenv(name, database.url)
+    before = ("--user-files-dir", str(tmp_path / "user_files"), "--no-reload", "user")
+    return lambda *argv: admin_main([*before, *argv])
+
+
+def _refused(call, *args, **kwargs) -> str:
+    with pytest.raises(Refusal) as refused:
+        call(*args, **kwargs)
+    return refused.value.name
+
+
+@pytest.mark.parametrize("store", ["postgres"], indirect=True)
+def test_the_link_command_reaches_the_issuer(institution, admin):
+    place = institution()
+    assert admin("add", "carol", "--project", "p1") == 0
+    assert _refused(place.log_in, sub="subject-carol") == "identity_unknown"
+    assert admin("set-oidc-subject", "carol", "subject-carol") == 0
+    grant = place.log_in(sub="subject-carol").grant
+    assert place.issuer.exchange(grant, "site-a").username == "carol"
+    assert admin("set-oidc-subject", "carol") == 0
+    assert _refused(place.issuer.exchange, grant, "site-a") == "identity_ambiguous"
+    assert _refused(place.log_in, sub="subject-carol") == "identity_unknown"
+
+
+@pytest.mark.parametrize("store", ["postgres"], indirect=True)
+def test_the_subject_of_a_deleted_account_can_be_given_to_another(institution, admin, capsys):
+    place = institution()
+    assert admin("add", "carol", "--oidc-subject", "subject-carol") == 0
+    assert admin("delete", "carol", "--purge", "-y") == 0
+    assert admin("add", "dave", "--oidc-subject", "subject-carol") == 0
+    assert "users row not updated" not in capsys.readouterr().err
+    assert place.log_in(sub="subject-carol").username == "dave"

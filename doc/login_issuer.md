@@ -128,7 +128,7 @@ message names it.
 | Setting | Meaning |
 |---|---|
 | `issuer` | The `iss` of every site token. Required. |
-| `sites.<name>` | `<name>` is the site's `site.name`, under which its user records are stored. `key_file` is required; `other_key_file` is a second key to publish during a rotation; `label` and `path` are shown to clients. |
+| `sites.<name>` | `<name>` is the `name` in the site's `site.yaml`, under which its user records are stored. `key_file` is required; `other_key_file` is a second key to publish during a rotation; `label` and `path` are shown to clients. |
 | `provider` | An OpenID Connect provider that knows the issuer as a public client with PKCE. Leave it out only while `old_tokens` is `accept`. |
 | `provider.redirect_uri` | The one address registered at the provider: `<login path>/callback`, or a local address if the provider calls the client itself. |
 | `provider.client_callback` | Where `/callback` sends the browser on: the client on the person's own machine. |
@@ -148,8 +148,25 @@ The provider's subject has to be the `oidc_subject` of the person's records.
 Set it at every site where the person has an account:
 
 ```bash
-umrs-server admin user set-oidc-subject alice 0123456
+umrs-server admin user set-oidc-subject alice 0123456    # without a subject: unlink
 ```
+
+The issuer reads the user records from the database, not from the files in the
+site's `user_files`. Run every `admin user` command where it finds the site's
+`site.yaml` and database settings, for example with
+`umrs-server admin --deploy-dir <the site's directory> user ...`. Without them,
+or with `UMRS_ADMIN_CLI_DB=off`, a link, an unlink, a role or a disable does not
+reach the site's records in the database, and the command does not always say
+so. The issuer then goes on with the old record until the site's server starts
+again. The same holds when the command prints
+`warning: users row not updated`: correct the cause and run it again.
+
+**Give every record a project** (`umrs-server admin user add-to-project alice
+<project>`) before you move people over, or set `JWT_DEFAULT_PROJECT` at the
+site's gateway. A site token names the projects of the record and no others.
+With an empty list the account is `enabled` and gets its token, but a gateway
+without a default project refuses it with 401 `Token missing project_id claim`.
+A project that an older token got on the command line does not count.
 
 A login opens only the records that name its subject. The same username at
 another site can be somebody else, so a record there without the link is not

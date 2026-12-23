@@ -78,8 +78,10 @@ def test_every_token_has_its_own_id(institution):
 def test_a_record_without_projects_or_mail_names_none(institution):
     place = institution()
     place.store.put(account("site-a", "eve", projects=(), email=""))
-    claims = _claims(place.issuer.exchange(place.log_in(sub="eve").grant, "site-a").token)
+    grant = place.log_in(sub="eve").grant
+    claims = _claims(place.issuer.exchange(grant, "site-a").token)
     assert not {"project_id", "project_memberships", "email"} & claims.keys()
+    assert place.issuer.sites(grant)[0]["account"] == "enabled"  # as the guide says
 
 
 # ── the record of the target site decides ───────────────────────────────────

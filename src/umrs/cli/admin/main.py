@@ -56,6 +56,7 @@ _MUTATING_ACTIONS: frozenset = frozenset(
         "enable",
         "set-role",
         "set-slurm-account",
+        "set-oidc-subject",
         "add-to-project",
         "remove-from-project",
     }
@@ -905,11 +906,23 @@ def _delete_deprovision(
         print("The user record is kept; run the command again after the fix.", file=sys.stderr)
         return 1
 
+    path = _remove_record(args, store)
+    print(f"deprovisioned and deleted {path}")
+    return 0
+
+
+def _remove_record(args: argparse.Namespace, store: UserStore) -> str:
+    """Remove the JSON file and what refers to it. The ``users`` row stays,
+    disabled, without its login subject: kept there, the subject could not be
+    given to another account of this site (unique index of 0113)."""
+    from umrs.cli.admin.cascade import cli_db_pool, mirror_to_pg
+
+    store.set_oidc_subject(args.username, "")
+    mirror_to_pg(cli_db_pool(), store, args.username)
     path = store.delete(args.username)
     _remove_client_template(store, args.username)
     _maybe_unregister_from_server_config(args, store, args.username)
-    print(f"deprovisioned and deleted {path}")
-    return 0
+    return str(path)
 
 
 def _delete_purge(args: argparse.Namespace, store: UserStore, rec: UserRecord) -> int:
@@ -921,9 +934,7 @@ def _delete_purge(args: argparse.Namespace, store: UserStore, rec: UserRecord) -
         return 1
     # RS-0 S-2: once the file is gone the sweep has no record to act on.
     _disable_and_cascade(store, args.username)
-    path = store.delete(args.username)
-    _remove_client_template(store, args.username)
-    _maybe_unregister_from_server_config(args, store, args.username)
+    path = _remove_record(args, store)
     print(f"deleted {path}")
     return 0
 
