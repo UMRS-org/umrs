@@ -55,6 +55,51 @@ AUTH_ERRORS = {
     "auth.caller_identity_required": 401,
     # WP-16 round 2 (ops family): authorization-not-authentication (403).
     "auth.admin_required": 403,
+    # ADR-137: why a bearer token was refused, in the words of the site-token
+    # contract; the gateway sends the same words as X-Auth-Error.
+    "auth.site_tokens_disabled": 401,
+    "auth.bad_header": 401,
+    "auth.unknown_key": 401,
+    "auth.bad_signature": 401,
+    "auth.bad_claims": 401,
+    "auth.wrong_issuer": 401,
+    "auth.wrong_site": 401,
+    "auth.expired": 401,
+    "auth.not_yet_valid": 401,
+    "auth.lifetime_too_long": 401,
+    "auth.legacy_hs256_refused": 401,
+    "auth.idp_direct_refused": 401,
+    "auth.idp_client_refused": 401,
+    # The provider's key set could not be read: the token was not judged.
+    "auth.idp_keys_unavailable": 503,
+}
+
+# The login issuer (ADR-137 ST-7), a process of its own beside the site servers.
+LOGIN_ERRORS = {
+    "login.bad_request": 400,
+    "login.too_large": 413,
+    "login.rate_limited": 429,
+    # This way of logging in is not configured at this issuer.
+    "login.method_off": 403,
+    # The login was never begun here, was used already, or took too long.
+    "login.not_started": 401,
+    "login.provider_refused": 401,
+    "login.provider_unavailable": 503,
+    "login.id_token_refused": 401,
+    "login.old_token_refused": 401,
+    "login.old_token_used": 409,
+    "login.second_factor_required": 403,
+    # Who logged in is proven; which account that is, is not.
+    "login.identity_unknown": 403,
+    "login.identity_ambiguous": 403,
+    "login.account_disabled": 403,
+    "login.account_absent": 403,
+    "login.grant_unknown": 401,
+    "login.grant_expired": 401,
+    "login.grant_revoked": 401,
+    "login.site_unknown": 404,
+    "login.unavailable": 503,
+    "login.failure": 500,
 }
 
 PROVIDER_ERRORS = {
@@ -757,6 +802,15 @@ class PlatformError:
         )
 
     @classmethod
+    def login(cls, name: str, message: str, **detail: Any) -> PlatformError:
+        return cls(
+            code=f"login.{name}",
+            message=message,
+            http_status=LOGIN_ERRORS[f"login.{name}"],
+            detail=detail,
+        )
+
+    @classmethod
     def provider(cls, name: str, message: str, **detail: Any) -> PlatformError:
         return cls(
             code=f"provider.{name}",
@@ -1424,6 +1478,7 @@ def known_error_codes() -> dict[str, int]:
     for fam in (
         SESSION_ERRORS,
         AUTH_ERRORS,
+        LOGIN_ERRORS,
         PROVIDER_ERRORS,
         CURVE_ERRORS,
         PRESIGN_ERRORS,

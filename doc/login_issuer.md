@@ -1,0 +1,306 @@
+# Login issuer: guide for operators
+
+The login issuer gives one login for every HPC site of an institution
+(ADR-137). It is a small service of its own, `umrs-issuer`. A stand-alone
+installation does not need it.
+
+1. The person logs in once, at the institution's identity provider.
+2. The issuer checks the provider's signed answer, finds the person's UMRS
+   account and returns a **login grant**. The client keeps the grant and sends
+   it to the issuer only, never to a site.
+3. For each site, the client exchanges the grant for a **site token**. It is
+   valid at that site only, for at most an hour.
+
+Each site has its own signing key. The issuer holds the private keys; a site
+holds its public key and checks tokens without asking the issuer. When the
+issuer is down, tokens already issued work until they expire, and new logins
+and exchanges wait.
+
+## What is enforced
+
+- The issuer decides by the user record of the site the token is for, read at
+  every exchange. Without an enabled record there is no token. The token says
+  `admin` only when that record does.
+- A login needs an ID token of the configured provider, made for the configured
+  client, carrying the nonce the issuer gave out for this login. A login can be
+  completed once, within ten minutes.
+- An identity that no record names, that two accounts share, or whose records
+  are disabled is refused by name. Nobody gets an account or a project by
+  logging in.
+- The database holds SHA-256 hashes of grants, nonces and used tokens. Audit
+  rows and logs hold none of them, and no token or code.
+- Service tokens and the revocation of a person's logins are commands of the
+  operator. No HTTP route offers them.
+
+## Set it up
+
+Run the issuer as its own system user. It needs no container socket, no SSH
+key and no environment file of a site server.
+
+1. **Migrate the database** with `umrs-server admin migrate`. Migration 0162
+   adds the issuer's tables.
+
+2. **Create a database role** that can do only what the issuer needs:
+
+   ```sql
+   CREATE ROLE umrs_issuer LOGIN PASSWORD '...';
+   GRANT SELECT (venue, username, email, role, disabled, projects, oidc_subject) ON users TO umrs_issuer;
+   GRANT SELECT, INSERT, DELETE ON login_starts TO umrs_issuer;
+   GRANT SELECT, INSERT, UPDATE, DELETE ON login_grants TO umrs_issuer;
+   GRANT SELECT, INSERT ON login_used_tokens TO umrs_issuer;
+   GRANT INSERT, SELECT (event_id) ON audit_events TO umrs_issuer;
+   ```
+
+   The issuer does not start when one of these rights is missing.
+
+3. **Create one key per site**, as the issuer's user:
+
+   ```bash
+   umrs-issuer new-key --site site-a --out /etc/umrs-issuer/keys/site-a.key
+   ```
+
+   The file has mode 0600 and must stay the issuer's own. The issuer does not
+   start with a key file that others can read, or with one key for two sites.
+
+4. **Write the configuration file** and check it. It has to belong to root or
+   to the issuer's user, and nobody else may be able to change it: it names the
+   provider whose word is believed.
+
+   ```bash
+   export UMRS_ISSUER_CONFIG=/etc/umrs-issuer/issuer.json
+   umrs-issuer check
+   ```
+
+5. **Give each site its public key.** The site's server and gateway read it
+   through `JWT_SITE_KEYS_FILE`, together with `JWT_SITE_NAME` (the site's name
+   below) and `JWT_SITE_ISSUER` (`issuer` below):
+
+   ```bash
+   umrs-issuer public-keys --site site-a --out /srv/public-keys/site-a/keys.json
+   ```
+
+   The command replaces the file as a whole. Mount its directory into a
+   container, not the file, or the container keeps seeing the old one.
+
+6. **Start it** with `umrs-issuer serve`. It listens on `UMRS_ISSUER_HOST`
+   (default `127.0.0.1`), port `UMRS_ISSUER_PORT` (default 8020), and finds the
+   database by `DATABASE_URL` or the `DB_*` variables. The front end's web
+   server ends TLS and passes one path of the login origin to it, without that
+   prefix. Route the path straight to the issuer, not through a site's gateway.
+   Run one process: the request limits are counted in its memory.
+
+   Set a time limit for request headers and bodies at that web server, and let
+   nothing else reach the issuer's port. The issuer itself waits ten seconds for
+   a body and serves 20 requests of one address at once. Beyond 200 connections
+   in all it answers a plain 503.
+
+A missing, wrong or unknown setting stops the start with exit code 78, and the
+message names it.
+
+## The configuration file
+
+```json
+{
+  "issuer": "https://login.example.org/umrs",
+  "sites": {
+    "site-a": {
+      "key_file": "/etc/umrs-issuer/keys/site-a.key",
+      "label": "Site A",
+      "path": "/site-a"
+    }
+  },
+  "provider": {
+    "issuer": "https://idp.example.org",
+    "client_id": "...",
+    "authorize_url": "https://idp.example.org/authorize",
+    "token_url": "https://idp.example.org/token",
+    "keys_url": "https://idp.example.org/keys",
+    "redirect_uri": "https://login.example.org/umrs/callback",
+    "client_callback": "http://127.0.0.1:18338/callback",
+    "accepted_acr": ["..."]
+  },
+  "second_factor": {"admins": "report", "everyone": "off"},
+  "old_tokens": "off",
+  "trusted_proxies": ["127.0.0.1"]
+}
+```
+
+| Setting | Meaning |
+|---|---|
+| `issuer` | The `iss` of every site token. Required. |
+| `sites.<name>` | `<name>` is the `name` in the site's `site.yaml`, under which its user records are stored. `key_file` is required; `other_key_file` is a second key to publish during a rotation; `label` and `path` are shown to clients. |
+| `provider` | An OpenID Connect provider that knows the issuer as a public client with PKCE. Leave it out only while `old_tokens` is `accept`. |
+| `provider.redirect_uri` | The one address registered at the provider: `<login path>/callback`, or a local address if the provider calls the client itself. |
+| `provider.client_callback` | Where `/callback` sends the browser on: the client on the person's own machine. |
+| `provider.subject_claim` | The claim that holds the `oidc_subject` of the user records. Default `sub`. Choose only a claim that people cannot change and that is never given to somebody else. |
+| `provider.max_login_age_sec` | How long ago the person may have logged in at the provider. Default 3600, at most 86400. |
+| `provider.accepted_acr`, `provider.accepted_amr` | The values that prove a second factor; see below. |
+| `provider.requested_acr` | The `acr_values` to ask the provider for. Default: `accepted_acr`. |
+| `second_factor.admins`, `second_factor.everyone` | `off` (default), `report` or `enforce`. `everyone` includes administrators. |
+| `old_tokens` | `off` (default) or `accept`; see below. |
+| `trusted_proxies` | Addresses whose `X-Forwarded-For` is believed. Name the web server in front, or all clients share one request limit. |
+| `lifetimes` | `site_token_sec` (3600), `grant_sec` (604800), `admin_sec` (28800), `service_token_days` (30), `login_sec` (600). A file can shorten them, not lengthen them. |
+| `limits` | Requests per minute: `logins_per_address` (30), `logins_per_user` (10), `exchanges_per_address` (240), `exchanges_per_user` (60). `/callback` is counted apart, with the number of `logins_per_address`. |
+
+## Whose login it is
+
+The provider's subject has to be the `oidc_subject` of the person's records.
+Set it at every site where the person has an account:
+
+```bash
+umrs-server admin user set-oidc-subject alice 0123456    # without a subject: unlink
+```
+
+The issuer reads the user records from the database, not from the files in the
+site's `user_files`. Run every `admin user` command where it finds the site's
+`site.yaml` and database settings, for example with
+`umrs-server admin --deploy-dir <the site's directory> user ...`. Without them,
+or with `UMRS_ADMIN_CLI_DB=off`, a link, an unlink, a role or a disable does not
+reach the site's records in the database, and the command does not always say
+so. The issuer then goes on with the old record until the site's server starts
+again. The same holds when the command prints
+`warning: users row not updated`: correct the cause and run it again.
+
+**Deleting an account** (`user delete alice --purge`) removes its file only when
+the database record is disabled and unlinked. If that record cannot be written,
+the command keeps the file, says so and ends with 1: correct the cause and run
+it again. Where the command finds no database settings or no site name, it
+cannot reach that record. It then deletes the file with a warning, and a later
+start of the server does not change the record. To close it, add the account
+again where both are found and delete it there. `umrs-issuer revoke` alone does
+not help: the person can log in again.
+
+**Give every record a project** (`umrs-server admin user add-to-project alice
+<project>`) before you move people over, or set `JWT_DEFAULT_PROJECT` at the
+site's gateway. A site token names the projects of the record and no others.
+With an empty list the account is `enabled` and gets its token, but a gateway
+without a default project refuses it with 401 `Token missing project_id claim`.
+A project that an older token got on the command line does not count.
+
+A login opens only the records that name its subject. The same username at
+another site can be somebody else, so a record there without the link is not
+opened (`login.identity_ambiguous`), and `/sites` shows it as `not_linked`.
+Removing or changing the link of a record ends what earlier logins get there.
+
+A subject that equals a username is accepted for that account only when none
+of its records names another subject. Records of one username that name
+different subjects are refused (`login.identity_ambiguous`). The audit row of a
+refused login holds the subject, so an administrator can link it. A subject is
+stored as `<redacted>` when it has other characters than ASCII letters, digits
+and `._:@+/-` (for example `|`), is longer than 96 characters, starts like a
+secret (for example `sk-`) or contains an IP address. Take it from the
+provider's user administration then.
+
+## Second factor
+
+The issuer asks the provider for a second factor and checks the signed answer.
+A login counts as proven when the ID token's `acr` is one of `accepted_acr`.
+Only when the token has no `acr`, one of its `amr` values must be in
+`accepted_amr`. List only values that mean two factors by themselves.
+
+With `accepted_amr` alone nothing is asked for, and only a provider that asks
+by itself lets people pass. Set `requested_acr` for the others.
+`umrs-issuer check` and the start warn about this.
+
+With `report`, logins without it pass and their audit rows say `missing`.
+With `enforce` they are refused (`login.second_factor_required`), and so are
+exchanges of older grants without it. `admins` covers everybody whose record is
+an administrator's at one of the sites. An older platform token is no proof of
+a second factor.
+
+An administrator's rights last eight hours from the login at the provider.
+After that the grant still gives tokens, without the admin role, until the
+person logs in again.
+
+## Older platform tokens
+
+With `old_tokens: accept` and the deployment's `JWT_SECRET` in its environment,
+the issuer takes a valid token of `umrs-server admin token generate-jwt` as
+proof of login, once per token. The grant ends no later than that token would
+have. Roles and projects come from the user records, not from the token. Use it
+to move people over, then set it to `off` and remove the secret.
+
+Such a token proves a username. It opens the records of that name at every
+site, linked or not, as long as they do not name different subjects. Before you
+give a username to another person, end its logins (see below).
+
+## Service tokens
+
+A program that cannot log in gets a token for one site:
+
+```bash
+umrs-issuer service-token --site site-a --user svc-example --days 30 --out /run/svc/token
+```
+
+The account must exist at that site and be enabled. More than 30 days are
+refused. An administrator's record gives an ordinary token unless `--admin` is
+given. `--out -` writes the token to standard output. A service token cannot be
+withdrawn one by one: disable the account, or replace the site's key.
+
+## End a login
+
+- The client logs out.
+- `umrs-issuer revoke --user alice` ends every login of a person.
+- `umrs-server admin user disable alice` at a site ends new tokens for that
+  site at once. When no enabled record is left at any site, the issuer ends the
+  person's grants within 30 seconds, for good: enabling the account later does
+  not bring them back.
+
+Site tokens that are already out end by their own expiry; the site's own check
+of the account applies until then.
+
+## Replace a site's key
+
+1. Create the new key and name it as `other_key_file`; restart the issuer.
+2. Write the site's public key file again. It now holds both keys. Its servers
+   read it when the first token with the new key arrives.
+3. Swap `key_file` and `other_key_file`; restart the issuer.
+4. When the last token of the old key has ended (an hour, or up to 30 days with
+   service tokens), remove `other_key_file` and write the public file again.
+
+If a key was disclosed, do steps 1 to 4 at once and restart the site's servers
+and gateway, so that they drop the old key.
+
+## HTTP routes
+
+Requests are `POST` with a JSON object of at most 16 KiB; answers are JSON.
+
+| Route | Sends | Gets |
+|---|---|---|
+| `GET /info` | | `issuer`, `login_methods` (`provider`, `old_token`) |
+| `/start` | `{}` | `login` (secret, for the client only), `state`, `authorize_url`, `expires_in` |
+| `GET /callback` | the provider's answer | a redirect to `client_callback` with `code` and `state`, or `error` and `state` |
+| `/complete` | `login`, `state`, `code` | `grant`, `username`, `second_factor`, `expires_at` |
+| `/old-token` | `token` | as `/complete` |
+| `/sites` | `grant` | `sites`: `name`, `label`, `path` and `account` of every site. `account` is `enabled`, `disabled`, `absent` or `not_linked`; only `enabled` gives a token |
+| `/site-token` | `grant`, `site` | `token`, `site`, `username`, `roles`, `expires_at` |
+| `/logout` | `grant` | `ended` |
+| `GET /health` | | `status` |
+
+A client opens `authorize_url` in the browser and must compare the `state` that
+comes back with its own before it calls `/complete`.
+
+A refusal has the header `x-platform-error-code` and the same word as
+`error_id`:
+
+| Code | Status | What to do |
+|---|---|---|
+| `login.not_started`, `login.provider_refused`, `login.id_token_refused` | 401 | start the login again |
+| `login.old_token_refused`, `login.old_token_used` | 401, 409 | log in at the provider |
+| `login.grant_unknown`, `login.grant_expired`, `login.grant_revoked` | 401 | log in again |
+| `login.second_factor_required` | 403 | log in with a second factor |
+| `login.identity_unknown`, `login.identity_ambiguous`, `login.account_disabled`, `login.account_absent` | 403 | ask an administrator |
+| `login.method_off` | 403 | use a way named by `/info` |
+| `login.site_unknown` | 404 | use a site named by `/sites` |
+| `login.bad_request`, `login.too_large` | 400, 413 | correct the request |
+| `login.rate_limited` | 429 | wait for `Retry-After` seconds |
+| `login.provider_unavailable`, `login.unavailable` | 503 | try again; the grant is still good |
+| `login.failure` | 500 | read the issuer's log |
+
+## Audit rows
+
+`login.granted`, `login.refused`, `login.site_token`, `login.service_token` and
+`login.revoked` in `audit_events`. A site token's row and the token share the
+`jti`. Requests over a limit give one row per minute. Refusals that name no
+person give at most ten rows a minute for one address. A row that cannot be
+stored does not hold back the answer: the log has the row, and a warning.

@@ -319,7 +319,7 @@ still describe the code.
 - [doc/AI4S_PLATFORM_BOUNDARY.md](doc/AI4S_PLATFORM_BOUNDARY.md) — how this repository relates to the R4 repository, and the contracts between them
 - [DEVELOPMENT_OBJECTIVES.md](DEVELOPMENT_OBJECTIVES.md) — UMRS objectives and the design anchors referenced by docstrings
 - [doc/zmq_api_contract.md](doc/zmq_api_contract.md) — ZeroMQ control/data protocol (string commands)
-- [doc/admin_guide.md](doc/admin_guide.md), [doc/user_guide.md](doc/user_guide.md), [doc/onboarding.md](doc/onboarding.md), [doc/access_control.md](doc/access_control.md), [doc/multi_users.md](doc/multi_users.md), [deploy/](deploy/) site roots
+- [doc/admin_guide.md](doc/admin_guide.md), [doc/user_guide.md](doc/user_guide.md), [doc/onboarding.md](doc/onboarding.md), [doc/access_control.md](doc/access_control.md), [doc/login_issuer.md](doc/login_issuer.md), [doc/multi_users.md](doc/multi_users.md), [deploy/](deploy/) site roots
 - [doc/rag_implementation.md](doc/rag_implementation.md), [doc/set-up_pgvector.md](doc/set-up_pgvector.md), [doc/design_user_defined_models.md](doc/design_user_defined_models.md), [doc/s3_requirements_for_admin.md](doc/s3_requirements_for_admin.md)
 - [src/umrs/mini-rivault-llm/README.md](src/umrs/mini-rivault-llm/README.md) — GPU runtime stack
 - [doc/python_client.md](doc/python_client.md) — run a workflow with one command or from Python, over HTTPS

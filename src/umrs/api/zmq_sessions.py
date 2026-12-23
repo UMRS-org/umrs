@@ -92,8 +92,8 @@ def _refuse_auth(code: str, message: str, cause: Exception | None = None) -> NoR
     raise_typed(PlatformError.auth(code, message), cause=cause)
 
 
-def _extract_jwt_identity(authorization: str | None = Header(None)) -> _JWTIdentity:
-    """Extract full identity (sub, email, projects, roles) from the JWT bearer token."""
+def _bearer_claims(authorization: str | None) -> dict[str, Any]:
+    """The claims of the request's bearer token; a typed refusal otherwise."""
     from umrs.shared.auth import JWTError, resolve_jwt_secret, validate_jwt
 
     if not authorization:
@@ -101,42 +101,33 @@ def _extract_jwt_identity(authorization: str | None = Header(None)) -> _JWTIdent
     parts = authorization.split()
     if len(parts) != 2 or parts[0].lower() != "bearer":
         _refuse_auth("bad_scheme", "Authorization header must be 'Bearer <token>'")
-    token = parts[1]
     try:
-        claims = validate_jwt(token, resolve_jwt_secret())
+        return validate_jwt(parts[1], resolve_jwt_secret())
     except JWTError as exc:
-        _refuse_auth("bad_token", str(exc), cause=exc)
+        _refuse_auth(exc.reason or "bad_token", str(exc), cause=exc)
 
+
+def _claim_list(claims: dict[str, Any], *names: str) -> list[str]:
+    """The first of ``names`` that is set, as a list: a claim is a list or
+    one value."""
+    value = next((claims[name] for name in names if claims.get(name)), None)
+    if isinstance(value, str):
+        return [value]
+    return [str(item) for item in value] if isinstance(value, list) else []
+
+
+def _extract_jwt_identity(authorization: str | None = Header(None)) -> _JWTIdentity:
+    """Extract full identity (sub, email, projects, roles) from the JWT bearer token."""
+    claims = _bearer_claims(authorization)
     user_id = claims.get("sub") or claims.get("username") or claims.get("user_id")
     if not user_id:
         _refuse_auth("bad_token", "JWT missing 'sub' claim")
-
-    # Extract projects: support both list and single-value claim
-    projects_claim = claims.get("projects") or claims.get("project_id")
-    if isinstance(projects_claim, str):
-        projects = [projects_claim] if projects_claim else []
-    elif isinstance(projects_claim, list):
-        projects = [str(p) for p in projects_claim]
-    else:
-        projects = []
-
-    # Extract roles: support both list and single-value
-    roles_claim = claims.get("roles") or claims.get("role")
-    if isinstance(roles_claim, str):
-        roles = [roles_claim] if roles_claim else ["user"]
-    elif isinstance(roles_claim, list):
-        roles = [str(r) for r in roles_claim]
-    else:
-        roles = ["user"]
-    roles = _venue_roles(str(user_id), roles)
-
-    email = str(claims.get("email", ""))
-
+    roles = _claim_list(claims, "roles", "role") or ["user"]
     return _JWTIdentity(
         user_id=str(user_id),
-        email=email,
-        projects=projects,
-        roles=roles,
+        email=str(claims.get("email", "")),
+        projects=_claim_list(claims, "projects", "project_id"),
+        roles=_venue_roles(str(user_id), roles),
     )
 
 

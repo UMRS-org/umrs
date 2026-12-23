@@ -151,6 +151,11 @@ Or generate additional tokens later:
 umrs-server admin token generate-jwt --user alice --project default --days 90
 ```
 
+`--days` and `--token-days` take 1 to 365; a larger number is refused, not
+shortened. `UMRS_JWT_DEFAULT_DAYS` (30 when unset) has the same limit. An
+institution that runs a [login issuer](login_issuer.md) needs these tokens
+only until its users have moved to it.
+
 ### Common Post-Registration Steps
 
 For multi-cluster deployments, scope the Slurm account to a specific site:

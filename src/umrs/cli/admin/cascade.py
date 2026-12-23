@@ -62,16 +62,38 @@ def _actor() -> str:
         return "admin-cli"
 
 
-def mirror_to_pg(pool: Any, store: UserStore, username: str) -> None:
-    """Copy the record just written to the ``users`` row the server reads."""
+def mirror_to_pg(pool: Any, store: UserStore, username: str) -> bool:
+    """Copy the record just written to the ``users`` row the server reads.
+    False when that failed; True also when no database is configured here."""
     if pool is None:
-        return
+        return True
     from umrs.admin.user_store import mirror_record_to_pg, site_venue
 
     try:
         mirror_record_to_pg(pool, store.get(username), venue=site_venue())
     except Exception as exc:  # noqa: BLE001 — named in output; the sweep reads JSON too
         print(f"warning: users row not updated ({exc})", file=sys.stderr)
+        return False
+    return True
+
+
+def warn_row_out_of_reach(pool: Any, username: str) -> None:
+    """Say which ``users`` row a hard delete run from here cannot close."""
+    from umrs.admin.user_store import site_venue
+
+    if pool is None:
+        missing = "no database is configured here"
+    elif not site_venue():
+        missing = "no site name is configured here (site.yaml)"
+    else:
+        return
+    print(
+        f"warning: {missing}; if the site's database holds a row for {username}, "
+        "this command does not close it. Close it with "
+        "`umrs-server admin --deploy-dir <the site's directory> user add` and "
+        "`user delete --purge` for that name",
+        file=sys.stderr,
+    )
 
 
 def is_last_enabled_admin(store: UserStore, username: str) -> bool:
@@ -168,4 +190,5 @@ __all__ = [
     "cli_db_pool",
     "is_last_enabled_admin",
     "mirror_to_pg",
+    "warn_row_out_of_reach",
 ]

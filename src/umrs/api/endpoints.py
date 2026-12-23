@@ -324,7 +324,7 @@ def _jwt_claims(
         return validate_jwt(token, resolve_jwt_secret())
     except JWTError as exc:
         raise_typed(
-            PlatformError.auth("gateway_identity_required", str(exc)),
+            PlatformError.auth(exc.reason or "gateway_identity_required", str(exc)),
             cause=exc,
         )
 

@@ -18,6 +18,11 @@ a provider key) or that carry an IP address are redacted as well.
 Families (``event`` column):
 
     auth.failed               edge or UMRS refused a request's identity
+    login.granted             the issuer accepted a login (ADR-137)
+    login.refused             the issuer refused a login or an exchange
+    login.site_token          a site token was issued for a login grant
+    login.service_token       an operator issued a service token for one site
+    login.revoked             login grants ended before their time
     zmq.session_minted        a CURVE session (or account key) was registered
     zmq.session_revoked       a CURVE session ended before its TTL
     egress.denied             the egress policy refused a fetch
@@ -82,7 +87,7 @@ _SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _IPV4_IN_TEXT = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAX_KEY = 512
-_TOKEN_PREFIXES = ("eyj", "bearer", "umrs-admin-", "sk-", "hf_", "ghp_", "gho_")
+_TOKEN_PREFIXES = ("eyj", "bearer", "umrs-admin-", "umrs-grant-", "sk-", "hf_", "ghp_", "gho_")
 _MAX_LIST = 32
 _DENIED_SUFFIXES = frozenset({"failed", "denied", "invoke_refused", "refused"})
 
@@ -95,6 +100,30 @@ SECURITY_FAMILIES: dict[str, dict[str, str]] = {
         "route": "route",
         "count": "int",
     },
+    # ADR-137: never a token, a grant, a nonce or a code. ``detail`` is one word.
+    "login.granted": {"method": "code", "second_factor": "code", "ttl_seconds": "int"},
+    "login.refused": {
+        "route": "route",
+        "reason": "code",
+        "detail": "code",
+        "site": "id",
+        "subject": "id",
+    },
+    "login.site_token": {
+        "site": "id",
+        "jti": "id",
+        "admin": "bool",
+        "second_factor": "code",
+        "ttl_seconds": "int",
+    },
+    "login.service_token": {
+        "site": "id",
+        "jti": "id",
+        "username": "id",
+        "admin": "bool",
+        "days": "int",
+    },
+    "login.revoked": {"username": "id", "reason": "code", "count": "int"},
     "zmq.session_minted": {
         "session_id": "id",
         "kind": "code",

@@ -56,6 +56,7 @@ _MUTATING_ACTIONS: frozenset = frozenset(
         "enable",
         "set-role",
         "set-slurm-account",
+        "set-oidc-subject",
         "add-to-project",
         "remove-from-project",
     }
@@ -839,13 +840,13 @@ def _cmd_user_delete(args: argparse.Namespace, store: UserStore) -> int:
     if args.purge:
         return _delete_purge(args, store, rec)
     # Soft delete: mark disabled. Preserve job/audit history (Decision 1).
-    _disable_and_cascade(store, args.username)
+    rc = _disable_and_cascade(store, args.username)
     print(f"soft-deleted (disabled) user {rec.username}")
     print("Use `--purge` to remove the JSON file and revoke filesystem presence.")
     print(
         "Use `--purge --deprovision` to also remove S3 buckets, Postgres databases, and MinIO IAM user."
     )
-    return 0
+    return rc
 
 
 def _admin_s3_config_file() -> str | None:
@@ -905,11 +906,42 @@ def _delete_deprovision(
         print("The user record is kept; run the command again after the fix.", file=sys.stderr)
         return 1
 
+    path = _remove_record(args, store)
+    if not path:
+        return 1
+    print(f"deprovisioned and deleted {path}")
+    return 0
+
+
+def _remove_record(args: argparse.Namespace, store: UserStore) -> str:
+    """Remove the JSON file and what refers to it. The ``users`` row stays,
+    disabled, without its login subject: kept there, the subject could not be
+    given to another account of this site (unique index of 0113).
+
+    "" when the row could not be written. The file is then kept: without it no
+    command and no server start would write that row again, and an enabled row
+    opens logins at the issuer (ADR-137)."""
+    from umrs.cli.admin.cascade import (
+        cli_db_pool,
+        mirror_to_pg,
+        warn_row_out_of_reach,
+    )
+
+    store.set_oidc_subject(args.username, "")
+    pool = cli_db_pool()
+    if not mirror_to_pg(pool, store, args.username):
+        print(
+            f"error: {args.username} is not deleted: the database still holds the "
+            "old record. The user file is kept, disabled; run the command again "
+            "after the fix.",
+            file=sys.stderr,
+        )
+        return ""
+    warn_row_out_of_reach(pool, args.username)
     path = store.delete(args.username)
     _remove_client_template(store, args.username)
     _maybe_unregister_from_server_config(args, store, args.username)
-    print(f"deprovisioned and deleted {path}")
-    return 0
+    return str(path)
 
 
 def _delete_purge(args: argparse.Namespace, store: UserStore, rec: UserRecord) -> int:
@@ -921,9 +953,9 @@ def _delete_purge(args: argparse.Namespace, store: UserStore, rec: UserRecord) -
         return 1
     # RS-0 S-2: once the file is gone the sweep has no record to act on.
     _disable_and_cascade(store, args.username)
-    path = store.delete(args.username)
-    _remove_client_template(store, args.username)
-    _maybe_unregister_from_server_config(args, store, args.username)
+    path = _remove_record(args, store)
+    if not path:
+        return 1
     print(f"deleted {path}")
     return 0
 
@@ -943,13 +975,14 @@ def _refuse_last_admin(store: UserStore, username: str) -> bool:
 
 
 def _disable_and_cascade(store: UserStore, username: str) -> int:
-    """Disable, mirror the row, end what the account holds (RS-0 S-2)."""
+    """Disable, mirror the row, end what the account holds (RS-0 S-2).
+    Not 0 when the row or the cascade failed."""
     from umrs.cli.admin.cascade import cascade_account, cli_db_pool, mirror_to_pg
 
     store.set_disabled(username, True)
     pool = cli_db_pool()
-    mirror_to_pg(pool, store, username)
-    return cascade_account(pool, username)
+    written = mirror_to_pg(pool, store, username)
+    return cascade_account(pool, username) or int(not written)
 
 
 def _cmd_user_disable(args: argparse.Namespace, store: UserStore) -> int:
@@ -1460,6 +1493,23 @@ def _format_login_hint(
     return "\n".join(lines)
 
 
+#: The longest token the minting commands make. More is refused, not cut.
+MAX_TOKEN_DAYS = 365
+
+
+def _token_days(raw: str) -> int:
+    """argparse type of ``--days`` and ``--token-days``."""
+    try:
+        days = int(raw)
+    except ValueError:
+        days = 0
+    if not 1 <= days <= MAX_TOKEN_DAYS:
+        raise argparse.ArgumentTypeError(
+            f"{raw!r} is not a whole number of days from 1 to {MAX_TOKEN_DAYS}"
+        )
+    return days
+
+
 def _build_jwt_payload(
     user: str,
     email: str,
@@ -1863,9 +1913,9 @@ def _add_user_parsers(user_sub: argparse._SubParsersAction) -> None:
     add_p.add_argument(
         "--token-days",
         dest="token_days",
-        type=int,
+        type=_token_days,
         default=30,
-        help="Onboarding token validity in days (default: 30)",
+        help=f"Onboarding token validity in days, at most {MAX_TOKEN_DAYS} (default: 30)",
     )
     _add_gateway_url_args(
         add_p,
@@ -2075,13 +2125,16 @@ def _add_token_parsers(token_sub: argparse._SubParsersAction) -> None:
     )
     import os as _os
 
-    _default_days = int(_os.environ.get("UMRS_JWT_DEFAULT_DAYS", "30"))
     jwt_p.add_argument(
         "--days",
         "-d",
-        type=int,
-        default=_default_days,
-        help="Token validity in days. Default: 30 (or $UMRS_JWT_DEFAULT_DAYS)",
+        type=_token_days,
+        # A string: argparse holds a default to the same limit only then.
+        default=_os.environ.get("UMRS_JWT_DEFAULT_DAYS", "30"),
+        help=(
+            f"Token validity in days, at most {MAX_TOKEN_DAYS}. "
+            "Default: 30 (or $UMRS_JWT_DEFAULT_DAYS)"
+        ),
     )
     jwt_p.add_argument(
         "--secret",

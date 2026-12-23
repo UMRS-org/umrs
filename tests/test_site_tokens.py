@@ -20,6 +20,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from jwt.algorithms import RSAAlgorithm
 from umrs.shared import auth, site_tokens, token_policy
 
+from umrs_protocol.errors import ERROR_CODE_HEADER, known_error_codes
+
 # The gateway's tests pin the same checksum. The file on disk has a "|" inside
 # each token, because the secret scan refuses a whole JWT in a tracked file.
 VECTORS_SHA256 = "e0d7f0d24f82f6ea1930333030744b56e817efc0b80ba6c37737744b746abd15"
@@ -244,6 +246,20 @@ def test_the_standard_alphabet_is_refused(site_key, mark):
     assert _outcome(f"{signed}.{respelt}", settings, time.time()) == "bad_signature"
 
 
+@pytest.mark.parametrize("index", [0, 1], ids=["header", "claims"])
+@pytest.mark.parametrize("extra", ["==", "\n", "!"])
+def test_a_signed_segment_has_one_spelling(site_key, index, extra):
+    """Signed over the odd spelling itself, so the signature is right."""
+    parts = _site_token(site_key).split(".")[:2]
+    parts[index] += extra
+    signed = ".".join(parts).encode()
+    signature = base64.urlsafe_b64encode(site_key.sign(signed)).rstrip(b"=")
+    settings = site_tokens.SiteTokenSettings.from_env()
+    assert _outcome(b".".join((signed, signature)).decode(), settings, time.time()) == (
+        "bad_signature"
+    )
+
+
 @pytest.mark.parametrize("header", ["[" * 100_000, '"text"', "[]", "\\"])
 def test_a_malformed_header_is_an_ordinary_refusal(header):
     part = base64.urlsafe_b64encode(header.encode()).decode().rstrip("=")
@@ -273,16 +289,20 @@ def test_a_server_with_two_sites_takes_both(site_key, monkeypatch):
 def test_a_new_key_is_read_when_the_file_changes(site_key, tmp_path, monkeypatch):
     clock = _Clock()
     monkeypatch.setattr(site_tokens, "time", clock)
-    new_key = Ed25519PrivateKey.generate()
+    second, third = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
     settings = site_tokens.SiteTokenSettings.from_env()
-    site_tokens.verify_site_token(_site_token(site_key), settings)
-    both = [_public_jwk(site_key, "k1"), _public_jwk(new_key, "k2")]
-    _write_keys(tmp_path / "keys.json", both)
-
+    site_tokens.load_site_keys(settings)  # as at server start
     now = time.time()
-    assert _outcome(_site_token(new_key, "k2"), settings, now) == "unknown_key"  # too soon
+    # A look at the unchanged file does not start the wait.
+    assert _outcome(_site_token(second, "k2"), settings, now) == "unknown_key"
+    keys = [_public_jwk(site_key, "k1"), _public_jwk(second, "k2")]
+    _write_keys(tmp_path / "keys.json", keys)
+    assert _outcome(_site_token(second, "k2"), settings, now) is None
+
+    _write_keys(tmp_path / "keys.json", [*keys, _public_jwk(third, "k3")])
+    assert _outcome(_site_token(third, "k3"), settings, now) == "unknown_key"  # too soon
     clock.value += site_tokens.KEY_RELOAD_SEC
-    assert _outcome(_site_token(new_key, "k2"), settings, now) is None
+    assert _outcome(_site_token(third, "k3"), settings, now) is None
 
 
 def test_unknown_keys_do_not_read_the_file_each_time(site_key, monkeypatch):
@@ -335,6 +355,7 @@ def test_the_site_settings_come_together(site_key, monkeypatch, missing):
         ("JWT_IDP_CLIENT_CHECK", "report"),
         ("JWT_SITE_MAX_TTL_SEC", "1h"),
         ("JWT_SITE_MAX_TTL_SEC", "0"),
+        ("JWT_SITE_MAX_TTL_SEC", "9" * 5000),  # more digits than int() takes
         ("JWT_SITE_MAX_TTL_SEC", "+5"),
         ("JWT_SITE_MAX_TTL_SEC", "1_000"),
         ("JWT_SITE_MAX_TTL_SEC", "\uff11\uff10\uff10"),  # full-width digits
@@ -632,9 +653,18 @@ def test_a_token_of_another_site_is_a_401_at_the_routes(callers):
         with pytest.raises(HTTPException) as refused:
             call(foreign)
         assert refused.value.status_code == 401
+        assert refused.value.headers[ERROR_CODE_HEADER] == "auth.wrong_site"
 
 
-def test_a_provider_outage_is_a_401_at_the_routes(callers, monkeypatch, provider, provider_key):
+def test_every_reason_of_the_verifier_is_a_registered_code():
+    codes = known_error_codes()
+    reasons = {case["reason"] for case in VECTORS["cases"] if case["reason"]}
+    assert reasons
+    assert {codes.get(f"auth.{reason}") for reason in reasons} == {401}
+    assert codes["auth.idp_keys_unavailable"] == 503
+
+
+def test_a_provider_outage_is_a_503_at_the_routes(callers, monkeypatch, provider, provider_key):
     from fastapi import HTTPException
 
     endpoints, zmq_sessions, _bearer = callers
@@ -643,8 +673,8 @@ def test_a_provider_outage_is_a_401_at_the_routes(callers, monkeypatch, provider
     for call in (endpoints._caller_is_admin, zmq_sessions._extract_jwt_identity):
         with pytest.raises(HTTPException) as refused:
             call(token)
-        assert refused.value.status_code == 401
-        assert refused.value.__cause__.reason == "idp_keys_unavailable"
+        assert refused.value.status_code == 503
+        assert refused.value.headers[ERROR_CODE_HEADER] == "auth.idp_keys_unavailable"
 
 
 def test_a_zmq_session_reads_the_same_claims(callers):

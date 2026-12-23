@@ -1038,6 +1038,19 @@ def _load_jwks_document(jwks_url: str) -> dict:
     return document
 
 
+def provider_key(kid: str, jwks_url: str) -> dict:
+    """The provider's published key named *kid*, as its JWK.
+
+    The document is cached and downloaded again when *kid* is missing, at most
+    once every ``_JWKS_REFETCH_SEC``. ``reason`` is ``idp_keys_unavailable``
+    when it could not be read.
+    """
+    key_data = _find_jwks_key(_jwks_cache, kid) or _refetch_jwks_key(kid, jwks_url)
+    if key_data is None:
+        raise JWTError(f"No JWKS key found for kid={kid}")
+    return key_data
+
+
 def _rs256_key(key_data: dict) -> Any:
     """Convert a JWK selected by ``kid`` to an explicit RS256 key object."""
     import jwt
@@ -1077,22 +1090,14 @@ def _refetch_jwks_key(kid: str, jwks_url: str) -> dict | None:
 
 
 def _get_jwks_signing_key(token: str, jwks_url: str) -> Any:
-    """Return the RS256 key object that signed *token*.
-
-    Cache the JWKS document; re-fetch when *kid* is missing, at most once
-    every ``_JWKS_REFETCH_SEC``.
-    """
+    """Return the RS256 key object that signed *token*."""
     import jwt
 
     header = jwt.get_unverified_header(token)
     kid = header.get("kid")
     if not kid:
         raise JWTError("Token header missing 'kid' — cannot match JWKS key")
-
-    key_data = _find_jwks_key(_jwks_cache, kid) or _refetch_jwks_key(kid, jwks_url)
-    if key_data is None:
-        raise JWTError(f"No JWKS key found for kid={kid}")
-    return _rs256_key(key_data)
+    return _rs256_key(provider_key(kid, jwks_url))
 
 
 def _provider_jwks_url(token: str) -> str | None:
