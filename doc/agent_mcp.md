@@ -25,13 +25,16 @@ direct client. Login verification itself uses the selected HTTP gateway.
 For a token without connection hints, supply `--gateway-url` and, when needed,
 `--username`.
 
-The MCP server reads only UMRS-native configuration, in this order:
+The MCP server reads its configuration in this order:
 
 1. `--gateway-url` / `UMRS_GATEWAY_URL` and `UMRS_API_KEY` (or `UMRS_JWT`);
 2. the profile selected by `--profile` / `UMRS_PROFILE` / the current-profile
-   pointer, including its sibling `.token` file.
+   pointer, including its sibling `.token` file;
+3. without a token there, the unexpired login that R4 stored on this computer
+   (`login_profile` in R4's `sources.json`, then `tokens.json`), only when that
+   login was made for the same address.
 
-It never needs R4's `sources.json` or `tokens.json`. Do not put a production
+R4 is not needed. Its files are read when they exist and are never written. Do not put a production
 JWT in a shared MCP configuration file. Login with `umrs login` and leave the
 token in its mode-0600 UMRS profile token file instead.
 
