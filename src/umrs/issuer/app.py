@@ -15,6 +15,7 @@ import logging
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import asdict
 from typing import Any
 from urllib.parse import urlencode
 
@@ -188,6 +189,12 @@ def _site_token(issuer: Issuer, fields: dict[str, str]) -> dict[str, Any]:
     }
 
 
+def _keys(issuer: Issuer, fields: dict[str, str]) -> dict[str, Any]:
+    names = ("fingerprint", "added_by", "added_at", "last_used_at")
+    found = [asdict(key) for key in issuer.keys(fields["grant"])]
+    return {"keys": [{name: key[name] for name in names} for key in found]}
+
+
 async def _callback(request: Request) -> Response:
     """The provider's answer, passed on to the client on the person's own
     machine. Only the client that began the login can use it."""
@@ -221,6 +228,7 @@ async def _info(request: Request) -> Response:
     methods = {
         "provider": config.provider is not None,
         "old_token": bool(config.old_token_secret),
+        "security_key": config.security_keys,
     }
     return JSONResponse(
         {
@@ -251,6 +259,37 @@ _ROUTES = [
         ("token",),
         "logins",
         lambda issuer, fields: _login_answer(issuer.accept_old_token(fields["token"])),
+    ),
+    _post(
+        "/key-start",
+        (),
+        "logins",
+        lambda issuer, _fields: issuer.start_key_login(),
+    ),
+    _post(
+        "/key-complete",
+        ("challenge", "signature"),
+        "logins",
+        lambda issuer, fields: _login_answer(issuer.complete_key_login(**fields)),
+    ),
+    _post(
+        "/key-add-start",
+        _GRANT,
+        "logins",
+        lambda issuer, fields: issuer.start_key_enrolment(fields["grant"]),
+    ),
+    _post(
+        "/key-add",
+        ("grant", "challenge", "signature"),
+        "logins",
+        lambda issuer, fields: {"fingerprint": issuer.add_key(*fields.values())},
+    ),
+    _post("/keys", _GRANT, "exchanges", _keys),
+    _post(
+        "/key-remove",
+        ("grant", "fingerprint"),
+        "exchanges",
+        lambda issuer, fields: {"logins_ended": issuer.remove_key(*fields.values())},
     ),
     _post("/site-token", ("grant", "site"), "exchanges", _site_token),
     _post(

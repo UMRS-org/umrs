@@ -25,7 +25,14 @@ from .config import DAY, IssuerConfig, Site
 from .limits import RateLimit
 from .provider import LoginSecrets, Provider
 from .refusal import Refusal
-from .store import Account, Grant, IssuerStore
+from .security_key import (
+    Proof,
+    check_signature,
+    enrolment_text,
+    login_text,
+    read_public_key,
+)
+from .store import Account, Grant, IssuerStore, SecurityKey
 
 GRANT_PREFIX = "umrs-grant-"
 #: Administrator rights that end this soon are left out of a new token.
@@ -33,6 +40,12 @@ _SHORTEST_ADMIN_SEC = 60
 #: Logins that may wait for the provider at once. They hold a worker thread
 #: each, and exchanges need threads too when the provider hangs.
 PROVIDER_CALLS = 10
+#: Time to find the security key, touch it and type its PIN.
+KEY_CHALLENGE_SEC = 300
+#: A key can be added this long after the login that vouches for it.
+KEY_ADD_SEC = 900
+#: Security keys of one account at a time.
+MOST_KEYS = 5
 
 
 @dataclass(frozen=True)
@@ -247,6 +260,173 @@ class Issuer:
                 else "invalid",
             ) from exc
 
+    # ── login with a security key ───────────────────────────────────────────
+
+    def _asked_keys(self) -> None:
+        if not self.config.security_keys:
+            raise Refusal("method_off", "This issuer does not accept security keys")
+
+    def _challenge(self, text: Callable[[str], bytes]) -> dict[str, Any]:
+        """Stored is the hash of the whole text to sign, so a challenge is good
+        for its one purpose, issuer and account."""
+        challenge = secrets.token_urlsafe(32)
+        lifetime = min(KEY_CHALLENGE_SEC, self.config.lifetimes.login_sec)
+        signed = sha256(text(challenge)).hexdigest()
+        self._store.add_start(signed, self._now() + lifetime)
+        return {"challenge": challenge, "expires_in": lifetime}
+
+    def _answered(self, text: bytes, signature: str) -> Proof:
+        """One try per challenge: it is used up before the signature is read."""
+        if not self._store.take_start(sha256(text).hexdigest(), self._now()):
+            raise Refusal(
+                "not_started",
+                "This challenge is unknown, was used already or took too long",
+            )
+        return check_signature(signature, text)
+
+    def _login_text(self, challenge: str) -> bytes:
+        return login_text(self.config.issuer, challenge)
+
+    def start_key_login(self) -> dict[str, Any]:
+        """The same for everybody: it does not ask who logs in."""
+        self._asked_keys()
+        return self._challenge(self._login_text)
+
+    def complete_key_login(self, challenge: str, signature: str) -> Login:
+        """The key's signature, for a grant with a proven second factor. Who it
+        is follows from the key, and is looked up after the signature."""
+        self._asked_keys()
+        proof = self._answered(self._login_text(challenge), signature)
+        key = self._store.key(proof.fingerprint)
+        if key is None or key.revoked:
+            raise Refusal(
+                "key_unknown",
+                "This security key is not enrolled",
+                detail="removed" if key else "unknown",
+                user=key.username if key else "",
+                key=proof.fingerprint,
+            )
+        accounts, now = self._accounts_of_user(key.username, key.subject), self._now()
+        grant = Grant(
+            username=key.username,
+            subject=key.subject,
+            method="security_key",
+            second_factor=True,
+            proven_at=now,
+            expires_at=now + self.config.lifetimes.grant_sec,
+        )
+        return self._grant(grant, accounts, used_key=proof)
+
+    # ── the security keys of an account ─────────────────────────────────────
+
+    def _person(self, raw_grant: str) -> Grant:
+        """The grant, if it still opens one of the person's records."""
+        self._asked_keys()
+        grant = self._live_grant(raw_grant)
+        self._accounts_of_user(grant.username, grant.subject)
+        return grant
+
+    def _may_add_key(self, raw_grant: str) -> Grant:
+        """A key counts as a second factor from then on, so only a login that
+        proved one, just now, can add it: whatever ``second_factor`` says."""
+        grant = self._person(raw_grant)
+        if not grant.second_factor:
+            raise Refusal(
+                "second_factor_required",
+                "Log in with a second factor to add a security key, "
+                "or ask an administrator to add it",
+                user=grant.username,
+            )
+        if grant.created_at + KEY_ADD_SEC <= self._now():
+            raise Refusal(
+                "login_too_old",
+                "Log in again, then add the security key",
+                user=grant.username,
+            )
+        return grant
+
+    def _enrolment_text(self, username: str, challenge: str) -> bytes:
+        return enrolment_text(self.config.issuer, username, challenge)
+
+    def start_key_enrolment(self, raw_grant: str) -> dict[str, Any]:
+        user = self._may_add_key(raw_grant).username
+        return {
+            "username": user,
+            **self._challenge(lambda text: self._enrolment_text(user, text)),
+        }
+
+    def add_key(self, raw_grant: str, challenge: str, signature: str) -> str:
+        """The new key has to sign too: with its PIN, and by who holds it."""
+        grant = self._may_add_key(raw_grant)
+        text = self._enrolment_text(grant.username, challenge)
+        proof = self._answered(text, signature)
+        self._add_key(
+            SecurityKey(
+                fingerprint=proof.fingerprint,
+                username=grant.username,
+                subject=grant.subject,
+                counter=proof.counter,
+                added_by="person",
+            )
+        )
+        return proof.fingerprint
+
+    def add_key_of(self, username: str, public_key: str) -> str:
+        """The operator's command: who the key belongs to is the operator's word."""
+        self._asked_keys()
+        fingerprint = read_public_key(public_key).fingerprint
+        records = self._store.accounts_of(username).values()
+        named = {record.subject for record in records if not record.disabled} - {""}
+        subject = min(named, default="")
+        self._accounts_of_user(username, subject)  # refuses when they name two
+        self._add_key(SecurityKey(fingerprint, username, subject, 0, "operator"))
+        return fingerprint
+
+    def _add_key(self, key: SecurityKey) -> None:
+        user, shown = key.username, key.fingerprint
+        outcome = self._store.add_key(key, MOST_KEYS, self._now())
+        if outcome == "full":
+            message = f"An account has at most {MOST_KEYS} security keys; remove one"
+            raise Refusal("key_limit", message, user=user, key=shown)
+        if outcome == "known":
+            message = "This security key is enrolled already"
+            raise Refusal("key_known", message, user=user, key=shown)
+        emit_security(
+            "login.key_added",
+            actor=user if key.added_by == "person" else "operator",
+            username=user,
+            key=shown,
+        )
+
+    def keys(self, raw_grant: str) -> list[SecurityKey]:
+        return self._store.keys_of(self._person(raw_grant).username)
+
+    def keys_of(self, username: str) -> list[SecurityKey]:
+        return self._store.keys_of(username)
+
+    def remove_key(self, raw_grant: str, key: str) -> int:
+        """One of the person's own keys. How many logins ended with it."""
+        user = self._person(raw_grant).username
+        return self._remove_keys(user, key, "person")[1]
+
+    def remove_keys_of(self, username: str, key: str | None) -> int:
+        """One key of the account, or all of them with None. How many were removed."""
+        return len(self._remove_keys(username, key, "operator")[0])
+
+    def _remove_keys(
+        self, user: str, key: str | None, reason: str
+    ) -> tuple[list[str], int]:
+        removed, ended = self._store.remove_keys(user, key, reason, self._now())
+        if key is not None and not removed:
+            message = "The account has no such security key"
+            raise Refusal("key_unknown", message, user=user)
+        actor = user if reason == "person" else "operator"
+        for fingerprint in removed:
+            _audit_key_removed(actor, user, fingerprint, reason)
+        if ended:
+            _audit_revoked(user, "key_removed", ended)
+        return removed, ended
+
     # ── who it is ───────────────────────────────────────────────────────────
 
     def _accounts_of_identity(
@@ -260,36 +440,62 @@ class Issuer:
             raise Refusal("identity_unknown", message, subject=identity)
         is_name = any(account.username == identity for account in accounts)
         subject = "" if by_name and is_name else identity
+        return subject, self._enabled(accounts, subject, identity)
+
+    def _enabled(
+        self, accounts: list[Account], subject: str, identity: str
+    ) -> list[Account]:
+        """Those of ``accounts``, the records of one name, that the login opens."""
         if not _one_person(accounts, subject):
             raise Refusal(
                 "identity_ambiguous",
                 "The user records do not agree on whose login this is; ask an administrator",
                 subject=identity,
             )
+        if not any(_opens(account, accounts, subject) for account in accounts):
+            message = "The account is not linked to this login any more"
+            raise Refusal(
+                "identity_ambiguous",
+                message,
+                user=accounts[0].username,
+                subject=subject,
+            )
         enabled = _opened(accounts, subject)
         if not enabled:
             message = "This account is disabled"
             raise Refusal("account_disabled", message, user=accounts[0].username)
-        return subject, enabled
+        return enabled
+
+    def _accounts_of_user(self, username: str, subject: str) -> list[Account]:
+        """The enabled records that a proof for this name and subject opens."""
+        accounts = [*self._store.accounts_of(username).values()]
+        if not accounts:
+            message = "No UMRS account belongs to this login"
+            raise Refusal("identity_unknown", message, user=username)
+        return self._enabled(accounts, subject, subject or username)
 
     def _grant(
-        self, grant: Grant, accounts: list[Account], used_token: str | None = None
+        self,
+        grant: Grant,
+        accounts: list[Account],
+        used_token: str | None = None,
+        used_key: Proof | None = None,
     ) -> Login:
         user = grant.username
         self._logins.check(user, user=user)
         admin = any(account.role == "admin" for account in accounts)
         second_factor = self._second_factor(grant, admin)
         raw, now = GRANT_PREFIX + secrets.token_urlsafe(32), self._now()
-        if not self._store.add_grant(_hash(raw), grant, now, used_token):
-            raise Refusal(
-                "old_token_used", "This token was used for a login before", user=user
-            )
+        key = (used_key.fingerprint, used_key.counter) if used_key else None
+        if not self._store.add_grant(_hash(raw), grant, now, used_token, key):
+            raise _used_before(user, used_key)
         emit_security(
             "login.granted",
             actor=user,
             method=grant.method,
             second_factor=second_factor,
             ttl_seconds=int(grant.expires_at - now),
+            **({"key": used_key.fingerprint} if used_key else {}),
         )
         return Login(raw, user, grant.second_factor, int(grant.expires_at))
 
@@ -417,6 +623,9 @@ class Issuer:
         """End the grants of disabled and deleted accounts; clean up."""
         for username, count in Counter(self._store.sweep(self._now())).items():
             _audit_revoked(username, "account_disabled", count)
+        if self.config.security_keys:
+            for username, key in self._store.sweep_keys(self._now()):
+                _audit_key_removed("issuer", username, key, "account_disabled")
 
     # ── service tokens ──────────────────────────────────────────────────────
 
@@ -447,6 +656,25 @@ class Issuer:
         return SiteToken(token, site.name, username, claims["roles"], claims["exp"])
 
 
+def _used_before(user: str, key: Proof | None) -> Refusal:
+    if key is None:
+        message = "This token was used for a login before"
+        return Refusal("old_token_used", message, user=user)
+    return Refusal(
+        "key_refused",
+        "This is not the newest signature of the security key; log in again",
+        detail="counter",
+        user=user,
+        key=key.fingerprint,
+    )
+
+
+def _audit_key_removed(actor: str, username: str, key: str, reason: str) -> None:
+    emit_security(
+        "login.key_removed", actor=actor, username=username, key=key, reason=reason
+    )
+
+
 def _audit_revoked(username: str, reason: str, count: int) -> None:
     actors = {"logout": username, "administrator": "operator"}
     actor = actors.get(reason, "issuer")
@@ -456,7 +684,9 @@ def _audit_revoked(username: str, reason: str, count: int) -> None:
 
 
 def audit_refusal(refusal: Refusal, route: str) -> None:
-    known = {"detail": refusal.detail, "site": refusal.site, "subject": refusal.subject}
+    known = {
+        name: getattr(refusal, name) for name in ("detail", "site", "subject", "key")
+    }
     emit_security(
         "login.refused",
         actor=refusal.user,

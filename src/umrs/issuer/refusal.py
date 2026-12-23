@@ -8,8 +8,8 @@ from umrs_protocol.errors import PlatformError
 class Refusal(Exception):
     """``name`` is a ``login.*`` code (:data:`umrs_protocol.errors.LOGIN_ERRORS`).
 
-    ``detail`` is one word for the audit row; ``user``, ``subject`` and
-    ``site`` are what was known by then. The message is what the client sees.
+    ``detail`` is one word for the audit row; ``user``, ``subject``, ``site``
+    and ``key`` (a fingerprint) are what was known by then. The message is what the client sees.
     None of them may hold a token, a grant, a nonce or a code.
     """
 
@@ -22,6 +22,7 @@ class Refusal(Exception):
         user: str = "",
         subject: str = "",
         site: str = "",
+        key: str = "",
         retry_after: int = 0,
     ) -> None:
         super().__init__(message)
@@ -31,4 +32,5 @@ class Refusal(Exception):
         self.user = user
         self.subject = subject
         self.site = site
+        self.key = key
         self.retry_after = retry_after

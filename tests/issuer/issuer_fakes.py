@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 from umrs.issuer import keys
 from umrs.issuer.config import CONFIG_ENV, IssuerConfig
-from umrs.issuer.store import Account, Grant
+from umrs.issuer.store import Account, Grant, SecurityKey
 
 SITES = ("site-a", "site-b")
 ISSUER = "https://login.example.org/umrs"
@@ -88,6 +88,7 @@ class MemoryStore:
     starts: dict[str, float] = field(default_factory=dict)
     grants: dict[str, Grant] = field(default_factory=dict)
     used: set[str] = field(default_factory=set)
+    keys: dict[str, SecurityKey] = field(default_factory=dict)
 
     def put(self, *accounts: Account) -> None:
         """Add or replace records."""
@@ -99,7 +100,7 @@ class MemoryStore:
         self.accounts = [item for item in self.accounts if item.username != username]
 
     def stored_text(self) -> str:
-        return repr((self.starts, self.grants, self.used))
+        return repr((self.starts, self.grants, self.used, self.keys))
 
     def accounts_of(self, username: str) -> dict[str, Account]:
         return {item.site: item for item in self.accounts if item.username == username}
@@ -116,11 +117,11 @@ class MemoryStore:
     def take_start(self, nonce_hash: str, now: float) -> bool:
         return self.starts.pop(nonce_hash, now) > now
 
-    def add_grant(self, grant_hash, grant, _now, used_token=None) -> bool:
-        if used_token in self.used:
+    def add_grant(self, grant_hash, grant, now, used_token=None, used_key=None) -> bool:
+        if used_token in self.used or not self._use_key(used_key, now):
             return False
         self.used |= {used_token} - {None}
-        self.grants[grant_hash] = grant
+        self.grants[grant_hash] = replace(grant, created_at=now)
         return True
 
     def grant(self, grant_hash: str) -> Grant | None:
@@ -134,6 +135,49 @@ class MemoryStore:
     def revoke(self, grant_hash: str, _reason: str, _now: float) -> int:
         live = grant_hash in self.grants and not self.grants[grant_hash].revoked
         return self._end([grant_hash]) if live else 0
+
+    # Security keys.
+
+    def _use_key(self, used: tuple[str, int] | None, now: float) -> bool:
+        if used is None:
+            return True
+        key, counter = self.keys[used[0]], used[1]
+        if key.revoked or not (counter > key.counter or counter == key.counter == 0):
+            return False
+        self.keys[used[0]] = replace(key, counter=counter, last_used_at=now)
+        return True
+
+    def key(self, fingerprint: str) -> SecurityKey | None:
+        return self.keys.get(fingerprint)
+
+    def keys_of(self, username: str) -> list[SecurityKey]:
+        return [k for k in self.keys.values() if k.username == username and not k.revoked]
+
+    def add_key(self, key: SecurityKey, most: int, now: float) -> str:
+        if len(self.keys_of(key.username)) >= most:
+            return "full"
+        old = self.keys.get(key.fingerprint)
+        if old and not old.revoked:
+            return "known"
+        counter = max(key.counter, old.counter if old else 0)
+        self.keys[key.fingerprint] = replace(key, counter=counter, added_at=now)
+        return "added"
+
+    def remove_keys(self, username, fingerprint, _reason, now) -> tuple[list[str], int]:
+        gone = [k for k in self.keys_of(username) if fingerprint in (None, k.fingerprint)]
+        for key in gone:
+            self.keys[key.fingerprint] = replace(key, revoked=True)
+        ends = [
+            name
+            for name, grant in self._live(now).items()
+            if gone and (grant.username, grant.method) == (username, "security_key")
+        ]
+        return [key.fingerprint for key in gone], self._end(ends)
+
+    def sweep_keys(self, now: float) -> list[tuple[str, str]]:
+        enabled = {item.username for item in self.accounts if not item.disabled}
+        names = {key.username for key in self.keys.values()} - enabled
+        return [(name, key) for name in names for key in self.remove_keys(name, None, "", now)[0]]
 
     def _live(self, now: float) -> dict[str, Grant]:
         return {k: g for k, g in self.grants.items() if not g.revoked and g.expires_at > now}

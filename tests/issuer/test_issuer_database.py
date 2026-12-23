@@ -1,10 +1,13 @@
-"""Migration 0162, the issuer's role, and the commands against a database."""
+"""Migrations 0162 and 0163, the issuer's role, and the commands against a database."""
 
 from __future__ import annotations
 
 import json
 import stat
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import closing
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -12,26 +15,33 @@ import jwt
 import psycopg2
 import pytest
 from issuer_fakes import CONFIG_ENV, account, read_config, settings
+from soft_key import PLAIN, SoftKey
 from umrs import migrations
 from umrs.api import audit_events
 from umrs.api.audit_store import AuditStore
 from umrs.cli.admin.main import main as admin_main
 from umrs.issuer import cli
+from umrs.issuer.config import ConfigError
 from umrs.issuer.refusal import Refusal
-from umrs.issuer.store import IssuerStore
+from umrs.issuer.store import _LOCK_KEYS_OF, IssuerStore, SecurityKey
 
-MIGRATION = migrations.MIGRATIONS_DIR / "0162_login_grants.sql"
+MIGRATIONS = {
+    version: migrations.MIGRATIONS_DIR / name
+    for version, name in (("0162", "0162_login_grants.sql"), ("0163", "0163_login_keys.sql"))
+}
 
 
-def test_0162_follows_0161_and_is_the_only_one_with_its_number():
+@pytest.mark.parametrize("version", MIGRATIONS)
+def test_the_migration_follows_and_is_the_only_one_with_its_number(version):
     versions = [version for version, _ in migrations.get_migration_files()]
-    assert versions.count("0162") == 1
-    assert dict(migrations.get_migration_files())["0162"] == MIGRATION
-    assert versions.index("0162") == versions.index("0161") + 1
+    assert versions.count(version) == 1
+    assert dict(migrations.get_migration_files())[version] == MIGRATIONS[version]
+    assert versions.index(version) == versions.index(f"{int(version) - 1:04}") + 1
 
 
-def test_0162_can_run_twice(database):
-    database.run(MIGRATION.read_text(encoding="utf-8"))
+@pytest.mark.parametrize("version", MIGRATIONS)
+def test_the_migration_can_run_twice(database, version):
+    database.run(MIGRATIONS[version].read_text(encoding="utf-8"))
 
 
 @pytest.mark.parametrize("value", ["umrs-grant-abc", "", "A" * 64, "a" * 63])
@@ -207,6 +217,81 @@ def test_an_unreachable_database_is_named(command, monkeypatch, capsys):
     assert "database" in said and "hidden" not in said
 
 
+@pytest.fixture
+def key_command(command, tmp_path):
+    """The commands with security keys accepted; ``add(key)`` runs ``add-key``."""
+    read_config(tmp_path, settings(tmp_path, security_keys="accept"))
+    file = tmp_path / "key.pub"
+
+    def add(key: SoftKey) -> int:
+        file.write_text(key.line, encoding="ascii")
+        return command("add-key", "--user", "alice", "--public-key", str(file))
+
+    return SimpleNamespace(run=command, add=add)
+
+
+def test_the_operator_adds_and_lists_a_key(key_command, tmp_path, capsys):
+    key = SoftKey()
+    assert [key_command.add(key), key_command.add(key)] == [0, 1]
+    assert "enrolled already" in capsys.readouterr().err
+    assert key_command.add(SoftKey(PLAIN)) == 1
+    assert "FIDO2" in capsys.readouterr().err
+    assert key_command.run("keys", "--user", "alice") == 0
+    said = capsys.readouterr().out
+    assert key.fingerprint in said and "by operator, last used never" in said
+    read_config(tmp_path, settings(tmp_path))
+    assert key_command.add(SoftKey()) == 1  # off
+
+
+def test_the_operator_removes_the_named_key_or_all(key_command, database, capsys):
+    keys = [SoftKey() for _ in range(3)]
+    assert [key_command.add(key) for key in keys] == [0, 0, 0]
+    remove = ("remove-key", "--user", "alice")
+
+    def live() -> int:
+        return database.run("SELECT count(*) FROM login_keys WHERE revoked_at IS NULL")[0][0]
+
+    assert (key_command.run(*remove, "--fingerprint", ""), live()) == (1, 3)
+    assert (key_command.run(*remove, "--fingerprint", keys[0].fingerprint), live()) == (0, 2)
+    assert (key_command.run(*remove, "--all"), live()) == (0, 0)
+    assert "removed 2 security key(s)" in capsys.readouterr().out
+
+
+def test_a_key_waits_for_the_others_of_its_account(database, pool):
+    """Without this, keys added at once could pass the most."""
+    store, new = IssuerStore(pool, ["site-a"]), SoftKey().fingerprint
+    other = psycopg2.connect(database.url)
+    with ThreadPoolExecutor(1) as thread, closing(other), other.cursor() as cursor:
+        cursor.execute(_LOCK_KEYS_OF, ("alice",))
+        cursor.execute(
+            "INSERT INTO login_keys (fingerprint, username, added_by, added_at)"
+            " VALUES (%s, 'alice', 'person', now())",
+            (SoftKey().fingerprint,),
+        )
+        key = SecurityKey(new, "alice", "", 0, "person")
+        adding = thread.submit(store.add_key, key, 1, 0.0)
+        with pytest.raises(FutureTimeout):
+            adding.result(timeout=0.5)
+        other.commit()
+        assert adding.result(timeout=30) == "full"
+
+
+def test_the_right_on_keys_is_needed_only_when_they_are_accepted(database, pool):
+    role = database.run(
+        "SELECT grantee FROM information_schema.role_table_grants"
+        " WHERE table_name = 'login_keys' AND grantee LIKE 'issuer_%%'"
+    )[0][0]
+    store = IssuerStore(pool, ["site-a"])
+    database.run(f"REVOKE INSERT ON login_keys FROM {role}")
+    try:
+        store.check()
+        with pytest.raises(ConfigError, match="INSERT on login_keys"):
+            store.check(security_keys=True)
+    finally:
+        database.run(f"GRANT INSERT ON login_keys TO {role}")
+    store.check(security_keys=True)
+
+
 # ── the site's admin command and the issuer ─────────────────────────────────
 
 
@@ -316,7 +401,9 @@ def test_a_purge_that_cannot_reach_the_record_says_so(
     admin, database, tmp_path, monkeypatch, capsys, missing
 ):
     """And the way out that the guide gives closes the record."""
-    record = "SELECT disabled, oidc_subject FROM users WHERE (venue, username) = ('site-a', 'carol')"
+    record = (
+        "SELECT disabled, oidc_subject FROM users WHERE (venue, username) = ('site-a', 'carol')"
+    )
     file = _carol(admin, tmp_path)
     if missing == "database":
         monkeypatch.setenv("UMRS_ADMIN_CLI_DB", "off")

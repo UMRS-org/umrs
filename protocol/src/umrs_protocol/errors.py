@@ -89,6 +89,13 @@ LOGIN_ERRORS = {
     "login.old_token_refused": 401,
     "login.old_token_used": 409,
     "login.second_factor_required": 403,
+    # Security keys: not accepted as proof; not enrolled; enrolled already; too many.
+    "login.key_refused": 401,
+    "login.key_unknown": 404,
+    "login.key_known": 409,
+    "login.key_limit": 409,
+    # The login is good, but not recent enough to add a key.
+    "login.login_too_old": 403,
     # Who logged in is proven; which account that is, is not.
     "login.identity_unknown": 403,
     "login.identity_ambiguous": 403,

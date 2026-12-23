@@ -12,6 +12,7 @@ import logging
 import os
 import sys
 import tempfile
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -41,7 +42,7 @@ def _issuer(config: IssuerConfig) -> Any:
         raise ConfigError("the database is not configured: set DB_HOST or DATABASE_URL")
     pool = build_sync_pool_from_env()
     store = IssuerStore(pool, list(config.sites))
-    store.check()
+    store.check(security_keys=config.security_keys)
     set_audit_store(AuditStore(pool=pool))
     return Issuer(config, store)
 
@@ -87,6 +88,7 @@ def _check(_args: argparse.Namespace) -> int:
         f"second factor: administrators {factor.mode(True)}, everyone {factor.everyone}"
     )
     print(f"older platform tokens: {'accept' if config.old_token_secret else 'off'}")
+    print(f"security keys: {'accept' if config.security_keys else 'off'}")
     for warning in config.warnings():
         print(f"warning: {warning}")
     return 0
@@ -147,6 +149,32 @@ def _revoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_key(args: argparse.Namespace) -> int:
+    line = args.public_key.read_text(encoding="utf-8", errors="replace")
+    fingerprint = _issuer(IssuerConfig.from_env()).add_key_of(args.user, line)
+    print(f"{args.user} can log in with {fingerprint}")
+    return 0
+
+
+def _keys(args: argparse.Namespace) -> int:
+    def day(when: float | None) -> str:
+        return time.strftime("%Y-%m-%d", time.gmtime(when)) if when else "never"
+
+    for key in _issuer(IssuerConfig.from_env()).keys_of(args.user):
+        used = day(key.last_used_at)
+        print(
+            f"{key.fingerprint}  added {day(key.added_at)} by {key.added_by}, last used {used}"
+        )
+    return 0
+
+
+def _remove_key(args: argparse.Namespace) -> int:
+    issuer = _issuer(IssuerConfig.from_env())
+    count = issuer.remove_keys_of(args.user, None if args.all else args.fingerprint)
+    print(f"removed {count} security key(s) of {args.user}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="umrs-issuer", description="The UMRS login issuer."
@@ -194,6 +222,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     revoke = add("revoke", _revoke, "End every login of one user.")
     revoke.add_argument("--user", required=True)
+
+    keys = "Security keys that prove a login"
+    added = add("add-key", _add_key, f"{keys}: add one to an account.")
+    added.add_argument("--user", required=True)
+    added.add_argument(
+        "--public-key", required=True, type=Path, help="the key's .pub file"
+    )
+    listed = add("keys", _keys, f"{keys}: list those of an account.")
+    listed.add_argument("--user", required=True)
+    removed = add(
+        "remove-key",
+        _remove_key,
+        f"{keys}: remove one or all, and end the logins made with them.",
+    )
+    removed.add_argument("--user", required=True)
+    which = removed.add_mutually_exclusive_group(required=True)
+    which.add_argument("--fingerprint", help="SHA256:..., as listed")
+    which.add_argument("--all", action="store_true")
     return parser
 
 
