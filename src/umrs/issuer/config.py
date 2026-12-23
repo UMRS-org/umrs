@@ -47,6 +47,8 @@ class Site:
     other_key: SigningKey | None = None
     label: str = ""
     path: str = ""
+    #: The one address a login of this site's web console comes back to.
+    console_callback: str = ""
 
     def published_keys(self) -> list[SigningKey]:
         return [self.key] if self.other_key is None else [self.key, self.other_key]
@@ -118,6 +120,11 @@ class IssuerConfig:
     old_token_secret: str = field(default="", repr=False)
     #: A FIDO2 security key with its PIN proves a login (ADR-137 D-11).
     security_keys: bool = False
+
+    @property
+    def consoles(self) -> bool:
+        """Whether a site's web console logs in here."""
+        return any(site.console_callback for site in self.sites.values())
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> IssuerConfig:
@@ -236,8 +243,10 @@ class _Section:
             raise ConfigError(f"unknown setting: {names}")
 
 
-def _https(section: _Section, name: str) -> str:
-    url = section.text(name)
+def _https(section: _Section, name: str, default: str | None = None) -> str:
+    url = section.text(name, default)
+    if url == default:
+        return url
     parts = _split(section, name, url)
     if parts.scheme != "https":
         raise section.fail(name, "an https address")
@@ -316,6 +325,7 @@ def _site(name: str, section: _Section) -> Site:
         _key(section, "other_key_file", ""),
         section.text("label", name),
         path,
+        _https(section, "console_callback", ""),
     )
     section.done()
     return site
@@ -439,6 +449,18 @@ def _security_keys(root: _Section, issuer: str) -> bool:
     return True
 
 
+def _check_consoles(config: IssuerConfig) -> None:
+    """A browser logs in at the provider and comes back through our own route."""
+    if not config.consoles:
+        return
+    address = config.provider.redirect_uri if config.provider else ""
+    if not re.fullmatch(r"https://.+/callback", address):
+        raise ConfigError(
+            "console_callback needs a provider whose redirect_uri is this issuer's "
+            "own https address <login path>/callback"
+        )
+
+
 def _parse(document: object, env: Mapping[str, str]) -> IssuerConfig:
     root = _Section(document)
     issuer = root.text("issuer")
@@ -458,6 +480,7 @@ def _parse(document: object, env: Mapping[str, str]) -> IssuerConfig:
         security_keys=security_keys,
     )
     root.done()
+    _check_consoles(config)
     if not (config.provider or config.old_token_secret or security_keys):
         raise ConfigError(
             "nobody could log in: set provider, or old_tokens or security_keys to accept"

@@ -22,6 +22,7 @@ from umrs.audit.security_events import emit_security
 from umrs.shared.site_tokens import is_site_token
 
 from .config import DAY, IssuerConfig, Site
+from .console import CODE_SEC, ConsoleCode, ConsoleLogin
 from .limits import RateLimit
 from .provider import LoginSecrets, Provider
 from .refusal import Refusal
@@ -161,19 +162,29 @@ class Issuer:
         return self._provider
 
     def start(self) -> dict[str, Any]:
-        provider = self._asked_provider()
         login = LoginSecrets(secrets.token_urlsafe(32))
-        lifetime = self.config.lifetimes.login_sec
-        self._store.add_start(_hash(login.nonce), self._now() + lifetime)
         return {
             "login": login.login,
             "state": login.state,
-            "authorize_url": provider.authorize_url(login),
-            "expires_in": lifetime,
+            "authorize_url": self._begin(login),
+            "expires_in": self.config.lifetimes.login_sec,
         }
+
+    def _begin(self, login: LoginSecrets) -> str:
+        """The provider's address for this login."""
+        provider = self._asked_provider()
+        expires_at = self._now() + self.config.lifetimes.login_sec
+        self._store.add_start(_hash(login.begun), expires_at)
+        return provider.authorize_url(login)
 
     def complete(self, login: str, state: str, code: str) -> Login:
         """The code of a login begun here, for a grant."""
+        lifetime = self.config.lifetimes.grant_sec
+        return self._at_provider(LoginSecrets(login), state, code, lifetime)
+
+    def _at_provider(
+        self, login: LoginSecrets, state: str, code: str, lifetime: int
+    ) -> Login:
         if not self._provider_calls.acquire(blocking=False):
             raise Refusal(
                 "provider_unavailable",
@@ -181,24 +192,26 @@ class Issuer:
                 detail="busy",
             )
         try:
-            return self._complete(login, state, code)
+            return self._complete(login, state, code, lifetime)
         finally:
             self._provider_calls.release()
 
-    def _complete(self, login: str, state: str, code: str) -> Login:
+    def _complete(
+        self, login: LoginSecrets, state: str, code: str, lifetime: int
+    ) -> Login:
         """One try per login: it is used up before the provider is asked."""
-        provider, login_secrets = self._asked_provider(), LoginSecrets(login)
-        if not secrets.compare_digest(login_secrets.state.encode(), state.encode()):
+        provider = self._asked_provider()
+        if not secrets.compare_digest(login.state.encode(), state.encode()):
             raise Refusal(
                 "not_started", "This answer belongs to another login", detail="state"
             )
-        if not self._store.take_start(_hash(login_secrets.nonce), self._now()):
+        if not self._store.take_start(_hash(login.begun), self._now()):
             raise Refusal(
                 "not_started",
                 "This login is unknown, was used already or took too long",
             )
         proven = provider.proven_login(
-            provider.id_token(code, login_secrets), login_secrets, self._now()
+            provider.id_token(code, login), login, self._now()
         )
         subject, accounts = self._accounts_of_identity(proven.subject)
         grant = Grant(
@@ -207,9 +220,53 @@ class Issuer:
             method="provider",
             second_factor=proven.second_factor,
             proven_at=proven.proven_at,
-            expires_at=self._now() + self.config.lifetimes.grant_sec,
+            expires_at=self._now() + lifetime,
         )
         return self._grant(grant, accounts)
+
+    # ── login of a browser at a site's console ──────────────────────────────
+
+    def _console(self, name: str) -> Site:
+        site = self._site(name)
+        if not site.console_callback:
+            message = "The web console of this site does not log in here"
+            raise Refusal("method_off", message, site=site.name)
+        return site
+
+    def start_console(
+        self, site: str, state: str, challenge: str
+    ) -> tuple[ConsoleLogin, str]:
+        """What the browser keeps, and the provider's address."""
+        name = self._console(site).name
+        login = ConsoleLogin(secrets.token_urlsafe(32), name, state, challenge)
+        return login, self._begin(login)
+
+    def complete_console(self, login: ConsoleLogin, state: str, code: str) -> str:
+        """The provider's code, for a code that this site can redeem once.
+        Nobody keeps the grant: it ends with the site's token."""
+        site, lifetimes = self._console(login.site), self.config.lifetimes
+        lifetime = min(lifetimes.grant_sec, lifetimes.site_token_sec + CODE_SEC)
+        grant = self._at_provider(login, state, code, lifetime).grant
+        raw = secrets.token_urlsafe(32)
+        made_for = (site.name, site.console_callback, login.challenge_of_site)
+        self._store.add_code(
+            _hash(raw), ConsoleCode(_hash(grant), *made_for, self._now() + CODE_SEC)
+        )
+        return raw
+
+    def redeem_code(
+        self, site: str, callback: str, code: str, verifier: str
+    ) -> SiteToken:
+        """One try per code, also for a request that must not have it."""
+        found = self._store.take_code(_hash(code))
+        why = found.misused(site, callback, verifier, self._now()) if found else "code"
+        if found is None or why:
+            raise Refusal(
+                "not_started",
+                "This code is unknown, was used already or is not for this request",
+                detail=why,
+            )
+        return self._token_for(self._live_grant(found.grant_hash), self._site(site))
 
     # ── login with an older platform token ──────────────────────────────────
 
@@ -322,7 +379,7 @@ class Issuer:
     def _person(self, raw_grant: str) -> Grant:
         """The grant, if it still opens one of the person's records."""
         self._asked_keys()
-        grant = self._live_grant(raw_grant)
+        grant = self._live_grant(_hash(raw_grant))
         self._accounts_of_user(grant.username, grant.subject)
         return grant
 
@@ -515,8 +572,8 @@ class Issuer:
 
     # ── a grant for a site token ────────────────────────────────────────────
 
-    def _live_grant(self, raw: str) -> Grant:
-        grant = self._store.grant(_hash(raw))
+    def _live_grant(self, grant_hash: str) -> Grant:
+        grant = self._store.grant(grant_hash)
         if grant is None:
             raise Refusal("grant_unknown", "This login is not known here; log in again")
         user = grant.username
@@ -548,7 +605,10 @@ class Issuer:
         return account
 
     def exchange(self, raw_grant: str, site_name: str) -> SiteToken:
-        grant, site = self._live_grant(raw_grant), self._site(site_name)
+        grant = self._live_grant(_hash(raw_grant))
+        return self._token_for(grant, self._site(site_name))
+
+    def _token_for(self, grant: Grant, site: Site) -> SiteToken:
         account = self._account(grant.username, site.name, grant.subject)
         second_factor = self._second_factor(grant, account.role == "admin", site.name)
         now = self._now()
@@ -591,7 +651,7 @@ class Issuer:
 
     def sites(self, raw_grant: str) -> list[dict[str, str]]:
         """Every site, with the state of this person's account there."""
-        grant = self._live_grant(raw_grant)
+        grant = self._live_grant(_hash(raw_grant))
         records = self._store.accounts_of(grant.username)
         return [
             {
@@ -623,6 +683,8 @@ class Issuer:
         """End the grants of disabled and deleted accounts; clean up."""
         for username, count in Counter(self._store.sweep(self._now())).items():
             _audit_revoked(username, "account_disabled", count)
+        if self.config.consoles:
+            self._store.sweep_codes(self._now())
         if self.config.security_keys:
             for username, key in self._store.sweep_keys(self._now()):
                 _audit_key_removed("issuer", username, key, "account_disabled")

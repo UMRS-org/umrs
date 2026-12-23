@@ -1,9 +1,9 @@
 """The issuer's HTTP routes (ADR-137), behind the login path of the front end.
 
 Every answer is JSON, may not be stored, and carries no CORS header: the
-routes are for programs, not for a page of another origin. The callback is the
-one redirect, and it goes to the configured address only. The access log stays
-off, because a callback URL holds the provider's code.
+routes are for programs, not for a page of another origin. A browser visits two
+of them, ``/console`` and ``/callback``. They redirect to configured addresses
+only. The access log stays off, because a callback URL holds the provider's code.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import asdict
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import psycopg2
 from starlette.applications import Starlette
@@ -28,9 +28,10 @@ from starlette.routing import Route
 from umrs_protocol.errors import ERROR_CODE_HEADER
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
+from .console import STATE_PREFIX, ConsoleLogin
 from .limits import OpenRequests, RateLimit, address_key
 from .refusal import Refusal
-from .service import Issuer, Login, audit_refusal
+from .service import Issuer, Login, SiteToken, audit_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -178,8 +179,7 @@ def _login_answer(login: Login) -> dict[str, Any]:
     }
 
 
-def _site_token(issuer: Issuer, fields: dict[str, str]) -> dict[str, Any]:
-    issued = issuer.exchange(fields["grant"], fields["site"])
+def _site_token(issued: SiteToken) -> dict[str, Any]:
     return {
         "token": issued.token,
         "site": issued.site,
@@ -195,12 +195,76 @@ def _keys(issuer: Issuer, fields: dict[str, str]) -> dict[str, Any]:
     return {"keys": [{name: key[name] for name in names} for key in found]}
 
 
+#: Of the browser, between ``/console`` and ``/callback``. No page and no other
+#: path of the login origin gets it.
+CONSOLE_COOKIE = "__Secure-umrs-console-login"
+
+
+def _cookie_rules(issuer: Issuer) -> dict[str, Any]:
+    provider = issuer.config.provider
+    path = urlsplit(provider.redirect_uri).path if provider else "/"
+    # Lax: the browser comes back from the provider, another site.
+    return {"path": path, "secure": True, "httponly": True, "samesite": "lax"}
+
+
+async def _console(request: Request) -> Response:
+    """The start of a login at a site's console, by the person's browser."""
+
+    async def work() -> Response:
+        request.app.state.limits["logins"].check(_address(request))
+        issuer, query = request.app.state.issuer, request.query_params
+        asked = [query.get(name, "") for name in ("site", "state", "code_challenge")]
+        login, address = await run_in_threadpool(issuer.start_console, *asked)
+        answer = RedirectResponse(address, 303)
+        lifetime = issuer.config.lifetimes.login_sec
+        rules = _cookie_rules(issuer)
+        answer.set_cookie(CONSOLE_COOKIE, login.cookie, max_age=lifetime, **rules)
+        return answer
+
+    return await _guarded(request, work)
+
+
+async def _console_callback(request: Request) -> Response:
+    """The provider's answer to such a login: the browser goes back to the
+    site's one address, with a code or with the word of the refusal."""
+    issuer = request.app.state.issuer
+    login = ConsoleLogin.from_cookie(request.cookies.get(CONSOLE_COOKIE, ""))
+    site, answer = issuer.config.sites.get(login.site), _callback_answer(request)
+    if site is None or not site.console_callback or answer["state"] != login.state:
+        raise Refusal(
+            "not_started", "This answer belongs to another login", detail="state"
+        )
+    outcome = await _console_outcome(request, login, answer)
+    query = urlencode({**outcome, "state": login.site_state})
+    back = RedirectResponse(f"{site.console_callback}?{query}", 303)
+    back.delete_cookie(CONSOLE_COOKIE, **_cookie_rules(issuer))
+    return back
+
+
+async def _console_outcome(
+    request: Request, login: ConsoleLogin, answer: dict[str, str]
+) -> dict[str, str]:
+    issuer = request.app.state.issuer
+    try:
+        if "error" in answer:
+            message = "The identity provider refused the login"
+            raise Refusal("provider_refused", message, detail=answer["error"])
+        code = await run_in_threadpool(issuer.complete_console, login, **answer)
+        return {"code": code}
+    except (Refusal, psycopg2.Error) as exc:
+        refusal = exc if isinstance(exc, Refusal) else _database_refusal(exc)
+        await run_in_threadpool(_refused, refusal, request)  # its audit row
+        return {"error": refusal.name}
+
+
 async def _callback(request: Request) -> Response:
     """The provider's answer, passed on to the client on the person's own
     machine. Only the client that began the login can use it."""
 
     async def work() -> Response:
         request.app.state.limits["callbacks"].check(_address(request))
+        if request.query_params.get("state", "").startswith(STATE_PREFIX):
+            return await _console_callback(request)
         provider = request.app.state.issuer.config.provider
         if provider is None or not provider.client_callback:
             raise Refusal("method_off", "This issuer has no callback")
@@ -247,6 +311,7 @@ _ROUTES = [
     Route("/health", _health, methods=["GET"]),
     Route("/info", _info, methods=["GET"]),
     Route("/callback", _callback, methods=["GET"]),
+    Route("/console", _console, methods=["GET"]),
     _post("/start", (), "logins", lambda issuer, _fields: issuer.start()),
     _post(
         "/complete",
@@ -291,7 +356,18 @@ _ROUTES = [
         "exchanges",
         lambda issuer, fields: {"logins_ended": issuer.remove_key(*fields.values())},
     ),
-    _post("/site-token", ("grant", "site"), "exchanges", _site_token),
+    _post(
+        "/site-token",
+        ("grant", "site"),
+        "exchanges",
+        lambda issuer, fields: _site_token(issuer.exchange(*fields.values())),
+    ),
+    _post(
+        "/console-token",
+        ("site", "callback", "code", "verifier"),
+        "exchanges",
+        lambda issuer, fields: _site_token(issuer.redeem_code(**fields)),
+    ),
     _post(
         "/sites",
         _GRANT,
