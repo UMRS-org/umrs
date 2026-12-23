@@ -1,0 +1,2 @@
+{"artifact_id": "d41fx-art-1", "content_hash": "d41fx-bytes-1", "kind": "document", "project_id": "d41fx-src", "source_ref": "s3://site-a/d41fx/one.txt", "size_bytes": 41, "mime_type": "text/plain", "status": "active", "metadata": {"source_name": "one.txt"}}
+{"artifact_id": "d41fx-art-2", "content_hash": "d41fx-bytes-2", "kind": "document", "project_id": "d41fx-src", "source_ref": "s3://site-a/d41fx/two.txt", "size_bytes": 42, "mime_type": "text/plain", "status": "active", "metadata": {"source_name": "two.txt"}}
