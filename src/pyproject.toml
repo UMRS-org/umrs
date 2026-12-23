@@ -97,7 +97,7 @@ server-core = [
     "bentoml>=1.3.0",
     "opencv-python-headless",
     "sysv_ipc",
-    "pypdf>=4.0",
+    "pypdf>=7.2.0",
     "python-pptx>=1.0",
 ]
 # Full client transport plus the server runtime and ML stack.
