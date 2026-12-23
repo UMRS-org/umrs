@@ -7,8 +7,10 @@ server consumers, and umrs-infer's site source (``infer_proxy/site_models``
 re-exports :func:`is_public_row`).
 
 A row is PUBLIC when its metadata says ``locality: public`` or names a
-public provider kind (ADR-062 D-51). A sensitive project never reaches such
-a row; self-deployed rows (the site's own models) are its own route. The
+public provider kind (ADR-062 D-51). A sensitive project reaches such a row
+only when the row's own host (where a consumer dials it) is on the project's
+provider list (``umrs.shared.project_providers``, migration 0164);
+self-deployed rows (the site's own models) are its own route. The
 rule is identical on the hosted fleet and on a self-hosted UMRS
 (stand-alone, own HPC): it reads only the row and the project's
 ``data_class``.
@@ -20,6 +22,7 @@ import logging
 from typing import Any
 
 from umrs.shared.project_data_class import PUBLIC_PROVIDER_KINDS, data_class_for_project
+from umrs.shared.project_providers import project_allows_host
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +39,27 @@ def is_public_row(endpoint: Any) -> bool:
     )
 
 
-def row_admitted(endpoint: Any, data_class: str) -> bool:
-    """ADR-062: a sensitive project is refused every public row."""
-    return data_class != "sensitive" or not is_public_row(endpoint)
+def row_destination(endpoint: Any) -> str:
+    """The URL a consumer dials for the row (``""`` when the row has none)."""
+    host = str(getattr(endpoint, "host", "") or "")
+    try:
+        return f"http://{host}:{int(endpoint.port)}" if host else ""
+    except (AttributeError, TypeError, ValueError):
+        return ""
+
+
+def row_admitted(
+    endpoint: Any, data_class: str, *, project_id: str = "", pool: Any = None
+) -> bool:
+    """ADR-062: a sensitive project is refused every public row, except one
+    whose own host is on the project's provider list (migration 0164; read
+    now, and an unreadable list or an unnamed project admits nothing)."""
+    if data_class != "sensitive" or not is_public_row(endpoint):
+        return True
+    if not project_id:
+        return False
+    pool = pool if pool is not None else _default_pool()
+    return project_allows_host(pool, project_id, row_destination(endpoint))
 
 
 def _default_pool() -> Any:
@@ -62,4 +83,5 @@ __all__ = [
     "is_public_row",
     "project_data_class",
     "row_admitted",
+    "row_destination",
 ]
