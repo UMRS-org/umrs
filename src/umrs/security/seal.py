@@ -119,16 +119,12 @@ class SealedBlob:
     seal_key_id: str
 
 
-def seal_credential(
-    api_key: str,
-    *,
-    pubkey_b64: str,
-    owner: str,
-    name: str,
-    provider_kind: str,
-    allow_host: str,
-) -> SealedBlob:
-    """Seal one plaintext key for the recipient public key. Request-scope only."""
+def seal_bytes(plaintext: bytes, *, pubkey_b64: str, aad: bytes) -> SealedBlob:
+    """Seal *plaintext* for the recipient public key, bound to *aad*.
+
+    The envelope of the module doc with a caller-chosen AAD: a second
+    recipient (its own keypair, its own AAD layout) reuses the construction
+    without reusing a key. Request-scope only."""
     c = _crypto()
     try:
         recipient_pub = c["X25519PublicKey"].from_public_bytes(
@@ -144,9 +140,7 @@ def seal_credential(
 
         dek = os.urandom(_DEK_LEN)
         dek_nonce = os.urandom(_NONCE_LEN)
-        ciphertext = c["AESGCM"](dek).encrypt(
-            dek_nonce, api_key.encode(), _aad(owner, name, provider_kind, allow_host)
-        )
+        ciphertext = c["AESGCM"](dek).encrypt(dek_nonce, plaintext, aad)
         wrap_nonce = os.urandom(_NONCE_LEN)
         wrapped = c["AESGCM"](wrap_key).encrypt(wrap_nonce, dek, raw_eph_pub)
         return SealedBlob(
@@ -161,15 +155,7 @@ def seal_credential(
         raise SealError(f"seal failed: {type(exc).__name__}") from exc
 
 
-def unseal_credential(
-    blob: SealedBlob,
-    *,
-    privkey_b64: str,
-    owner: str,
-    name: str,
-    provider_kind: str,
-    allow_host: str,
-) -> str:
+def unseal_bytes(blob: SealedBlob, *, privkey_b64: str, aad: bytes) -> bytes:
     """Unseal with the recipient private key. Wrong key/AAD → SealError."""
     c = _crypto()
     try:
@@ -181,13 +167,46 @@ def unseal_credential(
         shared = priv.exchange(eph_pub)
         wrap_key = _hkdf_wrap_key(shared, eph_pub_raw)
         dek = c["AESGCM"](wrap_key).decrypt(wrap_nonce, wrapped, eph_pub_raw)
-        plaintext = c["AESGCM"](dek).decrypt(
-            blob.nonce,
-            blob.ciphertext,
-            _aad(owner, name, provider_kind, allow_host),
-        )
-        return plaintext.decode()
+        return c["AESGCM"](dek).decrypt(blob.nonce, blob.ciphertext, aad)
     except Exception as exc:
+        raise SealError(
+            "unseal failed (wrong key, tampered row, or corrupted blob)"
+        ) from exc
+
+
+def seal_credential(
+    api_key: str,
+    *,
+    pubkey_b64: str,
+    owner: str,
+    name: str,
+    provider_kind: str,
+    allow_host: str,
+) -> SealedBlob:
+    """Seal one plaintext key for the recipient public key. Request-scope only."""
+    return seal_bytes(
+        api_key.encode(),
+        pubkey_b64=pubkey_b64,
+        aad=_aad(owner, name, provider_kind, allow_host),
+    )
+
+
+def unseal_credential(
+    blob: SealedBlob,
+    *,
+    privkey_b64: str,
+    owner: str,
+    name: str,
+    provider_kind: str,
+    allow_host: str,
+) -> str:
+    """Unseal with the recipient private key. Wrong key/AAD → SealError."""
+    plaintext = unseal_bytes(
+        blob, privkey_b64=privkey_b64, aad=_aad(owner, name, provider_kind, allow_host)
+    )
+    try:
+        return plaintext.decode()
+    except UnicodeDecodeError as exc:
         raise SealError(
             "unseal failed (wrong key, tampered row, or corrupted blob)"
         ) from exc

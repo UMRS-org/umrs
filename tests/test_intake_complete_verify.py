@@ -355,9 +355,33 @@ def test_source_ref_holds_every_origin_key(client, db):
     assert ref["intake_upload"] == manifest_id
 
 
-def test_a_server_lane_origin_is_recorded_as_server(client, db):
-    _uploaded(client, origin={"kind": "webdav", "lane": "server", "remote_path": "/c.mp4"})
+def test_a_server_lane_record_is_recorded_as_server(client, store, db):
+    """A record whose origin says ``server`` (only the transfer worker's
+    create may say so; a caller's is refused, wave S-4) completes as such."""
+    manifest_id = _create(client, origin={"kind": "webdav", "remote_path": "/c.mp4"})
+    manifest = store.get(manifest_id)
+    manifest.origin = {**manifest.origin, "lane": "server"}
+    store.save(manifest)
+    _send(client, manifest_id)
+    assert _complete(client, manifest_id).status_code == 200
     assert json.loads(db.row()["source_ref"])["lane"] == "server"
+
+
+def test_a_caller_cannot_make_a_server_lane_record(client, store):
+    resp = client.post(
+        "/umrs/uploads/manifests",
+        json={
+            "bucket": "alice-data",
+            "key": KEY,
+            "size": len(WHOLE),
+            "sha256_declared": SHA,
+            "origin": {"kind": "webdav", "lane": "server", "remote_path": "/c.mp4"},
+        },
+        headers=_headers(),
+    )
+    assert resp.status_code == 403, resp.text
+    assert resp.headers["x-platform-error-code"] == "intake.server_lane_refused"
+    assert store.list() == []
 
 
 def test_a_lost_pending_row_still_leaves_the_origin(client, store, s3, db, ingest, monkeypatch):

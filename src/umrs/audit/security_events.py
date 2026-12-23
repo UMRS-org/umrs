@@ -51,9 +51,13 @@ security ones (:data:`DATA_FAMILIES`, written through :func:`emit_data`):
 
     data.upload               an object was stored through the files route
     data.step_output          a step's outputs were collected (one row per step)
+    data.source_bound         an external data source was connected
+    data.source_revoked       an external data source was disconnected
+    data.source_refused       the site's ``sources`` setting refused a source
+    data.import_refused       an import from a source was refused
 
 Later ADR-115 slices add ``data.*`` names here (tree, stream, import,
-source bind/revoke, batch launch); none is emitted before its slice lands.
+batch launch); none is emitted before its slice lands.
 
 The watch writes ``security.incident`` and shadow ``security.action`` through
 its W1 runner. ``step.refused`` is written by the W0 second tranche through
@@ -250,6 +254,37 @@ DATA_FAMILIES: dict[str, dict[str, str]] = {
         #: the reason codes of those kept as plain outputs.
         "derivatives": "int",
         "derivatives_refused": "codes",
+    },
+    # External data sources (ADR-131 wave S-4). Never a credential, a user
+    # name on the remote, a URL or a path: the source's id, kind, lane and
+    # host name, and whether a sealed credential is held.
+    "data.source_bound": {
+        "source_id": "id",
+        "kind": "code",
+        "lane": "code",
+        "host": "host",
+        "sealed": "bool",
+        "seal_key_id": "id",
+    },
+    "data.source_revoked": {
+        "source_id": "id",
+        "kind": "code",
+        "lane": "code",
+        "host": "host",
+    },
+    "data.source_refused": {
+        "reason": "code",
+        "kind": "code",
+        "host": "host",
+    },
+    "data.import_refused": {
+        "source_id": "id",
+        "reason": "code",
+        "kind": "code",
+        "lane": "code",
+        "host": "host",
+        "bucket": "id",
+        "files": "int",
     },
 }
 
