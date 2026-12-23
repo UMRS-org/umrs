@@ -331,6 +331,10 @@ It is an https address without a query. It must be, letter by letter, the one in
 the settings of that site's gateway. A console login goes through the provider,
 so `provider.redirect_uri` has to be this issuer's own
 `https://<login path>/callback`. `client_callback` is not used for it.
+The web server in front has to pass the cookie `__Secure-umrs-console-login` on
+to `/callback`. The issuer reads no other cookie, so remove the rest there. Keep
+the query of `/callback` and of `console_callback` out of the access logs: it
+holds a code.
 
 1. The gateway sends the browser to `/console` with the site's name, a `state`
    and a PKCE challenge (S256). The secret behind both stays in a cookie of that
