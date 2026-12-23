@@ -74,6 +74,34 @@ AUTH_ERRORS = {
     "auth.idp_keys_unavailable": 503,
 }
 
+# The login issuer (ADR-137 ST-7), a process of its own beside the site servers.
+LOGIN_ERRORS = {
+    "login.bad_request": 400,
+    "login.too_large": 413,
+    "login.rate_limited": 429,
+    # This way of logging in is not configured at this issuer.
+    "login.method_off": 403,
+    # The login was never begun here, was used already, or took too long.
+    "login.not_started": 401,
+    "login.provider_refused": 401,
+    "login.provider_unavailable": 503,
+    "login.id_token_refused": 401,
+    "login.old_token_refused": 401,
+    "login.old_token_used": 409,
+    "login.second_factor_required": 403,
+    # Who logged in is proven; which account that is, is not.
+    "login.identity_unknown": 403,
+    "login.identity_ambiguous": 403,
+    "login.account_disabled": 403,
+    "login.account_absent": 403,
+    "login.grant_unknown": 401,
+    "login.grant_expired": 401,
+    "login.grant_revoked": 401,
+    "login.site_unknown": 404,
+    "login.unavailable": 503,
+    "login.failure": 500,
+}
+
 PROVIDER_ERRORS = {
     "provider.unavailable": 503,
 }
@@ -774,6 +802,15 @@ class PlatformError:
         )
 
     @classmethod
+    def login(cls, name: str, message: str, **detail: Any) -> PlatformError:
+        return cls(
+            code=f"login.{name}",
+            message=message,
+            http_status=LOGIN_ERRORS[f"login.{name}"],
+            detail=detail,
+        )
+
+    @classmethod
     def provider(cls, name: str, message: str, **detail: Any) -> PlatformError:
         return cls(
             code=f"provider.{name}",
@@ -1441,6 +1478,7 @@ def known_error_codes() -> dict[str, int]:
     for fam in (
         SESSION_ERRORS,
         AUTH_ERRORS,
+        LOGIN_ERRORS,
         PROVIDER_ERRORS,
         CURVE_ERRORS,
         PRESIGN_ERRORS,
