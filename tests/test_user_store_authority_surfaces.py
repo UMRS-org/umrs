@@ -337,7 +337,9 @@ def _json_start(monkeypatch, pool) -> int:
 
 def _stale_enabled_file(files, name: str) -> None:
     """The file as it was before the row was disabled or closed."""
-    _write_file(files, name, role="admin", curve_public_key=_KEY_A, oidc_subject="4242")
+    fields = {"role": "admin", "oidc_subject": "4242"}
+    fields["curve_public_key"] = _KEY_A
+    _write_file(files, name, **fields)
 
 
 def _refused_everywhere(name: str) -> None:
