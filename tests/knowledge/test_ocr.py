@@ -35,18 +35,28 @@ class TestGetOCRBackend:
         monkeypatch.delenv("KNOWLEDGE_OCR_ENABLED", raising=False)
         assert get_ocr_backend() is None
 
-    def test_enabled_requires_url_and_model(self, monkeypatch):
+    def test_enabled_without_a_backend_skips_the_document(self, monkeypatch):
+        # 2026-12-24 (gap D-63): the backend is resolved per document through
+        # the gated model seam; with no legacy URL and no registry row OCR
+        # yields nothing, as "enabled but unconfigured" did before.
         monkeypatch.setenv("KNOWLEDGE_OCR_ENABLED", "true")
         monkeypatch.delenv("KNOWLEDGE_OCR_BASE_URL", raising=False)
         monkeypatch.delenv("KNOWLEDGE_OCR_MODEL", raising=False)
-        assert get_ocr_backend() is None
+        monkeypatch.setattr(
+            "umrs.orchestrator.registry_route.registry_rows", lambda *_a, **_k: []
+        )
+        assert get_ocr_backend("proj-1").ocr("scan.pdf", PDF_BYTES) == ""
 
-    def test_enabled_returns_litellm_backend(self, monkeypatch):
+    def test_enabled_legacy_settings_reach_the_litellm_backend(self, monkeypatch):
         monkeypatch.setenv("KNOWLEDGE_OCR_ENABLED", "1")
         monkeypatch.setenv("KNOWLEDGE_OCR_BASE_URL", "http://litellm:11434/v1")
         monkeypatch.setenv("KNOWLEDGE_OCR_MODEL", "glm-ocr")
-        backend = get_ocr_backend()
-        assert isinstance(backend, LiteLLMOCRBackend)
+        monkeypatch.setattr(ocr_module, "_pdf_to_page_images", lambda _c: [b"png"])
+        monkeypatch.setattr(
+            LiteLLMOCRBackend, "_transcribe_image", lambda self, _i: self._base_url
+        )
+        backend = get_ocr_backend("proj-1")
+        assert backend.ocr("scan.pdf", PDF_BYTES) == "http://litellm:11434/v1"
         assert backend.name == "litellm:glm-ocr"
 
 

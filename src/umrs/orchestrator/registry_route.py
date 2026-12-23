@@ -13,9 +13,13 @@ other consumer. Those five consumers now pass their rows through here:
   rows serving ``model`` (a model name, a served name or an ADR-106 role
   alias) in a role (``chat`` or ``any``), and refuse BY NAME
   (``source_class_refused``) when rows matched but the gate admitted none;
-* :func:`agent_url_exception` is the one hook point for the deprecated
-  ``UMRS_AGENT_LITELLM_URL`` override (slice S-D63-3 classifies and gates
-  that URL here; today it is returned unchanged, as before).
+* :func:`gated_setting_url` passes a backend URL that comes from a site
+  setting, not a registry row, through the same gate (the URL is classified
+  by its host, ``umrs.shared.endpoint_locality.url_locality``);
+  :func:`agent_url_exception` is the one hook point for the deprecated
+  ``UMRS_AGENT_LITELLM_URL`` override and gates it that way (slice S-D63-3,
+  2026-12-24), and OCR's legacy ``KNOWLEDGE_OCR_BASE_URL`` uses it too
+  (slice S-D63-2).
 
 The module lives in ``umrs.orchestrator`` (beside the registry and ADR-078
 access) rather than ``umrs.inference`` as the 2026-11-24 record named it:
@@ -26,9 +30,11 @@ Hosted and self-hosted UMRS behave alike: the gate reads only the row and
 the project's ``data_class``; a stand-alone project that the site creates
 ``non_sensitive`` keeps every row it registers.
 
-Not yet gated (2026-11-24 review, a follow-up slice): the batch-inference and
-model-eval ``_resolve_ready_endpoint`` pickers, the vision candidate pick and
-``GET /endpoints/active`` still read registry rows directly.
+Gated since 2026-12-24 (the follow-up slice the 2026-11-24 review named): the
+batch-inference and model-eval ``_resolve_ready_endpoint`` pickers, the
+vision pick, ``GET /endpoints/active`` and OCR (role ``ocr``).
+``tests/test_d63_model_call_census.py`` lists every module that picks a
+model backend and fails when a new one appears unclassified.
 
 The gate fails open on purpose, as umrs-infer does: with no Postgres
 configured (no ``DB_HOST``/``DATABASE_URL``), no project row, or a failed
@@ -56,14 +62,16 @@ logger = logging.getLogger(__name__)
 class RegistryRouteRefused(Exception):
     """Rows matched the request, but the project's class admits none of them."""
 
-    def __init__(self, project_id: str, model: str | None) -> None:
+    def __init__(self, project_id: str, model: str | None, detail: str = "") -> None:
         self.reason = SOURCE_CLASS_REFUSED
         self.project_id = project_id
         self.model = model or ""
         target = f"model {model!r}" if model else "any model"
+        detail = detail or (
+            f"every registry row serving {target} is a public passthrough (ADR-062)"
+        )
         super().__init__(
-            f"{SOURCE_CLASS_REFUSED}: project {project_id!r} is sensitive and every "
-            f"registry row serving {target} is a public passthrough (ADR-062)"
+            f"{SOURCE_CLASS_REFUSED}: project {project_id!r} is sensitive and {detail}"
         )
 
 
@@ -85,8 +93,17 @@ def is_chat_row(endpoint: Any) -> bool:
     return not any(word in kind for word in ("vision", "embed"))
 
 
+def is_ocr_row(endpoint: Any) -> bool:
+    """A row that can transcribe a page image: ``ocr`` or ``vlm`` (S-D63-2)."""
+    from umrs.model_registry.models import normalized_model_type
+
+    meta = getattr(endpoint, "metadata", None) or {}
+    return normalized_model_type(meta.get("model_type")) in ("ocr", "vlm")
+
+
 _ROLES: dict[str, Callable[[Any], bool]] = {
     "chat": is_chat_row,
+    "ocr": is_ocr_row,
     "any": lambda _endpoint: True,
 }
 
@@ -209,15 +226,65 @@ def resolve_registry_endpoint(
     return admitted[0] if admitted else None
 
 
-def agent_url_exception(project_id: str) -> str:
+class _SettingRow:
+    """A backend URL from a site setting, shaped as the registry row the gate
+    reads (``metadata.locality`` from the URL's host)."""
+
+    def __init__(self, setting: str, url: str) -> None:
+        self.model = setting
+        self.litellm_url = url
+        self.metadata = {"locality": endpoint_locality.url_locality(url)}
+
+
+_warned_settings: set[str] = set()
+
+
+def _warn_deprecated_once(setting: str) -> None:
+    if setting in _warned_settings:
+        return
+    _warned_settings.add(setting)
+    logger.warning(
+        "%s is deprecated (gap D-63): register the model as an endpoint-registry "
+        "row and unset it. Until then its URL passes the ADR-062 class gate.",
+        setting,
+    )
+
+
+def gated_setting_url(project_id: str, setting: str, url: str, *, pool: Any = None) -> str:
+    """``url`` (the value of the site setting ``setting``) when the project's
+    class admits its host; :class:`RegistryRouteRefused` otherwise.
+
+    The URL goes through :func:`gate_rows` as a row whose locality is its
+    host's: loopback, private addresses, single-label service names and the
+    site's ``UMRS_INSTITUTIONAL_PROVIDER_HOSTS`` are local, every other host
+    is public. Nothing is resolved in DNS. ``""`` stays ``""``.
+    """
+    if not url:
+        return ""
+    _warn_deprecated_once(setting)
+    if gate_rows([_SettingRow(setting, url)], project_id, pool=pool):
+        return url
+    raise RegistryRouteRefused(
+        project_id,
+        None,
+        f"{setting} names a host outside the site (ADR-062). Register the model "
+        "as an endpoint-registry row and unset the setting, or, when the host is "
+        "the institution's own service, add it to UMRS_INSTITUTIONAL_PROVIDER_HOSTS",
+    )
+
+
+def agent_url_exception(project_id: str, *, pool: Any = None) -> str:
     """The deprecated ``UMRS_AGENT_LITELLM_URL`` override, or ``""``.
 
     DEC-063 keeps it as a single declared exception until an inventory check
-    allows its removal. This is its one hook point: slice S-D63-3 classifies
-    the URL's host and applies the class gate for ``project_id`` here.
+    allows its removal. This is its one hook point: the URL's host is
+    classified and the class gate applied for ``project_id`` (S-D63-3,
+    2026-12-24): a sensitive project is refused a public host by name
+    (:class:`RegistryRouteRefused`); every other case returns the URL as
+    before.
     """
-    del project_id  # S-D63-3 gates the URL by the project's class
-    return os.environ.get("UMRS_AGENT_LITELLM_URL", "").strip()
+    url = os.environ.get("UMRS_AGENT_LITELLM_URL", "").strip()
+    return gated_setting_url(project_id, "UMRS_AGENT_LITELLM_URL", url, pool=pool)
 
 
 __all__ = [
@@ -225,7 +292,9 @@ __all__ = [
     "agent_url_exception",
     "endpoint_admitted",
     "gate_rows",
+    "gated_setting_url",
     "is_chat_row",
+    "is_ocr_row",
     "registry_rows",
     "resolve_candidates",
     "resolve_registry_endpoint",

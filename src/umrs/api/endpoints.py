@@ -64,6 +64,7 @@ from ..orchestrator.endpoint_registry import (
     get_registry,
 )
 from ..orchestrator.readiness import get_readiness_poller
+from ..orchestrator.registry_route import gate_rows
 from ..shared.auth import JWTError, resolve_jwt_secret, validate_jwt
 from .audit_events import emit_audit as _emit_audit
 from .audit_events import query_audit_events as _query_audit_events
@@ -2121,23 +2122,11 @@ async def get_active_endpoints(
 
     # If specific model requested, try to get that endpoint
     if not _is_all_models_query(normalized_model):
-        endpoint = _find_named_ready(
-            registry, project_id, normalized_model
-        ) or registry.select_shared_endpoint(caller, normalized_model)
-        if endpoint is None:
-            return EndpointsListResponse(endpoints=[], total=0)
-        live = await _filter_live_ready_endpoints(registry, [endpoint])
-        if not live:
-            return EndpointsListResponse(endpoints=[], total=0)
-        ep_dict = _enrich_endpoint_response(live[0].to_dict())
-        if not _endpoint_passes_capability_filter(
-            ep_dict, capability_tags, normalized_model_type
-        ):
-            return EndpointsListResponse(endpoints=[], total=0)
-        return EndpointsListResponse(
-            endpoints=[EndpointResponse(**ep_dict)],
-            total=1,
+        endpoint = _admitted_named_ready(registry, project_id, caller, normalized_model)
+        live = await _filter_live_ready_endpoints(
+            registry, [endpoint] if endpoint is not None else []
         )
+        return _active_list_response(live[:1], capability_tags, normalized_model_type)
 
     # List all ready endpoints for the project, then those shared with the caller
     live = [EndpointStatus.READY, EndpointStatus.DEGRADED]
@@ -2145,8 +2134,24 @@ async def get_active_endpoints(
     endpoints += usable_endpoints(
         registry.list_all(status_filter=live), caller, shared_only=True
     )
+    # Gap D-63 (2026-12-24): discovery hands out upstream URLs, so it shows a
+    # sensitive project no public passthrough row (the one ADR-062 gate).
+    endpoints = gate_rows(endpoints, project_id)
     endpoints = await _filter_live_ready_endpoints(registry, endpoints)
     return _active_list_response(endpoints, capability_tags, normalized_model_type)
+
+
+def _admitted_named_ready(
+    registry: EndpointRegistry, project_id: str, caller: Any, normalized_model: str
+) -> Any | None:
+    """The project's own row serving the model, else one shared with the
+    caller; the first the ADR-062 class gate admits (gap D-63, 2026-12-24)."""
+    own = _find_named_ready(registry, project_id, normalized_model)
+    if own is not None and gate_rows([own], project_id):
+        return own
+    return registry.select_shared_endpoint(
+        caller, normalized_model, where=lambda ep: bool(gate_rows([ep], project_id))
+    )
 
 
 def _endpoint_matches_model(endpoint: Any, normalized_model: str) -> bool:
