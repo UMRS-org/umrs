@@ -431,6 +431,17 @@ def _info_curve_session(connection) -> list[str]:
     return lines
 
 
+def _info_r4_token(connection) -> tuple[str | None, str | None]:
+    """What r4 stored, for ``umrs info``: its login, else its active row's key."""
+    from umrs.client.r4_login import r4_active_key
+
+    token = _try_read_r4_token(connection)
+    if token:
+        return token, "r4 login (tokens.json)"
+    key, active = r4_active_key()
+    return (key, f"sources.json (source={active})") if key else (None, None)
+
+
 def _handle_info(args):
     """Show transport, auth, and S3 status at a glance."""
     import configparser as _cp
@@ -529,39 +540,9 @@ def _handle_info(args):
     lines.append(_section("Auth"))
     profile_name = getattr(connection, "profile_name", None)
 
-    # Collect all token sources
-    jwt = None
-    jwt_source = None
+    jwt, jwt_source = _info_r4_token(connection)
 
-    # 1) r4 tokens.json (legacy per-profile store)
-    r4_token = _try_read_r4_token(profile_name)
-    if r4_token:
-        jwt = r4_token
-        jwt_source = f"tokens.json (profile={profile_name})"
-
-    # 2) r4 sources.json (active source api_key)
-    if not jwt:
-        try:
-            from pathlib import Path as _Path
-
-            xdg = os.environ.get("XDG_CONFIG_HOME")
-            sources_path = (
-                _Path(xdg, "r4") if xdg else _Path.home() / ".config" / "r4"
-            ) / "sources.json"
-            if sources_path.is_file():
-                src_data = _json.loads(sources_path.read_text(encoding="utf-8"))
-                active = src_data.get("active")
-                for src in src_data.get("sources", []):
-                    if src.get("name") == active:
-                        ak = src.get("api_key")
-                        if ak:
-                            jwt = ak
-                            jwt_source = f"sources.json (source={active})"
-                        break
-        except Exception:
-            pass
-
-    # 3) Profile .token file
+    # The profile's own .token file comes first
     profile_token = None
     profile_token_path = None
     profile_path = getattr(connection, "profile_path", None)
@@ -572,7 +553,7 @@ def _handle_info(args):
         if token_path.is_file():
             profile_token = token_path.read_text(encoding="utf-8").strip()
             profile_token_path = str(token_path)
-            if not jwt:
+            if profile_token:
                 jwt = profile_token
                 jwt_source = f"profile .token ({profile_name})"
 
@@ -747,16 +728,15 @@ def _handle_info(args):
 
 
 def _get_api_key_from_profile_static(connection) -> str | None:
-    """Read JWT from profile token file or r4 tokens (no ctx needed)."""
-    profile_path = getattr(connection, "profile_path", None)
-    if profile_path:
-        from pathlib import Path as _Path
+    """The profile's own token file, else the environment, else the r4 login."""
+    from umrs.client.settings import profile_token
 
-        token_path = _Path(profile_path).with_suffix(".token")
-        if token_path.is_file():
-            return token_path.read_text(encoding="utf-8").strip()
-    profile_name = getattr(connection, "profile_name", None)
-    return _try_read_r4_token(profile_name)
+    saved = profile_token(getattr(connection, "profile_path", None))
+    return saved or _environment_jwt() or _try_read_r4_token(connection)
+
+
+def _environment_jwt() -> str | None:
+    return os.environ.get("UMRS_JWT_TOKEN") or os.environ.get("UMRS_API_KEY") or None
 
 
 def _resolve_control_client_id(user_cfg=None):
@@ -3780,38 +3760,19 @@ def _http_upload_workflow(
         return {"status": "error", "message": str(e)}
 
 
-def _try_read_r4_token(profile_name: str | None) -> str | None:
-    """Read a JWT from r4's token store (stdlib only, no r4 import).
+def _try_read_r4_token(connection) -> str | None:
+    """The token of the r4 login made for this connection's gateway.
 
-    Falls back to r4's ``~/.config/r4/tokens.json`` when the umrs
-    ``.token`` file doesn't exist — sharing credentials across tools.
+    Used when the profile has no ``.token`` file. The files of r4 are read;
+    r4 is not imported.
     """
-    if not profile_name:
-        profile_name = "default"
-    try:
-        from pathlib import Path as _Path
+    from umrs.client.r4_login import r4_login_token
 
-        xdg = os.environ.get("XDG_CONFIG_HOME")
-        r4_dir = _Path(xdg, "r4") if xdg else _Path.home() / ".config" / "r4"
-        tokens_path = r4_dir / "tokens.json"
-        if not tokens_path.is_file():
-            return None
-        import json as _json
-
-        data = _json.loads(tokens_path.read_text(encoding="utf-8"))
-        entry = data.get(profile_name, {})
-        token = entry.get("access_token")
-        if not token:
-            return None
-        # Check expiry if present (with 60s buffer)
-        import time as _time
-
-        expires_at = entry.get("expires_at")
-        if expires_at and _time.time() > (expires_at - 60):
-            return None
-        return token
-    except Exception:
-        return None
+    return r4_login_token(
+        getattr(connection, "gateway_url", None),
+        getattr(connection, "profile_name", None),
+        same_name=True,
+    )
 
 
 def _get_gateway_url_from_ctx(ctx) -> str | None:
@@ -3821,18 +3782,8 @@ def _get_gateway_url_from_ctx(ctx) -> str | None:
 
 
 def _get_api_key_from_profile(ctx) -> str | None:
-    """Read the JWT from the profile's token file, falling back to r4 tokens."""
-    conn = ctx.connection
-    profile_path = getattr(conn, "profile_path", None)
-    if profile_path:
-        from pathlib import Path as _Path
-
-        token_path = _Path(profile_path).with_suffix(".token")
-        if token_path.is_file():
-            return token_path.read_text(encoding="utf-8").strip()
-    # Fall back to r4 token store
-    profile_name = getattr(conn, "profile_name", None)
-    return _try_read_r4_token(profile_name)
+    """The token of this connection; see ``_get_api_key_from_profile_static``."""
+    return _get_api_key_from_profile_static(ctx.connection)
 
 
 # ---------------------------------------------------------------------------
@@ -7956,17 +7907,9 @@ def _is_session_mode(connection) -> bool:
 def _resolve_session_jwt(connection) -> str | None:
     """Resolve a JWT for CURVE session registration.
 
-    Order: env vars → profile ``.token`` file → r4 tokens store.
+    Order: env vars → profile ``.token`` file → the r4 login for this gateway.
     """
-    jwt_token = os.environ.get("UMRS_JWT_TOKEN") or os.environ.get("UMRS_API_KEY")
-    if not jwt_token:
-        from umrs.client.settings import profile_token
-
-        jwt_token = profile_token(getattr(connection, "profile_path", None))
-    if not jwt_token:
-        profile_name = getattr(connection, "profile_name", None)
-        jwt_token = _try_read_r4_token(profile_name)
-    return jwt_token or None
+    return _environment_jwt() or _get_api_key_from_profile_static(connection)
 
 
 def _persist_curve_session(

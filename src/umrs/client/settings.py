@@ -1,7 +1,8 @@
 """Where the gateway is and which token to send: one look-up for every client.
 
 Order: an argument, then the environment, then the selected ``umrs`` profile
-and the ``.token`` file beside it. Nothing of R4 is read here.
+and the ``.token`` file beside it. Without a token there, the login that R4
+stored on this computer for the same address is used (``r4_login``).
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from umrs.client.r4_login import r4_login_token
 from umrs.shared.connection_profiles import ResolvedConnection, resolve_connection
 
 GATEWAY_URL_ENV = "UMRS_GATEWAY_URL"
@@ -85,4 +87,7 @@ def resolve_gateway(
     if token:
         return GatewayAccess(url, token, profile_url)
     saved = profile_token(getattr(connection, "profile_path", None))
-    return GatewayAccess(url, saved, profile_url, token_from_profile=True)
+    if saved:
+        return GatewayAccess(url, saved, profile_url, token_from_profile=True)
+    login = r4_login_token(url, getattr(connection, "profile_name", None))
+    return GatewayAccess(url, login, profile_url)
