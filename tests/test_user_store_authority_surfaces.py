@@ -138,6 +138,21 @@ def test_delete_under_pg_leaves_nothing_to_come_back(pg, files, monkeypatch):
     assert read_record("alice") is None
 
 
+def test_provision_is_refused_when_the_authority_does_not_answer(pg, files):
+    """Before U-2 an unreadable store let the request through unchecked."""
+    from fastapi import HTTPException
+    from umrs.api.endpoints import _check_requesting_user_gate
+
+    put_row(pg, "site-a", "alice", disabled=True)
+    with pytest.raises(HTTPException) as disabled:
+        _check_requesting_user_gate("alice")
+    assert disabled.value.status_code == 403
+    pg.down = True
+    with pytest.raises(HTTPException) as down:
+        _check_requesting_user_gate("alice")
+    assert down.value.status_code == 503
+
+
 # ── the ZeroMQ account-key map ───────────────────────────────────────────────
 
 

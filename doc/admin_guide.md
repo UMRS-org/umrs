@@ -532,7 +532,7 @@ With `pg`:
   change fails and no file is written.
 - When the database does not answer, a read fails with an error
   (`UserStoreUnavailable`; the admin commands end with 3). It never falls back
-  to the files.
+  to the files. A request to provision an endpoint is then refused with 503.
 - `user delete --purge` removes the row and the file.
 - The server does not start when the rows cannot be read, or when the files
   and the rows differ. Its message lists the user ids and names the two
