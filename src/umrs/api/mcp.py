@@ -26,6 +26,7 @@ import aiohttp
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
+from ..mcp import egress as mcp_egress
 from ..mcp.store import (
     MCPServerNotFoundError,
     MCPServerOwnershipError,
@@ -37,61 +38,40 @@ from .typed_errors import PlatformError, raise_typed
 # URL Validation / SSRF Protection
 # =============================================================================
 
-# Blocked IP ranges: RFC 1918, link-local, loopback, metadata endpoints
-_BLOCKED_NETWORKS = [
-    ipaddress.ip_network("127.0.0.0/8"),  # Loopback
-    ipaddress.ip_network("10.0.0.0/8"),  # RFC 1918
-    ipaddress.ip_network("172.16.0.0/12"),  # RFC 1918
-    ipaddress.ip_network("192.168.0.0/16"),  # RFC 1918
-    ipaddress.ip_network("169.254.0.0/16"),  # Link-local / cloud metadata
-    ipaddress.ip_network("::1/128"),  # IPv6 loopback
-    ipaddress.ip_network("fc00::/7"),  # IPv6 ULA
-    ipaddress.ip_network("fe80::/10"),  # IPv6 link-local
-]
-
 # Blocked hostnames (cloud metadata endpoints)
 _BLOCKED_HOSTNAMES = {
     "metadata.google.internal",
     "metadata.gce.internal",
 }
 
-# Env-configurable allowlist overrides (comma-separated CIDRs or hostnames)
-_MCP_URL_ALLOWLIST = os.getenv("MCP_URL_ALLOWLIST", "").strip()
-
-
-def _ip_in_allowlist(addr, hostname: str) -> bool:
-    """True when the IP (or hostname) is explicitly allowlisted."""
-    if not _MCP_URL_ALLOWLIST:
-        return False
-    for entry in _MCP_URL_ALLOWLIST.split(","):
-        entry = entry.strip()
-        if not entry:
-            continue
-        try:
-            if addr in ipaddress.ip_network(entry, strict=False):
-                return True
-        except ValueError:
-            if entry == hostname:
-                return True
-    return False
-
 
 def _check_blocked_ip(hostname: str) -> None:
-    """Raise 422 when the hostname parses as an IP inside a blocked range."""
+    """Raise 422 when the hostname parses as an IP that is not a public address.
+
+    A host name is judged where it resolves: at registration by
+    ``_refuse_blocked_resolution`` and at every call by ``mcp_egress``."""
     try:
-        addr = ipaddress.ip_address(hostname)
+        ipaddress.ip_address(hostname)
     except ValueError:
-        return  # Not an IP address — hostname checked against blocklist only
-    if _ip_in_allowlist(addr, hostname):
         return
-    for network in _BLOCKED_NETWORKS:
-        if addr in network:
-            raise_typed(
-                PlatformError.mcp(
-                    "unprocessable",
-                    f"MCP server URL resolves to a blocked network ({network}): {hostname}",
-                )
+    refusal = mcp_egress.address_refusal(hostname)
+    if refusal:
+        raise_typed(
+            PlatformError.mcp(
+                "unprocessable",
+                f"MCP server URL resolves to a blocked network: {refusal}",
             )
+        )
+
+
+async def _refuse_blocked_resolution(url: str) -> None:
+    """Registration: a name that resolves to a non-public address is refused."""
+    hostname = urllib.parse.urlparse(url).hostname or ""
+    refusal = await mcp_egress.resolve_refusal(hostname)
+    if refusal:
+        raise_typed(
+            PlatformError.mcp("unprocessable", f"MCP server URL is blocked: {refusal}")
+        )
 
 
 def _validate_mcp_url(url: str) -> None:
@@ -482,6 +462,7 @@ async def register_server(
 
     # SSRF protection: validate URL before storing
     _validate_mcp_url(req.url)
+    await _refuse_blocked_resolution(req.url)
 
     # Governance: quota check before registration
     from .governance import check_quota
@@ -833,8 +814,9 @@ async def _discover_server_tools(url: str) -> list[dict[str, Any]]:
     timeout = aiohttp.ClientTimeout(total=5)
     tools_url = f"{url.rstrip('/')}/tools"
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(tools_url) as response:
+        _validate_mcp_url(url)
+        async with mcp_egress.checked_session(timeout) as session:
+            async with session.get(tools_url, allow_redirects=False) as response:
                 if response.status != 200:
                     return []
                 payload = await response.json()
@@ -914,9 +896,13 @@ async def _post_tool_call_once(
     Returns ("ok", result) when the tool call succeeded, ("retry", None) for
     a retryable HTTP error. Raises _MCPProxyError on hard failures.
     """
-    async with aiohttp.ClientSession(timeout=session_timeout) as session:
+    _validate_mcp_url(url)
+    async with mcp_egress.checked_session(session_timeout) as session:
         async with session.post(
-            url, json=payload, headers={**_tool_call_headers(), **(extra_headers or {})}
+            url,
+            json=payload,
+            headers={**_tool_call_headers(), **(extra_headers or {})},
+            allow_redirects=False,
         ) as response:
             result = await _parse_tool_response(response, tool_name)
             if result is not None:
