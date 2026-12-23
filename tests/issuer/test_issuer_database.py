@@ -1,4 +1,4 @@
-"""Migrations 0162 to 0164, the issuer's role, and the commands against a database."""
+"""Migrations 0162, 0163 and 0165, the issuer's role, and the commands against a database."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ MIGRATIONS = {
     for version, name in (
         ("0162", "0162_login_grants.sql"),
         ("0163", "0163_login_keys.sql"),
-        ("0164", "0164_login_console_codes.sql"),
+        ("0165", "0165_login_console_codes.sql"),
     )
 }
 

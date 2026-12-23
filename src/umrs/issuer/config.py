@@ -33,6 +33,8 @@ HOUR, DAY = 3600, 86400
 # users.venue is VARCHAR(32); a verifier's JWT_SITE_NAME is a comma list.
 _SITE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
 _SITE_PATH = re.compile(r"/[A-Za-z0-9._/-]*")
+#: Where a site's gateway takes the browser back, at the root of its host.
+CONSOLE_CALLBACK_PATH = "/auth/web-login/callback"
 
 
 class ConfigError(ValueError):
@@ -105,6 +107,9 @@ class Limits:
     logins_per_user: int = 10
     exchanges_per_address: int = 240
     exchanges_per_user: int = 60
+    #: Of a console's code. The address is a gateway's, and behind it anybody can
+    #: send made-up codes, so that these must not use up everybody's share.
+    redemptions_per_address: int = 6000
 
 
 @dataclass(frozen=True)
@@ -271,6 +276,15 @@ def _split(section: _Section, name: str, url: str) -> Any:
     return parts
 
 
+def _console_callback(section: _Section) -> str:
+    url = _https(section, "console_callback", "")
+    if url and urlsplit(url).path != CONSOLE_CALLBACK_PATH:
+        raise section.fail(
+            "console_callback", f"https://<the console's host>{CONSOLE_CALLBACK_PATH}"
+        )
+    return url
+
+
 def _is_local(parts: Any) -> bool:
     return parts.scheme == "http" and parts.hostname in (
         "127.0.0.1",
@@ -325,7 +339,7 @@ def _site(name: str, section: _Section) -> Site:
         _key(section, "other_key_file", ""),
         section.text("label", name),
         path,
-        _https(section, "console_callback", ""),
+        _console_callback(section),
     )
     section.done()
     return site
@@ -372,6 +386,7 @@ def _limits(section: _Section | None) -> Limits:
         "logins_per_user",
         "exchanges_per_address",
         "exchanges_per_user",
+        "redemptions_per_address",
     )
     found = Limits(
         *(section.whole(name, getattr(Limits, name), 1, 100_000) for name in names)
@@ -449,6 +464,28 @@ def _security_keys(root: _Section, issuer: str) -> bool:
     return True
 
 
+def _host(url: str) -> str:
+    return (urlsplit(url).hostname or "").rstrip(".")
+
+
+def _check_console_hosts(config: IssuerConfig) -> None:
+    """A page can read the address of another page of its host, and in it the
+    code for another site. So a host is one site's only. The login path's host
+    counts as everybody's: the sites' ``path`` is there."""
+    if len(config.sites) == 1 or config.provider is None:
+        return
+    taken = {_host(config.provider.redirect_uri): "the login path"}
+    for site in config.sites.values():
+        host = _host(site.console_callback)
+        if host in taken:
+            raise ConfigError(
+                f"sites.{site.name}.console_callback needs a host of its own: "
+                f"{host} is also that of {taken[host]}"
+            )
+        if host:
+            taken[host] = f"site {site.name}"
+
+
 def _check_consoles(config: IssuerConfig) -> None:
     """A browser logs in at the provider and comes back through our own route."""
     if not config.consoles:
@@ -459,6 +496,7 @@ def _check_consoles(config: IssuerConfig) -> None:
             "console_callback needs a provider whose redirect_uri is this issuer's "
             "own https address <login path>/callback"
         )
+    _check_console_hosts(config)
 
 
 def _parse(document: object, env: Mapping[str, str]) -> IssuerConfig:

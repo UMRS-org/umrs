@@ -211,7 +211,8 @@ async def _console(request: Request) -> Response:
     """The start of a login at a site's console, by the person's browser."""
 
     async def work() -> Response:
-        request.app.state.limits["logins"].check(_address(request))
+        # Apart from the logins: any page can make a browser ask for this.
+        request.app.state.limits["consoles"].check(_address(request))
         issuer, query = request.app.state.issuer, request.query_params
         asked = [query.get(name, "") for name in ("site", "state", "code_challenge")]
         login, address = await run_in_threadpool(issuer.start_console, *asked)
@@ -365,7 +366,7 @@ _ROUTES = [
     _post(
         "/console-token",
         ("site", "callback", "code", "verifier"),
-        "exchanges",
+        "redemptions",
         lambda issuer, fields: _site_token(issuer.redeem_code(**fields)),
     ),
     _post(
@@ -429,7 +430,9 @@ def create_app(issuer: Issuer, clock: Callable[[], float] = time.time) -> Any:
     app.state.limits = {
         "logins": RateLimit(limits.logins_per_address, clock),
         "callbacks": RateLimit(limits.logins_per_address, clock),
+        "consoles": RateLimit(limits.logins_per_address, clock),
         "exchanges": RateLimit(limits.exchanges_per_address, clock),
+        "redemptions": RateLimit(limits.redemptions_per_address, clock),
     }
     app.state.open = OpenRequests(OPEN_PER_ADDRESS)
     app.state.anonymous_rows = RateLimit(ANONYMOUS_ROWS, clock)

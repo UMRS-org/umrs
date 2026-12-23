@@ -319,11 +319,31 @@ def test_ending_a_persons_logins_ends_their_codes(place):
 
 
 def test_starts_and_redemptions_are_limited(institution, tmp_path):
-    limits = {"logins_per_address": 2, "exchanges_per_address": 2}
+    limits = {"logins_per_address": 2, "redemptions_per_address": 2}
     http = _browser(institution(**_with_consoles(tmp_path, limits=limits)))
     starts = [http.get("/console", params=ASK).status_code for _ in range(3)]
     assert starts == [303, 303, 429]
     assert [_redeem(http, "guess").status_code for _ in range(3)] == [401, 401, 429]
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_used_up_console_starts_leave_the_other_logins_alone(institution, tmp_path, configured):
+    """Any page can make a browser ask for ``/console``."""
+    document = (_with_consoles if configured else settings)(tmp_path)
+    http = _browser(institution(**document))
+    codes = [http.get("/console", params=ASK).status_code for _ in range(31)]
+    assert codes == [303 if configured else 403] * 30 + [429]
+    assert http.post("/start", json={}).status_code == 200
+
+
+def test_made_up_codes_do_not_lock_out_a_good_one(place):
+    """All requests of a gateway come from its one address."""
+    http = _browser(place)
+    code = _code(http, place)
+    assert {_redeem(http, f"x{number}").status_code for number in range(300)} == {401}
+    assert _redeem(http, code).status_code == 200
+    refused = http.post("/site-token", json={"grant": "none", "site": "site-a"})
+    assert _word(refused) == (401, "login.grant_unknown")  # counted apart
 
 
 def test_a_large_redemption_is_refused(place):
@@ -335,7 +355,9 @@ def test_a_large_redemption_is_refused(place):
     [
         "http://site-a.example.org/auth/web-login/callback",
         "https://site-a.example.org/back?next=/",
-        "https://user@site-a.example.org/back",
+        "https://user@site-a.example.org/auth/web-login/callback",
+        "https://site-a.example.org/back",
+        "https://shared.example.org/site-a/auth/web-login/callback",
         "/auth/web-login/callback",
         5,
     ],
@@ -356,6 +378,25 @@ def test_a_console_needs_our_own_callback_route(tmp_path, address):
     del document["provider"]
     with pytest.raises(ConfigError, match="console_callback"):
         read_config(tmp_path, {**document, "old_tokens": "accept"})
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["site-b.example.org", "SITE-B.example.org.", "site-b.example.org:8443", "login.example.org"],
+)
+def test_a_console_has_a_host_of_its_own(tmp_path, host):
+    """Pages of one host can read each other's address, and the code in it."""
+    document = _with_consoles(tmp_path)
+    document["sites"]["site-a"]["console_callback"] = f"https://{host}/auth/web-login/callback"
+    with pytest.raises(ConfigError, match="console_callback needs a host of its own"):
+        read_config(tmp_path, document)
+
+
+def test_the_console_of_the_only_site_may_be_beside_the_login_path(tmp_path):
+    document = _with_consoles(tmp_path)
+    del document["sites"]["site-b"]
+    document["sites"]["site-a"]["console_callback"] = f"{ORIGIN}/auth/web-login/callback"
+    assert read_config(tmp_path, document).consoles
 
 
 def test_check_names_the_consoles(tmp_path, monkeypatch, capsys):

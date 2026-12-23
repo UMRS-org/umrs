@@ -1,4 +1,4 @@
-"""The issuer's database (migrations 0162 to 0164) and its read of the user records.
+"""The issuer's database (migrations 0162, 0163, 0165) and its read of the user records.
 
 Every value that could be used is stored as a hash. Each call is one
 transaction. What must happen once is one statement whose row count decides,

@@ -43,7 +43,7 @@ Run the issuer as its own system user. It needs no container socket, no SSH
 key and no environment file of a site server.
 
 1. **Migrate the database** with `umrs-server admin migrate`. Migrations
-   0162 to 0164 add the issuer's tables.
+   0162, 0163 and 0165 add the issuer's tables.
 
 2. **Create a database role** that can do only what the issuer needs:
 
@@ -152,7 +152,7 @@ message names it.
 | `security_keys` | `off` (default) or `accept`; see "Security keys". `issuer` has to be ASCII without blanks then. |
 | `trusted_proxies` | Addresses whose `X-Forwarded-For` is believed. Name the web server in front, or all clients share one request limit. |
 | `lifetimes` | `site_token_sec` (3600), `grant_sec` (604800), `admin_sec` (28800), `service_token_days` (30), `login_sec` (600). A file can shorten them, not lengthen them. |
-| `limits` | Requests per minute: `logins_per_address` (30), `logins_per_user` (10), `exchanges_per_address` (240), `exchanges_per_user` (60). `/callback` is counted apart, with the number of `logins_per_address`. |
+| `limits` | Requests per minute: `logins_per_address` (30), `logins_per_user` (10), `exchanges_per_address` (240), `exchanges_per_user` (60), `redemptions_per_address` (6000). `/callback` and `/console` are each counted apart, with the number of `logins_per_address`. `redemptions_per_address` is for `/console-token` alone: all requests of a site's gateway come from its one address, those with a made-up code too. |
 
 ## Whose login it is
 
@@ -327,14 +327,24 @@ Then name the site's one address in `issuer.json` and restart:
 }
 ```
 
-It is an https address without a query. It must be, letter by letter, the one in
-the settings of that site's gateway. A console login goes through the provider,
+It is an https address without a query, at the root of the console's host. It
+must be, letter by letter, the one in the settings of that site's gateway.
+
+**A console needs a host name that serves this one site and nothing else.** A
+browser lets every page of a host read the addresses of the host's other pages,
+and the address of the way back holds the code. Cookies, too, go to every site of
+a host. So with more than one site the issuer does not start when a console has the host of another console or of
+`provider.redirect_uri`. It cannot see what else a host serves: that is for you
+to check. Two ports of one name are one host here, as they are for cookies.
+
+A console login goes through the provider,
 so `provider.redirect_uri` has to be this issuer's own
 `https://<login path>/callback`. `client_callback` is not used for it.
 The web server in front has to pass the cookie `__Secure-umrs-console-login` on
 to `/callback`. The issuer reads no other cookie, so remove the rest there. Keep
-the query of `/callback` and of `console_callback` out of the access logs: it
-holds a code.
+the query of `/callback` and of `console_callback` out of every log and trace:
+it holds a code. Look also at the lines of requests that a web server answers
+itself (a limit, a backend that is down): those codes are not used up.
 
 1. The gateway sends the browser to `/console` with the site's name, a `state`
    and a PKCE challenge (S256). The secret behind both stays in a cookie of that
