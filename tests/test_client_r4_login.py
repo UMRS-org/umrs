@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 import umrs.client
 from umrs.agent_mcp.config import resolve_config
-from umrs.client.r4_login import r4_active_key, r4_login_token
+from umrs.client.r4_login import r4_login_token, r4_row_with_key
 from umrs.client.settings import resolve_gateway
 
 GW = "https://gw.example/one"
@@ -100,7 +100,7 @@ def test_the_command_finds_the_login_of_a_row_with_another_name(home, cli):
 
     assert cli._resolve_session_jwt(connection) == TOKEN
     assert cli._get_api_key_from_profile(SimpleNamespace(connection=connection)) == TOKEN
-    assert cli._info_r4_token(connection) == (TOKEN, "r4 login (tokens.json)")
+    assert cli._info_token(connection) == (TOKEN, "r4 login (tokens.json)")
 
 
 def test_umrs_ping_sends_the_login(home, cli, monkeypatch):
@@ -255,7 +255,7 @@ def test_without_r4_there_is_no_token(home, cli):
     access = resolve_gateway()
     assert (access.url, access.token) == (GW, None)
     assert cli._resolve_session_jwt(connection) is None
-    assert cli._info_r4_token(connection) == (None, None)
+    assert cli._info_token(connection) == (None, None)
     assert r4_login_token(None) is None
 
 
@@ -315,8 +315,38 @@ def test_the_r4_folder_can_be_named(home, tmp_path, monkeypatch):
 
 def test_the_key_on_the_active_row_is_shown(home, cli):
     home.rows({"name": "lab", "api_key": "key"}, active="lab")
-    assert r4_active_key() == ("key", "lab")
-    assert cli._info_r4_token(home.profile()) == ("key", "sources.json (source=lab)")
+    assert r4_row_with_key() == "lab"
+    shown = "\n".join(cli._info_auth(home.profile()))
+    assert "sources.json (source=lab)" in shown
+    assert "claims" not in shown
+
+
+@pytest.mark.parametrize("key", ["", None, 7])
+def test_a_row_without_a_usable_key_is_not_shown(home, key):
+    home.rows({"name": "lab", "api_key": key}, active="lab")
+    assert r4_row_with_key() is None
+
+
+def test_umrs_info_shows_the_claims_and_never_the_token(home, cli):
+    token = _jwt(sub="alice", exp=time.time() + 500, project_id="p1", email="a@x")
+    home.login(token=token)
+    shown = "\n".join(cli._info_auth(home.profile()))
+
+    assert "r4 login (tokens.json)" in shown
+    assert all(text in shown for text in ("alice", "s remaining", "p1"))
+    assert not any(part in shown for part in (token.split(".")[1], "a@x"))
+
+
+@pytest.mark.parametrize(
+    ("claims", "text"),
+    [({}, "no expiry"), ({"exp": 5}, "expired"), ({"exp": "soon"}, "not readable")],
+)
+def test_umrs_info_shows_an_expiry_in_every_case(cli, claims, text):
+    assert text in "\n".join(cli._info_claims(cli._shown_claims(_jwt(**claims))))
+
+
+def test_umrs_info_says_when_a_token_has_no_claims(cli):
+    assert "(decode failed)" in "\n".join(cli._info_claims(cli._shown_claims("opaque")))
 
 
 def test_umrs_info_names_the_token_that_is_sent(home, cli, monkeypatch, capsys):

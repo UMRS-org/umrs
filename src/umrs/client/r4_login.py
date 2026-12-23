@@ -140,14 +140,14 @@ def r4_login_token(
     return _unexpired_token(own_name) if own_name else None
 
 
-def r4_active_key() -> tuple[str | None, str | None]:
-    """The key on the active row of ``sources.json`` and the row's name.
+def r4_row_with_key() -> str | None:
+    """The name of the active row of ``sources.json`` when a key is on it.
 
-    Only shown by ``umrs info``; no request uses it.
+    Only shown by ``umrs info``; no request uses that key, so it stays here.
     """
     data = _read("sources.json")
     rows, active = data.get("sources"), data.get("active")
     for row in map(_dict, rows if isinstance(rows, list) else []):
         if row.get("name") == active and isinstance(row.get("api_key"), str):
-            return row["api_key"] or None, active
-    return None, None
+            return str(active) if row["api_key"] else None
+    return None
