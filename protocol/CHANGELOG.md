@@ -7,6 +7,10 @@ removals happen only at a major version (see `errors.py`).
 
 ### Added
 
+- `auth.<reason>` for the refusal words of a bearer token (`auth.wrong_site`,
+  `auth.expired`, `auth.bad_signature`, ...; all 401) and
+  `auth.idp_keys_unavailable` (503), the one that did not judge the token
+  (ADR-137). A refusal without such a word keeps its code.
 - `files.intake_prefix_reserved` (409): `POST /umrs/files/upload` named a key
   under `intake/`; that area is written only through an upload record
   (`POST /umrs/uploads/manifests`), whose bytes the server verifies (ADR-115

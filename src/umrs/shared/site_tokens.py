@@ -82,7 +82,8 @@ def comma_list(raw: str) -> frozenset[str]:
 def _max_ttl(raw: str) -> int:
     if not raw:
         return DEFAULT_MAX_TTL_SEC
-    if not (raw.isascii() and raw.isdigit() and int(raw) > 0):
+    # Ten digits are over 300 years; int() itself refuses thousands of them.
+    if not (raw.isascii() and raw.isdigit() and len(raw) <= 10 and int(raw) > 0):
         raise JWTSettingsError("JWT_SITE_MAX_TTL_SEC must be a positive whole number")
     return int(raw)
 
@@ -122,13 +123,16 @@ def _parse_keys(raw: bytes) -> dict[str, Ed25519PublicKey]:
 
 class _KeyFile:
     """The keys of one file, read again when an unknown ``kid`` arrives and
-    the file has changed, at most once every ``KEY_RELOAD_SEC``."""
+    the file has changed, at most once every ``KEY_RELOAD_SEC``.
+
+    Only reading a changed file starts that wait. A look at an unchanged one
+    does not, so an invented ``kid`` cannot delay a key rotation."""
 
     def __init__(self, path: Path) -> None:
         self._path = path
         self._keys: dict[str, Ed25519PublicKey] = {}
         self._stamp: tuple[int, int, int] | None = None
-        self._checked_at = float("-inf")
+        self._read_at = float("-inf")
         self._lock = threading.Lock()
 
     def load(self) -> None:
@@ -138,7 +142,7 @@ class _KeyFile:
 
     def find(self, kid: str) -> Ed25519PublicKey | None:
         with self._lock:
-            if kid not in self._keys and time.monotonic() - self._checked_at >= KEY_RELOAD_SEC:
+            if kid not in self._keys and time.monotonic() - self._read_at >= KEY_RELOAD_SEC:
                 try:
                     self._load()
                 except JWTSettingsError as exc:
@@ -146,13 +150,14 @@ class _KeyFile:
             return self._keys.get(kid)
 
     def _load(self) -> None:
-        self._checked_at = time.monotonic()
         try:
             with self._path.open("rb") as handle:
                 info = os.fstat(handle.fileno())
                 stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
                 if stamp == self._stamp:
                     return
+                if self._stamp is not None:  # not for the first read
+                    self._read_at = time.monotonic()
                 keys = _parse_keys(handle.read())
         except OSError as exc:
             raise JWTSettingsError(f"JWT_SITE_KEYS_FILE is unreadable: {exc.strerror}") from exc
@@ -227,17 +232,25 @@ def _checked_kid(token: str) -> str:
     return kid
 
 
-def _check_signature(token: str, key: Ed25519PublicKey) -> None:
-    from cryptography.exceptions import InvalidSignature
+def _is_canonical(token: str) -> bool:
+    """Whether every segment is the one spelling of its bytes: unpadded, no
+    stray characters or bits."""
     from jwt.utils import base64url_encode
 
-    signed, _, encoded = token.rpartition(".")
-    signature = _segment(token, 2) or b""
-    # One signature has one spelling: unpadded, no stray characters or bits.
-    if base64url_encode(signature) != encoded.encode("ascii", "replace"):
+    return all(
+        base64url_encode(_segment(token, index) or b"") == encoded.encode("ascii", "replace")
+        for index, encoded in enumerate(token.split("."))
+    )
+
+
+def _check_signature(token: str, key: Ed25519PublicKey) -> None:
+    from cryptography.exceptions import InvalidSignature
+
+    if not _is_canonical(token):
         raise SiteTokenError("bad_signature")
+    signed = token.rpartition(".")[0]
     try:
-        key.verify(signature, signed.encode("ascii", "replace"))
+        key.verify(_segment(token, 2) or b"", signed.encode("ascii"))
     except InvalidSignature as exc:
         raise SiteTokenError("bad_signature") from exc
 

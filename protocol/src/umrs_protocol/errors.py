@@ -55,6 +55,23 @@ AUTH_ERRORS = {
     "auth.caller_identity_required": 401,
     # WP-16 round 2 (ops family): authorization-not-authentication (403).
     "auth.admin_required": 403,
+    # ADR-137: why a bearer token was refused, in the words of the site-token
+    # contract; the gateway sends the same words as X-Auth-Error.
+    "auth.site_tokens_disabled": 401,
+    "auth.bad_header": 401,
+    "auth.unknown_key": 401,
+    "auth.bad_signature": 401,
+    "auth.bad_claims": 401,
+    "auth.wrong_issuer": 401,
+    "auth.wrong_site": 401,
+    "auth.expired": 401,
+    "auth.not_yet_valid": 401,
+    "auth.lifetime_too_long": 401,
+    "auth.legacy_hs256_refused": 401,
+    "auth.idp_direct_refused": 401,
+    "auth.idp_client_refused": 401,
+    # The provider's key set could not be read: the token was not judged.
+    "auth.idp_keys_unavailable": 503,
 }
 
 PROVIDER_ERRORS = {
