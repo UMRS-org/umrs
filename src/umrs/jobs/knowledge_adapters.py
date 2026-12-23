@@ -3211,10 +3211,10 @@ def _extract_chat_endpoint(project_id: str) -> tuple[str, str] | None:
     from umrs.orchestrator import registry_route
 
     wanted = os.environ.get("UMRS_KNOWLEDGE_EXTRACT_MODEL", "").strip()
-    explicit = registry_route.agent_url_exception(project_id)
-    if explicit:
-        return explicit, wanted or "gpt-oss"
     try:
+        explicit = registry_route.agent_url_exception(project_id)
+        if explicit:
+            return explicit, wanted or "gpt-oss"
         candidates = registry_route.resolve_candidates(
             project_id, wanted or None, rows=_registry_chat_candidates(project_id)
         )

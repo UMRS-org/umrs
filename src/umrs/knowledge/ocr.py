@@ -10,10 +10,22 @@ Invariants
 ----------
 * OCR is **disabled by default**. It only activates when
   ``KNOWLEDGE_OCR_ENABLED`` is truthy in the environment.
-* When enabled, OCR routes page images to a vision-capable model served
-  *inside* the platform through LiteLLM (a platform-internal service). It never
-  reaches the public internet, so the offline inference invariant
-  (``TRANSFORMERS_OFFLINE=1``, no egress from inference runtimes) is preserved.
+* When enabled, the backend comes from the one gated model seam (gap D-63,
+  slice S-D63-2, 2026-12-24), resolved per document so a row that turns
+  READY later is used without a restart:
+
+  - no ``KNOWLEDGE_OCR_BASE_URL``: the project's READY ``ocr`` or ``vlm``
+    endpoint-registry row (``ocr`` rows first), through
+    ``registry_route.resolve_candidates``; ``KNOWLEDGE_OCR_MODEL``, when set,
+    names the row's model;
+  - ``KNOWLEDGE_OCR_BASE_URL`` and ``KNOWLEDGE_OCR_MODEL`` (the settings
+    every deployment used before): still honoured, as a deprecated
+    compatibility input whose URL passes the same ADR-062 class gate
+    (``registry_route.gated_setting_url``).
+
+  A sensitive project is refused a public backend on either path; the
+  refusal is logged by name (``source_class_refused``) with its remedy and
+  the document keeps its bytes.
 * The fallback is best-effort: any failure (missing rasterizer, network error,
   disabled backend) leaves the original bytes untouched — extraction degrades
   gracefully to "no text" rather than raising.
@@ -151,26 +163,73 @@ class LiteLLMOCRBackend:
         return "\n\n".join(p for p in pages if p.strip())
 
 
-def get_ocr_backend() -> OCRBackend | None:
-    """Return a configured OCR backend, or ``None`` when OCR is disabled.
+def _legacy_target(project_id: str) -> tuple[str, str, str | None] | None:
+    """(base_url, model, api_key) from the deprecated ``KNOWLEDGE_OCR_*``
+    settings, gated; None when no base URL is set."""
+    from umrs.orchestrator import registry_route
 
-    OCR stays off unless ``KNOWLEDGE_OCR_ENABLED`` is truthy. When enabled, the
-    LiteLLM base URL and model are read from the environment; both must be set.
+    base_url = os.environ.get("KNOWLEDGE_OCR_BASE_URL", "").strip()
+    model = os.environ.get("KNOWLEDGE_OCR_MODEL", "").strip()
+    if not base_url:
+        return None
+    if not model:
+        raise LookupError("KNOWLEDGE_OCR_BASE_URL is set but KNOWLEDGE_OCR_MODEL is not")
+    url = registry_route.gated_setting_url(project_id, "KNOWLEDGE_OCR_BASE_URL", base_url)
+    return url, model, os.environ.get("KNOWLEDGE_OCR_API_KEY") or None
+
+
+def _registry_target(project_id: str) -> tuple[str, str, str | None]:
+    """(base_url, model, api_key) of the project's admitted OCR row."""
+    from umrs.knowledge import llm_chat
+    from umrs.orchestrator import registry_route
+
+    wanted = os.environ.get("KNOWLEDGE_OCR_MODEL", "").strip()
+    rows = registry_route.resolve_candidates(project_id, wanted or None, role="ocr")
+    if not rows:
+        raise LookupError(
+            "no READY ocr or vlm endpoint-registry row"
+            + (f" serving {wanted!r}" if wanted else "")
+            + f" for project {project_id!r}"
+        )
+    # A dedicated OCR model before a general vision-language one.
+    row = min(rows, key=lambda r: (r.metadata or {}).get("model_type") != "ocr")
+    base_url = f"{str(row.litellm_url).rstrip('/')}/v1"
+    return base_url, registry_route.served_name(row), llm_chat.resolve_service_key()
+
+
+class RoutedOCRBackend:
+    """The OCR backend of one project, resolved through the gated model seam
+    for each document (see the module docstring)."""
+
+    def __init__(self, project_id: str) -> None:
+        self._project_id = project_id
+        self.name = "litellm:unresolved"
+
+    def _target(self) -> tuple[str, str, str | None]:
+        return _legacy_target(self._project_id) or _registry_target(self._project_id)
+
+    def ocr(self, filename: str, content: bytes) -> str:
+        from umrs.orchestrator.registry_route import RegistryRouteRefused
+
+        try:
+            base_url, model, api_key = self._target()
+        except (LookupError, RegistryRouteRefused) as exc:  # best-effort: never raises
+            logger.warning("OCR skipped for %s: %s", filename, exc)
+            return ""
+        backend = LiteLLMOCRBackend(base_url=base_url, model=model, api_key=api_key)
+        self.name = backend.name
+        return backend.ocr(filename, content)
+
+
+def get_ocr_backend(project_id: str = "") -> OCRBackend | None:
+    """The project's OCR backend, or ``None`` when OCR is disabled.
+
+    OCR stays off unless ``KNOWLEDGE_OCR_ENABLED`` is truthy. The backend is
+    picked per document, through the gated model seam.
     """
     if not _truthy(os.environ.get("KNOWLEDGE_OCR_ENABLED")):
         return None
-    base_url = os.environ.get("KNOWLEDGE_OCR_BASE_URL", "").strip()
-    model = os.environ.get("KNOWLEDGE_OCR_MODEL", "").strip()
-    if not base_url or not model:
-        logger.warning(
-            "KNOWLEDGE_OCR_ENABLED is set but base URL/model are missing; OCR disabled"
-        )
-        return None
-    return LiteLLMOCRBackend(
-        base_url=base_url,
-        model=model,
-        api_key=os.environ.get("KNOWLEDGE_OCR_API_KEY") or None,
-    )
+    return RoutedOCRBackend(project_id)
 
 
 def resolve_content_with_ocr(

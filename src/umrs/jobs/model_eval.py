@@ -154,18 +154,21 @@ def _load_bench_inline(ctx: EvalTaskContext) -> list[dict[str, str]]:
 
 
 def _resolve_ready_endpoint(project_id: str, target_model: str) -> Any:
-    registry = get_registry()
-    candidates = registry.list_all(
+    """The project's READY/DEGRADED endpoint serving the model, through the
+    one gated resolver (gap D-63): a sensitive project is refused a public
+    passthrough row by name (``RegistryRouteRefused``, 2026-12-24)."""
+    from umrs.orchestrator.registry_route import resolve_registry_endpoint
+
+    rows = get_registry().list_all(
         project_id=project_id,
         status_filter=[EndpointStatus.READY, EndpointStatus.DEGRADED],
     )
-    for ep in candidates:
-        served = ep.metadata.get("served_model_name") or ep.model
-        if ep.model == target_model or served == target_model:
-            return ep
-    raise ValueError(
-        f"no READY/DEGRADED endpoint for model {target_model!r} under project {project_id!r}"
-    )
+    endpoint = resolve_registry_endpoint(project_id, target_model, role="any", rows=rows)
+    if endpoint is None:
+        raise ValueError(
+            f"no READY/DEGRADED endpoint for model {target_model!r} under project {project_id!r}"
+        )
+    return endpoint
 
 
 def _build_context(job: Job, attempt: JobAttempt) -> EvalTaskContext:

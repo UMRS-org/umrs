@@ -167,19 +167,21 @@ def _validate_input_lane(
 
 
 def _resolve_ready_endpoint(project_id: str, model: str) -> Any:
-    """Discover the READY/DEGRADED endpoint for (project, model) or raise."""
-    registry = get_registry()
-    candidates = registry.list_all(
+    """The project's READY/DEGRADED endpoint serving the model, through the
+    one gated resolver (gap D-63): a sensitive project is refused a public
+    passthrough row by name (``RegistryRouteRefused``, 2026-12-24)."""
+    from umrs.orchestrator.registry_route import resolve_registry_endpoint
+
+    rows = get_registry().list_all(
         project_id=project_id,
         status_filter=[EndpointStatus.READY, EndpointStatus.DEGRADED],
     )
-    for ep in candidates:
-        served_name = ep.metadata.get("served_model_name") or ep.model
-        if ep.model == model or served_name == model:
-            return ep
-    raise ValueError(
-        f"no READY/DEGRADED endpoint for model {model!r} under project {project_id!r}"
-    )
+    endpoint = resolve_registry_endpoint(project_id, model, role="any", rows=rows)
+    if endpoint is None:
+        raise ValueError(
+            f"no READY/DEGRADED endpoint for model {model!r} under project {project_id!r}"
+        )
+    return endpoint
 
 
 def _build_context(job: Job, attempt: JobAttempt) -> BatchTaskContext:
