@@ -64,6 +64,7 @@ def test_mock_mode_short_circuits(monkeypatch):
 
 def test_explicit_config_api_base_wins(monkeypatch):
     monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    monkeypatch.setenv("UMRS_STEP_DESTINATION_ALLOWLIST", "my-vlm")  # an operator-listed host
     monkeypatch.setenv("OPENAI_API_KEY", "sk-env")
 
     called: list[Any] = []
@@ -90,6 +91,7 @@ def test_explicit_config_api_base_wins(monkeypatch):
 
 def test_explicit_config_keeps_the_platform_key_for_the_platform_base(monkeypatch):
     monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    monkeypatch.setenv("UMRS_STEP_DESTINATION_ALLOWLIST", "my-vlm")  # an operator-listed host
     monkeypatch.setenv("OPENAI_API_KEY", "sk-env")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://gateway:8080/v1/")
     router = StepRouter()
@@ -1171,3 +1173,51 @@ def test_decision_breakdown_round_trips(monkeypatch):
         "capability",
     ):
         assert key in d["decision_breakdown"]
+
+
+# ------------------------------------- pinned destinations (2026-12-23)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"api_base": "http://localhost:9090/api/v1"},
+        {"api_base": "http://127.0.0.1:9090"},
+        {"api_base": "http://10.129.0.41:9090/api/v1/query?query=up&x="},
+        {"api_base": "http://[::ffff:10.0.0.1]:80"},
+        {"api_base": "http://169.254.169.254/latest"},
+        {"api_base": "http://no-such-host.invalid/v1"},
+        {"api_base": "file:///etc/passwd"},
+        {"whisper_url": "http://localhost:9000/v1/audio/transcriptions"},
+    ],
+)
+def test_a_workflow_cannot_pin_a_step_to_an_internal_destination(monkeypatch, config):
+    """Built-in steps run in the server process on the front's host network: a
+    pinned api_base / whisper_url was trusted as written, so any workflow
+    author could send a request to loopback or the site network."""
+    monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    monkeypatch.delenv("UMRS_STEP_DESTINATION_ALLOWLIST", raising=False)
+    with pytest.raises(StepRoutingError, match="not an allowed destination"):
+        StepRouter().resolve(_spec(name="pinned", config=config))
+
+
+def test_a_public_pin_and_the_platform_base_need_no_listing(monkeypatch):
+    monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    monkeypatch.delenv("UMRS_STEP_DESTINATION_ALLOWLIST", raising=False)
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:50080/gw/llm")
+    router = StepRouter()
+    assert router.resolve(_spec(name="a", config={"api_base": "http://8.8.8.8/v1"})).api_base
+    own = router.resolve(_spec(name="b", config={"api_base": "http://127.0.0.1:50080/gw/llm"}))
+    assert own.resolved_via == "explicit_config"
+
+
+def test_the_operator_lists_internal_model_hosts_by_network_or_name(monkeypatch):
+    monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    monkeypatch.setenv("UMRS_STEP_DESTINATION_ALLOWLIST", "10.30.0.0/16, whisper")
+    router = StepRouter()
+    assert router.resolve(
+        _spec(name="a", config={"api_base": "http://10.30.0.1:30000/v1"})
+    ).api_base
+    router.resolve(_spec(name="b", config={"whisper_url": "http://whisper:9000/v1/audio"}))
+    with pytest.raises(StepRoutingError):
+        router.resolve(_spec(name="c", config={"api_base": "http://10.31.0.1:30000/v1"}))
