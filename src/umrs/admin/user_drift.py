@@ -26,6 +26,7 @@ from .user_store import (
     UserStore,
     UserStoreError,
     authority_pool,
+    is_closed,
     pg_list_records,
     validate_username,
 )
@@ -169,11 +170,12 @@ def export_to_json(store: UserStore, *, pool: Any = None) -> ExportResult:
     without a row. After it, the files and the rows do not differ. Refuses
     (``UserStoreError``) a venue without any row while files exist."""
     venue = store.authority_venue()
-    rows = pg_list_records(authority_pool() if pool is None else pool, venue)
+    every = pg_list_records(authority_pool() if pool is None else pool, venue)
+    rows = [row for row in every if not is_closed(row)]  # a deleted account: no file
     for row in rows:
         validate_username(row.username)  # all names, before the first write
     files = {path.stem: path for path in store.json_files()}
-    _refuse_empty_venue(venue, rows, files)
+    _refuse_empty_venue(venue, every, files)
     written, unchanged = _write_rows(store, rows)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     extra = sorted(set(files) - {r.username for r in rows})

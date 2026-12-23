@@ -533,7 +533,9 @@ With `pg`:
 - When the database does not answer, a read fails with an error
   (`UserStoreUnavailable`; the admin commands end with 3). It never falls back
   to the files. A request to provision an endpoint is then refused with 503.
-- `user delete --purge` removes the row and the file.
+- `user delete --purge` removes the file and closes the row: the row stays,
+  disabled and without personal data, and reads as no user. The name can be
+  added again.
 - The server does not start when the rows cannot be read, or when the files
   and the rows differ. Its message lists the user ids and names the two
   commands below. A server start no longer copies the files over the rows.
@@ -564,11 +566,19 @@ umrs-server admin user export --to-json
 Each file is replaced in one step, in the format the `json` mode reads. A file
 without a row is renamed to `.<username>.json.set-aside-<time>`, so that an
 account deleted under `pg` does not come back. A venue without any row while
-files exist is refused: that is what a wrong site name looks like. Do not skip
-the export: a
-server start on `json` copies the files over the rows, and a file older than
-its row would undo a disable. Under `json` the command asks for `--force`,
-because there it overwrites the store that decides.
+files exist is refused: that is what a wrong site name looks like. Under `json`
+the command asks for `--force`, because there it overwrites the store that
+decides.
+
+A server start on `json` copies the files over the rows, with one exception,
+under every history: a file that says enabled is never copied over a row that
+says disabled or closed. The account stays refused, and the start logs an
+error `user accounts DRIFT` with the user ids. So an account disabled or
+deleted under `pg` does not come back when the export was skipped. To open
+such an account on purpose, run `user enable <name>` with the database
+reachable (for a closed one: `user delete --purge`, then `user add`). The same
+holds for a `user enable` that changed only the file because the command could
+not reach the database: run it again.
 
 ## Monitoring and Troubleshooting
 

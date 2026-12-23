@@ -26,6 +26,7 @@ from umrs.admin.user_drift import (
 from umrs.admin.user_store import (
     UserStore,
     configure_user_store_pg,
+    held_usernames,
     pg_read_record,
     reset_user_store_pg,
 )
@@ -308,7 +309,8 @@ def test_cli_purge_removes_the_row_and_the_file_under_pg(pg, files):
     for name in ("alice", "bob"):
         _cli(files, "user", "add", name, "--role", "admin")
     assert _cli(files, "user", "delete", "alice", "--purge", "--yes") == 0
-    assert pg_read_record(pg, "site-a", "alice") is None
+    assert pg_read_record(pg, "site-a", "alice").disabled is True  # closed
+    assert UserStore().exists("alice") is False
     assert not (files / "alice.json").exists()
     assert _cli(files, "user", "diff") == 0
 
@@ -321,3 +323,121 @@ def test_server_start_stops_before_reading_its_config_on_drift(pg, files, tmp_pa
     conf.write_text("not read: the start stops first")
     with pytest.raises(SystemExit, match="fileonly: missing in PostgreSQL"):
         server_umrs.perform_initial_config(str(conf), None)
+
+
+# ── back to json without an export: a file never opens what the rows closed ──
+
+
+def _json_start(monkeypatch, pool) -> int:
+    """A server start under the ``json`` authority (the boot sync)."""
+    monkeypatch.delenv(AUTHORITY_ENV, raising=False)
+    reset_user_store_pg()
+    return configure_user_store_pg(pool, venue="site-a")
+
+
+def _stale_enabled_file(files, name: str) -> None:
+    """The file as it was before the row was disabled or closed."""
+    _write_file(files, name, role="admin", curve_public_key=_KEY_A, oidc_subject="4242")
+
+
+def _refused_everywhere(name: str) -> None:
+    from fastapi import HTTPException
+    from umrs.api.endpoints import _check_requesting_user_gate
+
+    store = UserStore()
+    assert store.get(name).disabled is True
+    assert [r.disabled for r in store.list() if r.username == name] == [True]
+    assert store.resolve_user("4242").disabled is True
+    assert read_record(name).disabled is True
+    assert _provider(store).callback("*", _KEY_A.encode()) is False
+    with pytest.raises(HTTPException) as refused:
+        _check_requesting_user_gate(name)
+    assert refused.value.status_code == 403
+
+
+def test_json_start_does_not_reenable_an_account_disabled_under_pg(pg, files, monkeypatch, caplog):
+    store = UserStore()
+    store.create("alice", role="admin")
+    store.set_disabled("alice", True)
+    _stale_enabled_file(files, "alice")
+    _json_start(monkeypatch, pg)
+    assert pg_read_record(pg, "site-a", "alice").disabled is True
+    assert held_usernames() == {"alice"}
+    _refused_everywhere("alice")
+    report = _errors(caplog)
+    for said in ("DRIFT", "alice", "user export --to-json", "user enable"):
+        assert said in report
+    assert _KEY_A not in report
+
+
+def _errors(caplog) -> str:
+    return "\n".join(r.getMessage() for r in caplog.records if r.levelname == "ERROR")
+
+
+def test_json_start_does_not_recreate_an_account_deleted_under_pg(pg, files, monkeypatch):
+    store = UserStore()
+    store.create("alice", role="admin")
+    store.delete("alice")
+    _stale_enabled_file(files, "alice")
+    _json_start(monkeypatch, pg)
+    row = pg_read_record(pg, "site-a", "alice")
+    assert (row.disabled, row.curve_public_key) == (True, "")
+    _refused_everywhere("alice")
+
+
+def test_json_start_leaves_an_account_enabled_in_both_alone(pg, files, monkeypatch, caplog):
+    UserStore().create("bob", role="admin")
+    UserStore().update("bob", curve_public_key=_KEY_B)
+    before = pg_read_record(pg, "site-a", "bob").to_json()
+    assert _json_start(monkeypatch, pg) == 1
+    assert held_usernames() == frozenset()
+    assert pg_read_record(pg, "site-a", "bob").to_json() == before
+    assert UserStore().get("bob").disabled is False
+    assert _provider(UserStore()).callback("*", _KEY_B.encode()) is True
+    assert _errors(caplog) == ""
+
+
+def test_json_start_still_copies_every_other_difference_from_the_file(pool, files, monkeypatch):
+    """The default path: the file decides, a file's disable included."""
+    put_row(pool, "site-a", "carol", role="user", disabled=False)
+    put_row(pool, "site-a", "dave", role="user", disabled=True)
+    _write_file(files, "carol", role="admin", disabled=True)
+    _write_file(files, "dave", role="admin", disabled=True)
+    _write_file(files, "erin", role="service")
+    assert _json_start(monkeypatch, pool) == 3
+    rows = {n: pg_read_record(pool, "site-a", n) for n in ("carol", "dave", "erin")}
+    assert [(r.role, r.disabled) for r in rows.values()] == [
+        ("admin", True),
+        ("admin", True),
+        ("service", False),
+    ]
+    assert held_usernames() == frozenset()
+
+
+def test_an_explicit_enable_opens_a_held_account(pg, files, monkeypatch):
+    store = UserStore()
+    store.create("alice")
+    store.set_disabled("alice", True)
+    _write_file(files, "alice")
+    _json_start(monkeypatch, pg)
+    UserStore().set_disabled("alice", False)  # the admin's own decision
+    assert pg_read_record(pg, "site-a", "alice").disabled is False
+    _json_start(monkeypatch, pg)
+    assert held_usernames() == frozenset()
+    assert UserStore().get("alice").disabled is False
+
+
+def test_a_file_only_enable_is_refused_by_a_pg_server(pg, files, monkeypatch):
+    """The admin command run on ``json`` without database settings while
+    the server is on ``pg``: the file changes, the row does not."""
+    UserStore().create("alice")
+    UserStore().create("bob", role="admin")
+    UserStore().set_disabled("alice", True)
+    monkeypatch.delenv(AUTHORITY_ENV)
+    reset_user_store_pg()
+    assert _cli(files, "user", "enable", "alice") == 0  # file only
+    monkeypatch.setenv(AUTHORITY_ENV, "pg")
+    configure_user_store_pg(pg, venue="site-a")
+    assert UserStore().get("alice").disabled is True
+    with pytest.raises(SystemExit, match="alice: differs in disabled"):
+        enforce_user_store_authority_at_startup()

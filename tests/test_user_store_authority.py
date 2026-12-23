@@ -188,7 +188,9 @@ def test_pg_authority_create_refuses_an_existing_row(pg, store):
 def test_pg_authority_delete_removes_the_row_then_the_file(pg, store):
     store.create("alice")
     store.delete("alice")
-    assert pg_read_record(pg, "site-a", "alice") is None
+    closed = pg_read_record(pg, "site-a", "alice")
+    assert (closed.disabled, closed.email, closed.oidc_subject) == (True, "", "")
+    assert store.list() == []
     assert not (store.dir / "alice.json").exists()
     assert store.exists("alice") is False
     with pytest.raises(UserStoreError, match="not found"):
