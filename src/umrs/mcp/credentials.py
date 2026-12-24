@@ -24,6 +24,7 @@ from umrs.shared.storage.project_storage import (
 SEALED = "umrs_sealed"
 _KEYS = "keys"
 KEY_UNAVAILABLE = "sealing_key_unavailable"
+KEY_CHANGED = "sealing_key_changed"
 KEY_HELP = f"set {KEY_ENV} (or JWT_SECRET) in the server's environment"
 
 

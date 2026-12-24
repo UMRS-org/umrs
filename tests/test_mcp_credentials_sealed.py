@@ -257,6 +257,10 @@ def test_a_plaintext_row_works_with_a_key_and_is_refused_without(api, table, mon
     assert listed[0]["auth_config"] == {"token": "***", "header": "***"}
 
 
+def _pool(conn):
+    return SimpleNamespace(getconn=lambda: conn, putconn=lambda *_a, **_k: None)
+
+
 def _boot(monkeypatch, table) -> None:
     import umrs.jobs.adapters as adapters
     import umrs.mcp as mcp_pkg
@@ -265,8 +269,7 @@ def _boot(monkeypatch, table) -> None:
     monkeypatch.setattr(mcp_pkg, "ensure_schema", lambda _conn: 1)
     monkeypatch.setattr(mcp_api, "_store", None)
     monkeypatch.setattr(adapters, "_MCP_REGISTRY", None)
-    pool = SimpleNamespace(getconn=lambda: table, putconn=lambda *_a, **_k: None)
-    _init_mcp_store(SimpleNamespace(state=SimpleNamespace()), pool)
+    _init_mcp_store(SimpleNamespace(state=SimpleNamespace()), _pool(table))
     assert mcp_api._store is not None
 
 
@@ -289,6 +292,54 @@ def test_a_boot_without_a_key_says_so_and_changes_nothing(table, monkeypatch, ca
     _boot(monkeypatch, table)
     assert table.rows["", "old"]["auth_config"] == CONFIG
     assert ps.KEY_ENV in caplog.text and SECRET not in caplog.text
+
+
+_READS = {
+    "get": lambda store: store.get_server("mcp-1"),
+    "by_name": lambda store: store.get_server_by_name("old", project_id="proj-a"),
+    "list": lambda store: store.list_servers(),
+    "for_tool": lambda store: store.get_server_for_tool("t"),
+}
+
+
+@pytest.mark.parametrize("read", _READS.values(), ids=_READS)
+def test_a_read_seals_a_row_an_older_server_wrote_after_the_boot(table, caplog, read):
+    table.add("old", dict(CONFIG), project_id="proj-a")
+    read(MCPServerStore(pool=_pool(table)))
+    stored = table.rows["proj-a", "old"]["auth_config"]
+    assert SECRET not in json.dumps(stored) and stored["umrs_sealed"]
+    assert "older UMRS version" in caplog.text and SECRET not in caplog.text
+
+
+def test_a_read_answers_when_the_row_cannot_be_sealed(table, monkeypatch, caplog):
+    def refuse(_params):
+        raise RuntimeError(SECRET)
+
+    table.add("old", dict(CONFIG))
+    monkeypatch.setattr(table, "_reseal", refuse)
+    assert len(MCPServerStore(pool=_pool(table)).list_servers()) == 1
+    assert "not sealed: RuntimeError" in caplog.text and SECRET not in caplog.text
+
+
+def test_a_read_never_writes_without_a_key_or_on_a_callers_connection(table, monkeypatch):
+    table.add("old", dict(CONFIG))
+    MCPServerStore(table).list_servers()
+    monkeypatch.delenv(ps.KEY_ENV)
+    MCPServerStore(pool=_pool(table)).list_servers()
+    assert table.rows["", "old"]["auth_config"] == CONFIG
+
+
+def test_the_first_storage_key_must_be_the_jwt_secret_in_use(api, monkeypatch):
+    monkeypatch.delenv(ps.KEY_ENV)
+    monkeypatch.setenv("JWT_SECRET", "jwt-1")
+    _register(api)
+    monkeypatch.setenv(ps.KEY_ENV, "fresh")
+    resp = _assert_call_refused(api, 409, "mcp.credential_unreadable")
+    assert ps.KEY_ENV in resp.text and "JWT_SECRET" in resp.text
+    monkeypatch.setenv(ps.KEY_ENV, "jwt-1")
+    monkeypatch.setenv("JWT_SECRET", "jwt-2")
+    assert _call(api).status_code == 200
+    assert _headers_sent(api) == {"X-API-Key": SECRET}
 
 
 def test_project_storage_tokens_from_before_still_open(monkeypatch):
@@ -342,3 +393,30 @@ def test_pg_plaintext_rows_are_sealed_once_and_keep_their_timestamps(pg_conn):
     server = store.get_server("mcp-old")
     assert mcp_api._upstream_auth_headers(server) == {"X-API-Key": SECRET}
     assert server.updated_at.timestamp() == TS.timestamp()
+
+
+@pg
+def test_pg_a_row_locked_by_an_older_server_is_sealed_by_the_next_read(pg_conn):
+    """The boot skips the row; the older server then commits its plaintext."""
+    import psycopg2
+    from tests.test_mcp_registration_owner import _db_url
+
+    store = MCPServerStore(pool=_pool(pg_conn))
+    store.register_server("s", "http://mcp.example.org", auth_type="api_key", auth_config=CONFIG)
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT quote_ident(current_schema())")
+        table = f"{cur.fetchone()[0]}.mcp_servers"
+    pg_conn.commit()
+    older = psycopg2.connect(_db_url())
+    try:
+        with older.cursor() as cur:
+            cur.execute(f"UPDATE {table} SET auth_config = %s", (json.dumps(CONFIG),))
+        assert store.reseal_plaintext_credentials() == 0
+        older.commit()
+    finally:
+        older.close()
+    assert SECRET in _column(pg_conn)
+    pg_conn.rollback()
+    server = store.get_server_by_name("s")
+    assert mcp_api._upstream_auth_headers(server) == {"X-API-Key": SECRET}
+    assert SECRET not in _column(pg_conn)

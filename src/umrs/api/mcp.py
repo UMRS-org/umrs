@@ -367,11 +367,18 @@ def _refuse_credential(name: str, exc: mcp_credentials.MCPCredentialError) -> No
             ),
             cause=exc,
         )
+    remedy = "Register the server again with its credential."
+    if exc.reason == mcp_credentials.KEY_CHANGED:
+        remedy = (
+            f"An operator can set {mcp_credentials.KEY_ENV} back to the value that "
+            "sealed it (the JWT_SECRET of that time, if the variable was not set). "
+            "Otherwise register the server again with its credential."
+        )
     raise_typed(
         PlatformError.mcp(
             "credential_unreadable",
             f"MCP server {name!r}: the stored credential cannot be opened "
-            f"({exc.reason}). Register the server again with its credential.",
+            f"({exc.reason}). {remedy}",
         ),
         cause=exc,
     )
