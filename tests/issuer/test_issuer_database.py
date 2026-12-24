@@ -413,6 +413,24 @@ def test_a_disable_reaches_the_row_when_another_one_holds_the_subject(
     assert account_disabled("subject-carol") is True
 
 
+@pytest.mark.parametrize("store", ["postgres"], indirect=True)
+def test_an_enable_that_did_not_reach_the_row_says_so_and_how_to_go_on(
+    institution, admin, database, tmp_path, capsys
+):
+    institution()
+    assert admin("add", "carol", "--oidc-subject", "subject-carol") == 0
+    (tmp_path / "user_files" / "carol.json").unlink()
+    assert admin("add", "dave", "--oidc-subject", "subject-carol") == 0  # with a warning
+    assert admin("disable", "dave") == 0
+    row = "SELECT disabled FROM users WHERE username = 'dave'"
+    capsys.readouterr()
+    assert admin("enable", "dave") == 1
+    assert database.run(row) == [(True,)]
+    assert "set-oidc-subject dave`" in capsys.readouterr().err
+    assert admin("set-oidc-subject", "dave") == 0
+    assert database.run(row) == [(False,)]
+
+
 @pytest.fixture
 def database_away(database, monkeypatch):
     """``database_away(True)``: the admin command cannot reach the database."""
