@@ -175,12 +175,13 @@ that warning `set-role`, `set-oidc-subject`, `disable`, `delete` and
 **Deleting an account** (`user delete alice --purge`) removes its file only when
 the database record is disabled and unlinked. If that record cannot be written,
 the command keeps the file, says so and ends with 1: correct the cause and run
-it again. With `--deprovision` it stops there before it removes any storage or
-database. Where the command finds no database settings or no site name, it
-cannot reach that record. It then deletes the file with a warning, and a later
-start of the server does not change the record. To close it, add the account
-again where both are found and delete it there. `umrs-issuer revoke` alone does
-not help: the person can log in again.
+it again. The file keeps the login subject until it is removed, so that the
+account stays closed for the person's provider tokens too. With `--deprovision`
+the command stops there before it removes any storage or database. Where it
+finds no database settings or no site name, it cannot reach that record. It then
+deletes the file with a warning, and a later start of the server does not change
+the record. To close it, add the account again where both are found and delete
+it there. `umrs-issuer revoke` alone does not help: the person can log in again.
 
 **Give every record a project** (`umrs-server admin user add-to-project alice
 <project>`) before you move people over, or set `JWT_DEFAULT_PROJECT` at the
@@ -272,10 +273,12 @@ key has to be added again.
 A key that an administrator adds belongs to the subject that the records of the
 username name. The command refuses (`login.identity_ambiguous`) when only some
 of them name one, because the others can be somebody else's: link or unlink them
-first. Where no record names a subject, the key opens every record of the
-username, until one of them is linked; then it has to be added again. The
-command prints the sites where the key opens the account: check that they are
-all the same person's.
+first. A subject that equals the username counts as the same person. Where no
+record names a subject, the key opens every record of the username, until one of
+them is linked to another subject; then it has to be added again. Logins made
+with it before the link go on; end them with `umrs-issuer revoke`. The command
+prints the sites where the key opens the account: check that they are all the
+same person's.
 
 **Removing a key** takes the same proof as adding one: the person needs a login
 whose second factor was proven at most 15 minutes ago, or an administrator does

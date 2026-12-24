@@ -148,7 +148,7 @@ _REVOKE_KEY_LOGINS = f"""{_REVOKE}
  WHERE username = %s AND method = 'security_key' AND revoked_at IS NULL
    AND expires_at > to_timestamp(%s)
 """
-#: What the issuer does with each table, beside reading the user records.
+#: What the issuer does with each table.
 _RIGHTS = {
     "login_starts": ("SELECT", "INSERT", "DELETE"),
     "login_grants": ("SELECT", "INSERT", "UPDATE", "DELETE"),
@@ -159,8 +159,10 @@ _RIGHTS = {
 _KEY_RIGHTS = {"login_keys": ("SELECT", "INSERT", "UPDATE")}
 _MAY = "SELECT has_table_privilege(%s, %s)"
 _EXISTS = "SELECT to_regclass(%s) IS NOT NULL"
-#: The audit rows are written with ``ON CONFLICT (event_id)``.
-_MAY_WRITE_AUDIT = "SELECT has_column_privilege('audit_events', 'event_id', 'SELECT')"
+#: What it reads of tables whose other columns are not its business. The audit
+#: rows are written with ``ON CONFLICT (event_id)``.
+_READS = {"users": _ACCOUNT.split(", "), "audit_events": ["event_id"]}
+_MAY_READ = "SELECT has_column_privilege(%s, %s, 'SELECT')"
 
 
 def _account(row: Sequence[Any]) -> Account:
@@ -193,17 +195,14 @@ class IssuerStore:
     def check(self, *, security_keys: bool = False) -> None:
         """Fail now, at the start, when a table or a right is missing. Without
         this an audit right that is missing would only lose the rows."""
-        self._read(_ACCOUNTS_OF, (self._sites, ""))
         wanted = {**_RIGHTS, **(_KEY_RIGHTS if security_keys else {})}
-        absent = [table for table in wanted if not self._exists(table)]
+        absent = [table for table in {**_READS, **wanted} if not self._exists(table)]
         if absent:
             raise ConfigError(
                 f"the database has no table {', '.join(absent)}; run "
                 "`umrs-server admin migrate` on it"
             )
-        missing = self._missing(wanted)
-        if not self._read(_MAY_WRITE_AUDIT)[0][0]:
-            missing.append("SELECT (event_id) on audit_events")
+        missing = self._missing(wanted) + self._unreadable()
         if missing:
             raise ConfigError(f"the database role lacks {', '.join(missing)}")
 
@@ -216,6 +215,14 @@ class IssuerStore:
             for table, rights in wanted.items()
             for right in rights
             if not self._read(_MAY, (table, right))[0][0]
+        ]
+
+    def _unreadable(self) -> list[str]:
+        return [
+            f"SELECT ({column}) on {table}"
+            for table, columns in _READS.items()
+            for column in columns
+            if not self._read(_MAY_READ, (table, column))[0][0]
         ]
 
     # ── user records ────────────────────────────────────────────────────────

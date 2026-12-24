@@ -137,10 +137,13 @@ def _state(site: str, records: dict[str, Account], subject: str | None) -> str:
 
 def _subject_for_key(username: str, records: list[Account]) -> str:
     """Whose a key is that the operator adds: the subject the records name, or
-    ``""`` when none does. A disabled record counts when it names somebody."""
+    ``""`` when none does. A disabled record counts when it names somebody.
+    A subject equal to the username opens the unlinked records too (`_opens`)."""
     subjects = {
         record.subject for record in records if record.subject or not record.disabled
     }
+    if username in subjects:
+        subjects.discard("")
     if len(subjects) > 1:
         raise Refusal(
             "identity_ambiguous",
@@ -337,9 +340,10 @@ class Issuer:
 
     def _accounts_of_key(self, key: SecurityKey) -> list[Account]:
         """The enabled records it opens. A key added while no record was linked
-        does not say whose it is once one names somebody."""
+        does not say whose it is once one names somebody by another word."""
         records = self._store.accounts_of(key.username).values()
-        if not key.subject and any(record.subject for record in records):
+        named = {record.subject for record in records} - {"", key.username}
+        if named and not key.subject:
             raise Refusal(
                 "identity_ambiguous",
                 "The account was linked to a login after this security key was "

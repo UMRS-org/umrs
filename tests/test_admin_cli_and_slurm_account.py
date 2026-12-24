@@ -395,7 +395,7 @@ class TestAdminCLI:
             "umrs.server.provisioning",
             SimpleNamespace(deprovision_user=lambda cfg, *_a: removed.append(cfg["username"])),
         )
-        monkeypatch.setattr(cascade, "mirror_to_pg", lambda *_a: failing != "row")
+        monkeypatch.setattr(cascade, "mirror_to_pg", lambda *_a, **_k: failing != "row")
         monkeypatch.setattr(cascade, "cascade_account", lambda *_a: int(failing == "cascade"))
         d = tmp_path / "ufiles"
         UserStore(d).create("carol")

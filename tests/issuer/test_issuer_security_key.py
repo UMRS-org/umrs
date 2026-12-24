@@ -483,6 +483,23 @@ def test_the_operator_adds_no_key_to_a_name_that_may_be_two_people(institution, 
     assert place.issuer.add_key_of("bob", SoftKey().line)
 
 
+@pytest.mark.parametrize("added", ["before the link", "after the link"])
+def test_a_link_to_a_subject_equal_to_the_name_is_the_same_person(institution, added):
+    """As for a login at the provider with ``sub`` bob."""
+    place, key = institution(**ACCEPT), SoftKey()
+    if added == "before the link":
+        place.issuer.add_key_of("bob", key.line)
+    place.store.put(account("site-b", "bob", subject="bob"))
+    if added == "after the link":
+        place.issuer.add_key_of("bob", key.line)
+    for grant in (place.log_in(sub="bob").grant, _log_in(place, key).grant):
+        opened = [place.issuer.exchange(grant, site).username for site in ("site-a", "site-b")]
+        assert opened == ["bob", "bob"]
+    place.store.put(account("site-b", "bob", subject="somebody"))
+    assert _refusal(_log_in, place, key).name == "identity_ambiguous"
+    assert _refusal(place.issuer.add_key_of, "bob", SoftKey().line).name == "identity_ambiguous"
+
+
 def test_a_key_of_nobody_in_particular_ends_when_a_record_is_linked(institution):
     place, key = institution(**ACCEPT), SoftKey()
     place.issuer.add_key_of("bob", key.line)

@@ -72,6 +72,10 @@ _ROW_ACTIONS: frozenset = frozenset(
 )
 
 
+# These have written that row themselves, perhaps without the login subject.
+_MIRRORED_ACTIONS: frozenset = _MUTATING_ACTIONS - {"disable", "delete"}
+
+
 def _mirror_user_write(args: argparse.Namespace, store: UserStore) -> int:
     """Mutating user ops reach the ``users`` row the server reads first
     (RS-0 S-2, 2026-10-22: they reached the JSON file only, so a disable,
@@ -80,7 +84,7 @@ def _mirror_user_write(args: argparse.Namespace, store: UserStore) -> int:
     if getattr(args, "group", None) != "user":
         return 0
     action = str(getattr(args, "action", ""))
-    if action not in _MUTATING_ACTIONS:
+    if action not in _MIRRORED_ACTIONS:
         return 0
     username = getattr(args, "username", "") or ""
     if not username or not store.exists(username):
@@ -928,9 +932,6 @@ def _delete_deprovision(
 
     # RS-0 S-2: end what the account holds while its record still exists.
     # A failed cascade does not stop this: the server's sweep reads the row.
-    # Without its subject, which another row may hold (unique index of 0113):
-    # the row could then never be written.
-    store.set_oidc_subject(args.username, "")
     written, _ = _disable_record(store, args.username)
     if not written:
         _say_not_deleted(args.username)
@@ -961,7 +962,9 @@ def _say_not_deleted(username: str) -> None:
 def _remove_record(args: argparse.Namespace, store: UserStore) -> str:
     """Remove the JSON file and what refers to it. The ``users`` row stays,
     disabled, without its login subject: kept there, the subject could not be
-    given to another account of this site (unique index of 0113).
+    given to another account of this site (unique index of 0113). The file
+    keeps it to the end: while it is there, it closes the account for tokens
+    that carry the subject.
 
     "" when the row could not be written. The file is then kept: without it no
     command and no server start would write that row again, and an enabled row
@@ -972,9 +975,8 @@ def _remove_record(args: argparse.Namespace, store: UserStore) -> str:
         warn_row_out_of_reach,
     )
 
-    store.set_oidc_subject(args.username, "")
     pool = cli_db_pool()
-    if not mirror_to_pg(pool, store, args.username):
+    if not mirror_to_pg(pool, store, args.username, link="drop"):
         _say_not_deleted(args.username)
         return ""
     warn_row_out_of_reach(pool, args.username)
@@ -1016,12 +1018,13 @@ def _refuse_last_admin(store: UserStore, username: str) -> bool:
 
 def _disable_record(store: UserStore, username: str) -> tuple[bool, int]:
     """Disable, mirror the row, end what the account holds (RS-0 S-2):
-    whether the row was written, and the exit code of the cascade."""
+    whether the row was written, and the exit code of the cascade. A login
+    subject that another row holds must not keep this one enabled."""
     from umrs.cli.admin.cascade import cascade_account, cli_db_pool, mirror_to_pg
 
     store.set_disabled(username, True)
     pool = cli_db_pool()
-    written = mirror_to_pg(pool, store, username)
+    written = mirror_to_pg(pool, store, username, link="yield")
     return written, cascade_account(pool, username)
 
 
