@@ -100,8 +100,9 @@ from .workflow_auth import (
     strict_auth_mode,
     workflow_job_status,
 )
-from .workflow_execution_reads import ExecutionListQuery
+from .workflow_execution_reads import ExecutionListQuery, WorkflowErrorsResponse
 from .workflow_execution_reads import list_executions as _list_executions
+from .workflow_execution_reads import read_execution_errors as _read_execution_errors
 from .workflow_export import ExportResult, ExportTooLarge, build_export_zip
 from .workflow_models import (
     WorkflowCommitResponse,
@@ -3097,6 +3098,25 @@ async def get_execution_status(
     # ADR-115 S8: a chunked selection's parent shows its chunks.
     execution = with_chunks(execution, store, job)
     return {"status": "ok", "execution": execution}
+
+
+@router.get(
+    "/executions/{execution_id}/errors",
+    operation_id="workflow_errors",
+    response_model=WorkflowErrorsResponse,
+    summary="Get bounded workflow execution errors",
+    description=(
+        "Workflow and failed-step error records from the in-process execution "
+        "registry, with the same caller and execution ACL as workflow status."
+    ),
+)
+def get_workflow_execution_errors(
+    execution_id: str,
+    tail: int = Query(50, ge=1, description="Maximum number of error records"),
+    identity: CallerIdentity = Depends(get_caller_identity),
+) -> WorkflowErrorsResponse:
+    """HTTPS counterpart of WORKFLOW_ERRORS; never reads durable job logs."""
+    return _read_execution_errors(identity, execution_id, tail=tail)
 
 
 @router.get(
