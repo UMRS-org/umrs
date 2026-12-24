@@ -18,6 +18,13 @@ removals happen only at a major version (see `errors.py`).
   import asked of a source the client fetches) and
   `sources.server_lane_unavailable` (503, the import was valid and allowed
   but no transfer worker runs on this server).
+- `mcp.sealing_unavailable` (503): the server has no key for stored MCP
+  credentials. `POST /umrs/mcp/servers` stores nothing, and a tool call to a
+  server with a credential is not sent. `mcp.credential_unreadable` (409): the
+  stored credential does not open with the server's key; the message says
+  `sealing_key_changed` (put the former key back, or register the server
+  again) or `sealed_value_invalid` (register the server again with its
+  credential).
 - `intake.server_lane_refused` (403): an upload record whose `origin` says
   `lane: "server"`. Only the transfer worker may say so, and no caller is
   one yet (`POST /umrs/uploads/manifests`).

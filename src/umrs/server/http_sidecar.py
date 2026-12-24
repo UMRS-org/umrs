@@ -195,6 +195,31 @@ def _init_model_store(app, db_pool):
         )
 
 
+def _reseal_mcp_credentials(mcp_store) -> None:
+    """Seal MCP credentials an older version stored in plaintext.
+
+    Here and not in a migration, because SQL has no key. A failure never stops
+    the boot: the registry still serves, and without a key a call that needs a
+    credential is refused by name.
+    """
+    from umrs.mcp.credentials import KEY_HELP, MCPCredentialError
+
+    try:
+        sealed = mcp_store.reseal_plaintext_credentials()
+    except MCPCredentialError as exc:
+        logger.error(
+            "MCP credentials are stored in PLAINTEXT and not usable (%s): %s, "
+            "then restart",
+            exc.reason,
+            KEY_HELP,
+        )
+    except Exception as exc:  # noqa: BLE001 — boot must survive per-component failures
+        logger.warning("MCP credentials not checked at boot: %s", type(exc).__name__)
+    else:
+        if sealed:
+            logger.info("Sealed the stored credentials of %d MCP server(s)", sealed)
+
+
 def _init_mcp_store(app, db_pool):
     """Initialize the MCP server store."""
     try:
@@ -212,6 +237,7 @@ def _init_mcp_store(app, db_pool):
         # in a read transaction until the R-14 reaper killed it and every
         # /umrs/mcp/* call 500'd (live bdrt 2026-09-27).
         mcp_store = MCPServerStore(pool=db_pool)
+        _reseal_mcp_credentials(mcp_store)
         set_mcp_store(mcp_store)
         # ADR-053: the jobs-lane D-22 registry rides the same store instance
         # (installed on the jobs adapters module, never an api import).
