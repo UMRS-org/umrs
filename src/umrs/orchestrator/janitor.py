@@ -427,7 +427,8 @@ class Janitor:
         # Wave I-3 (alpha plan 2026-12-20): passes of other subsystems run on
         # every cycle, injected at sidecar boot like the run-state oracle
         # (the orchestrator never imports the API): the intake upload TTL and
-        # verify reconciler (``umrs.api._intake_janitor``).
+        # verify reconciler (``umrs.api._intake_janitor``), and the purge of old
+        # declined proposals (``umrs.knowledge.proposal_retention``).
         self._periodic_passes: dict[str, Callable[[], Any]] = {}
 
     @property
