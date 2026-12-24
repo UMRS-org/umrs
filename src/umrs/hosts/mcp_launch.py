@@ -33,6 +33,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -77,6 +78,16 @@ _LAUNCH_ERRORS = (
     OSError,
     subprocess.SubprocessError,
 )
+_BAD_ANSWER = (ValueError, LookupError, TypeError)  # not the JSON podman prints
+
+
+# One launch or removal of a job's resources at a time: an attempt's resources
+# are named after its job, so a late removal could delete the next attempt's.
+_JOB_LOCKS = tuple(threading.Lock() for _ in range(64))
+
+
+def _job_lock(instance_id: str) -> threading.Lock:
+    return _JOB_LOCKS[hash(instance_id) % len(_JOB_LOCKS)]
 
 
 class McpLaunchError(RuntimeError):
@@ -285,6 +296,10 @@ class InlineMcpRuntime(InlineHostRuntime):
         A leftover of an earlier attempt of the same job goes first. Any
         failure removes what was made and raises :class:`McpLaunchError`."""
         self._require_podman()
+        with _job_lock(cfg.instance_id):
+            return self._launch(cfg)
+
+    def _launch(self, cfg: McpInstanceConfig) -> str:
         try:
             self.teardown_mcp(cfg.instance_id)
             self._run_ok("network", "network", "create", "--internal", _name(cfg))
@@ -306,6 +321,34 @@ class InlineMcpRuntime(InlineHostRuntime):
             return _state_of(json.loads(proc.stdout)[0], attempt_id)
         except (OSError, subprocess.SubprocessError, ValueError, LookupError):
             return McpInstanceState("unknown")
+
+    def mcp_attempts(self) -> set[str]:
+        """The attempts that own a container on this host, running or not."""
+        try:
+            proc = self._podman(
+                *("ps", "-a", "--filter", f"label={ATTEMPT_LABEL}"),
+                *("--format", "json"),
+            )
+            proc.check_returncode()
+            rows = json.loads(proc.stdout or "[]") or []
+            return {str(row["Labels"][ATTEMPT_LABEL]) for row in rows}
+        except (OSError, subprocess.SubprocessError, *_BAD_ANSWER) as exc:
+            raise McpLaunchError(
+                EXECUTOR_UNAVAILABLE, "podman does not list this server's containers"
+            ) from exc
+
+    def teardown_attempt(self, instance_id: str, attempt_id: str) -> None:
+        """Remove the attempt's resources; a newer attempt's are left alone.
+
+        Containers of two attempts of one job never exist together (a launch
+        first removes everything), so the label decides for all of them."""
+        with _job_lock(instance_id):
+            if attempt_id not in self.mcp_attempts():
+                return
+            try:
+                self.teardown_mcp(instance_id)
+            except _LAUNCH_ERRORS as exc:
+                raise McpLaunchError(LAUNCH_FAILED, str(exc)[:200]) from exc
 
     def teardown_mcp(self, instance_id: str) -> None:
         """Remove the instance, its proxy, network and files (idempotent)."""
@@ -362,6 +405,7 @@ class InlineMcpRuntime(InlineHostRuntime):
             "egress-proxy",
             *("run", "-d", "--pull", "never"),
             *("--name", f"mcp-egress-{cfg.instance_id}"),
+            *("--label", f"{ATTEMPT_LABEL}={cfg.attempt_id}"),
             *("--network", f"{_name(cfg)}:alias=egress", "--network", "egress-net"),
             *squid_run_args(conf_dir, cfg.proxy_image, allowlist=True),
         )

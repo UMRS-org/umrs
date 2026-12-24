@@ -10,6 +10,11 @@ by URL: the address podman publishes for the container of this very attempt,
 and only while it equals the one recorded in the attempt's ``backend_ref`` at
 launch. Nothing a project can write (registry row, job spec) is read for it,
 no name is resolved and no redirect is followed.
+
+Removal rule: a container goes when its attempt is no longer live in the job
+store, whoever ended it. ``InstanceReaper`` removes on its own thread: woken
+when a job ends in this process, and every minute for the rest (a cancel from
+another process, a restart, a removal that failed).
 """
 
 from __future__ import annotations
@@ -18,6 +23,8 @@ import asyncio
 import json
 import logging
 import os
+import threading
+from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -47,7 +54,7 @@ from umrs.session_policy import mcp_max_instances, placement_labels
 from umrs.session_policy.store import PolicyRuleStore, effective_limits_for
 from umrs.shared.project_data_class import data_class_for_project
 
-from .models import AttemptStatus, Job, JobType
+from .models import AttemptStatus, Job, JobStatus, JobType
 from .monitor import AttemptCheckResult
 
 logger = logging.getLogger(__name__)
@@ -62,6 +69,12 @@ _LIVE = (
     AttemptStatus.SUBMITTED.value,
     AttemptStatus.RUNNING.value,
 )
+# The attempt's own status is not enough: boot recovery requeues or fails the
+# job of a CREATED attempt and leaves the attempt CREATED.
+_LIVE_SQL = (
+    "a.status = ANY(%s) AND j.status = %s AND j.active_attempt_id = a.attempt_id"
+)
+_LIVE_ARGS = (list(_LIVE), JobStatus.RUNNING.value)
 
 
 async def get_health(session: aiohttp.ClientSession, url: str) -> tuple[bool, str]:
@@ -86,13 +99,20 @@ class InstanceSlots:
 
     The slot is a mark on the attempt row, written under a transaction
     advisory lock together with the count, so parallel starts (threads,
-    processes) cannot pass the cap. It frees itself when the attempt ends."""
+    processes) cannot pass the cap. It frees itself when the attempt ends;
+    ``left`` names ended attempts whose container is still there."""
 
     def __init__(self, pool: Any, site: str) -> None:
         self._pool = pool
         self._site = site
 
-    def claim(self, attempt_id: str, project: str, limit: int | None) -> None:
+    def claim(
+        self,
+        attempt_id: str,
+        project: str,
+        limit: int | None,
+        left: Collection[str] = (),
+    ) -> None:
         mark = json.dumps({"mcp_slot": {"site": self._site, "project": project}})
         conn = self._pool.getconn()
         try:
@@ -101,7 +121,8 @@ class InstanceSlots:
                     "SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
                     (_SLOT_LOCK_CLASS, mark),
                 )
-                self._refuse_full(cur, (attempt_id, mark), limit)
+                if limit is not None:
+                    self._refuse_full(cur, (attempt_id, mark, list(left)), limit)
                 cur.execute(
                     "UPDATE job_attempts SET metrics = "
                     "COALESCE(metrics, '{}')::jsonb || %s::jsonb "
@@ -114,13 +135,12 @@ class InstanceSlots:
             self._pool.putconn(conn)
 
     @staticmethod
-    def _refuse_full(cur: Any, slot: tuple[str, str], limit: int | None) -> None:
-        if limit is None:
-            return
+    def _refuse_full(cur: Any, slot: tuple[str, str, list[str]], limit: int) -> None:
         cur.execute(
-            "SELECT COUNT(*) FROM job_attempts WHERE attempt_id <> %s "
-            "AND status = ANY(%s) AND metrics::jsonb @> %s::jsonb",
-            (slot[0], list(_LIVE), slot[1]),
+            "SELECT COUNT(*) FROM job_attempts a JOIN jobs j ON j.job_id = a.job_id "
+            "WHERE a.attempt_id <> %s AND a.metrics::jsonb @> %s::jsonb "
+            f"AND (a.attempt_id = ANY(%s) OR ({_LIVE_SQL}))",
+            (*slot, *_LIVE_ARGS),
         )
         used = cur.fetchone()[0]
         if used >= limit:
@@ -129,6 +149,24 @@ class InstanceSlots:
                 f"{used} of {limit} MCP server instances of this project are "
                 "live; cancel one, or ask an admin to raise mcp.max_instances",
             )
+
+    def ended(self, attempt_ids: Collection[str]) -> list[tuple[str, str]]:
+        """(job, attempt) of those that are not live. An id this database does
+        not know is left out: another server may share the host's podman."""
+        if not attempt_ids:
+            return []
+        conn = self._pool.getconn()
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT a.job_id, a.attempt_id FROM job_attempts a "
+                    "JOIN jobs j ON j.job_id = a.job_id "
+                    f"WHERE a.attempt_id = ANY(%s) AND ({_LIVE_SQL}) IS NOT TRUE",
+                    (list(attempt_ids), *_LIVE_ARGS),
+                )
+                return cur.fetchall()
+        finally:
+            self._pool.putconn(conn)
 
 
 def _site_hosts(pool: Any, site: str) -> list[HostRecord]:
@@ -169,7 +207,7 @@ class McpFrontExecutor:
         address = self._runtime.launch_mcp(cfg)
         # A cancel during the launch found no container to remove.
         if self._store.get_attempt(cfg.attempt_id).status.value not in _LIVE:
-            self._runtime.teardown_mcp(cfg.instance_id)
+            self._runtime.teardown_attempt(cfg.instance_id, cfg.attempt_id)
             raise McpLaunchError("mcp.cancelled", "the job ended during the launch")
         return address
 
@@ -192,7 +230,7 @@ class McpFrontExecutor:
         except PlacementRefused as exc:
             raise McpLaunchError(f"mcp.{exc.code}", exc.message) from exc
         InstanceSlots(pool, site).claim(
-            cfg.attempt_id, project, mcp_max_instances(policy)
+            cfg.attempt_id, project, mcp_max_instances(policy), self.reap()
         )
 
     # ── check and end ─────────────────────────────────────────────────
@@ -202,6 +240,22 @@ class McpFrontExecutor:
     ) -> AttemptCheckResult:
         """Running while podman runs this attempt's container at ``recorded``
         and it answers; its end is a named failure."""
+        result = await self._judge(job_id, attempt, recorded)
+        return await self.settled(job_id, attempt, result)
+
+    async def settled(
+        self, job_id: str, attempt: Any, result: AttemptCheckResult
+    ) -> AttemptCheckResult:
+        """A failure counts once the container is gone: a requeued job frees
+        its slot at once, so until then the attempt stays as it is."""
+        if result.status != "failed":
+            return result
+        gone = await asyncio.to_thread(self._remove, job_id, attempt.attempt_id)
+        return result if gone else AttemptCheckResult.unknown()
+
+    async def _judge(
+        self, job_id: str, attempt: Any, recorded: str
+    ) -> AttemptCheckResult:
         state = await asyncio.to_thread(
             self._runtime.mcp_state, job_id, attempt.attempt_id
         )
@@ -214,8 +268,19 @@ class McpFrontExecutor:
             return AttemptCheckResult.running(detail=f"instance starting ({detail})")
         return AttemptCheckResult.failed(f"mcp.instance_unhealthy: {detail}")
 
-    def end(self, job_id: str) -> None:
-        self._runtime.teardown_mcp(job_id)
+    def reap(self) -> list[str]:
+        """Remove what ended attempts left; the attempts that could not be."""
+        slots = InstanceSlots(self._store.db_pool, self._store.site_name)
+        ended = slots.ended(self._runtime.mcp_attempts())
+        return [attempt for job, attempt in ended if not self._remove(job, attempt)]
+
+    def _remove(self, job_id: str, attempt_id: str) -> bool:
+        try:
+            self._runtime.teardown_attempt(job_id, attempt_id)
+        except McpLaunchError as exc:
+            logger.warning("MCP instance of job %s not removed: %s", job_id, exc)
+            return False
+        return True
 
 
 def _not_running(state: McpInstanceState, recorded: str) -> AttemptCheckResult | None:
@@ -252,17 +317,66 @@ def front_executor() -> McpFrontExecutor | None:
     return McpFrontExecutor(service.job_store, site_mcp_settings(), runtime)
 
 
+class InstanceReaper:
+    """Runs :meth:`McpFrontExecutor.reap` on one thread, so that ending a job
+    never waits for podman."""
+
+    def __init__(self, interval_s: float = 60.0) -> None:
+        self._interval = interval_s
+        self._wake = threading.Event()
+        self._stopped = False
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Start the thread once, where the site configured an MCP image."""
+        if self._thread is not None or not site_mcp_settings().image:
+            return
+        self._stopped = False
+        self._thread = threading.Thread(target=self._loop, name="umrs-mcp", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stopped = True
+        self._wake.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+            self._thread = None
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def _loop(self) -> None:
+        while True:
+            self._wake.wait(self._interval)
+            self._wake.clear()
+            if self._stopped:
+                return
+            self._sweep()
+
+    @staticmethod
+    def _sweep() -> None:
+        try:
+            executor = front_executor()
+            if executor is not None:
+                executor.reap()
+        except Exception as exc:  # noqa: BLE001 — the next round tries again
+            logger.warning("MCP instances not swept: %s", exc)
+
+
+REAPER = InstanceReaper()
+
+
 def end_instance(job: Any, _state: str, _attempt: Any, _reason: str) -> None:
-    """Terminal listener: a finished job leaves no container behind."""
-    if job.job_type != JobType.MCP_SERVER or not site_mcp_settings().image:
-        return
-    executor = front_executor()
-    if executor is not None:
-        executor.end(job.job_id)
+    """Terminal listener: a finished job leaves no container behind. Called on
+    the server's event loop, so it only wakes the reaper."""
+    if job.job_type == JobType.MCP_SERVER:
+        REAPER.wake()
 
 
 __all__ = [
     "INSTANCES_EXCEEDED",
+    "REAPER",
+    "InstanceReaper",
     "InstanceSlots",
     "McpFrontExecutor",
     "end_instance",

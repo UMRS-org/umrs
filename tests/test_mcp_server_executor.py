@@ -12,6 +12,9 @@ import json
 import os
 import socket
 import subprocess
+import sys
+import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -29,7 +32,7 @@ from umrs.hosts.mcp_launch import (
     McpLaunchError,
     instance_config,
 )
-from umrs.jobs import mcp_executor
+from umrs.jobs import adapters, mcp_executor
 from umrs.jobs import mcp_server as lane
 from umrs.jobs.mcp_executor import InstanceSlots, McpFrontExecutor
 from umrs.jobs.models import AttemptStatus, JobType
@@ -68,7 +71,7 @@ class FakePodman:
         return self._answer()
 
     def _run(self, args):
-        labels = dict(a.split("=", 1) for a in args if a.startswith("umrs.mcp.attempt="))
+        labels = dict(a.split("=", 1) for a in _args_after(args, "--label"))
         self.containers[args[args.index("--name") + 1]] = {
             "Config": {"Labels": labels},
             "State": {"Running": True, "ExitCode": 0},
@@ -79,6 +82,10 @@ class FakePodman:
         if self.on_run:
             self.on_run()
         return self._answer(out="cid\n")
+
+    def _ps(self, _args):
+        labels = [c["Config"]["Labels"] for c in list(self.containers.values())]
+        return self._answer(out=json.dumps([{"Labels": found} for found in labels if found]))
 
     def _rm(self, args):
         if self.containers.pop(args[-1], None) is None:
@@ -239,7 +246,9 @@ def test_an_instance_gets_exactly_the_declared_mounts(declared_runs) -> None:
 def test_the_proxy_allows_exactly_the_declared_domains(declared_runs, tmp_path) -> None:
     allowed = tmp_path / "run" / "mcp-job-1" / "squid-allow.txt"
     assert allowed.read_text() == "api.example.org\n"
-    assert declared_runs["mcp-egress-job-1"][-1] == PROXY
+    proxy = declared_runs["mcp-egress-job-1"]
+    assert proxy[-1] == PROXY
+    assert _args_after(proxy, "--label") == ["umrs.mcp.attempt=att-1"]  # found by the sweep
 
 
 def test_no_declared_egress_means_no_proxy(site, tmp_path) -> None:
@@ -340,12 +349,12 @@ async def test_a_ref_that_podman_does_not_confirm_is_not_probed(site, tmp_path) 
     async with _loopback() as (port, hits):
         podman, checker = _launched(site, tmp_path, port + 1 if port < 65535 else 1)
         ref = f"mcp_server|id=mcp-1|instance=127.0.0.1:{port}"
-        moved = await checker().check_status(_attempt(ref), _job())
-        podman.port = port
         other = await checker().check_status(_attempt(ref, attempt_id="att-2"), _job())
+        assert list(podman.containers) == ["mcp-job-1"]  # not att-2's to remove
+        moved = await checker().check_status(_attempt(ref), _job())
+    assert other.exit_reason == "mcp.instance_absent: container of another attempt"
     assert moved.exit_reason.startswith("mcp.instance_address_changed")
-    assert other.exit_reason.startswith("mcp.instance_absent")
-    assert hits == []
+    assert hits == [] and not podman.containers
 
 
 async def test_a_redirect_from_an_instance_is_not_followed(site, tmp_path) -> None:
@@ -397,6 +406,81 @@ async def test_a_dead_instance_is_a_named_failure(site, tmp_path) -> None:
     assert (await checker().check_status(_attempt(ref), _job())).status == "unknown"
 
 
+async def test_a_failure_waits_until_the_container_is_gone(site, tmp_path) -> None:
+    """A requeued job frees its slot, so a failed attempt may leave nothing."""
+    podman, checker = _launched(site, tmp_path, 41231)
+    ref = "mcp_server|id=mcp-1|instance=127.0.0.1:1"
+    podman.fail = "rm"
+    assert (await checker().check_status(_attempt(ref), _job())).status == "unknown"
+    podman.fail = ""
+    assert (await checker().check_status(_attempt(ref), _job())).status == "failed"
+    assert not podman.containers
+
+
+# ── the registry ───────────────────────────────────────────────────────────
+
+
+async def test_a_checker_built_before_the_registry_checks_an_instance(
+    site, tmp_path, monkeypatch
+) -> None:
+    """The server builds the lane before the sidecar installs the registry."""
+    monkeypatch.setattr(adapters, "_MCP_REGISTRY", None)
+    async with _loopback() as (port, _hits):
+        checker = _built_lane(monkeypatch, _launched(site, tmp_path, port)[1])["checker"]
+        attempt = _attempt(f"mcp_server|id=mcp-1|instance=127.0.0.1:{port}")
+        assert (await checker.check_status(attempt, _job())).status == "unknown"
+        adapters.set_mcp_registry(_Registry(_row()))
+        assert (await checker.check_status(attempt, _job())).status == "running"
+
+
+def _built_lane(monkeypatch, checker_factory=None) -> dict:
+    from umrs.jobs.store import unregister_process_job_terminal_listener
+
+    services = lane.build_mcp_server_services(adapters._mcp_registry_factory())
+    unregister_process_job_terminal_listener(mcp_executor.end_instance)
+    if checker_factory is not None:
+        executor = checker_factory()._executor_factory
+        monkeypatch.setattr(services["checker"], "_executor_factory", executor)
+    return services
+
+
+async def test_a_start_right_after_boot_waits_for_the_registry(monkeypatch) -> None:
+    monkeypatch.setattr(adapters, "_MCP_REGISTRY", None)
+    monkeypatch.setattr(lane, "_boot_deadline", lambda: time.monotonic() + 10)
+    backend = _built_lane(monkeypatch)["backend"]
+    row = _row(placement="local")
+    asyncio.get_running_loop().call_later(0.3, adapters.set_mcp_registry, _Registry(row))
+    assert await backend.submit_job(_job(), _attempt()) == "mcp_server|id=mcp-1"
+
+
+async def test_a_start_without_a_registry_ends_after_the_boot_wait(monkeypatch) -> None:
+    monkeypatch.setattr(adapters, "_MCP_REGISTRY", None)
+    monkeypatch.setattr(lane, "_boot_deadline", lambda: 0.0)
+    backend = _built_lane(monkeypatch)["backend"]
+    assert await backend.submit_job(_job(), _attempt()) == "mcp_server|degraded=no_registry"
+
+
+class _BrokenRegistry:
+    def get_server(self, _server_id):
+        raise RuntimeError("connection pool exhausted")
+
+
+async def test_a_registry_that_does_not_answer_keeps_the_instance(site, tmp_path) -> None:
+    podman, checker = _launched(site, tmp_path, 41231)
+    broken = checker()
+    broken._registry_factory = _BrokenRegistry()
+    ref = "mcp_server|id=mcp-1|instance=127.0.0.1:41231"
+    assert (await broken.check_status(_attempt(ref), _job())).status == "unknown"
+    assert list(podman.containers) == ["mcp-job-1"]
+
+
+async def test_a_server_that_left_the_registry_loses_its_instance(site, tmp_path) -> None:
+    podman, checker = _launched(site, tmp_path, 41231)
+    ref = "mcp_server|id=mcp-1|instance=127.0.0.1:41231"
+    gone = await checker(_row(project_id="other")).check_status(_attempt(ref), _job())
+    assert (gone.status, podman.containers) == ("failed", {})
+
+
 # ── with the job store (Postgres) ──────────────────────────────────────────
 
 
@@ -423,13 +507,13 @@ def store(monkeypatch):
     pool.closeall()
 
 
-def _new_attempt(store, project: str):
+def _new_attempt(store, project: str, max_attempts: int = 2):
     job_id = store.create_job(
         project_id=project,
         user_id="u",
         job_type=JobType.MCP_SERVER,
         spec={"server_id": "mcp-1", "project_id": project, "n": uuid.uuid4().hex},
-        max_attempts=2,
+        max_attempts=max_attempts,
     )
     store.enqueue_job(job_id)
     attempt_id = store.create_attempt(job_id, "mcp_server")
@@ -477,18 +561,40 @@ def test_an_ended_attempt_frees_its_slot(store) -> None:
         slots.claim(attempt.attempt_id, project, None)
 
 
+@_needs_pg
+@pytest.mark.parametrize("max_attempts", [1, 2])
+def test_a_restart_during_a_launch_frees_the_slot(store, max_attempts) -> None:
+    """Boot recovery ends the job and leaves its attempt CREATED."""
+    from umrs.jobs.reconciler import Reconciler, ReconcileResult
+
+    project = _project()
+    job, attempt = _new_attempt(store, project, max_attempts)
+    slots = InstanceSlots(store.db_pool, "site-a")
+    slots.claim(attempt.attempt_id, project, 1)
+    Reconciler(store)._process_stale_attempt(
+        attempt.attempt_id, job.job_id, 1, "old", ReconcileResult()
+    )
+    slots.claim(_new_attempt(store, project)[1].attempt_id, project, 1)
+
+
 def _executor(store, settings, tmp_path, podman) -> McpFrontExecutor:
     return McpFrontExecutor(store, settings, InlineMcpRuntime(podman, tmp_path / "run"))
 
 
-@_needs_pg
-def test_the_policy_cap_refuses_a_start(store, site, tmp_path) -> None:
+def _capped_project(store) -> str:
+    """A project whose policy allows one instance."""
     from umrs.session_policy.model import PolicyRule
     from umrs.session_policy.store import PolicyRuleStore
 
     project = _project()
     rule = PolicyRule("site-a", "project", project, "admin", {"mcp": {"max_instances": 1}})
     PolicyRuleStore(store.db_pool).put(rule)
+    return project
+
+
+@_needs_pg
+def test_the_policy_cap_refuses_a_start(store, site, tmp_path) -> None:
+    project = _capped_project(store)
     podman = FakePodman()
     executor = _executor(store, site(_manifest()), tmp_path, podman)
     executor.start(*_new_attempt(store, project), "docs")
@@ -555,7 +661,16 @@ def running_lane(store, site, tmp_path, monkeypatch):
 
     yield podman, submit
     unregister_process_job_terminal_listener(mcp_executor.end_instance)
+    mcp_executor.REAPER.stop()
     set_job_service(None)
+
+
+def _wait_empty(podman: FakePodman) -> None:
+    """The reaper's thread has removed everything."""
+    deadline = time.monotonic() + 10
+    while (podman.containers or podman.networks) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not podman.containers and not podman.networks
 
 
 @_needs_pg
@@ -567,7 +682,88 @@ def test_a_cancelled_job_removes_its_instance(store, running_lane) -> None:
     assert recorded == "mcp_server|id=mcp-1|instance=127.0.0.1:41231"
     assert list(podman.containers) == [f"mcp-{job.job_id}"]
     store.cancel_job(job.job_id)
-    assert not podman.containers and not podman.networks
+    _wait_empty(podman)
+
+
+@_needs_pg
+def test_ending_a_job_does_not_wait_for_podman(store, running_lane, monkeypatch) -> None:
+    """Listeners run on the server's event loop."""
+    podman, submit = running_lane
+    job, attempt = _new_attempt(store, _project())
+    submit(job, attempt)
+    remove = podman._rm
+    monkeypatch.setattr(podman, "_rm", lambda args: (time.sleep(1), remove(args))[1], raising=False)
+    begin = time.monotonic()
+    store.cancel_job(job.job_id)
+    assert time.monotonic() - begin < 0.9
+    _wait_empty(podman)
+
+
+_CANCEL = """
+import sys
+from psycopg2.pool import ThreadedConnectionPool
+from umrs.jobs.store import JobStore
+JobStore(ThreadedConnectionPool(1, 2, sys.argv[1]), site_name="site-a").cancel_job(sys.argv[2])
+"""
+
+
+@_needs_pg
+def test_a_cancel_from_another_process_is_swept(store, running_lane, monkeypatch) -> None:
+    podman, submit = running_lane
+    live, ended = _new_attempt(store, _project()), _new_attempt(store, _project())
+    submit(*live)
+    submit(*ended)
+    podman.containers["mcp-elsewhere"] = {
+        "Config": {"Labels": {"umrs.mcp.attempt": "of-another-database"}}
+    }
+    argv = [sys.executable, "-c", _CANCEL, _db_url(), ended[0].job_id]
+    subprocess.run(argv, check=True, timeout=60)
+    assert len(podman.containers) == 3
+    mcp_executor.InstanceReaper._sweep()
+    assert set(podman.containers) == {f"mcp-{live[0].job_id}", "mcp-elsewhere"}
+
+
+def test_the_reaper_sweeps_without_being_woken(monkeypatch) -> None:
+    swept = threading.Event()
+    settings = McpHostSettings(image=IMAGE)
+    monkeypatch.setattr(mcp_executor, "site_mcp_settings", lambda: settings)
+    reaper = mcp_executor.InstanceReaper(interval_s=0.05)
+    monkeypatch.setattr(reaper, "_sweep", swept.set)
+    reaper.start()
+    try:
+        assert swept.wait(5)
+    finally:
+        reaper.stop()
+
+
+@_needs_pg
+def test_a_leftover_container_keeps_its_slot(store, running_lane) -> None:
+    """A container podman would not remove still counts; then the slot is free."""
+    podman, submit = running_lane
+    project = _capped_project(store)
+    first, attempt = _new_attempt(store, project)
+    submit(first, attempt)
+    podman.fail = "rm"
+    store.mark_attempt_failed(attempt.attempt_id, "requeued")
+    with pytest.raises(McpLaunchError, match=r"^mcp\.max_instances_exceeded: 1 of 1"):
+        submit(*_new_attempt(store, project))
+    podman.fail = ""
+    second, attempt = _new_attempt(store, project)
+    submit(second, attempt)
+    assert list(podman.containers) == [f"mcp-{second.job_id}"]
+
+
+@_needs_pg
+def test_a_late_removal_spares_the_next_attempt(store, site, tmp_path) -> None:
+    podman = FakePodman()
+    executor = _executor(store, site(_manifest()), tmp_path, podman)
+    job, first = _new_attempt(store, _project())
+    executor.start(job, first, "docs")
+    store.mark_attempt_failed(first.attempt_id, "requeued")
+    second = store.get_attempt(store.create_attempt(job.job_id, "mcp_server"))
+    executor.start(job, second, "docs")
+    executor._runtime.teardown_attempt(job.job_id, first.attempt_id)
+    assert list(podman.containers) == [f"mcp-{job.job_id}"]
 
 
 @_needs_pg
@@ -587,4 +783,4 @@ def test_a_restart_is_attempt_two_with_one_container(store, running_lane) -> Non
     assert labels == {"umrs.mcp.attempt": second.attempt_id}
     boot._process_stale_attempt(second.attempt_id, job.job_id, 2, "old", result)
     assert store.get_attempt(second.attempt_id).status == AttemptStatus.LOST
-    assert not podman.containers
+    _wait_empty(podman)
