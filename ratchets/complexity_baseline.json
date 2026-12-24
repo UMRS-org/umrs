@@ -1005,12 +1005,6 @@
       "fingerprint": "4de739e5d3f7c5caee297fbc375840c2f477f29dcab70a524778951b1aa655fa"
     },
     {
-      "file": "src/umrs/orchestrator/janitor.py",
-      "function": "Janitor._probe_ready_engines",
-      "complexity": 20,
-      "fingerprint": "387807588777f0ea32db3a272a2ae8313a5f0e2262351c8f5d6c2ff60065cb5c"
-    },
-    {
       "file": "src/umrs/orchestrator/kubernetes_backend.py",
       "function": "KubernetesBackend._build_job_manifest",
       "complexity": 11,

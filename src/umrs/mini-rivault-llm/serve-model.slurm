@@ -1200,7 +1200,17 @@ if ! sed -e "s@UMRS_S3_BUCKET_HOST@$(/bin/grep '^UMRS_S3_BUCKET_HOST=' "./env.${
 fi
 _substitute_required "coredns.conf" "./coredns_fs/coredns.conf.${uuid}" "UMRS_S3_BUCKET_HOST"
 
-if ! sed -e "s@VLLM_SERVED_MODEL_NAME_PLACEHOLDER@$(/bin/grep '^VLLM_SERVED_MODEL_NAME=' "./env.${uuid}" | awk -F'=' '{print $2}')@g" \
+# The LiteLLM provider prefix of the model. UMRS sends hosted_vllm for a
+# reranker: LiteLLM has no rerank route for the openai provider (D-67).
+# Owner: the service-model tier. End date 2027-06-30: by then all
+# models use hosted_vllm or the provider is a field of the model's recipe.
+_litellm_provider="${RIVAULT_LITELLM_PROVIDER:-openai}"
+case "$_litellm_provider" in
+    openai|hosted_vllm) ;;
+    *) echo "[rivault] FATAL: RIVAULT_LITELLM_PROVIDER must be openai or hosted_vllm"; exit 1 ;;
+esac
+if ! sed -e "s@model: openai/@model: ${_litellm_provider}/@" \
+	-e "s@VLLM_SERVED_MODEL_NAME_PLACEHOLDER@$(/bin/grep '^VLLM_SERVED_MODEL_NAME=' "./env.${uuid}" | awk -F'=' '{print $2}')@g" \
 	-e "s@VLLM_MODEL_PLACEHOLDER@$(/bin/grep '^VLLM_MODEL=' "./env.${uuid}" | awk -F'=' '{print $2}')@g" \
 	"./litellm_fs/config.yaml" > "./litellm_fs/config.yaml.${uuid}"; then
 	echo "[rivault] FATAL: litellm config substitution failed"; exit 1
