@@ -322,11 +322,11 @@ class VenueSessionStore:
         return self._transition(session_id, state="stopped", reason=reason, stopped=True)
 
     def mark_paused(self, session_id: str, reason: str = "") -> VenueSessionRow | None:
-        """D-09 pause verb: provisioning/running → paused (lease stays warm —
-        the worker keeps heartbeating while paused; the sweep only reaps
-        rows whose leases actually expire)."""
+        """D-09 pause verb: running → paused (lease stays warm — the worker
+        keeps heartbeating while paused; the sweep only reaps rows whose
+        leases actually expire). A provisioning row has no worker yet."""
         current = self.get(session_id)
-        if current is None or not current.is_active:
+        if current is None or current.state != "running":
             return None
         return self._transition(session_id, state="paused", reason=reason)
 

@@ -23,6 +23,7 @@ from test_companion_venue_routes import (  # noqa: F401 — ``harness`` is used 
     FakePodman,
     _Cursor,
     _run_lane,
+    _status,
     harness,
 )
 from umrs.admin import account_cascade as ac
@@ -172,10 +173,15 @@ def site(harness, tmp_path, monkeypatch):  # noqa: F811
     return env
 
 
-def _start(env, client: _Client, sid: str = SID, owner: str = "alice") -> int:
+def _submit(env, client: _Client, sid: str = SID, owner: str = "alice") -> int:
+    """A start whose job is still queued: no sandbox and no lease yet."""
     if (owner, sid) not in env.h.pool.table:
         env.h.pool.seed(owner, sid)
-    status = client.venue("start", sid).status_code
+    return client.venue("start", sid).status_code
+
+
+def _start(env, client: _Client, sid: str = SID, owner: str = "alice") -> int:
+    status = _submit(env, client, sid, owner)
     _run_lane(env.h)
     return status
 
@@ -254,6 +260,33 @@ class TestAttachPauseResume:
         assert site.podman.torn() == 1
         assert site.desktop.state() == "stopped"
         assert site.worker.beat().status_code == 401
+
+
+class TestPauseWhileQueued:
+    """A queued session has no sandbox to pause yet: the pause is refused."""
+
+    @pytest.fixture
+    def queued(self, site):
+        assert _submit(site, site.laptop, "sess-2") == 200
+        site.pause = site.desktop.venue("pause", "sess-2")
+        return site
+
+    def test_the_pause_is_refused_and_changes_nothing(self, queued):
+        assert queued.pause.status_code == 409
+        assert queued.pause.headers[CODE] == "companionvenue.conflict"
+        assert queued.laptop.state("sess-2") == "provisioning"
+
+    def test_it_comes_up_on_its_reserved_subnet(self, queued):
+        reserved = queued.laptop.venue(sid="sess-2").json()["subnet"]
+        _run_lane(queued.h)
+        assert queued.podman.subnets()[1:] == [reserved]
+        assert queued.desktop.venue("pause", "sess-2").status_code == 200
+
+    def test_it_can_be_restarted_after_its_job_died(self, queued):
+        queued.h.jobs.jobs["job-2"].status = _status("failed")
+        assert queued.laptop.state("sess-2") == "failed"
+        assert _start(queued, queued.desktop, "sess-2") == 200
+        assert queued.laptop.state("sess-2") == "running"
 
 
 class TestSharedJournal:
