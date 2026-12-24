@@ -47,6 +47,12 @@ class _FakeModelStore:
         self.certification_reads += 1
         return self.certifications.get((model_id, cert_id))
 
+    def invalidate_certification(self, model_id, cert_id, reason):
+        result = self.certifications.get((model_id, cert_id))
+        if result is not None and result.invalidated_at is None:
+            result.invalidate(reason)
+        return result
+
 
 def _client(store) -> TestClient:
     app = FastAPI()
@@ -131,3 +137,95 @@ def test_non_admin_cannot_record_and_inaccessible_model_is_not_a_certification_o
             assert response.status_code == 404
             assert response.json() == {"detail": "Model not found: mdl-alice"}
         assert store.certification_reads == 0
+
+
+def _assert_invalidation_response(response, reason, invalidated_at=None):
+    assert response.status_code == 200
+    body = response.json()
+    assert body["invalidated_at"]
+    assert body["invalidated_reason"] == reason
+    if invalidated_at is not None:
+        assert body["invalidated_at"] == invalidated_at
+    return body
+
+
+def _assert_error(response, status_code, detail):
+    assert response.status_code == status_code
+    assert response.json() == {"detail": detail}
+
+
+def _assert_original_invalidation(store, invalidated_at):
+    result = store.certifications[("mdl-alice", "cert-existing")]
+    assert result.invalidated_at == invalidated_at
+    assert result.invalidated_reason == "launcher stack changed"
+
+
+def test_admin_can_invalidate_certification_evidence():
+    store = _FakeModelStore()
+    store.certifications[("mdl-alice", "cert-existing")] = CertificationResult(
+        cert_id="cert-existing",
+        model_id="mdl-alice",
+        model_name="alice-model",
+        launcher_fingerprint="launcher-sha256",
+        smoke_test_passed=True,
+    )
+    path = "/umrs/models/mdl-alice/certifications/cert-existing/invalidate"
+    admin = {"user_id": "admin", "is_admin": "true"}
+
+    with _client(store) as client:
+        response = client.post(
+            path,
+            params=admin,
+            json={"reason": "launcher stack changed"},
+        )
+        body = _assert_invalidation_response(response, "launcher stack changed")
+        invalidated_at = body["invalidated_at"]
+
+        read_back = client.get(
+            "/umrs/models/mdl-alice/certifications/cert-existing",
+            params=admin,
+        )
+        _assert_invalidation_response(read_back, "launcher stack changed", invalidated_at)
+
+        repeated = client.post(
+            path,
+            params=admin,
+            json={"reason": "a later reason must not replace the first"},
+        )
+        _assert_invalidation_response(repeated, "launcher stack changed", invalidated_at)
+
+        blank_reason = client.post(path, params=admin, json={"reason": "   "})
+        assert blank_reason.status_code == 422
+
+        refused = client.post(
+            path,
+            params={"user_id": "alice"},
+            json={"reason": "not an administrator"},
+        )
+        _assert_error(refused, 403, "Only administrators can invalidate model certifications")
+        _assert_original_invalidation(store, invalidated_at)
+
+        missing_certification = client.post(
+            "/umrs/models/mdl-alice/certifications/cert-missing/invalidate",
+            params=admin,
+            json={"reason": "missing evidence"},
+        )
+        _assert_error(missing_certification, 404, "Certification not found: cert-missing")
+
+        missing_model = client.post(
+            "/umrs/models/mdl-missing/certifications/cert-existing/invalidate",
+            params=admin,
+            json={"reason": "missing model"},
+        )
+        _assert_error(missing_model, 404, "Model not found: mdl-missing")
+
+        def hidden_model_lookup(model_id, ctx):
+            raise HiddenModelError(model_id, ctx.user_id)
+
+        store.get_model = hidden_model_lookup
+        hidden_model = client.post(
+            "/umrs/models/mdl-alice/certifications/cert-existing/invalidate",
+            params=admin,
+            json={"reason": "hidden model"},
+        )
+        _assert_error(hidden_model, 404, "Model not found: mdl-alice")
