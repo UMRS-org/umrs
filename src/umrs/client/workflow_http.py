@@ -21,6 +21,7 @@ _REPLY_KEY = {
     "cancel": "execution",
     "list": "workflows",
     "executions": "executions",
+    "errors": "execution",
 }
 
 _MAX_EXECUTIONS = 500
@@ -54,6 +55,13 @@ def status(transport: GatewayTransport, execution_id: str) -> HTTPResult:
 def results(transport: GatewayTransport, execution_id: str) -> HTTPResult:
     """Read the results and the artifact list of one run."""
     return transport.request("GET", f"{_execution_path(execution_id)}/results")
+
+
+def errors(transport: GatewayTransport, execution_id: str, *, tail: int = 50) -> HTTPResult:
+    """Read the bounded workflow and failed-step errors of one run."""
+    return transport.request(
+        "GET", f"{_execution_path(execution_id)}/errors", params={"tail": tail}
+    )
 
 
 def manifest(

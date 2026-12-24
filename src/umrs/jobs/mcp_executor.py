@@ -11,6 +11,13 @@ and only while it equals the one recorded in the attempt's ``backend_ref`` at
 launch. Nothing a project can write (registry row, job spec) is read for it,
 no name is resolved and no redirect is followed.
 
+Credential rule: a site manifest may require keys of the server's sealed
+credential set (``credential:<key>``). The set is the registry row of the
+job's own project with the server's name, read here by exactly that pair: a
+global row and another project's row are never opened for an instance. The
+values are opened after admission, handed to the launcher and not kept; the
+job row, the attempt and their events carry key names at most.
+
 Removal rule: a container goes when its attempt is no longer live in the job
 store, whoever ended it. ``InstanceReaper`` removes on its own thread: woken
 when a job ends in this process, and every minute for the rest (a cancel from
@@ -24,7 +31,7 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -33,6 +40,7 @@ import aiohttp
 
 from umrs.hosts.janitor import hosts_enabled, site_inline_profile, site_mcp_settings
 from umrs.hosts.mcp_launch import (
+    CREDENTIAL_UNAVAILABLE,
     InlineMcpRuntime,
     McpHostSettings,
     McpInstanceConfig,
@@ -49,6 +57,11 @@ from umrs.hosts.placement import (
 )
 from umrs.hosts.registry import HostRecord, HostRegistry
 from umrs.hosts.runtime import INLINE_HOST_ID, SESSION_DIR_ROOT
+from umrs.mcp.credential_seal import (
+    InstanceCredentials,
+    MCPCredentialError,
+    open_required,
+)
 from umrs.mcp.project_scope import project_key
 from umrs.session_policy import mcp_max_instances, placement_labels
 from umrs.session_policy.store import PolicyRuleStore, effective_limits_for
@@ -185,13 +198,40 @@ def _site_hosts(pool: Any, site: str) -> list[HostRecord]:
     ]
 
 
+def sealed_credential_set(pool: Any, project: str, name: str) -> Any:
+    """The stored credential envelope of ``project``'s own row ``name``, or
+    None. Never a global row: its credential is not this project's."""
+    if not project:
+        return None
+    conn = pool.getconn()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT auth_config FROM mcp_servers "
+                "WHERE name = %s AND COALESCE(TRIM(project_id), '') = %s",
+                (name, project),
+            )
+            row = cur.fetchone()
+    finally:
+        pool.putconn(conn)
+    stored = row[0] if row else None
+    return json.loads(stored) if isinstance(stored, str) else stored
+
+
 class McpFrontExecutor:
     """Starts, checks and removes the instances of this server's front."""
 
-    def __init__(self, job_store: Any, settings: McpHostSettings, runtime: Any) -> None:
+    def __init__(
+        self,
+        job_store: Any,
+        settings: McpHostSettings,
+        runtime: Any,
+        sealed: Callable[[Any, str, str], Any] = sealed_credential_set,
+    ) -> None:
         self._store = job_store
         self._settings = settings
         self._runtime = runtime
+        self._sealed = sealed
 
     # ── start ─────────────────────────────────────────────────────────
 
@@ -204,12 +244,32 @@ class McpFrontExecutor:
             server_name=server_name,
         )
         self._admit(job, cfg)
-        address = self._runtime.launch_mcp(cfg)
+        address = self._runtime.launch_mcp(cfg, self._opened(job, cfg))
         # A cancel during the launch found no container to remove.
         if self._store.get_attempt(cfg.attempt_id).status.value not in _LIVE:
             self._runtime.teardown_attempt(cfg.instance_id, cfg.attempt_id)
             raise McpLaunchError("mcp.cancelled", "the job ended during the launch")
         return address
+
+    def _opened(self, job: Job, cfg: McpInstanceConfig) -> InstanceCredentials | None:
+        """The values of the keys the manifest requires, for this start only."""
+        if not cfg.credentials:
+            return None
+        project = project_key(job.project_id)
+        try:
+            return open_required(
+                self._sealed(self._store.db_pool, project, cfg.server_name),
+                project_id=project,
+                name=cfg.server_name,
+                keys=cfg.credentials,
+            )
+        except MCPCredentialError as exc:
+            raise McpLaunchError(
+                CREDENTIAL_UNAVAILABLE,
+                f"server {cfg.server_name!r} starts with the credentials "
+                f"{list(cfg.credentials)} of this project's registration of it: "
+                f"{exc.reason}",
+            ) from None
 
     def _admit(self, job: Job, cfg: McpInstanceConfig) -> None:
         """The project's policy: a host that may run it, then a free slot."""
@@ -383,4 +443,5 @@ __all__ = [
     "front_executor",
     "get_health",
     "probe_instance",
+    "sealed_credential_set",
 ]

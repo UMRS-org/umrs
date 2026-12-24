@@ -37,8 +37,17 @@ the bytes a ``form: "refs"`` step is given are the bytes selected. A
 ``form: "stems"`` step is handed stems and reads objects itself: its
 manifest records what was selected, the read is not pinned by this module.
 
-Not here (named refusals until they exist): ``{"input_batch": id}``
-expansion and ``mode: "chunked"`` runs (S8).
+``{"input_batch": "<id>"}`` in place of ``refs`` selects the objects the
+run owner uploaded under that batch id and whose record is ``verified``
+(D-6), and only while each key still holds the bytes of that record; the
+plan signs the manifest they expand to, so a file that arrives after the
+plan makes the commit stale instead of joining the run.
+
+``mode: "chunked"`` (S8) splits the sorted manifest into chunks, each within
+``chunk_items``, ``max_items``, ``max_total_bytes`` and the stage cap. The
+manifest then lists the chunk sizes (``chunks``) and its digest covers them,
+so a plan signs the split too. :mod:`umrs.server.workflow_batch` runs one
+child per chunk, each on its own manifest (:func:`chunk_params`).
 """
 
 from __future__ import annotations
@@ -47,8 +56,10 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Generator, Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -78,7 +89,14 @@ _DECLARATION_KEYS = frozenset(
     }
 )
 _LIMIT_KEYS = ("max_items", "max_total_bytes", "chunk_items", "max_concurrent_children")
-_REQUEST_KEYS = frozenset({"refs", "selection_digest"})
+_REQUEST_KEYS = frozenset({"refs", "input_batch", "selection_digest"})
+#: The most objects of one selection, listed or named by an input batch:
+#: the server reads each of them.
+MAX_BATCH_ITEMS = 10_000
+#: Objects read from the store at one time.
+_READERS = 8
+#: The most chunks of one selection: every chunk is a job row.
+MAX_CHUNKS = 500
 _VERIFIED = "verified"
 
 #: ``selection.<name>`` -> HTTP status (``umrs_protocol.errors.SELECTION_ERRORS``).
@@ -126,6 +144,9 @@ class Declaration:
     max_total_bytes: int | None = None
     mode: str = "one_run"
     selection_digest: str | None = None
+    #: Mode ``chunked`` only: the workflow's own limits, within the site's.
+    chunk_items: int | None = None
+    max_concurrent_children: int | None = None
 
 
 def _bad(message: str) -> SelectionRefused:
@@ -207,6 +228,8 @@ def parse_declaration(raw: Any) -> Declaration:
         max_total_bytes=_declared_bytes(raw),
         mode=_declared_mode(raw),
         selection_digest=_declared_digest(raw),
+        chunk_items=_declared_limit(raw, "chunk_items"),
+        max_concurrent_children=_declared_limit(raw, "max_concurrent_children"),
     )
 
 
@@ -247,10 +270,14 @@ def check_registration(workflow_json: Any) -> None:
 
 @dataclass(frozen=True)
 class Request:
-    """What a caller selected: object refs, and the digest it expects."""
+    """What a caller selected: object refs (or the input batch that names
+    them), and the digest it expects."""
 
     refs: tuple[tuple[str, str], ...]
     expected: str | None = None
+    input_batch: str | None = None
+    #: An expanded input batch: ``(bucket, key, sha256)`` of its records.
+    uploaded: frozenset[tuple[str, str, str]] | None = None
 
 
 def _invalid(message: str) -> SelectionRefused:
@@ -293,12 +320,6 @@ def _expected_digest(value: Mapping[str, Any]) -> str | None:
 
 
 def _refuse_other_shapes(value: Mapping[str, Any]) -> None:
-    if "input_batch" in value:
-        raise SelectionRefused(
-            "input_batch_unavailable",
-            "this server does not expand an input batch yet; select the "
-            "batch's objects as s3://bucket/key refs",
-        )
     if "stems" in value:
         raise SelectionRefused(
             "refs_required",
@@ -310,16 +331,29 @@ def _refuse_other_shapes(value: Mapping[str, Any]) -> None:
         raise _invalid(f"unknown selection field(s): {', '.join(unknown)}")
 
 
+def _batch_request(value: Mapping[str, Any]) -> Request:
+    batch_id = value["input_batch"]
+    if not isinstance(batch_id, str) or not 0 < len(batch_id) <= 128:
+        raise _invalid("input_batch must be the id of an input batch")
+    if "refs" in value:
+        raise _invalid("name either refs or input_batch, not both")
+    return Request((), _expected_digest(value), batch_id)
+
+
 def parse_request(value: Any) -> Request:
-    """``[refs]`` or ``{"refs": [...], "selection_digest": ...}``."""
+    """``[refs]``, ``{"refs": [...], "selection_digest": ...}`` or
+    ``{"input_batch": "<id>", "selection_digest": ...}``."""
     if isinstance(value, list):
         return Request(_request_refs(value))
     if not isinstance(value, Mapping):
         raise _invalid(
             "a selection is a list of s3://bucket/key refs, or "
-            '{"refs": [...], "selection_digest": "sha256:..."}'
+            '{"refs": [...], "selection_digest": "sha256:..."}, or '
+            '{"input_batch": "<id>"}'
         )
     _refuse_other_shapes(value)
+    if "input_batch" in value:
+        return _batch_request(value)
     return Request(_request_refs(value.get("refs")), _expected_digest(value))
 
 
@@ -364,11 +398,15 @@ class Reader:
     ``readable(bucket)``: may the run owner read the bucket; ``live(bucket,
     key)``: ``(etag, size)`` the store holds now, or None; ``rows(refs)``:
     provenance by ``(bucket, key)`` for ``(bucket, key, etag)`` refs, an
-    object without a row at that ETag reading ``legacy``."""
+    object without a row at that ETag reading ``legacy``; ``batch(id)``: the
+    ``(bucket, key, sha256)`` of the run owner's verified upload records of
+    an input batch (None: no batch record can be read here). ``live`` is
+    called from several threads."""
 
     readable: Callable[[str], bool]
     live: Callable[[str, str], tuple[str, int] | None]
     rows: Callable[[list[tuple[str, str, str]]], Mapping[tuple[str, str], Any]]
+    batch: Callable[[str], list[tuple[str, str, str]]] | None = None
 
 
 def _ref_text(bucket: str, key: str) -> str:
@@ -387,6 +425,13 @@ def _check_accepted(declared: Declaration, refs: Iterable[tuple[str, str]]) -> N
 
 
 def _check_count(declared: Declaration, count: int) -> None:
+    if count > MAX_BATCH_ITEMS:
+        raise SelectionRefused(
+            "too_many_items",
+            f"{count} objects selected; one selection takes at most {MAX_BATCH_ITEMS}",
+        )
+    if declared.mode == "chunked":
+        return  # ``max_items`` bounds a run, and here a run is one chunk
     if declared.max_items is not None and count > declared.max_items:
         raise SelectionRefused(
             "too_many_items",
@@ -404,17 +449,30 @@ def _check_readable(reader: Reader, refs: Iterable[tuple[str, str]]) -> None:
             )
 
 
+def _read_live(
+    reader: Reader, refs: list[tuple[str, str]]
+) -> Generator[tuple[str, int] | None, None, None]:
+    """``reader.live`` of each ref, in order, a few at a time; closing it
+    drops what was not read yet."""
+    pool = ThreadPoolExecutor(_READERS, thread_name_prefix="selection-read")
+    try:
+        yield from pool.map(lambda ref: reader.live(*ref), refs)
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
 def _live_refs(
     reader: Reader, refs: Iterable[tuple[str, str]]
 ) -> list[tuple[str, str, str, int]]:
-    found = []
-    for bucket, key in refs:
-        live = reader.live(bucket, key)
-        if live is None:
-            raise SelectionRefused(
-                "object_missing", f"{_ref_text(bucket, key)} is not a readable object"
-            )
-        found.append((bucket, key, live[0], live[1]))
+    refs, found = list(refs), []
+    with closing(_read_live(reader, refs)) as read:
+        for (bucket, key), live in zip(refs, read, strict=True):
+            if live is None:
+                raise SelectionRefused(
+                    "object_missing",
+                    f"{_ref_text(bucket, key)} is not a readable object",
+                )
+            found.append((bucket, key, live[0], live[1]))
     return found
 
 
@@ -458,28 +516,74 @@ def _manifest_items(
     return sorted(items, key=lambda item: (item["bucket"], item["key"]))
 
 
-def _check_bytes(declared: Declaration, items: list[dict[str, Any]]) -> None:
+def _run_byte_limit(declared: Declaration) -> int:
+    """The most bytes one run (or one chunk) takes."""
     from umrs.server.step_staging import DEFAULT_CAPS
 
-    total = sum(int(item["bytes"]) for item in items)
-    limits = [DEFAULT_CAPS.max_in_bytes]
-    if declared.max_total_bytes is not None:
-        limits.append(declared.max_total_bytes)
-    if total > min(limits):
+    if declared.max_total_bytes is None:
+        return DEFAULT_CAPS.max_in_bytes
+    return min(DEFAULT_CAPS.max_in_bytes, declared.max_total_bytes)
+
+
+def _check_bytes(declared: Declaration, items: list[dict[str, Any]]) -> None:
+    total, limit = sum(int(item["bytes"]) for item in items), _run_byte_limit(declared)
+    if total > limit:
         raise SelectionRefused(
             "too_large",
             f"the selection holds {total} bytes; one run takes at most "
-            f"{min(limits)} (mode 'chunked' splits a larger selection)",
+            f"{limit} (mode 'chunked' splits a larger selection)",
         )
 
 
-def manifest_digest(items: list[dict[str, Any]]) -> str:
-    """``sha256:`` over the canonical JSON of the versioned item list."""
-    body = json.dumps(
-        {"version": MANIFEST_VERSION, "items": items},
-        sort_keys=True,
-        separators=(",", ":"),
+def _chunk_item_limit(declared: Declaration) -> int:
+    """The most objects of one chunk: the site's ``batch_runs.chunk_items``,
+    or less when the workflow declares less."""
+    from umrs.orchestrator.site_config import get_site_config
+
+    limits = (
+        get_site_config().batch_runs.chunk_items,
+        declared.chunk_items,
+        declared.max_items,
     )
+    return min(limit for limit in limits if limit is not None)
+
+
+def _chunk_sizes(declared: Declaration, items: list[dict[str, Any]]) -> list[int]:
+    """How many consecutive items each chunk takes, filled in item order."""
+    most_items, most_bytes = _chunk_item_limit(declared), _run_byte_limit(declared)
+    sizes: list[int] = []
+    held = 0
+    for item in items:
+        size = int(item["bytes"])
+        if size > most_bytes:
+            raise SelectionRefused(
+                "too_large",
+                f"{_ref_text(item['bucket'], item['key'])} holds {size} bytes; "
+                f"one chunk takes at most {most_bytes}",
+            )
+        if not sizes or sizes[-1] >= most_items or held + size > most_bytes:
+            sizes.append(0)
+            held = 0
+        sizes[-1] += 1
+        held += size
+    if len(sizes) > MAX_CHUNKS:
+        raise SelectionRefused(
+            "too_many_items",
+            f"the selection makes {len(sizes)} chunks; one run takes at most "
+            f"{MAX_CHUNKS}: select fewer objects",
+        )
+    return sizes
+
+
+def manifest_digest(
+    items: list[dict[str, Any]], chunks: list[int] | None = None
+) -> str:
+    """``sha256:`` over the canonical JSON of the versioned item list, with
+    the chunk sizes of a chunked selection."""
+    content: dict[str, Any] = {"version": MANIFEST_VERSION, "items": items}
+    if chunks is not None:
+        content["chunks"] = chunks
+    body = json.dumps(content, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
@@ -493,13 +597,52 @@ def _check_expected(expected: Iterable[str | None], digest: str) -> None:
             )
 
 
-def freeze(declared: Declaration, request: Request, reader: Reader) -> dict[str, Any]:
-    """The frozen manifest of *request*, every item read by the server."""
-    if declared.mode == "chunked":
+def resolve_batch(request: Request, reader: Reader) -> Request:
+    """*request* with an input batch expanded to its objects, once: the
+    result names no batch, so what a run is given and what its manifest lists
+    come from one read."""
+    if request.input_batch is None:
+        return request
+    if reader.batch is None:
         raise SelectionRefused(
-            "chunked_unavailable",
-            "this server does not run mode 'chunked' selections yet",
+            "input_batch_unavailable", "this server cannot read input batches"
         )
+    records = reader.batch(request.input_batch)
+    uploaded = frozenset(records)
+    refs = tuple(sorted({(bucket, key) for bucket, key, _sha256 in uploaded}))
+    if not refs:
+        raise SelectionRefused(
+            "object_missing",
+            f"input batch {request.input_batch!r} has no verified object of yours",
+        )
+    if len(records) > MAX_BATCH_ITEMS:  # more were not read: never select a part
+        raise SelectionRefused(
+            "too_many_items",
+            f"an input batch holds at most {MAX_BATCH_ITEMS} upload records",
+        )
+    return replace(request, refs=refs, input_batch=None, uploaded=uploaded)
+
+
+def _check_uploaded(request: Request, items: list[dict[str, Any]]) -> None:
+    """An input batch means the bytes of its upload records: refuse a key
+    that holds other bytes now, however well they are verified."""
+    if request.uploaded is None:
+        return
+    for item in items:
+        if (item["bucket"], item["key"], item["sha256"]) not in request.uploaded:
+            raise SelectionRefused(
+                "input_changed",
+                f"{_ref_text(item['bucket'], item['key'])} no longer holds the "
+                "bytes uploaded in this input batch: name the objects as refs "
+                "to select what the store holds now",
+            )
+
+
+def freeze(declared: Declaration, request: Request, reader: Reader) -> dict[str, Any]:
+    """The frozen manifest of *request*, every item read by the server. The
+    stems of a chunked selection are compared over all its chunks: their
+    runs may write to one place."""
+    request = resolve_batch(request, reader)
     refs = request.refs
     _check_count(declared, len(refs))
     _check_accepted(declared, refs)
@@ -507,8 +650,9 @@ def freeze(declared: Declaration, request: Request, reader: Reader) -> dict[str,
         stems_of(refs)
     _check_readable(reader, refs)
     items = _manifest_items(reader, _live_refs(reader, refs))
-    _check_bytes(declared, items)
-    digest = manifest_digest(items)
+    _check_uploaded(request, items)
+    split = _split(declared, items)
+    digest = manifest_digest(items, split.get("chunks"))
     _check_expected((request.expected, declared.selection_digest), digest)
     return {
         "version": MANIFEST_VERSION,
@@ -516,7 +660,19 @@ def freeze(declared: Declaration, request: Request, reader: Reader) -> dict[str,
         "form": declared.form,
         "digest": digest,
         "items": items,
+        **split,
     }
+
+
+def _split(declared: Declaration, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """The manifest fields of a chunked selection; {} for one run."""
+    if declared.mode != "chunked":
+        _check_bytes(declared, items)
+        return {}
+    split: dict[str, Any] = {"chunks": _chunk_sizes(declared, items)}
+    if declared.max_concurrent_children is not None:
+        split["max_concurrent"] = declared.max_concurrent_children
+    return split
 
 
 # ── a run's parameters ─────────────────────────────────────────────────────
@@ -540,16 +696,21 @@ def frozen_for(
     declared = declaration_of(workflow_json)
     if declared is None or params.get(declared.param) is None:
         return None
-    request = parse_request(params[declared.param])
-    return declared, request, freeze(declared, request, reader())
+    truth = reader()
+    request = resolve_batch(parse_request(params[declared.param]), truth)
+    return declared, request, freeze(declared, request, truth)
 
 
 def run_value(declared: Declaration, request: Request) -> list[str]:
     """What the run's steps read in the selection parameter: the refs, or
     their stems for a ``form: "stems"`` workflow."""
-    if declared.form == "stems":
-        return stems_of(request.refs)
-    return [_ref_text(bucket, key) for bucket, key in request.refs]
+    return _steps_value(declared.form, request.refs)
+
+
+def _steps_value(form: str, refs: Iterable[tuple[str, str]]) -> list[str]:
+    if form == "stems":
+        return stems_of(refs)
+    return [_ref_text(bucket, key) for bucket, key in refs]
 
 
 def admit(
@@ -578,8 +739,10 @@ def pinned(
     if not digest or declared is None or params.get(declared.param) is None:
         return dict(params)
     request = parse_request(params[declared.param])
-    refs = [_ref_text(bucket, key) for bucket, key in request.refs]
-    return {**params, declared.param: {"refs": refs, "selection_digest": digest}}
+    named: dict[str, Any] = {"input_batch": request.input_batch}
+    if request.input_batch is None:
+        named = {"refs": [_ref_text(bucket, key) for bucket, key in request.refs]}
+    return {**params, declared.param: {**named, "selection_digest": digest}}
 
 
 def without_manifest(params: Mapping[str, Any]) -> dict[str, Any]:
@@ -599,6 +762,39 @@ def digest_of(params: Any) -> str | None:
     manifest = manifest_of(params)
     digest = manifest.get("digest") if manifest else None
     return digest if isinstance(digest, str) else None
+
+
+def chunk_count(params: Any) -> int:
+    """How many runs a chunked selection starts; 0 when it is not chunked."""
+    manifest = manifest_of(params)
+    return len((manifest or {}).get("chunks") or [])
+
+
+def chunk_params(params: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The parameters of each chunk's run, from those of the whole chunked
+    selection: its own objects in the selection parameter, and its own
+    manifest and digest, which names the selection it is a part of."""
+    whole = manifest_of(params) or {}
+    sizes, items, runs, start = whole["chunks"], whole["items"], [], 0
+    for index, size in enumerate(sizes):
+        part = items[start : start + size]
+        start += size
+        refs = [(item["bucket"], item["key"]) for item in part]
+        manifest = {
+            "version": whole["version"],
+            "param": whole["param"],
+            "form": whole["form"],
+            "digest": manifest_digest(part),
+            "items": part,
+            "chunk": {
+                "index": index,
+                "count": len(sizes),
+                "selection_digest": whole["digest"],
+            },
+        }
+        value = _steps_value(whole["form"], refs)
+        runs.append({**params, whole["param"]: value, RESERVED_PARAM: manifest})
+    return runs
 
 
 # ── staging ────────────────────────────────────────────────────────────────
@@ -644,6 +840,27 @@ def _head(client: Any, bucket: str, key: str) -> tuple[str, int] | None:
     return etag.strip('"'), size
 
 
+def _batch_objects(owner: str, batch_id: str) -> list[tuple[str, str, str]]:
+    """``(bucket, key, sha256)`` of what *owner* uploaded under *batch_id*
+    and the server verified. Another person's batch reads as empty; an
+    unreadable record store is a refusal."""
+    from umrs.api.intake_uploads import _get_store
+    from umrs.data_catalog.intake_uploads import STATUS_VERIFIED
+
+    try:
+        records = _get_store().list(
+            owner=owner,
+            batch_id=batch_id,
+            status=STATUS_VERIFIED,
+            limit=MAX_BATCH_ITEMS + 1,
+        )
+    except Exception as exc:
+        raise SelectionRefused(
+            "input_batch_unavailable", "the input batch records cannot be read now"
+        ) from exc
+    return [(r.target_bucket, r.target_key, r.sha256_declared) for r in records]
+
+
 def store_reader(owner: str, project: str | None, params: Mapping[str, Any]) -> Reader:
     """The reader a run uses: the run owner's bucket rule, the store the
     runner would pick for these parameters, and the provenance table (an
@@ -657,6 +874,7 @@ def store_reader(owner: str, project: str | None, params: Mapping[str, Any]) -> 
         readable=lambda bucket: bucket_owned_by(bucket, owner),
         live=lambda bucket, key: _head(client, bucket, key),
         rows=lambda refs: lookup_many_best_effort(provenance_pool(), refs),
+        batch=lambda batch_id: _batch_objects(owner, batch_id),
     )
 
 
@@ -687,6 +905,8 @@ __all__ = [
     "admit_run",
     "check_registration",
     "check_staged",
+    "chunk_count",
+    "chunk_params",
     "declaration_of",
     "digest_of",
     "freeze",
@@ -696,6 +916,7 @@ __all__ = [
     "parse_declaration",
     "parse_request",
     "pinned",
+    "resolve_batch",
     "run_value",
     "stem_of",
     "stems_of",

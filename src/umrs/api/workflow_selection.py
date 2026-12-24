@@ -9,10 +9,13 @@ binding of a commit to that signed digest, and the typed
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from typing import Any, NoReturn
 
 from umrs_protocol.errors import SELECTION_ERRORS
 
+from ..server import workflow_batch
 from ..server import workflow_selection as selection
 from .typed_errors import PlatformError, raise_typed
 
@@ -62,9 +65,31 @@ def frozen_params(workflow_json: Any, resolved: Any) -> dict[str, Any]:
     a signed intent covers, so the trigger that carries it must freeze the
     same objects."""
     try:
-        return selection.admit(workflow_json, resolved.params, _reader(resolved))
+        params = selection.admit(workflow_json, resolved.params, _reader(resolved))
     except selection.SelectionRefused as refused:
         raise_refusal(refused)
+    raise_own_account_batch(params)
+    return params
+
+
+def raise_own_account_batch(params: dict[str, Any]) -> None:
+    """The typed refusal of a chunked selection under the caller's own HPC
+    account (ADR-115 S8): an intent or a grant covers one exact run."""
+    refused = workflow_batch.refuse_own_account(params)
+    if refused is not None:
+        body = json.loads(refused)
+        raise_handler_refusal(body["code"], body)
+
+
+def batch_quote(quoted: Any, manifest: dict[str, Any] | None) -> Any:
+    """The quote of the whole selection: a chunked one runs the workflow
+    once per chunk, so the bounds a plan signs, and the auto-commit threshold
+    reads, are those of every chunk together. Refused under the caller's own
+    HPC account."""
+    params = {selection.RESERVED_PARAM: manifest}
+    if quoted.requires_intent:
+        raise_own_account_batch(params)
+    return replace(quoted.quote, runs=max(1, selection.chunk_count(params)))
 
 
 def digest(manifest: dict[str, Any] | None) -> str | None:
@@ -92,11 +117,13 @@ def with_digest(answer: dict[str, Any]) -> dict[str, Any]:
 
 
 __all__ = [
+    "batch_quote",
     "digest",
     "frozen_manifest",
     "frozen_params",
     "pinned_params",
     "raise_handler_refusal",
+    "raise_own_account_batch",
     "raise_refusal",
     "with_digest",
 ]

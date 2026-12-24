@@ -11,6 +11,8 @@ own):
   aborted; an object a racing complete made is deleted) and its reservation
   released. A record whose cleanup failed stays ``expired`` with bytes still
   reserved, and a later pass finishes it.
+* **Lost reservations.** A reservation older than an hour without a record
+  (the process stopped between the two writes) is deleted.
 * **Verdicts.** ``verifying`` records are reconciled with their
   ``OBJECT_VERIFY`` verdict (``_intake_verify.reconcile``), the one looked at
   longest ago first, so records that wait do not keep the others from it.
@@ -48,6 +50,8 @@ TTL_ENV = "UMRS_INTAKE_UPLOAD_TTL_HOURS"
 DEFAULT_TTL_HOURS = 72.0
 #: Records one pass looks at per state.
 BATCH = 100
+#: The age at which a reservation must have its record.
+RECORD_GRACE_S = 3600.0
 PASS_NAME = "intake_uploads"
 
 
@@ -73,6 +77,13 @@ def _safely(work: Callable[[IntakeUploadManifest], Any], manifest: Any) -> Any:
         return None
 
 
+def _to_the_back(store: Any, manifest: IntakeUploadManifest) -> None:
+    """Touch a record this pass could not finish: ``stale`` names it last."""
+    store.transition(
+        manifest.manifest_id, manifest.status, error_note=manifest.error_note
+    )
+
+
 # -- TTL ----------------------------------------------------------------------------------
 
 
@@ -94,15 +105,16 @@ def abort_upload(client: Any, manifest: IntakeUploadManifest) -> bool:
 
 def clean_expired(
     store: Any, pool: Any, manifest: IntakeUploadManifest, default: S3Config
-) -> None:
+) -> bool:
     """Abort the S3 upload of an ``expired`` record, drop an object a racing
-    complete made, release the reservation."""
+    complete made, release the reservation; True (a failure raises)."""
     if manifest.s3_upload_id:
         client = parts.store_client(manifest, default)
         if abort_upload(client, manifest):
             complete.drop_if_ours(client, manifest)
     record.release(pool, manifest)
     store.transition(manifest.manifest_id, STATUS_EXPIRED, reserved_bytes=0)
+    return True
 
 
 def expire_stale(store: Any, pool: Any, default: S3Config, now: float) -> int:
@@ -121,24 +133,21 @@ def expire_stale(store: Any, pool: Any, default: S3Config, now: float) -> int:
     return expired
 
 
-def finish_expired(store: Any, pool: Any, default: S3Config) -> int:
-    """Clean the ``expired`` records an earlier pass left with bytes reserved."""
-    left = [
-        m
-        for m in store.list(status=STATUS_EXPIRED, limit=BATCH)
-        if m.reserved_bytes > 0
-    ]
-    for manifest in left:
-        _safely(lambda m: clean_expired(store, pool, m, default), manifest)
-    return len(left)
+def finish_expired(store: Any, pool: Any, default: S3Config, now: float) -> int:
+    """Clean the ``expired`` records an earlier pass left with bytes reserved;
+    how many were cleaned."""
+    cleaned = 0
+    for manifest in store.stale(
+        status=STATUS_EXPIRED, before=now, limit=BATCH, min_reserved=1
+    ):
+        if _safely(lambda m: clean_expired(store, pool, m, default), manifest):
+            cleaned += 1
+        else:
+            _safely(lambda m: _to_the_back(store, m), manifest)
+    return cleaned
 
 
 # -- verdicts -----------------------------------------------------------------------------
-
-
-def _to_the_back(store: Any, manifest: IntakeUploadManifest) -> None:
-    """Touch a record that is still ``verifying``: ``stale`` names it last."""
-    store.transition(manifest.manifest_id, STATUS_VERIFYING, error_note=None)
 
 
 def reconcile_verifying(store: Any, pool: Any, default: S3Config, now: float) -> int:
@@ -155,12 +164,13 @@ def reconcile_verifying(store: Any, pool: Any, default: S3Config, now: float) ->
 def run_pass(
     store: Any, pool: Any, default: S3Config, now: float | None = None
 ) -> dict[str, int]:
-    """One janitor pass over the intake upload records."""
+    """One janitor pass over the intake upload records and reservations."""
     now = time.time() if now is None else now
     counts = {
         "expired": expire_stale(store, pool, default, now),
-        "expired_cleaned": finish_expired(store, pool, default),
+        "expired_cleaned": finish_expired(store, pool, default, now),
         "verdicts": reconcile_verifying(store, pool, default, now),
+        "reservations_dropped": store.drop_lost_reservations(now - RECORD_GRACE_S),
     }
     if any(counts.values()):
         logger.info("intake janitor: %s", counts)

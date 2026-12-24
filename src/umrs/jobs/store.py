@@ -31,6 +31,13 @@ from psycopg2.extras import RealDictCursor
 from umrs.metrics import METRICS
 
 from . import fan_out
+from .batch_slots import (
+    CLAIM_SLOT_CTE,
+    CLAIM_SLOT_SQL,
+    SLOT_COLUMNS,
+    claim_slot_params,
+    take_slot,
+)
 from .models import (
     ACTIVE_ATTEMPT_STATUSES,
     INFLIGHT_DEDUPE_JOB_TYPES,
@@ -91,6 +98,11 @@ class AttemptNotFoundError(JobStoreError):
 
 class InvalidTransitionError(JobStoreError):
     """Raised when state transition is invalid."""
+
+
+class BatchSlotsFullError(JobStoreError):
+    """A chunk's owner already runs as many chunks as the site allows; the
+    job stays QUEUED (ADR-115 S8)."""
 
 
 class SiteConfigUnreadableError(JobStoreError, RuntimeError):
@@ -733,8 +745,13 @@ class JobStore:
         max_attempts: int = 3,
         restart_policy: RestartPolicy = RestartPolicy.ON_CRASH,
         ttl_seconds: int | None = None,
+        idempotency_key: str | None = None,
     ) -> str:
         """Create a durable parent and dependency-aware child jobs.
+
+        The parent and every child are one transaction. With an
+        ``idempotency_key`` (the parent's), a second call raises
+        DuplicateJobError and creates nothing.
 
         Every row carries its venue (N-1, 2026-10-24): before, the parent and
         child rows were inserted without one, so they defaulted to ``''`` and
@@ -774,7 +791,8 @@ class JobStore:
             user_id,
             parent_job_type.value,
             json.dumps(parent_graph_spec),
-            compute_idempotency_key(
+            idempotency_key
+            or compute_idempotency_key(
                 project_id, user_id, parent_job_type, parent_graph_spec
             ),
             JobStatus.RUNNING.value,
@@ -822,9 +840,22 @@ class JobStore:
                     ttl_seconds, fan_out_child_job_ids, venue, created_at,
                     updated_at, last_state_change_at
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (project_id, idempotency_key) DO NOTHING
+                RETURNING job_id
                 """,
                 parent_row,
             )
+            if cur.fetchone() is None:
+                cur.execute(
+                    """
+                        SELECT job_id FROM jobs
+                        WHERE project_id = %s AND idempotency_key = %s
+                    """,
+                    (parent_row[1], parent_row[5]),
+                )
+                existing = cur.fetchone()
+                conn.rollback()
+                raise DuplicateJobError(existing[0] if existing else "unknown")
             cur.executemany(
                 """
                 INSERT INTO jobs (
@@ -938,6 +969,8 @@ class JobStore:
         - venue = '' (shared, unless disabled) OR venue = this scheduler's site_name
         - not an extension job type this process has no lane for (U3 S3b, D8:
           the row stays QUEUED for a front with the extension)
+        - not a chunk of a chunked selection whose owner already has the
+          site's cap of chunks running (ADR-115 S8, ``batch_slots``)
         - ordered by priority DESC, next_run_at ASC
         """
         now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -948,16 +981,25 @@ class JobStore:
             venue_scope = claim_venue_scope(self.site_name)
             cur.execute(
                 f"""
+                    {CLAIM_SLOT_CTE}
                     SELECT job_id FROM jobs
                     WHERE status = %s
                       AND next_run_at <= %s
                       AND {venue_scope}
                       AND NOT (job_type = ANY(%s::text[]))
+                      AND {CLAIM_SLOT_SQL}
                     ORDER BY priority DESC, next_run_at ASC
                     LIMIT %s
                     FOR UPDATE SKIP LOCKED
                 """,
-                (JobStatus.QUEUED.value, now, self.site_name, skip, limit),
+                (
+                    JobStatus.QUEUED.value,
+                    now,
+                    self.site_name,
+                    skip,
+                    *claim_slot_params(),
+                    limit,
+                ),
             )
 
             return [row[0] for row in cur.fetchall()]
@@ -1158,7 +1200,9 @@ class JobStore:
         Transitions job: QUEUED (or PLANNED, an attempt admitted at
         creation) → RUNNING. Any other status raises InvalidTransitionError
         and creates no attempt: a cancel that landed after the scheduler
-        claimed the job stays a cancel (peer review F2, 2026-09-26).
+        claimed the job stays a cancel (peer review F2, 2026-09-26). A chunk
+        of a chunked selection without a free slot raises BatchSlotsFullError
+        and stays QUEUED (ADR-115 S8).
         """
         attempt_id = generate_attempt_id()
         now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -1201,13 +1245,13 @@ class JobStore:
 
                 # Update job state
                 cur.execute(
-                    """
+                    f"""
                         UPDATE jobs SET
                             status = %s,
                             active_attempt_id = %s,
                             last_state_change_at = %s
                         WHERE job_id = %s AND status IN (%s, %s)
-                        RETURNING job_id
+                        RETURNING job_id, {SLOT_COLUMNS}
                     """,
                     (
                         JobStatus.RUNNING.value,
@@ -1218,11 +1262,17 @@ class JobStore:
                         JobStatus.QUEUED.value,
                     ),
                 )
-                if cur.fetchone() is None:
+                started = cur.fetchone()
+                if started is None:
                     conn.rollback()
                     raise InvalidTransitionError(
                         f"Cannot start an attempt of job {job_id} "
                         "(not PLANNED or QUEUED)"
+                    )
+                if not take_slot(cur, started[1:]):
+                    conn.rollback()
+                    raise BatchSlotsFullError(
+                        f"job {job_id} waits: its owner's chunk slots are taken"
                     )
 
                 conn.commit()
@@ -1884,6 +1934,29 @@ class JobStore:
             )
             row = cur.fetchone()
         return str(row[0]) if row else None
+
+    def workflow_sources(
+        self, statuses: Iterable[str], ignore: Iterable[str] = ()
+    ) -> list[dict[str, Any]]:
+        """The distinct ``source_path``, ``workflow_name`` and
+        ``workflow_version`` of every workflow run in one of *statuses*, on
+        any site and without a limit; the jobs in *ignore* are left out."""
+        with (
+            self._get_conn() as conn,
+            conn.cursor(cursor_factory=RealDictCursor) as cur,
+        ):
+            cur.execute(
+                """
+                    SELECT DISTINCT spec->>'source_path' AS source_path,
+                           spec->>'workflow_name' AS workflow_name,
+                           spec->>'workflow_version' AS workflow_version
+                    FROM jobs
+                    WHERE job_type = %s AND status = ANY(%s)
+                      AND NOT (job_id = ANY(%s))
+                """,
+                (JobType.WORKFLOW_RUN.value, list(statuses), list(ignore)),
+            )
+            return [dict(row) for row in cur.fetchall()]
 
     def list_jobs_by_origin_session(
         self, session_id: str, limit: int = 100

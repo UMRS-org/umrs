@@ -28,8 +28,10 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
 from umrs.knowledge.access_scope import CallerScope, graph_writable
+from umrs.knowledge.agent_text import clean_text, fit_items, json_size
 from umrs.knowledge.graph_registry import (
     PROPOSAL_COUNTS_SQL,
+    GraphExtensionProposal,
     GraphRegistryStore,
     KnowledgeGraphMeta,
     ProposalStore,
@@ -43,6 +45,10 @@ from .typed_errors import PlatformError, raise_typed
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/umrs/knowledge", tags=["knowledge-proposals"])
+
+# ADR-085: agent review pages are deliberately smaller than the legacy list.
+AGENT_PAGE_MAX = 5
+AGENT_CAP_BYTES = 1500
 
 
 class CreateProposalRequest(BaseModel):
@@ -152,6 +158,70 @@ def _refuse_agent_decision(request: Request) -> None:
         )
 
 
+def _agent_proposal(proposal: GraphExtensionProposal) -> dict[str, Any]:
+    """The small review document; canonical JSON makes the diff stable."""
+    return {
+        "proposal_id": proposal.proposal_id,
+        "author": clean_text(proposal.created_by),
+        "diff": json.dumps(
+            proposal.proposed_operations,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+        "reason": clean_text(proposal.reason),
+        "status": clean_text(proposal.status),
+    }
+
+
+def _short_agent_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
+    """Keep the review fields present even when the byte cap cuts the diff."""
+    return {
+        "proposal_id": proposal["proposal_id"],
+        "author": proposal["author"],
+        "diff": proposal["diff"][:40],
+        "reason": proposal["reason"][:40],
+        "status": proposal["status"],
+    }
+
+
+def _agent_proposal_page(
+    graph_id: str,
+    proposals: list[GraphExtensionProposal],
+    *,
+    page_limit: int,
+    has_more: bool,
+) -> dict[str, Any]:
+    """Fit review documents into the cap and report the observed/remaining rows.
+
+    ``proposals`` includes at most one lookahead row.  Consequently ``total``
+    is exact when ``more`` is false and a lower bound otherwise; the explicit
+    ``total_capped`` flag prevents it from being mistaken for a global count.
+    """
+    page: dict[str, Any] = {
+        "graph_id": graph_id,
+        "proposals": [],
+        "total": len(proposals),
+        "total_capped": has_more,
+        "shown": 0,
+        "omitted": 0,
+        "more": has_more,
+        "truncated": False,
+        "page_limit": page_limit,
+        "cap_bytes": AGENT_CAP_BYTES,
+    }
+    items = [_agent_proposal(proposal) for proposal in proposals[:page_limit]]
+    kept, _consumed = fit_items(
+        items, AGENT_CAP_BYTES - json_size(page) - 8, _short_agent_proposal
+    )
+    page["proposals"] = kept
+    page["shown"] = len(kept)
+    page["omitted"] = len(proposals) - len(kept)
+    page["more"] = has_more or page["omitted"] > 0
+    page["truncated"] = page["more"] or kept != items
+    return page
+
+
 class _PerGraphStats(ProposalStore):
     """Proposal counts per target graph with the graph's access fields.
 
@@ -246,13 +316,25 @@ async def list_proposals(
     request: Request,
     status: str | None = Query(None),
     limit: int = Query(100, ge=1, le=500),
+    agent: bool = Query(False),
     identity: CallerIdentity = Depends(get_caller_identity),
 ) -> dict[str, Any]:
-    """List proposals for one graph (newest first)."""
+    """List proposals, or an explicitly requested bounded agent review page."""
     graph = _require_graph(request, graph_id, identity)
+    page_limit = min(limit, AGENT_PAGE_MAX) if agent else limit
+    query_limit = page_limit + 1 if agent else limit
     proposals = _proposal_store(request).list_proposals(
-        target_graph_id=graph.graph_id, status=status, limit=limit
+        target_graph_id=graph.graph_id, status=status, limit=query_limit
     )
+    if agent:
+        # Keep the bound even if a store implementation ignores its limit.
+        proposals = proposals[:query_limit]
+        return _agent_proposal_page(
+            graph.graph_id,
+            proposals,
+            page_limit=page_limit,
+            has_more=len(proposals) > page_limit,
+        )
     return {"proposals": [p.to_dict() for p in proposals], "total": len(proposals)}
 
 

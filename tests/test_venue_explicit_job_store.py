@@ -6,6 +6,7 @@ import json
 from unittest.mock import ANY
 
 import pytest
+from umrs.jobs.batch_slots import CLAIM_SLOT_CTE, CLAIM_SLOT_SQL
 from umrs.jobs.models import JobType
 from umrs.jobs.store import JobStore
 
@@ -74,13 +75,15 @@ def test_default_site_preserves_claim_and_insert_sql(monkeypatch):
     assert store.claim_next_jobs(limit=7) == []
     claim = pool.calls[-1]
     assert _sql(claim) == (
+        f"{' '.join(CLAIM_SLOT_CTE.split())} "
         "SELECT job_id FROM jobs WHERE status = %s AND next_run_at <= %s "
         "AND (venue = '' OR venue = %s) "
         "AND NOT (job_type = ANY(%s::text[])) "
+        f"AND {' '.join(CLAIM_SLOT_SQL.split())} "
         "ORDER BY priority DESC, next_run_at ASC LIMIT %s FOR UPDATE SKIP LOCKED"
     )
     assert claim[1][0] == "queued"
-    assert claim[1][2:] == ("site-a", [], 7)
+    assert claim[1][2:] == ("site-a", [], 4, 4, 7)
 
     job_id = store.create_job(
         project_id="project-1",
@@ -124,12 +127,14 @@ def test_explicit_site_scopes_claims_and_writes(monkeypatch):
     assert store.claim_next_jobs(limit=7) == []
     claim = pool.calls[-1]
     assert _sql(claim) == (
+        f"{' '.join(CLAIM_SLOT_CTE.split())} "
         "SELECT job_id FROM jobs WHERE status = %s AND next_run_at <= %s "
         "AND (venue = '' OR venue = %s) "
         "AND NOT (job_type = ANY(%s::text[])) "
+        f"AND {' '.join(CLAIM_SLOT_SQL.split())} "
         "ORDER BY priority DESC, next_run_at ASC LIMIT %s FOR UPDATE SKIP LOCKED"
     )
-    assert claim[1][2:] == ("site-b", [], 7)
+    assert claim[1][2:] == ("site-b", [], 4, 4, 7)
 
     store.create_job(
         project_id="project-1",
@@ -151,7 +156,7 @@ def test_explicit_site_scopes_empty_lane_and_attempt_listing(monkeypatch):
 
     assert store.claim_next_jobs() == []
     assert "AND (venue = %s)" in _sql(pool.calls[-1])
-    assert pool.calls[-1][1][2:] == ("site-b", [], 10)
+    assert pool.calls[-1][1][2:] == ("site-b", [], 4, 4, 10)
 
     assert store.get_active_attempts() == []
     attempts = pool.calls[-1]
@@ -169,4 +174,4 @@ def test_explicit_empty_site_does_not_resolve_configuration(monkeypatch):
 
     assert store.claim_next_jobs() == []
     assert "AND (venue = '' OR venue = %s)" in _sql(pool.calls[-1])
-    assert pool.calls[-1][1][2:] == ("", [], 10)
+    assert pool.calls[-1][1][2:] == ("", [], 4, 4, 10)

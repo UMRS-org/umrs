@@ -317,6 +317,21 @@ source launcher, and the running server.
    present, it loads the same site-config exports before falling back to its
    generic defaults.
 
+### Limits on Chunked Workflow Runs
+
+A workflow with `selection.mode: "chunked"` runs once per chunk of the
+objects a user selects. Two optional `site.yaml` values bound this; both are
+positive integers, and these are the defaults:
+
+```yaml
+batch_runs:
+  chunk_items: 200                       # most objects in one chunk
+  max_concurrent_children_per_owner: 4   # most chunks of one person at once
+```
+
+The second counts every selection of that person at this site, over all their
+projects. The other chunks stay `queued`. Restart the server to apply a change.
+
 ### Supported Default Sets
 
 - `harness`: control-plane-only harness bring-up.
@@ -508,6 +523,32 @@ Each Mini-Rivault instance provides:
 - Mini-Rivault instances are per-job — no shared state between users
 - S3 credentials are per-user (separate `.s3cfg` files)
 - Admin should set appropriate Slurm partitions and resource limits per user/group
+
+### File transfer modes and the store address for clients (`data_transfer`)
+
+`site.yaml` `data_transfer` says how files move between a client and the object store.
+
+```yaml
+data_transfer:
+  modes_allowed: [relay, direct]   # without the block: relay only
+  default_mode: relay
+  client_endpoint: https://store.site-a.example
+```
+
+| Key | Meaning |
+|---|---|
+| `modes_allowed` | `relay` (bytes pass through the server) and/or `direct` (the client gets a short-lived signed store URL). |
+| `default_mode` | One of `modes_allowed`; may be omitted when there is one mode. |
+| `client_endpoint` | The address the site's clients use for the site's own object store. `POST /umrs/files/download-capability` signs its URLs for this host. |
+
+`client_endpoint` is one origin, written exactly as it is signed: `https://`, a lower-case fully qualified host, an optional `:port`. The server refuses to start, naming the setting, for `http://`, a path (a trailing `/` included), a query, a user name, upper case, a non-ASCII or `xn--` name, `localhost`, a one-label name, a number in place of a name, and an IP literal that is not public (private, loopback, link-local). Nothing is resolved at load: a name that resolves to an internal address is the site's own statement that its clients reach the store there.
+
+- The signed host comes from this setting only. No request header, body field or registry row changes it; `S3_ENDPOINT_URL` (the server's own address) and `S3_PRESIGN_ENDPOINT` (the address compute nodes use) are never used for a client.
+- A site that allows `direct` without `client_endpoint` starts normally. The capability route answers 409 `files.direct_not_configured` and clients download through the relay.
+- The address names the site's own store. A project bound to its own store (ADR-077) always gets 409 `files.direct_not_configured` and relays.
+- `client_endpoint` without `direct` in `modes_allowed` changes nothing: the route answers 409 `intake.transfer_mode_not_allowed`.
+- The store must answer path-style requests (`https://host/bucket/key`) at that address with the same buckets and keys the server sees.
+- A capability is one `GET` of one object for 30 to 900 seconds (300 by default). The URL is not logged, also not at `DEBUG`.
 
 ### Local inference tuning (server environment)
 

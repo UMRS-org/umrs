@@ -25,11 +25,33 @@ Boundary notes:
   UMRS; this service consumes those APIs and never duplicates them.
 - Augmentation is best-effort and fails open to a plain passthrough: any RAG
   error results in the original messages being forwarded unchanged.
+
+Upstream gate (ADR-062, gap D-63; 2026-12-25):
+- The upstream is classed by its host alone
+  (``umrs.shared.endpoint_locality.url_locality``: no DNS, no database). A
+  loopback or private address, a single-label service name (``litellm``) and
+  a host on the site's ``UMRS_INSTITUTIONAL_PROVIDER_HOSTS`` are local. Every
+  other host is public, a dotted internal name that is not on that list and a
+  URL with userinfo included.
+- A public upstream is refused when the service starts, and again on each
+  request, unless ``ASSISTANT_ALLOW_PUBLIC_UPSTREAM=1``.
+- With that opt-in the service is a plain passthrough: it never calls RAG, and
+  a request that names a project (``project_id`` in the body at any depth, in
+  the query string or in an ``X-Project-Id`` header) is refused 403
+  ``assistant.project_needs_site_model``. This service cannot read a project's
+  data class, so every project is treated as sensitive.
+- No redirect of the upstream is followed; a 3xx answer is a 502.
+- ``ASSISTANT_ALLOW_PUBLIC_UPSTREAM``: owner, the site operator; to be
+  reviewed by 2027-06-30 (drop it once a public model is reachable as an
+  endpoint-registry row only).
 """
 
 from __future__ import annotations
 
+import json
 import os
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,11 +59,22 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from umrs.shared.endpoint_locality import url_locality
+from umrs.shared.project_data_class import url_host
+
 __version__ = "0.1.0"
 
 # Request keys that are Assistant-API extensions and must be stripped before the
 # payload is forwarded to the upstream OpenAI-compatible endpoint.
 _ASSISTANT_ONLY_KEYS = ("project_id", "rag", "rag_top_k", "rag_threshold")
+
+#: The one opt-in for a public upstream. Only the exact value ``1`` counts.
+ALLOW_PUBLIC_UPSTREAM_ENV = "ASSISTANT_ALLOW_PUBLIC_UPSTREAM"
+
+PROJECT_NEEDS_SITE_MODEL = "assistant.project_needs_site_model"
+PUBLIC_UPSTREAM_REFUSED = "assistant.public_upstream_refused"
+UPSTREAM_REDIRECT = "assistant.upstream_redirect"
+INVALID_REQUEST = "assistant.invalid_request"
 
 
 @dataclass(frozen=True)
@@ -56,6 +89,14 @@ class AssistantConfig:
     rag_url: str
     default_model: str
     request_timeout: float
+    # The gate's two inputs. The defaults fail closed: a config built without
+    # them is a public upstream with no opt-in.
+    upstream_locality: str = "public"
+    allow_public_upstream: bool = False
+
+    @property
+    def upstream_is_local(self) -> bool:
+        return self.upstream_locality == "local"
 
 
 def _resolve_config() -> AssistantConfig:
@@ -85,11 +126,95 @@ def _resolve_config() -> AssistantConfig:
         rag_url=rag_url,
         default_model=default_model,
         request_timeout=request_timeout,
+        upstream_locality=url_locality(upstream_base_url),
+        allow_public_upstream=os.getenv(ALLOW_PUBLIC_UPSTREAM_ENV) == "1",
     )
 
 
 def _auth_headers(api_key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+
+# =============================================================================
+# Upstream gate (pure: reads the config and the request, no network)
+# =============================================================================
+
+
+def upstream_refusal(config: AssistantConfig) -> str | None:
+    """Why the upstream must not be dialled, or None when it may be.
+
+    The message names the host only: an upstream URL may carry credentials.
+    """
+    if config.upstream_is_local or config.allow_public_upstream:
+        return None
+    host = url_host(config.upstream_base_url) or "(a URL whose host cannot be read)"
+    return (
+        f"ASSISTANT_UPSTREAM_BASE_URL names {host}, which is outside the site "
+        "(ADR-062). Point it at the site's own model, add the institution's own "
+        "host to UMRS_INSTITUTIONAL_PROVIDER_HOSTS, or set "
+        f"{ALLOW_PUBLIC_UPSTREAM_ENV}=1 to serve requests that name no project"
+    )
+
+
+def check_upstream_at_start(config: AssistantConfig) -> None:
+    """Refuse to start on a public upstream that the site did not opt in to."""
+    refusal = upstream_refusal(config)
+    if refusal:
+        raise RuntimeError(f"assistant service refused to start: {refusal}")
+
+
+def _is_project_key(key: Any) -> bool:
+    """``project_id`` in any spelling: ``projectId``, ``Project-ID``, ``X-Project-Id``."""
+    name = str(key).lower().replace("_", "").replace("-", "")
+    return name in ("projectid", "xprojectid")
+
+
+def _names_a_project(value: Any) -> bool:
+    """A value under a project key counts unless it is empty or an object
+    (an object there is a tool's parameter schema, and is searched itself)."""
+    if value is None or isinstance(value, dict):
+        return False
+    return bool(str(value).strip())
+
+
+def body_names_project(body: Any) -> bool:
+    """True when a project key carries a value anywhere in the JSON body."""
+    pending = [body]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, dict):
+            if any(_is_project_key(k) and _names_a_project(v) for k, v in item.items()):
+                return True
+            pending.extend(item.values())
+    return False
+
+
+def _pairs_name_project(pairs: Iterable[tuple[str, str]]) -> bool:
+    return any(_is_project_key(key) and _names_a_project(value) for key, value in pairs)
+
+
+def request_names_project(request: Request, body: Any) -> bool:
+    """A project named in the body, the query string or a header."""
+    return (
+        body_names_project(body)
+        or _pairs_name_project(request.query_params.multi_items())
+        or _pairs_name_project(request.headers.items())
+    )
+
+
+def _error(status_code: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code, content={"error": {"code": code, "message": message}}
+    )
+
+
+def _is_redirect(status_code: int) -> bool:
+    return 300 <= status_code < 400
+
+
+_REDIRECT_MESSAGE = "the upstream answered with a redirect, which is never followed"
 
 
 # =============================================================================
@@ -277,7 +402,15 @@ async def augment_messages(
 # FastAPI application
 # =============================================================================
 
-app = FastAPI(title="UMRS Assistant Service", version=__version__)
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Class the upstream once before the first request is accepted."""
+    check_upstream_at_start(_resolve_config())
+    yield
+
+
+app = FastAPI(title="UMRS Assistant Service", version=__version__, lifespan=_lifespan)
 
 
 @app.get("/health")
@@ -294,6 +427,8 @@ def manifest() -> dict[str, Any]:
     can do without needing to know about LiteLLM, vLLM, or RAG internals.
     """
     config = _resolve_config()
+    # On a public upstream the service is a plain passthrough (see the gate).
+    augmented = config.upstream_is_local
     return {
         "service": "assistant",
         "version": __version__,
@@ -305,8 +440,8 @@ def manifest() -> dict[str, Any]:
         },
         "capabilities": {
             "assistant": True,
-            "rag": True,
-            "project_aware": True,
+            "rag": augmented,
+            "project_aware": augmented,
             "streaming": True,
             "vision": False,
             "mcp": False,
@@ -325,9 +460,14 @@ async def list_models() -> JSONResponse:
     not be running as if it were live.
     """
     config = _resolve_config()
+    refusal = upstream_refusal(config)
+    if refusal:
+        return _error(503, PUBLIC_UPSTREAM_REFUSED, refusal)
     probe_error: str | None = None
     try:
-        async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+        async with httpx.AsyncClient(
+            timeout=5.0, trust_env=False, follow_redirects=False
+        ) as client:
             resp = await client.get(
                 f"{config.upstream_base_url}/models",
                 headers=_auth_headers(config.upstream_api_key),
@@ -350,26 +490,88 @@ async def list_models() -> JSONResponse:
     )
 
 
+def _chat_refusal(
+    config: AssistantConfig, request: Request, body: Any
+) -> JSONResponse | None:
+    """The gate of one chat request, before anything is retrieved or sent."""
+    refusal = upstream_refusal(config)
+    if refusal:
+        return _error(503, PUBLIC_UPSTREAM_REFUSED, refusal)
+    if not isinstance(body, dict):
+        return _error(400, INVALID_REQUEST, "the request body must be a JSON object")
+    if not config.upstream_is_local and request_names_project(request, body):
+        return _error(
+            403,
+            PROJECT_NEEDS_SITE_MODEL,
+            "this assistant forwards to a model outside the site, so it serves no "
+            "request that names a project (ADR-062). Use the project's site model",
+        )
+    return None
+
+
+async def _read_json(request: Request) -> Any:
+    try:
+        return await request.json()
+    except (ValueError, RecursionError):  # not JSON, or nested too deeply
+        return None
+
+
+async def _augmented_messages(
+    config: AssistantConfig, body: dict[str, Any]
+) -> list[dict[str, Any]] | None:
+    """The messages with project context, or None when nothing is retrieved.
+
+    Nothing is retrieved for a public upstream: site knowledge never leaves
+    the site, whether or not the request names a project.
+    """
+    messages = body.get("messages") or []
+    wanted = body.get("rag", True) and isinstance(messages, list) and messages
+    if not wanted or not config.upstream_is_local:
+        return None
+    return await augment_messages(
+        config,
+        messages,
+        project_id=body.get("project_id"),
+        top_k=int(body.get("rag_top_k", 3)),
+        threshold=float(body.get("rag_threshold", 0.7)),
+    )
+
+
+async def _forward(
+    config: AssistantConfig, url: str, payload: dict[str, Any], headers: dict[str, str]
+) -> JSONResponse:
+    try:
+        async with httpx.AsyncClient(
+            timeout=config.request_timeout, trust_env=False, follow_redirects=False
+        ) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+    except Exception as exc:
+        return JSONResponse(
+            status_code=502,
+            content={"error": {"message": f"upstream request failed: {exc}"}},
+        )
+    if _is_redirect(resp.status_code):
+        return _error(502, UPSTREAM_REDIRECT, _REDIRECT_MESSAGE)
+    return JSONResponse(status_code=resp.status_code, content=resp.json())
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request) -> Any:
     """OpenAI-compatible chat completion with optional project-aware RAG.
 
     Accepts the standard OpenAI body plus Assistant-API extensions:
     ``project_id``, ``rag`` (default true), ``rag_top_k``, ``rag_threshold``.
+    The upstream gate (module docstring) runs first, for the streaming path too.
     """
     config = _resolve_config()
-    body: dict[str, Any] = await request.json()
+    body = await _read_json(request)
+    refused = _chat_refusal(config, request, body)
+    if refused is not None:
+        return refused
 
-    project_id = body.get("project_id")
-    rag_enabled = body.get("rag", True)
-    top_k = int(body.get("rag_top_k", 3))
-    threshold = float(body.get("rag_threshold", 0.7))
-
-    messages = body.get("messages") or []
-    if rag_enabled and isinstance(messages, list) and messages:
-        body["messages"] = await augment_messages(
-            config, messages, project_id=project_id, top_k=top_k, threshold=threshold
-        )
+    augmented = await _augmented_messages(config, body)
+    if augmented is not None:
+        body["messages"] = augmented
 
     # Strip Assistant-only extensions before forwarding to the OpenAI upstream.
     forward_body = {k: v for k, v in body.items() if k not in _ASSISTANT_ONLY_KEYS}
@@ -383,18 +585,7 @@ async def chat_completions(request: Request) -> Any:
             _stream_upstream(config, url, forward_body, headers),
             media_type="text/event-stream",
         )
-
-    try:
-        async with httpx.AsyncClient(
-            timeout=config.request_timeout, trust_env=False
-        ) as client:
-            resp = await client.post(url, json=forward_body, headers=headers)
-    except Exception as exc:
-        return JSONResponse(
-            status_code=502,
-            content={"error": {"message": f"upstream request failed: {exc}"}},
-        )
-    return JSONResponse(status_code=resp.status_code, content=resp.json())
+    return await _forward(config, url, forward_body, headers)
 
 
 async def _stream_upstream(
@@ -404,11 +595,19 @@ async def _stream_upstream(
     headers: dict[str, str],
 ):
     """Proxy a streaming (SSE) chat completion from the upstream endpoint."""
-    async with httpx.AsyncClient(timeout=None, trust_env=False) as client:
-        async with client.stream("POST", url, json=payload, headers=headers) as resp:
-            async for chunk in resp.aiter_raw():
-                if chunk:
-                    yield chunk
+    async with (
+        httpx.AsyncClient(
+            timeout=None, trust_env=False, follow_redirects=False
+        ) as client,
+        client.stream("POST", url, json=payload, headers=headers) as resp,
+    ):
+        if _is_redirect(resp.status_code):
+            error = {"error": {"code": UPSTREAM_REDIRECT, "message": _REDIRECT_MESSAGE}}
+            yield f"data: {json.dumps(error)}\n\n".encode()
+            return
+        async for chunk in resp.aiter_raw():
+            if chunk:
+                yield chunk
 
 
 def main() -> None:
@@ -422,12 +621,18 @@ def main() -> None:
 
 
 __all__ = [
+    "ALLOW_PUBLIC_UPSTREAM_ENV",
+    "PROJECT_NEEDS_SITE_MODEL",
+    "PUBLIC_UPSTREAM_REFUSED",
     "AssistantConfig",
     "app",
     "augment_messages",
+    "body_names_project",
     "build_context_block",
+    "check_upstream_at_start",
     "extract_last_user_query",
     "inject_context_into_messages",
     "main",
     "retrieve_context",
+    "upstream_refusal",
 ]

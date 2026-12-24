@@ -112,7 +112,7 @@ class TestDiskLedgerIntegration:
             return_value=MagicMock(
                 execute=lambda sql, params=None: executed_calls.append((sql, params)),
                 fetchone=MagicMock(
-                    side_effect=[None, (100,)],
+                    side_effect=[None, (100,), (0,)],  # hash, usage, reserved
                 ),
             )
         )

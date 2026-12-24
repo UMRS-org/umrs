@@ -1,0 +1,28 @@
+{
+  "name": "playback-derivative",
+  "version": "0.1.0",
+  "description": "Transcode server-verified video refs into browser-playable H.264/AAC MP4 files, each with a provenance manifest under playback/ in the run's output bucket. The selection is limited to 8 GiB in total and each source is limited to 8 GiB.",
+  "source": {"type": "uploaded", "path": "."},
+  "execution_mode": "slurm",
+  "selection": {
+    "param": "videos",
+    "form": "refs",
+    "accept": [".mp4", ".mov", ".mkv", ".webm"],
+    "max_total_bytes": 8589934592
+  },
+  "steps": [
+    {
+      "name": "playback_derivative",
+      "entrypoint": "umrs.pipeline_sdk.templates.playback_derivative_step:PlaybackDerivativeStep",
+      "depends_on": [],
+      "config": {
+        "output_prefix": "playback",
+        "audio_codec": "aac"
+      },
+      "stage_inputs": {
+        "params": ["videos"]
+      }
+    }
+  ],
+  "requirements": []
+}

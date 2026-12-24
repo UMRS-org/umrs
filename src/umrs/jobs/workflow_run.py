@@ -29,6 +29,13 @@ def _spec_intent(spec: dict[str, Any]) -> dict[str, str] | None:
     return intent_from_spec(spec)
 
 
+def _refuse_batch_parent(job: Job) -> None:
+    """The parent of a chunked selection carries the whole selection and is
+    never a run (a copy of its spec, such as a fork, is not one either)."""
+    if (job.spec.get("_fan_out") or {}).get("children"):
+        raise ValueError("a chunked selection runs through its chunks, never itself")
+
+
 class WorkflowRunBackend(OrchestratorBackend):
     """Adapter hook for routing workflow_run jobs through JobService."""
 
@@ -43,6 +50,7 @@ class WorkflowRunBackend(OrchestratorBackend):
         if self._submitter is not None:
             return self._submitter(job, attempt)
         execution_id = job.spec.get("execution_id", attempt.attempt_id)
+        _refuse_batch_parent(job)
         workflow_name = job.spec.get("workflow_name")
         if not isinstance(workflow_name, str) or not workflow_name.strip():
             raise ValueError("workflow_run spec.workflow_name is required")

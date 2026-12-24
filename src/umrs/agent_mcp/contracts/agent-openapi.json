@@ -2145,6 +2145,56 @@
         "title": "ValidationError",
         "type": "object"
       },
+      "WorkflowChunk": {
+        "additionalProperties": true,
+        "description": "One run of a chunked selection (ADR-115 D-7).",
+        "properties": {
+          "durable_job_id": {
+            "title": "Durable Job Id",
+            "type": "string"
+          },
+          "execution_id": {
+            "description": "The chunk's own run",
+            "title": "Execution Id",
+            "type": "string"
+          },
+          "index": {
+            "description": "0-based place in the selection",
+            "title": "Index",
+            "type": "integer"
+          },
+          "input_manifest_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "sha256 of this chunk's own input manifest",
+            "title": "Input Manifest Digest"
+          },
+          "items": {
+            "description": "Objects this chunk takes",
+            "title": "Items",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "index",
+          "execution_id",
+          "durable_job_id",
+          "status",
+          "items"
+        ],
+        "title": "WorkflowChunk",
+        "type": "object"
+      },
       "WorkflowCommitRequest": {
         "description": "``POST /umrs/workflows/{name}/commit`` body: a plan's ``signed`` dict\nand ``digest`` exactly as ``.../plan`` returned them.",
         "properties": {
@@ -2188,6 +2238,21 @@
               }
             ],
             "title": "Action"
+          },
+          "chunks": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/WorkflowChunk"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The runs of a chunked selection (ADR-115 D-7); `execution_id` then names their parent. Absent for one run",
+            "title": "Chunks"
           },
           "durable_job": {
             "anyOf": [
@@ -2532,6 +2597,21 @@
               }
             ],
             "title": "Cancel Requested"
+          },
+          "chunks": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/WorkflowChunk"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The runs of a chunked selection's parent; `progress` is the share that succeeded (status route only)",
+            "title": "Chunks"
           },
           "durable_job": {
             "anyOf": [
@@ -3041,7 +3121,7 @@
                 "type": "null"
               }
             ],
-            "description": "The objects the run is pinned to, read by the server: {version, param, form, digest, items: [{bucket, key, etag, sha256, bytes}]}",
+            "description": "The objects the run is pinned to, read by the server: {version, param, form, digest, items: [{bucket, key, etag, sha256, bytes}]}; a chunked selection adds `chunks`, how many consecutive items each of its runs takes",
             "title": "Input Manifest"
           },
           "input_manifest_digest": {
@@ -3062,12 +3142,12 @@
             "type": "string"
           },
           "max_gpu_hours": {
-            "description": "Upper bound: sum over GPU steps of max_wall_seconds x gpus / 3600; signed, and re-checked on commit",
+            "description": "Upper bound: sum over GPU steps of max_wall_seconds x gpus / 3600; signed, and re-checked on commit. A chunked selection: of all its runs together",
             "title": "Max Gpu Hours",
             "type": "number"
           },
           "max_wall_seconds": {
-            "description": "Upper bound: the sum of every step's attempt bound x attempts, as if the steps ran one after another; queue wait and a crash re-dispatch of the whole run are not counted",
+            "description": "Upper bound: the sum of every step's attempt bound x attempts, as if the steps ran one after another; queue wait and a crash re-dispatch of the whole run are not counted. A chunked selection: of all its runs together",
             "title": "Max Wall Seconds",
             "type": "integer"
           },
@@ -3506,6 +3586,21 @@
               }
             ],
             "title": "Action"
+          },
+          "chunks": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/WorkflowChunk"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The runs of a chunked selection (ADR-115 D-7); `execution_id` then names their parent. Absent for one run",
+            "title": "Chunks"
           },
           "durable_job": {
             "anyOf": [

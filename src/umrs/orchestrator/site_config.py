@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from umrs.orchestrator.site_client_endpoint import parse_client_endpoint
 from umrs.orchestrator.site_sources import SourcesPolicy, parse_sources
 from umrs.shared.compat_names import env as compat_env
 from umrs.shared.config import get_resolved_umrs_subdir
@@ -101,13 +102,29 @@ DATA_TRANSFER_MODES = ("relay", "direct")
 
 @dataclass
 class DataTransferConfig:
-    """``data_transfer``: the site's allowed file-transfer modes."""
+    """``data_transfer``: the site's allowed file-transfer modes.
+
+    ``client_endpoint`` is the one ``https`` origin the site's clients use
+    for the site's own object store (``site_client_endpoint``); a direct
+    download is signed for it. Unset: no direct download, clients relay.
+    """
 
     modes_allowed: list[str] = field(default_factory=lambda: ["relay"])
     default_mode: str = "relay"
+    client_endpoint: str | None = None
 
     def allows(self, mode: str) -> bool:
         return mode in self.modes_allowed
+
+
+@dataclass
+class BatchRunsConfig:
+    """``batch_runs``: the site's caps on chunked selections (ADR-115 S8)."""
+
+    #: The most objects one chunk takes; a workflow may ask for fewer.
+    chunk_items: int = 200
+    #: The most chunks of one person that run at once, over all selections.
+    max_concurrent_children_per_owner: int = 4
 
 
 @dataclass
@@ -516,6 +533,7 @@ class SiteConfig:
     step_executor: StepExecutorConfig = field(default_factory=StepExecutorConfig)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
     data_transfer: DataTransferConfig = field(default_factory=DataTransferConfig)
+    batch_runs: BatchRunsConfig = field(default_factory=BatchRunsConfig)
     # None = no ``sources`` block: the server lane of external data sources
     # is off (ADR-131 D-5; rules in ``site_sources``).
     sources: SourcesPolicy | None = None
@@ -1137,12 +1155,15 @@ def _data_transfer_default_mode(
     return default
 
 
+_DATA_TRANSFER_KEYS = frozenset({"modes_allowed", "default_mode", "client_endpoint"})
+
+
 def _parse_data_transfer(value: Any) -> DataTransferConfig:
     """Parse and validate the top-level ``data_transfer`` block."""
     where = "data_transfer"
     if value is None:
         return DataTransferConfig()
-    data = _hpc_mapping(value, where, frozenset({"modes_allowed", "default_mode"}))
+    data = _hpc_mapping(value, where, _DATA_TRANSFER_KEYS)
     raw_modes = data.get("modes_allowed")
     modes = _hpc_str_list(raw_modes, f"{where}.modes_allowed")
     if raw_modes is not None and len(modes) != len(raw_modes):
@@ -1160,7 +1181,24 @@ def _parse_data_transfer(value: Any) -> DataTransferConfig:
             f"allowed: {list(DATA_TRANSFER_MODES)}"
         )
     default = _data_transfer_default_mode(data, modes, where)
-    return DataTransferConfig(modes_allowed=modes, default_mode=default)
+    return DataTransferConfig(
+        modes_allowed=modes,
+        default_mode=default,
+        client_endpoint=parse_client_endpoint(data.get("client_endpoint")),
+    )
+
+
+def _parse_batch_runs(value: Any) -> BatchRunsConfig:
+    """Parse the top-level ``batch_runs`` block; every value is a positive
+    integer, and a missing one keeps its default."""
+    if value is None:
+        return BatchRunsConfig()
+    allowed = frozenset(BatchRunsConfig.__dataclass_fields__)
+    data = _hpc_mapping(value, "batch_runs", allowed)
+    for key, number in data.items():
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            raise ValueError(f"site.yaml batch_runs.{key} must be a positive integer")
+    return BatchRunsConfig(**data)
 
 
 def _parse_model_folders(value: Any) -> ModelFoldersConfig | None:
@@ -1252,6 +1290,7 @@ def _parse_raw(raw: dict[str, Any]) -> SiteConfig:
         ),
         database=_dict_to_dataclass(DatabaseConfig, raw.get("database", {})),
         data_transfer=_parse_data_transfer(raw.get("data_transfer")),
+        batch_runs=_parse_batch_runs(raw.get("batch_runs")),
         sources=parse_sources(raw.get("sources")),
         model_folders=_parse_model_folders(raw.get("model_folders")),
         partition_profiles=profiles,

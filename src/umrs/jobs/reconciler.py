@@ -4,7 +4,9 @@ Reconciler - Boot-time crash recovery (U-713, U-721-U-723).
 On UMRS startup:
 1. Generate new umrs_instance_id
 2. Find all attempts with status IN ('CREATED', 'SUBMITTED', 'RUNNING')
-   where umrs_instance_id != current (stale from previous instance)
+   where umrs_instance_id != current (stale from previous instance), and the
+   LOST attempt a RUNNING job still has: an earlier boot broke off between
+   steps 3 and 4
 3. Mark them LOST
 4. Requeue parent jobs (if retries remain and policy allows)
 
@@ -140,6 +142,10 @@ class Reconciler:
                 # for good (2026-10-09). Safe because a process runs one durable
                 # runtime (durable_job_runtime._start_lock): nothing live waits
                 # in CREATED under another instance id at boot.
+                # LOST counts while its job still runs on it: marking it and
+                # requeueing the job are two transactions, and a boot that
+                # ended between them left the job RUNNING, with its chunk
+                # slot (jobs.batch_slots) taken, for good.
                 # Venue-scoped like claim_next_jobs: the fronts share umrs_db,
                 # and another front's live attempts carry another instance id
                 # too (ops-watch #587/#588, 2026-10-27).
@@ -155,7 +161,9 @@ class Reconciler:
                         a.umrs_instance_id
                     FROM job_attempts a
                     JOIN jobs j ON j.job_id = a.job_id
-                    WHERE a.status IN (%s, %s, %s)
+                    WHERE (a.status IN (%s, %s, %s)
+                           OR (a.status = %s AND j.status = %s
+                               AND j.active_attempt_id = a.attempt_id))
                       AND {venue_scope}
                       AND (a.umrs_instance_id IS NULL OR a.umrs_instance_id != %s)
                     ORDER BY a.created_at ASC
@@ -164,6 +172,8 @@ class Reconciler:
                         AttemptStatus.CREATED.value,
                         AttemptStatus.SUBMITTED.value,
                         AttemptStatus.RUNNING.value,
+                        AttemptStatus.LOST.value,
+                        JobStatus.RUNNING.value,
                         getattr(self.job_store, "site_name", ""),
                         self.umrs_instance_id,
                     ),

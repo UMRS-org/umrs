@@ -11,7 +11,7 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
-from ..jobs.models import Job, JobStatus, JobType
+from ..jobs.models import TERMINAL_JOB_STATUSES, Job, JobStatus, JobType
 from ..jobs.store import JobStore
 from ..server.workflow_execution_registry import ExecutionRecord
 from ..server.workflow_selection import digest_of as input_manifest_digest
@@ -263,7 +263,17 @@ def find_workflow_job_by_execution_id(
     for job in jobs:
         if job.spec.get("execution_id") == execution_id:
             return job
-    return None
+    return _older_workflow_job(store, execution_id)
+
+
+def _older_workflow_job(store: Any, execution_id: str) -> Job | None:
+    """The run when it is not among the newest rows: one chunked selection
+    alone adds hundreds (ADR-115 S8)."""
+    finder = getattr(store, "find_job_id_by_spec_value", None)
+    if finder is None:
+        return None
+    job_id = finder(JobType.WORKFLOW_RUN, "execution_id", execution_id)
+    return store.get_job(job_id) if isinstance(job_id, str) else None
 
 
 def resolve_execution_context(
@@ -287,6 +297,7 @@ def workflow_job_status(job_status: JobStatus) -> str:
         JobStatus.QUEUED: "submitted",
         JobStatus.RUNNING: "running",
         JobStatus.COMPLETED: "succeeded",
+        JobStatus.ALL_COMPLETE: "succeeded",  # a chunked selection's parent
         JobStatus.FAILED: "failed",
         JobStatus.CANCELLED: "cancelled",
     }[job_status]
@@ -309,13 +320,11 @@ def execution_payload_from_job(job: Job) -> dict[str, Any]:
         "started_at": None,
         "finished_at": (
             job.last_state_change_at.timestamp()
-            if job.status
-            in {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}
-            and job.last_state_change_at
+            if job.status in TERMINAL_JOB_STATUSES and job.last_state_change_at
             else None
         ),
         "error": None,
-        "progress": 1.0 if job.status == JobStatus.COMPLETED else 0.0,
+        "progress": 1.0 if workflow_job_status(job.status) == "succeeded" else 0.0,
         "params": spec.get("params", {}),
         "steps": [],
         "artifacts": [],

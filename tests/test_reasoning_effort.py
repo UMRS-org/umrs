@@ -64,3 +64,8 @@ def test_resolve_capabilities_does_not_mark_plain_gemma_reasoning():
     assert resolved.reasoning_effort_levels is None
     assert resolved.reasoning_effort_default is None
     assert resolved.supports_reasoning is False
+
+
+def test_registration_stores_no_guessed_levels_for_an_unnamed_version():
+    resolved = resolve_capabilities("kimi-k3.1-pro", ModelCapabilities())
+    assert resolved == ModelCapabilities(supports_reasoning=True)
