@@ -1289,13 +1289,24 @@ _INLINE_KINDS = frozenset({"inline_text", "session_turns"})
 
 
 def _saved_metadata(src_spec: dict[str, Any]) -> dict[str, Any]:
-    """A ``session_turns`` source's metadata (title, tags, session back-link,
-    ``attested_by_client``): the ingest route builds it; an ``inline_text``
-    source carries none."""
+    """Metadata safe to carry from a source into its artifact descriptor.
+
+    Session metadata is built by the ingest route. Connector inline text
+    carries only its display name and connector identity; arbitrary inline
+    metadata must not replace the canonical identity stamp.
+    """
     meta = src_spec.get("metadata")
-    if src_spec.get("kind") != "session_turns" or not isinstance(meta, dict):
+    if not isinstance(meta, dict):
         return {}
-    return dict(meta)
+    if src_spec.get("kind") == "session_turns":
+        return dict(meta)
+    if src_spec.get("kind") != "inline_text":
+        return {}
+    return {
+        key: value
+        for key, value in meta.items()
+        if key == "source_name" or key.startswith("connector_")
+    }
 
 
 def _put_inline_text_sync(

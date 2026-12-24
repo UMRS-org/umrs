@@ -18,9 +18,11 @@ observe the same schedule table without import cycles.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import threading
+from typing import Any
 
 from . import ScheduleStore
 from .connector_executor import ConnectorSyncExecutor, TickSummary
@@ -63,13 +65,134 @@ def get_default_schedule_store() -> ScheduleStore:
 
 
 def build_executor() -> ConnectorSyncExecutor:
-    """Assemble the executor with durable runner defaults."""
+    """Assemble the executor with durable runner and knowledge-ingest defaults."""
     from ..connectors.sync_runner import ConnectorSyncRunner
     from ..connectors.sync_state import build_default_store
 
-    return ConnectorSyncExecutor(
+    return _KnowledgeIngestExecutor(
         get_default_schedule_store(), ConnectorSyncRunner(build_default_store())
     )
+
+
+class _KnowledgeIngestExecutor(ConnectorSyncExecutor):
+    """Production executor: bind each due schedule to its durable ingest callback."""
+
+    def _execute_one(self, schedule, registry, ingest):
+        callback = ingest
+        if callback is None:
+            callback = lambda document: _ingest_connector_document(document, schedule)
+        result = super()._execute_one(schedule, registry, callback)
+        if result.report is not None and result.report.docs_failed:
+            result.status = "error"
+            result.reason = result.reason or (
+                f"{result.report.docs_failed} connector document(s) failed ingest"
+            )
+        return result
+
+
+def _ingest_connector_document(document: Any, schedule: Any) -> None:
+    """Submit one connector document through the durable knowledge-ingest lane."""
+    from ..server.durable_job_runtime import get_runtime
+
+    runtime = get_runtime()
+    if runtime is None:
+        raise RuntimeError(
+            "knowledge ingest unavailable: durable job runtime not running"
+        )
+    project_id, owner_id = _schedule_owner_project(schedule)
+    graph_id = _schedule_graph_id(runtime, schedule, project_id, owner_id)
+    spec = {
+        "sources": [_inline_text_source(document)],
+        "project_id": project_id,
+        "graph_id": graph_id,
+        "source": "connector_sync",
+        # Unattended connector writes are agent-originated: the
+        # understand chain must land their graph rows as proposed.
+        "origin_actor": "agent",
+    }
+    from ..jobs.models import JobType
+
+    # The ZMQ command lane is for client-submittable job types. Knowledge
+    # ingest uses the runtime's server-side submission API, as the HTTP
+    # knowledge routes do; asyncio.run bridges this synchronous scheduler.
+    asyncio.run(
+        runtime.submit_job_sync(
+            job_type=JobType.KNOWLEDGE_INGEST,
+            project_id=project_id,
+            spec=spec,
+            user_id=owner_id,
+        )
+    )
+
+
+def _schedule_owner_project(schedule: Any) -> tuple[str, str]:
+    config = schedule.job_config or {}
+    project_id = str(config.get("project_id") or schedule.project_id or "").strip()
+    owner_id = str(config.get("owner_id") or schedule.owner_id or "").strip()
+    if not project_id or not owner_id:
+        raise ValueError(
+            "connector schedule is missing its authorized project or owner"
+        )
+    return project_id, owner_id
+
+
+def _schedule_graph_id(
+    runtime: Any, schedule: Any, project_id: str, owner_id: str
+) -> str:
+    from ..knowledge.access_scope import CallerScope
+    from ..knowledge.graph_registry import GraphRegistryStore, default_graph_id
+
+    graph_ref = str((schedule.job_config or {}).get("graph_id") or "").strip()
+    if not graph_ref:
+        return default_graph_id(project_id)
+    pool = runtime.command_backend.store_pool
+    if pool is None:
+        raise ValueError("connector schedule graph authorization is unavailable")
+    caller = CallerScope(user_id=owner_id, project_id=project_id)
+    candidates = GraphRegistryStore(pool).graph_candidates(graph_ref)
+    graph = next(
+        (
+            candidate
+            for candidate in candidates
+            if _graph_authorized_for_schedule(candidate, project_id, caller)
+        ),
+        None,
+    )
+    if graph is None:
+        raise ValueError(f"connector schedule graph is not authorized: {graph_ref}")
+    if graph.status != "active":
+        raise ValueError(f"connector schedule graph is not active: {graph_ref}")
+    return graph.graph_id
+
+
+def _graph_authorized_for_schedule(
+    candidate: Any, project_id: str, caller: Any
+) -> bool:
+    """A named graph must be in the schedule project and writable by its owner."""
+    from ..knowledge.access_scope import graph_writable
+
+    return candidate.project_id == project_id and graph_writable(
+        kind=candidate.kind,
+        project_id=candidate.project_id,
+        owner_id=candidate.owner_id,
+        caller=caller,
+    )
+
+
+def _inline_text_source(document: Any) -> dict[str, Any]:
+    source_id = str(document.source_id or document.doc_id)
+    source_type = getattr(document.source_type, "value", document.source_type)
+    return {
+        "kind": "inline_text",
+        "uri": str(document.url or source_id),
+        "content": document.content,
+        "metadata": {
+            "source_name": str(document.title or source_id),
+            "connector_document_id": document.doc_id,
+            "connector_source_id": source_id,
+            "connector_source_type": str(source_type),
+        },
+    }
 
 
 class SchedulerService:
@@ -123,12 +246,11 @@ class SchedulerService:
             self.last_summary = self._executor.tick()
             self.tick_count += 1
             self.consecutive_errors = 0
-        except Exception as exc:
+        except Exception:
             self.consecutive_errors += 1
             logger.exception(
-                "Scheduler tick failed (%d consecutive): %s",
+                "Scheduler tick failed (%d consecutive)",
                 self.consecutive_errors,
-                exc,
             )
 
 
