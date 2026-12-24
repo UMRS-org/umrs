@@ -17,6 +17,8 @@ Per step:
    credential is that endpoint's own key, never the platform default);
 2. ``lookup <i> <step>``: a nonce with a job is adopted (never submitted
    twice); else ``mkwd`` and record the workdir;
+   Before each ``mkwd`` the step's buckets are checked again: the signature
+   covers their names, not who may use them now (binding, membership);
 3. ``stage-in``: one tar of ``src/<path>`` (the registered tree, exactly the
    manifest) and ``in/blobs/<sha256>`` (each required digest once); a
    failed stage-in abandons that workdir (``rmwd``) and starts over;
@@ -24,7 +26,8 @@ Per step:
    exit 5 or a lost connection: ``lookup`` again (adopt, resubmit with a
    fresh workdir when no nonce, or fail ``submit_unknown``);
 5. ``status`` polling with the lane's clocks; stopping is ``cancel``;
-6. ``read-reply``, ``collect-out`` into the run's output bucket, the
+6. the output bucket is checked again (an adopted job skipped step 2's
+   check); ``read-reply``, ``collect-out`` into that bucket, the
    reply's keys rewritten to physical keys; ``usage`` measures the job;
 7. ``rmwd`` once the job is terminal.
 
@@ -69,6 +72,7 @@ from .step_executor import EXECUTOR_SOURCE_DIR_METADATA_KEY, StepExecutionError
 from .step_reply import result_from_json
 from .step_staging import (
     STAGE_REQUEST_METADATA_KEY,
+    check_step_scopes,
     collect_out,
     rewrite_output_keys,
 )
@@ -846,6 +850,16 @@ def _parent_refs(ctx: StepContext, parent: str) -> list[tuple[str, str]]:
     return [(str(bucket or ctx.output_bucket), key) for bucket, key in refs]
 
 
+def _input_buckets(ctx: StepContext, step: dict[str, Any]) -> list[str]:
+    """Every bucket the signed step reads: objects, prefixes, parents."""
+    inputs = step.get("inputs") or {}
+    refs = [str(obj["bucket"]) for obj in inputs.get("objects") or []]
+    refs += [str(prefix).partition("/")[0] for prefix in inputs.get("prefixes") or []]
+    for parent in inputs.get("chained") or []:
+        refs += [bucket for bucket, _key in _parent_refs(ctx, parent)]
+    return refs
+
+
 def _add_chained(
     tar: Any, ctx: StepContext, chained: list[str], seen: set[str]
 ) -> None:
@@ -1000,6 +1014,7 @@ class GatedStepLane:
         self, job: Any, ctx: StepContext, intent: dict[str, Any], step: dict[str, Any]
     ) -> None:
         for _ in range(_STAGE_ROUNDS):
+            check_step_scopes(ctx, _input_buckets(ctx, step))
             job.workdir = str(
                 _checked(
                     "mkwd", self.transport.call("mkwd", self.run.gate_key, job.step)
@@ -1133,6 +1148,7 @@ class GatedStepLane:
                 "worker",
                 f"Slurm job {job.job_id} failed with status {state}. Error log: {self._tail(job)}",
             )
+        self._check_output(job, ctx)
         blob = self._read_reply(job)
         result = result_from_json(blob)
         mapping = self._collect_out(job, ctx)
@@ -1142,6 +1158,16 @@ class GatedStepLane:
         stamp_slurm_accounting(result, self._usage(job.job_id))
         result.extra["slurm_job"] = {"job_id": job.job_id, "workdir": job.workdir}
         return result
+
+    @staticmethod
+    def _check_output(job: Any, ctx: StepContext) -> None:
+        """The binding or membership may have changed while the job was
+        queued, or the client since a restart; the outputs stay in the workdir."""
+        try:
+            check_step_scopes(ctx)
+        except StepExecutionError:
+            job.keep = True
+            raise
 
     def _read_reply(self, job: Any) -> bytes:
         proc = self._patient("read-reply", job.workdir)

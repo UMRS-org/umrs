@@ -643,6 +643,13 @@ def _check_scopes(
         )
 
 
+def check_step_scopes(ctx: StepContext, buckets: Iterable[str] = ()) -> None:
+    """The bucket rule of :func:`build_stage_plan` alone, as it holds now:
+    for *buckets* and the step's output bucket, over the run's client. The
+    gated lane has a signed input list and builds no plan when it runs."""
+    _check_scopes(ctx, _request(ctx, None), ctx.s3, list(buckets))
+
+
 def _sized_objects(
     s3_client: Any,
     refs: list[tuple[str, str]],
@@ -1263,6 +1270,7 @@ __all__ = [
     "build_stage_plan",
     "check_bucket_scope",
     "check_free_space",
+    "check_step_scopes",
     "collect_out",
     "out_limits",
     "physical_prefix",

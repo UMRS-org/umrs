@@ -336,7 +336,8 @@ def _buckets(params: dict[str, Any]) -> tuple[str, str]:
 def _plan_objects(
     req: ProposalRequest, step: dict[str, Any], name: str, s3: Any
 ) -> list[Any]:
-    """The objects the step's stage plan names now (params and prefixes)."""
+    """The objects the step's stage plan names now (params and prefixes);
+    the plan also refuses an output bucket outside the owner's scope."""
     from umrs.pipeline_sdk.step import StepContext
     from umrs.server.step_staging import (
         STAGE_REQUEST_METADATA_KEY,
@@ -344,8 +345,6 @@ def _plan_objects(
         stage_request,
     )
 
-    if not step.get("stage_inputs"):
-        return []
     input_bucket, output_bucket = _buckets(req.params)
     spec = {**step, "name": name}
     request = stage_request(spec, req.params, req.principal, req.project)
