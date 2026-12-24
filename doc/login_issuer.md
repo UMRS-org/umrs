@@ -56,8 +56,9 @@ key and no environment file of a site server.
    GRANT INSERT, SELECT (event_id) ON audit_events TO umrs_issuer;
    ```
 
-   The issuer does not start when one of these rights is missing. Security
-   keys and web consoles need one more each; see below.
+   The issuer does not start when a table or one of these rights is missing,
+   and names it. Security keys and web consoles need one more each; see
+   below.
 
 3. **Create one key per site**, as the issuer's user:
 
@@ -172,18 +173,19 @@ reach the site's records in the database, and the command does not always say
 so. The issuer then goes on with the old record until the site's server starts
 again. The same holds when the command prints
 `warning: users row not updated`: correct the cause and run it again. After
-that warning `set-role`, `set-oidc-subject`, `disable` and `delete` end with 1,
-so that a script sees it.
+that warning `set-role`, `set-oidc-subject`, `disable`, `delete` and
+`remove-from-project` end with 1, so that a script sees it.
 
 **Deleting an account** (`user delete alice --purge`) removes its file only when
 the database record is disabled and unlinked. If that record cannot be written,
 the command keeps the file, says so and ends with 1: correct the cause and run
-it again. With `--deprovision` it stops there before it removes any storage or
-database. Where the command finds no database settings or no site name, it
-cannot reach that record. It then deletes the file with a warning, and a later
-start of the server does not change the record. To close it, add the account
-again where both are found and delete it there. `umrs-issuer revoke` alone does
-not help: the person can log in again.
+it again. The file keeps the login subject until it is removed, so that the
+account stays closed for the person's provider tokens too. With `--deprovision`
+the command stops there before it removes any storage or database. Where it
+finds no database settings or no site name, it cannot reach that record. It then
+deletes the file with a warning, and a later start of the server does not change
+the record. To close it, add the account again where both are found and delete
+it there. `umrs-issuer revoke` alone does not help: the person can log in again.
 
 **Give every record a project** (`umrs-server admin user add-to-project alice
 <project>`) before you move people over, or set `JWT_DEFAULT_PROJECT` at the
@@ -253,9 +255,11 @@ was used. Use a key of its own for this, not the one that signs jobs.
 
 **Add it to the account** in one of two ways:
 
-- The person adds it with a login that proved a second factor at most 15
-  minutes ago. This does not depend on `second_factor`: from then on the key
-  itself counts as one. The new key signs too, with its PIN.
+- The person adds it with a login whose second factor was proven at most 15
+  minutes ago. The time counts from the login at the provider, so somebody who
+  is still logged in there may have to log out there first. This does not
+  depend on `second_factor`: from then on the key itself counts as one. The new
+  key signs too, with its PIN.
 - An administrator adds it, for somebody who has no such login. The command
   believes the administrator about whose key it is, and that it was made on a
   security key: take the file from the person directly.
@@ -268,15 +272,37 @@ was used. Use a key of its own for this, not the one that signs jobs.
 
 An account has at most five keys, and a key belongs to one account. It opens
 what the login that added it would open: after a change of the record's link the
-key has to be added again. A key that an administrator adds belongs to the
-subject that the enabled records name; where they name none, it opens every
-record of the username, like an older platform token.
+key has to be added again.
 
-**Removing a key** ends every login that was made with a security key of that
-account, also those with another key. When no enabled record of the person is
-left at any site, the issuer removes the keys within 30 seconds, for good: add
-them again after enabling the account. Before you give a username to another
-person, remove its keys.
+A key that an administrator adds belongs to the subject that the records of the
+username name. The command refuses (`login.identity_ambiguous`) when only some
+of them name one, because the others can be somebody else's: link or unlink them
+first. A subject that equals the username counts as the same person. Where no
+record names a subject, the key opens every record of the username, until one of
+them is linked to another subject; then it has to be added again. Logins made
+with it before the link go on; end them with `umrs-issuer revoke`. The command
+prints the sites where the key opens the account: check that they are all the
+same person's.
+
+**Removing a key** takes the same proof as adding one: the person needs a login
+whose second factor was proven at most 15 minutes ago, or an administrator does
+it. It ends every login that was made with a security key of that account, also
+those with another key.
+
+**After the loss of a key**, look at the list of the account's keys too. A login
+with the lost key can have added others, and they stay when only the lost one is
+removed. If you do not know every key in the list, use
+`umrs-issuer remove-key --user alice --all` and add the good ones again.
+
+**When no enabled record** of the person is left at any site, the issuer removes
+the keys within 30 seconds, for good: add them again after enabling the account.
+It does so with `security_keys: off` too, as long as its role keeps the right on
+`login_keys`. If you take the right away, or while the issuer does not run,
+remove the keys of closed accounts with `remove-key --all` before keys are
+accepted again. Before you give a username to another person, remove its keys.
+
+Setting `security_keys` to `off` does not end the logins that were made with a
+key: use `umrs-issuer revoke`.
 
 **What is signed.** The client asks for a challenge, which is good for one try
 within five minutes and does not depend on who asks. It writes this text, each
@@ -452,7 +478,7 @@ A refusal has the header `x-platform-error-code` and the same word as
 | `login.key_refused` | 401 | start the login again; the message says what the signature lacks |
 | `login.key_unknown` | 404 | add the key, or use another one |
 | `login.key_known`, `login.key_limit` | 409 | use the key, or remove one |
-| `login.login_too_old` | 403 | log in again, then add the key |
+| `login.login_too_old` | 403 | log in again, at the provider too, then add or remove the key |
 | `login.identity_unknown`, `login.identity_ambiguous`, `login.account_disabled`, `login.account_absent` | 403 | ask an administrator |
 | `login.method_off` | 403 | use a way named by `/info` |
 | `login.site_unknown` | 404 | use a site named by `/sites` |
