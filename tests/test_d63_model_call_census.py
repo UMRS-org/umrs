@@ -21,7 +21,8 @@ Classes:
 * ``lifecycle``: provisions or probes rows; sends no project data.
 * ``site_scope``: a call on the site's own behalf, with no project in it.
 * ``open``: picks a backend WITHOUT the gate. Each entry is dated and says
-  what is missing; the list only shrinks.
+  what is missing; the list only shrinks. It is empty since 2026-12-25 and
+  must stay empty.
 """
 
 from __future__ import annotations
@@ -53,6 +54,10 @@ RESOLVER_SYMBOLS = frozenset(
         "is_public_row",
         "resolve_candidates",
         "resolve_registry_endpoint",
+        # The host classifier the setting gate itself applies
+        # (``umrs.shared.endpoint_locality``). A service with no database
+        # gates on it alone and treats every project as sensitive.
+        "url_locality",
     }
 )
 DECLARED_CLASSES = frozenset(
@@ -97,25 +102,17 @@ MODEL_CALL_CENSUS = {
     "orchestrator/service.py": "lifecycle",
     # ADR-088 watch: the site's own model, site events, no project.
     "server/security_watch_composition.py": "site_scope",
-    # NOT gated (reviewed 2026-12-24). Each needs its own slice.
-    "api/assistant_service.py": "open",
-    "rag/search.py": "open",
+    # Gated without a database (2026-12-25): the upstream is classed by its
+    # host at start; a public one needs an explicit opt-in and then serves no
+    # request that names a project (tests/test_assistant_service_gate.py).
+    "api/assistant_service.py": "gated",
+    # ``rag/search.py`` left the census on 2026-12-25: ``query_with_llm``, its
+    # only model call, had no caller and was deleted.
 }
 
 #: Why each ``open`` module is open, and since when. Remove a row with its fix.
-OPEN_SINCE = {
-    "api/assistant_service.py": (
-        "2026-12-24",
-        "ASSISTANT_UPSTREAM_BASE_URL is posted to as set. project_id is an optional, "
-        "unverified body field, and the service's image has no database driver or "
-        "settings, so the class would always read as unknown",
-    ),
-    "rag/search.py": (
-        "2026-12-24",
-        "posts to a gateway URL its caller passes; the gate is whatever that "
-        "gateway applies. query_with_llm takes no project and has no caller",
-    ),
-}
+#: Empty since 2026-12-25: every model call site is gated or handed its backend.
+OPEN_SINCE: dict[str, tuple[str, str]] = {}
 
 
 def _docstring_ids(tree: ast.AST) -> set[int]:
@@ -223,6 +220,19 @@ def test_every_open_module_is_dated_and_explained() -> None:
 
 
 def test_the_open_list_only_shrinks() -> None:
-    """Two modules are open since 2026-12-24. A third is a new bypass: gate it."""
-    if len(OPEN_SINCE) > 2:
+    """The open list is empty since 2026-12-25. An entry is a new bypass: gate it."""
+    if len(OPEN_SINCE) > 0:
         pytest.fail("the D-63 open list grew; route the new call through the resolver")
+    if "open" in MODEL_CALL_CENSUS.values():
+        pytest.fail("a census row is 'open' again; route its call through the resolver")
+
+
+def test_the_rag_pipeline_makes_no_model_call(scanned) -> None:
+    """``rag/search.py`` assembles context only: no wire path, no gateway."""
+    assert "rag/search.py" not in scanned
+    source = (SOURCE_ROOT / "rag" / "search.py").read_text(encoding="utf-8")
+    for gone in ("query_with_llm", "gateway_url", "aiohttp"):
+        if re.search(rf"^\s*(async def|def|import|from)\b.*\b{gone}\b", source, re.M):
+            pytest.fail(f"rag/search.py names {gone} again")
+        if f"self.{gone}" in source:
+            pytest.fail(f"rag/search.py names {gone} again")
