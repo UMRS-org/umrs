@@ -137,6 +137,35 @@ Every server check asks one function,
 removal applies to the next request, also on a lease issued earlier. A list
 that cannot be read allows nothing.
 
+## Sharing Knowledge Outside a Project
+
+*Added 2026-12-24 (platform ADR-118, D-3 and D-8).*
+
+A knowledge graph and a Scientific Catalog each carry an access list: the
+readers beyond the members of its project. It is set with
+`PUT /umrs/knowledge/graphs/{graph_id}/access` and
+`PUT /umrs/scientific-catalogs/{catalog_id}/access`. Both routes apply one
+gate (`src/umrs/api/_share_gate.py`):
+
+- An entry inside the project may be added by everyone who may write the
+  resource. Inside means the project itself, a live member, or a circle of
+  the project whose whole roster is inside.
+- Any other entry (another project, a circle of another project, a user who
+  is not a member, `system`) needs the project's owner or an admin, **and** a
+  project whose `data_class` is `non_sensitive`. An admin is not exempt from
+  the class. A project without a readable record is refused.
+- Entries already stored may be kept or removed by every writer.
+
+A refusal is 403, `knowledgegraphs.forbidden` or
+`scientificcatalogs.forbidden`, and names the entries and the reason. The
+answer to a successful change carries `effective_readers`.
+
+Create, `PATCH` and a new version of a catalog take no access list: a new
+version starts private and is shared again through the gate.
+
+When a graph or a catalog is read, a circle of its own project admits only a
+reader who is inside the project, because a circle's manager may add anyone.
+
 ## External Data Sources
 
 *Added 2026-12-24.*

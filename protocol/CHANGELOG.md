@@ -82,6 +82,15 @@ removals happen only at a major version (see `errors.py`).
   ETag, size, media type, role and checksum state. UMRS answers it at
   `GET /umrs/workflows/executions/{execution_id}/manifest`.
 
+### Changed
+
+- `scientificcatalogs.forbidden` (403, existing code) now also answers
+  `PUT /umrs/scientific-catalogs/{catalog_id}/access` when an added entry
+  reaches outside the catalog's project and the caller is neither the project
+  owner nor an admin, or the project's `data_class` is not `non_sensitive`
+  (ADR-118 D-8), as `knowledgegraphs.forbidden` does for graphs. The answer to
+  a successful change gained `effective_readers`.
+
 ## 0.3.0 — 2026-11-30
 
 ### Retired
