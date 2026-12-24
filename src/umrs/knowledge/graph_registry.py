@@ -500,6 +500,22 @@ class GraphRegistryStore(_SyncPoolStore):
             rows = cur.fetchall()
         return [_row_to_graph(row) for row in rows]
 
+    def list_graphs_by_id(
+        self, graph_ids: list[str], *, status: str | None = None
+    ) -> list[KnowledgeGraphMeta]:
+        """The rows of these ids; an id without a row is left out."""
+        where, params = "graph_id = ANY(%s)", [graph_ids]
+        if status:
+            where, params = f"{where} AND status = %s", [graph_ids, status]
+        with self._cursor() as cur:
+            cur.execute(
+                f"SELECT {_GRAPH_COLUMNS} FROM knowledge_graphs "
+                f"WHERE {where} ORDER BY created_at",
+                tuple(params),
+            )
+            rows = cur.fetchall()
+        return [_row_to_graph(row) for row in rows]
+
     def set_access(self, graph_id: str, access: list[str]) -> KnowledgeGraphMeta | None:
         """Replace the row's ADR-080 access list (validated upstream)."""
         with self._cursor() as cur:

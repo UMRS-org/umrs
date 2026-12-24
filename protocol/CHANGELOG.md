@@ -90,6 +90,13 @@ removals happen only at a major version (see `errors.py`).
   owner nor an admin, or the project's `data_class` is not `non_sensitive`
   (ADR-118 D-8), as `knowledgegraphs.forbidden` does for graphs. The answer to
   a successful change gained `effective_readers`.
+- A shared Scientific Catalog grants read on the member graphs of its own
+  project (ADR-118 D-3), so graph reads that answered
+  `knowledgegraphs.not_found` now answer 200 for its readers.
+  `proposals.forbidden` (403, existing code) answers
+  `POST /umrs/knowledge/graphs/{graph_id}/proposals` from a caller who reads
+  the graph only through a catalog. `effective_readers` of
+  `PUT /umrs/knowledge/graphs/{graph_id}/access` gained `catalogs`.
 
 ## 0.3.0 — 2026-11-30
 

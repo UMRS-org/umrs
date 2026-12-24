@@ -1,21 +1,35 @@
 """ADR-118 D-3 and D-8 for Scientific Catalogs on real Postgres.
 
 The fake-connection tests script every read; these run the gate's own SQL
-over the migrated schema, through the routes. Rows are
-written in the test's transaction, which ``db_connection`` rolls back.
+and the read rule's catalog query over the migrated schema, through the
+routes. Rows are written in the test's transaction, which ``db_connection`` rolls back.
+
+D-3: a catalog's access list grants READ on its member graphs. The ids are
+free strings, so the grant holds only for a graph of the catalog's own
+project, never for a personal graph, and not outside a sensitive project.
 """
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from umrs.api import _access, scientific_catalogs
+from umrs.api import (
+    _access,
+    _artifact_scope,
+    knowledge_graphs,
+    knowledge_proposals,
+    rag_retrieve,
+    scientific_catalogs,
+)
 from umrs.scientific_catalogs.store import CatalogSpec, ScientificCatalogStore
 
 pytestmark = pytest.mark.integration
 
 _CATALOGS = "/umrs/scientific-catalogs"
+_GRAPHS = "/umrs/knowledge/graphs"
 _MEMBERS = {
     "alice": ["cs-open", "cs-closed"],
     "bob": ["cs-open", "cs-closed"],
@@ -77,6 +91,14 @@ def pool(db_connection, monkeypatch):
         " ('cs-open', 'lab', 'carol', 'alice'), ('cs-open', 'lab', 'mallory', 'bob'),"
         " ('cs-closed', 'lab', 'carol', 'alice'), ('cs-closed', 'lab', 'mallory', 'bob')"
     )
+    cur.execute(
+        "INSERT INTO knowledge_graphs (graph_id, name, owner_id, project_id, kind) VALUES"
+        " ('g-cs-open', 'cs-open-methods', 'alice', 'cs-open', 'research'),"
+        " ('g-cs-other', 'cs-open-other', 'alice', 'cs-open', 'research'),"
+        " ('g-cs-closed', 'cs-closed-methods', 'alice', 'cs-closed', 'research'),"
+        " ('g-cs-own', 'cs-open-diary', 'alice', 'cs-open', 'personal'),"
+        " ('g-cs-diary', 'cs-diary', 'alice', NULL, 'personal')"
+    )
     return _TestPool(db_connection)
 
 
@@ -85,6 +107,8 @@ def client(pool):
     app = FastAPI()
     app.state.umrs_db_pool = pool
     app.include_router(scientific_catalogs.router)
+    app.include_router(knowledge_graphs.router)
+    app.include_router(knowledge_proposals.router)
     return TestClient(app)
 
 
@@ -102,6 +126,16 @@ def _catalog(pool, project: str, members: list[str], *, access=(), version="1.0.
     if access:
         store.set_access(row["catalog_id"], list(access))
     return row["catalog_id"]
+
+
+def _reads(client, graph_id: str, user="dana", project="cs-other") -> bool:
+    """Do the graph's detail and the listing both show it? They must agree."""
+    headers = _as(user, project)
+    status = client.get(f"{_GRAPHS}/{graph_id}", headers=headers).status_code
+    listed = client.get(_GRAPHS, headers=headers).json()["graphs"]
+    shown = graph_id in {g["graph_id"] for g in listed}
+    assert shown is (status == 200), (status, shown)
+    return shown
 
 
 class TestShareGate:
@@ -143,3 +177,182 @@ class TestShareGate:
         )
         assert patched.status_code == 200, patched.text
         assert patched.json()["access"] == []
+
+
+class TestCatalogGrantsRead:
+    """dana is verified into cs-other and is no member of alice's projects."""
+
+    def test_the_audience_reads_the_member_graph_and_no_other(self, client, pool):
+        _catalog(pool, "cs-open", ["g-cs-open"], access=["project:cs-other"])
+        assert _reads(client, "g-cs-open")
+        assert not _reads(client, "g-cs-other")
+        assert not _reads(client, "g-cs-open", "erin", "cs-third")
+        content = client.get(f"{_GRAPHS}/g-cs-open/content", headers=_as("dana", "cs-other"))
+        assert content.status_code == 200, content.text
+
+    def test_a_catalog_cannot_grant_another_projects_graph(self, client, pool):
+        """dana lists alice's graph in a catalog of her own project."""
+        cur = pool.getconn().cursor()
+        cur.execute(
+            "INSERT INTO projects (project_id, owner_id, data_class)"
+            " VALUES ('cs-other', 'dana', 'non_sensitive')"
+        )
+        _catalog(pool, "cs-other", ["g-cs-open"], access=["user:dana", "project:cs-other"])
+        assert not _reads(client, "g-cs-open")
+
+    @pytest.mark.parametrize("graph_id", ["g-cs-own", "g-cs-diary"])
+    def test_a_personal_graph_is_never_granted(self, client, pool, graph_id):
+        _catalog(pool, "cs-open", ["g-cs-own", "g-cs-diary"], access=["system"])
+        assert not _reads(client, graph_id)
+
+    def test_a_retired_catalog_grants_nothing(self, client, pool):
+        catalog_id = _catalog(pool, "cs-open", ["g-cs-open"], access=["project:cs-other"])
+        ScientificCatalogStore(pool.getconn()).retire(catalog_id)
+        assert not _reads(client, "g-cs-open")
+
+    def test_a_sensitive_project_grants_only_its_own_members(self, client, pool):
+        """A share stored before the gate: dana keeps the catalog row, not
+        the graph. carol, a live member, reads it from her other project."""
+        catalog_id = _catalog(
+            pool, "cs-closed", ["g-cs-closed"], access=["project:cs-other", "user:carol"]
+        )
+        assert not _reads(client, "g-cs-closed")
+        assert _reads(client, "g-cs-closed", "carol", "cs-third")
+        row = client.get(f"{_CATALOGS}/{catalog_id}", headers=_as("dana", "cs-other"))
+        assert row.status_code == 200, row.text
+
+    def test_the_class_is_read_again_at_read_time(self, client, pool):
+        _catalog(pool, "cs-open", ["g-cs-open"], access=["project:cs-other"])
+        assert _reads(client, "g-cs-open")
+        pool.getconn().cursor().execute(
+            "UPDATE projects SET data_class = 'sensitive' WHERE project_id = 'cs-open'"
+        )
+        assert not _reads(client, "g-cs-open")
+
+    def test_a_project_without_a_record_grants_nothing(self, client, pool):
+        pool.getconn().cursor().execute(
+            "INSERT INTO knowledge_graphs (graph_id, name, owner_id, project_id)"
+            " VALUES ('g-cs-ghost', 'cs-ghost', 'alice', 'cs-ghost')"
+        )
+        _catalog(pool, "cs-ghost", ["g-cs-ghost"], access=["project:cs-other"])
+        assert not _reads(client, "g-cs-ghost")
+
+    def test_a_circle_of_the_project_admits_only_insiders(self, client, pool):
+        """mallory is on the roster of cs-open/lab and is no member."""
+        _catalog(pool, "cs-open", ["g-cs-open"], access=["circle:cs-open/lab"])
+        assert _reads(client, "g-cs-open", "carol", "cs-third")
+        assert not _reads(client, "g-cs-open", "mallory", "cs-third")
+
+    def test_the_owner_sees_the_catalog_among_the_graphs_readers(self, client, pool):
+        catalog_id = _catalog(pool, "cs-open", ["g-cs-open"], access=["project:cs-other"])
+        resp = client.put(
+            f"{_GRAPHS}/g-cs-open/access", json={"access": []}, headers=_as("alice", "cs-open")
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["effective_readers"]["catalogs"] == [
+            {"catalog_id": catalog_id, "access": ["project:cs-other"], "members_only": False}
+        ]
+
+
+class TestReadOnly:
+    @pytest.fixture(autouse=True)
+    def shared(self, pool):
+        _catalog(pool, "cs-open", ["g-cs-open"], access=["project:cs-other"])
+
+    @pytest.mark.parametrize(
+        ("method", "path", "body"),
+        [
+            ("PATCH", "g-cs-open", {"status": "archived"}),
+            ("PUT", "g-cs-open/access", {"access": ["user:dana"]}),
+        ],
+    )
+    def test_the_audience_changes_nothing_on_the_graph(self, client, method, path, body):
+        resp = client.request(
+            method, f"{_GRAPHS}/{path}", json=body, headers=_as("dana", "cs-other")
+        )
+        assert resp.status_code in (403, 404), resp.text
+
+    def test_the_audience_reads_proposals_but_files_none(self, client):
+        url = f"{_GRAPHS}/g-cs-open/proposals"
+        headers = _as("dana", "cs-other")
+        assert client.get(url, headers=headers).status_code == 200
+        refused = client.post(url, json={"reason": "x"}, headers=headers)
+        assert refused.status_code == 403, refused.text
+        assert "grants read only" in refused.text
+        unknown = client.post(
+            f"{_GRAPHS}/g-cs-other/proposals", json={"reason": "x"}, headers=headers
+        )
+        assert unknown.status_code == 404, unknown.text
+        filed = client.post(url, json={"reason": "x"}, headers=_as("bob", "cs-open"))
+        assert filed.status_code == 201, filed.text
+
+
+class TestRetrievalAndArtifactsAgree:
+    """Rows of cs-other that sit in alice's graphs, seen by dana."""
+
+    @pytest.fixture
+    def request_(self, pool):
+        cur = pool.getconn().cursor()
+        for graph_id in ("g-cs-open", "g-cs-closed"):
+            cur.execute(
+                "INSERT INTO knowledge_nodes (node_id, node_type, label, project_id, graph_id, content_hash)"
+                " VALUES (%s, 'concept', 'c', 'cs-other', %s, 'h')",
+                (f"n-{graph_id}", graph_id),
+            )
+            cur.execute(
+                "INSERT INTO knowledge_artifacts"
+                " (artifact_id, project_id, kind, source_ref, content_hash)"
+                " VALUES (%s, 'cs-other', 'document', 'x', %s)",
+                (f"a-{graph_id}", f"h-{graph_id}"),
+            )
+            cur.execute(
+                "INSERT INTO knowledge_artifact_contributions"
+                " (artifact_id, graph_id, project_id, user_id)"
+                " VALUES (%s, %s, 'cs-other', 'dana')",
+                (f"a-{graph_id}", graph_id),
+            )
+        for project, graph_id in (("cs-open", "g-cs-open"), ("cs-closed", "g-cs-closed")):
+            _catalog(pool, project, [graph_id], access=["project:cs-other"])
+        return SimpleNamespace(
+            headers={"x-user-id": "dana", "x-verified-project-id": "cs-other"},
+            app=SimpleNamespace(state=SimpleNamespace(umrs_db_pool=pool)),
+            state=SimpleNamespace(),
+        )
+
+    def test_both_show_the_granted_graph_and_hide_the_other(self, request_, pool):
+        hidden = rag_retrieve.hidden_graphs(request_, pool, "cs-other")
+        listed = _artifact_scope.readable_artifact_graphs(request_, pool, "cs-other")
+        assert (hidden, listed) == (("g-cs-closed",), ("g-cs-open",))
+
+    def test_a_path_that_changes_something_sees_neither(self, request_, pool):
+        graphs = _artifact_scope.readable_artifact_graphs(
+            request_, pool, "cs-other", via_catalog=False
+        )
+        assert graphs == ()
+
+
+def test_the_catalogs_are_read_once_per_request(client, pool, monkeypatch):
+    _catalog(pool, "cs-open", ["g-cs-open"], access=["project:cs-other"])
+    reads = []
+    read = _access._read_catalog_grants
+    monkeypatch.setattr(
+        _access, "_read_catalog_grants", lambda request: reads.append(1) or read(request)
+    )
+    assert client.get(_GRAPHS, headers=_as("dana", "cs-other")).status_code == 200
+    assert reads == [1]
+
+
+def test_unreadable_catalogs_grant_nothing():
+    class _Broken:
+        def getconn(self):
+            return self
+
+        def putconn(self, _conn):
+            return None
+
+        def cursor(self):
+            raise RuntimeError("relation does not exist")
+
+    state = SimpleNamespace(umrs_db_pool=_Broken())
+    assert _access.catalog_grants(SimpleNamespace(app=SimpleNamespace(state=state))) == ()
+    assert _access.catalog_grants(SimpleNamespace()) == ()

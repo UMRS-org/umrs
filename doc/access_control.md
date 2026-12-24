@@ -166,6 +166,45 @@ version starts private and is shared again through the gate.
 When a graph or a catalog is read, a circle of its own project admits only a
 reader who is inside the project, because a circle's manager may add anyone.
 
+### A shared catalog also grants read on its graphs
+
+A reader whom a catalog's access list admits may read the graphs in the
+catalog's `member_graph_ids`: in the registry routes and listing, in a query
+or retrieval that names the graph, and in the artifact listing. The rule is
+`graph_read_allowed` in `src/umrs/api/_access.py`. It holds only when:
+
+- the catalog is not retired;
+- the graph belongs to the catalog's own project. The member ids are not
+  checked when a catalog is created, so a foreign graph listed in a catalog is
+  not readable through it;
+- the graph is not a personal graph;
+- the project is `non_sensitive` now, or the reader is inside the project. The
+  class is read on every request, so a project set to `sensitive` stops
+  granting at once.
+
+The share grants read only. Such a reader changes nothing on the graph, files
+no proposal on it (403 `proposals.forbidden`) and deletes no artifact through
+it. `effective_readers` of a graph names these catalogs under `catalogs`;
+`members_only` says that the class keeps outside readers out.
+
+**Catalogs shared before 2026-12-24.** Nothing is rewritten. A stored list
+keeps its readers on the catalog row itself, except non-members in a circle of
+the catalog's own project. A catalog of a sensitive project, or of a project
+without a record, grants no graph read outside the project. A catalog of a
+`non_sensitive` project does start to grant read on its graphs, also when a
+member who is not the owner shared it under the old rule. Before the upgrade,
+list the shared catalogs and have each project's owner confirm them:
+
+```sql
+SELECT c.catalog_id, c.project_id, p.owner_id, p.data_class,
+       c.access, c.member_graph_ids
+  FROM scientific_catalogs c LEFT JOIN projects p USING (project_id)
+ WHERE c.status <> 'retired' AND c.access <> '[]'::jsonb
+ ORDER BY c.project_id, c.catalog_id;
+```
+
+To withdraw one, set its access list to `[]` or retire it.
+
 ## External Data Sources
 
 *Added 2026-12-24.*

@@ -38,8 +38,11 @@ from umrs.knowledge.graph_registry import (
 )
 
 from ._access import (
+    catalog_graph_ids,
     checked_access,
+    grants_for_graph,
     graph_access_admits,
+    graph_meta_readable,
     resource_caller,
 )
 from ._access import graph_read_allowed as _graph_read_allowed
@@ -204,7 +207,34 @@ def _shared_visible_graphs(
         if _shared_read_admits(request, shared, scope):
             out.append(shared)
             seen.add(shared.graph_id)
+    out.extend(
+        _catalog_visible_graphs(
+            request, registry, status=status, scope=scope, seen=seen
+        )
+    )
     return out
+
+
+def _catalog_visible_graphs(
+    request: Request,
+    registry: GraphRegistryStore,
+    *,
+    status: str | None,
+    scope: CallerScope,
+    seen: set[str],
+) -> list[Any]:
+    """Graphs a shared Scientific Catalog lets the caller read (ADR-118 D-3)."""
+    caller = resource_caller(
+        request,
+        user_id=scope.user_id,
+        project_id=scope.project_id,
+        is_admin=scope.is_admin,
+    )
+    ids = sorted(catalog_graph_ids(request, caller) - seen)
+    if not ids:
+        return []
+    graphs = registry.list_graphs_by_id(ids, status=status)
+    return [g for g in graphs if graph_meta_readable(request, g, scope)]
 
 
 @router.post("", status_code=201)
@@ -315,6 +345,7 @@ async def get_graph(graph_id: str, request: Request) -> dict[str, Any]:
     scope = get_caller_scope(request)
     if graph is None or not _graph_read_allowed(
         request,
+        graph_id=graph.graph_id,
         kind=graph.kind,
         project_id=graph.project_id,
         owner_id=graph.owner_id,
@@ -373,6 +404,7 @@ async def get_graph_content(
     meta = registry.resolve_graph(graph_id)
     if not _graph_read_allowed(
         request,
+        graph_id=meta.graph_id if meta is not None else "",
         kind=str(content.get("kind") or ""),
         project_id=content.get("project_id")
         if isinstance(content.get("project_id"), str)
@@ -418,6 +450,7 @@ async def list_proposed_rows(
     )
     if graph is None or not _graph_read_allowed(
         request,
+        graph_id=graph.graph_id,
         kind=graph.kind,
         project_id=graph.project_id,
         owner_id=graph.owner_id,
@@ -494,6 +527,7 @@ async def get_graph_access(graph_id: str, request: Request) -> dict[str, Any]:
     scope = get_caller_scope(request)
     if graph is None or not _graph_read_allowed(
         request,
+        graph_id=graph.graph_id,
         kind=graph.kind,
         project_id=graph.project_id,
         owner_id=graph.owner_id,
@@ -521,15 +555,26 @@ def _enforce_share_gate(
 
 
 def _effective_readers(request: Request, graph: Any) -> dict[str, Any]:
-    """ADR-118 D-8: the readers a graph now has — its tier ladder plus each
-    access entry, circle rosters included."""
+    """ADR-118 D-8: the readers a graph now has — its tier ladder, each
+    access entry (circle rosters included) and the shared catalogs of its
+    project that list it (D-3)."""
     if graph.project_id:
         tier = project_tier(graph.project_id)
     elif (graph.kind or "").strip().lower() == "system":
         tier = "every authenticated caller"
     else:
         tier = f"its owner {graph.owner_id}"
-    return effective_readers(request, graph.project_id or "", graph.access, tier=tier)
+    readers = effective_readers(
+        request, graph.project_id or "", graph.access, tier=tier
+    )
+    grants = grants_for_graph(
+        request, graph_id=graph.graph_id, kind=graph.kind, project_id=graph.project_id
+    )
+    catalogs = [
+        {"catalog_id": g.catalog_id, "access": g.access, "members_only": g.members_only}
+        for g in grants
+    ]
+    return {**readers, "catalogs": catalogs}
 
 
 @router.put("/{graph_id}/access")
