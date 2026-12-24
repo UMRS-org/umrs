@@ -215,6 +215,8 @@ def site(monkeypatch):
     monkeypatch.setattr(site_config, "_site_config", config)
     monkeypatch.setenv("UMRS_USER_DISK_BYTES_MAX", str(1 << 30))
     monkeypatch.setattr(record_mod, "plan_parts", lambda size, _p: (16384, -(-size // 16384)))
+    # No test may dial the database this machine happens to have.
+    monkeypatch.setattr("umrs.shared.pg.get_default_sync_pool", lambda: None)
     project_storage.set_project_storage_resolver(_NoBindings())
     made = Site(monkeypatch)
     monkeypatch.setattr(complete_mod, "job_store", lambda: made.queue)
