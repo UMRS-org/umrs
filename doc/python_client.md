@@ -131,3 +131,54 @@ session.run("segment", data={"images/": "./scans", "mask": "./mask.png"})
 Output files come from `runs/<run id>/` in the bucket `<your bucket>-output`.
 Two names that differ only in case are one file on most macOS and Windows
 computers. The second one is then not copied, and the call ends with an error.
+
+## Running on a selection of objects
+
+A workflow can take a list of objects you choose, and the run is then pinned
+to exactly those bytes. The workflow declares which parameter carries the
+selection:
+
+```json
+"selection": {"param": "videos", "form": "refs", "accept": [".mp4"],
+              "max_items": 200, "max_total_bytes": 20000000000}
+```
+
+With `form: "refs"`, a first step must list the parameter in its
+`stage_inputs.params`; an upload that does not is refused
+(`selection.invalid_declaration`), like any other mistake in the block.
+
+You pass full object addresses, either as a list or with the digest you
+expect:
+
+```json
+{"parameters": {"videos": ["s3://<bucket>/cam_a/v1.mp4", "s3://<bucket>/cam_b/v1.mp4"]}}
+{"parameters": {"videos": {"refs": ["s3://<bucket>/cam_a/v1.mp4"],
+                           "selection_digest": "sha256:<64 hex>"}}}
+```
+
+The server reads every object itself and builds the **input manifest**:
+bucket, key, ETag, SHA-256 and size of each one. You never send a manifest.
+`POST /umrs/workflows/{name}/plan` returns it as `input_manifest`, with its
+`input_manifest_digest`; the plan signs that digest, and a commit runs only
+on that manifest. A run's status shows `input_manifest_digest`, and the
+manifest itself is in the run's parameters as `_input_manifest`.
+
+An object can be selected only when the server has verified its SHA-256 for
+the version the store holds now. The refusals, each by name (the
+`x-platform-error-code` header):
+
+| Code | Meaning |
+|---|---|
+| `selection.input_unverified` | The object was never hashed by the server, or its check is pending or failed. Submit an `object_verify` job for it. |
+| `selection.input_changed` | The object was replaced after it was verified, or after the run was accepted. |
+| `selection.digest_mismatch` | The manifest is not the one you (or the plan) expected. |
+| `selection.bucket_denied`, `selection.object_missing` | A bucket you may not read; no such object. |
+| `selection.extension_refused`, `selection.too_many_items`, `selection.too_large` | Outside what the workflow declares, or above the staging limit. |
+| `selection.stem_collision` | `form: "stems"` only: two objects have the same file name without its extension (case and Unicode form ignored). |
+| `selection.manifest_reserved`, `selection.refs_required`, `selection.duplicate_ref`, `selection.invalid` | The request itself: you sent `_input_manifest`, sent stems, named an object twice, or sent another shape. |
+| `selection.chunked_unavailable`, `selection.input_batch_unavailable` | `mode: "chunked"` and `{"input_batch": id}` are not served yet. |
+
+A `form: "stems"` workflow receives the file names without extension and
+finds the objects itself. Its manifest records what you selected; the server
+does not control what such a step then reads. Use `form: "refs"` when the
+run must be tied to the selected bytes.

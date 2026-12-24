@@ -309,6 +309,20 @@ def _refuse_secrets(zf) -> None:
         raise _UploadRefused(refusal_message(finding), "workflows.secret_in_bundle")
 
 
+def _selection_check(data: Any) -> None:
+    """ADR-115 D-7: a ``selection`` block is checked before the version is
+    stored (a version is immutable, so a bad block could never be fixed in
+    place); refused by name as ``selection.invalid_declaration``."""
+    from umrs.server.workflow_selection import SelectionRefused, check_registration
+
+    try:
+        check_registration(data)
+    except SelectionRefused as refused:
+        raise _UploadRefused(
+            f"Invalid workflow.json: {refused}", refused.code
+        ) from refused
+
+
 def _package_check(raw: bytes) -> tuple[list[str], str]:
     """The upload contract (umrs_protocol.workflow_package, 2026-10-02): a
     description and an explicit flow graph (every step's ``depends_on``)
@@ -342,6 +356,7 @@ def _package_check(raw: bytes) -> tuple[list[str], str]:
         raise _UploadRefused(
             invalid_version_message(version), "workflows.invalid_version"
         )
+    _selection_check(data)
     return [str(p) for p in warnings_of(problems)] + _variant_advice(data), str(version)
 
 

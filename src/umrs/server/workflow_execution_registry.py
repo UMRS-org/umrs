@@ -30,6 +30,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from umrs.server.workflow_selection import digest_of as input_manifest_digest
+
 logger = logging.getLogger(__name__)
 
 
@@ -181,6 +183,9 @@ class ExecutionRecord:
                 "identity_provenance": self.identity_provenance,
                 "workflow_version": self.workflow_version,
                 "source_sha256": self.source_sha256,
+                # ADR-115 D-7: the digest of the frozen input manifest the
+                # run's parameters carry (None: the run selected nothing).
+                "input_manifest_digest": input_manifest_digest(self.params),
                 "intent_id": self.intent_id,
                 "grant_id": self.grant_id,
                 "run_spec_id": self.run_spec_id,
