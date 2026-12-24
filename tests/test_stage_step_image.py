@@ -559,6 +559,19 @@ class TestRecipeFiles:
         assert 'org.opencontainers.image.revision="${UMRS_REVISION}"' in text
         assert "USER 65534:65534" in self._containerfile_code()
 
+    def test_step_image_contains_ffmpeg_and_ffprobe(self):
+        text = CONTAINERFILE.read_text()
+        source = re.search(
+            r"^COPY --from=(docker\.io/mwader/static-ffmpeg:[^@\s]+@sha256:[0-9a-f]{64})"
+            r" /ffmpeg /usr/local/bin/ffmpeg$",
+            text,
+            flags=re.M,
+        )
+        assert source, "ffmpeg must come from a digest-pinned static image"
+        assert (
+            f"COPY --from={source.group(1)} /ffprobe /usr/local/bin/ffprobe" in text
+        ), "ffprobe must use the same pinned static image"
+
     def test_requirements_are_hash_pinned_core_tier_without_boto3(self):
         text = REQUIREMENTS.read_text()
         pins = dict(re.findall(r"^([a-z0-9-]+)==(\S+) \\$", text, flags=re.M))
