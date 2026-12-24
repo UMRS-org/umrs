@@ -1602,6 +1602,8 @@ async def cancel_job(
     progress callback is where a cancel currently shakes open; for
     uninterruptible sub-passes (the HF single-snapshot opacity, named
     6b-3a) the interrupt lands at pass boundary, never silently dropped.
+    A fan-out parent takes the children that have not ended with it, and
+    each of them is broadcast.
     """
     try:
         job = store.get_job(job_id)
@@ -1610,15 +1612,9 @@ async def cancel_job(
         from ..jobs.workflow_run import cancel_job_and_run
 
         # A workflow_run's run is cancelled too, also when the durable job had
-        # ended (the 409 below); never after another store error (F2).
-        cancel_job_and_run(store, job, reason=reason)
-        # 6b-3b (2026-09-11): durable cancel ALSO broadcasts to in-process
-        # back-end listeners (model download, etc.) so a running job is
-        # interrupted — never only re-labeled cancelled while it keeps
-        # writing.
-        from ..jobs.download_safety import broadcast_cancel
-
-        broadcast_cancel(job_id)
+        # ended (the 409 below); never after another store error (F2). Off
+        # the event loop: a parent may take a thousand jobs with it.
+        await asyncio.to_thread(cancel_job_and_run, store, job, reason=reason)
         return JobActionResponse(
             job_id=job_id,
             action="cancel",
@@ -1933,7 +1929,7 @@ async def reproduce_job(
     _enforce_own_site_row(job, store)
     drift = _drift_window(store, job_id)
     try:
-        store.retry_job(job_id)
+        await asyncio.to_thread(store.retry_job, job_id)
     except InvalidTransitionError as exc:
         raise_typed(PlatformError.jobs("conflict", str(exc)), cause=exc)
     return {
@@ -1968,7 +1964,7 @@ async def retry_job(
 
     try:
         _enforce_own_site_row(store.get_job(job_id), store)
-        store.retry_job(job_id)
+        await asyncio.to_thread(store.retry_job, job_id)
         return JobActionResponse(
             job_id=job_id,
             action="retry",

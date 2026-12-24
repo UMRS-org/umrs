@@ -3395,8 +3395,8 @@ async def cancel_execution(
         linked_job = _get_job_for_record(store, record)
     # The durable job, then the registry record whatever the lookup above
     # found: a dispatch may have registered it since (peer review F2).
-    cancelled_record = cancel_workflow_execution(
-        execution_id, store=store, job=linked_job
+    cancelled_record = await asyncio.to_thread(
+        cancel_workflow_execution, execution_id, store=store, job=linked_job
     )
     if cancelled_record is not None:
         record = cancelled_record

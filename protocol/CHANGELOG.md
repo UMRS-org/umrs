@@ -88,6 +88,20 @@ removals happen only at a major version (see `errors.py`).
   ETag, size, media type, role and checksum state. UMRS answers it at
   `GET /umrs/workflows/executions/{execution_id}/manifest`.
 
+### Changed
+
+- the status of a fan-out parent (`GET /umrs/jobs/{id}`, any job type) stays
+  `running` until every child has ended; before, it was `failed` at the first
+  failed child. A child whose dependency failed or was cancelled is
+  `cancelled`, and `spec._fan_out.cancelled` says why (`by`: `request`,
+  `parent` or `dependency`, and `reason`). `POST /umrs/jobs/{id}/cancel` on a
+  parent that is `all_complete` answers 409 `jobs.conflict`, and so does
+  `/retry` or `/reproduce` on a child whose dependency failed or was
+  cancelled.
+- `/retry` and `/reproduce` give a job its whole budget of tries again.
+  `attempt_no` still counts up, so it may exceed `desired_max_attempts`; an
+  attempt that does not count has `metrics.not_counted`.
+
 ## 0.3.0 — 2026-11-30
 
 ### Retired

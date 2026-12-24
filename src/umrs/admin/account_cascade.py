@@ -371,7 +371,9 @@ def cancel_gated_jobs(result: CascadeResult, records: Any = None) -> None:
         from umrs.server.gated_step_lane import cancel_person_jobs
 
         found = _execution_records() if records is None else records
-        result.gated_jobs_cancelled = cancel_person_jobs(result.venue, result.user, found)
+        result.gated_jobs_cancelled = cancel_person_jobs(
+            result.venue, result.user, found
+        )
     except Exception:
         logger.warning(
             "cascade: gated jobs of %s not cancelled", result.user, exc_info=True
@@ -403,7 +405,8 @@ def cancel_owner_jobs(
     job_store: Any, user: str, project: str | None, *, reason: str, broadcast: bool
 ) -> int:
     """Durable cancel of the user's open jobs on this site, session jobs
-    excepted (they end through their lease)."""
+    excepted (they end through their lease). Fan-out parents go first: each
+    takes its children with it. Returns how many jobs were cancelled."""
     if job_store is None:
         return 0
     try:
@@ -411,10 +414,15 @@ def cancel_owner_jobs(
     except Exception:
         logger.warning("cascade: jobs of %s not listed", user, exc_info=True)
         return 0
-    cancelled = 0
-    for job in jobs:
-        cancelled += int(_cancel_job(job_store, job, reason, broadcast))
-    return cancelled
+    cancelled: set[str] = set()
+    for job in sorted(jobs, key=_is_no_parent):
+        if job.job_id not in cancelled:
+            cancelled |= _cancel_job(job_store, job, reason, broadcast)
+    return len(cancelled)
+
+
+def _is_no_parent(job: Any) -> bool:
+    return not getattr(job, "fan_out_child_job_ids", None)
 
 
 def _open_jobs(job_store: Any, user: str, project: str | None) -> list[Any]:
@@ -433,35 +441,31 @@ def _open_jobs(job_store: Any, user: str, project: str | None) -> list[Any]:
     ]
 
 
-def _cancel_job(job_store: Any, job: Any, reason: str, broadcast: bool) -> bool:
+def _cancel_job(job_store: Any, job: Any, reason: str, broadcast: bool) -> set[str]:
+    """Cancel *job*; the ids of every job that was cancelled with it."""
     from umrs.jobs.store import InvalidTransitionError
 
     try:
-        job_store.cancel_job(job.job_id, reason=reason)
+        cancelled = job_store.cancel_job(job.job_id, reason=reason) or [job]
     except InvalidTransitionError:
-        return False  # ended meanwhile
+        return set()  # ended meanwhile
     except Exception:
         logger.warning("cascade: job %s not cancelled", job.job_id, exc_info=True)
-        return False
+        return set()
     if broadcast:
-        _notify_in_process(job)
-    return True
+        _notify_in_process(cancelled)
+    return {one.job_id for one in cancelled}
 
 
-def _notify_in_process(job: Any) -> None:
+def _notify_in_process(jobs: list[Any]) -> None:
     """Server process only: the cancel bus (downloads, fine-tunes, ...) and
     the in-process workflow registry."""
-    from umrs.jobs.download_safety import broadcast_cancel
-    from umrs.jobs.models import JobType
-    from umrs.jobs.workflow_run import cancel_workflow_execution_for_job
+    from umrs.jobs.workflow_run import notify_cancelled
 
-    broadcast_cancel(job.job_id)
-    if job.job_type != JobType.WORKFLOW_RUN:
-        return
     try:
-        cancel_workflow_execution_for_job(job)
+        notify_cancelled(jobs)
     except Exception:
-        logger.info("cascade: run of job %s not cancelled", job.job_id, exc_info=True)
+        logger.info("cascade: a cancelled job's run goes on", exc_info=True)
 
 
 def write_cascade_audit(pool: Any, result: CascadeResult, actor: str) -> bool:
@@ -684,7 +688,9 @@ def site_account_holders(store: Any) -> dict[str, set[str]]:
     }
     for link in store.list_links():
         if link["status"] == "active":
-            holders.setdefault(str(link["username"]), set()).add(str(link["project_id"]))
+            holders.setdefault(str(link["username"]), set()).add(
+                str(link["project_id"])
+            )
     return holders
 
 

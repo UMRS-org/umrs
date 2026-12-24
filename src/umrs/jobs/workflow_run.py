@@ -158,18 +158,40 @@ def cancel_workflow_execution_for_job(job: Job) -> None:
 # ``mark_attempt_failed`` requeues the still-live durable job.
 
 
-def cancel_job_and_run(store: Any, job: Job, **cancel_kwargs: Any) -> None:
+def cancel_job_and_run(store: Any, job: Job, **cancel_kwargs: Any) -> list[Job]:
     """Cancel durable *job* through *store* (``cancel_kwargs`` go to
-    ``cancel_job``), then a workflow_run job's registry record. An
-    InvalidTransitionError is raised after the registry cancel."""
+    ``cancel_job``), then stop what runs in this process of every job that
+    was cancelled with it (:func:`notify_cancelled`). Returns those jobs. An
+    InvalidTransitionError is raised after *job*'s own registry cancel."""
     from .store import InvalidTransitionError
 
     try:
-        store.cancel_job(job.job_id, **cancel_kwargs)
+        cancelled = list(store.cancel_job(job.job_id, **cancel_kwargs) or [])
     except InvalidTransitionError:
         _cancel_run_of(job)
         raise
-    _cancel_run_of(job)
+    cancelled = cancelled or [job]
+    notify_cancelled(cancelled)
+    return cancelled
+
+
+def notify_cancelled(jobs: list[Job]) -> None:
+    """Stop the work of cancelled jobs in this process: the cancel bus
+    (downloads, fine-tunes, ...) and a workflow_run's registry record. One
+    that fails does not keep the others running; the first error is raised at
+    the end."""
+    from .download_safety import broadcast_cancel
+
+    failed: Exception | None = None
+    for job in jobs:
+        broadcast_cancel(job.job_id)
+        try:
+            _cancel_run_of(job)
+        except Exception as exc:  # noqa: BLE001 — raised below
+            logger.warning("run of job %s not cancelled: %s", job.job_id, exc)
+            failed = failed or exc
+    if failed is not None:
+        raise failed
 
 
 def _cancel_run_of(job: Job) -> None:
@@ -179,16 +201,20 @@ def _cancel_run_of(job: Job) -> None:
 
 def cancel_workflow_execution(execution_id: str, *, store: Any, job: Job | None) -> Any:
     """Cancel workflow execution *execution_id*: its durable *job* when there
-    is one (already ended is fine), then its registry record whatever an
-    earlier lookup found, since a dispatch may have registered it since.
-    Returns the registry's record, None when it has none."""
+    is one (already ended is fine) with the jobs that are cancelled with it,
+    then its registry record whatever an earlier lookup found, since a
+    dispatch may have registered it since. Returns the registry's record, None
+    when it has none."""
     from umrs.shared.workflow_execution_access import get_execution_registry
 
     from .store import InvalidTransitionError
 
     if job is not None and store is not None:
         with contextlib.suppress(InvalidTransitionError):
-            store.cancel_job(job.job_id, reason="workflow_execution_cancelled")
+            cancelled = store.cancel_job(
+                job.job_id, reason="workflow_execution_cancelled"
+            )
+            notify_cancelled([j for j in cancelled or [] if j.job_id != job.job_id])
     return get_execution_registry().cancel(execution_id)
 
 
