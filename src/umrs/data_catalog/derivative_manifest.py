@@ -20,7 +20,8 @@ provenance row only when all of these hold:
    every size bounded (:func:`parse_manifest`);
 2. its ``derivative_sha256`` is the sha256 the **server** computed while it
    stored the copy (the step's claim alone is never trusted);
-3. its ``original_sha256`` is the sha256 of a ``verified`` provenance row of
+3. its ``codec`` is ``h264``, the browser-playable codec the step requests;
+4. its ``original_sha256`` is the sha256 of a ``verified`` provenance row of
    ``original_key`` in the run's own bucket pair.
 
 Anything else leaves the copy a plain output, with the reason on its row
@@ -232,6 +233,8 @@ def judge(
         or manifest.derivative_sha256 != derivative_sha256
     ):
         return _refused("derivative_sha256_differs")
+    if manifest.codec != "h264":
+        return _refused("codec_not_h264")
     if not verified_source_sha256s:
         return _refused("source_unverified")
     if manifest.original_sha256 not in verified_source_sha256s:
