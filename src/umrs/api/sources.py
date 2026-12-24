@@ -36,7 +36,6 @@ Rules:
 from __future__ import annotations
 
 import logging
-import threading
 from typing import Any, NoReturn
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -62,7 +61,9 @@ from umrs.sources.records import (
     new_source_id,
     visible_to,
 )
+from umrs.sources.slots import Slots, SlotsFull
 from umrs.sources.worker_client import (
+    BUSY,
     TransferWorkerClient,
     WorkerRefused,
     WorkerUnavailable,
@@ -87,8 +88,9 @@ MAX_IMPORT_PATHS = 1000
 MAX_KEY_CHARS = 1024
 #: Tries of one file. A restart of the server uses one up.
 IMPORT_ATTEMPTS = 5
-#: Tree reads at once: each waits on a remote in a thread every route shares.
-_TREE_SLOTS = threading.BoundedSemaphore(8)
+#: Tree reads at once, in all and of one user: each waits on a remote in a
+#: thread every route shares.
+_TREE_SLOTS = Slots(8, 3)
 SOURCE_ID_PATTERN = r"^src-[0-9a-f]{16}$"
 
 #: Tests replace the store; a server builds it on the shared pool.
@@ -503,11 +505,18 @@ def _children(
 def _destination_refusal(
     bucket: str, key: str, user: str, project_id: str
 ) -> str | None:
-    """Why *user* may not write *key* now: ``validate_target``'s own code.
-    Raises when that cannot be told: the server failed (5xx), or the bucket
-    counts as denied only because its owner could not be looked up."""
+    """Why *user* may not write *key* now: the account is disabled or no
+    longer in the project (``standing_now``), or ``validate_target``'s own
+    code. Raises when that cannot be told: a lookup or the server failed
+    (5xx), or the bucket counts as denied only because its owner could not be
+    looked up."""
+    from umrs.admin.account_cascade import standing_now
     from umrs.server.step_staging import require_certain_denial
+    from umrs.shared.pg import get_default_sync_pool
 
+    lost = standing_now(user, project_id, pool=get_default_sync_pool())
+    if lost:
+        return lost
     try:
         validate_target(bucket, key, user, project_id, files_api.get_s3_config())
     except HTTPException as exc:
@@ -598,8 +607,14 @@ def _worker() -> TransferWorkerClient | None:
     return configured_client()
 
 
+def _too_many_listings() -> PlatformError:
+    return PlatformError.sources("unavailable", "too many listings now; try again")
+
+
 def _remote_failed(record: SourceRecord, exc: WorkerRefused) -> PlatformError:
     """The worker's refusal; a source gone meanwhile is the usual 404."""
+    if exc.code == BUSY:
+        return _too_many_listings()
     if exc.code == "not_found":
         return PlatformError.sources("not_found", f"source {record.id} not found")
     return PlatformError.sources(
@@ -629,18 +644,15 @@ def source_tree(
     worker = _worker()
     if refusal is not None or worker is None:
         raise_typed(refusal or _no_worker(record))
-    if not _TREE_SLOTS.acquire(blocking=False):
-        raise_typed(
-            PlatformError.sources("unavailable", "too many listings now; try again")
-        )
     try:
-        entries = worker.tree(record.id, user, caller.project_id, path)
+        with _TREE_SLOTS.hold(user):
+            entries = worker.tree(record.id, user, caller.project_id, path)
+    except SlotsFull as exc:
+        raise_typed(_too_many_listings(), cause=exc)
     except WorkerUnavailable as exc:
         raise_typed(_no_worker(record), cause=exc)
     except WorkerRefused as exc:
         raise_typed(_remote_failed(record, exc))
-    finally:
-        _TREE_SLOTS.release()
     return {"status": "ok", "source_id": record.id, "path": path, "entries": entries}
 
 

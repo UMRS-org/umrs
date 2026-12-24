@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 import types
 
@@ -21,13 +22,17 @@ from test_intake_complete_verify import FINAL_ETAG
 from umrs.api import _intake_janitor as janitor
 from umrs.jobs import source_import as lane
 from umrs.jobs.models import JobStatus, JobType
+from umrs.orchestrator.site_sources import SourcesPolicy
 from umrs.security.seal import generate_recipient_keypair
+from umrs.sources import worker_client
 from umrs.sources.base import SourceEntry
 from umrs.sources.worker_client import (
+    LISTING_SECONDS,
     TransferWorkerClient,
     WorkerRefused,
     WorkerUnavailable,
 )
+from umrs.transfer import app as transfer_app
 from umrs.transfer import importer
 from umrs.transfer.app import Attempts, create_app
 from umrs.transfer.importer import ImportFailed, list_tree
@@ -233,7 +238,7 @@ class _Source:
 
     def read_all(self) -> int:
         worker = types.SimpleNamespace(clock=lambda: self.now, pause=lambda _s: None)
-        remote = importer._RemoteFile(worker, self, self.entry, "a")
+        remote = importer._RemoteFile(worker, self, self.entry, "a", lambda: None)
         got = 0
         while got < self.entry.size:
             remote.allow(MIB)
@@ -311,6 +316,62 @@ def test_a_listing_needs_the_same_checks(site):
         list_tree(site.worker, "src-1", "bob", "proj-a", "")
 
 
+def _unlist(site) -> None:
+    importer.rules.get_site_config().sources = SourcesPolicy({})
+
+
+STOPS = pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        (lambda s: s.records.tombstone("src-1"), "not_found"),
+        (lambda s: s.change(root_path="/other"), "source_changed"),
+        (_unlist, "kind_not_allowed"),
+        (lambda s: s.policy("none"), "web_policy"),
+    ],
+    ids=["disconnected", "changed", "unlisted", "policy"],
+)
+
+
+@STOPS
+def test_a_copy_stops_when_its_source_may_not_be_used_any_more(site, change, code):
+    """The open session kept the credential to the end of the file."""
+    site.remote.after_get = lambda: change(site)
+    assert site.refused() == code
+    assert site.remote.gets == [0]
+    assert len(site.s3.ops("upload_part")) == 1
+
+
+@STOPS
+def test_a_dropped_connection_is_not_opened_again_then(site, change, code):
+    site.remote.drops = 1
+    site.remote.after_get = lambda: change(site)
+    assert site.refused() == code
+    assert site.remote.gets == [0]
+
+
+def test_a_web_policy_away_for_a_moment_does_not_cost_the_copy(site, monkeypatch):
+    real, down = importer.web_policy.resolve_ingest_web_policy, [False]
+
+    def resolve(**kw):
+        if down[0]:
+            raise importer.web_policy.IngestPolicyUnavailable("no answer")
+        return real(**kw)
+
+    monkeypatch.setattr(importer.web_policy, "resolve_ingest_web_policy", resolve)
+    site.remote.after_get = lambda: down.__setitem__(0, True)
+    site.worker.pause = lambda _s: down.__setitem__(0, False)
+    assert site.run()["state"] == "verifying"
+    assert site.remote.gets == [0]
+
+
+def test_only_a_listing_has_one_limit_for_everything(site):
+    """It ends before the server stops waiting for it."""
+    list_tree(site.worker, "src-1", "alice", "proj-a", "")
+    assert site.remote.seconds == LISTING_SECONDS < worker_client._TREE_TIMEOUT.read
+    site.run()
+    assert site.remote.seconds is None
+
+
 # -- the service and the server's side of it ----------------------------------------------
 
 
@@ -366,6 +427,37 @@ def lane_over(monkeypatch):
         monkeypatch.setattr(lane, "_destination_check", lambda *_a: refusal)
 
     return over
+
+
+def test_a_slow_source_leaves_room_for_the_others(site, service, monkeypatch):
+    """Its listings held every thread the listings share."""
+    slow, begun = threading.Event(), threading.Semaphore(0)
+
+    def listing(_worker, source_id, *_asked):
+        if source_id == "src-slow":
+            begun.release()
+            slow.wait(20)
+        return []
+
+    monkeypatch.setattr(transfer_app, "list_tree", listing)
+    client = _client_over(service)
+    calls = []
+    for _ in range(transfer_app.LISTINGS_OF_A_SOURCE):
+        calls.append(
+            threading.Thread(target=client.tree, args=("src-slow", "alice", "p", ""), daemon=True)
+        )
+        calls[-1].start()
+        assert begun.acquire(timeout=10)
+    try:
+        with pytest.raises(WorkerRefused) as refused:
+            client.tree("src-slow", "bob", "p", "")
+        assert refused.value.code == "busy"
+        assert client.tree("src-1", "bob", "p", "") == []
+    finally:
+        slow.set()
+        for call in calls:
+            call.join(timeout=20)
+    assert client.tree("src-slow", "bob", "p", "") == []
 
 
 def _until_done(site):

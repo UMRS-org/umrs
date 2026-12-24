@@ -21,8 +21,11 @@ upload, one part at a time, hashed on the way:
    file is set on the record and the intake's own completion runs: S3
    completion, provenance, ``OBJECT_VERIFY``. Ingest waits for that verdict.
 
-Any failure aborts the record and gives its reservation back. A cancelled or
-superseded job stops at the next part.
+Any failure aborts the record and gives its reservation back. Before each part
+and each new connection the job and the source are read again: a cancelled or
+superseded job stops there, and so does one whose source was disconnected or
+is no longer allowed. The server cancels the jobs of an owner who lost the
+account or the project (``AccountStandingSweep``).
 """
 
 from __future__ import annotations
@@ -68,6 +71,7 @@ from umrs.sources.base import SourceEntry, SourceError
 from umrs.sources.egress import EgressRefused, GuardedSession
 from umrs.sources.records import LANE_SERVER, SourceRecord, visible_to
 from umrs.sources.webdav import WebDAVSource
+from umrs.sources.worker_client import LISTING_SECONDS
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +89,7 @@ _READ = 1 << 20
 #: ever. The size is the remote's word, so the whole file has a cap too.
 _BASE_SECONDS = 900.0
 MAX_FILE_SECONDS = 172_800.0
+_POLICY_AWAY = "web_policy_unavailable"
 
 
 class ImportFailed(Exception):
@@ -113,6 +118,8 @@ class Worker:
 
 def _store_away(exc: Exception) -> bool:
     """*exc* is a database, job store or object store that did not answer."""
+    if isinstance(exc, ImportFailed):
+        return exc.code == _POLICY_AWAY
     if isinstance(exc, HTTPException):
         return exc.status_code >= 500
     return isinstance(
@@ -126,7 +133,7 @@ def _patiently(worker: Worker, step: Callable[[], Any]) -> Any:
     for tries in range(1, STORE_TRIES):
         try:
             return step()
-        except (HTTPException, psycopg2.Error) as exc:
+        except (HTTPException, psycopg2.Error, ImportFailed) as exc:
             if not _store_away(exc):
                 raise
             worker.pause(float(4 * tries))
@@ -164,7 +171,7 @@ def _require_allowed(
             requester=web_policy.IngestRequester(user, project),
         )
     except web_policy.IngestPolicyUnavailable as exc:
-        raise ImportFailed("web_policy_unavailable", str(exc)) from None
+        raise ImportFailed(_POLICY_AWAY, str(exc)) from None
     refused = web_policy.ingest_refusal(policy, [host], host)
     if refused:
         raise ImportFailed("web_policy", refused)
@@ -188,12 +195,17 @@ def _credential(worker: Worker, source: SourceRecord) -> dict[str, str] | None:
 
 
 def open_adapter(
-    worker: Worker, source_id: str, user: str, project: str
+    worker: Worker,
+    source_id: str,
+    user: str,
+    project: str,
+    seconds: float | None = None,
 ) -> tuple[SourceRecord, WebDAVSource]:
-    """The source and its adapter on a guarded session, after every check."""
+    """The source and its adapter on a guarded session, after every check;
+    *seconds* bounds all that the session does."""
     source = visible_source(worker, source_id, user, project)
     _require_allowed(worker, source, user, project)
-    session = GuardedSession(source.host, _credential(worker, source))
+    session = GuardedSession(source.host, _credential(worker, source), seconds)
     # ``webdav`` is the only kind a record can have (``SOURCE_KINDS``).
     return source, WebDAVSource(source.base_url, source.root_path, session=session)
 
@@ -310,9 +322,15 @@ class _RemoteFile:
     """The remote bytes in order, opened again where a connection dropped."""
 
     def __init__(
-        self, worker: Worker, adapter: WebDAVSource, entry: SourceEntry, path: str
+        self,
+        worker: Worker,
+        adapter: WebDAVSource,
+        entry: SourceEntry,
+        path: str,
+        require_wanted: Callable[[], None],
     ) -> None:
         self._worker = worker
+        self._require_wanted = require_wanted
         self._adapter = adapter
         self._entry = entry
         self._path = path
@@ -336,6 +354,8 @@ class _RemoteFile:
         return left
 
     def _open(self) -> None:
+        if self._reopens:
+            self._require_wanted()
         if self._offset:
             require_unchanged(self._adapter, self._path, self._entry)
         self._opened_at = self._offset
@@ -393,18 +413,36 @@ class _Copy:
     """One file into one upload record."""
 
     def __init__(
-        self, worker: Worker, job: Job, attempt_id: str, manifest: Any
+        self,
+        worker: Worker,
+        job: Job,
+        attempt_id: str,
+        source: SourceRecord,
+        manifest: Any,
     ) -> None:
         self._worker = worker
+        self._source = source
         self._job = job
         self._attempt_id = attempt_id
         self._manifest = manifest
         self._digest = hashlib.sha256()
 
-    def _require_wanted(self) -> None:
-        """Stop when the job was cancelled or another attempt took over."""
-        jobs, job_id = self._worker.jobs, self._job.job_id
-        job = _patiently(self._worker, lambda: jobs.get_job(job_id))
+    def require_wanted(self) -> None:
+        """Stop when the job or its source does not allow the copy any more."""
+        _patiently(self._worker, self._require_running)
+        _patiently(self._worker, self._require_source)
+
+    def _require_source(self) -> None:
+        """The source is there as it was opened, and still allowed."""
+        user, project = self._job.user_id, self._job.project_id
+        now = visible_source(self._worker, self._source.id, user, project)
+        if now != self._source:
+            raise ImportFailed("source_changed", "the source changed meanwhile")
+        _require_allowed(self._worker, now, user, project)
+
+    def _require_running(self) -> None:
+        """The job was not cancelled, and no other attempt took over."""
+        job = self._worker.jobs.get_job(self._job.job_id)
         if (
             job.status in TERMINAL_JOB_STATUSES
             or job.active_attempt_id != self._attempt_id
@@ -425,7 +463,7 @@ class _Copy:
         return digest.hexdigest()
 
     def part(self, client: Any, remote: _RemoteFile, number: int) -> None:
-        self._require_wanted()
+        self.require_wanted()
         size = parts.part_target_size(self._manifest, number)
         store = self._worker.uploads
         with tempfile.SpooledTemporaryFile(max_size=parts._SPOOL_IN_MEMORY) as spool:
@@ -445,7 +483,7 @@ class _Copy:
             self.part(client, remote, number)
         if not remote.at_end():
             raise ImportFailed("remote_changed", "the file is larger than it said")
-        self._require_wanted()
+        self.require_wanted()
         return self._digest.hexdigest()
 
 
@@ -526,12 +564,13 @@ def _finish(
 def _copy_file(
     worker: Worker, job: Job, attempt_id: str, adapter: WebDAVSource, made: tuple
 ) -> dict[str, Any]:
-    entry, manifest = made
+    source, entry, manifest = made
     record.reserve(worker.pool, manifest)
     record.store_reserved(worker.uploads, worker.pool, manifest)
-    remote = _RemoteFile(worker, adapter, entry, job.spec["path"])
+    copy = _Copy(worker, job, attempt_id, source, manifest)
+    remote = _RemoteFile(worker, adapter, entry, job.spec["path"], copy.require_wanted)
     try:
-        sha256 = _Copy(worker, job, attempt_id, manifest).run(remote)
+        sha256 = copy.run(remote)
         require_unchanged(adapter, job.spec["path"], entry)
         return _finish(worker, manifest, sha256)
     except BaseException:
@@ -568,7 +607,7 @@ def _run(worker: Worker, job: Job, attempt_id: str) -> dict[str, Any]:
         return found
     _drop_earlier_attempts(worker, job)
     manifest = _new_record(job, entry, origin)
-    return _copy_file(worker, job, attempt_id, adapter, (entry, manifest))
+    return _copy_file(worker, job, attempt_id, adapter, (source, entry, manifest))
 
 
 def _refusal_code(exc: HTTPException) -> str:
@@ -614,7 +653,9 @@ def list_tree(
 ) -> list[dict[str, Any]]:
     """One directory of a source the caller may see."""
     try:
-        _source, adapter = open_adapter(worker, source_id, user, project)
+        _source, adapter = open_adapter(
+            worker, source_id, user, project, LISTING_SECONDS
+        )
         entries = adapter.list(path)
     except Exception as exc:  # noqa: BLE001 - one named failure
         raise named(exc) from None

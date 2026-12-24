@@ -52,8 +52,9 @@ class Remote:
         self.credentials: list = []
         self.after_get = lambda: None
 
-    def session(self, host: str, credential) -> Remote:
+    def session(self, host: str, credential, seconds=None) -> Remote:
         assert host == HOST
+        self.seconds = seconds
         self.credentials.append(credential)
         return self
 

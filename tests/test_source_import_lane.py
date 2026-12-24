@@ -13,6 +13,9 @@ import pytest
 import source_import_site
 from fastapi import HTTPException
 from source_import_site import KEY
+from umrs.admin import account_cascade as cascade
+from umrs.admin.user_authority import UserStoreUnavailable
+from umrs.admin.user_store import UserStore
 from umrs.jobs import _import_turns as turns
 from umrs.jobs import source_import as lane
 
@@ -368,6 +371,37 @@ def test_an_unreadable_project_store_is_no_refusal(ownership):
     with pytest.raises(HTTPException) as caught:
         ownership(_Lookups("alice"))
     assert caught.value.status_code == 503
+
+
+@pytest.fixture
+def accounts(tmp_path, monkeypatch):
+    """Alice's account, in proj-a, under enforced memberships."""
+    monkeypatch.setenv("UMRS_USER_FILES_DIR", str(tmp_path))
+    monkeypatch.setenv("UMRS_PROJECT_MEMBERSHIP", "enforce")
+    monkeypatch.setattr(cascade, "_member_of", lambda _pool, record, _id: set(record.projects))
+    users = UserStore(tmp_path)
+    users.create("alice", projects=["proj-a"])
+    return users
+
+
+def test_an_owner_without_standing_writes_nothing(ownership, accounts):
+    """The source is the project's and the bucket Alice's own: nothing else
+    asks whether she is still in the project."""
+    own = _Lookups("alice")
+    assert ownership(own) is None
+    accounts.update("alice", projects=[])
+    assert ownership(own) == "project_membership_revoked"
+    accounts.set_disabled("alice", True)
+    assert ownership(own) == "account_disabled"
+
+
+def test_a_standing_nobody_can_read_is_no_refusal(ownership, monkeypatch):
+    def away(_name):
+        raise UserStoreUnavailable("no answer")
+
+    monkeypatch.setattr(cascade, "read_record", away)
+    with pytest.raises(UserStoreUnavailable):
+        ownership(_Lookups("alice"))
 
 
 # -- the server's start -------------------------------------------------------------------

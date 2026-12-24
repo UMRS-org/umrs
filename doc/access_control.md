@@ -351,7 +351,9 @@ lands under `prefix`, or under `intake/<kind>/<source name>` when none is
 named, and keeps its remote path. No other route makes such a job, for admins
 either. The server hands a file over when the worker has a free slot, and
 checks at that moment that the job's owner may still write the destination
-bucket. Only a definite "no" fails the file. When the check has no answer (the
+bucket, that the account is not disabled and, where project membership is
+enforced (`UMRS_PROJECT_MEMBERSHIP=enforce`), that the owner is still in the
+project. Only a definite "no" fails the file. When the check has no answer (the
 database or a project's storage binding is away), the files wait: that user's
 files in that project are not checked again for 15 seconds, and other users'
 imports go on. The pause doubles while that user's checks stay without an
@@ -362,17 +364,30 @@ alone may hold them all. The server hands the worker identifiers only. The worke
 and checks again:
 
 - the job is still running this attempt, and the source is still its owner's
-  or their project's. A removal from the project after the import was queued
-  is not seen here: cancel the import;
-- the source is server-lane and the site lists its kind and host now;
+  or their project's. The account's own standing is the server's to check: its
+  account sweep (every 30 seconds) cancels the open imports of a disabled
+  account and, under `enforce`, of a former member;
+- the source is server-lane and the site lists its kind and host (the worker
+  reads the site settings when it starts);
 - the owner's web policy (session policy rules) does not rule the host out;
 - each connection is `https` to that one host and port, read-only, to an
   address checked just before. A listed name must resolve to public addresses
   only; an internal server is listed by its address. Loopback, link-local and
   metadata addresses are always refused, and no redirect is followed.
 
+The worker repeats these checks before each part of a file and each time it
+opens a dropped connection again. A cancelled import, or one whose source was
+disconnected, stops there: within one 64 MiB part.
+
+A directory listing may take 35 seconds in all and 1000 entries. The worker
+reads at most 16 at once and 4 of one source, the server 8 at once and 3 for
+one user; one more answers 503 `sources.unavailable` at once.
+
 A listed name is reached even when its public address is in the site's
 `denied_networks`: the exact entry is the operator's exception.
+
+An answer about files is refused above 4 MiB (256 KiB about one file), 100,000
+XML elements or 32 levels.
 
 A file may take 15 minutes plus one second per MiB, at most 48 hours, and each
 64 MiB part of it 15 minutes plus one second per MiB. A connection that drops

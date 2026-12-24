@@ -31,6 +31,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from umrs.sources.slots import Slots, SlotsFull
+from umrs.sources.worker_client import BUSY
+
 from .importer import ImportFailed, Worker, import_file, list_tree
 
 logger = logging.getLogger(__name__)
@@ -42,6 +45,9 @@ CONCURRENT_FILES = 4
 WAITING_FILES = 4
 #: Finished attempts kept for the server to collect.
 KEPT_ATTEMPTS = 1000
+#: Listings read at once, and of one source: a slow one leaves room for others.
+CONCURRENT_LISTINGS = 16
+LISTINGS_OF_A_SOURCE = 4
 #: Reasons that mean "not yours, or not there".
 _NOT_FOUND = frozenset({"not_found"})
 
@@ -132,6 +138,37 @@ def _guarded(token: str, handler: Handler) -> Handler:
     return call
 
 
+def _tree(worker: Worker) -> Handler:
+    """The listing call, bounded in all and for one source."""
+    listings = Slots(CONCURRENT_LISTINGS, LISTINGS_OF_A_SOURCE)
+
+    async def tree(request: Request) -> Response:
+        body = await _fields(request, "source_id", "user_id", "project_id", "path")
+        if body is None:
+            return _refusal(
+                400, "bad_request", "send source_id, user_id, project_id, path"
+            )
+        try:
+            with listings.hold(body["source_id"]):
+                entries = await run_in_threadpool(
+                    list_tree,
+                    worker,
+                    body["source_id"],
+                    body["user_id"],
+                    body["project_id"],
+                    body["path"],
+                )
+        except SlotsFull:
+            return _refusal(409, BUSY, "too many listings now; try again")
+        except ImportFailed as exc:
+            return _refusal(
+                404 if exc.code in _NOT_FOUND else 409, exc.code, exc.message
+            )
+        return JSONResponse({"entries": entries})
+
+    return tree
+
+
 def create_app(
     worker: Worker, token: str, *, attempts: Attempts | None = None
 ) -> Starlette:
@@ -153,27 +190,6 @@ def create_app(
     async def status(_request: Request) -> Response:
         return JSONResponse(held.snapshot())
 
-    async def tree(request: Request) -> Response:
-        body = await _fields(request, "source_id", "user_id", "project_id", "path")
-        if body is None:
-            return _refusal(
-                400, "bad_request", "send source_id, user_id, project_id, path"
-            )
-        try:
-            entries = await run_in_threadpool(
-                list_tree,
-                worker,
-                body["source_id"],
-                body["user_id"],
-                body["project_id"],
-                body["path"],
-            )
-        except ImportFailed as exc:
-            return _refusal(
-                404 if exc.code in _NOT_FOUND else 409, exc.code, exc.message
-            )
-        return JSONResponse({"entries": entries})
-
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
         yield
@@ -184,7 +200,7 @@ def create_app(
             Route("/health", health),
             Route("/v1/attempts", _guarded(token, start), methods=["POST"]),
             Route("/v1/attempts", _guarded(token, status), methods=["GET"]),
-            Route("/v1/tree", _guarded(token, tree), methods=["POST"]),
+            Route("/v1/tree", _guarded(token, _tree(worker)), methods=["POST"]),
         ],
         lifespan=lifespan,
     )

@@ -867,6 +867,7 @@ def test_a_failed_tree_names_the_reason(client, worker):
     for exc in (
         WorkerRefused("remote_refused", "HTTP status 401"),
         WorkerRefused("not_found", "gone"),
+        WorkerRefused("busy", "try again"),
         WorkerUnavailable("ConnectError"),
     ):
         worker.fails = exc
@@ -875,8 +876,24 @@ def test_a_failed_tree_names_the_reason(client, worker):
     assert answers == [
         (502, "sources.remote_failed"),
         (404, "sources.not_found"),
+        (503, "sources.unavailable"),
         (503, "sources.server_lane_unavailable"),
     ]
+
+
+def test_one_user_does_not_hold_every_listing(client, worker, monkeypatch):
+    import umrs.api.sources as mod
+
+    path = f"/umrs/sources/{_made(client)['id']}/tree"
+    monkeypatch.setattr(mod, "_TREE_SLOTS", mod.Slots(3, 2))
+    with mod._TREE_SLOTS.hold("alice"), mod._TREE_SLOTS.hold("bob"):
+        assert client.get(path, headers=_headers()).status_code == 200
+        with mod._TREE_SLOTS.hold("carol"):  # all three are held
+            assert client.get(path, headers=_headers()).status_code == 503
+    with mod._TREE_SLOTS.hold("alice"), mod._TREE_SLOTS.hold("alice"):
+        resp = client.get(path, headers=_headers())
+    assert (resp.status_code, resp.headers[ERROR_HEADER]) == (503, "sources.unavailable")
+    assert client.get(path, headers=_headers()).status_code == 200
 
 
 # -- the adapter a worker will build from a record ----------------------------------------------

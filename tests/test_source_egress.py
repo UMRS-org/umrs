@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import http.client
 import http.server
+import socket
 import threading
 import time
 import types
@@ -198,3 +199,47 @@ def test_no_limit_is_out_of_range(seconds):
     deadline = types.SimpleNamespace(set=limits.append)
     egress.GuardedResponse(response, None, deadline).limit(seconds)
     assert 0 <= limits[-1] <= egress.MAX_BODY_SECONDS
+
+
+@pytest.mark.parametrize("path", ["drip-headers", "drip-body"])
+def test_a_session_may_have_one_limit_for_all_it_does(remote, path):
+    """Each request had limits of its own, longer than a listing's reader waits."""
+    session = GuardedSession(KEY, None, 0.4)
+    started = time.monotonic()
+    body = b""
+    with contextlib.suppress(OSError, http.client.HTTPException):
+        response = session.request("GET", f"https://files.site-a.example/{path}")
+        body = response.raw.read(1000)
+        response.close()
+    assert len(body) < 1000
+    assert time.monotonic() - started < 3
+    with pytest.raises(TimeoutError):
+        session.request("GET", URL)
+
+
+@pytest.fixture
+def slow_handshake():
+    """A peer that sends a TLS record a byte at a time; its port."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+
+        def drip() -> None:
+            with contextlib.suppress(OSError):
+                peer, _ = server.accept()
+                with peer:
+                    peer.sendall(b"\x16\x03\x03\x40\x00\x02")
+                    for _ in range(200):
+                        peer.sendall(b"\x00")
+                        time.sleep(0.05)
+
+        threading.Thread(target=drip, daemon=True).start()
+        yield server.getsockname()[1]
+
+
+def test_a_handshake_that_drips_is_given_up(monkeypatch, slow_handshake):
+    monkeypatch.setattr(egress, "HEADER_SECONDS", 0.5)
+    monkeypatch.setattr(egress, "checked_address", lambda _h, _p: "127.0.0.1")
+    host = f"files.site-a.example:{slow_handshake}"
+    started = time.monotonic()
+    with pytest.raises(OSError):
+        GuardedSession(host).request("GET", f"https://{host}/a")
+    assert time.monotonic() - started < 3

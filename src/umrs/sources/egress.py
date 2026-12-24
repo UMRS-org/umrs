@@ -30,6 +30,7 @@ import http.client
 import ipaddress
 import socket
 import threading
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -44,8 +45,8 @@ from umrs.orchestrator.site_sources import DEFAULT_PORT, host_port_key
 
 READ_METHODS = frozenset({"GET", "HEAD", "PROPFIND"})
 DEFAULT_TIMEOUT = 30.0
-#: The answer's headers, and its body, may take this long whatever length it
-#: declares: a remote that sends a byte now and then never trips the socket
+#: The connection with the answer's headers, and its body, may take this long
+#: whatever length it declares: a remote that sends a byte now and then never trips the socket
 #: timeout. The reader of a large file moves the body's limit
 #: (:meth:`GuardedResponse.limit`), at most this far ahead.
 HEADER_SECONDS = 60.0
@@ -94,13 +95,17 @@ class _Deadline:
     The plain ``socket.shutdown`` ends the stream under the TLS layer, so a
     blocked read ends (or fails) and never yields undecrypted bytes."""
 
-    def __init__(self, sock: Any) -> None:
-        self._sock = sock
+    def __init__(self, connection: Any) -> None:
+        self._connection = connection
+        #: Kept once connected: ``http.client`` drops its own reference when
+        #: the answer closes the connection, while the body is still read.
+        self.sock: Any = None
         self._timer: threading.Timer | None = None
 
     def _expire(self) -> None:
-        with contextlib.suppress(OSError):
-            socket.socket.shutdown(self._sock, socket.SHUT_RDWR)
+        sock = self.sock or self._connection.sock
+        with contextlib.suppress(OSError, TypeError):  # TypeError: no socket yet
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
 
     def set(self, seconds: float) -> None:
         self.cancel()
@@ -122,7 +127,6 @@ class GuardedResponse:
         self.headers = dict(response.getheaders())
         self._connection = connection
         self._deadline = deadline
-        self.limit(BODY_SECONDS)
 
     def limit(self, seconds: float) -> None:
         """Cut the connection *seconds* from now, in place of any earlier
@@ -138,9 +142,25 @@ class GuardedResponse:
 class GuardedSession:
     """Requests-compatible, read-only, one host (module doc)."""
 
-    def __init__(self, host_key: str, credential: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        host_key: str,
+        credential: dict[str, str] | None = None,
+        seconds: float | None = None,
+    ) -> None:
+        """*seconds*: how long everything this session does may take in all."""
         self._host_key = host_key
         self._authorization = authorization(credential)
+        self._end = None if seconds is None else time.monotonic() + seconds
+
+    def _left(self, limit: float) -> float:
+        """*limit*, or what is left of the session's own time if that is less."""
+        if self._end is None:
+            return limit
+        left = self._end - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the source answers too slowly")
+        return min(limit, left)
 
     def _target(self, method: str, url: str) -> tuple[str, int, str]:
         if method not in READ_METHODS:
@@ -165,19 +185,25 @@ class GuardedSession:
         """One request; ``allow_redirects`` and ``stream`` are always what
         this session does (never, always), so both are accepted and ignored."""
         host, port, path = self._target(method, url)
-        connection = _open_connection(
-            "https", host, port, checked_address(host, port), timeout
-        )
+        address = checked_address(host, port)
+        limit = self._left(HEADER_SECONDS)
+        # Below the deadline, which can cut only a socket that is there.
+        timeout = min(timeout, 0.9 * limit)
+        connection = _open_connection("https", host, port, address, timeout)
+        deadline = _Deadline(connection)
         sent = {"Accept-Encoding": "identity", "Connection": "close", **(headers or {})}
         if self._authorization:
             sent["Authorization"] = self._authorization
         try:
+            deadline.set(limit)
             connection.connect()
-            deadline = _Deadline(connection.sock)
-            deadline.set(HEADER_SECONDS)
+            deadline.sock = connection.sock
             connection.request(method, path, body=data, headers=sent)
-            return GuardedResponse(connection.getresponse(), connection, deadline)
+            response = GuardedResponse(connection.getresponse(), connection, deadline)
+            response.limit(self._left(BODY_SECONDS))
+            return response
         except (OSError, http.client.HTTPException):
+            deadline.cancel()
             connection.close()
             raise
 

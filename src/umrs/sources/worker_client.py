@@ -21,8 +21,12 @@ URL_ENV = "UMRS_TRANSFER_URL"
 TOKEN_PATH_ENV = "UMRS_TRANSFER_TOKEN_PATH"
 MIN_TOKEN_CHARS = 32
 _TIMEOUT = httpx.Timeout(10.0, connect=3.0)
-#: A listing waits for the remote: longer than its 30 s socket timeout.
-_TREE_TIMEOUT = httpx.Timeout(45.0, connect=3.0)
+#: How long the worker may take for one listing, all in all. The server waits
+#: longer, so it never frees a slot while the worker is still at it.
+LISTING_SECONDS = 35.0
+_TREE_TIMEOUT = httpx.Timeout(LISTING_SECONDS + 10.0, connect=3.0)
+#: The worker's refusal of a listing it has no slot for.
+BUSY = "busy"
 
 
 class WorkerUnavailable(RuntimeError):
@@ -115,6 +119,8 @@ def configured_client() -> TransferWorkerClient | None:
 
 
 __all__ = [
+    "BUSY",
+    "LISTING_SECONDS",
     "TOKEN_PATH_ENV",
     "URL_ENV",
     "TransferWorkerClient",
