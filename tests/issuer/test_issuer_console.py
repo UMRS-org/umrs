@@ -359,6 +359,14 @@ def test_a_large_redemption_is_refused(place):
         "https://site-a.example.org/back",
         "https://shared.example.org/site-a/auth/web-login/callback",
         "/auth/web-login/callback",
+        "https://site-a.example.org/auth/web-login/callback?",
+        "https://site-a.example.org/auth/web-login/callback#",
+        # Hosts that a browser reads as another text.
+        "https://\uff53ite-b.example.org/auth/web-login/callback",
+        "https://site%2Db.example.org/auth/web-login/callback",
+        "https://site-b.example.org\\.example.net/auth/web-login/callback",
+        "https://3221225985/auth/web-login/callback",
+        "https://192.0.2.0x1/auth/web-login/callback",
         5,
     ],
 )
@@ -389,6 +397,23 @@ def test_a_console_has_a_host_of_its_own(tmp_path, host):
     document = _with_consoles(tmp_path)
     document["sites"]["site-a"]["console_callback"] = f"https://{host}/auth/web-login/callback"
     with pytest.raises(ConfigError, match="console_callback needs a host of its own"):
+        read_config(tmp_path, document)
+
+
+def test_the_login_path_has_a_host_that_can_be_compared(tmp_path):
+    document = _with_consoles(tmp_path)
+    address = "https://\uff53ite-a.example.org/callback"
+    document["provider"]["redirect_uri"] = address
+    with pytest.raises(ConfigError, match="console_callback needs a provider.redirect_uri"):
+        read_config(tmp_path, document)
+
+
+@pytest.mark.parametrize("ending", ["?", "#"])
+@pytest.mark.parametrize("name", ["authorize_url", "redirect_uri", "token_url"])
+def test_an_empty_query_or_fragment_stops_the_start(tmp_path, name, ending):
+    document = settings(tmp_path)
+    document["provider"][name] += ending
+    with pytest.raises(ConfigError, match=name):
         read_config(tmp_path, document)
 
 

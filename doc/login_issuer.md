@@ -43,7 +43,7 @@ Run the issuer as its own system user. It needs no container socket, no SSH
 key and no environment file of a site server.
 
 1. **Migrate the database** with `umrs-server admin migrate`. Migrations
-   0162, 0163 and 0165 add the issuer's tables.
+   0162, 0163 and 0166 add the issuer's tables.
 
 2. **Create a database role** that can do only what the issuer needs:
 
@@ -327,7 +327,8 @@ Then name the site's one address in `issuer.json` and restart:
 }
 ```
 
-It is an https address without a query, at the root of the console's host. It
+It is an https address without a query, at the root of the console's host. The
+host is a name of letters, digits, dots and hyphens, not an address of numbers. It
 must be, letter by letter, the one in the settings of that site's gateway.
 
 **A console needs a host name that serves this one site and nothing else.** A

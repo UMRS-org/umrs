@@ -36,6 +36,9 @@ _SITE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
 _SITE_PATH = re.compile(r"/[A-Za-z0-9._/-]*")
 #: Where a site's gateway takes the browser back, at the root of its host.
 CONSOLE_CALLBACK_PATH = "/auth/web-login/callback"
+#: A host with one spelling, so that two can be compared as text: a browser reads
+#: others (percent signs, other alphabets, numbers) as a host written differently.
+_PLAIN_HOST = re.compile(r"([a-z0-9-]+\.)*[a-z][a-z0-9-]*")
 
 
 class ConfigError(ValueError):
@@ -268,9 +271,7 @@ def _split(section: _Section, name: str, url: str) -> Any:
         raise section.fail(name, "an address") from exc
     odd = (
         parts.username is not None
-        or parts.query
-        or parts.fragment
-        or re.search(r"\s", url)
+        or re.search(r"[?#\s]", url)  # an empty query or fragment too
     )
     if odd or not parts.hostname:
         raise section.fail(name, "an address without login data, query or fragment")
@@ -279,9 +280,11 @@ def _split(section: _Section, name: str, url: str) -> Any:
 
 def _console_callback(section: _Section) -> str:
     url = _https(section, "console_callback", "")
-    if url and urlsplit(url).path != CONSOLE_CALLBACK_PATH:
+    if url and not (
+        urlsplit(url).path == CONSOLE_CALLBACK_PATH and _PLAIN_HOST.fullmatch(_host(url))
+    ):
         raise section.fail(
-            "console_callback", f"https://<the console's host>{CONSOLE_CALLBACK_PATH}"
+            "console_callback", f"https://<plain host name>{CONSOLE_CALLBACK_PATH}"
         )
     return url
 
@@ -475,7 +478,13 @@ def _check_console_hosts(config: IssuerConfig) -> None:
     counts as everybody's: the sites' ``path`` is there."""
     if len(config.sites) == 1 or config.provider is None:
         return
-    taken = {_host(config.provider.redirect_uri): "the login path"}
+    login_host = _host(config.provider.redirect_uri)
+    if not _PLAIN_HOST.fullmatch(login_host):
+        raise ConfigError(
+            "console_callback needs a provider.redirect_uri whose host is a plain name "
+            "of letters, digits, dots and hyphens"
+        )
+    taken = {login_host: "the login path"}
     for site in config.sites.values():
         host = _host(site.console_callback)
         if host in taken:
