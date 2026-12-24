@@ -12,6 +12,7 @@ check and the trusted keys, and a missing one is refused, never skipped.
 ADR-136 leaves some points open. The strict readings taken here:
 
 - the archive is a ZIP file, every entry under ``<package name>-<version>/``;
+  its entries fill it without a gap, and local headers agree with the directory;
 - the MCP manifest is ``mcp-manifest.json`` in that directory, an object with
   exactly ``name``, ``version``, ``tools`` and ``trust``; the last two equal
   the contribution's;
@@ -20,6 +21,11 @@ ADR-136 leaves some points open. The strict readings taken here:
 - every object schema states ``properties``, ``required`` and
   ``additionalProperties``; every array schema states ``items``;
 - member names starting with ``$`` are kept for references;
+- a member name has at most 256 characters, and the size bound of the manifest
+  holds for its canonical form too;
+- a step id is not ``intent``, which the HPC gate reserves. The gate also
+  refuses ids with a dot or over 40 characters; ADR-136 allows them, so they
+  pass here and cannot run on that lane;
 - an egress entry is a lowercase DNS name, with an optional port.
 """
 
@@ -37,10 +43,12 @@ import struct
 import unicodedata
 import zipfile
 import zlib
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
+
+from .hpc_gate import RESERVED_STEP_NAME
 
 __all__ = [
     "ERROR_CODES",
@@ -71,6 +79,8 @@ ATTESTATION_DOMAIN = b"umrs.mcp-workflow-template.attestation.v1\n"
 
 MAX_INT = 2**53 - 1
 MAX_DEPTH = 32
+#: Every JSON Pointer below a member repeats its name, so names are bounded.
+MAX_MEMBER_NAME = 256
 MAX_MANIFEST_BYTES = 1 << 20
 MAX_ARCHIVE_BYTES = 32 << 20
 MAX_ARCHIVE_ENTRIES = 4096
@@ -86,6 +96,7 @@ MAX_INPUTS = 64
 RESERVED_NAMES = frozenset({"project_id", "mcp_tools", "endpoint_overrides", "bucket"})
 #: The one input the native trigger has its own field for.
 TRIGGER_INPUT = "input_files"
+_RESERVED_STEP_IDS = RESERVED_NAMES | {TRIGGER_INPUT, RESERVED_STEP_NAME}
 
 ERROR_CODES = frozenset(
     {
@@ -224,6 +235,9 @@ def sha256_digest(data: bytes) -> str:
 def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for name, value in pairs:
+        if len(name) > MAX_MEMBER_NAME:
+            reason = f"a member name is over {MAX_MEMBER_NAME} characters"
+            raise TemplateError("too_large", "", reason)
         if name in out:
             raise TemplateError("invalid_json", "", f"member {name[:80]!r} appears twice")
         out[name] = value
@@ -271,7 +285,11 @@ def _strict_json(data: bytes, what: str) -> Any:
     except (ValueError, RecursionError) as exc:
         raise TemplateError("invalid_json", "", f"{what} is not strict JSON: {exc}") from None
     _check_tree(value, "", 0)
-    canonical_json(value)  # refuses lone surrogates, with their path
+    # Refuses lone surrogates, with their path. The canonical form can be longer
+    # than the input (1e15), and the converter parses it again.
+    if len(canonical_json(value)) > MAX_MANIFEST_BYTES:
+        reason = f"the canonical form of {what} is over {MAX_MANIFEST_BYTES} bytes"
+        raise TemplateError("too_large", "", reason)
     return value
 
 
@@ -371,6 +389,9 @@ _KEYWORDS: dict[str, frozenset[str]] = {
 }
 _NEEDED: dict[str, frozenset[str]] = {"array": frozenset({"items"}), "object": _OBJECT}
 _ALL_KEYWORDS = _COMMON | _RANGE | _ARRAY | _OBJECT
+#: The canonical ``enum`` values by schema identity. One check of one live
+#: schema tree fills it, so the work does not grow with the number of values.
+_Enums = dict[int, frozenset[bytes]]
 
 
 def _is_number(value: Any) -> bool:
@@ -403,14 +424,14 @@ def _check_bounds(schema: Mapping[str, Any], path: str, low: str, high: str) -> 
         raise TemplateError("bad_value", pointer(path, low), f"is greater than {high}")
 
 
-def _check_properties(schema: Mapping[str, Any], path: str) -> None:
+def _check_properties(schema: Mapping[str, Any], path: str, enums: _Enums) -> None:
     _constant(schema["additionalProperties"], False, pointer(path, "additionalProperties"))
     here = pointer(path, "properties")
     properties = _typed(schema["properties"], dict, here, "an object")
     for name in sorted(properties):
         if not name.strip() or name.startswith("$"):
             raise TemplateError("reserved_name", pointer(here, name), "is blank or starts with $")
-        _check_schema(properties[name], pointer(here, name))
+        _check_schema(properties[name], pointer(here, name), enums)
     listed = pointer(path, "required")
     required = _typed(schema["required"], list, listed, "an array")
     for index, name in enumerate(required):
@@ -422,7 +443,7 @@ def _check_properties(schema: Mapping[str, Any], path: str) -> None:
     _unique(required, listed)
 
 
-def _check_examples(schema: Mapping[str, Any], path: str) -> None:
+def _check_examples(schema: Mapping[str, Any], path: str, enums: _Enums) -> None:
     """``enum`` values and ``default`` satisfy the schema they are in."""
     if "enum" in schema:
         here = pointer(path, "enum")
@@ -430,12 +451,12 @@ def _check_examples(schema: Mapping[str, Any], path: str) -> None:
         _unique([canonical_json(v).decode("utf-8") for v in values], here)
         plain = {key: value for key, value in schema.items() if key != "enum"}
         for index, value in enumerate(values):
-            check_value(plain, value, pointer(here, index))
+            _check_value(plain, value, pointer(here, index), enums)
     if "default" in schema:
-        check_value(schema, schema["default"], pointer(path, "default"))
+        _check_value(schema, schema["default"], pointer(path, "default"), enums)
 
 
-def _check_schema(schema: Any, path: str) -> None:
+def _check_schema(schema: Any, path: str, enums: _Enums) -> None:
     """``schema`` uses only the version 1 subset, and is closed."""
     _typed(schema, dict, path, "a schema object")
     for name in sorted(set(schema) - _ALL_KEYWORDS):
@@ -450,14 +471,14 @@ def _check_schema(schema: Any, path: str) -> None:
     _check_bounds(schema, path, "minimum", "maximum")
     _check_bounds(schema, path, "minItems", "maxItems")
     if kind == "array":
-        _check_schema(schema["items"], pointer(path, "items"))
+        _check_schema(schema["items"], pointer(path, "items"), enums)
     if kind == "object":
-        _check_properties(schema, path)
-    _check_examples(schema, path)
+        _check_properties(schema, path, enums)
+    _check_examples(schema, path, enums)
 
 
 def _object_schema(schema: Any, path: str) -> None:
-    _check_schema(schema, path)
+    _check_schema(schema, path, {})
     _constant(schema["type"], "object", pointer(path, "type"))
 
 
@@ -471,26 +492,36 @@ def _check_size(schema: Mapping[str, Any], value: Any, path: str) -> None:
         raise TemplateError("type_mismatch", path, f"is above {high}")
 
 
-def _check_children(schema: Mapping[str, Any], value: Any, path: str) -> None:
+def _check_children(schema: Mapping[str, Any], value: Any, path: str, enums: _Enums) -> None:
     if isinstance(value, list):
         for index, item in enumerate(value):
-            check_value(schema["items"], item, pointer(path, index))
+            _check_value(schema["items"], item, pointer(path, index), enums)
     if isinstance(value, dict):
         _members(value, path, schema["required"], schema["properties"])
         for name in sorted(value):
-            check_value(schema["properties"][name], value[name], pointer(path, name))
+            _check_value(schema["properties"][name], value[name], pointer(path, name), enums)
+
+
+def _allowed(schema: Mapping[str, Any], enums: _Enums) -> frozenset[bytes]:
+    if id(schema) not in enums:
+        enums[id(schema)] = frozenset(canonical_json(item) for item in schema["enum"])
+    return enums[id(schema)]
+
+
+def _check_value(schema: Mapping[str, Any], value: Any, path: str, enums: _Enums) -> None:
+    if not _IS_TYPE[schema["type"]](value):
+        raise TemplateError("type_mismatch", path, f"must be of type {schema['type']}")
+    if "enum" in schema:
+        if canonical_json(value) not in _allowed(schema, enums):
+            raise TemplateError("type_mismatch", path, "is not one of the enum values")
+        return  # the schema check found that every enum value fits the rest
+    _check_size(schema, value, path)
+    _check_children(schema, value, path, enums)
 
 
 def check_value(schema: Mapping[str, Any], value: Any, path: str) -> None:
     """Refuse ``value`` unless the (already checked) ``schema`` accepts it."""
-    if not _IS_TYPE[schema["type"]](value):
-        raise TemplateError("type_mismatch", path, f"must be of type {schema['type']}")
-    if "enum" in schema:
-        allowed = {canonical_json(item) for item in schema["enum"]}
-        if canonical_json(value) not in allowed:
-            raise TemplateError("type_mismatch", path, "is not one of the enum values")
-    _check_size(schema, value, path)
-    _check_children(schema, value, path)
+    _check_value(schema, value, path, {})
 
 
 # ── the manifest (D-2, D-4) ───────────────────────────────────────────────
@@ -584,7 +615,7 @@ def _check_step(value: Any, path: str) -> str:
     members = ("id", "description", "tool", "depends_on", "arguments", "outputs")
     step = _members(value, path, members)
     name = _name(step["id"], pointer(path, "id"))
-    if name in RESERVED_NAMES or name == TRIGGER_INPUT:
+    if name in _RESERVED_STEP_IDS:
         raise TemplateError("reserved_name", pointer(path, "id"), "is a platform name")
     _description(step["description"], pointer(path, "description"))
     _name(step["tool"], pointer(path, "tool"))
@@ -723,6 +754,8 @@ def _check_signature(
 # ── the package archive (D-3) ─────────────────────────────────────────────
 
 _END = struct.Struct("<4s4H2LH")
+_LOCAL = struct.Struct("<4s5H3L2H")
+_UNICODE_PATH = 0x7075
 _BAD_ZIP = (
     zipfile.BadZipFile,
     zlib.error,
@@ -735,8 +768,8 @@ _BAD_ZIP = (
 )
 
 
-def _entry_count(archive: bytes) -> int:
-    """The entry count of the end record, before any entry is read.
+def _end_record(archive: bytes) -> tuple[int, int]:
+    """The entry count and the directory offset, before any entry is read.
 
     The end record must be the last 22 bytes, directly after the directory,
     and not ZIP64: then ``zipfile`` reads the same record and no more."""
@@ -749,7 +782,7 @@ def _entry_count(archive: bytes) -> int:
         raise TemplateError("archive_invalid", "/package/digest", "has extra data or is ZIP64")
     if count > MAX_ARCHIVE_ENTRIES or size > MAX_DIRECTORY_BYTES:
         raise TemplateError("too_large", "/package/digest", "the archive has too many entries")
-    return count
+    return count, offset
 
 
 def _entry_error(info: zipfile.ZipInfo, reason: str) -> TemplateError:
@@ -782,28 +815,83 @@ def _check_entry_kind(info: zipfile.ZipInfo) -> None:
         raise TemplateError("too_large", "/package/digest", "an archive entry is too large")
 
 
+def _extra_ids(extra: bytes) -> Iterator[int]:
+    while len(extra) >= 4:
+        kind, size = struct.unpack_from("<2H", extra)
+        yield kind
+        extra = extra[4 + size :]
+
+
+def _check_local_header(archive: bytes, info: zipfile.ZipInfo) -> int:
+    """Refuse a local header that tells another story; return where the data ends."""
+    start = info.header_offset
+    magic, _, flags, method, _, _, *sums, name_size, extra_size = _LOCAL.unpack_from(archive, start)
+    name_end = start + _LOCAL.size + name_size
+    data_start = name_end + extra_size
+    name = info.orig_filename.encode("utf-8" if info.flag_bits & 0x800 else "cp437")
+    if magic != b"PK\x03\x04" or archive[start + _LOCAL.size : name_end] != name:
+        raise _entry_error(info, "has another name in its local header")
+    extras = (info.extra, archive[name_end:data_start])
+    if any(_UNICODE_PATH in _extra_ids(extra) for extra in extras):
+        raise _entry_error(info, "has a second name in an extra field")
+    # With flag 8 the sums follow the data, and zero here means "not known yet".
+    unknown = {0} if flags & 8 else set()
+    wanted = (info.CRC, info.compress_size, info.file_size)
+    agree = all(ours in {theirs} | unknown for ours, theirs in zip(sums, wanted, strict=True))
+    if (flags, method) != (info.flag_bits, info.compress_type) or not agree:
+        raise _entry_error(info, "has a local header that differs from the directory")
+    return data_start + info.compress_size
+
+
+def _check_layout(archive: bytes, infos: list[zipfile.ZipInfo], directory: int) -> None:
+    """The entries fill the archive from byte 0 to the directory, without a gap."""
+    ordered = sorted(infos, key=lambda info: info.header_offset)
+    end, trailers = 0, {b""}
+    for info in ordered:
+        if archive[end : info.header_offset] not in trailers or info.header_offset < end:
+            raise TemplateError("archive_invalid", "/package/digest", "has data between entries")
+        end, trailers = _check_local_header(archive, info), {b""}
+        if info.flag_bits & 8:
+            sums = struct.pack("<3L", info.CRC, info.compress_size, info.file_size)
+            trailers = {sums, b"PK\x07\x08" + sums}
+    if archive[end:directory] not in trailers or directory < end:
+        raise TemplateError("archive_invalid", "/package/digest", "has data between entries")
+
+
+def _check_parents(entries: Mapping[str, zipfile.ZipInfo]) -> None:
+    """No entry lies below an entry that is a file."""
+    for key, info in entries.items():
+        parts = key.split("/")
+        for depth in range(1, len(parts)):
+            above = entries.get("/".join(parts[:depth]))
+            if above is not None and not above.is_dir():
+                raise _entry_error(info, "is below a file")
+
+
 def _check_entries(infos: list[zipfile.ZipInfo], root: str) -> None:
-    seen: set[str] = set()
+    seen: dict[str, zipfile.ZipInfo] = {}
     for info in infos:
         _check_entry_name(info, root)
         _check_entry_kind(info)
         key = unicodedata.normalize("NFC", info.filename.removesuffix("/")).casefold()
         if key in seen:
             raise _entry_error(info, "appears twice")
-        seen.add(key)
+        seen[key] = info
+    _check_parents(seen)
     if sum(info.file_size for info in infos) > MAX_UNPACKED_BYTES:
         raise TemplateError("too_large", "/package/digest", "the unpacked archive is too large")
 
 
 def _read_mcp_manifest(archive: bytes, root: str) -> bytes:
     """The bytes of the package's MCP manifest, after every entry was checked."""
-    count = _entry_count(archive)
+    count, directory = _end_record(archive)
     wanted = f"{root}/{MCP_MANIFEST_NAME}"
     with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
         infos = bundle.infolist()
         if len(infos) != count:
             raise TemplateError("archive_invalid", "/package/digest", "has a wrong entry count")
         _check_entries(infos, root)
+        _check_layout(archive, infos, directory)
         if wanted not in bundle.namelist():
             raise TemplateError(
                 "archive_invalid", "/package/manifest_digest", f"the archive has no {wanted}"

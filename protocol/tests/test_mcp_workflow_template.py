@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import stat
 import struct
 import zipfile
+import zlib
 from collections.abc import Callable
 from typing import Any
 
@@ -84,6 +86,8 @@ def test_values_without_a_canonical_form_are_refused(value: Any) -> None:
         (b"[" * 200_000, "invalid_json"),
         (b" " * (mt.MAX_MANIFEST_BYTES + 1), "too_large"),
         (b"[]", "wrong_type"),
+        (b'{"' + b"k" * 257 + b'": 1}', "too_large"),
+        (b"[" + b"1e15," * 100_000 + b"1]", "too_large"),
     ],
 )
 def test_input_that_is_not_strict_json_is_refused(data: bytes, code: str) -> None:
@@ -187,6 +191,7 @@ def test_no_pin_or_trust_member_has_a_default(path: tuple[Any, ...]) -> None:
         (put(0, "inputs", 0, "max_items"), "bad_value", "/inputs/0/min_items"),
         (put("extract", "steps", 1, "id"), "duplicate_name", "/steps/1/id"),
         (put("mcp_tools", "steps", 1, "id"), "reserved_name", "/steps/1/id"),
+        (put("intent", "steps", 1, "id"), "reserved_name", "/steps/1/id"),
         (put([], "steps"), "bad_value", "/steps"),
         (put([], "outputs"), "bad_value", "/outputs"),
         (put("string", "outputs", 0, "type"), "bad_value", "/outputs/0/type"),
@@ -242,6 +247,49 @@ def test_schema_keywords_outside_the_subset_are_refused(keyword: str) -> None:
 )
 def test_schemas_are_closed_and_their_values_fit(edit: Edit, code: str) -> None:
     assert parse_edited(edit)[0] == code
+
+
+def test_enum_work_does_not_grow_with_the_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unsigned manifest reaches this check, so its work must be bounded."""
+    calls = 0
+    real = mt.canonical_json
+
+    def counted(value: Any) -> bytes:
+        nonlocal calls
+        calls += 1
+        return real(value)
+
+    manifest = kit.base_manifest()
+    items = {"type": "integer", "enum": list(range(100))}
+    schema = {"type": "array", "items": items, "default": [1] * 1000}
+    put(schema, *PARAM)(manifest)
+    monkeypatch.setattr(mt, "canonical_json", counted)
+    mt.parse_manifest(json.dumps(manifest).encode())
+    assert calls < 1500  # 100 enum values, twice, and 1000 items
+
+
+def test_nested_enums_read_each_value_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    value: Any = 1
+    schema: dict[str, Any] = {"type": "integer", "enum": [1]}
+    for _ in range(12):
+        value = [value]
+        schema = {"type": "array", "items": schema, "enum": [value]}
+    seen: list[Any] = []
+    real = mt.canonical_json
+    monkeypatch.setattr(mt, "canonical_json", lambda item: seen.append(item) or real(item))
+    mt.check_value({"type": "array", "items": schema}, [value] * 50, "")
+    assert len(seen) == 51  # the one enum value and the 50 items
+
+
+def test_a_verified_template_fits_the_size_bound_again() -> None:
+    """``1e15`` is longer in canonical form, which the converter parses again."""
+    manifest = kit.base_manifest()
+    put({"type": "array", "items": {"type": "number"}, "default": [1e15]}, *PARAM)(manifest)
+    manifest["parameters"]["properties"]["top_k"]["default"] *= 100_000
+    data, archive = kit.seal(manifest)
+    data = data.replace(b"1000000000000000.0", b"1e15")
+    assert len(data) < mt.MAX_MANIFEST_BYTES
+    assert refused(lambda: kit.verify(data, archive)) == ("too_large", "")
 
 
 # ── pins and signature ────────────────────────────────────────────────────
@@ -438,6 +486,110 @@ def test_data_around_the_archive_is_refused() -> None:
     archive = kit.zip_bytes([kit.manifest_entry(kit.base_manifest())])
     assert verify_archive(b"#!/bin/sh\n" + archive)[0] == "archive_invalid"
     assert verify_archive(archive + b"x")[0] == "archive_invalid"
+
+
+def test_data_before_the_archive_with_adjusted_offsets_is_refused() -> None:
+    buffer = io.BytesIO(b"#!/bin/sh\n")
+    buffer.seek(0, io.SEEK_END)
+    with zipfile.ZipFile(buffer, "a") as bundle:
+        bundle.writestr(*kit.manifest_entry(kit.base_manifest()))
+    assert buffer.getvalue().startswith(b"#!/bin/sh\n")
+    assert verify_archive(buffer.getvalue()) == ("archive_invalid", "/package/digest")
+
+
+@pytest.mark.parametrize("last", [False, True])
+def test_data_between_entries_is_refused(last: bool) -> None:
+    """Delete one directory record, so its entry becomes unlisted data."""
+    entries = [kit.manifest_entry(kit.base_manifest()), (f"{kit.ROOT}/b", b"hidden")]
+    archive = kit.zip_bytes(entries if last else entries[::-1])
+    directory = archive.index(b"PK\x01\x02")
+    second = archive.index(b"PK\x01\x02", directory + 4)
+    records = archive[directory:second] if last else archive[second:-22]
+    end = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 1, 1, len(records), directory, 0)
+    assert verify_archive(archive[:directory] + records + end)[0] == "archive_invalid"
+
+
+def local_edit(offset: int, new: bytes) -> bytes:
+    """An archive with ``new`` written into the local header of ``ROOT/aXb``."""
+    good = kit.manifest_entry(kit.base_manifest())
+    archive = bytearray(kit.zip_bytes([good, (f"{kit.ROOT}/aXb", b"xyz")]))
+    start = archive.index(f"{kit.ROOT}/aXb".encode()) - 30 + offset
+    archive[start : start + len(new)] = new
+    return bytes(archive)
+
+
+@pytest.mark.parametrize(
+    ("offset", "new"),
+    [
+        (30, b"../../../"),  # the name
+        (6, b"\x08\0"),  # the flags
+        (8, b"\x08\0"),  # the compression method
+        (18, b"\0\0\0\0"),  # the compressed size
+    ],
+)
+def test_a_local_header_that_differs_is_refused(offset: int, new: bytes) -> None:
+    assert verify_archive(local_edit(offset, new))[0] == "archive_entry"
+
+
+@pytest.mark.parametrize("central", [False, True])
+def test_a_unicode_path_field_is_refused(central: bool) -> None:
+    name = f"{kit.ROOT}/a"
+    evil = struct.pack("<BL", 1, zlib.crc32(name.encode())) + b"../../evil"
+    field = struct.pack("<2H", 0x7075, len(evil)) + evil
+    other = struct.pack("<2H", 0x7076, len(evil)) + evil
+    info = zipfile.ZipInfo(name)
+    info.extra = other + field
+    archive = kit.zip_bytes([(info, b"x"), kit.manifest_entry(kit.base_manifest())])
+    local, _, directory = archive.rpartition(field)
+    archive = local + (field if central else other) + directory
+    if central:
+        archive = archive.replace(field, other, 1)
+    assert archive.count(field) == 1
+    assert verify_archive(archive)[0] == "archive_entry"
+
+
+@pytest.mark.parametrize("child", ["x/y", "X/y/z", "x/y/"])
+def test_a_path_that_is_a_file_and_a_directory_is_refused(child: str) -> None:
+    data = b"" if child.endswith("/") else b"2"
+    entries = [(f"{kit.ROOT}/{child}", data), (f"{kit.ROOT}/x", b"1")]
+    archive = kit.zip_bytes([kit.manifest_entry(kit.base_manifest()), *entries])
+    assert verify_archive(archive)[0] == "archive_entry"
+
+
+class _Pipe(io.BytesIO):
+    """A stream without seek: ``zipfile`` then writes the sums after the data."""
+
+    def seekable(self) -> bool:
+        return False
+
+    def seek(self, *_args: int) -> int:
+        raise io.UnsupportedOperation("seek")
+
+
+def test_a_streamed_entry_may_state_a_known_size() -> None:
+    """Info-ZIP writes the file size in the local header and the rest after."""
+    buffer = _Pipe()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as bundle:
+        bundle.writestr(*kit.manifest_entry(kit.base_manifest()))
+        size = bundle.infolist()[0].file_size
+    archive = bytearray(buffer.getvalue())
+    archive[22:26] = struct.pack("<L", size)
+    assert kit.verify(*kit.seal(kit.base_manifest(), bytes(archive)))
+    archive[22:26] = struct.pack("<L", size + 1)
+    assert verify_archive(bytes(archive))[0] == "archive_entry"
+
+
+@pytest.mark.parametrize("stream", [io.BytesIO, _Pipe])
+def test_ordinary_archives_verify(stream: type[io.BytesIO]) -> None:
+    """Directories, non-ASCII names, compression and streamed sums are fine."""
+    manifest = kit.base_manifest()
+    buffer = stream()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as bundle:
+        bundle.writestr(f"{kit.ROOT}/", b"")
+        bundle.writestr(f"{kit.ROOT}/docs/", b"")
+        bundle.writestr(f"{kit.ROOT}/docs/r\u00e9sum\u00e9.txt", b"x" * 100)
+        bundle.writestr(*kit.manifest_entry(manifest))
+    assert kit.verify(*kit.seal(manifest, buffer.getvalue()))
 
 
 def test_a_zip64_locator_cannot_replace_the_checked_end_record(

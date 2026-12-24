@@ -18,8 +18,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from umrs.api.workflows import WorkflowTriggerRequest, _validate_params_against_schema
 from umrs.pipeline_sdk.dag import DAGScheduler
 from umrs.pipeline_sdk.workflow import ExecutionMode, WorkflowDefinition
+from umrs.server.workflow_runner import _assemble_step_config
 
 from umrs_protocol.mcp_workflow_convert import (
     MCP_STEP_ENTRYPOINT,
@@ -105,3 +107,17 @@ def test_the_result_cannot_run_yet() -> None:
     assert "execution_mode" not in result.umrs_definition
     workflow = WorkflowDefinition.from_dict(result.umrs_definition)
     assert workflow.execution_mode is ExecutionMode.IN_PROCESS
+
+
+def test_nothing_applies_a_parameter_default_yet() -> None:
+    """``top_k`` has a default and fills a required argument. Items 3 and 4
+    must apply the default; the one that does changes this test."""
+    native = _convert().umrs_definition
+    assert native["parameter_schema"]["properties"]["top_k"]["default"] == 5
+    sent = {"language": "en", "source_files": ["a/b.pdf"]}
+    params = WorkflowTriggerRequest(parameters=sent).resolved_params()
+    _validate_params_against_schema(params, native["parameter_schema"])  # accepted
+    step = next(step for step in native["steps"] if step["name"] == "summarise")
+    config = _assemble_step_config(step, params)
+    assert config["arguments"]["top_k"] == {"$param": "top_k"}
+    assert "top_k" not in config and "top_k" not in config["_workflow_params"]

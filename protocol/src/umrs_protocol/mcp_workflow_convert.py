@@ -11,6 +11,11 @@ binds the server, the pins and the execution policy (item 4) do not exist. The
 native definition states no ``execution_mode``, and the native model reads
 that as ``in_process``, so registration must set the approved one.
 
+Items 3 and 4 must also apply the ``default`` values of ``parameter_schema``
+before the references resolve. A parameter with a default counts as always
+present here, so it may fill a required argument, but nothing in UMRS applies
+defaults today, and the step config (fixed by ADR-136) does not hold them.
+
 Strict readings where ADR-136 leaves a point open:
 
 - a reference must fit its argument for every value it can take, so a tool
