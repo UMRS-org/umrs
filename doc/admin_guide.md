@@ -388,6 +388,90 @@ only when the validator finishes successfully and `squeue` is clean afterward.
 - Fallback defaults may exist for generic or non-site launches, but they must
   never silently override a valid site-config export.
 
+### Role probes before READY
+
+By default an endpoint is READY when it lists its model and, for a chat model,
+answers one token. A server can do both and still be useless in its role. A
+role probe sends one real request and checks the answer. It is opt-in: set
+`readiness_probe` in the provision request, in the model's serving profile, or
+in a roster `service:` block.
+
+| Kind | Request | Passes when | Fixture file |
+|---|---|---|---|
+| `chat_tool_call` | `/v1/chat/completions` with `tool_choice: required` | the call names the tool and its arguments parse | none |
+| `embedding` | `/v1/embeddings` | every vector has the pinned dimension and a cosine > 0.999 to its pinned vector | `embedding.json` |
+| `rerank` | `/v1/rerank` | the documents come back in the pinned order, with no tied scores | `rerank.json` |
+| `ocr` | `/v1/chat/completions` with a page image | the character error rate is at most `max_cer` | `ocr.json` and the image |
+
+A server that lists the model but fails its probe is not READY. It is reported
+as degraded, and `readiness_error` starts with the kind and a named reason, for
+example `embedding probe: wrong_dimension: got 768, pinned 1024`. `fixture_missing`
+and `fixture_malformed` are configuration errors on the UMRS server, not faults
+of the model server. They never pass.
+
+Settings of the UMRS server:
+
+- `UMRS_ROLE_PROBE_FIXTURES`: the directory with the fixture files. Files are
+  read at every probe, so a corrected file needs no restart.
+- `RIVAULT_READINESS_PROBE_READ_TIMEOUT_SEC` (default 30): the time limit of one
+  whole role probe. At most 4 MiB of an answer is read.
+- `JANITOR_PROBE_TIMEOUT_SEC` (default 8): the janitor repeats the endpoint's
+  probe every cycle and cuts it after this time. Three failures in a row mark a
+  READY endpoint DEGRADED. **Raise it above the time the slowest role probe
+  takes** before you turn on a role probe; an OCR page can take longer than 8 s.
+
+Each file holds a list `fixtures`. An entry applies to the names in its `models`
+list, and a name may appear in one entry of a file only. List both the registry
+name and the served name when they differ: UMRS probes with either. Unknown
+keys are refused. A file or image may have at most 4 MiB.
+
+`embedding.json` (at most 16 items; `text` is sent exactly as written):
+
+```json
+{"fixtures": [{
+  "models": ["example-embedding"],
+  "dimension": 3,
+  "items": [{"text": "Water boils at 100 degrees Celsius.", "vector": [0.6, 0.0, 0.8]}]
+}]}
+```
+
+`rerank.json` (2 to 16 documents; `order` lists document indexes from best to
+worst and must differ from 0, 1, 2, ..., which a server that ignores the query
+could return):
+
+```json
+{"fixtures": [{
+  "models": ["example-reranker"],
+  "query": "At what temperature does water boil?",
+  "documents": ["Copper conducts electricity.", "Water boils at 100 degrees Celsius."],
+  "order": [1, 0]
+}]}
+```
+
+`ocr.json` (`image` is a `.png` or `.jpg` file in the same directory; `text` has
+at most 2000 characters). Both texts are compared after Unicode NFKC, with every
+run of white space as one space:
+
+```json
+{"fixtures": [{
+  "models": ["example-ocr"],
+  "image": "page.png",
+  "text": "Sample page 1",
+  "max_cer": 0.05
+}]}
+```
+
+UMRS ships no fixtures, because they belong to one model and revision. Pin them
+once from a deployment you have checked. For an embedding model, take each
+vector from its own answer:
+
+```bash
+curl -s http://$HOST:$PORT/v1/embeddings -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "example-embedding", "input": ["Water boils at 100 degrees Celsius."], "encoding_format": "float"}' \
+  | jq -c '.data[0].embedding'
+```
+
 ### Security Properties
 
 Each Mini-Rivault instance provides:

@@ -119,7 +119,8 @@ class ServingProfileRequest(BaseModel):
         None, ge=1, le=65535, description="External service port"
     )
     readiness_probe: str | None = Field(
-        None, description="Readiness probe kind: models, chat, or http"
+        None,
+        description="Readiness probe kind: models, chat, http, or a role probe",
     )
     readiness_path: str | None = Field(
         None, description="HTTP readiness path for non-OpenAI services"
