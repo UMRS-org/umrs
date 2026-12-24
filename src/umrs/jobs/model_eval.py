@@ -251,6 +251,19 @@ async def _upload_eval_results(ctx: EvalTaskContext, rows: list[dict[str, Any]])
     return key
 
 
+async def _upload_partial_eval_results(
+    ctx: EvalTaskContext, rows: list[dict[str, Any]]
+) -> str | None:
+    """Best-effort result upload; cancellation remains cancellation if S3 fails."""
+    if not rows:
+        return None
+    try:
+        return await _upload_eval_results(ctx, rows)
+    except Exception:
+        logger.exception("could not preserve partial eval results for %s", ctx.attempt_id)
+        return None
+
+
 class ModelEvalBackend:
     """Executor for model_eval jobs (ADR-047 EXEC-2)."""
 
@@ -332,29 +345,35 @@ class ModelEvalBackend:
         bench_rows = _load_bench_inline(ctx)
         total = len(bench_rows)
         driver_ctx = self._driver_context(ctx)
-        async with httpx.AsyncClient() as client:
-            for row in bench_rows:
-                if ctx.attempt_id in self._cancelled:
-                    raise DownloadCancelledError(f"attempt {ctx.attempt_id} cancelled")
-                metric = _normalize_metric(row.get("metric") or "", ctx.metric_default)
-                out = await _run_one_row(client, driver_ctx, row["prompt"])
-                score = None
-                error_text = out.get("error", "")
-                if out["ok"]:
-                    score = _score(metric, row["expected"], out["output"])
-                rows.append(
-                    {
-                        "ok": out["ok"],
-                        "error": error_text,
-                        "prompt": row["prompt"],
-                        "expected": row["expected"],
-                        "output": out.get("output", ""),
-                        "metric": metric,
-                        "score": score,
-                    }
-                )
-                self._refresh_progress(ctx, rows, total)
-        s3_key = await _upload_eval_results(ctx, rows)
+        try:
+            async with httpx.AsyncClient() as client:
+                for row in bench_rows:
+                    if ctx.attempt_id in self._cancelled:
+                        raise DownloadCancelledError(f"attempt {ctx.attempt_id} cancelled")
+                    metric = _normalize_metric(row.get("metric") or "", ctx.metric_default)
+                    out = await _run_one_row(client, driver_ctx, row["prompt"])
+                    score = None
+                    error_text = out.get("error", "")
+                    if out["ok"]:
+                        score = _score(metric, row["expected"], out["output"])
+                    rows.append(
+                        {
+                            "ok": out["ok"],
+                            "error": error_text,
+                            "prompt": row["prompt"],
+                            "expected": row["expected"],
+                            "output": out.get("output", ""),
+                            "metric": metric,
+                            "score": score,
+                        }
+                    )
+                    self._refresh_progress(ctx, rows, total)
+            s3_key = await _upload_eval_results(ctx, rows)
+        except (DownloadCancelledError, asyncio.CancelledError):
+            s3_key = await _upload_partial_eval_results(ctx, rows)
+            if s3_key is not None:
+                ctx.progress = {**ctx.progress, "s3_key": s3_key}
+            raise
         return rows, s3_key
 
     async def _execute(self, ctx: EvalTaskContext) -> None:
@@ -362,6 +381,12 @@ class ModelEvalBackend:
         try:
             _, s3_key = await self._drive_rows(ctx)
             ctx.progress = {**ctx.progress, "status": "completed", "s3_key": s3_key}
+        except asyncio.CancelledError:
+            ctx.progress = {
+                **ctx.progress,
+                "status": "cancelled",
+                "cancel_reason": "cancelled mid-loop",
+            }
         except DownloadCancelledError as exc:
             ctx.progress = {
                 **ctx.progress,
@@ -410,9 +435,12 @@ class ModelEvalStatusChecker(BackendStatusChecker):
             await registry.remove(attempt.attempt_id)
             return AttemptCheckResult.succeeded(metrics=metrics)
         if state == "cancelled":
+            metrics = dict(progress)
             await registry.remove(attempt.attempt_id)
             reason = progress.get("cancel_reason", "")
-            return AttemptCheckResult.failed(f"cancelled: {reason}")
+            return AttemptCheckResult(
+                status="cancelled", exit_reason=f"cancelled: {reason}", metrics=metrics
+            )
         if state == "failed":
             await registry.remove(attempt.attempt_id)
             return AttemptCheckResult.failed(progress.get("error") or "")

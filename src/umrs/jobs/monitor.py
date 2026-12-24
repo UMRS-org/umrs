@@ -398,6 +398,8 @@ class AttemptMonitor:
         """Mark the job cancelled after its backend confirms cancellation."""
         self._timeout_streaks.pop(attempt.attempt_id, None)
         reason = (result.exit_reason or "cancelled").removeprefix("cancelled: ")
+        if result.metrics:
+            self.job_store.update_attempt_metrics(attempt.attempt_id, result.metrics)
         self.job_store.cancel_job(
             attempt.job_id,
             reason=reason,

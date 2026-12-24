@@ -286,17 +286,22 @@ class TestStatusChecker:
         assert store.put_object.call_args.kwargs["Key"] == result.metrics["s3_key"]
 
     @pytest.mark.parametrize(
-        ("progress", "expected_reason"),
+        ("progress", "expected_status", "expected_reason"),
         [
-            ({"status": "failed", "error": "evaluation failed"}, "evaluation failed"),
+            (
+                {"status": "failed", "error": "evaluation failed"},
+                "failed",
+                "evaluation failed",
+            ),
             (
                 {"status": "cancelled", "cancel_reason": "stop requested"},
+                "cancelled",
                 "cancelled: stop requested",
             ),
         ],
     )
     def test_failed_and_cancelled_jobs_keep_exit_reason_then_are_removed(
-        self, progress, expected_reason
+        self, progress, expected_status, expected_reason
     ):
         registry = ModelEvalTaskRegistry()
         ctx = _ctx()
@@ -311,7 +316,7 @@ class TestStatusChecker:
 
         result = asyncio.run(register_and_check())
 
-        assert result.status == "failed"
+        assert result.status == expected_status
         assert result.exit_reason == expected_reason
 
     def test_running_job_stays_registered(self):
