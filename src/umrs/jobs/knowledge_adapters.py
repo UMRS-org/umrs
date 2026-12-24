@@ -3236,12 +3236,14 @@ def _extract_chat_endpoint(project_id: str) -> tuple[str, str] | None:
 
     An explicit UMRS_AGENT_LITELLM_URL wins (the resolver's one declared
     exception, DEC-063), so sites that configured it keep their behaviour.
-    Otherwise the chat model is resolved through the gated registry resolver
-    (ADR-068, gap D-63): a sensitive project is never handed a public
-    passthrough row (refused by name, ``source_class_refused``, 2026-11-24).
-    UMRS_KNOWLEDGE_EXTRACT_MODEL, when set, picks among the candidates; it
-    may name an ADR-106 role alias (ADR-116 D-2).
+    Otherwise ``extra.service_roles.knowledge_extraction`` supplies this
+    front's role order, or the ADR-106 defaults below apply. Resolution stays
+    behind the gated registry resolver (ADR-068, gap D-63): a sensitive project
+    is never handed a public passthrough row (refused by name,
+    ``source_class_refused``, 2026-11-24). UMRS_KNOWLEDGE_EXTRACT_MODEL, when
+    set, still pins one model or ADR-106 role alias (ADR-116 D-2).
     """
+    from umrs.knowledge.service_roles import resolve_service_role_candidates
     from umrs.orchestrator import registry_route
 
     wanted = os.environ.get("UMRS_KNOWLEDGE_EXTRACT_MODEL", "").strip()
@@ -3249,15 +3251,26 @@ def _extract_chat_endpoint(project_id: str) -> tuple[str, str] | None:
         explicit = registry_route.agent_url_exception(project_id)
         if explicit:
             return explicit, wanted or "gpt-oss"
-        candidates = registry_route.resolve_candidates(
-            project_id, wanted or None, rows=_registry_chat_candidates(project_id)
-        )
+        rows = _registry_chat_candidates(project_id)
+        if wanted:
+            candidates = _ranked_candidates(
+                registry_route.resolve_candidates(project_id, wanted, rows=rows)
+            )
+        else:
+            candidates = resolve_service_role_candidates(
+                project_id,
+                "knowledge_extraction",
+                role="chat",
+                default_roles=_EXTRACT_ROLE_ORDER,
+                avoid_roles=_EXTRACT_AVOID_ROLES,
+                rows=rows,
+            )
     except registry_route.RegistryRouteRefused as exc:
         logger.warning("Extraction endpoint refused: %s", exc)
         return None
     if not candidates:
         return None
-    best = _ranked_candidates(candidates)[0]
+    best = _ranked_candidates(candidates)[0] if wanted else candidates[0]
     return best.litellm_url, _served_model_name(best)
 
 
