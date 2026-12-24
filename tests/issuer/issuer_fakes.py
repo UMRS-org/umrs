@@ -174,6 +174,9 @@ class MemoryStore:
         ]
         return [key.fingerprint for key in gone], self._end(ends)
 
+    def can_remove_keys(self) -> bool:
+        return True
+
     def sweep_keys(self, now: float) -> list[tuple[str, str]]:
         enabled = {item.username for item in self.accounts if not item.disabled}
         names = {key.username for key in self.keys.values()} - enabled

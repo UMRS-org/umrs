@@ -16,7 +16,7 @@ from umrs.issuer.app import create_app
 from umrs.issuer.config import ConfigError
 from umrs.issuer.refusal import Refusal
 from umrs.issuer.security_key import check_signature, enrolment_text, login_text, read_public_key
-from umrs.issuer.service import KEY_ADD_SEC, KEY_CHALLENGE_SEC, MOST_KEYS
+from umrs.issuer.service import KEY_CHALLENGE_SEC, KEY_CHANGE_SEC, MOST_KEYS
 
 ACCEPT = {"security_keys": "accept"}
 TWO_FACTORS = {"acr": "urn:example:2fa"}
@@ -336,14 +336,34 @@ def test_an_old_login_adds_no_key(institution):
     place = institution(**ACCEPT)
     grant = place.log_in(**TWO_FACTORS).grant
     begun = place.issuer.start_key_enrolment(grant)
-    place.clock.value += KEY_ADD_SEC
+    place.clock.value += KEY_CHANGE_SEC
     assert _refusal(place.issuer.start_key_enrolment, grant).name == "login_too_old"
     signature = SoftKey().sign(enrolment_text(ISSUER, "alice", begun["challenge"]))
     refused = _refusal(place.issuer.add_key, grant, begun["challenge"], signature)
     assert refused.name == "login_too_old"
-    # The age is the login's here, not that of the session at the provider.
-    login = place.log_in(auth_time=int(place.clock()) - 3000, **TWO_FACTORS)
-    place.issuer.start_key_enrolment(login.grant)
+    # The age is that of the second factor, not of the login here: a session
+    # left open at the provider does not add a key.
+    for age, adds in ((KEY_CHANGE_SEC, False), (KEY_CHANGE_SEC - 1, True)):
+        login = place.log_in(auth_time=int(place.clock()) - age, **TWO_FACTORS)
+        if adds:
+            assert place.issuer.start_key_enrolment(login.grant)["username"] == "alice"
+        else:
+            refused = _refusal(place.issuer.start_key_enrolment, login.grant)
+            assert refused.name == "login_too_old"
+
+
+@pytest.mark.parametrize("mode", ["off", "enforce"])
+def test_removing_a_key_takes_the_same_proof_as_adding_one(institution, mode):
+    place = institution(**ACCEPT, second_factor={"admins": mode})
+    key, one_factor = SoftKey(), place.log_in().grant
+    grant = place.log_in(**TWO_FACTORS).grant
+    _enrol(place, key, grant)
+    refused = _refusal(place.issuer.remove_key, one_factor, key.fingerprint)
+    assert refused.name == "second_factor_required"
+    place.clock.value += KEY_CHANGE_SEC
+    assert _refusal(place.issuer.remove_key, grant, key.fingerprint).name == "login_too_old"
+    assert [found.fingerprint for found in place.issuer.keys(one_factor)] == [key.fingerprint]
+    assert place.issuer.remove_key(_log_in(place, key).grant, key.fingerprint) == 1
 
 
 def test_a_key_login_can_add_the_next_key(enrolled):
@@ -417,7 +437,7 @@ def test_a_key_removed_during_its_login_gives_no_grant(enrolled, monkeypatch):
 def test_nobody_removes_the_key_of_somebody_else(enrolled):
     place, key = enrolled()
     place.store.put(account("site-a", "bob", subject="subject-bob"))
-    bob = place.log_in(sub="subject-bob").grant
+    bob = place.log_in(sub="subject-bob", **TWO_FACTORS).grant
     assert place.issuer.keys(bob) == []
     assert _refusal(place.issuer.remove_key, bob, key.fingerprint).name == "key_unknown"
     assert _log_in(place, key).username == "alice"
@@ -447,6 +467,42 @@ def test_the_operator_adds_a_key_for_somebody_without_a_provider(institution, au
     assert _why(place.issuer.add_key_of, "bob", SoftKey(PLAIN).line) == ("key_refused", "key_type")
     place.store.put(account("site-b", "bob", subject="b"), account("site-a", "bob", subject="a"))
     assert _refusal(place.issuer.add_key_of, "bob", SoftKey().line).name == "identity_ambiguous"
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_the_operator_adds_no_key_to_a_name_that_may_be_two_people(institution, disabled):
+    """Bob at site-a is not linked; the one at site-b is somebody else."""
+    place = institution(**ACCEPT)
+    other = account("site-b", "bob", role="admin", subject="somebody", disabled=disabled)
+    place.store.put(other)
+    refused = _refusal(place.issuer.add_key_of, "bob", SoftKey().line)
+    assert (refused.name, refused.user) == ("identity_ambiguous", "bob")
+    assert place.issuer.keys_of("bob") == []
+    # A closed record that names nobody does not stand in the way.
+    place.store.put(account("site-b", "bob", disabled=True))
+    assert place.issuer.add_key_of("bob", SoftKey().line)
+
+
+def test_a_key_of_nobody_in_particular_ends_when_a_record_is_linked(institution):
+    place, key = institution(**ACCEPT), SoftKey()
+    place.issuer.add_key_of("bob", key.line)
+    assert _log_in(place, key).username == "bob"
+    place.store.put(account("site-b", "bob", role="admin", subject="somebody"))
+    refused = _refusal(_log_in, place, key)
+    assert (refused.name, refused.key) == ("identity_ambiguous", key.fingerprint)
+
+
+def test_a_key_does_not_outlive_its_account_while_keys_are_off(enrolled, institution, audit):
+    place, key = enrolled()
+    off = institution()
+    off.issuer.sweep()
+    assert len(place.issuer.keys_of("alice")) == 1
+    sites = ("site-a", "site-b")
+    place.store.put(*(account(s, "alice", subject="subject-alice", disabled=True) for s in sites))
+    off.issuer.sweep()
+    assert audit[-1]["event"] == "login.key_removed"
+    place.store.put(*(account(s, "alice", subject="subject-alice") for s in sites))
+    assert _why(_log_in, place, key) == ("key_unknown", "removed")
 
 
 # ── settings and HTTP ───────────────────────────────────────────────────────

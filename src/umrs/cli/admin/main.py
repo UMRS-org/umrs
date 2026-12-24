@@ -65,8 +65,11 @@ _MUTATING_ACTIONS: frozenset = frozenset(
 
 
 # These can take a right away, and the login issuer reads the database record
-# only (ADR-137): without that record they have not worked.
-_ROW_ACTIONS: frozenset = frozenset({"set-role", "set-oidc-subject"})
+# only (ADR-137): without that record they have not worked. An administrator's
+# removal from a project has no cascade that would fail in its place.
+_ROW_ACTIONS: frozenset = frozenset(
+    {"set-role", "set-oidc-subject", "remove-from-project"}
+)
 
 
 def _mirror_user_write(args: argparse.Namespace, store: UserStore) -> int:
@@ -92,8 +95,8 @@ def _row_not_written(action: str, username: str) -> int:
     if action not in _ROW_ACTIONS:
         return 0
     print(
-        f"error: {action} has not reached the database, which still holds the old "
-        f"record of {username}. The user file is changed; run the command again "
+        f"error: {action} has not reached the database: the record of {username} "
+        "was not written there. The user file is changed; run the command again "
         "after the fix.",
         file=sys.stderr,
     )
@@ -925,6 +928,9 @@ def _delete_deprovision(
 
     # RS-0 S-2: end what the account holds while its record still exists.
     # A failed cascade does not stop this: the server's sweep reads the row.
+    # Without its subject, which another row may hold (unique index of 0113):
+    # the row could then never be written.
+    store.set_oidc_subject(args.username, "")
     written, _ = _disable_record(store, args.username)
     if not written:
         _say_not_deleted(args.username)
@@ -945,9 +951,9 @@ def _delete_deprovision(
 
 def _say_not_deleted(username: str) -> None:
     print(
-        f"error: {username} is not deleted: the database still holds the "
-        "old record. The user file is kept, disabled; run the command again "
-        "after the fix.",
+        f"error: {username} is not deleted: the disabled record was not written "
+        "to the database. The user file is kept, disabled; run the command "
+        "again after the fix.",
         file=sys.stderr,
     )
 

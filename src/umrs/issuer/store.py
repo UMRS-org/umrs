@@ -158,6 +158,7 @@ _RIGHTS = {
 #: Asked for only when security keys are accepted.
 _KEY_RIGHTS = {"login_keys": ("SELECT", "INSERT", "UPDATE")}
 _MAY = "SELECT has_table_privilege(%s, %s)"
+_EXISTS = "SELECT to_regclass(%s) IS NOT NULL"
 #: The audit rows are written with ``ON CONFLICT (event_id)``.
 _MAY_WRITE_AUDIT = "SELECT has_column_privilege('audit_events', 'event_id', 'SELECT')"
 
@@ -194,18 +195,28 @@ class IssuerStore:
         this an audit right that is missing would only lose the rows."""
         self._read(_ACCOUNTS_OF, (self._sites, ""))
         wanted = {**_RIGHTS, **(_KEY_RIGHTS if security_keys else {})}
-        if security_keys:
-            self._read(_KEY, ("",))
-        missing = [
+        absent = [table for table in wanted if not self._exists(table)]
+        if absent:
+            raise ConfigError(
+                f"the database has no table {', '.join(absent)}; run "
+                "`umrs-server admin migrate` on it"
+            )
+        missing = self._missing(wanted)
+        if not self._read(_MAY_WRITE_AUDIT)[0][0]:
+            missing.append("SELECT (event_id) on audit_events")
+        if missing:
+            raise ConfigError(f"the database role lacks {', '.join(missing)}")
+
+    def _exists(self, table: str) -> bool:
+        return bool(self._read(_EXISTS, (table,))[0][0])
+
+    def _missing(self, wanted: dict[str, tuple[str, ...]]) -> list[str]:
+        return [
             f"{right} on {table}"
             for table, rights in wanted.items()
             for right in rights
             if not self._read(_MAY, (table, right))[0][0]
         ]
-        if not self._read(_MAY_WRITE_AUDIT)[0][0]:
-            missing.append("SELECT (event_id) on audit_events")
-        if missing:
-            raise ConfigError(f"the database role lacks {', '.join(missing)}")
 
     # ── user records ────────────────────────────────────────────────────────
 
@@ -315,6 +326,12 @@ class IssuerStore:
 
         found: tuple[list[str], int] = self._calls.run(work, write=True)
         return found
+
+    def can_remove_keys(self) -> bool:
+        """Whether there is a table of keys that this role may change. An
+        issuer that does not accept keys runs without either."""
+        table = "login_keys"
+        return self._exists(table) and not self._missing({table: ("SELECT", "UPDATE")})
 
     def sweep_keys(self, now: float) -> list[tuple[str, str]]:
         """Remove the keys of people without an enabled record at any site;

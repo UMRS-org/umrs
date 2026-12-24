@@ -409,6 +409,7 @@ class TestAdminCLI:
         [
             (("set-role", "alice", "user"), 1),
             (("set-oidc-subject", "alice"), 1),
+            (("remove-from-project", "alice", "p1"), 1),
             (("add-to-project", "alice", "p1"), 0),
             (("add", "bob"), 0),
         ],
@@ -431,6 +432,8 @@ class TestAdminCLI:
         said = capsys.readouterr().err
         assert "users row not updated" in said
         assert ("run the command again" in said) == bool(missed)
+        # There may be no such record at all, as before `admin migrate`.
+        assert "old record" not in said
         # As before any database is set up: the user file is all there is.
         monkeypatch.setenv("UMRS_ADMIN_CLI_DB", "off")
         if command[0] != "add":

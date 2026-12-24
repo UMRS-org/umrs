@@ -42,8 +42,8 @@ _SHORTEST_ADMIN_SEC = 60
 PROVIDER_CALLS = 10
 #: Time to find the security key, touch it and type its PIN.
 KEY_CHALLENGE_SEC = 300
-#: A key can be added this long after the login that vouches for it.
-KEY_ADD_SEC = 900
+#: Keys can be added and removed this long after the second factor was proven.
+KEY_CHANGE_SEC = 900
 #: Security keys of one account at a time.
 MOST_KEYS = 5
 
@@ -133,6 +133,22 @@ def _state(site: str, records: dict[str, Account], subject: str | None) -> str:
     if subject is not None and not _opens(account, [*records.values()], subject):
         return "not_linked"
     return "disabled" if account.disabled else "enabled"
+
+
+def _subject_for_key(username: str, records: list[Account]) -> str:
+    """Whose a key is that the operator adds: the subject the records name, or
+    ``""`` when none does. A disabled record counts when it names somebody."""
+    subjects = {
+        record.subject for record in records if record.subject or not record.disabled
+    }
+    if len(subjects) > 1:
+        raise Refusal(
+            "identity_ambiguous",
+            f"The records of {username} are not all linked to one login, so the key "
+            "could open an account of somebody else; link or unlink them first",
+            user=username,
+        )
+    return min(subjects, default="")
 
 
 class Issuer:
@@ -306,7 +322,7 @@ class Issuer:
                 user=key.username if key else "",
                 key=proof.fingerprint,
             )
-        accounts, now = self._accounts_of_user(key.username, key.subject), self._now()
+        accounts, now = self._accounts_of_key(key), self._now()
         grant = Grant(
             username=key.username,
             subject=key.subject,
@@ -319,6 +335,20 @@ class Issuer:
 
     # ── the security keys of an account ─────────────────────────────────────
 
+    def _accounts_of_key(self, key: SecurityKey) -> list[Account]:
+        """The enabled records it opens. A key added while no record was linked
+        does not say whose it is once one names somebody."""
+        records = self._store.accounts_of(key.username).values()
+        if not key.subject and any(record.subject for record in records):
+            raise Refusal(
+                "identity_ambiguous",
+                "The account was linked to a login after this security key was "
+                "added; the key has to be added again",
+                user=key.username,
+                key=key.fingerprint,
+            )
+        return self._accounts_of_user(key.username, key.subject)
+
     def _person(self, raw_grant: str) -> Grant:
         """The grant, if it still opens one of the person's records."""
         self._asked_keys()
@@ -326,21 +356,22 @@ class Issuer:
         self._accounts_of_user(grant.username, grant.subject)
         return grant
 
-    def _may_add_key(self, raw_grant: str) -> Grant:
-        """A key counts as a second factor from then on, so only a login that
-        proved one, just now, can add it: whatever ``second_factor`` says."""
+    def _may_change_keys(self, raw_grant: str) -> Grant:
+        """A key counts as a second factor, so only a login that proved one,
+        just now, can add or remove it: whatever ``second_factor`` says."""
         grant = self._person(raw_grant)
         if not grant.second_factor:
             raise Refusal(
                 "second_factor_required",
-                "Log in with a second factor to add a security key, "
-                "or ask an administrator to add it",
+                "Log in with a second factor to add or remove a security key, "
+                "or ask an administrator to do it",
                 user=grant.username,
             )
-        if grant.created_at + KEY_ADD_SEC <= self._now():
+        if grant.proven_at + KEY_CHANGE_SEC <= self._now():
             raise Refusal(
                 "login_too_old",
-                "Log in again, then add the security key",
+                "Log in again to add or remove a security key; if you are still "
+                "logged in at the identity provider, log out there first",
                 user=grant.username,
             )
         return grant
@@ -349,7 +380,7 @@ class Issuer:
         return enrolment_text(self.config.issuer, username, challenge)
 
     def start_key_enrolment(self, raw_grant: str) -> dict[str, Any]:
-        user = self._may_add_key(raw_grant).username
+        user = self._may_change_keys(raw_grant).username
         return {
             "username": user,
             **self._challenge(lambda text: self._enrolment_text(user, text)),
@@ -357,7 +388,7 @@ class Issuer:
 
     def add_key(self, raw_grant: str, challenge: str, signature: str) -> str:
         """The new key has to sign too: with its PIN, and by who holds it."""
-        grant = self._may_add_key(raw_grant)
+        grant = self._may_change_keys(raw_grant)
         text = self._enrolment_text(grant.username, challenge)
         proof = self._answered(text, signature)
         self._add_key(
@@ -375,12 +406,17 @@ class Issuer:
         """The operator's command: who the key belongs to is the operator's word."""
         self._asked_keys()
         fingerprint = read_public_key(public_key).fingerprint
-        records = self._store.accounts_of(username).values()
-        named = {record.subject for record in records if not record.disabled} - {""}
-        subject = min(named, default="")
-        self._accounts_of_user(username, subject)  # refuses when they name two
+        records = [*self._store.accounts_of(username).values()]
+        subject = _subject_for_key(username, records)
+        self._accounts_of_user(username, subject)  # refuses without an enabled one
         self._add_key(SecurityKey(fingerprint, username, subject, 0, "operator"))
         return fingerprint
+
+    def enabled_sites(self, username: str) -> list[str]:
+        """Where a key the operator has just added opens the account: its
+        enabled records all name one login, or none does."""
+        records = self._store.accounts_of(username).values()
+        return sorted(record.site for record in records if not record.disabled)
 
     def _add_key(self, key: SecurityKey) -> None:
         user, shown = key.username, key.fingerprint
@@ -406,7 +442,7 @@ class Issuer:
 
     def remove_key(self, raw_grant: str, key: str) -> int:
         """One of the person's own keys. How many logins ended with it."""
-        user = self._person(raw_grant).username
+        user = self._may_change_keys(raw_grant).username
         return self._remove_keys(user, key, "person")[1]
 
     def remove_keys_of(self, username: str, key: str | None) -> int:
@@ -623,7 +659,8 @@ class Issuer:
         """End the grants of disabled and deleted accounts; clean up."""
         for username, count in Counter(self._store.sweep(self._now())).items():
             _audit_revoked(username, "account_disabled", count)
-        if self.config.security_keys:
+        # Also while they are not accepted: a key must not outlive its account.
+        if self._store.can_remove_keys():
             for username, key in self._store.sweep_keys(self._now()):
                 _audit_key_removed("issuer", username, key, "account_disabled")
 
