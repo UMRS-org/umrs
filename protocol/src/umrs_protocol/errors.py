@@ -171,6 +171,28 @@ WORKFLOWS_ERRORS = {
     "workflows.endpoint_overrides_need_provision": 403,
 }
 
+SELECTION_ERRORS = {
+    # ADR-115 D-7 (S4, 2026-12-24): a workflow's `selection` block and the
+    # objects a run selects. Every item of the input manifest is read by the
+    # server; a selection it cannot attest is refused by one of these.
+    "selection.invalid_declaration": 400,
+    "selection.invalid": 400,
+    "selection.manifest_reserved": 400,
+    "selection.refs_required": 400,
+    "selection.duplicate_ref": 400,
+    "selection.extension_refused": 400,
+    "selection.bucket_denied": 403,
+    "selection.object_missing": 404,
+    "selection.input_unverified": 409,
+    "selection.input_changed": 409,
+    "selection.digest_mismatch": 409,
+    "selection.stem_collision": 409,
+    "selection.chunked_unavailable": 409,
+    "selection.input_batch_unavailable": 409,
+    "selection.too_many_items": 413,
+    "selection.too_large": 413,
+}
+
 OPS_ERRORS = {
     # WP-16 round 2 (ops family conversion): additive only.
     "ops.governance_unavailable": 503,
@@ -1530,6 +1552,7 @@ def known_error_codes() -> dict[str, int]:
         JOBS_ERRORS,
         OPS_ERRORS,
         WORKFLOWS_ERRORS,
+        SELECTION_ERRORS,
         MODELS_ERRORS,
         ENDPOINTS_ERRORS,
         LOOPS_ERRORS,

@@ -72,6 +72,9 @@ SIGNED_FIELDS: tuple[str, ...] = (
     "source_sha256",
     "parameters",
     "input_files",
+    # ADR-115 D-7: the digest of the input manifest the server froze for the
+    # run's selection (None when the run selects nothing).
+    "input_manifest_digest",
     "lane",
     "partition",
     "account",
@@ -86,6 +89,8 @@ STALE_FIELDS: tuple[str, ...] = (
     # ADR-113 D-4: the digest of the version's files (closes the ADR-105
     # known limit "signs the catalog version, not a hash").
     "source_sha256",
+    # ADR-115 D-7: a selected object replaced or re-verified since the plan.
+    "input_manifest_digest",
     "lane",
     "partition",
     "account",

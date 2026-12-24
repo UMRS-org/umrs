@@ -72,6 +72,7 @@ from umrs.pipeline_sdk.staged_s3 import (
 from umrs.pipeline_sdk.step import StepContext, StepResult
 
 from .step_executor import StepExecutionError
+from .workflow_selection import SelectionRefused, check_staged, manifest_of
 
 logger = logging.getLogger(__name__)
 
@@ -380,12 +381,16 @@ def stage_request(
         raise StepExecutionError("setup", f"stage_inputs: {exc}") from exc
     params = params or {}
     named = {n: params[n] for n in stage_inputs.get("params", []) if n in params}
-    return {
+    request: dict[str, Any] = {
         "owner": owner or "",
         "step": str(spec.get("name") or ""),
         "stage_inputs": stage_inputs,
         "params": named,
     }
+    manifest = manifest_of(params)
+    if manifest is not None:  # ADR-115 D-7: the run's frozen input manifest
+        request["input_manifest"] = manifest
+    return request
 
 
 def _param_refs(name: str, value: Any, input_bucket: str) -> list[tuple[str, str]]:
@@ -577,6 +582,15 @@ def _sized_objects(
     return list(objects.values())
 
 
+def _check_frozen(req: Mapping[str, Any], staged: list[StagedObject]) -> None:
+    """ADR-115 D-7: a selected object is staged only as the version the
+    run's manifest froze; a replaced one refuses the step by name."""
+    try:
+        check_staged(req.get("input_manifest"), staged)
+    except SelectionRefused as exc:
+        raise StepExecutionError("setup", f"{exc.code}: {exc}") from exc
+
+
 def build_stage_plan(
     ctx: StepContext,
     s3_client: Any = None,
@@ -595,6 +609,7 @@ def build_stage_plan(
     _check_count(len(refs), caps)
     _check_scopes(ctx, str(req["owner"]), [b for b, _ in refs + prefixes])
     staged = _sized_objects(s3_client, refs, prefixes, caps)
+    _check_frozen(req, staged)
     _check_totals(staged, caps)
     paths = _PathAllocator()
     return StagePlan(

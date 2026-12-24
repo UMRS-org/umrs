@@ -42,6 +42,7 @@ from umrs.server.workflow_catalog_versions import (
     retire_version_files,
     sweep_pending_removals,
 )
+from umrs.server.workflow_selection import admit_run as admit_selection
 from umrs.server.workflow_serving_view import job_only_serving, safe_serving
 from umrs.server.workflow_versions import (
     CODE_UNAVAILABLE,
@@ -2188,6 +2189,7 @@ def _handle_run_workflow(
     caller_is_admin: bool = False,
     idempotency_key: str | None = None,
     user_work_project: str | None = None,
+    ingest: bool = False,
 ) -> str:
     """Trigger execution of a registered workflow.
 
@@ -2210,6 +2212,14 @@ def _handle_run_workflow(
     ingest event's project, which the HPC lane rule (ADR-112) uses when no
     verified caller project exists. It grants nothing else (no ADR-080
     project share, no verified provenance).
+
+    A workflow that declares ``selection`` (ADR-115 D-7) has the selected
+    objects read and frozen here, for every caller (HTTP trigger, plan
+    commit, run definition, ZMQ): the run's parameters then carry the input
+    manifest the server built, and a selection it cannot attest is refused
+    by name (``selection.*``). ``ingest`` is set only by
+    :func:`run_ingest_workflow`, whose parameters the server composed: it
+    freezes nothing.
     """
     payload, error = _run_workflow_request(payload_str)
     if error:
@@ -2240,6 +2250,14 @@ def _handle_run_workflow(
         # origin; EndpointPlanRefused is a ValueError with a typed code)
         # before anything is accepted.
         check_trigger_overrides(params, payload)
+        # ADR-115 D-7: the selection, read and frozen by the server.
+        payload["params"] = params = admit_selection(
+            target.workflow_json,
+            params,
+            owner=client_id,
+            project=caller_project,
+            internal=ingest,
+        )
     except ValueError as exc:
         return _run_refusal(exc)
     existing_job = _existing_durable_job(job_backend, params, idempotency_key)
@@ -2391,7 +2409,7 @@ def run_ingest_workflow(
     payload_str = _drop_untrusted_identity_claim(payload_str, False)
     try:
         return _handle_run_workflow(
-            client_id, payload_str, user_work_project=event_project
+            client_id, payload_str, user_work_project=event_project, ingest=True
         )
     except Exception as exc:  # as _dispatch_workflow_command
         logger.exception("ingest-triggered workflow run failed")
