@@ -10,6 +10,7 @@ import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
+from urllib.parse import quote
 
 from umrs.cli.completion import (
     emit_completion_if_requested,
@@ -3857,6 +3858,7 @@ _HTTPS_ACTIONS = {
     "hpc": ("hpc_action", {"show", "link", "unlink"}),
     "vision": ("vision_action", {"submit", "status", "get", "cancel"}),
     "project": ("project_action", {"list", "info"}),
+    "source": ("source_action", {"list", "tree"}),
 }
 
 
@@ -3936,7 +3938,7 @@ def _is_https_only(args) -> bool:
         )
         or _is_bucket_status(args)
         or _is_model_with_files(args)
-        or args.action in {"grant", "quota", "hpc", "vision"}
+        or args.action in {"grant", "quota", "hpc", "vision", "source"}
         or _is_caller_project_action(args)
         or getattr(args, "bucket_action", None) == "access"
     )
@@ -5178,6 +5180,53 @@ def _action_project_https(ctx) -> int:
     return 1
 
 
+def _source_https_request(transport, args) -> dict:
+    """Read the source catalogue or one directory through the shared transport."""
+    from umrs.client.http_reply import data_reply
+
+    if args.source_action == "list":
+        result = transport.request("GET", "/umrs/sources")
+        return data_reply(result, "sources")
+    source_id = quote(args.source_id, safe="")
+    result = transport.request(
+        "GET", f"/umrs/sources/{source_id}/tree", params={"path": args.path}
+    )
+    return data_reply(result, "entries")
+
+
+def _print_source_list(parsed: dict) -> None:
+    sources = parsed.get("sources") or []
+    if not sources:
+        print("(no sources)")
+        return
+    for source in sources:
+        print(
+            f"{source.get('id', '?')}  {source.get('name', '?')}  "
+            f"{source.get('kind', '?')}  {source.get('lane', '?')}"
+        )
+
+
+def _print_source_tree(parsed: dict) -> None:
+    entries = parsed.get("entries") or []
+    if not entries:
+        print("(no entries)")
+        return
+    for entry in entries:
+        kind = "directory" if entry.get("is_dir") else "file"
+        print(f"{kind:<9}  {entry.get('path') or entry.get('name', '?')}")
+
+
+def _action_source_https(ctx) -> int:
+    show = _print_source_list if ctx.args.source_action == "list" else _print_source_tree
+    return _run_https_command(
+        ctx, lambda transport: _source_https_request(transport, ctx.args), show
+    )
+
+
+def _refuse_source_without_https(ctx) -> int:
+    return _refuse_without_https(ctx, f"source {ctx.args.source_action}")
+
+
 def _action_https_entry(ctx) -> int:
     """HTTPS when ``main`` opened no queue for it; else the ZeroMQ handler."""
     if _is_run_with_files(ctx.args):
@@ -5204,6 +5253,7 @@ def _action_https_entry(ctx) -> int:
         "hpc": (_action_hpc_https, _refuse_hpc_without_https),
         "vision": (_action_vision_https, _refuse_vision_without_https),
         "project": (_action_project_https, _action_project),
+        "source": (_action_source_https, _refuse_source_without_https),
     }[ctx.args.action]
     if ctx.control_mq is None and (
         _is_https_action(ctx.args, _get_gateway_url_from_ctx(ctx))
@@ -7745,6 +7795,7 @@ _ACTION_HANDLERS = {
     "grant": _action_https_entry,
     "data": _action_data,
     "project": _action_https_entry,
+    "source": _action_https_entry,
     # Legacy flat commands (backward compat)
     "list_buckets": _action_list_buckets,
     "purge_remote_buckets": _action_purge_remote_buckets,
@@ -8848,6 +8899,32 @@ def main():
         action="store_true",
         default=False,
         help="Attempt a real container build (podman/docker) to verify the Dockerfile",
+    )
+
+    # --- External source catalogue (read-only over HTTPS) ---
+    source_p = subparsers.add_parser("source", help="Read external data sources")
+    source_sub = source_p.add_subparsers(dest="source_action", required=True)
+    source_list_p = source_sub.add_parser("list", help="List visible sources")
+    source_list_p.add_argument(
+        "--json",
+        dest="output",
+        action="store_const",
+        const="json",
+        default=argparse.SUPPRESS,
+        help="Emit the server source records as JSON",
+    )
+    source_tree_p = source_sub.add_parser("tree", help="List one source directory")
+    source_tree_p.add_argument("source_id", help="Source identifier")
+    source_tree_p.add_argument(
+        "--path", default="", help="Directory prefix relative to the source root"
+    )
+    source_tree_p.add_argument(
+        "--json",
+        dest="output",
+        action="store_const",
+        const="json",
+        default=argparse.SUPPRESS,
+        help="Emit the server directory entries as JSON",
     )
 
     # --- Monitor (TUI dashboard) ---
