@@ -427,9 +427,9 @@ def test_a_cancel_waits_out_a_short_hold_of_the_jobs_lock(monkeypatch):
     from umrs.jobs.store import JobStoreError
 
     monkeypatch.setattr(store_mod.time, "sleep", lambda _s: None)
-    store, conn = _store((False,), (False,), (True,), ("job-1",), None, None)
+    store, conn = _store((False,), (False,), (True,), ("job-1", None), None, None)
     store.cancel_job("job-1", reason="r")
-    assert conn.ended == ["commit"]
+    assert conn.ended == ["commit", "commit"]  # the cancel, then its parent
     held, _conn = _store(*[(False,)] * store_mod._CANCEL_LOCK_TRIES)
     with pytest.raises(JobStoreError, match="Could not acquire lock"):
         held.cancel_job("job-1", reason="r")
