@@ -225,3 +225,26 @@ def test_graph_neighbors_route_filters_and_bounds_one_hop(monkeypatch: Any) -> N
     _assert_maximum_limit_pages(monkeypatch)
     _assert_access_denial(monkeypatch)
     _assert_strict_unknown_graph(monkeypatch)
+
+
+def test_neighbors_filters_node_type_before_pagination(monkeypatch: Any) -> None:
+    pool = _knowledge_pool(
+        nodes=[
+            _node("n-center"),
+            _node("n-a"),
+            _node("n-b", graph_id="", node_type="entity"),
+            _node("n-c"),
+            _node("n-d", node_type="entity"),
+        ]
+    )
+    client = _client([_graph_row()] * 3, monkeypatch, knowledge_pool=pool)
+
+    first = _get(client, node_type="concept", limit=1)
+    second = _get(client, node_type="concept", limit=1, offset=1)
+    assert _edge_ids(first) == ["e-01"]
+    assert _edge_ids(second) == ["e-03"]
+    assert first.json()["neighbors"][0]["neighbor"]["node_type"] == "concept"
+    assert second.json()["neighbors"][0]["neighbor"]["node_type"] == "concept"
+
+    # The unfiltered route keeps its existing page and legacy-node behavior.
+    assert _edge_ids(_get(client, limit=2)) == ["e-01", "e-02"]

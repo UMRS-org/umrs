@@ -38,6 +38,7 @@ async def get_graph_neighbors(
     request: Request,
     node_id: str = Query(..., min_length=1),
     rel: str | None = Query(None),
+    node_type: str | None = Query(None),
     direction: str = Query("both", pattern="^(outgoing|incoming|both)$"),
     offset: int = Query(0, ge=0),
     limit: int = Query(
@@ -70,6 +71,7 @@ async def get_graph_neighbors(
         graph_id=graph.graph_id,
         node_id=node_id,
         relation=rel,
+        node_type=node_type,
         direction=direction,
         limit=limit,
         offset=offset,
