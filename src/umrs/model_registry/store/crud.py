@@ -952,6 +952,33 @@ class ModelStore:
             row = cur.fetchone()
         return CertificationResult.from_row(row) if row is not None else None
 
+    def invalidate_certification(
+        self, model_id: str, cert_id: str, reason: str
+    ) -> CertificationResult | None:
+        """Invalidate one certification without changing its first invalidation."""
+        if not reason.strip():
+            raise ValueError("Certification invalidation reason must not be empty")
+
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE model_certifications
+                SET invalidated_at = COALESCE(invalidated_at, NOW()),
+                    invalidated_reason = CASE
+                        WHEN invalidated_at IS NULL THEN %s
+                        ELSE invalidated_reason
+                    END
+                WHERE model_id = %s AND cert_id = %s
+                RETURNING cert_id, model_id, model_name, launcher_fingerprint,
+                          sif_version, sif_sha256, certified_config, smoke_test_result,
+                          certified_at, tester, notes, invalidated_at, invalidated_reason
+                """,
+                (reason, model_id, cert_id),
+            )
+            row = cur.fetchone()
+            self.conn.commit()
+        return CertificationResult.from_row(row) if row is not None else None
+
     # -------------------------------------------------------------------------
     # Model Policies (U-805)
     # -------------------------------------------------------------------------

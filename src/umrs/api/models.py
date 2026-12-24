@@ -122,7 +122,8 @@ class ServingProfileRequest(BaseModel):
         None, ge=1, le=65535, description="External service port"
     )
     readiness_probe: str | None = Field(
-        None, description="Readiness probe kind: models, chat, or http"
+        None,
+        description="Readiness probe kind: models, chat, http, or a role probe",
     )
     readiness_path: str | None = Field(
         None, description="HTTP readiness path for non-OpenAI services"
@@ -2444,6 +2445,18 @@ class CertificationRecordRequest(BaseModel):
     notes: str = ""
 
 
+class CertificationInvalidationRequest(BaseModel):
+    """Reason for administratively superseding certification evidence."""
+
+    reason: str = Field(..., min_length=1)
+
+    @model_validator(mode="after")
+    def _reason_is_not_blank(self) -> "CertificationInvalidationRequest":
+        if not self.reason.strip():
+            raise ValueError("reason must not be blank")
+        return self
+
+
 def _certification_model_error(model_id: str, exc: Exception) -> None:
     """Project model lookup failures onto the existing model API envelope."""
     if isinstance(exc, ModelNotFoundError):
@@ -2512,6 +2525,37 @@ async def get_model_certification(
         _certification_model_error(model_id, exc)
 
     result = store.get_certification(model_id, cert_id)
+    if result is None:
+        raise_typed(
+            PlatformError.models("not_found", f"Certification not found: {cert_id}")
+        )
+    return result.to_dict()
+
+
+@router.post(
+    "/{model_id}/certifications/{cert_id}/invalidate",
+    summary="Invalidate model certification evidence",
+)
+async def invalidate_model_certification(
+    model_id: str,
+    cert_id: str,
+    request: CertificationInvalidationRequest,
+    ctx: AccessContext = Depends(get_access_context),
+    store: ModelStore = Depends(get_model_store),
+) -> dict[str, Any]:
+    """Invalidate one certification after the normal model ACL lookup."""
+    if not ctx.is_admin:
+        raise_typed(
+            PlatformError.models(
+                "forbidden", "Only administrators can invalidate model certifications"
+            )
+        )
+    try:
+        store.get_model(model_id, ctx)
+    except (ModelNotFoundError, PermissionDeniedError) as exc:
+        _certification_model_error(model_id, exc)
+
+    result = store.invalidate_certification(model_id, cert_id, request.reason)
     if result is None:
         raise_typed(
             PlatformError.models("not_found", f"Certification not found: {cert_id}")

@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 
 from .co_serve import CO_SERVED_BY_KEY
 from .endpoint_access import ACCESS_BASE_KEY, OWNER_BASE, is_owner_base
+from .role_probes import ROLE_PROBES
 from .serve_window import start_clock, window_fields
 
 if TYPE_CHECKING:
@@ -134,6 +135,13 @@ ENDED_STATUSES = (
 #: ADR-109 D-2: statuses a co-served row takes over from its primary (the
 #: job drains or ended, so every serving of it does).
 _FOLLOWED_STATUSES = (EndpointStatus.DRAINING, *ENDED_STATUSES)
+
+#: Statuses of a row whose engine has not answered yet: never routable.
+_BEFORE_READY = (
+    EndpointStatus.PENDING,
+    EndpointStatus.PROVISIONING,
+    EndpointStatus.STARTING,
+)
 
 #: The metadata stamp a status transition writes.
 _TRANSITION_STAMPS = {
@@ -713,6 +721,18 @@ class EndpointRegistry:
             return endpoint
         return None
 
+    def _awaiting_role_probe(self, job_id: str) -> RegisteredEndpoint | None:
+        """The row when it still has to pass its role probe to become READY."""
+        with self._lock:
+            endpoint = self._by_job_id.get(job_id)
+        if (
+            endpoint is not None
+            and endpoint.status in _BEFORE_READY
+            and endpoint.metadata.get("readiness_probe") in ROLE_PROBES
+        ):
+            return endpoint
+        return None
+
     def mark_draining(self, job_id: str) -> RegisteredEndpoint | None:
         """Stop routing new requests to this endpoint (ADR-106 D-5).
 
@@ -746,10 +766,14 @@ class EndpointRegistry:
         Degraded endpoints are still ``is_usable`` (they may serve partial
         traffic), and the durable checker will re-poll on the next cycle
         to attempt a recovery transition to READY. A DRAINING row stays
-        DRAINING (ADR-106 D-5).
+        DRAINING (ADR-106 D-5). A row that was never READY and has a role
+        probe (D-67) keeps its status: DEGRADED rows get traffic, and this
+        server answered its role wrongly.
         """
-        return self._draining(job_id) or self.update_status(
-            job_id, EndpointStatus.DEGRADED
+        return (
+            self._draining(job_id)
+            or self._awaiting_role_probe(job_id)
+            or self.update_status(job_id, EndpointStatus.DEGRADED)
         )
 
     def mark_failed(self, job_id: str, error: str) -> RegisteredEndpoint | None:

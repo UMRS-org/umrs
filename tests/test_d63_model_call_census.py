@@ -93,6 +93,7 @@ MODEL_CALL_CENSUS = {
     "jobs/monitor.py": "lifecycle",  # records a provisioning job's address
     "orchestrator/hybrid/wrappers/base.py": "lifecycle",
     "orchestrator/readiness.py": "lifecycle",
+    "orchestrator/role_probes.py": "lifecycle",  # fixed text or operator fixtures only
     "orchestrator/service.py": "lifecycle",
     # ADR-088 watch: the site's own model, site events, no project.
     "server/security_watch_composition.py": "site_scope",
