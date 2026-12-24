@@ -36,6 +36,15 @@ class CatalogObjectMeta:
     extracted_text_ref: str | None = None
     extracted_knowledge_ref: str | None = None
     error_note: str | None = None
+    content_sha256: str | None = None
+    checksum_basis: str = "raw_bytes"
+    size_bytes: int | None = None
+    mime_type: str | None = None
+    storage_ref: str | None = None
+    asset_class: str = "unknown"
+    facets: dict[str, Any] = field(default_factory=dict)
+    facets_extractor: str | None = None
+    node_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -65,6 +74,15 @@ class CatalogObjectMeta:
             extracted_text_ref=data.get("extracted_text_ref"),
             extracted_knowledge_ref=data.get("extracted_knowledge_ref"),
             error_note=data.get("error_note"),
+            content_sha256=data.get("content_sha256"),
+            checksum_basis=str(data.get("checksum_basis") or "raw_bytes"),
+            size_bytes=data.get("size_bytes"),
+            mime_type=data.get("mime_type"),
+            storage_ref=data.get("storage_ref"),
+            asset_class=str(data.get("asset_class") or "unknown"),
+            facets=dict(data.get("facets") or {}),
+            facets_extractor=data.get("facets_extractor"),
+            node_id=data.get("node_id"),
         )
 
     @classmethod
