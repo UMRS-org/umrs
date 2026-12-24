@@ -42,16 +42,24 @@ PROXY = "registry.example.org/squid@sha256:" + "b" * 64
 
 
 class FakePodman:
-    """Keeps containers and networks; publishes instances on ``port``."""
+    """Keeps containers, networks and secrets; publishes instances on ``port``.
+
+    A secret is what ``secret create`` got on stdin. A container keeps a copy
+    of the secrets it mounts (``mounted``), as podman does, and shows its
+    environment and secret names, never a secret's content, to ``inspect``."""
 
     def __init__(self, port: int = 41231, fail: str = "", on_run=None) -> None:
         self.port, self.fail, self.on_run = port, fail, on_run
         self.calls: list[tuple[str, ...]] = []
         self.containers: dict[str, dict] = {}
         self.networks: set[str] = set()
+        self.secrets: dict[str, str] = {}
+        self.mounted: dict[str, dict[str, str]] = {}
+        self._stdin = ""
 
-    def __call__(self, *args: str, **_kwargs):
+    def __call__(self, *args: str, **kwargs):
         self.calls.append(args)
+        self._stdin = kwargs.get("input_text") or ""
         if self.fail and self.fail in args:
             return self._answer(125, "", f"boom {self.fail}")
         handler = getattr(self, f"_{args[0]}", None)
@@ -70,10 +78,24 @@ class FakePodman:
             self.networks.discard(args[-1])
         return self._answer()
 
+    def _secret(self, args):
+        if args[1] == "create" and args[2] in self.secrets:
+            return self._answer(125, "", "secret name in use")
+        if args[1] == "create":
+            self.secrets[args[2]] = self._stdin
+        elif self.secrets.pop(args[-1], None) is None:
+            return self._answer(1, "", "no such secret")
+        return self._answer()
+
     def _run(self, args):
         labels = dict(a.split("=", 1) for a in _args_after(args, "--label"))
-        self.containers[args[args.index("--name") + 1]] = {
-            "Config": {"Labels": labels},
+        name = args[args.index("--name") + 1]
+        wanted = [a.split(",", 1)[0] for a in _args_after(args, "--secret")]
+        if missing := [secret for secret in wanted if secret not in self.secrets]:
+            return self._answer(125, "", f"no such secret {missing}")
+        self.mounted[name] = {secret: self.secrets[secret] for secret in wanted}
+        self.containers[name] = {
+            "Config": {"Labels": labels, "Env": _args_after(args, "--env"), "Secrets": wanted},
             "State": {"Running": True, "ExitCode": 0},
             "NetworkSettings": {
                 "Ports": {"8000/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(self.port)}]}
@@ -90,6 +112,7 @@ class FakePodman:
     def _rm(self, args):
         if self.containers.pop(args[-1], None) is None:
             return self._answer(1, "", "no such container")
+        self.mounted.pop(args[-1], None)
         return self._answer()
 
     def _inspect(self, args):
@@ -204,6 +227,8 @@ def test_the_inline_host_offers_the_mcp_role_only_when_configured(monkeypatch, s
         (_manifest(), "absent", {}, "mcp.manifest_refused"),
         (_manifest(), "../docs", {}, "mcp.manifest_refused"),
         (_manifest(requires=["site-cert"]), "docs", {}, "mcp.manifest_refused"),
+        (_manifest(requires=["credential:token", "site-cert"]), "docs", {}, "mcp.manifest_refused"),
+        (_manifest(requires=["credential:../token"]), "docs", {}, "mcp.manifest_refused"),
         (_manifest(filesystem={"readonly": ["/data/../etc"]}), "docs", {}, "mcp.manifest_refused"),
         (_manifest(filesystem={"readonly": ["/a:/etc"]}), "docs", {}, "mcp.manifest_refused"),
         (_manifest(network={"outbound": ["*"]}), "docs", {}, "mcp.manifest_refused"),
