@@ -66,6 +66,26 @@ def test_pre_digest_bundles_still_verify_but_are_not_pinned(tmp_path):
     assert verify_bundle_integrity(bundle, _KEY) is True
 
 
+def test_partially_pinned_bundle_fails_integrity(tmp_path):
+    bundle = _signed_bundle(tmp_path)
+    (bundle / "edges.jsonl").write_text('{"edge_id": "e1", "label": "true"}\n')
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    manifest["tables"]["edges"] = {"count": 1, "file": "edges.jsonl"}
+    manifest.pop("hash")
+    manifest.pop("signature")
+    body = json.dumps(manifest, sort_keys=True).encode()
+    manifest["hash"] = hashlib.sha256(body).hexdigest()
+    manifest["signature"] = hmac.new(_KEY.encode(), body, hashlib.sha256).hexdigest()
+    (bundle / "manifest.json").write_text(json.dumps(manifest))
+    (bundle / "signature.sig").write_text(manifest["signature"])
+
+    assert not tables_pinned(manifest)
+    assert verify_bundle_integrity(bundle, _KEY) is False
+
+    (bundle / "edges.jsonl").write_text('{"edge_id": "e1", "label": "forged"}\n')
+    assert verify_bundle_integrity(bundle, _KEY) is False
+
+
 def test_a_pinned_entry_naming_a_path_fails(tmp_path):
     bundle = _signed_bundle(tmp_path)
     manifest = json.loads((bundle / "manifest.json").read_text())

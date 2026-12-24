@@ -1394,9 +1394,17 @@ def _table_entry_intact(bundle_dir: Path, entry: Any) -> bool:
 
 def tables_intact(bundle_dir: Path, manifest: dict[str, Any]) -> bool:
     """Every table the manifest pins by sha256 is present and unchanged
-    (entries without a digest — pre-2026-09-24 bundles — are not checked)."""
+    (entries without a digest — pre-2026-09-24 bundles — are not checked).
+
+    A signed manifest must pin either every listed table or none of them;
+    mixing the two would leave the unpinned tables outside integrity checks.
+    """
     tables = manifest.get("tables") or {}
-    return all(_table_entry_intact(bundle_dir, e) for e in tables.values())
+    entries = list(tables.values())
+    pinned = [bool(isinstance(e, dict) and e.get("sha256")) for e in entries]
+    if any(pinned) and not all(pinned):
+        return False
+    return all(_table_entry_intact(bundle_dir, e) for e in entries)
 
 
 def tables_pinned(manifest: dict[str, Any]) -> bool:
