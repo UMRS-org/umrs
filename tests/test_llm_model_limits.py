@@ -51,6 +51,22 @@ def _registry(metadata: dict) -> EndpointRegistry:
     return registry
 
 
+def _two_rows(first: dict, second: dict) -> EndpointRegistry:
+    """Two ready endpoints listed under the same id, ``first`` registered first."""
+    registry = _registry(first)
+    registry.register(
+        project_id="test-project",
+        model="glm-5.3",
+        job_id="job-2",
+        host="compute-02",
+        port=11434,
+        backend="slurm",
+        metadata={"served_model_name": "zai-org/GLM-5.3", **second},
+    )
+    registry.mark_ready("job-2")
+    return registry
+
+
 def _list(registry: EndpointRegistry, upstream: list[dict] | Exception) -> list[dict]:
     app = FastAPI()
     app.include_router(llm_api.router)
@@ -148,6 +164,86 @@ def test_a_value_the_upstream_already_sent_wins():
     assert entry["reasoning"] is False
 
 
+def test_listing_names_the_known_effort_levels_in_their_order():
+    metadata = {**_GLM_KNOWN, "reasoning_effort_levels": ["none", "high", "max"]}
+
+    [entry] = _list(_registry(metadata), [dict(_GLM_UPSTREAM)])
+
+    assert entry["reasoning_effort_levels"] == ["none", "high", "max"]
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {},
+        {"supports_reasoning_effort": True},  # provisioned before the levels were recorded
+        {"supports_reasoning_effort": True, "reasoning_effort_levels": "high"},
+        {"supports_reasoning_effort": True, "reasoning_effort_levels": ["", 3]},
+        {"supports_reasoning_effort": False, "reasoning_effort_levels": ["high"]},
+    ],
+)
+def test_unknown_effort_levels_are_absent(metadata):
+    [entry] = _list(_registry(metadata), [dict(_GLM_UPSTREAM)])
+
+    assert "reasoning_effort_levels" not in entry
+
+
+@pytest.mark.parametrize(
+    ("sent", "listed"),
+    [
+        ({"reasoning_effort_levels": ["low"]}, ["low"]),
+        ({"reasoning_effort_levels": [None, " low ", "low", "x" * 33]}, ["low"]),
+        ({"supports_reasoning_effort": False}, None),
+        ({"supports_reasoning_effort": False, "reasoning_effort_levels": ["low"]}, None),
+        # Junk never replaces the levels the endpoint knows.
+        ({"reasoning_effort_levels": [None]}, ["none", "high"]),
+        ({"reasoning_effort_levels": "high"}, ["none", "high"]),
+        ({"reasoning_effort_levels": []}, ["none", "high"]),
+        ({"reasoning_effort_levels": {}}, ["none", "high"]),
+        ({"reasoning_effort_levels": [str(n) for n in range(17)]}, ["none", "high"]),
+    ],
+)
+def test_effort_fields_the_upstream_already_sent_win(sent, listed):
+    metadata = {**_GLM_KNOWN, "reasoning_effort_levels": ["none", "high"]}
+
+    [entry] = _list(_registry(metadata), [{**_GLM_UPSTREAM, **sent}])
+
+    assert entry.get("reasoning_effort_levels") == listed
+
+
+@pytest.mark.parametrize("sent", [["low"], [None], "high"])
+def test_upstream_levels_are_dropped_when_effort_support_is_unknown(sent):
+    [entry] = _list(_registry({}), [{**_GLM_UPSTREAM, "reasoning_effort_levels": sent}])
+
+    assert entry["supports_reasoning_effort"] is None
+    assert "reasoning_effort_levels" not in entry
+
+
+def _effort(*levels: str) -> dict:
+    return {"supports_reasoning_effort": True, "reasoning_effort_levels": list(levels)}
+
+
+@pytest.mark.parametrize("swapped", [False, True])
+@pytest.mark.parametrize(
+    ("one", "other", "supported", "levels"),
+    [
+        (_effort("none", "high"), _effort("high", "max"), True, ["high"]),
+        (_effort("none", "high"), _effort("low", "max"), True, None),
+        # A row provisioned before the levels were recorded says nothing.
+        (_effort("none", "high"), {"supports_reasoning_effort": True}, True, ["none", "high"]),
+        (_effort("none", "high"), {}, True, ["none", "high"]),
+        (_effort("none", "high"), {"supports_reasoning_effort": False}, None, None),
+    ],
+)
+def test_rows_sharing_an_id_list_the_efforts_they_all_take(one, other, supported, levels, swapped):
+    rows = (other, one) if swapped else (one, other)
+
+    [entry] = _list(_two_rows(*rows), [dict(_GLM_UPSTREAM)])
+
+    assert entry["supports_reasoning_effort"] is supported
+    assert entry.get("reasoning_effort_levels") == levels
+
+
 def test_synthesized_entry_carries_the_limits_when_the_fetch_fails():
     error = httpx.ConnectError("down", request=httpx.Request("GET", "http://x"))
 
@@ -198,10 +294,54 @@ def test_junk_max_output_tokens_is_unknown(junk):
 
 
 def test_reasoning_model_derived_from_the_registry_name_table():
-    """glm-* carries reasoning-effort levels in the registry table, so it is
-    a reasoning model that honours reasoning_effort even with no stored caps."""
-    flags = endpoint_limit_metadata({"name": "glm-5.3", "capabilities": {}})
-    assert flags == {"reasoning": True, "supports_reasoning_effort": True}
+    """The table names glm-5.2 with its levels, so it is a reasoning model
+    that honours reasoning_effort even with no stored caps."""
+    flags = endpoint_limit_metadata({"name": "glm-5.2", "capabilities": {}})
+    assert flags == {
+        "reasoning": True,
+        "supports_reasoning_effort": True,
+        "reasoning_effort_levels": ["none", "high", "max"],
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "guess", "default"),
+    [
+        ("kimi-k3.1-pro", ["none", "high"], "high"),
+        ("glm-5.3", ["none", "low", "medium", "high"], "medium"),
+        ("deepseek-v4.1", ["none", "high", "max"], "high"),
+        ("medgemma-4b-it", ["none", "low", "medium", "high"], "medium"),
+    ],
+)
+def test_a_model_the_table_does_not_name_by_version_has_no_known_levels(name, guess, default):
+    """Neither from the name nor from the guess an earlier registration stored."""
+    known = {"reasoning": True, "supports_reasoning_effort": True}
+    stored = {
+        "supports_reasoning": True,
+        "reasoning_effort_levels": guess,
+        "reasoning_effort_default": default,
+    }
+
+    assert endpoint_limit_metadata({"name": name}) == known
+    assert endpoint_limit_metadata({"name": name, "capabilities": stored}) == known
+
+
+def test_levels_declared_without_the_guessed_default_are_kept():
+    """Registration no longer adds a default, so the same list is a declaration."""
+    levels = ["none", "high"]
+    entry = {"name": "kimi-k3.1-pro", "capabilities": {"reasoning_effort_levels": levels}}
+    assert endpoint_limit_metadata(entry)["reasoning_effort_levels"] == levels
+
+
+@pytest.mark.parametrize("junk", ["high", 5, True, [None]])
+def test_junk_registry_levels_are_unknown(junk):
+    entry = {"name": "qwen3-8b", "capabilities": {"reasoning_effort_levels": junk}}
+    assert endpoint_limit_metadata(entry) == {}
+
+
+def test_declared_effort_levels_win_over_the_name_table():
+    entry = {"name": "glm-5.3", "capabilities": {"reasoning_effort_levels": ["low", "max"]}}
+    assert endpoint_limit_metadata(entry)["reasoning_effort_levels"] == ["low", "max"]
 
 
 def test_undeclared_non_reasoning_entry_publishes_no_guess():
@@ -278,7 +418,10 @@ def test_provision_records_limits_from_the_catalog_entry(monkeypatch):
             "storage_ref": "/shared/models/glm-5.3",
             "model_type": "llm",
             "serving_profile": {"max_model_len": 202752, "max_output_tokens": 131072},
-            "capabilities": {"model_family": "glm"},
+            "capabilities": {
+                "model_family": "glm",
+                "reasoning_effort_levels": ["low", "max"],
+            },
         },
     )
     monkeypatch.setattr("umrs.orchestrator.service.get_orchestration_service", lambda: service)
@@ -296,7 +439,10 @@ def test_provision_records_limits_from_the_catalog_entry(monkeypatch):
     sent = service.requests[0]
     assert sent.metadata["max_output_tokens"] == 131072
     assert sent.metadata["reasoning"] is True
-    assert sent.metadata["supports_reasoning_effort"] is True
+    assert (
+        sent.metadata["supports_reasoning_effort"],
+        sent.metadata["reasoning_effort_levels"],
+    ) == (True, ["low", "max"])
     # Profile values reach the launch unchanged ...
     assert sent.env_vars["VLLM_MAX_MODEL_LEN"] == "202752"
     # ... and the output budget is NOT a launch arg: the launchers have no
@@ -337,7 +483,7 @@ def test_recorded_metadata_reaches_the_listing():
     entry = {
         "name": "glm-5.3",
         "serving_profile": {"max_output_tokens": 131072},
-        "capabilities": {"model_family": "glm"},
+        "capabilities": {"model_family": "glm", "reasoning_effort_levels": ["low", "max"]},
     }
     registry = _registry({"max_model_len": 202752, **endpoint_limit_metadata(entry)})
 
@@ -349,6 +495,7 @@ def test_recorded_metadata_reaches_the_listing():
         "reasoning": True,
         "supports_reasoning_effort": True,
     }
+    assert listed["reasoning_effort_levels"] == ["low", "max"]
 
 
 def _durable_spec():

@@ -91,7 +91,7 @@ class _Pool:
         if "COUNT(*) FROM jobs" in sql:
             return [(1,)]
         if "user_disk_usage" in sql:
-            return [(self.disk,)]
+            return [(self.disk, 0)]
         return []
 
     def getconn(self):

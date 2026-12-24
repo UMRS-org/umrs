@@ -14,6 +14,7 @@ _UNITS = {
     "user_id": "alice",
     "cpu_process": {"current": 2, "limit": 4},
     "disk_bytes": {"current": 1234, "limit": 5000},
+    "disk_reserved_bytes": 77,
     "sessions": {"current": 1, "limit": 3},
     "tokens_today": {"current": 99, "limit": None},
 }
@@ -94,9 +95,20 @@ def test_quota_show_prints_the_callers_units_over_https(umrs, gateway):
         ("disk_bytes", "current=1234 limit=5000"),
         ("sessions", "current=1 limit=3"),
         ("tokens_today", "current=99 limit=None"),
+        ("disk_reserved_bytes", "77"),
     ):
         assert name in out
         assert units in out
+
+
+def test_quota_show_reads_a_server_without_the_reserved_field(umrs, gateway):
+    older = {k: v for k, v in _UNITS.items() if k != "disk_reserved_bytes"}
+    gateway.answer = HTTPResult(200, older)
+
+    code, out = umrs.command("quota", "show")
+
+    assert code == 0
+    assert "disk_reserved_bytes" not in out
 
 
 def test_quota_show_returns_the_servers_error_message(umrs, gateway):

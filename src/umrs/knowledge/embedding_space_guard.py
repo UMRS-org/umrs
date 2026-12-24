@@ -24,6 +24,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from umrs.knowledge import embedding_space_store
 from umrs.knowledge.embedding_spaces import (
     BUNDLED_SPACE,
     COLUMNS,
@@ -96,4 +97,28 @@ async def require_writer_space(
     # writer, or revive a retired space's model under a new id.
     require_names_free(space, registry or [BUNDLED_SPACE])
     await conn.execute(INSERT_IF_ABSENT_SQL, *space_to_row(space))
+    return space
+
+
+def require_writer_space_sync(
+    conn: Any, model_name: str, *, site_spaces: SiteSpaces
+) -> EmbeddingSpace:
+    """Synchronous psycopg2 counterpart of :func:`require_writer_space`.
+
+    The caller owns the transaction. Registry reads and any site-declared
+    seed use the synchronous store helpers, while resolution and refusal
+    stay identical to the async writer guard.
+    """
+    registry = embedding_space_store.list_spaces(conn, include_retired=True)
+    space = resolve_space(model_name, registry or [BUNDLED_SPACE])
+    if space is not None:
+        return space
+    candidates = [_as_site_row(s) for s in _seedable(site_spaces(), registry)]
+    space = resolve_space(model_name, candidates)
+    if space is None:
+        raise UnregisteredEmbeddingModel(model_name)
+    # Keep the empty-registry bundled-space fallback when seeding through
+    # the store, whose own conflict check sees only actual registry rows.
+    require_names_free(space, registry or [BUNDLED_SPACE])
+    embedding_space_store.seed_spaces(conn, [space])
     return space

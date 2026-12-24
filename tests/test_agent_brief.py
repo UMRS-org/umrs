@@ -684,6 +684,7 @@ def test_quota_shows_the_callers_poles(monkeypatch):
         user_id="alice",
         cpu_process=qs.PoleRow(current=1, limit=4),
         disk_bytes=qs.PoleRow(current=10, limit=0),
+        disk_reserved_bytes=0,
         tokens_today=qs.LimitPoleRow(current=5, limit=None),
     )
     monkeypatch.setattr(qs, "quota_units", lambda _request: units)
@@ -692,6 +693,10 @@ def test_quota_shows_the_callers_poles(monkeypatch):
         "disk bytes: 10/no limit",
         "tokens today: 5/no limit",
     ]
+    units.disk_reserved_bytes = 7
+    assert ab.quota_rows(_ctx())[1] == (
+        "disk bytes: 10/no limit (7 more reserved by open uploads)"
+    )
 
 
 def test_health_names_failing_readiness_checks(monkeypatch):
