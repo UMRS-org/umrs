@@ -3537,7 +3537,11 @@ async def _finalize_provision(
 def _check_requesting_user_gate(requesting_user: str) -> None:
     """Validate the requesting user exists and (optionally) has a Slurm account."""
     try:
-        from ..admin.user_store import UserStore, UserStoreError
+        from ..admin.user_store import (
+            UserStore,
+            UserStoreError,
+            UserStoreUnavailable,
+        )
 
         _user_store = UserStore()
         _user_record = _user_store.resolve_user(requesting_user)
@@ -3560,6 +3564,17 @@ def _check_requesting_user_gate(requesting_user: str) -> None:
                 f"umrs-server admin user add {requesting_user}",
             ),
             cause=_use,
+        )
+    except UserStoreUnavailable as _down:
+        # U-2: the account authority (UMRS_USER_STORE_AUTHORITY=pg) did not
+        # answer. A disabled account would pass unseen: refuse, never proceed.
+        raise_typed(
+            PlatformError.endpoints(
+                "unavailable",
+                "The user accounts cannot be read at the moment; nothing is "
+                "provisioned. Try again shortly.",
+            ),
+            cause=_down,
         )
     except Exception:
         # User store infrastructure failure (I/O error, corrupt file, etc.).
