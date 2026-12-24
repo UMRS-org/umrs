@@ -15,9 +15,10 @@ Example ``workflow.json`` snippet::
     }
 
 The manifest contains ``original_key``, ``original_sha256``,
-``derivative_sha256``, ``codec``, ``frame_count``, ``duration`` (seconds), and
-``parameters``.  The derivative and manifest keys are returned in that order
-for every input object.
+``derivative_sha256``, ``codec``, ``frame_count``, ``duration`` (seconds),
+``parameters``, and the source/output sizes, dimensions, timestamp policy,
+transcoder version and arguments, and validation result.  The derivative and
+manifest keys are returned in that order for every input object.
 """
 
 from __future__ import annotations
@@ -77,13 +78,30 @@ class PlaybackDerivativeStep(Step):
             output_path,
         ]
 
-    def _transcode(self, input_path: Path, output_path: Path) -> None:
+    def _transcode(self, input_path: Path, output_path: Path) -> list[str]:
+        args = self._build_ffmpeg_args(str(input_path), str(output_path))
         subprocess.run(
-            self._build_ffmpeg_args(str(input_path), str(output_path)),
+            args,
             check=True,
             capture_output=True,
             timeout=self.timeout_sec,
         )
+        return args
+
+    def _transcoder_version(self) -> str:
+        completed = subprocess.run(
+            [self.ffmpeg_path, "-version"],
+            check=True,
+            capture_output=True,
+            timeout=self.timeout_sec,
+        )
+        output = completed.stdout or ""
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", errors="replace")
+        version = str(output).splitlines()[0] if output else ""
+        if not version:
+            raise RuntimeError("ffmpeg -version returned no version")
+        return version
 
     def _probe(self, path: Path) -> dict[str, Any]:
         """Read the derivative's actual codec, frame count, and duration."""
@@ -96,7 +114,7 @@ class PlaybackDerivativeStep(Step):
                 "v:0",
                 "-count_frames",
                 "-show_entries",
-                "stream=codec_name,nb_read_frames,nb_frames,duration:format=duration",
+                "stream=codec_name,width,height,nb_read_frames,nb_frames,duration:format=duration",
                 "-of",
                 "json",
                 str(path),
@@ -137,9 +155,18 @@ class PlaybackDerivativeStep(Step):
             raise RuntimeError("ffprobe did not return codec, frame count, and duration")
         return {
             "codec": str(codec),
+            **cls._probe_dimensions(stream),
             "frame_count": frame_count,
             "duration": duration,
         }
+
+    @classmethod
+    def _probe_dimensions(cls, stream: dict[str, Any]) -> dict[str, int]:
+        width = cls._int_or_none(stream.get("width"))
+        height = cls._int_or_none(stream.get("height"))
+        if width is None or height is None or width <= 0 or height <= 0:
+            raise RuntimeError("ffprobe did not return positive video dimensions")
+        return {"width": width, "height": height}
 
     # ------------------------------------------------------------------
     # Input and output
@@ -271,14 +298,21 @@ class PlaybackDerivativeStep(Step):
             source_path = work / f"source{Path(source_key).suffix}"
             derivative_path = work / "derivative.mp4"
             original_sha256 = self._download_source(ctx, source_key, source_path)
-            self._transcode(source_path, derivative_path)
+            args = self._transcode(source_path, derivative_path)
+            transcoder_version = self._transcoder_version()
             probe = self._probe(derivative_path)
             derivative_sha256 = self._sha256_file(derivative_path)
             manifest = {
                 "original_key": source_key,
                 "original_sha256": original_sha256,
+                "original_bytes": source_path.stat().st_size,
                 "derivative_sha256": derivative_sha256,
+                "derivative_bytes": derivative_path.stat().st_size,
                 **probe,
+                "pts_policy": "passthrough",
+                "transcoder_version": transcoder_version,
+                "args": args,
+                "validation": "passed",
                 "parameters": self._parameters(),
             }
             self._upload_derivative(ctx, derivative_key, derivative_path)
