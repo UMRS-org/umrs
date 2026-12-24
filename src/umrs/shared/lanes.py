@@ -192,7 +192,7 @@ _FLAG_SCHEMA_PREFIX = "UMRS_LANE_SCHEMA_"  # e.g. UMRS_LANE_SCHEMA_STABLE
 
 
 def lane_schemas_enabled() -> bool:
-    """Rollout switch (S11 registry: expires 2026-12-31, owner stability-wave)."""
+    """Rollout switch; its owner and end date are in ``feature_flags.FLAGS``."""
     return feature_flags.is_enabled(_FLAG_ENABLE)
 
 
