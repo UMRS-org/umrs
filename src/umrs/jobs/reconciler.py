@@ -18,8 +18,10 @@ from datetime import datetime, timezone
 
 from umrs.metrics import METRICS
 
+from .fan_out import lock_family
 from .models import AttemptStatus, Job, JobStatus, JobType
 from .store import JobStore, JobStoreError, claim_venue_scope
+from .tries import NEVER_BEGAN, NOT_COUNTED, never_began, tries_of
 
 logger = logging.getLogger(__name__)
 
@@ -232,7 +234,8 @@ class Reconciler:
         Process a single stale attempt.
 
         1. Mark attempt as LOST
-        2. Check if job can be retried
+        2. Check if job can be retried (an attempt whose work never began
+           does not count as a try: ``jobs.tries``)
         3. Requeue job if allowed
         """
         logger.info(
@@ -245,6 +248,8 @@ class Reconciler:
         job = self.job_store.get_job(job_id)
         if not self._may_reconcile_job(job):
             return
+
+        tries = self._tries_after_loss(job, attempt_id)
 
         # Mark attempt as LOST
         ignore_reason = f"umrs_restart_no_cleanup (prev={old_instance_id})"
@@ -263,10 +268,20 @@ class Reconciler:
             return
 
         # Check if we should retry
-        if job.can_retry(attempt_no):
+        if job.can_retry(tries):
             self._requeue_lost_job(job_id, attempt_no, result)
         else:
             self._fail_lost_job(job_id, attempt_id, attempt_no, result)
+
+    def _tries_after_loss(self, job: Job, attempt_id: str) -> int:
+        """The tries *job* has used once this attempt is lost. Marks the
+        attempt when it does not count, while it is still found stale."""
+        attempts = self.job_store.get_attempts_for_job(job.job_id)
+        lost = next((a for a in attempts if a.attempt_id == attempt_id), None)
+        if lost is None or not never_began(job, lost, attempts):
+            return tries_of(attempts)
+        self.job_store.update_attempt_metrics(attempt_id, {NOT_COUNTED: NEVER_BEGAN})
+        return tries_of(attempts) - 1
 
     def _requeue_lost_job(
         self, job_id: str, attempt_no: int, result: ReconcileResult
@@ -365,9 +380,12 @@ class Reconciler:
 
         Transitions: RUNNING → FAILED, guarded: True only when the row was
         still RUNNING (a concurrent cancel/complete is never overwritten).
+        Its fan-out parent is settled in the same transaction.
         """
+        blocked: list[Job] = []
         conn = self.job_store.db_pool.getconn()
         try:
+            lock_family(conn, job_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -381,13 +399,16 @@ class Reconciler:
                     (JobStatus.FAILED.value, job_id, JobStatus.RUNNING.value),
                 )
                 updated = cur.fetchone() is not None
-                conn.commit()
-                return updated
+            if updated:
+                blocked = self.job_store._reconcile_fan_out_parent(conn, job_id)
+            conn.commit()
         except Exception:
             conn.rollback()
             raise
         finally:
             self.job_store.db_pool.putconn(conn)
+        self.job_store.announce_cancelled(blocked)
+        return updated
 
 
 def reconcile_on_startup(job_store: JobStore) -> ReconcileResult:

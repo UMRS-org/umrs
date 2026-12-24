@@ -24,7 +24,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from umrs import platform_notifications
-from umrs.jobs import job_events
+from umrs.jobs import fan_out, job_events, reconciler
 from umrs.jobs.models import Job, JobAttempt, JobStatus, JobType
 from umrs.jobs.reconciler import Reconciler, ReconcileResult
 from umrs.jobs.store import (
@@ -122,7 +122,9 @@ def _store(monkeypatch, job: Job, rows: list) -> tuple[JobStore, dict]:
     attempt = JobAttempt(attempt_id="att-1", job_id="job-1", attempt_no=1, backend="b")
     monkeypatch.setattr(store, "_get_conn", _get_conn)
     monkeypatch.setattr(store, "_advisory_lock", _lock)
-    monkeypatch.setattr(store, "_reconcile_fan_out_parent", lambda *_a: None)
+    monkeypatch.setattr(store, "_reconcile_fan_out_parent", lambda *_a: [])
+    monkeypatch.setattr(fan_out, "lock_family_of_attempt", lambda *_a: None)
+    monkeypatch.setattr(fan_out, "cancel_family", lambda *_a: [{"job_id": "job-1"}])
     monkeypatch.setattr(store, "_persist_attempt_manifest", lambda *_a: None)
     monkeypatch.setattr(store, "_record_attempt_timing", lambda *_a: None)
     monkeypatch.setattr(store, "_row_to_job", lambda _row: job)
@@ -148,7 +150,7 @@ def _store(monkeypatch, job: Job, rows: list) -> tuple[JobStore, dict]:
 
 
 def _fail_rows() -> list:
-    return [{"job_id": "job-1", "attempt_no": 1}, {"job_id": "job-1"}]
+    return [{"job_id": "job-1", "attempt_no": 1}, {"job_id": "job-1"}, {"tries": 1}]
 
 
 @pytest.mark.parametrize("path", ["succeeded", "failed", "cancelled"])
@@ -228,6 +230,8 @@ def _reconciler(monkeypatch, job: Job) -> tuple[Reconciler, list, list]:
     monkeypatch.setattr(store, "mark_attempt_lost", lambda *_a: None)
     monkeypatch.setattr(store, "get_job", lambda _id: job)
     monkeypatch.setattr(store, "get_attempt", lambda _id: None)
+    lost = JobAttempt(attempt_id="att-1", job_id="job-1", attempt_no=1, backend="b")
+    monkeypatch.setattr(store, "get_attempts_for_job", lambda _id: [lost])
     store.add_job_terminal_listener(lambda _j, s, _a, r: fired.append((s, r)))
     rec = Reconciler(store)
     moves: list = []
@@ -301,6 +305,8 @@ def _guarded_reconciler(monkeypatch, status_after_read: str, max_attempts: int =
     rec, fired, _ = _reconciler(monkeypatch, _job(max_attempts=max_attempts))
     pool = _JobsPool({"job-1": status_after_read})
     rec.job_store.db_pool = pool
+    monkeypatch.setattr(reconciler, "lock_family", lambda *_a: (None, None))
+    monkeypatch.setattr(rec.job_store, "_reconcile_fan_out_parent", lambda *_a: [])
     # the real, guarded transitions (the _reconciler helper stubs them)
     monkeypatch.setattr(rec, "_fail_job", Reconciler._fail_job.__get__(rec))
     monkeypatch.setattr(rec, "_requeue_job", Reconciler._requeue_job.__get__(rec))

@@ -225,9 +225,15 @@ to no user. Without `UMRS_TRANSFER_URL` and the secret, an import and a tree
 read answer 503 `sources.server_lane_unavailable` and nothing is queued.
 
 `POST /umrs/sources/{id}/import` answers 202 with a parent job that has one
-`source_import` job per file, so a file that failed retries alone. Cancelling
-the parent cancels the files that have not ended; retrying it runs the failed
-and cancelled files again, and no other. A file
+`source_import` job per file, so a file that failed retries alone. The parent
+is `running` until every file has ended; then it is `failed` if one failed,
+else `cancelled` if one was cancelled, else `all_complete`. Cancelling
+the parent cancels the files that have not ended, also after some have
+failed; retrying it runs the failed and cancelled files again, and no other.
+Retrying one file sets the parent back to `running`, unless the parent itself
+was cancelled: that stays until the parent is retried. A retry gives a file
+all its tries again. A server restart does not use up a try of a file that
+still waited for the worker (up to 20 restarts). A file
 lands under `prefix`, or under `intake/<kind>/<source name>` when none is
 named, and keeps its remote path. No other route makes such a job, for admins
 either. The server hands a file over when the worker has a free slot, and

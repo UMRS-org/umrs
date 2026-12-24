@@ -432,7 +432,7 @@ class DurableOrchestrationService:
 
     def cancel_job(self, job_id: str) -> bool:
         """Cancel a pending job."""
-        return self._job_service.cancel_job(job_id)
+        return bool(self._job_service.cancel_job(job_id))
 
     def _provisioned_endpoint(self, job_id: str, request: Any) -> Any:
         """The row this durable job registered (by its ``durable_job_id``),
