@@ -96,6 +96,8 @@ def _write_row(pool: Any, record: UserRecord, *, may_unlink: bool) -> None:
         mirror_record_to_pg(pool, record, venue=venue)
     except Exception as exc:
         held = getattr(exc, "pgcode", "") == _UNIQUE_VIOLATION
+        if held and not may_unlink:
+            _say_subject_held(record.username)
         if not (held and may_unlink):
             raise
         mirror_record_to_pg(pool, replace(record, oidc_subject=""), venue=venue)
@@ -105,6 +107,16 @@ def _write_row(pool: Any, record: UserRecord, *, may_unlink: bool) -> None:
             "without it",
             file=sys.stderr,
         )
+
+
+def _say_subject_held(username: str) -> None:
+    """The way out: writing the same record again fails the same way."""
+    print(
+        "warning: another database record of this site holds the login subject "
+        f"of {username}; take it from that record, or unlink this one with "
+        f"`umrs-server admin user set-oidc-subject {username}`",
+        file=sys.stderr,
+    )
 
 
 def warn_row_out_of_reach(pool: Any, username: str) -> None:

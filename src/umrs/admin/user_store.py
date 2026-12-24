@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -289,17 +290,22 @@ class UserStore:
         self._pg_upsert(data)
 
     def _write_file(self, path: Path, data: dict[str, Any]) -> None:
+        """Replace the file in one step, mode 0600 from its first byte. Any
+        failure, a refused mode included, raises ``OSError`` and leaves the
+        old file as it was."""
         self._ensure_dir()
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        with tmp.open("w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, sort_keys=False)
-            fh.write("\n")
-        os.replace(tmp, path)
+        fd, tmp = tempfile.mkstemp(
+            dir=self._dir, prefix=f".{path.name}.", suffix=".tmp"
+        )
         try:
-            os.chmod(path, 0o600)
-        except OSError:
-            # Best-effort on shared filesystems.
-            pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                os.fchmod(fh.fileno(), 0o600)
+                json.dump(data, fh, indent=2, sort_keys=False)
+                fh.write("\n")
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
     # ----- pg authority (UMRS_USER_STORE_AUTHORITY=pg, hub step U-2) -------
 

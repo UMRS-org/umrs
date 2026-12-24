@@ -535,7 +535,9 @@ With `pg`:
 - A change is written to the row first. When the database does not answer, the
   change fails and no file is written.
 - When the database does not answer, a read fails with an error
-  (`UserStoreUnavailable`; the admin commands end with 3). It never falls back
+  (`UserStoreUnavailable`; the admin commands end with 3). The error gives the
+  class of the database error and its SQLSTATE, never the driver's message,
+  which can quote a row. It never falls back
   to the files. A request to provision an endpoint is then refused with 503.
 - `user delete --purge` removes the file and closes the row: the row stays,
   disabled and without personal data, and reads as no user. The name can be
@@ -567,8 +569,10 @@ Change from `pg` back to `json`: first write the rows as files, then set
 umrs-server admin user export --to-json
 ```
 
-Each file is replaced in one step, in the format the `json` mode reads. A file
-without a row is renamed to `.<username>.json.set-aside-<time>`, so that an
+Each file is replaced in one step, with mode 0600, in the format the `json`
+mode reads. The command names every existing file it overwrites because its
+content differed. When a file cannot be written, or its mode cannot be set, the
+command stops and ends with 2. A file without a row is renamed to `.<username>.json.set-aside-<time>`, so that an
 account deleted under `pg` does not come back. A venue without any row while
 files exist is refused: that is what a wrong site name looks like. Under `json`
 the command asks for `--force`, because there it overwrites the store that

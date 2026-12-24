@@ -77,6 +77,7 @@ from umrs.server.step_router import (
     StepRouter,
     StepRoutingError,
     build_default_router,
+    gated_env_base,
     get_feedback_store,
     resolve_waiting,
 )
@@ -787,7 +788,12 @@ def _resolve_step_decision(
             step_name,
             exc,
         )
-        return RoutingDecision(resolved_via="env_fallback_after_error"), None
+        # The templates read the environment's backend when none is given, so
+        # the class gate is asked here too (gap D-63).
+        return RoutingDecision(
+            api_base=gated_env_base(project_id),
+            resolved_via="env_fallback_after_error",
+        ), None
 
 
 def _apply_routing_overrides(
