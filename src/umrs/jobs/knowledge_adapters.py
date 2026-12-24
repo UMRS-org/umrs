@@ -5330,11 +5330,12 @@ class _ExportIntegrityMixin:
         import tempfile
 
         from umrs.knowledge.bundle_archive import export_archive_key, pack_bundle
+        from umrs.shared.storage.project_storage import project_s3_config
         from umrs.shared.storage.s3_config import get_s3_config
 
         key = export_archive_key(result.project_id, job_id)
         try:
-            config = get_s3_config()
+            config = project_s3_config(result.project_id) or get_s3_config()
             with tempfile.TemporaryDirectory() as tmp:
                 archive = pack_bundle(
                     Path(result.bundle_path), Path(tmp) / "bundle.kb.tar.gz"
