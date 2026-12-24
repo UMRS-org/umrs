@@ -374,12 +374,12 @@ def unreadable() -> set[str]:
 @pytest.fixture()
 def owner(monkeypatch) -> dict[str, str]:
     """project id -> the owner its ``projects`` row names (default: nobody)."""
-    from umrs.api import knowledge_graphs
+    from umrs.api import _share_gate
 
     owners: dict[str, str] = {}
     monkeypatch.setattr(
-        knowledge_graphs,
-        "_project_share_facts",
+        _share_gate,
+        "project_share_facts",
         lambda _request, project_id: (owners.get(project_id, ""), ""),
     )
     return owners
@@ -392,7 +392,7 @@ def client(monkeypatch, db, store, audit, unreadable, owner) -> TestClient:
     async def _pool(_request):
         return FakePool(db)
 
-    async def _readable(_request, _project_id, artifact_ids):
+    async def _readable(_request, _project_id, artifact_ids, **_kw):
         return set(artifact_ids) - unreadable
 
     monkeypatch.setattr(_artifact_scope, "readable_artifact_ids", _readable)

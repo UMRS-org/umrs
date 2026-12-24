@@ -25,14 +25,22 @@ from fastapi import APIRouter, Depends, Request, status
 from pydantic import BaseModel, Field
 
 from umrs.scientific_catalogs.store import (
+    CatalogAccessChanged,
     CatalogNotFound,
     CatalogPatch,
     CatalogSpec,
     ScientificCatalogStore,
 )
-from umrs.shared.access_scopes import access_admits
 
-from ._access import checked_access, resource_caller
+from ._access import checked_access, graph_access_admits, resource_caller
+from ._share_gate import (
+    ShareTarget,
+    confirmed_entries,
+    effective_readers,
+    enforce_share_gate,
+    project_tier,
+    raise_access_changed,
+)
 from .jobs import CallerIdentity, get_caller_identity
 from .typed_errors import PlatformError, raise_typed
 
@@ -75,11 +83,17 @@ def _require_project_scope(body_project: str, identity: CallerIdentity) -> None:
     )
 
 
-def _catalog_read_allowed(row: dict[str, Any], request: Request, identity: CallerIdentity) -> bool:
-    """Owning project, admin, or the row's ADR-080 access list (lazy groups)."""
+def _catalog_read_allowed(
+    row: dict[str, Any], request: Request, identity: CallerIdentity
+) -> bool:
+    """Owning project, admin, or the row's ADR-080 access list (lazy circles).
+    A circle of the catalog's own project admits only a project insider, as
+    on graphs (ADR-118 D-8, read side)."""
     if identity.is_admin:
         return True
-    if (identity.project_id or "").strip() and identity.project_id == row.get("project_id"):
+    if (identity.project_id or "").strip() and identity.project_id == row.get(
+        "project_id"
+    ):
         return True
     caller = resource_caller(
         request,
@@ -87,7 +101,12 @@ def _catalog_read_allowed(row: dict[str, Any], request: Request, identity: Calle
         project_id=identity.project_id or "",
         is_admin=identity.is_admin,
     )
-    return access_admits(row.get("access"), caller)
+    return graph_access_admits(
+        request,
+        project_id=row.get("project_id"),
+        stored_access=row.get("access"),
+        caller=caller,
+    )
 
 
 class AccessUpdate(BaseModel):
@@ -331,7 +350,12 @@ def set_catalog_access(
     """Replace the catalog's access list (owning project or admin; audited).
 
     Governs READS beyond the owning project; ``system`` is admin-only.
-    Lifecycle writes stay project-scoped.
+    Lifecycle writes stay project-scoped. Adding an audience outside the
+    catalog's project needs the project owner or an admin and a
+    ``non_sensitive`` project (ADR-118 D-8, 2026-12-24). A list such a
+    caller sends is confirmed: only confirmed entries open the member graphs
+    outside the project. 409 when the list changed during the request; the
+    response carries ``effective_readers``.
     # auth: verified
     """
     try:
@@ -350,15 +374,37 @@ def set_catalog_access(
         is_admin=identity.is_admin,
     )
     access = checked_access(body.access, caller, error=PlatformError.scientificcatalogs)
-    updated = store.set_access(catalog_id, access)
+    project_id = row["project_id"]
+    target = ShareTarget(
+        noun="catalog",
+        ref=catalog_id,
+        project_id=project_id,
+        access=row.get("access", []),
+        error=PlatformError.scientificcatalogs,
+        confirmed=row.get("access_confirmed", []),
+    )
+    enforce_share_gate(request, target, access, identity)
+    confirmed = confirmed_entries(request, target, access, identity)
+    try:
+        updated = store.set_access(catalog_id, access, confirmed=confirmed, judged=row)
+    except CatalogAccessChanged:
+        raise_access_changed(target)
     from .audit_events import emit_audit
 
     emit_audit(
         "scientificcatalog.access_changed",
-        project_id=row["project_id"],
-        details={"catalog_id": catalog_id, "access": access, "by": identity.user_id or ""},
+        project_id=project_id,
+        details={
+            "catalog_id": catalog_id,
+            "access": access,
+            "access_confirmed": confirmed,
+            "by": identity.user_id or "",
+        },
     )
-    return updated
+    readers = effective_readers(
+        request, project_id, access, tier=project_tier(project_id)
+    )
+    return {**updated, "effective_readers": readers}
 
 
 @router.delete("/{catalog_id}")

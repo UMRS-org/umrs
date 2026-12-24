@@ -28,6 +28,10 @@ removals happen only at a major version (see `errors.py`).
   import asked of a source the client fetches) and
   `sources.server_lane_unavailable` (503, the import was valid and allowed
   but no transfer worker runs on this server).
+- `knowledgegraphs.conflict` (409): the access list of a graph changed while
+  `PUT /umrs/knowledge/graphs/{graph_id}/access` was judged; nothing is
+  written. `PUT /umrs/scientific-catalogs/{catalog_id}/access` answers
+  `scientificcatalogs.conflict` (409, existing code) in the same case.
 - `mcp.sealing_unavailable` (503): the server has no key for stored MCP
   credentials. `POST /umrs/mcp/servers` stores nothing, and a tool call to a
   server with a credential is not sent. `mcp.credential_unreadable` (409): the
@@ -101,6 +105,24 @@ removals happen only at a major version (see `errors.py`).
 
 ### Changed
 
+- `scientificcatalogs.forbidden` (403, existing code) now also answers
+  `PUT /umrs/scientific-catalogs/{catalog_id}/access` when an added entry
+  reaches outside the catalog's project and the caller is neither the project
+  owner nor an admin, or the project's `data_class` is not `non_sensitive`
+  (ADR-118 D-8), as `knowledgegraphs.forbidden` does for graphs. The answer to
+  a successful change gained `effective_readers`, and a catalog row gained
+  `access_confirmed`: the entries the project owner or an admin set while the
+  project was `non_sensitive`.
+- A shared Scientific Catalog grants read on the member graphs of its own
+  project (ADR-118 D-3), so graph reads that answered
+  `knowledgegraphs.not_found` now answer 200 for its readers. Readers outside
+  the project need an entry in `access_confirmed`; it is empty for lists stored
+  before migration 0169, so those open no graph outside the project until the
+  owner or an admin sends the list again.
+  `proposals.forbidden` (403, existing code) answers
+  `POST /umrs/knowledge/graphs/{graph_id}/proposals` from a caller who reads
+  the graph only through a catalog. `effective_readers` of
+  `PUT /umrs/knowledge/graphs/{graph_id}/access` gained `catalogs`.
 - `DELETE /umrs/knowledge/artifacts/{id}` and `DELETE /umrs/rag/documents/{id}`
   follow the contributor and owner rule (ADR-118 D-4). No code is added.
   - A project writer who did not add the artifact, and is not the project
