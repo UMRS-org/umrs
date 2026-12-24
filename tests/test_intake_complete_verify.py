@@ -23,7 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 from botocore.exceptions import ClientError
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from test_intake_relay_parts import PART, PARTS, WHOLE, FakeS3, _Config, _sha
 from test_intake_upload_record import OWNED, _FakeDb, _headers, _NoBindings
@@ -776,6 +776,21 @@ def test_settle_and_release_twice_are_no_ops(db):
     assert (ledger.release("ul-2"), ledger.release("ul-2")) == (50, 0)
     late = ledger.settle("alice", reservation_id="ul-2", content_hash="h3", byte_size=50)
     assert (late["charged"], ledger.usage("alice")) == (0, 90)
+
+
+def test_a_charge_counts_open_reservations_and_settle_does_not(db, monkeypatch):
+    """The upload lanes ignored bytes an open intake upload held."""
+    monkeypatch.setenv("UMRS_USER_DISK_BYTES_MAX", "100")
+    ledger = DiskLedger(db)
+    ledger.charge("alice", content_hash="h1", byte_size=30)
+    ledger.reserve("alice", reservation_id="ul-1", byte_size=60)
+    with pytest.raises(HTTPException) as refused:
+        ledger.charge("alice", content_hash="h2", byte_size=11)
+    assert "current=90 extra=11 limit=100" in str(refused.value.detail)
+    assert ledger.charge("alice", content_hash="h1", byte_size=30)["charged"] == 0
+    assert ledger.charge("alice", content_hash="h3", byte_size=10)["usage"] == 40
+    ledger.settle("alice", reservation_id="ul-1", content_hash="h4", byte_size=60)
+    assert (ledger.usage("alice"), ledger.reserved("alice")) == (100, 0)
 
 
 # -- the TTL janitor -----------------------------------------------------------------------

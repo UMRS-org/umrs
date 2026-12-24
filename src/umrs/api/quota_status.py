@@ -2,9 +2,9 @@
 
 One honest summary route: the verified caller sees their own two resource
 poles — CPU-process units (live agent jobs) and disk bytes (catalog-attributed
-unique content). Read-only, no accounting decisions here; caps come straight
-from the same env knobs the enforcement edges read, so the number shown is
-exactly the number enforced.
+unique content), plus the bytes open uploads hold. Read-only, no accounting
+decisions here; caps come straight from the same env knobs the enforcement
+edges read, so the number shown is exactly the number enforced.
 
 ADR-099 (RS-1) adds two remote-session poles from the caller's effective
 session policy at this site: ``sessions`` (live remote sessions against
@@ -49,6 +49,11 @@ class QuotaUnitsResponse(BaseModel):
     user_id: str
     cpu_process: PoleRow
     disk_bytes: PoleRow
+    disk_reserved_bytes: int = Field(
+        ...,
+        description="Bytes held by open intake uploads; they count against the "
+        "disk_bytes limit and are not in its current",
+    )
     sessions: LimitPoleRow | None = Field(
         None, description="Live remote sessions at this site (ADR-099 D-6)"
     )
@@ -94,7 +99,9 @@ def quota_units(request: Request) -> QuotaUnitsResponse:
     cpu_current = count_active_agent_units(pool, user_id=caller.user_id)
     conn = pool.getconn()
     try:
-        disk_usage = DiskLedger(conn).usage(caller.user_id)
+        ledger = DiskLedger(conn)
+        disk_usage = ledger.usage(caller.user_id)
+        disk_reserved = ledger.reserved(caller.user_id)
     finally:
         pool.putconn(conn)
     sessions, tokens_today = _remote_session_poles(pool, caller.user_id)
@@ -102,6 +109,7 @@ def quota_units(request: Request) -> QuotaUnitsResponse:
         user_id=caller.user_id,
         cpu_process=PoleRow(current=cpu_current, limit=agent_max_processes()),
         disk_bytes=PoleRow(current=disk_usage, limit=disk_bytes_max()),
+        disk_reserved_bytes=disk_reserved,
         sessions=sessions,
         tokens_today=tokens_today,
     )

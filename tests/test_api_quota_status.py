@@ -32,10 +32,11 @@ class _Cursor:
 
 
 class _Conn:
-    """Serves the two SQL statements the route's stores issue."""
+    """Serves the SQL statements the route's stores issue."""
 
-    def __init__(self, *, disk_bytes: int):
+    def __init__(self, *, disk_bytes: int, reserved: int):
         self._disk = disk_bytes
+        self._reserved = reserved
 
     def cursor(self):
         return self
@@ -49,6 +50,8 @@ class _Conn:
     def execute(self, sql, _params=None):
         if "FROM user_disk_usage" in sql:
             self._cur = _Cursor([(self._disk,)])
+        elif "FROM user_disk_reservations" in sql:
+            self._cur = _Cursor([(self._reserved,)])
         elif "COUNT(*) FROM jobs" in sql:
             self._cur = _Cursor([(2,)])
         else:
@@ -63,8 +66,8 @@ class _Conn:
 
 
 class _Pool:
-    def __init__(self, *, disk_bytes: int):
-        self._conn = _Conn(disk_bytes=disk_bytes)
+    def __init__(self, *, disk_bytes: int, reserved: int = 0):
+        self._conn = _Conn(disk_bytes=disk_bytes, reserved=reserved)
         self.taken = 0
         self.returned = 0
 
@@ -98,6 +101,12 @@ class TestQuotaUnitsRoute:
         assert body["user_id"] == "alice"
         assert body["cpu_process"] == {"current": 2, "limit": 4}
         assert body["disk_bytes"] == {"current": 1234, "limit": 50 * (1 << 30)}
+
+    def test_open_reservations_have_their_own_field(self):
+        pool = _Pool(disk_bytes=1234, reserved=500)
+        body = _client(pool).get("/umrs/quota/units", headers=_VERIFIED).json()
+        assert body["disk_bytes"]["current"] == 1234
+        assert body["disk_reserved_bytes"] == 500
 
     def test_uncapped_poles_show_limit_zero_honestly(self, monkeypatch):
         monkeypatch.setenv("UMRS_AGENT_PROCESSES_PER_USER_MAX", "0")
