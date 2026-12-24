@@ -6,15 +6,15 @@ one failed chunk retried alone, cancel, and a server restart.
 from __future__ import annotations
 
 import asyncio
-import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from psycopg2.extensions import cursor
 from test_fan_out import _Storm, _together
 from test_store_venue import _env_pool_or_skip
-from umrs.jobs import workflow_run
+from umrs.jobs import batch_slots, workflow_run
 from umrs.jobs.models import JobStatus, JobType
 from umrs.jobs.store import DuplicateJobError, InvalidTransitionError, JobStore
 from umrs.orchestrator import site_config
@@ -209,43 +209,77 @@ def test_a_restarted_server_keeps_the_cap_and_finishes_the_batch(pool):
     assert after.get_job(parent).status == JobStatus.ALL_COMPLETE
 
 
-def _wide_batches(store: JobStore, pool: Any) -> None:
-    """Three batches of 300 queued chunks. Every parent, and one more running
-    workflow, holds a manifest of 10,000 objects."""
-    for name in ("a", "b", "c"):
-        _batch(store, name, chunks=300)
-    single = store.create_job(
-        project_id="proj-a",
-        user_id="alice",
-        job_type=JobType.WORKFLOW_RUN,
-        spec={"execution_id": "wf-single"},
-        idempotency_key=None,
-    )
+class _Explained(cursor):
+    """Runs a query under EXPLAIN ANALYZE: its one row is the plan."""
+
+    def execute(self, query: Any, args: Any = None) -> None:
+        super().execute(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {query}", args)
+
+
+def _blocks(pool: Any, run: Any) -> int:
+    """The 8 kB blocks the one query of *run* reads. Unlike its time, their
+    number does not depend on the machine. *run* gets a store and a cursor."""
+    conn = pool.getconn()
+    store = _server(SimpleNamespace(getconn=lambda: conn, putconn=lambda _conn: None))
+    with conn, conn.cursor() as cur:
+        cur.execute("ANALYZE jobs")
+    conn.cursor_factory = _Explained
+    try:
+        with conn.cursor() as cur:
+            found = run(store, cur)
+    finally:
+        conn.cursor_factory = None
+        conn.rollback()
+        pool.putconn(conn)
+    plan = found[0]["Plan"]
+    return plan["Shared Hit Blocks"] + plan["Shared Read Blocks"]
+
+
+def _claim(store: JobStore, _cur: Any) -> Any:
+    # claim_next_jobs returns the first column of every row: here the plan.
+    return store.claim_next_jobs(limit=10)[0]
+
+
+def _count_running(_store: JobStore, cur: Any) -> Any:
+    cur.execute(batch_slots._RUNNING_SQL, ("job-none", "alice", "site-a"))
+    return cur.fetchone()[0]
+
+
+def _grow_parents(pool: Any) -> int:
+    """Give every parent a manifest of 10,000 objects; the blocks of one."""
     conn = pool.getconn()
     with conn, conn.cursor() as cur:
-        cur.execute("UPDATE jobs SET status = 'running' WHERE job_id = %s", (single,))
         cur.execute(
             "UPDATE jobs SET spec = spec || jsonb_build_object('manifest', ("
             " SELECT jsonb_agg(jsonb_build_object('bucket', 'proj-a', 'bytes', 1000,"
             " 'key', 'videos/' || md5(i::text) || '.mp4', 'etag', md5((-i)::text),"
             " 'sha256', md5(i::text || 'x') || md5(i::text || 'y')))"
-            " FROM generate_series(1, 10000) i)) WHERE status = 'running'"
+            " FROM generate_series(1, 10000) i))"
+            " WHERE fan_out_child_job_ids IS NOT NULL"
+            " RETURNING pg_column_size(spec) / 8192"
         )
-        assert cur.rowcount == 4
+        size = cur.fetchone()[0]
+        assert cur.rowcount == 3
     pool.putconn(conn)
+    return size
 
 
 @pytest.mark.parametrize("full", [False, True])
-def test_a_claim_does_not_read_large_manifests_for_every_queued_chunk(pool, full):
-    """Reading them once per chunk took seconds, and every poll waited."""
+def test_the_slot_count_never_reads_a_parents_manifest(pool, full):
+    """It read all of them once per queued chunk, and every poll took seconds."""
     store = _server(pool)
-    _wide_batches(store, pool)
+    for name in ("a", "b", "c"):
+        _batch(store, name, chunks=300)
     if full:
         assert len(_start(store)) == CAP
-    began = time.monotonic()
-    claimed = store.claim_next_jobs(limit=10)
-    assert time.monotonic() - began < 1
-    assert len(claimed) == (0 if full else 10)
+    queries = (_claim, _count_running)
+    before = [_blocks(pool, query) for query in queries]
+    manifest = _grow_parents(pool)
+    assert manifest > 100
+    after = [_blocks(pool, query) for query in queries]
+    for small, large in zip(before, after, strict=True):
+        assert large - small < manifest
+    assert len(store.claim_next_jobs(limit=10)) == (0 if full else 10)
 
 
 # ── the parent ─────────────────────────────────────────────────────────────
