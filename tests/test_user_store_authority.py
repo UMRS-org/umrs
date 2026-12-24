@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import stat
+import traceback
 
 import pytest
 from tests.user_authority_lanes import (
@@ -19,6 +21,7 @@ from tests.user_authority_lanes import (
 from umrs.admin.user_authority import (
     AUTHORITY_ENV,
     UserStoreUnavailable,
+    run_pg,
     user_store_authority,
 )
 from umrs.admin.user_drift import (
@@ -395,3 +398,92 @@ def test_export_never_sets_every_file_aside_for_a_venue_without_rows(pg, tmp_pat
     with pytest.raises(UserStoreError, match="has no users rows"):
         export_to_json(wrong)
     assert (store.dir / "alice.json").is_file()
+
+
+# ── the user file: its mode ──────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def wide_umask():
+    old = os.umask(0o022)
+    yield
+    os.umask(old)
+
+
+def _mode(path) -> int:
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+def test_export_file_is_private_before_it_has_its_name(pg, store, monkeypatch, wide_umask):
+    put_row(pg, "site-a", "alice", curve_public_key=_KEY)
+    modes = []
+    replace = os.replace
+
+    def spy(src, dst):
+        modes.append(_mode(src))
+        replace(src, dst)
+
+    monkeypatch.setattr("umrs.admin.user_store.os.replace", spy)
+    export_to_json(store)
+    assert modes == [0o600]
+    assert _mode(store.dir / "alice.json") == 0o600
+
+
+def _refuse_mode(*_args, **_kwargs):
+    raise PermissionError("mode change refused")
+
+
+def test_a_refused_mode_change_fails_and_keeps_the_old_file(monkeypatch, store):
+    _json_mode(monkeypatch)
+    store.create("alice")
+    before = (store.dir / "alice.json").read_text()
+    monkeypatch.setattr("umrs.admin.user_store.os.chmod", _refuse_mode)
+    monkeypatch.setattr("umrs.admin.user_store.os.fchmod", _refuse_mode)
+    with pytest.raises(PermissionError):
+        store.set_role("alice", "admin")
+    assert (store.dir / "alice.json").read_text() == before
+    assert [p.name for p in store.dir.iterdir()] == ["alice.json"]
+
+
+# ── a database error never carries the driver's text ─────────────────────────
+
+
+class _QuotingError(Exception):
+    """What a driver raises for a unique violation: its text quotes the row."""
+
+    pgcode = "23505"
+
+
+def _printed(exc: BaseException) -> str:
+    return "".join(traceback.format_exception(exc))
+
+
+def test_a_refused_request_names_class_and_sqlstate_only():
+    def work(_cur):
+        raise _QuotingError("Key (venue, oidc_subject)=(site-a, subject-4242)")
+
+    with pytest.raises(UserStoreUnavailable) as caught:
+        run_pg(FakePool(), work)
+    assert "(_QuotingError, SQLSTATE 23505)" in str(caught.value)
+    assert "subject-4242" not in _printed(caught.value)
+
+
+def test_a_failed_connection_names_the_class_only():
+    pool = FakePool()
+    pool.down = True
+    with pytest.raises(UserStoreUnavailable) as caught:
+        run_pg(pool, lambda _cur: None)
+    assert "(DatabaseDown)" in str(caught.value)
+    assert "connection refused" not in _printed(caught.value)
+
+
+@pytest.mark.parametrize("pool", ["real"], indirect=True)
+def test_a_real_unique_violation_does_not_print_the_subject(pg, store):
+    subject = "subject-" + "4242"  # a traceback quotes this file's lines too
+    put_row(pg, "site-a", "alice", oidc_subject=subject)
+    put_row(pg, "site-a", "bob")
+    with pytest.raises(UserStoreUnavailable) as caught:
+        store.update("bob", oidc_subject=subject)
+    assert "(UniqueViolation, SQLSTATE 23505)" in str(caught.value)
+    assert subject not in _printed(caught.value)
+    assert not (store.dir / "bob.json").exists()
