@@ -1361,7 +1361,7 @@ def _refuse_changed_definition(
 
 
 @router.post("/run-definitions/{name}/trigger")
-async def trigger_run_definition(
+def trigger_run_definition(
     name: str,
     scope_request: Request,
     x_user_id: str | None = Header(None),
@@ -1389,7 +1389,7 @@ async def trigger_run_definition(
         params=dict(record.get("params") or {}),
         version=record.get("workflow_version") or None,
     )
-    return await trigger_workflow(
+    return trigger_workflow(
         workflow_name=str(record["workflow_name"]),
         request=request,
         x_user_id=x_user_id,
@@ -2341,7 +2341,9 @@ def _run_workflow_payload(
     response_model=WorkflowTriggerResponse,
     response_model_exclude_unset=True,
 )
-async def trigger_workflow(
+# The trigger, plan and commit routes are plain ``def``: they read every
+# selected object, so FastAPI runs them in its threadpool.
+def trigger_workflow(
     workflow_name: str,
     request: WorkflowTriggerRequest,
     scope_request: Request,
@@ -2872,7 +2874,7 @@ def _plan_quota(user_id: str) -> dict[str, Any]:
     response_model=WorkflowPlanResponse,
     response_model_exclude_unset=True,
 )
-async def plan_workflow(
+def plan_workflow(
     workflow_name: str,
     request: WorkflowPlanRequest,
     x_user_id: str | None = Header(None),
@@ -3008,7 +3010,7 @@ def _refuse_auto_commit(project_id: str, max_gpu_hours: float) -> None:
     response_model=WorkflowCommitResponse,
     response_model_exclude_unset=True,
 )
-async def commit_workflow(
+def commit_workflow(
     workflow_name: str,
     request: WorkflowCommitRequest,
     x_user_id: str | None = Header(None),

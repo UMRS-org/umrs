@@ -14,7 +14,6 @@ Key methods:
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import logging
@@ -95,6 +94,10 @@ class AttemptNotFoundError(JobStoreError):
 
 class InvalidTransitionError(JobStoreError):
     """Raised when state transition is invalid."""
+
+
+class ChildrenNotCancelledError(JobStoreError):
+    """A fan-out parent was cancelled, but not all of its children."""
 
 
 class BatchSlotsFullError(JobStoreError):
@@ -919,11 +922,22 @@ class JobStore:
             self._reconcile_fan_out_parent(conn, child_job_id)
             conn.commit()
 
-    def _cancel_fan_out_children(self, child_ids: list[str], reason: str) -> None:
-        """Cancel the children that have not ended (the parent is already)."""
+    def _cancel_fan_out_children(
+        self, child_ids: list[str], reason: str
+    ) -> dict[str, Exception]:
+        """Cancel the children that have not ended (the parent is already).
+        Returns the children that could not be cancelled, each with its
+        error: one of them keeps no other running."""
+        failed: dict[str, Exception] = {}
         for child_id in child_ids:
-            with contextlib.suppress(InvalidTransitionError, JobNotFoundError):
+            try:
                 self.cancel_job(child_id, reason)
+            except (InvalidTransitionError, JobNotFoundError):
+                continue
+            except Exception as exc:
+                logger.warning("Child job %s not cancelled", child_id, exc_info=True)
+                failed[child_id] = exc
+        return failed
 
     def _retry_fan_out(self, parent: Job) -> None:
         """Requeue a parent's failed and cancelled children, and only those:
@@ -2105,8 +2119,9 @@ class JobStore:
         Cancel a job (stop scheduling further attempts).
 
         Does NOT kill running backend jobs. A fan-out parent takes the
-        children that have not ended with it; a cancelled child settles its
-        parent.
+        children that have not ended with it (``ChildrenNotCancelledError``
+        after the others when one could not be cancelled: the parent is
+        cancelled then); a cancelled child settles its parent.
         Holds advisory lock to prevent races with create_attempt, and waits
         out a short hold of it (``_CANCEL_LOCK_TRIES``): the scheduler's
         create_attempt holds it exactly while a run is being dispatched.
@@ -2167,9 +2182,14 @@ class JobStore:
                 conn.commit()
                 logger.info(f"Cancelled job {job_id}: {reason}")
                 METRICS.job_cancelled("durable")
-        self._cancel_fan_out_children(list(row[1] or []), reason)
+        failed = self._cancel_fan_out_children(list(row[1] or []), reason)
         self._settle_fan_out_parent(job_id)
         self.fire_job_terminal(job_id, "cancelled", None, reason)
+        if failed:
+            raise ChildrenNotCancelledError(
+                f"Job {job_id} is cancelled, but not its children "
+                f"{', '.join(failed)}: cancel it again"
+            ) from next(iter(failed.values()))
 
     def reopen_client_job(self, job_id: str) -> list[str]:
         """Make a client-hosted job ready for its client's next attempt.

@@ -5,7 +5,9 @@ store's half (cap, retry, cancel, restart) is ``test_workflow_batch_store.py``.
 
 from __future__ import annotations
 
+import inspect
 import json
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -15,6 +17,7 @@ from test_workflow_selection import (
     _ROUTE_WF,
     BUCKET,
     SHA_A,
+    SHA_B,
     _code,
     _commit,
     _decl,
@@ -117,13 +120,16 @@ def test_a_stems_chunk_gets_its_own_stems(world):  # noqa: F811
 # ── input batches ──────────────────────────────────────────────────────────
 
 
+_SHA = {"cam_a/v1.mp4": SHA_A, "cam_a/v2.mp4": SHA_B}
+
+
 class _Uploads:
     def __init__(self, *rows: tuple[str, str, str, str]) -> None:
         self.rows = rows
 
     def list(self, *, owner, batch_id, status, limit):
         found = [
-            SimpleNamespace(target_bucket=BUCKET, target_key=key)
+            SimpleNamespace(target_bucket=BUCKET, target_key=key, sha256_declared=_SHA.get(key))
             for who, batch, state, key in self.rows
             if (who, batch, state) == (owner, batch_id, status)
         ]
@@ -178,6 +184,100 @@ def test_a_large_input_batch_is_refused(world, uploads, monkeypatch):  # noqa: F
     monkeypatch.setattr(sel, "MAX_BATCH_ITEMS", 1)
     with _Named("too_many_items"):
         _batch_freeze(world, "b-1")
+
+
+def test_an_input_batch_is_read_once_for_the_run_and_its_manifest(world):  # noqa: F811
+    """An upload verified in the middle joins both or neither."""
+    from dataclasses import replace
+
+    rows = [(BUCKET, "cam_a/v1.mp4", SHA_A), (BUCKET, "cam_a/v2.mp4", SHA_B)]
+    reads: list[str] = []
+
+    def batch(name: str) -> list[tuple[str, str, str]]:
+        reads.append(name)
+        return rows[: len(reads)]
+
+    params = sel.admit(
+        {"selection": {"param": "videos", "form": "refs"}},
+        {"videos": {"input_batch": "b-1"}},
+        lambda: replace(world.reader(), batch=batch),
+    )
+    items = params[sel.RESERVED_PARAM]["items"]
+    assert reads == ["b-1"]
+    assert params["videos"] == [_ref(item["key"]) for item in items] == [_ref("cam_a/v1.mp4")]
+
+
+def test_an_input_batch_is_the_uploaded_bytes_not_the_key(world, uploads):  # noqa: F811
+    """Another verified upload replaced the object; the batch's record still
+    reads verified."""
+    world.put("cam_a/v1.mp4", "e1-new", 10, "c" * 64)
+    with _Named("input_changed"):
+        _batch_freeze(world, "b-1")
+    assert _freeze(world, [_ref("cam_a/v1.mp4")])  # named as an object, it is selectable
+
+
+def test_a_batch_with_more_records_than_are_read_is_never_selected_in_part(
+    world,  # noqa: F811
+    uploads,
+    monkeypatch,
+):
+    """One key uploaded twice hides the third record, which was not read."""
+    monkeypatch.setattr(sel, "MAX_BATCH_ITEMS", 1)
+    uploads.rows = (uploads.rows[0], uploads.rows[0], uploads.rows[1])
+    with _Named("too_many_items"):
+        _batch_freeze(world, "b-1")
+
+
+# ── reading many objects ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("mode", ["one_run", "chunked"])
+def test_a_listed_selection_has_the_same_ceiling_as_a_batch(world, monkeypatch, mode):  # noqa: F811
+    monkeypatch.setattr(sel, "MAX_BATCH_ITEMS", 2)
+    refs = _fill(world, 3)
+    with _Named("too_many_items"):
+        _freeze(world, refs, mode=mode)
+    assert world.heads == []  # refused before any object is read
+    assert len(_freeze(world, refs[:2], mode=mode)["items"]) == 2
+
+
+def test_objects_are_read_side_by_side_but_only_a_few_at_a_time(world):  # noqa: F811
+    from dataclasses import replace
+
+    refs, met, active = _fill(world, 40), threading.Barrier(2), []
+    reader, lock = world.reader(), threading.Lock()
+    most = [0]
+
+    def live(bucket: str, key: str):
+        with lock:
+            active.append(key)
+            most[0] = max(most[0], len(active))
+        if key.endswith(("f000.mp4", "f001.mp4")):
+            met.wait(timeout=10)  # neither returns unless both are being read
+        with lock:
+            active.remove(key)
+        return reader.live(bucket, key)
+
+    manifest = sel.freeze(_decl(), sel.parse_request(refs), replace(reader, live=live))
+    assert [_ref(item["key"]) for item in manifest["items"]] == refs
+    assert 2 <= most[0] <= sel._READERS
+
+
+def test_a_missing_object_stops_the_reading(world):  # noqa: F811
+    refs = _fill(world, 500)
+    with _Named("object_missing"):
+        _freeze(world, [_ref("set/gone.mp4"), *refs])
+    assert len(world.heads) < 500
+
+
+@pytest.mark.parametrize(
+    "route", ["trigger_workflow", "trigger_run_definition", "plan_workflow", "commit_workflow"]
+)
+def test_the_routes_that_read_objects_run_off_the_event_loop(route):
+    """FastAPI runs a plain ``def`` route in its threadpool."""
+    from umrs.api import workflows
+
+    assert not inspect.iscoroutinefunction(getattr(workflows, route))
 
 
 # ── the routes ─────────────────────────────────────────────────────────────
@@ -300,6 +400,56 @@ def test_a_replayed_commit_answers_the_same_parent(chunked):
     first, again = _commit(client, plan), _commit(client, plan)
     assert (first.status_code, again.status_code) == (200, 200), again.text
     assert again.json()["execution_id"] == first.json()["execution_id"]
+    assert len(store.jobs) == 4
+
+
+@pytest.fixture
+def spent(chunked, monkeypatch):
+    """The batch runs under the service account, and its own hours are all
+    the project's budget holds: the second estimate is refused."""
+    from umrs.hpc_accounts.usage_ledger import BudgetExceeded
+    from umrs.server import grant_admission, hpc_user_work
+
+    client, store, refs = chunked
+    service = SimpleNamespace(mode="service_account")
+    monkeypatch.setattr(hpc_user_work, "workflow_user_work_identity", lambda *_a, **_kw: service)
+
+    def check(*_args: Any) -> None:
+        if store.jobs:
+            raise BudgetExceeded("proj-a", 6 * 3600, 0, 6 * 3600, 10 * 3600)
+
+    monkeypatch.setattr(grant_admission, "check_service_run_budget", check)
+    store.get_job_by_idempotency_key = lambda project, key: next(
+        (j for j in store.jobs.values() if (j.project_id, j.idempotency_key) == (project, key)),
+        None,
+    )
+    return client, store, refs
+
+
+@pytest.mark.parametrize("state", ["running", "all_complete"])
+def test_a_replayed_commit_is_answered_when_its_own_run_used_the_budget(spent, state):
+    client, store, refs = spent
+    plan = _plan(client, refs).json()
+    first = _commit(client, plan)
+    assert first.status_code == 200, first.text
+    store.jobs["parent"].status = JobStatus(state)
+    again = _commit(client, plan)
+    assert again.status_code == 200, again.text
+    same = ("execution_id", "durable_job_id", "plan_id", "input_manifest_digest")
+    assert [again.json()[k] for k in same] == [first.json()[k] for k in same]
+    assert again.json()["existing_run"] is True and len(again.json()["chunks"]) == 3
+    assert len(store.jobs) == 4
+
+
+def test_the_budget_still_refuses_what_is_not_the_callers_replay(spent):
+    client, store, refs = spent
+    plan, other = _plan(client, refs).json(), _plan(client, refs[:3]).json()
+    assert _commit(client, plan).status_code == 200
+    refused = (403, "hpcaccess.budget_exceeded")
+    assert _code(_commit(client, other)) == refused  # another plan
+    store.jobs["parent"].user_id = "bob"  # another person's row behind the key
+    answer = _commit(client, plan)
+    assert _code(answer) == refused and "durable_job_id" not in answer.text
     assert len(store.jobs) == 4
 
 

@@ -170,7 +170,7 @@ the version the store holds now. The refusals, each by name (the
 | Code | Meaning |
 |---|---|
 | `selection.input_unverified` | The object was never hashed by the server, or its check is pending or failed. Submit an `object_verify` job for it. |
-| `selection.input_changed` | The object was replaced after it was verified, or after the run was accepted. |
+| `selection.input_changed` | The object was replaced after it was verified, after the run was accepted, or after the upload an `input_batch` names. |
 | `selection.digest_mismatch` | The manifest is not the one you (or the plan) expected. |
 | `selection.bucket_denied`, `selection.object_missing` | A bucket you may not read; no such object. |
 | `selection.extension_refused`, `selection.too_many_items`, `selection.too_large` | Outside what the workflow declares, or above the staging limit. |
@@ -193,7 +193,10 @@ batch id, in place of `refs`:
 {"parameters": {"videos": {"input_batch": "2026-12-field-trip"}}}
 ```
 
-It covers your own upload records whose state is `verified`, at most 10,000.
+It covers your own upload records whose state is `verified`, and the bytes
+you uploaded then: a key that holds other bytes now is refused with
+`selection.input_changed`. A selection, in either form, holds at most 10,000
+objects.
 A file that was still uploading or being checked is left out, and so is one
 the server answered `already_present` (it made no new record): compare the
 plan's `input_manifest` with what you expect. A file that arrives between the
@@ -228,4 +231,8 @@ per chunk. You still make one plan and one commit:
   `POST /umrs/jobs/{durable_job_id}/reproduce` for that chunk, or for the
   whole selection, which runs its failed and cancelled chunks again. After
   you cancelled the whole selection, use the second.
-- Cancelling the whole selection cancels every chunk that has not ended.
+- Cancelling the whole selection cancels every chunk that has not ended. When
+  one chunk cannot be cancelled, the others are and the call fails: cancel the
+  selection again.
+- Sending the same commit again answers the same selection, also when its own
+  chunks have used up the project's GPU-hour budget.

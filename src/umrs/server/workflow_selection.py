@@ -39,8 +39,9 @@ manifest records what was selected, the read is not pinned by this module.
 
 ``{"input_batch": "<id>"}`` in place of ``refs`` selects the objects the
 run owner uploaded under that batch id and whose record is ``verified``
-(D-6); the plan signs the manifest they expand to, so a file that arrives
-after the plan makes the commit stale instead of joining the run.
+(D-6), and only while each key still holds the bytes of that record; the
+plan signs the manifest they expand to, so a file that arrives after the
+plan makes the commit stale instead of joining the run.
 
 ``mode: "chunked"`` (S8) splits the sorted manifest into chunks, each within
 ``chunk_items``, ``max_items``, ``max_total_bytes`` and the stage cap. The
@@ -55,7 +56,9 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import Any
@@ -87,8 +90,11 @@ _DECLARATION_KEYS = frozenset(
 )
 _LIMIT_KEYS = ("max_items", "max_total_bytes", "chunk_items", "max_concurrent_children")
 _REQUEST_KEYS = frozenset({"refs", "input_batch", "selection_digest"})
-#: The most objects one input batch expands to.
+#: The most objects of one selection, listed or named by an input batch:
+#: the server reads each of them.
 MAX_BATCH_ITEMS = 10_000
+#: Objects read from the store at one time.
+_READERS = 8
 #: The most chunks of one selection: every chunk is a job row.
 MAX_CHUNKS = 500
 _VERIFIED = "verified"
@@ -270,6 +276,8 @@ class Request:
     refs: tuple[tuple[str, str], ...]
     expected: str | None = None
     input_batch: str | None = None
+    #: An expanded input batch: ``(bucket, key, sha256)`` of its records.
+    uploaded: frozenset[tuple[str, str, str]] | None = None
 
 
 def _invalid(message: str) -> SelectionRefused:
@@ -391,13 +399,14 @@ class Reader:
     key)``: ``(etag, size)`` the store holds now, or None; ``rows(refs)``:
     provenance by ``(bucket, key)`` for ``(bucket, key, etag)`` refs, an
     object without a row at that ETag reading ``legacy``; ``batch(id)``: the
-    run owner's verified objects of an input batch (None: no batch record
-    can be read here)."""
+    ``(bucket, key, sha256)`` of the run owner's verified upload records of
+    an input batch (None: no batch record can be read here). ``live`` is
+    called from several threads."""
 
     readable: Callable[[str], bool]
     live: Callable[[str, str], tuple[str, int] | None]
     rows: Callable[[list[tuple[str, str, str]]], Mapping[tuple[str, str], Any]]
-    batch: Callable[[str], list[tuple[str, str]]] | None = None
+    batch: Callable[[str], list[tuple[str, str, str]]] | None = None
 
 
 def _ref_text(bucket: str, key: str) -> str:
@@ -416,6 +425,11 @@ def _check_accepted(declared: Declaration, refs: Iterable[tuple[str, str]]) -> N
 
 
 def _check_count(declared: Declaration, count: int) -> None:
+    if count > MAX_BATCH_ITEMS:
+        raise SelectionRefused(
+            "too_many_items",
+            f"{count} objects selected; one selection takes at most {MAX_BATCH_ITEMS}",
+        )
     if declared.mode == "chunked":
         return  # ``max_items`` bounds a run, and here a run is one chunk
     if declared.max_items is not None and count > declared.max_items:
@@ -435,17 +449,30 @@ def _check_readable(reader: Reader, refs: Iterable[tuple[str, str]]) -> None:
             )
 
 
+def _read_live(
+    reader: Reader, refs: list[tuple[str, str]]
+) -> Generator[tuple[str, int] | None, None, None]:
+    """``reader.live`` of each ref, in order, a few at a time; closing it
+    drops what was not read yet."""
+    pool = ThreadPoolExecutor(_READERS, thread_name_prefix="selection-read")
+    try:
+        yield from pool.map(lambda ref: reader.live(*ref), refs)
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
 def _live_refs(
     reader: Reader, refs: Iterable[tuple[str, str]]
 ) -> list[tuple[str, str, str, int]]:
-    found = []
-    for bucket, key in refs:
-        live = reader.live(bucket, key)
-        if live is None:
-            raise SelectionRefused(
-                "object_missing", f"{_ref_text(bucket, key)} is not a readable object"
-            )
-        found.append((bucket, key, live[0], live[1]))
+    refs, found = list(refs), []
+    with closing(_read_live(reader, refs)) as read:
+        for (bucket, key), live in zip(refs, read, strict=True):
+            if live is None:
+                raise SelectionRefused(
+                    "object_missing",
+                    f"{_ref_text(bucket, key)} is not a readable object",
+                )
+            found.append((bucket, key, live[0], live[1]))
     return found
 
 
@@ -571,25 +598,44 @@ def _check_expected(expected: Iterable[str | None], digest: str) -> None:
 
 
 def resolve_batch(request: Request, reader: Reader) -> Request:
-    """*request* with an input batch expanded to its objects."""
+    """*request* with an input batch expanded to its objects, once: the
+    result names no batch, so what a run is given and what its manifest lists
+    come from one read."""
     if request.input_batch is None:
         return request
     if reader.batch is None:
         raise SelectionRefused(
             "input_batch_unavailable", "this server cannot read input batches"
         )
-    refs = tuple(sorted(set(reader.batch(request.input_batch))))
+    records = reader.batch(request.input_batch)
+    uploaded = frozenset(records)
+    refs = tuple(sorted({(bucket, key) for bucket, key, _sha256 in uploaded}))
     if not refs:
         raise SelectionRefused(
             "object_missing",
             f"input batch {request.input_batch!r} has no verified object of yours",
         )
-    if len(refs) > MAX_BATCH_ITEMS:
+    if len(records) > MAX_BATCH_ITEMS:  # more were not read: never select a part
         raise SelectionRefused(
             "too_many_items",
-            f"an input batch expands to at most {MAX_BATCH_ITEMS} objects",
+            f"an input batch holds at most {MAX_BATCH_ITEMS} upload records",
         )
-    return replace(request, refs=refs)
+    return replace(request, refs=refs, input_batch=None, uploaded=uploaded)
+
+
+def _check_uploaded(request: Request, items: list[dict[str, Any]]) -> None:
+    """An input batch means the bytes of its upload records: refuse a key
+    that holds other bytes now, however well they are verified."""
+    if request.uploaded is None:
+        return
+    for item in items:
+        if (item["bucket"], item["key"], item["sha256"]) not in request.uploaded:
+            raise SelectionRefused(
+                "input_changed",
+                f"{_ref_text(item['bucket'], item['key'])} no longer holds the "
+                "bytes uploaded in this input batch: name the objects as refs "
+                "to select what the store holds now",
+            )
 
 
 def freeze(declared: Declaration, request: Request, reader: Reader) -> dict[str, Any]:
@@ -604,6 +650,7 @@ def freeze(declared: Declaration, request: Request, reader: Reader) -> dict[str,
         stems_of(refs)
     _check_readable(reader, refs)
     items = _manifest_items(reader, _live_refs(reader, refs))
+    _check_uploaded(request, items)
     split = _split(declared, items)
     digest = manifest_digest(items, split.get("chunks"))
     _check_expected((request.expected, declared.selection_digest), digest)
@@ -793,9 +840,10 @@ def _head(client: Any, bucket: str, key: str) -> tuple[str, int] | None:
     return etag.strip('"'), size
 
 
-def _batch_objects(owner: str, batch_id: str) -> list[tuple[str, str]]:
-    """The verified objects *owner* uploaded under *batch_id*. Another
-    person's batch reads as empty; an unreadable record store is a refusal."""
+def _batch_objects(owner: str, batch_id: str) -> list[tuple[str, str, str]]:
+    """``(bucket, key, sha256)`` of what *owner* uploaded under *batch_id*
+    and the server verified. Another person's batch reads as empty; an
+    unreadable record store is a refusal."""
     from umrs.api.intake_uploads import _get_store
     from umrs.data_catalog.intake_uploads import STATUS_VERIFIED
 
@@ -810,7 +858,7 @@ def _batch_objects(owner: str, batch_id: str) -> list[tuple[str, str]]:
         raise SelectionRefused(
             "input_batch_unavailable", "the input batch records cannot be read now"
         ) from exc
-    return [(record.target_bucket, record.target_key) for record in records]
+    return [(r.target_bucket, r.target_key, r.sha256_declared) for r in records]
 
 
 def store_reader(owner: str, project: str | None, params: Mapping[str, Any]) -> Reader:

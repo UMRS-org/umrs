@@ -371,7 +371,9 @@ def cancel_gated_jobs(result: CascadeResult, records: Any = None) -> None:
         from umrs.server.gated_step_lane import cancel_person_jobs
 
         found = _execution_records() if records is None else records
-        result.gated_jobs_cancelled = cancel_person_jobs(result.venue, result.user, found)
+        result.gated_jobs_cancelled = cancel_person_jobs(
+            result.venue, result.user, found
+        )
     except Exception:
         logger.warning(
             "cascade: gated jobs of %s not cancelled", result.user, exc_info=True
@@ -434,18 +436,34 @@ def _open_jobs(job_store: Any, user: str, project: str | None) -> list[Any]:
 
 
 def _cancel_job(job_store: Any, job: Any, reason: str, broadcast: bool) -> bool:
-    from umrs.jobs.store import InvalidTransitionError
+    """Whether *job* is cancelled now. The parent of a chunked selection
+    cancels its chunks' rows with its own, so a listed chunk may be cancelled
+    already: its run in this process still has to be told."""
+    from umrs.jobs.store import ChildrenNotCancelledError, InvalidTransitionError
 
+    cancelled = True
     try:
         job_store.cancel_job(job.job_id, reason=reason)
-    except InvalidTransitionError:
-        return False  # ended meanwhile
+    except ChildrenNotCancelledError:
+        logger.warning("cascade: job %s", job.job_id, exc_info=True)
+    except InvalidTransitionError:  # ended, or cancelled with its parent
+        cancelled = _is_cancelled(job_store, job.job_id)
     except Exception:
         logger.warning("cascade: job %s not cancelled", job.job_id, exc_info=True)
         return False
     if broadcast:
         _notify_in_process(job)
-    return True
+    return cancelled
+
+
+def _is_cancelled(job_store: Any, job_id: str) -> bool:
+    from umrs.jobs.models import JobStatus
+
+    try:
+        return job_store.get_job(job_id).status == JobStatus.CANCELLED
+    except Exception:
+        logger.warning("cascade: job %s not read", job_id, exc_info=True)
+        return False
 
 
 def _notify_in_process(job: Any) -> None:
@@ -684,7 +702,9 @@ def site_account_holders(store: Any) -> dict[str, set[str]]:
     }
     for link in store.list_links():
         if link["status"] == "active":
-            holders.setdefault(str(link["username"]), set()).add(str(link["project_id"]))
+            holders.setdefault(str(link["username"]), set()).add(
+                str(link["project_id"])
+            )
     return holders
 
 
