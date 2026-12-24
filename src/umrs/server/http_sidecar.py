@@ -1233,6 +1233,7 @@ def _create_app():
     from umrs.api.intake_uploads import router as intake_uploads_router
     from umrs.api.jobs import router as jobs_router
     from umrs.api.knowledge import router as knowledge_router
+    from umrs.api.knowledge_agent_reads import router as knowledge_agent_reads_router
     from umrs.api.knowledge_artifact_delete import (
         router as knowledge_artifact_delete_router,
     )
@@ -1299,7 +1300,7 @@ def _create_app():
         _rehydrate_loop_drivers()
         account_sweep = _start_account_sweep()
         _start_ledger_sweep()
-        hosts = _start_hosts()
+        hosts = application.state.host_maintenance = _start_hosts()
         security_watch = _start_security_watch(application)
         try:
             yield
@@ -1416,6 +1417,7 @@ def _create_app():
     app.include_router(intake_uploads_router)
     app.include_router(jobs_router)
     app.include_router(knowledge_router)
+    app.include_router(knowledge_agent_reads_router)
     app.include_router(knowledge_graphs_router)
     app.include_router(knowledge_ontologies_router)  # ADR-116 D-5
     app.include_router(knowledge_lineage_router)
@@ -1510,6 +1512,12 @@ def _create_app():
     from umrs.api.hpc_usage import router as hpc_usage_router
 
     app.include_router(hpc_usage_router)
+
+    # ADR-098 SH-H3a (2026-12-24): agent hosts enroll and heartbeat with their
+    # own token; every route is a 404 unless UMRS_HOST_AGENT_API_ENABLED.
+    from umrs.api.hosts import router as hosts_router
+
+    app.include_router(hosts_router)
 
     # ADR-086 (2026-10-05): circles — project-scoped context/audience cells
     # (supersedes the ADR-050 §3 groups authority).

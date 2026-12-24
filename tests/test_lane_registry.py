@@ -79,6 +79,7 @@ CLASSIFIED_FIXED: dict[str, SurfaceLane] = {
     "web": SurfaceLane.BETA,
     "egress": SurfaceLane.INTERNAL,
     "admin": SurfaceLane.INTERNAL,  # RS-0 admin session control (2026-10-22)
+    "hosts": SurfaceLane.INTERNAL,  # ADR-098 SH-H3a agent hosts (2026-12-24)
     "scopes": SurfaceLane.BETA,  # ADR-108 W2b scope tokens (2026-11-04)
     # ADR-106 amendment (2026-11-07): public service-model badge, anonymous.
     "status": SurfaceLane.STABLE,

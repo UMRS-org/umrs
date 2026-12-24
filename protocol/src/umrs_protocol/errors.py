@@ -807,6 +807,30 @@ RAIL_ERRORS = {
     "rail.host_mismatch": 403,
 }
 
+HOSTS_ERRORS = {
+    # ADR-098 D-5 (SH-H3a, 2026-12-24): the agent host routes (/umrs/hosts).
+    # The 401s name why a host token was refused.
+    "hosts.agent_api_disabled": 404,
+    "hosts.not_registered": 404,
+    "hosts.bad_request": 400,
+    "hosts.body_too_large": 413,
+    "hosts.unavailable": 503,
+    "hosts.host_token_required": 401,
+    "hosts.host_token_invalid": 401,
+    "hosts.host_token_expired": 401,
+    "hosts.host_token_replayed": 401,
+    "hosts.host_unenrolled": 401,
+}
+
+ENROLL_ERRORS = {
+    # ADR-098 D-5 (SH-H3a, 2026-12-24): redeeming a one-time enrollment token.
+    "enroll.token_invalid": 401,
+    "enroll.token_used": 401,
+    "enroll.token_expired": 401,
+    "enroll.already_enrolled": 409,
+    "enroll.key_invalid": 400,
+}
+
 
 @dataclass(frozen=True)
 class PlatformError:
@@ -1220,6 +1244,24 @@ class PlatformError:
         )
 
     @classmethod
+    def hosts(cls, name: str, message: str, **detail: Any) -> PlatformError:
+        return cls(
+            code=f"hosts.{name}",
+            message=message,
+            http_status=HOSTS_ERRORS[f"hosts.{name}"],
+            detail=detail,
+        )
+
+    @classmethod
+    def enroll(cls, name: str, message: str, **detail: Any) -> PlatformError:
+        return cls(
+            code=f"enroll.{name}",
+            message=message,
+            http_status=ENROLL_ERRORS[f"enroll.{name}"],
+            detail=detail,
+        )
+
+    @classmethod
     def adaptive(cls, name: str, message: str, **detail: Any) -> PlatformError:
         return cls(
             code=f"adaptive.{name}",
@@ -1620,6 +1662,8 @@ def known_error_codes() -> dict[str, int]:
         HPCACCESS_ERRORS,
         ONTOLOGY_ERRORS,
         RAIL_ERRORS,
+        HOSTS_ERRORS,
+        ENROLL_ERRORS,
     ):
         out.update(fam)
     return out

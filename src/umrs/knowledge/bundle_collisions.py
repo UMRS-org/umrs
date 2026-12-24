@@ -40,6 +40,8 @@ catalog            s3_key (+ target          summary, deterministic_summary,
                                              perception_model, tags,
                                              filename_signals,
                                              detected_modality
+a2l_links         artifact + a2l_artifact_id job_id, attempt_id, edge_kind
+a2l_refs          artifact + a2l_hash       a2l_id, source
 =================  ========================  ================================
 
 ADR-032 decides abort for the identity planes (artifacts, nodes); it is
@@ -48,8 +50,8 @@ purpose: deployment-local fields (``source_ref``, timestamps, ``status``,
 the catalog row's ``state``) and node vectors the destination's embedder
 does not trust (those are never imported). ``embeddings.jsonl`` (legacy) is
 never imported and raw objects are content-addressed, so neither can
-collide. The A2L planes are keyed by a row this restore writes; their
-decision is taken inside the transaction (``bundle_a2l``).
+collide. A2L timestamps and status are deployment-local; their restored
+identity fields are checked here before the restore transaction.
 """
 
 from __future__ import annotations
@@ -454,8 +456,42 @@ def _catalog_view(n: Normalisers, project_id: str) -> PlaneView:
     )
 
 
+def _a2l_view(plane: Any, project_id: str) -> PlaneView:
+    """Preflight one A2L table using the restore's portable artifact key."""
+    fields = tuple(name for name, _default in plane.defaults)
+
+    def incoming(row: dict[str, Any]) -> Incoming:
+        ref = plane.reference(row)
+        second = str(row.get(plane.second_key) or "")
+        return Incoming(f"{ref}{_KEY_SEP}{second}", plane.values(row))
+
+    def refs(keys: list[str]) -> list[str]:
+        return sorted({key.split(_KEY_SEP, 1)[0] for key in keys})
+
+    return PlaneView(
+        name=plane.name,
+        file=f"{plane.name}.jsonl",
+        table=plane.table,
+        key_name=f"artifact+{plane.second_key}",
+        fields=fields,
+        sql=(
+            f"SELECT refs.ref || E'\\x1f' || l.{plane.second_key} AS key, "
+            f"a.project_id AS holder, {', '.join('l.' + name for name in fields)} "
+            f"FROM {plane.table} l "
+            f"JOIN knowledge_artifacts a ON a.id = l.{plane.artifact_column} "
+            "CROSS JOIN LATERAL (VALUES (a.artifact_id), (a.id::text)) AS refs(ref) "
+            "WHERE refs.ref = ANY($1::text[]) AND a.project_id = $2"
+        ),
+        incoming=incoming,
+        scope=project_id,
+        lookup=refs,
+    )
+
+
 def plane_views(n: Normalisers, project_id: str, dest_model: str) -> list[PlaneView]:
     """Every pre-checked key of every plane, in restore order."""
+    from . import bundle_a2l
+
     return [
         _artifact_view(n),
         _document_view(n),
@@ -464,6 +500,8 @@ def plane_views(n: Normalisers, project_id: str, dest_model: str) -> list[PlaneV
         _edge_view(n),
         _vector_view(n, dest_model),
         _catalog_view(n, project_id),
+        _a2l_view(bundle_a2l.LINKS, project_id),
+        _a2l_view(bundle_a2l.REFS, project_id),
     ]
 
 

@@ -1377,6 +1377,7 @@ class KnowledgeStore:
         direction: str,
         relation_type: str | None,
         select_clause: str,
+        node_type: str | None = None,
     ) -> tuple[str, tuple[Any, ...]]:
         """Build the shared filtered one-hop edge/neighbor-node selection."""
         if relation_type is not None:
@@ -1388,6 +1389,10 @@ class KnowledgeStore:
         graph_id = graph_id or default_graph_id(project_id)
         legacy = graph_id == default_graph_id(project_id)
         params = (project_id, graph_id, legacy, node_id, direction, relation)
+        node_type_clause = ""
+        if node_type is not None:
+            node_type_clause = " AND n.node_type = $7"
+            params += (node_type,)
         return (
             f"""WITH incident AS (
                        SELECT e.edge_id, e.project_id, e.source_id, e.target_id,
@@ -1410,7 +1415,8 @@ class KnowledgeStore:
                    JOIN knowledge_nodes n
                      ON n.node_id = i.neighbor_id
                     AND n.project_id = $1
-                    AND (n.graph_id = $2 OR (n.graph_id = '' AND $3))""",
+                    AND (n.graph_id = $2 OR (n.graph_id = '' AND $3))
+                    {node_type_clause}""",
             params,
         )
 
@@ -1425,6 +1431,7 @@ class KnowledgeStore:
         offset: int = 0,
         *,
         relation_type: str | None = None,
+        node_type: str | None = None,
     ) -> list[tuple[KnowledgeEdge, KnowledgeNode]]:
         """Return one bounded page of incident edges and their neighbor nodes.
 
@@ -1456,15 +1463,18 @@ class KnowledgeStore:
                           n.graph_id AS neighbor_graph_id,
                           n.status AS neighbor_status,
                           n.confidence AS neighbor_confidence""",
+            node_type,
         )
         bounded_limit = max(0, min(int(limit), _GRAPH_NEIGHBORS_MAX_LIMIT))
         bounded_offset = max(0, int(offset))
+        limit_param = len(params) + 1
+        offset_param = len(params) + 2
         params += (bounded_limit, bounded_offset)
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 f"""{selection}
                    ORDER BY i.edge_id, n.node_id
-                   LIMIT $7 OFFSET $8""",
+                   LIMIT ${limit_param} OFFSET ${offset_param}""",
                 *params,
             )
         return [
@@ -1508,6 +1518,7 @@ class KnowledgeStore:
         direction: str = "both",
         *,
         relation_type: str | None = None,
+        node_type: str | None = None,
     ) -> int:
         """Count every row in the filtered one-hop selection, without paging."""
         selection, params = self._graph_neighbors_selection(
@@ -1518,6 +1529,7 @@ class KnowledgeStore:
             direction,
             relation_type,
             "COUNT(*)",
+            node_type,
         )
         async with self._pool.acquire() as conn:
             value = await conn.fetchval(selection, *params)
