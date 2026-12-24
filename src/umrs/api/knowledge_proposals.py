@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 
 from umrs.knowledge.access_scope import CallerScope, graph_writable
 from umrs.knowledge.graph_registry import (
+    PROPOSAL_COUNTS_SQL,
     GraphRegistryStore,
     KnowledgeGraphMeta,
     ProposalStore,
@@ -165,11 +166,7 @@ class _PerGraphStats(ProposalStore):
             cur.execute(
                 "SELECT c.target_graph_id, c.accepted, c.declined, c.pending,"
                 " g.kind, g.project_id, g.owner_id, g.access"
-                " FROM (SELECT target_graph_id,"
-                " COUNT(*) FILTER (WHERE status IN ('approved','executed')) AS accepted,"
-                " COUNT(*) FILTER (WHERE status = 'declined') AS declined,"
-                " COUNT(*) FILTER (WHERE status = 'pending') AS pending"
-                " FROM knowledge_graph_proposals GROUP BY target_graph_id) c"
+                f" FROM ({PROPOSAL_COUNTS_SQL}) c"
                 " JOIN knowledge_graphs g ON g.graph_id = c.target_graph_id"
             )
             return list(cur.fetchall() or [])

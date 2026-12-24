@@ -561,6 +561,21 @@ _PROPOSAL_COLUMNS = (
 )
 
 
+#: Proposal counts per graph. ``declined`` includes the ones the retention pass
+#: deleted (ADR-118 D-6), so a purge leaves the acceptance rate as it was.
+PROPOSAL_COUNTS_SQL = (
+    "SELECT g.graph_id AS target_graph_id,"
+    " COUNT(*) FILTER (WHERE p.status IN ('approved','executed')) AS accepted,"
+    " COUNT(*) FILTER (WHERE p.status = 'declined')"
+    " + g.purged_declined_proposals AS declined,"
+    " COUNT(*) FILTER (WHERE p.status = 'pending') AS pending"
+    " FROM knowledge_graphs g"
+    " LEFT JOIN knowledge_graph_proposals p ON p.target_graph_id = g.graph_id"
+    " GROUP BY g.graph_id"
+    " HAVING COUNT(p.proposal_id) + g.purged_declined_proposals > 0"
+)
+
+
 class ProposalStore(_SyncPoolStore):
     """Store for staged, approval-gated graph-extension proposals."""
 
@@ -647,11 +662,9 @@ class ProposalStore(_SyncPoolStore):
         """
         with self._cursor() as cur:
             cur.execute(
-                "SELECT"
-                " COUNT(*) FILTER (WHERE status IN ('approved','executed')) AS accepted,"
-                " COUNT(*) FILTER (WHERE status = 'declined') AS declined,"
-                " COUNT(*) FILTER (WHERE status = 'pending') AS pending"
-                " FROM knowledge_graph_proposals"
+                "SELECT SUM(accepted) AS accepted, SUM(declined) AS declined,"
+                " SUM(pending) AS pending"
+                f" FROM ({PROPOSAL_COUNTS_SQL}) c"
                 " WHERE (%s::text IS NULL OR target_graph_id = %s)",
                 (target_graph_id, target_graph_id),
             )

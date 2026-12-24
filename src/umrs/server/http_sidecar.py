@@ -1160,6 +1160,20 @@ def _wire_intake_janitor(application: Any) -> None:
         logger.warning("intake janitor: not wired", exc_info=True)
 
 
+def _wire_proposal_retention(application: Any) -> None:
+    """ADR-118 D-6: the janitor purges old declined knowledge proposals
+    (``umrs.knowledge.proposal_retention``)."""
+    try:
+        from umrs.knowledge.proposal_retention import wire_janitor
+        from umrs.orchestrator.janitor import get_janitor
+
+        wire_janitor(
+            get_janitor(), lambda: getattr(application.state, "umrs_db_pool", None)
+        )
+    except Exception:  # boot must survive; the proposals then stay
+        logger.warning("proposal retention: not wired", exc_info=True)
+
+
 def _stop_lifespan_runners(
     application: Any, security_watch: Any, hosts: Any, account_sweep: Any
 ) -> None:
@@ -1287,6 +1301,7 @@ def _create_app():
         set_main_loop(asyncio.get_running_loop())
         _wire_run_release()
         _wire_intake_janitor(application)
+        _wire_proposal_retention(application)
         start_janitor()
         logger.info("Janitor started via lifespan hook")
         from umrs.server.endpoint_relay import start_endpoint_relay, stop_endpoint_relay
