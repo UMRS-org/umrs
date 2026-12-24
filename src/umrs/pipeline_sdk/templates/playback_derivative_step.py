@@ -26,6 +26,7 @@ import hashlib
 import json
 import subprocess
 import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -181,13 +182,43 @@ class PlaybackDerivativeStep(Step):
                 digest.update(chunk)
         return digest.hexdigest()
 
-    def _derivative_key(self, source_key: str) -> str:
-        base = source_key.rsplit(".", 1)[0] if "." in source_key else source_key
+    @staticmethod
+    def _source_base(source_key: str, include_source_extension: bool = False) -> str:
+        if include_source_extension:
+            return source_key
+        return source_key.rsplit(".", 1)[0] if "." in source_key else source_key
+
+    @staticmethod
+    def _colliding_bases(bases: list[str]) -> set[str]:
+        return {base for base, count in Counter(bases).items() if count > 1}
+
+    def _source_extension_flags(self, source_keys: list[str]) -> list[bool]:
+        """Promote colliding bases until distinct source keys have distinct outputs."""
+        include_extensions = [False] * len(source_keys)
+        while True:
+            bases = [
+                self._source_base(source_key, include_source_extension=include)
+                for source_key, include in zip(source_keys, include_extensions, strict=True)
+            ]
+            collisions = self._colliding_bases(bases)
+            if not collisions:
+                return include_extensions
+            promoted = False
+            for index, base in enumerate(bases):
+                if base in collisions and not include_extensions[index]:
+                    include_extensions[index] = True
+                    promoted = True
+            if not promoted:
+                # Repeated references to one key intentionally remain idempotent.
+                return include_extensions
+
+    def _derivative_key(self, source_key: str, *, include_source_extension: bool = False) -> str:
+        base = self._source_base(source_key, include_source_extension)
         prefix = f"{self.output_prefix}/" if self.output_prefix else ""
         return f"{prefix}{base}.mp4"
 
-    def _manifest_key(self, source_key: str) -> str:
-        base = source_key.rsplit(".", 1)[0] if "." in source_key else source_key
+    def _manifest_key(self, source_key: str, *, include_source_extension: bool = False) -> str:
+        base = self._source_base(source_key, include_source_extension)
         prefix = f"{self.output_prefix}/" if self.output_prefix else ""
         return f"{prefix}{base}.manifest.json"
 
@@ -223,10 +254,18 @@ class PlaybackDerivativeStep(Step):
         return key
 
     def _process(
-        self, ctx: StepContext, source_key: str
+        self,
+        ctx: StepContext,
+        source_key: str,
+        *,
+        include_source_extension: bool = False,
     ) -> tuple[str, str, dict[str, Any]]:
-        derivative_key = self._derivative_key(source_key)
-        manifest_key = self._manifest_key(source_key)
+        derivative_key = self._derivative_key(
+            source_key, include_source_extension=include_source_extension
+        )
+        manifest_key = self._manifest_key(
+            source_key, include_source_extension=include_source_extension
+        )
         with tempfile.TemporaryDirectory(prefix="umrs-playback-") as workdir:
             work = Path(workdir)
             source_path = work / f"source{Path(source_key).suffix}"
@@ -249,8 +288,15 @@ class PlaybackDerivativeStep(Step):
     def run(self, ctx: StepContext) -> StepResult:
         output_keys: list[str] = []
         metadata: list[dict[str, Any]] = []
-        for source_key in ctx.input_keys:
-            derivative_key, manifest_key, _ = self._process(ctx, source_key)
+        extension_flags = self._source_extension_flags(ctx.input_keys)
+        for source_key, include_source_extension in zip(
+            ctx.input_keys, extension_flags, strict=True
+        ):
+            derivative_key, manifest_key, _ = self._process(
+                ctx,
+                source_key,
+                include_source_extension=include_source_extension,
+            )
             output_keys.extend((derivative_key, manifest_key))
             metadata.append(
                 {
