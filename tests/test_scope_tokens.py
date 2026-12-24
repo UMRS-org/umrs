@@ -48,7 +48,11 @@ def test_a_changed_token_or_another_key_is_invalid(damage: str) -> None:
     if damage == "payload":
         token = f"{body[:-2]}xx.{sig}"
     elif damage == "signature":
-        token = f"{body}.{sig[:-2]}xx"
+        # A different first character always changes the signature's bytes.
+        # Writing "xx" over the last two did not: the last character of an
+        # unpadded base64 signature carries spare bits, so about one token
+        # in 256 was left valid (seen on CI, 2026-12-24).
+        token = f"{body}.{'B' if sig[0] == 'A' else 'A'}{sig[1:]}"
     secret = "other" if damage == "secret" else SECRET
     with pytest.raises(t.ScopeError) as err:
         t.decode(token, secret)
