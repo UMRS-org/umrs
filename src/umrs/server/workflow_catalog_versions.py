@@ -299,21 +299,15 @@ def _store_references(
 ) -> bool:
     """A planned, queued or running durable workflow run naming the dir or
     name@version (every front shares the job store)."""
-    from umrs.jobs.models import JobStatus, JobType
     from umrs.server.step_reaper import durable_job_store
 
     store = durable_job_store()
     if store is None:
         return False
-    for status in _LIVE_JOB_STATUSES:
-        jobs = store.list_jobs(
-            status=JobStatus(status), job_type=JobType.WORKFLOW_RUN, limit=1000
-        )
-        for job in jobs:
-            spec = job.spec if isinstance(job.spec, dict) else {}
-            if job.job_id not in ignore and _job_references(spec, path, name, version):
-                return True
-    return False
+    return any(
+        _job_references(source, path, name, version)
+        for source in store.workflow_sources(_LIVE_JOB_STATUSES, ignore)
+    )
 
 
 def version_in_use(

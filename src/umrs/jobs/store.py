@@ -31,7 +31,13 @@ from psycopg2.extras import RealDictCursor
 from umrs.metrics import METRICS
 
 from . import fan_out
-from .batch_slots import CLAIM_SLOT_SQL, SLOT_COLUMNS, claim_slot_params, take_slot
+from .batch_slots import (
+    CLAIM_SLOT_CTE,
+    CLAIM_SLOT_SQL,
+    SLOT_COLUMNS,
+    claim_slot_params,
+    take_slot,
+)
 from .models import (
     ACTIVE_ATTEMPT_STATUSES,
     INFLIGHT_DEDUPE_JOB_TYPES,
@@ -975,6 +981,7 @@ class JobStore:
             venue_scope = claim_venue_scope(self.site_name)
             cur.execute(
                 f"""
+                    {CLAIM_SLOT_CTE}
                     SELECT job_id FROM jobs
                     WHERE status = %s
                       AND next_run_at <= %s
@@ -1927,6 +1934,29 @@ class JobStore:
             )
             row = cur.fetchone()
         return str(row[0]) if row else None
+
+    def workflow_sources(
+        self, statuses: Iterable[str], ignore: Iterable[str] = ()
+    ) -> list[dict[str, Any]]:
+        """The distinct ``source_path``, ``workflow_name`` and
+        ``workflow_version`` of every workflow run in one of *statuses*, on
+        any site and without a limit; the jobs in *ignore* are left out."""
+        with (
+            self._get_conn() as conn,
+            conn.cursor(cursor_factory=RealDictCursor) as cur,
+        ):
+            cur.execute(
+                """
+                    SELECT DISTINCT spec->>'source_path' AS source_path,
+                           spec->>'workflow_name' AS workflow_name,
+                           spec->>'workflow_version' AS workflow_version
+                    FROM jobs
+                    WHERE job_type = %s AND status = ANY(%s)
+                      AND NOT (job_id = ANY(%s))
+                """,
+                (JobType.WORKFLOW_RUN.value, list(statuses), list(ignore)),
+            )
+            return [dict(row) for row in cur.fetchall()]
 
     def list_jobs_by_origin_session(
         self, session_id: str, limit: int = 100

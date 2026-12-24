@@ -6,6 +6,7 @@ one failed chunk retried alone, cancel, and a server restart.
 from __future__ import annotations
 
 import asyncio
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
@@ -71,7 +72,7 @@ def _batch(store: JobStore, name: str, chunks: int = 3, **options: Any) -> str:
         parent_job_type=JobType.WORKFLOW_RUN,
         parent_spec={"execution_id": f"wf-{name}", "workflow_name": "w"},
         children=children,
-        max_attempts=1,
+        max_attempts=options.pop("max_attempts", 1),
         **options,
     )
 
@@ -208,6 +209,45 @@ def test_a_restarted_server_keeps_the_cap_and_finishes_the_batch(pool):
     assert after.get_job(parent).status == JobStatus.ALL_COMPLETE
 
 
+def _wide_batches(store: JobStore, pool: Any) -> None:
+    """Three batches of 300 queued chunks. Every parent, and one more running
+    workflow, holds a manifest of 10,000 objects."""
+    for name in ("a", "b", "c"):
+        _batch(store, name, chunks=300)
+    single = store.create_job(
+        project_id="proj-a",
+        user_id="alice",
+        job_type=JobType.WORKFLOW_RUN,
+        spec={"execution_id": "wf-single"},
+        idempotency_key=None,
+    )
+    conn = pool.getconn()
+    with conn, conn.cursor() as cur:
+        cur.execute("UPDATE jobs SET status = 'running' WHERE job_id = %s", (single,))
+        cur.execute(
+            "UPDATE jobs SET spec = spec || jsonb_build_object('manifest', ("
+            " SELECT jsonb_agg(jsonb_build_object('bucket', 'proj-a', 'bytes', 1000,"
+            " 'key', 'videos/' || md5(i::text) || '.mp4', 'etag', md5((-i)::text),"
+            " 'sha256', md5(i::text || 'x') || md5(i::text || 'y')))"
+            " FROM generate_series(1, 10000) i)) WHERE status = 'running'"
+        )
+        assert cur.rowcount == 4
+    pool.putconn(conn)
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_a_claim_does_not_read_large_manifests_for_every_queued_chunk(pool, full):
+    """Reading them once per chunk took seconds, and every poll waited."""
+    store = _server(pool)
+    _wide_batches(store, pool)
+    if full:
+        assert len(_start(store)) == CAP
+    began = time.monotonic()
+    claimed = store.claim_next_jobs(limit=10)
+    assert time.monotonic() - began < 1
+    assert len(claimed) == (0 if full else 10)
+
+
 # ── the parent ─────────────────────────────────────────────────────────────
 
 
@@ -250,6 +290,57 @@ def test_a_lost_chunk_ends_its_parent(pool):
     (chunk,) = _start(store)
     assert Reconciler(store)._fail_job(chunk, "lost") is True
     assert store.get_job(parent).status == JobStatus.FAILED
+
+
+@pytest.mark.parametrize("attempts, ended", [(1, "failed"), (2, "queued")])
+def test_the_next_boot_ends_a_reconciliation_that_broke_off(pool, monkeypatch, attempts, ended):
+    """The first boot marks the attempt lost and then loses the database."""
+    from umrs.jobs.reconciler import Reconciler
+
+    store = _server(pool)
+    parent = _batch(store, "a", chunks=CAP, max_attempts=attempts)
+    assert len(_start(store)) == CAP
+
+    def database_gone(*_args):
+        raise RuntimeError("database gone")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(Reconciler, "_requeue_job", database_gone)
+        broken.setattr(Reconciler, "_fail_job", database_gone)
+        first = Reconciler(JobStore(pool, "boot-1", site_name="site-a")).reconcile_on_boot()
+    assert len(first.errors) == CAP
+    assert _states(store, parent) == ["running"] * CAP
+    again = Reconciler(JobStore(pool, "boot-2", site_name="site-a")).reconcile_on_boot()
+    assert again.errors == []
+    assert _states(store, parent) == [ended] * CAP
+    third = Reconciler(JobStore(pool, "boot-3", site_name="site-a")).reconcile_on_boot()
+    assert third.total_processed == 0
+
+
+# ── the workflow's files ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("by_path", [False, True])
+def test_a_version_an_older_queued_run_needs_stays_in_use(pool, monkeypatch, by_path):
+    from umrs.server.workflow_catalog_versions import version_in_use
+
+    store = _server(pool)
+    monkeypatch.setattr("umrs.server.step_reaper.durable_job_store", lambda: store)
+    named = {"workflow_name": "mine", "workflow_version": "1.0"}
+    job = store.create_job(
+        project_id="proj-a",
+        user_id="bob",
+        job_type=JobType.WORKFLOW_RUN,
+        spec={"source_path": "/none/mine"} if by_path else named,
+        idempotency_key=None,
+    )
+    store.enqueue_job(job)
+    for name in ("a", "b", "c"):
+        _batch(store, name, chunks=400)
+    pending = {"path": "/none/mine", "name": "mine", "version": "1.0"}
+    assert version_in_use(pending) is True
+    assert version_in_use(pending, frozenset({job})) is False
+    assert version_in_use({**pending, "path": "/none/other", "version": "2.0"}) is False
 
 
 # ── retry ──────────────────────────────────────────────────────────────────

@@ -28,16 +28,34 @@ _SLOT_LOCK_CLASS = 0x5338
 _PARENT = "spec->'_fan_out'->>'parent_job_id'"
 _IS_CHUNK = f"job_type = 'workflow_run' AND {{t}}{_PARENT} IS NOT NULL"
 
+#: The running chunks. A fan-out parent runs as long as its chunks do and
+#: holds the whole selection; the first test skips it before its spec is read.
+_RUNNING_CHUNKS = f"""
+    FROM jobs r
+    WHERE r.status = 'running' AND r.fan_out_child_job_ids IS NULL
+      AND r.{_IS_CHUNK.format(t="r.")}
+"""
+
+#: What the claim query puts before its SELECT: the running chunks of each
+#: batch, counted once and not again for every queued chunk.
+CLAIM_SLOT_CTE = f"""
+    WITH running_chunks AS MATERIALIZED (
+        SELECT r.user_id, r.venue, r.{_PARENT} AS parent_id, COUNT(*) AS n
+        {_RUNNING_CHUNKS}
+        GROUP BY 1, 2, 3
+    )
+"""
+
 #: A claim predicate: true for every row but a chunk whose owner, or whose
-#: own batch, has no free slot. Parameters: :func:`claim_slot_params`.
+#: own batch, has no free slot. Needs :data:`CLAIM_SLOT_CTE`. Parameters:
+#: :func:`claim_slot_params`.
 CLAIM_SLOT_SQL = f"""
     CASE WHEN jobs.{_IS_CHUNK.format(t="jobs.")} THEN (
-        SELECT COUNT(*) < %s
-           AND COUNT(*) FILTER (WHERE r.{_PARENT} = jobs.{_PARENT})
+        SELECT COALESCE(SUM(c.n), 0) < %s
+           AND COALESCE(SUM(c.n) FILTER (WHERE c.parent_id = jobs.{_PARENT}), 0)
                < COALESCE((jobs.spec->'batch'->>'max_concurrent')::int, %s)
-        FROM jobs r
-        WHERE r.status = 'running' AND r.{_IS_CHUNK.format(t="r.")}
-          AND r.user_id = jobs.user_id AND r.venue = jobs.venue
+        FROM running_chunks c
+        WHERE c.user_id = jobs.user_id AND c.venue = jobs.venue
     ) ELSE TRUE END
 """
 
@@ -50,8 +68,7 @@ SLOT_COLUMNS = f"""
 
 _RUNNING_SQL = f"""
     SELECT COUNT(*), COUNT(*) FILTER (WHERE r.{_PARENT} = %s)
-    FROM jobs r
-    WHERE r.status = 'running' AND r.{_IS_CHUNK.format(t="r.")}
+    {_RUNNING_CHUNKS}
       AND r.user_id = %s AND r.venue = %s
 """
 
@@ -94,6 +111,7 @@ def take_slot(cur: Any, slot: tuple[Any, ...]) -> bool:
 
 
 __all__ = [
+    "CLAIM_SLOT_CTE",
     "CLAIM_SLOT_SQL",
     "SLOT_COLUMNS",
     "claim_slot_params",
