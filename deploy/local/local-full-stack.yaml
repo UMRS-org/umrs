@@ -52,6 +52,15 @@ services:
       - "8090:8090"
     environment:
       ASSISTANT_UPSTREAM_BASE_URL: ${ASSISTANT_UPSTREAM_BASE_URL:-http://host.docker.internal:11434/v1}
+      # The upstream is classed by its host (ADR-062). A loopback or private
+      # address and a single-label service name are the site's own. A dotted
+      # name is public unless it is listed here (exact host, no wildcard).
+      UMRS_INSTITUTIONAL_PROVIDER_HOSTS: ${UMRS_INSTITUTIONAL_PROVIDER_HOSTS:-host.docker.internal}
+      # A public upstream (an external API) is refused at start unless this is
+      # exactly 1. With it the service is a plain passthrough: no RAG, and a
+      # request that names a project is refused 403
+      # (assistant.project_needs_site_model).
+      ASSISTANT_ALLOW_PUBLIC_UPSTREAM: ${ASSISTANT_ALLOW_PUBLIC_UPSTREAM:-0}
       ASSISTANT_UPSTREAM_API_KEY: ${ASSISTANT_UPSTREAM_API_KEY:-ollama}
       ASSISTANT_DEFAULT_MODEL: ${ASSISTANT_DEFAULT_MODEL:-llama3}
       ASSISTANT_REQUEST_TIMEOUT: ${ASSISTANT_REQUEST_TIMEOUT:-120}

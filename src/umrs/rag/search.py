@@ -5,7 +5,6 @@ Provides:
 - Hybrid search (BM25 + vector similarity)
 - Cross-encoder reranking
 - Context assembly for LLM prompts
-- RAG → LLM integration
 - T-216: Injection scanning in RAG retrieval
 """
 
@@ -779,9 +778,12 @@ Sources: {sources}"""
 
 class RAGPipeline:
     """
-    Complete RAG pipeline for query → context → LLM.
+    RAG pipeline for query → context.
 
-    Combines hybrid search, reranking, and context assembly.
+    Combines hybrid search, reranking, and context assembly. It makes no
+    model call: the answer model is picked by the gated callers (gap D-63;
+    ``query_with_llm`` and its ``gateway_url`` were removed 2026-12-25, they
+    had no caller and took no project).
     """
 
     def __init__(
@@ -789,7 +791,6 @@ class RAGPipeline:
         hybrid_searcher: HybridSearcher | None = None,
         reranker: CrossEncoderReranker | None = None,
         context_assembler: ContextAssembler | None = None,
-        gateway_url: str | None = None,
     ):
         """
         Initialize RAG pipeline.
@@ -798,12 +799,10 @@ class RAGPipeline:
             hybrid_searcher: Hybrid search component
             reranker: Cross-encoder reranker
             context_assembler: Context assembler
-            gateway_url: Platform Gateway URL for LLM calls
         """
         self.hybrid_searcher = hybrid_searcher or HybridSearcher()
         self.reranker = reranker or CrossEncoderReranker()
         self.context_assembler = context_assembler or ContextAssembler()
-        self.gateway_url = gateway_url
 
     def query(
         self,
@@ -855,71 +854,3 @@ class RAGPipeline:
         )
 
         return context
-
-    async def query_with_llm(
-        self,
-        query: str,
-        context: RAGContext,
-        model: str = "rivault-gpt-oss-static",
-        system_prompt: str | None = None,
-        max_tokens: int = 1024,
-        temperature: float = 0.3,
-    ) -> dict[str, Any]:
-        """
-        Execute RAG query with LLM generation.
-
-        Args:
-            query: User query
-            context: Assembled RAG context
-            model: LLM model name
-            system_prompt: System prompt for LLM
-            max_tokens: Max tokens in response
-            temperature: LLM temperature
-
-        Returns:
-            LLM response with sources
-        """
-        if not self.gateway_url:
-            raise ValueError("gateway_url required for LLM integration")
-
-        import aiohttp
-
-        default_system = (
-            "You are a helpful assistant. Answer questions based on the provided "
-            "context. If the context doesn't contain relevant information, say so. "
-            "Cite sources when possible using [1], [2], etc."
-        )
-
-        messages = [
-            {"role": "system", "content": system_prompt or default_system},
-            {
-                "role": "user",
-                "content": f"{context.context_text}\n\nQuestion: {query}",
-            },
-        ]
-
-        payload = {
-            "model": model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-        }
-
-        async with (
-            aiohttp.ClientSession() as session,
-            session.post(
-                f"{self.gateway_url}/gw/llm/v1/chat/completions",
-                json=payload,
-                timeout=aiohttp.ClientTimeout(total=120),
-            ) as response,
-        ):
-            result = await response.json()
-
-        return {
-            "answer": result.get("choices", [{}])[0]
-            .get("message", {})
-            .get("content", ""),
-            "sources": context.sources,
-            "model": result.get("model", model),
-            "usage": result.get("usage", {}),
-        }
