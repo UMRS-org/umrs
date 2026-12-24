@@ -14,6 +14,7 @@ It holds what both sides of the UMRS boundary must agree on byte for byte:
 | `provenance`, `research`, `a2l` | execution provenance, research primitives, A2L conservation records |
 | `ask_policy` | ask-the-scientist action vocabulary shared by both loop venues |
 | `result_manifest` | what a run produced, as references to native files (ADR-128 D-3) |
+| `mcp_workflow_template`, `mcp_workflow_convert` | MCP-contributed workflow templates: strict manifest, pin and archive checks, and the pure converter to the R4 and UMRS DAG shapes (ADR-136); the result cannot run yet |
 | `recipes`, `skills`, `security`, `workflow_package`, `workflows` | shared schemas and pre-flight validators |
 | `agent_tools` | stdlib-only UMRS manifest projection into closed client operation schemas; shared by R4 and UMRS-native MCP adapters (ADR-124) |
 
