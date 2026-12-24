@@ -20,7 +20,7 @@ The two executors that ship today are:
 Both executors satisfy the same protocol so the runner is agnostic to
 which one is wired in. ``build_step_executor()`` is a factory that
 respects ``UMRS_STEP_EXECUTOR=inproc|subprocess`` (default
-``inproc``). Future executors (Singularity exec, k8s Job, gRPC to a
+``inproc``) and refuses an unknown name. Future executors (Singularity exec, k8s Job, gRPC to a
 GPU worker pool) can be added without touching the runner.
 
 Design constraints (from the development instructions):
@@ -652,8 +652,7 @@ class PodmanExecutor:
 
         # Decide whether this invocation actually uses S3 transport.
         use_s3 = (
-            payload_s3_cfg is not None
-            and len(payload_blob) >= _PAYLOAD_THRESHOLD_BYTES
+            payload_s3_cfg is not None and len(payload_blob) >= _PAYLOAD_THRESHOLD_BYTES
         )
         s3_cfg = payload_s3_cfg if use_s3 else None
 
@@ -2157,31 +2156,68 @@ _STAGED_BUILDERS = {
 }
 
 
+class StepExecutorNameError(ValueError):
+    """A step executor name no lane has. Neither the server nor a run starts on it."""
+
+
+def _executor_name(raw: str | None) -> str:
+    """*raw* as a :data:`_BUILDERS` key; unset or blank is ``inproc``.
+
+    An unknown name raises: read as ``inproc``, a misspelt container or
+    cluster lane would run step code inside the server.
+    """
+    chosen = (raw or "").strip().lower() or "inproc"
+    if chosen not in _BUILDERS:
+        raise StepExecutorNameError(
+            f"unknown step executor {raw!r}: UMRS_STEP_EXECUTOR "
+            f"(site.yaml step_executor.kind) must be one of {', '.join(_BUILDERS)}"
+        )
+    return chosen
+
+
+def _site_executor_kind() -> str | None:
+    """``step_executor.kind`` of the site file, or None without a readable one."""
+    try:
+        from umrs.orchestrator.site_config import get_site_config
+
+        return get_site_config().step_executor.kind
+    except Exception:
+        logger.debug("site config unavailable for the step executor", exc_info=True)
+        return None
+
+
+def step_executor_setting() -> str:
+    """The site's step executor, read once at server start; an unknown one raises.
+
+    The environment wins over the site file, as in ``SiteConfig.inject_env``.
+    Only the name is checked: the executor's own settings are read when a run
+    builds it.
+    """
+    raw = os.environ.get("UMRS_STEP_EXECUTOR")
+    return _executor_name(_site_executor_kind() if raw is None else raw)
+
+
 def build_step_executor(
     name: str | None = None,
 ) -> StepExecutor:
-    """Return the executor named by ``UMRS_STEP_EXECUTOR`` (or ``name``).
+    """Return the executor named by ``name``, else by ``UMRS_STEP_EXECUTOR``.
 
     Values:
-        ``inproc`` (default) â†’ :class:`InProcessExecutor`
-        ``subprocess``       â†’ :class:`SubprocessExecutor`
-        ``podman``           â†’ :class:`PodmanExecutor`
-        ``pool``             â†’ :class:`WorkerPoolExecutor`
-        ``remote``           â†’ :class:`RemotePoolExecutor`
-        ``router``           â†’ :class:`RouterPoolExecutor`
-        ``slurm``            â†’ :class:`SlurmStepExecutor`
-        ``slurm-remote``     â†’ :class:`RemoteSlurmStepExecutor` (front-end host)
+        ``inproc`` (default) -> :class:`InProcessExecutor`
+        ``subprocess``       -> :class:`SubprocessExecutor`
+        ``podman``           -> :class:`PodmanExecutor`
+        ``pool``             -> :class:`WorkerPoolExecutor`
+        ``remote``           -> :class:`RemotePoolExecutor`
+        ``router``           -> :class:`RouterPoolExecutor`
+        ``slurm``            -> :class:`SlurmStepExecutor`
+        ``slurm-remote``     -> :class:`RemoteSlurmStepExecutor` (front-end host)
         ``podman-staged``    -> :class:`PodmanStagedStepExecutor` (ADR-091)
 
-    Unknown values fall back to ``inproc`` with a warning so a typo
-    in deployment config doesn't crash the workflow runner.
+    Any other value raises :class:`StepExecutorNameError`; it never falls
+    back to ``inproc``.
     """
-    chosen = (name or os.environ.get("UMRS_STEP_EXECUTOR") or "inproc").lower()
-    builder = _BUILDERS.get(chosen)
-    if builder is not None:
-        return builder(chosen)
-    logger.warning("unknown UMRS_STEP_EXECUTOR=%r; falling back to inproc", chosen)
-    return InProcessExecutor()
+    chosen = _executor_name(name or os.environ.get("UMRS_STEP_EXECUTOR"))
+    return _BUILDERS[chosen](chosen)
 
 
 def _required_image(chosen: str) -> str:
