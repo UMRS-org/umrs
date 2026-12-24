@@ -693,7 +693,7 @@ def s3_client_for(locator: S3Locator, *, probe: bool = False) -> Any:
     import boto3
     from botocore.config import Config as BotoConfig
 
-    return boto3.client(
+    client = boto3.client(
         "s3",
         endpoint_url=locator.endpoint_url,
         aws_access_key_id=locator.access_key,
@@ -709,6 +709,31 @@ def s3_client_for(locator: S3Locator, *, probe: bool = False) -> Any:
         use_ssl=locator.use_ssl,
         verify=locator.verify if locator.use_ssl else False,
     )
+    client.umrs_locator = locator  # see client_uses
+    return client
+
+
+def client_uses(client: Any, locator: S3Locator) -> bool:
+    """Whether *client* was built by :func:`s3_client_for` from *locator*;
+    a client of the server's own store never is."""
+    return getattr(client, "umrs_locator", None) == locator
+
+
+def bound_bucket_locator(project_id: str, bucket: str) -> S3Locator | None:
+    """*project_id*'s bound store when *bucket* is the bucket its locator
+    names, or that bucket's ``-output`` pair; else None.
+
+    :func:`resolve_bucket_store` sends every bucket of a bound project to
+    the bound store, so only the locator's own bucket shows ownership.
+
+    Raises:
+        ProjectStorageUnavailable: as :func:`resolve_bucket_store`.
+    """
+    locator = get_project_storage_resolver().s3_locator(project_id)
+    if locator is None or not locator.bucket:
+        return None
+    pair = (locator.bucket, locator.bucket + "-output")
+    return locator if bucket in pair else None
 
 
 class ProjectS3Config(S3Config):

@@ -1154,7 +1154,7 @@ def _bind_step_lane(
 
     metadata[STAGE_PROJECT_ID_METADATA_KEY] = verified_project
     try:
-        request = stage_request(spec, record.params, record.user_id)
+        request = stage_request(spec, record.params, record.user_id, verified_project)
     except StepExecutionError:
         # The stager refuses the raw value by name, inside the step.
         request = {

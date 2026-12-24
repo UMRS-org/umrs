@@ -95,6 +95,8 @@ def gate(tmp_path, monkeypatch):
     def no_helper(*_a, **_k):
         raise AssertionError("the helper lane (the platform login) was used")
 
+    owners = {"data": "alice"}
+    monkeypatch.setattr("umrs.server.step_staging._personal_owner", owners.get)
     monkeypatch.setattr(executor, "_ssh_run", no_helper)
     monkeypatch.setattr(executor, "_stream", no_helper)
     profile = {"partitions": {"gpu": {"exclusive": False, "max_cpus": 64, "max_gpus": 8}}}
