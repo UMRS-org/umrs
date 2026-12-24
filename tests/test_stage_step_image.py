@@ -10,6 +10,7 @@ recorded in the rccs step-lane spec (§9, §11).
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import io
 import json
@@ -313,6 +314,16 @@ class TestLayerScan:
         assert result(proc)["status"] == "failed"
         assert list(lane.archive_dir.iterdir()) == []
 
+    def test_no_source_module_has_a_name_the_scan_refuses(self):
+        """The wheel puts every module of src/umrs into the image."""
+        patterns = re.search(r"SCAN_PATTERNS='([^']+)'", STAGER.read_text()).group(1).split()
+        refused = [
+            str(path.relative_to(UMRS_ROOT))
+            for path in (UMRS_ROOT / "src" / "umrs").rglob("*.py")
+            if any(fnmatch.fnmatchcase(path.name.lower(), p) for p in patterns)
+        ]
+        assert refused == []
+
     def test_base_layers_and_lookalike_modules_pass(self, lane):
         lane.image(
             base=["etc/ssl/certs/ca-certificates.pem", "root/.env"],
@@ -374,6 +385,15 @@ class TestBuild:
         assert f"--platform linux/arm64 --authfile {lane.state / 'base_id'}" in podman
         assert f"--pull=never --platform linux/arm64 --timestamp {lane.epoch}" in podman
         assert f"UMRS_REVISION={lane.sha}" in podman
+
+    def test_every_image_copied_from_is_pulled_before_the_build(self, lane):
+        """--pull=never finds only what the throwaway store already holds."""
+        refs = set(re.findall(r"^COPY --from=(\S+)", CONTAINERFILE.read_text(), re.M))
+        assert refs
+        self._arm_build(lane)
+        before_build = lane.log("podman").split(" build --pull=never ")[0]
+        for ref in refs:
+            assert re.search(rf"pull -q --platform linux/arm64 .*{re.escape(ref)}$", before_build, re.M), ref
 
     def test_uv_installs_hash_checked_binary_wheels_for_the_target_arch(self, lane):
         self._arm_build(lane)
