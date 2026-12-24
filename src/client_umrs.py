@@ -5004,6 +5004,8 @@ def _print_quota_units(parsed: dict) -> None:
             print(_kv(name, _dim("not known")))
         else:
             print(_kv(name, f"current={pole['current']} limit={pole['limit']}"))
+    if "disk_reserved_bytes" in parsed:  # an older server does not send it
+        print(_kv("disk_reserved_bytes", parsed["disk_reserved_bytes"]))
 
 
 def _action_quota_https(ctx) -> int:

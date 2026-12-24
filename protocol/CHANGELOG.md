@@ -150,6 +150,11 @@ removals happen only at a major version (see `errors.py`).
 
 ### Changed
 
+- `GET /umrs/quota/units` gained `disk_reserved_bytes`: the bytes the caller's
+  open intake uploads hold. `POST /umrs/files/upload` and
+  `POST /umrs/knowledge/upload` now count them, so `quota.disk_bytes_exceeded`
+  (existing code) is answered when `disk_bytes.current` plus
+  `disk_reserved_bytes` plus the upload is over `disk_bytes.limit`.
 - the status of a fan-out parent (`GET /umrs/jobs/{id}`, any job type) stays
   `running` until every child has ended; before, it was `failed` at the first
   failed child. A child whose dependency failed or was cancelled is

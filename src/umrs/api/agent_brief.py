@@ -331,9 +331,11 @@ def quota_rows(ctx: BriefContext) -> list[str]:
     from .quota_status import quota_units
 
     units = quota_units(ctx.request)
+    held = units.disk_reserved_bytes
+    reserved = f" ({held} more reserved by open uploads)" if held else ""
     rows = [
         f"agent processes: {units.cpu_process.current}/{_cap(units.cpu_process.limit, True)}",
-        f"disk bytes: {units.disk_bytes.current}/{_cap(units.disk_bytes.limit, True)}",
+        f"disk bytes: {units.disk_bytes.current}/{_cap(units.disk_bytes.limit, True)}{reserved}",
     ]
     for label, pole in (
         ("remote sessions", units.sessions),
