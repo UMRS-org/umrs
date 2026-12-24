@@ -15,6 +15,7 @@ from umrs.admin.daemon_signal import (
     resolve_pid_file_path,
     signal_reload,
 )
+from umrs.admin.user_authority import UserStoreUnavailable
 from umrs.admin.user_store import (
     VALID_ROLES,
     UserRecord,
@@ -1897,6 +1898,9 @@ def _add_gateway_url_args(parser: argparse.ArgumentParser, help_text: str) -> No
 
 
 def _add_user_parsers(user_sub: argparse._SubParsersAction) -> None:
+    from .user_authority_cmds import add_user_authority_parsers
+
+    add_user_authority_parsers(user_sub)
     add_p = user_sub.add_parser(
         "add",
         help="Register a new user",
@@ -3098,6 +3102,13 @@ def _resolve_user_files_dir_from_config(
     return resolve_server_user_files_dir(config_file=config_path, server_cfg=server_cfg)
 
 
+def _refused(exc: Exception) -> int:
+    """2, or 3 when the account authority did not answer (U-2: that is
+    never "no such user")."""
+    print(f"error: {exc}", file=sys.stderr)
+    return 3 if isinstance(exc, UserStoreUnavailable) else 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -3128,9 +3139,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     handler = cast(Callable[[argparse.Namespace, UserStore], int], func)
     try:
         rc = int(handler(args, store) or 0)
-    except (UserStoreError, ConfigRefused) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+    except (UserStoreError, ConfigRefused, UserStoreUnavailable) as exc:
+        return _refused(exc)
     unwritten = _mirror_user_write(args, store)
     if rc == 0:  # the user file is changed, whatever became of the row
         _maybe_signal_reload(args)

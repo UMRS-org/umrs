@@ -119,11 +119,14 @@ def _init_session_curve_provider():
             from umrs.admin.user_store import UserStore
 
             store = UserStore()
-            count = provider.sync_account_keys(store.list())
             # D-03 live hook: the sweep re-reads the records every tick, so
-            # CLI revocations/re-keys land without a reboot (the JSON files
-            # are the authority lane; the CLI dual-writes PG beside them).
+            # CLI revocations/re-keys land without a reboot. ``store.list``
+            # reads the account authority: the JSON files by default, the
+            # venue's users rows under UMRS_USER_STORE_AUTHORITY=pg (U-2).
+            # Attached before the first read, so an authority that does not
+            # answer at boot is asked again at every tick.
             provider.attach_account_records_source(store.list)
+            count = provider.sync_account_keys(store.list())
             logger.info(
                 "D-03 account keystore sync: %d long-lived key(s) registered "
                 "(live re-sync every sweep tick)",
@@ -263,6 +266,13 @@ def perform_initial_config(
 ):
     if not os.path.exists(configure_file):
         sys.exit(f"Configuration file '{configure_file}' not found.")
+
+    # U-2: UMRS_USER_STORE_AUTHORITY=pg exits here, before any socket is
+    # bound, when the users rows cannot be read or differ from the user
+    # files; unset or json does nothing.
+    from umrs.admin.user_drift import enforce_user_store_authority_at_startup
+
+    enforce_user_store_authority_at_startup()
 
     admin_s3_configuration_file, users, server_cfg = load_server_cfg_file(
         configure_file
