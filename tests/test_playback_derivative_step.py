@@ -49,6 +49,10 @@ class _FakeMediaTools:
 
     def run(self, args, **kwargs):
         self.calls.append((args, kwargs))
+        if args[0] == "ffmpeg" and args[1:] == ["-version"]:
+            return subprocess.CompletedProcess(
+                args, 0, stdout=b"ffmpeg version 6.1.1-test\n", stderr=b""
+            )
         if args[0] == "ffprobe":
             return self._probe_result(args)
         Path(args[-1]).write_bytes(self.derivative)
@@ -56,7 +60,13 @@ class _FakeMediaTools:
 
     @staticmethod
     def _probe_result(args):
-        stream = {"codec_name": "h264", "nb_read_frames": "24", "duration": "1.5"}
+        stream = {
+            "codec_name": "h264",
+            "width": 1920,
+            "height": 1080,
+            "nb_read_frames": "24",
+            "duration": "1.5",
+        }
         return subprocess.CompletedProcess(
             args, 0, stdout=json.dumps({"streams": [stream]}), stderr=""
         )
@@ -77,14 +87,22 @@ def _step(config=None):
     return step
 
 
-def _expected_manifest(source, derivative):
+def _expected_manifest(source, derivative, args):
     return {
         "original_key": "videos/source.mov",
         "original_sha256": hashlib.sha256(source).hexdigest(),
         "derivative_sha256": hashlib.sha256(derivative).hexdigest(),
+        "original_bytes": len(source),
+        "derivative_bytes": len(derivative),
+        "width": 1920,
+        "height": 1080,
         "codec": "h264",
         "frame_count": 24,
         "duration": 1.5,
+        "pts_policy": "passthrough",
+        "transcoder_version": "ffmpeg version 6.1.1-test",
+        "args": args,
+        "validation": "passed",
         "parameters": {
             "video_codec": "libx264",
             "pixel_format": "yuv420p",
@@ -169,9 +187,22 @@ def test_run_writes_derivative_and_complete_manifest(monkeypatch):
     assert store.uploads[derivative_key] == derivative
     assert store.content_types[derivative_key] == "video/mp4"
     manifest = json.loads(store.uploads[manifest_key])
-    assert manifest == _expected_manifest(source, derivative)
+    assert manifest == _expected_manifest(source, derivative, media_tools.calls[0][0])
     assert store.content_types[manifest_key] == "application/json"
-    assert [call[1]["check"] for call in media_tools.calls] == [True, True]
+    assert [call[1]["check"] for call in media_tools.calls] == [True, True, True]
+
+
+def test_manifest_records_complete_playback_provenance(monkeypatch):
+    source = b"source with provenance"
+    derivative = b"derivative with provenance"
+    store = _FakeS3({"videos/source.mov": source})
+    media_tools = _FakeMediaTools(derivative)
+    monkeypatch.setattr(module.subprocess, "run", media_tools.run)
+
+    result = _step().run(_context(store))
+
+    manifest = json.loads(store.uploads[result.output_keys[1]])
+    assert manifest == _expected_manifest(source, derivative, media_tools.calls[0][0])
 
 
 def test_distinct_source_extensions_do_not_overwrite_one_playback_derivative(monkeypatch):
@@ -245,9 +276,30 @@ def test_extension_disambiguation_also_resolves_secondary_collisions(monkeypatch
 def test_probe_falls_back_to_container_duration_and_declared_frames():
     probe = PlaybackDerivativeStep._parse_probe(
         {
-            "streams": [{"codec_name": "h264", "nb_frames": "12"}],
+            "streams": [
+                {"codec_name": "h264", "width": 640, "height": 360, "nb_frames": "12"}
+            ],
             "format": {"duration": "0.5"},
         }
     )
 
-    assert probe == {"codec": "h264", "frame_count": 12, "duration": 0.5}
+    assert probe == {
+        "codec": "h264",
+        "width": 640,
+        "height": 360,
+        "frame_count": 12,
+        "duration": 0.5,
+    }
+
+
+def test_probe_requests_dimensions(monkeypatch):
+    media_tools = _FakeMediaTools(b"derivative")
+    monkeypatch.setattr(module.subprocess, "run", media_tools.run)
+
+    probe = _step()._probe(Path("derivative.mp4"))
+
+    assert (probe["width"], probe["height"]) == (1920, 1080)
+    assert (
+        "stream=codec_name,width,height,nb_read_frames,nb_frames,duration:format=duration"
+        in media_tools.calls[0][0]
+    )

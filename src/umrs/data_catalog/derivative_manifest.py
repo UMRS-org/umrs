@@ -10,8 +10,15 @@ manifest is a JSON object with exactly these keys:
   ``s3://<bucket>/<key>``;
 * ``original_sha256`` (str, 64 lowercase hex): the step's hash of the source;
 * ``derivative_sha256`` (str, 64 lowercase hex): the step's hash of the copy;
-* ``codec`` (str), ``frame_count`` (int >= 0), ``duration`` (seconds, >= 0);
+* ``codec`` (str), ``width``/``height`` (positive int), ``frame_count``
+  (int >= 0), ``duration`` (seconds, >= 0);
 * ``parameters`` (object of str -> str): the transcoder settings.
+
+New playback steps also write ``original_bytes`` and ``derivative_bytes``
+(non-negative integers), ``pts_policy``, ``transcoder_version``, ``args``
+(a bounded list of strings), and ``validation`` (``"passed"``). These
+provenance keys are optional when reading a legacy manifest; when present,
+each is checked just as strictly as the original fields.
 
 UMRS records ``derivative_of`` (the source sha256, ADR-115 D-2) on the copy's
 provenance row only when all of these hold:
@@ -64,6 +71,11 @@ MAX_FRAME_COUNT = 10**9
 MAX_DURATION = 10**7
 MAX_PARAMETERS = 32
 MAX_PARAMETER_CHARS = 256
+MAX_BYTE_COUNT = 2**63 - 1
+MAX_DIMENSION = 100_000
+MAX_TRANSCODER_VERSION_CHARS = 256
+MAX_ARGS = 64
+MAX_ARG_CHARS = 4096
 
 #: The verdict of a copy that is recorded as a derivative.
 VERIFIED = "verified"
@@ -71,6 +83,7 @@ VERIFIED = "verified"
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _CODEC_RE = re.compile(r"[A-Za-z0-9_.-]{1,32}")
 _PARAMETER_NAME_RE = re.compile(r"[a-z0-9_]{1,64}")
+_PTS_POLICY_RE = re.compile(r"[A-Za-z0-9_.-]{1,32}")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -84,7 +97,7 @@ class ManifestInvalid(ValueError):
 
 @dataclass(frozen=True)
 class DerivativeManifest:
-    """A well-formed manifest: every field checked, nothing verified yet."""
+    """A well-formed manifest: known fields checked, nothing verified yet."""
 
     original_key: str
     original_sha256: str
@@ -93,6 +106,14 @@ class DerivativeManifest:
     frame_count: int
     duration: float
     parameters: dict[str, str] = field(default_factory=dict)
+    original_bytes: int | None = None
+    derivative_bytes: int | None = None
+    width: int | None = None
+    height: int | None = None
+    pts_policy: str | None = None
+    transcoder_version: str | None = None
+    args: list[str] | None = None
+    validation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -140,6 +161,45 @@ def _is_duration(value: Any) -> bool:
     return math.isfinite(value) and 0 <= value <= MAX_DURATION
 
 
+def _is_byte_count(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= MAX_BYTE_COUNT
+
+
+def _is_dimension(value: Any) -> bool:
+    return type(value) is int and 0 < value <= MAX_DIMENSION
+
+
+def _is_bounded_text(value: Any, maximum: int) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= maximum
+        and not _CONTROL_RE.search(value)
+    )
+
+
+def _is_pts_policy(value: Any) -> bool:
+    return isinstance(value, str) and bool(_PTS_POLICY_RE.fullmatch(value))
+
+
+def _is_transcoder_version(value: Any) -> bool:
+    return _is_bounded_text(value, MAX_TRANSCODER_VERSION_CHARS)
+
+
+def _is_args(value: Any) -> bool:
+    if not isinstance(value, list) or not value or len(value) > MAX_ARGS:
+        return False
+    return all(
+        isinstance(item, str)
+        and len(item) <= MAX_ARG_CHARS
+        and not _CONTROL_RE.search(item)
+        for item in value
+    )
+
+
+def _is_validation(value: Any) -> bool:
+    return value == "passed"
+
+
 def _is_parameter(name: Any, value: Any) -> bool:
     return (
         isinstance(name, str)
@@ -160,10 +220,31 @@ _FIELDS: dict[str, Callable[[Any], bool]] = {
     "original_sha256": _is_sha256,
     "derivative_sha256": _is_sha256,
     "codec": _is_codec,
+    "width": _is_dimension,
+    "height": _is_dimension,
     "frame_count": _is_frame_count,
     "duration": _is_duration,
     "parameters": _is_parameters,
+    "original_bytes": _is_byte_count,
+    "derivative_bytes": _is_byte_count,
+    "pts_policy": _is_pts_policy,
+    "transcoder_version": _is_transcoder_version,
+    "args": _is_args,
+    "validation": _is_validation,
 }
+
+# Rows written before the provenance extension contain only these fields.
+_REQUIRED_FIELDS = frozenset(
+    {
+        "original_key",
+        "original_sha256",
+        "derivative_sha256",
+        "codec",
+        "frame_count",
+        "duration",
+        "parameters",
+    }
+)
 
 
 # ── parsing ─────────────────────────────────────────────────────────────────
@@ -206,10 +287,10 @@ def parse_manifest(raw: bytes) -> DerivativeManifest:
     payload = _load(raw)
     if set(payload) - set(_FIELDS):
         raise ManifestInvalid("manifest_unknown_key")
-    if set(_FIELDS) - set(payload):
+    if _REQUIRED_FIELDS - set(payload):
         raise ManifestInvalid("manifest_missing_key")
     for name, check in _FIELDS.items():
-        if not check(payload[name]):
+        if name in payload and not check(payload[name]):
             raise ManifestInvalid(f"manifest_{name}_invalid")
     return DerivativeManifest(**payload)
 

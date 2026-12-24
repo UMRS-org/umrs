@@ -40,6 +40,19 @@ def _raw(**over: Any) -> bytes:
     return json.dumps(_payload(**over)).encode()
 
 
+def _provenance() -> dict[str, Any]:
+    return {
+        "original_bytes": 6,
+        "derivative_bytes": 10,
+        "width": 1920,
+        "height": 1080,
+        "pts_policy": "passthrough",
+        "transcoder_version": "ffmpeg version 6.1.1-test",
+        "args": ["ffmpeg", "-y", "-i", "source.mov", "-c:v", "libx264", "out.mp4"],
+        "validation": "passed",
+    }
+
+
 def _reason(raw: bytes) -> str:
     with pytest.raises(dm.ManifestInvalid) as caught:
         dm.parse_manifest(raw)
@@ -55,6 +68,57 @@ def test_the_step_manifest_shape_parses() -> None:
     assert manifest.frame_count == 240 and manifest.codec == "h264"
 
 
+def test_complete_provenance_round_trips() -> None:
+    manifest = dm.parse_manifest(_raw(**_provenance()))
+    assert manifest.original_bytes == 6
+    assert manifest.derivative_bytes == 10
+    assert (manifest.width, manifest.height) == (1920, 1080)
+    assert manifest.pts_policy == "passthrough"
+    assert manifest.transcoder_version == "ffmpeg version 6.1.1-test"
+    assert manifest.args == _provenance()["args"]
+    assert manifest.validation == "passed"
+
+
+def test_legacy_rows_remain_readable() -> None:
+    legacy = dm.parse_manifest(_raw())
+    assert (
+        legacy.original_bytes,
+        legacy.derivative_bytes,
+        legacy.width,
+        legacy.height,
+        legacy.pts_policy,
+        legacy.transcoder_version,
+        legacy.args,
+        legacy.validation,
+    ) == (None, None, None, None, None, None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("original_bytes", -1),
+        ("original_bytes", 1.5),
+        ("original_bytes", True),
+        ("derivative_bytes", "10"),
+        ("width", 0),
+        ("height", -1),
+        ("width", 1920.0),
+        ("pts_policy", "x" * 33),
+        ("pts_policy", "not a policy"),
+        ("transcoder_version", ""),
+        ("transcoder_version", "x" * 257),
+        ("args", "ffmpeg -y"),
+        ("args", []),
+        ("args", ["ffmpeg", "x" * 4097]),
+        ("args", ["ffmpeg", 1]),
+        ("validation", "failed"),
+        ("validation", "x" * 33),
+    ],
+)
+def test_malformed_provenance_fields_are_rejected(name: str, value: Any) -> None:
+    assert _reason(_raw(**{name: value})) == f"manifest_{name}_invalid"
+
+
 def test_the_playback_step_writes_exactly_the_keys_the_validator_reads() -> None:
     step = PlaybackDerivativeStep()
     step.setup({})
@@ -62,9 +126,25 @@ def test_the_playback_step_writes_exactly_the_keys_the_validator_reads() -> None
         "original_key": "k",
         "original_sha256": SRC,
         "derivative_sha256": DER,
+        "original_bytes": 1,
+        "derivative_bytes": 2,
         **step._parse_probe(
-            {"streams": [{"codec_name": "h264", "nb_read_frames": "3", "duration": "0.1"}]}
+            {
+                "streams": [
+                    {
+                        "codec_name": "h264",
+                        "width": 1920,
+                        "height": 1080,
+                        "nb_read_frames": "3",
+                        "duration": "0.1",
+                    }
+                ]
+            }
         ),
+        "pts_policy": "passthrough",
+        "transcoder_version": "ffmpeg version 6.1.1",
+        "args": ["ffmpeg", "-y"],
+        "validation": "passed",
         "parameters": step._parameters(),
     }
     raw = json.dumps(written, indent=2, sort_keys=True).encode()
