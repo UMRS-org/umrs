@@ -3848,7 +3848,7 @@ def _is_caller_project_action(args) -> bool:
 _HTTPS_ACTIONS = {
     "workflow": (
         "workflow_action",
-        {"run", "status", "results", "manifest", "cancel", "list", "executions"},
+        {"run", "status", "results", "manifest", "cancel", "list", "executions", "errors"},
     ),
     "job": ("job_action", {"list", "status", "cancel"}),
     "endpoint": ("endpoint_action", {"list", "status"}),
@@ -4772,6 +4772,8 @@ def _workflow_https_result(transport, ctx):
         return workflow_http.manifest(
             transport, args.execution_id, limit=args.limit, cursor=args.cursor
         )
+    if action == "errors":
+        return workflow_http.errors(transport, args.execution_id, tail=args.tail)
     return getattr(workflow_http, action)(transport, args.execution_id)
 
 
@@ -4788,6 +4790,7 @@ def _action_workflow_https(ctx) -> int:
         "cancel": _print_workflow_cancel,
         "list": _print_workflow_list,
         "executions": _print_workflow_executions,
+        "errors": _print_workflow_errors,
     }[action]
     return _run_https_command(
         ctx,
