@@ -344,8 +344,10 @@ def test_provision_records_limits_from_the_catalog_entry(monkeypatch):
     sent = service.requests[0]
     assert sent.metadata["max_output_tokens"] == 131072
     assert sent.metadata["reasoning"] is True
-    assert sent.metadata["supports_reasoning_effort"] is True
-    assert sent.metadata["reasoning_effort_levels"] == ["none", "low", "medium", "high"]
+    assert (
+        sent.metadata["supports_reasoning_effort"],
+        sent.metadata["reasoning_effort_levels"],
+    ) == (True, ["none", "low", "medium", "high"])
     # Profile values reach the launch unchanged ...
     assert sent.env_vars["VLLM_MAX_MODEL_LEN"] == "202752"
     # ... and the output budget is NOT a launch arg: the launchers have no
