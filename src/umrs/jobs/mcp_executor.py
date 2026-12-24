@@ -18,7 +18,6 @@ import asyncio
 import json
 import logging
 import os
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -135,8 +134,17 @@ class InstanceSlots:
 def _site_hosts(pool: Any, site: str) -> list[HostRecord]:
     if hosts_enabled():
         return HostRegistry(pool, venue=site).hosts()
-    host = HostRecord(INLINE_HOST_ID, venue=site, roles=("mcp",))
-    return [replace(host, **site_inline_profile())]
+    profile = site_inline_profile()
+    return [
+        HostRecord(
+            INLINE_HOST_ID,
+            venue=site,
+            roles=("mcp",),
+            labels=profile["labels"],
+            capacity=profile["capacity"],
+            isolation=profile["isolation"],
+        )
+    ]
 
 
 class McpFrontExecutor:

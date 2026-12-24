@@ -509,6 +509,22 @@ def test_a_sensitive_project_needs_the_isolation_floor(store, site, tmp_path, mo
 
 
 @_needs_pg
+def test_a_draining_front_starts_no_instance(store, site, tmp_path, monkeypatch) -> None:
+    """With the hosts registry on, the registered front decides."""
+    from umrs.hosts.registry import HostRegistry
+
+    monkeypatch.setenv("UMRS_HOSTS_ENABLED", "true")
+    store.site_name = f"site-{uuid.uuid4().hex[:8]}"
+    registry = HostRegistry(store.db_pool, venue=store.site_name)
+    registry.register("local", roles=("session", "mcp"))
+    executor = _executor(store, site(_manifest()), tmp_path, FakePodman())
+    assert executor.start(*_new_attempt(store, _project()), "docs") == "127.0.0.1:41231"
+    registry.drain("local")
+    with pytest.raises(McpLaunchError, match=r"^mcp\.no_host"):
+        executor.start(*_new_attempt(store, _project()), "docs")
+
+
+@_needs_pg
 def test_a_cancel_during_the_launch_leaves_no_container(store, site, tmp_path) -> None:
     job, attempt = _new_attempt(store, _project())
     podman = FakePodman(on_run=lambda: store.cancel_job(job.job_id))
