@@ -50,7 +50,13 @@ from .bundle_collisions import BundleFormatError
 from .bundle_export import tables_pinned, verify_bundle_integrity
 from .bundle_reader import chunk_search_text
 from .retrieval.hydrate import artifact_slice
-from .store import ArtifactWriteError, KnowledgeEdge, KnowledgeNode, _has_search_text
+from .store import (
+    ArtifactWriteError,
+    KnowledgeEdge,
+    KnowledgeNode,
+    _has_search_text,
+    ir_type_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -357,7 +363,7 @@ def _ir_kwargs(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "ir_id": str(row["ir_id"]),
         "artifact_id": str(row.get("artifact_id") or ""),
-        "ir_type": str(row.get("ir_type") or "unknown"),
+        "ir_type": ir_type_for(row.get("ir_type")) or "document",
         "content": row.get("content") or {},
         "content_hash": str(row.get("content_hash") or ""),
         "version": int(row.get("version") or 1),

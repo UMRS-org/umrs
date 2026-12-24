@@ -553,7 +553,7 @@ class FrontendVenueService:
         existing = self.store.get(session_id)
         if existing is not None and existing.user_id != owner:
             raise VenueError("not_found", "session snapshot not mirrored for this owner")
-        if existing is not None and existing.is_active:
+        if existing is not None and existing.holds_sandbox:
             raise VenueError(
                 "already_running",
                 f"session runtime already {existing.state}",
@@ -774,7 +774,8 @@ class FrontendVenueService:
     def pause(
         self, *, owner: str, session_id: str, actor: str = "user", actor_id: str = ""
     ) -> dict[str, Any]:
-        """D-09 pause verb: active → paused; idempotent on paused rows.
+        """D-09 pause verb: running → paused; idempotent on paused rows and
+        refused while the sandbox is still coming up.
         ``actor_id`` (who paused it; the owner by default) goes to the
         audit row, ``details.cause`` is ``admin`` when it is not the owner."""
         row = self.store.get(session_id)

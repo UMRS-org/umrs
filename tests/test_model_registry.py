@@ -429,6 +429,25 @@ class TestACLEnforcer:
 # =============================================================================
 
 
+def _assert_invalidation_sql(call, reason):
+    sql, params = call.args
+    assert "UPDATE model_certifications" in sql
+    assert "invalidated_at = COALESCE(invalidated_at, NOW())" in sql
+    assert "WHEN invalidated_at IS NULL THEN %s" in sql
+    assert "WHERE model_id = %s AND cert_id = %s" in sql
+    assert "RETURNING" in sql
+    assert params == (reason, "mdl-1", "cert-1")
+
+
+def _assert_invalidation_results(first, second, invalidated_at):
+    assert first is not None
+    assert second is not None
+    assert first.invalidated_at == str(invalidated_at)
+    assert first.invalidated_reason == "launcher changed"
+    assert second.invalidated_at == first.invalidated_at
+    assert second.invalidated_reason == first.invalidated_reason
+
+
 class TestModelStore:
     """Tests for ModelStore with mocked database."""
 
@@ -522,6 +541,40 @@ class TestModelStore:
 
         with pytest.raises(ModelNotFoundError):
             self.store.get_model("mdl-nonexistent", self.admin_ctx)
+
+    def test_invalidate_certification_marks_row(self):
+        """Invalidation preserves the first reason and timestamp on repeat."""
+        invalidated_at = datetime.now()
+        active_row = (
+            "cert-1",
+            "mdl-1",
+            "model",
+            "launcher-fingerprint",
+            "sif-v1",
+            "sif-sha256",
+            {},
+            {"passed": True},
+            datetime.now(),
+            "tester",
+            "notes",
+            None,
+            "",
+        )
+        invalidated_row = active_row[:-2] + (invalidated_at, "launcher changed")
+        self.mock_cursor.fetchone.side_effect = [invalidated_row, invalidated_row]
+
+        first = self.store.invalidate_certification(
+            "mdl-1", "cert-1", "launcher changed"
+        )
+        second = self.store.invalidate_certification(
+            "mdl-1", "cert-1", "replacement reason"
+        )
+
+        _assert_invalidation_results(first, second, invalidated_at)
+        assert self.mock_cursor.execute.call_count == 2
+        _assert_invalidation_sql(self.mock_cursor.execute.call_args, "replacement reason")
+        assert self.mock_conn.commit.call_count == 2
+        assert active_row[11] is None
 
     def test_list_models_filters_by_visibility(self):
         """Test list_models returns only visible models."""

@@ -282,6 +282,19 @@ async def _upload_results(ctx: BatchTaskContext, rows: list[dict[str, Any]]) -> 
     return key
 
 
+async def _upload_partial_results(
+    ctx: BatchTaskContext, rows: list[dict[str, Any]]
+) -> str | None:
+    """Best-effort result upload; cancellation remains cancellation if S3 fails."""
+    if not rows:
+        return None
+    try:
+        return await _upload_results(ctx, rows)
+    except Exception:
+        logger.exception("could not preserve partial batch results for %s", ctx.attempt_id)
+        return None
+
+
 class BatchInferBackend:
     """Extract-later executor for batch inference (WP-09 EXEC-1)."""
 
@@ -343,18 +356,28 @@ class BatchInferBackend:
         config = get_s3_config()
         prompts = _iter_s3_prompts(ctx, config)
         total = len(prompts)
-        async with httpx.AsyncClient() as client:
-            for idx, prompt in enumerate(prompts):
-                if ctx.attempt_id in self._cancelled:
-                    raise DownloadCancelledError(f"attempt {ctx.attempt_id} cancelled")
-                row = await _run_one_row(client, ctx, prompt)
-                rows.append(row)
-                if not row["ok"] and not ctx.continue_on_error:
-                    raise RuntimeError(
-                        f"batch_infer stopped at row {idx + 1}/{total}: {row['error']}"
-                    )
-                self._refresh_progress(ctx, rows, total, idx + 1)
-        s3_key = await _upload_results(ctx, rows)
+        try:
+            async with httpx.AsyncClient() as client:
+                for idx, prompt in enumerate(prompts):
+                    if ctx.attempt_id in self._cancelled:
+                        raise DownloadCancelledError(f"attempt {ctx.attempt_id} cancelled")
+                    row = await _run_one_row(client, ctx, prompt)
+                    rows.append(row)
+                    if not row["ok"] and not ctx.continue_on_error:
+                        raise RuntimeError(
+                            f"batch_infer stopped at row {idx + 1}/{total}: {row['error']}"
+                        )
+                    self._refresh_progress(ctx, rows, total, idx + 1)
+            s3_key = await _upload_results(ctx, rows)
+        except (DownloadCancelledError, asyncio.CancelledError):
+            s3_key = await _upload_partial_results(ctx, rows)
+            if s3_key is not None:
+                payload = "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + (
+                    "\n" if rows else ""
+                )
+                size_bytes = len(payload.encode("utf-8"))
+                ctx.progress = {**ctx.progress, "s3_key": s3_key, "size_bytes": size_bytes}
+            raise
         return rows, s3_key
 
     @staticmethod
@@ -434,9 +457,12 @@ class BatchInferStatusChecker(BackendStatusChecker):
             await registry.remove(attempt.attempt_id)
             return AttemptCheckResult.succeeded(metrics=dict(progress))
         if state == "cancelled":
+            metrics = dict(progress)
             await registry.remove(attempt.attempt_id)
             reason = progress.get("cancel_reason", "")
-            return AttemptCheckResult(status="cancelled", exit_reason=f"cancelled: {reason}")
+            return AttemptCheckResult(
+                status="cancelled", exit_reason=f"cancelled: {reason}", metrics=metrics
+            )
         if state == "failed":
             await registry.remove(attempt.attempt_id)
             return AttemptCheckResult.failed(progress.get("error") or "")

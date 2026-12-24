@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -744,3 +745,19 @@ class TestKnowledgeStoreIntegration:
         assert ir is not None
         assert ir.ir_id == "ir-get"
         assert ir.ir_type == "code"
+
+
+def test_ir_type_for_gives_only_what_migration_0055_allows():
+    """No database: the mapping's values are the CHECK's own list."""
+    import re
+
+    from umrs.knowledge import store as store_module
+    from umrs.migrations import __path__ as migrations
+
+    sql = (Path(migrations[0]) / "0055_knowledge_store.sql").read_text(encoding="utf-8")
+    listed = re.search(r"CHECK \(ir_type IN \(([^)]*)\)", sql).group(1)
+    allowed = set(re.findall(r"'(\w+)'", listed))
+    assert allowed == store_module._IR_TYPES
+    kinds = [*sorted(allowed), "cpp", "cuda", "video", "", None]
+    given = [store_module.ir_type_for(kind) for kind in kinds]
+    assert given == [*sorted(allowed), "code", "code", None, None, None]

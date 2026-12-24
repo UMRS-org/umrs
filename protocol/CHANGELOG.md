@@ -29,6 +29,16 @@ removals happen only at a major version (see `errors.py`).
   enrollment is `enroll.token_invalid`, `enroll.token_used` or
   `enroll.token_expired` (401), `enroll.key_invalid` (400) or
   `enroll.already_enrolled` (409).
+- `mcp_workflow_template` and `mcp_workflow_convert` (ADR-136, F-31-I1 items 1
+  and 2): a strict reader for MCP-contributed workflow templates (closed
+  manifest, package archive, three digest pins, signature) and a pure converter
+  to the R4 authoring DAG and the UMRS `workflow.json`. The caller supplies the
+  Ed25519 check and the trusted keys; without them a template is refused.
+  **A converted workflow cannot run yet:** its step adapter
+  (`umrs.pipeline_sdk.templates.mcp_step:MCPStep`, item 3) and its registration
+  (item 4) do not exist. Those items must also apply the defaults of
+  `parameter_schema`: nothing does so today, and a parameter with a default may
+  fill a required argument. No route and no platform error code is added.
 - the `sources.*` family: external data sources (`/umrs/sources`, ADR-131).
   Besides the usual `unauthorized` (401), `bad_request` (400), `forbidden`
   (403), `not_found` (404), `conflict` (409), `unavailable` (503) and

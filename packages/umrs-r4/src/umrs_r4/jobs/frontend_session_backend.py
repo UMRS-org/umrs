@@ -276,7 +276,7 @@ class FrontendSessionBackend(OrchestratorBackend):
     def on_cancel(self, job_id: str) -> None:
         """Cancel-bus listener: a durable cancel tears the sandbox down."""
         row = self.store.get_by_job_id(job_id)
-        if row is not None and row.is_active:
+        if row is not None and row.holds_sandbox:
             self.end_session(row, reason="cancelled", cause="cancel")
 
 
