@@ -2524,13 +2524,24 @@ async def _store_ir(
 ) -> bool | None:
     """Insert the IR write-once under the artifact's next row version and
     retire the older ones. True = inserted, False = there already, None =
-    failed (recorded on *result*)."""
+    failed (recorded on *result*).
+
+    A kind with no IR type is refused, not stored as a document: a run output
+    is first sent here as "s3_uri", and that write-once IR would block the
+    correctly typed pass its ingest chains."""
+    from umrs.knowledge.store import ir_type_for
+
+    ir_type = ir_type_for(kind)
+    if ir_type is None:
+        error = f"no IR for artifact kind {kind!r}; not understood"
+        result.failed_items.append({"artifact_id": artifact_id, "error": error})
+        return None
     version = await _next_ir_version(store, artifact_id)
     try:
         inserted = await store.insert_ir(
             ir_id=ir.ir_id,
             artifact_id=artifact_id,
-            ir_type=kind,
+            ir_type=ir_type,
             content=ir.to_dict(),
             content_hash=ir.content_hash,
             version=version,
