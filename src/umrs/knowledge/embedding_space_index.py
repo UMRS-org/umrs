@@ -32,6 +32,7 @@ from umrs.knowledge.embedding_spaces import (
     EmbeddingSpaceError,
     IndexState,
     index_actions,
+    space_names,
     uncovered_names,
 )
 
@@ -45,6 +46,17 @@ INDEX_STATE_SQL = (
 #: Every model name vectors are stored under; no parameter.
 STORED_NAMES_SQL = (
     "SELECT DISTINCT model_name FROM knowledge_node_embeddings ORDER BY model_name"
+)
+#: Stored vector counts grouped by model name; one parameter, the names to read.
+VECTOR_COUNT_SQL = (
+    "SELECT model_name, count(*) FROM knowledge_node_embeddings "
+    "WHERE model_name = ANY(%s) GROUP BY model_name"
+)
+#: Actual index validity and relation size; one parameter, the index names.
+INDEX_CAPACITY_SQL = (
+    "SELECT c.relname, i.indisvalid, pg_relation_size(c.oid) "
+    "FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid "
+    "WHERE c.relkind = 'i' AND c.relname = ANY(%s)"
 )
 CODE_NEEDS_AUTOCOMMIT = "knowledge.embedding_space_index_needs_autocommit"
 #: The installed pgvector version; no parameter, one row or none.
@@ -94,6 +106,47 @@ def read_index_states(
                 exists=True, valid=bool(indisvalid), comment=comment
             )
     return states
+
+
+def _capacity_row(
+    space: EmbeddingSpace,
+    counts: dict[str, int],
+    indexes: dict[str, tuple[Any, Any]],
+) -> dict[str, Any]:
+    """Map one space's count and catalog row to the stats JSON shape."""
+    index = indexes.get(space.index_name)
+    return {
+        "space_id": space.space_id,
+        "vector_count": sum(counts.get(name, 0) for name in space_names(space)),
+        "dimension": space.dimension,
+        "index_name": space.index_name,
+        "index_present": index is not None,
+        "index_valid": bool(index[0]) if index is not None else None,
+        "index_size_bytes": int(index[1]) if index is not None else None,
+    }
+
+
+def capacity_metrics(
+    conn: Any, spaces: Sequence[EmbeddingSpace]
+) -> list[dict[str, Any]]:
+    """Read stored vector counts and actual index capacity for ``spaces``.
+
+    Counts include each space's current and legacy model names. Index rows
+    come directly from PostgreSQL catalogs, so an absent index has null
+    validity and size rather than being inferred from the desired plan.
+    This function only executes SELECT statements.
+    """
+    if not spaces:
+        return []
+    names = list(
+        dict.fromkeys(name for space in spaces for name in space_names(space))
+    )
+    cur = conn.cursor()
+    cur.execute(VECTOR_COUNT_SQL, (names,))
+    counts = {name: int(count) for name, count in cur.fetchall()}
+    cur.execute(INDEX_CAPACITY_SQL, ([space.index_name for space in spaces],))
+    indexes = {name: (valid, size) for name, valid, size in cur.fetchall()}
+    return [_capacity_row(space, counts, indexes) for space in spaces]
 
 
 def plan_index_work(
