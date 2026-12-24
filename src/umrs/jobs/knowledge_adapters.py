@@ -1703,10 +1703,11 @@ def _ingest_contributor(job: Job, project_id: str) -> Any:
 
 
 async def _record_ingest_contribution(
-    pool: Any, desc: dict[str, Any], contributor: Any
+    pool: Any, desc: dict[str, Any], contributor: Any, fresh: str
 ) -> None:
     """One contribution for the artifact a descriptor now names — the stored
-    id when its bytes were deduplicated, so a second uploader is recorded."""
+    id when its bytes were deduplicated, so a second uploader is recorded.
+    ``fresh`` is the id this ingest made up: still named, it is a new row."""
     import dataclasses
 
     from umrs.knowledge.contributions import record_with_pool, title_for
@@ -1716,6 +1717,7 @@ async def _record_ingest_contribution(
         dataclasses.replace(
             contributor,
             artifact_id=desc["artifact_id"],
+            minted=desc["artifact_id"] == fresh,
             title=title_for(desc.get("metadata"), str(desc.get("source_ref") or "")),
         ),
     )
@@ -1764,6 +1766,7 @@ def _store_artifacts_in_db_sync(
                 raise RuntimeError("knowledge pool unavailable")
             store = KnowledgeStore(pool)
             for index, desc in enumerate(artifact_descs):
+                fresh = desc.get("artifact_id", "")
                 try:
                     await _store_one_artifact(store, desc, project_id, stored.deduped)
                     written.add(index)
@@ -1771,7 +1774,7 @@ def _store_artifacts_in_db_sync(
                     errors[index] = str(exc) or type(exc).__name__
                     continue
                 if contributor is not None:
-                    await _record_ingest_contribution(pool, desc, contributor)
+                    await _record_ingest_contribution(pool, desc, contributor, fresh)
 
     try:
         _run_coroutine_sync(_do(), "persist_artifact_meta")
@@ -2354,19 +2357,34 @@ _ARTIFACT_ROW_SQL = (
 )
 
 
+async def _contribution_removed(conn: Any, artifact_id: str, graphs: list[str]) -> str:
+    """Why nothing more is derived for the artifact in *graphs*, or ``""``: a
+    contributor removed it there (ADR-118 D-4) while this job was queued, and
+    its rows would come back with nobody left who may remove them."""
+    from umrs.knowledge.contributions import STILL_CONTRIBUTED_SQL
+
+    if await conn.fetchval(STILL_CONTRIBUTED_SQL, artifact_id, graphs) is not False:
+        return ""
+    return (
+        f"contribution removed: {artifact_id} was removed from graph "
+        f"{graphs[-1]}; nothing is written there (re-ingest it to add it again)"
+    )
+
+
 async def _artifact_row_absent(store: Any, job: Job, artifact_id: str) -> str:
     """Why the artifact's active row cannot be confirmed in the job's
-    project, or ``""`` when it exists. A probe error answers absent: fail
-    closed, by name."""
+    project, or why the job's graph takes no more rows of it, or ``""``. A
+    probe error answers absent: fail closed, by name."""
     project_id = job_project(job)
+    graphs = _graph_family(project_id, str(job.spec.get("graph_id") or ""))
     try:
         found = await store._pool.fetchval(  # type: ignore[union-attr]
             _ARTIFACT_ROW_SQL, artifact_id, project_id
         )
+        if found:
+            return await _contribution_removed(store._pool, artifact_id, graphs)
     except Exception as exc:  # noqa: BLE001 — fail closed, named
         return f"artifact row unreadable: {exc}"
-    if found:
-        return ""
     return (
         f"artifact row absent: {artifact_id} has no active row in project "
         f"{project_id} (re-ingest it)"
@@ -2506,13 +2524,24 @@ async def _store_ir(
 ) -> bool | None:
     """Insert the IR write-once under the artifact's next row version and
     retire the older ones. True = inserted, False = there already, None =
-    failed (recorded on *result*)."""
+    failed (recorded on *result*).
+
+    A kind with no IR type is refused, not stored as a document: a run output
+    is first sent here as "s3_uri", and that write-once IR would block the
+    correctly typed pass its ingest chains."""
+    from umrs.knowledge.store import ir_type_for
+
+    ir_type = ir_type_for(kind)
+    if ir_type is None:
+        error = f"no IR for artifact kind {kind!r}; not understood"
+        result.failed_items.append({"artifact_id": artifact_id, "error": error})
+        return None
     version = await _next_ir_version(store, artifact_id)
     try:
         inserted = await store.insert_ir(
             ir_id=ir.ir_id,
             artifact_id=artifact_id,
-            ir_type=kind,
+            ir_type=ir_type,
             content=ir.to_dict(),
             content_hash=ir.content_hash,
             version=version,
@@ -2741,6 +2770,11 @@ async def _understand_one_artifact(
     # enters the two-tier graph as proposed — the establish seam (human) is
     # the only promotion; a vouched answer names its establisher.
     nodes, edges = _tiered_rows(nodes, edges, job, origin_actor)
+    # Extraction can take minutes: a delete may have come in between.
+    absent = await _artifact_row_absent(store, job, artifact_id)
+    if absent:
+        result.failed_items.append({"artifact_id": artifact_id, "error": absent})
+        return
     if not await _write_rows(
         store, nodes, edges, artifact_id, result, _job_scope(job, project_id)
     ):
@@ -4431,7 +4465,9 @@ class _ArtifactRowAbsent(RuntimeError):
 
 
 async def _require_artifact_row(conn: Any, target: _ChunkTarget) -> None:
-    """Refuse by name an artifact without its active row in the project."""
+    """Refuse by name an artifact without its active row in the project, or
+    one removed from the target graph. The second is its own statement: it
+    must see what a delete the lock waited for has committed."""
     if not await conn.fetchval(
         _ARTIFACT_ROW_LOCK_SQL, target.artifact_id, target.project_id
     ):
@@ -4439,6 +4475,10 @@ async def _require_artifact_row(conn: Any, target: _ChunkTarget) -> None:
             f"artifact row absent: {target.artifact_id} has no active row in "
             f"project {target.project_id}; no chunk written (re-ingest it)"
         )
+    graphs = _graph_family(target.project_id, target.graph_id)
+    removed = await _contribution_removed(conn, target.artifact_id, graphs)
+    if removed:
+        raise _ArtifactRowAbsent(removed)
 
 
 # The chunks of an artifact hang on its file node in the graph (part_of; the
@@ -5604,7 +5644,13 @@ def _dedup_artifacts(
 
 
 async def _record_workflow_contribution(
-    pool: Any, artifact_id: str, project_id: str, job: Any, title: str
+    pool: Any,
+    artifact_id: str,
+    project_id: str,
+    job: Any,
+    title: str,
+    *,
+    minted: bool = False,
 ) -> None:
     """K1.2: a workflow output is the run owner's contribution to the
     project default graph (origin ``workflow``)."""
@@ -5620,6 +5666,7 @@ async def _record_workflow_contribution(
             user_id=str(getattr(job, "user_id", "") or ""),
             origin_actor="workflow",
             title=title,
+            minted=minted,
         ),
     )
 
@@ -5636,6 +5683,7 @@ def _store_artifact_provenance(
     if not _resolve_knowledge_dsn():
         return
     try:
+        from umrs.knowledge.contributions import artifact_stored
         from umrs.knowledge.store import KnowledgeStore
 
         scope_kw = _job_scope_kwargs(job)
@@ -5650,6 +5698,7 @@ def _store_artifact_provenance(
                         aid = art.get("artifact_id", f"art-{uuid.uuid4().hex[:8]}")
                         ch = art.get("content_hash", "") or art.get("sha256", "")
                         kind = art.get("kind", "document")
+                        held_before = await artifact_stored(pool, aid)
                         held_by = await store.insert_artifact(
                             artifact_id=aid,
                             content_hash=ch,
@@ -5668,7 +5717,12 @@ def _store_artifact_provenance(
                             **scope_kw,
                         )
                         await _record_workflow_contribution(
-                            pool, held_by or aid, project_id, job, f"{workflow}/{step}"
+                            pool,
+                            held_by or aid,
+                            project_id,
+                            job,
+                            f"{workflow}/{step}",
+                            minted=not held_before and held_by in ("", aid),
                         )
                     except Exception as exc:  # noqa: BLE001 — best-effort, named
                         # A provenance row is not written: say which (wave F).

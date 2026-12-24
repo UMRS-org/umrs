@@ -788,7 +788,12 @@ def _understand_rows(monkeypatch, origin: str) -> list[Any]:
     )
     written: list[Any] = []
 
+    async def _found(*_a: Any) -> bool:
+        return True  # the artifact row, and a contribution nobody removed
+
     class _Store:
+        _pool = SimpleNamespace(fetchval=_found)
+
         async def insert_ir(self, **_k: Any) -> bool:
             return True
 

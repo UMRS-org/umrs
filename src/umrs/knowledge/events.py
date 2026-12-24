@@ -38,7 +38,9 @@ logger = logging.getLogger(__name__)
 # Sentinel for "no timestamp" so callers can override if needed
 _UNSET: datetime = datetime(1970, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
 
-# Allowed event_type values — keep in sync with SSE/audit consumers
+# Allowed event_type values — keep in sync with SSE/audit consumers and with
+# the CHECK of knowledge_events (migration 0168). A "deleted" row is written by
+# knowledge/artifact_delete.py inside its transaction and has no job id.
 _VALID_EVENT_TYPES: frozenset[str] = frozenset(
     {
         "parsed",
@@ -48,6 +50,7 @@ _VALID_EVENT_TYPES: frozenset[str] = frozenset(
         "archived",
         "failed",
         "resumed",
+        "deleted",
     }
 )
 
@@ -76,7 +79,8 @@ class KnowledgeEvent:
     same instance — do not mutate it.
 
     Fields:
-        event_type: One of parsed/extracted/embedded/indexed/archived/failed/resumed
+        event_type: One of parsed/extracted/embedded/indexed/archived/failed/
+            resumed/deleted
         job_id: UMRS durable job id that produced this event
         attempt_id: Specific attempt within the job
         artifact_id: Knowledge artifact id (content-hash or UUID)

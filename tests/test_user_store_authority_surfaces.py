@@ -297,6 +297,30 @@ def test_cli_export_then_diff_is_clean(pg, files, capsys):
     assert _cli(files, "user", "diff") == 0
 
 
+def test_cli_export_names_each_file_it_overwrites(pg, files, capsys):
+    UserStore().create("same")
+    _write_file(files, "edited", email=_SECRET_MAIL)
+    put_row(pg, "site-a", "edited", role="admin")
+    put_row(pg, "site-a", "rowonly")
+    assert _cli(files, "user", "export", "--to-json") == 0
+    out = capsys.readouterr().out
+    assert "edited: its file differed and is overwritten" in out
+    assert out.count("is overwritten") == 1  # not the new file, not the equal one
+    assert _SECRET_MAIL not in out
+
+
+def test_cli_export_that_cannot_set_the_mode_ends_with_2(pg, files, monkeypatch, capsys):
+    def refuse(*_args, **_kwargs):
+        raise PermissionError("mode change refused")
+
+    put_row(pg, "site-a", "alice")
+    monkeypatch.setattr("umrs.admin.user_store.os.chmod", refuse)
+    monkeypatch.setattr("umrs.admin.user_store.os.fchmod", refuse)
+    assert _cli(files, "user", "export", "--to-json") == 2
+    assert "The export stopped" in capsys.readouterr().err
+    assert list(files.iterdir()) == []
+
+
 def test_cli_disable_reaches_the_row_under_pg(pg, files):
     assert _cli(files, "user", "add", "alice", "--role", "admin") == 0
     assert _cli(files, "user", "add", "bob", "--role", "admin") == 0

@@ -72,7 +72,11 @@ def _scope(identity: CallerIdentity) -> CallerScope:
 
 
 def _readable_graph(
-    request: Request, graph_id: str, identity: CallerIdentity
+    request: Request,
+    graph_id: str,
+    identity: CallerIdentity,
+    *,
+    via_catalog: bool = True,
 ) -> KnowledgeGraphMeta | None:
     """The graph, if it exists and the caller may read it (ADR-080)."""
     pool = getattr(request.app.state, "umrs_db_pool", None)
@@ -80,7 +84,12 @@ def _readable_graph(
         raise_typed(PlatformError.proposals("unavailable", "Database unavailable"))
     scope = _scope(identity)
     candidates = GraphRegistryStore(pool).graph_candidates(graph_id)
-    return next((g for g in candidates if graph_meta_readable(request, g, scope)), None)
+    readable = (
+        g
+        for g in candidates
+        if graph_meta_readable(request, g, scope, via_catalog=via_catalog)
+    )
+    return next(readable, None)
 
 
 def _require_graph(
@@ -91,6 +100,24 @@ def _require_graph(
     if graph is None:
         raise_typed(PlatformError.proposals("not_found", f"Graph {graph_id} not found"))
     return graph
+
+
+def _require_proposable_graph(
+    request: Request, graph_id: str, identity: CallerIdentity
+) -> KnowledgeGraphMeta:
+    """The graph a proposal may be filed on. A reader through a shared
+    catalog only reads (ADR-118 D-3), so filing is refused by name."""
+    graph = _readable_graph(request, graph_id, identity, via_catalog=False)
+    if graph is not None:
+        return graph
+    graph = _require_graph(request, graph_id, identity)
+    raise_typed(
+        PlatformError.proposals(
+            "forbidden",
+            f"graph {graph.graph_id} is shared with you through a catalog, which "
+            "grants read only; a proposal needs access to the graph itself",
+        )
+    )
 
 
 def _visible_proposal(
@@ -160,6 +187,7 @@ def _row_readable(
     so the ADR-080 circle lookup runs at most once per request."""
     return graph_read_allowed(
         request,
+        graph_id=row.get("target_graph_id") or "",
         kind=row.get("kind") or "",
         project_id=row.get("project_id"),
         owner_id=row.get("owner_id") or "",
@@ -202,7 +230,7 @@ async def create_proposal(
     identity: CallerIdentity = Depends(get_caller_identity),
 ) -> dict[str, Any]:
     """Stage a graph-extension proposal (pending — no mutation yet)."""
-    graph = _require_graph(request, graph_id, identity)
+    graph = _require_proposable_graph(request, graph_id, identity)
     proposal = _proposal_store(request).create_proposal(
         graph.graph_id,
         reason=body.reason,

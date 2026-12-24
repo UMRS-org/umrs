@@ -138,8 +138,10 @@ class TestSetGraphAccess:
         updated = _graph_row(access=["user:bob", "circle:proj-a/lab"])
         # resolve, the circle exists (find_active_circle), the project facts
         # (ADR-118 D-8 share gate: alice owns a non_sensitive proj-a),
-        # set_access update, re-read, the circle roster (effective_readers)
-        script = [rows, ("proj-a", "lab"), ("alice", "non_sensitive"), None, updated, []]
+        # the locked list, set_access update, re-read, the circle roster
+        # (effective_readers)
+        facts = ("alice", "non_sensitive")
+        script = [rows, ("proj-a", "lab"), facts, {"access": []}, None, updated, []]
         client, pool = _client(script)
         resp = client.put(
             "/umrs/knowledge/graphs/g-abc/access",
@@ -172,8 +174,9 @@ class TestSetGraphAccess:
         rows = _graph_row()
         updated = _graph_row(access=["system"])
         # resolve, project facts (ADR-118 D-8: system is outside the project,
-        # so the project must be non_sensitive), update, re-read
-        client, _ = _client([rows, ("alice", "non_sensitive"), None, updated])
+        # so the project must be non_sensitive), the locked list, update, re-read
+        script = [rows, ("alice", "non_sensitive"), {"access": []}, None, updated]
+        client, _ = _client(script)
         resp = client.put(
             "/umrs/knowledge/graphs/g-abc/access",
             json={"access": ["system"]},

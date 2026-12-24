@@ -292,6 +292,10 @@ MCP_ERRORS = {
     # any existing lane (no trusted:<host> venue rail exists yet) —
     # 403 by name, never approximated.
     "mcp.trust_class_denied": 403,
+    # Stored credentials are sealed: no key on this server / a stored
+    # credential the present key does not open (register it again).
+    "mcp.sealing_unavailable": 503,
+    "mcp.credential_unreadable": 409,
 }
 
 KNOWLEDGE2_ERRORS = {
@@ -363,6 +367,8 @@ KNOWLEDGEGRAPHS_ERRORS = {
     "knowledgegraphs.bad_request": 400,
     # D-35 two-tier: promotion is a human decision — agents are refused.
     "knowledgegraphs.forbidden": 403,
+    # ADR-118 D-8: the access list changed while the request was judged.
+    "knowledgegraphs.conflict": 409,
 }
 
 USERSOURCES_ERRORS = {

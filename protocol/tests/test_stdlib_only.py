@@ -52,8 +52,8 @@ def violations(source: str, path: Path) -> list[str]:
 def test_package_has_the_closure() -> None:
     names = {p.stem for p in MODULES}
     # __init__ + the 16 moved modules + endpoint_policy + agent_tools (ADR-124)
-    # + result_manifest (ADR-128 D-3)
-    assert len(MODULES) == 20, names
+    # + result_manifest (ADR-128 D-3) + mcp_workflow_template/_convert (ADR-136)
+    assert len(MODULES) == 22, names
     assert {"__init__", "hpc_gate", "handshake_hmac", "protocol", "errors"} <= names
 
 

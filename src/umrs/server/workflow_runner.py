@@ -68,6 +68,7 @@ from umrs.server.step_executor import (
     EXECUTOR_UPSTREAM_METADATA_KEY,
     StepExecutionError,
     StepExecutor,
+    StepExecutorNameError,
     build_step_executor,
 )
 from umrs.server.step_router import (
@@ -76,6 +77,7 @@ from umrs.server.step_router import (
     StepRouter,
     StepRoutingError,
     build_default_router,
+    gated_env_base,
     get_feedback_store,
     resolve_waiting,
 )
@@ -786,7 +788,12 @@ def _resolve_step_decision(
             step_name,
             exc,
         )
-        return RoutingDecision(resolved_via="env_fallback_after_error"), None
+        # The templates read the environment's backend when none is given, so
+        # the class gate is asked here too (gap D-63).
+        return RoutingDecision(
+            api_base=gated_env_base(project_id),
+            resolved_via="env_fallback_after_error",
+        ), None
 
 
 def _apply_routing_overrides(
@@ -1904,6 +1911,37 @@ def _resolve_runner_defaults(
     return router, executor
 
 
+def _settle_lanes(
+    record: ExecutionRecord,
+    workflow_json: dict[str, Any],
+    steps_spec: list[dict[str, Any]],
+    source_path: str | None,
+    injected: tuple[StepRouter | None, StepExecutor | None],
+    verified_project: str | None,
+) -> tuple[StepRouter, Any] | None:
+    """The run's ``(router, executor)``, or None when it already ended: settled
+    by :func:`_settle_before_run`, or failed because the site names a step
+    executor that does not exist (its steps never run in this process
+    instead). The executor already built is then shut down, and an earlier
+    dispatch's step jobs are ended as for a refusal."""
+    router, executor = injected
+    settled, worker = _settle_before_run(
+        record, workflow_json, steps_spec, source_path, executor, verified_project
+    )
+    if settled:
+        return None
+    try:
+        router, executor = _resolve_runner_defaults(router, executor, name=worker)
+        return router, _split_step_lanes(
+            executor, workflow_json, steps_spec, source_path, worker
+        )
+    except StepExecutorNameError as exc:
+        _fail_run(record, executor, str(exc))
+        _try_shutdown_executor(executor)
+        _reap_step_jobs(record, for_retry=False)
+        return None
+
+
 def _mark_wave_skipped(
     level: list[dict[str, Any]],
     *,
@@ -2310,15 +2348,17 @@ def _run_workflow_record(
     # out-of-process workers get it through the executor metadata.
 
     steps_spec: list[dict[str, Any]] = list(workflow_json.get("steps", []))
-    settled, worker = _settle_before_run(
-        record, workflow_json, steps_spec, source_path, executor, verified_project
+    lanes = _settle_lanes(
+        record,
+        workflow_json,
+        steps_spec,
+        source_path,
+        (router, executor),
+        verified_project,
     )
-    if settled:
+    if lanes is None:
         return
-    router, executor = _resolve_runner_defaults(router, executor, name=worker)
-    executor = _split_step_lanes(
-        executor, workflow_json, steps_spec, source_path, worker
-    )
+    router, executor = lanes
 
     state_lock = threading.Lock()
     prepared = _prepare_run(
@@ -2403,7 +2443,7 @@ def _run_workflow_record(
     )
 
 
-def _try_shutdown_executor(executor: StepExecutor) -> None:
+def _try_shutdown_executor(executor: StepExecutor | None) -> None:
     """Call ``shutdown()`` if the executor supports it (pool executors)."""
     shutdown = getattr(executor, "shutdown", None)
     if shutdown is not None:

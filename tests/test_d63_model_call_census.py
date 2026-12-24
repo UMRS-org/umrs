@@ -76,6 +76,10 @@ MODEL_CALL_CENSUS = {
     "jobs/batch_infer.py": "gated",
     "jobs/model_eval.py": "gated",
     "knowledge/ocr.py": "gated",
+    # Through the resolver (2026-12-24, second batch): registry rows, the
+    # environment's backend and a step's own pin; the RAG answer model.
+    "api/rag_service.py": "gated",
+    "server/step_router.py": "gated",
     # Handed their backend.
     "api/rag_spine.py": "given_backend",  # answer_target -> _extract_chat_endpoint
     "infer_proxy/policies.py": "given_backend",  # the allowed-path table
@@ -89,36 +93,27 @@ MODEL_CALL_CENSUS = {
     "jobs/monitor.py": "lifecycle",  # records a provisioning job's address
     "orchestrator/hybrid/wrappers/base.py": "lifecycle",
     "orchestrator/readiness.py": "lifecycle",
+    "orchestrator/role_probes.py": "lifecycle",  # fixed text or operator fixtures only
     "orchestrator/service.py": "lifecycle",
     # ADR-088 watch: the site's own model, site events, no project.
     "server/security_watch_composition.py": "site_scope",
     # NOT gated (reviewed 2026-12-24). Each needs its own slice.
     "api/assistant_service.py": "open",
-    "api/rag_service.py": "open",
     "rag/search.py": "open",
-    "server/step_router.py": "open",
 }
 
 #: Why each ``open`` module is open, and since when. Remove a row with its fix.
 OPEN_SINCE = {
     "api/assistant_service.py": (
         "2026-12-24",
-        "ASSISTANT_UPSTREAM_BASE_URL is posted to as set; no project class is read",
-    ),
-    "api/rag_service.py": (
-        "2026-12-24",
-        "_build_llm_candidates takes VLLM_BASE_URL or registry rows for the whole "
-        "service; the request's project is not in the pick",
+        "ASSISTANT_UPSTREAM_BASE_URL is posted to as set. project_id is an optional, "
+        "unverified body field, and the service's image has no database driver or "
+        "settings, so the class would always read as unknown",
     ),
     "rag/search.py": (
         "2026-12-24",
         "posts to a gateway URL its caller passes; the gate is whatever that "
-        "gateway applies",
-    ),
-    "server/step_router.py": (
-        "2026-12-24",
-        "_registry_endpoint routes a workflow step to an own or shared row, and "
-        "falls back to OPENAI_BASE_URL, without the class gate",
+        "gateway applies. query_with_llm takes no project and has no caller",
     ),
 }
 
@@ -228,6 +223,6 @@ def test_every_open_module_is_dated_and_explained() -> None:
 
 
 def test_the_open_list_only_shrinks() -> None:
-    """Four modules were open on 2026-12-24. A fifth is a new bypass: gate it."""
-    if len(OPEN_SINCE) > 4:
+    """Two modules are open since 2026-12-24. A third is a new bypass: gate it."""
+    if len(OPEN_SINCE) > 2:
         pytest.fail("the D-63 open list grew; route the new call through the resolver")

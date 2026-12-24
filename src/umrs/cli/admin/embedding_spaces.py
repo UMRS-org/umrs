@@ -10,6 +10,7 @@ command::
         [--model-ref intfloat/multilingual-e5-base] [--revision SHA] \\
         [--modality text ...] [--query-prefix 'query: '] \\
         [--document-prefix 'passage: '] [--legacy-name NAME ...] [--replace]
+        [--candidate]
     umrs-server admin embedding-space retire SPACE_ID
     umrs-server admin embedding-space activate SPACE_ID
     umrs-server admin embedding-space seed-site [--dry-run]
@@ -38,6 +39,7 @@ from umrs.knowledge.embedding_spaces import (
     COLUMNS,
     SOURCE_ADMIN,
     STATUS_ACTIVE,
+    STATUS_CANDIDATE,
     STATUS_RETIRED,
     EmbeddingSpace,
     EmbeddingSpaceError,
@@ -186,7 +188,8 @@ def space_from_args(args: argparse.Namespace) -> EmbeddingSpace:
     document_prefix from the same-named args; ``modalities`` =
     ``tuple(args.modality)`` or ``("text",)`` when empty/None;
     ``legacy_names`` = ``tuple(args.legacy_name or ())``; status
-    ``"active"``; source ``SOURCE_ADMIN``. No validation here."""
+    ``"candidate"`` with ``--candidate``, otherwise ``"active"``; source
+    ``SOURCE_ADMIN``. No validation here."""
     return EmbeddingSpace(
         space_id=args.space_id,
         model_name=args.model_name,
@@ -197,7 +200,7 @@ def space_from_args(args: argparse.Namespace) -> EmbeddingSpace:
         query_prefix=args.query_prefix,
         document_prefix=args.document_prefix,
         legacy_names=tuple(args.legacy_name or ()),
-        status=STATUS_ACTIVE,
+        status=STATUS_CANDIDATE if args.candidate else STATUS_ACTIVE,
         source=SOURCE_ADMIN,
     )
 
@@ -364,6 +367,11 @@ def _add_register_parser(
         "--legacy-name", action="append", default=[], help="another name of this space"
     )
     reg.add_argument("--replace", action="store_true", help="overwrite an existing id")
+    reg.add_argument(
+        "--candidate",
+        action="store_true",
+        help="register for evaluation without allowing vector writes",
+    )
     reg.set_defaults(func=cmd_register)
 
 
@@ -378,7 +386,7 @@ def add_embedding_space_parsers(
     _add_register_parser(sub)
     for verb, func, text in (
         ("retire", cmd_retire, "Retire a space (writers refuse it)"),
-        ("activate", cmd_activate, "Re-activate a retired space"),
+        ("activate", cmd_activate, "Activate a candidate or retired space"),
     ):
         verb_p = sub.add_parser(verb, help=text)
         verb_p.add_argument("space_id")

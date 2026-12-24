@@ -1,0 +1,466 @@
+{
+  "_about": "The ADR-136 example, sealed with the stand-in signature of mcp_template_kit.py. A changed expected value is a changed conversion: raise CONVERTER_VERSION.",
+  "contribution": {
+    "schema_version": "1",
+    "kind": "mcp_workflow_template",
+    "template": {
+      "name": "document_summary",
+      "version": "1.0.0",
+      "digest": "sha256:3a5822b24c88603cd56838d4214652484e3f60dff1a78fe48484b5fae0150365"
+    },
+    "package": {
+      "name": "example-mcp-workflows",
+      "version": "2.1.0",
+      "digest": "sha256:837552a358a03f989dffb38372e7fab8889862d49321412d4aed9b841c9ec5b9",
+      "manifest_digest": "sha256:8f0d643d2d95fd1eb8395dc83f6bb6fb5b038e318bff3b42e505b507b54cc7bd",
+      "verification": {
+        "method": "registry-ed25519",
+        "key_id": "site-a-key-v1",
+        "signature": "8UcTNDlPinXE+L8LwAYWSLtYdSJfv54/iLwwzHKZYTl8lI7baFkttAd7WR00p0qQGUOsjez1PPs+2FCGF+eKCg=="
+      }
+    },
+    "description": "Extract text from supplied document objects and summarise it.",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "language"
+      ],
+      "properties": {
+        "language": {
+          "type": "string",
+          "enum": [
+            "en",
+            "ja"
+          ]
+        },
+        "top_k": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50,
+          "default": 5
+        }
+      }
+    },
+    "inputs": [
+      {
+        "name": "source_files",
+        "type": "file_list",
+        "required": true,
+        "media_type": "application/octet-stream",
+        "min_items": 1
+      }
+    ],
+    "tools": {
+      "documents.extract": {
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "files"
+          ],
+          "properties": {
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "language": {
+              "type": "string"
+            }
+          }
+        },
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "text",
+            "text_key"
+          ],
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "text_key": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "documents.summarise": {
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "text",
+            "top_k"
+          ],
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "top_k": {
+              "type": "integer"
+            }
+          }
+        },
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "summary_key"
+          ],
+          "properties": {
+            "summary_key": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "steps": [
+      {
+        "id": "extract",
+        "description": "Extract text from the supplied objects.",
+        "tool": "documents.extract",
+        "depends_on": [],
+        "arguments": {
+          "files": {
+            "$input": "source_files"
+          },
+          "language": {
+            "$param": "language"
+          }
+        },
+        "outputs": [
+          {
+            "name": "text",
+            "type": "string",
+            "path": "/text"
+          },
+          {
+            "name": "text_file",
+            "type": "file",
+            "path": "/text_key"
+          }
+        ]
+      },
+      {
+        "id": "summarise",
+        "description": "Summarise the extracted text.",
+        "tool": "documents.summarise",
+        "depends_on": [
+          "extract"
+        ],
+        "arguments": {
+          "text": {
+            "$step": "extract",
+            "output": "text"
+          },
+          "top_k": {
+            "$param": "top_k"
+          }
+        },
+        "outputs": [
+          {
+            "name": "summary_file",
+            "type": "file",
+            "path": "/summary_key"
+          }
+        ]
+      }
+    ],
+    "outputs": [
+      {
+        "name": "summary",
+        "type": "file",
+        "from_step": "summarise",
+        "from_output": "summary_file",
+        "required": true
+      }
+    ],
+    "trust": {
+      "server_id": "example-mcp",
+      "sandbox_profile": "mcp-trusted",
+      "tools": [
+        "documents.extract",
+        "documents.summarise"
+      ],
+      "egress_allowlist": [],
+      "mounts": [],
+      "credentials": "none"
+    }
+  },
+  "archive_b64": "UEsDBBQAAAAAAAAAIQDLuBkyUQUAAFEFAAAtAAAAZXhhbXBsZS1tY3Atd29ya2Zsb3dzLTIuMS4wL21jcC1tYW5pZmVzdC5qc29uewogIm5hbWUiOiAiZXhhbXBsZS1tY3Atd29ya2Zsb3dzIiwKICJ2ZXJzaW9uIjogIjIuMS4wIiwKICJ0b29scyI6IHsKICAiZG9jdW1lbnRzLmV4dHJhY3QiOiB7CiAgICJpbnB1dF9zY2hlbWEiOiB7CiAgICAidHlwZSI6ICJvYmplY3QiLAogICAgImFkZGl0aW9uYWxQcm9wZXJ0aWVzIjogZmFsc2UsCiAgICAicmVxdWlyZWQiOiBbCiAgICAgImZpbGVzIgogICAgXSwKICAgICJwcm9wZXJ0aWVzIjogewogICAgICJmaWxlcyI6IHsKICAgICAgInR5cGUiOiAiYXJyYXkiLAogICAgICAiaXRlbXMiOiB7CiAgICAgICAidHlwZSI6ICJzdHJpbmciCiAgICAgIH0KICAgICB9LAogICAgICJsYW5ndWFnZSI6IHsKICAgICAgInR5cGUiOiAic3RyaW5nIgogICAgIH0KICAgIH0KICAgfSwKICAgIm91dHB1dF9zY2hlbWEiOiB7CiAgICAidHlwZSI6ICJvYmplY3QiLAogICAgImFkZGl0aW9uYWxQcm9wZXJ0aWVzIjogZmFsc2UsCiAgICAicmVxdWlyZWQiOiBbCiAgICAgInRleHQiLAogICAgICJ0ZXh0X2tleSIKICAgIF0sCiAgICAicHJvcGVydGllcyI6IHsKICAgICAidGV4dCI6IHsKICAgICAgInR5cGUiOiAic3RyaW5nIgogICAgIH0sCiAgICAgInRleHRfa2V5IjogewogICAgICAidHlwZSI6ICJzdHJpbmciCiAgICAgfQogICAgfQogICB9CiAgfSwKICAiZG9jdW1lbnRzLnN1bW1hcmlzZSI6IHsKICAgImlucHV0X3NjaGVtYSI6IHsKICAgICJ0eXBlIjogIm9iamVjdCIsCiAgICAiYWRkaXRpb25hbFByb3BlcnRpZXMiOiBmYWxzZSwKICAgICJyZXF1aXJlZCI6IFsKICAgICAidGV4dCIsCiAgICAgInRvcF9rIgogICAgXSwKICAgICJwcm9wZXJ0aWVzIjogewogICAgICJ0ZXh0IjogewogICAgICAidHlwZSI6ICJzdHJpbmciCiAgICAgfSwKICAgICAidG9wX2siOiB7CiAgICAgICJ0eXBlIjogImludGVnZXIiCiAgICAgfQogICAgfQogICB9LAogICAib3V0cHV0X3NjaGVtYSI6IHsKICAgICJ0eXBlIjogIm9iamVjdCIsCiAgICAiYWRkaXRpb25hbFByb3BlcnRpZXMiOiBmYWxzZSwKICAgICJyZXF1aXJlZCI6IFsKICAgICAic3VtbWFyeV9rZXkiCiAgICBdLAogICAgInByb3BlcnRpZXMiOiB7CiAgICAgInN1bW1hcnlfa2V5IjogewogICAgICAidHlwZSI6ICJzdHJpbmciCiAgICAgfQogICAgfQogICB9CiAgfQogfSwKICJ0cnVzdCI6IHsKICAic2VydmVyX2lkIjogImV4YW1wbGUtbWNwIiwKICAic2FuZGJveF9wcm9maWxlIjogIm1jcC10cnVzdGVkIiwKICAidG9vbHMiOiBbCiAgICJkb2N1bWVudHMuZXh0cmFjdCIsCiAgICJkb2N1bWVudHMuc3VtbWFyaXNlIgogIF0sCiAgImVncmVzc19hbGxvd2xpc3QiOiBbXSwKICAibW91bnRzIjogW10sCiAgImNyZWRlbnRpYWxzIjogIm5vbmUiCiB9Cn1QSwECFAMUAAAAAAAAACEAy7gZMlEFAABRBQAALQAAAAAAAAAAAAAAgAEAAAAAZXhhbXBsZS1tY3Atd29ya2Zsb3dzLTIuMS4wL21jcC1tYW5pZmVzdC5qc29uUEsFBgAAAAABAAEAWwAAAJwFAAAAAA==",
+  "r4_definition": {
+    "name": "document_summary",
+    "description": "Extract text from supplied document objects and summarise it.",
+    "inputs": [
+      {
+        "name": "language",
+        "description": "",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "source_files",
+        "description": "",
+        "type": "file_list",
+        "required": true
+      },
+      {
+        "name": "top_k",
+        "description": "",
+        "type": "int",
+        "required": false,
+        "default": 5
+      }
+    ],
+    "steps": [
+      {
+        "id": "extract",
+        "description": "Extract text from the supplied objects.",
+        "step_type": "mcp_call",
+        "tool_name": "documents.extract",
+        "depends_on": [],
+        "config": {
+          "server_id": "example-mcp",
+          "arguments": {
+            "files": {
+              "$input": "source_files"
+            },
+            "language": {
+              "$param": "language"
+            }
+          }
+        },
+        "inputs": [
+          {
+            "name": "files",
+            "type": "file_list",
+            "required": true,
+            "source": "input/source_files"
+          },
+          {
+            "name": "language",
+            "type": "string",
+            "required": true,
+            "source": "param/language"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "text",
+            "type": "string",
+            "from_step": "extract"
+          },
+          {
+            "name": "text_file",
+            "type": "file",
+            "from_step": "extract"
+          }
+        ]
+      },
+      {
+        "id": "summarise",
+        "description": "Summarise the extracted text.",
+        "step_type": "mcp_call",
+        "tool_name": "documents.summarise",
+        "depends_on": [
+          "extract"
+        ],
+        "config": {
+          "server_id": "example-mcp",
+          "arguments": {
+            "text": {
+              "$step": "extract",
+              "output": "text"
+            },
+            "top_k": {
+              "$param": "top_k"
+            }
+          }
+        },
+        "inputs": [
+          {
+            "name": "text",
+            "type": "string",
+            "required": true,
+            "source": "step/extract/text"
+          },
+          {
+            "name": "top_k",
+            "type": "int",
+            "required": true,
+            "source": "param/top_k"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "summary_file",
+            "type": "file",
+            "from_step": "summarise"
+          }
+        ]
+      }
+    ],
+    "outputs": [
+      {
+        "name": "summary",
+        "type": "file",
+        "from_step": "summarise"
+      }
+    ]
+  },
+  "umrs_definition": {
+    "name": "document_summary",
+    "version": "1.0.0",
+    "description": "Extract text from supplied document objects and summarise it.",
+    "parameter_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "language": {
+          "enum": [
+            "en",
+            "ja"
+          ],
+          "type": "string"
+        },
+        "top_k": {
+          "default": 5,
+          "maximum": 50,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "source_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "language",
+        "source_files"
+      ],
+      "type": "object"
+    },
+    "source": {
+      "type": "local_path",
+      "path": "."
+    },
+    "output": {
+      "return_type": "file",
+      "embedding_vector_size": 0
+    },
+    "steps": [
+      {
+        "name": "extract",
+        "entrypoint": "umrs.pipeline_sdk.templates.mcp_step:MCPStep",
+        "depends_on": [],
+        "config": {
+          "server_id": "example-mcp",
+          "tool": "documents.extract",
+          "arguments": {
+            "files": {
+              "$input": "source_files"
+            },
+            "language": {
+              "$param": "language"
+            }
+          },
+          "output_projections": [
+            {
+              "name": "text",
+              "path": "/text",
+              "type": "string"
+            },
+            {
+              "name": "text_file",
+              "path": "/text_key",
+              "type": "file"
+            }
+          ]
+        },
+        "stage_inputs": {
+          "params": [
+            "source_files"
+          ],
+          "prefixes": []
+        }
+      },
+      {
+        "name": "summarise",
+        "entrypoint": "umrs.pipeline_sdk.templates.mcp_step:MCPStep",
+        "depends_on": [
+          "extract"
+        ],
+        "config": {
+          "server_id": "example-mcp",
+          "tool": "documents.summarise",
+          "arguments": {
+            "text": {
+              "$step": "extract",
+              "output": "text"
+            },
+            "top_k": {
+              "$param": "top_k"
+            }
+          },
+          "output_projections": [
+            {
+              "name": "summary_file",
+              "path": "/summary_key",
+              "type": "file"
+            }
+          ]
+        },
+        "stage_inputs": {
+          "params": [],
+          "prefixes": []
+        }
+      }
+    ]
+  },
+  "report": {
+    "schema_version": "1",
+    "converter_version": "1.0.0",
+    "adapter_version": "1.0.0",
+    "pins": {
+      "template": {
+        "digest": "sha256:3a5822b24c88603cd56838d4214652484e3f60dff1a78fe48484b5fae0150365",
+        "name": "document_summary",
+        "version": "1.0.0"
+      },
+      "package": {
+        "name": "example-mcp-workflows",
+        "version": "2.1.0",
+        "digest": "sha256:837552a358a03f989dffb38372e7fab8889862d49321412d4aed9b841c9ec5b9",
+        "manifest_digest": "sha256:8f0d643d2d95fd1eb8395dc83f6bb6fb5b038e318bff3b42e505b507b54cc7bd"
+      },
+      "key_id": "site-a-key-v1",
+      "method": "registry-ed25519"
+    },
+    "native_digest": "sha256:6e0a8d7e54c41a8f866ca3de04254f11dd268d500e048a05908844f8164bf505",
+    "step_order": [
+      "extract",
+      "summarise"
+    ],
+    "inputs": [
+      {
+        "name": "source_files",
+        "media_type": "application/octet-stream"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "summary",
+        "from_step": "summarise",
+        "from_output": "summary_file",
+        "required": true
+      }
+    ]
+  }
+}

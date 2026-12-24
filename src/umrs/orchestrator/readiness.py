@@ -20,6 +20,8 @@ from typing import Any
 
 import httpx
 
+from .role_probes import FIXTURE_DIR_ENV, ROLE_PROBES, run_role_probe
+
 logger = logging.getLogger(__name__)
 
 
@@ -134,6 +136,7 @@ class ReadinessConfig:
     expected_model: str | None = None  # Specific model name to check
     auth_token: str | None = None  # Bearer token for protected LiteLLM endpoints
     probe_read_timeout_sec: float = 30.0  # Read timeout for inference probe
+    role_fixture_dir: str | None = None  # Fixtures of the role probes (D-67)
 
     @classmethod
     def from_env(cls) -> ReadinessConfig:
@@ -167,6 +170,7 @@ class ReadinessConfig:
             probe_read_timeout_sec=float(
                 os.getenv("RIVAULT_READINESS_PROBE_READ_TIMEOUT_SEC", "30.0")
             ),
+            role_fixture_dir=os.getenv(FIXTURE_DIR_ENV) or None,
         )
 
 
@@ -344,15 +348,19 @@ class ReadinessPoller:
                 # This is DEGRADED — not dead, not ready.
                 return False, True, models, validation_error
 
+            if normalized_probe in ROLE_PROBES:
+                role_error = await self._role_probe_error(
+                    client, host, port, normalized_probe, probe_model, models
+                )
+                return not role_error, bool(role_error), models, role_error
+
             if normalized_probe == "chat":
                 chat_ok, chat_models, chat_error = await self._check_chat_probe(
                     client, host, port, headers, probe_model, models
                 )
-                if not chat_ok:
-                    # Chat probe failed but endpoint responded to /v1/models.
-                    # Degraded: running but inference not fully available.
-                    return False, True, chat_models, chat_error
-                return True, False, chat_models, ""
+                # Chat probe failed but endpoint responded to /v1/models.
+                # Degraded: running but inference not fully available.
+                return chat_ok, not chat_ok, chat_models, chat_error
 
             return True, False, models, ""
 
@@ -362,6 +370,27 @@ class ReadinessPoller:
             return False, False, [], "Request timeout"
         except Exception as e:
             return False, False, [], f"{type(e).__name__}: {e}"
+
+    async def _role_probe_error(
+        self,
+        client: httpx.AsyncClient,
+        host: str,
+        port: int,
+        probe_kind: str,
+        probe_model: str | None,
+        models: list[str],
+    ) -> str:
+        """Why a server that lists its model fails its role, or ``""``."""
+        error = await run_role_probe(
+            probe_kind,
+            client,
+            f"http://{host}:{port}",
+            model=_chat_probe_target(probe_model, self.config.expected_model, models),
+            headers=self._auth_headers(),
+            fixture_dir=self.config.role_fixture_dir,
+            limit_sec=self.config.probe_read_timeout_sec,
+        )
+        return self._truncate_error_detail(error or "")
 
     async def _service_probe(
         self,
@@ -542,6 +571,8 @@ class ReadinessPoller:
 
         timeout_result = self._timeout_result(poll.result, poll.target.job_id, elapsed)
         if timeout_result is not None:
+            if poll.target.probe_kind in ROLE_PROBES and poll.last_error:
+                timeout_result.error = f"{timeout_result.error}; {poll.last_error}"
             return timeout_result
 
         ended_result = await self._backend_ended_result(poll, elapsed)

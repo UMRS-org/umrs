@@ -118,6 +118,47 @@ def test_execution_commands_use_their_route(umrs, gateway, action, method, suffi
     assert request.full_url == f"{_GATEWAY}/gw/workflows/executions/a%2Fb{suffix}"
 
 
+def test_manifest_reads_the_native_result_manifest(umrs, gateway):
+    manifest = {
+        "schema_version": 1,
+        "execution_id": "wf/1",
+        "status": "succeeded",
+        "partial": False,
+        "source": {"workflow_name": "wf"},
+        "steps": [{"step": "prepare", "status": "succeeded"}],
+        "inputs": [{"bucket": "in", "key": "data/input.txt"}],
+        "outputs": [{"bucket": "out", "key": "runs/wf-1/result.txt"}],
+        "outputs_total": 1,
+        "next_cursor": "next cursor",
+    }
+    gateway.answer = HTTPResult(200, manifest)
+
+    code, out = umrs.command(
+        "--output",
+        "json",
+        "workflow",
+        "manifest",
+        "wf/1",
+        "--limit",
+        "2",
+        "--cursor",
+        "next cursor",
+    )
+
+    assert code == 0
+    assert len(gateway.sent) == 1
+    request = gateway.sent[0]
+    assert (request.method, request.full_url) == (
+        "GET",
+        f"{_GATEWAY}/gw/workflows/executions/wf%2F1/manifest"
+        "?limit=2&cursor=next+cursor",
+    )
+    assert request.data is None
+    reply = json.loads(out)
+    assert reply["status"] == "ok"
+    assert reply["manifest"] == manifest
+
+
 def test_cancel_names_the_cancelled_run(umrs, gateway):
     gateway.answer = HTTPResult(200, {"status": "ok", "execution": _EXECUTION})
 

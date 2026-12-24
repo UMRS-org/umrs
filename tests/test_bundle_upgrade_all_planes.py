@@ -32,6 +32,7 @@ from umrs.knowledge import bundle_collisions
 from umrs.knowledge.bundle_collisions import BundleCollisionError, BundleFormatError
 from umrs.knowledge.bundle_export import KnowledgeExportEngine, verify_bundle_integrity
 from umrs.knowledge.bundle_import import KnowledgeImportEngine, KnowledgeImportResult
+from umrs.knowledge.embedding_spaces import COLUMNS, TABLE, EmbeddingSpace, space_to_row
 from umrs.knowledge.store import KnowledgeStore
 from umrs.knowledge.text_embedder import TEXT_EMBEDDER_ENV
 
@@ -88,8 +89,19 @@ async def _codecs(conn: Any) -> None:
 
 async def _purge(pool: Any) -> None:
     async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM knowledge_embedding_spaces WHERE space_id = 'd41fx'")
         for table in _PURGE_ORDER:
             await conn.execute(f"DELETE FROM {table} WHERE {_SCOPES[table][1]}")
+
+
+async def _register_destination_space(pool: Any) -> None:
+    space = EmbeddingSpace(space_id="d41fx", model_name=DEST_MODEL, dimension=4)
+    placeholders = ", ".join(f"${i}" for i in range(1, len(COLUMNS) + 1))
+    async with pool.acquire() as conn:
+        await conn.execute(
+            f"INSERT INTO {TABLE} ({', '.join(COLUMNS)}) VALUES ({placeholders})",
+            *space_to_row(space),
+        )
 
 
 @pytest_asyncio.fixture()
@@ -103,6 +115,7 @@ async def pool(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Any]:
     db = await asyncpg.create_pool(_db_url(), min_size=1, max_size=3, init=_codecs)
     try:
         await _purge(db)
+        await _register_destination_space(db)
         yield db
         await _purge(db)
     finally:
@@ -347,6 +360,23 @@ async def test_the_exported_bundle_reimports_as_identical(
     again = await _import(pool, exported)
     assert again.tables_verified is True
     assert await _snapshot(pool) == before
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("given", "stored"), [(None, "document"), ("cuda", "code"), ("no-such-type", "document")]
+)
+async def test_a_document_row_with_no_allowed_ir_type_is_restored(
+    given: str | None, stored: str, tmp_path: Path, pool: Any
+) -> None:
+    """Such a row broke the ir_type CHECK (0055) and aborted the import; a
+    second import still finds it identical."""
+    bundle = _edited(_bundle(tmp_path, "1.2"), "documents.jsonl", _set(0, "ir_type", given))
+    assert (await _import(pool, bundle)).document_count == 2
+    rows = await _fetch(pool, "SELECT ir_type FROM knowledge_ir WHERE ir_id = 'd41fx-ir-1'")
+    assert [r["ir_type"] for r in rows] == [stored]
+    again = await _import(pool, bundle)
+    assert _not_all_identical(again.plane_decisions) == []
 
 
 def _not_all_identical(decisions: dict[str, dict[str, int]]) -> list[str]:

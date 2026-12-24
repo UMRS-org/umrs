@@ -141,6 +141,112 @@ def catalog_env(tmp_path, monkeypatch):
 
 
 class TestDispatchCatalogEvent:
+    def test_batching_isolates_owner_project_and_version(self, tmp_path, catalog_env, monkeypatch):
+        """A quiet batch never crosses any dispatch-affecting identity field."""
+        catalog_file, calls = catalog_env
+        monkeypatch.setattr(workflow_triggers, "_BATCHES", {})
+        trigger = {
+            "on": "ingest",
+            "bucket": "demo",
+            "prefix": "img/",
+            "stem_key_only": True,
+            "batch_quiet_seconds": 60,
+        }
+        wf_dir = _write_workflow_dir(tmp_path, "wf-isolated", [trigger])
+        entry = {
+            "name": "wf-isolated",
+            "version": "1.0",
+            "source_path": str(wf_dir),
+        }
+        _write_catalog(catalog_file, [entry])
+
+        timers = []
+
+        class FakeTimer:
+            def __init__(self, _delay, function, args=()):
+                self.function = function
+                self.args = args
+                self.cancelled = False
+                timers.append(self)
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                self.cancelled = True
+
+            def fire(self):
+                if not self.cancelled:
+                    self.function(*self.args)
+
+        monkeypatch.setattr(workflow_triggers.threading, "Timer", FakeTimer)
+        with workflow_triggers._BATCH_LOCK:
+            workflow_triggers._BATCHES.clear()
+
+        def write_trigger():
+            (wf_dir / "workflow.json").write_text(
+                json.dumps(
+                    {
+                        "name": "wf-isolated",
+                        "version": entry["version"],
+                        "triggers": [trigger],
+                    }
+                )
+            )
+
+        def upload(key, *, owner="alice", project="proj-a"):
+            workflow_triggers.dispatch_catalog_event(
+                project_id=project, bucket="demo", s3_key=key, owner=owner
+            )
+
+        try:
+            # These two have the same complete identity and must share one run.
+            upload("img/alice-a.mp4")
+            upload("img/alice-b.mp4")
+            upload("img/bob.mp4", owner="bob")
+            upload("img/other-project.mp4", project="proj-b")
+
+            entry["version"] = "2.0"
+            _write_catalog(catalog_file, [entry])
+            write_trigger()
+            upload("img/version-two.mp4")
+
+            trigger["prefix"] = "other/"
+            write_trigger()
+            upload("other/prefix.mp4")
+
+            trigger["stem_key_only"] = False
+            write_trigger()
+            upload("other/no-stem.mp4")
+
+            for timer in timers:
+                timer.fire()
+        finally:
+            with workflow_triggers._BATCH_LOCK:
+                workflow_triggers._BATCHES.clear()
+
+        def identity(call):
+            payload = json.loads(call["payload"])
+            params = payload["params"]
+            return (
+                call["client_id"],
+                payload["version"],
+                params["project_id"],
+                params["only_videos"],
+                params["_trigger"]["prefix"],
+                bool(params["_trigger"]["stem_key_only"]),
+            )
+
+        assert len(calls) == 6
+        assert {identity(call) for call in calls} == {
+            ("alice", "1.0", "proj-a", "alice-a,alice-b", "img/", True),
+            ("bob", "1.0", "proj-a", "bob", "img/", True),
+            ("alice", "1.0", "proj-b", "other-project", "img/", True),
+            ("alice", "2.0", "proj-a", "version-two", "img/", True),
+            ("alice", "2.0", "proj-a", "prefix", "other/", True),
+            ("alice", "2.0", "proj-a", "no-stem", "other/", False),
+        }
+
     def test_matching_workflow_is_triggered(self, tmp_path, catalog_env):
         catalog_file, calls = catalog_env
         wf_dir = _write_workflow_dir(
