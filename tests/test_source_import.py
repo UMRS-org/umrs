@@ -8,27 +8,17 @@ a WebDAV responder in place of the guarded session.
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import io
 import json
 import types
-from dataclasses import replace
 
 import pytest
-from source_record_store import InMemorySourceStore
+import source_import_site
+from source_import_site import CREDENTIAL, DATA, KEY, SHA
 from starlette.testclient import TestClient
-from test_intake_complete_verify import FINAL_ETAG, S3, Db, Jobs
-from test_intake_relay_parts import _Config
-from test_intake_upload_record import _NoBindings
-from umrs.data_catalog import provenance
-from umrs.data_catalog.intake_uploads import InMemoryIntakeUploadStore
+from test_intake_complete_verify import FINAL_ETAG
 from umrs.jobs import source_import as lane
 from umrs.jobs.models import JobStatus, JobType
-from umrs.orchestrator import site_config
-from umrs.orchestrator.site_sources import SourcesPolicy
 from umrs.security.seal import generate_recipient_keypair
-from umrs.security.source_seal import SourceBinding, seal_source_credential
-from umrs.sources.records import SourceRecord
 from umrs.sources.worker_client import (
     TransferWorkerClient,
     WorkerRefused,
@@ -36,174 +26,10 @@ from umrs.sources.worker_client import (
 )
 from umrs.transfer import importer
 from umrs.transfer.app import Attempts, create_app
-from umrs.transfer.importer import ImportFailed, Worker, import_file, list_tree
+from umrs.transfer.importer import ImportFailed, list_tree
 
-HOST = "files.site-a.example:443"
-BASE = "https://files.site-a.example/dav"
-DATA = bytes(range(256)) * 200  # 51,200 bytes, four parts of 16 KiB
-SHA = hashlib.sha256(DATA).hexdigest()
-KEY = "intake/webdav/nc-lab/cam/a.mp4"
-CREDENTIAL = {"username": "remote-user", "password": "remote-secret-123"}
+site = source_import_site.site
 TOKEN = "t" * 40
-
-
-class Response:
-    def __init__(self, status: int, body: bytes = b"", headers: dict | None = None) -> None:
-        self.status_code = status
-        self.raw = io.BytesIO(body)
-        self.headers = headers or {}
-
-    def close(self) -> None:
-        return None
-
-
-class Remote:
-    """One file, ``/dav/data/cam/a.mp4``; ``drops`` cuts that many GETs short."""
-
-    def __init__(self) -> None:
-        self.data, self.etag, self.size = DATA, '"v1"', None
-        self.drops, self.gets = 0, []
-        self.credentials: list = []
-        self.after_get = lambda: None
-
-    def session(self, host: str, credential) -> Remote:
-        assert host == HOST
-        self.credentials.append(credential)
-        return self
-
-    def request(self, method: str, url: str, **kw) -> Response:
-        if method == "PROPFIND":
-            return self._propfind(url)
-        value = kw["headers"].get("Range", "")
-        offset = int(value.removeprefix("bytes=").split("-")[0]) if value else 0
-        self.gets.append(offset)
-        body = self.data[offset:]
-        if self.drops:
-            self.drops -= 1
-            body = body[:10_000]
-        self.after_get()
-        ranged = {"Content-Range": f"bytes {offset}-{len(self.data) - 1}/{len(self.data)}"}
-        return Response(206, body, ranged) if offset else Response(200, body)
-
-    def _propfind(self, url: str) -> Response:
-        if not url.rstrip("/").endswith(("/cam/a.mp4", "/data")):
-            return Response(404)
-        size = len(self.data) if self.size is None else self.size
-        return Response(
-            207,
-            (
-                '<d:multistatus xmlns:d="DAV:"><d:response>'
-                "<d:href>/dav/data/cam/a.mp4</d:href><d:propstat><d:prop><d:resourcetype/>"
-                f"<d:getcontentlength>{size}</d:getcontentlength>"
-                f"<d:getetag>{self.etag}</d:getetag>"
-                "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"
-                "</d:response></d:multistatus>"
-            ).encode(),
-        )
-
-
-class Site:
-    """A worker and everything it talks to."""
-
-    def __init__(self, monkeypatch) -> None:
-        self.s3, self.db, self.remote = S3(), Db(), Remote()
-        self.uploads = InMemoryIntakeUploadStore()
-        self.records = InMemorySourceStore()
-        self.queue = Jobs()
-        self.job = types.SimpleNamespace(
-            job_id="job-1",
-            job_type=JobType.SOURCE_IMPORT,
-            user_id="alice",
-            project_id="proj-a",
-            active_attempt_id="att-1",
-            status=JobStatus.RUNNING,
-            spec={
-                "source_id": "src-1",
-                "path": "cam/a.mp4",
-                "bucket": "alice-data",
-                "key": KEY,
-                "batch_id": "b-1",
-            },
-        )
-        private, public = generate_recipient_keypair()
-        self._bind(public)
-        sources = types.SimpleNamespace(
-            get=self.records.get, sealed=lambda source_id: self.records.sealed.get(source_id)
-        )
-        self.worker = Worker(
-            pool=self.db,
-            jobs=types.SimpleNamespace(get_job=lambda _id: self.job),
-            sources=sources,
-            uploads=self.uploads,
-            default_store=_Config(self.s3),
-            privkey=private,
-            site_name="site-a",
-            pause=lambda _s: None,
-        )
-        self.policy("public")
-        monkeypatch.setattr(importer, "GuardedSession", self.remote.session)
-        monkeypatch.setattr(
-            importer.web_policy,
-            "resolve_ingest_web_policy",
-            lambda **_kw: self.web,
-        )
-
-    def _bind(self, public: str) -> None:
-        record = SourceRecord(
-            id="src-1",
-            scope="user",
-            owner="alice",
-            project_id=None,
-            name="nc-lab",
-            kind="webdav",
-            base_url=BASE,
-            host=HOST,
-            root_path="/data",
-            lane="server",
-        )
-        binding = SourceBinding(record.principal, "src-1", "webdav", HOST, BASE, "/data")
-        self.records.insert(
-            record, seal_source_credential(CREDENTIAL, pubkey_b64=public, binding=binding)
-        )
-
-    def policy(self, mode: str) -> None:
-        self.web = importer.web_policy.IngestWebPolicy(mode=mode)
-
-    def change(self, **changes) -> None:
-        self.records.rows["src-1"] = replace(self.records.rows["src-1"], **changes)
-
-    def run(self, attempt: str = "att-1") -> dict:
-        return import_file(self.worker, "job-1", attempt)
-
-    def refused(self) -> str:
-        """The attempt's reason; nothing may be left behind."""
-        with pytest.raises(ImportFailed) as caught:
-            self.run()
-        assert self.db.state.reservations == {}
-        assert self.s3.open == set()
-        assert self.uploads.list(status="uploading") == []
-        assert "remote-secret" not in str(caught.value)
-        return caught.value.code
-
-
-@pytest.fixture
-def site(monkeypatch):
-    import umrs.api._intake_complete as complete_mod
-    import umrs.api._intake_record as record_mod
-    from umrs.shared.storage import project_storage
-
-    config = site_config.SiteConfig(name="site-a")
-    config.sources = SourcesPolicy({"webdav": (HOST,)})
-    monkeypatch.setattr(site_config, "_site_config", config)
-    monkeypatch.setenv("UMRS_USER_DISK_BYTES_MAX", str(1 << 30))
-    monkeypatch.setattr(record_mod, "plan_parts", lambda size, _p: (16384, -(-size // 16384)))
-    project_storage.set_project_storage_resolver(_NoBindings())
-    made = Site(monkeypatch)
-    monkeypatch.setattr(complete_mod, "job_store", lambda: made.queue)
-    provenance.set_provenance_pool(made.db)
-    yield made
-    provenance.set_provenance_pool(None)
-    project_storage.set_project_storage_resolver(None)
 
 
 # -- the copy ------------------------------------------------------------------------
