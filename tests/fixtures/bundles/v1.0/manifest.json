@@ -1,0 +1,34 @@
+{
+  "exported_at": "2026-08-02T00:00:00+00:00",
+  "format": "r4-kb",
+  "hash": "98dcc48a24d0afeb4948d5a817e9e19e6a034da6220ad90313152af705aae7ff",
+  "project_id": "d41fx-src",
+  "signature": "c7923d1066188736e92bf53b2113599b0376bfb666f03d71e2e0989093be11d7",
+  "tables": {
+    "artifacts": {
+      "count": 2,
+      "file": "artifacts.jsonl"
+    },
+    "catalog": {
+      "count": 1,
+      "file": "catalog.jsonl"
+    },
+    "documents": {
+      "count": 2,
+      "file": "documents.jsonl"
+    },
+    "edges": {
+      "count": 2,
+      "file": "edges.jsonl"
+    },
+    "embeddings": {
+      "count": 1,
+      "file": "embeddings.jsonl"
+    },
+    "nodes": {
+      "count": 3,
+      "file": "nodes.jsonl"
+    }
+  },
+  "version": "1.0"
+}

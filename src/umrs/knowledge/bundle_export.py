@@ -54,7 +54,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import bundle_raw, canonical_identity, catalog_identity, catalog_origin
+from . import (
+    bundle_a2l,
+    bundle_raw,
+    canonical_identity,
+    catalog_identity,
+    catalog_origin,
+)
 from .bundle_reader import CHUNK_TEXT_MAX_CHARS, ExportBundleWriter, is_chunk_row
 from .retrieval.hydrate import artifact_slice, stored_text
 from .store import KnowledgeStore
@@ -978,26 +984,20 @@ class KnowledgeExportEngine:
     async def _dump_a2l_tables(
         self, project_id: str, writer: ExportBundleWriter
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Write A2L lineage tables (best-effort; empty on missing tables)."""
+        """Write A2L lineage tables (best-effort; empty on missing tables).
+        Each row names its artifact by id (``artifact_ref``): the tables'
+        own key is a row uuid that means nothing at another installation."""
         link_rows = await self._fetch_optional_rows(
             writer,
             write="a2l_links",
-            query=(
-                "SELECT * FROM knowledge_a2l_links WHERE knowledge_artifact_id IN "
-                "(SELECT id FROM knowledge_artifacts WHERE project_id = $1) "
-                "ORDER BY derived_at"
-            ),
+            query=bundle_a2l.LINKS_EXPORT_SQL,
             project_id=project_id,
             table_what="knowledge_a2l_links",
         )
         ref_rows = await self._fetch_optional_rows(
             writer,
             write="a2l_refs",
-            query=(
-                "SELECT * FROM a2l_artifact_refs WHERE artifact_id IN "
-                "(SELECT id FROM knowledge_artifacts WHERE project_id = $1) "
-                "ORDER BY synced_at"
-            ),
+            query=bundle_a2l.REFS_EXPORT_SQL,
             project_id=project_id,
             table_what="a2l_artifact_refs",
         )
@@ -1015,7 +1015,7 @@ class KnowledgeExportEngine:
         """Fetch an optional A2L table; warn-and-empty on failure."""
         try:
             rows = await self._store._pool.fetch(query, project_id)  # type: ignore[union-attr]
-            out = [dict(r) for r in rows]
+            out = [bundle_a2l.portable_row(r) for r in rows]
             write_one = getattr(writer, f"write_{write}")
             await write_one(out)
             logger.info("Exported %d %s for project=%s", len(out), write, project_id)

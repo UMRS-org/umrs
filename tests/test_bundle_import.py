@@ -49,6 +49,13 @@ class _FakeConn:
     async def fetchrow(self, _sql, *_params):
         return {"id": 1}
 
+    async def fetch(self, sql, *params):
+        """Batch lookups: no stored row collides; every artifact an A2L row
+        names is a row of the target project (its uuid = the reference)."""
+        if "id::text AS id" in sql:
+            return [{"id": ref, "artifact_id": ref} for ref in params[1]]
+        return []
+
 
 class _FakePool:
     def __init__(self) -> None:

@@ -8,9 +8,14 @@ Integrity: when a secret key is configured, the bundle must pass
 ``verify_bundle_integrity`` (content hash + HMAC) before any write.
 
 Idempotency: every restore step is re-runnable — artifacts dedup by
-content hash, IRs are write-once, nodes/edges upsert, SQL restores use
-``ON CONFLICT DO NOTHING``. Rows that fail to parse/insert are skipped
-individually (row-level fault isolation), never aborting the run.
+content hash, IRs are write-once, SQL restores use ``ON CONFLICT DO
+NOTHING``. Rows that fail to parse/insert are skipped individually
+(row-level fault isolation), never aborting the run.
+
+Collisions (ADR-032 #4, DEC-D41-032; ``bundle_collisions``): on every plane
+a row identical to the stored row of its key is skipped and a differing one
+aborts the import before the first write, with the plane and key named. The
+restore then runs in one transaction: it commits whole or changes nothing.
 
 Retargeting: ``target_project_id`` rewrites every row's project scope —
 the DR/migration path (restore source bundle into a new project).
@@ -33,7 +38,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import bundle_raw, canonical_identity, catalog_origin
+from . import (
+    bundle_a2l,
+    bundle_collisions,
+    bundle_raw,
+    bundle_transaction,
+    canonical_identity,
+    catalog_origin,
+)
+from .bundle_collisions import BundleFormatError
 from .bundle_export import tables_pinned, verify_bundle_integrity
 from .bundle_reader import chunk_search_text
 from .retrieval.hydrate import artifact_slice
@@ -61,13 +74,13 @@ _TABLE_FILES: dict[str, str] = {
     "node_embeddings": "node_embeddings.jsonl",
 }
 
+# Every table file a restore reads: each must be covered by a verified
+# signature (bundle_collisions.require_table_integrity).
+_READ_FILES = [*_TABLE_FILES.values(), bundle_raw.RAW_TABLE]
+
 # ADR-032 precondition #3: the destination trusts exactly one pipeline — the
 # site's own knowledge embedder (the pre-staged directory KNOWLEDGE_EMBED
 # writes with), resolved by knowledge/text_embedder.py like every reader.
-
-
-class BundleFormatError(ValueError):
-    """Raised for integrity or format violations during restore."""
 
 
 @dataclass
@@ -149,6 +162,12 @@ class KnowledgeImportResult:
     # re-embed the stored artifact instead.
     deduped_artifacts: dict[str, str] = field(default_factory=dict)
     rows_skipped_deduped: int = 0
+    # DEC-D41-032 (S-D41a): what the all-planes gate decided before the
+    # first write — per plane, rows / new / identical (skipped) /
+    # duplicates (a key repeated inside the bundle with the same content).
+    plane_decisions: dict[str, dict[str, int]] = field(default_factory=dict)
+    # A2L rows whose artifact has no row of its own in the target project.
+    a2l_rows_unbound: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -195,6 +214,8 @@ class KnowledgeImportResult:
             "nodes_skipped_other_project": self.nodes_skipped_other_project,
             "deduped_artifacts": dict(self.deduped_artifacts),
             "rows_skipped_deduped": self.rows_skipped_deduped,
+            "plane_decisions": {k: dict(v) for k, v in self.plane_decisions.items()},
+            "a2l_rows_unbound": self.a2l_rows_unbound,
         }
 
 
@@ -611,7 +632,18 @@ class _Unwritten:
         self.stored: dict[str, str] = {}
         self.irs: set[str] = set()
         self.nodes: set[str] = set()
+        # Nodes another project holds: no vector of the bundle lands on them.
+        self.foreign_nodes: set[str] = set()
         self.rows = 0
+
+    def foreign(self, decisions: bundle_collisions.Decisions) -> None:
+        """Take the gate's foreign parents: a document of an artifact, a
+        node of an IR, or a vector of a node that another project holds is
+        not restored (it would attach bundle data to that project's row)."""
+        for artifact_id in decisions.foreign_ids("artifact"):
+            self.stored.setdefault(artifact_id, "")
+        self.irs |= decisions.foreign_ids("ir")
+        self.foreign_nodes = set(decisions.foreign_ids("node"))
 
     def artifact(self, artifact_id: str, stored: str) -> None:
         if artifact_id:
@@ -641,7 +673,8 @@ class _Unwritten:
         return True
 
     def skips_vector(self, row: dict[str, Any]) -> bool:
-        if str(row.get("node_id") or "") not in self.nodes:
+        node_id = str(row.get("node_id") or "")
+        if node_id not in self.nodes and node_id not in self.foreign_nodes:
             return False
         self.rows += 1
         return True
@@ -694,6 +727,7 @@ class KnowledgeImportEngine:
         self._collision_degraded: int = 0
         self._degraded_seen: set[str] = set()
         self._unwritten = _Unwritten()
+        self._decisions = bundle_collisions.Decisions("")
 
     async def import_project(
         self,
@@ -715,6 +749,9 @@ class KnowledgeImportEngine:
         back-filled); ``write_upgrade`` additionally rewrites the bundle's
         manifest.json at v1.2 (the old signature is dropped — upgraded
         bundles are unsigned until re-exported).
+
+        DEC-D41-032: table digests and every plane's collision decision are
+        checked before the first write; the restore is one transaction.
         """
         t0 = time.monotonic()
         bundle_path = Path(bundle_dir)
@@ -728,6 +765,9 @@ class KnowledgeImportEngine:
             "pending", False
         )
         self._enforce_integrity(bundle_path, verify, allow_unsigned, result)
+        bundle_collisions.require_table_integrity(
+            bundle_path, manifest, _READ_FILES, verified=result.verified
+        )
         result.tables_verified = result.verified and tables_pinned(manifest)
         raw_rows = self._raw_rows(bundle_path, accept_raw, result)
 
@@ -737,29 +777,17 @@ class KnowledgeImportEngine:
         if target != source_project:
             logger.info("Retargeting bundle restore: %s -> %s", source_project, target)
 
-        result.canonical_matches = await self._canonical_matches(bundle_path, target)
-        (
-            result.artifact_count,
-            result.skipped_count,
-        ) = await self._restore_artifacts(bundle_path, target)
-        docs, doc_skipped = await self._restore_documents(bundle_path, target)
-        result.document_count = docs
-        result.skipped_count += doc_skipped
-        rebound = await self._restore_raw(bundle_path, raw_rows, target, result)
-        texts = await self._search_texts(bundle_path, raw_rows, rebound)
-        result.node_count = await self._restore_nodes(
-            bundle_path, target, texts, result
-        )
-        texts.report(result, target)
-        result.edge_count = await self._restore_edges(bundle_path, target)
-        (
-            result.embedding_count,
-            result.catalog_count,
-        ) = await self._restore_sql_tables(bundle_path, target, result)
-        (
-            result.a2l_link_count,
-            result.a2l_ref_count,
-        ) = await self._restore_a2l(bundle_path, target)
+        await self._preflight(bundle_path, target, result)
+        stored_raw = await self._store_raw(bundle_path, raw_rows, target, result)
+        outer = self._store
+        async with bundle_transaction.one_transaction(outer) as bound:
+            self._store = bound
+            try:
+                await self._restore_planes(
+                    bundle_path, target, (raw_rows, stored_raw), result
+                )
+            finally:
+                self._store = outer
         self._unwritten.report(result, target)
         self._consume_context_references(manifest, target, result)
         self._register_catalog_row(manifest, target, result)
@@ -780,6 +808,66 @@ class KnowledgeImportEngine:
             result.verified,
         )
         return result
+
+    async def _preflight(
+        self, bundle_path: Path, target: str, result: KnowledgeImportResult
+    ) -> None:
+        """The all-planes gate (DEC-D41-032): every plane's collision
+        decision before the first write; raises with the plane and key of
+        each differing row."""
+        from .text_embedder import configured_text_embedder
+
+        dest_model = configured_text_embedder()
+        normalisers = bundle_collisions.Normalisers(
+            artifact=lambda row: _artifact_kwargs(row, target),
+            document=_ir_kwargs,
+            node=lambda row: self._node_from_row(row, target),
+            edge=lambda row: self._edge_from_row(row, target),
+            catalog=lambda row: _catalog_import_params(row, target),
+            trusted_vector=lambda row: _trusted_node_vector(row, dest_model),
+        )
+        self._decisions = await bundle_collisions.preflight(
+            bundle_path,
+            bundle_collisions.plane_views(normalisers, target, dest_model),
+            pool=self._pool(),
+            target=target,
+            degraded=self._note_degraded,
+        )
+        self._unwritten.foreign(self._decisions)
+        result.plane_decisions = self._decisions.summary()
+
+    async def _restore_planes(
+        self,
+        bundle_path: Path,
+        target: str,
+        raw: tuple[list[dict[str, Any]], list[tuple[str, str]]],
+        result: KnowledgeImportResult,
+    ) -> None:
+        """Every plane's writes, in dependency order (one transaction)."""
+        raw_rows, stored_raw = raw
+        result.canonical_matches = await self._canonical_matches(bundle_path, target)
+        (
+            result.artifact_count,
+            result.skipped_count,
+        ) = await self._restore_artifacts(bundle_path, target)
+        docs, doc_skipped = await self._restore_documents(bundle_path, target)
+        result.document_count = docs
+        result.skipped_count += doc_skipped
+        rebound = await self._rebind_raw(stored_raw, target, result)
+        texts = await self._search_texts(bundle_path, raw_rows, rebound)
+        result.node_count = await self._restore_nodes(
+            bundle_path, target, texts, result
+        )
+        texts.report(result, target)
+        result.edge_count = await self._restore_edges(bundle_path, target)
+        (
+            result.embedding_count,
+            result.catalog_count,
+        ) = await self._restore_sql_tables(bundle_path, target, result)
+        (
+            result.a2l_link_count,
+            result.a2l_ref_count,
+        ) = await self._restore_a2l(bundle_path, target, result)
 
     def _enforce_integrity(
         self,
@@ -837,17 +925,18 @@ class KnowledgeImportEngine:
         except (bundle_raw.RawBundleError, ValueError) as exc:
             raise BundleFormatError(f"raw objects refused: {exc}") from exc
 
-    async def _restore_raw(
+    async def _store_raw(
         self,
         bundle_path: Path,
         rows: list[dict[str, Any]],
         project_id: str,
         result: KnowledgeImportResult,
-    ) -> frozenset[str]:
-        """Store each object in the destination and re-bind its artifact's
-        ``source_ref`` (the one deployment-local field; ids/hashes kept).
-        Returns the artifact ids re-bound to a stored object."""
-        rebound: set[str] = set()
+    ) -> list[tuple[str, str]]:
+        """Store each object in the destination's own storage, before the
+        restore's transaction opens (object writes can be slow, and the
+        keys are content-addressed: an object left by an import that then
+        aborts is harmless). Returns ``(artifact id, object key)`` pairs."""
+        stored: list[tuple[str, str]] = []
         for row in rows:
             content = bundle_raw.read_object(bundle_path, row)
             try:
@@ -857,7 +946,20 @@ class KnowledgeImportEngine:
                 result.degraded_reason = f"raw objects not stored: {exc}"
                 logger.warning("raw object store failed for %s: %s", project_id, exc)
                 break
-            artifact_id = str(row.get("artifact_id") or "")
+            stored.append((str(row.get("artifact_id") or ""), key))
+        return stored
+
+    async def _rebind_raw(
+        self,
+        stored: list[tuple[str, str]],
+        project_id: str,
+        result: KnowledgeImportResult,
+    ) -> frozenset[str]:
+        """Re-bind each artifact's ``source_ref`` to its stored object (the
+        one deployment-local field; ids/hashes kept). Returns the artifact
+        ids re-bound."""
+        rebound: set[str] = set()
+        for artifact_id, key in stored:
             if await self._store.rebind_artifact_source(project_id, artifact_id, key):
                 result.raw_restored += 1
                 rebound.add(artifact_id)
@@ -1058,12 +1160,7 @@ class KnowledgeImportEngine:
             return count
         skips = _NodeSkips(project_id)
         for row in _iter_rows(path):
-            outcome, detail = await self._collision_decision(
-                "knowledge_nodes",
-                "node_id",
-                str(row["node_id"]),
-                str(row.get("content_hash") or ""),
-            )
+            outcome, detail = await self._node_decision(row)
             if outcome == "abort":
                 raise BundleFormatError(_diff_message(detail))
             if outcome == "skip":
@@ -1074,6 +1171,20 @@ class KnowledgeImportEngine:
             count += await self._restore_node(row, project_id, texts)
         skips.report(result)
         return count
+
+    async def _node_decision(
+        self, row: dict[str, Any]
+    ) -> tuple[str, dict[str, Any] | None]:
+        """skip / insert / abort for one node row. A row without a content
+        hash has no write-time identity check: it is skipped when the gate
+        found the stored row identical (it used to overwrite that row)."""
+        node_id = str(row["node_id"])
+        outcome, detail = await self._collision_decision(
+            "knowledge_nodes", "node_id", node_id, str(row.get("content_hash") or "")
+        )
+        if outcome == "insert" and self._decisions.is_identical("nodes", node_id):
+            return "skip", None
+        return outcome, detail
 
     async def _restore_node(
         self, row: dict[str, Any], project_id: str, texts: _SearchTexts
@@ -1113,7 +1224,7 @@ class KnowledgeImportEngine:
         if not path.exists():
             return count
         for row in _iter_rows(path):
-            if self._unwritten.skips_edge(row):
+            if self._unwritten.skips_edge(row) or self._edge_present(row):
                 continue
             try:
                 await self._store.upsert_edge(self._edge_from_row(row, project_id))
@@ -1121,6 +1232,11 @@ class KnowledgeImportEngine:
             except _ROW_ERRORS as exc:
                 logger.warning("Skipping malformed edge row: %s", exc)
         return count
+
+    def _edge_present(self, row: dict[str, Any]) -> bool:
+        """The gate found this edge stored and identical: nothing to write
+        (the upsert would otherwise rewrite a row another project may hold)."""
+        return self._decisions.is_identical("edges", str(row.get("edge_id") or ""))
 
     @staticmethod
     def _edge_from_row(row: dict[str, Any], project_id: str) -> KnowledgeEdge:
@@ -1237,51 +1353,43 @@ class KnowledgeImportEngine:
 
     # ── A2L bridge restores ─────────────────────────────────────────────
 
-    async def _restore_a2l(self, bundle_path: Path, project_id: str) -> tuple[int, int]:
-        links = await self._restore_a2l_links(bundle_path)
-        refs = await self._restore_a2l_refs(bundle_path)
-        return links, refs
+    async def _restore_a2l(
+        self, bundle_path: Path, project_id: str, result: KnowledgeImportResult
+    ) -> tuple[int, int]:
+        """``(links, refs)`` written. Each row binds to the target project's
+        own artifact row or stays out, counted (``bundle_a2l``)."""
+        links = await bundle_a2l.restore_plane(
+            bundle_a2l.LINKS,
+            bundle_collisions.table_file(bundle_path, _TABLE_FILES["a2l_links"]),
+            self._pool(),
+            project_id,
+            self._insert_a2l_link,
+        )
+        refs = await bundle_a2l.restore_plane(
+            bundle_a2l.REFS,
+            bundle_collisions.table_file(bundle_path, _TABLE_FILES["a2l_refs"]),
+            self._pool(),
+            project_id,
+            self._insert_a2l_ref,
+        )
+        result.a2l_rows_unbound = links.unbound + refs.unbound
+        return links.written, refs.written
 
-    async def _restore_a2l_links(self, bundle_path: Path) -> int:
-        path = bundle_path / _TABLE_FILES["a2l_links"]
-        if not path.exists():
-            return 0
-        count = 0
-        for row in _iter_rows(path):
-            try:
-                ok = await self._store.insert_knowledge_a2l_link(
-                    knowledge_artifact_id=str(row["knowledge_artifact_id"]),
-                    a2l_artifact_id=str(row.get("a2l_artifact_id") or ""),
-                    job_id=str(row.get("job_id") or ""),
-                    attempt_id=str(row.get("attempt_id") or ""),
-                    edge_kind=str(row.get("edge_kind") or "derived"),
-                )
-            except (KeyError, TypeError, ValueError) as exc:
-                logger.warning("Skipping malformed a2l link row: %s", exc)
-                continue
-            if ok:
-                count += 1
-        return count
+    async def _insert_a2l_link(
+        self, artifact_row: str, a2l_artifact_id: str, values: dict[str, str]
+    ) -> bool:
+        return await self._store.insert_knowledge_a2l_link(
+            knowledge_artifact_id=artifact_row,
+            a2l_artifact_id=a2l_artifact_id,
+            **values,
+        )
 
-    async def _restore_a2l_refs(self, bundle_path: Path) -> int:
-        path = bundle_path / _TABLE_FILES["a2l_refs"]
-        if not path.exists():
-            return 0
-        count = 0
-        for row in _iter_rows(path):
-            try:
-                ok = await self._store.insert_a2l_ref(
-                    artifact_id=str(row["artifact_id"]),
-                    a2l_hash=str(row.get("a2l_hash") or ""),
-                    a2l_id=str(row.get("a2l_id") or ""),
-                    source=str(row.get("source") or "auto"),
-                )
-            except (KeyError, TypeError, ValueError) as exc:
-                logger.warning("Skipping malformed a2l ref row: %s", exc)
-                continue
-            if ok:
-                count += 1
-        return count
+    async def _insert_a2l_ref(
+        self, artifact_row: str, a2l_hash: str, values: dict[str, str]
+    ) -> bool:
+        return await self._store.insert_a2l_ref(
+            artifact_id=artifact_row, a2l_hash=a2l_hash, **values
+        )
 
     # ── Reference consumption (V-05 / D-23, wave 2026-09-22) ─────────────
 
