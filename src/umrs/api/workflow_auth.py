@@ -14,6 +14,7 @@ from typing import Any
 from ..jobs.models import Job, JobStatus, JobType
 from ..jobs.store import JobStore
 from ..server.workflow_execution_registry import ExecutionRecord
+from ..server.workflow_selection import digest_of as input_manifest_digest
 from .jobs import CallerIdentity
 from .typed_errors import PlatformError, raise_typed
 
@@ -300,6 +301,8 @@ def execution_payload_from_job(job: Job) -> dict[str, Any]:
         # ADR-113 D-4: what the run pinned (None on pre-ADR-113 jobs).
         "workflow_version": spec.get("workflow_version"),
         "source_sha256": spec.get("source_sha256"),
+        # ADR-115 D-7: the frozen input manifest's digest (None: unpinned).
+        "input_manifest_digest": input_manifest_digest(spec.get("params")),
         "user_id": job.user_id,
         "status": workflow_job_status(job.status),
         "submitted_at": job.created_at.timestamp() if job.created_at else None,

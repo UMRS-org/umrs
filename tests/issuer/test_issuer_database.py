@@ -1,4 +1,4 @@
-"""Migrations 0162 and 0163, the issuer's role, and the commands against a database."""
+"""Migrations 0162, 0163 and 0166, the issuer's role, and the commands against a database."""
 
 from __future__ import annotations
 
@@ -29,7 +29,11 @@ from umrs.issuer.store import _LOCK_KEYS_OF, IssuerStore, SecurityKey
 
 MIGRATIONS = {
     version: migrations.MIGRATIONS_DIR / name
-    for version, name in (("0162", "0162_login_grants.sql"), ("0163", "0163_login_keys.sql"))
+    for version, name in (
+        ("0162", "0162_login_grants.sql"),
+        ("0163", "0163_login_keys.sql"),
+        ("0166", "0166_login_console_codes.sql"),
+    )
 }
 
 

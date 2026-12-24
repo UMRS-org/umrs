@@ -174,6 +174,74 @@ def test_run_writes_derivative_and_complete_manifest(monkeypatch):
     assert [call[1]["check"] for call in media_tools.calls] == [True, True]
 
 
+def test_distinct_source_extensions_do_not_overwrite_one_playback_derivative(monkeypatch):
+    sources = {
+        "videos/clip.mov": b"mov source",
+        "videos/clip.mp4": b"mp4 source",
+    }
+    derivative = b"derivative"
+    store = _FakeS3(sources)
+    media_tools = _FakeMediaTools(derivative)
+    monkeypatch.setattr(module.subprocess, "run", media_tools.run)
+
+    result = _step().run(
+        StepContext(
+            s3=store,
+            input_bucket="input",
+            output_bucket="output",
+            input_keys=list(sources),
+            config={},
+        )
+    )
+
+    derivative_keys = result.output_keys[0::2]
+    manifest_keys = result.output_keys[1::2]
+    assert len(set(derivative_keys)) == len(sources)
+    assert len(set(manifest_keys)) == len(sources)
+    for source_key, derivative_key, manifest_key in zip(
+        sources, derivative_keys, manifest_keys, strict=True
+    ):
+        assert derivative_key.endswith(".mp4")
+        assert manifest_key == derivative_key.removesuffix(".mp4") + ".manifest.json"
+        manifest = json.loads(store.uploads[manifest_key])
+        assert manifest["original_key"] == source_key
+        assert manifest["original_sha256"] == hashlib.sha256(sources[source_key]).hexdigest()
+
+
+def test_extension_disambiguation_also_resolves_secondary_collisions(monkeypatch):
+    sources = {
+        "videos/clip.mov": b"mov source",
+        "videos/clip.mp4": b"mp4 source",
+        "videos/clip.mov.mp4": b"nested source",
+    }
+    store = _FakeS3(sources)
+    media_tools = _FakeMediaTools(b"derivative")
+    monkeypatch.setattr(module.subprocess, "run", media_tools.run)
+
+    result = _step().run(
+        StepContext(
+            s3=store,
+            input_bucket="input",
+            output_bucket="output",
+            input_keys=list(sources),
+            config={},
+        )
+    )
+
+    derivative_keys = result.output_keys[0::2]
+    manifest_keys = result.output_keys[1::2]
+    assert len(set(derivative_keys)) == len(sources)
+    assert len(set(manifest_keys)) == len(sources)
+    for source_key, derivative_key, manifest_key in zip(
+        sources, derivative_keys, manifest_keys, strict=True
+    ):
+        assert derivative_key.endswith(".mp4")
+        assert manifest_key == derivative_key.removesuffix(".mp4") + ".manifest.json"
+        manifest = json.loads(store.uploads[manifest_key])
+        assert manifest["original_key"] == source_key
+        assert manifest["original_sha256"] == hashlib.sha256(sources[source_key]).hexdigest()
+
+
 def test_probe_falls_back_to_container_duration_and_declared_frames():
     probe = PlaybackDerivativeStep._parse_probe(
         {

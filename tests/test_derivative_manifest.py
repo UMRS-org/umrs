@@ -144,6 +144,12 @@ def test_a_verified_copy_names_its_source_sha() -> None:
     assert verdict.reason == dm.VERIFIED
 
 
+def test_non_h264_codec_is_not_a_browser_playable_derivative() -> None:
+    verdict = _validate(_raw(codec="hevc"))
+    assert not verdict.verified
+    assert (verdict.derivative_of, verdict.reason) == (None, "codec_not_h264")
+
+
 def test_the_server_hash_of_the_copy_decides_not_the_manifest() -> None:
     other = hashlib.sha256(b"other").hexdigest()
     verdict = _validate(_raw(), derivative=other)

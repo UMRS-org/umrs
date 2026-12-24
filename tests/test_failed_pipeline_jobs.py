@@ -162,13 +162,19 @@ def _works(site, user) -> list[str]:
     return [work["status"] for entry in data for work in entry["work"]]
 
 
-def _merged(site, alice_keys, bob_keys=("k1",)):
-    """Requests of alice and bob merged into one job behind a first one."""
-    _send(site, "bob", "k2")
+def _first_job_started(site) -> None:
+    """Wait until the first job holds the model (it then waits for ``go``),
+    so every request sent after this is merged into the second job."""
     for _ in range(500):
         if site.backend.jobs:
             break
         threading.Event().wait(0.01)
+
+
+def _merged(site, alice_keys, bob_keys=("k1",)):
+    """Requests of alice and bob merged into one job behind a first one."""
+    _send(site, "bob", "k2")
+    _first_job_started(site)
     alice, bob = _send(site, "alice", *alice_keys), _send(site, "bob", *bob_keys)
     _finish(site)
     assert site.backend.jobs == [["bob"], ["alice", "bob"]]
@@ -276,6 +282,9 @@ def test_one_failed_request_shows_on_the_bucket_of_a_merged_job(site):
     """Two requests for one bucket in one job: the good one does not hide the
     bad one."""
     _send(site, "bob", "k2")
+    # Without this wait the first job could start between the two requests
+    # below, which then ran in two jobs (seen on CI, 2026-12-24).
+    _first_job_started(site)
     bad, good = _send(site, "alice", "gone"), _send(site, "alice", "k1")
     _finish(site)
     assert (bad[-1], good[-1]) == ("Error", "Error")  # one client, one verdict per job

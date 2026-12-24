@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 from umrs.issuer import keys
 from umrs.issuer.config import CONFIG_ENV, IssuerConfig
+from umrs.issuer.console import ConsoleCode
 from umrs.issuer.store import Account, Grant, SecurityKey
 
 SITES = ("site-a", "site-b")
@@ -89,6 +90,7 @@ class MemoryStore:
     grants: dict[str, Grant] = field(default_factory=dict)
     used: set[str] = field(default_factory=set)
     keys: dict[str, SecurityKey] = field(default_factory=dict)
+    codes: dict[str, ConsoleCode] = field(default_factory=dict)
 
     def put(self, *accounts: Account) -> None:
         """Add or replace records."""
@@ -100,7 +102,7 @@ class MemoryStore:
         self.accounts = [item for item in self.accounts if item.username != username]
 
     def stored_text(self) -> str:
-        return repr((self.starts, self.grants, self.used, self.keys))
+        return repr((self.starts, self.grants, self.used, self.keys, self.codes))
 
     def accounts_of(self, username: str) -> dict[str, Account]:
         return {item.site: item for item in self.accounts if item.username == username}
@@ -135,6 +137,17 @@ class MemoryStore:
     def revoke(self, grant_hash: str, _reason: str, _now: float) -> int:
         live = grant_hash in self.grants and not self.grants[grant_hash].revoked
         return self._end([grant_hash]) if live else 0
+
+    # Codes for a site's console.
+
+    def add_code(self, code_hash: str, code: ConsoleCode) -> None:
+        self.codes[code_hash] = code
+
+    def take_code(self, code_hash: str) -> ConsoleCode | None:
+        return self.codes.pop(code_hash, None)
+
+    def sweep_codes(self, now: float) -> None:
+        self.codes = {k: code for k, code in self.codes.items() if code.expires_at > now}
 
     # Security keys.
 

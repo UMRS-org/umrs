@@ -84,6 +84,7 @@ from ..server.workflow_versions import (
     split_version_ref,
 )
 from ..shared.access_scopes import share_project
+from . import workflow_selection as selection_api
 from ._access import checked_access, resource_caller
 from ._verified_headers import get_verified_memberships
 from .jobs import CallerIdentity, get_caller_identity, get_optional_job_store
@@ -651,6 +652,7 @@ def _typed_handler_error(data: dict[str, Any]) -> None:
         )
     _raise_hpcaccess(code, data)
     _raise_endpoint_override_error(code, data)
+    selection_api.raise_handler_refusal(code, data)
 
 
 #: The trigger's endpoint-override refusals (umrs.server.run_endpoint_listing).
@@ -2404,6 +2406,11 @@ def propose_workflow_intent(
         workflow_name, request.as_trigger(), caller, memberships
     )
     _refuse_unscoped_trigger(scope_request, resolved.name, resolved)
+    # ADR-115 D-7: the intent signs the frozen input manifest too.
+    resolved = replace(
+        resolved,
+        params=selection_api.frozen_params(_selection_workflow(resolved), resolved),
+    )
     return _proposal(workflow_name, resolved, request.inputs)
 
 
@@ -2664,7 +2671,7 @@ def _dispatch_trigger(
             trusted_identity=resolved.identity_verified,
             caller_is_admin=resolved.is_admin,
         )
-        return _parse_command_response(raw, action="trigger")
+        return selection_api.with_digest(_parse_command_response(raw, action="trigger"))
     raw = commit_workflow_run(
         resolved.user_id,
         payload,
@@ -2673,7 +2680,7 @@ def _dispatch_trigger(
         caller_is_admin=resolved.is_admin,
         idempotency_key=idempotency_key,
     )
-    return _parse_command_response(raw, action="commit")
+    return selection_api.with_digest(_parse_command_response(raw, action="commit"))
 
 
 def _plan_refusal(name: str, http_status: int, message: str) -> NoReturn:
@@ -2812,10 +2819,18 @@ def _refuse_hpc_user_work_trigger(
 _PLATFORM_PARAM_KEYS = ("input_files", "project_id")
 
 
-def _plan_fields(resolved: _ResolvedTrigger, quote: Any) -> dict[str, Any]:
+def _selection_workflow(resolved: _ResolvedTrigger) -> dict[str, Any]:
+    """The resolved version's workflow.json, for its ``selection`` block."""
+    return _read_entry_workflow_json(resolved.entry)
+
+
+def _plan_fields(
+    resolved: _ResolvedTrigger, quote: Any, manifest: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """The values a plan signs (``workflow_plans.SIGNED_FIELDS`` minus
     ``expires_at``): the resolved version and the digest of its files
-    (ADR-113 D-4)."""
+    (ADR-113 D-4), and the digest of the input *manifest* the server froze
+    for the run's selection (ADR-115 D-7; None when it selects nothing)."""
     params = resolved.params
     return {
         "project_id": resolved.project_id,
@@ -2827,6 +2842,7 @@ def _plan_fields(resolved: _ResolvedTrigger, quote: Any) -> dict[str, Any]:
             k: v for k, v in params.items() if k not in _PLATFORM_PARAM_KEYS
         },
         "input_files": params.get("input_files"),
+        "input_manifest_digest": selection_api.digest(manifest),
         "lane": quote.lane,
         "partition": quote.partition,
         "account": quote.account,
@@ -2880,10 +2896,11 @@ async def plan_workflow(
     resolved = _resolve_trigger(
         workflow_name, request.as_trigger(), caller, memberships
     )
+    manifest = selection_api.frozen_manifest(_selection_workflow(resolved), resolved)
     quoted = _quote_resolved(workflow_name, resolved)
     quote = quoted.quote
     policy = _project_plan_policy(resolved.project_id)
-    signed, digest, plan_id = sign_plan(_plan_fields(resolved, quote))
+    signed, digest, plan_id = sign_plan(_plan_fields(resolved, quote, manifest))
     return {
         "status": "ok",
         "plan_id": plan_id,
@@ -2893,6 +2910,9 @@ async def plan_workflow(
         "workflow_name": resolved.name,
         "version": signed["version"],
         "source_sha256": signed["source_sha256"],
+        # ADR-115 D-7: the exact objects the run is pinned to (server-read).
+        "input_manifest_digest": signed["input_manifest_digest"],
+        "input_manifest": manifest,
         "steps": [step.to_dict() for step in quote.steps],
         # The endpoints the run would start (a listing, not a price).
         "endpoints": list(quote.endpoints),
@@ -3015,8 +3035,14 @@ async def commit_workflow(
         workflow_name, _trigger_from_plan(signed), caller, memberships
     )
     _refuse_foreign_plan(signed, resolved)
+    workflow_json = _selection_workflow(resolved)
+    manifest = selection_api.frozen_manifest(workflow_json, resolved)
     quote = _quote_resolved(workflow_name, resolved).quote
-    _refuse_stale_plan(signed, _plan_fields(resolved, quote))
+    _refuse_stale_plan(signed, _plan_fields(resolved, quote, manifest))
+    # The run handler freezes the selection once more: bind it to the plan.
+    resolved = replace(
+        resolved, params=selection_api.pinned_params(workflow_json, resolved, signed)
+    )
     if request.auto:
         _refuse_auto_commit(resolved.project_id, quote.max_gpu_hours)
     if get_optional_job_store() is None:

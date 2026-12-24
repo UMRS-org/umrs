@@ -11,7 +11,8 @@
 # writes /work/out, and holds no credential.
 #
 # COPY-only on purpose: no RUN, so a cross-arch build needs no emulation and
-# the only thing that reaches the image is the prepared site-packages dir.
+# the only things that reach the image are the prepared site-packages dir and
+# the static ffmpeg/ffprobe binaries copied from the pinned image below.
 # Build it through deploy/_common/stage_step_image.sh, never by hand: the
 # stager fills that dir from `git archive` of the pinned commit (untracked
 # files, the cluster's serving secrets among them, cannot enter), builds in a
@@ -35,6 +36,11 @@ LABEL org.umrs.step-contract="1" \
       org.opencontainers.image.revision="${UMRS_REVISION}"
 
 COPY site-packages/ /usr/local/lib/python3.11/site-packages/
+
+# The multi-architecture static image includes ffmpeg, ffprobe and libx264;
+# copying its binaries keeps this recipe COPY-only and needs no emulation.
+COPY --from=docker.io/mwader/static-ffmpeg:9.1-1@sha256:52d9dd0ea1d6521e6205634f27bb187860b1c5a4bb8f7f1279aded27184ae138 /ffmpeg /usr/local/bin/ffmpeg
+COPY --from=docker.io/mwader/static-ffmpeg:9.1-1@sha256:52d9dd0ea1d6521e6205634f27bb187860b1c5a4bb8f7f1279aded27184ae138 /ffprobe /usr/local/bin/ffprobe
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
