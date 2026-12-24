@@ -65,6 +65,7 @@ from ..orchestrator.endpoint_registry import (
 )
 from ..orchestrator.readiness import get_readiness_poller
 from ..orchestrator.registry_route import gate_rows
+from ..orchestrator.role_probes import ROLE_PROBES
 from ..shared.auth import JWTError, resolve_jwt_secret, validate_jwt
 from .audit_events import emit_audit as _emit_audit
 from .audit_events import query_audit_events as _query_audit_events
@@ -1166,6 +1167,10 @@ def _target_under(target: str, root: str) -> bool:
 MAX_SERVE_FIELD_SEC = 30 * 24 * 3600
 
 
+#: Accepted ``readiness_probe`` kinds; the role probes (D-67) are opt-in.
+_READINESS_PROBES = ("models", "chat", "http", "bentoml", *ROLE_PROBES)
+
+
 class ProvisionRequest(BaseModel):
     """Request to provision a new endpoint (U-202)."""
 
@@ -1209,7 +1214,8 @@ class ProvisionRequest(BaseModel):
         None, ge=1, le=65535, description="External service port override"
     )
     readiness_probe: str | None = Field(
-        None, description="Readiness probe override: models, chat, or http"
+        None,
+        description=f"Readiness probe override: {', '.join(_READINESS_PROBES)}",
     )
     readiness_path: str | None = Field(
         None, description="HTTP readiness path for non-OpenAI services"
@@ -1367,14 +1373,9 @@ class ProvisionRequest(BaseModel):
             raise ValueError("serving_backend must be one of: vllm, bentoml")
         if self.service_kind and self.service_kind not in ("openai", "bentoml_vision"):
             raise ValueError("service_kind must be one of: openai, bentoml_vision")
-        if self.readiness_probe and self.readiness_probe not in (
-            "models",
-            "chat",
-            "http",
-            "bentoml",
-        ):
+        if self.readiness_probe and self.readiness_probe not in _READINESS_PROBES:
             raise ValueError(
-                "readiness_probe must be one of: models, chat, http, bentoml"
+                f"readiness_probe must be one of: {', '.join(_READINESS_PROBES)}"
             )
 
     def _validate_caller_enums(self) -> None:
@@ -3381,9 +3382,24 @@ def _refuse_co_served(endpoint: Any, action: str) -> None:
     )
 
 
+def _apply_litellm_provider_env(metadata: dict, env_vars: dict) -> None:
+    """Give a reranker the LiteLLM provider that has a rerank route.
+
+    The wrapper registers a model as ``openai/<name>``, and LiteLLM answers
+    ``/v1/rerank`` for that provider with "Unsupported provider" (D-67).
+    """
+    if (
+        metadata.get("readiness_probe") == "rerank"
+        or metadata.get("model_type") == "reranker"
+    ):
+        env_vars.setdefault("RIVAULT_LITELLM_PROVIDER", "hosted_vllm")
+
+
 def _apply_served_name_env(
     request, model_entry, metadata: dict, env_vars: dict
 ) -> str | None:
+    """The name and the LiteLLM provider the model is served under."""
+    _apply_litellm_provider_env(metadata, env_vars)
     served_model_name = _resolve_served_model_name(
         request.model,
         model_entry=model_entry,

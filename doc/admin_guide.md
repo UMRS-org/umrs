@@ -403,6 +403,107 @@ only when the validator finishes successfully and `squeue` is clean afterward.
 - Fallback defaults may exist for generic or non-site launches, but they must
   never silently override a valid site-config export.
 
+### Role probes before READY
+
+By default an endpoint is READY when it lists its model and, for a chat model,
+answers one token. A server can do both and still be useless in its role. A
+role probe sends one real request and checks the answer. It is opt-in: set
+`readiness_probe` in the provision request, in the model's serving profile, or
+in a roster `service:` block.
+
+| Kind | Request | Passes when | Fixture file |
+|---|---|---|---|
+| `chat_tool_call` | `/v1/chat/completions` with `tool_choice: required` | every call names the tool and its arguments parse | none |
+| `embedding` | `/v1/embeddings` | every vector has the pinned dimension and a cosine > 0.999 to its pinned vector | `embedding.json` |
+| `rerank` | `/v1/rerank` | the documents come back in the pinned order, with no tied scores | `rerank.json` |
+| `ocr` | `/v1/chat/completions` with a page image | the character error rate is at most `max_cer` | `ocr.json` and the image |
+
+A server that lists the model but fails its probe is not READY. `detail` reports
+it as degraded, and `readiness_error` starts with the kind and a named reason, for
+example `embedding probe: wrong_dimension: got 768, pinned 1024`. Before its first
+READY such an endpoint keeps its status (`starting`) and gets no traffic. The
+readiness timeout, or the janitor's stuck timeout (`JANITOR_STUCK_TIMEOUT_SEC`,
+default 600), ends it. After READY, three failed probes in a row make it DEGRADED,
+like any other probe; a DEGRADED endpoint can still get traffic.
+
+`fixture_missing` and `fixture_malformed` are configuration errors on the UMRS
+server, not faults of the model server. They never pass, so no new endpoint of
+that role turns READY until the fixture is right. An endpoint that is already
+READY keeps its status; the janitor logs a warning in every cycle and cannot check
+the role of that endpoint until then. Replace a fixture file in one step (write
+a new file, then `mv`), so no probe reads half of it.
+
+The `rerank` route needs LiteLLM's `hosted_vllm` provider. For a model of type
+`reranker`, or with `readiness_probe: rerank`, UMRS sends
+`RIVAULT_LITELLM_PROVIDER=hosted_vllm` to the serving wrapper
+(`serve-model.slurm`), which registers the model that way. Other models stay on
+`openai`. An endpoint started by an older wrapper, or by the compose backend,
+has no rerank route: its probe reports `bad_status`. The route was checked with
+LiteLLM 1.103.0; check it once with the image your site runs.
+
+Settings of the UMRS server:
+
+- `UMRS_ROLE_PROBE_FIXTURES`: the directory with the fixture files. Files are
+  read at every probe, so a corrected file needs no restart.
+- `RIVAULT_READINESS_PROBE_READ_TIMEOUT_SEC` (default 30): the time limit of one
+  whole role probe. At most 4 MiB of an answer is read.
+- `JANITOR_PROBE_TIMEOUT_SEC` (default 8): the janitor repeats the endpoint's
+  probe every cycle and cuts it after this time, which counts as a failure.
+  **Raise it above the time the slowest role probe
+  takes** before you turn on a role probe; an OCR page can take longer than 8 s.
+
+Each file holds a list `fixtures`. An entry applies to the names in its `models`
+list, and a name may appear in one entry of a file only. List both the registry
+name and the served name when they differ: UMRS probes with either. Unknown
+keys are refused. A file or image may have at most 4 MiB.
+
+`embedding.json` (at most 16 items; `text` is sent exactly as written):
+
+```json
+{"fixtures": [{
+  "models": ["example-embedding"],
+  "dimension": 3,
+  "items": [{"text": "Water boils at 100 degrees Celsius.", "vector": [0.6, 0.0, 0.8]}]
+}]}
+```
+
+`rerank.json` (2 to 16 documents; `order` lists document indexes from best to
+worst and must differ from 0, 1, 2, ..., which a server that ignores the query
+could return):
+
+```json
+{"fixtures": [{
+  "models": ["example-reranker"],
+  "query": "At what temperature does water boil?",
+  "documents": ["Copper conducts electricity.", "Water boils at 100 degrees Celsius."],
+  "order": [1, 0]
+}]}
+```
+
+`ocr.json` (`image` is a `.png` or `.jpg` file in the same directory; `text` has
+at most 2000 characters). Both texts are compared after Unicode NFKC, with every
+run of white space as one space:
+
+```json
+{"fixtures": [{
+  "models": ["example-ocr"],
+  "image": "page.png",
+  "text": "Sample page 1",
+  "max_cer": 0.05
+}]}
+```
+
+UMRS ships no fixtures, because they belong to one model and revision. Pin them
+once from a deployment you have checked. For an embedding model, take each
+vector from its own answer:
+
+```bash
+curl -s http://$HOST:$PORT/v1/embeddings -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "example-embedding", "input": ["Water boils at 100 degrees Celsius."], "encoding_format": "float"}' \
+  | jq -c '.data[0].embedding'
+```
+
 ### Security Properties
 
 Each Mini-Rivault instance provides:
@@ -444,6 +545,10 @@ Integer knobs below that are not an integer, or fall outside their bounds, keep 
 `umrs-server` stops at startup when a modality of a user cannot be configured (for example a missing spaCy model): it lists the errors of the first such user and exits with status 1, so a server never looks ready while it lacks modalities. Fix the configuration, or start with `--allow-modality-errors` to keep the earlier behaviour (the server starts and skips these modalities). A hot reload still records such errors and carries on.
 
 The server opens all its PostgreSQL connections at startup and keeps them: worker pool size + 15 for the task pool, and 4 for the shared pool of each process. Size PostgreSQL `max_connections` accordingly. A thread that needs a connection while all are in use waits for one (warning after 10 s, `PoolError` after 60 s) instead of failing at once.
+
+### Startup with an unknown step executor
+
+`UMRS_STEP_EXECUTOR` (in `site.yaml`, `step_executor.kind`) names where workflow steps run: `inproc`, `subprocess`, `podman`, `pool`, `remote`, `router`, `slurm`, `slurm-remote` or `podman-staged`. Unset or blank means `inproc`; case and surrounding spaces do not matter. With any other value, a `kind` that is not text included (YAML reads `off` as false), the server logs the value and the allowed names and exits with code 78, and a workflow run that meets one ends as `failed` with the same message. Before, an unknown name was read as `inproc`, so a misspelt container or cluster lane ran the steps inside the server. The check comes before the server starts its job scheduler, so queued workflow runs stay queued until the setting is corrected. Only the name is checked at startup; a missing `UMRS_STEP_IMAGE` still fails the run that needs it.
 
 ### Database names in user config files
 
@@ -546,7 +651,9 @@ With `pg`:
 - A change is written to the row first. When the database does not answer, the
   change fails and no file is written.
 - When the database does not answer, a read fails with an error
-  (`UserStoreUnavailable`; the admin commands end with 3). It never falls back
+  (`UserStoreUnavailable`; the admin commands end with 3). The error gives the
+  class of the database error and its SQLSTATE, never the driver's message,
+  which can quote a row. It never falls back
   to the files. A request to provision an endpoint is then refused with 503.
 - `user delete --purge` removes the file and closes the row: the row stays,
   disabled and without personal data, and reads as no user. The name can be
@@ -578,8 +685,10 @@ Change from `pg` back to `json`: first write the rows as files, then set
 umrs-server admin user export --to-json
 ```
 
-Each file is replaced in one step, in the format the `json` mode reads. A file
-without a row is renamed to `.<username>.json.set-aside-<time>`, so that an
+Each file is replaced in one step, with mode 0600, in the format the `json`
+mode reads. The command names every existing file it overwrites because its
+content differed. When a file cannot be written, or its mode cannot be set, the
+command stops and ends with 2. A file without a row is renamed to `.<username>.json.set-aside-<time>`, so that an
 account deleted under `pg` does not come back. A venue without any row while
 files exist is refused: that is what a wrong site name looks like. Under `json`
 the command asks for `--force`, because there it overwrites the store that

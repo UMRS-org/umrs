@@ -119,6 +119,26 @@ def test_register_prints_registered(monkeypatch, calls, capsys):
     assert args[1].space_id == "me5b"
 
 
+def test_register_candidate_is_not_active(monkeypatch, calls, capsys):
+    _patch_store(monkeypatch, calls, "register_space", True)
+    argv = [
+        "register",
+        "--space-id",
+        "me5b",
+        "--model-name",
+        "/models/me5b",
+        "--dimension",
+        "768",
+        "--candidate",
+    ]
+    assert _run(argv) == cli.EXIT_OK
+    assert capsys.readouterr().out.strip() == "registered me5b"
+    space = calls[-1][1][1]
+    assert space.status == "candidate"
+    assert not space.active
+    assert space.source == "admin"
+
+
 def test_register_replace_prints_replaced(monkeypatch, calls, capsys):
     _patch_store(monkeypatch, calls, "register_space", False)
     argv = ["register", "--space-id", "me5b", "--model-name", "/m", "--dimension", "8", "--replace"]

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -17,6 +18,7 @@ import psycopg2
 from umrs.metrics import METRICS
 from umrs.model_registry.capabilities import resolve_capabilities
 
+from ..certification import CertificationResult
 from ..models import (
     ExecutionAuthority,
     ModelCapabilities,
@@ -879,6 +881,103 @@ class ModelStore:
                 (model_id,),
             )
             return cur.fetchone() is not None
+
+    # -------------------------------------------------------------------------
+    # Certification evidence
+    # -------------------------------------------------------------------------
+
+    def record_certification(self, result: CertificationResult) -> CertificationResult:
+        """Persist certification evidence; no model launch is involved."""
+        result.cert_id = result.cert_id or f"cert-{uuid.uuid4().hex[:12]}"
+        result.certified_at = (
+            result.certified_at or datetime.now(timezone.utc).isoformat()
+        )
+        smoke_result = {
+            "passed": result.smoke_test_passed,
+            "duration_ms": result.smoke_test_duration_ms,
+            "output_hash": result.smoke_test_output_hash,
+            "prompt": result.smoke_test_prompt,
+            "messages": result.smoke_test_messages,
+        }
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO model_certifications (
+                    cert_id, model_id, model_name, launcher_fingerprint,
+                    sif_version, sif_sha256, certified_config, smoke_test_result,
+                    certified_at, tester, notes, invalidated_at, invalidated_reason
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING certified_at
+                """,
+                (
+                    result.cert_id,
+                    result.model_id,
+                    result.model_name,
+                    result.launcher_fingerprint,
+                    result.sif_version,
+                    result.sif_sha256,
+                    json.dumps(result.certified_config),
+                    json.dumps(smoke_result),
+                    result.certified_at,
+                    result.tester,
+                    result.notes,
+                    result.invalidated_at,
+                    result.invalidated_reason,
+                ),
+            )
+            row = cur.fetchone()
+            if row and row[0] is not None:
+                value = row[0]
+                result.certified_at = (
+                    value.isoformat() if hasattr(value, "isoformat") else str(value)
+                )
+            self.conn.commit()
+        return result
+
+    def get_certification(
+        self, model_id: str, cert_id: str
+    ) -> CertificationResult | None:
+        """Return one certification belonging to an already-authorized model."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT cert_id, model_id, model_name, launcher_fingerprint,
+                       sif_version, sif_sha256, certified_config, smoke_test_result,
+                       certified_at, tester, notes, invalidated_at, invalidated_reason
+                FROM model_certifications
+                WHERE model_id = %s AND cert_id = %s
+                """,
+                (model_id, cert_id),
+            )
+            row = cur.fetchone()
+        return CertificationResult.from_row(row) if row is not None else None
+
+    def invalidate_certification(
+        self, model_id: str, cert_id: str, reason: str
+    ) -> CertificationResult | None:
+        """Invalidate one certification without changing its first invalidation."""
+        if not reason.strip():
+            raise ValueError("Certification invalidation reason must not be empty")
+
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE model_certifications
+                SET invalidated_at = COALESCE(invalidated_at, NOW()),
+                    invalidated_reason = CASE
+                        WHEN invalidated_at IS NULL THEN %s
+                        ELSE invalidated_reason
+                    END
+                WHERE model_id = %s AND cert_id = %s
+                RETURNING cert_id, model_id, model_name, launcher_fingerprint,
+                          sif_version, sif_sha256, certified_config, smoke_test_result,
+                          certified_at, tester, notes, invalidated_at, invalidated_reason
+                """,
+                (reason, model_id, cert_id),
+            )
+            row = cur.fetchone()
+            self.conn.commit()
+        return CertificationResult.from_row(row) if row is not None else None
 
     # -------------------------------------------------------------------------
     # Model Policies (U-805)

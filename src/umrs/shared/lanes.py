@@ -145,6 +145,9 @@ FAMILY_LANES: dict[str, SurfaceLane] = {
     # internal — operator plane (RS-0, 2026-10-22): admin session control,
     # admin JWT or gateway-signed admin only; no gateway location serves it.
     "admin": SurfaceLane.INTERNAL,
+    # internal — machine plane (ADR-098 SH-H3a, 2026-12-24): agent hosts enroll
+    # and heartbeat with their own signed host token; never a user API.
+    "hosts": SurfaceLane.INTERNAL,
     # ADR-108 D-3 (W2b, 2026-11-04): work-level scope tokens, issued and
     # revoked on the caller's verified identity through /gw/scopes — v1beta
     # like projects.
@@ -192,7 +195,7 @@ _FLAG_SCHEMA_PREFIX = "UMRS_LANE_SCHEMA_"  # e.g. UMRS_LANE_SCHEMA_STABLE
 
 
 def lane_schemas_enabled() -> bool:
-    """Rollout switch (S11 registry: expires 2026-12-31, owner stability-wave)."""
+    """Rollout switch; its owner and end date are in ``feature_flags.FLAGS``."""
     return feature_flags.is_enabled(_FLAG_ENABLE)
 
 

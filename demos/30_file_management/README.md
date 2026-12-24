@@ -67,13 +67,15 @@ curl -sf "${UMRS_URL}/umrs/files/${FILE_KEY}/metadata" \
 They answer only where the site's `site.yaml` `data_transfer.modes_allowed`
 lists `direct`; a site without that block is relay only and answers 409
 `intake.transfer_mode_not_allowed`. Download through
-`GET /umrs/files/download/<key>` there.)*
+`GET /umrs/files/download/<key>` there. A download URL lives at most 900
+seconds, whatever `ttl_sec` asks for; `POST /umrs/files/download-capability`
+supersedes step 3.)*
 
 ```bash
 curl -sf -X POST "${UMRS_URL}/umrs/files/presign" \
   -H "Content-Type: application/json" \
   -H "X-Project-ID: default-project" \
-  -d "{\n  \"operation\": \"download\",\n  \"key\": \"${FILE_KEY}\",\n  \"ttl_sec\": 3600\n}" | jq .
+  -d "{\n  \"operation\": \"download\",\n  \"key\": \"${FILE_KEY}\",\n  \"ttl_sec\": 900\n}" | jq .
 ```
 
 ### Step 4: Generate a presigned upload URL

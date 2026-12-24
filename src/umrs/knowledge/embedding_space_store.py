@@ -20,6 +20,7 @@ from umrs.knowledge.embedding_spaces import (
     CODE_EXISTS,
     CODE_INVALID,
     COLUMNS,
+    STATUS_RETIRED,
     TABLE,
     VALID_STATUSES,
     EmbeddingSpace,
@@ -47,19 +48,19 @@ def _as_space(row: Any) -> EmbeddingSpace:
 
 
 def list_spaces(conn: Any, *, include_retired: bool = False) -> list[EmbeddingSpace]:
-    """Registry rows ordered by ``space_id``; only active rows unless
-    ``include_retired``.
+    """Registry rows ordered by ``space_id``; active and candidate rows
+    unless ``include_retired``.
 
     One statement: ``SELECT <COLUMNS> FROM <TABLE> ORDER BY space_id`` with
     NO parameters; ``fetchall()``; each row goes through
-    ``space_from_row(dict(zip(COLUMNS, row, strict=True)))``; retired rows are dropped
-    in Python (``space.active``) unless ``include_retired``."""
+    ``space_from_row(dict(zip(COLUMNS, row, strict=True)))``; retired rows are
+    dropped in Python unless ``include_retired``."""
     cur = conn.cursor()
     cur.execute(f"{_SELECT_SQL} ORDER BY space_id")
     spaces = [_as_space(row) for row in cur.fetchall()]
     if include_retired:
         return spaces
-    return [space for space in spaces if space.active]
+    return [space for space in spaces if space.status != STATUS_RETIRED]
 
 
 def get_space(conn: Any, space_id: str) -> EmbeddingSpace | None:

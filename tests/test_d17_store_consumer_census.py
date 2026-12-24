@@ -55,6 +55,11 @@ STORE_CONSUMER_CENSUS = {
     # resolver as the intake routes do.
     "api/_intake_janitor.py": "server_default",
     "api/jobs.py": "server_default",
+    # Wave S-5: the import route checks each destination key against the
+    # default store's bucket name, and the transfer worker hands the same
+    # default to the record's bucket resolver, as the intake routes do.
+    "api/sources.py": "server_default",
+    "transfer/__main__.py": "server_default",
     "api/projects.py": "server_default",
     "api/vision.py": "server_default",
     "data_catalog/backfill.py": "server_default",

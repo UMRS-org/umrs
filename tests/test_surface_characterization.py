@@ -209,6 +209,7 @@ def test_lane_assignments_match_record(app):
         "web": "v1beta",
         "egress": "internal",
         "admin": "internal",  # RS-0 admin session control (2026-10-22)
+        "hosts": "internal",  # ADR-098 SH-H3a agent hosts (2026-12-24)
         "scopes": "v1beta",  # ADR-108 W2b scope tokens (2026-11-04)
         "status": "v1-stable",  # ADR-106 amendment: public service badge (2026-11-07)
     }, "lane drift vs the S2/S3 record — classification moves belong in the wave log"

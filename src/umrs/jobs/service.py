@@ -459,9 +459,9 @@ class JobService:
     # Job Control APIs
     # =========================================================================
 
-    def cancel_job(self, job_id: str, reason: str = "user_cancelled") -> None:
-        """Cancel a job."""
-        self.job_store.cancel_job(job_id, reason)
+    def cancel_job(self, job_id: str, reason: str = "user_cancelled") -> list[Job]:
+        """Cancel a job; every job that was cancelled with it."""
+        return self.job_store.cancel_job(job_id, reason)
 
     def retry_job(self, job_id: str) -> None:
         """Force retry a failed/cancelled job."""

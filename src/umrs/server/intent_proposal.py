@@ -336,7 +336,8 @@ def _buckets(params: dict[str, Any]) -> tuple[str, str]:
 def _plan_objects(
     req: ProposalRequest, step: dict[str, Any], name: str, s3: Any
 ) -> list[Any]:
-    """The objects the step's stage plan names now (params and prefixes)."""
+    """The objects the step's stage plan names now (params and prefixes);
+    the plan also refuses an output bucket outside the owner's scope."""
     from umrs.pipeline_sdk.step import StepContext
     from umrs.server.step_staging import (
         STAGE_REQUEST_METADATA_KEY,
@@ -344,10 +345,9 @@ def _plan_objects(
         stage_request,
     )
 
-    if not step.get("stage_inputs"):
-        return []
     input_bucket, output_bucket = _buckets(req.params)
-    request = stage_request({**step, "name": name}, req.params, req.principal)
+    spec = {**step, "name": name}
+    request = stage_request(spec, req.params, req.principal, req.project)
     ctx = StepContext(
         s3=s3,
         input_bucket=input_bucket,
@@ -623,14 +623,22 @@ class GateStale(ValueError):
 
 
 def proposal_s3(params: dict[str, Any], project: str) -> Any:
-    """The object store the run would read (as the runner picks it)."""
+    """The object store the run would read (as the runner picks it); an
+    unreadable storage binding refuses by name, as the run would."""
     import threading
     from types import SimpleNamespace
 
+    from umrs.server.step_executor import StepExecutionError
     from umrs.server.workflow_runner import _resolve_s3_client
+    from umrs.shared.storage.project_storage import ProjectStorageUnavailable
 
     record = SimpleNamespace(params=dict(params), results={}, execution_id="proposal")
-    return _resolve_s3_client(record, threading.Lock(), project)[0]
+    try:
+        return _resolve_s3_client(record, threading.Lock(), project)[0]
+    except ProjectStorageUnavailable as exc:
+        raise StepExecutionError(
+            "setup", f"project storage binding unreadable: {exc}"
+        ) from exc
 
 
 def propose(

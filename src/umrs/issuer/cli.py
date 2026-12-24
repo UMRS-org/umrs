@@ -154,8 +154,11 @@ def _revoke(args: argparse.Namespace) -> int:
 
 def _add_key(args: argparse.Namespace) -> int:
     line = args.public_key.read_text(encoding="utf-8", errors="replace")
-    fingerprint = _issuer(IssuerConfig.from_env()).add_key_of(args.user, line)
+    issuer = _issuer(IssuerConfig.from_env())
+    fingerprint = issuer.add_key_of(args.user, line)
     print(f"{args.user} can log in with {fingerprint}")
+    sites = ", ".join(issuer.enabled_sites(args.user))
+    print(f"it opens the account {args.user} at: {sites}")
     return 0
 
 

@@ -11,15 +11,11 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from test_fan_out import _Storm, _together
 from test_store_venue import _env_pool_or_skip
 from umrs.jobs import workflow_run
 from umrs.jobs.models import JobStatus, JobType
-from umrs.jobs.store import (
-    DuplicateJobError,
-    InvalidTransitionError,
-    JobStore,
-    JobStoreError,
-)
+from umrs.jobs.store import DuplicateJobError, InvalidTransitionError, JobStore
 from umrs.orchestrator import site_config
 
 CAP = 2
@@ -285,78 +281,42 @@ def test_cancelling_the_parent_cancels_every_chunk_and_its_run(pool, cancelled_r
     assert _start(store) == []
 
 
-@pytest.fixture
-def busy(pool, monkeypatch):
-    """Hold a job's advisory lock from another session, as a dispatch does."""
-    from umrs.jobs import store as store_module
-
-    monkeypatch.setattr(store_module, "_CANCEL_LOCK_TRIES", 1)
-    conn = pool.getconn()
-
-    def lock(function: str, job_id: str) -> None:
-        with conn, conn.cursor() as cur:
-            cur.execute(f"SELECT {function}(%s)", (JobStore._advisory_lock_key(job_id),))
-
-    yield lock
-    with conn, conn.cursor() as cur:
-        cur.execute("SELECT pg_advisory_unlock_all()")
-    pool.putconn(conn)
-
-
-def test_a_busy_chunk_does_not_keep_the_others_running(pool, cancelled_runs, busy):
+def test_a_busy_chunk_is_cancelled_with_the_others(pool, cancelled_runs):
+    """A dispatch holds the chunk's advisory lock."""
     store = _server(pool)
     parent = _batch(store, "a", chunks=4)
     _start(store)
     first = store.get_job(parent).fan_out_child_job_ids[0]
-    before = store.get_job(first).status.value
-    busy("pg_advisory_lock", first)
-    with pytest.raises(JobStoreError) as refused:
+    other = pool.getconn()
+    with other, other.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(%s)", (JobStore._advisory_lock_key(first),))
         workflow_run.cancel_job_and_run(store, store.get_job(parent), reason="user")
-    assert not isinstance(refused.value, InvalidTransitionError)
-    assert _states(store, parent) == [before, "cancelled", "cancelled", "cancelled"]
-    assert {"wf-a-1", "wf-a-2", "wf-a-3"} <= set(cancelled_runs)
-    assert "wf-a-0" not in cancelled_runs  # its row is live: a cancelled run would be rerun
-    busy("pg_advisory_unlock", first)
-    with pytest.raises(InvalidTransitionError):  # the parent itself has ended
-        workflow_run.cancel_job_and_run(store, store.get_job(parent), reason="user")
-    assert _states(store, parent) == ["cancelled"] * 4 and "wf-a-0" in cancelled_runs
+    pool.putconn(other)
+    assert _states(store, parent) == ["cancelled"] * 4
+    assert {"wf-a-0", "wf-a-1", "wf-a-2", "wf-a-3"} <= set(cancelled_runs)
 
 
-def test_a_chunk_that_was_busy_for_a_moment_is_cancelled_in_one_call(
-    pool, cancelled_runs, monkeypatch
-):
+def test_starts_under_the_cap_never_deadlock_with_ends_cancels_and_retries(pool):
+    """A start holds its chunk's row and waits for the owner's lock."""
     store = _server(pool)
-    parent = _batch(store, "a")
-    first = store.get_job(parent).fan_out_child_job_ids[0]
-    cancel, failures = store.cancel_job, [RuntimeError("connection lost")]
-
-    def flaky(job_id: str, reason: str = "") -> None:
-        if job_id == first and failures:
-            raise failures.pop()
-        cancel(job_id, reason)
-
-    monkeypatch.setattr(store, "cancel_job", flaky)
-    workflow_run.cancel_job_and_run(store, store.get_job(parent), reason="user")
-    assert _states(store, parent) == ["cancelled"] * 3
-    assert {"wf-a-0", "wf-a-1", "wf-a-2"} <= set(cancelled_runs)
+    parent = _batch(store, "a", chunks=6)
+    chunks = dict(enumerate(store.get_job(parent).fan_out_child_job_ids))
+    storm = _Storm(store, parent, chunks, seconds=4)
+    assert _together(*storm.calls()) == []
+    assert min(storm.done[act] for act in ("end", "cancel", "retry")) > 5, storm.done
 
 
-def test_a_removed_account_ends_every_running_chunk(pool, cancelled_runs, monkeypatch):
-    """The parent listed first cancels its chunks' rows before the sweep
-    comes to them; their runs are told all the same."""
+def test_a_removed_account_ends_every_running_chunk(pool, cancelled_runs):
+    """The parent's cancel takes its chunks; their runs are told too."""
     from umrs.admin.account_cascade import cancel_owner_jobs
 
     store = _server(pool)
     parent = _batch(store, "a")
     running = [store.get_job(j).spec["execution_id"] for j in _start(store)]
-    listed = store.list_jobs
-    monkeypatch.setattr(
-        store, "list_jobs", lambda **kw: sorted(listed(**kw), key=lambda j: j.job_id != parent)
-    )
     told = cancel_owner_jobs(store, "alice", None, reason="disabled", broadcast=True)
     assert set(running) <= set(cancelled_runs) and len(running) == CAP
     assert _states(store, parent) == ["cancelled"] * 3
-    assert told == 4
+    assert told == (4, False)
 
 
 def test_a_batch_that_succeeded_cannot_be_cancelled(pool, cancelled_runs):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import sys
+import time
 import types
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,17 +16,18 @@ import pytest
 
 # The dependency-minimal source-test environment does not install project
 # dependencies. Production installs declare defusedxml (pinned below); this
-# shim only supplies ``fromstring`` for the safe, inline fixtures when absent.
+# shim only supplies the parser for the safe, inline fixtures when absent.
 if importlib.util.find_spec("defusedxml") is None:
 
-    def _fromstring(payload: bytes, **_security_options: bool):
-        return StdlibElementTree.fromstring(payload)
+    def _parser(target: Any, **_security_options: bool):
+        return StdlibElementTree.XMLParser(target=target)
 
     defusedxml = types.ModuleType("defusedxml")
-    defusedxml.ElementTree = types.SimpleNamespace(fromstring=_fromstring)
+    defusedxml.ElementTree = types.SimpleNamespace(DefusedXMLParser=_parser)
     sys.modules["defusedxml"] = defusedxml
 
 from umrs.sources import (
+    SourceError,
     SourceLimitError,
     SourcePathError,
     WebDAVSource,
@@ -196,6 +198,24 @@ def test_list_depth_one_and_nested_folder_metadata() -> None:
     assert kwargs["allow_redirects"] is False
 
 
+def test_large_files_do_not_use_up_the_listing_cap() -> None:
+    session = StubSession()
+    session._propfind = lambda _url, _kw: StubResponse(
+        body=_multistatus([_folder("data/"), _file("data/readme.txt", 5 << 40)])
+    )
+    (entry,) = _source(session).list("")
+    assert entry.size == 5 << 40
+
+
+def test_a_range_that_starts_elsewhere_is_refused() -> None:
+    session = StubSession()
+    session._get = lambda _url, _kw: StubResponse(
+        status_code=206, body=b"me", headers={"content-range": "bytes 0-1/7"}
+    )
+    with pytest.raises(SourceError, match="another byte range"):
+        _source(session).open("readme.txt", offset=5)
+
+
 def test_list_nested_folder_uses_relative_paths() -> None:
     session = StubSession()
     nested = _source(session).list("folder")
@@ -322,3 +342,74 @@ def test_open_reads_an_already_buffered_response() -> None:
     session._get = buffered
     with _source(session).open("readme.txt") as stream:
         assert stream.read() == b"read me"
+
+
+def _answers(body: bytes) -> WebDAVSource:
+    session = StubSession()
+    session._propfind = lambda _url, _kw: StubResponse(body=body)
+    return _source(session, max_entries=3)
+
+
+@pytest.mark.parametrize("read", ["list", "stat", "checksum"])
+@pytest.mark.parametrize(
+    "inside",
+    [
+        "<d:response>" * 2000 + "</d:response>" * 2000,
+        "<d:response/>" * 5,
+        "<a/>" * 100_001,
+        "<a " + " ".join(f'b{n}=""' for n in range(100_001)) + "/>",
+    ],
+    ids=["nested", "unusable", "many", "attributes"],
+)
+def test_an_answer_that_takes_long_to_read_is_refused(read: str, inside: str) -> None:
+    """Nested responses without an href were each walked to the bottom, and
+    counted against no limit: 336 KB took 20 seconds."""
+    with pytest.raises(SourceLimitError):
+        getattr(_answers(_multistatus([inside])), read)("")
+
+
+def _named(uri: int, inside: str) -> bytes:
+    return f'<multistatus xmlns="{"u" * uri}">{inside}</multistatus>'.encode()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _named(1 << 20, "<a/>" * 5_000),
+        _named(2_000, "<a/>" * 50_000),
+        _named(1_000, "<a/>" * 50_000),
+        (
+            f'<multistatus xmlns:u="{"u" * (1 << 20)}" '
+            + " ".join(f'u:b{n}=""' for n in range(20_000))
+            + "/>"
+        ).encode(),
+    ],
+    ids=["one long tag", "long namespace", "many long names", "attributes"],
+)
+def test_long_names_are_refused(body: bytes) -> None:
+    """Every name carries its namespace: 4 MiB took 263 seconds of CPU."""
+    began = time.process_time()
+    with pytest.raises(SourceLimitError, match="long"):
+        _answers(body).list("")
+    assert time.process_time() - began < 2
+
+
+def test_an_answer_that_hides_its_tags_is_refused() -> None:
+    body = _multistatus([]).decode().encode("utf-16")
+    with pytest.raises(SourceError, match="UTF-8"):
+        _answers(body).list("")
+
+
+def test_a_response_inside_another_is_no_entry() -> None:
+    outer = _file("data/a.txt", 1).replace("</d:response>", _file("data/b.txt", 2)) + (
+        "</d:response>"
+    )
+    assert [entry.name for entry in _answers(_multistatus([outer])).list("")] == ["a.txt"]
+
+
+def test_an_answer_about_one_file_is_small() -> None:
+    body = _multistatus([_file("data/a.txt", 1), "<!--" + "x" * (256 << 10) + "-->"])
+    assert _answers(body).list("")[0].name == "a.txt"
+    for read in ("stat", "checksum"):
+        with pytest.raises(SourceLimitError, match="byte limit"):
+            getattr(_answers(body), read)("a.txt")

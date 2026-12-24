@@ -231,8 +231,7 @@ per chunk. You still make one plan and one commit:
   `POST /umrs/jobs/{durable_job_id}/reproduce` for that chunk, or for the
   whole selection, which runs its failed and cancelled chunks again. After
   you cancelled the whole selection, use the second.
-- Cancelling the whole selection cancels every chunk that has not ended. When
-  one chunk cannot be cancelled, the others are and the call fails: cancel the
-  selection again.
+- Cancelling the whole selection cancels every chunk that has not ended, all
+  or none: when the call fails, nothing was cancelled and you send it again.
 - Sending the same commit again answers the same selection, also when its own
   chunks have used up the project's GPU-hour budget.

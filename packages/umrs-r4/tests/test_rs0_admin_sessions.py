@@ -255,7 +255,7 @@ class TestDisabledAdmin:
         def _boom(user: str) -> None:
             raise RuntimeError("users table unreachable")
 
-        monkeypatch.setattr(account_cascade, "load_record", _boom)
+        monkeypatch.setattr(account_cascade, "read_record", _boom)
         assert admin_h.client.get(ADMIN_URL, headers=_bearer("root")).status_code == 200
 
 

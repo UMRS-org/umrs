@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import getpass
 import sys
+from dataclasses import replace
 from typing import Any
 
 from umrs.admin.account_cascade import (
@@ -23,6 +24,9 @@ from umrs.admin.account_cascade import (
     run_cascade,
 )
 from umrs.admin.user_store import UserRecord, UserStore, UserStoreError
+
+#: The one unique index an upsert by name can hit is the login subject's (0113).
+_UNIQUE_VIOLATION = "23505"
 
 
 class _ConnPerCallPool:
@@ -62,19 +66,57 @@ def _actor() -> str:
         return "admin-cli"
 
 
-def mirror_to_pg(pool: Any, store: UserStore, username: str) -> bool:
+def mirror_to_pg(
+    pool: Any, store: UserStore, username: str, *, link: str = "keep"
+) -> bool:
     """Copy the record just written to the ``users`` row the server reads.
-    False when that failed; True also when no database is configured here."""
+    False when that failed; True also when no database is configured here.
+
+    ``link``: ``keep`` writes the login subject too; ``drop`` leaves it out of
+    the row; ``yield`` leaves it out only when another row holds it. The user
+    file keeps it in every case: a disable there has to hold for the subject."""
     if pool is None:
         return True
-    from umrs.admin.user_store import mirror_record_to_pg, site_venue
-
     try:
-        mirror_record_to_pg(pool, store.get(username), venue=site_venue())
+        record = store.get(username)
+        if link == "drop":
+            record = replace(record, oidc_subject="")
+        _write_row(pool, record, may_unlink=link == "yield")
     except Exception as exc:  # noqa: BLE001 — named in output; the sweep reads JSON too
         print(f"warning: users row not updated ({exc})", file=sys.stderr)
         return False
     return True
+
+
+def _write_row(pool: Any, record: UserRecord, *, may_unlink: bool) -> None:
+    from umrs.admin.user_store import mirror_record_to_pg, site_venue
+
+    venue = site_venue()
+    try:
+        mirror_record_to_pg(pool, record, venue=venue)
+    except Exception as exc:
+        held = getattr(exc, "pgcode", "") == _UNIQUE_VIOLATION
+        if held and not may_unlink:
+            _say_subject_held(record.username)
+        if not (held and may_unlink):
+            raise
+        mirror_record_to_pg(pool, replace(record, oidc_subject=""), venue=venue)
+        print(
+            "warning: another database record of this site holds the login subject "
+            f"of {record.username}; the record of {record.username} is written "
+            "without it",
+            file=sys.stderr,
+        )
+
+
+def _say_subject_held(username: str) -> None:
+    """The way out: writing the same record again fails the same way."""
+    print(
+        "warning: another database record of this site holds the login subject "
+        f"of {username}; take it from that record, or unlink this one with "
+        f"`umrs-server admin user set-oidc-subject {username}`",
+        file=sys.stderr,
+    )
 
 
 def warn_row_out_of_reach(pool: Any, username: str) -> None:
@@ -166,7 +208,7 @@ def _run(pool: Any, username: str, project: str | None, reason: str) -> int:
         )
         return 1
     _print_result(result)
-    return 0
+    return int(result.jobs_left)
 
 
 def _print_result(result: CascadeResult) -> None:
@@ -179,6 +221,12 @@ def _print_result(result: CascadeResult) -> None:
     if not result.project:
         print(
             "cascade: CURVE/ZMQ sessions end at the server's next keystore sweep (60 s)"
+        )
+    if result.jobs_left:
+        print(
+            "error: some open jobs could not be listed or cancelled and may "
+            "still run; run the command again",
+            file=sys.stderr,
         )
     if not result.audited:
         print("warning: the audit_events row was not written", file=sys.stderr)

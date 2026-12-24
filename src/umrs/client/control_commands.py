@@ -559,6 +559,17 @@ def configure_workflow_status_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("execution_id", help="Execution ID to inspect")
 
 
+def configure_workflow_manifest_parser(parser: argparse.ArgumentParser) -> None:
+    """Parser for ``workflow manifest`` — read native result references."""
+    parser.add_argument("execution_id", help="Execution ID whose manifest to read")
+    parser.add_argument(
+        "--limit", type=int, default=None, help="Maximum number of output references"
+    )
+    parser.add_argument(
+        "--cursor", default=None, help="Cursor returned by the previous manifest page"
+    )
+
+
 def configure_workflow_executions_parser(parser: argparse.ArgumentParser) -> None:
     """Parser for ``workflow executions`` — list workflow execution ids.
 
@@ -733,6 +744,10 @@ def build_control_command_parser(
     # workflow status
     workflow_status = workflow_subparsers.add_parser("status", add_help=add_help)
     configure_workflow_status_parser(workflow_status)
+
+    # workflow manifest
+    workflow_manifest = workflow_subparsers.add_parser("manifest", add_help=add_help)
+    configure_workflow_manifest_parser(workflow_manifest)
 
     # workflow executions
     workflow_executions = workflow_subparsers.add_parser(
@@ -959,6 +974,7 @@ __all__ = [
     "configure_workflow_executions_parser",
     "configure_workflow_list_parser",
     "configure_workflow_logs_parser",
+    "configure_workflow_manifest_parser",
     "configure_workflow_results_parser",
     "configure_workflow_run_parser",
     "configure_workflow_status_parser",

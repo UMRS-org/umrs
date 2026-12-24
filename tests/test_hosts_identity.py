@@ -332,6 +332,7 @@ _PG_MIGRATIONS = (
     "0124_secret_leases_venue.sql",
     "*_hosts.sql",
     "*_host_identity.sql",
+    "*_host_token_marker.sql",
 )
 
 

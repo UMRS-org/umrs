@@ -9,6 +9,7 @@ import pytest
 from umrs.jobs.model_eval import (
     ModelEvalBackend,
     ModelEvalStatusChecker,
+    ModelEvalTaskRegistry,
     _build_context,
     _score,
     get_eval_registry,
@@ -243,3 +244,93 @@ class TestStatusChecker:
             asyncio.run(get_eval_registry().remove(ctx.attempt_id))
         assert result.status == "succeeded"
         assert result.metrics["pass_count"] == 8
+
+    def test_finished_job_reports_success_with_result_key_then_is_removed(self):
+        registry = ModelEvalTaskRegistry()
+        backend = ModelEvalBackend(eval_registry=registry)
+        ctx = _ctx()
+        ctx.bench = [
+            {"prompt": "p1", "expected": "right"},
+            {"prompt": "p2", "expected": "right"},
+        ]
+        store = MagicMock()
+        config = MagicMock(bucket="eval-results")
+        config.get_client.return_value = store
+
+        async def execute_and_check():
+            await registry.register(ctx)
+            with (
+                patch("umrs.jobs.model_eval.get_s3_config", return_value=config),
+                patch("umrs.jobs.model_eval.get_eval_registry", return_value=registry),
+                patch(
+                    "umrs.jobs.model_eval._run_one_row",
+                    new=AsyncMock(
+                        side_effect=[
+                            {"ok": True, "output": "right"},
+                            {"ok": True, "output": "wrong"},
+                        ]
+                    ),
+                ),
+            ):
+                await backend._execute(ctx)
+                result = await ModelEvalStatusChecker().check_status(_attempt(), _job({}))
+            assert await registry.get(ctx.attempt_id) is None
+            return result
+
+        result = asyncio.run(execute_and_check())
+
+        assert result.status == "succeeded"
+        assert result.metrics["pass_count"] == 1
+        assert result.metrics["fail_count"] == 1
+        assert result.metrics["s3_key"] == "jobs/job-e1/attempt_1/eval_results.jsonl"
+        assert store.put_object.call_args.kwargs["Key"] == result.metrics["s3_key"]
+
+    @pytest.mark.parametrize(
+        ("progress", "expected_status", "expected_reason"),
+        [
+            (
+                {"status": "failed", "error": "evaluation failed"},
+                "failed",
+                "evaluation failed",
+            ),
+            (
+                {"status": "cancelled", "cancel_reason": "stop requested"},
+                "cancelled",
+                "cancelled: stop requested",
+            ),
+        ],
+    )
+    def test_failed_and_cancelled_jobs_keep_exit_reason_then_are_removed(
+        self, progress, expected_status, expected_reason
+    ):
+        registry = ModelEvalTaskRegistry()
+        ctx = _ctx()
+        ctx.progress = progress
+
+        async def register_and_check():
+            await registry.register(ctx)
+            with patch("umrs.jobs.model_eval.get_eval_registry", return_value=registry):
+                result = await ModelEvalStatusChecker().check_status(_attempt(), _job({}))
+            assert await registry.get(ctx.attempt_id) is None
+            return result
+
+        result = asyncio.run(register_and_check())
+
+        assert result.status == expected_status
+        assert result.exit_reason == expected_reason
+
+    def test_running_job_stays_registered(self):
+        registry = ModelEvalTaskRegistry()
+        ctx = _ctx()
+        ctx.progress = {"status": "running"}
+
+        async def register_and_check():
+            await registry.register(ctx)
+            with patch("umrs.jobs.model_eval.get_eval_registry", return_value=registry):
+                result = await ModelEvalStatusChecker().check_status(_attempt(), _job({}))
+            assert await registry.get(ctx.attempt_id) is ctx
+            return result
+
+        result = asyncio.run(register_and_check())
+
+        assert result.status == "running"

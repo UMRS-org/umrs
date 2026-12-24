@@ -41,6 +41,7 @@ from .provision_failure_cap import (
     current_venue,
     record_reaped_stuck,
 )
+from .role_probes import is_configuration_error
 from .run_release_pass import ReleaseHook, RunStateFn
 from .serve_window import is_hard_deadline
 
@@ -426,7 +427,8 @@ class Janitor:
         # Wave I-3 (alpha plan 2026-12-20): passes of other subsystems run on
         # every cycle, injected at sidecar boot like the run-state oracle
         # (the orchestrator never imports the API): the intake upload TTL and
-        # verify reconciler (``umrs.api._intake_janitor``).
+        # verify reconciler (``umrs.api._intake_janitor``), and the purge of old
+        # declined proposals (``umrs.knowledge.proposal_retention``).
         self._periodic_passes: dict[str, Callable[[], Any]] = {}
 
     @property
@@ -763,110 +765,120 @@ class Janitor:
         Returns:
             ``(degraded_count, recovered_count)`` for this cycle.
         """
-        degraded = 0
-        recovered = 0
-        now = datetime.utcnow()
-        grace = timedelta(seconds=self.config.engine_probe_grace_sec)
         endpoints = self.registry.list_all(
             status_filter=[EndpointStatus.READY, EndpointStatus.DEGRADED],
         )
-        if not endpoints:
-            return (0, 0)
+        degraded = 0
+        recovered = 0
+        now = datetime.utcnow()
+        for endpoint in endpoints:
+            if not self._engine_probe_due(endpoint, now):
+                continue
+            is_ready, models, error = await self._probe_engine(endpoint)
+            if is_ready:
+                recovered += self._record_probe_pass(endpoint, models)
+            else:
+                degraded += self._record_probe_failure(endpoint, models, error, now)
+        return (degraded, recovered)
 
+    def _engine_probe_due(self, endpoint: Any, now: datetime) -> bool:
+        """Whether the row has an address and is past its warm-up grace.
+
+        A READY row that is still older than the probe is structurally blind
+        to loading-model time. Never degrade it here: the boot-time reconciler
+        owns warmup truth; this loop owns the long-tail drift after grace.
+        """
+        host = str(getattr(endpoint, "host", "") or "")
+        if not host or host == "pending" or not getattr(endpoint, "port", None):
+            return False
+        created = getattr(endpoint, "created_at", None)
+        if endpoint.status != EndpointStatus.READY or created is None:
+            return True
+        return (now - created) >= timedelta(seconds=self.config.engine_probe_grace_sec)
+
+    async def _probe_engine(self, endpoint: Any) -> tuple[bool, list[str], str]:
+        """One probe with the row's own kind: (is_ready, models, error)."""
         from .readiness import get_readiness_poller
 
-        poller = get_readiness_poller()
-        timeout = max(1, self.config.engine_probe_timeout_sec)
-
-        for endpoint in endpoints:
-            host = str(getattr(endpoint, "host", "") or "")
-            if not host or host == "pending":
-                continue
-            port = getattr(endpoint, "port", None)
-            if not port:
-                continue
-            # Warm-up grace: a READY row that is still older than the probe is
-            # structurally blind to loading-model time. Never degrade it here —
-            # the boot-time reconciler owns warmup truth; this loop owns the
-            # long-tail drift after grace.
-            created = getattr(endpoint, "created_at", None)
-            if (
-                endpoint.status == EndpointStatus.READY
-                and created is not None
-                and (now - created) < grace
-            ):
-                continue
-
-            probe_kind = str(
-                (endpoint.metadata or {}).get("readiness_probe") or "models"
+        metadata = endpoint.metadata or {}
+        probe_path = metadata.get("readiness_path")
+        try:
+            is_ready, _, models, error = await asyncio.wait_for(
+                get_readiness_poller().check_ready_detail(
+                    str(endpoint.host),
+                    int(endpoint.port),
+                    probe_model=endpoint.model,
+                    probe_kind=str(metadata.get("readiness_probe") or "models"),
+                    probe_path=str(probe_path) if probe_path else None,
+                ),
+                timeout=max(1, self.config.engine_probe_timeout_sec),
             )
-            probe_path_raw = (endpoint.metadata or {}).get("readiness_path")
-            probe_path = str(probe_path_raw) if probe_path_raw else None
+        except Exception as exc:  # noqa: BLE001 - probe must never kill the loop
+            return False, [], f"probe_error: {type(exc).__name__}: {exc}"
+        return is_ready, models, error
 
-            try:
-                is_ready, is_degraded_probe, models, error = await asyncio.wait_for(
-                    poller.check_ready_detail(
-                        host,
-                        int(port),
-                        probe_model=endpoint.model,
-                        probe_kind=probe_kind,
-                        probe_path=probe_path,
-                    ),
-                    timeout=timeout,
-                )
-            except Exception as exc:  # noqa: BLE001 - probe must never kill the loop
-                is_ready, is_degraded_probe, models, error = (
-                    False,
-                    False,
-                    [],
-                    f"probe_error: {type(exc).__name__}: {exc}",
-                )
+    def _record_probe_pass(self, endpoint: Any, models: list[str]) -> bool:
+        """Reset the failure count; True when a DEGRADED row turned READY."""
+        self._probe_failures.pop(endpoint.job_id, None)
+        if endpoint.status != EndpointStatus.DEGRADED:
+            return False
+        self.registry.mark_ready(endpoint.job_id)
+        self.registry.update_metadata(
+            endpoint.job_id,
+            {
+                "detail": "probe: recovered — engine healthy",
+                "readiness_error": None,
+                "readiness_models": models,
+                "degraded_since": None,
+            },
+        )
+        logger.warning(
+            "Engine probe recovery: %s/%s (job_id=%s) DEGRADED → READY",
+            endpoint.project_id,
+            endpoint.model,
+            endpoint.job_id,
+        )
+        return True
 
-            if is_ready:
-                self._probe_failures.pop(endpoint.job_id, None)
-                if endpoint.status == EndpointStatus.DEGRADED:
-                    self.registry.mark_ready(endpoint.job_id)
-                    self.registry.update_metadata(
-                        endpoint.job_id,
-                        {
-                            "detail": "probe: recovered — engine healthy",
-                            "readiness_error": None,
-                            "readiness_models": models,
-                            "degraded_since": None,
-                        },
-                    )
-                    recovered += 1
-                    logger.warning(
-                        "Engine probe recovery: %s/%s (job_id=%s) DEGRADED → READY",
-                        endpoint.project_id,
-                        endpoint.model,
-                        endpoint.job_id,
-                    )
-                continue
+    def _record_probe_failure(
+        self, endpoint: Any, models: list[str], error: str, now: datetime
+    ) -> bool:
+        """Count one failure; True when it turned a READY row DEGRADED.
 
-            failures = self._probe_failures.get(endpoint.job_id, 0) + 1
-            self._probe_failures[endpoint.job_id] = failures
-            if failures < self.config.engine_probe_degrade_after:
-                continue
-
-            if endpoint.status != EndpointStatus.DEGRADED:
-                self.registry.mark_degraded(endpoint.job_id)
-                degraded += 1
-                logger.warning(
-                    "Engine probe degradation: %s/%s (job_id=%s) READY → DEGRADED "
-                    "after %d consecutive failures (%s)",
-                    endpoint.project_id,
-                    endpoint.model,
-                    endpoint.job_id,
-                    failures,
-                    error or "unreachable",
-                )
-            self.registry.update_metadata(
+        A fixture error of a role probe (D-67) is this server's fault, not the
+        engine's: it is logged, and the row and its count stay as they are.
+        """
+        if is_configuration_error(error):
+            logger.warning(
+                "Engine probe of %s/%s (job_id=%s) could not check the engine: %s",
+                endpoint.project_id,
+                endpoint.model,
                 endpoint.job_id,
-                _degraded_metadata(endpoint, failures, error, models, now),
+                error,
             )
+            return False
+        failures = self._probe_failures.get(endpoint.job_id, 0) + 1
+        self._probe_failures[endpoint.job_id] = failures
+        if failures < self.config.engine_probe_degrade_after:
+            return False
 
-        return (degraded, recovered)
+        newly_degraded = endpoint.status != EndpointStatus.DEGRADED
+        if newly_degraded:
+            self.registry.mark_degraded(endpoint.job_id)
+            logger.warning(
+                "Engine probe degradation: %s/%s (job_id=%s) READY → DEGRADED "
+                "after %d consecutive failures (%s)",
+                endpoint.project_id,
+                endpoint.model,
+                endpoint.job_id,
+                failures,
+                error or "unreachable",
+            )
+        self.registry.update_metadata(
+            endpoint.job_id,
+            _degraded_metadata(endpoint, failures, error, models, now),
+        )
+        return newly_degraded
 
     async def _auto_extend_ttl(self) -> int:
         """Extend TTL for READY endpoints whose backend jobs are still alive.

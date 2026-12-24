@@ -32,6 +32,7 @@ from umrs.knowledge import bundle_collisions
 from umrs.knowledge.bundle_collisions import BundleCollisionError, BundleFormatError
 from umrs.knowledge.bundle_export import KnowledgeExportEngine, verify_bundle_integrity
 from umrs.knowledge.bundle_import import KnowledgeImportEngine, KnowledgeImportResult
+from umrs.knowledge.embedding_spaces import COLUMNS, TABLE, EmbeddingSpace, space_to_row
 from umrs.knowledge.store import KnowledgeStore
 from umrs.knowledge.text_embedder import TEXT_EMBEDDER_ENV
 
@@ -88,8 +89,19 @@ async def _codecs(conn: Any) -> None:
 
 async def _purge(pool: Any) -> None:
     async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM knowledge_embedding_spaces WHERE space_id = 'd41fx'")
         for table in _PURGE_ORDER:
             await conn.execute(f"DELETE FROM {table} WHERE {_SCOPES[table][1]}")
+
+
+async def _register_destination_space(pool: Any) -> None:
+    space = EmbeddingSpace(space_id="d41fx", model_name=DEST_MODEL, dimension=4)
+    placeholders = ", ".join(f"${i}" for i in range(1, len(COLUMNS) + 1))
+    async with pool.acquire() as conn:
+        await conn.execute(
+            f"INSERT INTO {TABLE} ({', '.join(COLUMNS)}) VALUES ({placeholders})",
+            *space_to_row(space),
+        )
 
 
 @pytest_asyncio.fixture()
@@ -103,6 +115,7 @@ async def pool(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Any]:
     db = await asyncpg.create_pool(_db_url(), min_size=1, max_size=3, init=_codecs)
     try:
         await _purge(db)
+        await _register_destination_space(db)
         yield db
         await _purge(db)
     finally:
@@ -347,6 +360,23 @@ async def test_the_exported_bundle_reimports_as_identical(
     again = await _import(pool, exported)
     assert again.tables_verified is True
     assert await _snapshot(pool) == before
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("given", "stored"), [(None, "document"), ("cuda", "code"), ("no-such-type", "document")]
+)
+async def test_a_document_row_with_no_allowed_ir_type_is_restored(
+    given: str | None, stored: str, tmp_path: Path, pool: Any
+) -> None:
+    """Such a row broke the ir_type CHECK (0055) and aborted the import; a
+    second import still finds it identical."""
+    bundle = _edited(_bundle(tmp_path, "1.2"), "documents.jsonl", _set(0, "ir_type", given))
+    assert (await _import(pool, bundle)).document_count == 2
+    rows = await _fetch(pool, "SELECT ir_type FROM knowledge_ir WHERE ir_id = 'd41fx-ir-1'")
+    assert [r["ir_type"] for r in rows] == [stored]
+    again = await _import(pool, bundle)
+    assert _not_all_identical(again.plane_decisions) == []
 
 
 def _not_all_identical(decisions: dict[str, dict[str, int]]) -> list[str]:
@@ -654,6 +684,8 @@ _DUPLICATES: dict[str, tuple[str, dict[str, Any]]] = {
     "edges": ("edges.jsonl", {"relation_type": "second"}),
     "node_embeddings": ("node_embeddings.jsonl", {"content_hash": "d41fx-second-text"}),
     "catalog": ("catalog.jsonl", {"summary": "second"}),
+    "a2l_links": ("a2l_links.jsonl", {"edge_kind": "second"}),
+    "a2l_refs": ("a2l_refs.jsonl", {"a2l_id": "d41fx-second"}),
 }
 
 
@@ -821,6 +853,33 @@ async def test_duplicate_keys_are_found_without_a_database(tmp_path: Path) -> No
     engine = KnowledgeImportEngine(store=_Store())
     with pytest.raises(BundleCollisionError, match="lines 2 and 3 of the bundle differ"):
         await engine.import_project(bundle, allow_unsigned=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("plane", "file", "changes", "key"),
+    [
+        ("a2l_links", "a2l_links.jsonl", {"edge_kind": "second"}, "d41fx-a2l-1"),
+        ("a2l_refs", "a2l_refs.jsonl", {"a2l_id": "d41fx-second"}, "d41fx-a2l-hash-2"),
+    ],
+)
+async def test_a2l_duplicate_rows_collide_before_writes(
+    plane: str, file: str, changes: dict[str, Any], key: str, tmp_path: Path
+) -> None:
+    """Signed A2L duplicates are refused by preflight without a database."""
+
+    class _Store:
+        _pool = None
+
+    bundle = _edited(_bundle(tmp_path, "1.2"), file, _repeat(0, **changes))
+    engine = KnowledgeImportEngine(store=_Store(), secret_key=fx.SECRET)
+    with pytest.raises(BundleCollisionError) as refusal:
+        await engine.import_project(bundle)
+    (collision,) = refusal.value.collisions
+    assert collision["plane"] == plane
+    assert collision["kind"] == "duplicate_key_in_bundle"
+    assert key in collision["id"]
+    assert f"- {plane} " in str(refusal.value) and key in str(refusal.value)
 
 
 async def test_a_table_line_that_is_not_a_json_object_refuses_the_bundle(tmp_path: Path) -> None:

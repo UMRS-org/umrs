@@ -5,8 +5,40 @@ removals happen only at a major version (see `errors.py`).
 
 ## Unreleased
 
+### Changed
+
+- `POST /umrs/files/presign` and `/presign/batch` sign a download URL for at
+  most 900 seconds, the maximum of `POST /umrs/files/download-capability`,
+  which supersedes them for downloads. A longer or omitted `ttl_sec` is cut,
+  not refused; the answer's `ttl_sec` and `expires_at` are the ones in force.
+  Before, the limit was 86400 and the default 3600. Upload URLs keep both.
+  `expires_at` now ends in `Z` alone (it was `+00:00Z`, which is not ISO 8601).
+  No code is added.
+
 ### Added
 
+- the `hosts.*` and `enroll.*` families: agent hosts (`/umrs/hosts`, ADR-098
+  D-5), off by default (`hosts.agent_api_disabled`, 404). A refused host token
+  is a 401 that names the reason: `hosts.host_token_required`,
+  `hosts.host_token_invalid`, `hosts.host_token_expired`,
+  `hosts.host_token_replayed`, `hosts.host_unenrolled`. Also
+  `hosts.bad_request` (400), `hosts.not_registered` (404, no heartbeat yet),
+  `hosts.body_too_large` (413) and `hosts.unavailable` (503, no site database
+  or the hosts janitor does not run). A heartbeat token is signed for that use
+  and one body; any other token there is `hosts.host_token_invalid`. A refused
+  enrollment is `enroll.token_invalid`, `enroll.token_used` or
+  `enroll.token_expired` (401), `enroll.key_invalid` (400) or
+  `enroll.already_enrolled` (409).
+- `mcp_workflow_template` and `mcp_workflow_convert` (ADR-136, F-31-I1 items 1
+  and 2): a strict reader for MCP-contributed workflow templates (closed
+  manifest, package archive, three digest pins, signature) and a pure converter
+  to the R4 authoring DAG and the UMRS `workflow.json`. The caller supplies the
+  Ed25519 check and the trusted keys; without them a template is refused.
+  **A converted workflow cannot run yet:** its step adapter
+  (`umrs.pipeline_sdk.templates.mcp_step:MCPStep`, item 3) and its registration
+  (item 4) do not exist. Those items must also apply the defaults of
+  `parameter_schema`: nothing does so today, and a parameter with a default may
+  fill a required argument. No route and no platform error code is added.
 - the `sources.*` family: external data sources (`/umrs/sources`, ADR-131).
   Besides the usual `unauthorized` (401), `bad_request` (400), `forbidden`
   (403), `not_found` (404), `conflict` (409), `unavailable` (503) and
@@ -15,9 +47,26 @@ removals happen only at a major version (see `errors.py`).
   the setting does not list the kind or the exact host),
   `sources.sealing_unavailable` (503, the server has no transfer recipient
   key; nothing is stored unsealed), `sources.client_lane_source` (409, an
-  import asked of a source the client fetches) and
+  import asked of a source the client fetches),
   `sources.server_lane_unavailable` (503, the import was valid and allowed
-  but no transfer worker runs on this server).
+  but no transfer worker runs on this server, or it does not answer) and
+  `sources.remote_failed` (502, the transfer worker could not read the
+  source).
+- an upload record (`GET /umrs/uploads/manifests/{id}`) that was `verifying`
+  now ends as `aborted`, with the reason in `error_note`, when its object was
+  deleted before it was verified, as it did for a replaced one. No code is
+  added.
+- `knowledgegraphs.conflict` (409): the access list of a graph changed while
+  `PUT /umrs/knowledge/graphs/{graph_id}/access` was judged; nothing is
+  written. `PUT /umrs/scientific-catalogs/{catalog_id}/access` answers
+  `scientificcatalogs.conflict` (409, existing code) in the same case.
+- `mcp.sealing_unavailable` (503): the server has no key for stored MCP
+  credentials. `POST /umrs/mcp/servers` stores nothing, and a tool call to a
+  server with a credential is not sent. `mcp.credential_unreadable` (409): the
+  stored credential does not open with the server's key; the message says
+  `sealing_key_changed` (put the former key back, or register the server
+  again) or `sealed_value_invalid` (register the server again with its
+  credential).
 - `intake.server_lane_refused` (403): an upload record whose `origin` says
   `lane: "server"`. Only the transfer worker may say so, and no caller is
   one yet (`POST /umrs/uploads/manifests`).
@@ -89,6 +138,50 @@ removals happen only at a major version (see `errors.py`).
   describes what a run produced as references to native files: bucket, key,
   ETag, size, media type, role and checksum state. UMRS answers it at
   `GET /umrs/workflows/executions/{execution_id}/manifest`.
+
+### Changed
+
+- the status of a fan-out parent (`GET /umrs/jobs/{id}`, any job type) stays
+  `running` until every child has ended; before, it was `failed` at the first
+  failed child. A child whose dependency failed or was cancelled is
+  `cancelled`, and `spec._fan_out.cancelled` says why (`by`: `request`,
+  `parent` or `dependency`, and `reason`). `POST /umrs/jobs/{id}/cancel` on a
+  parent that is `all_complete` answers 409 `jobs.conflict`, and so does
+  `/retry` or `/reproduce` on a child whose dependency failed or was
+  cancelled.
+- `/retry` and `/reproduce` give a job its whole budget of tries again.
+  `attempt_no` still counts up, so it may exceed `desired_max_attempts`; an
+  attempt that does not count has `metrics.not_counted`.
+- `scientificcatalogs.forbidden` (403, existing code) now also answers
+  `PUT /umrs/scientific-catalogs/{catalog_id}/access` when an added entry
+  reaches outside the catalog's project and the caller is neither the project
+  owner nor an admin, or the project's `data_class` is not `non_sensitive`
+  (ADR-118 D-8), as `knowledgegraphs.forbidden` does for graphs. The answer to
+  a successful change gained `effective_readers`, and a catalog row gained
+  `access_confirmed`: the entries the project owner or an admin set while the
+  project was `non_sensitive`.
+- A shared Scientific Catalog grants read on the member graphs of its own
+  project (ADR-118 D-3), so graph reads that answered
+  `knowledgegraphs.not_found` now answer 200 for its readers. Readers outside
+  the project need an entry in `access_confirmed`; it is empty for lists stored
+  before migration 0169, so those open no graph outside the project until the
+  owner or an admin sends the list again.
+  `proposals.forbidden` (403, existing code) answers
+  `POST /umrs/knowledge/graphs/{graph_id}/proposals` from a caller who reads
+  the graph only through a catalog. `effective_readers` of
+  `PUT /umrs/knowledge/graphs/{graph_id}/access` gained `catalogs`.
+- `DELETE /umrs/knowledge/artifacts/{id}` and `DELETE /umrs/rag/documents/{id}`
+  follow the contributor and owner rule (ADR-118 D-4). No code is added.
+  - A project writer who did not add the artifact, and is not the project
+    owner or an admin, gets the existing `knowledge_guard.forbidden` (403)
+    with `error: "delete_not_contributor"` in its detail.
+  - A contributor who shares the artifact with others gets 200 with
+    `deleted: false`: only their contribution was removed, and the artifact is
+    still there. A client that prints "deleted" on any 200 must read the field.
+  - `counts` gains `contributions`.
+- `GET /umrs/k2/artifacts` may list an untraced contribution (`user_id: ""`)
+  beside the attributed ones: adding the same bytes no longer replaces it.
+  Attributed contributions come first.
 
 ## 0.3.0 — 2026-11-30
 

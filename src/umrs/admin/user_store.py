@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -289,17 +290,22 @@ class UserStore:
         self._pg_upsert(data)
 
     def _write_file(self, path: Path, data: dict[str, Any]) -> None:
+        """Replace the file in one step, mode 0600 from its first byte. Any
+        failure, a refused mode included, raises ``OSError`` and leaves the
+        old file as it was."""
         self._ensure_dir()
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        with tmp.open("w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, sort_keys=False)
-            fh.write("\n")
-        os.replace(tmp, path)
+        fd, tmp = tempfile.mkstemp(
+            dir=self._dir, prefix=f".{path.name}.", suffix=".tmp"
+        )
         try:
-            os.chmod(path, 0o600)
-        except OSError:
-            # Best-effort on shared filesystems.
-            pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                os.fchmod(fh.fileno(), 0o600)
+                json.dump(data, fh, indent=2, sort_keys=False)
+                fh.write("\n")
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
     # ----- pg authority (UMRS_USER_STORE_AUTHORITY=pg, hub step U-2) -------
 
@@ -314,6 +320,13 @@ class UserStore:
         validate_username(username)
         row = pg_read_record(authority_pool(), self.authority_venue(), username)
         return None if row is None or is_closed(row) else row
+
+    def closed(self, username: str) -> UserRecord | None:
+        """The closed record of an account deleted under the pg authority."""
+        if not (pg_is_authority() and _VALID_USERNAME_RE.match(username)):
+            return None
+        row = pg_read_record(authority_pool(), self.authority_venue(), username)
+        return row if row is not None and is_closed(row) else None
 
     def _authority_write(self, path: Path, data: dict[str, Any]) -> None:
         """The row first; the file is its export. A database failure writes

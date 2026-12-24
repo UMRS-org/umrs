@@ -12,7 +12,8 @@ owns:
   CIDRs or host names) narrows targets further and is what lets a project
   owner (not only an admin) bind a store;
 * sealing of both locators at rest (AES-256-GCM, AAD = project + field; the
-  key is ``UMRS_PROJECT_STORAGE_KEY`` or is derived from ``JWT_SECRET``);
+  key is ``UMRS_PROJECT_STORAGE_KEY`` or is derived from ``JWT_SECRET``;
+  ``umrs.mcp.credentials`` seals with the same key and its own AAD);
 * the ``project_storage_bindings`` store (migration 0114);
 * the resolver the data paths call: answers are cached for a short TTL, a
   stale answer survives a failed refresh, and a project that was never
@@ -384,21 +385,19 @@ def _aad(project_id: str, field: str) -> bytes:
     return f"{project_id}\x1f{field}".encode()
 
 
-def seal(plaintext: str, *, project_id: str, field: str) -> str:
-    """Seal *plaintext* bound to (project, field): ``v1:<key id>:<b64>``."""
+def seal_bound(plaintext: str, *, aad: bytes) -> str:
+    """Seal *plaintext* bound to *aad*: ``v1:<key id>:<b64>``."""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     key = _sealing_key()
     nonce = secrets.token_bytes(_NONCE_LEN)
-    blob = AESGCM(key).encrypt(
-        nonce, plaintext.encode("utf-8"), _aad(project_id, field)
-    )
+    blob = AESGCM(key).encrypt(nonce, plaintext.encode("utf-8"), aad)
     payload = base64.b64encode(nonce + blob).decode("ascii")
     return f"{_SEAL_VERSION}:{_key_id(key)}:{payload}"
 
 
-def unseal(token: str, *, project_id: str, field: str) -> str:
-    """Inverse of :func:`seal`; a changed key or a moved ciphertext fails."""
+def unseal_bound(token: str, *, aad: bytes) -> str:
+    """Inverse of :func:`seal_bound`; a changed key or another *aad* fails."""
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -409,14 +408,22 @@ def unseal(token: str, *, project_id: str, field: str) -> str:
     key = _sealing_key()
     if key_id != _key_id(key):
         raise StorageBindingError("sealing_key_changed", "re-set the binding")
-    raw = base64.b64decode(payload)
     try:
-        plain = AESGCM(key).decrypt(
-            raw[:_NONCE_LEN], raw[_NONCE_LEN:], _aad(project_id, field)
-        )
-    except InvalidTag:
+        raw = base64.b64decode(payload)
+        plain = AESGCM(key).decrypt(raw[:_NONCE_LEN], raw[_NONCE_LEN:], aad)
+        return plain.decode("utf-8")
+    except (InvalidTag, ValueError):  # ValueError: a truncated or damaged payload
         raise StorageBindingError("sealed_value_invalid") from None
-    return plain.decode("utf-8")
+
+
+def seal(plaintext: str, *, project_id: str, field: str) -> str:
+    """Seal *plaintext* bound to (project, field)."""
+    return seal_bound(plaintext, aad=_aad(project_id, field))
+
+
+def unseal(token: str, *, project_id: str, field: str) -> str:
+    """Inverse of :func:`seal`; a changed key or a moved ciphertext fails."""
+    return unseal_bound(token, aad=_aad(project_id, field))
 
 
 # -- store (migration 0114) --------------------------------------------------------
@@ -686,7 +693,7 @@ def s3_client_for(locator: S3Locator, *, probe: bool = False) -> Any:
     import boto3
     from botocore.config import Config as BotoConfig
 
-    return boto3.client(
+    client = boto3.client(
         "s3",
         endpoint_url=locator.endpoint_url,
         aws_access_key_id=locator.access_key,
@@ -702,6 +709,31 @@ def s3_client_for(locator: S3Locator, *, probe: bool = False) -> Any:
         use_ssl=locator.use_ssl,
         verify=locator.verify if locator.use_ssl else False,
     )
+    client.umrs_locator = locator  # see client_uses
+    return client
+
+
+def client_uses(client: Any, locator: S3Locator) -> bool:
+    """Whether *client* was built by :func:`s3_client_for` from *locator*;
+    a client of the server's own store never is."""
+    return getattr(client, "umrs_locator", None) == locator
+
+
+def bound_bucket_locator(project_id: str, bucket: str) -> S3Locator | None:
+    """*project_id*'s bound store when *bucket* is the bucket its locator
+    names, or that bucket's ``-output`` pair; else None.
+
+    :func:`resolve_bucket_store` sends every bucket of a bound project to
+    the bound store, so only the locator's own bucket shows ownership.
+
+    Raises:
+        ProjectStorageUnavailable: as :func:`resolve_bucket_store`.
+    """
+    locator = get_project_storage_resolver().s3_locator(project_id)
+    if locator is None or not locator.bucket:
+        return None
+    pair = (locator.bucket, locator.bucket + "-output")
+    return locator if bucket in pair else None
 
 
 class ProjectS3Config(S3Config):
@@ -771,7 +803,9 @@ def resolve_bucket_store(
     bound = project_s3_config(project_id, resolver=resolver) if project_id else None
     if bound is None:
         return default
-    logger.debug("bucket %s of project %s resolves to its bound store", bucket, project_id)
+    logger.debug(
+        "bucket %s of project %s resolves to its bound store", bucket, project_id
+    )
     return bound
 
 
@@ -944,6 +978,8 @@ __all__ = [
     "resolve_bucket_store",
     "s3_client_for",
     "seal",
+    "seal_bound",
     "set_project_storage_resolver",
     "unseal",
+    "unseal_bound",
 ]

@@ -17,6 +17,7 @@ _REPLY_KEY = {
     "run": "execution_id",
     "status": "execution",
     "results": "execution_status",
+    "manifest": "manifest",
     "cancel": "execution",
     "list": "workflows",
     "executions": "executions",
@@ -53,6 +54,21 @@ def status(transport: GatewayTransport, execution_id: str) -> HTTPResult:
 def results(transport: GatewayTransport, execution_id: str) -> HTTPResult:
     """Read the results and the artifact list of one run."""
     return transport.request("GET", f"{_execution_path(execution_id)}/results")
+
+
+def manifest(
+    transport: GatewayTransport,
+    execution_id: str,
+    *,
+    limit: int | None = None,
+    cursor: str | None = None,
+) -> HTTPResult:
+    """One page of native result references, without reading their content."""
+    return transport.request(
+        "GET",
+        f"{_execution_path(execution_id)}/manifest",
+        params={"limit": limit, "cursor": cursor},
+    )
 
 
 def cancel(transport: GatewayTransport, execution_id: str) -> HTTPResult:
@@ -120,8 +136,17 @@ def _with_execution(reply: dict[str, Any]) -> dict[str, Any]:
     return {**reply, "execution": execution}
 
 
+def _manifest_http_result(result: HTTPResult) -> HTTPResult:
+    """Wrap a native manifest without confusing its run status with the reply."""
+    if result.ok and isinstance(result.body, dict):
+        return replace(result, body={"manifest": result.body})
+    return result
+
+
 def cli_reply(action: str, result: HTTPResult) -> dict[str, Any]:
     """``result`` of ``action`` as the reply the ``umrs`` printers read."""
+    if action == "manifest":
+        result = _manifest_http_result(result)
     reply = data_reply(result, _REPLY_KEY[action])
     if action == "run" and result.status == 0:
         reply["message"] += _MAYBE_STARTED

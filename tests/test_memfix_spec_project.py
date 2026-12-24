@@ -24,6 +24,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from umrs.jobs import data_ingestion
 from umrs.jobs import knowledge_adapters as ka
+from umrs.knowledge.graph_registry import default_graph_id
 from umrs.server.job_tracking_handler import DurableJobCommandBackend
 
 _PROJECT_SCOPED = (
@@ -219,7 +220,8 @@ def test_the_understand_row_probes_ask_about_the_jobs_own_project(monkeypatch):
     store = SimpleNamespace(_pool=SimpleNamespace(fetchval=fetchval))
     assert asyncio.run(ka._artifact_row_absent(store, _job(), "a1")) == ""
     assert asyncio.run(ka._graph_written(store, _job(), "a1"))
-    assert asked[:2] == [("a1", "proj-A"), "proj-A"]
+    graphs = ["", default_graph_id("proj-A")]
+    assert asked[:3] == [("a1", "proj-A"), ("a1", graphs), "proj-A"]
 
 
 def test_data_ingestion_runs_in_the_jobs_own_project(monkeypatch):

@@ -241,7 +241,7 @@ def mint_rag_upload(
                 mime_type=mime_type,
             )
             # K1.2: the executor does not know the uploader; it records an
-            # untraced placeholder the proxy's attributed row replaces. In a
+            # untraced placeholder the same upload's attributed row replaces. In a
             # savepoint: a database without 0129 must not roll the mint back.
             record_contribution_guarded_sync(
                 cur,

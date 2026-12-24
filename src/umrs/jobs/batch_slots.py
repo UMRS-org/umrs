@@ -2,16 +2,16 @@
 
 A chunked selection is one fan-out parent and K ``workflow_run`` children,
 all written by the server (:mod:`umrs.server.workflow_batch`). This module
-holds what the store needs to know about them:
+holds the per-owner cap (site.yaml
+``batch_runs.max_concurrent_children_per_owner``). It counts the owner's
+RUNNING chunks of **every** parent at this site, and is read from the
+``jobs`` rows, so a restart loses nothing. The claim query leaves a chunk
+without a free slot QUEUED (:data:`CLAIM_SLOT_SQL`); :func:`take_slot` counts
+again under a per-owner lock in the transaction that starts the attempt, so
+two schedulers never both take the last slot.
 
-* the per-owner cap (site.yaml ``batch_runs.max_concurrent_children_per_owner``).
-  It counts the owner's RUNNING chunks of **every** parent at this site, and
-  is read from the ``jobs`` rows, so a restart loses nothing. The claim query
-  leaves a chunk without a free slot QUEUED (:data:`CLAIM_SLOT_SQL`);
-  :func:`take_slot` counts again under a per-owner lock in the transaction
-  that starts the attempt, so two schedulers never both take the last slot;
-* the status of the parent, which has no attempt of its own
-  (:func:`parent_status`).
+The parent's status, cancel and retry are those of every fan-out
+(:mod:`umrs.jobs.fan_out`).
 
 Only the server creates ``workflow_run`` jobs, so a ``workflow_run`` row with
 ``spec._fan_out.parent_job_id`` is always such a chunk.
@@ -20,10 +20,7 @@ Only the server creates ``workflow_run`` jobs, so a ``workflow_run`` row with
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable
 from typing import Any
-
-from .models import JobStatus, JobType
 
 #: First key of the two-key advisory lock (the job locks use one-key locks).
 _SLOT_LOCK_CLASS = 0x5338
@@ -58,10 +55,6 @@ _RUNNING_SQL = f"""
       AND r.user_id = %s AND r.venue = %s
 """
 
-_LIVE = frozenset(
-    {JobStatus.PLANNED.value, JobStatus.QUEUED.value, JobStatus.RUNNING.value}
-)
-
 
 def owner_cap() -> int:
     """The site's cap on one owner's chunks running at once."""
@@ -85,7 +78,8 @@ def take_slot(cur: Any, slot: tuple[Any, ...]) -> bool:
     """Whether the job just set RUNNING in this transaction fits the caps;
     *slot* is its :data:`SLOT_COLUMNS`. The caller rolls back on False. The
     lock is held to the end of the transaction, so the next start by the same
-    owner counts this one."""
+    owner counts this one. It is the last lock that transaction takes, so it
+    cannot deadlock with a family's (``jobs.fan_out``)."""
     if not slot or slot[0] is None:
         return True
     parent_id, user_id, venue, batch_cap = slot
@@ -99,28 +93,10 @@ def take_slot(cur: Any, slot: tuple[Any, ...]) -> bool:
     return running <= cap and of_batch <= (batch_cap or cap)
 
 
-def parent_status(parent_type: str, statuses: Iterable[str]) -> str:
-    """A fan-out parent's status from its children's: failed when any failed,
-    else cancelled when all have ended and any was cancelled. The parent of
-    chunks also waits for every chunk before it fails (one failed chunk stops
-    no other, and a parent that has ended cannot be cancelled)."""
-    found = set(statuses)
-    if parent_type == JobType.WORKFLOW_RUN.value and found & _LIVE:
-        return JobStatus.RUNNING.value
-    if JobStatus.FAILED.value in found:
-        return JobStatus.FAILED.value
-    if not found or found & _LIVE:
-        return JobStatus.RUNNING.value
-    if JobStatus.CANCELLED.value in found:
-        return JobStatus.CANCELLED.value
-    return JobStatus.ALL_COMPLETE.value
-
-
 __all__ = [
     "CLAIM_SLOT_SQL",
     "SLOT_COLUMNS",
     "claim_slot_params",
     "owner_cap",
-    "parent_status",
     "take_slot",
 ]

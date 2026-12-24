@@ -3272,8 +3272,21 @@ def _output_provenance(output: ExecutionOutput) -> dict[str, Any]:
     return output.provenance or {}
 
 
+def _original_playback_candidate(output: ExecutionOutput) -> list[dict[str, str]]:
+    provenance = _output_provenance(output)
+    content_type = provenance.get("content_type")
+    if (
+        provenance.get("sha256_state") == "verified"
+        and isinstance(content_type, str)
+        and content_type.startswith("video/")
+        and not provenance.get("derivative_of")
+    ):
+        return [{"bucket": output.bucket, "key": output.key, "kind": "original"}]
+    return []
+
+
 def _with_playback_candidates(outputs: list[ExecutionOutput]) -> list[ExecutionOutput]:
-    """Attach verified derivatives declared by the same run's output rows."""
+    """Attach verified originals and derivatives from the run's output rows."""
     candidates: dict[str, list[dict[str, str]]] = {}
     for output in outputs:
         provenance = _output_provenance(output)
@@ -3287,12 +3300,15 @@ def _with_playback_candidates(outputs: list[ExecutionOutput]) -> list[ExecutionO
     for output in outputs:
         provenance = _output_provenance(output)
         source_sha256 = str(provenance.get("sha256") or "")
+        original = _original_playback_candidate(output)
         playable = [
             candidate
             for candidate in candidates.get(source_sha256, [])
             if (candidate["bucket"], candidate["key"]) != (output.bucket, output.key)
         ]
-        result.append(output.model_copy(update={"playback_candidates": playable}))
+        result.append(
+            output.model_copy(update={"playback_candidates": original + playable})
+        )
     return result
 
 
@@ -3401,8 +3417,8 @@ async def cancel_execution(
         linked_job = _get_job_for_record(store, record)
     # The durable job, then the registry record whatever the lookup above
     # found: a dispatch may have registered it since (peer review F2).
-    cancelled_record = cancel_workflow_execution(
-        execution_id, store=store, job=linked_job
+    cancelled_record = await asyncio.to_thread(
+        cancel_workflow_execution, execution_id, store=store, job=linked_job
     )
     if cancelled_record is not None:
         record = cancelled_record

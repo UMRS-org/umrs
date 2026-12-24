@@ -203,3 +203,141 @@ def test_a_reextraction_that_died_is_rebuilt_and_drops_the_old_unreviewed_rows()
         "nodes": ["established", "file", "kept", "reviewed"],
         "edges": ["established", "kept", "reviewed"],
     }
+
+
+# ── A C++ or CUDA file gets its IR (the ir_type CHECK of migration 0055) ────
+
+_STORED_TYPE = {
+    "cpp": "code",
+    "cuda": "code",
+    "code": "code",
+    "document": "document",
+    "schema": "schema",
+    "catalog": "catalog",
+    "embedding": "embedding",
+}
+
+
+@pytest.mark.parametrize(("kind", "stored"), _STORED_TYPE.items())
+def test_every_artifact_kind_passes_the_ir_type_check(kind: str, stored: str):
+    async def steps(pool: Any, aid: str) -> dict[str, Any]:
+        result = ka.KnowledgeUnderstandResult()
+        ir = _ir(aid, ka._KNOWLEDGE_EXTRACTOR_VERSION)
+        inserted = await ka._store_ir(KnowledgeStore(pool), ir, aid, kind, result)
+        sql = "SELECT ir_type FROM knowledge_ir WHERE artifact_id = $1"
+        return {
+            "inserted": inserted,
+            "failed": result.failed_items,
+            "ir_type": await pool.fetchval(sql, aid),
+        }
+
+    assert asyncio.run(_with_artifact(_pg_url(), steps)) == {
+        "inserted": True,
+        "failed": [],
+        "ir_type": stored,
+    }
+
+
+@pytest.mark.parametrize("kind", ["s3_uri", "no-such-kind", ""])
+def test_a_kind_with_no_ir_type_is_refused_by_name(kind: str):
+    async def steps(pool: Any, aid: str) -> dict[str, Any]:
+        result = ka.KnowledgeUnderstandResult()
+        ir = _ir(aid, ka._KNOWLEDGE_EXTRACTOR_VERSION)
+        stored = await ka._store_ir(KnowledgeStore(pool), ir, aid, kind, result)
+        sql = "SELECT count(*) FROM knowledge_ir WHERE artifact_id = $1"
+        errors = [item["error"] for item in result.failed_items]
+        return {"stored": stored, "errors": errors, "rows": await pool.fetchval(sql, aid)}
+
+    assert asyncio.run(_with_artifact(_pg_url(), steps)) == {
+        "stored": None,
+        "errors": [f"no IR for artifact kind {kind!r}; not understood"],
+        "rows": 0,
+    }
+
+
+def test_a_run_output_sent_as_s3_uri_leaves_the_typed_pass_its_work(monkeypatch):
+    """A run's result.json is understood twice: at once as "s3_uri", then as
+    "schema" from its ingest. A JSON object parses as Python, so the first
+    pass reaches the IR write; it must not take the second one's place."""
+    text = b'{"alloy": "zirconia"}'
+    monkeypatch.setattr(ka, "_understand_bytes", lambda *_a: text)
+    monkeypatch.setattr(ka, "_derive_a2l_link", lambda *_a, **_k: None)
+
+    async def steps(pool: Any, aid: str) -> dict[str, Any]:
+        store = KnowledgeStore(pool)
+        job = SimpleNamespace(job_id="j", user_id="u", project_id=PROJECT, spec={"graph_id": ""})
+        passes = []
+        for kind in ("s3_uri", "schema"):
+            result = ka.KnowledgeUnderstandResult()
+            src = {"artifact_id": aid, "content_hash": "h", "kind": kind}
+            await ka._understand_one_artifact(
+                job,
+                SimpleNamespace(attempt_id="a"),
+                src,
+                PROJECT,
+                "",
+                store,
+                None,
+                "b",
+                result,
+                ctx=ka._UnderstandContext(mode="off"),
+            )
+            passes.append((len(result.ir_ids), result.already_ir, len(result.failed_items)))
+        irs = await pool.fetch("SELECT ir_type FROM knowledge_ir WHERE artifact_id = $1", aid)
+        excerpt = "SELECT content->>'excerpt' FROM knowledge_nodes WHERE node_id = $1"
+        return {
+            "passes": passes,
+            "irs": [r["ir_type"] for r in irs],
+            "excerpt": await pool.fetchval(excerpt, f"node-file-{aid}"),
+        }
+
+    assert asyncio.run(_with_artifact(_pg_url(), steps)) == {
+        "passes": [(0, 0, 1), (1, 0, 0)],
+        "irs": ["schema"],
+        "excerpt": text.decode(),
+    }
+
+
+_CUDA = b"""#include <cuda.h>
+class Grid { public: int n; };
+__global__ void scale(float* x, int n) { x[0] *= n; }
+"""
+
+
+@pytest.mark.parametrize("kind", ["cpp", "cuda"])
+def test_understand_writes_the_ir_and_graph_of_a_cpp_or_cuda_file(monkeypatch, kind: str):
+    """The parser still gets the artifact kind, and the skill compiler reads
+    the stored type back."""
+    monkeypatch.setattr(ka, "_understand_bytes", lambda *_a: _CUDA)
+    monkeypatch.setattr(ka, "_derive_a2l_link", lambda *_a, **_k: None)
+
+    async def steps(pool: Any, aid: str) -> dict[str, Any]:
+        store, result = KnowledgeStore(pool), ka.KnowledgeUnderstandResult()
+        job = SimpleNamespace(job_id="j", user_id="u", project_id=PROJECT, spec={"graph_id": ""})
+        src = {"artifact_id": aid, "content_hash": "h", "kind": kind}
+        await ka._understand_one_artifact(
+            job, SimpleNamespace(attempt_id="a"), src, PROJECT, "", store, None, "b", result
+        )
+        rows = await pool.fetch(
+            "SELECT ir.*, $2::text AS project_id FROM knowledge_ir ir WHERE artifact_id = $1",
+            aid,
+            PROJECT,
+        )
+        nodes = await pool.fetch(
+            "SELECT node_type FROM knowledge_nodes WHERE content->>'artifact_id' = $1", aid
+        )
+        return {
+            "failed": result.failed_items,
+            "irs": [(r["ir_type"], r["content"]["artifact_type"]) for r in rows],
+            "language": [r["content"]["extracted"]["language"] for r in rows],
+            "read_back": [ir.artifact_type for ir in ka._current_irs(rows, set())],
+            "file_node": "file" in {n["node_type"] for n in nodes},
+        }
+
+    assert asyncio.run(_with_artifact(_pg_url(), steps)) == {
+        "failed": [],
+        "irs": [("code", kind)],
+        "language": [kind],
+        "read_back": ["code"],
+        "file_node": True,
+    }

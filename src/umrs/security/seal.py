@@ -81,6 +81,21 @@ def generate_recipient_keypair() -> tuple[str, str]:
     return base64.b64encode(raw_priv).decode(), base64.b64encode(raw_pub).decode()
 
 
+def public_key_of(privkey_b64: str) -> str:
+    """The public half of a raw X25519 private key; :class:`SealError` when
+    it is not one."""
+    c = _crypto()
+    try:
+        raw = base64.b64decode(privkey_b64, validate=True)
+        private = c["X25519PrivateKey"].from_private_bytes(raw)
+    except ValueError:
+        raise SealError("not a base64 X25519 private key") from None
+    public = private.public_key().public_bytes(
+        c["serialization"].Encoding.Raw, c["serialization"].PublicFormat.Raw
+    )
+    return base64.b64encode(public).decode()
+
+
 def key_fingerprint(value: str) -> str:
     """Short, non-sensitive identity of a credential (show in UIs/logs)."""
     return "sha256:" + hashlib.sha256(value.encode()).hexdigest()[:8]

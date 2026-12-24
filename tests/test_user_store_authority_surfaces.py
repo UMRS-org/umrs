@@ -16,7 +16,7 @@ from tests.user_authority_lanes import (
     open_real_pool,
     put_row,
 )
-from umrs.admin.account_cascade import read_record
+from umrs.admin.account_cascade import ACCOUNT_DISABLED, read_record, standing_now
 from umrs.admin.user_authority import AUTHORITY_ENV, UserStoreUnavailable
 from umrs.admin.user_drift import (
     enforce_user_store_authority_at_startup,
@@ -89,6 +89,18 @@ def test_admin_only_on_file_is_no_account_under_pg(pg, files):
 def test_subject_mapped_file_is_no_account_under_pg(pg, files):
     _write_file(files, "ghost", role="admin", oidc_subject="4242")
     assert read_record("4242") is None
+
+
+def test_a_deleted_account_counts_as_disabled_not_as_unknown(pg, files):
+    """What it left running passed the standing check once it was deleted."""
+    store = UserStore()
+    store.create("alice")
+    assert standing_now("alice", "p1", pool=pg) is None
+    store.delete("alice")
+    assert standing_now("alice", "p1", pool=pg) == ACCOUNT_DISABLED
+    assert standing_now("nobody", "p1", pool=pg) is None
+    store.create("alice")
+    assert standing_now("alice", "p1", pool=pg) is None
 
 
 def test_row_disable_beats_a_stale_enabled_file(pg, files):
@@ -295,6 +307,30 @@ def test_cli_export_then_diff_is_clean(pg, files, capsys):
     assert "fileonly: no database record; its file is set aside" in out
     assert "1 file(s) written, 0 unchanged, 1 set aside" in out
     assert _cli(files, "user", "diff") == 0
+
+
+def test_cli_export_names_each_file_it_overwrites(pg, files, capsys):
+    UserStore().create("same")
+    _write_file(files, "edited", email=_SECRET_MAIL)
+    put_row(pg, "site-a", "edited", role="admin")
+    put_row(pg, "site-a", "rowonly")
+    assert _cli(files, "user", "export", "--to-json") == 0
+    out = capsys.readouterr().out
+    assert "edited: its file differed and is overwritten" in out
+    assert out.count("is overwritten") == 1  # not the new file, not the equal one
+    assert _SECRET_MAIL not in out
+
+
+def test_cli_export_that_cannot_set_the_mode_ends_with_2(pg, files, monkeypatch, capsys):
+    def refuse(*_args, **_kwargs):
+        raise PermissionError("mode change refused")
+
+    put_row(pg, "site-a", "alice")
+    monkeypatch.setattr("umrs.admin.user_store.os.chmod", refuse)
+    monkeypatch.setattr("umrs.admin.user_store.os.fchmod", refuse)
+    assert _cli(files, "user", "export", "--to-json") == 2
+    assert "The export stopped" in capsys.readouterr().err
+    assert list(files.iterdir()) == []
 
 
 def test_cli_disable_reaches_the_row_under_pg(pg, files):

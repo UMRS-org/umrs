@@ -65,8 +65,16 @@ _MUTATING_ACTIONS: frozenset = frozenset(
 
 
 # These can take a right away, and the login issuer reads the database record
-# only (ADR-137): without that record they have not worked.
-_ROW_ACTIONS: frozenset = frozenset({"set-role", "set-oidc-subject"})
+# only (ADR-137): without that record they have not worked. Nor has an enable:
+# the account stays closed. An administrator's
+# removal from a project has no cascade that would fail in its place.
+_ROW_ACTIONS: frozenset = frozenset(
+    {"enable", "set-role", "set-oidc-subject", "remove-from-project"}
+)
+
+
+# These have written that row themselves, perhaps without the login subject.
+_MIRRORED_ACTIONS: frozenset = _MUTATING_ACTIONS - {"disable", "delete"}
 
 
 def _mirror_user_write(args: argparse.Namespace, store: UserStore) -> int:
@@ -77,7 +85,7 @@ def _mirror_user_write(args: argparse.Namespace, store: UserStore) -> int:
     if getattr(args, "group", None) != "user":
         return 0
     action = str(getattr(args, "action", ""))
-    if action not in _MUTATING_ACTIONS:
+    if action not in _MIRRORED_ACTIONS:
         return 0
     username = getattr(args, "username", "") or ""
     if not username or not store.exists(username):
@@ -92,8 +100,8 @@ def _row_not_written(action: str, username: str) -> int:
     if action not in _ROW_ACTIONS:
         return 0
     print(
-        f"error: {action} has not reached the database, which still holds the old "
-        f"record of {username}. The user file is changed; run the command again "
+        f"error: {action} has not reached the database: the record of {username} "
+        "was not written there. The user file is changed; run the command again "
         "after the fix.",
         file=sys.stderr,
     )
@@ -945,9 +953,9 @@ def _delete_deprovision(
 
 def _say_not_deleted(username: str) -> None:
     print(
-        f"error: {username} is not deleted: the database still holds the "
-        "old record. The user file is kept, disabled; run the command again "
-        "after the fix.",
+        f"error: {username} is not deleted: the disabled record was not written "
+        "to the database. The user file is kept, disabled; run the command "
+        "again after the fix.",
         file=sys.stderr,
     )
 
@@ -955,7 +963,9 @@ def _say_not_deleted(username: str) -> None:
 def _remove_record(args: argparse.Namespace, store: UserStore) -> str:
     """Remove the JSON file and what refers to it. The ``users`` row stays,
     disabled, without its login subject: kept there, the subject could not be
-    given to another account of this site (unique index of 0113).
+    given to another account of this site (unique index of 0113). The file
+    keeps it to the end: while it is there, it closes the account for tokens
+    that carry the subject.
 
     "" when the row could not be written. The file is then kept: without it no
     command and no server start would write that row again, and an enabled row
@@ -966,9 +976,8 @@ def _remove_record(args: argparse.Namespace, store: UserStore) -> str:
         warn_row_out_of_reach,
     )
 
-    store.set_oidc_subject(args.username, "")
     pool = cli_db_pool()
-    if not mirror_to_pg(pool, store, args.username):
+    if not mirror_to_pg(pool, store, args.username, link="drop"):
         _say_not_deleted(args.username)
         return ""
     warn_row_out_of_reach(pool, args.username)
@@ -985,8 +994,15 @@ def _delete_purge(args: argparse.Namespace, store: UserStore, rec: UserRecord) -
     ):
         print("aborted", file=sys.stderr)
         return 1
-    # RS-0 S-2: once the file is gone the sweep has no record to act on.
-    _disable_and_cascade(store, args.username)
+    # RS-0 S-2: a job the cascade missed is found again by its owner's record.
+    _, rc = _disable_record(store, args.username)
+    if rc:
+        print(
+            f"error: {args.username} is not deleted: the account is disabled, but "
+            "what it still runs was not all ended; run the command again",
+            file=sys.stderr,
+        )
+        return rc
     path = _remove_record(args, store)
     if not path:
         return 1
@@ -1010,12 +1026,13 @@ def _refuse_last_admin(store: UserStore, username: str) -> bool:
 
 def _disable_record(store: UserStore, username: str) -> tuple[bool, int]:
     """Disable, mirror the row, end what the account holds (RS-0 S-2):
-    whether the row was written, and the exit code of the cascade."""
+    whether the row was written, and the exit code of the cascade. A login
+    subject that another row holds must not keep this one enabled."""
     from umrs.cli.admin.cascade import cascade_account, cli_db_pool, mirror_to_pg
 
     store.set_disabled(username, True)
     pool = cli_db_pool()
-    written = mirror_to_pg(pool, store, username)
+    written = mirror_to_pg(pool, store, username, link="yield")
     return written, cascade_account(pool, username)
 
 

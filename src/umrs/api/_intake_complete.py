@@ -9,7 +9,8 @@ ADR-115 D-5) on an upload record whose parts have all arrived:
 2. A ``pending`` provenance row for the new object version: ``local_upload``,
    or ``source_import`` with the origin and its lane in ``source_ref`` when
    the record carries an ADR-131 D-4 origin. The hash is left empty: only
-   ``OBJECT_VERIFY`` attests the whole object.
+   ``OBJECT_VERIFY`` attests the whole object. A row an earlier upload of the
+   same bytes left at ``mismatch`` starts over.
 3. An ``OBJECT_VERIFY`` job for the object with the declared SHA-256.
 4. The record moves ``uploading`` -> ``verifying`` (a compare-and-set), and
    the answer is ``{"status": "verifying", ...}`` at once. The verdict is
@@ -44,6 +45,7 @@ from umrs.data_catalog.provenance import (
     ObjectProvenance,
     content_type_for,
     record_best_effort,
+    record_upload,
 )
 from umrs.shared.storage.s3_config import S3Config
 
@@ -237,24 +239,64 @@ def job_store() -> Any:
     return get_job_store()
 
 
-def verify_spec(manifest: IntakeUploadManifest, etag: str) -> dict[str, Any]:
-    """The ``OBJECT_VERIFY`` spec; the record id and ETag make it (and its
-    idempotency key) one per completed upload."""
-    return {
+#: How often ``OBJECT_VERIFY`` is queued for one upload, the first included.
+VERIFY_ROUNDS = 3
+
+
+def verify_spec(
+    manifest: IntakeUploadManifest, etag: str, again: int = 0
+) -> dict[str, Any]:
+    """The ``OBJECT_VERIFY`` spec; the record id, the ETag and the round
+    (*again*, 0 at completion) make its idempotency key."""
+    spec = {
         "bucket": manifest.target_bucket,
         "key": manifest.target_key,
         "sha256": manifest.sha256_declared,
         "etag": etag,
         "intake_upload": manifest.manifest_id,
     }
+    return {**spec, "again": again} if again else spec
 
 
-def enqueue_verify(manifest: IntakeUploadManifest, etag: str) -> str:
-    """Queue ``OBJECT_VERIFY`` once per completed upload; the job id."""
-    from umrs.jobs.models import JobType, RestartPolicy, compute_idempotency_key
+def _verify_key(manifest: IntakeUploadManifest, spec: dict[str, Any]) -> str:
+    from umrs.jobs.models import JobType, compute_idempotency_key
+
+    owner = manifest.owner or manifest.project_id
+    return compute_idempotency_key(
+        manifest.project_id, owner, JobType.OBJECT_VERIFY, spec
+    )
+
+
+def last_verify(manifest: IntakeUploadManifest) -> tuple[int, Any]:
+    """The round and the job of the newest ``OBJECT_VERIFY`` of a completed
+    upload; ``(0, None)`` when there is none."""
+    store, found = job_store(), (0, None)
+    for again in range(VERIFY_ROUNDS):
+        spec = verify_spec(manifest, str(manifest.final_etag), again)
+        job = store.get_job_by_idempotency_key(
+            manifest.project_id, _verify_key(manifest, spec)
+        )
+        if job is None:
+            break
+        found = (again, job)
+    return found
+
+
+def verify_is_open(manifest: IntakeUploadManifest) -> bool:
+    """A verify job of the completed upload has not ended."""
+    from umrs.jobs.models import TERMINAL_JOB_STATUSES
+
+    _again, job = last_verify(manifest)
+    return job is not None and job.status not in TERMINAL_JOB_STATUSES
+
+
+def enqueue_verify(manifest: IntakeUploadManifest, etag: str, again: int = 0) -> str:
+    """Queue ``OBJECT_VERIFY`` once per completed upload and round; the job
+    id."""
+    from umrs.jobs.models import JobType, RestartPolicy
     from umrs.jobs.store import DuplicateJobError, InvalidTransitionError
 
-    spec = verify_spec(manifest, etag)
+    spec = verify_spec(manifest, etag, again)
     owner = manifest.owner or manifest.project_id
     store = job_store()
     try:
@@ -263,9 +305,7 @@ def enqueue_verify(manifest: IntakeUploadManifest, etag: str) -> str:
             user_id=owner,
             job_type=JobType.OBJECT_VERIFY,
             spec=spec,
-            idempotency_key=compute_idempotency_key(
-                manifest.project_id, owner, JobType.OBJECT_VERIFY, spec
-            ),
+            idempotency_key=_verify_key(manifest, spec),
             restart_policy=RestartPolicy.ON_CRASH,
         )
     except DuplicateJobError as exc:  # a repeated complete: the same job
@@ -314,7 +354,7 @@ def complete_record(
     require_completable(manifest)
     client = parts.store_client(manifest, default)
     etag = finish_multipart(client, manifest)
-    record_best_effort(pool, provenance_of(manifest, etag))
+    record_best_effort(pool, provenance_of(manifest, etag), record_upload)
     job_id = _queue_verify(manifest, etag)
     moved = store.transition(
         manifest.manifest_id,
@@ -342,9 +382,11 @@ __all__ = [
     "complete_record",
     "drop_if_ours",
     "enqueue_verify",
+    "last_verify",
     "missing_parts",
     "object_of_record",
     "part_list",
     "provenance_of",
     "source_of",
+    "verify_is_open",
 ]

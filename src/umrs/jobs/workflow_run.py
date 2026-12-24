@@ -11,7 +11,7 @@ from typing import Any
 
 from umrs.shared.step_ingest import blob_ingest_flag
 
-from .models import Job, JobAttempt, JobStatus, JobType
+from .models import Job, JobAttempt, JobType
 from .monitor import AttemptCheckResult
 from .scheduler import OrchestratorBackend
 
@@ -166,58 +166,38 @@ def cancel_workflow_execution_for_job(job: Job) -> None:
 # ``mark_attempt_failed`` requeues the still-live durable job.
 
 
-def cancel_job_and_run(store: Any, job: Job, **cancel_kwargs: Any) -> None:
+def cancel_job_and_run(store: Any, job: Job, **cancel_kwargs: Any) -> list[Job]:
     """Cancel durable *job* through *store* (``cancel_kwargs`` go to
-    ``cancel_job``), then a workflow_run job's registry record. An
-    InvalidTransitionError is raised after the registry cancel. The parent of
-    a chunked selection cancels its chunks too (ADR-115 S8), also those the
-    store's own cascade could not."""
-    from .store import ChildrenNotCancelledError, InvalidTransitionError
+    ``cancel_job``), then stop what runs in this process of every job that
+    was cancelled with it (:func:`notify_cancelled`). Returns those jobs. An
+    InvalidTransitionError is raised after *job*'s own registry cancel."""
+    from .store import InvalidTransitionError
 
-    refused: Exception | None = None
     try:
-        _refuse_complete_batch(job)
-        store.cancel_job(job.job_id, **cancel_kwargs)
-    except InvalidTransitionError as exc:
-        refused = exc
-    except ChildrenNotCancelledError as exc:
-        # ``_cancel_chunks`` tries a selection's chunks again and raises for
-        # those that still fail; nothing does for another kind of parent.
-        refused = None if job.job_type == JobType.WORKFLOW_RUN else exc
-    _cancel_run_of(job)
-    _cancel_chunks(store, job, **cancel_kwargs)
-    if refused is not None:
-        raise refused
+        cancelled = list(store.cancel_job(job.job_id, **cancel_kwargs) or [])
+    except InvalidTransitionError:
+        _cancel_run_of(job)
+        raise
+    cancelled = cancelled or [job]
+    notify_cancelled(cancelled)
+    return cancelled
 
 
-def _refuse_complete_batch(job: Job) -> None:
-    """A batch whose chunks all succeeded has ended, like a completed job."""
-    from .store import InvalidTransitionError
+def notify_cancelled(jobs: list[Job]) -> None:
+    """Stop the work of cancelled jobs in this process: the cancel bus
+    (downloads, fine-tunes, ...) and a workflow_run's registry record. One
+    that fails does not keep the others running; the first error is raised at
+    the end."""
+    from .download_safety import broadcast_cancel
 
-    if getattr(job, "status", None) == JobStatus.ALL_COMPLETE:
-        raise InvalidTransitionError(f"Cannot cancel job {job.job_id} (already ended)")
-
-
-def _cancel_chunks(store: Any, job: Job, **cancel_kwargs: Any) -> None:
-    """Cancel every chunk of a chunked selection's parent with its run in
-    this process (the store's cascade ends the job rows only; nothing for any
-    other job). A chunk that has ended is left as it is; another error does
-    not keep the remaining chunks running and is raised at the end, and
-    cancelling the parent again takes up what is left."""
-    from .store import InvalidTransitionError
-
-    chunk_ids = getattr(job, "fan_out_child_job_ids", None)
-    if not chunk_ids or job.job_type != JobType.WORKFLOW_RUN:
-        return
     failed: Exception | None = None
-    for chunk in store.get_jobs_batch(list(chunk_ids)).values():
+    for job in jobs:
+        broadcast_cancel(job.job_id)
         try:
-            cancel_job_and_run(store, chunk, **cancel_kwargs)
-        except InvalidTransitionError:
-            continue
-        except Exception as exc:
-            logger.warning("chunk %s not cancelled", chunk.job_id, exc_info=True)
-            failed = exc
+            _cancel_run_of(job)
+        except Exception as exc:  # noqa: BLE001 — raised below
+            logger.warning("run of job %s not cancelled: %s", job.job_id, exc)
+            failed = failed or exc
     if failed is not None:
         raise failed
 
@@ -229,19 +209,20 @@ def _cancel_run_of(job: Job) -> None:
 
 def cancel_workflow_execution(execution_id: str, *, store: Any, job: Job | None) -> Any:
     """Cancel workflow execution *execution_id*: its durable *job* when there
-    is one (already ended is fine), then its registry record whatever an
-    earlier lookup found, since a dispatch may have registered it since.
-    Returns the registry's record, None when it has none."""
+    is one (already ended is fine) with the jobs that are cancelled with it,
+    then its registry record whatever an earlier lookup found, since a
+    dispatch may have registered it since. Returns the registry's record, None
+    when it has none."""
     from umrs.shared.workflow_execution_access import get_execution_registry
 
-    from .store import ChildrenNotCancelledError, InvalidTransitionError
+    from .store import InvalidTransitionError
 
     if job is not None and store is not None:
-        # The chunks the store could not cancel are tried again below.
-        with contextlib.suppress(InvalidTransitionError, ChildrenNotCancelledError):
-            _refuse_complete_batch(job)
-            store.cancel_job(job.job_id, reason="workflow_execution_cancelled")
-        _cancel_chunks(store, job, reason="workflow_execution_cancelled")
+        with contextlib.suppress(InvalidTransitionError):
+            cancelled = store.cancel_job(
+                job.job_id, reason="workflow_execution_cancelled"
+            )
+            notify_cancelled([j for j in cancelled or [] if j.job_id != job.job_id])
     return get_execution_registry().cancel(execution_id)
 
 

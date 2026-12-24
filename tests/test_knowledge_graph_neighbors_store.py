@@ -38,6 +38,10 @@ class _FakeAsyncConn:
                     row[key] = json.loads(row[key])
         return rows
 
+    async def fetchval(self, sql: str, *params: Any) -> Any:
+        rows = await self.fetch(sql, *params)
+        return next(iter(rows[0].values())) if rows else None
+
 
 class _Acquire:
     def __init__(self, conn: _FakeAsyncConn) -> None:
@@ -105,12 +109,18 @@ class _FakeAsyncPool:
         return _Acquire(self.conn)
 
 
-def _node(node_id: str, *, project_id: str = _PROJECT, graph_id: str = _GRAPH) -> dict[str, Any]:
+def _node(
+    node_id: str,
+    *,
+    project_id: str = _PROJECT,
+    graph_id: str = _GRAPH,
+    node_type: str = "concept",
+) -> dict[str, Any]:
     return {
         "node_id": node_id,
         "project_id": project_id,
         "label": node_id,
-        "node_type": "concept",
+        "node_type": node_type,
         "content": {"node": node_id},
         "content_hash": f"hash-{node_id}",
         "source_ir": None,
@@ -146,17 +156,18 @@ def _edge(
     }
 
 
-def _fixture_pool() -> _FakeAsyncPool:
-    nodes = [
-        _node("n-center"),
-        _node("n-a"),
-        _node("n-b", graph_id=""),  # Legacy node in the default graph.
-        _node("n-c"),
-        _node("n-d"),
-        _node("n-other", graph_id=_OTHER_GRAPH),
-        _node("n-wrong-graph", graph_id=_OTHER_GRAPH),
-        _node("n-foreign", project_id="p-other"),
-    ]
+def _fixture_pool(nodes: list[dict[str, Any]] | None = None) -> _FakeAsyncPool:
+    if nodes is None:
+        nodes = [
+            _node("n-center"),
+            _node("n-a"),
+            _node("n-b", graph_id=""),  # Legacy node in the default graph.
+            _node("n-c"),
+            _node("n-d"),
+            _node("n-other", graph_id=_OTHER_GRAPH),
+            _node("n-wrong-graph", graph_id=_OTHER_GRAPH),
+            _node("n-foreign", project_id="p-other"),
+        ]
     edges = [
         _edge("e-01", "n-center", "n-a"),
         _edge("e-02", "n-b", "n-center", graph_id=""),  # Legacy edge.
@@ -253,3 +264,107 @@ async def _exercise_graph_neighbors() -> None:
 
 def test_graph_neighbors_query_filters_before_pagination() -> None:
     asyncio.run(_exercise_graph_neighbors())
+
+
+async def _check_graph_neighbors_count_filters(
+    count: Callable[..., Awaitable[int]],
+) -> None:
+    # The default graph includes the legacy edge with an empty graph_id.
+    assert await count() == 5
+    assert await count(direction="outgoing") == 3
+    assert await count(direction="incoming") == 3
+    assert await count(relation="supports") == 4
+    assert await count(relation="depends") == 1
+    assert await count(graph_id=_OTHER_GRAPH) == 1
+    assert await count(node_id="n-missing") == 0
+    assert await count(relation="not-present") == 0
+
+
+async def _exercise_graph_neighbors_count() -> None:
+    pool = _fixture_pool()
+    store = KnowledgeStore(pool)
+
+    async def count(**overrides: Any) -> int:
+        params = {
+            "project_id": _PROJECT,
+            "graph_id": _GRAPH,
+            "node_id": "n-center",
+        }
+        params.update(overrides)
+        return await store.count_graph_neighbors(**params)
+
+    await _check_graph_neighbors_count_filters(count)
+
+    page = await store.list_graph_neighbors(
+        project_id=_PROJECT,
+        graph_id=_GRAPH,
+        node_id="n-center",
+        limit=1,
+        offset=1,
+    )
+    assert len(page) == 1
+    assert await count() == 5
+    count_sql, count_params = pool.conn.queries[-1]
+    assert "LIMIT" not in count_sql.upper()
+    assert "OFFSET" not in count_sql.upper()
+    assert len(count_params) == 6
+
+
+def test_graph_neighbors_count_uses_the_same_filters() -> None:
+    asyncio.run(_exercise_graph_neighbors_count())
+
+
+async def _exercise_graph_neighbors_node_type_filter() -> None:
+    pool = _fixture_pool(
+        [
+            _node("n-center"),
+            _node("n-a"),
+            _node("n-b", graph_id="", node_type="entity"),
+            _node("n-c"),
+            _node("n-d", node_type="entity"),
+            _node("n-other", graph_id=_OTHER_GRAPH),
+            _node("n-wrong-graph", graph_id=_OTHER_GRAPH),
+            _node("n-foreign", project_id="p-other"),
+        ]
+    )
+    store = KnowledgeStore(pool)
+    common = {
+        "project_id": _PROJECT,
+        "graph_id": _GRAPH,
+        "node_id": "n-center",
+        "node_type": "concept",
+    }
+
+    first = await store.list_graph_neighbors(**common, limit=1)
+    second = await store.list_graph_neighbors(**common, limit=1, offset=1)
+    assert (
+        _edge_ids(first),
+        _edge_ids(second),
+        [node.node_type for _edge, node in first + second],
+    ) == (["e-01"], ["e-03"], ["concept", "concept"])
+
+    list_sql, list_params = pool.conn.queries[-1]
+    assert (
+        "n.node_type = $7" in list_sql,
+        "LIMIT $8 OFFSET $9" in list_sql,
+        list_params,
+    ) == (True, True, (_PROJECT, _GRAPH, True, "n-center", "both", None, "concept", 1, 1))
+
+    assert await store.count_graph_neighbors(**common) == 3
+    count_sql, count_params = pool.conn.queries[-1]
+    assert (
+        "n.node_type = $7" in count_sql,
+        "LIMIT" not in count_sql.upper(),
+        "OFFSET" not in count_sql.upper(),
+        count_params,
+    ) == (True, True, True, (_PROJECT, _GRAPH, True, "n-center", "both", None, "concept"))
+
+    assert await store.count_graph_neighbors(
+        project_id=_PROJECT,
+        graph_id=_GRAPH,
+        node_id="n-center",
+    ) == 5
+
+
+def test_graph_neighbors_node_type_filters_before_pagination() -> None:
+    asyncio.run(_exercise_graph_neighbors_node_type_filter())

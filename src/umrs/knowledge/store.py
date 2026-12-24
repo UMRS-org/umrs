@@ -202,6 +202,18 @@ class KnowledgeArtifact:
     updated_at: datetime | None = None
 
 
+# The values the ir_type CHECK of migration 0055 allows.
+_IR_TYPES = frozenset({"code", "document", "schema", "catalog", "embedding"})
+_IR_TYPE_BY_KIND = {"cpp": "code", "cuda": "code"}
+
+
+def ir_type_for(kind: Any) -> str | None:
+    """The ``ir_type`` stored for an artifact kind: C++ and CUDA are code, an
+    allowed value is kept, any other (or none) has no type."""
+    name = str(kind or "")
+    return name if name in _IR_TYPES else _IR_TYPE_BY_KIND.get(name)
+
+
 @dataclass(frozen=True)
 class KnowledgeIRRow:
     """Row from knowledge_ir table."""
@@ -1356,49 +1368,33 @@ class KnowledgeStore:
             )
             return [KnowledgeEdge(**dict(r)) for r in rows]
 
-    async def list_graph_neighbors(
-        self,
+    @staticmethod
+    def _graph_neighbors_selection(
         project_id: str,
         graph_id: str,
         node_id: str,
-        relation: str | None = None,
-        direction: str = "both",
-        limit: int = _GRAPH_NEIGHBORS_MAX_LIMIT,
-        offset: int = 0,
-        *,
-        relation_type: str | None = None,
-    ) -> list[tuple[KnowledgeEdge, KnowledgeNode]]:
-        """Return one bounded page of incident edges and their neighbor nodes.
-
-        ``direction`` is ``outgoing`` (``node_id`` is the source), ``incoming``
-        (it is the target), or ``both``. The edge and node graph scopes both
-        include legacy empty-graph rows only for the project's default graph.
-        Filtering and the neighbor join happen before the deterministic page.
-        ``relation_type`` is accepted as an alias for the verb's field name.
-        """
+        relation: str | None,
+        direction: str,
+        relation_type: str | None,
+        select_clause: str,
+        node_type: str | None = None,
+    ) -> tuple[str, tuple[Any, ...]]:
+        """Build the shared filtered one-hop edge/neighbor-node selection."""
         if relation_type is not None:
             if relation is not None and relation != relation_type:
                 raise ValueError("relation and relation_type must agree")
             relation = relation_type
         if direction not in ("outgoing", "incoming", "both"):
             raise ValueError("direction must be outgoing|incoming|both")
-        bounded_limit = max(0, min(int(limit), _GRAPH_NEIGHBORS_MAX_LIMIT))
-        bounded_offset = max(0, int(offset))
         graph_id = graph_id or default_graph_id(project_id)
         legacy = graph_id == default_graph_id(project_id)
-        params = (
-            project_id,
-            graph_id,
-            legacy,
-            node_id,
-            direction,
-            relation,
-            bounded_limit,
-            bounded_offset,
-        )
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                """WITH incident AS (
+        params = (project_id, graph_id, legacy, node_id, direction, relation)
+        node_type_clause = ""
+        if node_type is not None:
+            node_type_clause = " AND n.node_type = $7"
+            params += (node_type,)
+        return (
+            f"""WITH incident AS (
                        SELECT e.edge_id, e.project_id, e.source_id, e.target_id,
                               e.relation_type, e.content, e.created_at, e.graph_id,
                               e.status, e.confidence,
@@ -1414,7 +1410,45 @@ class KnowledgeStore:
                          )
                          AND ($6::text IS NULL OR e.relation_type = $6)
                    )
-                   SELECT i.edge_id, i.project_id, i.source_id, i.target_id,
+                   SELECT {select_clause}
+                   FROM incident i
+                   JOIN knowledge_nodes n
+                     ON n.node_id = i.neighbor_id
+                    AND n.project_id = $1
+                    AND (n.graph_id = $2 OR (n.graph_id = '' AND $3))
+                    {node_type_clause}""",
+            params,
+        )
+
+    async def list_graph_neighbors(
+        self,
+        project_id: str,
+        graph_id: str,
+        node_id: str,
+        relation: str | None = None,
+        direction: str = "both",
+        limit: int = _GRAPH_NEIGHBORS_MAX_LIMIT,
+        offset: int = 0,
+        *,
+        relation_type: str | None = None,
+        node_type: str | None = None,
+    ) -> list[tuple[KnowledgeEdge, KnowledgeNode]]:
+        """Return one bounded page of incident edges and their neighbor nodes.
+
+        ``direction`` is ``outgoing`` (``node_id`` is the source), ``incoming``
+        (it is the target), or ``both``. The edge and node graph scopes both
+        include legacy empty-graph rows only for the project's default graph.
+        Filtering and the neighbor join happen before the deterministic page.
+        ``relation_type`` is accepted as an alias for the verb's field name.
+        """
+        selection, params = self._graph_neighbors_selection(
+            project_id,
+            graph_id,
+            node_id,
+            relation,
+            direction,
+            relation_type,
+            """i.edge_id, i.project_id, i.source_id, i.target_id,
                           i.relation_type, i.content, i.created_at, i.graph_id,
                           i.status, i.confidence,
                           n.node_id AS neighbor_node_id,
@@ -1428,14 +1462,19 @@ class KnowledgeStore:
                           n.updated_at AS neighbor_updated_at,
                           n.graph_id AS neighbor_graph_id,
                           n.status AS neighbor_status,
-                          n.confidence AS neighbor_confidence
-                   FROM incident i
-                   JOIN knowledge_nodes n
-                     ON n.node_id = i.neighbor_id
-                    AND n.project_id = $1
-                    AND (n.graph_id = $2 OR (n.graph_id = '' AND $3))
+                          n.confidence AS neighbor_confidence""",
+            node_type,
+        )
+        bounded_limit = max(0, min(int(limit), _GRAPH_NEIGHBORS_MAX_LIMIT))
+        bounded_offset = max(0, int(offset))
+        limit_param = len(params) + 1
+        offset_param = len(params) + 2
+        params += (bounded_limit, bounded_offset)
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"""{selection}
                    ORDER BY i.edge_id, n.node_id
-                   LIMIT $7 OFFSET $8""",
+                   LIMIT ${limit_param} OFFSET ${offset_param}""",
                 *params,
             )
         return [
@@ -1469,6 +1508,32 @@ class KnowledgeStore:
             )
             for row in rows
         ]
+
+    async def count_graph_neighbors(
+        self,
+        project_id: str,
+        graph_id: str,
+        node_id: str,
+        relation: str | None = None,
+        direction: str = "both",
+        *,
+        relation_type: str | None = None,
+        node_type: str | None = None,
+    ) -> int:
+        """Count every row in the filtered one-hop selection, without paging."""
+        selection, params = self._graph_neighbors_selection(
+            project_id,
+            graph_id,
+            node_id,
+            relation,
+            direction,
+            relation_type,
+            "COUNT(*)",
+            node_type,
+        )
+        async with self._pool.acquire() as conn:
+            value = await conn.fetchval(selection, *params)
+        return int(value or 0)
 
     async def insert_event(
         self,

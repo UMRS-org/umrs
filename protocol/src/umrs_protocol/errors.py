@@ -292,6 +292,10 @@ MCP_ERRORS = {
     # any existing lane (no trusted:<host> venue rail exists yet) —
     # 403 by name, never approximated.
     "mcp.trust_class_denied": 403,
+    # Stored credentials are sealed: no key on this server / a stored
+    # credential the present key does not open (register it again).
+    "mcp.sealing_unavailable": 503,
+    "mcp.credential_unreadable": 409,
 }
 
 KNOWLEDGE2_ERRORS = {
@@ -363,6 +367,8 @@ KNOWLEDGEGRAPHS_ERRORS = {
     "knowledgegraphs.bad_request": 400,
     # D-35 two-tier: promotion is a human decision — agents are refused.
     "knowledgegraphs.forbidden": 403,
+    # ADR-118 D-8: the access list changed while the request was judged.
+    "knowledgegraphs.conflict": 409,
 }
 
 USERSOURCES_ERRORS = {
@@ -561,6 +567,8 @@ SOURCES_ERRORS = {
     "sources.client_lane_source": 409,
     # An import was valid and allowed, but no transfer worker runs here.
     "sources.server_lane_unavailable": 503,
+    # The transfer worker answered, but could not read the source.
+    "sources.remote_failed": 502,
 }
 
 KNOWLEDGEGUARD_ERRORS = {
@@ -797,6 +805,30 @@ RAIL_ERRORS = {
     # ADR-098 D-6 (SH-H1b, 2026-11-27): a host-bound lease presented with
     # another host's token, on the worker rail or the inference proxy.
     "rail.host_mismatch": 403,
+}
+
+HOSTS_ERRORS = {
+    # ADR-098 D-5 (SH-H3a, 2026-12-24): the agent host routes (/umrs/hosts).
+    # The 401s name why a host token was refused.
+    "hosts.agent_api_disabled": 404,
+    "hosts.not_registered": 404,
+    "hosts.bad_request": 400,
+    "hosts.body_too_large": 413,
+    "hosts.unavailable": 503,
+    "hosts.host_token_required": 401,
+    "hosts.host_token_invalid": 401,
+    "hosts.host_token_expired": 401,
+    "hosts.host_token_replayed": 401,
+    "hosts.host_unenrolled": 401,
+}
+
+ENROLL_ERRORS = {
+    # ADR-098 D-5 (SH-H3a, 2026-12-24): redeeming a one-time enrollment token.
+    "enroll.token_invalid": 401,
+    "enroll.token_used": 401,
+    "enroll.token_expired": 401,
+    "enroll.already_enrolled": 409,
+    "enroll.key_invalid": 400,
 }
 
 
@@ -1212,6 +1244,24 @@ class PlatformError:
         )
 
     @classmethod
+    def hosts(cls, name: str, message: str, **detail: Any) -> PlatformError:
+        return cls(
+            code=f"hosts.{name}",
+            message=message,
+            http_status=HOSTS_ERRORS[f"hosts.{name}"],
+            detail=detail,
+        )
+
+    @classmethod
+    def enroll(cls, name: str, message: str, **detail: Any) -> PlatformError:
+        return cls(
+            code=f"enroll.{name}",
+            message=message,
+            http_status=ENROLL_ERRORS[f"enroll.{name}"],
+            detail=detail,
+        )
+
+    @classmethod
     def adaptive(cls, name: str, message: str, **detail: Any) -> PlatformError:
         return cls(
             code=f"adaptive.{name}",
@@ -1612,6 +1662,8 @@ def known_error_codes() -> dict[str, int]:
         HPCACCESS_ERRORS,
         ONTOLOGY_ERRORS,
         RAIL_ERRORS,
+        HOSTS_ERRORS,
+        ENROLL_ERRORS,
     ):
         out.update(fam)
     return out

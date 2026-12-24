@@ -77,7 +77,7 @@ def test_concurrent_races_still_bounded_even_with_parallel_claims(info_dir: str)
 
 
 class _RealDictCursor:
-    """psycopg2.RealDictCursor-shaped page for mark_attempt_failed's three SQLs."""
+    """psycopg2.RealDictCursor-shaped page for mark_attempt_failed's SQLs."""
 
     def __init__(self, conn):
         self._conn = conn
@@ -94,6 +94,8 @@ class _RealDictCursor:
         if "UPDATE job_attempts" in stitched and "RETURNING job_id, attempt_no" in stitched:
             self._rows = [{"job_id": self._conn.job["job_id"], "attempt_no": 1}]
             self._conn.updates.append(("attempt_failed", params))
+        elif "SELECT COUNT(*) AS tries" in stitched:
+            self._rows = [{"tries": 1}]
         elif "SELECT * FROM jobs" in stitched:
             self._rows = [self._conn.job_row]
         elif "UPDATE jobs SET" in stitched:
