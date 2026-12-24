@@ -62,7 +62,7 @@ def _spec():
 
 
 def test_disabled_users_session_is_torn_down_on_the_next_check(monkeypatch):
-    monkeypatch.setattr(ac, "load_record", lambda _name: None)
+    monkeypatch.setattr(ac, "read_record", lambda _name: None)
     broker = _broker()
     lease = _lease(broker, project="p1", session="sess-1")
     backend, prov, checker = _lane(broker, lease.lease_id)
@@ -80,7 +80,7 @@ def test_disabled_users_session_is_torn_down_on_the_next_check(monkeypatch):
 
 
 def test_a_queued_session_of_a_disabled_user_never_comes_up(monkeypatch):
-    monkeypatch.setattr(ac, "load_record", lambda _name: _rec(disabled=True))
+    monkeypatch.setattr(ac, "read_record", lambda _name: _rec(disabled=True))
     backend, prov, _checker = _lane(_broker(), "lease-x")
     job = SimpleNamespace(job_id="job-1", spec=_spec())
     with pytest.raises(RuntimeError, match="account_disabled"):

@@ -321,6 +321,13 @@ class UserStore:
         row = pg_read_record(authority_pool(), self.authority_venue(), username)
         return None if row is None or is_closed(row) else row
 
+    def closed(self, username: str) -> UserRecord | None:
+        """The closed record of an account deleted under the pg authority."""
+        if not (pg_is_authority() and _VALID_USERNAME_RE.match(username)):
+            return None
+        row = pg_read_record(authority_pool(), self.authority_venue(), username)
+        return row if row is not None and is_closed(row) else None
+
     def _authority_write(self, path: Path, data: dict[str, Any]) -> None:
         """The row first; the file is its export. A database failure writes
         nothing; a file failure names the command that writes it again."""

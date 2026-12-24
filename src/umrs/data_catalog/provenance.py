@@ -249,9 +249,65 @@ def record(conn: Any, row: ObjectProvenance) -> None:
         cur.execute(_INSERT, _row_values(row))
 
 
-def record_best_effort(pool: Any, row: ObjectProvenance) -> bool:
-    """:func:`record` on a pooled connection, committed; False (logged) on
-    any failure or when *pool* is None. Never raises."""
+#: The key of ``source_ref`` with the verdict of each intake upload that made
+#: this object version: ``{upload record id: verified | mismatch}``. The same
+#: bytes sent again have the same ETag and so the same row, but one upload may
+#: have declared another hash than the next.
+UPLOAD_VERDICTS = "upload_verdicts"
+
+_NEW = (
+    "size",
+    "sha256",
+    "sha256_state",
+    "content_type",
+    "source_kind",
+    "source_ref",
+    "uploader",
+    "project_id",
+    "execution_id",
+    "step",
+    "derivative_of",
+)
+_INSERT_UPLOAD = _INSERT.replace(
+    "DO NOTHING",
+    f"DO UPDATE SET {', '.join(f'{name} = EXCLUDED.{name}' for name in _NEW)}, "
+    "created_at = now(), verified_at = NULL "
+    "WHERE object_provenance.sha256_state = 'mismatch' "
+    "AND object_provenance.source_ref->>'intake_upload' "
+    "IS DISTINCT FROM EXCLUDED.source_ref->>'intake_upload' "
+    f"AND object_provenance.source_ref->'{UPLOAD_VERDICTS}'"
+    "->>(EXCLUDED.source_ref->>'intake_upload') IS NULL",
+)
+
+
+def record_upload(conn: Any, row: ObjectProvenance) -> None:
+    """:func:`record` for a completed intake upload (``source_ref`` names it).
+
+    A row left at ``mismatch`` by an earlier upload of the same bytes starts
+    over as *row*: that object was deleted, and its recorded hash must not
+    judge the new one. A verdict on this same upload stays, so a completion
+    may be repeated."""
+    _check(row)
+    with conn.cursor() as cur:
+        cur.execute(_INSERT_UPLOAD, _row_values(row))
+
+
+def upload_verdict(row: ObjectProvenance, upload_id: str) -> str | None:
+    """What ``OBJECT_VERIFY`` said about the object of upload *upload_id*
+    (``verified`` or ``mismatch``), None while it said nothing. The verdict on
+    another upload of the same bytes is not an answer. A row that names no
+    verdict was judged by a server older than :data:`UPLOAD_VERDICTS`: its
+    state is the verdict on the upload that made the row."""
+    said = row.source_ref.get(UPLOAD_VERDICTS)
+    if said is not None:
+        return said.get(upload_id)
+    own = row.source_ref.get("intake_upload") == upload_id
+    return row.sha256_state if own and row.sha256_state != "pending" else None
+
+
+def record_best_effort(pool: Any, row: ObjectProvenance, write: Any = record) -> bool:
+    """*write* (:func:`record`) on a pooled connection, committed; False
+    (logged) on any failure or when *pool* is None. Never raises."""
     if pool is None:
         return False
     try:
@@ -262,7 +318,7 @@ def record_best_effort(pool: Any, row: ObjectProvenance) -> bool:
         )
         return False
     try:
-        record(conn, row)
+        write(conn, row)
         conn.commit()
         return True
     except Exception:  # same: the object stays legacy, verifiable later
@@ -790,6 +846,36 @@ def _write_verdict(conn: Any, outcome: VerifyOutcome, content_type: Any) -> None
         )
 
 
+_ADD_UPLOAD_VERDICT = (
+    "UPDATE object_provenance SET source_ref = source_ref || jsonb_build_object("
+    f"'{UPLOAD_VERDICTS}', COALESCE(source_ref->'{UPLOAD_VERDICTS}', '{{}}'::jsonb) "
+    "|| jsonb_build_object(%s::text, %s::text)) "
+    "WHERE bucket = %s AND key = %s AND etag = %s"
+)
+
+
+def _write_upload_verdict(conn: Any, outcome: VerifyOutcome, upload_id: str) -> None:
+    """Note on the version's row which upload this verdict is about."""
+    with conn.cursor() as cur:
+        cur.execute(
+            _ADD_UPLOAD_VERDICT,
+            (
+                upload_id,
+                outcome.sha256_state,
+                outcome.bucket,
+                outcome.key,
+                outcome.etag,
+            ),
+        )
+
+
+def made_by_another_upload(head: dict[str, Any], upload_id: str) -> bool:
+    """The object's metadata names an intake upload, and not *upload_id*. The
+    same bytes sent again keep the ETag, so only this tells them apart."""
+    maker = (head.get("Metadata") or {}).get("upload_manifest_id")
+    return bool(upload_id and maker and maker != upload_id)
+
+
 def _live_version(s3_client: Any, bucket: str, key: str) -> tuple[dict[str, Any], str]:
     head = _head(s3_client, bucket, key)
     etag = _etag_of(head)
@@ -805,6 +891,8 @@ def verify_object(
     key: str,
     *,
     declared_sha256: str = "",
+    expected_etag: str = "",
+    upload_id: str = "",
 ) -> VerifyOutcome:
     """Re-read ``bucket/key`` inside UMRS, compare, and record the verdict on
     *conn* (the caller commits).
@@ -814,11 +902,19 @@ def verify_object(
     otherwise, with the reason. A legacy object (no row) is attested on
     demand: it gets a row with the computed hash. Raises
     :class:`ObjectUnreadable` when the object is gone or changed while it
-    was read (the ETag before and after differ): no verdict then."""
+    was read (the ETag before and after differ), or when *expected_etag* names
+    a version another write replaced: no verdict then (the declared hash is
+    that version's, so judging the newer bytes by it would condemn them).
+    With *upload_id* (an intake upload record) the object must be that
+    upload's, and the verdict is kept under its id (:data:`UPLOAD_VERDICTS`)."""
     head, etag = _live_version(s3_client, bucket, key)
+    replaced = made_by_another_upload(head, upload_id)
+    if replaced or (expected_etag and etag != expected_etag):
+        raise ObjectUnreadable(f"{bucket}/{key}: a newer version replaced this one")
     with _VERIFY_SLOTS:
         got = _reread(s3_client, bucket, key)
-    if _live_version(s3_client, bucket, key)[1] != etag:
+    after, etag_after = _live_version(s3_client, bucket, key)
+    if etag_after != etag or made_by_another_upload(after, upload_id):
         raise ObjectUnreadable(f"{bucket}/{key} changed while it was verified")
     row = lookup(conn, bucket, key, etag)
     reason = _mismatch_reason(got, head, etag, (row.sha256, declared_sha256))
@@ -834,11 +930,20 @@ def verify_object(
         observed_sha256=got.sha256,
     )
     _write_verdict(conn, outcome, head.get("ContentType"))
+    if upload_id:
+        _write_upload_verdict(conn, outcome, upload_id)
     return outcome
 
 
 def verify_object_pooled(
-    pool: Any, s3_client: Any, bucket: str, key: str, *, declared_sha256: str = ""
+    pool: Any,
+    s3_client: Any,
+    bucket: str,
+    key: str,
+    *,
+    declared_sha256: str = "",
+    expected_etag: str = "",
+    upload_id: str = "",
 ) -> VerifyOutcome:
     """:func:`verify_object` on a pooled connection, committed. Unlike the
     writers' best-effort calls this one raises: a verify with nowhere to
@@ -848,7 +953,13 @@ def verify_object_pooled(
     conn = pool.getconn()
     try:
         outcome = verify_object(
-            s3_client, conn, bucket, key, declared_sha256=declared_sha256
+            s3_client,
+            conn,
+            bucket,
+            key,
+            declared_sha256=declared_sha256,
+            expected_etag=expected_etag,
+            upload_id=upload_id,
         )
         conn.commit()
         return outcome
@@ -870,6 +981,7 @@ __all__ = [
     "SERVER_ONLY_PREFIXES",
     "SHA256_STATES",
     "SOURCE_KINDS",
+    "UPLOAD_VERDICTS",
     "HashedObject",
     "ObjectProvenance",
     "ObjectRef",
@@ -887,18 +999,21 @@ __all__ = [
     "lookup_derivatives_best_effort",
     "lookup_many",
     "lookup_many_best_effort",
+    "made_by_another_upload",
     "output_prefix_rule",
     "provenance_pool",
     "provenance_row",
     "record",
     "record_best_effort",
     "record_step_outputs",
+    "record_upload",
     "release_create_only",
     "reserve_create_only",
     "rows_of_execution",
     "rows_of_execution_best_effort",
     "rows_of_execution_or_none",
     "set_provenance_pool",
+    "upload_verdict",
     "verify_object",
     "verify_object_pooled",
 ]

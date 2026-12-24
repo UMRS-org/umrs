@@ -345,6 +345,8 @@ def _durable_attempts_left(job_id: str) -> bool:
     """The job store's view at run end: False when the durable job is gone,
     cancelled or out of attempts; True when it may run again or the store
     is not there or not readable."""
+    from umrs.jobs.tries import tries_of
+
     try:
         store = durable_job_store()
         if store is None:
@@ -354,7 +356,7 @@ def _durable_attempts_left(job_id: str) -> bool:
             return False
         if str(getattr(job.status, "value", job.status)).lower() in _SPENT:
             return False
-        return bool(job.can_retry(len(store.get_attempts_for_job(job_id))))
+        return bool(job.can_retry(tries_of(store.get_attempts_for_job(job_id))))
     except Exception:
         logger.warning("step lane: durable job %s unreadable", job_id, exc_info=True)
         return True

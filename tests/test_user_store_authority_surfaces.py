@@ -16,7 +16,7 @@ from tests.user_authority_lanes import (
     open_real_pool,
     put_row,
 )
-from umrs.admin.account_cascade import read_record
+from umrs.admin.account_cascade import ACCOUNT_DISABLED, read_record, standing_now
 from umrs.admin.user_authority import AUTHORITY_ENV, UserStoreUnavailable
 from umrs.admin.user_drift import (
     enforce_user_store_authority_at_startup,
@@ -89,6 +89,18 @@ def test_admin_only_on_file_is_no_account_under_pg(pg, files):
 def test_subject_mapped_file_is_no_account_under_pg(pg, files):
     _write_file(files, "ghost", role="admin", oidc_subject="4242")
     assert read_record("4242") is None
+
+
+def test_a_deleted_account_counts_as_disabled_not_as_unknown(pg, files):
+    """What it left running passed the standing check once it was deleted."""
+    store = UserStore()
+    store.create("alice")
+    assert standing_now("alice", "p1", pool=pg) is None
+    store.delete("alice")
+    assert standing_now("alice", "p1", pool=pg) == ACCOUNT_DISABLED
+    assert standing_now("nobody", "p1", pool=pg) is None
+    store.create("alice")
+    assert standing_now("alice", "p1", pool=pg) is None
 
 
 def test_row_disable_beats_a_stale_enabled_file(pg, files):

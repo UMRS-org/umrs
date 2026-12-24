@@ -55,6 +55,7 @@ security ones (:data:`DATA_FAMILIES`, written through :func:`emit_data`):
     data.source_revoked       an external data source was disconnected
     data.source_refused       the site's ``sources`` setting refused a source
     data.import_refused       an import from a source was refused
+    data.import_queued        an import from a source was queued
 
 Later ADR-115 slices add ``data.*`` names here (tree, stream, import,
 batch launch); none is emitted before its slice lands.
@@ -276,6 +277,15 @@ DATA_FAMILIES: dict[str, dict[str, str]] = {
         "reason": "code",
         "kind": "code",
         "host": "host",
+    },
+    "data.import_queued": {
+        "source_id": "id",
+        "kind": "code",
+        "lane": "code",
+        "host": "host",
+        "bucket": "id",
+        "files": "int",
+        "job_id": "id",
     },
     "data.import_refused": {
         "source_id": "id",

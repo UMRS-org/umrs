@@ -727,6 +727,16 @@ def check_umrs_config_directory():
 # ---------------------------------- CLI ------------------------------------
 
 
+def _install_import_rule() -> None:
+    """Load the rule for the destination of an import (``umrs.api.sources``
+    installs it) before the job runtime starts: the HTTP sidecar loads it only
+    later, or never. Without it the imports wait."""
+    try:
+        import umrs.api.sources  # noqa: F401
+    except Exception as exc:  # noqa: BLE001 - the server runs without imports
+        print(f"Warning: source imports wait, their rule did not load: {exc}")
+
+
 def _refuse_unknown_step_executor() -> None:
     """Exit with code 78 when the site names a step executor that does not exist.
 
@@ -936,6 +946,7 @@ def main():
 
     register_bucket_registry(server_cfg.buckets_cfg)
 
+    _install_import_rule()
     booted_at = time.time()
     durable_job_runtime = start_durable_job_runtime_from_env()
     _start_step_lane_reaper(booted_at, durable_job_runtime)

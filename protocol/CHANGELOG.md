@@ -47,9 +47,15 @@ removals happen only at a major version (see `errors.py`).
   the setting does not list the kind or the exact host),
   `sources.sealing_unavailable` (503, the server has no transfer recipient
   key; nothing is stored unsealed), `sources.client_lane_source` (409, an
-  import asked of a source the client fetches) and
+  import asked of a source the client fetches),
   `sources.server_lane_unavailable` (503, the import was valid and allowed
-  but no transfer worker runs on this server).
+  but no transfer worker runs on this server, or it does not answer) and
+  `sources.remote_failed` (502, the transfer worker could not read the
+  source).
+- an upload record (`GET /umrs/uploads/manifests/{id}`) that was `verifying`
+  now ends as `aborted`, with the reason in `error_note`, when its object was
+  deleted before it was verified, as it did for a replaced one. No code is
+  added.
 - `knowledgegraphs.conflict` (409): the access list of a graph changed while
   `PUT /umrs/knowledge/graphs/{graph_id}/access` was judged; nothing is
   written. `PUT /umrs/scientific-catalogs/{catalog_id}/access` answers
@@ -127,6 +133,17 @@ removals happen only at a major version (see `errors.py`).
 
 ### Changed
 
+- the status of a fan-out parent (`GET /umrs/jobs/{id}`, any job type) stays
+  `running` until every child has ended; before, it was `failed` at the first
+  failed child. A child whose dependency failed or was cancelled is
+  `cancelled`, and `spec._fan_out.cancelled` says why (`by`: `request`,
+  `parent` or `dependency`, and `reason`). `POST /umrs/jobs/{id}/cancel` on a
+  parent that is `all_complete` answers 409 `jobs.conflict`, and so does
+  `/retry` or `/reproduce` on a child whose dependency failed or was
+  cancelled.
+- `/retry` and `/reproduce` give a job its whole budget of tries again.
+  `attempt_no` still counts up, so it may exceed `desired_max_attempts`; an
+  attempt that does not count has `metrics.not_counted`.
 - `scientificcatalogs.forbidden` (403, existing code) now also answers
   `PUT /umrs/scientific-catalogs/{catalog_id}/access` when an added entry
   reaches outside the catalog's project and the caller is neither the project

@@ -104,6 +104,18 @@ def require_open_record(manifest: IntakeUploadManifest) -> None:
         _refuse("conflict", f"the upload is {manifest.status}; it takes no parts")
 
 
+def require_client_lane(manifest: IntakeUploadManifest) -> None:
+    """409 for the transfer worker's record: its bytes come from the source
+    alone, so its owner may watch or abort it, never send a part or complete
+    it (provenance says the server fetched them)."""
+    if manifest.is_server_lane:
+        _refuse(
+            "conflict",
+            "the site's transfer worker is importing this file; it takes no "
+            "parts from a client",
+        )
+
+
 def part_sha256(header: str | None) -> str:
     """The part's declared SHA-256 (64 lowercase hex), else 400."""
     value = (header or "").strip().lower()
@@ -371,6 +383,7 @@ async def receive_part(
     temporary file while it is hashed, sent to S3, and the file dropped.
     """
     require_open_record(manifest)
+    require_client_lane(manifest)
     sha256 = part_sha256(sha256_header)
     expected = part_target_size(manifest, part_no)
     earlier = received_part(manifest, part_no, sha256)

@@ -294,6 +294,7 @@ class TestJobTypes:
             "hpc_script",
             "mcp_server",
             "object_verify",
+            "source_import",
         ]
         actual = [t.value for t in JobType]
         assert set(expected) == set(actual)

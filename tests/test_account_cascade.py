@@ -81,7 +81,8 @@ class _Pool:
 
 
 class _Jobs:
-    """JobStore slice: ``list_jobs`` + ``cancel_job`` over in-memory jobs."""
+    """JobStore slice: the reads of a cascade + ``cancel_job`` over in-memory
+    jobs."""
 
     site_name = SITE
 
@@ -89,19 +90,27 @@ class _Jobs:
         self.jobs = jobs
         self.cancelled: list[str] = []
 
-    def list_jobs(self, *, user_id, project_id, status, limit):
-        del limit
+    def list_jobs_page(self, filters, *, after=None, limit=100):
+        del after, limit
         return [
             j
             for j in self.jobs
-            if j.user_id == user_id
-            and j.status == status.value
-            and (not project_id or j.project_id == project_id)
+            if j.user_id == filters.user_id
+            and j.status == filters.status
+            and (not filters.project_id or j.project_id == filters.project_id)
         ]
+
+    def import_owners(self, statuses):
+        return {
+            (j.user_id, j.project_id)
+            for j in self.jobs
+            if j.job_type == JobType.SOURCE_IMPORT and j.status in statuses
+        }
 
     def cancel_job(self, job_id, reason=""):
         del reason
         self.cancelled.append(job_id)
+        self.jobs = [j for j in self.jobs if j.job_id != job_id]
 
 
 class _Curve:
@@ -232,6 +241,7 @@ class TestRunCascade:
         (row,) = conn.audit_rows()  # exactly one event
         assert (row[3], row[4], result.audited) == (ac.CASCADE_EVENT, "admin-cli:root", True)
         details = json.loads(row[9])
+        assert (result.jobs_left, row[7]) == (False, "success")
         assert {k: details[k] for k in ("user", "leases_revoked", "jobs_cancelled", "venue")} == {
             "user": "alice",
             "leases_revoked": 2,
@@ -274,7 +284,7 @@ class TestRunCascade:
 
     def test_a_failing_job_store_still_revokes_and_audits(self):
         class _BrokenJobs(_Jobs):
-            def list_jobs(self, **_kw):
+            def list_jobs_page(self, *_a, **_kw):
                 raise RuntimeError("jobs table gone")
 
         broker, conn = _broker(), _Conn()
@@ -290,6 +300,30 @@ class TestRunCascade:
             audit_pool=_Pool(conn),
         )
         assert (result.leases_revoked, result.jobs_cancelled, result.audited) == (1, 0, True)
+        assert (result.jobs_left, conn.audit_rows()[0][7]) == (True, "error")
+
+    def test_a_job_that_cannot_be_cancelled_is_no_success(self):
+        """The audit row said ``success`` while a copy went on."""
+
+        class _Busy(_Jobs):
+            def cancel_job(self, job_id, reason=""):
+                if job_id == "j-busy":
+                    raise RuntimeError("lock is held")
+                super().cancel_job(job_id, reason)
+
+        conn, jobs = _Conn(), _Busy([_job("j-busy"), _job("j-1")])
+        result = ac.run_cascade(
+            "alice",
+            project=None,
+            reason="r",
+            actor="a",
+            trigger="sweep",
+            broker=_broker(),
+            job_store=jobs,
+            audit_pool=_Pool(conn),
+        )
+        assert (result.jobs_cancelled, result.jobs_left, jobs.cancelled) == (1, True, ["j-1"])
+        assert conn.audit_rows()[0][7] == "error"
 
 
 class TestSidecarWiring:
@@ -415,6 +449,27 @@ class TestSweep:
         assert (curve.revoked, jobs.cancelled) == (["alice"], ["j1"])
         assert len(conn.audit_rows()) == 1
         assert sweep.run_once() == []  # nothing left: no repeat event
+
+    def test_an_owner_known_only_by_an_open_import_is_checked(self, monkeypatch):
+        """No lease and no site account: the import ran on with the project's
+        credential."""
+        monkeypatch.setenv("UMRS_PROJECT_MEMBERSHIP", "enforce")
+        kind = JobType.SOURCE_IMPORT
+        jobs = _Jobs(
+            [
+                _job("j-old", kind=kind),
+                _job("j-kept", project="p2", kind=kind),
+                _job("j-bob", user="bob", kind=kind),
+            ]
+        )
+        records = {"alice": _rec(projects=("p2",)), "bob": _rec("bob", disabled=True)}
+        sweep, _conn = _sweep(_broker(), records, jobs=jobs, curve=_Curve())
+        assert {(r.user, r.reason) for r in sweep.run_once()} == {
+            ("alice", ac.MEMBERSHIP_REVOKED),
+            ("bob", ac.ACCOUNT_DISABLED),
+        }
+        assert sorted(jobs.cancelled) == ["j-bob", "j-old"]
+        assert sweep.run_once() == []
 
     def test_ex_member_loses_only_that_project_under_enforce(self, monkeypatch):
         monkeypatch.setenv("UMRS_PROJECT_MEMBERSHIP", "enforce")
@@ -675,7 +730,7 @@ def test_an_unreadable_standing_warns_once_a_minute(monkeypatch, caplog):
     def _boom(_name):
         raise RuntimeError("users table unreachable")
 
-    monkeypatch.setattr(ac, "load_record", _boom)
+    monkeypatch.setattr(ac, "read_record", _boom)
     monkeypatch.setattr(ac, "_unreadable_warned_at", {}, raising=False)
     with caplog.at_level(logging.DEBUG, logger=ac.__name__):
         for _ in range(5):

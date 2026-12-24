@@ -317,13 +317,109 @@ How a credential is kept:
   refused create names the fields at fault and never repeats a value.
 - Disconnecting a source erases its sealed credential.
 
-The API process never contacts a source. Browsing a source and fetching from
-it belong to the transfer worker, which this version does not include: an
-import that passes every check answers 503 `sources.server_lane_unavailable`,
-and nothing is queued.
+The API process never contacts a source. Browsing a source
+(`GET /umrs/sources/{id}/tree`) and fetching from it belong to the transfer
+worker, a process of its own (`python -m umrs.transfer`):
+
+| Setting | Process | Meaning |
+|---|---|---|
+| `UMRS_TRANSFER_SEAL_PUBKEY_B64` | both | the public half of the transfer keypair |
+| `UMRS_TRANSFER_UNSEAL_PRIVKEY_PATH` | worker only | file with the private half; the worker does not start when it does not match |
+| `UMRS_TRANSFER_TOKEN_PATH` | both | file with the shared secret (32 characters or more) |
+| `UMRS_TRANSFER_URL` | server | where the worker answers on the internal network |
+| `UMRS_TRANSFER_HOST`, `UMRS_TRANSFER_PORT` | worker | listen address (default `127.0.0.1:8445`) |
+
+The worker also needs the server's database, object store and site settings.
+Under a login role of its own, that role needs `umrs_transfer` (migration
+0172: read of `data_sources`, the sealed columns included), read and write of
+the intake upload, provenance, disk ledger and job tables, and read of the
+schema version, session policy and project storage tables. Publish its port
+to no user. Without `UMRS_TRANSFER_URL` and the secret, an import and a tree
+read answer 503 `sources.server_lane_unavailable` and nothing is queued.
+
+`POST /umrs/sources/{id}/import` answers 202 with a parent job that has one
+`source_import` job per file, so a file that failed retries alone. The parent
+is `running` until every file has ended; then it is `failed` if one failed,
+else `cancelled` if one was cancelled, else `all_complete`. Cancelling
+the parent cancels the files that have not ended, also after some have
+failed; retrying it runs the failed and cancelled files again, and no other.
+Retrying one file sets the parent back to `running`, unless the parent itself
+was cancelled: that stays until the parent is retried. A retry gives a file
+all its tries again. A server restart does not use up a try of a file that
+still waited for the worker (up to 20 restarts). A file
+lands under `prefix`, or under `intake/<kind>/<source name>` when none is
+named, and keeps its remote path. No other route makes such a job, for admins
+either. The server hands a file over when the worker has a free slot, and
+checks at that moment that the job's owner may still write the destination
+bucket, that the account is not disabled and, where project membership is
+enforced (`UMRS_PROJECT_MEMBERSHIP=enforce`), that the owner is still in the
+project. Only a definite "no" fails the file. When the check has no answer (the
+database or a project's storage binding is away), the files wait: that user's
+files in that project are not checked again for 15 seconds, and other users'
+imports go on. The pause doubles while that user's checks stay without an
+answer, up to 4 minutes. After two users in a row without an answer, no file
+is checked for 15 seconds. While files of more than one user wait, a user holds
+at most half of the worker's slots and the users take turns; a user who waits
+alone may hold them all. The server hands the worker identifiers only. The worker reads the job and the source itself
+and checks again:
+
+- the job is still running this attempt, and the source is still its owner's
+  or their project's. The account's own standing is the server's to check: its
+  account sweep (every 30 seconds) cancels the open imports of a disabled or
+  deleted account and, under `enforce`, of a former member. When a job could
+  not be listed or cancelled, the `account.cascade` audit event has the outcome
+  `error` and `jobs_left: true`, and the next sweep tries again;
+- the source is server-lane and the site lists its kind and host (the worker
+  reads the site settings when it starts);
+- the owner's web policy (session policy rules) does not rule the host out;
+- each connection is `https` to that one host and port, read-only, to an
+  address checked just before. A listed name must resolve to public addresses
+  only; an internal server is listed by its address. Loopback, link-local and
+  metadata addresses are always refused, and no redirect is followed.
+
+The worker repeats these checks before each part of a file and each time it
+opens a dropped connection again. A cancelled import, or one whose source was
+disconnected, stops there: within one 64 MiB part.
+
+A directory listing may take 35 seconds in all and 1000 entries. The worker
+reads at most 16 at once and 4 of one source, the server 8 at once and 3 for
+one user; one more answers 503 `sources.unavailable` at once.
+
+A listed name is reached even when its public address is in the site's
+`denied_networks`: the exact entry is the operator's exception.
+
+An answer about files is refused above 4 MiB (256 KiB about one file), 100,000
+XML elements or 32 levels, and when a tag is longer than 16 KiB, a namespace
+longer than 1 KiB, or all names together longer than 8 MiB. It must be UTF-8 or
+another encoding that extends ASCII.
+
+A file may take 15 minutes plus one second per MiB, at most 48 hours, and each
+64 MiB part of it 15 minutes plus one second per MiB. A connection that drops
+is opened again; the import gives up after five drops in a row that brought
+less than 1 MiB each.
+
+A file version that is already at the destination, verified or with its verify
+job still open, is not fetched again. An object that was deleted or replaced since
+does not count.
+
+The bytes go through the intake (quota, provenance, `OBJECT_VERIFY`) as an
+upload record with `origin.lane: server`. Its owner may read or abort that
+record, but may not send a part or complete it.
+
+For any completed upload, a client's too: when its object is deleted or
+replaced before `OBJECT_VERIFY` has read it, the record ends as `aborted` with
+the reason in `error_note`, and its reserved bytes are released. A verdict
+counts only for the upload it judged: the same bytes sent again to the same key
+get a verdict of their own.
+
+An `OBJECT_VERIFY` job that fails or is cancelled without a verdict is queued
+again, three jobs in all. After that the server deletes the object, releases
+the reserved bytes and ends the record as `aborted`. While the owner's account
+is disabled, or the owner is out of the project under `enforce`, the record
+waits. A server restart costs a job no try while it waits for its re-read.
 
 Audit events: `data.source_bound`, `data.source_revoked`,
-`data.source_refused` and `data.import_refused`.
+`data.source_refused`, `data.import_queued` and `data.import_refused`.
 
 An upload record's `origin.lane` (`POST /umrs/uploads/manifests`) says who
 fetched the bytes. A caller may say `client`. `server` is the transfer
@@ -392,4 +488,7 @@ Focused coverage lives in:
 - `tests/test_mcp_credentials_sealed.py`
 - `tests/test_source_records.py`
 - `tests/test_source_seal.py`
+- `tests/test_source_egress.py`
+- `tests/test_source_import.py`
+- `tests/test_source_import_lane.py`
 - `tests/test_site_sources_policy.py`

@@ -20,14 +20,17 @@ import logging
 import os
 import time
 import uuid
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import psycopg2
 from psycopg2.extras import RealDictCursor
 
 from umrs.metrics import METRICS
 
+from . import fan_out
 from .models import (
     ACTIVE_ATTEMPT_STATUSES,
     INFLIGHT_DEDUPE_JOB_TYPES,
@@ -46,6 +49,7 @@ from .models import (
 from .read_query import JobKeysetPosition, JobReadFilters, page_sql, summary_sql
 from .read_summary import SummaryGroup
 from .schema import ensure_schema
+from .tries import tries_used
 from .venue_names import (
     CLUSTER_VENUE_PREFIX,
     is_cluster_venue,
@@ -418,9 +422,7 @@ class JobStore:
         # and an unscoped one wrote venue '' — claimable by every umrs-front
         # server sharing umrs_db (rccs runs refused by ai4s/octopus, R3
         # 2026-10-02). "" (no site.yaml) keeps the pre-venue ANY-claim lane.
-        self.site_name: str = (
-            configured_site_name() if site_name is None else site_name
-        )
+        self.site_name: str = configured_site_name() if site_name is None else site_name
         # WP-10 r2: optional venue-side VectorVersionStore for manifest
         # model-pin enrichment. Boot code may set this on a real venue; it
         # stays None anywhere the venue store is not wired and the manifest
@@ -511,24 +513,41 @@ class JobStore:
         Best-effort by contract: a listener, or loading the job for it, never
         blocks or fails the transition that already committed.
         """
-        # getattr: harnesses build stores without __init__ (object.__new__).
-        own = getattr(self, "_terminal_listeners", ())
-        listeners = [*own, *_PROCESS_TERMINAL_LISTENERS]
-        if not listeners:
+        if not self._all_terminal_listeners():
             return
         try:
             job = self.get_job(job_id)
         except Exception as exc:  # noqa: BLE001 — listeners never block a terminal state
             logger.warning("terminal listeners skipped for job %s: %s", job_id, exc)
             return
-        attempt = self._attempt_or_none(attempt_id)
-        for fn in listeners:
+        self._tell_listeners(job, state, self._attempt_or_none(attempt_id), exit_reason)
+
+    def _all_terminal_listeners(self) -> list[Any]:
+        # getattr: harnesses build stores without __init__ (object.__new__).
+        return [*getattr(self, "_terminal_listeners", ()), *_PROCESS_TERMINAL_LISTENERS]
+
+    def _tell_listeners(
+        self, job: Job, state: str, attempt: Any, exit_reason: str
+    ) -> None:
+        for fn in self._all_terminal_listeners():
             try:
                 fn(job, state, attempt, exit_reason)
             except Exception as exc:  # noqa: BLE001 — best-effort by contract
                 logger.warning(
-                    "terminal listener failed for job %s (%s): %s", job_id, state, exc
+                    "terminal listener failed for job %s (%s): %s",
+                    job.job_id,
+                    state,
+                    exc,
                 )
+
+    def announce_cancelled(self, jobs: list[Job], reason: str = "") -> None:
+        """Count and report jobs a committed transaction cancelled. A member
+        of a fan-out is reported with its own reason."""
+        for job in jobs:
+            why = fan_out.cancel_reason(job.spec) or reason
+            logger.info(f"Cancelled job {job.job_id}: {why}")
+            METRICS.job_cancelled("durable")
+            self._tell_listeners(job, "cancelled", None, why)
 
     def _attempt_or_none(self, attempt_id: str | None) -> Any:
         if not attempt_id:
@@ -578,6 +597,11 @@ class JobStore:
 
             try:
                 yield
+            except psycopg2.Error:
+                # An aborted transaction refuses the unlock too, and the
+                # pooled session would keep the lock.
+                conn.rollback()
+                raise
             finally:
                 cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
 
@@ -813,60 +837,12 @@ class JobStore:
             )
             conn.commit()
 
-    def _reconcile_fan_out_parent(self, conn: Any, child_job_id: str) -> None:
-        """Unblock dependants and aggregate a fan-out parent after child completion."""
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute("SELECT spec FROM jobs WHERE job_id = %s", (child_job_id,))
-            row = cur.fetchone()
-            if not row:
-                return
-            spec = (
-                row["spec"]
-                if isinstance(row["spec"], dict)
-                else json.loads(row["spec"])
-            )
-            parent_id = spec.get("_fan_out", {}).get("parent_job_id")
-            if not parent_id:
-                return
-            cur.execute(
-                "SELECT job_id, status, spec FROM jobs WHERE %s = ANY(fan_out_child_job_ids)",
-                (child_job_id,),
-            )
-            parent = cur.fetchone()
-            if not parent:
-                return
-            cur.execute(
-                "SELECT job_id, status, spec FROM jobs WHERE job_id = ANY(%s)",
-                (parent["spec"].get("_fan_out", {}).get("children", []),),
-            )
-            children = cur.fetchall()
-            statuses = {child["job_id"]: child["status"] for child in children}
-            completed = {JobStatus.COMPLETED.value, JobStatus.ALL_COMPLETE.value}
-            for child in children:
-                child_spec = (
-                    child["spec"]
-                    if isinstance(child["spec"], dict)
-                    else json.loads(child["spec"])
-                )
-                dependencies = child_spec.get("_fan_out", {}).get("depends_on", [])
-                if child["status"] == JobStatus.PLANNED.value and all(
-                    statuses.get(dependency) in completed for dependency in dependencies
-                ):
-                    cur.execute(
-                        """UPDATE jobs SET status = %s, next_run_at = NOW(),
-                           last_state_change_at = NOW() WHERE job_id = %s""",
-                        (JobStatus.QUEUED.value, child["job_id"]),
-                    )
-            if any(status == JobStatus.FAILED.value for status in statuses.values()):
-                parent_status = JobStatus.FAILED.value
-            elif statuses and all(status in completed for status in statuses.values()):
-                parent_status = JobStatus.ALL_COMPLETE.value
-            else:
-                parent_status = JobStatus.RUNNING.value
-            cur.execute(
-                "UPDATE jobs SET status = %s, last_state_change_at = NOW() WHERE job_id = %s",
-                (parent_status, parent_id),
-            )
+    def _reconcile_fan_out_parent(self, conn: Any, child_job_id: str) -> list[Job]:
+        """Settle the fan-out parent of a job that ended, in the transaction
+        that ended it (``fan_out.settle_parent``). Returns the children this
+        cancelled, for :meth:`announce_cancelled` after the commit."""
+        rows = fan_out.settle_parent_of(conn, child_job_id)
+        return [self._row_to_job(row) for row in rows]
 
     def get_job(self, job_id: str) -> Job:
         """Get job by ID."""
@@ -1104,6 +1080,17 @@ class JobStore:
             cur.execute(f"SELECT COUNT(*) FROM jobs{where_clause}", params)
             row = cur.fetchone()
             return int(row[0]) if row else 0
+
+    def import_owners(self, statuses: Iterable[str]) -> set[tuple[str, str]]:
+        """``(user_id, project_id)`` of this site's source imports in one of
+        *statuses* (the account sweep's work list)."""
+        with self._get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT user_id, project_id FROM jobs"
+                " WHERE job_type = %s AND status = ANY(%s) AND venue IN (%s, '')",
+                (JobType.SOURCE_IMPORT.value, list(statuses), self.site_name),
+            )
+            return {(str(user), str(pid or "")) for user, pid in cur.fetchall()}
 
     def live_extension_jobs(self, job_type: JobType) -> list[Job]:
         """Every live row of an extension lane, including terminal jobs with
@@ -1391,6 +1378,7 @@ class JobStore:
         now = datetime.now(timezone.utc).replace(tzinfo=None)
 
         with self._get_conn() as conn, conn.cursor() as cur:
+            fan_out.lock_family_of_attempt(conn, attempt_id)
             # Update attempt
             cur.execute(
                 """
@@ -1444,7 +1432,7 @@ class JobStore:
                 update_values,
             )
 
-            self._reconcile_fan_out_parent(conn, job_id)
+            blocked = self._reconcile_fan_out_parent(conn, job_id)
 
             conn.commit()
             logger.info(f"Attempt {attempt_id} succeeded (commit={commit})")
@@ -1459,6 +1447,8 @@ class JobStore:
             # Invoke post-success hook (best-effort, non-blocking)
             self._invoke_post_success(attempt_id, job_id)
         self.fire_job_terminal(job_id, "succeeded", attempt_id, "success")
+        if blocked:
+            self.announce_cancelled(blocked)
 
     def _record_attempt_timing(
         self, attempt_id: str, phase: str, when: datetime
@@ -1663,11 +1653,13 @@ class JobStore:
         """
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         requeued = False
+        blocked: list[Job] = []
 
         with (
             self._get_conn() as conn,
             conn.cursor(cursor_factory=RealDictCursor) as cur,
         ):
+            fan_out.lock_family_of_attempt(conn, attempt_id)
             # Update attempt
             cur.execute(
                 """
@@ -1706,11 +1698,12 @@ class JobStore:
             job = self._row_to_job(job_row)
 
             budget_exhausted = _terminal_exit_reason(attempt_id, exit_reason)
+            tries = tries_used(cur, job_id)
 
             # Check if we should retry (the D-3 marker forces the failed branch
             # regardless of remaining retry budget).
-            if (not budget_exhausted) and job.can_retry(attempt_no):
-                delay = retry_delay or job.get_backoff_delay(attempt_no)
+            if (not budget_exhausted) and job.can_retry(tries):
+                delay = retry_delay or job.get_backoff_delay(tries)
                 next_run = now + timedelta(seconds=delay)
 
                 cur.execute(
@@ -1748,7 +1741,7 @@ class JobStore:
                 )
                 METRICS.job_failed("durable")
 
-                self._reconcile_fan_out_parent(conn, job_id)
+                blocked = self._reconcile_fan_out_parent(conn, job_id)
 
             conn.commit()
 
@@ -1765,6 +1758,8 @@ class JobStore:
         # (inside the block, an exhausted pool would drop the event).
         if not requeued:
             self.fire_job_terminal(job_id, "failed", attempt_id, exit_reason)
+        if blocked:
+            self.announce_cancelled(blocked)
         return requeued
 
     def _invoke_post_failure(
@@ -1787,7 +1782,7 @@ class JobStore:
         """
         Mark attempt as LOST (UMRS crash recovery).
 
-        Transitions: SUBMITTED/RUNNING → LOST
+        Transitions: CREATED/SUBMITTED/RUNNING → LOST
         Does NOT automatically requeue - caller must handle that. The job's
         own terminal transition (and so the ``lost`` terminal listener call)
         belongs to that caller: the reconciler fires it when the job then
@@ -1805,7 +1800,7 @@ class JobStore:
                         ignored_at = %s,
                         ignore_reason = %s,
                         status_detail = 'marked lost during reconciliation'
-                    WHERE attempt_id = %s AND status IN (%s, %s)
+                    WHERE attempt_id = %s AND status IN (%s, %s, %s)
                     RETURNING job_id
                 """,
                 (
@@ -1814,6 +1809,7 @@ class JobStore:
                     now,
                     ignore_reason,
                     attempt_id,
+                    AttemptStatus.CREATED.value,
                     AttemptStatus.SUBMITTED.value,
                     AttemptStatus.RUNNING.value,
                 ),
@@ -1918,7 +1914,9 @@ class JobStore:
         transition leaves a racing cancel or successful claim as the winner.
         """
         now = datetime.now(timezone.utc).replace(tzinfo=None)
+        blocked: list[Job] = []
         with self._get_conn() as conn, self._advisory_lock(conn, job_id):
+            fan_out.lock_family(conn, job_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -1939,10 +1937,13 @@ class JobStore:
                     ),
                 )
                 failed = cur.fetchone() is not None
+            if failed:
+                blocked = self._reconcile_fan_out_parent(conn, job_id)
             conn.commit()
         if failed:
             METRICS.job_failed("extension_not_enabled")
             self.fire_job_terminal(job_id, "failed", None, reason)
+            self.announce_cancelled(blocked)
         return failed
 
     def settle_terminal_job_attempts_for_drain(
@@ -1995,71 +1996,36 @@ class JobStore:
             logger.info("Settled terminal job %s drain attempts %s", job_id, settled)
         return settled
 
-    def cancel_job(self, job_id: str, reason: str = "user_cancelled") -> None:
+    def cancel_job(self, job_id: str, reason: str = "user_cancelled") -> list[Job]:
         """
         Cancel a job (stop scheduling further attempts).
 
-        Does NOT kill running backend jobs.
+        Does NOT kill running backend jobs. A fan-out parent takes the
+        children that have not ended with it; a cancelled child takes those
+        that waited for it, and settles its parent (``jobs.fan_out``). All of
+        it is one transaction.
         Holds advisory lock to prevent races with create_attempt, and waits
         out a short hold of it (``_CANCEL_LOCK_TRIES``): the scheduler's
         create_attempt holds it exactly while a run is being dispatched.
-        """
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
 
+        Returns:
+            Every job this cancelled, *job_id* first. Work of theirs that
+            runs in this process is the caller's to stop
+            (``workflow_run.notify_cancelled``).
+        """
         with (
             self._get_conn() as conn,
             self._advisory_lock(conn, job_id, tries=_CANCEL_LOCK_TRIES),
         ):
-            with conn.cursor() as cur:
-                # Mark job as cancelled
-                cur.execute(
-                    """
-                        UPDATE jobs SET
-                            status = %s,
-                            active_attempt_id = NULL,
-                            last_state_change_at = %s
-                        WHERE job_id = %s AND status NOT IN (%s, %s, %s)
-                        RETURNING job_id
-                    """,
-                    (
-                        JobStatus.CANCELLED.value,
-                        now,
-                        job_id,
-                        JobStatus.COMPLETED.value,
-                        JobStatus.FAILED.value,
-                        JobStatus.CANCELLED.value,
-                    ),
+            rows = fan_out.cancel_family(conn, job_id, reason)
+            if not rows:
+                raise InvalidTransitionError(
+                    f"Cannot cancel job {job_id} (already terminal)"
                 )
-
-                if cur.fetchone() is None:
-                    raise InvalidTransitionError(
-                        f"Cannot cancel job {job_id} (already terminal)"
-                    )
-
-                # Mark any active attempts as failed
-                cur.execute(
-                    """
-                        UPDATE job_attempts SET
-                            status = %s,
-                            ended_at = %s,
-                            exit_reason = %s
-                        WHERE job_id = %s AND status IN (%s, %s, %s)
-                    """,
-                    (
-                        AttemptStatus.FAILED.value,
-                        now,
-                        f"cancelled: {reason}",
-                        job_id,
-                        AttemptStatus.CREATED.value,
-                        AttemptStatus.SUBMITTED.value,
-                        AttemptStatus.RUNNING.value,
-                    ),
-                )
-
-                conn.commit()
-                logger.info(f"Cancelled job {job_id}: {reason}")
-                METRICS.job_cancelled("durable")
-        self.fire_job_terminal(job_id, "cancelled", None, reason)
+            conn.commit()
+        cancelled = [self._row_to_job(row) for row in rows]
+        self.announce_cancelled(cancelled, reason)
+        return cancelled
 
     def reopen_client_job(self, job_id: str) -> list[str]:
         """Make a client-hosted job ready for its client's next attempt.
@@ -2138,41 +2104,20 @@ class JobStore:
         """
         Force requeue a job (admin operation).
 
-        Resets retry count and requeues immediately.
+        Gives the job its whole budget of tries again (``jobs.tries``) and
+        requeues immediately. A fan-out parent requeues its failed and
+        cancelled children instead; a child also requeues the children that
+        were cancelled for want of it.
         Holds advisory lock to prevent races with create_attempt.
         """
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
-
+        self.get_job(job_id)  # JobNotFoundError
         with self._get_conn() as conn, self._advisory_lock(conn, job_id):
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                        UPDATE jobs SET
-                            status = %s,
-                            active_attempt_id = NULL,
-                            next_run_at = %s,
-                            last_state_change_at = %s
-                        WHERE job_id = %s AND status IN (%s, %s)
-                        RETURNING job_id
-                    """,
-                    (
-                        JobStatus.QUEUED.value,
-                        now,
-                        now,
-                        job_id,
-                        JobStatus.FAILED.value,
-                        JobStatus.CANCELLED.value,
-                    ),
-                )
-
-                if cur.fetchone() is None:
-                    raise InvalidTransitionError(
-                        f"Cannot retry job {job_id} (not in terminal status)"
-                    )
-
-                conn.commit()
-                logger.info(f"Force-requeued job {job_id}")
-                METRICS.retry_attempt("admin_force")
+            refusal = fan_out.retry_family(conn, job_id)
+            if refusal:
+                raise InvalidTransitionError(f"Cannot retry job {job_id} ({refusal})")
+            conn.commit()
+        logger.info(f"Force-requeued job {job_id}")
+        METRICS.retry_attempt("admin_force")
 
     def update_heartbeat(self, job_id: str) -> None:
         """Update job heartbeat timestamp (for HA detection)."""

@@ -15,6 +15,12 @@ finishes it; the TTL janitor pass (``_intake_janitor``) runs it for every
 * ``mismatch``: the object version is deleted, the reservation released, the
   record becomes ``mismatch``; the provenance row stays ``mismatch``; nothing
   is ingested or triggered;
+* no verdict, and the object is gone or a newer upload's: none can come, so
+  the reservation is released and the record ends as ``aborted``;
+* no verdict, and the verify job ended without one (failed or cancelled): it
+  is queued again, ``VERIFY_ROUNDS`` times in all, then the object is deleted
+  and the record ends as ``aborted``. While the owner has lost the account or
+  the project the record waits: verifying it would start their ingest;
 * no verdict yet (``pending``, or a verified row with another hash, which the
   queued verify turns into ``mismatch``): nothing.
 
@@ -39,12 +45,18 @@ from botocore.exceptions import ClientError
 from fastapi import HTTPException
 
 from umrs.data_catalog.intake_uploads import (
+    STATUS_ABORTED,
     STATUS_MISMATCH,
     STATUS_VERIFIED,
     STATUS_VERIFYING,
     IntakeUploadManifest,
 )
-from umrs.data_catalog.provenance import adopt_legacy, lookup
+from umrs.data_catalog.provenance import (
+    adopt_legacy,
+    lookup,
+    made_by_another_upload,
+    upload_verdict,
+)
 from umrs.shared.storage.s3_config import S3Config
 
 from . import _intake_complete as complete
@@ -58,8 +70,15 @@ _ABSENT = frozenset({"404", "NoSuchKey", "NotFound"})
 MISMATCH_NOTE = "the stored bytes do not hash to the declared SHA-256"
 
 
+REPLACED_NOTE = "a newer upload replaced this object before it was verified"
+DELETED_NOTE = "the object was deleted before it was verified"
+UNVERIFIED_NOTE = "the server could not verify the object; send the file again"
+
+
 def verdict(pool: Any, manifest: IntakeUploadManifest) -> str | None:
-    """``verified``, ``mismatch`` or None (no verdict yet, no database)."""
+    """``verified``, ``mismatch`` or None (no verdict on this upload yet, no
+    database). Another upload of the same bytes has the same row, and its
+    verdict says nothing here (``provenance.upload_verdict``)."""
     if pool is None or not manifest.final_etag:
         return None
     conn = pool.getconn()
@@ -69,9 +88,10 @@ def verdict(pool: Any, manifest: IntakeUploadManifest) -> str | None:
         )
     finally:
         pool.putconn(conn)
-    if row.sha256_state == "mismatch":
+    said = upload_verdict(row, manifest.manifest_id)
+    if said == "mismatch":
         return STATUS_MISMATCH
-    if row.sha256_state == "verified" and row.sha256 == manifest.sha256_declared:
+    if said == "verified" and row.sha256 == manifest.sha256_declared:
         return STATUS_VERIFIED
     return None
 
@@ -174,31 +194,43 @@ def on_verified(store: Any, pool: Any, manifest: IntakeUploadManifest) -> bool:
 # -- mismatch ---------------------------------------------------------------------------
 
 
-def stored_etag(client: Any, manifest: IntakeUploadManifest) -> str | None:
-    """The live ETag at the record's key; None when no object is there. Any
-    other store failure raises (the pass tries again)."""
+def stored(client: Any, manifest: IntakeUploadManifest) -> dict[str, Any] | None:
+    """The HEAD answer for the record's key; None when no object is there.
+    Any other store failure raises (the pass tries again)."""
     try:
-        head = client.head_object(
+        return client.head_object(
             Bucket=manifest.target_bucket, Key=manifest.target_key
         )
     except ClientError as exc:
         if parts._store_error(exc) in _ABSENT:
             return None
         raise
-    return str(head.get("ETag") or "").strip('"') or None
+
+
+def why_gone(client: Any, manifest: IntakeUploadManifest) -> str | None:
+    """Why the record's object is certainly not the stored one any more, else
+    None (it is there, or the store did not name a version)."""
+    head = stored(client, manifest)
+    if head is None:
+        return DELETED_NOTE
+    live = str(head.get("ETag") or "").strip('"')
+    if live and live != manifest.final_etag:
+        return REPLACED_NOTE
+    if made_by_another_upload(head, manifest.manifest_id):
+        return REPLACED_NOTE
+    return None
 
 
 def drop_version(client: Any, manifest: IntakeUploadManifest) -> bool:
     """Delete the record's object version; a newer write at the key stays."""
-    live = stored_etag(client, manifest)
-    if live is None:
-        return False
-    if live != manifest.final_etag:
+    gone = why_gone(client, manifest)
+    if gone:
         logger.warning(
-            "intake %s: %s/%s holds a newer version; left in place",
+            "intake %s: %s/%s not deleted: %s",
             manifest.manifest_id,
             manifest.target_bucket,
             manifest.target_key,
+            gone,
         )
         return False
     client.delete_object(Bucket=manifest.target_bucket, Key=manifest.target_key)
@@ -223,6 +255,64 @@ def on_mismatch(
     )
 
 
+def end_gone(
+    store: Any, pool: Any, manifest: IntakeUploadManifest, default: S3Config
+) -> str | None:
+    """A record without a verdict whose object was deleted, or replaced by a
+    newer write: no verdict can come any more, so release the reservation and
+    end it. A newer object is not touched. None while the object is live."""
+    note = why_gone(parts.store_client(manifest, default), manifest)
+    return None if note is None else _abort(store, pool, manifest, note)
+
+
+def _abort(store: Any, pool: Any, manifest: IntakeUploadManifest, note: str) -> str:
+    record.release(pool, manifest)
+    store.transition(
+        manifest.manifest_id,
+        STATUS_VERIFYING,
+        status=STATUS_ABORTED,
+        reserved_bytes=0,
+        error_note=note,
+    )
+    return STATUS_ABORTED
+
+
+# -- a verify job that ended without a verdict ---------------------------------------------
+
+
+def _owner_lost(pool: Any, manifest: IntakeUploadManifest) -> bool:
+    from umrs.admin.account_cascade import standing_now
+
+    return bool(standing_now(manifest.owner, manifest.project_id, pool=pool))
+
+
+def _next_round(manifest: IntakeUploadManifest) -> int | None:
+    """The verify round to queue now; None while a job of one is open."""
+    from umrs.jobs.models import TERMINAL_JOB_STATUSES, JobStatus
+
+    again, job = complete.last_verify(manifest)
+    if job is None or job.status == JobStatus.PLANNED:  # made, never queued
+        return again
+    return again + 1 if job.status in TERMINAL_JOB_STATUSES else None
+
+
+def verify_again(
+    store: Any, pool: Any, manifest: IntakeUploadManifest, default: S3Config
+) -> str | None:
+    """Queue the verify again when its job ended without a verdict; after the
+    last round delete the object and end the record."""
+    if pool is None:  # no verdict can be read
+        return None
+    again = _next_round(manifest)
+    if again is None or verdict(pool, manifest) or _owner_lost(pool, manifest):
+        return None
+    if again < complete.VERIFY_ROUNDS:
+        complete.enqueue_verify(manifest, str(manifest.final_etag), again)
+        return None
+    drop_version(parts.store_client(manifest, default), manifest)
+    return _abort(store, pool, manifest, UNVERIFIED_NOTE)
+
+
 # -- the reconciler ---------------------------------------------------------------------
 
 
@@ -238,6 +328,10 @@ def reconcile(
         on_verified(store, pool, manifest)
     elif found == STATUS_MISMATCH:
         on_mismatch(store, pool, manifest, default)
+    elif manifest.final_etag:
+        return end_gone(store, pool, manifest, default) or verify_again(
+            store, pool, manifest, default
+        )
     return found
 
 
@@ -256,8 +350,11 @@ def reconcile_quietly(
 
 
 __all__ = [
+    "DELETED_NOTE",
     "MISMATCH_NOTE",
+    "UNVERIFIED_NOTE",
     "drop_version",
+    "end_gone",
     "ingest",
     "keep_origin",
     "on_mismatch",
@@ -266,4 +363,5 @@ __all__ = [
     "reconcile_quietly",
     "settle",
     "verdict",
+    "verify_again",
 ]

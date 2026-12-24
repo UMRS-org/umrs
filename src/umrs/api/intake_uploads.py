@@ -53,6 +53,7 @@ from pydantic import Field, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from umrs.data_catalog.intake_uploads import (
+    STATUS_UPLOADING,
     STATUS_VERIFYING,
     IntakeUploadManifest,
     build_default_store,
@@ -257,6 +258,8 @@ def complete_manifest(
     provenance row, ``OBJECT_VERIFY`` queued; answers ``verifying`` at once
     (wave I-3, ``_intake_complete``). Idempotent; missing parts are 409."""
     manifest = _require_manifest(manifest_id, request)
+    if manifest.status == STATUS_UPLOADING:
+        parts.require_client_lane(manifest)
     return complete.complete_record(
         manifest,
         store=_get_store(),

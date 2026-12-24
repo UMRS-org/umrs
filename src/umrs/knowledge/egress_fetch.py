@@ -426,7 +426,12 @@ def _open_connection(
     class _PinnedHTTPS(http.client.HTTPSConnection):
         def connect(self) -> None:
             raw = socket.create_connection((address, self.port), self.timeout)
-            self.sock = tls.wrap_socket(raw, server_hostname=self.host)
+            # ``sock`` is set before the handshake, so a caller's deadline can
+            # cut a peer that never finishes it.
+            self.sock = tls.wrap_socket(
+                raw, server_hostname=self.host, do_handshake_on_connect=False
+            )
+            self.sock.do_handshake()
 
     if scheme == "https":
         return _PinnedHTTPS(host, port, timeout=timeout, context=tls)

@@ -174,6 +174,10 @@ WORKFLOW_RUN_SERVER_ONLY = (
 ADMIN_ONLY_JOB_TYPES = frozenset({JobType.SESSION_GC})
 
 
+#: Job types only one route makes, after checks the generic submit lacks.
+ROUTE_ONLY_JOB_TYPES = {JobType.SOURCE_IMPORT: "POST /umrs/sources/{id}/import"}
+
+
 def spec_resource_refusal(
     job_type: JobType, spec: dict[str, Any], user_id: str, is_admin: bool
 ) -> str | None:
@@ -184,8 +188,12 @@ def spec_resource_refusal(
     connection — a caller-chosen bucket or (database, table) reached any
     user's data (review 2026-10-04). An operator job type
     (``ADMIN_ONLY_JOB_TYPES``) acts on every tenant's data, so a non-admin
-    may not submit one at all. Shared by the ZMQ and HTTP submit paths.
+    may not submit one at all. A ``source_import`` is refused from everybody:
+    its own route checks the source, the bucket and every key first
+    (``ROUTE_ONLY_JOB_TYPES``). Shared by the ZMQ and HTTP submit paths.
     """
+    if job_type in ROUTE_ONLY_JOB_TYPES:
+        return f"{job_type.value} jobs are made by {ROUTE_ONLY_JOB_TYPES[job_type]}"
     if is_admin:
         return None
     if job_type in ADMIN_ONLY_JOB_TYPES:

@@ -30,11 +30,13 @@ site, as ONE audited event (``audit_events.event = 'account.cascade'``):
 
 Where it runs: the admin CLI runs the cascade against the database at once;
 ``AccountStandingSweep`` runs inside the server every 30 s (at most 60 s) and
-re-derives everything from live state — the account record, the live leases
-and this venue's live site accounts and links — so nothing depends on
-signalling between processes, and a person with a site account but no live
-lease is cascaded too (B1 review, 2026-11-08). A site-account leg that
-failed is retried on the next tick: the row stays live until it succeeds.
+re-derives everything from live state — the account record, the live leases,
+this venue's live site accounts and links and its open source imports — so
+nothing depends on signalling between processes, and a person with a site
+account but no live lease is cascaded too (B1 review, 2026-11-08), as is one
+whose only trace is an import that still runs with a project's credential
+(ADR-131). A site-account leg that failed is retried on the next tick: the
+row stays live until it succeeds.
 """
 
 from __future__ import annotations
@@ -45,7 +47,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -74,6 +76,8 @@ class CascadeResult:
     leases_revoked: int = 0
     sessions_ended: int = 0  # sessions whose lease was revoked
     jobs_cancelled: int = 0
+    # Some open jobs could not be listed or cancelled: they may still run.
+    jobs_left: bool = False
     curve_sessions_revoked: int = 0
     # ADR-112 B1: this venue's transport keys destroyed, project links
     # to the person's own site allocation suspended.
@@ -180,6 +184,9 @@ def read_record(identity: str) -> Any:
     FIRST and never raises, so a disable there holds while Postgres is down
     (ADR-097 Amendment D-8, 2026-10-23). Past that, raises when the row
     cannot be read, so a caller can tell "unknown" from "unreadable".
+
+    A deleted account of the pg authority is its closed row, disabled: what it
+    left running must not pass for the work of an unknown account.
     """
     from .user_store import UserStore
 
@@ -195,7 +202,9 @@ def read_record(identity: str) -> Any:
         if on_file is not None and on_file.disabled:
             return on_file
         raise
-    if record is not None and not record.disabled:
+    if record is None:
+        return store.closed(identity)
+    if not record.disabled:
         record.disabled = store.json_disabled(record.username)
     return record
 
@@ -274,17 +283,23 @@ def account_disabled(username: str) -> bool:
     return bool(record is not None and record.disabled)
 
 
+def standing_now(owner: str, project: str, *, pool: Any) -> str | None:
+    """``standing_loss`` of one (owner, project), read now. Raises when the
+    account or its projects cannot be read."""
+    record = read_record(owner)
+    return standing_loss(
+        record,
+        project,
+        member_of=lambda: _member_of(pool, record, owner),
+        enforce=membership_enforced(),
+    )
+
+
 def refusal_for(owner: str, project: str, *, pool: Any) -> str | None:
-    """Standing check for one (owner, project) — the session provisioning
-    guard. Fails open on lookup errors, like the sweep."""
+    """``standing_now`` for the session provisioning guard. Fails open on
+    lookup errors, like the sweep."""
     try:
-        record = load_record(owner)
-        return standing_loss(
-            record,
-            project,
-            member_of=lambda: _member_of(pool, record, owner),
-            enforce=membership_enforced(),
-        )
+        return standing_now(owner, project, pool=pool)
     except Exception:
         logger.warning("standing check failed for %s", owner, exc_info=True)
         return None
@@ -318,7 +333,8 @@ def run_cascade(
     """End what ``user`` runs on this site (``project`` set: only there)
     and record it as one ``audit_events`` row. Lease revocation raises on a
     database error (it is the cascade's core); the other legs are
-    best-effort and their counts say what happened."""
+    best-effort and their counts say what happened; ``jobs_left`` makes the
+    row's outcome ``error``."""
     result = CascadeResult(
         user=user,
         project=project or "",
@@ -331,7 +347,7 @@ def run_cascade(
     result.sessions_ended = len(
         {lease.session_id for lease in revoked if lease.session_id}
     )
-    result.jobs_cancelled = cancel_owner_jobs(
+    result.jobs_cancelled, result.jobs_left = cancel_owner_jobs(
         job_store, user, project, reason=f"{reason} ({actor})", broadcast=in_process
     )
     if project is None and curve_provider is not None:
@@ -371,7 +387,9 @@ def cancel_gated_jobs(result: CascadeResult, records: Any = None) -> None:
         from umrs.server.gated_step_lane import cancel_person_jobs
 
         found = _execution_records() if records is None else records
-        result.gated_jobs_cancelled = cancel_person_jobs(result.venue, result.user, found)
+        result.gated_jobs_cancelled = cancel_person_jobs(
+            result.venue, result.user, found
+        )
     except Exception:
         logger.warning(
             "cascade: gated jobs of %s not cancelled", result.user, exc_info=True
@@ -401,31 +419,61 @@ def end_site_accounts(store: Any, result: CascadeResult) -> None:
 
 def cancel_owner_jobs(
     job_store: Any, user: str, project: str | None, *, reason: str, broadcast: bool
-) -> int:
+) -> tuple[int, bool]:
     """Durable cancel of the user's open jobs on this site, session jobs
-    excepted (they end through their lease)."""
+    excepted (they end through their lease). Fan-out parents go first: each
+    takes its children with it. Returns how many jobs were cancelled, and
+    whether some could not be listed or cancelled."""
     if job_store is None:
-        return 0
+        return 0, True
     try:
         jobs = _open_jobs(job_store, user, project)
     except Exception:
         logger.warning("cascade: jobs of %s not listed", user, exc_info=True)
-        return 0
-    cancelled = 0
-    for job in jobs:
-        cancelled += int(_cancel_job(job_store, job, reason, broadcast))
-    return cancelled
+        return 0, True
+    cancelled: set[str] = set()
+    failed: set[str] = set()
+    for job in sorted(jobs, key=_is_no_parent):
+        if job.job_id not in cancelled:
+            ended = _cancel_job(job_store, job, reason, broadcast)
+            if ended is None:
+                failed.add(job.job_id)
+            cancelled |= ended or set()
+    return len(cancelled), bool(failed - cancelled)
+
+
+def _is_no_parent(job: Any) -> bool:
+    return not getattr(job, "fan_out_child_job_ids", None)
+
+
+#: The statuses a cascade cancels, in the order a job goes through them: one
+#: that moves on while they are read is met again.
+_OPEN_STATUSES = ("planned", "queued", "running")
+_JOBS_PAGE = 1000
+
+
+def _jobs_in(job_store: Any, filters: Any) -> Iterator[Any]:
+    """Every job under *filters*, page by page."""
+    from umrs.jobs.read_query import JobKeysetPosition
+
+    after = None
+    while True:
+        page = job_store.list_jobs_page(filters, after=after, limit=_JOBS_PAGE)
+        yield from page
+        if len(page) < _JOBS_PAGE:
+            return
+        after = JobKeysetPosition(page[-1].created_at, page[-1].job_id)
 
 
 def _open_jobs(job_store: Any, user: str, project: str | None) -> list[Any]:
-    from umrs.jobs.models import JobStatus, JobType
+    from umrs.jobs.models import JobType
+    from umrs.jobs.read_query import JobReadFilters
 
     venue = str(getattr(job_store, "site_name", "") or "")
     jobs: list[Any] = []
-    for status in (JobStatus.PLANNED, JobStatus.QUEUED, JobStatus.RUNNING):
-        jobs += job_store.list_jobs(
-            user_id=user, project_id=project, status=status, limit=1000
-        )
+    for status in _OPEN_STATUSES:
+        filters = JobReadFilters(project_id=project, user_id=user, status=status)
+        jobs += _jobs_in(job_store, filters)
     return [
         job
         for job in jobs
@@ -433,35 +481,34 @@ def _open_jobs(job_store: Any, user: str, project: str | None) -> list[Any]:
     ]
 
 
-def _cancel_job(job_store: Any, job: Any, reason: str, broadcast: bool) -> bool:
+def _cancel_job(
+    job_store: Any, job: Any, reason: str, broadcast: bool
+) -> set[str] | None:
+    """Cancel *job*; the ids of every job that was cancelled with it, None
+    when it could not be cancelled."""
     from umrs.jobs.store import InvalidTransitionError
 
     try:
-        job_store.cancel_job(job.job_id, reason=reason)
+        cancelled = job_store.cancel_job(job.job_id, reason=reason) or [job]
     except InvalidTransitionError:
-        return False  # ended meanwhile
+        return set()  # ended meanwhile
     except Exception:
         logger.warning("cascade: job %s not cancelled", job.job_id, exc_info=True)
-        return False
+        return None
     if broadcast:
-        _notify_in_process(job)
-    return True
+        _notify_in_process(cancelled)
+    return {one.job_id for one in cancelled}
 
 
-def _notify_in_process(job: Any) -> None:
+def _notify_in_process(jobs: list[Any]) -> None:
     """Server process only: the cancel bus (downloads, fine-tunes, ...) and
     the in-process workflow registry."""
-    from umrs.jobs.download_safety import broadcast_cancel
-    from umrs.jobs.models import JobType
-    from umrs.jobs.workflow_run import cancel_workflow_execution_for_job
+    from umrs.jobs.workflow_run import notify_cancelled
 
-    broadcast_cancel(job.job_id)
-    if job.job_type != JobType.WORKFLOW_RUN:
-        return
     try:
-        cancel_workflow_execution_for_job(job)
+        notify_cancelled(jobs)
     except Exception:
-        logger.info("cascade: run of job %s not cancelled", job.job_id, exc_info=True)
+        logger.info("cascade: a cancelled job's run goes on", exc_info=True)
 
 
 def write_cascade_audit(pool: Any, result: CascadeResult, actor: str) -> bool:
@@ -476,7 +523,7 @@ def write_cascade_audit(pool: Any, result: CascadeResult, actor: str) -> bool:
         actor[:128],
         result.project[:128],
         "",
-        "success",
+        "error" if result.jobs_left else "success",
         "account",
         json.dumps(result.details()),
     )
@@ -604,11 +651,22 @@ class AccountStandingSweep:
 
     def work_list(self) -> dict[str, set[str]]:
         """Owners to check and their projects: live lease holders, plus this
-        venue's live site-account holders with their active links' projects."""
+        venue's live site-account holders with their active links' projects,
+        plus the owners of its open source imports."""
         owners = _by_owner(self.broker.active_owner_projects())
-        for user, projects in self._site_account_holders().items():
-            owners.setdefault(user, set()).update(projects)
+        for more in (self._site_account_holders(), self._importers()):
+            for user, projects in more.items():
+                owners.setdefault(user, set()).update(projects)
         return owners
+
+    def _importers(self) -> dict[str, set[str]]:
+        if self.job_store is None:
+            return {}
+        try:
+            return _by_owner(self.job_store.import_owners(_OPEN_STATUSES))
+        except Exception:
+            logger.warning("account sweep: open imports unreadable", exc_info=True)
+            return {}
 
     def _site_account_holders(self) -> dict[str, set[str]]:
         store = self.site_accounts
@@ -684,7 +742,9 @@ def site_account_holders(store: Any) -> dict[str, set[str]]:
     }
     for link in store.list_links():
         if link["status"] == "active":
-            holders.setdefault(str(link["username"]), set()).add(str(link["project_id"]))
+            holders.setdefault(str(link["username"]), set()).add(
+                str(link["project_id"])
+            )
     return holders
 
 
@@ -719,6 +779,7 @@ __all__ = [
     "refusal_for",
     "run_cascade",
     "standing_loss",
+    "standing_now",
     "warn_unreadable",
     "write_cascade_audit",
 ]

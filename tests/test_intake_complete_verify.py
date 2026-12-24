@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from botocore.exceptions import ClientError
@@ -33,7 +34,7 @@ from umrs.data_catalog.intake_uploads import (
     InMemoryIntakeUploadStore,
     PgIntakeUploadStore,
 )
-from umrs.jobs.models import JobType
+from umrs.jobs.models import JobStatus, JobType
 from umrs.jobs.store import DuplicateJobError, InvalidTransitionError
 
 KEY = "intake/local/root/cam-a/clip.mp4"
@@ -86,6 +87,7 @@ class Db(_FakeDb):
 
     def _handlers(self):
         return (
+            ("etag) DO UPDATE", self._insert_upload),
             ("INSERT INTO object_provenance", self._insert_row),
             ("UPDATE object_provenance", self._adopt_legacy),
             ("FROM object_provenance", self._select_rows),
@@ -101,10 +103,11 @@ class Db(_FakeDb):
             found[7:11] = [kind, json.dumps(merged), found[9] or uploader, found[10] or project]
         return []
 
-    def attested_legacy(self, key: str = KEY) -> None:
+    def attested_legacy(self, upload: str, key: str = KEY) -> None:
         """What OBJECT_VERIFY writes for an object with no provenance row."""
         values = ["alice-data", key, FINAL_ETAG, len(WHOLE), SHA, "verified", "video/mp4"]
-        ref = json.dumps({"verified_by": "object_verify", "reason": None})
+        said = {provenance.UPLOAD_VERDICTS: {upload: "verified"}}
+        ref = json.dumps({"verified_by": "object_verify", "reason": None, **said})
         # ... uploader, project_id, execution_id, step, derivative_of
         self.rows[tuple(values[:3])] = [*values, "legacy", ref, None, None, None, None, None]
 
@@ -112,6 +115,20 @@ class Db(_FakeDb):
         values = list(params[: len(provenance._COLUMNS)])
         self.rows.setdefault(tuple(values[:3]), values)
         return []
+
+    def _insert_upload(self, params):
+        """``provenance.record_upload``: a stale mismatch starts over."""
+        values = list(params[: len(provenance._COLUMNS)])
+        held = self.rows.setdefault(tuple(values[:3]), values)
+        if held[5] == "mismatch" and self._of_another_upload(held, values):
+            held[:] = values
+        return []
+
+    @staticmethod
+    def _of_another_upload(held, values) -> bool:
+        old, upload = json.loads(held[8]), json.loads(values[8]).get("intake_upload")
+        judged = old.get(provenance.UPLOAD_VERDICTS) or {}
+        return old.get("intake_upload") != upload and upload not in judged
 
     def _select_rows(self, params):
         if isinstance(params[0], list):
@@ -125,10 +142,15 @@ class Db(_FakeDb):
             zip(provenance._COLUMNS, self.rows[("alice-data", key, FINAL_ETAG)], strict=True)
         )
 
-    def verdict(self, state: str, sha256: str = SHA, key: str = KEY) -> None:
-        """What OBJECT_VERIFY writes on the object version's row."""
+    def verdict(self, state: str, sha256: str = SHA, key: str = KEY, upload: str = "") -> None:
+        """What OBJECT_VERIFY writes on the object version's row: the verdict
+        on *upload*, by default the one that made the row."""
         found = self.rows[("alice-data", key, FINAL_ETAG)]
         found[4], found[5] = sha256, state
+        ref = json.loads(found[8])
+        said = ref.setdefault(provenance.UPLOAD_VERDICTS, {})
+        said[upload or ref["intake_upload"]] = state
+        found[8] = json.dumps(ref)
 
 
 class Jobs:
@@ -138,6 +160,7 @@ class Jobs:
         self.created: list[tuple] = []
         self.enqueued: list[str] = []
         self.keys: dict[str, str] = {}
+        self.status: dict[str, JobStatus] = {}  # of a job that is not queued
         self.down = False
 
     def create_job(self, *, project_id, user_id, job_type, spec, idempotency_key, **_kw):
@@ -148,6 +171,11 @@ class Jobs:
         job_id = self.keys[idempotency_key] = f"verify-{len(self.created) + 1}"
         self.created.append((job_type, spec, project_id, user_id))
         return job_id
+
+    def get_job_by_idempotency_key(self, _project_id, key):
+        job_id = self.keys.get(key)
+        status = self.status.get(job_id, JobStatus.QUEUED)
+        return job_id and SimpleNamespace(job_id=job_id, status=status)
 
     def enqueue_job(self, job_id):
         if job_id in self.enqueued:
@@ -355,16 +383,21 @@ def test_source_ref_holds_every_origin_key(client, db):
     assert ref["intake_upload"] == manifest_id
 
 
-def test_a_server_lane_record_is_recorded_as_server(client, store, db):
-    """A record whose origin says ``server`` (only the transfer worker's
-    create may say so; a caller's is refused, wave S-4) completes as such."""
+def test_a_server_lane_record_takes_nothing_from_its_owner(client, store, db):
+    """A record whose origin says ``server`` (only the transfer worker makes
+    one) takes no part and no completion from its owner, who could otherwise
+    put their own bytes under the server's word (wave S-5). They may abort it."""
     manifest_id = _create(client, origin={"kind": "webdav", "remote_path": "/c.mp4"})
+    _send(client, manifest_id)
     manifest = store.get(manifest_id)
     manifest.origin = {**manifest.origin, "lane": "server"}
     store.save(manifest)
-    _send(client, manifest_id)
-    assert _complete(client, manifest_id).status_code == 200
-    assert json.loads(db.row()["source_ref"])["lane"] == "server"
+    path = f"/umrs/uploads/manifests/{manifest_id}"
+    headers = {**_headers(), "X-Part-SHA256": _sha(PARTS[0])}
+    refused = client.put(f"{path}/parts/1", content=PARTS[0], headers=headers)
+    assert (refused.status_code, _complete(client, manifest_id).status_code) == (409, 409)
+    assert db.rows == {}
+    assert client.delete(path, headers=_headers()).status_code == 200
 
 
 def test_a_caller_cannot_make_a_server_lane_record(client, store):
@@ -390,10 +423,10 @@ def test_a_lost_pending_row_still_leaves_the_origin(client, store, s3, db, inges
     follows the verdict gives that row the record's origin."""
     import umrs.api._intake_complete as complete_mod
 
-    monkeypatch.setattr(complete_mod, "record_best_effort", lambda _pool, _row: False)
+    monkeypatch.setattr(complete_mod, "record_best_effort", lambda *_a: False)
     origin = {"kind": "webdav", "source_id": "nc-1", "remote_path": "/cam-a/clip.mp4"}
     manifest_id = _uploaded(client, origin=origin)
-    db.attested_legacy()
+    db.attested_legacy(manifest_id)
     _pass(store, db, s3)
     row = db.row()
     assert (store.get(manifest_id).status, row["source_kind"]) == ("verified", "source_import")
@@ -539,6 +572,168 @@ def test_a_mismatch_leaves_a_newer_version_in_place(client, store, s3, db):
     db.verdict("mismatch", sha256="c" * 64)
     _pass(store, db, s3)
     assert (s3.ops("delete"), store.get(manifest_id).status) == ([], "mismatch")
+
+
+def test_a_record_replaced_before_its_verdict_ends_and_releases(client, store, s3, db, ingest):
+    """No verdict can come for a version that is gone: the record stayed
+    ``verifying`` with its bytes reserved for good."""
+    manifest_id = _uploaded(client)
+    s3.objects[KEY]["ETag"] = '"someone-elses"'
+    _pass(store, db, s3)
+    assert (store.get(manifest_id).status, db.reserved_by("alice")) == ("aborted", 0)
+    assert (s3.ops("delete"), ingest.jobs) == ([], [])
+
+
+def test_a_record_deleted_before_its_verdict_ends_and_releases(client, store, s3, db, ingest):
+    """OBJECT_VERIFY has nothing to read then, so nothing ended the record."""
+    manifest_id = _uploaded(client)
+    s3.objects.clear()
+    _pass(store, db, s3)
+    found = store.get(manifest_id)
+    assert (found.status, found.reserved_bytes, db.reserved_by("alice")) == ("aborted", 0, 0)
+    assert "deleted" in found.error_note
+    assert ingest.jobs == []
+
+
+@pytest.mark.parametrize("code", ["503", "InternalError", "AccessDenied"])
+def test_a_store_that_cannot_say_ends_no_record(client, store, s3, db, monkeypatch, code):
+    manifest_id = _uploaded(client)
+
+    def head(**_kw):
+        raise ClientError({"Error": {"Code": code}}, "HeadObject")
+
+    monkeypatch.setattr(s3, "head_object", head)
+    _pass(store, db, s3)
+    assert (store.get(manifest_id).status, db.reserved_by("alice")) == ("verifying", len(WHOLE))
+
+
+def _state(client, manifest_id: str) -> str:
+    """As a client polls it: the read takes up a verdict that is there."""
+    got = client.get(f"/umrs/uploads/manifests/{manifest_id}", headers=_headers())
+    return got.json()["manifest"]["status"]
+
+
+def test_an_earlier_mismatch_does_not_judge_the_same_bytes_sent_again(
+    client, store, s3, db, ingest
+):
+    """The first upload declared a wrong hash. The second one of the same
+    bytes has the same ETag, and so the same provenance row: its first read
+    deleted the good object."""
+    first = _uploaded(client, sha256_declared="a" * 64)
+    db.verdict("mismatch")
+    assert (_state(client, first), KEY in s3.objects) == ("mismatch", False)
+    second = _uploaded(client)
+    assert (_state(client, second), KEY in s3.objects) == ("verifying", True)
+    assert (db.row()["sha256_state"], db.row()["sha256"]) == ("pending", None)
+    db.verdict("verified", upload=second)
+    assert (_state(client, second), len(ingest.jobs)) == ("verified", 1)
+
+
+def test_a_verdict_on_a_replaced_upload_leaves_the_newer_one_alone(client, store, s3, db):
+    """Both are verifying: the earlier upload's verdict is neither the later
+    one's, nor a reason to delete its object."""
+    first = _uploaded(client, sha256_declared="a" * 64)
+    second = _uploaded(client)
+    db.verdict("mismatch", upload=first)
+    _pass(store, db, s3)
+    assert (store.get(first).status, store.get(second).status) == ("mismatch", "verifying")
+    assert (KEY in s3.objects, db.reserved_by("alice")) == (True, len(WHOLE))
+
+
+def test_an_upload_the_same_bytes_replaced_ends(client, store, s3, db):
+    first, second = _uploaded(client), _uploaded(client)
+    _pass(store, db, s3)
+    assert (store.get(first).status, store.get(second).status) == ("aborted", "verifying")
+
+
+def test_a_repeated_complete_keeps_the_verdict_on_its_own_upload(client, store, s3, db):
+    """The job was fast and the first complete stopped before its state move."""
+    manifest_id = _uploaded(client, sha256_declared="a" * 64)
+    db.verdict("mismatch")
+    found = store.get(manifest_id)
+    found.status, found.final_etag = "uploading", None
+    store.save(found)
+    assert _complete(client, manifest_id).status_code == 200
+    assert _state(client, manifest_id) == "mismatch"
+
+
+def test_a_verdict_of_an_older_server_counts_for_the_upload_that_made_the_row(client, db):
+    """It wrote the row's state alone."""
+    manifest_id = _uploaded(client)
+    db.rows[("alice-data", KEY, FINAL_ETAG)][4:6] = [SHA, "verified"]
+    assert _state(client, manifest_id) == "verified"
+
+
+@pytest.mark.parametrize("ended", [JobStatus.FAILED, JobStatus.CANCELLED])
+def test_a_verify_job_that_ended_without_a_verdict_is_queued_again(
+    client, store, s3, db, jobs, ingest, ended
+):
+    """The record stayed ``verifying`` with its bytes reserved for good."""
+    manifest_id = _uploaded(client)
+    for queued in (2, 3):
+        jobs.status[jobs.enqueued[-1]] = ended
+        _pass(store, db, s3)
+        _pass(store, db, s3)  # one open job is enough
+        assert (len(jobs.enqueued), _state(client, manifest_id)) == (queued, "verifying")
+    jobs.status[jobs.enqueued[-1]] = ended
+    _pass(store, db, s3)
+    found = store.get(manifest_id)
+    assert (found.status, found.reserved_bytes, db.reserved_by("alice")) == ("aborted", 0, 0)
+    assert "could not verify" in found.error_note
+    assert (KEY in s3.objects, len(jobs.enqueued), ingest.jobs) == (False, 3, [])
+
+
+def test_a_verify_queued_again_can_still_verify_the_file(client, store, s3, db, jobs, ingest):
+    manifest_id = _uploaded(client)
+    jobs.status["verify-1"] = JobStatus.FAILED
+    _pass(store, db, s3)
+    db.verdict("verified")
+    _pass(store, db, s3)
+    assert (store.get(manifest_id).status, len(ingest.jobs)) == ("verified", 1)
+
+
+def test_a_verify_job_that_was_never_queued_is_queued(client, store, s3, db, jobs):
+    _uploaded(client)
+    jobs.status[jobs.enqueued.pop()] = JobStatus.PLANNED
+    _pass(store, db, s3)
+    assert (jobs.enqueued, len(jobs.created)) == (["verify-1"], 1)
+
+
+def test_a_lost_accounts_file_waits_until_the_account_is_back(
+    client, store, s3, db, jobs, monkeypatch
+):
+    """Verifying it would start an ingest and workflows in the owner's name."""
+    from umrs.admin import account_cascade
+
+    lost = ["account_disabled"]
+    monkeypatch.setattr(account_cascade, "standing_now", lambda *_a, **_kw: lost[0])
+    manifest_id = _uploaded(client)
+    jobs.status["verify-1"] = JobStatus.CANCELLED
+    for _ in range(4):
+        _pass(store, db, s3)
+    assert (store.get(manifest_id).status, len(jobs.created)) == ("verifying", 1)
+    lost[0] = None
+    _pass(store, db, s3)
+    assert (store.get(manifest_id).status, len(jobs.created)) == ("verifying", 2)
+
+
+def test_records_that_wait_do_not_keep_the_others_from_their_verdict(
+    client, store, s3, db, monkeypatch
+):
+    monkeypatch.setattr(janitor_mod, "BATCH", 1)
+    first = _uploaded(client)
+    other = KEY.replace("clip", "other")
+    second = _uploaded(client, key=other)
+    db.verdict("verified")
+    monkeypatch.setattr(janitor_mod.verify, "why_gone", lambda *_a: None)
+    for _ in range(2):
+        _pass(store, db, s3)
+    assert [store.get(name).status for name in (first, second)] == ["verified", "verifying"]
+    third = _uploaded(client, key=KEY.replace("clip", "third"))
+    db.verdict("verified", key=other)
+    for _ in range(3):
+        _pass(store, db, s3)
+    assert [store.get(name).status for name in (second, third)] == ["verified", "verifying"]
 
 
 def test_no_verdict_yet_leaves_the_record_verifying(client, store, s3, db, ingest):
