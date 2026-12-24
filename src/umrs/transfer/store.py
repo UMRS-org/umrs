@@ -1,6 +1,6 @@
 """The transfer worker's read of ``data_sources``: the metadata every process
 may read, and the sealed columns only this one may (its role's grant is in
-migration 0171). Nothing here opens an envelope."""
+migration 0172). Nothing here opens an envelope."""
 
 from __future__ import annotations
 
