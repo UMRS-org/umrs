@@ -78,6 +78,42 @@ Key files:
 - `src/umrs/api/files.py`
 - `src/umrs/shared/storage/`
 
+### Knowledge Artifacts
+
+An artifact is stored once per project, and one contribution row per graph and
+contributor says who added it where. `DELETE /umrs/knowledge/artifacts/{id}`
+and `DELETE /umrs/rag/documents/{id}` follow those rows (ADR-118 D-4):
+
+| Caller | Result |
+|---|---|
+| Project owner, admin, or the only contributor | The artifact is deleted from every graph, other members' personal graphs included |
+| A contributor, while others also hold it | Only their own contribution goes, with the nodes, vectors and edges of a graph nobody else added it to. The answer is 200 with `deleted: false` |
+| Any other member who may write the project | 403 `knowledge_guard.forbidden`, detail `delete_not_contributor`: propose to retract it, by asking the project owner |
+| A member who can read none of its contributions | 404 |
+| An agent | 403 |
+
+A contribution without a user (an artifact the backfill could not trace) counts
+as somebody else's, so only the owner or an admin deletes such an artifact.
+Adding the same bytes again does not change that: the untraced contribution
+stays beside the new one, and is written if the artifact had none. A graph that
+holds the artifact's nodes and no contribution counts as untraced too.
+
+A contribution that was removed stays removed. An understand or embed job still
+queued for that graph writes nothing there and names the artifact as failed
+(`contribution removed`), until somebody adds the artifact to the graph again.
+
+Each delete records one `deleted` row in `knowledge_events`, in the same
+transaction, and one audit record: `knowledge.artifact_deleted`, or
+`knowledge.contribution_removed` when the artifact stays. The event's
+`details.graph_ids` may name a graph its reader cannot read, so filter it
+before showing it.
+
+Key files:
+
+- `src/umrs/api/knowledge_artifact_delete.py`
+- `src/umrs/knowledge/artifact_delete.py`
+- `src/umrs/knowledge/contributions.py`
+
 ## Compute Isolation
 
 UMRS orchestrates Mini-RiVault jobs through the selected backend
@@ -136,6 +172,83 @@ Every server check asks one function,
 (`shared/endpoint_locality.py`). The list is read on every request, so a
 removal applies to the next request, also on a lease issued earlier. A list
 that cannot be read allows nothing.
+
+## Sharing Knowledge Outside a Project
+
+*Added 2026-12-24 (platform ADR-118, D-3 and D-8).*
+
+A knowledge graph and a Scientific Catalog each carry an access list: the
+readers beyond the members of its project. It is set with
+`PUT /umrs/knowledge/graphs/{graph_id}/access` and
+`PUT /umrs/scientific-catalogs/{catalog_id}/access`. Both routes apply one
+gate (`src/umrs/api/_share_gate.py`):
+
+- An entry inside the project may be added by everyone who may write the
+  resource. Inside means the project itself, a live member, or a circle of
+  the project whose whole roster is inside.
+- Any other entry (another project, a circle of another project, a user who
+  is not a member, `system`) needs the project's owner or an admin, **and** a
+  project whose `data_class` is `non_sensitive`. An admin is not exempt from
+  the class. A project without a readable record is refused.
+- Entries already stored may be kept or removed by every writer.
+- When another request changes the list while this one is judged, nothing is
+  written and the answer is 409, `knowledgegraphs.conflict` or
+  `scientificcatalogs.conflict`. Read the list and send the change again.
+
+A refusal is 403, `knowledgegraphs.forbidden` or
+`scientificcatalogs.forbidden`, and names the entries and the reason. The
+answer to a successful change carries `effective_readers`.
+
+Create, `PATCH` and a new version of a catalog take no access list: a new
+version starts private and is shared again through the gate.
+
+When a graph or a catalog is read, a circle of its own project admits only a
+reader who is inside the project, because a circle's manager may add anyone.
+
+### A shared catalog also grants read on its graphs
+
+A reader whom a catalog's access list admits may read the graphs in the
+catalog's `member_graph_ids`: in the registry routes and listing, in a query
+or retrieval that names the graph, and in the artifact listing. The rule is
+`graph_read_allowed` in `src/umrs/api/_access.py`. It holds only when:
+
+- the catalog is not retired;
+- the graph belongs to the catalog's own project. The member ids are not
+  checked when a catalog is created, so a foreign graph listed in a catalog is
+  not readable through it;
+- the graph is not a personal graph;
+- the project is not retired;
+- the reader is inside the project, or is admitted by a **confirmed** entry
+  while the project is `non_sensitive`. The class is read on every request, so
+  a project set to `sensitive` stops granting at once.
+
+An entry is confirmed when the project's owner or an admin sends the list that
+holds it and the project is `non_sensitive` at that time. The catalog row names
+these entries in `access_confirmed`. Another writer may keep an entry, which
+keeps its state, but cannot confirm one.
+
+The share grants read only. Such a reader changes nothing on the graph, files
+no proposal on it (403 `proposals.forbidden`) and deletes no artifact through
+it. `effective_readers` of a graph names these catalogs under `catalogs`;
+`outside_access` holds the entries that admit readers outside the project.
+
+**Catalogs shared before 2026-12-24.** Nothing is rewritten. A stored list
+keeps its readers on the catalog row itself, except non-members in a circle of
+the catalog's own project. None of these entries is confirmed (migration
+0169), so an old share grants no graph read outside the project; readers inside
+the project do read the graphs through it. To list the shares that wait for a
+decision:
+
+```sql
+SELECT c.catalog_id, c.project_id, p.owner_id, p.data_class,
+       c.access, c.access_confirmed, c.member_graph_ids
+  FROM scientific_catalogs c LEFT JOIN projects p USING (project_id)
+ WHERE c.status <> 'retired' AND NOT c.access_confirmed @> c.access
+ ORDER BY c.project_id, c.catalog_id;
+```
+
+To confirm one, the project's owner or an admin sends the same list again with
+the `PUT` route. To withdraw one, set its access list to `[]` or retire it.
 
 ## External Data Sources
 
@@ -217,6 +330,52 @@ fetched the bytes. A caller may say `client`. `server` is the transfer
 worker's statement, and it is refused from every caller (403
 `intake.server_lane_refused`).
 
+## MCP Server Credentials
+
+An MCP server may be registered with a credential (`auth_config` of
+`POST /umrs/mcp/servers`). UMRS presents it when it calls that server's tools.
+
+- It is stored sealed (AES-256-GCM), bound to the server's project and name.
+  The column holds the sealed text and the key names. A listing returns the key
+  names only, and UMRS opens the seal only to make the upstream call.
+- The key is `UMRS_PROJECT_STORAGE_KEY`, the one that seals project storage
+  bindings. While it is not set, `JWT_SECRET` is used, and then changing
+  `JWT_SECRET` makes everything sealed with it unreadable: MCP credentials and
+  project storage bindings. Every UMRS server that shares a database needs the
+  same key.
+- Set the storage key and keep it. On a server that has already run with
+  `JWT_SECRET` only, its first value must be the present `JWT_SECRET` value.
+  Any other value makes both kinds of sealed data unreadable, until the
+  `JWT_SECRET` value is put there. Only a new site, with nothing sealed yet, may
+  choose a fresh value. After that, `JWT_SECRET` can change on its own.
+- Without either variable, a registration that carries a credential answers 503
+  `mcp.sealing_unavailable` and stores nothing. A tool call to a server with a
+  credential gets the same answer and is not sent. Servers without a credential
+  are not affected.
+- With another key than the one that sealed it, a tool call answers 409
+  `mcp.credential_unreadable`. Put the old key back, or register the server
+  again with its credential.
+
+Upgrading: older versions stored the credential in plaintext. At its first start
+with a key the server seals those rows and logs how many. Without a key they
+stay in plaintext, the start logs an error, and calls that need them are
+refused as above. An older UMRS version cannot read a sealed row: it calls the
+MCP server without the credential. So upgrade every server that shares the
+database together, and after a downgrade register the servers again. An older
+server that still runs can write a plaintext row after that first start. The
+next listing, lookup or call that reads the row seals it and logs a warning.
+After the last old server has stopped, list all servers as an admin, or restart
+one server; this query must then return 0:
+
+```sql
+SELECT count(*) FROM mcp_servers
+WHERE jsonb_typeof(auth_config) = 'object' AND auth_config <> '{}'
+  AND NOT auth_config ? 'umrs_sealed';
+```
+
+Sealing does not reach database backups, so replace a credential that an old
+backup holds.
+
 ## Tests
 
 Focused coverage lives in:
@@ -230,6 +389,7 @@ Focused coverage lives in:
 - `tests/test_project_provider_list.py`
 - `tests/test_project_provider_gates.py`
 - `tests/test_sources_routes.py`
+- `tests/test_mcp_credentials_sealed.py`
 - `tests/test_source_records.py`
 - `tests/test_source_seal.py`
 - `tests/test_site_sources_policy.py`

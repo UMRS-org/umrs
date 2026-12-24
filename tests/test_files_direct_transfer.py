@@ -16,10 +16,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import boto3
 import pytest
+from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -143,9 +146,7 @@ def client(site, s3: _S3, signed, monkeypatch: pytest.MonkeyPatch) -> TestClient
     )
     app = FastAPI()
     app.include_router(files_mod.router)
-    app.dependency_overrides[files_mod.get_project_s3_config] = lambda: _Config(
-        "proj-store", s3
-    )
+    app.dependency_overrides[files_mod.get_project_s3_config] = lambda: _Config("proj-store", s3)
     return TestClient(app)
 
 
@@ -253,6 +254,91 @@ def test_presign_answers_where_the_site_allows_direct(client, site, signed) -> N
     assert signed == ["get", "put"]
 
 
+@pytest.fixture
+def really_signed(client, site, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    """The legacy routes on a direct site, signing for real (no network)."""
+    from umrs.api import files as files_mod
+    from umrs.shared.storage import s3_presign
+
+    monkeypatch.setenv("S3_PRESIGN_ENDPOINT", "")
+    monkeypatch.setattr(s3_presign, "_get_presign_endpoint", lambda **_k: "")
+    signer = boto3.client(
+        "s3",
+        endpoint_url="http://store.internal:8333",
+        aws_access_key_id="store-access-key",
+        aws_secret_access_key=STORE_SECRET,
+        region_name=REGION,
+        config=BotoConfig(signature_version="s3v4"),
+    )
+
+    def with_signer(sign):
+        return lambda _s3, *args, **kwargs: sign(signer, *args, **kwargs)
+
+    for name in ("generate_presigned_get", "generate_presigned_put"):
+        monkeypatch.setattr(files_mod, name, with_signer(getattr(s3_presign, name)))
+    site(BOTH)
+    return client
+
+
+def _lifetime(answer: dict) -> int:
+    """The signed lifetime, after checking the answer states the same one."""
+    signed_for = int(parse_qs(urlsplit(answer["url"]).query)["X-Amz-Expires"][0])
+    assert answer["ttl_sec"] == signed_for
+    stated = answer["expires_at"].removesuffix("Z").removesuffix("+00:00")
+    expires = datetime.fromisoformat(stated).replace(tzinfo=timezone.utc)
+    left = expires - datetime.now(timezone.utc)
+    assert timedelta(seconds=signed_for - 60) < left <= timedelta(seconds=signed_for)
+    return signed_for
+
+
+@pytest.mark.parametrize(
+    ("operation", "asked", "given"),
+    [
+        ("download", None, 900),  # the server's default is 3600
+        ("download", 901, 900),
+        ("download", 86400, 900),
+        ("download", 900, 900),
+        ("download", 60, 60),
+        ("upload", None, 3600),
+        ("upload", 86400, 86400),
+    ],
+)
+def test_a_presigned_download_lives_no_longer_than_a_capability(
+    really_signed, operation, asked, given
+) -> None:
+    item = {"operation": operation, "key": "data/x.bin"}
+    if asked is not None:
+        item["ttl_sec"] = asked
+    one = really_signed.post("/umrs/files/presign", json=item, headers=_headers())
+    batch = really_signed.post(
+        "/umrs/files/presign/batch", json={"requests": [item]}, headers=_headers()
+    )
+    assert (one.status_code, batch.status_code) == (200, 200), one.text + batch.text
+    assert batch.json()["errors"] == []
+    assert _lifetime(one.json()) == given
+    assert _lifetime(batch.json()["results"][0]) == given
+
+
+def test_a_presigned_expiry_is_an_iso_8601_time(really_signed) -> None:
+    """It was ``...+00:00Z``, two zones, which a parser refuses."""
+    resp = really_signed.post(
+        "/umrs/files/presign",
+        json={"operation": "download", "key": "data/x.bin"},
+        headers=_headers(),
+    )
+    assert datetime.strptime(resp.json()["expires_at"], "%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_a_shorter_server_maximum_still_wins(really_signed, monkeypatch) -> None:
+    monkeypatch.setattr(_Config, "max_ttl", 120)
+    resp = really_signed.post(
+        "/umrs/files/presign",
+        json={"operation": "download", "key": "data/x.bin", "ttl_sec": 3600},
+        headers=_headers(),
+    )
+    assert _lifetime(resp.json()) == 120
+
+
 def test_no_client_address_means_no_capability(client, site, s3) -> None:
     """Direct is allowed, but the site names no store address for clients."""
     site(BOTH)
@@ -330,18 +416,14 @@ def test_a_capability_is_signed_for_get_of_one_key_only(issued, method) -> None:
     assert not _signature_is_valid(other_key, "GET")
 
 
-def test_a_capability_is_not_logged_or_cached_and_carries_no_secret(
-    issued, s3, caplog
-) -> None:
+def test_a_capability_is_not_logged_or_cached_and_carries_no_secret(issued, s3, caplog) -> None:
     assert STORE_SECRET not in issued.text
     assert issued.headers["Cache-Control"] == "private, no-store"
     assert s3.calls == [("head", "proj-store", "proj-a/data/x.bin")]
     assert "X-Amz-Signature" not in caplog.text
 
 
-def test_a_capability_for_an_owned_bucket_keeps_the_raw_key(
-    client, site, client_host
-) -> None:
+def test_a_capability_for_an_owned_bucket_keeps_the_raw_key(client, site, client_host) -> None:
     site(BOTH)
     resp = _capability(client, "raw/y.bin", bucket="alice-data", ttl_sec=60)
     assert resp.status_code == 200, resp.text

@@ -5,6 +5,16 @@ removals happen only at a major version (see `errors.py`).
 
 ## Unreleased
 
+### Changed
+
+- `POST /umrs/files/presign` and `/presign/batch` sign a download URL for at
+  most 900 seconds, the maximum of `POST /umrs/files/download-capability`,
+  which supersedes them for downloads. A longer or omitted `ttl_sec` is cut,
+  not refused; the answer's `ttl_sec` and `expires_at` are the ones in force.
+  Before, the limit was 86400 and the default 3600. Upload URLs keep both.
+  `expires_at` now ends in `Z` alone (it was `+00:00Z`, which is not ISO 8601).
+  No code is added.
+
 ### Added
 
 - the `sources.*` family: external data sources (`/umrs/sources`, ADR-131).
@@ -18,6 +28,17 @@ removals happen only at a major version (see `errors.py`).
   import asked of a source the client fetches) and
   `sources.server_lane_unavailable` (503, the import was valid and allowed
   but no transfer worker runs on this server).
+- `knowledgegraphs.conflict` (409): the access list of a graph changed while
+  `PUT /umrs/knowledge/graphs/{graph_id}/access` was judged; nothing is
+  written. `PUT /umrs/scientific-catalogs/{catalog_id}/access` answers
+  `scientificcatalogs.conflict` (409, existing code) in the same case.
+- `mcp.sealing_unavailable` (503): the server has no key for stored MCP
+  credentials. `POST /umrs/mcp/servers` stores nothing, and a tool call to a
+  server with a credential is not sent. `mcp.credential_unreadable` (409): the
+  stored credential does not open with the server's key; the message says
+  `sealing_key_changed` (put the former key back, or register the server
+  again) or `sealed_value_invalid` (register the server again with its
+  credential).
 - `intake.server_lane_refused` (403): an upload record whose `origin` says
   `lane: "server"`. Only the transfer worker may say so, and no caller is
   one yet (`POST /umrs/uploads/manifests`).
@@ -81,6 +102,39 @@ removals happen only at a major version (see `errors.py`).
   describes what a run produced as references to native files: bucket, key,
   ETag, size, media type, role and checksum state. UMRS answers it at
   `GET /umrs/workflows/executions/{execution_id}/manifest`.
+
+### Changed
+
+- `scientificcatalogs.forbidden` (403, existing code) now also answers
+  `PUT /umrs/scientific-catalogs/{catalog_id}/access` when an added entry
+  reaches outside the catalog's project and the caller is neither the project
+  owner nor an admin, or the project's `data_class` is not `non_sensitive`
+  (ADR-118 D-8), as `knowledgegraphs.forbidden` does for graphs. The answer to
+  a successful change gained `effective_readers`, and a catalog row gained
+  `access_confirmed`: the entries the project owner or an admin set while the
+  project was `non_sensitive`.
+- A shared Scientific Catalog grants read on the member graphs of its own
+  project (ADR-118 D-3), so graph reads that answered
+  `knowledgegraphs.not_found` now answer 200 for its readers. Readers outside
+  the project need an entry in `access_confirmed`; it is empty for lists stored
+  before migration 0169, so those open no graph outside the project until the
+  owner or an admin sends the list again.
+  `proposals.forbidden` (403, existing code) answers
+  `POST /umrs/knowledge/graphs/{graph_id}/proposals` from a caller who reads
+  the graph only through a catalog. `effective_readers` of
+  `PUT /umrs/knowledge/graphs/{graph_id}/access` gained `catalogs`.
+- `DELETE /umrs/knowledge/artifacts/{id}` and `DELETE /umrs/rag/documents/{id}`
+  follow the contributor and owner rule (ADR-118 D-4). No code is added.
+  - A project writer who did not add the artifact, and is not the project
+    owner or an admin, gets the existing `knowledge_guard.forbidden` (403)
+    with `error: "delete_not_contributor"` in its detail.
+  - A contributor who shares the artifact with others gets 200 with
+    `deleted: false`: only their contribution was removed, and the artifact is
+    still there. A client that prints "deleted" on any 200 must read the field.
+  - `counts` gains `contributions`.
+- `GET /umrs/k2/artifacts` may list an untraced contribution (`user_id: ""`)
+  beside the attributed ones: adding the same bytes no longer replaces it.
+  Attributed contributions come first.
 
 ## 0.3.0 — 2026-11-30
 

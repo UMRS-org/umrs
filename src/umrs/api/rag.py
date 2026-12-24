@@ -317,10 +317,17 @@ async def _upload_success(
 
 
 async def _record_rag_contribution(
-    pool: Any, artifact_id: str, project_id: str, user_id: str, filename: str
+    pool: Any,
+    artifact_id: str,
+    project_id: str,
+    user_id: str,
+    filename: str,
+    *,
+    minted: bool = False,
 ) -> None:
-    """K1.2: the uploader's contribution to the project default graph (it
-    replaces the executor's untraced placeholder for the same artifact)."""
+    """K1.2: the uploader's contribution to the project default graph. It
+    replaces the untraced placeholder this upload's executor wrote (*minted*);
+    an artifact stored under another id was there before, and keeps its own."""
     from umrs.knowledge.contributions import Contribution, origin_for, record_with_pool
     from umrs.knowledge.graph_registry import default_graph_id
 
@@ -333,6 +340,7 @@ async def _record_rag_contribution(
             user_id=user_id,
             origin_actor=origin_for(None, user_id),
             title=filename,
+            minted=minted,
         ),
     )
 
@@ -382,7 +390,12 @@ async def _mint_knowledge_nodes(
         },
     )
     await _record_rag_contribution(
-        pool, held_by or artifact_id, project_id, user_id, filename
+        pool,
+        held_by or artifact_id,
+        project_id,
+        user_id,
+        filename,
+        minted=held_by in ("", artifact_id),
     )
     await store.upsert_node(
         KnowledgeNode(

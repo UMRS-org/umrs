@@ -38,6 +38,10 @@ class _FakeAsyncConn:
                     row[key] = json.loads(row[key])
         return rows
 
+    async def fetchval(self, sql: str, *params: Any) -> Any:
+        rows = await self.fetch(sql, *params)
+        return next(iter(rows[0].values())) if rows else None
+
 
 class _Acquire:
     def __init__(self, conn: _FakeAsyncConn) -> None:
@@ -253,3 +257,51 @@ async def _exercise_graph_neighbors() -> None:
 
 def test_graph_neighbors_query_filters_before_pagination() -> None:
     asyncio.run(_exercise_graph_neighbors())
+
+
+async def _check_graph_neighbors_count_filters(
+    count: Callable[..., Awaitable[int]],
+) -> None:
+    # The default graph includes the legacy edge with an empty graph_id.
+    assert await count() == 5
+    assert await count(direction="outgoing") == 3
+    assert await count(direction="incoming") == 3
+    assert await count(relation="supports") == 4
+    assert await count(relation="depends") == 1
+    assert await count(graph_id=_OTHER_GRAPH) == 1
+    assert await count(node_id="n-missing") == 0
+    assert await count(relation="not-present") == 0
+
+
+async def _exercise_graph_neighbors_count() -> None:
+    pool = _fixture_pool()
+    store = KnowledgeStore(pool)
+
+    async def count(**overrides: Any) -> int:
+        params = {
+            "project_id": _PROJECT,
+            "graph_id": _GRAPH,
+            "node_id": "n-center",
+        }
+        params.update(overrides)
+        return await store.count_graph_neighbors(**params)
+
+    await _check_graph_neighbors_count_filters(count)
+
+    page = await store.list_graph_neighbors(
+        project_id=_PROJECT,
+        graph_id=_GRAPH,
+        node_id="n-center",
+        limit=1,
+        offset=1,
+    )
+    assert len(page) == 1
+    assert await count() == 5
+    count_sql, count_params = pool.conn.queries[-1]
+    assert "LIMIT" not in count_sql.upper()
+    assert "OFFSET" not in count_sql.upper()
+    assert len(count_params) == 6
+
+
+def test_graph_neighbors_count_uses_the_same_filters() -> None:
+    asyncio.run(_exercise_graph_neighbors_count())

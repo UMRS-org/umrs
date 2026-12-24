@@ -727,6 +727,21 @@ def check_umrs_config_directory():
 # ---------------------------------- CLI ------------------------------------
 
 
+def _refuse_unknown_step_executor() -> None:
+    """Exit with code 78 when the site names a step executor that does not exist.
+
+    Called before the durable runtime starts: its scheduler dispatches queued
+    workflow runs at once, and each would end as failed for good on the name.
+    """
+    from umrs.server.step_executor import StepExecutorNameError, step_executor_setting
+
+    try:
+        step_executor_setting()
+    except StepExecutorNameError as exc:
+        logger.critical("UMRS server refuses to start: %s", exc)
+        raise SystemExit(os.EX_CONFIG) from exc
+
+
 def _start_step_lane_reaper(booted_at: float, durable_job_runtime) -> None:
     """ADR-074 step lane: end the step jobs and workdirs that runs from before
     this boot left on the cluster, then sweep idle unused workdirs hourly.
@@ -789,6 +804,7 @@ def main():
     from umrs.workflow_plans import enforce_plan_key_at_startup
 
     enforce_plan_key_at_startup()
+    _refuse_unknown_step_executor()
 
     # check if we have a correct configuration directory
     umrs_cfg_dir = check_umrs_config_directory()

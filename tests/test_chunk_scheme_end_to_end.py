@@ -43,6 +43,7 @@ from umrs.knowledge import bundle_export, chunking, embedding_metadata
 from umrs.knowledge import store as store_mod
 from umrs.knowledge.bundle_export import KnowledgeExportEngine
 from umrs.knowledge.bundle_import import KnowledgeImportEngine
+from umrs.knowledge.contributions import STILL_CONTRIBUTED_SQL
 from umrs.knowledge.graph_registry import default_graph_id
 from umrs.knowledge.retrieval import backfill, expand, hydrate, pipeline
 from umrs.knowledge.retrieval.types import Candidate, RetrieveSpec
@@ -333,6 +334,8 @@ class _AsyncConn:
         if sql == ka._ARTIFACT_ROW_LOCK_SQL:  # the artifact's own row (wave F)
             row = self.db.artifacts.get(args[0])
             return 1 if row is not None and row["project_id"] == args[1] else None
+        if sql == STILL_CONTRIBUTED_SQL:
+            return True  # nobody removed it
         if sql == ka._FILE_NODE_SQL:  # the writer's own file node, by id
             row = self.db.nodes.get(args[0])
             return 1 if row is not None and row["project_id"] == args[1] else None

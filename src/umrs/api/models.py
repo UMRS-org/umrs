@@ -23,7 +23,9 @@ See DEVELOPMENT_OBJECTIVES.md Section 1.9.2 for design details.
 
 import logging
 import os
+import uuid
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any
 
 import psycopg2
@@ -34,6 +36,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ..jobs.models import JobType, RestartPolicy
 from ..jobs.store import DuplicateJobError, JobStore
 from ..knowledge.access_scope import CallerScope, project_writable, writable_project_for
+from ..model_registry.certification import CertificationResult
 from ..model_registry.models import (
     MODEL_TYPE_VALUES,
     ModelCapabilities,
@@ -2424,6 +2427,97 @@ class VersionActivationRequest(BaseModel):
     """Set whether a model version is active."""
 
     active: bool
+
+
+class CertificationRecordRequest(BaseModel):
+    """Evidence recorded by an administrator after an external smoke test."""
+
+    launcher_fingerprint: str = Field(..., min_length=1)
+    sif_version: str = ""
+    sif_sha256: str = ""
+    certified_config: dict[str, Any] = Field(default_factory=dict)
+    smoke_test_passed: bool = False
+    smoke_test_duration_ms: float = 0.0
+    smoke_test_output_hash: str = ""
+    smoke_test_prompt: str = ""
+    smoke_test_messages: list[dict[str, Any]] = Field(default_factory=list)
+    tester: str = ""
+    notes: str = ""
+
+
+def _certification_model_error(model_id: str, exc: Exception) -> None:
+    """Project model lookup failures onto the existing model API envelope."""
+    if isinstance(exc, ModelNotFoundError):
+        raise_typed(PlatformError.models("not_found", str(exc)), cause=exc)
+    raise_typed(PlatformError.models("forbidden", str(exc)), cause=exc)
+
+
+@router.post(
+    "/{model_id}/certifications",
+    status_code=status.HTTP_201_CREATED,
+    summary="Record model certification evidence",
+)
+async def record_model_certification(
+    model_id: str,
+    request: CertificationRecordRequest,
+    ctx: AccessContext = Depends(get_access_context),
+    store: ModelStore = Depends(get_model_store),
+) -> dict[str, Any]:
+    """Record evidence without launching a model or changing launch policy."""
+    if not ctx.is_admin:
+        raise_typed(
+            PlatformError.models(
+                "forbidden", "Only administrators can record model certifications"
+            )
+        )
+    try:
+        model = store.get_model(model_id, ctx)
+    except (ModelNotFoundError, PermissionDeniedError) as exc:
+        _certification_model_error(model_id, exc)
+
+    result = CertificationResult(
+        cert_id=f"cert-{uuid.uuid4().hex[:12]}",
+        model_id=model.model_id,
+        model_name=model.name,
+        launcher_fingerprint=request.launcher_fingerprint,
+        sif_version=request.sif_version,
+        sif_sha256=request.sif_sha256,
+        certified_config=request.certified_config,
+        smoke_test_passed=request.smoke_test_passed,
+        smoke_test_duration_ms=request.smoke_test_duration_ms,
+        smoke_test_output_hash=request.smoke_test_output_hash,
+        smoke_test_prompt=request.smoke_test_prompt,
+        smoke_test_messages=request.smoke_test_messages,
+        certified_at=datetime.now(timezone.utc).isoformat(),
+        tester=request.tester or ctx.user_id,
+        notes=request.notes,
+    )
+    recorded = store.record_certification(result)
+    return recorded.to_dict()
+
+
+@router.get(
+    "/{model_id}/certifications/{cert_id}",
+    summary="Read model certification evidence",
+)
+async def get_model_certification(
+    model_id: str,
+    cert_id: str,
+    ctx: AccessContext = Depends(get_access_context),
+    store: ModelStore = Depends(get_model_store),
+) -> dict[str, Any]:
+    """Read one certification after the normal model ACL lookup."""
+    try:
+        store.get_model(model_id, ctx)
+    except (ModelNotFoundError, PermissionDeniedError) as exc:
+        _certification_model_error(model_id, exc)
+
+    result = store.get_certification(model_id, cert_id)
+    if result is None:
+        raise_typed(
+            PlatformError.models("not_found", f"Certification not found: {cert_id}")
+        )
+    return result.to_dict()
 
 
 @router.post(

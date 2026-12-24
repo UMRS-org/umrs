@@ -108,6 +108,13 @@ def _json_list(value: Any) -> list:
     return list(value or [])
 
 
+def _json_dict(value: Any) -> dict[str, Any]:
+    """JSONB object column as a Python dict (accepts a JSON string or None)."""
+    if isinstance(value, str):
+        value = json.loads(value)
+    return dict(value or {})
+
+
 def _text(row: dict[str, Any], key: str, default: str = "") -> str:
     """Text column with NULL/empty collapsed to ``default``."""
     return str(row.get(key) or default)
@@ -131,6 +138,15 @@ def _row_to_meta(row: dict[str, Any]) -> CatalogObjectMeta:
         extracted_text_ref=row.get("extracted_text_ref"),
         extracted_knowledge_ref=row.get("extracted_knowledge_ref"),
         error_note=row.get("error_note"),
+        content_sha256=row.get("content_sha256"),
+        checksum_basis=_text(row, "checksum_basis", "raw_bytes"),
+        size_bytes=row.get("size_bytes"),
+        mime_type=row.get("mime_type"),
+        storage_ref=row.get("storage_ref"),
+        asset_class=_text(row, "asset_class", "unknown"),
+        facets=_json_dict(row.get("facets")),
+        facets_extractor=row.get("facets_extractor"),
+        node_id=row.get("node_id"),
     )
 
 
@@ -196,6 +212,46 @@ def _fallback_match(
 class CatalogMetaStore:
     """Durable catalog metadata store backed by ``catalog_objects``."""
 
+    _COLUMNS = (
+        "project_id",
+        "s3_key",
+        "object_etag",
+        "state",
+        "owner",
+        "acl_scope",
+        "summary",
+        "deterministic_summary",
+        "perception_summary",
+        "perception_model",
+        "tags",
+        "filename_signals",
+        "detected_modality",
+        "extracted_text_ref",
+        "extracted_knowledge_ref",
+        "error_note",
+        "content_sha256",
+        "checksum_basis",
+        "size_bytes",
+        "mime_type",
+        "storage_ref",
+        "asset_class",
+        "facets",
+        "facets_extractor",
+        "node_id",
+        "updated_at",
+    )
+    _INSERT = (
+        f"INSERT INTO catalog_objects ({', '.join(_COLUMNS)}, created_at) "
+        "VALUES ("
+        + ", ".join(
+            "%s::jsonb" if column in {"tags", "filename_signals", "facets"} else "%s"
+            for column in _COLUMNS
+        )
+        + ", %s) "
+        "ON CONFLICT (project_id, s3_key) DO UPDATE SET "
+        + ", ".join(f"{column} = EXCLUDED.{column}" for column in _COLUMNS[2:])
+    )
+
     def __init__(self, db_pool: Any) -> None:
         self.db_pool = db_pool
 
@@ -214,59 +270,18 @@ class CatalogMetaStore:
             raise ValueError("project_id is required for catalog upsert")
 
         now = datetime.now(timezone.utc)
+        values = {
+            **meta.to_dict(),
+            "project_id": canonical_project,
+            "state": meta.state.value,
+            "tags": json.dumps(meta.tags),
+            "filename_signals": json.dumps(meta.filename_signals),
+            "facets": json.dumps(meta.facets),
+            "updated_at": now,
+        }
         with self._get_conn() as conn, conn.cursor() as cur:
             cur.execute(
-                """
-                INSERT INTO catalog_objects (
-                    project_id, s3_key, object_etag, state, owner, acl_scope,
-                    summary, deterministic_summary, perception_summary, perception_model,
-                    tags, filename_signals, detected_modality,
-                    extracted_text_ref, extracted_knowledge_ref, error_note,
-                    updated_at, created_at
-                ) VALUES (
-                    %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s,
-                    %s::jsonb, %s::jsonb, %s,
-                    %s, %s, %s,
-                    %s, %s
-                )
-                ON CONFLICT (project_id, s3_key) DO UPDATE SET
-                    object_etag = EXCLUDED.object_etag,
-                    state = EXCLUDED.state,
-                    owner = EXCLUDED.owner,
-                    acl_scope = EXCLUDED.acl_scope,
-                    summary = EXCLUDED.summary,
-                    deterministic_summary = EXCLUDED.deterministic_summary,
-                    perception_summary = EXCLUDED.perception_summary,
-                    perception_model = EXCLUDED.perception_model,
-                    tags = EXCLUDED.tags,
-                    filename_signals = EXCLUDED.filename_signals,
-                    detected_modality = EXCLUDED.detected_modality,
-                    extracted_text_ref = EXCLUDED.extracted_text_ref,
-                    extracted_knowledge_ref = EXCLUDED.extracted_knowledge_ref,
-                    error_note = EXCLUDED.error_note,
-                    updated_at = EXCLUDED.updated_at
-                """,
-                (
-                    canonical_project,
-                    meta.s3_key,
-                    meta.object_etag,
-                    meta.state.value,
-                    meta.owner,
-                    meta.acl_scope,
-                    meta.summary,
-                    meta.deterministic_summary,
-                    meta.perception_summary,
-                    meta.perception_model,
-                    json.dumps(meta.tags),
-                    json.dumps(meta.filename_signals),
-                    meta.detected_modality,
-                    meta.extracted_text_ref,
-                    meta.extracted_knowledge_ref,
-                    meta.error_note,
-                    now,
-                    now,
-                ),
+                self._INSERT, (*[values[column] for column in self._COLUMNS], now)
             )
             conn.commit()
 

@@ -1010,6 +1010,7 @@ class KnowledgeImportEngine:
         row_id = str(row.get("artifact_id") or "")
         if await self._artifact_present(row, row_id, project_id):
             return False
+        held_before = await self._stored_before(row_id)
         try:
             stored = await self._store.insert_artifact(
                 **_artifact_kwargs(row, project_id)
@@ -1019,14 +1020,27 @@ class KnowledgeImportEngine:
             self._unwritten.artifact(row_id, "")
             return False
         if stored:
-            await self._record_import(str(stored), project_id, row)
+            minted = stored == row_id and not held_before
+            await self._record_import(str(stored), project_id, row, minted=minted)
         if stored != row_id:
             self._unwritten.artifact(row_id, str(stored or ""))
             return False
         return True
 
+    async def _stored_before(self, row_id: str) -> bool:
+        """Whether a row of the bundle's artifact id is there already."""
+        from .contributions import artifact_stored
+
+        pool = self._pool()
+        return pool is not None and await artifact_stored(pool, row_id)
+
     async def _record_import(
-        self, artifact_id: str, project_id: str, row: dict[str, Any]
+        self,
+        artifact_id: str,
+        project_id: str,
+        row: dict[str, Any],
+        *,
+        minted: bool = False,
     ) -> None:
         """K1.2: the importer's contribution, also when the bytes were already
         held under another id in the target (a deduplicated hit)."""
@@ -1045,6 +1059,7 @@ class KnowledgeImportEngine:
                 user_id=self._imported_by,
                 origin_actor="import",
                 title=title_for(row.get("metadata"), str(row.get("source_ref") or "")),
+                minted=minted,
             ),
         )
 
@@ -1691,6 +1706,10 @@ async def _insert_node_vectors(
     node must have been restored — FK — or the row is skipped)."""
     count = 0
     async with pool.acquire() as conn:
+        from .embedding_space_guard import require_writer_space
+        from .embedding_space_site import site_embedding_spaces
+
+        await require_writer_space(conn, dest_model, site_spaces=site_embedding_spaces)
         for row in rows:
             try:
                 await conn.execute(

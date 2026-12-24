@@ -633,6 +633,10 @@ def test_pretag_tags_each_window_with_the_vocabulary_labels(monkeypatch, tmp_pat
 class _Store:
     def __init__(self) -> None:
         self.rows: list[Any] = []
+        self._pool = SimpleNamespace(fetchval=self._found)
+
+    async def _found(self, *_a: Any) -> bool:
+        return True  # the artifact row, and a contribution nobody removed
 
     async def insert_ir(self, **_kw: Any) -> bool:
         return True

@@ -72,10 +72,12 @@ UMRSは以下の目的でS3互換ストレージを使用します：
 | `generate_presigned_url` (PUT) | Client-side direct upload / クライアント側直接アップロード | **Required / 必須** |
 
 > **Note**: Presigned URLs require the S3 server to validate `s3v4` signatures and honor the `Expires`
-> parameter. The default TTL is 3600 seconds (1 hour), maximum 86400 seconds (24 hours).
+> parameter. The default TTL is 3600 seconds (1 hour), maximum 86400 seconds (24 hours). A download URL
+> given to a client (`POST /umrs/files/presign`) lives at most 900 seconds (15 minutes).
 >
 > **注意**: Presigned URLにはS3サーバが`s3v4`署名を検証し、`Expires`パラメータを正しく処理する必要があります。
-> デフォルトTTLは3600秒（1時間）、最大86400秒（24時間）です。
+> デフォルトTTLは3600秒（1時間）、最大86400秒（24時間）です。クライアントに渡すダウンロードURL
+> （`POST /umrs/files/presign`）の有効期間は最大900秒（15分）です。
 
 ---
 

@@ -157,12 +157,13 @@ class KnowledgeFindingSink:
         id (ADR-093 D-11, wave F)."""
         from umrs.jobs.knowledge_adapters import _open_pool
 
-        from .contributions import record_with_pool
+        from .contributions import artifact_stored, record_with_pool
         from .store import ArtifactWriteError, KnowledgeStore
 
         async with _open_pool() as pool:
             if pool is None:
                 raise RuntimeError("knowledge pool unavailable")
+            held_before = await artifact_stored(pool, fields["artifact_id"])
             stored = await KnowledgeStore(pool).insert_artifact(
                 artifact_id=fields["artifact_id"],
                 content_hash=fields["content_hash"],
@@ -178,7 +179,8 @@ class KnowledgeFindingSink:
                     f"finding {fields['artifact_id']}: its bytes are stored as "
                     f"{stored}; not minted"
                 )
-            await record_with_pool(pool, _finding_contribution(fields))
+            contribution = _finding_contribution(fields, minted=not held_before)
+            await record_with_pool(pool, contribution)
         return True
 
     async def _link(
@@ -198,7 +200,7 @@ class KnowledgeFindingSink:
                 await store.upsert_edge(KnowledgeEdge(project_id=project_id, **edge))
 
 
-def _finding_contribution(fields: dict[str, Any]) -> Any:
+def _finding_contribution(fields: dict[str, Any], *, minted: bool = False) -> Any:
     """K1.2: a finding is the loop owner's contribution, origin ``loop``,
     to the loop's graph."""
     from .contributions import Contribution
@@ -211,6 +213,7 @@ def _finding_contribution(fields: dict[str, Any]) -> Any:
         user_id=str(fields.get("owner_user_id") or ""),
         origin_actor="loop",
         title=statement[:200] or f"finding {fields['artifact_id']}",
+        minted=minted,
     )
 
 
