@@ -268,7 +268,7 @@ class ResearchProject:
 
         # ── Engine instances (created on demand) ─────────────────────────
         self._extractor = KnowledgeExtractor()
-        self._ocr_backend = get_ocr_backend()
+        self._ocr_backend = get_ocr_backend(project_id)
         self._linker = KnowledgeLinker()
         self._coverage_calculator = CoverageCalculator()
         self._external_searcher = ExternalKnowledgeSearcher()

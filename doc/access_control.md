@@ -137,6 +137,86 @@ Every server check asks one function,
 removal applies to the next request, also on a lease issued earlier. A list
 that cannot be read allows nothing.
 
+## External Data Sources
+
+*Added 2026-12-24.*
+
+A data source is a place outside UMRS that files are imported from, such as a
+WebDAV server. Every kind uses one record (table `data_sources`, migration
+0165) and the routes under `/umrs/sources`.
+
+| Route | What it does |
+|---|---|
+| `POST /umrs/sources` | Connect a source. |
+| `GET /umrs/sources` | List the sources the caller may use. |
+| `GET /umrs/sources/{id}` | Read one source. |
+| `DELETE /umrs/sources/{id}` | Disconnect a source. |
+| `POST /umrs/sources/{id}/import` | Ask the server to import files from a source. |
+
+Who owns a source:
+
+- A `user` source belongs to the caller who connected it. Nobody else sees it,
+  an admin included.
+- A `project` source belongs to the caller's verified project. Its members see
+  and use it. Only the project's owner or an admin connects or disconnects it.
+- A source the caller may not see answers 404, the same as a missing one.
+
+A source has a lane:
+
+- `server`: the site's transfer worker fetches from the remote. The source may
+  hold a credential.
+- `client`: the researcher's own machine fetches and uploads. The source holds
+  no credential; a create that sends one to a client-lane source is refused.
+
+The site decides what its server may reach, in `site.yaml`:
+
+```yaml
+sources:
+  kinds:
+    webdav:
+      hosts:
+        - files.site-a.example          # port 443
+        - files.site-b.example:8443     # this port only
+```
+
+- Without the block the server lane is off: a server-lane create and every
+  import answer 409 `sources.server_lane_off`.
+- An entry is one exact host, with an optional port (443 when omitted). A
+  wildcard, a network wider than one address, a scheme, a path and a user
+  name refuse to load.
+- A source matches only when its host and port are an entry's, as written. A
+  kind or host that is not listed answers 409 `sources.kind_not_allowed` or
+  `sources.host_not_allowed`.
+- A source's `base_url` is `https`, with no user name, password, query or
+  fragment.
+
+How a credential is kept:
+
+- It is sent once, in the create body (`credential`: a `username` with a
+  `password`, or a `token`).
+- The API process seals it with the public key in
+  `UMRS_TRANSFER_SEAL_PUBKEY_B64` before it stores anything. Only the transfer
+  worker holds the private key, so the API process cannot read a stored
+  credential. This key must not be the inference key (`UMRS_SEAL_PUBKEY_B64`).
+- Without the key a create that carries a credential answers 503
+  `sources.sealing_unavailable`, and nothing is stored.
+- No route returns a credential. No log line or audit event carries one. A
+  refused create names the fields at fault and never repeats a value.
+- Disconnecting a source erases its sealed credential.
+
+The API process never contacts a source. Browsing a source and fetching from
+it belong to the transfer worker, which this version does not include: an
+import that passes every check answers 503 `sources.server_lane_unavailable`,
+and nothing is queued.
+
+Audit events: `data.source_bound`, `data.source_revoked`,
+`data.source_refused` and `data.import_refused`.
+
+An upload record's `origin.lane` (`POST /umrs/uploads/manifests`) says who
+fetched the bytes. A caller may say `client`. `server` is the transfer
+worker's statement, and it is refused from every caller (403
+`intake.server_lane_refused`).
+
 ## Tests
 
 Focused coverage lives in:
@@ -149,3 +229,7 @@ Focused coverage lives in:
 - `tests/test_slurm_orchestration_authority.py`
 - `tests/test_project_provider_list.py`
 - `tests/test_project_provider_gates.py`
+- `tests/test_sources_routes.py`
+- `tests/test_source_records.py`
+- `tests/test_source_seal.py`
+- `tests/test_site_sources_policy.py`

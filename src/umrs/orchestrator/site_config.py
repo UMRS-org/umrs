@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from umrs.orchestrator.site_sources import SourcesPolicy, parse_sources
 from umrs.shared.compat_names import env as compat_env
 from umrs.shared.config import get_resolved_umrs_subdir
 
@@ -515,6 +516,9 @@ class SiteConfig:
     step_executor: StepExecutorConfig = field(default_factory=StepExecutorConfig)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
     data_transfer: DataTransferConfig = field(default_factory=DataTransferConfig)
+    # None = no ``sources`` block: the server lane of external data sources
+    # is off (ADR-131 D-5; rules in ``site_sources``).
+    sources: SourcesPolicy | None = None
     # None keeps the legacy path validator; a block opts into caller roots.
     model_folders: ModelFoldersConfig | None = None
     partition_profiles: dict[str, PartitionProfile] = field(default_factory=dict)
@@ -1248,6 +1252,7 @@ def _parse_raw(raw: dict[str, Any]) -> SiteConfig:
         ),
         database=_dict_to_dataclass(DatabaseConfig, raw.get("database", {})),
         data_transfer=_parse_data_transfer(raw.get("data_transfer")),
+        sources=parse_sources(raw.get("sources")),
         model_folders=_parse_model_folders(raw.get("model_folders")),
         partition_profiles=profiles,
         extra=raw.get("extra", {}),

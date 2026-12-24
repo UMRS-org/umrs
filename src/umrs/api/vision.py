@@ -30,6 +30,10 @@ from umrs.orchestrator.endpoint_registry import (
     RegisteredEndpoint,
     get_registry,
 )
+from umrs.orchestrator.registry_route import (
+    RegistryRouteRefused,
+    resolve_registry_endpoint,
+)
 from umrs.shared.storage.s3_config import S3Config, get_s3_config
 from umrs.shared.storage.s3_presign import (
     generate_presigned_get,
@@ -145,6 +149,37 @@ def _is_vision_endpoint(endpoint: RegisteredEndpoint) -> bool:
     )
 
 
+def _named_candidate(
+    registry: EndpointRegistry, project_id: str, endpoint_id: str
+) -> list[RegisteredEndpoint]:
+    endpoint = registry.get_by_job_id(endpoint_id)
+    if endpoint and endpoint.is_usable and _has_project_access(endpoint, project_id):
+        return [endpoint]
+    return []
+
+
+def _vision_candidates(
+    registry: EndpointRegistry,
+    project_id: str,
+    endpoint_id: str | None,
+    model: str | None,
+) -> list[RegisteredEndpoint]:
+    """The usable vision rows the project may reach (UNGATED), its own first;
+    the one named row when ``endpoint_id`` is given."""
+    if endpoint_id:
+        return _named_candidate(registry, project_id, endpoint_id)
+    statuses = [EndpointStatus.READY, EndpointStatus.DEGRADED]
+    matches = [
+        endpoint
+        for endpoint in registry.list_all(status_filter=statuses)
+        if _has_project_access(endpoint, project_id)
+        and _is_vision_endpoint(endpoint)
+        and (model is None or endpoint.model == model)
+    ]
+    matches.sort(key=lambda ep: 0 if ep.project_id == project_id else 1)
+    return matches
+
+
 def _resolve_endpoint(
     registry: EndpointRegistry,
     project_id: str,
@@ -152,37 +187,23 @@ def _resolve_endpoint(
     endpoint_id: str | None = None,
     model: str | None = None,
 ) -> RegisteredEndpoint:
-    if endpoint_id:
-        endpoint = registry.get_by_job_id(endpoint_id)
-        if (
-            endpoint
-            and endpoint.is_usable
-            and _has_project_access(endpoint, project_id)
-        ):
-            return endpoint
+    """The vision row for this call, through the one gated resolver (gap
+    D-63, 2026-12-24): a sensitive project is refused a public passthrough
+    row by name (``source_class_refused``), also when it names the row."""
+    target = endpoint_id or model or "vision"
+    candidates = _vision_candidates(registry, project_id, endpoint_id, model)
+    try:
+        endpoint = resolve_registry_endpoint(project_id, role="any", rows=candidates)
+    except RegistryRouteRefused as exc:
+        raise_typed(PlatformError.vision("not_found", str(exc)), cause=exc)
+    if endpoint is None:
+        separator = ": " if endpoint_id else " for "
         raise_typed(
             PlatformError.vision(
-                "not_found", f"No ready vision endpoint: {endpoint_id}"
+                "not_found", f"No ready vision endpoint{separator}{target}"
             ),
         )
-
-    statuses = [EndpointStatus.READY, EndpointStatus.DEGRADED]
-    candidates = registry.list_all(status_filter=statuses)
-    matches = [
-        endpoint
-        for endpoint in candidates
-        if _has_project_access(endpoint, project_id)
-        and _is_vision_endpoint(endpoint)
-        and (model is None or endpoint.model == model)
-    ]
-    if matches:
-        matches.sort(key=lambda ep: 0 if ep.project_id == project_id else 1)
-        return matches[0]
-
-    target = model or "vision"
-    raise_typed(
-        PlatformError.vision("not_found", f"No ready vision endpoint for {target}"),
-    )
+    return endpoint
 
 
 def _adapter_name(

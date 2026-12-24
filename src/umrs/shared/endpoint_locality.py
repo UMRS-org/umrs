@@ -18,10 +18,17 @@ rule is identical on the hosted fleet and on a self-hosted UMRS
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import re
 from typing import Any
 
-from umrs.shared.project_data_class import PUBLIC_PROVIDER_KINDS, data_class_for_project
+from umrs.shared.project_data_class import (
+    PUBLIC_PROVIDER_KINDS,
+    data_class_for_project,
+    is_institutional_url,
+    url_host,
+)
 from umrs.shared.project_providers import project_allows_host
 
 logger = logging.getLogger(__name__)
@@ -33,10 +40,11 @@ SOURCE_CLASS_REFUSED = "source_class_refused"
 def is_public_row(endpoint: Any) -> bool:
     """True when the registry row passes requests through to a public provider."""
     metadata = getattr(endpoint, "metadata", None) or {}
-    return (
-        metadata.get("locality") == "public"
-        or metadata.get("provider_kind") in PUBLIC_PROVIDER_KINDS
-    )
+    # Labels are compared trimmed and lowercased (2026-12-24): ``Public`` or
+    # ``OpenAI`` must not read as "not public".
+    locality = str(metadata.get("locality") or "").strip().lower()
+    kind = str(metadata.get("provider_kind") or "").strip().lower()
+    return locality == "public" or kind in PUBLIC_PROVIDER_KINDS
 
 
 def row_destination(endpoint: Any) -> str:
@@ -62,6 +70,53 @@ def row_admitted(
     return project_allows_host(pool, project_id, row_destination(endpoint))
 
 
+def _is_site_address(host: str) -> bool:
+    """An IP literal that cannot be a public provider: loopback, private
+    (RFC 1918, unique local) or link-local."""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    # An IPv4-mapped IPv6 literal is judged as the IPv4 address it reaches.
+    address = getattr(address, "ipv4_mapped", None) or address
+    return address.is_loopback or address.is_private or address.is_link_local
+
+
+# A bare number is an address to the socket layer (``134744072`` is 8.8.8.8),
+# never a service name.
+_NUMERIC_HOST = re.compile(r"^(0x[0-9a-f]*|[0-9]+)$")
+
+
+def _is_service_name(host: str) -> bool:
+    """``localhost`` or a single-label name: a compose or cluster service
+    name, which has no public DNS answer."""
+    return "." not in host and ":" not in host and not _NUMERIC_HOST.match(host)
+
+
+def url_locality(url: str) -> str:
+    """``"local"`` or ``"public"`` for a backend URL that is not a registry row.
+
+    Local: a loopback, private or link-local address, ``localhost``, a
+    single-label name (a compose or cluster service name; it has no public
+    DNS answer) and a host on the site's institutional allowlist
+    (``UMRS_INSTITUTIONAL_PROVIDER_HOSTS``). Everything else is public,
+    including a URL whose host cannot be read (userinfo, another scheme, a
+    query or fragment): the gate fails closed on the URL, and no name is
+    resolved in DNS.
+    """
+    text = str(url or "").strip()
+    # A base URL carries no query or fragment, and no backslash or blank:
+    # these are the shapes on which two URL parsers disagree about the host.
+    if any(mark in text for mark in "?#\\ \t\r\n"):
+        return "public"
+    host = url_host(text)
+    if not host:
+        return "public"
+    if _is_service_name(host) or _is_site_address(host) or is_institutional_url(url):
+        return "local"
+    return "public"
+
+
 def _default_pool() -> Any:
     """The process's shared Postgres pool, or None when none is configured."""
     try:
@@ -84,4 +139,5 @@ __all__ = [
     "project_data_class",
     "row_admitted",
     "row_destination",
+    "url_locality",
 ]

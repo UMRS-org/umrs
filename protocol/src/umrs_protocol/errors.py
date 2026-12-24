@@ -514,6 +514,31 @@ INTAKE_ERRORS = {
     "intake.part_too_large": 413,
     "intake.part_size_mismatch": 400,
     "intake.store_unavailable": 503,
+    # Wave S-4 (2026-12-24, ADR-131 D-6): an upload record whose origin says
+    # ``lane: server``. Only the transfer worker may say so; no caller can yet.
+    "intake.server_lane_refused": 403,
+}
+
+# Wave S-4 (2026-12-24, ADR-131): external data sources (``/umrs/sources``).
+SOURCES_ERRORS = {
+    "sources.unauthorized": 401,
+    "sources.bad_request": 400,
+    "sources.forbidden": 403,
+    "sources.not_found": 404,
+    "sources.conflict": 409,
+    "sources.unavailable": 503,
+    "sources.failure": 500,
+    # The site has no ``sources`` setting: its server lane is off.
+    "sources.server_lane_off": 409,
+    # The site's ``sources`` setting does not list the kind, or the host.
+    "sources.kind_not_allowed": 409,
+    "sources.host_not_allowed": 409,
+    # The server has no transfer recipient key: nothing is stored unsealed.
+    "sources.sealing_unavailable": 503,
+    # An import was asked of a client-lane source: the client fetches it.
+    "sources.client_lane_source": 409,
+    # An import was valid and allowed, but no transfer worker runs here.
+    "sources.server_lane_unavailable": 503,
 }
 
 KNOWLEDGEGUARD_ERRORS = {
@@ -1300,6 +1325,15 @@ class PlatformError:
         )
 
     @classmethod
+    def sources(cls, name: str, message: str, **detail: Any) -> PlatformError:
+        return cls(
+            code=f"sources.{name}",
+            message=message,
+            http_status=SOURCES_ERRORS[f"sources.{name}"],
+            detail=detail,
+        )
+
+    @classmethod
     def scopes(cls, name: str, message: str, **detail: Any) -> PlatformError:
         return cls(
             code=f"scopes.{name}",
@@ -1534,6 +1568,7 @@ def known_error_codes() -> dict[str, int]:
         EVIDENCE_ERRORS,
         EXPERIMENTS_ERRORS,
         INTAKE_ERRORS,
+        SOURCES_ERRORS,
         KNOWLEDGEGUARD_ERRORS,
         KNOWLEDGEQUERY_ERRORS,
         LLM_ERRORS,

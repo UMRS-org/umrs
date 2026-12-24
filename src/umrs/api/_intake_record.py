@@ -13,6 +13,9 @@ wire shape). Before anything is stored:
 * the bucket's store must resolve (ADR-115 D-3; an unreadable binding is 503);
 * an ``origin`` has known keys only, a ``lane`` of ``client`` or ``server``
   and a ``remote_path`` that is a path on the source, else 422 (wave S-2);
+  ``lane: server`` is the transfer worker's alone and is refused from every
+  caller until that worker has an identity (403
+  ``intake.server_lane_refused``, wave S-4);
   it never enters de-duplication (``already_present``, resume), which keys
   on the declared SHA-256 and size: a repeated create resumes the open
   record and keeps that record's origin;
@@ -220,6 +223,31 @@ def require_mode(requested: str | None) -> str:
     return mode
 
 
+def require_origin_lane(origin: UploadOrigin | None, caller: CallerScope) -> None:
+    """``origin.lane`` is a statement about who fetched the bytes (ADR-131
+    D-6). ``client`` is what any caller may say of its own upload.
+    ``server`` says the site's transfer worker fetched them with a stored
+    credential: only that worker may say it. No caller identity names the
+    worker yet (a signed tuple names a user, a project and the admin flag),
+    so ``server`` is refused from every caller, an admin included."""
+    if origin is None or origin.lane != "server":
+        return
+    logger.warning(
+        "upload origin lane 'server' refused for user=%s", caller.user_id or "-"
+    )
+    raise_typed(
+        PlatformError.intake(
+            "server_lane_refused",
+            {
+                "error": "server_lane_refused",
+                "lane": "server",
+                "message": "origin.lane 'server' is the site transfer worker's "
+                "alone; an upload a client makes says 'client'",
+            },
+        )
+    )
+
+
 def require_user(caller: CallerScope) -> str:
     """The record's owner: a verified user, never a bare project."""
     if not caller.user_id:
@@ -391,6 +419,7 @@ def create_record(
 ) -> dict[str, Any]:
     """Create (or resume) one upload record; see the module doc."""
     owner = require_user(caller)
+    require_origin_lane(body.origin, caller)
     bucket = str(body.bucket)
     key = validate_target(bucket, str(body.key), owner, project_id, default_store)
     mode = require_mode(body.mode)
@@ -481,4 +510,5 @@ __all__ = [
     "plan_parts",
     "remote_path_problem",
     "require_mode",
+    "require_origin_lane",
 ]
