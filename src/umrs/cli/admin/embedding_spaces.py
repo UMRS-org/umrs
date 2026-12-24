@@ -15,6 +15,7 @@ command::
     umrs-server admin embedding-space activate SPACE_ID
     umrs-server admin embedding-space seed-site [--dry-run]
     umrs-server admin embedding-space index [--space SPACE_ID ...] [--dry-run]
+    umrs-server admin embedding-space stats [--space SPACE_ID ...] [--json]
 
 Handlers call the store and site modules through their module objects
 (``embedding_space_store.list_spaces(...)``,
@@ -344,6 +345,29 @@ def cmd_index(args: argparse.Namespace, _store: Any = None) -> int:
     return _run_with_index_conn(operation)
 
 
+def cmd_stats(args: argparse.Namespace, _store: Any = None) -> int:
+    """Report stored vector counts and the catalog state of each space index."""
+
+    def stats(conn: Any) -> int:
+        spaces = embedding_space_store.list_spaces(conn, include_retired=True)
+        selected = embedding_space_index._selected_spaces(spaces, args.space)
+        rows = embedding_space_index.capacity_metrics(conn, selected)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        elif not rows:
+            print("(no embedding spaces)")
+        else:
+            for row in rows:
+                print(
+                    f"{row['space_id']}\t{row['vector_count']}\t{row['dimension']}\t"
+                    f"{row['index_name']}\t{row['index_present']}\t{row['index_valid']}\t"
+                    f"{row['index_size_bytes']}"
+                )
+        return EXIT_OK
+
+    return _run_with_registry(stats)
+
+
 # ── parsers (wired by umrs.cli.admin.main) ──────────────────────────────────
 
 
@@ -404,3 +428,11 @@ def add_embedding_space_parsers(
     )
     index_p.add_argument("--dry-run", action="store_true")
     index_p.set_defaults(func=cmd_index)
+    stats_p = sub.add_parser(
+        "stats", help="Report vector counts and per-space HNSW index capacity"
+    )
+    stats_p.add_argument(
+        "--space", action="append", default=[], help="only this space id (repeatable)"
+    )
+    stats_p.add_argument("--json", action="store_true")
+    stats_p.set_defaults(func=cmd_stats)

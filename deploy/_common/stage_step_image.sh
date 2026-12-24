@@ -5,8 +5,10 @@
 # docs/development/rccs-step-lane-spec-2026-09-26.md §9)
 # =============================================================================
 # Runs on the login node over SSH from the converge, right after the checkout
-# is pinned. It never pulls from or pushes to a registry except the digest-
-# pinned base image, and never touches the node's default podman store.
+# is pinned. From a registry it only pulls the digest-pinned images that
+# Containerfile.step names, the base and each `COPY --from=` source (write that
+# as the first option of the line). It never pushes, and never touches the
+# node's default podman store.
 #
 # Usage:
 #   stage_step_image.sh --arch aarch64|x86_64 --archive-dir DIR
@@ -18,7 +20,7 @@
 #     --if-missing   exit 0 without building when the archive is present,
 #                    matches its .sha256 and holds the image its .id names
 #                    (this commit, arch, contract label and local name)
-#     --authfile     registry auth file for the base-image pull (an empty {}
+#     --authfile     registry auth file for the image pulls (an empty {}
 #                    file forces an anonymous pull past stale credentials)
 #     --tmp-dir      workspace root for the wheel + throwaway build store
 #                    (default /var/tmp; created if missing — 2026-10-28, #611:
@@ -225,13 +227,25 @@ prepare_site_packages() {
     chmod -R u=rwX,go=rX "${site}"
 }
 
+pull_image() {
+    log "pulling $1 for ${PLATFORM}"
+    pm pull -q --platform "${PLATFORM}" ${AUTHFILE:+--authfile "${AUTHFILE}"} "$1"
+}
+
+# The images Containerfile.step copies files from (COPY --from=), once each.
+copied_refs() {
+    sed -n 's/^COPY[[:space:]]\{1,\}--from=\([^[:space:]]\{1,\}\).*/\1/p' "${WS}/ctx/Containerfile.step" | sort -u
+}
+
 build_image() {
-    local base_ref base_id
+    local base_ref base_id ref
     base_ref="$(sed -n 's/^FROM[[:space:]]\{1,\}\([^[:space:]]\{1,\}\).*/\1/p' "${WS}/ctx/Containerfile.step" | head -1)"
     [[ "${base_ref}" == *@sha256:* ]] || fail 1 "Containerfile.step base is not digest-pinned: ${base_ref}"
-    log "pulling ${base_ref} for ${PLATFORM}"
-    base_id="$(pm pull -q --platform "${PLATFORM}" ${AUTHFILE:+--authfile "${AUTHFILE}"} "${base_ref}")" \
-        || fail 1 "base image pull failed: ${base_ref}"
+    base_id="$(pull_image "${base_ref}")" || fail 1 "base image pull failed: ${base_ref}"
+    while read -r ref; do
+        [[ "${ref}" == *@sha256:* ]] || fail 1 "Containerfile.step copies from an image without a digest: ${ref}"
+        pull_image "${ref}" >&2 || fail 1 "image pull failed: ${ref}"
+    done < <(copied_refs)
     BASE_LAYERS="$(pm image inspect --format '{{json .RootFS.Layers}}' "${base_id}")"
     log "building ${IMAGE} (${PLATFORM})"
     pm build --pull=never --platform "${PLATFORM}" --timestamp "${EPOCH}" \

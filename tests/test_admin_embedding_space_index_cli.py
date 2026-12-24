@@ -8,6 +8,7 @@ connection is a sentinel from a patched ``index_conn``. The plumbing
 from __future__ import annotations
 
 import contextlib
+import json
 from typing import Any
 
 import pytest
@@ -29,6 +30,74 @@ WORK = [
     IndexWork("me5b", "hnsw_me5b", ("CREATE me5b", "COMMENT me5b")),
     IndexWork("old", "hnsw_old", ("DROP old",)),
 ]
+
+
+class _StatsCursor:
+    def __init__(self, conn: _StatsConn) -> None:
+        self.conn = conn
+
+    def execute(self, sql: str, params: Any = None) -> None:
+        self.conn.executed.append((sql, params))
+        self.conn.rows = self.conn.results.pop(0)
+
+    def fetchall(self) -> list[tuple]:
+        return self.conn.rows
+
+
+class _StatsConn:
+    def __init__(self, results: list[list[tuple]]) -> None:
+        self.results = results
+        self.rows: list[tuple] = []
+        self.executed: list[tuple[str, Any]] = []
+
+    def cursor(self) -> _StatsCursor:
+        return _StatsCursor(self)
+
+
+def test_capacity_metrics_reads_counts_and_index_state():
+    space = EmbeddingSpace(
+        space_id="me5b",
+        model_name="/models/me5b",
+        dimension=768,
+        legacy_names=("me5b-v1",),
+    )
+    conn = _StatsConn(
+        [
+            [("/models/me5b", 3), ("me5b-v1", 2), ("/models/old", 7)],
+            [("hnsw_me5b", False, 8192)],
+        ]
+    )
+
+    assert embedding_space_index.capacity_metrics(conn, [space, OLD]) == [
+        {
+            "space_id": "me5b",
+            "vector_count": 5,
+            "dimension": 768,
+            "index_name": "hnsw_me5b",
+            "index_present": True,
+            "index_valid": False,
+            "index_size_bytes": 8192,
+        },
+        {
+            "space_id": "old",
+            "vector_count": 7,
+            "dimension": 8,
+            "index_name": "hnsw_old",
+            "index_present": False,
+            "index_valid": None,
+            "index_size_bytes": None,
+        },
+    ]
+    assert conn.executed == [
+        (
+            embedding_space_index.VECTOR_COUNT_SQL,
+            (["/models/me5b", "me5b-v1", "/models/old"],),
+        ),
+        (
+            embedding_space_index.INDEX_CAPACITY_SQL,
+            (["hnsw_me5b", "hnsw_old"],),
+        ),
+    ]
 
 
 @pytest.fixture()
@@ -134,6 +203,52 @@ def test_index_checks_pgvector_then_applies_the_planned_work(calls):
 def test_index_passes_the_selected_spaces(calls):
     assert _run(["index", "--space", "me5b"]) == cli.EXIT_OK
     assert calls[3][2] == {"only": ["me5b"]}
+
+
+def test_stats_json_reports_vector_and_index_metrics(monkeypatch, capsys):
+    selected = []
+    rows = [
+        {
+            "space_id": "me5b",
+            "vector_count": 5,
+            "dimension": 768,
+            "index_name": "hnsw_me5b",
+            "index_present": True,
+            "index_valid": True,
+            "index_size_bytes": 16384,
+        },
+        {
+            "space_id": "old",
+            "vector_count": 7,
+            "dimension": 8,
+            "index_name": "hnsw_old",
+            "index_present": False,
+            "index_valid": None,
+            "index_size_bytes": None,
+        },
+    ]
+
+    @contextlib.contextmanager
+    def fake_conn():
+        yield CONN
+
+    def list_spaces(conn, *, include_retired=False):
+        assert conn is CONN
+        assert include_retired is True
+        return [ME5B, OLD]
+
+    def capacity_metrics(conn, spaces):
+        assert conn is CONN
+        selected.extend(spaces)
+        return rows
+
+    monkeypatch.setattr(cli, "registry_conn", fake_conn)
+    monkeypatch.setattr(embedding_space_store, "list_spaces", list_spaces)
+    monkeypatch.setattr(embedding_space_index, "capacity_metrics", capacity_metrics)
+
+    assert _run(["stats", "--space", "old", "--space", "me5b", "--json"]) == cli.EXIT_OK
+    assert selected == [ME5B, OLD]
+    assert json.loads(capsys.readouterr().out) == rows
 
 
 def test_dry_run_prints_and_runs_nothing(calls, capsys):

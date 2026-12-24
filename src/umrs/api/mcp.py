@@ -10,11 +10,14 @@ Provides:
 - GET  /umrs/mcp/tools/lookup  - Find server for a tool
 - POST /umrs/mcp/tools/call    - Invoke a tool on appropriate server
 - GET  /umrs/mcp/health        - MCP subsystem health
+- GET  /umrs/mcp/instances     - The caller's project's front-end instances
+- DELETE /umrs/mcp/instances/{id} - Stop one of them (cancels its job)
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import ipaddress
 import logging
 import os
@@ -26,8 +29,9 @@ import aiohttp
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
-from ..mcp import credentials as mcp_credentials
+from ..mcp import credential_seal as mcp_credentials
 from ..mcp import egress as mcp_egress
+from ..mcp import instances as mcp_instances
 from ..mcp.store import (
     MCPServerNotFoundError,
     MCPServerOwnershipError,
@@ -794,6 +798,8 @@ async def call_tool(
         )
 
     logger.info("Invoking tool %s on server %s", request.tool, server.name)
+    if _placed_on_frontend(server):
+        return await _call_instance(http_request, server, request)
 
     try:
         result = await _proxy_tool_call(
@@ -816,6 +822,196 @@ async def call_tool(
             isError=True,
             server=server.name,
         )
+
+
+# =============================================================================
+# Front-end instances (SH-M2): listing, stop, and the call path
+# =============================================================================
+
+#: Stands where a URL is expected; an instance is called at its recorded
+#: address (``_post_instance_call_once``), and this name resolves nowhere.
+_INSTANCE_URL = "http://instance.invalid"
+
+
+class InstanceResponse(BaseModel):
+    """One front-end instance. Its address is never part of an answer."""
+
+    instance_id: str
+    server_id: str
+    server: str
+    state: str
+    attempt: int | None = None
+    started_at: str | None = None
+    last_check: str = ""
+
+
+def _placed_on_frontend(server: Any) -> bool:
+    return (getattr(server, "placement", "") or "") == "frontend"
+
+
+def _instance_job_store() -> Any:
+    """The job store instances are read through, or 503."""
+    from .jobs import get_optional_job_store
+
+    store = get_optional_job_store()
+    if store is None:
+        raise_typed(PlatformError.mcp("unavailable", "Job store not available"))
+    return store
+
+
+def _server_name(project_id: str, found: mcp_instances.Instance) -> str:
+    """The instance's server name: as started, else the registry's."""
+    if found.server or not found.server_id:
+        return found.server
+    from ..mcp.project_scope import resolve_server_for_project
+
+    row = resolve_server_for_project(
+        _get_store(), project_id=project_id, server_id=found.server_id
+    )
+    return str(getattr(row, "name", "") or "")
+
+
+@router.get("/instances", response_model=list[InstanceResponse])
+async def list_instances(request: Request) -> list[InstanceResponse]:
+    """The front-end instances of the caller's project that have not ended.
+
+    The instance id is the id of its ``mcp_server`` job. Another project's
+    instances are never listed, for an admin either.
+    # auth: verified
+    """
+    scope = _caller_scope(request)
+    store = _instance_job_store()
+    found = await asyncio.to_thread(
+        mcp_instances.project_instances, store, scope.project_id
+    )
+    return [
+        InstanceResponse(
+            **{**one.public(), "server": _server_name(scope.project_id, one)}
+        )
+        for one in found
+    ]
+
+
+def _cancel_instance(store: Any, job: Any) -> None:
+    """Cancel through the job store; the executor's reaper removes the
+    container. An instance that ended already is stopped."""
+    from ..jobs.store import InvalidTransitionError
+    from ..jobs.workflow_run import cancel_job_and_run
+
+    try:
+        cancel_job_and_run(store, job, reason="mcp_instance_stopped")
+    except InvalidTransitionError:
+        return
+
+
+@router.delete("/instances/{instance_id}")
+async def stop_instance(request: Request, instance_id: str) -> dict[str, str]:
+    """Stop an instance of the caller's project (an admin: of any project).
+
+    Another project's instance answers 404, like an unknown id.
+    # auth: verified
+    """
+    scope = _caller_scope(request)
+    store = _instance_job_store()
+    project = None if scope.is_admin else scope.project_id
+    try:
+        job = await asyncio.to_thread(
+            mcp_instances.project_instance, store, project, instance_id
+        )
+    except mcp_instances.InstanceNotFound:
+        raise_typed(
+            PlatformError.mcp("not_found", f"Instance not found: {instance_id}")
+        )
+    await asyncio.to_thread(_cancel_instance, store, job)
+
+    from .audit_events import emit_audit
+
+    emit_audit(
+        "mcp.instance_stopped",
+        actor=scope.user_id or "",
+        project_id=str(job.project_id or ""),
+        details={"instance_id": instance_id},
+    )
+    return {"status": "stopped", "instance_id": instance_id}
+
+
+def _refuse_not_running(
+    http_request: Request, server: Any, tool: str, reason: str
+) -> NoReturn:
+    """Typed 409: a front-end server is called at its instance or not at all."""
+    _audit_invoke_refused(http_request, server, tool, "instance_not_running")
+    raise_typed(
+        PlatformError.mcp(
+            "instance_not_running",
+            f"MCP server {server.name!r} is placed on the front end and has no "
+            f"running instance in your project ({reason}). Start one with "
+            f"`r4 mcp hatch start {server.name} --placement frontend` (an "
+            "mcp_server job: POST /umrs/jobs), then call again. The registered "
+            "URL of a front-end server is never called.",
+            server=server.name,
+            reason=reason,
+        )
+    )
+
+
+async def _post_instance_call_once(
+    store: Any,
+    instance: mcp_instances.Instance,
+    session_timeout: aiohttp.ClientTimeout,
+    _url: str,
+    payload: dict[str, Any],
+    tool_name: str,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[str, Any]:
+    """One attempt at the instance's recorded address, and only while the job
+    store and podman both still say it is this attempt's (asked every time).
+    The address is an IP literal: nothing is resolved, no proxy, no redirect."""
+    await asyncio.to_thread(
+        mcp_instances.confirm, store, mcp_instances.instance_runtime(), instance
+    )
+    async with aiohttp.ClientSession(timeout=session_timeout) as session:
+        return await _send_tool_call(
+            session,
+            f"http://{instance.address}/tools/call",
+            payload,
+            tool_name,
+            extra_headers,
+        )
+
+
+async def _call_instance(
+    http_request: Request, server: Any, request: ToolCallRequest
+) -> ToolCallResponse:
+    """Call a front-end server's tool at the caller's project's instance."""
+    project = _caller_scope(http_request).project_id
+    store = _instance_job_store()
+    try:
+        instance = await asyncio.to_thread(
+            mcp_instances.live_instance, store, project, server.server_id
+        )
+    except mcp_instances.InstanceNotRunning as exc:
+        _refuse_not_running(http_request, server, request.tool, exc.reason)
+    try:
+        result = await _proxy_tool_call(
+            _INSTANCE_URL,
+            "http",
+            request.tool,
+            request.arguments,
+            metadata=request.metadata,
+            auth_headers=_upstream_auth_headers(server),
+            post=functools.partial(_post_instance_call_once, store, instance),
+        )
+    except mcp_instances.InstanceNotRunning as exc:
+        _refuse_not_running(http_request, server, request.tool, exc.reason)
+    except _MCPProxyError as e:
+        text = instance.hide(str(e))
+        logger.error("MCP proxy error: %s", text)
+        result = {"content": [{"type": "text", "text": text}], "isError": True}
+    return ToolCallResponse(
+        content=result.get("content", []),
+        isError=result.get("isError", False),
+        server=server.name,
+    )
 
 
 def _audit_invoke_refused(
@@ -943,16 +1139,36 @@ async def _post_tool_call_once(
     """
     _validate_mcp_url(url)
     async with mcp_egress.checked_session(session_timeout) as session:
-        async with session.post(
-            url,
-            json=payload,
-            headers={**_tool_call_headers(), **(extra_headers or {})},
-            allow_redirects=False,
-        ) as response:
-            result = await _parse_tool_response(response, tool_name)
-            if result is not None:
-                return ("ok", result)
-            return ("retry", response.status)
+        return await _send_tool_call(session, url, payload, tool_name, extra_headers)
+
+
+async def _send_tool_call(
+    session: aiohttp.ClientSession,
+    url: str,
+    payload: dict[str, Any],
+    tool_name: str,
+    extra_headers: dict[str, str] | None,
+) -> tuple[str, Any]:
+    """POST the call on ``session`` without following a redirect."""
+    async with session.post(
+        url,
+        json=payload,
+        headers={**_tool_call_headers(), **(extra_headers or {})},
+        allow_redirects=False,
+    ) as response:
+        result = await _parse_tool_response(response, tool_name)
+        if result is not None:
+            return ("ok", result)
+        return ("retry", response.status)
+
+
+def _tool_call_payload(
+    tool_name: str, arguments: dict[str, Any], metadata: dict[str, Any] | None
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"name": tool_name, "arguments": arguments}
+    if metadata:
+        params["_meta"] = metadata
+    return {"jsonrpc": "2.0", "method": "tools/call", "params": params, "id": 1}
 
 
 async def _proxy_tool_call(
@@ -962,33 +1178,25 @@ async def _proxy_tool_call(
     arguments: dict[str, Any],
     metadata: dict[str, Any] | None = None,
     auth_headers: dict[str, str] | None = None,
+    post: Any = None,
 ) -> dict[str, Any]:
-    """Proxy a tool call to the MCP server via HTTP."""
+    """Proxy a tool call to the MCP server via HTTP. ``post`` makes one
+    attempt (default: the egress-checked ``_post_tool_call_once``)."""
+    post = post or _post_tool_call_once
     if transport not in ("http", "sse") and not server_url.startswith("http"):
         raise _MCPProxyError(
             f"Transport '{transport}' not yet supported. Please use HTTP transport."
         )
 
     url = f"{server_url.rstrip('/')}/tools/call"
-    params: dict[str, Any] = {"name": tool_name, "arguments": arguments}
-    if metadata:
-        params["_meta"] = metadata
-
-    payload = {
-        "jsonrpc": "2.0",
-        "method": "tools/call",
-        "params": params,
-        "id": 1,
-    }
+    payload = _tool_call_payload(tool_name, arguments, metadata)
     timeout = aiohttp.ClientTimeout(total=_MCP_PROXY_TIMEOUT)
     last_status: Any = "unknown"
 
     for attempt in range(_MCP_MAX_RETRIES):
         last = attempt >= _MCP_MAX_RETRIES - 1
         try:
-            outcome, info = await _post_tool_call_once(
-                timeout, url, payload, tool_name, auth_headers
-            )
+            outcome, info = await post(timeout, url, payload, tool_name, auth_headers)
         except aiohttp.ClientError as e:
             if not last:
                 await asyncio.sleep(2**attempt)

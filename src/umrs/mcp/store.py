@@ -14,7 +14,7 @@ from typing import Any, TypeVar
 import psycopg2
 from psycopg2.extensions import TRANSACTION_STATUS_IDLE
 
-from .credentials import SEALED, is_sealed, seal_auth_config, sealed_view
+from .credential_seal import SEALED, is_sealed, seal_auth_config, sealed_view
 from .models import MCPServer, MCPTool, generate_server_id, generate_tool_id
 
 logger = logging.getLogger(__name__)
@@ -254,7 +254,7 @@ class MCPServerStore:
         Placement + trust class are validated (D-19/D-49: grammar, declared
         hosts, ADR-061 class map) before any write — a bad placement never
         reaches the registry.
-        ``auth_config`` is stored sealed (``credentials``); without a sealing
+        ``auth_config`` is stored sealed (``credential_seal``); without a sealing
         key ``MCPCredentialError`` is raised and nothing is written.
 
         Returns:

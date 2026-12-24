@@ -11,7 +11,16 @@ manifest into a launch.
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+#: The one ``capabilities.requires`` kind a launcher can supply:
+#: ``credential:<key>``, a key of the server's own sealed credential set.
+CREDENTIAL_PREFIX = "credential:"
+# A key is one plain word: it becomes a JSON key in the file the instance
+# reads, and it can name nothing outside the server's own set (no project,
+# no path, no separator).
+_CREDENTIAL_KEY = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,62}")
 
 _VALID_TRANSPORTS = frozenset({"stdio", "http"})
 # "low" ships on real manifests (rikyu-docs): the registry's own vocabulary.
@@ -29,7 +38,9 @@ def validate_manifest(data: Any) -> dict[str, Any]:
     capabilities: optional but shape-checked when present — transport,
     risk, network.outbound (list of strings), filesystem.readonly (list),
     approval.dangerous_tools (list, MUST be a subset of tools),
-    requires/auth free-form (named surfaces, not interpreted here).
+    requires (list of strings; ``credential:<key>`` entries are checked and
+    returned as ``credentials``, every other entry as ``unsupported_requires``),
+    auth free-form (a named surface, not interpreted here).
     """
     if not isinstance(data, dict):
         raise ManifestError("manifest must be a JSON object")
@@ -62,13 +73,33 @@ def validate_manifest(data: Any) -> dict[str, Any]:
         fs.get("readonly"), f"manifest {name!r} capabilities.filesystem.readonly"
     )
     caps["dangerous_tools"] = _dangerous_tools(caps_raw, tools, name)
-    requires = caps_raw.get("requires")
-    caps["requires"] = (
-        _string_list(requires, f"manifest {name!r} capabilities.requires")
-        if requires is not None
-        else []
-    )
+    caps.update(_requires(caps_raw.get("requires"), name))
     return {"name": name, "version": version, "tools": tools, "capabilities": caps}
+
+
+def _requires(raw: Any, name: str) -> dict[str, list[str]]:
+    """``requires`` split by kind. A ``credential:`` entry whose key is not one
+    plain word, or that is named twice, is refused: never read as another."""
+    entries = _string_list(raw, f"manifest {name!r} capabilities.requires")
+    credentials: list[str] = []
+    for entry in entries:
+        if not entry.startswith(CREDENTIAL_PREFIX):
+            continue
+        key = entry[len(CREDENTIAL_PREFIX) :]
+        if not _CREDENTIAL_KEY.fullmatch(key) or key in credentials:
+            raise ManifestError(
+                f"manifest {name!r} capabilities.requires {entry!r} is not "
+                "'credential:<key>' with a key of letters, digits, '_' and '-', "
+                "named once"
+            )
+        credentials.append(key)
+    return {
+        "requires": entries,
+        "credentials": credentials,
+        "unsupported_requires": [
+            entry for entry in entries if not entry.startswith(CREDENTIAL_PREFIX)
+        ],
+    }
 
 
 def _object(value: Any, label: str) -> dict[str, Any]:

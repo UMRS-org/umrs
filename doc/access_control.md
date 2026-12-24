@@ -472,6 +472,30 @@ WHERE jsonb_typeof(auth_config) = 'object' AND auth_config <> '{}'
 Sealing does not reach database backups, so replace a credential that an old
 backup holds.
 
+## MCP Front-End Instances
+
+A server registered with `placement: frontend` runs as an instance that UMRS
+starts on the front end: one `mcp_server` job per instance, and the job id is
+the instance id.
+
+- `GET /umrs/mcp/instances` lists the instances of the caller's project that
+  have not ended: id, server, `state` (`starting` or `running`), attempt
+  number, start time and the last check. An address is never part of an answer
+  or of a log line.
+- `DELETE /umrs/mcp/instances/{id}` stops one by cancelling its job. Any member
+  of the project may, and an admin for any project. Another project's
+  instance, another kind of job and an unknown id all answer 404
+  `mcp.not_found`.
+- A tool call (`POST /umrs/mcp/call`) to such a server goes to the running
+  instance of the caller's project, at the address UMRS recorded when it
+  started that attempt. The registered `url` of the server is not used: project
+  members can write it. Before every connection UMRS checks that the job store
+  still names that attempt as the running one and that the container runtime
+  runs that attempt's container at that address, so a port that an ended
+  attempt left behind is not called.
+- Without such an instance the call answers 409 `mcp.instance_not_running`.
+  Start one (an `mcp_server` job for the server) and call again.
+
 ## Tests
 
 Focused coverage lives in:
@@ -486,6 +510,8 @@ Focused coverage lives in:
 - `tests/test_project_provider_gates.py`
 - `tests/test_sources_routes.py`
 - `tests/test_mcp_credentials_sealed.py`
+- `tests/test_mcp_instances_api.py`
+- `tests/test_mcp_call_instance.py`
 - `tests/test_source_records.py`
 - `tests/test_source_seal.py`
 - `tests/test_source_egress.py`

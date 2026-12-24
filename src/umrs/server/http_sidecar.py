@@ -202,7 +202,7 @@ def _reseal_mcp_credentials(mcp_store) -> None:
     the boot: the registry still serves, and without a key a call that needs a
     credential is refused by name.
     """
-    from umrs.mcp.credentials import KEY_HELP, MCPCredentialError
+    from umrs.mcp.credential_seal import KEY_HELP, MCPCredentialError
 
     try:
         sealed = mcp_store.reseal_plaintext_credentials()
@@ -1247,6 +1247,7 @@ def _create_app():
     from umrs.api.intake_uploads import router as intake_uploads_router
     from umrs.api.jobs import router as jobs_router
     from umrs.api.knowledge import router as knowledge_router
+    from umrs.api.knowledge_agent_find import router as knowledge_agent_find_router
     from umrs.api.knowledge_agent_reads import router as knowledge_agent_reads_router
     from umrs.api.knowledge_artifact_delete import (
         router as knowledge_artifact_delete_router,
@@ -1433,6 +1434,7 @@ def _create_app():
     app.include_router(jobs_router)
     app.include_router(knowledge_router)
     app.include_router(knowledge_agent_reads_router)
+    app.include_router(knowledge_agent_find_router)
     app.include_router(knowledge_graphs_router)
     app.include_router(knowledge_ontologies_router)  # ADR-116 D-5
     app.include_router(knowledge_lineage_router)

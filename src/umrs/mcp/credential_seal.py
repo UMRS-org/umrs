@@ -7,11 +7,16 @@ inside the sealed text. The seal is bound to the row's registry key, project
 and name (migration 0140), so a sealed text copied to another row does not
 open. The key is the one project storage bindings use
 (``UMRS_PROJECT_STORAGE_KEY``, else ``JWT_SECRET``).
+
+``open_required`` opens the keys an instance start needs (a site manifest's
+``requires: ["credential:<key>"]``) and hands them over in a holder that
+prints key names only.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from typing import Any
 
 from umrs.shared.storage.project_storage import (
@@ -25,6 +30,8 @@ SEALED = "umrs_sealed"
 _KEYS = "keys"
 KEY_UNAVAILABLE = "sealing_key_unavailable"
 KEY_CHANGED = "sealing_key_changed"
+NOT_SEALED = "credential_set_not_sealed"
+MISSING = "credential_missing"
 KEY_HELP = f"set {KEY_ENV} (or JWT_SECRET) in the server's environment"
 
 
@@ -104,3 +111,52 @@ def open_auth_config(
         return json.loads(unseal_bound(str(token), aad=_aad(project_id, name)))
     except StorageBindingError as exc:
         raise MCPCredentialError(exc.reason) from None
+
+
+class InstanceCredentials:
+    """Opened values for one instance start.
+
+    ``repr`` and ``str`` name the keys, never a value, so a log line, a
+    traceback or an error text built from one shows no credential. The only
+    way out is ``payload``, which the launcher writes to podman's stdin."""
+
+    __slots__ = ("_values",)
+
+    def __init__(self, values: dict[str, Any]) -> None:
+        self._values = dict(values)
+
+    @property
+    def keys(self) -> tuple[str, ...]:
+        return tuple(self._values)
+
+    def payload(self) -> str:
+        """The JSON object ``{key: value}`` the instance reads."""
+        return json.dumps(self._values)
+
+    def __repr__(self) -> str:
+        return f"InstanceCredentials(keys={sorted(self._values)})"
+
+
+def open_required(
+    stored: dict[str, Any] | None,
+    *,
+    project_id: str | None,
+    name: str,
+    keys: Iterable[str],
+) -> InstanceCredentials:
+    """Exactly ``keys`` of the sealed set of the row ``(project_id, name)``.
+
+    Refused by reason, never by value: a set that is not sealed
+    (``NOT_SEALED``), a key the set does not hold (``MISSING``), or a sealed
+    text that does not open for this row (it was sealed for another project
+    or name, or under another key). Keys the set holds beyond ``keys`` are
+    not returned."""
+    wanted = list(keys)
+    if not is_sealed(stored):
+        raise MCPCredentialError(NOT_SEALED if stored else MISSING)
+    if set(wanted) - set(key_names(stored)):
+        raise MCPCredentialError(MISSING)
+    opened = open_auth_config(stored, project_id=project_id, name=name)
+    if not isinstance(opened, dict) or set(wanted) - set(opened):
+        raise MCPCredentialError(MISSING)
+    return InstanceCredentials({key: opened[key] for key in wanted})
