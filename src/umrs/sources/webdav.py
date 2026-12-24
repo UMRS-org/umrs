@@ -13,6 +13,7 @@ import posixpath
 from collections.abc import Iterator
 from typing import Any
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
+from xml.etree.ElementTree import TreeBuilder  # builds only; defusedxml parses
 
 from defusedxml import ElementTree
 
@@ -28,7 +29,13 @@ from .base import (
 
 _ALLOWED_METHODS = frozenset({"PROPFIND", "GET", "HEAD"})
 _DEFAULT_MAX_ENTRIES = 1000
-_DEFAULT_MAX_BYTES = 16 * 1024 * 1024
+_DEFAULT_MAX_BYTES = 4 * 1024 * 1024
+#: An answer about one file (stat, checksum).
+_MAX_STAT_BYTES = 256 * 1024
+#: Elements and attributes of one answer: a listing of 1000 entries has about
+#: 20 for each.
+_MAX_NODES = 100_000
+_MAX_DEPTH = 32
 
 _LIST_BODY = b"""<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
@@ -54,8 +61,45 @@ def _local_name(tag: object) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
+class _BoundedBuilder(TreeBuilder):
+    """Stops the parse of an answer with too many nodes, or too deep ones."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._nodes = self._depth = 0
+
+    def start(self, tag: Any, attrs: Any) -> Any:
+        self._nodes += 1 + len(attrs)
+        self._depth += 1
+        if self._nodes > _MAX_NODES or self._depth > _MAX_DEPTH:
+            raise SourceLimitError("WebDAV response has too many XML elements")
+        return super().start(tag, attrs)
+
+    def end(self, tag: Any) -> Any:
+        self._depth -= 1
+        return super().end(tag)
+
+
+def _parse(payload: bytes) -> Any:
+    parser = ElementTree.DefusedXMLParser(
+        target=_BoundedBuilder(),
+        forbid_dtd=True,
+        forbid_entities=True,
+        forbid_external=True,
+    )
+    try:
+        parser.feed(payload)
+        return parser.close()
+    except SourceLimitError:
+        raise
+    except Exception as exc:
+        raise SourceResponseError("invalid or unsafe WebDAV XML response") from exc
+
+
 def _text(element: Any, names: set[str]) -> str | None:
-    for child in element.iter():
+    """The text of the first direct child in *names* that has any. No reader
+    here walks a subtree: nested elements would be read again and again."""
+    for child in element:
         if _local_name(child.tag) in names and child.text:
             value = child.text.strip()
             if value:
@@ -63,18 +107,24 @@ def _text(element: Any, names: set[str]) -> str | None:
     return None
 
 
-def _responses(document: Any) -> Iterator[Any]:
+def _responses(document: Any, max_entries: int) -> Iterator[Any]:
+    """The answer's entries, one more than *max_entries* at most: a listing
+    names the directory itself too. Unusable ones count as well."""
     if _local_name(getattr(document, "tag", "")) != "multistatus":
         raise SourceResponseError("WebDAV response is not a multistatus document")
-    for element in document.iter():
-        if _local_name(element.tag) == "response":
-            yield element
+    found = (child for child in document if _local_name(child.tag) == "response")
+    for count, element in enumerate(found):
+        if count > max_entries:
+            raise SourceLimitError(
+                "WebDAV listing exceeds the configured cap: entry limit"
+            )
+        yield element
 
 
 def _property(response: Any) -> Any | None:
     """Select a successful propstat, accepting servers which omit status."""
 
-    propstats = [p for p in response.iter() if _local_name(p.tag) == "propstat"]
+    propstats = [p for p in response if _local_name(p.tag) == "propstat"]
     for propstat in propstats:
         prop = _direct_child(propstat, "prop")
         if prop is not None and _successful_propstat(propstat):
@@ -250,13 +300,19 @@ class _ResponseStream:
 
 
 def _is_directory(prop: Any) -> bool:
-    resource_type = next(
-        (child for child in prop.iter() if _local_name(child.tag) == "resourcetype"),
-        None,
+    resource_type = _direct_child(prop, "resourcetype")
+    return (
+        resource_type is not None
+        and _direct_child(resource_type, "collection") is not None
     )
-    return resource_type is not None and any(
-        _local_name(child.tag) == "collection" for child in resource_type.iter()
-    )
+
+
+def _checksum_text(prop: Any) -> str | None:
+    """``checksums`` holds ``checksum`` elements, or the text itself."""
+
+    checksums = _direct_child(prop, "checksums")
+    inner = _text(checksums, {"checksum"}) if checksums is not None else None
+    return inner or _text(prop, {"checksum"}) or _text(prop, {"checksums"})
 
 
 def _content_size(prop: Any, is_dir: bool) -> int | None:
@@ -361,7 +417,7 @@ class WebDAVSource(SourceAdapter):
         self._root_url_path = _normalised_path(
             urljoin(base_path + "/", self.root_path.lstrip("/"))
         )
-        self._xml_limit = max_response_bytes
+        self._stat_limit = min(max_response_bytes, _MAX_STAT_BYTES)
 
     def _resolve(self, path: str) -> str:
         if not isinstance(path, str):
@@ -416,7 +472,7 @@ class WebDAVSource(SourceAdapter):
         return self.session.request(method, url, **kwargs)
 
     def _propfind(
-        self, path: str, depth: str, body: bytes, limit: int | None = None
+        self, path: str, depth: str, body: bytes, limit: int
     ) -> tuple[Any, str, str]:
         relative = self._resolve(path)
         url = self._url_for(relative, directory=depth == "1")
@@ -428,16 +484,8 @@ class WebDAVSource(SourceAdapter):
         )
         try:
             _check_status(response)
-            payload = _read_bounded(response, limit or self._xml_limit)
-            try:
-                document = ElementTree.fromstring(
-                    payload, forbid_dtd=True, forbid_entities=True, forbid_external=True
-                )
-            except Exception as exc:
-                raise SourceResponseError(
-                    "invalid or unsafe WebDAV XML response"
-                ) from exc
-            return document, url, relative
+            payload = _read_bounded(response, limit)
+            return _parse(payload), url, relative
         finally:
             _close_response(response)
 
@@ -477,7 +525,7 @@ class WebDAVSource(SourceAdapter):
         )
         entries: list[SourceEntry] = []
         total_bytes = 0
-        for response in _responses(document):
+        for response in _responses(document, self.max_entries):
             entry = self._entry(response, request_url)
             if entry is None or entry.path == target:
                 continue
@@ -494,8 +542,10 @@ class WebDAVSource(SourceAdapter):
         return entries
 
     def stat(self, path: str) -> SourceEntry:
-        document, request_url, target = self._propfind(path, "0", _STAT_BODY)
-        for response in _responses(document):
+        document, request_url, target = self._propfind(
+            path, "0", _STAT_BODY, self._stat_limit
+        )
+        for response in _responses(document, self.max_entries):
             entry = self._entry(response, request_url)
             if entry is not None and entry.path == target:
                 return entry
@@ -519,18 +569,17 @@ class WebDAVSource(SourceAdapter):
             raise
 
     def checksum(self, path: str) -> str | None:
-        document, request_url, target = self._propfind(path, "0", _CHECKSUM_BODY)
-        for response in _responses(document):
+        document, request_url, target = self._propfind(
+            path, "0", _CHECKSUM_BODY, self._stat_limit
+        )
+        for response in _responses(document, self.max_entries):
             href = _text(response, {"href"})
             prop = _property(response)
             if href is None or prop is None:
                 continue
             if self._path_from_href(href, request_url) != target:
                 continue
-            checksum = _text(prop, {"checksum"})
-            if checksum:
-                return checksum
-            return _text(prop, {"checksums"})
+            return _checksum_text(prop)
         return None
 
 

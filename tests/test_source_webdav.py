@@ -15,14 +15,14 @@ import pytest
 
 # The dependency-minimal source-test environment does not install project
 # dependencies. Production installs declare defusedxml (pinned below); this
-# shim only supplies ``fromstring`` for the safe, inline fixtures when absent.
+# shim only supplies the parser for the safe, inline fixtures when absent.
 if importlib.util.find_spec("defusedxml") is None:
 
-    def _fromstring(payload: bytes, **_security_options: bool):
-        return StdlibElementTree.fromstring(payload)
+    def _parser(target: Any, **_security_options: bool):
+        return StdlibElementTree.XMLParser(target=target)
 
     defusedxml = types.ModuleType("defusedxml")
-    defusedxml.ElementTree = types.SimpleNamespace(fromstring=_fromstring)
+    defusedxml.ElementTree = types.SimpleNamespace(DefusedXMLParser=_parser)
     sys.modules["defusedxml"] = defusedxml
 
 from umrs.sources import (
@@ -341,3 +341,42 @@ def test_open_reads_an_already_buffered_response() -> None:
     session._get = buffered
     with _source(session).open("readme.txt") as stream:
         assert stream.read() == b"read me"
+
+
+def _answers(body: bytes) -> WebDAVSource:
+    session = StubSession()
+    session._propfind = lambda _url, _kw: StubResponse(body=body)
+    return _source(session, max_entries=3)
+
+
+@pytest.mark.parametrize("read", ["list", "stat", "checksum"])
+@pytest.mark.parametrize(
+    "inside",
+    [
+        "<d:response>" * 2000 + "</d:response>" * 2000,
+        "<d:response/>" * 5,
+        "<a/>" * 100_001,
+        "<a " + " ".join(f'b{n}=""' for n in range(100_001)) + "/>",
+    ],
+    ids=["nested", "unusable", "many", "attributes"],
+)
+def test_an_answer_that_takes_long_to_read_is_refused(read: str, inside: str) -> None:
+    """Nested responses without an href were each walked to the bottom, and
+    counted against no limit: 336 KB took 20 seconds."""
+    with pytest.raises(SourceLimitError):
+        getattr(_answers(_multistatus([inside])), read)("")
+
+
+def test_a_response_inside_another_is_no_entry() -> None:
+    outer = _file("data/a.txt", 1).replace("</d:response>", _file("data/b.txt", 2)) + (
+        "</d:response>"
+    )
+    assert [entry.name for entry in _answers(_multistatus([outer])).list("")] == ["a.txt"]
+
+
+def test_an_answer_about_one_file_is_small() -> None:
+    body = _multistatus([_file("data/a.txt", 1), "<!--" + "x" * (256 << 10) + "-->"])
+    assert _answers(body).list("")[0].name == "a.txt"
+    for read in ("stat", "checksum"):
+        with pytest.raises(SourceLimitError, match="byte limit"):
+            getattr(_answers(body), read)("a.txt")
