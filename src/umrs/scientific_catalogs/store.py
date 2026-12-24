@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -64,7 +65,7 @@ _COLUMNS = (
     " member_graph_ids, skill_ids, mcp_server_ids, embedding_model_ids,"
     " mcp_trust_classes, contributors, licence, provenance, change_note,"
     " redaction_rules, owner_id, status, created_at, updated_at, access,"
-    " origin_catalog_id, origin_fingerprint"
+    " origin_catalog_id, origin_fingerprint, access_confirmed"
 )
 
 
@@ -81,6 +82,10 @@ class CatalogPatch(BaseModel):
 
 class CatalogNotFound(Exception):
     """Raised when a catalog id does not exist (never silent)."""
+
+
+class CatalogAccessChanged(Exception):
+    """Raised when the access list is no longer the one the caller judged."""
 
 
 class ScientificCatalogStore:
@@ -120,6 +125,7 @@ class ScientificCatalogStore:
             "created_at": row[18].isoformat() if row[18] else None,
             "updated_at": row[19].isoformat() if row[19] else None,
             "access": _as_list(row[20]) if len(row) > 20 else [],
+            "access_confirmed": _as_list(row[23]) if len(row) > 23 else [],
             **_origin_fields(row),
         }
         return payload
@@ -149,6 +155,7 @@ class ScientificCatalogStore:
             "created_at": row[17].isoformat() if row[17] else None,
             "updated_at": row[18].isoformat() if row[18] else None,
             "access": [],
+            "access_confirmed": [],
             "origin_catalog_id": "",
             "origin_fingerprint": "",
         }
@@ -257,15 +264,46 @@ class ScientificCatalogStore:
         )
         return [self._row_dict(row) for row in cur.fetchall()]
 
-    def set_access(self, catalog_id: str, access: list[str]) -> dict[str, Any]:
-        """Replace the row's ADR-080 access list (validated upstream)."""
-        self.get(catalog_id)  # raises CatalogNotFound
+    def _lock_access(self, catalog_id: str, judged: dict[str, Any] | None) -> None:
+        """Lock the row for the open transaction and compare its lists with
+        the row the caller judged. The lock is dropped before a raise."""
+        cur = self._conn.cursor()
+        cur.execute(
+            f"SELECT {_COLUMNS} FROM scientific_catalogs"
+            " WHERE catalog_id = %s FOR UPDATE",
+            (catalog_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            self._conn.rollback()
+            raise CatalogNotFound(catalog_id)
+        if judged is not None and _access_lists(self._row_dict(row)) != _access_lists(
+            judged
+        ):
+            self._conn.rollback()
+            raise CatalogAccessChanged(catalog_id)
+
+    def set_access(
+        self,
+        catalog_id: str,
+        access: list[str],
+        *,
+        confirmed: Iterable[str] = (),
+        judged: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Replace the row's ADR-080 access list (validated upstream).
+
+        *confirmed* are the entries the project owner or an admin decided
+        (0169). *judged* is the row the share gate read: when its lists were
+        changed since, nothing is written and CatalogAccessChanged is raised.
+        """
+        self._lock_access(catalog_id, judged)
         cur = self._conn.cursor()
         cur.execute(
             """UPDATE scientific_catalogs
-               SET access = %s::jsonb, updated_at = now()
+               SET access = %s::jsonb, access_confirmed = %s::jsonb, updated_at = now()
                WHERE catalog_id = %s""",
-            (json.dumps(list(access)), catalog_id),
+            (json.dumps(list(access)), json.dumps(list(confirmed)), catalog_id),
         )
         self._conn.commit()
         return self.get(catalog_id)
@@ -417,6 +455,11 @@ class ScientificCatalogStore:
         provenance = dict(spec.provenance)
         provenance["embedding_models"] = pins
         return provenance
+
+
+def _access_lists(row: dict[str, Any]) -> tuple[Any, Any]:
+    """The two lists a share decision is made on."""
+    return row.get("access", []), row.get("access_confirmed", [])
 
 
 def _origin_fields(row: Any) -> dict[str, str]:

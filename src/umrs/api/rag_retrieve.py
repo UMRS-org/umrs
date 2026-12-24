@@ -237,14 +237,22 @@ def build_spec(
     )
 
 
-def graph_hidden(request: Request, db: Any, graph_id: str, project_id: str) -> bool:
+def graph_hidden(
+    request: Request,
+    db: Any,
+    graph_id: str,
+    project_id: str,
+    *,
+    via_catalog: bool = True,
+) -> bool:
     """A registered graph of the project's rows that the caller may not read.
 
     Rows of the caller's project are visible under the project rule — except
     those of a graph the caller may not read (another member's personal
     graph: ``scope_readable`` makes it owner-only). Legacy (``''``) and
     default-graph rows, and graphs the registry does not know, keep the
-    project rule.
+    project rule. ``via_catalog=False`` leaves out the read a shared catalog
+    grants, for a path that changes something (ADR-118 D-3).
     """
     from umrs.knowledge.graph_registry import GraphRegistryStore, graph_id_is_default
 
@@ -255,7 +263,7 @@ def graph_hidden(request: Request, db: Any, graph_id: str, project_id: str) -> b
         return False
     graph = GraphRegistryStore(db).get_graph(graph_id)
     return graph is not None and not graph_meta_readable(
-        request, graph, request_caller_scope(request)
+        request, graph, request_caller_scope(request), via_catalog=via_catalog
     )
 
 

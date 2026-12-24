@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
 from catalog_store_fake import FakeCatalogMetaStore
-from umrs.data_catalog.pg_store import derive_project_id, reconcile_project
+from umrs.data_catalog.pg_store import (
+    CatalogMetaStore,
+    _row_to_meta,
+    derive_project_id,
+    reconcile_project,
+)
 from umrs.data_catalog.schema import CatalogObjectMeta, CatalogState
 
 
@@ -30,6 +37,82 @@ def test_upsert_and_get_round_trip():
     loaded = store.get("proj-1", "proj-1/uploads/a.csv")
     assert loaded is not None
     assert loaded.summary == "alpha dataset"
+
+
+_CONTENT_FIELDS = (
+    "content_sha256",
+    "checksum_basis",
+    "size_bytes",
+    "mime_type",
+    "storage_ref",
+    "asset_class",
+    "facets",
+    "facets_extractor",
+    "node_id",
+)
+
+
+def _without_content_fields(values: dict) -> dict:
+    return {key: value for key, value in values.items() if key not in _CONTENT_FIELDS}
+
+
+def _assert_legacy_defaults(meta: CatalogObjectMeta) -> None:
+    assert (
+        meta.content_sha256,
+        meta.checksum_basis,
+        meta.size_bytes,
+        meta.mime_type,
+        meta.storage_ref,
+        meta.asset_class,
+        meta.facets,
+        meta.facets_extractor,
+        meta.node_id,
+        meta.detected_modality,
+    ) == (None, "raw_bytes", None, None, None, "unknown", {}, None, None, "structured")
+
+
+def _assert_upsert_row(sql: str, params: tuple, row: dict) -> None:
+    assert "content_sha256" in sql
+    assert "facets = EXCLUDED.facets" in sql
+    assert params[:-2] == tuple(row[column] for column in CatalogMetaStore._COLUMNS[:-1])
+    assert params[-2] == params[-1]
+
+
+def test_catalog_object_content_identity_facets_round_trip():
+    facets = {"media": {"width": 640, "height": 480}, "labels": ["sample"]}
+    meta = _ready_meta("proj-1/uploads/media.png", "proj-1", "sample image")
+    meta.content_sha256 = "a" * 64
+    meta.checksum_basis = "raw_bytes"
+    meta.size_bytes = 12345
+    meta.mime_type = "image/png"
+    meta.storage_ref = "s3://catalog-bucket/proj-1/uploads/media.png"
+    meta.asset_class = "image"
+    meta.facets = facets
+    meta.facets_extractor = "media-v1"
+    meta.node_id = "node-media-1"
+
+    serialized = meta.to_dict()
+    assert (serialized["facets"], serialized["detected_modality"]) == (facets, "structured")
+    assert CatalogObjectMeta.from_dict(serialized) == meta
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    pool = MagicMock()
+    pool.getconn.return_value = connection
+    store = CatalogMetaStore(pool)
+    store.upsert(meta, "proj-1")
+    sql, params = cursor.execute.call_args.args
+    row = dict(zip(CatalogMetaStore._COLUMNS, params[:-1], strict=True))
+    row["created_at"] = params[-1]
+    _assert_upsert_row(sql, params, row)
+
+    cursor.fetchone.return_value = row
+    loaded = store.get("proj-1", meta.s3_key)
+    assert loaded is not None
+    assert loaded.to_dict() == {**serialized, "updated_at": loaded.updated_at}
+
+    _assert_legacy_defaults(CatalogObjectMeta.from_dict(_without_content_fields(serialized)))
+    _assert_legacy_defaults(_row_to_meta(_without_content_fields(row)))
 
 
 def test_search_ranking_prefers_matching_summary():

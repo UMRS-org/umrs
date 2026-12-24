@@ -322,7 +322,7 @@ def _statement(file: str, pattern: str) -> list[str]:
 
 
 def _ddl() -> list[str]:
-    """The catalog table (0101..0144) and the member registries it maps onto."""
+    """The catalog table (0101..0144, 0169) and the member registries it maps onto."""
     ddl = [
         (_MIGRATIONS / n).read_text()
         for n in (
@@ -337,6 +337,7 @@ def _ddl() -> list[str]:
     )
     # By suffix: the migration number is set at merge (decisions-2026-11-24 §3).
     ddl.append(next(_MIGRATIONS.glob("*_catalog_origin.sql")).read_text())
+    ddl.append(next(_MIGRATIONS.glob("*_catalog_access_confirmed.sql")).read_text())
     ddl += _statement(
         "0069_knowledge_graphs.sql", r"CREATE TABLE IF NOT EXISTS knowledge_graphs \(.*?\n\);"
     )

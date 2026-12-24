@@ -352,7 +352,8 @@ def _per_graph_rows():
 
 
 def test_stats_without_graph_count_only_readable_graphs():
-    client, pool = _stats_client([_per_graph_rows()])
+    rows = [*_per_graph_rows(), _counted("g-c", "proj-c", 7, 7, 7)]
+    client, pool = _stats_client([rows])
     resp = client.get("/umrs/knowledge/proposals/stats", headers=ALICE)
     assert resp.status_code == 200, resp.text
     assert resp.json() == {
@@ -363,8 +364,10 @@ def test_stats_without_graph_count_only_readable_graphs():
         "acceptance_rate": 1.0,
     }
     # Review (2026-10-18): one query carries counts and graph access fields,
-    # never one registry lookup per graph across all projects.
-    assert len(pool.record) == 1
+    # never one registry lookup per graph across all projects. The shared
+    # catalogs (ADR-118 D-3) are read once, however many graphs are refused.
+    assert len(pool.record) == 2
+    assert "FROM scientific_catalogs" in pool.record[1][0]
     assert "JOIN knowledge_graphs" in pool.record[0][0]
 
 

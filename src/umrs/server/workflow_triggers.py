@@ -158,7 +158,17 @@ def _queue_batch(
     quiet = float(trigger.get("batch_quiet_seconds") or 0)
     if quiet <= 0:
         return False
-    key = (workflow_name, str(trigger.get("bucket") or ""))
+    params = trigger.get("_params") or {}
+    # Every field that changes the flushed run must be part of the batch key.
+    key = (
+        workflow_name,
+        str(params.get("bucket", trigger.get("bucket")) or ""),
+        client_id,
+        params.get("project_id"),
+        trigger.get("_version"),
+        trigger.get("prefix"),
+        bool(trigger.get("stem_key_only")),
+    )
     with _BATCH_LOCK:
         b = _BATCHES.setdefault(
             key, {"stems": set(), "timer": None, "client_id": client_id,

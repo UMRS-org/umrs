@@ -59,8 +59,9 @@ _SPACE_ID_RE = re.compile(SPACE_ID_PATTERN)
 _MODEL_NAME_RE = re.compile(MODEL_NAME_PATTERN)
 
 STATUS_ACTIVE = "active"
+STATUS_CANDIDATE = "candidate"
 STATUS_RETIRED = "retired"
-VALID_STATUSES = frozenset({STATUS_ACTIVE, STATUS_RETIRED})
+VALID_STATUSES = frozenset({STATUS_ACTIVE, STATUS_CANDIDATE, STATUS_RETIRED})
 VALID_MODALITIES = frozenset({"text", "image", "video", "audio", "volume"})
 VALID_METRICS = frozenset({"cosine"})
 VALID_LOCALITIES = frozenset({"site"})
@@ -336,7 +337,7 @@ def resolve_space(name: str, spaces: Iterable[EmbeddingSpace]) -> EmbeddingSpace
 
     Exact matches first; only when none, basename matches. More than one
     distinct space at the deciding step raises ``EmbeddingSpaceError``
-    (:data:`CODE_AMBIGUOUS`). Retired spaces never resolve."""
+    (:data:`CODE_AMBIGUOUS`). Candidate and retired spaces never resolve."""
     active = [s for s in spaces if s.active]
     exact = _single([s for s in active if matches_exactly(s, name)], name)
     if exact is not None:
