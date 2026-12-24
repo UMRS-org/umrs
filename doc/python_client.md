@@ -235,3 +235,33 @@ per chunk. You still make one plan and one commit:
   or none: when the call fails, nothing was cancelled and you send it again.
 - Sending the same commit again answers the same selection, also when its own
   chunks have used up the project's GPU-hour budget.
+
+## Planning a batch script job
+
+A batch script that is already at the site (`hpc_script`) can be planned like
+a workflow. Nothing runs and nothing is stored until you commit:
+
+1. `POST /umrs/jobs/plan` with
+   `{"spec": {"script_path": "/work/run.sh", "sbatch_args": ["--time=02:00:00", "--gpus=1"]}}`.
+   The answer names the site, the partition and account your arguments ask
+   for, the GPU hours and the project's threshold, with `signed` and `digest`.
+   `max_attempts` (default 1) is how often the script may run; the plan counts
+   every attempt.
+2. `POST /umrs/jobs/commit` with `signed` and `digest` unchanged, within 15
+   minutes. The answer holds the `job_id`. Sending it again answers the same
+   job.
+
+Between the two, UMRS checks your access, the site and the project's GPU-hour
+budget again. A refusal names its reason: `jobs.plan_expired` and
+`jobs.plan_stale` mean plan again.
+
+UMRS does not read the script. A `#SBATCH` line in it can ask for more than
+the arguments, so `estimate_complete` is true only when the arguments name
+`--time` and one GPU request with its count (`--gpus=0` for none), and nothing
+UMRS cannot count, such as a job array. `auto: true` says that no person
+approved the commit: it is refused when `estimate_complete` is false, when the
+project has no `auto_commit_max_gpu_hours`, or above that threshold.
+
+In a project with `require_plan` set, `POST /umrs/jobs` refuses a script job
+with `jobs.plan_required`, and so does reproducing one. Every other project
+and every other kind of job works as before.

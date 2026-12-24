@@ -8,6 +8,8 @@ Provides:
 - GET /umrs/jobs/{job_id} - Get job details with attempts
 - POST /umrs/jobs/{job_id}/cancel - Cancel a job
 - POST /umrs/jobs/{job_id}/retry - Force retry a job
+- POST /umrs/jobs/plan, /umrs/jobs/commit - Plan, then start, a script job
+  (ADR-105 D-4, ``job_plans``)
 - GET /umrs/jobs/events - The caller's job-terminal events after a cursor
   (ADR-105 D-5)
 """
@@ -56,6 +58,8 @@ from ..jobs.store import (
     JobStore,
     cross_site_venue_refusal,
 )
+from .job_plans import refuse_unplanned
+from .job_plans import register as _register_plan_routes
 from .read_cursor import decode_cursor, encode_cursor, scope_key
 from .read_fields import FieldsError, parse_fields, project
 from .read_shaping_models import ReadSummary
@@ -827,6 +831,9 @@ async def create_job(
             spec,
             (user_id, _header_str(x_verified_project_id)),
             request.fan_out_jobs,
+        )
+        refuse_unplanned(
+            store, project_id, _spec_targets(job_type, spec, request.fan_out_jobs)
         )
         _enforce_export_release(job_type, spec, request.fan_out_jobs)
         _enforce_spec_save(job_type, spec, request.fan_out_jobs)
@@ -1927,6 +1934,7 @@ async def reproduce_job(
         raise_typed(PlatformError.jobs("not_found", f"Job not found: {job_id}"))
     _enforce_job_access(caller, job, action="reproduce")
     _enforce_own_site_row(job, store)
+    refuse_unplanned(store, job.project_id, [(job.job_type, job.spec)])
     drift = _drift_window(store, job_id)
     try:
         await asyncio.to_thread(store.retry_job, job_id)
@@ -1988,3 +1996,4 @@ async def retry_job(
 from .job_receipt import register as _register_receipt_route
 
 _register_receipt_route(router)
+_register_plan_routes(router)

@@ -420,14 +420,22 @@ def _check_budget(
         raise BudgetExceeded(project, used_s, reserved_s, request_s, budget_s)
 
 
-def check_budget(ledger: Any, project: str, request_s: int) -> None:
+def check_budget(
+    ledger: Any, project: str, request_s: int, *, estimate_complete: bool = True
+) -> None:
     """The advisory budget check of a whole run (admission, K14): it
     reserves nothing; each step's ``pending`` write is the binding one."""
     if not project:
         return
     sums = ledger.project_totals(project)
     pair = (int(sums["gpu_seconds"]), int(sums["reserved_gpu_seconds"]))
-    _check_budget(project, ledger.max_gpu_hours(project), pair, int(request_s))
+    _check_budget(
+        project,
+        ledger.max_gpu_hours(project),
+        pair,
+        int(request_s),
+        estimate_complete=estimate_complete,
+    )
 
 
 def _amount_totals(values: tuple[Any, ...]) -> dict[str, Any]:
