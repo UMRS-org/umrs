@@ -65,10 +65,11 @@ _MUTATING_ACTIONS: frozenset = frozenset(
 
 
 # These can take a right away, and the login issuer reads the database record
-# only (ADR-137): without that record they have not worked. An administrator's
+# only (ADR-137): without that record they have not worked. Nor has an enable:
+# the account stays closed. An administrator's
 # removal from a project has no cascade that would fail in its place.
 _ROW_ACTIONS: frozenset = frozenset(
-    {"set-role", "set-oidc-subject", "remove-from-project"}
+    {"enable", "set-role", "set-oidc-subject", "remove-from-project"}
 )
 
 

@@ -83,6 +83,29 @@ def _export_refusal(args: argparse.Namespace) -> str:
     )
 
 
+def _file_failure(exc: OSError) -> int:
+    print(
+        f"error: a user file cannot be written ({exc}). The export stopped; "
+        "files before it may be replaced already: see `user diff`",
+        file=sys.stderr,
+    )
+    return EXIT_REFUSED
+
+
+def _print_export(result, before: set[str], where) -> None:
+    """``before``: the file names that existed when the export started."""
+    for name in result.written:
+        if f"{name}.json" in before:
+            print(f"{name}: its file differed and is overwritten")
+    for name in result.set_aside:
+        print(f"{name}: no database record; its file is set aside")
+    print(
+        f"venue {result.venue!r}: {len(result.written)} file(s) written, "
+        f"{len(result.unchanged)} unchanged, {len(result.set_aside)} set aside "
+        f"in {where}"
+    )
+
+
 def cmd_user_export(args: argparse.Namespace, store: UserStore) -> int:
     from umrs.admin.user_drift import export_to_json
 
@@ -91,16 +114,13 @@ def cmd_user_export(args: argparse.Namespace, store: UserStore) -> int:
         if refusal:
             print(f"error: {refusal}", file=sys.stderr)
             return EXIT_REFUSED
+        before = {path.name for path in store.dir.glob("*.json")}
         result = export_to_json(_scoped(args, store))
     except UserStoreUnavailable as exc:
         return _unavailable(exc)
-    for name in result.set_aside:
-        print(f"{name}: no database record; its file is set aside")
-    print(
-        f"venue {result.venue!r}: {len(result.written)} file(s) written, "
-        f"{len(result.unchanged)} unchanged, {len(result.set_aside)} set aside "
-        f"in {store.dir}"
-    )
+    except OSError as exc:
+        return _file_failure(exc)
+    _print_export(result, before, store.dir)
     return 0
 
 
