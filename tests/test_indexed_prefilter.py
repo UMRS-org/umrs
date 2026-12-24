@@ -321,8 +321,9 @@ class _BlockedS3:
     """No HEAD answers until ``release`` is set; then each one matches."""
 
     #: Without a deadline the caller waits for ever: open up after this long,
-    #: so the test fails on its assertions and does not hang.
-    SAFETY_S = 15
+    #: so the test fails on its assertions and does not hang. Far above the
+    #: budget, so a slow machine does not reach it.
+    SAFETY_S = 60
 
     def __init__(self):
         self.release = threading.Event()
@@ -383,6 +384,7 @@ def test_the_head_phase_has_an_overall_deadline(blocked_s3):
 
     result = indexed_prefilter.filter_already_indexed(cfg, entries)
 
+    assert not blocked_s3.release.is_set()  # returned while the HEADs still hang
     assert result.entries == entries
     assert result.skipped == {}
     assert len(blocked_s3.heads) <= indexed_prefilter._HEAD_WORKERS
@@ -396,6 +398,7 @@ def test_heads_still_pending_at_the_deadline_abort_the_phase(blocked_s3):
     with pytest.raises(indexed_prefilter.HeadPhaseAborted, match="HEADs exceeded 1s"):
         indexed_prefilter.head_objects(blocked_s3, "a", keys, max_failures=1)
 
+    assert not blocked_s3.release.is_set()  # returned while the HEADs still hang
     assert len(blocked_s3.heads) <= indexed_prefilter._HEAD_WORKERS
 
 
