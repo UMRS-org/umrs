@@ -1706,6 +1706,10 @@ async def _insert_node_vectors(
     node must have been restored — FK — or the row is skipped)."""
     count = 0
     async with pool.acquire() as conn:
+        from .embedding_space_guard import require_writer_space
+        from .embedding_space_site import site_embedding_spaces
+
+        await require_writer_space(conn, dest_model, site_spaces=site_embedding_spaces)
         for row in rows:
             try:
                 await conn.execute(

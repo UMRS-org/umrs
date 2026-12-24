@@ -13,11 +13,12 @@ import pytest
 from fake_pg_pool import FakePool
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from umrs.api import _access, knowledge_graphs
+from umrs.api import _access, _share_gate, knowledge_graphs
 from umrs.api.knowledge_graphs import router as graphs_router
 
 _URL = "/umrs/knowledge/graphs/g-abc/access"
 _NO_ROW = None  # a script item that reads as "no row"
+_UNSHARED = {"access": []}  # the list the write reads again under its lock
 
 
 def _graph_row(**overrides):
@@ -98,6 +99,7 @@ class TestNonOwnerWriter:
             ("proj-a", "lab"),  # the circle exists
             ("alice", "sensitive"),  # project facts
             [("alice",), ("carol",)],  # roster the gate checks: owner + member
+            {"access": []},  # the locked list
             _NO_ROW,  # UPDATE
             updated,  # re-read
             [("alice",), ("carol",)],  # roster for effective_readers
@@ -128,6 +130,7 @@ class TestNonOwnerWriter:
             _graph_row(access=stored),  # nothing added: no share-gate reads
             ("proj-a", "lab"),  # the circles exist
             ("proj-b", "lab"),
+            {"access": stored},  # the locked list
             _NO_ROW,  # UPDATE
             updated,  # re-read
             [("carol",), ("mallory",)],  # proj-a/lab roster
@@ -163,14 +166,14 @@ class TestNonOwnerWriter:
 
     def test_in_project_circle_with_unreadable_roster_is_outside(self, monkeypatch):
         """A roster that cannot be read fails closed."""
-        monkeypatch.setattr(knowledge_graphs, "_circle_roster", lambda *_: None)
+        monkeypatch.setattr(_share_gate, "_circle_roster", lambda *_: None)
         client, _ = _client([_graph_row(), ("proj-a", "lab"), ("alice", "sensitive")])
         message = _refusal(_put(client, ["circle:proj-a/lab"]))
         assert "(circle:proj-a/lab)" in message
 
     def test_member_user_and_own_project_are_inside(self):
         updated = _graph_row(access=["user:carol", "project:proj-a"])
-        client, _ = _client([_graph_row(), ("alice", "sensitive"), _NO_ROW, updated])
+        client, _ = _client([_graph_row(), ("alice", "sensitive"), _UNSHARED, _NO_ROW, updated])
         resp = _put(client, ["user:carol", "project:proj-a"])
         assert resp.status_code == 200, resp.text
 
@@ -178,10 +181,21 @@ class TestNonOwnerWriter:
         stored = ["project:proj-b", "user:carol"]
         updated = _graph_row(access=["project:proj-b"])
         # nothing is added: no facts read, the writer may narrow
-        client, pool = _client([_graph_row(access=stored), _NO_ROW, updated])
+        client, pool = _client([_graph_row(access=stored), {"access": stored}, _NO_ROW, updated])
         resp = _put(client, ["project:proj-b"])
         assert resp.status_code == 200, resp.text
         assert not any("FROM projects" in sql for sql, _ in pool.record)
+
+    def test_a_share_withdrawn_meanwhile_is_not_restored(self):
+        """bob's gate kept project:proj-b as stored; the owner withdrew it
+        before bob's write, which must not put it back."""
+        stale = _graph_row(access=["project:proj-b"])
+        script = [stale, ("alice", "non_sensitive"), {"access": []}, _NO_ROW, stale]
+        client, pool = _client(script)
+        resp = _put(client, ["project:proj-b", "user:carol"])
+        assert resp.status_code == 409, resp.text
+        assert resp.headers["x-platform-error-code"] == "knowledgegraphs.conflict"
+        assert not any("UPDATE knowledge_graphs" in sql for sql, _ in pool.record)
 
 
 @pytest.mark.usefixtures("members")
@@ -203,7 +217,8 @@ class TestDataClass:
 
     def test_admin_may_share_a_non_sensitive_project(self):
         updated = _graph_row(access=["system"])
-        client, _ = _client([_graph_row(), ("alice", "non_sensitive"), _NO_ROW, updated])
+        script = [_graph_row(), ("alice", "non_sensitive"), _UNSHARED, _NO_ROW, updated]
+        client, _ = _client(script)
         resp = _put(client, ["system"], user="root", admin=True)
         assert resp.status_code == 200, resp.text
         assert resp.json()["effective_readers"]["entries"] == [
@@ -220,6 +235,7 @@ class TestStandalone:
         script = [
             _graph_row(owner_id="scientist"),
             ("scientist", "non_sensitive"),
+            _UNSHARED,
             _NO_ROW,
             updated,
         ]
@@ -234,7 +250,7 @@ def test_personal_graph_keeps_its_owner_ladder():
     """A project-less (personal) graph has no project to leave: unchanged."""
     personal = _graph_row(kind="user", project_id=None, owner_id="bob")
     updated = _graph_row(kind="user", project_id=None, access=["user:x"])
-    client, pool = _client([personal, _NO_ROW, updated])
+    client, pool = _client([personal, _UNSHARED, _NO_ROW, updated])
     resp = _put(client, ["user:x"])
     assert resp.status_code == 200, resp.text
     assert not any("FROM projects" in sql for sql, _ in pool.record)
@@ -257,8 +273,8 @@ class _Pool:
 def test_one_membership_read_for_both_gates():
     """KN-S4 and KN-S4b share ``_access.user_in_project``: the share gate
     keeps no second copy of the ADR-097 read."""
-    assert not hasattr(knowledge_graphs, "_live_member")
-    assert knowledge_graphs.user_in_project is _access.user_in_project
+    assert not hasattr(_share_gate, "_live_member")
+    assert _share_gate.user_in_project is _access.user_in_project
 
 
 def test_unreadable_membership_is_outside(monkeypatch):
@@ -324,10 +340,10 @@ def pg_request(db_connection):
 @pytest.mark.usefixtures("members")
 class TestRealPostgres:
     def test_facts_and_rosters_read_the_schema(self, pg_request):
-        facts = knowledge_graphs._project_share_facts(pg_request, "kn-s4-a")
+        facts = _share_gate.project_share_facts(pg_request, "kn-s4-a")
         assert facts == ("alice", "sensitive")
-        assert knowledge_graphs._circle_roster(pg_request, "kn-s4-a/lab") == ["carol"]
-        assert knowledge_graphs._circle_roster(pg_request, "kn-s4-a/old") == []
+        assert _share_gate._circle_roster(pg_request, "kn-s4-a/lab") == ["carol"]
+        assert _share_gate._circle_roster(pg_request, "kn-s4-a/old") == []
 
     def test_member_circle_passes_and_outsider_circle_is_refused(self, members, pg_request):
         from fastapi import HTTPException
@@ -338,8 +354,6 @@ class TestRealPostgres:
         knowledge_graphs._enforce_share_gate(pg_request, graph, ["circle:kn-s4-a/lab"], bob)
         knowledge_graphs._enforce_share_gate(pg_request, graph, ["circle:kn-s4-a/old"], bob)
         with pytest.raises(HTTPException) as refused:
-            knowledge_graphs._enforce_share_gate(
-                pg_request, graph, ["circle:kn-s4-a/leak"], bob
-            )
+            knowledge_graphs._enforce_share_gate(pg_request, graph, ["circle:kn-s4-a/leak"], bob)
         assert refused.value.status_code == 403
         assert "circle:kn-s4-a/leak" in str(refused.value.detail)

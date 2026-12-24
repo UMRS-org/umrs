@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 READ_METHODS = frozenset(
     {
         "check_policy_access",
+        "get_certification",
         "get_model",
         "get_model_by_name",
         "get_model_versions",

@@ -18,6 +18,8 @@ from typing import Any
 
 import pytest
 from umrs.knowledge.bundle_import import KnowledgeImportEngine
+from umrs.knowledge.embedding_space_guard import SELECT_SPACES_SQL
+from umrs.knowledge.embedding_spaces import BUNDLED_SPACE, COLUMNS, space_to_row
 from umrs.knowledge.store import ArtifactWriteError
 
 MODEL = "/srv/models/e5-base-v2"
@@ -32,6 +34,10 @@ class _Conn:
 
     async def __aexit__(self, *_a: Any) -> bool:
         return False
+
+    async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        assert sql == SELECT_SPACES_SQL and not params
+        return [dict(zip(COLUMNS, space_to_row(BUNDLED_SPACE), strict=True))]
 
     async def execute(self, sql: str, *params: Any) -> str:
         if "INSERT INTO knowledge_node_embeddings" in sql:
