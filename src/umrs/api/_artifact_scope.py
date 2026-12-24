@@ -26,12 +26,12 @@ from starlette.concurrency import run_in_threadpool
 
 from .typed_errors import PlatformError, raise_typed
 
-_CONTRIBUTION_GRAPHS_SQL = (
-    "SELECT DISTINCT graph_id FROM knowledge_artifact_contributions WHERE project_id = %s"
-)
+_CONTRIBUTION_GRAPHS_SQL = "SELECT DISTINCT graph_id FROM knowledge_artifact_contributions WHERE project_id = %s"
 
 
-def readable_artifact_graphs(request: Request, db: Any, project_id: str) -> tuple[str, ...]:
+def readable_artifact_graphs(
+    request: Request, db: Any, project_id: str
+) -> tuple[str, ...]:
     """The graphs holding the project's contributions that the caller may
     read (sorted). Registry reads only."""
     from umrs.knowledge.retrieval.dense import query_rows
@@ -73,15 +73,3 @@ async def readable_artifact_ids(
     graphs = await readable_graphs_for(request, project_id)
     pool = await knowledge_asyncpg_pool(request)
     return await readable(pool, project_id, graphs, artifact_ids)
-
-
-async def artifact_access_for(request: Request, project_id: str, artifact_id: str) -> Any:
-    """:class:`~umrs.knowledge.contributions.ArtifactAccess` of one artifact
-    for this caller (the delete gate)."""
-    from umrs.knowledge.contributions import artifact_access
-
-    from ._asyncpg_pool import knowledge_asyncpg_pool
-
-    graphs = await readable_graphs_for(request, project_id)
-    pool = await knowledge_asyncpg_pool(request)
-    return await artifact_access(pool, project_id, graphs, artifact_id)

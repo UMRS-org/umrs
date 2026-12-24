@@ -12,10 +12,17 @@ of K1 part A, 2026-10-24) apply the
 graph-readable predicate the retrieve verb uses
 (``api.rag_retrieve.graph_hidden``): an artifact is readable through a
 contribution in a graph the caller may read, so a member never lists or
-deletes another member's personal-graph artifact. Lineage and export do not
+deletes another member's personal-graph artifact. The delete also reads from
+them who may delete what (ADR-118 D-4,
+``artifact_delete.contribution_graphs``). Lineage and export do not
 apply it yet (knowledge plan K2/K4). An artifact with no contribution row is
 listed nowhere (fail closed); the backfill
 (:mod:`umrs.knowledge.contribution_backfill`) gives legacy artifacts theirs.
+
+An untraced placeholder (``user_id ''``) says that somebody nobody can name
+holds the artifact, so adding the same bytes again keeps it, and writes the
+missing ones (:data:`KEEP_UNTRACED_SQL`): otherwise a member became the sole
+contributor of an artifact somebody else added, and could delete it.
 
 The predicate is an allowlist: the caller's readable graphs are computed
 first and the query keeps only contributions in them, so a contribution
@@ -29,10 +36,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from .graph_registry import default_graph_id
+
 logger = logging.getLogger(__name__)
 
-#: Rows written for an artifact nobody can be named for. An attributed row
-#: for the same (artifact, graph) replaces it.
+#: Rows written for an artifact nobody can be named for. Only the upload that
+#: wrote the artifact row replaces them (:attr:`Contribution.minted`).
 PLACEHOLDER_ORIGIN = "unknown"
 
 
@@ -46,6 +55,9 @@ class Contribution:
     user_id: str = ""
     origin_actor: str = PLACEHOLDER_ORIGIN
     title: str = ""
+    #: This upload wrote the artifact row, so nobody held the artifact before.
+    #: Leave it False when that is not certain: the placeholders then stay.
+    minted: bool = False
 
     def params(self) -> tuple[str, ...]:
         return (
@@ -95,19 +107,73 @@ _INSERT_SQL = """INSERT INTO knowledge_artifact_contributions
 VALUES ($1, $2, $3, $4, $5, $6)
 ON CONFLICT (artifact_id, graph_id, user_id) DO NOTHING"""
 
-_DROP_PLACEHOLDER_SQL = """DELETE FROM knowledge_artifact_contributions
- WHERE artifact_id = $1 AND graph_id = $2 AND user_id = ''
-   AND origin_actor = 'unknown'"""
+_DROP_PLACEHOLDERS_SQL = """DELETE FROM knowledge_artifact_contributions
+ WHERE artifact_id = $1 AND user_id = '' AND origin_actor = 'unknown'"""
+
+#: A placeholder in every graph that holds nodes of the artifact (``$1``) and
+#: no contribution (``$3``: the project's default graph, which also owns the
+#: legacy '' rows). An artifact with neither nodes nor contributions gets one
+#: in graph '', which no listing reads: its holder's graph is not known.
+KEEP_UNTRACED_SQL = """INSERT INTO knowledge_artifact_contributions
+       (artifact_id, graph_id, project_id, user_id, origin_actor, title)
+WITH held AS (
+    SELECT COALESCE(NULLIF(graph_id, ''), $3::text) AS graph_id
+      FROM knowledge_artifact_contributions
+     WHERE artifact_id = $1::text AND (graph_id <> '' OR user_id <> '')
+), derived AS (
+    SELECT COALESCE(NULLIF(graph_id, ''), $3::text) AS graph_id
+      FROM knowledge_nodes
+     WHERE project_id = $2::text AND content->>'artifact_id' = $1::text
+), missing AS (
+    SELECT graph_id FROM derived EXCEPT SELECT graph_id FROM held
+    UNION ALL
+    SELECT '' WHERE NOT EXISTS (SELECT 1 FROM derived) AND NOT EXISTS (
+        SELECT 1 FROM knowledge_artifact_contributions WHERE artifact_id = $1::text)
+)
+SELECT $1::text, graph_id, $2::text, '', 'unknown', '' FROM missing
+ON CONFLICT (artifact_id, graph_id, user_id) DO NOTHING"""
+
+_ARTIFACT_STORED_SQL = "SELECT 1 FROM knowledge_artifacts WHERE artifact_id = $1"
+
+#: False when a contributor removed the artifact from the graphs ``$2`` and
+#: nobody has added it there since. An artifact or a graph without any
+#: contribution row is not refused: no removal was recorded for it.
+STILL_CONTRIBUTED_SQL = """SELECT EXISTS (
+    SELECT 1 FROM knowledge_artifact_contributions
+     WHERE artifact_id = $1 AND graph_id = ANY($2::text[])
+) OR NOT EXISTS (
+    SELECT 1 FROM knowledge_events
+     WHERE artifact_id = $1 AND event_type = 'deleted'
+       AND details->'graph_ids' ?| $2::text[]
+)"""
+
+
+async def artifact_stored(pool: Any, artifact_id: str) -> bool:
+    """Whether a row of that id exists, in any project or status. A site whose
+    artifact ids come from outside asks before it inserts; True when the read
+    fails (:attr:`Contribution.minted` then stays False)."""
+    try:
+        async with pool.acquire() as conn:
+            return bool(await conn.fetchval(_ARTIFACT_STORED_SQL, artifact_id))
+    except Exception as exc:  # noqa: BLE001 — fail closed
+        logger.warning("artifact %s: existing row unreadable: %s", artifact_id, exc)
+        return True
 
 
 async def record_contribution(conn: Any, contribution: Contribution) -> None:
-    """Write one contribution on an asyncpg connection (idempotent). An
-    attributed row drops the untraced placeholder for the same graph."""
-    await conn.execute(_INSERT_SQL, *contribution.params())
-    if contribution.user_id:
+    """Write one contribution on an asyncpg connection (idempotent). The
+    untraced contributors stay beside it, unless this upload wrote the
+    artifact row: a placeholder there is its own."""
+    if not contribution.minted:
         await conn.execute(
-            _DROP_PLACEHOLDER_SQL, contribution.artifact_id, contribution.graph_id
+            KEEP_UNTRACED_SQL,
+            contribution.artifact_id,
+            contribution.project_id,
+            default_graph_id(contribution.project_id),
         )
+    await conn.execute(_INSERT_SQL, *contribution.params())
+    if contribution.minted and contribution.user_id:
+        await conn.execute(_DROP_PLACEHOLDERS_SQL, contribution.artifact_id)
 
 
 async def record_with_pool(pool: Any, contribution: Contribution) -> bool:
@@ -136,19 +202,11 @@ _SYNC_INSERT_SQL = """INSERT INTO knowledge_artifact_contributions
 VALUES (%s, %s, %s, %s, %s, %s)
 ON CONFLICT (artifact_id, graph_id, user_id) DO NOTHING"""
 
-_SYNC_DROP_PLACEHOLDER_SQL = """DELETE FROM knowledge_artifact_contributions
- WHERE artifact_id = %s AND graph_id = %s AND user_id = ''
-   AND origin_actor = 'unknown'"""
-
 
 def record_contribution_sync(cur: Any, contribution: Contribution) -> None:
-    """The same write on a psycopg cursor (the caller's transaction)."""
+    """One row on a psycopg cursor (the caller's transaction): the untraced
+    mints and the backfill, which names every row it writes itself."""
     cur.execute(_SYNC_INSERT_SQL, contribution.params())
-    if contribution.user_id:
-        cur.execute(
-            _SYNC_DROP_PLACEHOLDER_SQL,
-            (contribution.artifact_id, contribution.graph_id),
-        )
 
 
 def record_contribution_guarded_sync(cur: Any, contribution: Contribution) -> bool:
@@ -211,22 +269,18 @@ _LIST_SQL = (
 
 _COUNT_SQL = _READABLE_CTE + "SELECT COUNT(*) " + _MATCHED_ARTIFACTS
 
+# Attributed rows first: a document is named by its first titled row.
 _CONTRIBUTIONS_SQL = """SELECT artifact_id, graph_id, user_id, origin_actor, title,
        created_at
   FROM knowledge_artifact_contributions
  WHERE project_id = $1 AND graph_id = ANY($2::text[])
    AND artifact_id = ANY($3::text[])
- ORDER BY artifact_id, created_at"""
+ ORDER BY artifact_id, (user_id = ''), created_at"""
 
 _READABLE_IDS_SQL = """SELECT DISTINCT artifact_id
   FROM knowledge_artifact_contributions
  WHERE project_id = $1 AND graph_id = ANY($2::text[])
    AND ($3::text[] IS NULL OR artifact_id = ANY($3::text[]))"""
-
-_ACCESS_SQL = """SELECT COALESCE(bool_or(graph_id = ANY($2::text[])), false),
-       COALESCE(bool_or(NOT (graph_id = ANY($2::text[]))), false)
-  FROM knowledge_artifact_contributions
- WHERE project_id = $1 AND artifact_id = $3"""
 
 
 def _filter_params(filters: ArtifactFilters) -> tuple[Any, ...]:
@@ -399,7 +453,9 @@ async def stored_save_origins(
     project's active artifact with *content_hash* (empty: not stored there).
     The /save route reads it before a vouch (``session_turns.vouch_refusal``)."""
     async with pool.acquire() as conn:
-        rows = await conn.fetch(_STORED_SAVE_ORIGINS_SQL, project_id, content_hash, graph_id)
+        rows = await conn.fetch(
+            _STORED_SAVE_ORIGINS_SQL, project_id, content_hash, graph_id
+        )
     return {str(r["origin_actor"]) for r in rows}
 
 
@@ -442,23 +498,3 @@ async def readable_corpus_stats(
         "embedding_model": data.get("embedding_model") or "",
         "embedding_dimensions": data.get("embedding_dim"),
     }
-
-
-@dataclass(frozen=True)
-class ArtifactAccess:
-    """Where one artifact's contributions sit for this caller."""
-
-    readable: bool  # some contribution is in a graph the caller may read
-    held_elsewhere: bool  # some contribution is in a graph the caller may not
-
-
-async def artifact_access(
-    pool: Any, project_id: str, readable_graph_ids: tuple[str, ...], artifact_id: str
-) -> ArtifactAccess:
-    """Whether the caller can see *artifact_id*, and whether a graph the
-    caller cannot read also holds it (the delete gate)."""
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            _ACCESS_SQL, project_id, list(readable_graph_ids), artifact_id
-        )
-    return ArtifactAccess(bool(row and row[0]), bool(row and row[1]))

@@ -20,8 +20,10 @@ import types
 import pytest
 from umrs.pipeline_sdk.step import Step, StepContext, StepResult
 from umrs.server.step_executor import (
+    _BUILDERS,
     InProcessExecutor,
     StepExecutionError,
+    StepExecutorNameError,
     SubprocessExecutor,
     build_step_executor,
 )
@@ -186,10 +188,26 @@ def test_build_executor_subprocess(monkeypatch):
     assert isinstance(build_step_executor(), SubprocessExecutor)
 
 
-def test_build_executor_unknown_falls_back(monkeypatch):
-    monkeypatch.setenv("UMRS_STEP_EXECUTOR", "no_such_backend")
-    # Must not raise; falls back to inproc with a logged warning.
+@pytest.mark.parametrize("value", ["no_such_backend", "podmn", "slurm,podman"])
+def test_build_executor_unknown_is_refused_by_name(monkeypatch, value):
+    monkeypatch.setenv("UMRS_STEP_EXECUTOR", value)
+    with pytest.raises(StepExecutorNameError) as refused:
+        build_step_executor()
+    assert repr(value) in str(refused.value)
+    assert all(name in str(refused.value) for name in _BUILDERS)
+    with pytest.raises(StepExecutorNameError):
+        build_step_executor(value)
+
+
+@pytest.mark.parametrize("value", ["", "  "])
+def test_build_executor_blank_is_unset(monkeypatch, value):
+    monkeypatch.setenv("UMRS_STEP_EXECUTOR", value)
     assert isinstance(build_step_executor(), InProcessExecutor)
+
+
+def test_build_executor_ignores_space_and_case(monkeypatch):
+    monkeypatch.setenv("UMRS_STEP_EXECUTOR", " Subprocess\n")
+    assert isinstance(build_step_executor(), SubprocessExecutor)
 
 
 def test_build_executor_explicit_name_wins_over_env(monkeypatch):
