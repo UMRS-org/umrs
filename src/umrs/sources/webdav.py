@@ -223,6 +223,14 @@ class _ResponseStream:
         del self._buffer[:size]
         return result
 
+    def limit(self, seconds: float) -> None:
+        """Let the body take *seconds* from now, where the transport has such
+        a limit (``egress.GuardedResponse``)."""
+
+        limit = getattr(self._response, "limit", None)
+        if limit is not None:
+            limit(seconds)
+
     def close(self) -> None:
         try:
             if self._stream is not None:

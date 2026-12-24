@@ -8,6 +8,7 @@ import io
 import types
 from dataclasses import replace
 
+import psycopg2
 import pytest
 from source_record_store import InMemorySourceStore
 from test_intake_complete_verify import S3, Db, Jobs
@@ -157,6 +158,36 @@ class Site:
 
     def change(self, **changes) -> None:
         self.records.rows["src-1"] = replace(self.records.rows["src-1"], **changes)
+
+    def outage(self, monkeypatch, before) -> list[float]:
+        """The database goes away at the first call *before* names (a store
+        and its method) and is back after two pauses; the pauses made."""
+        store, method = before
+        down, pauses = [False], []
+
+        def through(real, first: bool):
+            def call(*args, **kw):
+                down[0] = down[0] or (first and not pauses)
+                if down[0]:
+                    raise psycopg2.OperationalError("server closed the connection")
+                return real(*args, **kw)
+
+            return call
+
+        for name in ("get", "transition"):
+            first = store is self.uploads and name == method
+            real = getattr(self.uploads, name)
+            monkeypatch.setattr(self.uploads, name, through(real, first))
+        first = store is self.queue
+        real = self.queue.create_job
+        monkeypatch.setattr(self.queue, "create_job", through(real, first))
+
+        def pause(seconds: float) -> None:
+            pauses.append(seconds)
+            down[0] = len(pauses) < 2
+
+        self.worker.pause = pause
+        return pauses
 
     def run(self, attempt: str = "att-1") -> dict:
         return import_file(self.worker, "job-1", attempt)

@@ -15,7 +15,8 @@ upload, one part at a time, hashed on the way:
 3. An upload record is made with ``origin.lane = server`` and its bytes are
    reserved. It takes parts from this worker only (``_intake_parts``).
 4. Parts are copied. A connection that drops is opened again at the same
-   offset, after a check that the remote version is still the same.
+   offset, after a check that the remote version is still the same. A time
+   limit covers each part and the whole file.
 5. A second ``stat`` must equal the first, then the SHA-256 of the whole
    file is set on the record and the intake's own completion runs: S3
    completion, provenance, ``OBJECT_VERIFY``. Ingest waits for that verdict.
@@ -38,7 +39,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+import psycopg2
 from fastapi import HTTPException
+from psycopg2.pool import PoolError
 
 from umrs.api import _intake_complete as complete
 from umrs.api import _intake_parts as parts
@@ -68,16 +71,20 @@ from umrs.sources.webdav import WebDAVSource
 
 logger = logging.getLogger(__name__)
 
-#: Times one file's connection may be opened again after it dropped.
+#: Times in a row a connection may drop before it brought ``_PROGRESS`` bytes.
 MAX_REOPENS = 5
-#: Times the intake's completion is asked for.
-COMPLETE_TRIES = 4
+_PROGRESS = 1 << 20
+#: Times a step that only needs the server's own stores is tried.
+STORE_TRIES = 4
+_COMPLETABLE = (STATUS_UPLOADING, *complete.COMPLETED)
 #: Longest remote version and checksum kept (the intake's own bounds).
 MAX_REMOTE_TEXT = 256
 _READ = 1 << 20
-#: A file may take this long, plus one second per MiB: a remote that sends a
-#: byte now and then does not hold a worker thread for ever.
+#: A part, and the whole file, may take this long plus one second per MiB: a
+#: remote that sends a byte now and then does not hold a worker thread for
+#: ever. The size is the remote's word, so the whole file has a cap too.
 _BASE_SECONDS = 900.0
+MAX_FILE_SECONDS = 172_800.0
 
 
 class ImportFailed(Exception):
@@ -102,6 +109,28 @@ class Worker:
     site_name: str = ""
     clock: Callable[[], float] = time.monotonic
     pause: Callable[[float], None] = time.sleep
+
+
+def _store_away(exc: Exception) -> bool:
+    """*exc* is a database, job store or object store that did not answer."""
+    if isinstance(exc, HTTPException):
+        return exc.status_code >= 500
+    return isinstance(
+        exc, (psycopg2.OperationalError, psycopg2.InterfaceError, PoolError)
+    )
+
+
+def _patiently(worker: Worker, step: Callable[[], Any]) -> Any:
+    """*step*, tried again while a store is away for a moment, so that this
+    does not cost the whole copy. *step* must be safe to repeat."""
+    for tries in range(1, STORE_TRIES):
+        try:
+            return step()
+        except (HTTPException, psycopg2.Error) as exc:
+            if not _store_away(exc):
+                raise
+            worker.pause(float(4 * tries))
+    return step()
 
 
 # -- the source ------------------------------------------------------------------
@@ -221,12 +250,21 @@ def _own_records(worker: Worker, job: Job, status: str) -> list[IntakeUploadMani
     ]
 
 
+def _still_stored(worker: Worker, found: IntakeUploadManifest) -> bool:
+    """The destination holds the object *found* made: not deleted, not
+    replaced. A store that cannot say counts as no."""
+    client = parts.store_client(found, worker.default_store)
+    etag = complete.object_of_record(client, found)
+    return etag is not None and etag == found.final_etag
+
+
 def _already_here(
     worker: Worker, job: Job, origin: dict[str, Any], size: int
 ) -> dict[str, Any] | None:
     """The finished or verifying import of this file version, if any."""
     for found in _own_records(worker, job, STATUS_VERIFYING):
-        if _same_origin(found.origin, origin) and found.size_declared == size:
+        same = _same_origin(found.origin, origin) and found.size_declared == size
+        if same and _still_stored(worker, found):
             return _summary(
                 "verifying",
                 manifest_id=found.manifest_id,
@@ -239,11 +277,12 @@ def _already_here(
 
 def _abort(worker: Worker, manifest: IntakeUploadManifest) -> None:
     """Abort an open record and release its bytes; what this cannot finish
-    the intake janitor expires."""
-    current = worker.uploads.get(manifest.manifest_id)
-    if current is None or current.status != STATUS_UPLOADING:
-        return
+    the intake janitor expires. Never raises: the caller's own failure is the
+    one to report."""
     try:
+        current = worker.uploads.get(manifest.manifest_id)
+        if current is None or current.status != STATUS_UPLOADING:
+            return
         parts.abort_multipart(current, worker.default_store)
         record.abort(worker.uploads, worker.pool, current)
         # A completion that failed after S3 made the object left it behind.
@@ -263,24 +302,45 @@ def _drop_earlier_attempts(worker: Worker, job: Job) -> None:
 # -- the copy --------------------------------------------------------------------
 
 
+def _time_for(size: int) -> float:
+    return _BASE_SECONDS + size / _READ
+
+
 class _RemoteFile:
     """The remote bytes in order, opened again where a connection dropped."""
 
     def __init__(
-        self, adapter: WebDAVSource, entry: SourceEntry, path: str, pause: Any
+        self, worker: Worker, adapter: WebDAVSource, entry: SourceEntry, path: str
     ) -> None:
-        self._pause = pause
+        self._worker = worker
         self._adapter = adapter
         self._entry = entry
         self._path = path
         self._stream: Any = None
         self._offset = 0
+        self._opened_at = 0
         self._reopens = 0
+        whole = min(_time_for(entry.size or 0), MAX_FILE_SECONDS)
+        self._file_end = self._end = worker.clock() + whole
+
+    def allow(self, size: int) -> None:
+        """Start the clock for the next *size* bytes, within the file's own."""
+        self._end = min(self._worker.clock() + _time_for(size), self._file_end)
+        if self._stream is not None:
+            self._stream.limit(self._left())
+
+    def _left(self) -> float:
+        left = self._end - self._worker.clock()
+        if left <= 0:
+            raise ImportFailed("too_slow", "the source sends too slowly")
+        return left
 
     def _open(self) -> None:
         if self._offset:
             require_unchanged(self._adapter, self._path, self._entry)
+        self._opened_at = self._offset
         self._stream = self._adapter.open(self._path, self._offset)
+        self._stream.limit(self._left())
 
     def _once(self, size: int) -> bytes:
         try:
@@ -290,18 +350,24 @@ class _RemoteFile:
         except (OSError, http.client.HTTPException):
             return b""
 
+    def _took(self, data: bytes) -> bytes:
+        self._offset += len(data)
+        if self._offset - self._opened_at >= _PROGRESS:
+            self._reopens = 0
+        return data
+
     def read(self, size: int) -> bytes:
         """Up to *size* bytes; ``b""`` never means "try again"."""
         while True:
+            self._left()
             data = self._once(size)
             if data:
-                self._offset += len(data)
-                return data
+                return self._took(data)
             self.close()
             self._reopens += 1
             if self._reopens > MAX_REOPENS:
                 raise ImportFailed("remote_dropped", "the source stopped sending")
-            self._pause(float(2**self._reopens))
+            self._worker.pause(float(2**self._reopens))
 
     def at_end(self) -> bool:
         """No byte follows the size the source named."""
@@ -334,11 +400,11 @@ class _Copy:
         self._attempt_id = attempt_id
         self._manifest = manifest
         self._digest = hashlib.sha256()
-        self._deadline = worker.clock() + _BASE_SECONDS + manifest.size_declared / _READ
 
     def _require_wanted(self) -> None:
         """Stop when the job was cancelled or another attempt took over."""
-        job = self._worker.jobs.get_job(self._job.job_id)
+        jobs, job_id = self._worker.jobs, self._job.job_id
+        job = _patiently(self._worker, lambda: jobs.get_job(job_id))
         if (
             job.status in TERMINAL_JOB_STATUSES
             or job.active_attempt_id != self._attempt_id
@@ -349,9 +415,8 @@ class _Copy:
         """One part's bytes into *spool*; the part's SHA-256."""
         digest = hashlib.sha256()
         left = size
+        remote.allow(size)
         while left:
-            if self._worker.clock() > self._deadline:
-                raise ImportFailed("too_slow", "the source sends too slowly")
             data = remote.read(min(_READ, left))
             spool.write(data)
             digest.update(data)
@@ -426,33 +491,26 @@ def _new_record(
     )
 
 
-def _complete(worker: Worker, manifest_id: str) -> dict[str, Any]:
-    """The intake's completion. It is idempotent, so a store or job database
-    that is away for a moment does not cost the whole copy."""
-    for tries in range(COMPLETE_TRIES, 0, -1):
-        try:
-            return complete.complete_record(
-                worker.uploads.get(manifest_id),
-                store=worker.uploads,
-                pool=worker.pool,
-                default=worker.default_store,
-            )
-        except HTTPException as exc:
-            if exc.status_code < 500 or tries == 1:
-                raise
-            worker.pause(float(4 * (COMPLETE_TRIES - tries + 1)))
-    raise AssertionError("unreachable")
+def _complete(worker: Worker, manifest_id: str, sha256: str) -> dict[str, Any]:
+    """The whole file's SHA-256 on the record, then the intake's completion.
+    Safe to repeat, also after an answer that was lost."""
+    worker.uploads.transition(manifest_id, STATUS_UPLOADING, sha256_declared=sha256)
+    current = worker.uploads.get(manifest_id)
+    if current is None or current.status not in _COMPLETABLE:
+        raise ImportFailed("aborted", "the upload was aborted")
+    return complete.complete_record(
+        current,
+        store=worker.uploads,
+        pool=worker.pool,
+        default=worker.default_store,
+    )
 
 
 def _finish(
     worker: Worker, manifest: IntakeUploadManifest, sha256: str
 ) -> dict[str, Any]:
-    """The whole file's SHA-256 on the record, then the intake's completion."""
-    if not worker.uploads.transition(
-        manifest.manifest_id, STATUS_UPLOADING, sha256_declared=sha256
-    ):
-        raise ImportFailed("aborted", "the upload was aborted")
-    answer = _complete(worker, manifest.manifest_id)
+    """Complete the upload; what the import answers."""
+    answer = _patiently(worker, lambda: _complete(worker, manifest.manifest_id, sha256))
     state = answer["status"]
     if state not in (STATUS_VERIFYING, STATUS_VERIFIED):
         raise ImportFailed("not_completed", f"the upload is {state}")
@@ -471,7 +529,7 @@ def _copy_file(
     entry, manifest = made
     record.reserve(worker.pool, manifest)
     record.store_reserved(worker.uploads, worker.pool, manifest)
-    remote = _RemoteFile(adapter, entry, job.spec["path"], worker.pause)
+    remote = _RemoteFile(worker, adapter, entry, job.spec["path"])
     try:
         sha256 = _Copy(worker, job, attempt_id, manifest).run(remote)
         require_unchanged(adapter, job.spec["path"], entry)
@@ -541,8 +599,11 @@ def import_file(worker: Worker, job_id: str, attempt_id: str) -> dict[str, Any]:
     names why it could not finish."""
     try:
         job = worker.jobs.get_job(job_id)
-        if job.job_type != JobType.SOURCE_IMPORT or job.active_attempt_id != attempt_id:
+        ours = job.active_attempt_id == attempt_id
+        if job.job_type != JobType.SOURCE_IMPORT or not ours:
             raise ImportFailed("superseded", "not the job's running attempt")
+        if job.status in TERMINAL_JOB_STATUSES:
+            raise ImportFailed("superseded", "the job has ended")
         return _run(worker, job, attempt_id)
     except Exception as exc:  # noqa: BLE001 - one named failure per attempt
         raise named(exc) from None

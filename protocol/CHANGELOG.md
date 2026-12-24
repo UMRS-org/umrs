@@ -20,6 +20,10 @@ removals happen only at a major version (see `errors.py`).
   but no transfer worker runs on this server, or it does not answer) and
   `sources.remote_failed` (502, the transfer worker could not read the
   source).
+- an upload record (`GET /umrs/uploads/manifests/{id}`) that was `verifying`
+  now ends as `aborted`, with the reason in `error_note`, when its object was
+  deleted before it was verified, as it did for a replaced one. No code is
+  added.
 - `intake.server_lane_refused` (403): an upload record whose `origin` says
   `lane: "server"`. Only the transfer worker may say so, and no caller is
   one yet (`POST /umrs/uploads/manifests`).

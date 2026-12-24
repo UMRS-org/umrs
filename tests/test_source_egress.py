@@ -7,11 +7,13 @@ import http.client
 import http.server
 import threading
 import time
+import types
 
 import pytest
 from umrs.knowledge import egress_fetch
 from umrs.sources import egress
 from umrs.sources.egress import EgressRefused, GuardedSession, checked_address
+from umrs.sources.webdav import WebDAVSource
 
 URL = "https://files.site-a.example/dav/a.txt"
 KEY = "files.site-a.example:443"
@@ -83,19 +85,25 @@ class _Remote(http.server.BaseHTTPRequestHandler):
         if self.path == "/drip-headers":
             self._drip(b"HTTP/1.1 200 OK\r\nX-Long: ")
             return
-        if self.path == "/drip-body":
-            self._drip(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+        if self.path.startswith("/drip-body"):
+            length = self.path.partition("=")[2] or "1000"
+            self._drip(f"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n".encode())
+            return
+        if self.path == "/no-length":
+            self._drip(b"HTTP/1.1 200 OK\r\n\r\n", 20)
             return
         self.send_response(200)
         self.send_header("Content-Length", "5")
         self.end_headers()
         self.wfile.write(b"hello")
 
-    def _drip(self, start: bytes) -> None:
+    do_PROPFIND = do_GET
+
+    def _drip(self, start: bytes, count: int = 200) -> None:
         """A byte every 50 ms, each well inside the socket timeout."""
         with contextlib.suppress(OSError):
             self.wfile.write(start)
-            for _ in range(200):
+            for _ in range(count):
                 self.wfile.write(b"x")
                 time.sleep(0.05)
 
@@ -147,16 +155,46 @@ def test_a_redirect_is_returned_and_never_followed(remote):
     assert seen[0][1]["Authorization"] == "Bearer t"
 
 
-@pytest.mark.parametrize("path", ["drip-headers", "drip-body"])
-def test_a_remote_that_drips_is_given_up(remote, monkeypatch, path):
-    """Neither trips the socket timeout: a whole request has a time limit."""
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "drip-headers"),
+        ("GET", "drip-body"),
+        ("PROPFIND", f"drip-body?length={10**15}"),
+        ("PROPFIND", f"drip-body?length={10**30}"),
+    ],
+)
+def test_a_remote_that_drips_is_given_up(remote, monkeypatch, method, path):
+    """None trips the socket timeout: a whole request has a time limit, and
+    the length the remote declares does not move it."""
     monkeypatch.setattr(egress, "HEADER_SECONDS", 0.3)
     monkeypatch.setattr(egress, "BODY_SECONDS", 0.3)
     started = time.monotonic()
     body = b""
     with contextlib.suppress(OSError, http.client.HTTPException):
-        response = GuardedSession(KEY).request("GET", f"https://files.site-a.example/{path}")
+        response = GuardedSession(KEY).request(method, f"https://files.site-a.example/{path}")
         body = response.raw.read(1000)
         response.close()
     assert len(body) < 1000
     assert time.monotonic() - started < 3
+
+
+def test_the_reader_moves_the_limit_of_a_long_body(remote, monkeypatch):
+    """A steady answer without a length was cut like a dripping one."""
+    monkeypatch.setattr(egress, "BODY_SECONDS", 0.3)
+    session = GuardedSession(KEY)
+    source = WebDAVSource("https://files.site-a.example/", session=session)
+    stream = source.open("no-length")
+    stream.limit(20.0)
+    assert stream.read(1000) == b"x" * 20  # about one second
+    stream.close()
+
+
+@pytest.mark.parametrize("seconds", [1e30, float("inf"), -1.0])
+def test_no_limit_is_out_of_range(seconds):
+    """The timer's thread died on a value it could not wait for."""
+    limits: list[float] = []
+    response = types.SimpleNamespace(status=200, getheaders=list)
+    deadline = types.SimpleNamespace(set=limits.append)
+    egress.GuardedResponse(response, None, deadline).limit(seconds)
+    assert 0 <= limits[-1] <= egress.MAX_BODY_SECONDS

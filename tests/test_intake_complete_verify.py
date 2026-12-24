@@ -86,6 +86,7 @@ class Db(_FakeDb):
 
     def _handlers(self):
         return (
+            ("etag) DO UPDATE", self._insert_upload),
             ("INSERT INTO object_provenance", self._insert_row),
             ("UPDATE object_provenance", self._adopt_legacy),
             ("FROM object_provenance", self._select_rows),
@@ -101,10 +102,11 @@ class Db(_FakeDb):
             found[7:11] = [kind, json.dumps(merged), found[9] or uploader, found[10] or project]
         return []
 
-    def attested_legacy(self, key: str = KEY) -> None:
+    def attested_legacy(self, upload: str, key: str = KEY) -> None:
         """What OBJECT_VERIFY writes for an object with no provenance row."""
         values = ["alice-data", key, FINAL_ETAG, len(WHOLE), SHA, "verified", "video/mp4"]
-        ref = json.dumps({"verified_by": "object_verify", "reason": None})
+        said = {provenance.UPLOAD_VERDICTS: {upload: "verified"}}
+        ref = json.dumps({"verified_by": "object_verify", "reason": None, **said})
         # ... uploader, project_id, execution_id, step, derivative_of
         self.rows[tuple(values[:3])] = [*values, "legacy", ref, None, None, None, None, None]
 
@@ -112,6 +114,20 @@ class Db(_FakeDb):
         values = list(params[: len(provenance._COLUMNS)])
         self.rows.setdefault(tuple(values[:3]), values)
         return []
+
+    def _insert_upload(self, params):
+        """``provenance.record_upload``: a stale mismatch starts over."""
+        values = list(params[: len(provenance._COLUMNS)])
+        held = self.rows.setdefault(tuple(values[:3]), values)
+        if held[5] == "mismatch" and self._of_another_upload(held, values):
+            held[:] = values
+        return []
+
+    @staticmethod
+    def _of_another_upload(held, values) -> bool:
+        old, upload = json.loads(held[8]), json.loads(values[8]).get("intake_upload")
+        judged = old.get(provenance.UPLOAD_VERDICTS) or {}
+        return old.get("intake_upload") != upload and upload not in judged
 
     def _select_rows(self, params):
         if isinstance(params[0], list):
@@ -125,10 +141,15 @@ class Db(_FakeDb):
             zip(provenance._COLUMNS, self.rows[("alice-data", key, FINAL_ETAG)], strict=True)
         )
 
-    def verdict(self, state: str, sha256: str = SHA, key: str = KEY) -> None:
-        """What OBJECT_VERIFY writes on the object version's row."""
+    def verdict(self, state: str, sha256: str = SHA, key: str = KEY, upload: str = "") -> None:
+        """What OBJECT_VERIFY writes on the object version's row: the verdict
+        on *upload*, by default the one that made the row."""
         found = self.rows[("alice-data", key, FINAL_ETAG)]
         found[4], found[5] = sha256, state
+        ref = json.loads(found[8])
+        said = ref.setdefault(provenance.UPLOAD_VERDICTS, {})
+        said[upload or ref["intake_upload"]] = state
+        found[8] = json.dumps(ref)
 
 
 class Jobs:
@@ -395,10 +416,10 @@ def test_a_lost_pending_row_still_leaves_the_origin(client, store, s3, db, inges
     follows the verdict gives that row the record's origin."""
     import umrs.api._intake_complete as complete_mod
 
-    monkeypatch.setattr(complete_mod, "record_best_effort", lambda _pool, _row: False)
+    monkeypatch.setattr(complete_mod, "record_best_effort", lambda *_a: False)
     origin = {"kind": "webdav", "source_id": "nc-1", "remote_path": "/cam-a/clip.mp4"}
     manifest_id = _uploaded(client, origin=origin)
-    db.attested_legacy()
+    db.attested_legacy(manifest_id)
     _pass(store, db, s3)
     row = db.row()
     assert (store.get(manifest_id).status, row["source_kind"]) == ("verified", "source_import")
@@ -554,6 +575,86 @@ def test_a_record_replaced_before_its_verdict_ends_and_releases(client, store, s
     _pass(store, db, s3)
     assert (store.get(manifest_id).status, db.reserved_by("alice")) == ("aborted", 0)
     assert (s3.ops("delete"), ingest.jobs) == ([], [])
+
+
+def test_a_record_deleted_before_its_verdict_ends_and_releases(client, store, s3, db, ingest):
+    """OBJECT_VERIFY has nothing to read then, so nothing ended the record."""
+    manifest_id = _uploaded(client)
+    s3.objects.clear()
+    _pass(store, db, s3)
+    found = store.get(manifest_id)
+    assert (found.status, found.reserved_bytes, db.reserved_by("alice")) == ("aborted", 0, 0)
+    assert "deleted" in found.error_note
+    assert ingest.jobs == []
+
+
+@pytest.mark.parametrize("code", ["503", "InternalError", "AccessDenied"])
+def test_a_store_that_cannot_say_ends_no_record(client, store, s3, db, monkeypatch, code):
+    manifest_id = _uploaded(client)
+
+    def head(**_kw):
+        raise ClientError({"Error": {"Code": code}}, "HeadObject")
+
+    monkeypatch.setattr(s3, "head_object", head)
+    _pass(store, db, s3)
+    assert (store.get(manifest_id).status, db.reserved_by("alice")) == ("verifying", len(WHOLE))
+
+
+def _state(client, manifest_id: str) -> str:
+    """As a client polls it: the read takes up a verdict that is there."""
+    got = client.get(f"/umrs/uploads/manifests/{manifest_id}", headers=_headers())
+    return got.json()["manifest"]["status"]
+
+
+def test_an_earlier_mismatch_does_not_judge_the_same_bytes_sent_again(
+    client, store, s3, db, ingest
+):
+    """The first upload declared a wrong hash. The second one of the same
+    bytes has the same ETag, and so the same provenance row: its first read
+    deleted the good object."""
+    first = _uploaded(client, sha256_declared="a" * 64)
+    db.verdict("mismatch")
+    assert (_state(client, first), KEY in s3.objects) == ("mismatch", False)
+    second = _uploaded(client)
+    assert (_state(client, second), KEY in s3.objects) == ("verifying", True)
+    assert (db.row()["sha256_state"], db.row()["sha256"]) == ("pending", None)
+    db.verdict("verified", upload=second)
+    assert (_state(client, second), len(ingest.jobs)) == ("verified", 1)
+
+
+def test_a_verdict_on_a_replaced_upload_leaves_the_newer_one_alone(client, store, s3, db):
+    """Both are verifying: the earlier upload's verdict is neither the later
+    one's, nor a reason to delete its object."""
+    first = _uploaded(client, sha256_declared="a" * 64)
+    second = _uploaded(client)
+    db.verdict("mismatch", upload=first)
+    _pass(store, db, s3)
+    assert (store.get(first).status, store.get(second).status) == ("mismatch", "verifying")
+    assert (KEY in s3.objects, db.reserved_by("alice")) == (True, len(WHOLE))
+
+
+def test_an_upload_the_same_bytes_replaced_ends(client, store, s3, db):
+    first, second = _uploaded(client), _uploaded(client)
+    _pass(store, db, s3)
+    assert (store.get(first).status, store.get(second).status) == ("aborted", "verifying")
+
+
+def test_a_repeated_complete_keeps_the_verdict_on_its_own_upload(client, store, s3, db):
+    """The job was fast and the first complete stopped before its state move."""
+    manifest_id = _uploaded(client, sha256_declared="a" * 64)
+    db.verdict("mismatch")
+    found = store.get(manifest_id)
+    found.status, found.final_etag = "uploading", None
+    store.save(found)
+    assert _complete(client, manifest_id).status_code == 200
+    assert _state(client, manifest_id) == "mismatch"
+
+
+def test_a_verdict_of_an_older_server_counts_for_the_upload_that_made_the_row(client, db):
+    """It wrote the row's state alone."""
+    manifest_id = _uploaded(client)
+    db.rows[("alice-data", KEY, FINAL_ETAG)][4:6] = [SHA, "verified"]
+    assert _state(client, manifest_id) == "verified"
 
 
 def test_no_verdict_yet_leaves_the_record_verifying(client, store, s3, db, ingest):

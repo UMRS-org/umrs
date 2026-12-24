@@ -12,14 +12,17 @@ import json
 import time
 import types
 
+import psycopg2
 import pytest
 import source_import_site
 from source_import_site import CREDENTIAL, DATA, KEY, SHA
 from starlette.testclient import TestClient
 from test_intake_complete_verify import FINAL_ETAG
+from umrs.api import _intake_janitor as janitor
 from umrs.jobs import source_import as lane
 from umrs.jobs.models import JobStatus, JobType
 from umrs.security.seal import generate_recipient_keypair
+from umrs.sources.base import SourceEntry
 from umrs.sources.worker_client import (
     TransferWorkerClient,
     WorkerRefused,
@@ -31,6 +34,7 @@ from umrs.transfer.importer import ImportFailed, list_tree
 
 site = source_import_site.site
 TOKEN = "t" * 40
+MIB = 1 << 20
 
 
 # -- the copy ------------------------------------------------------------------------
@@ -137,10 +141,132 @@ def test_a_job_store_away_for_a_moment_does_not_cost_the_copy(site):
     assert len(site.s3.ops("create")) == 1
 
 
+@pytest.mark.parametrize("where", ["create_job", "transition", "get"])
+def test_a_database_away_for_a_moment_does_not_cost_the_copy(site, monkeypatch, where):
+    """Jobs and upload records share a database: the retry met the same outage
+    in ``uploads.get``, and gave up."""
+    store = site.queue if where == "create_job" else site.uploads
+    pauses: list[list[float]] = []
+
+    def every_part_sent(*_a) -> None:
+        pauses.append(site.outage(monkeypatch, (store, where)))
+
+    monkeypatch.setattr(importer, "require_unchanged", every_part_sent)
+    found = site.run()
+    assert (found["state"], pauses) == ("verifying", [[4.0, 8.0]])
+    assert len(site.s3.ops("create")) == 1
+    assert site.uploads.get(found["manifest_id"]).status == "verifying"
+
+
+def test_an_abort_that_fails_does_not_hide_the_reason(site, monkeypatch):
+    def gone(_id):
+        raise psycopg2.OperationalError("server closed the connection")
+
+    site.remote.after_get = lambda: monkeypatch.setattr(site.uploads, "get", gone)
+    site.remote.data, site.remote.size = b"", 100
+    with pytest.raises(ImportFailed) as caught:
+        site.run()
+    assert caught.value.code == "remote_dropped"
+
+
+@pytest.mark.parametrize("how", ["deleted", "replaced", "replaced by the same bytes"])
+def test_an_object_gone_before_its_verdict_is_fetched_again(site, how):
+    """Its record still says ``verifying``."""
+    first = site.run()
+    if how == "deleted":
+        site.s3.objects.clear()
+    elif how == "replaced":
+        site.s3.objects[KEY]["ETag"] = '"someone-elses"'
+    else:
+        site.s3.objects[KEY]["Metadata"] = {"upload_manifest_id": "ul-other"}
+    again = site.run()
+    assert (again["state"], again["manifest_id"] != first["manifest_id"]) == ("verifying", True)
+    assert len(site.s3.ops("create")) == 2
+    janitor.run_pass(site.uploads, site.db, site.worker.default_store)
+    assert site.uploads.get(first["manifest_id"]).status == "aborted"
+    assert site.uploads.get(again["manifest_id"]).status == "verifying"
+    assert site.db.state.reservations.keys() == {again["manifest_id"]}
+
+
 def test_a_completion_that_never_succeeds_leaves_no_object(site):
     site.queue.down = True
     assert site.refused() == "intake_refused"
     assert site.s3.objects == {}
+
+
+class _Trickle:
+    """A connection that brings *size* bytes in all. Each read takes the
+    source's ``seconds``, unless the time limit cuts it first."""
+
+    def __init__(self, remote, size: int) -> None:
+        self.remote, self.left, self.limits = remote, size, []
+
+    def limit(self, seconds: float) -> None:
+        self.limits.append(seconds)
+
+    def read(self, size: int) -> bytes:
+        self.remote.now += min(self.remote.seconds, self.limits[-1])
+        if self.remote.seconds > self.limits[-1]:
+            raise OSError("cut")
+        size = min(size, self.left)
+        self.left -= size
+        return b"x" * size
+
+    def close(self) -> None:
+        return None
+
+
+class _Source:
+    """An adapter whose connections drop after *each* bytes."""
+
+    def __init__(self, size: int, each: int, seconds: float = 0.0) -> None:
+        self.entry = SourceEntry("a", "a", False, size=size, version="v")
+        self.each, self.seconds, self.now = each, seconds, 0.0
+        self.opened: list[_Trickle] = []
+
+    def stat(self, _path: str) -> SourceEntry:
+        return self.entry
+
+    def open(self, _path: str, _offset: int = 0) -> _Trickle:
+        self.opened.append(_Trickle(self, self.each))
+        return self.opened[-1]
+
+    def read_all(self) -> int:
+        worker = types.SimpleNamespace(clock=lambda: self.now, pause=lambda _s: None)
+        remote = importer._RemoteFile(worker, self, self.entry, "a")
+        got = 0
+        while got < self.entry.size:
+            remote.allow(MIB)
+            got += len(remote.read(MIB))
+        return got
+
+
+def test_drops_with_progress_between_them_are_not_counted_together():
+    """A file that needed more than six connections never arrived."""
+    source = _Source(size=20 * MIB, each=2 * MIB)
+    assert source.read_all() == 20 * MIB
+    assert len(source.opened) == 10
+
+
+def test_a_source_that_brings_almost_nothing_each_time_is_given_up():
+    source = _Source(size=20 * MIB, each=10)
+    with pytest.raises(ImportFailed, match="remote_dropped"):
+        source.read_all()
+    assert len(source.opened) == importer.MAX_REOPENS + 1
+
+
+def test_a_part_that_takes_too_long_ends_the_file_whatever_size_it_names():
+    source = _Source(size=500_000 * MIB, each=500_000 * MIB, seconds=1000.0)
+    with pytest.raises(ImportFailed, match="too_slow"):
+        source.read_all()
+    assert source.now <= 901.0
+
+
+def test_a_file_has_a_cap_whatever_size_it_names():
+    source = _Source(size=500_000 * MIB, each=500_000 * MIB, seconds=800.0)
+    with pytest.raises(ImportFailed, match="too_slow"):
+        source.read_all()
+    assert source.now <= importer.MAX_FILE_SECONDS
 
 
 def test_long_remote_metadata_is_bounded(site):
@@ -161,6 +287,7 @@ def test_long_remote_metadata_is_bounded(site):
         (lambda s: s.change(host="files.site-b.example:443"), "host_not_allowed"),
         (lambda s: s.change(root_path="/other"), "credential_unreadable"),
         (lambda s: setattr(s.job, "job_type", JobType.OBJECT_VERIFY), "superseded"),
+        (lambda s: setattr(s.job, "status", JobStatus.CANCELLED), "superseded"),
         (lambda s: setattr(s.job, "active_attempt_id", "att-2"), "superseded"),
         (lambda s: s.job.spec.update(path="cam/none.mp4"), "remote_refused"),
         (lambda s: s.job.spec.update(path="../../etc/x"), "remote_refused"),

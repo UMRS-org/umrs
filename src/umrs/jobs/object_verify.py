@@ -10,7 +10,9 @@ on the object's provenance row (``umrs.data_catalog.provenance``):
 * a legacy object (no row) is attested on demand: it gets a row with the
   hash UMRS just computed.
 
-Spec: ``{"bucket": ..., "key": ..., "sha256": <optional declared hash>}``.
+Spec: ``{"bucket": ..., "key": ..., "sha256": <optional declared hash>}``. The
+intake's completion adds ``etag`` and ``intake_upload`` (its record's id): the
+job then judges that upload's object only, and its verdict names the upload.
 The object is read from the store holding the bucket for the job's own
 project (a bound project's store, ADR-077), the same resolver as
 ``DATA_INGESTION``. The submit paths admit only a bucket the caller may use
@@ -88,6 +90,7 @@ def _verify(job: Job) -> Any:
         key,
         declared_sha256=spec.get("sha256") or "",
         expected_etag=str(spec.get("etag") or "").strip('"'),
+        upload_id=str(spec.get("intake_upload") or ""),
     )
 
 

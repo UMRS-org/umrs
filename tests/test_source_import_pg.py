@@ -3,18 +3,27 @@ worker's role (migration 0167), and one import from job row to provenance."""
 
 from __future__ import annotations
 
+import asyncio
+import io
+import json
 import os
+import types
 import uuid
 from contextlib import closing
+from dataclasses import replace
 from urllib.parse import urlsplit, urlunsplit
 
 import psycopg2
 import pytest
 import source_import_site
 from source_import_site import DATA, KEY, SHA, bound_source
+from test_intake_complete_verify import FINAL_ETAG
+from umrs.api import _intake_janitor as janitor
 from umrs.data_catalog import provenance
 from umrs.data_catalog.intake_uploads import PgIntakeUploadStore
+from umrs.jobs import source_import as lane
 from umrs.jobs.models import JobStatus, JobType
+from umrs.jobs.monitor import AttemptMonitor
 from umrs.jobs.store import InvalidTransitionError, JobStore
 from umrs.migrations import apply_migrations
 from umrs.shared.pg import BlockingThreadedConnectionPool
@@ -62,6 +71,7 @@ def pg(site, database_url):
     worker.sources.insert(record, sealed)
     provenance.set_provenance_pool(pool)
     site.queue = worker.jobs
+    site.database_url = database_url
     yield site
     pool.closeall()
 
@@ -76,7 +86,7 @@ def _queued(site) -> tuple[str, str]:
         parent_spec={"source_id": "src-1", "files": 1},
         children=[{"job_type": "source_import", "spec": dict(site.job.spec)}],
     )
-    (child,) = [job for job in jobs.list_jobs(project_id="proj-a") if job.job_id != parent]
+    child = jobs.get_job(*jobs.get_job(parent).fan_out_child_job_ids)
     assert (child.job_type, child.status) == (JobType.SOURCE_IMPORT, JobStatus.QUEUED)
     return child.job_id, jobs.create_attempt(child.job_id, "source_import")
 
@@ -92,6 +102,126 @@ def test_a_queued_import_ends_as_a_verifying_object(pg):
     assert row.source_ref["lane"] == "server"
     verify = pg.worker.jobs.list_jobs(project_id="proj-a", job_type=JobType.OBJECT_VERIFY)
     assert len(verify) == 1
+
+
+def _verify(site, upload_id: str, *, sha256: str = SHA) -> provenance.VerifyOutcome:
+    """``OBJECT_VERIFY`` of one upload over the bytes that are stored now."""
+    client = types.SimpleNamespace(
+        head_object=site.s3.head_object,
+        get_object=lambda **_kw: {"Body": io.BytesIO(DATA)},
+    )
+    return provenance.verify_object_pooled(
+        site.worker.pool,
+        client,
+        "alice-data",
+        KEY,
+        declared_sha256=sha256,
+        expected_etag=FINAL_ETAG,
+        upload_id=upload_id,
+    )
+
+
+def _row(site) -> provenance.ObjectProvenance:
+    ref = ("alice-data", KEY)
+    return provenance.lookup_many_best_effort(site.worker.pool, [(*ref, "")])[ref]
+
+
+def _pass(site) -> None:
+    janitor.run_pass(site.worker.uploads, site.worker.pool, site.worker.default_store)
+
+
+def test_the_same_bytes_imported_again_get_a_verdict_of_their_own(pg):
+    """One row holds both: a mismatch of the first import deleted the object
+    of the second."""
+    first = import_file(pg.worker, *_queued(pg))["manifest_id"]
+    assert _verify(pg, first, sha256="a" * 64).sha256_state == "mismatch"
+    _pass(pg)
+    assert (pg.worker.uploads.get(first).status, KEY in pg.s3.objects) == ("mismatch", False)
+    second = import_file(pg.worker, *_queued(pg))["manifest_id"]
+    row = _row(pg)
+    assert (row.sha256_state, row.sha256, row.source_ref["intake_upload"]) == (
+        "pending",
+        None,
+        second,
+    )
+    _pass(pg)
+    assert (pg.worker.uploads.get(second).status, KEY in pg.s3.objects) == ("verifying", True)
+    assert _verify(pg, second).sha256_state == "verified"
+    with pytest.raises(provenance.ObjectUnreadable):  # the first job, run late
+        _verify(pg, first, sha256="a" * 64)
+    assert _row(pg).source_ref[provenance.UPLOAD_VERDICTS] == {second: "verified"}
+    assert provenance.upload_verdict(_row(pg), second) == "verified"
+
+
+@pytest.mark.parametrize("made_the_row", [True, False])
+def test_a_repeated_completion_keeps_the_verdict_on_its_upload(pg, made_the_row):
+    manifest_id = import_file(pg.worker, *_queued(pg))["manifest_id"]
+    _verify(pg, manifest_id, sha256="a" * 64)
+    row = _row(pg)
+    ref = {**row.source_ref, "intake_upload": manifest_id if made_the_row else "ul-0"}
+    with closing(psycopg2.connect(pg.database_url)) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE object_provenance SET source_ref = %s", (json.dumps(ref),))
+        pending = replace(
+            row, sha256=None, sha256_state="pending", source_ref={"intake_upload": manifest_id}
+        )
+        provenance.record_upload(conn, pending)
+        conn.commit()
+    assert provenance.upload_verdict(_row(pg), manifest_id) == "mismatch"
+
+
+def test_completion_leaves_a_verified_row_alone(pg):
+    manifest_id = import_file(pg.worker, *_queued(pg))["manifest_id"]
+    _verify(pg, manifest_id)
+    before = _row(pg)
+    later = replace(
+        before, sha256=None, sha256_state="pending", source_ref={"intake_upload": "ul-2"}
+    )
+    assert provenance.record_best_effort(pg.worker.pool, later, provenance.record_upload)
+    assert _row(pg) == before
+    assert provenance.upload_verdict(before, "ul-2") is None
+
+
+def test_a_deleted_import_ends_and_is_fetched_again(pg):
+    first = import_file(pg.worker, *_queued(pg))["manifest_id"]
+    pg.s3.objects.clear()
+    second = import_file(pg.worker, *_queued(pg))["manifest_id"]
+    assert second != first
+    _pass(pg)
+    states = [pg.worker.uploads.get(name).status for name in (first, second)]
+    assert states == ["aborted", "verifying"]
+    assert _held(pg) == [second]
+
+
+def _held(site) -> list[str]:
+    """The uploads that hold reserved bytes."""
+    uploads = site.worker.uploads.list(limit=50)
+    return [found.manifest_id for found in uploads if found.reserved_bytes]
+
+
+def _polled(site, monkeypatch, client, check) -> AttemptMonitor:
+    """The real monitor over the real lane, with *client* as the worker."""
+    monkeypatch.setattr(lane, "_view", lane._WorkerView())
+    monkeypatch.setattr(lane, "configured_client", lambda: client)
+    monkeypatch.setattr(lane, "_destination_check", check)
+    monkeypatch.setattr(lane, "FRESH_SECONDS", 0.0)
+    return AttemptMonitor(site.worker.jobs, lane.SourceImportStatusChecker())
+
+
+def test_a_lookup_that_fails_costs_no_waiting_file_a_try(pg, monkeypatch):
+    def check(*_a):
+        raise psycopg2.OperationalError("too many clients")
+
+    jobs = pg.worker.jobs
+    _parent, children = _children(pg, 5)
+    for child in children:
+        jobs.mark_attempt_submitted(jobs.create_attempt(child, "source_import"), "ref")
+    started: list[str] = []
+    client = types.SimpleNamespace(
+        attempts=lambda: ({}, 1), start=lambda job_id, _attempt: started.append(job_id)
+    )
+    asyncio.run(_polled(pg, monkeypatch, client, check)._poll_cycle())
+    assert _states(pg, *children) == ["running"] * 5
+    assert started == []
 
 
 def test_an_attempt_of_a_cancelled_job_does_not_run(pg):

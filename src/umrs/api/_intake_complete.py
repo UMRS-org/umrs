@@ -9,7 +9,8 @@ ADR-115 D-5) on an upload record whose parts have all arrived:
 2. A ``pending`` provenance row for the new object version: ``local_upload``,
    or ``source_import`` with the origin and its lane in ``source_ref`` when
    the record carries an ADR-131 D-4 origin. The hash is left empty: only
-   ``OBJECT_VERIFY`` attests the whole object.
+   ``OBJECT_VERIFY`` attests the whole object. A row an earlier upload of the
+   same bytes left at ``mismatch`` starts over.
 3. An ``OBJECT_VERIFY`` job for the object with the declared SHA-256.
 4. The record moves ``uploading`` -> ``verifying`` (a compare-and-set), and
    the answer is ``{"status": "verifying", ...}`` at once. The verdict is
@@ -44,6 +45,7 @@ from umrs.data_catalog.provenance import (
     ObjectProvenance,
     content_type_for,
     record_best_effort,
+    record_upload,
 )
 from umrs.shared.storage.s3_config import S3Config
 
@@ -314,7 +316,7 @@ def complete_record(
     require_completable(manifest)
     client = parts.store_client(manifest, default)
     etag = finish_multipart(client, manifest)
-    record_best_effort(pool, provenance_of(manifest, etag))
+    record_best_effort(pool, provenance_of(manifest, etag), record_upload)
     job_id = _queue_verify(manifest, etag)
     moved = store.transition(
         manifest.manifest_id,

@@ -232,8 +232,11 @@ lands under `prefix`, or under `intake/<kind>/<source name>` when none is
 named, and keeps its remote path. No other route makes such a job, for admins
 either. The server hands a file over when the worker has a free slot, and
 checks at that moment that the job's owner may still write the destination
-bucket. Files of all users wait in one line, oldest first. The server hands
-the worker identifiers only. The worker reads the job and the source itself
+bucket. Only a definite "no" fails the file. When the check has no answer (the
+database or a project's storage binding is away), the files wait, and none is
+checked again for 15 seconds. While files of more than one user wait, a user
+holds at most half of the worker's slots and the users take turns; a user who
+waits alone may hold them all. The server hands the worker identifiers only. The worker reads the job and the source itself
 and checks again:
 
 - the job is still running this attempt, and the source is still its owner's
@@ -249,9 +252,24 @@ and checks again:
 A listed name is reached even when its public address is in the site's
 `denied_networks`: the exact entry is the operator's exception.
 
+A file may take 15 minutes plus one second per MiB, at most 48 hours, and each
+64 MiB part of it 15 minutes plus one second per MiB. A connection that drops
+is opened again; the import gives up after five drops in a row that brought
+less than 1 MiB each.
+
+A file version that is already at the destination, verified or waiting for its
+verdict, is not fetched again. An object that was deleted or replaced since
+does not count.
+
 The bytes go through the intake (quota, provenance, `OBJECT_VERIFY`) as an
 upload record with `origin.lane: server`. Its owner may read or abort that
 record, but may not send a part or complete it.
+
+For any completed upload, a client's too: when its object is deleted or
+replaced before `OBJECT_VERIFY` has read it, the record ends as `aborted` with
+the reason in `error_note`, and its reserved bytes are released. A verdict
+counts only for the upload it judged: the same bytes sent again to the same key
+get a verdict of their own.
 
 Audit events: `data.source_bound`, `data.source_revoked`,
 `data.source_refused`, `data.import_queued` and `data.import_refused`.
@@ -278,4 +296,5 @@ Focused coverage lives in:
 - `tests/test_source_seal.py`
 - `tests/test_source_egress.py`
 - `tests/test_source_import.py`
+- `tests/test_source_import_lane.py`
 - `tests/test_site_sources_policy.py`

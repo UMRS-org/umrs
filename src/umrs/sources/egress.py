@@ -44,12 +44,13 @@ from umrs.orchestrator.site_sources import DEFAULT_PORT, host_port_key
 
 READ_METHODS = frozenset({"GET", "HEAD", "PROPFIND"})
 DEFAULT_TIMEOUT = 30.0
-#: The answer's headers may take this long, and its body that long plus a
-#: second per MiB it declares: a remote that sends a byte now and then never
-#: trips the socket timeout.
+#: The answer's headers, and its body, may take this long whatever length it
+#: declares: a remote that sends a byte now and then never trips the socket
+#: timeout. The reader of a large file moves the body's limit
+#: (:meth:`GuardedResponse.limit`), at most this far ahead.
 HEADER_SECONDS = 60.0
 BODY_SECONDS = 600.0
-_MIB = 1 << 20
+MAX_BODY_SECONDS = 86_400.0
 _PRIVATE = tuple(
     ipaddress.ip_network(net)
     for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
@@ -121,7 +122,12 @@ class GuardedResponse:
         self.headers = dict(response.getheaders())
         self._connection = connection
         self._deadline = deadline
-        deadline.set(BODY_SECONDS + (response.length or 0) / _MIB)
+        self.limit(BODY_SECONDS)
+
+    def limit(self, seconds: float) -> None:
+        """Cut the connection *seconds* from now, in place of any earlier
+        limit."""
+        self._deadline.set(min(max(seconds, 0.0), MAX_BODY_SECONDS))
 
     def close(self) -> None:
         self._deadline.cancel()
