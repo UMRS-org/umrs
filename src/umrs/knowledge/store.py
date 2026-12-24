@@ -207,11 +207,11 @@ _IR_TYPES = frozenset({"code", "document", "schema", "catalog", "embedding"})
 _IR_TYPE_BY_KIND = {"cpp": "code", "cuda": "code"}
 
 
-def ir_type_for(kind: Any) -> str:
+def ir_type_for(kind: Any) -> str | None:
     """The ``ir_type`` stored for an artifact kind: C++ and CUDA are code, an
-    allowed value is kept, any other (or none) is a document."""
+    allowed value is kept, any other (or none) has no type."""
     name = str(kind or "")
-    return name if name in _IR_TYPES else _IR_TYPE_BY_KIND.get(name, "document")
+    return name if name in _IR_TYPES else _IR_TYPE_BY_KIND.get(name)
 
 
 @dataclass(frozen=True)

@@ -760,4 +760,4 @@ def test_ir_type_for_gives_only_what_migration_0055_allows():
     assert allowed == store_module._IR_TYPES
     kinds = [*sorted(allowed), "cpp", "cuda", "video", "", None]
     given = [store_module.ir_type_for(kind) for kind in kinds]
-    assert given == [*sorted(allowed), "code", "code", "document", "document", "document"]
+    assert given == [*sorted(allowed), "code", "code", None, None, None]

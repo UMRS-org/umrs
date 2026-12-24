@@ -363,7 +363,7 @@ def _ir_kwargs(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "ir_id": str(row["ir_id"]),
         "artifact_id": str(row.get("artifact_id") or ""),
-        "ir_type": ir_type_for(row.get("ir_type")),
+        "ir_type": ir_type_for(row.get("ir_type")) or "document",
         "content": row.get("content") or {},
         "content_hash": str(row.get("content_hash") or ""),
         "version": int(row.get("version") or 1),
