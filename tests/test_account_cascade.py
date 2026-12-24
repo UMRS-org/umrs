@@ -81,7 +81,8 @@ class _Pool:
 
 
 class _Jobs:
-    """JobStore slice: ``list_jobs`` + ``cancel_job`` over in-memory jobs."""
+    """JobStore slice: the reads of a cascade + ``cancel_job`` over in-memory
+    jobs."""
 
     site_name = SITE
 
@@ -89,19 +90,27 @@ class _Jobs:
         self.jobs = jobs
         self.cancelled: list[str] = []
 
-    def list_jobs(self, *, user_id, project_id, status, limit):
-        del limit
+    def list_jobs_page(self, filters, *, after=None, limit=100):
+        del after, limit
         return [
             j
             for j in self.jobs
-            if j.user_id == user_id
-            and j.status == status.value
-            and (not project_id or j.project_id == project_id)
+            if j.user_id == filters.user_id
+            and j.status == filters.status
+            and (not filters.project_id or j.project_id == filters.project_id)
         ]
+
+    def import_owners(self, statuses):
+        return {
+            (j.user_id, j.project_id)
+            for j in self.jobs
+            if j.job_type == JobType.SOURCE_IMPORT and j.status in statuses
+        }
 
     def cancel_job(self, job_id, reason=""):
         del reason
         self.cancelled.append(job_id)
+        self.jobs = [j for j in self.jobs if j.job_id != job_id]
 
 
 class _Curve:
@@ -274,7 +283,7 @@ class TestRunCascade:
 
     def test_a_failing_job_store_still_revokes_and_audits(self):
         class _BrokenJobs(_Jobs):
-            def list_jobs(self, **_kw):
+            def list_jobs_page(self, *_a, **_kw):
                 raise RuntimeError("jobs table gone")
 
         broker, conn = _broker(), _Conn()
@@ -415,6 +424,27 @@ class TestSweep:
         assert (curve.revoked, jobs.cancelled) == (["alice"], ["j1"])
         assert len(conn.audit_rows()) == 1
         assert sweep.run_once() == []  # nothing left: no repeat event
+
+    def test_an_owner_known_only_by_an_open_import_is_checked(self, monkeypatch):
+        """No lease and no site account: the import ran on with the project's
+        credential."""
+        monkeypatch.setenv("UMRS_PROJECT_MEMBERSHIP", "enforce")
+        kind = JobType.SOURCE_IMPORT
+        jobs = _Jobs(
+            [
+                _job("j-old", kind=kind),
+                _job("j-kept", project="p2", kind=kind),
+                _job("j-bob", user="bob", kind=kind),
+            ]
+        )
+        records = {"alice": _rec(projects=("p2",)), "bob": _rec("bob", disabled=True)}
+        sweep, _conn = _sweep(_broker(), records, jobs=jobs, curve=_Curve())
+        assert {(r.user, r.reason) for r in sweep.run_once()} == {
+            ("alice", ac.MEMBERSHIP_REVOKED),
+            ("bob", ac.ACCOUNT_DISABLED),
+        }
+        assert sorted(jobs.cancelled) == ["j-bob", "j-old"]
+        assert sweep.run_once() == []
 
     def test_ex_member_loses_only_that_project_under_enforce(self, monkeypatch):
         monkeypatch.setenv("UMRS_PROJECT_MEMBERSHIP", "enforce")

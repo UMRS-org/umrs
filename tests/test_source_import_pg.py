@@ -18,6 +18,7 @@ import pytest
 import source_import_site
 from source_import_site import DATA, KEY, SHA, bound_source
 from test_intake_complete_verify import FINAL_ETAG
+from umrs.admin import account_cascade as cascade
 from umrs.api import _intake_janitor as janitor
 from umrs.data_catalog import provenance
 from umrs.data_catalog.intake_uploads import PgIntakeUploadStore
@@ -264,6 +265,23 @@ def test_cancelling_an_import_cancels_its_unfinished_files(pg):
     _end(pg, children[0], well=True)
     pg.worker.jobs.cancel_job(parent)
     assert _states(pg, parent, *children) == ["cancelled", "completed", "cancelled", "cancelled"]
+
+
+def test_a_cascade_ends_every_file_however_many(pg, monkeypatch):
+    """Only the newest page of running jobs was read, and an import's parent
+    is older than its files."""
+    monkeypatch.setattr(cascade, "_JOBS_PAGE", 3, raising=False)
+    jobs = pg.worker.jobs
+    ids = []
+    for _ in range(3):
+        parent, children = _children(pg, 4)
+        ids += [parent, *children]
+        for child in children:
+            jobs.mark_attempt_submitted(jobs.create_attempt(child, "source_import"), "ref")
+    assert jobs.import_owners(["running"]) == {("alice", "proj-a")}
+    count = cascade.cancel_owner_jobs(jobs, "alice", None, reason="gone", broadcast=False)
+    assert (count, set(_states(pg, *ids))) == (15, {"cancelled"})
+    assert jobs.import_owners(["planned", "queued", "running"]) == set()
 
 
 def test_a_running_file_that_ends_does_not_revive_a_cancelled_import(pg):

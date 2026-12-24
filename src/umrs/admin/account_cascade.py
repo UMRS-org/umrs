@@ -30,11 +30,13 @@ site, as ONE audited event (``audit_events.event = 'account.cascade'``):
 
 Where it runs: the admin CLI runs the cascade against the database at once;
 ``AccountStandingSweep`` runs inside the server every 30 s (at most 60 s) and
-re-derives everything from live state — the account record, the live leases
-and this venue's live site accounts and links — so nothing depends on
-signalling between processes, and a person with a site account but no live
-lease is cascaded too (B1 review, 2026-11-08). A site-account leg that
-failed is retried on the next tick: the row stays live until it succeeds.
+re-derives everything from live state — the account record, the live leases,
+this venue's live site accounts and links and its open source imports — so
+nothing depends on signalling between processes, and a person with a site
+account but no live lease is cascaded too (B1 review, 2026-11-08), as is one
+whose only trace is an import that still runs with a project's credential
+(ADR-131). A site-account leg that failed is retried on the next tick: the
+row stays live until it succeeds.
 """
 
 from __future__ import annotations
@@ -45,7 +47,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -274,17 +276,23 @@ def account_disabled(username: str) -> bool:
     return bool(record is not None and record.disabled)
 
 
+def standing_now(owner: str, project: str, *, pool: Any) -> str | None:
+    """``standing_loss`` of one (owner, project), read now. Raises when the
+    account or its projects cannot be read."""
+    record = read_record(owner)
+    return standing_loss(
+        record,
+        project,
+        member_of=lambda: _member_of(pool, record, owner),
+        enforce=membership_enforced(),
+    )
+
+
 def refusal_for(owner: str, project: str, *, pool: Any) -> str | None:
-    """Standing check for one (owner, project) — the session provisioning
-    guard. Fails open on lookup errors, like the sweep."""
+    """``standing_now`` for the session provisioning guard. Fails open on
+    lookup errors, like the sweep."""
     try:
-        record = load_record(owner)
-        return standing_loss(
-            record,
-            project,
-            member_of=lambda: _member_of(pool, record, owner),
-            enforce=membership_enforced(),
-        )
+        return standing_now(owner, project, pool=pool)
     except Exception:
         logger.warning("standing check failed for %s", owner, exc_info=True)
         return None
@@ -425,15 +433,34 @@ def _is_no_parent(job: Any) -> bool:
     return not getattr(job, "fan_out_child_job_ids", None)
 
 
+#: The statuses a cascade cancels, in the order a job goes through them: one
+#: that moves on while they are read is met again.
+_OPEN_STATUSES = ("planned", "queued", "running")
+_JOBS_PAGE = 1000
+
+
+def _jobs_in(job_store: Any, filters: Any) -> Iterator[Any]:
+    """Every job under *filters*, page by page."""
+    from umrs.jobs.read_query import JobKeysetPosition
+
+    after = None
+    while True:
+        page = job_store.list_jobs_page(filters, after=after, limit=_JOBS_PAGE)
+        yield from page
+        if len(page) < _JOBS_PAGE:
+            return
+        after = JobKeysetPosition(page[-1].created_at, page[-1].job_id)
+
+
 def _open_jobs(job_store: Any, user: str, project: str | None) -> list[Any]:
-    from umrs.jobs.models import JobStatus, JobType
+    from umrs.jobs.models import JobType
+    from umrs.jobs.read_query import JobReadFilters
 
     venue = str(getattr(job_store, "site_name", "") or "")
     jobs: list[Any] = []
-    for status in (JobStatus.PLANNED, JobStatus.QUEUED, JobStatus.RUNNING):
-        jobs += job_store.list_jobs(
-            user_id=user, project_id=project, status=status, limit=1000
-        )
+    for status in _OPEN_STATUSES:
+        filters = JobReadFilters(project_id=project, user_id=user, status=status)
+        jobs += _jobs_in(job_store, filters)
     return [
         job
         for job in jobs
@@ -608,11 +635,22 @@ class AccountStandingSweep:
 
     def work_list(self) -> dict[str, set[str]]:
         """Owners to check and their projects: live lease holders, plus this
-        venue's live site-account holders with their active links' projects."""
+        venue's live site-account holders with their active links' projects,
+        plus the owners of its open source imports."""
         owners = _by_owner(self.broker.active_owner_projects())
-        for user, projects in self._site_account_holders().items():
-            owners.setdefault(user, set()).update(projects)
+        for more in (self._site_account_holders(), self._importers()):
+            for user, projects in more.items():
+                owners.setdefault(user, set()).update(projects)
         return owners
+
+    def _importers(self) -> dict[str, set[str]]:
+        if self.job_store is None:
+            return {}
+        try:
+            return _by_owner(self.job_store.import_owners(_OPEN_STATUSES))
+        except Exception:
+            logger.warning("account sweep: open imports unreadable", exc_info=True)
+            return {}
 
     def _site_account_holders(self) -> dict[str, set[str]]:
         store = self.site_accounts
@@ -725,6 +763,7 @@ __all__ = [
     "refusal_for",
     "run_cascade",
     "standing_loss",
+    "standing_now",
     "warn_unreadable",
     "write_cascade_audit",
 ]

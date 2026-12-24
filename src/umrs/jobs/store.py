@@ -20,6 +20,7 @@ import logging
 import os
 import time
 import uuid
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -1079,6 +1080,17 @@ class JobStore:
             cur.execute(f"SELECT COUNT(*) FROM jobs{where_clause}", params)
             row = cur.fetchone()
             return int(row[0]) if row else 0
+
+    def import_owners(self, statuses: Iterable[str]) -> set[tuple[str, str]]:
+        """``(user_id, project_id)`` of this site's source imports in one of
+        *statuses* (the account sweep's work list)."""
+        with self._get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT user_id, project_id FROM jobs"
+                " WHERE job_type = %s AND status = ANY(%s) AND venue IN (%s, '')",
+                (JobType.SOURCE_IMPORT.value, list(statuses), self.site_name),
+            )
+            return {(str(user), str(pid or "")) for user, pid in cur.fetchall()}
 
     def live_extension_jobs(self, job_type: JobType) -> list[Job]:
         """Every live row of an extension lane, including terminal jobs with
