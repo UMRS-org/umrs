@@ -23,8 +23,11 @@ from fastapi.testclient import TestClient
 from umrs.api import knowledge_artifact_delete as route
 from umrs.api import rag as rag_api
 from umrs.knowledge import artifact_delete as core
+from umrs.knowledge.graph_registry import default_graph_id
 
 P = "p1"
+SHARED = default_graph_id(P)
+PERSONAL = "g-u2-notes"
 OTHER = "p2"
 BUCKET = "umrs-files"
 CONTENT_KEY = "projects/p1/knowledge/artifacts/h-a"
@@ -38,6 +41,11 @@ _SQL_BY_TAG = {
     for sql in (
         core.LOCK_SQL,
         core.NODES_SQL,
+        core.ADOPT_UNTRACED_SQL,
+        core.CONTRIBUTIONS_SQL,
+        core.DELETE_CONTRIBUTIONS_SQL,
+        core.NODES_IN_GRAPHS_SQL,
+        core.RECORD_EVENT_SQL,
         core.DELETE_ARTIFACT_SQL,
         core.OBJECT_REFS_SQL,
         core.RESOLVE_SQL,
@@ -59,14 +67,28 @@ def _artifact(project: str, content_hash: str, source_ref: str, **metadata: Any)
     }
 
 
-def _node(project: str, node_type: str = "entity", label: str = "", source_ir=None, **content):
+def _node(
+    project: str,
+    node_type: str = "entity",
+    label: str = "",
+    source_ir=None,
+    graph: str = "",
+    **content,
+):
     return {
         "project": project,
+        "graph": graph,
         "type": node_type,
         "label": label,
         "source_ir": source_ir,
         "content": content,
     }
+
+
+def _graphs_naming(nodes: list[dict], artifact_id: str, default: str) -> set[str]:
+    """The graphs of the nodes whose content names the artifact."""
+    named = [n for n in nodes if n["content"].get("artifact_id") == artifact_id]
+    return {n["graph"] or default for n in named}
 
 
 class FakeDb:
@@ -119,6 +141,11 @@ class FakeDb:
             },
             "findings": {"f-a": "art-a", "f-b": "art-b", "f-x": "art-x"},
             "events": {"ev-1": "art-a", "ev-2": "art-a", "ev-3": "art-b"},
+            # (artifact, graph, user): u1 (HEADERS) is each one's sole contributor.
+            "contributions": {
+                (aid, SHARED, "u1") for aid in ("art-a", "art-b", "artifact-rag-d1", "art-x")
+            },
+            "deleted_events": [],
         }
         self.commits = 0
         self.rollbacks = 0
@@ -198,9 +225,31 @@ class FakeDb:
             self.t["events"][e] = None
         return len(hit)
 
+    def _adopt_untraced(self, aid, pid, default):
+        """Nodes in a graph without a contribution: an untraced one."""
+        held = {g or default for a, g, u in self.t["contributions"] if a == aid and (g or u)}
+        nodes = [n for n in self.t["nodes"].values() if n["project"] == pid]
+        missing = _graphs_naming(nodes, aid, default) - held
+        self.t["contributions"] |= {(aid, g, "") for g in missing}
+        return len(missing)
+
+    def _contributions(self, aid):
+        return sorted((g, u) for a, g, u in self.t["contributions"] if a == aid)
+
+    def _delete_contributions(self, aid, user):
+        return self._drop("contributions", lambda r: (r[0], r[2]) != (aid, user))
+
+    def _nodes_in_graphs(self, ids, graphs):
+        return [(n,) for n in ids if self.t["nodes"][n]["graph"] in graphs]
+
+    def _record_event(self, _event_id, aid, details):
+        self.t["deleted_events"].append((aid, json.loads(details)))
+        return 1
+
     def _delete_artifact(self, aid, pid):
         if aid in self.t["findings"].values():  # FK without ON DELETE: restrict
             raise RuntimeError("verification_findings_artifact_id_fkey")
+        self._drop("contributions", lambda r: r[0] != aid)  # FK ON DELETE CASCADE
         return self._drop("artifacts", lambda kv: not (kv[0] == aid and kv[1]["project"] == pid))
 
     def _object_refs(self, ref, content_hash, pid):
@@ -316,24 +365,37 @@ def audit(monkeypatch) -> list[tuple[str, dict]]:
 
 
 @pytest.fixture()
-def access() -> dict[str, tuple[bool, bool]]:
-    """artifact id -> (readable, held in a graph the caller cannot read);
-    absent ids are readable and held nowhere else (the K1.2 gate's input)."""
-    return {}
+def unreadable() -> set[str]:
+    """Artifact ids whose every contribution is in a graph the caller may not
+    read (the K1.2 gate's input); any other id is readable."""
+    return set()
 
 
 @pytest.fixture()
-def client(monkeypatch, db, store, audit, access) -> TestClient:
+def owner(monkeypatch) -> dict[str, str]:
+    """project id -> the owner its ``projects`` row names (default: nobody)."""
+    from umrs.api import knowledge_graphs
+
+    owners: dict[str, str] = {}
+    monkeypatch.setattr(
+        knowledge_graphs,
+        "_project_share_facts",
+        lambda _request, project_id: (owners.get(project_id, ""), ""),
+    )
+    return owners
+
+
+@pytest.fixture()
+def client(monkeypatch, db, store, audit, unreadable, owner) -> TestClient:
     from umrs.api import _artifact_scope
-    from umrs.knowledge.contributions import ArtifactAccess
 
     async def _pool(_request):
         return FakePool(db)
 
-    async def _access(_request, _project_id, artifact_id):
-        return ArtifactAccess(*access.get(artifact_id, (True, False)))
+    async def _readable(_request, _project_id, artifact_ids):
+        return set(artifact_ids) - unreadable
 
-    monkeypatch.setattr(_artifact_scope, "artifact_access_for", _access)
+    monkeypatch.setattr(_artifact_scope, "readable_artifact_ids", _readable)
     monkeypatch.setattr(route, "knowledge_asyncpg_pool", _pool)
     monkeypatch.setattr(route, "object_store", lambda: store)
     app = FastAPI()
@@ -398,6 +460,7 @@ def test_delete_removes_the_artifact_and_everything_derived_from_it(client, db, 
             "findings": 1,
             "ir": 1,
             "events_detached": 2,
+            "contributions": 1,
         },
     }
     assert _left_after_delete(db, audit) == {
@@ -442,6 +505,7 @@ def test_another_projects_rows_are_never_touched(client, db):
         "delete_ir",
         "detach_events",
         "delete_artifact",
+        "record_event",
     ],
 )
 def test_a_failure_mid_way_commits_nothing(client, db, store, audit, step):
@@ -471,7 +535,7 @@ def test_the_steps_run_inside_one_transaction(client, db, monkeypatch):
 
     assert {**_tx_split(seen), "commits": db.commits} == {
         "first in tx": "lock_artifact",
-        "last in tx": "delete_artifact",
+        "last in tx": "record_event",
         "outside tx": ["object_refs", "object_refs"],
         "commits": 1,
     }
@@ -541,10 +605,10 @@ def test_an_admin_names_the_project_and_deletes_there(client, db):
     assert "foreign-claims-a" in db.t["nodes"]  # names art-a, not art-x
 
 
-def test_another_members_personal_artifact_is_404_and_kept(client, db, store, access, audit):
+def test_another_members_personal_artifact_is_404_and_kept(client, db, store, unreadable, audit):
     """Review of K1 part A: the delete filtered by project only, so member B
     holding the id of A's personal-graph artifact destroyed it."""
-    access["art-a"] = (False, True)
+    unreadable.add("art-a")
     before = db.snapshot()
 
     response = _delete(client, "art-a")
@@ -554,25 +618,193 @@ def test_another_members_personal_artifact_is_404_and_kept(client, db, store, ac
     assert db.t == before and store.deleted == [] and audit == []
 
 
-def test_an_artifact_another_members_graph_also_holds_is_403(client, db, store, access):
-    access["art-a"] = (True, True)
-    before = db.snapshot()
-
-    response = _delete(client, "art-a")
-
-    assert response.status_code == 403
-    assert "also held in a graph you cannot read" in response.text
-    assert db.t == before and store.deleted == []
-
-
-def test_the_rag_facade_applies_the_same_gate(client, db, access, recorded):
-    access["artifact-rag-d1"] = (False, True)
+def test_the_rag_facade_applies_the_same_gate(client, db, unreadable, recorded):
+    unreadable.add("artifact-rag-d1")
     before = db.snapshot()
 
     response = _rag_delete(client, "d1")
 
     assert response.status_code == 404
     assert db.t == before and recorded == []
+
+
+# ── who may delete (ADR-118 D-4) ─────────────────────────────────────────────
+
+
+def _held_by(db: FakeDb, artifact_id: str, *rows: tuple[str, str]) -> None:
+    """Replace the artifact's contributions with these (graph, user) rows."""
+    kept = {r for r in db.t["contributions"] if r[0] != artifact_id}
+    db.t["contributions"] = kept | {(artifact_id, graph, user) for graph, user in rows}
+
+
+@pytest.fixture()
+def shared_with_u2(db) -> FakeDb:
+    """art-a in the project graph (u1) and in u2's personal graph, with the
+    nodes each graph derived."""
+    _held_by(db, "art-a", (SHARED, "u1"), (PERSONAL, "u2"))
+    for nid, node in (
+        ("node-file-g-u2-art-a", _node(P, "file", graph=PERSONAL, artifact_id="art-a")),
+        ("chunk-g-u2-a-0", _node(P, graph=PERSONAL, kind="chunk", artifact_id="art-a")),
+    ):
+        db.t["nodes"][nid] = node
+    db.t["edges"]["e-u2"] = ("chunk-g-u2-a-0", "node-file-g-u2-art-a", "part_of")
+    db.t["embeddings"].add(("chunk-g-u2-a-0", "m"))
+    return db
+
+
+@pytest.mark.parametrize("contributor", ["u2", ""])
+def test_a_writer_who_did_not_add_it_is_refused(client, db, store, audit, contributor):
+    """'' is an untraced contributor: it makes nobody the sole contributor."""
+    _held_by(db, "art-a", (SHARED, contributor))
+    before = db.snapshot()
+
+    response = _delete(client, "art-a")
+
+    assert response.status_code == 403
+    assert _code(response) == "knowledge_guard.forbidden"
+    detail = response.json()["detail"]
+    assert detail["error"] == "delete_not_contributor"
+    assert "Propose to retract it instead" in detail["message"]
+    assert db.t == before and store.deleted == [] and audit == []
+
+
+def test_a_caller_without_a_user_never_matches_an_untraced_row(db):
+    held = [(SHARED, "")]
+
+    with pytest.raises(core.NotContributor):
+        core.contribution_graphs(held, core.DeleteCaller(""), "art-a")
+
+
+@pytest.mark.parametrize("contributor", ["u2", ""])
+def test_the_project_owner_deletes_an_artifact_somebody_else_added(client, db, owner, contributor):
+    owner[P] = "u1"
+    _held_by(db, "art-a", (SHARED, contributor), (PERSONAL, "u2"))
+
+    response = _delete(client, "art-a")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["deleted"] is True
+    assert response.json()["counts"]["contributions"] == 2
+    assert "art-a" not in db.t["artifacts"]
+
+
+def test_an_admin_deletes_an_artifact_somebody_else_added(client, db):
+    _held_by(db, "art-a", (SHARED, "u2"))
+
+    response = _delete(client, "art-a", headers={**HEADERS, "x-verified-is-admin": "true"})
+
+    assert response.status_code == 200, response.text
+    assert "art-a" not in db.t["artifacts"]
+
+
+def test_the_user_of_a_personal_project_owns_it(client, db):
+    db.t["artifacts"]["art-mine"] = _artifact("user:u1", "h-m", "")
+    _held_by(db, "art-mine", ("g-mine", ""))
+
+    response = _delete(client, "art-mine", project_id="user:u1")
+
+    assert response.status_code == 200, response.text
+
+
+def test_the_sole_contributor_deletes_it_from_every_graph(client, shared_with_u2):
+    db = shared_with_u2
+    _held_by(db, "art-a", (SHARED, "u1"), (PERSONAL, "u1"))
+
+    response = _delete(client, "art-a")
+
+    assert response.json()["deleted"] is True
+    assert not [
+        n
+        for n in db.t["nodes"].values()
+        if n["content"].get("artifact_id") == "art-a" and n["project"] == P
+    ]
+
+
+def test_a_contributor_is_told_the_artifact_stays(client, shared_with_u2, store, audit):
+    response = _delete(client, "art-a")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["deleted"], body["objects"], store.deleted) == (False, [], [])
+    assert "only your contribution was removed" in body["notes"][0]
+    assert body["counts"] == {"embeddings": 2, "edges": 5, "nodes": 6, "contributions": 1}
+    assert [event for event, _kw in audit] == ["knowledge.contribution_removed"]
+
+
+def _gone(before: dict, after: dict) -> dict[str, set]:
+    """What each table lost (tables that lost nothing are left out)."""
+    lost = {table: set(before[table]) - set(after[table]) for table in before if before[table]}
+    return {table: rows for table, rows in lost.items() if rows}
+
+
+def test_a_contributor_removes_only_what_their_own_graph_derived(client, shared_with_u2):
+    db = shared_with_u2
+    before = db.snapshot()
+
+    _delete(client, "art-a")
+
+    assert _gone(before, db.t) == {
+        "nodes": ART_A_NODES,
+        "contributions": {("art-a", SHARED, "u1")},
+        "embeddings": {("chunk-a-0", "m"), ("node-sem-foo-art-a", "m")},
+        "edges": {"e-chunk-a", "e-mentions", "e-produced", "e-cross-out", "e-cross-in"},
+    }
+    assert db.t["events"] == before["events"]  # still linked: the artifact is there
+
+
+def test_a_graph_another_contributor_holds_keeps_its_rows(client, db):
+    _held_by(db, "art-a", (SHARED, "u1"), (SHARED, "u2"))
+    before = db.snapshot()
+
+    body = _delete(client, "art-a").json()
+
+    assert body["counts"] == {"embeddings": 0, "edges": 0, "nodes": 0, "contributions": 1}
+    assert db.t["nodes"] == before["nodes"] and db.t["edges"] == before["edges"]
+    assert ("art-a", SHARED, "u2") in db.t["contributions"]
+
+
+def test_nodes_nobody_is_recorded_for_make_no_sole_contributor(client, db):
+    db.t["nodes"]["node-file-g-u2-art-a"] = _node(P, "file", graph=PERSONAL, artifact_id="art-a")
+
+    body = _delete(client, "art-a").json()
+
+    assert body["deleted"] is False and body["counts"]["nodes"] == 6
+    assert "node-file-g-u2-art-a" in db.t["nodes"]
+    assert ("art-a", PERSONAL, "") in db.t["contributions"]
+
+
+def test_a_document_that_stays_is_not_recorded_as_deleted(client, db, recorded):
+    _held_by(db, "artifact-rag-d1", (SHARED, "u1"), (PERSONAL, "u2"))
+
+    response = _rag_delete(client, "d1")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["deleted"] is False
+    assert recorded == []
+
+
+def test_the_rag_facade_refuses_a_writer_who_did_not_add_it(client, db, recorded):
+    _held_by(db, "artifact-rag-d1", (SHARED, "u2"))
+    before = db.snapshot()
+
+    response = _rag_delete(client, "d1")
+
+    assert response.status_code == 403
+    assert db.t == before and recorded == []
+
+
+def test_every_delete_records_one_deleted_event(client, shared_with_u2):
+    assert _delete(client, "art-a").status_code == 200
+    assert _delete(client, "art-b").status_code == 200
+
+    def _details(aid, scope):
+        named = {"artifact_id": aid, "project_id": P, "scope": scope}
+        return {**named, "graph_ids": [SHARED], "actor": "u1"}
+
+    assert shared_with_u2.t["deleted_events"] == [
+        ("art-a", _details("art-a", "contribution")),  # the row still exists: linked
+        (None, _details("art-b", "artifact")),
+    ]
 
 
 def test_agents_may_not_delete(client, db):
@@ -990,7 +1222,7 @@ def _pg(coro_fn, cur, *args):
 def test_the_sql_deletes_one_artifact_on_postgres(pg_conn: Any) -> None:
     with pg_conn.cursor() as cur:
         _pg_seed(cur)
-        report, targets = _pg(core.delete_rows, cur, "md16-a", "md16-it")
+        report, targets = _pg(core.delete_rows, cur, "md16-a", "md16-it", core.SERVICE_CALLER)
         assert report.counts == {
             "embeddings": 0,
             "edges": 2,
@@ -999,6 +1231,7 @@ def test_the_sql_deletes_one_artifact_on_postgres(pg_conn: Any) -> None:
             "ir": 1,
             "events_detached": 1,
             "artifacts": 1,
+            "contributions": 0,
         }
         assert [t.key for t in targets] == ["projects/md16-it/knowledge/artifacts/md16-h-a"]
         cur.execute("SELECT node_id FROM knowledge_nodes WHERE node_id LIKE 'md16-%' ORDER BY 1")
@@ -1020,7 +1253,9 @@ def test_the_sql_reaches_rag_chunks_and_refuses_other_projects_on_postgres(pg_co
         _pg_seed(cur)
         assert _pg(core.resolve_document, cur, "md16-d", "md16-it") == "artifact-rag-md16-d"
         assert _pg(core.resolve_document, cur, "md16-x", "md16-it") is None
-        report, _t = _pg(core.delete_rows, cur, "artifact-rag-md16-d", "md16-it")
+        report, _t = _pg(
+            core.delete_rows, cur, "artifact-rag-md16-d", "md16-it", core.SERVICE_CALLER
+        )
         assert report.counts["nodes"] == 2
         with pytest.raises(core.ArtifactNotFound):
-            _pg(core.delete_rows, cur, "md16-x", "md16-it")
+            _pg(core.delete_rows, cur, "md16-x", "md16-it", core.SERVICE_CALLER)

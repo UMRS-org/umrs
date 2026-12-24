@@ -46,11 +46,23 @@ class _FakeStore:
         return None
 
 
+@pytest.fixture(params=[False, True], ids=["new", "stored-before"])
+def stored_before(monkeypatch, request) -> bool:
+    """Whether a row of the site's artifact id is there before it inserts."""
+
+    async def _stored(_pool: Any, _artifact_id: str) -> bool:
+        return request.param
+
+    monkeypatch.setattr("umrs.knowledge.contributions.artifact_stored", _stored)
+    return request.param
+
+
 def _who(row: Any) -> tuple[str, str, str, str]:
     return row.artifact_id, row.graph_id, row.user_id, row.origin_actor
 
 
-def test_rag_proxy_mint_records_the_uploader(monkeypatch, recorded) -> None:
+@pytest.mark.parametrize("held_by", ["artifact-rag-doc-1", "artifact-rag-held"])
+def test_rag_proxy_mint_records_the_uploader(monkeypatch, recorded, held_by) -> None:
     from umrs.api import rag
 
     async def _pool(_request: Any) -> object:
@@ -59,7 +71,7 @@ def test_rag_proxy_mint_records_the_uploader(monkeypatch, recorded) -> None:
     monkeypatch.setattr("umrs.api._asyncpg_pool.knowledge_asyncpg_pool", _pool)
     monkeypatch.setattr(
         "umrs.knowledge.store.KnowledgeStore",
-        lambda pool: _FakeStore(pool, held_by="artifact-rag-held"),
+        lambda pool: _FakeStore(pool, held_by=held_by),
     )
     asyncio.run(
         rag._mint_knowledge_nodes(
@@ -73,9 +85,8 @@ def test_rag_proxy_mint_records_the_uploader(monkeypatch, recorded) -> None:
         )
     )
     # The deduplicated (stored) id is the one attributed.
-    assert [_who(r) for r in recorded] == [
-        ("artifact-rag-held", default_graph_id("p1"), "alice", "user")
-    ]
+    assert [_who(r) for r in recorded] == [(held_by, default_graph_id("p1"), "alice", "user")]
+    assert recorded[0].minted is (held_by == "artifact-rag-doc-1")
 
 
 class _Cursor:
@@ -194,7 +205,10 @@ def test_legacy_canonization_writes_an_untraced_placeholder() -> None:
     assert writes[0][1:5] == (default_graph_id("p1"), "p1", "", "unknown")
 
 
-def test_workflow_outputs_record_the_run_owner(monkeypatch, recorded) -> None:
+@pytest.mark.parametrize("held_by", ["", "art-held"])
+def test_workflow_outputs_record_the_run_owner(
+    monkeypatch, recorded, stored_before, held_by
+) -> None:
     from umrs.jobs import knowledge_adapters as ka
 
     @contextlib.asynccontextmanager
@@ -204,7 +218,7 @@ def test_workflow_outputs_record_the_run_owner(monkeypatch, recorded) -> None:
     monkeypatch.setattr(ka, "_resolve_knowledge_dsn", lambda: "postgresql://x")
     monkeypatch.setattr(ka, "_open_pool", _pool)
     monkeypatch.setattr(
-        "umrs.knowledge.store.KnowledgeStore", lambda pool: _FakeStore(pool, held_by="art-held")
+        "umrs.knowledge.store.KnowledgeStore", lambda pool: _FakeStore(pool, held_by=held_by)
     )
     monkeypatch.setattr(ka, "_fire_coroutine", lambda coro, _label="": asyncio.run(coro))
     ka._store_artifact_provenance(
@@ -215,10 +229,12 @@ def test_workflow_outputs_record_the_run_owner(monkeypatch, recorded) -> None:
         "wf",
         "step",
     )
-    assert [_who(r) for r in recorded] == [("art-held", default_graph_id("p1"), "bob", "workflow")]
+    named = held_by or "art-new"
+    assert [_who(r) for r in recorded] == [(named, default_graph_id("p1"), "bob", "workflow")]
+    assert recorded[0].minted is (not held_by and not stored_before)
 
 
-def test_loop_finding_records_the_loop_owner(monkeypatch, recorded) -> None:
+def test_loop_finding_records_the_loop_owner(monkeypatch, recorded, stored_before) -> None:
     from umrs.jobs import knowledge_adapters as ka
     from umrs.knowledge.finding_ingest import KnowledgeFindingSink
 
@@ -241,6 +257,7 @@ def test_loop_finding_records_the_loop_owner(monkeypatch, recorded) -> None:
     assert asyncio.run(KnowledgeFindingSink()._mint(fields)) is True
     assert [_who(r) for r in recorded] == [("finding-1", "g-loop", "carol", "loop")]
     assert recorded[0].title == "Yield rose"
+    assert recorded[0].minted is not stored_before
 
 
 def test_mint_iteration_hands_the_sink_graph_and_owner() -> None:
@@ -268,7 +285,10 @@ def test_mint_iteration_hands_the_sink_graph_and_owner() -> None:
 
 
 @pytest.mark.parametrize(("held_by", "expected"), [("", "art-b1"), ("art-local", "art-local")])
-def test_bundle_import_records_the_importer(monkeypatch, recorded, held_by, expected) -> None:
+def test_bundle_import_records_the_importer(
+    monkeypatch, recorded, stored_before, held_by, expected
+) -> None:
+    """A bundle names its own artifact ids, so its id may be somebody else's."""
     from umrs.knowledge.bundle_import import KnowledgeImportEngine
 
     store = _FakeStore(held_by=held_by)
@@ -288,6 +308,7 @@ def test_bundle_import_records_the_importer(monkeypatch, recorded, held_by, expe
     asyncio.run(engine._restore_artifact(row, "p2"))
     assert [_who(r) for r in recorded] == [(expected, default_graph_id("p2"), "dave", "import")]
     assert recorded[0].title == "b.md"
+    assert recorded[0].minted is (not held_by and not stored_before)
 
 
 def test_titles_come_from_the_name_the_scientist_gave() -> None:
