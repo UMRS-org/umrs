@@ -24,6 +24,10 @@ Resolution order
 4. Env-var fallback: ``OPENAI_BASE_URL`` / ``R4_GATEWAY_URL``. This is
    what kept the templates working before this router existed.
 
+Steps 2 to 4 pass the project's ADR-062 data-class gate
+(``umrs.orchestrator.registry_route``, gap D-63): a sensitive project's step
+is never handed a public backend.
+
 A step that explicitly declared capability requirements (``requires`` or
 ``model_type``) and whose registry lookup fails will raise
 ``StepRoutingError``. Otherwise the router silently falls through to env
@@ -43,7 +47,8 @@ from typing import Any
 
 from umrs.pipeline_sdk.workflow import StepSpec
 from umrs.security.destination import destination_refusal, parse_allowlist
-from umrs.shared.compat_names import PLATFORM_GATEWAY_NAMES, platform_gateway_url
+from umrs.shared.compat_names import PLATFORM_GATEWAY_NAMES
+from umrs.shared.endpoint_locality import SOURCE_CLASS_REFUSED
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +58,13 @@ logger = logging.getLogger(__name__)
 # separated host names and CIDRs; public addresses need no entry).
 PINNED_DESTINATION_KEYS = ("api_base", "whisper_url")
 PINNED_ALLOWLIST_ENV = "UMRS_STEP_DESTINATION_ALLOWLIST"
+
+#: The ``api_base`` of a step whose project may not use the environment's
+#: backend. It must not be empty: LLMStep and VisionStep would then read the
+#: same environment variable themselves. The step itself still runs (most steps
+#: call no model); a model call fails before any connection, and the HTTP
+#: client's "unsupported protocol" error quotes this name.
+REFUSED_API_BASE = "source-class-refused://no-admitted-backend"
 
 
 class StepRoutingError(RuntimeError):
@@ -221,6 +233,10 @@ AliasLookup = Callable[[str], tuple[str, ...]]
 #: jobs of every live or starting row of the model the caller may use,
 #: service replicas excluded (ADR-123 slice 2 interest leases).
 UsableLookup = Callable[[str, "str | None", "str | None"], list[str]]
+
+#: ``find_refused(model_name, project_id, variant) -> bool``: a live endpoint
+#: of the model exists for the caller, but the project's class refuses it.
+RefusedLookup = Callable[[str, "str | None", "str | None"], bool]
 
 #: What a step that found no endpoint tells its user to do (2026-12-04).
 _START_ONE_HINT = (
@@ -815,6 +831,7 @@ class StepRouter:
     find_pending: PendingLookup | None = None
     alias_models: AliasLookup | None = None
     find_usable: UsableLookup | None = None
+    find_refused: RefusedLookup | None = None
 
     def resolve(
         self,
@@ -830,6 +847,7 @@ class StepRouter:
 
         config = step.config or {}
         self._refuse_blocked_pins(config)
+        self._gate_pins(config, project_id)
 
         # 2. Explicit api_base on the step config. Workflow authors who pin
         # api_base have opted out of routing; affinity is silently bypassed.
@@ -864,15 +882,10 @@ class StepRouter:
             # Strict mode when explicit requirements were declared: fail
             # rather than silently picking up an env endpoint that may not
             # satisfy them.
-            raise StepRoutingError(
-                f"Step '{step.name}' requires "
-                f"capabilities={list(step.requires)} model_type={step.model_type!r} "
-                "but no matching active endpoint was found. "
-                f"{_START_ONE_HINT}"
-            )
+            raise self._no_endpoint_error(step, project_id)
 
         # 4. Env fallback (today's behaviour)
-        return self._env_fallback_decision(step)
+        return self._env_fallback_decision(step, project_id)
 
     # ------------------------------------------------------------------
     # Internal resolution helpers
@@ -1084,18 +1097,45 @@ class StepRouter:
                     step.name, name, str(pending.get("status") or "")
                 )
 
-    def _env_fallback_decision(self, step: StepSpec) -> RoutingDecision:
-        api_base = (
-            self.default_api_base
-            or os.environ.get("OPENAI_BASE_URL")
-            or platform_gateway_url()
+    def _no_endpoint_error(
+        self, step: StepSpec, project_id: str | None
+    ) -> StepRoutingError:
+        """Why no endpoint serves the step: the class gate by name when a
+        refused row was the only match, else "none found"."""
+        refused = self._refused_model(step, project_id)
+        if refused:
+            from umrs.orchestrator.registry_route import RegistryRouteRefused
+
+            reason = str(RegistryRouteRefused(project_id or "", refused))
+            return StepRoutingError(f"Step '{step.name}': {reason}. {_START_ONE_HINT}")
+        return StepRoutingError(
+            f"Step '{step.name}' requires "
+            f"capabilities={list(step.requires)} model_type={step.model_type!r} "
+            "but no matching active endpoint was found. "
+            f"{_START_ONE_HINT}"
         )
+
+    def _refused_model(self, step: StepSpec, project_id: str | None) -> str:
+        if self.find_refused is None:
+            return ""
+        variant = _step_variant(step)
+        for entry in self.registry_candidates(step):
+            name = str(entry.get("name") or "")
+            if name and self.find_refused(name, project_id, variant):
+                return name
+        return ""
+
+    def _env_fallback_decision(
+        self, step: StepSpec, project_id: str | None
+    ) -> RoutingDecision:
+        api_base = gated_env_base(project_id, self.default_api_base)
+        refused = api_base == REFUSED_API_BASE
         return RoutingDecision(
             api_base=api_base,
-            api_key=self._env_api_key(),
+            api_key=None if refused else self._env_api_key(),
             model=step.model or (step.config or {}).get("model"),
             headers=dict(self.extra_headers),
-            resolved_via="env_fallback",
+            resolved_via=SOURCE_CLASS_REFUSED if refused else "env_fallback",
             routed_capabilities=list(step.requires),
             lora=step.lora,
             model_type=step.model_type,
@@ -1123,6 +1163,22 @@ class StepRouter:
                     f"Drop {key} to use the platform's routing, or ask the operator "
                     f"to list the host in {PINNED_ALLOWLIST_ENV}."
                 )
+
+    def _gate_pins(self, config: dict[str, Any], project_id: str | None) -> None:
+        """The pinned destinations through the project's class gate."""
+        from umrs.orchestrator.registry_route import (
+            RegistryRouteRefused,
+            gated_pinned_url,
+        )
+
+        for key in PINNED_DESTINATION_KEYS:
+            url = str(config.get(key) or "")
+            if not url:
+                continue
+            try:
+                gated_pinned_url(project_id or "", key, url)
+            except RegistryRouteRefused as exc:
+                raise StepRoutingError(str(exc)) from exc
 
     def _explicit_key(self, config: dict[str, Any], api_base: str) -> str | None:
         """The step's own key, else the platform key — but the platform key
@@ -1155,6 +1211,27 @@ class StepRouter:
             lora=step.lora,
             model_type=step.model_type,
         )
+
+
+def gated_env_base(project_id: str | None, default: str | None = None) -> str:
+    """The environment's model backend for a step of *project_id*: *default*,
+    ``OPENAI_BASE_URL``, else the platform gateway (``""`` when none is set);
+    :data:`REFUSED_API_BASE` when the project's class refuses its host."""
+    from umrs.orchestrator.registry_route import (
+        RegistryRouteRefused,
+        gated_setting_url,
+    )
+
+    names = ("OPENAI_BASE_URL", *PLATFORM_GATEWAY_NAMES)
+    bases = [("default_api_base", default), *((n, os.environ.get(n)) for n in names)]
+    setting, url = next(((name, base) for name, base in bases if base), ("", ""))
+    try:
+        return gated_setting_url(
+            project_id or "", setting, str(url or ""), deprecated=False
+        )
+    except RegistryRouteRefused as exc:
+        logger.warning("step routing: %s", exc)
+        return REFUSED_API_BASE
 
 
 # ----------------------------------------------------------------------
@@ -1382,15 +1459,20 @@ def _of_variant(ep: Any, variant: str | None) -> bool:
 
 
 def _own_live_endpoint(
-    registry: Any, project: str, model_name: str, variant: str | None = None
+    registry: Any,
+    project: str,
+    model_name: str,
+    variant: str | None = None,
+    admits: Callable[[Any], bool] = lambda _ep: True,
 ) -> Any:
     from umrs.orchestrator.endpoint_access import is_owner_base
     from umrs.orchestrator.endpoint_registry import EndpointStatus
 
     ep = registry.get(project, model_name, prefer_warm=True, variant=variant)
-    if ep is not None:
+    if ep is not None and admits(ep):
         return ep
-    # Fall back to scanning all ready endpoints for served model match.
+    # Fall back to scanning all ready endpoints for served model match (or
+    # for a replica the class gate admits, when it refused the first one).
     for candidate in registry.list_all(
         project_id=project or None,
         status_filter=[EndpointStatus.READY, EndpointStatus.DEGRADED],
@@ -1401,29 +1483,64 @@ def _own_live_endpoint(
             _serves_model(candidate, model_name)
             and _of_variant(candidate, variant)
             and not is_owner_base(candidate)
+            and admits(candidate)
         ):
             return candidate
     return None
 
 
-def _registry_endpoint(
-    model_name: str, project: str, user_id: str | None, variant: str | None = None
-) -> dict[str, Any] | None:
+def _live_row(
+    model_name: str,
+    project: str,
+    user_id: str | None,
+    variant: str | None,
+    admits: Callable[[Any], bool],
+) -> Any:
     """Own project first, then an endpoint shared with the caller (ADR-078
-    D-2); only rows of *variant* when one is asked for."""
+    D-2); only rows of *variant* when one is asked for, and only rows that
+    *admits* accepts."""
     try:
         from umrs.orchestrator.endpoint_registry import get_registry
 
         registry = get_registry()
-        ep = _own_live_endpoint(registry, project, model_name, variant)
-        if ep is None:
-            ep = registry.select_shared_endpoint(
-                _endpoint_caller(user_id, project), model_name, variant=variant
-            )
-        return ep.to_dict() if ep is not None else None
+        ep = _own_live_endpoint(registry, project, model_name, variant, admits)
+        if ep is not None:
+            return ep
+        return registry.select_shared_endpoint(
+            _endpoint_caller(user_id, project),
+            model_name,
+            variant=variant,
+            where=admits,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.debug("Endpoint registry lookup failed: %s", exc)
     return None
+
+
+def _class_admits(ep: Any, project: str) -> bool:
+    """The ADR-062 class gate on one row (gap D-63)."""
+    from umrs.orchestrator.registry_route import endpoint_admitted
+
+    return endpoint_admitted(ep, project)
+
+
+def _registry_endpoint(
+    model_name: str, project: str, user_id: str | None, variant: str | None = None
+) -> dict[str, Any] | None:
+    """The live row a step of the caller is routed to: an own or shared one
+    (:func:`_live_row`) that the project's class admits."""
+    ep = _live_row(
+        model_name, project, user_id, variant, lambda row: _class_admits(row, project)
+    )
+    return ep.to_dict() if ep is not None else None
+
+
+def _registry_refused(
+    model_name: str, project: str, user_id: str | None, variant: str | None = None
+) -> bool:
+    """True when the caller has a live row and the project's class refuses it."""
+    ep = _live_row(model_name, project, user_id, variant, lambda _row: True)
+    return ep is not None and not _class_admits(ep, project)
 
 
 def _registry_pending(
@@ -1447,6 +1564,7 @@ def _registry_pending(
                 _serves_model(ep, model_name)
                 and _of_variant(ep, variant)
                 and can_use(ep, caller)
+                and _class_admits(ep, project)
             ):
                 return ep.to_dict()
     except Exception as exc:  # noqa: BLE001
@@ -1467,6 +1585,7 @@ def _usable_row(ep: Any, model_name: str, variant: str | None, caller: Any) -> b
         and _of_variant(ep, variant)
         and not (ep.metadata or {}).get(DIGEST_KEY)
         and can_use(ep, caller)
+        and _class_admits(ep, caller.project_id)
     )
 
 
@@ -1545,10 +1664,16 @@ def build_registry_backed_router(
     ) -> list[str]:
         return _registry_usable(model_name, proj or project_id or "", user_id, variant)
 
+    def _find_refused(
+        model_name: str, proj: str | None, variant: str | None = None
+    ) -> bool:
+        return _registry_refused(model_name, proj or project_id or "", user_id, variant)
+
     return StepRouter(
         find_models=_find_models,
         find_endpoint=_find_endpoint,
         find_pending=_find_pending,
         alias_models=_role_alias_models,
         find_usable=_find_usable,
+        find_refused=_find_refused,
     )
