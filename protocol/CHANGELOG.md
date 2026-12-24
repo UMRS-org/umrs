@@ -5,6 +5,16 @@ removals happen only at a major version (see `errors.py`).
 
 ## Unreleased
 
+### Changed
+
+- `POST /umrs/files/presign` and `/presign/batch` sign a download URL for at
+  most 900 seconds, the maximum of `POST /umrs/files/download-capability`,
+  which supersedes them for downloads. A longer or omitted `ttl_sec` is cut,
+  not refused; the answer's `ttl_sec` and `expires_at` are the ones in force.
+  Before, the limit was 86400 and the default 3600. Upload URLs keep both.
+  `expires_at` now ends in `Z` alone (it was `+00:00Z`, which is not ISO 8601).
+  No code is added.
+
 ### Added
 
 - the `sources.*` family: external data sources (`/umrs/sources`, ADR-131).
