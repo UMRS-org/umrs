@@ -20,7 +20,8 @@ New models declare capabilities.  No bash edits needed.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -102,6 +103,8 @@ FAMILY_REQUIRES_MM_ENCODER_TP_DATA: set[str] = {
 # Kimi K2.6: binary thinking (Kimi API thinking.type enabled|disabled; vLLM
 # reasoning_effort none|high). K2.7 Code: thinking always on — no entry here.
 MODEL_REASONING_EFFORT: list[tuple[str, list[str], str]] = [
+    ("kimi-k2.6", ["none", "high"], "high"),
+    ("kimi_k2.6", ["none", "high"], "high"),
     ("kimi", ["none", "high"], "high"),
     ("glm-5.2", ["none", "high", "max"], "max"),
     ("glm-5.1", ["none", "low", "medium", "high"], "medium"),
@@ -116,18 +119,33 @@ MODEL_REASONING_EFFORT: list[tuple[str, list[str], str]] = [
 ]
 
 
-def derive_reasoning_effort(model_name: str) -> tuple[list[str], str] | None:
-    """Match catalog model name against MODEL_REASONING_EFFORT (first win)."""
+# Patterns that name a family, not a version: such a model takes an effort, but
+# nobody checked which levels, so none are derived for it.
+_FAMILY_ONLY_PATTERNS = frozenset({"kimi", "glm"})
+
+# What follows a pattern when the name is another version or a size:
+# ``deepseek-v4.1``, ``medgemma-4b``.
+_OTHER_VERSION = r"(?:\.?\d|b(?![a-z]))"
+
+
+def _effort_row(model_name: str) -> tuple[str, list[str], str] | None:
+    """The first MODEL_REASONING_EFFORT row whose pattern is in the name."""
     name_lc = (model_name or "").lower()
-    if not name_lc:
-        return None
     # K2.7 Code: thinking always on; no user-facing effort control.
     if "kimi-k2.7" in name_lc or "kimi_k2.7" in name_lc:
         return None
-    for pattern, levels, default in MODEL_REASONING_EFFORT:
-        if pattern in name_lc:
-            return (list(levels), default)
-    return None
+    return next((row for row in MODEL_REASONING_EFFORT if row[0] in name_lc), None)
+
+
+def derive_reasoning_effort(model_name: str) -> tuple[list[str], str] | None:
+    """The levels and default of a model version the table names, else None."""
+    row = _effort_row(model_name)
+    if row is None or row[0] in _FAMILY_ONLY_PATTERNS:
+        return None
+    pattern, levels, default = row
+    if not re.search(f"{re.escape(pattern)}(?!{_OTHER_VERSION})", model_name.lower()):
+        return None
+    return (list(levels), default)
 
 
 def resolve_capabilities(
@@ -137,6 +155,8 @@ def resolve_capabilities(
     """Merge explicit capabilities with derived reasoning-effort defaults."""
     caps = caps or ModelCapabilities()
     if caps.reasoning_effort_levels is None or caps.reasoning_effort_default is None:
+        if _effort_row(model_name) is not None:
+            caps.supports_reasoning = True
         derived = derive_reasoning_effort(model_name)
         if derived is not None:
             levels, default = derived
@@ -144,8 +164,6 @@ def resolve_capabilities(
                 caps.reasoning_effort_levels = levels
             if caps.reasoning_effort_default is None:
                 caps.reasoning_effort_default = default
-            if not caps.supports_reasoning and levels:
-                caps.supports_reasoning = True
     return caps
 
 
@@ -273,11 +291,20 @@ def _mapping(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
+# No model has more levels or longer names; anything beyond is junk.
+_MAX_EFFORT_LEVELS = 16
+_MAX_EFFORT_LEVEL_CHARS = 32
+
+
 def _effort_levels(value: Any) -> list[str]:
-    """The named levels of ``value``, in its order; empty when it is no list."""
-    if not isinstance(value, (list, tuple)):
+    """The distinct level names in ``value``, in its order; empty when it is no
+    list or too long to be a list of levels."""
+    if not isinstance(value, (list, tuple)) or len(value) > _MAX_EFFORT_LEVELS:
         return []
-    return [level.strip() for level in value if isinstance(level, str) and level.strip()]
+    names = [level.strip() for level in value if isinstance(level, str)]
+    return list(
+        dict.fromkeys(n for n in names if 0 < len(n) <= _MAX_EFFORT_LEVEL_CHARS)
+    )
 
 
 def published_effort(metadata: Mapping[str, Any]) -> dict[str, Any]:
@@ -297,26 +324,78 @@ def published_effort(metadata: Mapping[str, Any]) -> dict[str, Any]:
     return {"supports_reasoning_effort": True, "reasoning_effort_levels": levels}
 
 
-def _reasoning_flags(caps: ModelCapabilities, declared: bool) -> dict[str, Any]:
+def _shared_levels(fields: list[dict[str, Any]]) -> list[str]:
+    """The levels every row that knows its levels lists, in the first one's order."""
+    known = [
+        f["reasoning_effort_levels"] for f in fields if "reasoning_effort_levels" in f
+    ]
+    if not known:
+        return []
+    return [level for level in known[0] if all(level in levels for levels in known)]
+
+
+def combined_effort(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """The :func:`published_effort` fields for several rows listed as one model.
+
+    A request may reach any of the rows, so only the levels they share are
+    given. A row that does not know a field is ignored; when the others
+    contradict each other the field is left out.
+    """
+    fields = [published_effort(row) for row in rows]
+    supported = {field["supports_reasoning_effort"] for field in fields if field}
+    if len(supported) != 1:
+        return {}
+    shared = _shared_levels(fields)
+    out: dict[str, Any] = {"supports_reasoning_effort": supported.pop()}
+    if shared:
+        out["reasoning_effort_levels"] = shared
+    return out
+
+
+def _stored_capabilities(name: str, raw: dict[str, Any]) -> ModelCapabilities:
+    """The capabilities of a catalog entry, without effort levels nobody declared.
+
+    Junk levels count as not declared. So do the levels and default that
+    registration before 2026-12-25 copied from the name table for a model the
+    table does not name by version; declared levels with another default, or
+    with none, are kept.
+    """
+    caps = ModelCapabilities.from_dict(raw)
+    if caps.reasoning_effort_levels != []:
+        caps.reasoning_effort_levels = (
+            _effort_levels(caps.reasoning_effort_levels) or None
+        )
+    row = _effort_row(name)
+    stored = (caps.reasoning_effort_levels, caps.reasoning_effort_default)
+    if row and stored == row[1:] and derive_reasoning_effort(name) is None:
+        caps.reasoning_effort_levels = caps.reasoning_effort_default = None
+    return caps
+
+
+def _reasoning_flags(
+    caps: ModelCapabilities, declared: bool, family_effort: bool
+) -> dict[str, Any]:
     """``reasoning`` / ``supports_reasoning_effort`` where the registry knows,
     and ``reasoning_effort_levels`` beside a true ``supports_reasoning_effort``.
 
     A positive signal (capability flag, a model family with a reasoning
-    parser, derived effort levels) is always published. A negative one is
-    published only when the entry declares capabilities at all — an entry
-    left at the defaults says nothing, so the value stays unknown.
+    parser, effort levels, or ``family_effort``: a name whose family takes an
+    effort) is always published. A negative one is published only when the
+    entry declares capabilities at all — an entry left at the defaults says
+    nothing, so the value stays unknown.
     """
     reasoning = caps.supports_reasoning or bool(
         FAMILY_REASONING_PARSER.get(caps.model_family or "")
     )
-    effort = bool(caps.reasoning_effort_levels)
+    levels = caps.reasoning_effort_levels
+    effort = family_effort if levels is None else bool(levels)
     flags: dict[str, Any] = {}
     if reasoning or declared:
         flags["reasoning"] = reasoning
     if effort or declared:
         flags["supports_reasoning_effort"] = effort
-    if caps.reasoning_effort_levels:
-        flags["reasoning_effort_levels"] = list(caps.reasoning_effort_levels)
+    if levels:
+        flags["reasoning_effort_levels"] = levels
     return flags
 
 
@@ -337,17 +416,16 @@ def endpoint_limit_metadata(entry: Mapping[str, Any] | None) -> dict[str, Any]:
         serving profile's ``max_output_tokens``, else the capabilities'
         generation-config ``max_output_tokens``), ``reasoning`` (bool),
         ``supports_reasoning_effort`` (bool) and ``reasoning_effort_levels``
-        (the declared levels, only when there are any). Unknown values are
-        left out, never guessed. A non-mapping *entry* (or sub-block) counts
-        as unknown.
+        (declared, or those of a model version the name table documents).
+        Unknown values are left out, never guessed. A non-mapping *entry* (or
+        sub-block) counts as unknown.
     """
     if not isinstance(entry, Mapping):
         return {}
-    raw_caps = _mapping(entry.get("capabilities"))
-    declared = ModelCapabilities.from_dict(raw_caps) != ModelCapabilities()
-    caps = resolve_capabilities(
-        str(entry.get("name") or ""), ModelCapabilities.from_dict(raw_caps)
-    )
+    name = str(entry.get("name") or "")
+    caps = _stored_capabilities(name, _mapping(entry.get("capabilities")))
+    declared = caps != ModelCapabilities()
+    caps = resolve_capabilities(name, caps)
     out: dict[str, Any] = {}
     profile = _mapping(entry.get("serving_profile"))
     max_output = _positive_int(profile.get("max_output_tokens")) or _positive_int(
@@ -355,5 +433,5 @@ def endpoint_limit_metadata(entry: Mapping[str, Any] | None) -> dict[str, Any]:
     )
     if max_output is not None:
         out["max_output_tokens"] = max_output
-    out.update(_reasoning_flags(caps, declared))
+    out.update(_reasoning_flags(caps, declared, _effort_row(name) is not None))
     return out

@@ -18,6 +18,7 @@ import httpx
 import pytest
 from test_infer_proxy import _app, _lease, _request, _stream_response
 from umrs.infer_proxy.app import create_app
+from umrs.infer_proxy.site_models import models_listing
 from umrs.orchestrator.endpoint_registry import EndpointRegistry, EndpointStatus
 from umrs.shared.site_source import SITE_SOURCE_ID
 
@@ -181,6 +182,25 @@ def test_the_site_listing_says_which_efforts_a_model_takes(monkeypatch):
         },
         {"id": "b", "object": "model", "supports_reasoning_effort": False},
         {"id": "c", "object": "model"},
+    ]
+
+
+@pytest.mark.parametrize("order", [("ep-1", "ep-2"), ("ep-2", "ep-1")])
+def test_rows_serving_one_name_list_the_efforts_they_share(order):
+    rows = {
+        "ep-1": {"supports_reasoning_effort": True, "reasoning_effort_levels": ["none", "high"]},
+        "ep-2": {"supports_reasoning_effort": True, "reasoning_effort_levels": ["high", "max"]},
+    }
+    registry = _registry(
+        **{job: {"metadata": {"served_model_name": "m", **rows[job]}} for job in order}
+    )
+    assert models_listing(registry, "proj-a")["data"] == [
+        {
+            "id": "m",
+            "object": "model",
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": ["high"],
+        }
     ]
 
 
