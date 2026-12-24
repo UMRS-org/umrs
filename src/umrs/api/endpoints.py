@@ -3382,9 +3382,24 @@ def _refuse_co_served(endpoint: Any, action: str) -> None:
     )
 
 
+def _apply_litellm_provider_env(metadata: dict, env_vars: dict) -> None:
+    """Give a reranker the LiteLLM provider that has a rerank route.
+
+    The wrapper registers a model as ``openai/<name>``, and LiteLLM answers
+    ``/v1/rerank`` for that provider with "Unsupported provider" (D-67).
+    """
+    if (
+        metadata.get("readiness_probe") == "rerank"
+        or metadata.get("model_type") == "reranker"
+    ):
+        env_vars.setdefault("RIVAULT_LITELLM_PROVIDER", "hosted_vllm")
+
+
 def _apply_served_name_env(
     request, model_entry, metadata: dict, env_vars: dict
 ) -> str | None:
+    """The name and the LiteLLM provider the model is served under."""
+    _apply_litellm_provider_env(metadata, env_vars)
     served_model_name = _resolve_served_model_name(
         request.model,
         model_entry=model_entry,

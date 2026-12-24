@@ -5,14 +5,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
+import yaml
 from pydantic import ValidationError
+from umrs.api import endpoints, llm
 from umrs.api.endpoints import ProvisionRequest, _resolve_readiness_probe_mode
-from umrs.orchestrator import role_probes
+from umrs.orchestrator import readiness, role_probes
+from umrs.orchestrator.endpoint_registry import EndpointRegistry, EndpointStatus
+from umrs.orchestrator.janitor import Janitor, JanitorConfig
 from umrs.orchestrator.readiness import ReadinessConfig, ReadinessPoller, ReadinessState
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +46,11 @@ FIXTURES = {"embedding": EMBEDDING, "rerank": RERANK, "ocr": OCR}
 def _tool_answer(name="report_status", arguments='{"status": "ready"}'):
     call = {"type": "function", "function": {"name": name, "arguments": arguments}}
     return {"choices": [{"message": {"content": None, "tool_calls": [call]}}]}
+
+
+def _tool_answers(*answers):
+    calls = [a["choices"][0]["message"]["tool_calls"][0] for a in answers]
+    return {"choices": [{"message": {"content": None, "tool_calls": calls}}]}
 
 
 def _vectors(*vectors):
@@ -138,6 +150,16 @@ async def test_the_requests_carry_what_the_role_needs(fixture_dir):
         ("chat_tool_call", _tool_answer(arguments='{"status": '), "bad_tool_arguments"),
         ("chat_tool_call", _tool_answer(arguments="{}"), "bad_tool_arguments"),
         ("chat_tool_call", _tool_answer(arguments={"status": "ready"}), "malformed_answer"),
+        (
+            "chat_tool_call",
+            _tool_answers(_tool_answer(), _tool_answer("zzz", "{bad")),
+            "wrong_tool",
+        ),
+        (
+            "chat_tool_call",
+            _tool_answers(_tool_answer(), _tool_answer(arguments="{bad")),
+            "bad_tool_arguments",
+        ),
         ("embedding", _vectors([1.0, 0.0], [0.0, 1.0]), "wrong_dimension"),
         ("embedding", _vectors([1.0, 0.05, 0.0], [0.0, 1.0, 0.0]), "wrong_vector"),
         ("embedding", _vectors([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]), "wrong_vector"),
@@ -278,3 +300,148 @@ def test_the_documented_examples_are_valid():
     kinds = [role_probes.EmbeddingFixture, role_probes.RerankFixture, role_probes.OcrFixture]
     for kind, block in zip(kinds, blocks, strict=True):
         kind.model_validate(json.loads(block)["fixtures"][0])
+
+
+def _registry(probe, status) -> EndpointRegistry:
+    registry = EndpointRegistry()
+    registry.register(
+        project_id="p",
+        model=MODEL,
+        job_id="job-1",
+        host="node-1",
+        port=1,
+        backend="slurm",
+        metadata={"readiness_probe": probe},
+    )
+    registry.update_status("job-1", status)
+    return registry
+
+
+def _use_poller(monkeypatch, poller):
+    monkeypatch.setattr(readiness, "get_readiness_poller", lambda: poller)
+    monkeypatch.setattr(endpoints, "get_readiness_poller", lambda: poller)
+
+
+WRONG_VECTORS = _vectors([0.0, 1.0, 0.0], [0.0, 1.0, 0.0])
+
+
+@pytest.mark.parametrize(
+    "status", [EndpointStatus.PENDING, EndpointStatus.PROVISIONING, EndpointStatus.STARTING]
+)
+async def test_a_failed_role_probe_before_ready_gets_no_traffic(status, fixture_dir, monkeypatch):
+    _use_poller(monkeypatch, _poller(WRONG_VECTORS, fixture_dir))
+    registry = _registry("embedding", status)
+    row = await endpoints._refresh_endpoint_readiness(registry, registry.get_by_job_id("job-1"))
+    assert (row.status, row.is_usable) == (status, False)
+    assert llm._routable_rows(registry, "p", None, (MODEL,)) == []
+    assert row.metadata["readiness_error"].startswith("embedding probe: wrong_vector: ")
+    assert "wrong_vector" in row.metadata["detail"]
+
+
+async def test_the_same_row_turns_ready_on_a_right_answer(fixture_dir, monkeypatch):
+    registry = _registry("embedding", EndpointStatus.STARTING)
+    for reply in (WRONG_VECTORS, GOOD["embedding"]):
+        _use_poller(monkeypatch, _poller(reply, fixture_dir))
+        await endpoints._refresh_endpoint_readiness(registry, registry.get_by_job_id("job-1"))
+    assert [ep.job_id for ep in llm._routable_rows(registry, "p", None, (MODEL,))] == ["job-1"]
+
+
+def test_the_older_probes_still_degrade_a_starting_row():
+    registry = _registry("chat", EndpointStatus.STARTING)
+    assert registry.mark_degraded("job-1").status is EndpointStatus.DEGRADED
+
+
+async def _probe_three_times(registry) -> tuple[Janitor, list[tuple[int, int]]]:
+    config = JanitorConfig(engine_probe_degrade_after=3, engine_probe_grace_sec=0)
+    janitor = Janitor(config=config, registry=registry)
+    return janitor, [await janitor._probe_ready_engines() for _ in range(3)]
+
+
+@pytest.mark.parametrize("text", [None, "{"])
+async def test_a_bad_fixture_leaves_a_ready_row_alone(text, fixture_dir, monkeypatch, caplog):
+    (fixture_dir / "embedding.json").unlink()
+    if text:
+        (fixture_dir / "embedding.json").write_text(text)
+    _use_poller(monkeypatch, _poller(GOOD["embedding"], fixture_dir))
+    registry = _registry("embedding", EndpointStatus.READY)
+    janitor, counts = await _probe_three_times(registry)
+    row = registry.get_by_job_id("job-1")
+    assert counts == [(0, 0)] * 3 and row.status is EndpointStatus.READY
+    assert "degraded_since" not in row.metadata and janitor._probe_failures == {}
+    assert "embedding probe: fixture_" in caplog.text
+
+
+async def test_a_wrong_answer_still_degrades_a_ready_row(fixture_dir, monkeypatch):
+    _use_poller(monkeypatch, _poller(WRONG_VECTORS, fixture_dir))
+    registry = _registry("embedding", EndpointStatus.READY)
+    _, counts = await _probe_three_times(registry)
+    assert counts == [(0, 0), (0, 0), (1, 0)]
+    assert registry.get_by_job_id("job-1").status is EndpointStatus.DEGRADED
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ("ocr probe: fixture_missing: ocr.json: FileNotFoundError", True),
+        ("rerank probe: fixture_malformed: rerank.json lists m twice", True),
+        ("chat_tool_call probe: wrong_tool: called 'fixture_missing: x'", False),
+        ("Connection error: fixture_missing: ", False),
+        ("", False),
+        (None, False),
+    ],
+)
+def test_only_a_fixture_error_is_a_configuration_error(error, expected):
+    assert role_probes.is_configuration_error(error) is expected
+
+
+@pytest.mark.parametrize(
+    ("metadata", "provider"),
+    [
+        ({"readiness_probe": "rerank", "model_type": "llm"}, "hosted_vllm"),
+        ({"readiness_probe": "models", "model_type": "reranker"}, "hosted_vllm"),
+        ({"readiness_probe": "embedding", "model_type": "embedding"}, None),
+        ({"readiness_probe": "chat", "model_type": "llm"}, None),
+    ],
+)
+def test_a_reranker_asks_for_the_provider_with_a_rerank_route(metadata, provider):
+    env: dict[str, str] = {}
+    request = SimpleNamespace(model=MODEL, models=None, loras=None, serving_mode="single")
+    endpoints._apply_served_name_env(request, {"name": MODEL}, dict(metadata), env)
+    assert env.get("RIVAULT_LITELLM_PROVIDER") == provider
+
+
+def _render_litellm_config(directory, **env):
+    """Run the wrapper's own rendering lines on the shipped config."""
+    source = ROOT / "src/umrs/mini-rivault-llm"
+    text = (source / "serve-model.slurm").read_text()
+    end = text.index('_substitute_required "litellm/config.yaml"')
+    start = text.rindex("_substitute_required ", 0, end)
+    snippet = text[text.index("\n", start) : end]
+    (directory / "litellm_fs").mkdir()
+    (directory / "litellm_fs/config.yaml").write_text(
+        (source / "litellm_fs/config.yaml").read_text()
+    )
+    (directory / "env.u").write_text(f"VLLM_SERVED_MODEL_NAME={MODEL}\nVLLM_MODEL=org/m\n")
+    clean = {"PATH": os.environ["PATH"], "uuid": "u", **env}
+    done = subprocess.run(
+        ["bash", "-c", snippet], cwd=directory, env=clean, capture_output=True, text=True
+    )
+    return done, directory / "litellm_fs/config.yaml.u"
+
+
+@pytest.mark.parametrize(
+    ("env", "provider"),
+    [({}, "openai"), ({"RIVAULT_LITELLM_PROVIDER": "hosted_vllm"}, "hosted_vllm")],
+)
+def test_the_wrapper_registers_the_model_under_the_provider(env, provider, tmp_path):
+    done, rendered = _render_litellm_config(tmp_path, **env)
+    assert done.returncode == 0, done.stderr
+    (entry,) = yaml.safe_load(rendered.read_text())["model_list"]
+    assert entry["model_name"] == MODEL
+    assert entry["litellm_params"]["model"] == f"{provider}/{MODEL}"
+
+
+def test_the_wrapper_refuses_an_unknown_provider(tmp_path):
+    done, rendered = _render_litellm_config(tmp_path, RIVAULT_LITELLM_PROVIDER="x@y")
+    assert done.returncode == 1 and "FATAL" in done.stdout
+    assert not rendered.exists()

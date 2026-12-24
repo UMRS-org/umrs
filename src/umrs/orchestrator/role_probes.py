@@ -298,7 +298,11 @@ async def _probe_tool_call(ctx: _Context) -> None:
     calls = answer.choices[0].message.tool_calls
     if not calls:
         raise RoleProbeError("no_tool_call", "the forced tool call is absent")
-    function = calls[0].function
+    for call in calls:
+        _check_call(call.function)
+
+
+def _check_call(function: _Function) -> None:
     if function.name != _TOOL_NAME:
         raise RoleProbeError("wrong_tool", f"called {function.name!r:.60}")
     try:
@@ -418,6 +422,18 @@ ROLE_PROBES: dict[str, Callable[[_Context], Awaitable[None]]] = {
     "rerank": _probe_rerank,
     "ocr": _probe_ocr,
 }
+
+
+def is_configuration_error(error: str | None) -> bool:
+    """Whether a :func:`run_role_probe` error is about this server's fixtures.
+
+    It says nothing about the model server: a new replica must not turn READY
+    on it, and a READY one must not be marked down for it.
+    """
+    kind, _, reason = (error or "").partition(" probe: ")
+    return kind in ROLE_PROBES and reason.startswith(
+        ("fixture_missing: ", "fixture_malformed: ")
+    )
 
 
 async def run_role_probe(

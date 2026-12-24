@@ -398,16 +398,33 @@ in a roster `service:` block.
 
 | Kind | Request | Passes when | Fixture file |
 |---|---|---|---|
-| `chat_tool_call` | `/v1/chat/completions` with `tool_choice: required` | the call names the tool and its arguments parse | none |
+| `chat_tool_call` | `/v1/chat/completions` with `tool_choice: required` | every call names the tool and its arguments parse | none |
 | `embedding` | `/v1/embeddings` | every vector has the pinned dimension and a cosine > 0.999 to its pinned vector | `embedding.json` |
 | `rerank` | `/v1/rerank` | the documents come back in the pinned order, with no tied scores | `rerank.json` |
 | `ocr` | `/v1/chat/completions` with a page image | the character error rate is at most `max_cer` | `ocr.json` and the image |
 
-A server that lists the model but fails its probe is not READY. It is reported
-as degraded, and `readiness_error` starts with the kind and a named reason, for
-example `embedding probe: wrong_dimension: got 768, pinned 1024`. `fixture_missing`
-and `fixture_malformed` are configuration errors on the UMRS server, not faults
-of the model server. They never pass.
+A server that lists the model but fails its probe is not READY. `detail` reports
+it as degraded, and `readiness_error` starts with the kind and a named reason, for
+example `embedding probe: wrong_dimension: got 768, pinned 1024`. Before its first
+READY such an endpoint keeps its status (`starting`) and gets no traffic. The
+readiness timeout, or the janitor's stuck timeout (`JANITOR_STUCK_TIMEOUT_SEC`,
+default 600), ends it. After READY, three failed probes in a row make it DEGRADED,
+like any other probe; a DEGRADED endpoint can still get traffic.
+
+`fixture_missing` and `fixture_malformed` are configuration errors on the UMRS
+server, not faults of the model server. They never pass, so no new endpoint of
+that role turns READY until the fixture is right. An endpoint that is already
+READY keeps its status; the janitor logs a warning in every cycle and cannot check
+the role of that endpoint until then. Replace a fixture file in one step (write
+a new file, then `mv`), so no probe reads half of it.
+
+The `rerank` route needs LiteLLM's `hosted_vllm` provider. For a model of type
+`reranker`, or with `readiness_probe: rerank`, UMRS sends
+`RIVAULT_LITELLM_PROVIDER=hosted_vllm` to the serving wrapper
+(`serve-model.slurm`), which registers the model that way. Other models stay on
+`openai`. An endpoint started by an older wrapper, or by the compose backend,
+has no rerank route: its probe reports `bad_status`. The route was checked with
+LiteLLM 1.103.0; check it once with the image your site runs.
 
 Settings of the UMRS server:
 
@@ -416,8 +433,8 @@ Settings of the UMRS server:
 - `RIVAULT_READINESS_PROBE_READ_TIMEOUT_SEC` (default 30): the time limit of one
   whole role probe. At most 4 MiB of an answer is read.
 - `JANITOR_PROBE_TIMEOUT_SEC` (default 8): the janitor repeats the endpoint's
-  probe every cycle and cuts it after this time. Three failures in a row mark a
-  READY endpoint DEGRADED. **Raise it above the time the slowest role probe
+  probe every cycle and cuts it after this time, which counts as a failure.
+  **Raise it above the time the slowest role probe
   takes** before you turn on a role probe; an OCR page can take longer than 8 s.
 
 Each file holds a list `fixtures`. An entry applies to the names in its `models`
