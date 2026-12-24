@@ -57,7 +57,7 @@ from umrs.hosts.placement import (
 )
 from umrs.hosts.registry import HostRecord, HostRegistry
 from umrs.hosts.runtime import INLINE_HOST_ID, SESSION_DIR_ROOT
-from umrs.mcp.credentials import (
+from umrs.mcp.credential_seal import (
     InstanceCredentials,
     MCPCredentialError,
     open_required,

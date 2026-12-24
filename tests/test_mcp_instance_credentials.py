@@ -41,7 +41,7 @@ from umrs.hosts.mcp_launch import (
 from umrs.jobs import mcp_server as lane
 from umrs.jobs.mcp_executor import McpFrontExecutor, sealed_credential_set
 from umrs.jobs.models import AttemptStatus
-from umrs.mcp import credentials as creds
+from umrs.mcp import credential_seal as creds
 from umrs.mcp.manifest import ManifestError, validate_manifest
 from umrs.mcp.store import MCPServerStore
 from umrs.shared.storage import project_storage as ps

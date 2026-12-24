@@ -68,7 +68,7 @@ from umrs.hosts.runtime import (
     WorkerSpec,
     default_podman_runner,
 )
-from umrs.mcp.credentials import InstanceCredentials
+from umrs.mcp.credential_seal import InstanceCredentials
 from umrs.mcp.manifest import ManifestError, validate_manifest
 from umrs.session_policy.model import PolicyError, normalize_domains
 
