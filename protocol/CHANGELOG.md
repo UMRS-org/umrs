@@ -17,6 +17,16 @@ removals happen only at a major version (see `errors.py`).
 
 ### Added
 
+- the `hosts.*` and `enroll.*` families: agent hosts (`/umrs/hosts`, ADR-098
+  D-5), off by default (`hosts.agent_api_disabled`, 404). A refused host token
+  is a 401 that names the reason: `hosts.host_token_required`,
+  `hosts.host_token_invalid`, `hosts.host_token_expired`,
+  `hosts.host_token_replayed`, `hosts.host_unenrolled`. Also
+  `hosts.bad_request` (400), `hosts.not_registered` (404, no heartbeat yet),
+  `hosts.body_too_large` (413) and `hosts.unavailable` (503). A refused
+  enrollment is `enroll.token_invalid`, `enroll.token_used` or
+  `enroll.token_expired` (401), `enroll.key_invalid` (400) or
+  `enroll.already_enrolled` (409).
 - the `sources.*` family: external data sources (`/umrs/sources`, ADR-131).
   Besides the usual `unauthorized` (401), `bad_request` (400), `forbidden`
   (403), `not_found` (404), `conflict` (409), `unavailable` (503) and

@@ -1511,6 +1511,12 @@ def _create_app():
 
     app.include_router(hpc_usage_router)
 
+    # ADR-098 SH-H3a (2026-12-24): agent hosts enroll and heartbeat with their
+    # own token; every route is a 404 unless UMRS_HOST_AGENT_API_ENABLED.
+    from umrs.api.hosts import router as hosts_router
+
+    app.include_router(hosts_router)
+
     # ADR-086 (2026-10-05): circles — project-scoped context/audience cells
     # (supersedes the ADR-050 §3 groups authority).
     from umrs.api.circles import router as circles_router

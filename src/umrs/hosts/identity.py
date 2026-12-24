@@ -27,6 +27,10 @@ the lease:
     agent A      A                ok (no IP check: pasta defeats it)
     agent A      B                rail.host_mismatch (403)
 
+A heartbeat also *spends* its token (:meth:`HostKeyStore.spend_token`): only a
+token issued later than the last one spent passes, else
+``host_token_replayed``.
+
 Refusals are named; no token, key or signature is ever logged.
 
 Dual backend like ``HostRegistry``: in memory without a pool (tests, dev),
@@ -65,6 +69,7 @@ HOST_AUTH_REASONS = (
     "host_token_expired",
     "host_unenrolled",
     "host_token_required",
+    "host_token_replayed",
 )
 
 
@@ -120,6 +125,8 @@ class HostKey:
     public_key: bytes
     key_id: str
     enrolled_at: datetime | None = None
+    #: Issue time of the newest token spent (memory backend only).
+    last_token_iat: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         enrolled = self.enrolled_at.isoformat() if self.enrolled_at else None
@@ -175,6 +182,13 @@ class _MemoryIdentity:
     def key(self, venue: str, host_id: str) -> HostKey | None:
         return self.keys.get((venue, host_id))
 
+    def spend(self, venue: str, host_id: str, issued_at: int) -> bool:
+        key = self.keys.get((venue, host_id))
+        if key is None or key.last_token_iat >= issued_at:
+            return False
+        key.last_token_iat = issued_at
+        return True
+
     def keys_of(self, venue: str) -> list[HostKey]:
         return [k for (v, _), k in sorted(self.keys.items()) if v == venue]
 
@@ -220,6 +234,10 @@ _KEY_UPSERT_SQL = (
     " VALUES (%s, %s, %s, %s) ON CONFLICT (venue, host_id) DO UPDATE SET"
     " public_key = EXCLUDED.public_key, key_id = EXCLUDED.key_id,"
     " enrolled_at = now()"
+)
+_SPEND_SQL = (
+    "UPDATE host_keys SET last_token_iat = %s WHERE venue = %s AND host_id = %s"
+    " AND last_token_iat < %s RETURNING host_id"
 )
 _KEY_COLUMNS = "host_id, venue, public_key, key_id, enrolled_at"
 _DELETE_PENDING_SQL = (
@@ -295,6 +313,9 @@ class _PgIdentity:
         rows = self._run([(sql, (venue, host_id))])
         return _key_row(rows[0]) if rows else None
 
+    def spend(self, venue: str, host_id: str, issued_at: int) -> bool:
+        return bool(self._run([(_SPEND_SQL, (issued_at, venue, host_id, issued_at))]))
+
     def keys_of(self, venue: str) -> list[HostKey]:
         sql = f"SELECT {_KEY_COLUMNS} FROM host_keys WHERE venue = %s ORDER BY host_id"
         return [_key_row(r) for r in self._run([(sql, (venue,))])]
@@ -367,6 +388,15 @@ class HostKeyStore:
 
     def public_key(self, host_id: str) -> HostKey | None:
         return self._backend.key(self.venue, host_id)
+
+    def spend_token(self, claims: HostClaims) -> None:
+        """Use a verified token once: a token issued no later than the last one
+        spent is refused, so a host signs a fresh token for each heartbeat, at
+        most one a second."""
+        if self._backend.spend(self.venue, claims.host_id, claims.issued_at):
+            return
+        gone = self.public_key(claims.host_id) is None
+        raise HostAuthError("host_unenrolled" if gone else "host_token_replayed")
 
     def keys(self) -> list[HostKey]:
         return self._backend.keys_of(self.venue)

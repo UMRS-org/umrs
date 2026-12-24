@@ -11,7 +11,7 @@ hour, at most a day); a reused, expired or unknown token is refused by name
 (``enroll.token_used``, ``enroll.token_expired``, ``enroll.token_invalid``).
 The inline host (``local``) never enrolls: its identity is the UMRS process.
 
-The HTTP route an agent redeems through arrives with ``umrs-hostd`` (SH-H3);
+The agent redeems through ``POST /umrs/hosts/enroll`` (``umrs.api.hosts``);
 this module is the whole server-side rule, so the route stays a thin shell.
 """
 
