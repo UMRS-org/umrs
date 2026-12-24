@@ -225,13 +225,25 @@ prepare_site_packages() {
     chmod -R u=rwX,go=rX "${site}"
 }
 
+pull_image() {
+    log "pulling $1 for ${PLATFORM}"
+    pm pull -q --platform "${PLATFORM}" ${AUTHFILE:+--authfile "${AUTHFILE}"} "$1"
+}
+
+# The images Containerfile.step copies files from (COPY --from=), once each.
+copied_refs() {
+    sed -n 's/^COPY[[:space:]]\{1,\}--from=\([^[:space:]]\{1,\}\).*/\1/p' "${WS}/ctx/Containerfile.step" | sort -u
+}
+
 build_image() {
-    local base_ref base_id
+    local base_ref base_id ref
     base_ref="$(sed -n 's/^FROM[[:space:]]\{1,\}\([^[:space:]]\{1,\}\).*/\1/p' "${WS}/ctx/Containerfile.step" | head -1)"
     [[ "${base_ref}" == *@sha256:* ]] || fail 1 "Containerfile.step base is not digest-pinned: ${base_ref}"
-    log "pulling ${base_ref} for ${PLATFORM}"
-    base_id="$(pm pull -q --platform "${PLATFORM}" ${AUTHFILE:+--authfile "${AUTHFILE}"} "${base_ref}")" \
-        || fail 1 "base image pull failed: ${base_ref}"
+    base_id="$(pull_image "${base_ref}")" || fail 1 "base image pull failed: ${base_ref}"
+    while read -r ref; do
+        [[ "${ref}" == *@sha256:* ]] || fail 1 "Containerfile.step copies from an image without a digest: ${ref}"
+        pull_image "${ref}" >&2 || fail 1 "image pull failed: ${ref}"
+    done < <(copied_refs)
     BASE_LAYERS="$(pm image inspect --format '{{json .RootFS.Layers}}' "${base_id}")"
     log "building ${IMAGE} (${PLATFORM})"
     pm build --pull=never --platform "${PLATFORM}" --timestamp "${EPOCH}" \

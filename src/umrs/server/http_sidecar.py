@@ -202,7 +202,7 @@ def _reseal_mcp_credentials(mcp_store) -> None:
     the boot: the registry still serves, and without a key a call that needs a
     credential is refused by name.
     """
-    from umrs.mcp.credentials import KEY_HELP, MCPCredentialError
+    from umrs.mcp.credential_seal import KEY_HELP, MCPCredentialError
 
     try:
         sealed = mcp_store.reseal_plaintext_credentials()
