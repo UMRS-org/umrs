@@ -180,6 +180,7 @@ IDENTITY_RESOLVERS: dict[str, str] = {
     "umrs.api.models.get_access_context": "HMAC-verified user/admin, gateway-signed memberships",
     "umrs.api.workflows._require_verified_workflow_identity": "HMAC-verified tuple",
     "umrs_r4.api._rail_identity.resolve_rail_principal": "venue rail lease-token principal",
+    "umrs.api.hosts.verified_host": "signed host token, required (ADR-098 D-5)",
     "umrs.shared.auth.validate_jwt": "bearer JWT",
     HMAC_KEYWORD: "_identity.request_identity / verified_identity with verify_hmac=True",
 }
@@ -374,6 +375,7 @@ ROUTE_IDENTITY_ALLOWLIST: dict[str, str] = {
     "GET /umrs/web/dashboard/health": "PROBE: dashboard liveness, open by design",
     "GET /umrs/web/dashboard/metrics": "PROBE: Prometheus text, open by design",
     "GET /umrs/zmq/server-key": "PUBLIC: the CURVE server public key is not secret",
+    "POST /umrs/hosts/enroll": "ENROLL: the admin-issued one-time token in the body is the credential",
     # GET /umrs/components/* are covered by the MODULE_ALLOWLIST entry for
     # umrs.api.pipelines since 2026-10-18 (the H-10.1 rag-profiles wave left
     # them the module's only routes).
