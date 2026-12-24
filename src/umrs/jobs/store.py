@@ -1828,7 +1828,7 @@ class JobStore:
         self,
         attempt_id: str,
         ignore_reason: str = "umrs_restart",
-    ) -> None:
+    ) -> bool:
         """
         Mark attempt as LOST (UMRS crash recovery).
 
@@ -1837,6 +1837,9 @@ class JobStore:
         own terminal transition (and so the ``lost`` terminal listener call)
         belongs to that caller: the reconciler fires it when the job then
         fails without a retry (ADR-105 D-5).
+
+        Returns:
+            True if this call marked it, False if the attempt had ended.
         """
         now = datetime.now(timezone.utc).replace(tzinfo=None)
 
@@ -1869,11 +1872,12 @@ class JobStore:
                 conn.rollback()
                 # May have already been marked - not an error
                 logger.debug(f"Attempt {attempt_id} already processed")
-                return
+                return False
 
             conn.commit()
             logger.info(f"Marked attempt {attempt_id} as LOST ({ignore_reason})")
             METRICS.job_lost("durable")
+            return True
 
     def update_attempt_status_detail(self, attempt_id: str, status_detail: str) -> None:
         """Update status_detail for progress tracking."""
