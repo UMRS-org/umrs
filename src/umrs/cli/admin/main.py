@@ -994,8 +994,15 @@ def _delete_purge(args: argparse.Namespace, store: UserStore, rec: UserRecord) -
     ):
         print("aborted", file=sys.stderr)
         return 1
-    # RS-0 S-2: once the file is gone the sweep has no record to act on.
-    _disable_and_cascade(store, args.username)
+    # RS-0 S-2: a job the cascade missed is found again by its owner's record.
+    _, rc = _disable_record(store, args.username)
+    if rc:
+        print(
+            f"error: {args.username} is not deleted: the account is disabled, but "
+            "what it still runs was not all ended. Run the command again.",
+            file=sys.stderr,
+        )
+        return rc
     path = _remove_record(args, store)
     if not path:
         return 1

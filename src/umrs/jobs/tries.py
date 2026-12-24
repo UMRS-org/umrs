@@ -24,6 +24,12 @@ NEVER_BEGAN = "never_began"
 #: The detail of a ``SOURCE_IMPORT`` attempt that waits for a free slot of the
 #: transfer worker (``source_import._WorkerView``).
 WAITING_DETAIL = "waiting for the transfer worker"
+#: The detail of an ``OBJECT_VERIFY`` attempt that waits for its re-read.
+VERIFY_WAITING_DETAIL = "waiting for its re-read"
+_WAITING = {
+    JobType.SOURCE_IMPORT: WAITING_DETAIL,
+    JobType.OBJECT_VERIFY: VERIFY_WAITING_DETAIL,
+}
 #: Restarts in one budget that cost a waiting attempt nothing. After these
 #: each one counts, so a job that takes the server down with it still ends.
 FREE_RESTARTS = 20
@@ -57,19 +63,18 @@ def renew_tries(cur: Any, job_ids: list[str]) -> None:
     )
 
 
-def _waits(attempt: JobAttempt) -> bool:
+def _waits(attempt: JobAttempt, detail: str) -> bool:
     if attempt.status in (AttemptStatus.CREATED, AttemptStatus.SUBMITTED):
         return True
-    return (
-        attempt.status == AttemptStatus.RUNNING
-        and attempt.status_detail == WAITING_DETAIL
-    )
+    return attempt.status == AttemptStatus.RUNNING and attempt.status_detail == detail
 
 
 def never_began(job: Job, attempt: JobAttempt, attempts: list[JobAttempt]) -> bool:
-    """Whether a restart lost *attempt* before the transfer worker took it,
-    and the job (*attempts* are all of its attempts) has free restarts left."""
-    if job.job_type != JobType.SOURCE_IMPORT or not _waits(attempt):
+    """Whether a restart lost *attempt* before the transfer worker took it, or
+    before its re-read began, and the job (*attempts* are all of its attempts)
+    has free restarts left."""
+    detail = _WAITING.get(job.job_type)
+    if detail is None or not _waits(attempt, detail):
         return False
     return sum(_mark_of(a) == NEVER_BEGAN for a in attempts) < FREE_RESTARTS
 
@@ -78,6 +83,7 @@ __all__ = [
     "FREE_RESTARTS",
     "NEVER_BEGAN",
     "NOT_COUNTED",
+    "VERIFY_WAITING_DETAIL",
     "WAITING_DETAIL",
     "never_began",
     "renew_tries",

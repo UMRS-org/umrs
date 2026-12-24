@@ -44,6 +44,7 @@ from typing import Any
 from .models import Job, JobAttempt, JobType
 from .monitor import AttemptCheckResult, BackendStatusChecker
 from .scheduler import OrchestratorBackend
+from .tries import VERIFY_WAITING_DETAIL
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +111,9 @@ def _preflight(job: Job) -> None:
 #: submit starts the re-read and returns, the status checker collects it. A
 #: restart loses the entry, and the checker fails the attempt for a retry.
 _IN_FLIGHT: dict[str, asyncio.Task[Any]] = {}
+#: The attempts among them whose re-read has begun; the others wait for a slot,
+#: and a restart does not cost those a try (``jobs.tries``).
+_READING: set[str] = set()
 #: At most two re-reads per event loop wait for a worker thread (the
 #: provenance semaphore bounds the reads; this bounds the waiting threads).
 _LOOP_SLOTS: weakref.WeakKeyDictionary[Any, asyncio.Semaphore] = (
@@ -125,9 +129,13 @@ def _slots() -> asyncio.Semaphore:
     return slots
 
 
-async def _verify_in_thread(job: Job) -> Any:
+async def _verify_in_thread(job: Job, attempt_id: str) -> Any:
     async with _slots():
-        outcome = await asyncio.to_thread(_verify, job)
+        _READING.add(attempt_id)
+        try:
+            outcome = await asyncio.to_thread(_verify, job)
+        finally:
+            _READING.discard(attempt_id)
     logger.info(
         "OBJECT_VERIFY %s: job=%s state=%s reason=%s",
         outcome.bucket,
@@ -149,7 +157,7 @@ class ObjectVerifyBackend(OrchestratorBackend):
     async def submit_job(self, job: Job, attempt: JobAttempt) -> str:
         _preflight(job)
         attempt_id = str(getattr(attempt, "attempt_id", "") or job.job_id)
-        _IN_FLIGHT[attempt_id] = asyncio.create_task(_verify_in_thread(job))
+        _IN_FLIGHT[attempt_id] = asyncio.create_task(_verify_in_thread(job, attempt_id))
         return _ref(attempt_id)
 
 
@@ -191,6 +199,9 @@ class ObjectVerifyStatusChecker(BackendStatusChecker):
                 "(lost to a restart): retried"
             )
         if not task.done():
-            return AttemptCheckResult.running("re-reading the object")
+            reading = attempt_id in _READING
+            return AttemptCheckResult.running(
+                "re-reading the object" if reading else VERIFY_WAITING_DETAIL
+            )
         _IN_FLIGHT.pop(attempt_id, None)
         return _verdict_of(task)

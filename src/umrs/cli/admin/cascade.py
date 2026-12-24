@@ -208,7 +208,7 @@ def _run(pool: Any, username: str, project: str | None, reason: str) -> int:
         )
         return 1
     _print_result(result)
-    return 0
+    return int(result.jobs_left)
 
 
 def _print_result(result: CascadeResult) -> None:
@@ -221,6 +221,12 @@ def _print_result(result: CascadeResult) -> None:
     if not result.project:
         print(
             "cascade: CURVE/ZMQ sessions end at the server's next keystore sweep (60 s)"
+        )
+    if result.jobs_left:
+        print(
+            "error: some open jobs could not be listed or cancelled and may "
+            "still run; run the command again",
+            file=sys.stderr,
         )
     if not result.audited:
         print("warning: the audit_events row was not written", file=sys.stderr)

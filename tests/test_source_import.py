@@ -102,6 +102,17 @@ def test_the_same_version_is_copied_once(site):
     assert len(site.s3.ops("create")) == 2
 
 
+def test_a_file_whose_verify_job_ended_is_fetched_again(site):
+    """The old record was the answer, and no new verify job was made."""
+    first = site.run()
+    site.queue.status[site.queue.enqueued[-1]] = JobStatus.FAILED
+    again = site.run()
+    assert (again["state"], again["manifest_id"] != first["manifest_id"]) == ("verifying", True)
+    assert len(site.queue.enqueued) == 2
+    janitor.run_pass(site.uploads, site.db, site.worker.default_store)
+    assert site.db.state.reservations.keys() == {again["manifest_id"]}
+
+
 def test_a_retry_drops_what_its_lost_attempt_left(site, monkeypatch):
     monkeypatch.setattr(importer, "_abort", lambda *_a: None)
     site.s3.fail["upload_part"] = "InternalError"

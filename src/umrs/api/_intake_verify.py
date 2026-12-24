@@ -17,6 +17,10 @@ finishes it; the TTL janitor pass (``_intake_janitor``) runs it for every
   is ingested or triggered;
 * no verdict, and the object is gone or a newer upload's: none can come, so
   the reservation is released and the record ends as ``aborted``;
+* no verdict, and the verify job ended without one (failed or cancelled): it
+  is queued again, ``VERIFY_ROUNDS`` times in all, then the object is deleted
+  and the record ends as ``aborted``. While the owner has lost the account or
+  the project the record waits: verifying it would start their ingest;
 * no verdict yet (``pending``, or a verified row with another hash, which the
   queued verify turns into ``mismatch``): nothing.
 
@@ -68,6 +72,7 @@ MISMATCH_NOTE = "the stored bytes do not hash to the declared SHA-256"
 
 REPLACED_NOTE = "a newer upload replaced this object before it was verified"
 DELETED_NOTE = "the object was deleted before it was verified"
+UNVERIFIED_NOTE = "the server could not verify the object; send the file again"
 
 
 def verdict(pool: Any, manifest: IntakeUploadManifest) -> str | None:
@@ -257,8 +262,10 @@ def end_gone(
     newer write: no verdict can come any more, so release the reservation and
     end it. A newer object is not touched. None while the object is live."""
     note = why_gone(parts.store_client(manifest, default), manifest)
-    if note is None:
-        return None
+    return None if note is None else _abort(store, pool, manifest, note)
+
+
+def _abort(store: Any, pool: Any, manifest: IntakeUploadManifest, note: str) -> str:
     record.release(pool, manifest)
     store.transition(
         manifest.manifest_id,
@@ -268,6 +275,42 @@ def end_gone(
         error_note=note,
     )
     return STATUS_ABORTED
+
+
+# -- a verify job that ended without a verdict ---------------------------------------------
+
+
+def _owner_lost(pool: Any, manifest: IntakeUploadManifest) -> bool:
+    from umrs.admin.account_cascade import standing_now
+
+    return bool(standing_now(manifest.owner, manifest.project_id, pool=pool))
+
+
+def _next_round(manifest: IntakeUploadManifest) -> int | None:
+    """The verify round to queue now; None while a job of one is open."""
+    from umrs.jobs.models import TERMINAL_JOB_STATUSES, JobStatus
+
+    again, job = complete.last_verify(manifest)
+    if job is None or job.status == JobStatus.PLANNED:  # made, never queued
+        return again
+    return again + 1 if job.status in TERMINAL_JOB_STATUSES else None
+
+
+def verify_again(
+    store: Any, pool: Any, manifest: IntakeUploadManifest, default: S3Config
+) -> str | None:
+    """Queue the verify again when its job ended without a verdict; after the
+    last round delete the object and end the record."""
+    if pool is None:  # no verdict can be read
+        return None
+    again = _next_round(manifest)
+    if again is None or verdict(pool, manifest) or _owner_lost(pool, manifest):
+        return None
+    if again < complete.VERIFY_ROUNDS:
+        complete.enqueue_verify(manifest, str(manifest.final_etag), again)
+        return None
+    drop_version(parts.store_client(manifest, default), manifest)
+    return _abort(store, pool, manifest, UNVERIFIED_NOTE)
 
 
 # -- the reconciler ---------------------------------------------------------------------
@@ -286,7 +329,9 @@ def reconcile(
     elif found == STATUS_MISMATCH:
         on_mismatch(store, pool, manifest, default)
     elif manifest.final_etag:
-        return end_gone(store, pool, manifest, default)
+        return end_gone(store, pool, manifest, default) or verify_again(
+            store, pool, manifest, default
+        )
     return found
 
 
@@ -307,6 +352,7 @@ def reconcile_quietly(
 __all__ = [
     "DELETED_NOTE",
     "MISMATCH_NOTE",
+    "UNVERIFIED_NOTE",
     "drop_version",
     "end_gone",
     "ingest",
@@ -317,4 +363,5 @@ __all__ = [
     "reconcile_quietly",
     "settle",
     "verdict",
+    "verify_again",
 ]

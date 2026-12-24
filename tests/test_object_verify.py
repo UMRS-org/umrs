@@ -815,6 +815,31 @@ def test_submit_returns_before_the_re_read_so_the_scheduler_is_not_held(monkeypa
     assert result.metrics["sha256_state"] == "verified"
 
 
+def test_a_verify_says_whether_its_re_read_has_begun(monkeypatch) -> None:
+    """Two re-reads run at once; a restart costs the others no try."""
+    s3 = _SlowS3()
+    _stored(s3)
+    provenance.set_provenance_pool(_Pool())
+    monkeypatch.setattr(ingest_jobs, "_ingest_s3_client", lambda *_a: s3)
+    job = _job(bucket=OUT, key="intake/a.mp4")
+
+    async def scenario() -> list[str]:
+        refs = [await ObjectVerifyBackend().submit_job(job, _attempt(f"w-{n}")) for n in range(3)]
+        await asyncio.sleep(0.05)
+        checker = ObjectVerifyStatusChecker()
+        seen = [(await checker.check_status(_attempt(ref=ref), job)).status_detail for ref in refs]
+        s3.release.set()
+        for ref in refs:
+            await _settle(checker, ref, job)
+        return seen
+
+    try:
+        seen = asyncio.run(scenario())
+    finally:
+        s3.release.set()
+    assert seen == ["re-reading the object"] * 2 + ["waiting for its re-read"]
+
+
 def test_a_verify_lost_to_a_restart_fails_its_attempt_for_a_retry() -> None:
     job = _job(bucket=OUT, key="intake/a.mp4")
     result = asyncio.run(

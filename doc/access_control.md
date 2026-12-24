@@ -365,8 +365,10 @@ and checks again:
 
 - the job is still running this attempt, and the source is still its owner's
   or their project's. The account's own standing is the server's to check: its
-  account sweep (every 30 seconds) cancels the open imports of a disabled
-  account and, under `enforce`, of a former member;
+  account sweep (every 30 seconds) cancels the open imports of a disabled or
+  deleted account and, under `enforce`, of a former member. When a job could
+  not be listed or cancelled, the `account.cascade` audit event has the outcome
+  `error` and `jobs_left: true`, and the next sweep tries again;
 - the source is server-lane and the site lists its kind and host (the worker
   reads the site settings when it starts);
 - the owner's web policy (session policy rules) does not rule the host out;
@@ -387,15 +389,17 @@ A listed name is reached even when its public address is in the site's
 `denied_networks`: the exact entry is the operator's exception.
 
 An answer about files is refused above 4 MiB (256 KiB about one file), 100,000
-XML elements or 32 levels.
+XML elements or 32 levels, and when a tag is longer than 16 KiB, a namespace
+longer than 1 KiB, or all names together longer than 8 MiB. It must be UTF-8 or
+another encoding that extends ASCII.
 
 A file may take 15 minutes plus one second per MiB, at most 48 hours, and each
 64 MiB part of it 15 minutes plus one second per MiB. A connection that drops
 is opened again; the import gives up after five drops in a row that brought
 less than 1 MiB each.
 
-A file version that is already at the destination, verified or waiting for its
-verdict, is not fetched again. An object that was deleted or replaced since
+A file version that is already at the destination, verified or with its verify
+job still open, is not fetched again. An object that was deleted or replaced since
 does not count.
 
 The bytes go through the intake (quota, provenance, `OBJECT_VERIFY`) as an
@@ -407,6 +411,12 @@ replaced before `OBJECT_VERIFY` has read it, the record ends as `aborted` with
 the reason in `error_note`, and its reserved bytes are released. A verdict
 counts only for the upload it judged: the same bytes sent again to the same key
 get a verdict of their own.
+
+An `OBJECT_VERIFY` job that fails or is cancelled without a verdict is queued
+again, three jobs in all. After that the server deletes the object, releases
+the reserved bytes and ends the record as `aborted`. While the owner's account
+is disabled, or the owner is out of the project under `enforce`, the record
+waits. A server restart costs a job no try while it waits for its re-read.
 
 Audit events: `data.source_bound`, `data.source_revoked`,
 `data.source_refused`, `data.import_queued` and `data.import_refused`.

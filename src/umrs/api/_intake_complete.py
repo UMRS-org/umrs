@@ -239,24 +239,64 @@ def job_store() -> Any:
     return get_job_store()
 
 
-def verify_spec(manifest: IntakeUploadManifest, etag: str) -> dict[str, Any]:
-    """The ``OBJECT_VERIFY`` spec; the record id and ETag make it (and its
-    idempotency key) one per completed upload."""
-    return {
+#: How often ``OBJECT_VERIFY`` is queued for one upload, the first included.
+VERIFY_ROUNDS = 3
+
+
+def verify_spec(
+    manifest: IntakeUploadManifest, etag: str, again: int = 0
+) -> dict[str, Any]:
+    """The ``OBJECT_VERIFY`` spec; the record id, the ETag and the round
+    (*again*, 0 at completion) make its idempotency key."""
+    spec = {
         "bucket": manifest.target_bucket,
         "key": manifest.target_key,
         "sha256": manifest.sha256_declared,
         "etag": etag,
         "intake_upload": manifest.manifest_id,
     }
+    return {**spec, "again": again} if again else spec
 
 
-def enqueue_verify(manifest: IntakeUploadManifest, etag: str) -> str:
-    """Queue ``OBJECT_VERIFY`` once per completed upload; the job id."""
-    from umrs.jobs.models import JobType, RestartPolicy, compute_idempotency_key
+def _verify_key(manifest: IntakeUploadManifest, spec: dict[str, Any]) -> str:
+    from umrs.jobs.models import JobType, compute_idempotency_key
+
+    owner = manifest.owner or manifest.project_id
+    return compute_idempotency_key(
+        manifest.project_id, owner, JobType.OBJECT_VERIFY, spec
+    )
+
+
+def last_verify(manifest: IntakeUploadManifest) -> tuple[int, Any]:
+    """The round and the job of the newest ``OBJECT_VERIFY`` of a completed
+    upload; ``(0, None)`` when there is none."""
+    store, found = job_store(), (0, None)
+    for again in range(VERIFY_ROUNDS):
+        spec = verify_spec(manifest, str(manifest.final_etag), again)
+        job = store.get_job_by_idempotency_key(
+            manifest.project_id, _verify_key(manifest, spec)
+        )
+        if job is None:
+            break
+        found = (again, job)
+    return found
+
+
+def verify_is_open(manifest: IntakeUploadManifest) -> bool:
+    """A verify job of the completed upload has not ended."""
+    from umrs.jobs.models import TERMINAL_JOB_STATUSES
+
+    _again, job = last_verify(manifest)
+    return job is not None and job.status not in TERMINAL_JOB_STATUSES
+
+
+def enqueue_verify(manifest: IntakeUploadManifest, etag: str, again: int = 0) -> str:
+    """Queue ``OBJECT_VERIFY`` once per completed upload and round; the job
+    id."""
+    from umrs.jobs.models import JobType, RestartPolicy
     from umrs.jobs.store import DuplicateJobError, InvalidTransitionError
 
-    spec = verify_spec(manifest, etag)
+    spec = verify_spec(manifest, etag, again)
     owner = manifest.owner or manifest.project_id
     store = job_store()
     try:
@@ -265,9 +305,7 @@ def enqueue_verify(manifest: IntakeUploadManifest, etag: str) -> str:
             user_id=owner,
             job_type=JobType.OBJECT_VERIFY,
             spec=spec,
-            idempotency_key=compute_idempotency_key(
-                manifest.project_id, owner, JobType.OBJECT_VERIFY, spec
-            ),
+            idempotency_key=_verify_key(manifest, spec),
             restart_policy=RestartPolicy.ON_CRASH,
         )
     except DuplicateJobError as exc:  # a repeated complete: the same job
@@ -344,9 +382,11 @@ __all__ = [
     "complete_record",
     "drop_if_ours",
     "enqueue_verify",
+    "last_verify",
     "missing_parts",
     "object_of_record",
     "part_list",
     "provenance_of",
     "source_of",
+    "verify_is_open",
 ]

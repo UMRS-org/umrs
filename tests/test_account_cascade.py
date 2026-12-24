@@ -241,6 +241,7 @@ class TestRunCascade:
         (row,) = conn.audit_rows()  # exactly one event
         assert (row[3], row[4], result.audited) == (ac.CASCADE_EVENT, "admin-cli:root", True)
         details = json.loads(row[9])
+        assert (result.jobs_left, row[7]) == (False, "success")
         assert {k: details[k] for k in ("user", "leases_revoked", "jobs_cancelled", "venue")} == {
             "user": "alice",
             "leases_revoked": 2,
@@ -299,6 +300,30 @@ class TestRunCascade:
             audit_pool=_Pool(conn),
         )
         assert (result.leases_revoked, result.jobs_cancelled, result.audited) == (1, 0, True)
+        assert (result.jobs_left, conn.audit_rows()[0][7]) == (True, "error")
+
+    def test_a_job_that_cannot_be_cancelled_is_no_success(self):
+        """The audit row said ``success`` while a copy went on."""
+
+        class _Busy(_Jobs):
+            def cancel_job(self, job_id, reason=""):
+                if job_id == "j-busy":
+                    raise RuntimeError("lock is held")
+                super().cancel_job(job_id, reason)
+
+        conn, jobs = _Conn(), _Busy([_job("j-busy"), _job("j-1")])
+        result = ac.run_cascade(
+            "alice",
+            project=None,
+            reason="r",
+            actor="a",
+            trigger="sweep",
+            broker=_broker(),
+            job_store=jobs,
+            audit_pool=_Pool(conn),
+        )
+        assert (result.jobs_cancelled, result.jobs_left, jobs.cancelled) == (1, True, ["j-1"])
+        assert conn.audit_rows()[0][7] == "error"
 
 
 class TestSidecarWiring:

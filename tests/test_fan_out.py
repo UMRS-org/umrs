@@ -419,6 +419,17 @@ def test_a_restart_costs_an_import_that_was_copying_a_try(pool, store):
     assert _status(store, parent) == "failed"
 
 
+@pytest.mark.parametrize(
+    ("detail", "ends"), [("waiting for its re-read", "queued"), ("re-reading the object", "failed")]
+)
+def test_a_restart_costs_a_verify_a_try_only_once_its_re_read_began(pool, store, detail, ends):
+    _parent, ids = _graph(store, {"a": []}, kind="object_verify", max_attempts=3)
+    for _ in range(3):
+        store.mark_attempt_running(_start(store, ids["a"]), status_detail=detail)
+        store = _restart(pool)
+    assert _status(store, ids["a"]) == ends
+
+
 def test_the_free_restarts_run_out(pool, store, monkeypatch):
     from umrs.jobs import tries
 
@@ -545,8 +556,8 @@ def test_the_account_cascade_tells_every_job_once(store, heard):
         parent, ids = _graph(store, {"a": [], "b": ["a"]})
         _start(store, ids["a"])
         everything += [parent, *ids.values()]
-    count = cancel_owner_jobs(store, "alice", None, reason="gone", broadcast=True)
-    assert count == len(everything)
+    ended = cancel_owner_jobs(store, "alice", None, reason="gone", broadcast=True)
+    assert ended == (len(everything), False)
     assert sorted(heard) == sorted(everything)
 
 

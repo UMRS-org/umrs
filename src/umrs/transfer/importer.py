@@ -273,10 +273,12 @@ def _still_stored(worker: Worker, found: IntakeUploadManifest) -> bool:
 def _already_here(
     worker: Worker, job: Job, origin: dict[str, Any], size: int
 ) -> dict[str, Any] | None:
-    """The finished or verifying import of this file version, if any."""
+    """The finished import of this file version, or one whose verify job is
+    still open. One that ended without a verdict does not count: the new copy
+    replaces it."""
     for found in _own_records(worker, job, STATUS_VERIFYING):
         same = _same_origin(found.origin, origin) and found.size_declared == size
-        if same and _still_stored(worker, found):
+        if same and _still_stored(worker, found) and complete.verify_is_open(found):
             return _summary(
                 "verifying",
                 manifest_id=found.manifest_id,

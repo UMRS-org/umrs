@@ -11,8 +11,9 @@ own):
   aborted; an object a racing complete made is deleted) and its reservation
   released. A record whose cleanup failed stays ``expired`` with bytes still
   reserved, and a later pass finishes it.
-* **Verdicts.** Each ``verifying`` record is reconciled with its
-  ``OBJECT_VERIFY`` verdict (``_intake_verify.reconcile``).
+* **Verdicts.** ``verifying`` records are reconciled with their
+  ``OBJECT_VERIFY`` verdict (``_intake_verify.reconcile``), the one looked at
+  longest ago first, so records that wait do not keep the others from it.
 
 Every step is idempotent, and the state lives in Postgres, so a restart
 between any two of them is finished by the next pass.
@@ -135,12 +136,19 @@ def finish_expired(store: Any, pool: Any, default: S3Config) -> int:
 # -- verdicts -----------------------------------------------------------------------------
 
 
-def reconcile_verifying(store: Any, pool: Any, default: S3Config) -> int:
+def _to_the_back(store: Any, manifest: IntakeUploadManifest) -> None:
+    """Touch a record that is still ``verifying``: ``stale`` names it last."""
+    store.transition(manifest.manifest_id, STATUS_VERIFYING, error_note=None)
+
+
+def reconcile_verifying(store: Any, pool: Any, default: S3Config, now: float) -> int:
     """Take up the verdicts of ``verifying`` records; how many finished."""
     finished = 0
-    for manifest in store.list(status=STATUS_VERIFYING, limit=BATCH):
+    for manifest in store.stale(status=STATUS_VERIFYING, before=now, limit=BATCH):
         if _safely(lambda m: verify.reconcile(store, pool, m, default), manifest):
             finished += 1
+        else:
+            _safely(lambda m: _to_the_back(store, m), manifest)
     return finished
 
 
@@ -152,7 +160,7 @@ def run_pass(
     counts = {
         "expired": expire_stale(store, pool, default, now),
         "expired_cleaned": finish_expired(store, pool, default),
-        "verdicts": reconcile_verifying(store, pool, default),
+        "verdicts": reconcile_verifying(store, pool, default, now),
     }
     if any(counts.values()):
         logger.info("intake janitor: %s", counts)

@@ -193,6 +193,22 @@ def test_a_deleted_import_ends_and_is_fetched_again(pg):
     assert _held(pg) == [second]
 
 
+def _verify_jobs(site) -> list:
+    return site.worker.jobs.list_jobs(project_id="proj-a", job_type=JobType.OBJECT_VERIFY)
+
+
+def test_a_failed_verify_is_tried_again_and_then_ends_the_record(pg):
+    manifest_id = import_file(pg.worker, *_queued(pg))["manifest_id"]
+    for made in (1, 2, 3):
+        (job,) = [one for one in _verify_jobs(pg) if one.status == JobStatus.QUEUED]
+        assert (len(_verify_jobs(pg)), _held(pg)) == (made, [manifest_id])
+        pg.worker.jobs.cancel_job(job.job_id)
+        _pass(pg)
+    found = pg.worker.uploads.get(manifest_id)
+    assert (found.status, _held(pg), len(_verify_jobs(pg))) == ("aborted", [], 3)
+    assert KEY not in pg.s3.objects
+
+
 def _held(site) -> list[str]:
     """The uploads that hold reserved bytes."""
     uploads = site.worker.uploads.list(limit=50)
@@ -279,8 +295,8 @@ def test_a_cascade_ends_every_file_however_many(pg, monkeypatch):
         for child in children:
             jobs.mark_attempt_submitted(jobs.create_attempt(child, "source_import"), "ref")
     assert jobs.import_owners(["running"]) == {("alice", "proj-a")}
-    count = cascade.cancel_owner_jobs(jobs, "alice", None, reason="gone", broadcast=False)
-    assert (count, set(_states(pg, *ids))) == (15, {"cancelled"})
+    ended = cascade.cancel_owner_jobs(jobs, "alice", None, reason="gone", broadcast=False)
+    assert (ended, set(_states(pg, *ids))) == ((15, False), {"cancelled"})
     assert jobs.import_owners(["planned", "queued", "running"]) == set()
 
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from botocore.exceptions import ClientError
@@ -33,7 +34,7 @@ from umrs.data_catalog.intake_uploads import (
     InMemoryIntakeUploadStore,
     PgIntakeUploadStore,
 )
-from umrs.jobs.models import JobType
+from umrs.jobs.models import JobStatus, JobType
 from umrs.jobs.store import DuplicateJobError, InvalidTransitionError
 
 KEY = "intake/local/root/cam-a/clip.mp4"
@@ -159,6 +160,7 @@ class Jobs:
         self.created: list[tuple] = []
         self.enqueued: list[str] = []
         self.keys: dict[str, str] = {}
+        self.status: dict[str, JobStatus] = {}  # of a job that is not queued
         self.down = False
 
     def create_job(self, *, project_id, user_id, job_type, spec, idempotency_key, **_kw):
@@ -169,6 +171,11 @@ class Jobs:
         job_id = self.keys[idempotency_key] = f"verify-{len(self.created) + 1}"
         self.created.append((job_type, spec, project_id, user_id))
         return job_id
+
+    def get_job_by_idempotency_key(self, _project_id, key):
+        job_id = self.keys.get(key)
+        status = self.status.get(job_id, JobStatus.QUEUED)
+        return job_id and SimpleNamespace(job_id=job_id, status=status)
 
     def enqueue_job(self, job_id):
         if job_id in self.enqueued:
@@ -655,6 +662,78 @@ def test_a_verdict_of_an_older_server_counts_for_the_upload_that_made_the_row(cl
     manifest_id = _uploaded(client)
     db.rows[("alice-data", KEY, FINAL_ETAG)][4:6] = [SHA, "verified"]
     assert _state(client, manifest_id) == "verified"
+
+
+@pytest.mark.parametrize("ended", [JobStatus.FAILED, JobStatus.CANCELLED])
+def test_a_verify_job_that_ended_without_a_verdict_is_queued_again(
+    client, store, s3, db, jobs, ingest, ended
+):
+    """The record stayed ``verifying`` with its bytes reserved for good."""
+    manifest_id = _uploaded(client)
+    for queued in (2, 3):
+        jobs.status[jobs.enqueued[-1]] = ended
+        _pass(store, db, s3)
+        _pass(store, db, s3)  # one open job is enough
+        assert (len(jobs.enqueued), _state(client, manifest_id)) == (queued, "verifying")
+    jobs.status[jobs.enqueued[-1]] = ended
+    _pass(store, db, s3)
+    found = store.get(manifest_id)
+    assert (found.status, found.reserved_bytes, db.reserved_by("alice")) == ("aborted", 0, 0)
+    assert "could not verify" in found.error_note
+    assert (KEY in s3.objects, len(jobs.enqueued), ingest.jobs) == (False, 3, [])
+
+
+def test_a_verify_queued_again_can_still_verify_the_file(client, store, s3, db, jobs, ingest):
+    manifest_id = _uploaded(client)
+    jobs.status["verify-1"] = JobStatus.FAILED
+    _pass(store, db, s3)
+    db.verdict("verified")
+    _pass(store, db, s3)
+    assert (store.get(manifest_id).status, len(ingest.jobs)) == ("verified", 1)
+
+
+def test_a_verify_job_that_was_never_queued_is_queued(client, store, s3, db, jobs):
+    _uploaded(client)
+    jobs.status[jobs.enqueued.pop()] = JobStatus.PLANNED
+    _pass(store, db, s3)
+    assert (jobs.enqueued, len(jobs.created)) == (["verify-1"], 1)
+
+
+def test_a_lost_accounts_file_waits_until_the_account_is_back(
+    client, store, s3, db, jobs, monkeypatch
+):
+    """Verifying it would start an ingest and workflows in the owner's name."""
+    from umrs.admin import account_cascade
+
+    lost = ["account_disabled"]
+    monkeypatch.setattr(account_cascade, "standing_now", lambda *_a, **_kw: lost[0])
+    manifest_id = _uploaded(client)
+    jobs.status["verify-1"] = JobStatus.CANCELLED
+    for _ in range(4):
+        _pass(store, db, s3)
+    assert (store.get(manifest_id).status, len(jobs.created)) == ("verifying", 1)
+    lost[0] = None
+    _pass(store, db, s3)
+    assert (store.get(manifest_id).status, len(jobs.created)) == ("verifying", 2)
+
+
+def test_records_that_wait_do_not_keep_the_others_from_their_verdict(
+    client, store, s3, db, monkeypatch
+):
+    monkeypatch.setattr(janitor_mod, "BATCH", 1)
+    first = _uploaded(client)
+    other = KEY.replace("clip", "other")
+    second = _uploaded(client, key=other)
+    db.verdict("verified")
+    monkeypatch.setattr(janitor_mod.verify, "why_gone", lambda *_a: None)
+    for _ in range(2):
+        _pass(store, db, s3)
+    assert [store.get(name).status for name in (first, second)] == ["verified", "verifying"]
+    third = _uploaded(client, key=KEY.replace("clip", "third"))
+    db.verdict("verified", key=other)
+    for _ in range(3):
+        _pass(store, db, s3)
+    assert [store.get(name).status for name in (second, third)] == ["verified", "verifying"]
 
 
 def test_no_verdict_yet_leaves_the_record_verifying(client, store, s3, db, ingest):

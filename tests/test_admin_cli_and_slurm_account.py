@@ -404,6 +404,27 @@ class TestAdminCLI:
         assert (rc, removed) == ((1, []) if kept else (0, ["carol"]))
         assert (d / "carol.json").exists() == kept
 
+    def test_user_delete_purge_waits_for_the_cascade(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The record went first, and nothing named the owner of what ran on."""
+        from umrs.cli.admin import cascade
+
+        failing = [1]
+        monkeypatch.setattr(cascade, "cascade_account", lambda *_a: failing[0])
+        d = tmp_path / "ufiles"
+        UserStore(d).create("carol")
+        delete = ("--no-reload", "user", "delete", "carol", "--purge", "-y")
+        assert _run(d, *delete) == 1
+        assert "not deleted" in capsys.readouterr().err
+        assert UserStore(d).get("carol").disabled is True
+        failing[0] = 0
+        assert _run(d, *delete) == 0
+        assert not (d / "carol.json").exists()
+
     @pytest.mark.parametrize(
         ("command", "missed"),
         [

@@ -36,6 +36,14 @@ _MAX_STAT_BYTES = 256 * 1024
 #: 20 for each.
 _MAX_NODES = 100_000
 _MAX_DEPTH = 32
+#: The parser writes the namespace into every name, so names are bounded too:
+#: one namespace, and all names of an answer together (a full listing has
+#: about 1 MiB).
+_MAX_NAMESPACE = 1024
+_MAX_NAME_CHARS = 8 * 1024 * 1024
+#: One tag and the text after it; an href takes 12 KiB at most.
+_MAX_TAG_BYTES = 16 * 1024
+_FEED_BYTES = 64 * 1024
 
 _LIST_BODY = b"""<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
@@ -62,17 +70,25 @@ def _local_name(tag: object) -> str:
 
 
 class _BoundedBuilder(TreeBuilder):
-    """Stops the parse of an answer with too many nodes, or too deep ones."""
+    """Stops the parse of an answer with too many nodes, too deep ones or too
+    long names."""
 
     def __init__(self) -> None:
         super().__init__()
-        self._nodes = self._depth = 0
+        self._nodes = self._depth = self._name_chars = 0
+
+    def start_ns(self, _prefix: Any, uri: Any) -> None:
+        if len(uri or "") > _MAX_NAMESPACE:
+            raise SourceLimitError("WebDAV response has a too long namespace")
 
     def start(self, tag: Any, attrs: Any) -> Any:
         self._nodes += 1 + len(attrs)
         self._depth += 1
         if self._nodes > _MAX_NODES or self._depth > _MAX_DEPTH:
             raise SourceLimitError("WebDAV response has too many XML elements")
+        self._name_chars += len(tag) + sum(map(len, attrs))
+        if self._name_chars > _MAX_NAME_CHARS:
+            raise SourceLimitError("WebDAV response has too long XML names")
         return super().start(tag, attrs)
 
     def end(self, tag: Any) -> Any:
@@ -80,7 +96,19 @@ class _BoundedBuilder(TreeBuilder):
         return super().end(tag)
 
 
+def _require_short_tags(payload: bytes) -> None:
+    """Refuse a tag that is long in itself: the parser handles a whole one,
+    every attribute times its namespace, before it calls the builder. The
+    check needs an encoding with ``<`` as one byte; UTF-16 has NUL bytes."""
+    if b"\0" in payload:
+        raise SourceResponseError("WebDAV XML response is not UTF-8")
+    tags = (part for part in payload.split(b"<") if not part.startswith(b"!--"))
+    if max(map(len, tags), default=0) > _MAX_TAG_BYTES:
+        raise SourceLimitError("WebDAV response has a too long XML tag")
+
+
 def _parse(payload: bytes) -> Any:
+    _require_short_tags(payload)
     parser = ElementTree.DefusedXMLParser(
         target=_BoundedBuilder(),
         forbid_dtd=True,
@@ -88,7 +116,9 @@ def _parse(payload: bytes) -> Any:
         forbid_external=True,
     )
     try:
-        parser.feed(payload)
+        # In pieces: a refusal ends the parse only at the end of one.
+        for start in range(0, len(payload), _FEED_BYTES):
+            parser.feed(payload[start : start + _FEED_BYTES])
         return parser.close()
     except SourceLimitError:
         raise
