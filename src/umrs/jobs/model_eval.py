@@ -373,7 +373,6 @@ class ModelEvalBackend:
             ctx.progress = {**ctx.progress, "status": "failed", "error": str(exc)}
         finally:
             self._handles.pop(ctx.attempt_id, None)
-            await self.eval_registry.remove(ctx.attempt_id)
 
     @staticmethod
     def _refresh_progress(
@@ -407,11 +406,15 @@ class ModelEvalStatusChecker(BackendStatusChecker):
         progress = (ctx.progress or {}) if ctx else {}
         state = progress.get("status")
         if state == "completed":
-            return AttemptCheckResult.succeeded(metrics=dict(progress))
+            metrics = dict(progress)
+            await registry.remove(attempt.attempt_id)
+            return AttemptCheckResult.succeeded(metrics=metrics)
         if state == "cancelled":
+            await registry.remove(attempt.attempt_id)
             reason = progress.get("cancel_reason", "")
             return AttemptCheckResult.failed(f"cancelled: {reason}")
         if state == "failed":
+            await registry.remove(attempt.attempt_id)
             return AttemptCheckResult.failed(progress.get("error") or "")
         if state in (None, "running", ""):
             return AttemptCheckResult.running()
