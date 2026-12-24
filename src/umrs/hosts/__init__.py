@@ -5,6 +5,9 @@ adds only a ``WorkerSpec``. ``InlineHostRuntime`` is the ``inline`` launch
 mode (the UMRS process on its own host), today's only mode. Nothing in this
 package imports the r4 extension (ADR-117 D-3).
 
+``umrs.hosts.mcp_launch`` starts MCP server instances on the same inline
+runtime (ADR-098 D-10, SH-M2).
+
 ``HostRegistry`` (ADR-098 D-4, SH-H1a) is the per-site ``hosts`` table the
 inline front registers itself in; ``umrs.hosts.janitor`` heartbeats it and
 ends the sessions of hosts that miss their heartbeats (``host_lost``).

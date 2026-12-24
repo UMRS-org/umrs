@@ -31,6 +31,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from umrs.hosts.mcp_launch import McpHostSettings
 from umrs.hosts.placement import inline_host_profile
 from umrs.hosts.registry import HostRecord, HostRegistry
 from umrs.hosts.runtime import INLINE_HOST_ID
@@ -262,6 +263,16 @@ def site_inline_profile() -> dict[str, dict[str, Any]]:
     return inline_host_profile(_site_extra())
 
 
+def site_mcp_settings() -> McpHostSettings:
+    """This site's MCP instance settings (``extra.hosts.mcp``)."""
+    return McpHostSettings.from_extra(_site_extra())
+
+
+def inline_roles() -> tuple[str, ...]:
+    """``session``, plus ``mcp`` when the site configured an MCP image."""
+    return ("session",) if site_mcp_settings().problem() else ("session", "mcp")
+
+
 def start_inline_host(
     db_pool: Any, *, broker: Any = None, venue: str | None = None
 ) -> HostMaintenance:
@@ -270,7 +281,7 @@ def start_inline_host(
     registry.register(
         INLINE_HOST_ID,
         launch_mode="inline",
-        roles=("session",),
+        roles=inline_roles(),
         **site_inline_profile(),
     )
     if broker is None:
@@ -300,6 +311,8 @@ __all__ = [
     "extension_host_sessions",
     "heartbeat_seconds",
     "hosts_enabled",
+    "inline_roles",
     "site_inline_profile",
+    "site_mcp_settings",
     "start_inline_host",
 ]
