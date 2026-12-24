@@ -328,6 +328,9 @@ class WorkflowQuote:
     #: listing of key, window, keep and start, not a price (the quote does
     #: not count serving GPU hours yet).
     endpoints: tuple[dict[str, Any], ...] = ()
+    #: How many times the workflow runs: one per chunk of a chunked
+    #: selection (ADR-115 S8). The two bounds below cover all of them.
+    runs: int = 1
 
     @property
     def gpu_steps(self) -> int:
@@ -335,11 +338,12 @@ class WorkflowQuote:
 
     @property
     def max_wall_seconds(self) -> int:
-        return sum(step.max_wall_seconds for step in self.steps)
+        return self.runs * sum(step.max_wall_seconds for step in self.steps)
 
     @property
     def max_gpu_hours(self) -> float:
-        return round(sum(step.gpu_seconds for step in self.steps) / 3600.0, 4)
+        seconds = self.runs * sum(step.gpu_seconds for step in self.steps)
+        return round(seconds / 3600.0, 4)
 
 
 def _env_int(name: str, default: int) -> int:

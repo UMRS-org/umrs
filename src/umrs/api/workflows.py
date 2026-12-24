@@ -57,6 +57,7 @@ from ..server.file_handling import (
     workflow_name_refusal,
 )
 from ..server.job_tracking_handler import DurableJobCommandBackend
+from ..server.workflow_batch import with_chunks
 from ..server.workflow_registry_handler import (
     ResolvedWorkflow,
     _resolve_workflow_catalog_entry,
@@ -1360,7 +1361,7 @@ def _refuse_changed_definition(
 
 
 @router.post("/run-definitions/{name}/trigger")
-async def trigger_run_definition(
+def trigger_run_definition(
     name: str,
     scope_request: Request,
     x_user_id: str | None = Header(None),
@@ -1388,7 +1389,7 @@ async def trigger_run_definition(
         params=dict(record.get("params") or {}),
         version=record.get("workflow_version") or None,
     )
-    return await trigger_workflow(
+    return trigger_workflow(
         workflow_name=str(record["workflow_name"]),
         request=request,
         x_user_id=x_user_id,
@@ -2340,7 +2341,9 @@ def _run_workflow_payload(
     response_model=WorkflowTriggerResponse,
     response_model_exclude_unset=True,
 )
-async def trigger_workflow(
+# The trigger, plan and commit routes are plain ``def``: they read every
+# selected object, so FastAPI runs them in its threadpool.
+def trigger_workflow(
     workflow_name: str,
     request: WorkflowTriggerRequest,
     scope_request: Request,
@@ -2871,7 +2874,7 @@ def _plan_quota(user_id: str) -> dict[str, Any]:
     response_model=WorkflowPlanResponse,
     response_model_exclude_unset=True,
 )
-async def plan_workflow(
+def plan_workflow(
     workflow_name: str,
     request: WorkflowPlanRequest,
     x_user_id: str | None = Header(None),
@@ -2898,7 +2901,7 @@ async def plan_workflow(
     )
     manifest = selection_api.frozen_manifest(_selection_workflow(resolved), resolved)
     quoted = _quote_resolved(workflow_name, resolved)
-    quote = quoted.quote
+    quote = selection_api.batch_quote(quoted, manifest)
     policy = _project_plan_policy(resolved.project_id)
     signed, digest, plan_id = sign_plan(_plan_fields(resolved, quote, manifest))
     return {
@@ -3007,7 +3010,7 @@ def _refuse_auto_commit(project_id: str, max_gpu_hours: float) -> None:
     response_model=WorkflowCommitResponse,
     response_model_exclude_unset=True,
 )
-async def commit_workflow(
+def commit_workflow(
     workflow_name: str,
     request: WorkflowCommitRequest,
     x_user_id: str | None = Header(None),
@@ -3037,7 +3040,8 @@ async def commit_workflow(
     _refuse_foreign_plan(signed, resolved)
     workflow_json = _selection_workflow(resolved)
     manifest = selection_api.frozen_manifest(workflow_json, resolved)
-    quote = _quote_resolved(workflow_name, resolved).quote
+    quoted = _quote_resolved(workflow_name, resolved)
+    quote = selection_api.batch_quote(quoted, manifest)
     _refuse_stale_plan(signed, _plan_fields(resolved, quote, manifest))
     # The run handler freezes the selection once more: bind it to the plan.
     resolved = replace(
@@ -3090,6 +3094,8 @@ async def get_execution_status(
         return {"status": "ok", "execution": execution}
     execution = _execution_payload_from_job(job)
     execution["serving"] = job_only_serving()
+    # ADR-115 S8: a chunked selection's parent shows its chunks.
+    execution = with_chunks(execution, store, job)
     return {"status": "ok", "execution": execution}
 
 

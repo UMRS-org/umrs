@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 
 from umrs_protocol.endpoint_policy import is_gate_step
 
+from umrs.server import workflow_batch
 from umrs.server.run_endpoint_listing import (
     check_trigger_overrides,
     run_starts_endpoints,
@@ -1552,8 +1553,10 @@ def _submit_durable_workflow_run(
     stamp_origin_session(spec, origin_session_id)
     _stamp_scope(spec, scope)
     if existing_job is None:
-        raw = job_backend.submit_workflow_run(
-            client_id, _workflow_run_job_payload(params, spec, idempotency_key)
+        raw = workflow_batch.submit_run(
+            job_backend,
+            client_id,
+            _workflow_run_job_payload(params, spec, idempotency_key),
         )
     else:
         raw = json.dumps(
@@ -1611,6 +1614,8 @@ def _submit_durable_workflow_run(
             f"Workflow '{workflow_name}' execution queued as durable job "
             f"{durable_job_id or '<unknown>'} ({step_count} steps)"
         ),
+        # ADR-115 S8: the runs of a chunked selection.
+        **workflow_batch.answer_chunks(job_backend, job),
     }
     if existing:
         # The idempotency key matched an existing job: no new run started.
@@ -1759,7 +1764,10 @@ def _job_matches_grant_replay(
         params,
         verified_project,
     )
-    committed_states = {"queued", "running", "completed", "failed", "cancelled"}
+    committed_states = {
+        *("queued", "running", "completed", "failed", "cancelled"),
+        "all_complete",  # the parent of a chunked selection
+    }
     states = committed_states | {"planned"} if allow_planned else committed_states
     source_path = spec.get("source_path")
     valid_source = isinstance(source_path, str) and bool(source_path)
@@ -2051,6 +2059,35 @@ def _is_grant_admission(identity: Any, payload: dict[str, Any]) -> bool:
     return is_user_account(identity) and not signed
 
 
+def _replay_admission(
+    identity: Any,
+    payload: dict[str, Any],
+    params: dict[str, Any],
+    run: dict[str, Any],
+    target: _RunTarget,
+) -> tuple[Any, str | None]:
+    """The admission of a repeated plan commit. When *only* the budget rejects
+    a run outside a person's own HPC account, the admission is kept beside the
+    refusal, as :func:`_grant_hpc_admission` does: the first commit may have
+    used the hours, and its row is then the answer."""
+    from umrs.server.hpc_user_work import is_user_account
+    from umrs.server.run_intent_admission import (
+        RunAdmission,
+        admit_run,
+        execution_exists,
+    )
+
+    if _is_grant_admission(identity, payload):
+        return _grant_hpc_admission(identity, payload, params, run, target)
+    admission, refused = admit_run(
+        identity, payload, params, run, execution_exists, target
+    )
+    over_budget = _response_field(refused or "", "code") == "hpcaccess.budget_exceeded"
+    if over_budget and not is_user_account(identity):
+        return RunAdmission(params), refused
+    return admission, refused
+
+
 def _hpc_admission(
     target: _RunTarget,
     client_id: str,
@@ -2088,9 +2125,33 @@ def _hpc_admission(
         "principal": client_id,
     }
     params = payload.get("params", {})
-    if replay_aware and _is_grant_admission(identity, payload):
-        return _grant_hpc_admission(identity, payload, params, run, target)
+    refused = workflow_batch.refuse_for_identity(identity, params)
+    if refused:
+        return None, refused
+    if replay_aware:
+        return _replay_admission(identity, payload, params, run, target)
     return admit_run(identity, payload, params, run, execution_exists, target)
+
+
+def _replayed_row(
+    admission: Any,
+    refused: str | None,
+    existing_job: dict[str, Any] | None,
+    **identity: Any,
+) -> dict[str, Any] | None:
+    """The row an accepted plan commit is answered from. A grant run's row is
+    checked against its grant later (:func:`_grant_replay`); another run needs
+    one only when it was refused, and then it must be this caller's own row of
+    this very plan (*identity*)."""
+    if admission is None or existing_job is None:
+        return None
+    if admission.grant is not None:
+        return existing_job
+    if refused and _job_matches_grant_replay(
+        existing_job, params=admission.params, allow_planned=True, **identity
+    ):
+        return existing_job
+    return None
 
 
 def _durable_admission_answer(
@@ -2106,10 +2167,19 @@ def _durable_admission_answer(
     idempotency_key: str | None,
     existing_job: dict[str, Any] | None,
 ) -> str | None:
-    """Answer from a new submit or an exact existing grant row. A failed
+    """Answer from a new submit or the exact existing row of a plan. A failed
     budget-only replay returns None so the original owner error survives."""
-    if admission is None or admission.grant is None:
-        existing_job = None
+    existing_job = _replayed_row(
+        admission,
+        refused,
+        existing_job,
+        client_id=client_id,
+        workflow_name=str(target.entry.get("name")),
+        workflow_version=target.version,
+        source_sha256=target.digest,
+        verified_project=verified_project,
+        idempotency_key=idempotency_key,
+    )
     budget_retry = _response_field(refused or "", "code")
     if refused and (
         existing_job is None or budget_retry != "hpcaccess.budget_exceeded"
@@ -2361,6 +2431,9 @@ def _run_in_process(
     the run's :class:`~umrs.server.run_intent_admission.RunAdmission`."""
     workflow_name = str(target.entry.get("name"))
     params = admission.params
+    refused = workflow_batch.refuse_without_store(params)
+    if refused:
+        return refused
     record, source_path, step_count = _launch_workflow_from_catalog(
         workflow_name=workflow_name,
         client_id=client_id,
@@ -2705,8 +2778,10 @@ def _handle_workflow_status(client_id: str, payload_str: str) -> str:
         execution = {**record.to_dict(), "serving": safe_serving(record, job)}
         return json.dumps({"status": "ok", "execution": execution}, default=str)
     from umrs.api.workflow_auth import execution_payload_from_job
+    from umrs.server.step_reaper import durable_job_store
 
     execution = {**execution_payload_from_job(job), "serving": job_only_serving()}
+    execution = workflow_batch.with_chunks(execution, durable_job_store(), job)
     return json.dumps({"status": "ok", "execution": execution}, default=str)
 
 

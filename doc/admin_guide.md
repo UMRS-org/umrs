@@ -317,6 +317,21 @@ source launcher, and the running server.
    present, it loads the same site-config exports before falling back to its
    generic defaults.
 
+### Limits on Chunked Workflow Runs
+
+A workflow with `selection.mode: "chunked"` runs once per chunk of the
+objects a user selects. Two optional `site.yaml` values bound this; both are
+positive integers, and these are the defaults:
+
+```yaml
+batch_runs:
+  chunk_items: 200                       # most objects in one chunk
+  max_concurrent_children_per_owner: 4   # most chunks of one person at once
+```
+
+The second counts every selection of that person at this site, over all their
+projects. The other chunks stay `queued`. Restart the server to apply a change.
+
 ### Supported Default Sets
 
 - `harness`: control-plane-only harness bring-up.
