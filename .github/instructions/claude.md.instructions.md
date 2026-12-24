@@ -63,7 +63,8 @@ or restarting a service by ad-hoc SSH is forbidden (ADR-019 amendment).
 
 Review lanes and the plan checkpoint (2026-12-13): [../../AGENTS.md](../../AGENTS.md).
 Under `src/`, `protocol/`, `packages/`, `deploy/`, `docker/`, `scripts/` and
-`ratchets/`, the plan in step 1 is approved by the owner before the first edit.
+`ratchets/`, the plan in step 1 is approved by the owner before the first edit,
+unless the agent has standing authority on `devel` (AGENTS.md, 2026-12-24).
 
 1. **Plan first** for non-trivial tasks (3+ steps or a design decision);
    write the plan to `tasks/todo.md` with checkable items; name the gap rows.
