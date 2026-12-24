@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import random
 import re
 import time
 
@@ -64,6 +65,12 @@ FRAMES = (
     "[{}]:443",
     "{}%eth0",
     "a{}b {}",
+    "{}:1z",
+    "{}::z",
+    "[{}]x",
+    "[{}].",
+    "[[{}]]_",
+    "{}:{}:z",
 )
 
 
@@ -88,6 +95,15 @@ def test_every_address_form_redacts_as_before(frame: str) -> None:
     for value in ADDRESSES + NOT_ADDRESSES + HALF_BRACKETED:
         text = frame.replace("{}", value)
         assert _new_redact(text) == _old_redact(text), text
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_random_address_like_text_redacts_as_before(seed: int) -> None:
+    rng = random.Random(seed)
+    alphabet = "01af:::..[]z_ "
+    for _ in range(5000):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 14)))
+        assert _new_redact(text) == _old_redact(text), repr(text)
 
 
 @pytest.mark.parametrize("value", ADDRESSES)

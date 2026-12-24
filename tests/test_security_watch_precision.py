@@ -43,7 +43,7 @@ DAY = 86400.0
 NOW = 4_100_000_000.0
 WATCH_DIR = Path(precision.__file__).resolve().parent
 MIGRATIONS = WATCH_DIR.parent / "migrations"
-LABEL_MIGRATION = MIGRATIONS / "0174_security_watch_action_labels.sql"
+LABEL_MIGRATION = MIGRATIONS / "0175_security_watch_action_labels.sql"
 #: Everything the watch's own model path is made of: none may know a label.
 MODEL_PATH_MODULES = (
     "read_tools.py",
