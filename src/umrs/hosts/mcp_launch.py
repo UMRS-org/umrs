@@ -9,6 +9,18 @@ What an instance gets comes from the site only, never from a registry row a
 project can write: the image from ``site.yaml``, the manifest from the site's
 manifest directory. Egress and mounts are exactly the manifest's.
 
+Credentials: a manifest may name keys of the server's own sealed credential
+set (``capabilities.requires: ["credential:<key>"]``; the registry row of the
+job's project, never another project's or a global row's). The executor opens
+exactly those keys for the start and this launcher hands them to podman on
+stdin as one podman secret, mounted read-only in the instance at
+``CREDENTIALS_PATH`` as a JSON object ``{key: value}``. The secret leaves
+podman's store as soon as the instance is created (podman copies it into the
+container, and that copy goes with the container); a failed start and every
+removal delete it too. A value is never in an argument, an environment
+variable, a file of this server, a log line or an error text. Every other
+``requires`` entry is refused by name.
+
 The site file block (off by default: without ``image`` every start answers
 ``mcp.executor_unavailable``)::
 
@@ -24,7 +36,9 @@ when SH-M3 moves these images to the ``images`` block of ADR-098 D-8.
 
 What the image must do: run as a non-root user on a read-only root, serve the
 server named by ``MCP_SERVER_NAME`` over HTTP on ``0.0.0.0:$MCP_PORT``, and
-answer ``GET /health``.
+answer ``GET /health``. When ``MCP_CREDENTIALS_FILE`` is set, it reads its
+credentials from that file (mode 0444, owned by root: the instance runs one
+server and nothing else).
 """
 
 from __future__ import annotations
@@ -54,17 +68,21 @@ from umrs.hosts.runtime import (
     WorkerSpec,
     default_podman_runner,
 )
+from umrs.mcp.credentials import InstanceCredentials
 from umrs.mcp.manifest import ManifestError, validate_manifest
 from umrs.session_policy.model import PolicyError, normalize_domains
 
 EXECUTOR_UNAVAILABLE = "mcp.executor_unavailable"
 MANIFEST_REFUSED = "mcp.manifest_refused"
 LAUNCH_FAILED = "mcp.launch_failed"
+CREDENTIAL_UNAVAILABLE = "mcp.credential_unavailable"
 
 INSTANCE_PORT = 8000
 #: The only host address an instance is published on.
 PUBLISH_HOST = "127.0.0.1"
 ATTEMPT_LABEL = "umrs.mcp.attempt"
+#: Where an instance finds its credentials (a podman secret mount).
+CREDENTIALS_PATH = "/run/secrets/mcp-credentials"
 
 _PINNED_IMAGE = re.compile(r"([A-Za-z0-9][A-Za-z0-9._:/-]*@)?sha256:[0-9a-f]{64}")
 _SERVER_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
@@ -128,7 +146,9 @@ class McpHostSettings:
 
 @dataclass(frozen=True)
 class McpInstanceConfig:
-    """One instance's launch inputs (references only, no secrets)."""
+    """One instance's launch inputs (references only, no secrets).
+
+    ``credentials`` are the key names the manifest requires, not values."""
 
     instance_id: str  # the MCP_SERVER job id
     attempt_id: str
@@ -137,6 +157,7 @@ class McpInstanceConfig:
     egress: tuple[str, ...] = ()
     readonly_mounts: tuple[str, ...] = ()
     proxy_image: str = ""
+    credentials: tuple[str, ...] = ()
     memory: str = "2g"
     cpus: str = "1"
     pids: int = 512
@@ -205,16 +226,18 @@ def instance_config(
 ) -> McpInstanceConfig:
     """The launch inputs of ``server_name``, or a named refusal.
 
-    ``requires`` names credentials or services this launcher cannot supply,
-    so a manifest that has any is refused rather than started without them."""
+    Of ``requires`` this launcher supplies ``credential:<key>`` only; a
+    manifest that names anything else is refused rather than started
+    without it."""
     if problem := settings.problem():
         raise McpLaunchError(EXECUTOR_UNAVAILABLE, problem)
     caps = _read_manifest(settings, server_name)["capabilities"]
-    if caps["requires"]:
+    if caps["unsupported_requires"]:
         raise McpLaunchError(
             MANIFEST_REFUSED,
-            f"server {server_name!r} requires {caps['requires']}, which the "
-            "front-end launcher does not provide",
+            f"server {server_name!r} requires {caps['unsupported_requires']}, "
+            "which the front-end launcher does not provide (only "
+            "'credential:<key>')",
         )
     return McpInstanceConfig(
         instance_id=job_id,
@@ -224,6 +247,7 @@ def instance_config(
         egress=_checked_egress(caps["egress_allowlist"], settings),
         readonly_mounts=_checked_mounts(caps["readonly_mounts"]),
         proxy_image=settings.proxy_image,
+        credentials=tuple(caps["credentials"]),
     )
 
 
@@ -241,6 +265,11 @@ def instance_run_args(cfg: McpInstanceConfig) -> tuple[str, ...]:
     env = {"MCP_SERVER_NAME": cfg.server_name, "MCP_PORT": str(INSTANCE_PORT)}
     if cfg.egress:
         env |= {"HTTPS_PROXY": proxy, "HTTP_PROXY": proxy, "NO_PROXY": "localhost"}
+    secret: tuple[str, ...] = ()
+    if cfg.credentials:  # the path and the secret's name; the values are in podman
+        env |= {"MCP_CREDENTIALS_FILE": CREDENTIALS_PATH}
+        mount = f"{_secret_name(cfg.instance_id)},type=mount,target={CREDENTIALS_PATH}"
+        secret = ("--secret", f"{mount},mode=0444")
     return (
         *("run", "-d", "--pull", "never", "--name", name, "--network", name),
         *("--label", f"{ATTEMPT_LABEL}={cfg.attempt_id}"),
@@ -249,6 +278,7 @@ def instance_run_args(cfg: McpInstanceConfig) -> tuple[str, ...]:
         *("--read-only", "--tmpfs", "/tmp:size=1g", "--tmpfs", "/run"),
         *("--pids-limit", str(cfg.pids), "--memory", cfg.memory, "--cpus", cfg.cpus),
         *mounts,
+        *secret,
         *(arg for key, value in env.items() for arg in ("--env", f"{key}={value}")),
         cfg.image,
     )
@@ -290,22 +320,35 @@ class InlineMcpRuntime(InlineHostRuntime):
             None, _no_session_worker, podman=podman, session_root=session_root
         )
 
-    def launch_mcp(self, cfg: McpInstanceConfig) -> str:
+    def launch_mcp(
+        self, cfg: McpInstanceConfig, credentials: InstanceCredentials | None = None
+    ) -> str:
         """Start one instance; returns the address podman published it on.
 
-        A leftover of an earlier attempt of the same job goes first. Any
-        failure removes what was made and raises :class:`McpLaunchError`."""
+        ``credentials`` are the opened values of exactly ``cfg.credentials``;
+        an instance is never started with fewer or more. A leftover of an
+        earlier attempt of the same job goes first. Any failure removes what
+        was made and raises :class:`McpLaunchError`."""
+        held = credentials.keys if credentials is not None else ()
+        if sorted(held) != sorted(cfg.credentials):
+            raise McpLaunchError(
+                CREDENTIAL_UNAVAILABLE,
+                f"server {cfg.server_name!r} starts with the credentials "
+                f"{sorted(cfg.credentials)}; {sorted(held)} were opened",
+            )
         self._require_podman()
         with _job_lock(cfg.instance_id):
-            return self._launch(cfg)
+            return self._launch(cfg, credentials)
 
-    def _launch(self, cfg: McpInstanceConfig) -> str:
+    def _launch(
+        self, cfg: McpInstanceConfig, credentials: InstanceCredentials | None
+    ) -> str:
         try:
             self.teardown_mcp(cfg.instance_id)
             self._run_ok("network", "network", "create", "--internal", _name(cfg))
             if cfg.egress:
                 self._start_proxy(cfg)
-            self._run_ok("instance", *instance_run_args(cfg))
+            self._start_instance(cfg, credentials)
             return self._launched_address(cfg)
         except _LAUNCH_ERRORS as exc:
             left = self._undo(cfg.instance_id)
@@ -351,13 +394,15 @@ class InlineMcpRuntime(InlineHostRuntime):
                 raise McpLaunchError(LAUNCH_FAILED, str(exc)[:200]) from exc
 
     def teardown_mcp(self, instance_id: str) -> None:
-        """Remove the instance, its proxy, network and files (idempotent)."""
+        """Remove the instance, its secret, proxy, network and files (idempotent)."""
         if not _INSTANCE_ID.fullmatch(instance_id):
             raise McpLaunchError(LAUNCH_FAILED, f"bad instance id {instance_id!r}")
         name = f"mcp-{instance_id}"
         self._delete_all(
             name,
             (
+                # First, and whatever becomes of the container.
+                ("secret", ("secret", "rm", _secret_name(instance_id))),
                 ("container", ("rm", "-f", "-t", "2", name)),
                 ("proxy", ("rm", "-f", "-t", "2", f"mcp-egress-{instance_id}")),
                 ("network", ("network", "rm", name)),
@@ -383,6 +428,36 @@ class InlineMcpRuntime(InlineHostRuntime):
         if not answered:
             raise McpLaunchError(
                 EXECUTOR_UNAVAILABLE, "podman does not answer on this server"
+            )
+
+    def _start_instance(
+        self, cfg: McpInstanceConfig, credentials: InstanceCredentials | None
+    ) -> None:
+        """Run the container; its credentials are in podman's store only
+        while podman creates it."""
+        if credentials is None or not cfg.credentials:
+            self._run_ok("instance", *instance_run_args(cfg))
+            return
+        self._create_secret(cfg.instance_id, credentials)
+        try:
+            self._run_ok("instance", *instance_run_args(cfg))
+        finally:
+            removal = ("secret", "rm", _secret_name(cfg.instance_id))
+            self._delete_all(_name(cfg), (("secret", removal),))
+
+    def _create_secret(
+        self, instance_id: str, credentials: InstanceCredentials
+    ) -> None:
+        """The values go to podman on stdin. What podman answers is not
+        repeated: an error text must not be able to carry a value."""
+        proc = self._podman(
+            *("secret", "create", _secret_name(instance_id), "-"),
+            input_text=credentials.payload(),
+        )
+        if proc.returncode != 0:
+            raise ProvisionStepError(
+                "secret",
+                f"podman did not store the credentials (exit {proc.returncode})",
             )
 
     def _start_proxy(self, cfg: McpInstanceConfig) -> None:
@@ -423,7 +498,13 @@ def _name(cfg: McpInstanceConfig) -> str:
     return f"mcp-{cfg.instance_id}"
 
 
+def _secret_name(instance_id: str) -> str:
+    return f"mcp-{instance_id}-credentials"
+
+
 __all__ = [
+    "CREDENTIALS_PATH",
+    "CREDENTIAL_UNAVAILABLE",
     "EXECUTOR_UNAVAILABLE",
     "LAUNCH_FAILED",
     "MANIFEST_REFUSED",
