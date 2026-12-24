@@ -174,6 +174,183 @@ class TestGraphContentApi:
             }
         ]
 
+    def _governed_claim_rows(self):
+        return [
+            {
+                "node_id": "n-finding",
+                "project_id": "proj-a",
+                "label": "A governed finding",
+                "node_type": "concept",
+                "status": "established",
+                "confidence": 0.9,
+                "graph_id": "g-abc",
+                "content": {
+                    "kind": "finding",
+                    "claim_id": "claim-finding",
+                    "subject": "subject-1",
+                    "status": "established",
+                    "valid": True,
+                    "validity": "supported",
+                    "evidence": ["artifact-1"],
+                    "reason": "reviewed",
+                    "statement": "The finding is supported",
+                },
+            },
+            {
+                "node_id": "n-hypothesis",
+                "project_id": "proj-a",
+                "label": "A governed hypothesis",
+                "node_type": "concept",
+                "status": "proposed",
+                "confidence": 0.4,
+                "graph_id": "g-abc",
+                "content": {
+                    "kind": "hypothesis",
+                    "subject": "subject-2",
+                    "valid": False,
+                    "statement": "The hypothesis remains open",
+                },
+            },
+            {
+                "node_id": "n-string-validity",
+                "project_id": "proj-a",
+                "label": "A string-valued finding",
+                "node_type": "concept",
+                "status": "proposed",
+                "graph_id": "g-abc",
+                "content": {
+                    "kind": "finding",
+                    "valid": "false",
+                    "validity": "invalid",
+                    "statement": "A serialized false value",
+                },
+            },
+        ]
+
+    def _assert_schema_route(self):
+        schema_client, _ = _client([None, _graph_row()])
+        schema_resp = schema_client.get(
+            "/umrs/knowledge/graphs/experiment-history/schema",
+            params=_IDENTITY,
+            headers={"X-Project-ID": "proj-a"},
+        )
+        assert schema_resp.status_code == 200, schema_resp.text
+        schema = schema_resp.json()
+        assert isinstance(schema["ontology"], dict)
+        assert isinstance(schema["schema"]["classes"], dict)
+        assert isinstance(schema["schema"]["relations"], dict)
+        assert "concept" in schema["schema"]["classes"]
+        assert "cites" in schema["schema"]["relations"]
+
+    def _assert_filtered_claims(self, rows):
+        claims_client, claims_pool = _client([_graph_row(), rows])
+        claims_resp = claims_client.get(
+            "/umrs/knowledge/graphs/g-abc/claims",
+            params={
+                **_IDENTITY,
+                "subject": "subject-1",
+                "status": "established",
+                "kind": "finding",
+                "valid": "true",
+                "limit": 1,
+            },
+            headers={"X-Project-ID": "proj-a"},
+        )
+        assert claims_resp.status_code == 200, claims_resp.text
+        claims = claims_resp.json()["claims"]
+        assert len(claims) == 1
+        assert claims[0] == {
+            "claim_id": "claim-finding",
+            "status": "established",
+            "kind": "finding",
+            "valid": True,
+            "validity": "supported",
+            "evidence": ["artifact-1"],
+            "reason": "reviewed",
+            "statement": "The finding is supported",
+            "subject": "subject-1",
+            "node_id": "n-finding",
+            "project_id": "proj-a",
+            "graph_id": "g-abc",
+        }
+        self._assert_claim_filter_sql(claims_pool)
+
+    @staticmethod
+    def _claim_query(pool):
+        return next(
+            (sql, params)
+            for sql, params in pool.record
+            if "FROM knowledge_nodes" in sql
+        )
+
+    def _assert_claim_filter_sql(self, claims_pool):
+        claim_sql, claim_params = self._claim_query(claims_pool)
+        assert "LIMIT %s" in claim_sql
+        assert claim_params[-1] == 1
+        assert "subject-1" in claim_params
+        assert "established" in claim_params
+        assert "finding" in claim_params
+        assert "content->>'valid'" in claim_sql
+        assert "content->>'validity'" in claim_sql
+
+    def _assert_default_claims_and_bounds(self, rows):
+        default_client, default_pool = _client([_graph_row(), rows])
+        default_resp = default_client.get(
+            "/umrs/knowledge/graphs/g-abc/claims", params=_IDENTITY
+        )
+        assert default_resp.status_code == 200, default_resp.text
+        assert default_resp.json()["claims"][1]["valid"] is False
+        assert default_resp.json()["claims"][2]["valid"] is False
+        default_sql, default_params = self._claim_query(default_pool)
+        assert default_params[-1] == 100
+        assert "LIMIT %s" in default_sql
+        assert default_client.get(
+            "/umrs/knowledge/graphs/g-abc/claims", params={**_IDENTITY, "limit": 0}
+        ).status_code == 422
+        assert default_client.get(
+            "/umrs/knowledge/graphs/g-abc/claims", params={**_IDENTITY, "limit": 1001}
+        ).status_code == 422
+
+    def _assert_claim_access_denied(self):
+        denied_client, _ = _client([_graph_row(project_id="proj-b", owner_id="bob")])
+        for suffix in ("schema", "claims"):
+            denied = denied_client.get(
+                f"/umrs/knowledge/graphs/g-abc/{suffix}",
+                params=_IDENTITY,
+                headers={"X-Project-ID": "proj-a"},
+            )
+            assert denied.status_code == 404
+            assert denied.headers["x-platform-error-code"] == "knowledgegraphs.not_found"
+        unknown_client, _ = _client([None])
+        unknown = unknown_client.get(
+            "/umrs/knowledge/graphs/does-not-exist/claims",
+            params=_IDENTITY,
+            headers={"X-Project-ID": "proj-a"},
+        )
+        assert unknown.status_code == 404
+        assert unknown.headers["x-platform-error-code"] == "knowledgegraphs.not_found"
+
+    def _assert_established_review_evidence(self):
+        rows = self._governed_claim_rows()
+        content = rows[0]["content"]
+        content.pop("evidence")
+        content["review"] = {"evidence_refs": ["artifact-review"]}
+        client, _ = _client([_graph_row(), rows])
+        resp = client.get(
+            "/umrs/knowledge/graphs/g-abc/claims",
+            params={**_IDENTITY, "subject": "subject-1"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["claims"][0]["evidence"] == ["artifact-review"]
+
+    def test_graph_schema_and_claims_routes(self):
+        self._assert_schema_route()
+        rows = self._governed_claim_rows()
+        self._assert_filtered_claims(rows)
+        self._assert_default_claims_and_bounds(rows)
+        self._assert_established_review_evidence()
+        self._assert_claim_access_denied()
+
     def test_content_default_graph_legacy_fallback(self):
         default_id = default_graph_id("proj-a")
         script = [

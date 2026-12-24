@@ -16,7 +16,9 @@ automatically.
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -342,6 +344,256 @@ def _resolved_ontology_block(request: Request, meta: dict[str, Any]) -> dict[str
     return {"graph_id": meta.get("graph_id", "?"), "ontology_error": "unresolved"}
 
 
+def _readable_graph(request: Request, identifier: str) -> Any:
+    """Resolve a graph exactly as the content route and apply its read gate."""
+    graph = _registry(request).resolve_graph(identifier)
+    scope = get_caller_scope(request)
+    if graph is None or not _graph_read_allowed(
+        request,
+        kind=graph.kind,
+        project_id=graph.project_id,
+        owner_id=graph.owner_id,
+        stored_access=graph.access,
+        scope=scope,
+    ):
+        raise_typed(
+            PlatformError.knowledgegraphs("not_found", f"Graph {identifier} not found")
+        )
+    return graph
+
+
+def _schema_payload(ontology: Any) -> dict[str, Any]:
+    """Project the ontology vocabulary into the typed R4 schema document."""
+    descriptions = dict(ontology.descriptions)
+    aliases = dict(ontology.aliases)
+    buckets = dict(ontology.class_buckets)
+    signatures = {
+        relation: {"domain": domain, "range": range_class}
+        for relation, domain, range_class in ontology.relation_signatures
+    }
+    classes = {
+        name: {
+            "name": name,
+            "description": descriptions.get(name, ""),
+            "aliases": list(aliases.get(name, ())),
+            "bucket": buckets.get(name),
+            "abstract": name in ontology.abstract_types,
+        }
+        for name in sorted(ontology.entity_types)
+    }
+    relations = {
+        name: {
+            "name": name,
+            "description": descriptions.get(name, ""),
+            "aliases": list(aliases.get(name, ())),
+            "transitive": name in ontology.transitive_relations,
+            **signatures.get(name, {}),
+        }
+        for name in sorted(ontology.relation_types)
+    }
+    return {"classes": classes, "relations": relations}
+
+
+@router.get("/{graph_id}/schema")
+async def get_graph_schema(graph_id: str, request: Request) -> dict[str, Any]:
+    """Return the resolved ontology and its bounded class/relation metadata."""
+    from umrs.knowledge.ontology import ontology_for_graph
+
+    from .knowledge_query import _ontology_registry_for
+
+    graph = _readable_graph(request, graph_id)
+    registry, conn = _ontology_registry_for(
+        getattr(request.app.state, "umrs_db_pool", None)
+    )
+    try:
+        ontology = ontology_for_graph(graph.to_dict(), registry=registry)
+    except ValueError as exc:
+        raise_typed(
+            PlatformError.knowledgegraphs(
+                "unavailable", f"Ontology for graph {graph_id} is unavailable"
+            ),
+            cause=exc,
+        )
+    finally:
+        if conn is not None:
+            request.app.state.umrs_db_pool.putconn(conn)
+    return {
+        "graph_id": graph.graph_id,
+        "ontology": ontology.to_dict(),
+        "schema": _schema_payload(ontology),
+    }
+
+
+def _claim_subject(content: Mapping[str, Any]) -> str:
+    subject = content.get("subject", content.get("subject_id", ""))
+    if isinstance(subject, Mapping):
+        return str(subject.get("id") or subject.get("subject_id") or "")
+    return str(subject or content.get("hypothesis_id") or "")
+
+
+def _claim_kind(row: Mapping[str, Any], content: Mapping[str, Any]) -> str:
+    label = str(row.get("label") or "")
+    if not content.get("kind") and label.startswith("finding:"):
+        return "finding"
+    if not content.get("kind") and label.startswith("hypothesis:"):
+        return "hypothesis"
+    return str(content.get("kind") or row.get("node_type") or "")
+
+
+def _claim_valid(content: Mapping[str, Any]) -> bool:
+    value = content.get("valid")
+    if value is None:
+        value = content.get("validity", True)
+    if isinstance(value, Mapping):
+        value = value.get("valid", True)
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "0", "no", "invalid", "expired"}
+    return bool(value)
+
+
+def _claim_content(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    raw_content = row.get("content")
+    if isinstance(raw_content, str):
+        try:
+            raw_content = json.loads(raw_content)
+        except (TypeError, ValueError):
+            raw_content = {}
+    return raw_content if isinstance(raw_content, Mapping) else {}
+
+
+def _claim_evidence(content: Mapping[str, Any]) -> Any:
+    if "evidence" in content:
+        return content["evidence"]
+    if "evidence_refs" in content:
+        return content["evidence_refs"]
+    review = content.get("review")
+    if isinstance(review, Mapping):
+        return review.get("evidence_refs", [])
+    return []
+
+
+def _claim_from_row(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    content = _claim_content(row)
+    kind = _claim_kind(row, content)
+    if kind not in {"finding", "hypothesis"}:
+        return None
+    claim = {
+        "claim_id": str(content.get("claim_id") or row.get("node_id") or ""),
+        "node_id": str(row.get("node_id") or ""),
+        "subject": _claim_subject(content),
+        "status": str(content.get("status") or row.get("status") or "proposed"),
+        "kind": kind,
+        "valid": _claim_valid(content),
+        "statement": content.get("statement", row.get("label") or ""),
+        "evidence": _claim_evidence(content),
+        "reason": content.get("reason", ""),
+        "project_id": row.get("project_id"),
+        "graph_id": row.get("graph_id"),
+    }
+    if "validity" in content:
+        claim["validity"] = content["validity"]
+    return claim
+
+
+def _claim_matches(
+    claim: Mapping[str, Any], *, subject: str | None, status: str | None, kind: str | None,
+    valid: bool | None
+) -> bool:
+    if subject is not None and str(claim.get("subject") or "") != subject:
+        return False
+    if status is not None and claim.get("status") != status:
+        return False
+    if kind is not None and claim.get("kind") != kind:
+        return False
+    return valid is None or claim.get("valid") is valid
+
+
+def _claim_rows(request: Request, graph: Any, *, subject: str | None, status: str | None,
+                kind: str | None, valid: bool | None, limit: int) -> Any:
+    """Read only the requested graph's candidate claims, with a hard SQL bound."""
+    from psycopg2.extras import RealDictCursor
+
+    legacy_default = bool(
+        graph.project_id and graph_id_is_default(graph.graph_id, graph.project_id)
+    )
+    clauses = [
+        "(graph_id = %s OR (%s AND graph_id = '' AND project_id = %s))",
+        (
+            "(node_type IN ('finding', 'hypothesis') "
+            "OR content->>'kind' IN ('finding', 'hypothesis') "
+            "OR label LIKE 'finding:%' OR label LIKE 'hypothesis:%' "
+            "OR content ? 'claim_id')"
+        ),
+    ]
+    params: list[Any] = [graph.graph_id, legacy_default, graph.project_id]
+    if subject is not None:
+        clauses.append(
+            "(content->>'subject' = %s OR content->>'subject_id' = %s "
+            "OR content->'subject'->>'id' = %s "
+            "OR content->'subject'->>'subject_id' = %s "
+            "OR content->>'hypothesis_id' = %s)"
+        )
+        params.extend([subject, subject, subject, subject, subject])
+    if status is not None:
+        clauses.append("COALESCE(content->>'status', status, 'proposed') = %s")
+        params.append(status)
+    if kind is not None:
+        clauses.append(
+            "COALESCE(content->>'kind', CASE "
+            "WHEN label LIKE 'finding:%' THEN 'finding' "
+            "WHEN label LIKE 'hypothesis:%' THEN 'hypothesis' "
+            "ELSE node_type END) = %s"
+        )
+        params.append(kind)
+    if valid is not None:
+        value = (
+            "LOWER(COALESCE(content->>'valid', content->'validity'->>'valid', "
+            "content->>'validity', 'true'))"
+        )
+        values = ("false", "0", "no", "invalid", "expired")
+        clauses.append(f"{value} {'NOT IN' if valid else 'IN'} (%s, %s, %s, %s, %s)")
+        params.extend(values)
+    params.append(limit)
+    sql = (
+        "SELECT node_id, project_id, label, node_type, content, status, graph_id, created_at "
+        "FROM knowledge_nodes WHERE " + " AND ".join(clauses) +
+        " ORDER BY created_at DESC, node_id DESC LIMIT %s"
+    )
+    return _pool_fetch(
+        request, sql, tuple(params), many=True, cursor_factory=RealDictCursor
+    )
+
+
+@router.get("/{graph_id}/claims")
+async def get_graph_claims(
+    graph_id: str,
+    request: Request,
+    subject: str | None = Query(None, max_length=200),
+    status: str | None = Query(None, max_length=80),
+    kind: str | None = Query(None, max_length=80),
+    valid: bool | None = Query(None),
+    limit: int = Query(100, ge=1, le=1000),
+) -> dict[str, Any]:
+    """Return governed finding/hypothesis claims for one readable graph."""
+    graph = _readable_graph(request, graph_id)
+    rows = _claim_rows(
+        request, graph, subject=subject, status=status, kind=kind, valid=valid, limit=limit
+    )
+    if rows is None:
+        raise_typed(PlatformError.knowledgegraphs("unavailable", "Knowledge store unavailable"))
+    claims = []
+    for row in rows:
+        claim = _claim_from_row(row)
+        same_project = claim is not None and str(claim.get("project_id") or "") == str(
+            graph.project_id or ""
+        )
+        if same_project and _claim_matches(
+            claim, subject=subject, status=status, kind=kind, valid=valid
+        ):
+            claims.append(claim)
+    return {"graph_id": graph.graph_id, "claims": claims[:limit]}
+
+
 @router.get("/{graph_id}/content")
 async def get_graph_content(
     graph_id: str,
@@ -526,7 +778,14 @@ _CIRCLE_ROSTER_SQL = (
 _SHARE_RULE = "ADR-118 D-8"
 
 
-def _pool_fetch(request: Request, sql: str, params: tuple[Any, ...], *, many: bool) -> Any:
+def _pool_fetch(
+    request: Request,
+    sql: str,
+    params: tuple[Any, ...],
+    *,
+    many: bool,
+    cursor_factory: Any = None,
+) -> Any:
     """One read on the request pool; None when the pool is absent or the
     read fails (each caller decides what unreadable means: fail closed)."""
     pool = getattr(request.app.state, "umrs_db_pool", None)
@@ -534,7 +793,11 @@ def _pool_fetch(request: Request, sql: str, params: tuple[Any, ...], *, many: bo
         return None
     conn = pool.getconn()
     try:
-        cur = conn.cursor()
+        cur = (
+            conn.cursor()
+            if cursor_factory is None
+            else conn.cursor(cursor_factory=cursor_factory)
+        )
         cur.execute(sql, params)
         return cur.fetchall() if many else cur.fetchone()
     except Exception:  # unreadable is answered by the caller (fail closed)
