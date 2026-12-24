@@ -8,7 +8,8 @@ existing SSH path (the login-node helper, ``umrs_step_helper.py``):
    (the parents' recorded outputs, physical keys in the parent output
    bucket) plus the trigger inputs its ``stage_inputs`` declares. Every
    bucket must be the run owner's (the owner-scope rule ported from the
-   parked ``wip/step-lane-2026-09-25`` ``step_credentials.py``) or the run's
+   parked ``wip/step-lane-2026-09-25`` ``step_credentials.py``), the bucket
+   pair the run's verified project bound (ADR-077) or the run's
    in-memory store; per-object, per-step and object-count caps apply.
 2. :func:`stage_in` — one tar stream built member by member from the S3
    bodies (nothing is buffered whole), written to the helper's ``stage-in``
@@ -352,9 +353,67 @@ def _check_owned(bucket: str, owner: str) -> None:
     _check_registered(bucket, owner)
 
 
-def check_bucket_scope(bucket: str, owner: str, run_buckets: Iterable[str]) -> None:
-    """Refuse *bucket* unless the run owner owns it or it is the run's own
-    in-memory store (held by the server, invisible to anyone else)."""
+def _bound_refusal(bucket: str, why: str) -> StepExecutionError:
+    return StepExecutionError(
+        "setup", f"bucket {bucket!r} is refused: {why}; nothing was staged"
+    )
+
+
+def _is_project_member(bucket: str, owner: str, project: str) -> bool:
+    from umrs.shared.storage.user_buckets import is_live_member
+
+    try:
+        return is_live_member(owner, project)
+    except Exception as exc:  # unreadable membership admits nothing
+        raise _bound_refusal(
+            bucket, f"the run owner's membership of project {project!r} is unreadable"
+        ) from exc
+
+
+def _bound_bucket_admits(bucket: str, owner: str, project: str, s3_client: Any) -> bool:
+    """Whether *bucket* is the pair the run's verified *project* bound
+    (ADR-077). False when it is not; a named refusal when it is but *owner*
+    is no live member, or *s3_client* (the run's store) is another store: the
+    project chose the bucket name, so in any other store it proves nothing."""
+    from umrs.shared.storage.project_storage import (
+        ProjectStorageUnavailable,
+        bound_bucket_locator,
+        client_uses,
+    )
+
+    try:
+        locator = bound_bucket_locator(project, bucket) if project else None
+    except ProjectStorageUnavailable as exc:
+        raise _bound_refusal(
+            bucket, f"the storage binding of project {project!r} is unreadable"
+        ) from exc
+    if locator is None:
+        return False
+    if not _is_project_member(bucket, owner, project):
+        raise _bound_refusal(
+            bucket, f"the run owner is not a member of project {project!r}"
+        )
+    if not client_uses(s3_client, locator):
+        raise _bound_refusal(
+            bucket,
+            f"this run does not use the store project {project!r} is bound to "
+            "now (start a new run if the binding changed)",
+        )
+    return True
+
+
+def check_bucket_scope(
+    bucket: str,
+    owner: str,
+    run_buckets: Iterable[str],
+    *,
+    project: str = "",
+    s3_client: Any = None,
+) -> None:
+    """Refuse *bucket* unless the run owner owns it, it is the bucket pair
+    the run's verified *project* bound (ADR-077; *s3_client* is the run's
+    store), or it is the run's own in-memory store (held by the server,
+    invisible to anyone else)."""
     if bucket in _IN_MEMORY_BUCKETS:
         if bucket in set(run_buckets):
             return
@@ -363,18 +422,26 @@ def check_bucket_scope(bucket: str, owner: str, run_buckets: Iterable[str]) -> N
             f"bucket {bucket!r} is the in-memory store of another run; a staged "
             "step reads only its own run's store",
         )
-    _check_owned(bucket, owner)
+    try:
+        _check_owned(bucket, owner)
+    except StepExecutionError:
+        if not _bound_bucket_admits(bucket, owner, project, s3_client):
+            raise
 
 
 # ── stage plan ──────────────────────────────────────────────────────────────
 
 
 def stage_request(
-    spec: Mapping[str, Any], params: Mapping[str, Any] | None, owner: str | None
+    spec: Mapping[str, Any],
+    params: Mapping[str, Any] | None,
+    owner: str | None,
+    project: str | None = None,
 ) -> dict[str, Any]:
     """The staging request the runner puts into ``ctx.metadata`` under
     :data:`STAGE_REQUEST_METADATA_KEY`: the run owner, the step name, its
-    declared ``stage_inputs`` and only the trigger params those name."""
+    declared ``stage_inputs`` and only the trigger params those name.
+    *project* is the server-verified project, never ``params.project_id``."""
     try:
         stage_inputs = parse_stage_inputs(spec.get("stage_inputs"))
     except ValueError as exc:
@@ -387,6 +454,8 @@ def stage_request(
         "stage_inputs": stage_inputs,
         "params": named,
     }
+    if project:
+        request["project"] = project
     manifest = manifest_of(params)
     if manifest is not None:  # ADR-115 D-7: the run's frozen input manifest
         request["input_manifest"] = manifest
@@ -560,13 +629,18 @@ def _declared_refs(
     return list(dict.fromkeys(refs)), prefixes
 
 
-def _check_scopes(ctx: StepContext, owner: str, buckets: list[str]) -> None:
+def _check_scopes(
+    ctx: StepContext, req: Mapping[str, Any], s3_client: Any, buckets: list[str]
+) -> None:
+    owner, project = str(req["owner"]), str(req.get("project") or "")
     run_buckets = [
         b for b in (ctx.input_bucket, ctx.output_bucket, ctx.parent_output_bucket) if b
     ]
     for bucket in dict.fromkeys([ctx.output_bucket, *buckets]):
         _bucket_name(bucket)
-        check_bucket_scope(bucket, owner, run_buckets)
+        check_bucket_scope(
+            bucket, owner, run_buckets, project=project, s3_client=s3_client
+        )
 
 
 def _sized_objects(
@@ -607,7 +681,7 @@ def build_stage_plan(
     req = _request(ctx, request)
     refs, prefixes = _declared_refs(ctx, req)
     _check_count(len(refs), caps)
-    _check_scopes(ctx, str(req["owner"]), [b for b, _ in refs + prefixes])
+    _check_scopes(ctx, req, s3_client, [b for b, _ in refs + prefixes])
     staged = _sized_objects(s3_client, refs, prefixes, caps)
     _check_frozen(req, staged)
     _check_totals(staged, caps)

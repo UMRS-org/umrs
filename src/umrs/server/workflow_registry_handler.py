@@ -1437,7 +1437,7 @@ def _launch_workflow_from_catalog(
     plan_factory = _endpoint_plan_factory(
         workflow_json, router, client_id, verified_project, params, intent
     )
-    # The HPC lane rule alone may also use an ingest event's project.
+    # The HPC lane rule and the stager may also use an ingest event's project.
     hpc_project = verified_project or user_work_project
 
     def _runner(record_to_run):
@@ -2210,8 +2210,9 @@ def _handle_run_workflow(
 
     ``user_work_project`` is set only by :func:`run_ingest_workflow`: the
     ingest event's project, which the HPC lane rule (ADR-112) uses when no
-    verified caller project exists. It grants nothing else (no ADR-080
-    project share, no verified provenance).
+    verified caller project exists. A staged step may also use the bucket
+    that project bound (ADR-077), if the owner is a live member. It grants
+    nothing else (no ADR-080 project share, no verified provenance).
 
     A workflow that declares ``selection`` (ADR-115 D-7) has the selected
     objects read and frozen here, for every caller (HTTP trigger, plan
@@ -2401,7 +2402,8 @@ def run_ingest_workflow(
     *client_id* is the workflow's owner and *event_project* the project the
     upload route recorded for the ingested object, passed only when the owner
     belongs to it (:mod:`umrs.server.workflow_triggers`). It counts for the
-    HPC lane rule alone (ADR-112 A.3.4, review 2026-11-08): before, an ingest
+    HPC lane rule (ADR-112 A.3.4, review 2026-11-08) and for the bucket that
+    project bound (ADR-077), and nothing else: before, an ingest
     run had no verified project and every allow-listed upload's staged run
     was refused. No ZMQ payload reaches this entry, and a payload's
     ``_identity_verified`` claim is dropped as on every untrusted path.
