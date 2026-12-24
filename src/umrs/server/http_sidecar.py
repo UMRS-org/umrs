@@ -195,6 +195,31 @@ def _init_model_store(app, db_pool):
         )
 
 
+def _reseal_mcp_credentials(mcp_store) -> None:
+    """Seal MCP credentials an older version stored in plaintext.
+
+    Here and not in a migration, because SQL has no key. A failure never stops
+    the boot: the registry still serves, and without a key a call that needs a
+    credential is refused by name.
+    """
+    from umrs.mcp.credentials import KEY_HELP, MCPCredentialError
+
+    try:
+        sealed = mcp_store.reseal_plaintext_credentials()
+    except MCPCredentialError as exc:
+        logger.error(
+            "MCP credentials are stored in PLAINTEXT and not usable (%s): %s, "
+            "then restart",
+            exc.reason,
+            KEY_HELP,
+        )
+    except Exception as exc:  # noqa: BLE001 — boot must survive per-component failures
+        logger.warning("MCP credentials not checked at boot: %s", type(exc).__name__)
+    else:
+        if sealed:
+            logger.info("Sealed the stored credentials of %d MCP server(s)", sealed)
+
+
 def _init_mcp_store(app, db_pool):
     """Initialize the MCP server store."""
     try:
@@ -212,6 +237,7 @@ def _init_mcp_store(app, db_pool):
         # in a read transaction until the R-14 reaper killed it and every
         # /umrs/mcp/* call 500'd (live bdrt 2026-09-27).
         mcp_store = MCPServerStore(pool=db_pool)
+        _reseal_mcp_credentials(mcp_store)
         set_mcp_store(mcp_store)
         # ADR-053: the jobs-lane D-22 registry rides the same store instance
         # (installed on the jobs adapters module, never an api import).
@@ -1329,6 +1355,12 @@ def _create_app():
 
     logger.info("user work record check: %s", user_work_record_mode())
 
+    # server_umrs.main() checked it before any run was dispatched; an app
+    # started without main() is checked here, before its lifespan dispatches.
+    from umrs.server.step_executor import step_executor_setting
+
+    logger.info("step executor: %s", step_executor_setting())
+
     # Correlation ID middleware: extracts X-Request-ID from Gateway (NGINX)
     # or X-Correlation-ID from R4 SDK; makes it available via get_request_id().
     from umrs.server.correlation import CorrelationIDMiddleware
@@ -1534,9 +1566,9 @@ def _create_app_or_refuse():
 
     Any build failure leaves the daemon running without its sidecar, except
     a database behind its migrations under ``UMRS_REQUIRE_MIGRATED=1``, a
-    misspelt ``UMRS_VENUE_ADMIN`` or ``UMRS_USER_WORK_REQUIRES_RECORD`` and a
-    wrong ``JWT_*`` token setting: those stop the whole server process with exit
-    code :data:`REFUSE_TO_START_EXIT_CODE`. The sidecar runs on a daemon thread, so
+    misspelt ``UMRS_VENUE_ADMIN``, ``UMRS_USER_WORK_REQUIRES_RECORD`` or
+    ``UMRS_STEP_EXECUTOR`` and a wrong ``JWT_*`` token setting: those stop the
+    whole server process with exit code :data:`REFUSE_TO_START_EXIT_CODE`. The sidecar runs on a daemon thread, so
     raising here would stop only the thread; a SIGTERM to itself is ignored
     when the server is PID 1 in a container (no handler is installed, and the
     kernel drops default-action signals to a namespace's init), so it exits
@@ -1544,6 +1576,7 @@ def _create_app_or_refuse():
     """
     from umrs.admin.venue_admin import VenueAdminModeError
     from umrs.server.migration_guard import PendingMigrationsError
+    from umrs.server.step_executor import StepExecutorNameError
     from umrs.shared.hpc_user_work_access import UserWorkRecordModeError
     from umrs.shared.site_tokens import JWTSettingsError
 
@@ -1553,6 +1586,7 @@ def _create_app_or_refuse():
         PendingMigrationsError,
         VenueAdminModeError,
         UserWorkRecordModeError,
+        StepExecutorNameError,
         JWTSettingsError,
     ) as exc:
         logger.critical("UMRS server refuses to start: %s", exc)

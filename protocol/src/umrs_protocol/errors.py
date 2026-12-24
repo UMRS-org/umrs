@@ -292,6 +292,10 @@ MCP_ERRORS = {
     # any existing lane (no trusted:<host> venue rail exists yet) —
     # 403 by name, never approximated.
     "mcp.trust_class_denied": 403,
+    # Stored credentials are sealed: no key on this server / a stored
+    # credential the present key does not open (register it again).
+    "mcp.sealing_unavailable": 503,
+    "mcp.credential_unreadable": 409,
 }
 
 KNOWLEDGE2_ERRORS = {
