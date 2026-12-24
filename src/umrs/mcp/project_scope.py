@@ -21,6 +21,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from umrs.mcp.store import MCPServerNotFoundError
+
 
 def project_key(value: Any) -> str:
     """The registry's project key: NULL, '' and padding all mean global."""
@@ -39,6 +41,23 @@ def _lookup(registry: Any, project: str, server_id: str, server_name: str):
     return registry.get_server_by_name(server_name, project_id=project)
 
 
+def find_server_for_project(
+    registry: Any, *, project_id: str, server_id: str = "", server_name: str = ""
+) -> Any | None:
+    """Like :func:`resolve_server_for_project`, but a lookup that failed (the
+    database did not answer) raises: it does not say the row is gone."""
+    project = project_key(project_id)
+    if not project:
+        return None
+    try:
+        server = _lookup(registry, project, server_id, server_name)
+    except (MCPServerNotFoundError, LookupError):
+        return None
+    if server is None or not server_visible_to(server, project):
+        return None
+    return server
+
+
 def resolve_server_for_project(
     registry: Any,
     *,
@@ -52,13 +71,12 @@ def resolve_server_for_project(
     refuses the same way, so the answer is no existence oracle across
     projects. An empty ``project_id`` resolves nothing (fail closed).
     """
-    project = project_key(project_id)
-    if not project:
-        return None
     try:
-        server = _lookup(registry, project, server_id, server_name)
+        return find_server_for_project(
+            registry,
+            project_id=project_id,
+            server_id=server_id,
+            server_name=server_name,
+        )
     except Exception:  # noqa: BLE001 — the caller names the refusal
         return None
-    if server is None or not server_visible_to(server, project):
-        return None
-    return server

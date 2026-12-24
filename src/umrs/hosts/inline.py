@@ -306,6 +306,31 @@ def worker_run_args(
     return WorkerRunArgs(argv=argv)
 
 
+def squid_run_args(conf_dir: Path, image: str, *, allowlist: bool) -> tuple[str, ...]:
+    """The hardened squid container's options and image (sessions and MCP)."""
+    volumes = ["-v", f"{conf_dir}/squid.conf:/etc/squid/squid.conf:ro,z"]
+    if allowlist:
+        volumes += ["-v", f"{conf_dir}/squid-allow.txt:/etc/squid/allow.txt:ro,z"]
+    return (
+        "--read-only",
+        # Squid drops to the proxy user (uid 13) at boot.
+        "--cap-drop",
+        "ALL",
+        "--cap-add",
+        "SETUID",
+        "--cap-add",
+        "SETGID",
+        "--tmpfs",
+        "/var/spool/squid:rw,size=32m",
+        "--tmpfs",
+        "/var/log/squid:rw,size=16m",
+        "--tmpfs",
+        "/var/run/squid:rw,size=4m",
+        *volumes,
+        image,
+    )
+
+
 # ── Provisioner ──────────────────────────────────────────────────────────
 
 
@@ -476,37 +501,17 @@ class InlineHostRuntime:
             cfg.nginx_image,
         )
         if cfg.web_policy != "none":
-            squid_volumes = [
-                "-v",
-                f"{session_dir}/squid.conf:/etc/squid/squid.conf:ro,z",
-            ]
-            if cfg.web_policy == "allowlist":
-                squid_volumes += [
-                    "-v",
-                    f"{session_dir}/squid-allow.txt:/etc/squid/allow.txt:ro,z",
-                ]
             self._run_ok(
                 "squid",
                 "run",
                 "-d",
                 "--pod",
                 f"egress-{cfg.session_id}",
-                "--read-only",
-                # Squid drops to the proxy user (uid 13) at boot.
-                "--cap-drop",
-                "ALL",
-                "--cap-add",
-                "SETUID",
-                "--cap-add",
-                "SETGID",
-                "--tmpfs",
-                "/var/spool/squid:rw,size=32m",
-                "--tmpfs",
-                "/var/log/squid:rw,size=16m",
-                "--tmpfs",
-                "/var/run/squid:rw,size=4m",
-                *squid_volumes,
-                cfg.squid_image,
+                *squid_run_args(
+                    session_dir,
+                    cfg.squid_image,
+                    allowlist=cfg.web_policy == "allowlist",
+                ),
             )
         result.steps.append("egress-pod")
 
@@ -584,21 +589,27 @@ class InlineHostRuntime:
 
     def teardown(self, session_id: str) -> None:
         """Delete real resources; any failure stays retryable and unmasked."""
-        failures = self._delete_podman_resources(session_id)
-        if failures:
-            raise TeardownError(session_id, failures)
+        self._delete_podman_resources(session_id)
         self._remove_session_dir(session_id)
         self._revoke_session_leases(session_id)
         logger.info("teardown complete for session %s", session_id)
 
-    def _delete_podman_resources(self, sid: str) -> list[str]:
-        failures: list[str] = []
-        actions = (
-            ("container", ("rm", "-f", f"worker-{sid}")),
-            ("pod", ("pod", "rm", "-f", f"egress-{sid}")),
-            ("network", ("network", "rm", f"sess-{sid}")),
-            ("secret", ("secret", "rm", f"{SECRET_NAME_PREFIX}{sid}-token")),
+    def _delete_podman_resources(self, sid: str) -> None:
+        self._delete_all(
+            sid,
+            (
+                ("container", ("rm", "-f", f"worker-{sid}")),
+                ("pod", ("pod", "rm", "-f", f"egress-{sid}")),
+                ("network", ("network", "rm", f"sess-{sid}")),
+                ("secret", ("secret", "rm", f"{SECRET_NAME_PREFIX}{sid}-token")),
+            ),
         )
+
+    def _delete_all(
+        self, sid: str, actions: tuple[tuple[str, tuple[str, ...]], ...]
+    ) -> None:
+        """Run every delete; name the ones that failed (absent is success)."""
+        failures: list[str] = []
         for resource, action in actions:
             try:
                 proc = self._podman(*action)
@@ -606,7 +617,8 @@ class InlineHostRuntime:
                     failures.append(resource)
             except Exception:  # noqa: BLE001 — normalize all runner failures
                 failures.append(resource)
-        return failures
+        if failures:
+            raise TeardownError(sid, failures)
 
     def _remove_session_dir(self, sid: str) -> None:
         try:

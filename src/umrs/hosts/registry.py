@@ -173,7 +173,7 @@ class _MemoryHosts:
     def __init__(self) -> None:
         self._rows: dict[tuple[str, str], HostRecord] = {}
 
-    def upsert(self, record: HostRecord) -> HostRecord:
+    def upsert(self, record: HostRecord, _cur: Any = None) -> HostRecord:
         key = (record.venue, record.host_id)
         now = _now()
         current = self._rows.get(key)
@@ -287,7 +287,7 @@ class _PgHosts:
     def __init__(self, pool: Any) -> None:
         self._pool = pool
 
-    def upsert(self, record: HostRecord) -> HostRecord:
+    def upsert(self, record: HostRecord, cur: Any = None) -> HostRecord:
         params = (
             record.venue,
             record.host_id,
@@ -297,7 +297,10 @@ class _PgHosts:
             json.dumps(record.capacity),
             json.dumps(record.isolation),
         )
-        return _record(self._one(_UPSERT_SQL, params))
+        if cur is None:
+            return _record(self._one(_UPSERT_SQL, params))
+        cur.execute(_UPSERT_SQL, params)
+        return _record(cur.fetchone())
 
     def heartbeat(self, venue: str, host_id: str) -> HostRecord | None:
         row = self._one(_HEARTBEAT_SQL, (venue, host_id))
@@ -385,11 +388,13 @@ class HostRegistry:
         labels: dict[str, Any] | None = None,
         capacity: dict[str, Any] | None = None,
         isolation: dict[str, Any] | None = None,
+        cur: Any = None,
     ) -> HostRecord:
         """Insert or refresh a host (idempotent: one row per host id).
 
         A re-registration counts as a heartbeat; a ``draining`` host stays
-        draining, a ``down`` one comes back ``active``."""
+        draining, a ``down`` one comes back ``active``. With ``cur`` the row
+        is written in the caller's transaction."""
         if not host_id:
             raise HostRegistryError("hosts.invalid", "host id is empty")
         if launch_mode not in HOST_LAUNCH_MODES:
@@ -403,7 +408,7 @@ class HostRegistry:
             capacity=dict(capacity or {}),
             isolation=dict(isolation or {}),
         )
-        return self._backend.upsert(record)
+        return self._backend.upsert(record, cur)
 
     def heartbeat(self, host_id: str) -> HostRecord | None:
         """Stamp a heartbeat; None when the host is not registered (removed)."""

@@ -6,23 +6,48 @@ the local child-process lane; this kind is UMRS's durable accounting
 row for a server INSTANCE — one job per running instance, attempt =
 the instance's life, status = the registry truth (health-checked).
 
-The start-on-front-end EXECUTOR (launching the mcp-trusted pod) is the
-named tail: it needs the per-server manifest format (ADR-061's
-``hatch.json`` capabilities) that the SANDBOX-PROFILES-MAP names. What
-lands now is the durable lane's full shape: the kind, the spec contract
-(registry-resolved, never invented), and the health-check status
-checker driving the lifecycle truth.
+A server registered with ``placement: frontend`` is started by UMRS on
+the front (``jobs/mcp_executor.py``, SH-M2); its attempt fails
+``mcp.executor_unavailable`` where the site configured no MCP image. Any
+other placement is accounted for only: the instance runs elsewhere and the
+checker probes its registered URL.
 """
 
 from __future__ import annotations
 
+import asyncio
+import functools
+import logging
+import time
 from typing import Any
 
-from ..mcp.project_scope import project_key, resolve_server_for_project
+import aiohttp
+
+from umrs.hosts.mcp_launch import EXECUTOR_UNAVAILABLE, McpLaunchError
+
+from ..mcp import egress
+from ..mcp.project_scope import (
+    find_server_for_project,
+    project_key,
+    resolve_server_for_project,
+)
+from .backend_refs import parse_backend_ref
+from .mcp_executor import (
+    REAPER,
+    McpFrontExecutor,
+    end_instance,
+    front_executor,
+    get_health,
+)
 from .models import Job, JobType
 from .monitor import AttemptCheckResult, BackendStatusChecker
+from .store import register_process_job_terminal_listener
+
+logger = logging.getLogger(__name__)
 
 _REF_PREFIX = "mcp_server|"
+#: How long after boot a start waits for the HTTP sidecar's registry.
+REGISTRY_BOOT_WAIT_S = 60.0
 
 
 def validate_mcp_server_spec(spec: dict) -> dict:
@@ -70,18 +95,41 @@ def _registry_from(factory: Any) -> Any:
     return factory
 
 
+def _installed_registry() -> Any:
+    """The registry the HTTP sidecar installed, or None before it did. The
+    durable runtime builds this lane first, so it is read at every use."""
+    from .adapters import _mcp_registry_factory
+
+    return _mcp_registry_factory()
+
+
+@functools.cache
+def _boot_deadline() -> float:
+    """Fixed by the first call, when the lane is first built."""
+    return time.monotonic() + REGISTRY_BOOT_WAIT_S
+
+
+async def _registry_for_start(factory: Any) -> Any:
+    """The registry; right after boot, wait for the sidecar to install it."""
+    while (registry := _registry_from(factory)) is None:
+        if factory is not _installed_registry or time.monotonic() > _boot_deadline():
+            return None
+        await asyncio.sleep(0.2)
+    return registry
+
+
 class McpServerBackend:
     """Register the instance row; the registry is the runtime truth.
 
-    The launch executor is the named tail (mcp-trusted manifest); the
-    backend's submit resolves the registry row (fail-named when absent)
-    and stamps the instance ref — the health checker owns lifecycle
-    truth from there.
+    Submit resolves the registry row (fail-named when absent), starts a
+    ``frontend`` server's instance, and stamps the instance ref — the
+    health checker owns lifecycle truth from there.
     """
 
-    def __init__(self, registry=None) -> None:
+    def __init__(self, registry=None, executor=front_executor) -> None:
         # registry: an awaitable/sync factory returning the MCP store
         self._registry_factory = registry
+        self._executor_factory = executor
 
     @property
     def backend_name(self) -> str:
@@ -89,10 +137,11 @@ class McpServerBackend:
 
     async def submit_job(self, job: Job, attempt) -> str:
         spec = _job_scoped_spec(job)
-        if self._registry_factory is None:
+        registry = await _registry_for_start(self._registry_factory)
+        if registry is None:
             return f"{_REF_PREFIX}degraded=no_registry"
         server = resolve_server_for_project(
-            _registry_from(self._registry_factory),
+            registry,
             project_id=spec["project_id"],
             server_id=spec["server_id"],
             server_name=spec["server_name"],
@@ -100,8 +149,21 @@ class McpServerBackend:
         if server is None:
             # Absent and another project's row refuse alike (no oracle).
             return f"{_REF_PREFIX}error=server_not_in_registry"
-        attempt.metrics["mcp_server_id"] = str(getattr(server, "server_id", ""))
-        return f"{_REF_PREFIX}id={getattr(server, 'server_id', '')}"
+        server_id = str(getattr(server, "server_id", ""))
+        attempt.metrics["mcp_server_id"] = server_id
+        ref = f"{_REF_PREFIX}id={server_id}"
+        if getattr(server, "placement", "local") != "frontend":
+            return ref
+        address = await asyncio.to_thread(
+            _required(self._executor_factory()).start, job, attempt, server.name
+        )
+        return f"{ref}|instance={address}"
+
+
+def _required(executor: McpFrontExecutor | None) -> McpFrontExecutor:
+    if executor is None:
+        raise McpLaunchError(EXECUTOR_UNAVAILABLE, "no durable job service runs here")
+    return executor
 
 
 def _is_ip(host: str) -> bool:
@@ -118,12 +180,10 @@ async def _probe_server(url: str) -> tuple[bool, str]:
     """One HTTP probe of the server's health endpoint; (ok, named detail)."""
     import urllib.parse
 
-    import httpx
-
-    from ..mcp import egress
-
     # Same rule as a proxied call (mcp/egress.py): never probe a non-public
-    # address a registered name or literal points at (2026-12-23).
+    # address a registered name or literal points at (2026-12-23). The checked
+    # session repeats it on the addresses it connects to, so a name that
+    # resolves differently the second time is refused too.
     host = urllib.parse.urlparse(url).hostname or ""
     refusal = (
         egress.address_refusal(host)
@@ -132,12 +192,8 @@ async def _probe_server(url: str) -> tuple[bool, str]:
     )
     if refusal:
         return False, "blocked address"
-    try:
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
-            response = await client.get(f"{url.rstrip('/')}/health")
-        return response.status_code < 500, f"http {response.status_code}"
-    except Exception as exc:  # noqa: BLE001 — the probe names its class
-        return False, type(exc).__name__
+    async with egress.checked_session(aiohttp.ClientTimeout(total=10)) as session:
+        return await get_health(session, url)
 
 
 class McpServerStatusChecker(BackendStatusChecker):
@@ -145,10 +201,13 @@ class McpServerStatusChecker(BackendStatusChecker):
 
     Healthy → running (a long-lived instance: the attempt IS its life);
     probe failure → failed with the named probe detail; degraded or
-    absent-registry refs → failed named (never a silent pass)."""
+    absent-server refs → failed named (never a silent pass); a registry that
+    does not answer → unknown, asked again next cycle. An instance
+    the front started is checked by its executor, never through a URL."""
 
-    def __init__(self, registry_factory=None) -> None:
+    def __init__(self, registry_factory=None, executor=front_executor) -> None:
         self._registry_factory = registry_factory
+        self._executor_factory = executor
 
     @property
     def job_type(self) -> JobType:
@@ -157,17 +216,22 @@ class McpServerStatusChecker(BackendStatusChecker):
     def _server_url(
         self, server_id: str, project_id: str
     ) -> tuple[str, AttemptCheckResult | None]:
-        """The registered instance URL, or the named failure result.
+        """The registered instance URL, or the result that ends the check.
 
         The row must still be visible to the job's project (ADR-098 D-11).
         """
-        if self._registry_factory is None:
-            return "", AttemptCheckResult.failed("MCP registry unavailable")
-        server = resolve_server_for_project(
-            _registry_from(self._registry_factory),
-            project_id=project_id,
-            server_id=server_id,
-        )
+        registry = _registry_from(self._registry_factory)
+        if registry is None:
+            return "", AttemptCheckResult.unknown()
+        try:
+            server = find_server_for_project(
+                registry, project_id=project_id, server_id=server_id
+            )
+        except Exception as exc:  # noqa: BLE001 — no answer is not an absent row
+            logger.warning(
+                "MCP server %r not looked up: %s", server_id, type(exc).__name__
+            )
+            return "", AttemptCheckResult.unknown()
         if server is None:
             return "", AttemptCheckResult.failed(
                 f"MCP server {server_id!r} left the registry"
@@ -185,10 +249,13 @@ class McpServerStatusChecker(BackendStatusChecker):
             return AttemptCheckResult.failed(
                 "mcp_server submitted without a registry-resolved instance"
             )
-        server_id = ref[len(_REF_PREFIX) + len("id=") :]
+        fields = parse_backend_ref(ref)
+        server_id = fields.get("id", "")
         url, refusal = self._server_url(
             server_id, project_key(getattr(job, "project_id", None))
         )
+        if "instance" in fields:
+            return await self._check_instance(attempt, job, fields["instance"], refusal)
         if refusal is not None:
             return refusal
         ok, detail = await _probe_server(url)
@@ -198,9 +265,32 @@ class McpServerStatusChecker(BackendStatusChecker):
             return result
         return AttemptCheckResult.failed(f"instance unhealthy: {detail}")
 
+    async def _check_instance(
+        self,
+        attempt: Any,
+        job: Job,
+        recorded: str,
+        refusal: AttemptCheckResult | None,
+    ) -> AttemptCheckResult:
+        executor = self._executor_factory()
+        if executor is None:
+            return AttemptCheckResult.unknown()
+        if refusal is not None:
+            return await executor.settled(job.job_id, attempt, refusal)
+        return await executor.check(job.job_id, attempt, recorded)
+
 
 def build_mcp_server_services(registry_factory=None):
-    """Adapter-registry entry: backend + checker sharing one registry."""
+    """Adapter-registry entry: backend + checker sharing one registry
+    (without one, whatever the sidecar has installed at the time of use).
+
+    Runs before boot reconciliation, so an instance whose attempt a restart
+    lost is removed by the same listener as a cancelled or failed one."""
+    register_process_job_terminal_listener(end_instance)
+    REAPER.start()
+    _boot_deadline()
+    if registry_factory is None:
+        registry_factory = _installed_registry
     return {
         "backend": McpServerBackend(registry=registry_factory),
         "checker": McpServerStatusChecker(registry_factory=registry_factory),
