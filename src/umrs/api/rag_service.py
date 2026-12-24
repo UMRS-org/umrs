@@ -34,6 +34,11 @@ from umrs.orchestrator.endpoint_registry import (
     RegisteredEndpoint,
     get_registry,
 )
+from umrs.orchestrator.registry_route import (
+    RegistryRouteRefused,
+    gate_rows,
+    gated_setting_url,
+)
 from umrs.orchestrator.site_config import get_site_config
 from umrs.rag.search import (
     CrossEncoderReranker,
@@ -787,8 +792,47 @@ def _collect_registry_candidates(
             )
 
 
-def _build_llm_candidates() -> list[ResolvedLLMEndpoint]:
-    """Build an ordered list of QA LLM candidates.
+def _llm_registry_rows() -> list[RegisteredEndpoint]:
+    """The rows the answer model may come from, before the class gate."""
+    try:
+        # ADR-122 D-5: this service resolver has no caller; without a
+        # project it lists every row, and an owner-base one is never its.
+        return project_base_rows(
+            get_registry().list_all(
+                project_id=os.getenv("UMRS_RAG_LLM_PROJECT_ID") or None
+            )
+        )
+    except Exception:
+        return []
+
+
+def _gated_llm_backends(
+    project_id: str,
+) -> tuple[str, list[RegisteredEndpoint], RegistryRouteRefused | None]:
+    """``(VLLM_BASE_URL, registry rows, refusal)`` for a question of
+    *project_id*, through its ADR-062 class gate (gap D-63). A refused
+    ``VLLM_BASE_URL`` counts as unset; the refusal is kept, so a question
+    left with no backend can name it."""
+    refusal = None
+    try:
+        base_url = gated_setting_url(
+            project_id,
+            "VLLM_BASE_URL",
+            os.getenv("VLLM_BASE_URL", ""),
+            deprecated=False,
+        )
+    except RegistryRouteRefused as exc:
+        logger.warning("RAG answer model: %s", exc)
+        base_url, refusal = "", exc
+    rows = _llm_registry_rows()
+    admitted = gate_rows(rows, project_id)
+    if rows and not admitted:
+        refusal = refusal or RegistryRouteRefused(project_id, None)
+    return base_url, admitted, refusal
+
+
+def _build_llm_candidates(project_id: str) -> list[ResolvedLLMEndpoint]:
+    """Build an ordered list of QA LLM candidates for *project_id*'s question.
 
     Precedence:
     1. Explicit `VLLM_BASE_URL` override when configured.
@@ -796,6 +840,9 @@ def _build_llm_candidates() -> list[ResolvedLLMEndpoint]:
     3. Other ready registry endpoints that do not look like ingestion models.
     4. Stale transitional registry endpoints when readiness status lags.
     5. Default localhost fallback (`http://localhost:8000/v1`).
+
+    Raises :class:`RegistryRouteRefused` when the project's class refused a
+    backend and no other candidate is left.
     """
     _inject_site_env_defaults()
 
@@ -803,7 +850,6 @@ def _build_llm_candidates() -> list[ResolvedLLMEndpoint]:
         "UMRS_RAG_LLM_MODEL",
         "microsoft/Phi-3-mini-4k-instruct",
     )
-    desired_project = os.getenv("UMRS_RAG_LLM_PROJECT_ID") or None
     api_key = _resolve_llm_api_key()
     seen: set[tuple[str, str]] = set()
     candidates: list[ResolvedLLMEndpoint] = []
@@ -815,7 +861,7 @@ def _build_llm_candidates() -> list[ResolvedLLMEndpoint]:
         seen.add(key)
         candidates.append(candidate)
 
-    explicit_base_url = os.getenv("VLLM_BASE_URL")
+    explicit_base_url, registry_endpoints, refusal = _gated_llm_backends(project_id)
     if explicit_base_url:
         add_candidate(
             ResolvedLLMEndpoint(
@@ -825,16 +871,6 @@ def _build_llm_candidates() -> list[ResolvedLLMEndpoint]:
                 source="env",
             )
         )
-
-    try:
-        registry = get_registry()
-        # ADR-122 D-5: this service resolver has no caller; without a
-        # project it lists every row, and an owner-base one is never its.
-        registry_endpoints = project_base_rows(
-            registry.list_all(project_id=desired_project)
-        )
-    except Exception:
-        registry_endpoints = []
 
     usable_registry_endpoints = [
         endpoint
@@ -898,6 +934,8 @@ def _build_llm_candidates() -> list[ResolvedLLMEndpoint]:
                 )
             )
 
+    if refusal is not None and not candidates:
+        raise refusal
     return candidates
 
 
@@ -1444,14 +1482,26 @@ def rag_qa(payload: RAGQARequest) -> RAGQAResponse:
     2. Run UMRS pgvector retrieval for each sub-query.
     3. Deduplicate and rank chunks.
     4. Ask the LLM to answer using only the retrieved context.
+
+    The request names no project; its ``xp_name`` is one (ADR-027: a
+    project's store has the project's id), and its class gates the LLM.
     """
+    return _answer_question(payload, payload.xp_name or "")
+
+
+def _answer_question(payload: RAGQARequest, project_id: str) -> RAGQAResponse:
+    """``/rag/qa`` for a question of *project_id*."""
     if EMBEDDINGS is None:
         raise_typed(
             PlatformError.ragservice(
                 "unavailable", "Embeddings backend not initialized"
             )
         )
-    llm_candidates = _build_llm_candidates()
+    refusal: RegistryRouteRefused | None = None
+    try:
+        llm_candidates = _build_llm_candidates(project_id)
+    except RegistryRouteRefused as exc:
+        llm_candidates, refusal = [], exc
     retriever = _build_retriever(payload, _fetch_k_for(payload))
     rewritten_queries, preferred = _rewrite_query(payload, llm_candidates)
     all_docs = _retrieve_or_404(retriever, rewritten_queries)
@@ -1461,6 +1511,8 @@ def rag_qa(payload: RAGQARequest) -> RAGQAResponse:
     answer_messages = _build_answer_messages(payload, top_docs)
 
     try:
+        if refusal is not None:
+            raise refusal
         answer_resp, _ = _invoke_llm_with_candidates(
             answer_messages,
             _answer_candidates(llm_candidates, preferred),
@@ -1619,7 +1671,7 @@ def rag_query(payload: GatewayQueryRequest) -> GatewayQueryResponse:
     )
 
     # Call internal endpoint
-    internal_response = rag_qa(internal_request)
+    internal_response = _answer_question(internal_request, payload.project_id)
 
     # Map internal response to Gateway format
     sources: list[GatewaySource] = []

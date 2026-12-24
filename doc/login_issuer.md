@@ -173,14 +173,18 @@ reach the site's records in the database, and the command does not always say
 so. The issuer then goes on with the old record until the site's server starts
 again. The same holds when the command prints
 `warning: users row not updated`: correct the cause and run it again. After
-that warning `set-role`, `set-oidc-subject`, `disable`, `delete` and
-`remove-from-project` end with 1, so that a script sees it.
+that warning `enable`, `set-role`, `set-oidc-subject`, `disable`, `delete` and
+`remove-from-project` end with 1, so that a script sees it. When another record
+of the site holds the login subject, running the command again does not help:
+the command says so. Take the subject from that record, or unlink this one with
+`umrs-server admin user set-oidc-subject <name>`.
 
 **Deleting an account** (`user delete alice --purge`) removes its file only when
 the database record is disabled and unlinked. If that record cannot be written,
 the command keeps the file, says so and ends with 1: correct the cause and run
-it again. The file keeps the login subject until it is removed, so that the
-account stays closed for the person's provider tokens too. With `--deprovision`
+it again. Where the user files are the authority (the default), the file keeps
+the login subject until it is removed, so that the account stays closed for the
+person's provider tokens too. With `--deprovision`
 the command stops there before it removes any storage or database. Where it
 finds no database settings or no site name, it cannot reach that record. It then
 deletes the file with a warning, and a later start of the server does not change

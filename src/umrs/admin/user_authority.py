@@ -87,15 +87,24 @@ def _close_after_failure(conn: Any) -> None:
         pass
 
 
+def _failure_name(exc: Exception) -> str:
+    """The error class, and its SQLSTATE when the server sent one. Never the
+    driver's text: a unique violation quotes the row's values in it."""
+    code = getattr(exc, "pgcode", None)
+    name = type(exc).__name__
+    return f"{name}, SQLSTATE {code}" if code else name
+
+
 def run_pg(pool: Any, work: Callable[[Any], Any]) -> Any:
     """``work(cursor)`` on one connection, committed. Every failure, the
-    connection included, is a :class:`UserStoreUnavailable`."""
+    connection included, is a :class:`UserStoreUnavailable`, raised ``from
+    None`` so that no traceback prints the driver's text either."""
     try:
         conn = pool.getconn()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — re-raised without the driver's text
         raise UserStoreUnavailable(
-            f"the user accounts database cannot be reached ({type(exc).__name__}: {exc})"
-        ) from exc
+            f"the user accounts database cannot be reached ({_failure_name(exc)})"
+        ) from None
     try:
         result = work(conn.cursor())
         conn.commit()
@@ -103,11 +112,11 @@ def run_pg(pool: Any, work: Callable[[Any], Any]) -> Any:
     except UserStoreUnavailable:
         _close_after_failure(conn)
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — re-raised without the driver's text
         _close_after_failure(conn)
         raise UserStoreUnavailable(
-            f"the user accounts database refused the request ({type(exc).__name__}: {exc})"
-        ) from exc
+            f"the user accounts database refused the request ({_failure_name(exc)})"
+        ) from None
     finally:
         pool.putconn(conn)
 

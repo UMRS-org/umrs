@@ -19,7 +19,9 @@ other consumer. Those five consumers now pass their rows through here:
   :func:`agent_url_exception` is the one hook point for the deprecated
   ``UMRS_AGENT_LITELLM_URL`` override and gates it that way (slice S-D63-3,
   2026-12-24), and OCR's legacy ``KNOWLEDGE_OCR_BASE_URL`` uses it too
-  (slice S-D63-2).
+  (slice S-D63-2);
+* :func:`gated_pinned_url` does the same for a URL a workflow step pins in
+  its own config, where the project's provider list counts too.
 
 The module lives in ``umrs.orchestrator`` (beside the registry and ADR-078
 access) rather than ``umrs.inference`` as the 2026-11-24 record named it:
@@ -32,7 +34,8 @@ the project's ``data_class``; a stand-alone project that the site creates
 
 Gated since 2026-12-24 (the follow-up slice the 2026-11-24 review named): the
 batch-inference and model-eval ``_resolve_ready_endpoint`` pickers, the
-vision pick, ``GET /endpoints/active`` and OCR (role ``ocr``).
+vision pick, ``GET /endpoints/active`` and OCR (role ``ocr``); then the
+workflow step router and the RAG service's answer model.
 ``tests/test_d63_model_call_census.py`` lists every module that picks a
 model backend and fails when a new one appears unclassified.
 
@@ -242,6 +245,16 @@ class _SettingRow:
         self.metadata = {"locality": endpoint_locality.url_locality(url)}
 
 
+class _PinnedRow(_SettingRow):
+    """A backend URL a project's own workflow names. Unlike a site setting it
+    has a host, so the project's provider list can admit it (ADR-135 D-6)."""
+
+    def __init__(self, key: str, url: str) -> None:
+        super().__init__(key, url)
+        self.host = endpoint_locality.url_host(url)
+        self.port = 443  # part of the row shape; the provider list reads the host
+
+
 _warned_settings: set[str] = set()
 
 
@@ -256,7 +269,14 @@ def _warn_deprecated_once(setting: str) -> None:
     )
 
 
-def gated_setting_url(project_id: str, setting: str, url: str, *, pool: Any = None) -> str:
+def gated_setting_url(
+    project_id: str,
+    setting: str,
+    url: str,
+    *,
+    pool: Any = None,
+    deprecated: bool = True,
+) -> str:
     """``url`` (the value of the site setting ``setting``) when the project's
     class admits its host; :class:`RegistryRouteRefused` otherwise.
 
@@ -264,10 +284,12 @@ def gated_setting_url(project_id: str, setting: str, url: str, *, pool: Any = No
     host's: loopback, private addresses, single-label service names and the
     site's ``UMRS_INSTITUTIONAL_PROVIDER_HOSTS`` are local, every other host
     is public. Nothing is resolved in DNS. ``""`` stays ``""``.
+    ``deprecated=False``: a setting that stays supported, so no warning.
     """
     if not url:
         return ""
-    _warn_deprecated_once(setting)
+    if deprecated:
+        _warn_deprecated_once(setting)
     if gate_rows([_SettingRow(setting, url)], project_id, pool=pool):
         return url
     raise RegistryRouteRefused(
@@ -276,6 +298,20 @@ def gated_setting_url(project_id: str, setting: str, url: str, *, pool: Any = No
         f"{setting} names a host outside the site (ADR-062). Register the model "
         "as an endpoint-registry row and unset the setting, or, when the host is "
         "the institution's own service, add it to UMRS_INSTITUTIONAL_PROVIDER_HOSTS",
+    )
+
+
+def gated_pinned_url(project_id: str, key: str, url: str, *, pool: Any = None) -> str:
+    """``url`` (a workflow step's own ``key``) when the project's class admits
+    its host; :class:`RegistryRouteRefused` otherwise."""
+    if gate_rows([_PinnedRow(key, url)], project_id, pool=pool):
+        return url
+    raise RegistryRouteRefused(
+        project_id,
+        None,
+        f"step config {key} names a host outside the site (ADR-062). Drop {key} to "
+        "use the platform's routing, or have a project admin add the host to the "
+        "project's provider list",
     )
 
 
@@ -298,6 +334,7 @@ __all__ = [
     "agent_url_exception",
     "endpoint_admitted",
     "gate_rows",
+    "gated_pinned_url",
     "gated_setting_url",
     "is_chat_row",
     "is_ocr_row",
