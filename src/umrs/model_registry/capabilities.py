@@ -273,8 +273,33 @@ def _mapping(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-def _reasoning_flags(caps: ModelCapabilities, declared: bool) -> dict[str, bool]:
-    """``reasoning`` / ``supports_reasoning_effort`` where the registry knows.
+def _effort_levels(value: Any) -> list[str]:
+    """The named levels of ``value``, in its order; empty when it is no list."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [level.strip() for level in value if isinstance(level, str) and level.strip()]
+
+
+def published_effort(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """The reasoning-effort fields a model listing shows for an endpoint.
+
+    Read from the metadata :func:`endpoint_limit_metadata` recorded:
+    ``supports_reasoning_effort`` when known, and ``reasoning_effort_levels``
+    (the values a request may send, ``none`` included when the model takes it)
+    when it is true and the levels are known. An unknown field is left out.
+    """
+    supported = metadata.get("supports_reasoning_effort")
+    if not isinstance(supported, bool):
+        return {}
+    levels = _effort_levels(metadata.get("reasoning_effort_levels"))
+    if not (supported and levels):
+        return {"supports_reasoning_effort": supported}
+    return {"supports_reasoning_effort": True, "reasoning_effort_levels": levels}
+
+
+def _reasoning_flags(caps: ModelCapabilities, declared: bool) -> dict[str, Any]:
+    """``reasoning`` / ``supports_reasoning_effort`` where the registry knows,
+    and ``reasoning_effort_levels`` beside a true ``supports_reasoning_effort``.
 
     A positive signal (capability flag, a model family with a reasoning
     parser, derived effort levels) is always published. A negative one is
@@ -285,11 +310,13 @@ def _reasoning_flags(caps: ModelCapabilities, declared: bool) -> dict[str, bool]
         FAMILY_REASONING_PARSER.get(caps.model_family or "")
     )
     effort = bool(caps.reasoning_effort_levels)
-    flags: dict[str, bool] = {}
+    flags: dict[str, Any] = {}
     if reasoning or declared:
         flags["reasoning"] = reasoning
     if effort or declared:
         flags["supports_reasoning_effort"] = effort
+    if caps.reasoning_effort_levels:
+        flags["reasoning_effort_levels"] = list(caps.reasoning_effort_levels)
     return flags
 
 
@@ -308,9 +335,11 @@ def endpoint_limit_metadata(entry: Mapping[str, Any] | None) -> dict[str, Any]:
     Returns:
         Only the keys whose value is known: ``max_output_tokens`` (int — the
         serving profile's ``max_output_tokens``, else the capabilities'
-        generation-config ``max_output_tokens``), ``reasoning`` (bool) and
-        ``supports_reasoning_effort`` (bool). Unknown values are left out,
-        never guessed. A non-mapping *entry* (or sub-block) counts as unknown.
+        generation-config ``max_output_tokens``), ``reasoning`` (bool),
+        ``supports_reasoning_effort`` (bool) and ``reasoning_effort_levels``
+        (the declared levels, only when there are any). Unknown values are
+        left out, never guessed. A non-mapping *entry* (or sub-block) counts
+        as unknown.
     """
     if not isinstance(entry, Mapping):
         return {}

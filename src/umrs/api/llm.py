@@ -37,6 +37,7 @@ from umrs.api.llm_usage import (
 from umrs.api.typed_errors import PlatformError, raise_typed
 from umrs.knowledge.llm_chat import resolve_service_key
 from umrs.metrics import METRICS
+from umrs.model_registry.capabilities import published_effort
 from umrs.orchestrator.endpoint_access import (
     EndpointCaller,
     endpoint_owner_id,
@@ -1160,7 +1161,11 @@ def _optional_bool(value: object) -> bool | None:
 #                             model's generation_config ``max_new_tokens``
 #   reasoning                 registry capability / model-family flag
 #   supports_reasoning_effort registry ``reasoning_effort_levels`` non-empty
-# The last three are recorded on the endpoint at provision time
+# An entry whose ``supports_reasoning_effort`` is true also carries
+# ``reasoning_effort_levels`` (those registry levels, in their order) when they
+# are known; that field is absent, not null, otherwise (as for an endpoint
+# provisioned before 2026-12-25).
+# All but context_window are recorded on the endpoint at provision time
 # (``umrs.model_registry.capabilities.endpoint_limit_metadata``); endpoints
 # provisioned before 2026-10-05 list them as null until re-provisioned.
 _MODEL_LIMIT_FIELDS = (
@@ -1191,7 +1196,16 @@ def _with_model_limits(normalized: dict, endpoint: RegisteredEndpoint) -> dict:
     for key in _MODEL_LIMIT_FIELDS:
         if normalized.get(key) is None:
             normalized[key] = limits[key]
+    if normalized["supports_reasoning_effort"] is True:
+        _add_effort_levels(normalized, endpoint)
     return normalized
+
+
+def _add_effort_levels(normalized: dict, endpoint: RegisteredEndpoint) -> None:
+    """Add the endpoint's known effort levels unless the upstream sent its own."""
+    levels = published_effort(endpoint.metadata or {}).get("reasoning_effort_levels")
+    if levels and normalized.get("reasoning_effort_levels") is None:
+        normalized["reasoning_effort_levels"] = levels
 
 
 def _normalize_model_list_entry(

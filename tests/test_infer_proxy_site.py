@@ -156,6 +156,34 @@ def test_only_the_model_verbs_pass(monkeypatch):
     assert listing.json()["data"] == [{"id": "qwen3-8b", "object": "model"}]
 
 
+def test_the_site_listing_says_which_efforts_a_model_takes(monkeypatch):
+    def row(name, **metadata):
+        return {"model": name, "metadata": {"served_model_name": name, **metadata}}
+
+    levels = ["none", "high", "max"]
+    registry = _registry(
+        **{
+            "ep-1": row("a", supports_reasoning_effort=True, reasoning_effort_levels=levels),
+            "ep-2": row("b", supports_reasoning_effort=False),
+            "ep-3": row("c"),
+        }
+    )
+    app, _seen, _broker = _site_app(monkeypatch, registry=registry)
+    res = _request(
+        app, "GET", "/s/sess-1/site/v1/models", headers={"authorization": "Bearer tok-session"}
+    )
+    assert res.json()["data"] == [
+        {
+            "id": "a",
+            "object": "model",
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": levels,
+        },
+        {"id": "b", "object": "model", "supports_reasoning_effort": False},
+        {"id": "c", "object": "model"},
+    ]
+
+
 def test_a_public_passthrough_row_is_refused_for_a_sensitive_project(monkeypatch):
     registry = _registry(
         **{"ep-1": {}, "ep-3": {"model": "gpt-x", "metadata": {"locality": "public"}}}

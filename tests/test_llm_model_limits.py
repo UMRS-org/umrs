@@ -148,6 +148,45 @@ def test_a_value_the_upstream_already_sent_wins():
     assert entry["reasoning"] is False
 
 
+def test_listing_names_the_known_effort_levels_in_their_order():
+    metadata = {**_GLM_KNOWN, "reasoning_effort_levels": ["none", "high", "max"]}
+
+    [entry] = _list(_registry(metadata), [dict(_GLM_UPSTREAM)])
+
+    assert entry["reasoning_effort_levels"] == ["none", "high", "max"]
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {},
+        {"supports_reasoning_effort": True},  # provisioned before the levels were recorded
+        {"supports_reasoning_effort": True, "reasoning_effort_levels": "high"},
+        {"supports_reasoning_effort": True, "reasoning_effort_levels": ["", 3]},
+        {"supports_reasoning_effort": False, "reasoning_effort_levels": ["high"]},
+    ],
+)
+def test_unknown_effort_levels_are_absent(metadata):
+    [entry] = _list(_registry(metadata), [dict(_GLM_UPSTREAM)])
+
+    assert "reasoning_effort_levels" not in entry
+
+
+@pytest.mark.parametrize(
+    ("sent", "listed"),
+    [
+        ({"reasoning_effort_levels": ["low"]}, ["low"]),
+        ({"supports_reasoning_effort": False}, None),
+    ],
+)
+def test_effort_fields_the_upstream_already_sent_win(sent, listed):
+    metadata = {**_GLM_KNOWN, "reasoning_effort_levels": ["none", "high"]}
+
+    [entry] = _list(_registry(metadata), [{**_GLM_UPSTREAM, **sent}])
+
+    assert entry.get("reasoning_effort_levels") == listed
+
+
 def test_synthesized_entry_carries_the_limits_when_the_fetch_fails():
     error = httpx.ConnectError("down", request=httpx.Request("GET", "http://x"))
 
@@ -201,7 +240,16 @@ def test_reasoning_model_derived_from_the_registry_name_table():
     """glm-* carries reasoning-effort levels in the registry table, so it is
     a reasoning model that honours reasoning_effort even with no stored caps."""
     flags = endpoint_limit_metadata({"name": "glm-5.3", "capabilities": {}})
-    assert flags == {"reasoning": True, "supports_reasoning_effort": True}
+    assert flags == {
+        "reasoning": True,
+        "supports_reasoning_effort": True,
+        "reasoning_effort_levels": ["none", "low", "medium", "high"],
+    }
+
+
+def test_declared_effort_levels_win_over_the_name_table():
+    entry = {"name": "glm-5.3", "capabilities": {"reasoning_effort_levels": ["low", "max"]}}
+    assert endpoint_limit_metadata(entry)["reasoning_effort_levels"] == ["low", "max"]
 
 
 def test_undeclared_non_reasoning_entry_publishes_no_guess():
@@ -297,6 +345,7 @@ def test_provision_records_limits_from_the_catalog_entry(monkeypatch):
     assert sent.metadata["max_output_tokens"] == 131072
     assert sent.metadata["reasoning"] is True
     assert sent.metadata["supports_reasoning_effort"] is True
+    assert sent.metadata["reasoning_effort_levels"] == ["none", "low", "medium", "high"]
     # Profile values reach the launch unchanged ...
     assert sent.env_vars["VLLM_MAX_MODEL_LEN"] == "202752"
     # ... and the output budget is NOT a launch arg: the launchers have no
@@ -349,6 +398,7 @@ def test_recorded_metadata_reaches_the_listing():
         "reasoning": True,
         "supports_reasoning_effort": True,
     }
+    assert listed["reasoning_effort_levels"] == ["none", "low", "medium", "high"]
 
 
 def _durable_spec():
