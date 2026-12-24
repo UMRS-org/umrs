@@ -54,6 +54,9 @@ def env(monkeypatch):
         pool = build_sync_pool_from_env(min_conn=1, max_conn=2)
     except Exception as exc:
         pytest.skip(f"Postgres unavailable: {exc}")
+    # The routes use the process-wide pool, which an earlier test may have opened
+    # on another database.
+    monkeypatch.setattr("umrs.shared.pg.get_default_sync_pool", lambda: pool)
     conn = pool.getconn()
     try:
         with conn, conn.cursor() as cur:
