@@ -176,6 +176,7 @@
         "properties": {
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "title": "File",
             "type": "string"
           }
@@ -3732,8 +3733,8 @@
     "title": "UMRS Endpoint Discovery API",
     "version": "0.3.0",
     "x-generated-with": {
-      "fastapi": "0.138.0",
-      "pydantic": "2.14.2"
+      "fastapi": "0.168.4",
+      "pydantic": "2.14.4"
     }
   },
   "openapi": "3.1.0",
