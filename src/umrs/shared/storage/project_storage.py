@@ -12,7 +12,8 @@ owns:
   CIDRs or host names) narrows targets further and is what lets a project
   owner (not only an admin) bind a store;
 * sealing of both locators at rest (AES-256-GCM, AAD = project + field; the
-  key is ``UMRS_PROJECT_STORAGE_KEY`` or is derived from ``JWT_SECRET``);
+  key is ``UMRS_PROJECT_STORAGE_KEY`` or is derived from ``JWT_SECRET``;
+  ``umrs.mcp.credentials`` seals with the same key and its own AAD);
 * the ``project_storage_bindings`` store (migration 0114);
 * the resolver the data paths call: answers are cached for a short TTL, a
   stale answer survives a failed refresh, and a project that was never
@@ -384,21 +385,19 @@ def _aad(project_id: str, field: str) -> bytes:
     return f"{project_id}\x1f{field}".encode()
 
 
-def seal(plaintext: str, *, project_id: str, field: str) -> str:
-    """Seal *plaintext* bound to (project, field): ``v1:<key id>:<b64>``."""
+def seal_bound(plaintext: str, *, aad: bytes) -> str:
+    """Seal *plaintext* bound to *aad*: ``v1:<key id>:<b64>``."""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     key = _sealing_key()
     nonce = secrets.token_bytes(_NONCE_LEN)
-    blob = AESGCM(key).encrypt(
-        nonce, plaintext.encode("utf-8"), _aad(project_id, field)
-    )
+    blob = AESGCM(key).encrypt(nonce, plaintext.encode("utf-8"), aad)
     payload = base64.b64encode(nonce + blob).decode("ascii")
     return f"{_SEAL_VERSION}:{_key_id(key)}:{payload}"
 
 
-def unseal(token: str, *, project_id: str, field: str) -> str:
-    """Inverse of :func:`seal`; a changed key or a moved ciphertext fails."""
+def unseal_bound(token: str, *, aad: bytes) -> str:
+    """Inverse of :func:`seal_bound`; a changed key or another *aad* fails."""
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -409,14 +408,22 @@ def unseal(token: str, *, project_id: str, field: str) -> str:
     key = _sealing_key()
     if key_id != _key_id(key):
         raise StorageBindingError("sealing_key_changed", "re-set the binding")
-    raw = base64.b64decode(payload)
     try:
-        plain = AESGCM(key).decrypt(
-            raw[:_NONCE_LEN], raw[_NONCE_LEN:], _aad(project_id, field)
-        )
-    except InvalidTag:
+        raw = base64.b64decode(payload)
+        plain = AESGCM(key).decrypt(raw[:_NONCE_LEN], raw[_NONCE_LEN:], aad)
+        return plain.decode("utf-8")
+    except (InvalidTag, ValueError):  # ValueError: a truncated or damaged payload
         raise StorageBindingError("sealed_value_invalid") from None
-    return plain.decode("utf-8")
+
+
+def seal(plaintext: str, *, project_id: str, field: str) -> str:
+    """Seal *plaintext* bound to (project, field)."""
+    return seal_bound(plaintext, aad=_aad(project_id, field))
+
+
+def unseal(token: str, *, project_id: str, field: str) -> str:
+    """Inverse of :func:`seal`; a changed key or a moved ciphertext fails."""
+    return unseal_bound(token, aad=_aad(project_id, field))
 
 
 # -- store (migration 0114) --------------------------------------------------------
@@ -771,7 +778,9 @@ def resolve_bucket_store(
     bound = project_s3_config(project_id, resolver=resolver) if project_id else None
     if bound is None:
         return default
-    logger.debug("bucket %s of project %s resolves to its bound store", bucket, project_id)
+    logger.debug(
+        "bucket %s of project %s resolves to its bound store", bucket, project_id
+    )
     return bound
 
 
@@ -944,6 +953,8 @@ __all__ = [
     "resolve_bucket_store",
     "s3_client_for",
     "seal",
+    "seal_bound",
     "set_project_storage_resolver",
     "unseal",
+    "unseal_bound",
 ]

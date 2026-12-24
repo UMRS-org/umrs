@@ -20,12 +20,13 @@ import logging
 import os
 import urllib.parse
 import uuid
-from typing import Any
+from typing import Any, NoReturn
 
 import aiohttp
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
+from ..mcp import credentials as mcp_credentials
 from ..mcp import egress as mcp_egress
 from ..mcp.store import (
     MCPServerNotFoundError,
@@ -354,8 +355,30 @@ def _server_by_id_or_name(store, request: Request, server_id_or_name: str):
     )
 
 
+def _refuse_credential(name: str, exc: mcp_credentials.MCPCredentialError) -> NoReturn:
+    """Named refusal when a server's credential cannot be sealed or opened."""
+    logger.warning("MCP server %s: credential refused (%s)", name, exc.reason)
+    if exc.reason == mcp_credentials.KEY_UNAVAILABLE:
+        raise_typed(
+            PlatformError.mcp(
+                "sealing_unavailable",
+                f"MCP server {name!r}: this UMRS server has no key for stored "
+                f"credentials ({mcp_credentials.KEY_HELP}).",
+            ),
+            cause=exc,
+        )
+    raise_typed(
+        PlatformError.mcp(
+            "credential_unreadable",
+            f"MCP server {name!r}: the stored credential cannot be opened "
+            f"({exc.reason}). Register the server again with its credential.",
+        ),
+        cause=exc,
+    )
+
+
 def _store_register(store, req: ServerRegistrationRequest, owner_guard: bool):
-    """Write the registration; typed 400 / 403 for refused writes."""
+    """Write the registration; typed 400 / 403 / 503 for refused writes."""
     from umrs.shared.venue_placement import PlacementError
 
     try:
@@ -377,6 +400,8 @@ def _store_register(store, req: ServerRegistrationRequest, owner_guard: bool):
     except PlacementError as exc:
         # D-19/D-49: undeclared host / bad class map → typed 400 with reason
         raise_typed(PlatformError.mcp("bad_request", str(exc)), cause=exc)
+    except mcp_credentials.MCPCredentialError as exc:
+        _refuse_credential(req.name, exc)
     except MCPServerOwnershipError as exc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -652,7 +677,19 @@ def _redact_auth_config(auth_config: dict[str, Any] | None) -> dict[str, Any]:
     a ``ServerResponse``, so returning the dict verbatim disclosed those
     credentials to any caller allowed to list servers.
     """
-    return {key: "***" for key in (auth_config or {})}
+    return {key: "***" for key in mcp_credentials.key_names(auth_config)}
+
+
+def _open_credential(server) -> dict[str, Any]:
+    """The server's auth config in plaintext: the one place UMRS unseals it."""
+    try:
+        return mcp_credentials.open_auth_config(
+            getattr(server, "auth_config", None),
+            project_id=getattr(server, "project_id", None),
+            name=server.name,
+        )
+    except mcp_credentials.MCPCredentialError as exc:
+        _refuse_credential(server.name, exc)
 
 
 def _upstream_auth_headers(server) -> dict[str, str]:
@@ -662,11 +699,12 @@ def _upstream_auth_headers(server) -> dict[str, str]:
     them, so a server that requires a credential could not be called through
     UMRS. Convention (r4 ``--auth-token``): ``auth_config["token"]`` is sent as
     ``Authorization: Bearer <token>``; an optional ``auth_config["header"]``
-    names a different header that carries the bare token instead.
+    names a different header that carries the bare token instead. A credential
+    that cannot be opened refuses the call; it is never sent without one.
     """
     if (getattr(server, "auth_type", "none") or "none") == "none":
         return {}
-    cfg = getattr(server, "auth_config", None) or {}
+    cfg = _open_credential(server)
     token = cfg.get("token") or cfg.get("api_key")
     if not token:
         return {}

@@ -14,6 +14,7 @@ from typing import Any, TypeVar
 import psycopg2
 from psycopg2.extensions import TRANSACTION_STATUS_IDLE
 
+from .credentials import is_sealed, seal_auth_config, sealed_view
 from .models import MCPServer, MCPTool, generate_server_id, generate_tool_id
 
 logger = logging.getLogger(__name__)
@@ -89,7 +90,9 @@ def _name_lookup(name: str, project_id: str | None) -> tuple[str, list[str]]:
             [name],
         )
     project = project_id.strip()
-    where = f"name = %s AND {_PROJECT_KEY} IN ('', %s) ORDER BY ({_PROJECT_KEY} = %s) DESC"
+    where = (
+        f"name = %s AND {_PROJECT_KEY} IN ('', %s) ORDER BY ({_PROJECT_KEY} = %s) DESC"
+    )
     return where, [name, project, project]
 
 
@@ -251,9 +254,11 @@ class MCPServerStore:
         Placement + trust class are validated (D-19/D-49: grammar, declared
         hosts, ADR-061 class map) before any write — a bad placement never
         reaches the registry.
+        ``auth_config`` is stored sealed (``credentials``); without a sealing
+        key ``MCPCredentialError`` is raised and nothing is written.
 
         Returns:
-            The registered MCPServer.
+            The registered MCPServer (``auth_config`` as stored: sealed).
         """
         from umrs.shared.venue_placement import (
             validate_placement,
@@ -262,6 +267,7 @@ class MCPServerStore:
 
         placement = validate_placement(placement)
         trust_class = validate_trust_class(placement, trust_class)
+        sealed_config = seal_auth_config(auth_config, project_id=project_id, name=name)
         server_id = generate_server_id()
 
         def _upsert(cur) -> tuple[Any, list[MCPTool]]:
@@ -305,7 +311,7 @@ class MCPServerStore:
                     transport,
                     description,
                     auth_type,
-                    json.dumps(auth_config or {}),
+                    json.dumps(sealed_config),
                     json.dumps(metadata or {}),
                     registered_by,
                     project_id,
@@ -374,7 +380,7 @@ class MCPServerStore:
             status="healthy",
             description=description,
             auth_type=auth_type,
-            auth_config=auth_config or {},
+            auth_config=sealed_config,
             metadata=metadata or {},
             registered_by=registered_by,
             project_id=project_id,
@@ -414,7 +420,9 @@ class MCPServerStore:
 
         return self._run(_select)
 
-    def get_server_by_name(self, name: str, *, project_id: str | None = None) -> MCPServer:
+    def get_server_by_name(
+        self, name: str, *, project_id: str | None = None
+    ) -> MCPServer:
         """
         Get a server by name, as ``project_id`` sees it.
 
@@ -503,9 +511,14 @@ class MCPServerStore:
         """
         if project_id is None:
             where, params = _name_lookup(name, None)
-            where = f"server_id = (SELECT server_id FROM mcp_servers WHERE {where} LIMIT 1)"
+            where = (
+                f"server_id = (SELECT server_id FROM mcp_servers WHERE {where} LIMIT 1)"
+            )
         else:
-            where, params = f"name = %s AND {_PROJECT_KEY} = %s", [name, project_id.strip()]
+            where, params = (
+                f"name = %s AND {_PROJECT_KEY} = %s",
+                [name, project_id.strip()],
+            )
 
         def _delete(cur):
             cur.execute(
@@ -553,6 +566,38 @@ class MCPServerStore:
             )
 
         self._run(_update, write=True)
+
+    def reseal_plaintext_credentials(self) -> int:
+        """Seal the credentials rows still hold in plaintext; how many it sealed.
+
+        Raises ``MCPCredentialError`` without a sealing key (nothing changes).
+        ``updated_at`` stays: tool lookups order by it. A row another session
+        is writing is skipped: a registration seals it itself.
+        """
+
+        def _reseal(cur) -> int:
+            cur.execute(
+                """
+                SELECT server_id, name, project_id, auth_config FROM mcp_servers
+                WHERE auth_config <> '{}'::jsonb
+                  AND (auth_config -> 'umrs_sealed') IS NULL
+                FOR UPDATE SKIP LOCKED
+                """
+            )
+            sealed = 0
+            for server_id, name, project_id, stored in cur.fetchall():
+                config = _json_column(stored)
+                if not config or is_sealed(config):
+                    continue
+                envelope = seal_auth_config(config, project_id=project_id, name=name)
+                cur.execute(
+                    "UPDATE mcp_servers SET auth_config = %s WHERE server_id = %s",
+                    (json.dumps(envelope), server_id),
+                )
+                sealed += 1
+            return sealed
+
+        return self._run(_reseal, write=True)
 
     # -------------------------------------------------------------------------
     # Tool queries
@@ -670,7 +715,7 @@ class MCPServerStore:
 
     def _row_to_server(self, row) -> MCPServer:
         """Convert a database row to MCPServer."""
-        auth_config = _json_column(row[8])
+        auth_config = sealed_view(_json_column(row[8]), project_id=row[11], name=row[1])
         metadata = _json_column(row[9])
         return MCPServer(
             server_id=row[0],
@@ -681,7 +726,7 @@ class MCPServerStore:
             status=row[5],
             description=row[6] or "",
             auth_type=row[7],
-            auth_config=auth_config or {},
+            auth_config=auth_config,
             metadata=metadata or {},
             registered_by=row[10],
             project_id=row[11],

@@ -217,6 +217,35 @@ fetched the bytes. A caller may say `client`. `server` is the transfer
 worker's statement, and it is refused from every caller (403
 `intake.server_lane_refused`).
 
+## MCP Server Credentials
+
+An MCP server may be registered with a credential (`auth_config` of
+`POST /umrs/mcp/servers`). UMRS presents it when it calls that server's tools.
+
+- It is stored sealed (AES-256-GCM), bound to the server's project and name.
+  The column holds the sealed text and the key names. A listing returns the key
+  names only, and UMRS opens the seal only to make the upstream call.
+- The key is `UMRS_PROJECT_STORAGE_KEY`, the one that seals project storage
+  bindings. While it is not set, `JWT_SECRET` is used, and then changing
+  `JWT_SECRET` makes the stored credentials unreadable. Set the storage key and
+  keep it. Every UMRS server that shares a database needs the same key.
+- Without either variable, a registration that carries a credential answers 503
+  `mcp.sealing_unavailable` and stores nothing. A tool call to a server with a
+  credential gets the same answer and is not sent. Servers without a credential
+  are not affected.
+- With another key than the one that sealed it, a tool call answers 409
+  `mcp.credential_unreadable`. Put the old key back, or register the server
+  again with its credential.
+
+Upgrading: older versions stored the credential in plaintext. At its first start
+with a key the server seals those rows and logs how many. Without a key they
+stay in plaintext, the start logs an error, and calls that need them are
+refused as above. An older UMRS version cannot read a sealed row: it calls the
+MCP server without the credential. So upgrade every server that shares the
+database together, and after a downgrade register the servers again. Sealing
+does not reach database backups, so replace a credential that an old backup
+holds.
+
 ## Tests
 
 Focused coverage lives in:
@@ -230,6 +259,7 @@ Focused coverage lives in:
 - `tests/test_project_provider_list.py`
 - `tests/test_project_provider_gates.py`
 - `tests/test_sources_routes.py`
+- `tests/test_mcp_credentials_sealed.py`
 - `tests/test_source_records.py`
 - `tests/test_source_seal.py`
 - `tests/test_site_sources_policy.py`
