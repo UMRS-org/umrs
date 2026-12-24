@@ -60,6 +60,11 @@ STORE_CONSUMER_CENSUS = {
     # default to the record's bucket resolver, as the intake routes do.
     "api/sources.py": "server_default",
     "transfer/__main__.py": "server_default",
+    # The download capability reads the default store's endpoint and access
+    # key only to recognise it: the site's client address is signed for that
+    # store alone, and a bound store is refused (relay). It builds no client
+    # from the default.
+    "api/_direct_download.py": "server_default",
     "api/projects.py": "server_default",
     "api/vision.py": "server_default",
     "data_catalog/backfill.py": "server_default",
