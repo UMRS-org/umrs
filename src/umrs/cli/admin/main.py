@@ -999,7 +999,7 @@ def _delete_purge(args: argparse.Namespace, store: UserStore, rec: UserRecord) -
     if rc:
         print(
             f"error: {args.username} is not deleted: the account is disabled, but "
-            "what it still runs was not all ended. Run the command again.",
+            "what it still runs was not all ended; run the command again",
             file=sys.stderr,
         )
         return rc
