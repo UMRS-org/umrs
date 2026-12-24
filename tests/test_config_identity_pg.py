@@ -295,7 +295,8 @@ def test_a_changed_config_file_does_not_end_the_server(pg):
 
 
 def test_a_long_name_opens_a_database_that_exists_and_makes_no_new_one(pg):
-    role, xp_name = f"a_{TAG}", "x" * 60
+    # TAG first: PostgreSQL cuts the end off, and parallel runs share a server.
+    role, xp_name = f"a_{TAG}", TAG.ljust(60, "x")
     sql.create_db_user(role)
     user = _user("alice", _experience(xp_name, role))
     buckets, errors = _configure(user)
