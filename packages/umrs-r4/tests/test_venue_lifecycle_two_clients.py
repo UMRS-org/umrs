@@ -152,7 +152,7 @@ def _queued(client: _Client) -> list[str]:
 @pytest.fixture
 def site(harness, tmp_path, monkeypatch):  # noqa: F811
     """A running session: started on the laptop, seen by the desktop."""
-    monkeypatch.setattr(ac, "load_record", lambda _name: None)
+    monkeypatch.setattr(ac, "read_record", lambda _name: None)
     app = harness.client.app
     app.include_router(sessions_router)
     conn = harness.pool.getconn()
@@ -391,7 +391,7 @@ class TestRevocation:
         _check(revoked)
         codes = [revoked.desktop.venue(verb).status_code for verb in ("pause", "resume")]
         assert codes == [409, 409]
-        monkeypatch.setattr(ac, "load_record", lambda _name: _rec(disabled=True))
+        monkeypatch.setattr(ac, "read_record", lambda _name: _rec(disabled=True))
         _start(revoked, revoked.desktop)
         view = revoked.laptop.venue().json()
         assert view["state"] == "failed" and "account_disabled" in view["reason"]

@@ -730,7 +730,7 @@ def test_an_unreadable_standing_warns_once_a_minute(monkeypatch, caplog):
     def _boom(_name):
         raise RuntimeError("users table unreachable")
 
-    monkeypatch.setattr(ac, "load_record", _boom)
+    monkeypatch.setattr(ac, "read_record", _boom)
     monkeypatch.setattr(ac, "_unreadable_warned_at", {}, raising=False)
     with caplog.at_level(logging.DEBUG, logger=ac.__name__):
         for _ in range(5):
