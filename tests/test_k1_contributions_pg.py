@@ -213,9 +213,7 @@ def test_second_uploader_of_the_same_bytes_is_recorded(world, sync_pool, monkeyp
     assert _who(listed[first]) == {("alice", world.default), ("bob", world.shared)}
 
 
-def test_personal_graph_upload_is_hidden_from_another_member(
-    world, sync_pool, monkeypatch
-) -> None:
+def test_personal_graph_upload_is_hidden_from_another_member(world, sync_pool, monkeypatch) -> None:
     private = _ingest(world, user="alice", graph=world.personal, content="diary")
     public = _ingest(world, user="alice", graph=world.default, content="paper")
     for_bob = _listed(_client("bob", world.project, sync_pool, monkeypatch))
@@ -304,14 +302,143 @@ def test_a_member_cannot_delete_another_members_personal_artifact(
     assert _exists(private)
 
 
-def test_a_shared_copy_cannot_take_the_personal_one_with_it(
-    world, sync_pool, monkeypatch
-) -> None:
+async def _derive(project: str, graph: str, artifact_id: str) -> None:
+    """The rows a graph derives from an artifact: file node, chunk, vector
+    edge, under the writer's per-graph ids."""
+    async with _Acquired() as conn:
+        for name, kind in (("file", "file"), ("chunk", "entity")):
+            await conn.execute(
+                "INSERT INTO knowledge_nodes (node_id, project_id, label, node_type, content, "
+                "content_hash, graph_id) VALUES ($1, $2, $3, $4, $5, 'h', $6)",
+                f"{name}-{graph}-{artifact_id}",
+                project,
+                name,
+                kind,
+                {"artifact_id": artifact_id, "kind": name},
+                graph,
+            )
+        await conn.execute(
+            "INSERT INTO knowledge_edges (edge_id, project_id, source_id, target_id, "
+            "relation_type, graph_id) VALUES ($1, $2, $3, $4, 'part_of', $5)",
+            f"e-{graph}-{artifact_id}",
+            project,
+            f"chunk-{graph}-{artifact_id}",
+            f"file-{graph}-{artifact_id}",
+            graph,
+        )
+
+
+async def _left(project: str, artifact_id: str) -> dict[str, Any]:
+    """Graphs that still hold a node, an edge or a contribution of the
+    artifact, and its ``deleted`` events (linked id, details)."""
+    async with _Acquired() as conn:
+        graphs = {
+            table: [
+                r[0]
+                for r in await conn.fetch(
+                    f"SELECT DISTINCT graph_id FROM {table} WHERE project_id = $1 ORDER BY 1",
+                    project,
+                )
+            ]
+            for table in ("knowledge_nodes", "knowledge_edges", "knowledge_artifact_contributions")
+        }
+        events = await conn.fetch(
+            "SELECT artifact_id, job_id, details FROM knowledge_events "
+            "WHERE event_type = 'deleted' AND details->>'artifact_id' = $1 ORDER BY created_at",
+            artifact_id,
+        )
+    return {**graphs, "events": [(e[0], e[1], e[2]["scope"], e[2]["actor"]) for e in events]}
+
+
+def test_a_contributor_removes_only_their_own_graphs_rows(world, sync_pool, monkeypatch) -> None:
+    """ADR-118 D-4: a shared copy cannot take the personal one with it."""
     aid = _ingest(world, user="alice", graph=world.personal, content="both-d")
     _ingest(world, user="bob", graph=world.shared, content="both-d")
+    for graph in (world.personal, world.shared):
+        asyncio.run(_derive(world.project, graph, aid))
+
     bob = _delete_client("bob", world, sync_pool, monkeypatch)
-    assert bob.delete(f"/umrs/knowledge/artifacts/{aid}").status_code == 403
+    resp = bob.delete(f"/umrs/knowledge/artifacts/{aid}")
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["deleted"] is False
+    assert resp.json()["counts"]["nodes"] == 2
     assert _exists(aid)
+    assert asyncio.run(_left(world.project, aid)) == {
+        "knowledge_nodes": [world.personal],
+        "knowledge_edges": [world.personal],
+        "knowledge_artifact_contributions": [world.personal],
+        "events": [(aid, None, "contribution", "bob")],
+    }
+    # Bob's copy is gone, so alice's personal one is not his to see any more.
+    assert bob.delete(f"/umrs/knowledge/artifacts/{aid}").status_code == 404
+
+
+def test_the_default_graph_covers_its_legacy_rows(world, sync_pool, monkeypatch) -> None:
+    """Rows written before named graphs carry graph ''."""
+    aid = _ingest(world, user="bob", graph=world.default, content="legacy-d")
+    _ingest(world, user="alice", graph=world.shared, content="legacy-d")
+    for graph in ("", world.shared):
+        asyncio.run(_derive(world.project, graph, aid))
+
+    bob = _delete_client("bob", world, sync_pool, monkeypatch)
+    assert bob.delete(f"/umrs/knowledge/artifacts/{aid}").json()["counts"]["nodes"] == 2
+    assert asyncio.run(_left(world.project, aid))["knowledge_nodes"] == [world.shared]
+
+
+def test_a_member_who_did_not_add_it_is_refused(world, sync_pool, monkeypatch) -> None:
+    aid = _ingest(world, user="alice", graph=world.default, content="hers-d")
+    bob = _delete_client("bob", world, sync_pool, monkeypatch)
+    resp = bob.delete(f"/umrs/knowledge/artifacts/{aid}")
+    assert resp.status_code == 403
+    assert "retract" in resp.json()["detail"]["message"]
+    assert _exists(aid)
+
+
+def test_the_project_owner_deletes_every_members_copy(world, sync_pool, monkeypatch) -> None:
+    aid = _ingest(world, user="alice", graph=world.default, content="owned-d")
+    _ingest(world, user="alice", graph=world.personal, content="owned-d")
+
+    async def _own(sql: str, *args: Any) -> None:
+        async with _Acquired() as conn:
+            await conn.execute(sql, *args)
+
+    asyncio.run(
+        _own(
+            "INSERT INTO projects (project_id, name, owner_id) VALUES ($1, $1, 'bob')",
+            world.project,
+        )
+    )
+    try:
+        bob = _delete_client("bob", world, sync_pool, monkeypatch)
+        resp = bob.delete(f"/umrs/knowledge/artifacts/{aid}")
+    finally:
+        asyncio.run(_own("DELETE FROM projects WHERE project_id = $1", world.project))
+    assert resp.status_code == 200, resp.text
+    assert not _exists(aid)
+    left = asyncio.run(_left(world.project, aid))
+    assert left["events"] == [(None, None, "artifact", "bob")]
+
+
+def test_two_contributors_leaving_at_once_leave_nothing_behind(world) -> None:
+    """The row lock orders them: the second one is then the sole contributor."""
+    from umrs.knowledge.artifact_delete import DeleteCaller, delete_artifact
+
+    aid = _ingest(world, user="alice", graph=world.default, content="race-d")
+    _ingest(world, user="bob", graph=world.shared, content="race-d")
+
+    async def _both() -> list[Any]:
+        return await asyncio.gather(
+            *(
+                delete_artifact(
+                    _LoopFreePool(), aid, world.project, lambda: None, DeleteCaller(user)
+                )
+                for user in ("alice", "bob")
+            )
+        )
+
+    assert sorted(r.deleted for r in asyncio.run(_both())) == [False, True]
+    assert not _exists(aid)
 
 
 def test_the_owner_deletes_their_own_artifact(world, sync_pool, monkeypatch) -> None:

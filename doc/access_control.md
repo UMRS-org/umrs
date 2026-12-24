@@ -78,6 +78,35 @@ Key files:
 - `src/umrs/api/files.py`
 - `src/umrs/shared/storage/`
 
+### Knowledge Artifacts
+
+An artifact is stored once per project, and one contribution row per graph and
+contributor says who added it where. `DELETE /umrs/knowledge/artifacts/{id}`
+and `DELETE /umrs/rag/documents/{id}` follow those rows (ADR-118 D-4):
+
+| Caller | Result |
+|---|---|
+| Project owner, admin, or the only contributor | The artifact is deleted from every graph, other members' personal graphs included |
+| A contributor, while others also hold it | Only their own contribution goes, with the nodes, vectors and edges of a graph nobody else added it to. The answer is 200 with `deleted: false` |
+| Any other member who may write the project | 403 `knowledge_guard.forbidden`, detail `delete_not_contributor`: propose to retract it, by asking the project owner |
+| A member who can read none of its contributions | 404 |
+| An agent | 403 |
+
+A contribution without a user (an artifact the backfill could not trace) counts
+as somebody else's, so only the owner or an admin deletes such an artifact.
+
+Each delete records one `deleted` row in `knowledge_events`, in the same
+transaction, and one audit record: `knowledge.artifact_deleted`, or
+`knowledge.contribution_removed` when the artifact stays. The event's
+`details.graph_ids` may name a graph its reader cannot read, so filter it
+before showing it.
+
+Key files:
+
+- `src/umrs/api/knowledge_artifact_delete.py`
+- `src/umrs/knowledge/artifact_delete.py`
+- `src/umrs/knowledge/contributions.py`
+
 ## Compute Isolation
 
 UMRS orchestrates Mini-RiVault jobs through the selected backend

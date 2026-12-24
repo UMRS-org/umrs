@@ -12,7 +12,9 @@ of K1 part A, 2026-10-24) apply the
 graph-readable predicate the retrieve verb uses
 (``api.rag_retrieve.graph_hidden``): an artifact is readable through a
 contribution in a graph the caller may read, so a member never lists or
-deletes another member's personal-graph artifact. Lineage and export do not
+deletes another member's personal-graph artifact. The delete also reads from
+them who may delete what (ADR-118 D-4,
+``artifact_delete.contribution_graphs``). Lineage and export do not
 apply it yet (knowledge plan K2/K4). An artifact with no contribution row is
 listed nowhere (fail closed); the backfill
 (:mod:`umrs.knowledge.contribution_backfill`) gives legacy artifacts theirs.
@@ -223,11 +225,6 @@ _READABLE_IDS_SQL = """SELECT DISTINCT artifact_id
  WHERE project_id = $1 AND graph_id = ANY($2::text[])
    AND ($3::text[] IS NULL OR artifact_id = ANY($3::text[]))"""
 
-_ACCESS_SQL = """SELECT COALESCE(bool_or(graph_id = ANY($2::text[])), false),
-       COALESCE(bool_or(NOT (graph_id = ANY($2::text[]))), false)
-  FROM knowledge_artifact_contributions
- WHERE project_id = $1 AND artifact_id = $3"""
-
 
 def _filter_params(filters: ArtifactFilters) -> tuple[Any, ...]:
     return (
@@ -399,7 +396,9 @@ async def stored_save_origins(
     project's active artifact with *content_hash* (empty: not stored there).
     The /save route reads it before a vouch (``session_turns.vouch_refusal``)."""
     async with pool.acquire() as conn:
-        rows = await conn.fetch(_STORED_SAVE_ORIGINS_SQL, project_id, content_hash, graph_id)
+        rows = await conn.fetch(
+            _STORED_SAVE_ORIGINS_SQL, project_id, content_hash, graph_id
+        )
     return {str(r["origin_actor"]) for r in rows}
 
 
@@ -442,23 +441,3 @@ async def readable_corpus_stats(
         "embedding_model": data.get("embedding_model") or "",
         "embedding_dimensions": data.get("embedding_dim"),
     }
-
-
-@dataclass(frozen=True)
-class ArtifactAccess:
-    """Where one artifact's contributions sit for this caller."""
-
-    readable: bool  # some contribution is in a graph the caller may read
-    held_elsewhere: bool  # some contribution is in a graph the caller may not
-
-
-async def artifact_access(
-    pool: Any, project_id: str, readable_graph_ids: tuple[str, ...], artifact_id: str
-) -> ArtifactAccess:
-    """Whether the caller can see *artifact_id*, and whether a graph the
-    caller cannot read also holds it (the delete gate)."""
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            _ACCESS_SQL, project_id, list(readable_graph_ids), artifact_id
-        )
-    return ArtifactAccess(bool(row and row[0]), bool(row and row[1]))

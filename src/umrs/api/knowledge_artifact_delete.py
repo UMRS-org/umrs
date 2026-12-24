@@ -16,13 +16,15 @@ Gates, in order:
 - the artifact must belong to that project: a foreign, unknown or
   already-deleted id is 404 by name, never a cross-project delete and never a
   second "deleted";
-- the caller must be able to read it (K1.2 contributions, review of K1 part
-  A, 2026-10-24): an artifact whose every contribution sits in a graph the
-  caller may not read (another member's personal graph) is 404 like an
-  unknown id, and one that such a graph ALSO holds is 403 — the delete
-  cascades over every contribution, so it would destroy the other member's
-  copy. An artifact with no contribution row (the backfill not yet run) is
-  404 too (fail closed).
+- the caller must be able to read it: an artifact whose every contribution
+  sits in a graph the caller may not read (another member's personal graph)
+  is 404 like an unknown id. One with no contribution row (the backfill not
+  yet run) is 404 too (fail closed);
+- the contributor and owner rule (ADR-118 D-4), applied inside the delete's
+  transaction (``artifact_delete.contribution_graphs``): the project owner, an
+  admin or the sole contributor deletes the artifact from every graph; another
+  contributor removes only their own contribution (200, ``deleted: false``);
+  anyone else is 403.
 """
 
 from __future__ import annotations
@@ -33,11 +35,13 @@ from typing import Any
 from fastapi import APIRouter, Query, Request
 from starlette.concurrency import run_in_threadpool
 
-from umrs.knowledge.access_scope import project_writable
+from umrs.knowledge.access_scope import personal_project, project_writable
 from umrs.knowledge.artifact_delete import (
     ArtifactDeleteReport,
     ArtifactNotFound,
     AsyncpgTx,
+    DeleteCaller,
+    NotContributor,
     ObjectStore,
     delete_artifact,
     resolve_document,
@@ -89,31 +93,52 @@ def _target_project(request: Request, project_id: str | None) -> tuple[str, str]
     return target, caller.user_id
 
 
-async def require_deletable(request: Request, artifact_id: str, project_id: str) -> None:
-    """404 unless the caller can read the artifact; 403 when a graph the
-    caller cannot read also holds it (see the module docstring)."""
-    from ._artifact_scope import artifact_access_for
+async def require_readable(request: Request, artifact_id: str, project_id: str) -> None:
+    """404 unless the caller can read the artifact (see the module docstring)."""
+    from ._artifact_scope import readable_artifact_ids
 
-    access = await artifact_access_for(request, project_id, artifact_id)
-    if not access.readable:
+    if artifact_id not in await readable_artifact_ids(
+        request, project_id, [artifact_id]
+    ):
         missing = ArtifactNotFound(artifact_id, project_id)
         raise_typed(PlatformError.knowledge("not_found", str(missing)), cause=missing)
-    if access.held_elsewhere:
+
+
+def _delete_caller(request: Request, project_id: str, user_id: str) -> DeleteCaller:
+    """The caller as D-4 sees them: an admin, the project row's owner and the
+    user of a personal project act on the whole artifact. A project row that
+    is absent or unreadable names no owner (fail closed)."""
+    from .knowledge_graphs import _project_share_facts
+
+    if request_caller_scope(request).is_admin:
+        return DeleteCaller(user_id, whole=True)
+    if not user_id:
+        return DeleteCaller()
+    owner, _data_class = _project_share_facts(request, project_id)
+    return DeleteCaller(
+        user_id, whole=user_id == owner or project_id == personal_project(user_id)
+    )
+
+
+async def run_delete(
+    request: Request, artifact_id: str, project_id: str, user_id: str
+) -> ArtifactDeleteReport:
+    """The delete over the knowledge pool; 404 by name, 403 when the caller
+    may not delete it, 500 = nothing deleted."""
+    pool = await knowledge_asyncpg_pool(request)
+    await require_readable(request, artifact_id, project_id)
+    caller = await run_in_threadpool(_delete_caller, request, project_id, user_id)
+    try:
+        return await delete_artifact(
+            pool, artifact_id, project_id, object_store, caller
+        )
+    except NotContributor as exc:
         raise_typed(
             PlatformError.knowledge_guard(
-                "forbidden",
-                f"knowledge artifact {artifact_id!r} is also held in a graph you cannot "
-                "read; deleting it would remove that copy too. Nothing was deleted.",
-            )
+                "forbidden", {"error": "delete_not_contributor", "message": str(exc)}
+            ),
+            cause=exc,
         )
-
-
-async def run_delete(request: Request, artifact_id: str, project_id: str) -> ArtifactDeleteReport:
-    """The delete over the knowledge pool; 404 by name, 500 = nothing deleted."""
-    pool = await knowledge_asyncpg_pool(request)
-    await require_deletable(request, artifact_id, project_id)
-    try:
-        return await delete_artifact(pool, artifact_id, project_id, object_store)
     except ArtifactNotFound as exc:
         raise_typed(PlatformError.knowledge("not_found", str(exc)), cause=exc)
     except Exception as exc:  # the transaction rolled back: say so
@@ -128,17 +153,14 @@ async def run_delete(request: Request, artifact_id: str, project_id: str) -> Art
 
 
 def _audit(report: ArtifactDeleteReport, user_id: str, via: str, **extra: Any) -> None:
-    """The deletion in the platform audit trail (its events stay, detached).
-
-    TODO(ADR-093 MD-16): ``knowledge_events`` has no deletion type (0056's
-    CHECK allows parsed/extracted/embedded/indexed/archived/failed/resumed and
-    requires a job id), so the deletion event goes to the audit log, not to
-    that table; a ``deleted`` event type is a migration for the maintainer.
-    """
+    """The deletion in the platform audit trail, beside the ``deleted`` event
+    its transaction recorded in ``knowledge_events``."""
     from .audit_events import emit_audit
 
     emit_audit(
-        "knowledge.artifact_deleted",
+        "knowledge.artifact_deleted"
+        if report.deleted
+        else "knowledge.contribution_removed",
         actor=user_id,
         project_id=report.project_id,
         details={
@@ -162,14 +184,16 @@ async def delete_knowledge_artifact(
     """Delete one knowledge artifact and everything derived from it (MD-16).
     # auth: verified
 
-    200 with the deleted rows per kind and one outcome per object. 404 when
+    200 with the deleted rows per kind and one outcome per object. A
+    contributor who shares the artifact with others removes only their own
+    contribution: 200 with ``deleted: false`` (ADR-118 D-4). 404 when
     the project holds no artifact of that id (unknown, another project's, or
-    already deleted). 403 for agents and for a project the caller may not
-    write.
+    already deleted). 403 for agents, for a project the caller may not
+    write, and for a member who is neither a contributor nor the owner.
     """
     enforce_human_delete_authorization(request, operation="knowledge.artifact_delete")
     target, user_id = _target_project(request, project_id)
-    report = await run_delete(request, artifact_id, target)
+    report = await run_delete(request, artifact_id, target, user_id)
     _audit(report, user_id, "knowledge.artifacts")
     return report.to_dict()
 
@@ -200,20 +224,28 @@ def ingest_job_artifacts(job_id: str, project_id: str) -> list[str]:
 
 def _stored_artifact_ids(job: Any, attempts: list[Any]) -> list[str]:
     """The artifact ids the committed attempt (else every attempt) recorded."""
-    committed = [a for a in attempts if a.attempt_id == job.commit_attempt_id] or attempts
+    committed = [
+        a for a in attempts if a.attempt_id == job.commit_attempt_id
+    ] or attempts
     found = [
-        d.get("artifact_id") for a in committed for d in (a.metrics or {}).get("artifacts", [])
+        d.get("artifact_id")
+        for a in committed
+        for d in (a.metrics or {}).get("artifacts", [])
     ]
     return list(dict.fromkeys(str(aid) for aid in found if aid))
 
 
-async def _resolve(pool: Any, document_id: str, project_id: str) -> tuple[str | None, str]:
+async def _resolve(
+    pool: Any, document_id: str, project_id: str
+) -> tuple[str | None, str]:
     """(artifact id or None, why not) for a rag document id in the project."""
     async with pool.acquire() as conn:
         artifact_id = await resolve_document(AsyncpgTx(conn), document_id, project_id)
         if artifact_id:
             return artifact_id, ""
-        from_job = await run_in_threadpool(ingest_job_artifacts, document_id, project_id)
+        from_job = await run_in_threadpool(
+            ingest_job_artifacts, document_id, project_id
+        )
         if len(from_job) == 1:
             return await resolve_document(AsyncpgTx(conn), from_job[0], project_id), ""
     if from_job:
@@ -242,10 +274,11 @@ async def delete_rag_document(
                 f"project {project_id!r}; nothing was deleted{why}",
             )
         )
-    report = await run_delete(request, artifact_id, project_id)
-    from .governance import record_resource_deleted
+    report = await run_delete(request, artifact_id, project_id, user_id)
+    if report.deleted:  # a removed contribution leaves the document in place
+        from .governance import record_resource_deleted
 
-    record_resource_deleted("rag_documents", document_id, project_id=project_id)
+        record_resource_deleted("rag_documents", document_id, project_id=project_id)
     _audit(report, user_id, "rag.documents", document_id=document_id)
     return {"document_id": document_id, **report.to_dict()}
 

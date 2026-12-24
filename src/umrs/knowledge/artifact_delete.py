@@ -3,7 +3,21 @@
 Decided by the maintainer 2026-10-11. The verb behind
 ``DELETE /umrs/knowledge/artifacts/{id}`` and ``DELETE /umrs/rag/documents/{id}``.
 
-ONE transaction, scoped to the artifact's project, removes:
+Who may delete what (ADR-118 D-4, :func:`contribution_graphs`), decided from
+the contribution rows (migration 0129) read under the artifact's row lock:
+
+- the project owner, an admin, or the sole contributor deletes the artifact
+  from every graph;
+- any other contributor removes their own contribution: their rows, and what
+  was derived for a graph nobody else contributed the artifact to (nodes,
+  vectors, edges). The artifact, its IR, findings and bytes stay;
+- anyone else is refused (:class:`NotContributor`). A row without a user
+  (untraced) is a contributor who is not the caller, whoever the caller is.
+
+Either way the same transaction records one ``deleted`` event (migration
+0168), whose ``details`` name the artifact, the graphs and the actor.
+
+Deleting the artifact is ONE transaction, scoped to its project. It removes:
 
 - the artifact row (``knowledge_artifacts``), locked first (``FOR UPDATE``);
 - its nodes: every node of the project whose ``content.artifact_id`` is the
@@ -43,9 +57,12 @@ import asyncio
 import json
 import logging
 import re
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+
+from .graph_registry import default_graph_id
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +143,25 @@ ARTIFACT_STEPS: tuple[tuple[str, str], ...] = (
         ),
     ),
 )
+CONTRIBUTIONS_SQL = (
+    "/* artifact_delete:contributions */ "
+    "SELECT graph_id, user_id FROM knowledge_artifact_contributions WHERE artifact_id = $1"
+)
+DELETE_CONTRIBUTIONS_SQL = (
+    "/* artifact_delete:delete_contributions */ "
+    "DELETE FROM knowledge_artifact_contributions WHERE artifact_id = $1 AND user_id = $2"
+)
+#: Of the artifact's nodes (``$1``), the ones in the graphs ``$2``.
+NODES_IN_GRAPHS_SQL = (
+    "/* artifact_delete:nodes_in_graphs */ SELECT node_id FROM knowledge_nodes "
+    "WHERE node_id = ANY($1::text[]) AND graph_id = ANY($2::text[])"
+)
+#: ``::text`` first: the pool's jsonb codec would encode the string again.
+RECORD_EVENT_SQL = (
+    "/* artifact_delete:record_event */ "
+    "INSERT INTO knowledge_events (event_id, event_type, artifact_id, details) "
+    "VALUES ($1, 'deleted', $2, $3::text::jsonb)"
+)
 DELETE_ARTIFACT_SQL = (
     "/* artifact_delete:delete_artifact */ "
     "DELETE FROM knowledge_artifacts WHERE artifact_id = $1 AND project_id = $2"
@@ -152,9 +188,35 @@ class ArtifactNotFound(LookupError):
     """No artifact of that id in the project (unknown, foreign or already gone)."""
 
     def __init__(self, artifact_id: str, project_id: str) -> None:
-        super().__init__(f"knowledge artifact {artifact_id!r} not found in project {project_id!r}")
+        super().__init__(
+            f"knowledge artifact {artifact_id!r} not found in project {project_id!r}"
+        )
         self.artifact_id = artifact_id
         self.project_id = project_id
+
+
+class NotContributor(PermissionError):
+    """The caller is neither a contributor, the project owner nor an admin."""
+
+    def __init__(self, artifact_id: str) -> None:
+        super().__init__(
+            f"knowledge artifact {artifact_id!r} was not added by you: a contributor removes "
+            "their own contribution, and only the project owner, an admin or the sole "
+            "contributor deletes the artifact. Propose to retract it instead: ask the "
+            "project owner. Nothing was deleted."
+        )
+
+
+@dataclass(frozen=True)
+class DeleteCaller:
+    """Who deletes. ``whole``: the project owner or an admin."""
+
+    user_id: str = ""
+    whole: bool = False
+
+
+#: The stand-alone RAG service sees no user; its caller checked the scope.
+SERVICE_CALLER = DeleteCaller(whole=True)
 
 
 class Tx(Protocol):
@@ -190,6 +252,7 @@ class ObjectTarget:
 class ArtifactDeleteReport:
     artifact_id: str
     project_id: str
+    #: False when only the caller's contribution went: the artifact is still there.
     deleted: bool = True
     counts: dict[str, int] = field(default_factory=dict)
     objects: list[dict[str, Any]] = field(default_factory=list)
@@ -282,7 +345,9 @@ def object_targets(row: Sequence[Any], project_id: str) -> list[ObjectTarget]:
     """
     _aid, content_hash, source_ref, raw_meta = row[0], row[1], row[2], row[3]
     refs = [str(source_ref or ""), str(_metadata(raw_meta).get("staged_from") or "")]
-    targets = (_object_target(ref, project_id, content_hash) for ref in dict.fromkeys(refs))
+    targets = (
+        _object_target(ref, project_id, content_hash) for ref in dict.fromkeys(refs)
+    )
     return [target for target in targets if target is not None]
 
 
@@ -308,31 +373,132 @@ def _notes(row: Sequence[Any]) -> list[str]:
     ]
 
 
-async def delete_rows(
-    tx: Tx, artifact_id: str, project_id: str
-) -> tuple[ArtifactDeleteReport, list[ObjectTarget]]:
-    """Every row of the artifact, inside the caller's transaction.
+def contribution_graphs(
+    held: Sequence[tuple[str, str]], caller: DeleteCaller, artifact_id: str
+) -> set[str] | None:
+    """What *caller* may delete, from the ``(graph, user)`` rows: None = the
+    whole artifact, else the graphs of their own contribution.
 
-    Raises :class:`ArtifactNotFound` before writing anything when the project
-    holds no row of that id.
+    Raises :class:`NotContributor` when they may delete neither.
+    """
+    if caller.whole:
+        return None
+    own = {graph for graph, user in held if user and user == caller.user_id}
+    if not own:
+        raise NotContributor(artifact_id)
+    return own if any(user != caller.user_id for _graph, user in held) else None
+
+
+async def delete_rows(
+    tx: Tx, artifact_id: str, project_id: str, caller: DeleteCaller
+) -> tuple[ArtifactDeleteReport, list[ObjectTarget]]:
+    """What *caller* may delete of the artifact, inside the caller's transaction.
+
+    Raises :class:`ArtifactNotFound` when the project holds no row of that id
+    and :class:`NotContributor` when the caller may not delete it, both before
+    writing anything. The row lock comes first: a contribution's foreign key
+    waits for it, so nobody joins or leaves between the check and the delete.
     """
     rows = await tx.fetch(LOCK_SQL, artifact_id, project_id)
     if not rows:
         raise ArtifactNotFound(artifact_id, project_id)
-    node_ids = sorted({str(r[0]) for r in await tx.fetch(NODES_SQL, artifact_id, project_id)})
+    default = default_graph_id(project_id)
+    held = [
+        (str(r[0] or default), str(r[1] or ""))
+        for r in await tx.fetch(CONTRIBUTIONS_SQL, artifact_id)
+    ]
+    own = contribution_graphs(held, caller, artifact_id)
+    if own is not None:
+        others = {graph for graph, user in held if user != caller.user_id}
+        report = await _remove_contribution(
+            tx, artifact_id, project_id, caller, own - others
+        )
+        await _record_event(tx, report, caller, own)
+        return report, []
+    report = await _delete_whole(tx, rows[0], project_id)
+    report.counts["contributions"] = len(held)  # the artifact row's cascade
+    await _record_event(tx, report, caller, {graph for graph, _user in held})
+    return report, object_targets(rows[0], project_id)
+
+
+async def _record_event(
+    tx: Tx, report: ArtifactDeleteReport, caller: DeleteCaller, graphs: set[str]
+) -> None:
+    """The ``deleted`` event. ``details`` keep the artifact id: the column is
+    a foreign key, NULL once the artifact is gone. ``graph_ids`` may name a
+    graph a reader of the event cannot read: filter before showing one."""
+    details = {
+        "artifact_id": report.artifact_id,
+        "project_id": report.project_id,
+        "scope": "artifact" if report.deleted else "contribution",
+        "graph_ids": sorted(graphs),
+        "actor": caller.user_id,
+    }
+    linked = None if report.deleted else report.artifact_id
+    await tx.execute(RECORD_EVENT_SQL, uuid.uuid4().hex, linked, json.dumps(details))
+
+
+async def _delete_nodes(tx: Tx, node_ids: list[str], project_id: str) -> dict[str, int]:
+    """The nodes, their vectors and every edge touching them; rows per kind."""
     counts: dict[str, int] = {}
     for key, sql, scoped in NODE_STEPS:
         args = (node_ids, project_id) if scoped else (node_ids,)
         counts[key] = await tx.execute(sql, *args) if node_ids else 0
+    return counts
+
+
+async def _artifact_nodes(tx: Tx, artifact_id: str, project_id: str) -> list[str]:
+    return sorted(
+        {str(r[0]) for r in await tx.fetch(NODES_SQL, artifact_id, project_id)}
+    )
+
+
+async def _remove_contribution(
+    tx: Tx, artifact_id: str, project_id: str, caller: DeleteCaller, vacated: set[str]
+) -> ArtifactDeleteReport:
+    """The caller's contribution rows and the nodes of the *vacated* graphs
+    (nobody else contributed the artifact there). Rows with graph ``''``
+    belong to the project's default graph."""
+    graphs = sorted(
+        vacated | ({""} if default_graph_id(project_id) in vacated else set())
+    )
+    node_ids = await _artifact_nodes(tx, artifact_id, project_id)
+    gone = await tx.fetch(NODES_IN_GRAPHS_SQL, node_ids, graphs)
+    counts = await _delete_nodes(tx, sorted(str(r[0]) for r in gone), project_id)
+    counts["contributions"] = await tx.execute(
+        DELETE_CONTRIBUTIONS_SQL, artifact_id, caller.user_id
+    )
+    return ArtifactDeleteReport(
+        artifact_id=artifact_id,
+        project_id=project_id,
+        deleted=False,
+        counts=counts,
+        notes=[
+            (
+                "only your contribution was removed: another contributor still holds the "
+                "artifact, so it stays in the project"
+            )
+        ],
+    )
+
+
+async def _delete_whole(
+    tx: Tx, row: Sequence[Any], project_id: str
+) -> ArtifactDeleteReport:
+    """Every row of the locked artifact *row*."""
+    artifact_id = str(row[0])
+    node_ids = await _artifact_nodes(tx, artifact_id, project_id)
+    counts = await _delete_nodes(tx, node_ids, project_id)
     for key, sql in ARTIFACT_STEPS:
         counts[key] = await tx.execute(sql, artifact_id)
     counts["artifacts"] = await tx.execute(DELETE_ARTIFACT_SQL, artifact_id, project_id)
     if counts["artifacts"] != 1:  # the lock held it: anything else is a fault
-        raise RuntimeError(f"artifact {artifact_id}: {counts['artifacts']} rows deleted, not 1")
-    report = ArtifactDeleteReport(
-        artifact_id=artifact_id, project_id=project_id, counts=counts, notes=_notes(rows[0])
+        raise RuntimeError(
+            f"artifact {artifact_id}: {counts['artifacts']} rows deleted, not 1"
+        )
+    return ArtifactDeleteReport(
+        artifact_id=artifact_id, project_id=project_id, counts=counts, notes=_notes(row)
     )
-    return report, object_targets(rows[0], project_id)
 
 
 # ── after the commit: the objects ────────────────────────────────────────────
@@ -344,7 +510,9 @@ async def _references(tx: Tx, target: ObjectTarget, project_id: str) -> int:
     return int(rows[0][0]) if rows else 0
 
 
-def _outcome(target: ObjectTarget, bucket: str, outcome: str, detail: str = "") -> dict[str, Any]:
+def _outcome(
+    target: ObjectTarget, bucket: str, outcome: str, detail: str = ""
+) -> dict[str, Any]:
     entry: dict[str, Any] = {"ref": target.ref, "bucket": bucket, "key": target.key}
     entry["outcome"] = outcome
     if detail:
@@ -356,17 +524,23 @@ async def _delete_object(
     tx: Tx, target: ObjectTarget, project_id: str, store: ObjectStore | None
 ) -> dict[str, Any]:
     if store is None:
-        return _outcome(target, target.bucket or "", "not_attempted", "object store unavailable")
+        return _outcome(
+            target, target.bucket or "", "not_attempted", "object store unavailable"
+        )
     bucket = target.bucket or store.content_bucket
     if target.bucket and target.bucket not in store.buckets:
         return _outcome(target, bucket, "kept", "not a platform staging bucket")
     shared = await _references(tx, target, project_id)
     if shared:
-        return _outcome(target, bucket, "kept_shared", f"{shared} other artifact row(s)")
+        return _outcome(
+            target, bucket, "kept_shared", f"{shared} other artifact row(s)"
+        )
     try:
         await asyncio.to_thread(store.delete, bucket, target.key)
     except Exception as exc:  # noqa: BLE001 — named in the report; the DB delete stands
-        logger.warning("artifact object delete failed: %s/%s: %s", bucket, target.key, exc)
+        logger.warning(
+            "artifact object delete failed: %s/%s: %s", bucket, target.key, exc
+        )
         return _outcome(target, bucket, "failed", str(exc) or type(exc).__name__)
     return _outcome(target, bucket, "deleted")
 
@@ -390,7 +564,9 @@ async def delete_objects(
         logger.warning("object store unavailable for artifact delete: %s", exc)
         store = None
     for target in targets:
-        report.objects.append(await _delete_object(tx, target, report.project_id, store))
+        report.objects.append(
+            await _delete_object(tx, target, report.project_id, store)
+        )
 
 
 # ── runners ──────────────────────────────────────────────────────────────────
@@ -401,12 +577,13 @@ async def delete_artifact(
     artifact_id: str,
     project_id: str,
     store_factory: Callable[[], ObjectStore | None],
+    caller: DeleteCaller,
 ) -> ArtifactDeleteReport:
     """The delete over an asyncpg pool: one transaction, then the objects."""
     async with pool.acquire() as conn:
         tx = AsyncpgTx(conn)
         async with conn.transaction():
-            report, targets = await delete_rows(tx, artifact_id, project_id)
+            report, targets = await delete_rows(tx, artifact_id, project_id, caller)
         await delete_objects(tx, report, targets, store_factory)
     return report
 
@@ -417,12 +594,15 @@ def delete_artifact_sync(
     project_id: str,
     store_factory: Callable[[], ObjectStore | None],
 ) -> ArtifactDeleteReport:
-    """The delete over a psycopg2 pool (the stand-alone RAG service)."""
+    """The delete over a psycopg2 pool (the stand-alone RAG service, which
+    sees no user: :data:`SERVICE_CALLER`)."""
     conn = pool.getconn()
     try:
         # One transaction: ``with conn`` commits on success, rolls back on error.
         with conn, conn.cursor() as cur:
-            report, targets = asyncio.run(delete_rows(Psycopg2Tx(cur), artifact_id, project_id))
+            report, targets = asyncio.run(
+                delete_rows(Psycopg2Tx(cur), artifact_id, project_id, SERVICE_CALLER)
+            )
         with conn, conn.cursor() as cur:
             asyncio.run(delete_objects(Psycopg2Tx(cur), report, targets, store_factory))
     finally:
@@ -452,7 +632,9 @@ def resolve_document_sync(pool: Any, document_id: str, project_id: str) -> str |
     conn = pool.getconn()
     try:
         with conn, conn.cursor() as cur:
-            return asyncio.run(resolve_document(Psycopg2Tx(cur), document_id, project_id))
+            return asyncio.run(
+                resolve_document(Psycopg2Tx(cur), document_id, project_id)
+            )
     finally:
         pool.putconn(conn)
 
@@ -461,10 +643,13 @@ __all__ = [
     "ArtifactDeleteReport",
     "ArtifactNotFound",
     "AsyncpgTx",
+    "DeleteCaller",
+    "NotContributor",
     "ObjectStore",
     "ObjectTarget",
     "Psycopg2Tx",
     "Tx",
+    "contribution_graphs",
     "delete_artifact",
     "delete_artifact_sync",
     "delete_objects",
