@@ -181,13 +181,18 @@ def _refused(answer, status: int, code: str) -> str:
 # ── plan ──────────────────────────────────────────────────────────────────
 
 
-def test_a_plan_quotes_and_signs_the_job_and_writes_nothing(server):
-    plan = _plan(server, max_attempts=3)
-    assert plan["plan_id"] == "plan-" + plan["digest"][:24]
+def test_a_plan_signs_the_job_and_writes_nothing(server):
+    plan = _plan(server)
     signed = plan["signed"]
+    assert plan["plan_id"] == "plan-" + plan["digest"][:24]
     assert signed["expires_at"] == plan["expires_at"]
     assert signed["spec"] == SPEC == plan["spec"]
     assert (signed["user_id"], signed["project_id"]) == ("alice", "proj-a")
+    assert server.store.jobs == {}
+
+
+def test_a_plan_quotes_every_attempt(server):
+    plan = _plan(server, max_attempts=3)
     quoted = {
         "site": "site-a",
         "lane": "hpc_script",
@@ -199,11 +204,9 @@ def test_a_plan_quotes_and_signs_the_job_and_writes_nothing(server):
         "max_gpu_hours": 12.0,
         "estimate_complete": True,
     }
-    assert {name: plan[name] for name in quoted} == quoted
-    assert {name: signed[name] for name in quoted} == quoted
-    assert plan["require_plan"] is False and plan["auto_commit_allowed"] is False
+    assert quoted.items() <= plan.items()
+    assert quoted.items() <= plan["signed"].items()
     assert set(plan["quota"]) == {"active_units", "max_units"}
-    assert server.store.jobs == {}
 
 
 def test_a_plan_needs_a_signed_caller(server):

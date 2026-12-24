@@ -70,20 +70,26 @@ def _named_options(args: list[str]) -> dict[str, str] | None:
     return found
 
 
+def _counts_gpus(named: dict[str, str]) -> bool:
+    """Whether *named* holds one GPU option with everything its total needs."""
+    gpu = [option for option in _GPU_OPTIONS if option in named]
+    if len(gpu) != 1:
+        return False
+    multiplier = _GPU_OPTIONS[gpu[0]]
+    # The ledger counts --gres once, and Slurm gives it to every node.
+    if gpu[0] == "--gres":
+        return _multiplicity(named.get("--nodes", "0")) == 1
+    return multiplier is None or multiplier in named
+
+
 def estimate_bounds_job(args: list[str]) -> bool:
     """Whether the estimate of *args* is an upper bound, as far as the
     arguments tell."""
-    named = _named_options(args) or {}
-    gpu = [option for option in _GPU_OPTIONS if option in named]
-    if len(gpu) != 1 or script_estimate(args).time_s <= 0:
-        return False
-    multiplier = _GPU_OPTIONS[gpu[0]]
-    if multiplier is not None and multiplier not in named:
-        return False
-    # The ledger counts --gres once, and Slurm gives it to every node.
-    if gpu[0] == "--gres" and _multiplicity(named["--nodes"]) != 1:
-        return False
-    return script_estimate_complete(args)
+    return (
+        _counts_gpus(_named_options(args) or {})
+        and script_estimate(args).time_s > 0
+        and script_estimate_complete(args)
+    )
 
 
 def quote_script(args: list[str], attempts: int) -> dict[str, Any]:
