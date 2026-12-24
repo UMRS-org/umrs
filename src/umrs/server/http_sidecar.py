@@ -1300,7 +1300,7 @@ def _create_app():
         _rehydrate_loop_drivers()
         account_sweep = _start_account_sweep()
         _start_ledger_sweep()
-        hosts = _start_hosts()
+        hosts = application.state.host_maintenance = _start_hosts()
         security_watch = _start_security_watch(application)
         try:
             yield
@@ -1512,6 +1512,12 @@ def _create_app():
     from umrs.api.hpc_usage import router as hpc_usage_router
 
     app.include_router(hpc_usage_router)
+
+    # ADR-098 SH-H3a (2026-12-24): agent hosts enroll and heartbeat with their
+    # own token; every route is a 404 unless UMRS_HOST_AGENT_API_ENABLED.
+    from umrs.api.hosts import router as hosts_router
+
+    app.include_router(hosts_router)
 
     # ADR-086 (2026-10-05): circles — project-scoped context/audience cells
     # (supersedes the ADR-050 §3 groups authority).
