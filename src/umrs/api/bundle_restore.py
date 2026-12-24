@@ -174,21 +174,31 @@ def _reference_stores(request: Request):
 
 
 def _raw_object_writer() -> Any:
-    """``(project_id, bytes) -> key`` into the ingest bucket at the
-    content-addressed artifact key; the S3 client is built on first use and
-    storage credentials never leave UMRS (no second credential path)."""
-    state: dict[str, Any] = {}
+    """``(project_id, bytes) -> key`` into the project's ingest bucket at the
+    content-addressed artifact key; storage credentials never leave UMRS (no
+    second credential path). Bound storage is cached per project, separately
+    from the default store used by unbound projects."""
+    state: dict[str, Any] = {"default": None, "bound": {}}
 
     def write(project_id: str, content: bytes) -> str:
         from umrs.jobs.knowledge_adapters import _build_s3_client
         from umrs.knowledge.artifact_storage import ArtifactStorage
+        from umrs.shared.storage.project_storage import project_s3_config
 
-        if "storage" not in state:
-            client, bucket = _build_s3_client({})
-            if client is None:
-                raise RuntimeError("object storage unavailable for raw objects")
-            state["storage"] = ArtifactStorage(client, bucket)
-        storage = state["storage"]
+        bound = project_s3_config(project_id)
+        if bound is None:
+            if state["default"] is None:
+                client, bucket = _build_s3_client({})
+                if client is None:
+                    raise RuntimeError("object storage unavailable for raw objects")
+                state["default"] = ArtifactStorage(client, bucket)
+            storage = state["default"]
+        else:
+            if project_id not in state["bound"]:
+                state["bound"][project_id] = ArtifactStorage(
+                    bound.get_client(), bound.bucket
+                )
+            storage = state["bound"][project_id]
         content_hash, _size, _url = storage.put_artifact(project_id, content)
         return storage.key(project_id, content_hash)
 

@@ -1,0 +1,704 @@
+"""A workflow's ``selection`` block and the run's frozen input manifest
+(ADR-115 D-7, slice S4).
+
+``workflow.json`` may declare which trigger parameter carries a selection of
+objects::
+
+    "selection": {"param": "videos", "form": "refs" | "stems",
+                  "accept": [".mp4"], "max_items": 200,
+                  "max_total_bytes": 1000000000, "mode": "one_run"}
+
+A caller then names objects in ``parameters[<param>]`` as a list of
+``s3://bucket/key`` refs, or as ``{"refs": [...], "selection_digest":
+"sha256:<hex>"}`` when it also states which manifest it expects.
+
+The server, never the caller, decides what those refs are:
+
+* every ref is in a bucket the run owner may read (the staging rule,
+  :func:`umrs.server.step_staging.bucket_owned_by`);
+* the object exists and its provenance row **at the ETag the store holds
+  now** is ``verified`` with the size the store reports; a ``pending``,
+  ``mismatch`` or never-hashed object, and an object replaced since it was
+  verified, are refused by name;
+* the extension, the count and the total size are within the declaration
+  and the stage cap.
+
+The result is the **input manifest**: ``[{bucket, key, etag, sha256,
+bytes}]`` sorted by object, and its digest (``sha256:`` over the canonical
+JSON of ``{"version": 1, "items": [...]}``). Both ride in the run's
+parameters under the reserved key :data:`RESERVED_PARAM`, so the execution
+record, the durable job spec and a signed intent all carry them; a plan
+signs the digest. A caller that sends the reserved key is refused, and a
+caller's ``selection_digest`` is only ever compared with the server's.
+
+Staging re-checks each staged object against the manifest
+(:func:`check_staged`), and downloads with ``If-Match`` on that ETag, so
+the bytes a ``form: "refs"`` step is given are the bytes selected. A
+``form: "stems"`` step is handed stems and reads objects itself: its
+manifest records what was selected, the read is not pinned by this module.
+
+Not here (named refusals until they exist): ``{"input_batch": id}``
+expansion and ``mode: "chunked"`` runs (S8).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import unicodedata
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import Any
+
+#: The server-owned run parameter that carries the frozen manifest.
+RESERVED_PARAM = "_input_manifest"
+MANIFEST_VERSION = 1
+
+_FORMS = ("refs", "stems")
+_MODES = ("one_run", "chunked")
+_ACCEPT_RE = re.compile(r"\.[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*\Z")
+_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_PARAM_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}\Z")
+#: Run parameters the platform itself reads: never a selection parameter.
+_PLATFORM_PARAMS = frozenset({"project_id", "input_files", "bucket", "mcp_tools"})
+_DECLARATION_KEYS = frozenset(
+    {
+        "param",
+        "form",
+        "accept",
+        "max_items",
+        "max_total_bytes",
+        "max_bytes",
+        "mode",
+        "chunk_items",
+        "max_concurrent_children",
+        "selection_digest",
+    }
+)
+_LIMIT_KEYS = ("max_items", "max_total_bytes", "chunk_items", "max_concurrent_children")
+_REQUEST_KEYS = frozenset({"refs", "selection_digest"})
+_VERIFIED = "verified"
+
+#: ``selection.<name>`` -> HTTP status (``umrs_protocol.errors.SELECTION_ERRORS``).
+_HTTP_STATUS = {
+    "invalid_declaration": 400,
+    "invalid": 400,
+    "manifest_reserved": 400,
+    "refs_required": 400,
+    "duplicate_ref": 400,
+    "extension_refused": 400,
+    "bucket_denied": 403,
+    "object_missing": 404,
+    "input_unverified": 409,
+    "input_changed": 409,
+    "digest_mismatch": 409,
+    "stem_collision": 409,
+    "chunked_unavailable": 409,
+    "input_batch_unavailable": 409,
+    "too_many_items": 413,
+    "too_large": 413,
+}
+
+
+class SelectionRefused(ValueError):
+    """A selection refused by name: ``code`` is ``selection.<name>``."""
+
+    def __init__(self, name: str, message: str) -> None:
+        super().__init__(message)
+        self.name = name
+        self.code = f"selection.{name}"
+        self.http_status = _HTTP_STATUS[name]
+
+
+# ── the declaration ────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Declaration:
+    """A validated ``selection`` block."""
+
+    param: str
+    form: str
+    accept: tuple[str, ...] = ()
+    max_items: int | None = None
+    max_total_bytes: int | None = None
+    mode: str = "one_run"
+    selection_digest: str | None = None
+
+
+def _bad(message: str) -> SelectionRefused:
+    return SelectionRefused("invalid_declaration", f"selection: {message}")
+
+
+def _declared_param(raw: Mapping[str, Any]) -> str:
+    param = raw.get("param")
+    if not isinstance(param, str) or _PARAM_RE.fullmatch(param) is None:
+        raise _bad("param must be a parameter name (a letter, then letters, digits, _)")
+    if param in _PLATFORM_PARAMS:
+        raise _bad(f"param {param!r} is a platform parameter")
+    return param
+
+
+def _declared_accept(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    accept = raw.get("accept", [])
+    if not isinstance(accept, list) or any(
+        not isinstance(ext, str) or _ACCEPT_RE.fullmatch(ext) is None for ext in accept
+    ):
+        raise _bad("accept must be a list of extensions such as '.mp4'")
+    return tuple(ext.casefold() for ext in accept)
+
+
+def _declared_limit(raw: Mapping[str, Any], key: str) -> int | None:
+    value = raw.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise _bad(f"{key} must be a positive integer")
+    return value
+
+
+def _declared_bytes(raw: Mapping[str, Any]) -> int | None:
+    """``max_total_bytes`` (ADR-115); ``max_bytes`` is read as the same
+    limit, and naming both is refused."""
+    if "max_bytes" in raw and "max_total_bytes" in raw:
+        raise _bad("declare only one of max_total_bytes and max_bytes")
+    key = "max_bytes" if "max_bytes" in raw else "max_total_bytes"
+    return _declared_limit(raw, key)
+
+
+def _declared_mode(raw: Mapping[str, Any]) -> str:
+    mode = raw.get("mode", "one_run")
+    if mode not in _MODES:
+        raise _bad("mode must be 'one_run' or 'chunked'")
+    if mode != "chunked" and "chunk_items" in raw:
+        raise _bad("chunk_items needs mode 'chunked'")
+    return str(mode)
+
+
+def _declared_digest(raw: Mapping[str, Any]) -> str | None:
+    digest = raw.get("selection_digest")
+    if digest is None:
+        return None
+    if not isinstance(digest, str) or _DIGEST_RE.fullmatch(digest) is None:
+        raise _bad("selection_digest must be sha256:<64 lowercase hex>")
+    return digest
+
+
+def parse_declaration(raw: Any) -> Declaration:
+    """The validated block; every defect is ``selection.invalid_declaration``.
+    Unknown keys are refused: a misspelt limit must not read as no limit."""
+    if not isinstance(raw, Mapping):
+        raise _bad("must be an object")
+    unknown = sorted(str(key) for key in set(raw) - _DECLARATION_KEYS)
+    if unknown:
+        raise _bad(f"unknown field(s): {', '.join(unknown)}")
+    form = raw.get("form")
+    if form not in _FORMS:
+        raise _bad("form must be 'refs' or 'stems'")
+    for key in _LIMIT_KEYS:
+        _declared_limit(raw, key)
+    return Declaration(
+        param=_declared_param(raw),
+        form=str(form),
+        accept=_declared_accept(raw),
+        max_items=_declared_limit(raw, "max_items"),
+        max_total_bytes=_declared_bytes(raw),
+        mode=_declared_mode(raw),
+        selection_digest=_declared_digest(raw),
+    )
+
+
+def declaration_of(workflow_json: Any) -> Declaration | None:
+    """The workflow's declaration; None when it declares no selection."""
+    if not isinstance(workflow_json, Mapping) or "selection" not in workflow_json:
+        return None
+    return parse_declaration(workflow_json["selection"])
+
+
+def _root_stage_params(workflow_json: Mapping[str, Any]) -> list[set[str]]:
+    """``stage_inputs.params`` of each step that depends on no other."""
+    roots = []
+    for step in workflow_json.get("steps") or []:
+        if not isinstance(step, Mapping) or step.get("depends_on"):
+            continue
+        stage = step.get("stage_inputs")
+        names = stage.get("params") if isinstance(stage, Mapping) else None
+        roots.append({str(n) for n in names} if isinstance(names, list) else set())
+    return roots
+
+
+def check_registration(workflow_json: Any) -> None:
+    """What an upload must satisfy: a valid block, and for ``form: "refs"``
+    a root step that stages the parameter (else the selected objects would
+    reach no step, and nothing would pin them)."""
+    declared = declaration_of(workflow_json)
+    if declared is None or declared.form != "refs":
+        return
+    if not any(declared.param in names for names in _root_stage_params(workflow_json)):
+        raise _bad(
+            f"param {declared.param!r} is not in a root step's stage_inputs.params"
+        )
+
+
+# ── the request ────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Request:
+    """What a caller selected: object refs, and the digest it expects."""
+
+    refs: tuple[tuple[str, str], ...]
+    expected: str | None = None
+
+
+def _invalid(message: str) -> SelectionRefused:
+    return SelectionRefused("invalid", message)
+
+
+def _split_ref(ref: Any) -> tuple[str, str]:
+    """``(bucket, key)`` of a full ``s3://bucket/key``. A bare key is
+    refused: which bucket it means is the caller's guess, not a selection."""
+    if not isinstance(ref, str) or not ref.startswith("s3://"):
+        raise _invalid("every selected value must be an s3://bucket/key object ref")
+    bucket, _, key = ref[len("s3://") :].partition("/")
+    plain = ref.isprintable() and not any(ch.isspace() for ch in ref)
+    if not bucket or not key or key.endswith("/") or not plain:
+        raise _invalid("every selected value must be an s3://bucket/key object ref")
+    return bucket, key
+
+
+def _request_refs(values: Any) -> tuple[tuple[str, str], ...]:
+    if not isinstance(values, list) or not values:
+        raise _invalid("a selection is a non-empty list of s3://bucket/key refs")
+    refs = tuple(_split_ref(value) for value in values)
+    seen: set[tuple[str, str]] = set()
+    for ref in refs:
+        if ref in seen:
+            raise SelectionRefused(
+                "duplicate_ref", f"s3://{ref[0]}/{ref[1]} is selected twice"
+            )
+        seen.add(ref)
+    return refs
+
+
+def _expected_digest(value: Mapping[str, Any]) -> str | None:
+    digest = value.get("selection_digest")
+    if digest is None:
+        return None
+    if not isinstance(digest, str) or _DIGEST_RE.fullmatch(digest) is None:
+        raise _invalid("selection_digest must be sha256:<64 lowercase hex>")
+    return digest
+
+
+def _refuse_other_shapes(value: Mapping[str, Any]) -> None:
+    if "input_batch" in value:
+        raise SelectionRefused(
+            "input_batch_unavailable",
+            "this server does not expand an input batch yet; select the "
+            "batch's objects as s3://bucket/key refs",
+        )
+    if "stems" in value:
+        raise SelectionRefused(
+            "refs_required",
+            "send the selected objects as s3://bucket/key refs; the server "
+            "derives the stems of a form 'stems' selection itself",
+        )
+    unknown = sorted(str(key) for key in set(value) - _REQUEST_KEYS)
+    if unknown:
+        raise _invalid(f"unknown selection field(s): {', '.join(unknown)}")
+
+
+def parse_request(value: Any) -> Request:
+    """``[refs]`` or ``{"refs": [...], "selection_digest": ...}``."""
+    if isinstance(value, list):
+        return Request(_request_refs(value))
+    if not isinstance(value, Mapping):
+        raise _invalid(
+            "a selection is a list of s3://bucket/key refs, or "
+            '{"refs": [...], "selection_digest": "sha256:..."}'
+        )
+    _refuse_other_shapes(value)
+    return Request(_request_refs(value.get("refs")), _expected_digest(value))
+
+
+# ── stems ──────────────────────────────────────────────────────────────────
+
+
+def stem_of(key: str) -> str:
+    """The key's basename without its last suffix (``pathlib`` rules)."""
+    return PurePosixPath(key).stem
+
+
+def _stem_identity(stem: str) -> str:
+    """What two stems are compared by: Unicode-normalised and case-folded,
+    so names a file system or a person would not tell apart collide."""
+    return unicodedata.normalize("NFKC", stem).casefold().strip()
+
+
+def stems_of(refs: Iterable[tuple[str, str]]) -> list[str]:
+    """One stem per ref, in order; two refs with one stem are refused."""
+    seen: dict[str, tuple[str, str]] = {}
+    stems = []
+    for bucket, key in refs:
+        stem = stem_of(key)
+        first = seen.setdefault(_stem_identity(stem), (bucket, key))
+        if first != (bucket, key):
+            raise SelectionRefused(
+                "stem_collision",
+                f"s3://{first[0]}/{first[1]} and s3://{bucket}/{key} both map "
+                f"to stem {stem!r}; a form 'stems' workflow cannot tell them apart",
+            )
+        stems.append(stem)
+    return stems
+
+
+# ── the manifest ───────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Reader:
+    """How the server reads the truth about selected objects.
+
+    ``readable(bucket)``: may the run owner read the bucket; ``live(bucket,
+    key)``: ``(etag, size)`` the store holds now, or None; ``rows(refs)``:
+    provenance by ``(bucket, key)`` for ``(bucket, key, etag)`` refs, an
+    object without a row at that ETag reading ``legacy``."""
+
+    readable: Callable[[str], bool]
+    live: Callable[[str, str], tuple[str, int] | None]
+    rows: Callable[[list[tuple[str, str, str]]], Mapping[tuple[str, str], Any]]
+
+
+def _ref_text(bucket: str, key: str) -> str:
+    return f"s3://{bucket}/{key}"
+
+
+def _check_accepted(declared: Declaration, refs: Iterable[tuple[str, str]]) -> None:
+    if not declared.accept:
+        return
+    for bucket, key in refs:
+        if PurePosixPath(key).suffix.casefold() not in declared.accept:
+            raise SelectionRefused(
+                "extension_refused",
+                f"{_ref_text(bucket, key)} is not one of {', '.join(declared.accept)}",
+            )
+
+
+def _check_count(declared: Declaration, count: int) -> None:
+    if declared.max_items is not None and count > declared.max_items:
+        raise SelectionRefused(
+            "too_many_items",
+            f"{count} objects selected; this workflow takes at most "
+            f"{declared.max_items} (mode 'chunked' splits a larger selection)",
+        )
+
+
+def _check_readable(reader: Reader, refs: Iterable[tuple[str, str]]) -> None:
+    for bucket in dict.fromkeys(bucket for bucket, _key in refs):
+        if not reader.readable(bucket):
+            raise SelectionRefused(
+                "bucket_denied",
+                f"bucket {bucket!r} is not one the run owner may read",
+            )
+
+
+def _live_refs(
+    reader: Reader, refs: Iterable[tuple[str, str]]
+) -> list[tuple[str, str, str, int]]:
+    found = []
+    for bucket, key in refs:
+        live = reader.live(bucket, key)
+        if live is None:
+            raise SelectionRefused(
+                "object_missing", f"{_ref_text(bucket, key)} is not a readable object"
+            )
+        found.append((bucket, key, live[0], live[1]))
+    return found
+
+
+def _refuse_unattested(row: Any, newest: Any, ref: str, size: int) -> None:
+    """*row* is the object's provenance at the live ETag, *newest* its
+    newest row of any version."""
+    state = "legacy" if getattr(row, "legacy", True) else row.sha256_state
+    if state == _VERIFIED and row.sha256 and row.size == size:
+        return
+    if state == "legacy" and not getattr(newest, "legacy", True):
+        raise SelectionRefused(
+            "input_changed",
+            f"{ref} was replaced after the server verified it; verify the "
+            "object the store holds now (OBJECT_VERIFY) and select again",
+        )
+    raise SelectionRefused(
+        "input_unverified",
+        f"{ref} is not server-verified (sha256 state: {state}); submit an "
+        "OBJECT_VERIFY job for it and select again",
+    )
+
+
+def _manifest_items(
+    reader: Reader, live: list[tuple[str, str, str, int]]
+) -> list[dict[str, Any]]:
+    at_etag = reader.rows([(b, k, etag) for b, k, etag, _size in live])
+    newest = reader.rows([(b, k, "") for b, k, _etag, _size in live])
+    items = []
+    for bucket, key, etag, size in live:
+        row = at_etag.get((bucket, key))
+        _refuse_unattested(row, newest.get((bucket, key)), _ref_text(bucket, key), size)
+        items.append(
+            {
+                "bucket": bucket,
+                "key": key,
+                "etag": etag,
+                "sha256": row.sha256,
+                "bytes": size,
+            }
+        )
+    return sorted(items, key=lambda item: (item["bucket"], item["key"]))
+
+
+def _check_bytes(declared: Declaration, items: list[dict[str, Any]]) -> None:
+    from umrs.server.step_staging import DEFAULT_CAPS
+
+    total = sum(int(item["bytes"]) for item in items)
+    limits = [DEFAULT_CAPS.max_in_bytes]
+    if declared.max_total_bytes is not None:
+        limits.append(declared.max_total_bytes)
+    if total > min(limits):
+        raise SelectionRefused(
+            "too_large",
+            f"the selection holds {total} bytes; one run takes at most "
+            f"{min(limits)} (mode 'chunked' splits a larger selection)",
+        )
+
+
+def manifest_digest(items: list[dict[str, Any]]) -> str:
+    """``sha256:`` over the canonical JSON of the versioned item list."""
+    body = json.dumps(
+        {"version": MANIFEST_VERSION, "items": items},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _check_expected(expected: Iterable[str | None], digest: str) -> None:
+    for wanted in expected:
+        if wanted is not None and wanted != digest:
+            raise SelectionRefused(
+                "digest_mismatch",
+                f"the selection's manifest is {digest}, not the expected "
+                f"{wanted}: an object changed, or other objects were selected",
+            )
+
+
+def freeze(declared: Declaration, request: Request, reader: Reader) -> dict[str, Any]:
+    """The frozen manifest of *request*, every item read by the server."""
+    if declared.mode == "chunked":
+        raise SelectionRefused(
+            "chunked_unavailable",
+            "this server does not run mode 'chunked' selections yet",
+        )
+    refs = request.refs
+    _check_count(declared, len(refs))
+    _check_accepted(declared, refs)
+    if declared.form == "stems":
+        stems_of(refs)
+    _check_readable(reader, refs)
+    items = _manifest_items(reader, _live_refs(reader, refs))
+    _check_bytes(declared, items)
+    digest = manifest_digest(items)
+    _check_expected((request.expected, declared.selection_digest), digest)
+    return {
+        "version": MANIFEST_VERSION,
+        "param": declared.param,
+        "form": declared.form,
+        "digest": digest,
+        "items": items,
+    }
+
+
+# ── a run's parameters ─────────────────────────────────────────────────────
+
+
+def _refuse_reserved(params: Mapping[str, Any]) -> None:
+    if RESERVED_PARAM in params:
+        raise SelectionRefused(
+            "manifest_reserved",
+            f"{RESERVED_PARAM} is written by the server; remove it from the parameters",
+        )
+
+
+def frozen_for(
+    workflow_json: Any, params: Mapping[str, Any], reader: Callable[[], Reader]
+) -> tuple[Declaration, Request, dict[str, Any]] | None:
+    """``(declaration, request, manifest)`` of the selection *params*
+    carry; None when the workflow declares none or the run names none.
+    *reader* is called only when there is a selection to read."""
+    _refuse_reserved(params)
+    declared = declaration_of(workflow_json)
+    if declared is None or params.get(declared.param) is None:
+        return None
+    request = parse_request(params[declared.param])
+    return declared, request, freeze(declared, request, reader())
+
+
+def run_value(declared: Declaration, request: Request) -> list[str]:
+    """What the run's steps read in the selection parameter: the refs, or
+    their stems for a ``form: "stems"`` workflow."""
+    if declared.form == "stems":
+        return stems_of(request.refs)
+    return [_ref_text(bucket, key) for bucket, key in request.refs]
+
+
+def admit(
+    workflow_json: Any, params: Mapping[str, Any], reader: Callable[[], Reader]
+) -> dict[str, Any]:
+    """The parameters the run executes with: the selection parameter in the
+    form its steps read, and the frozen manifest under
+    :data:`RESERVED_PARAM`. Unchanged when no selection is involved."""
+    frozen = frozen_for(workflow_json, params, reader)
+    if frozen is None:
+        return dict(params)
+    declared, request, manifest = frozen
+    return {
+        **params,
+        declared.param: run_value(declared, request),
+        RESERVED_PARAM: manifest,
+    }
+
+
+def pinned(
+    workflow_json: Any, params: Mapping[str, Any], digest: str | None
+) -> dict[str, Any]:
+    """*params* with the selection bound to *digest* (the one a plan
+    signed): whatever freezes these refs later must produce that manifest."""
+    declared = declaration_of(workflow_json)
+    if not digest or declared is None or params.get(declared.param) is None:
+        return dict(params)
+    request = parse_request(params[declared.param])
+    refs = [_ref_text(bucket, key) for bucket, key in request.refs]
+    return {**params, declared.param: {"refs": refs, "selection_digest": digest}}
+
+
+def without_manifest(params: Mapping[str, Any]) -> dict[str, Any]:
+    """*params* without the reserved key: for a server-internal run that
+    freezes nothing, so no caller-written manifest is ever recorded."""
+    return {key: value for key, value in params.items() if key != RESERVED_PARAM}
+
+
+def manifest_of(params: Any) -> dict[str, Any] | None:
+    """The frozen manifest a run's parameters carry, if any."""
+    manifest = params.get(RESERVED_PARAM) if isinstance(params, Mapping) else None
+    return manifest if isinstance(manifest, dict) else None
+
+
+def digest_of(params: Any) -> str | None:
+    """The digest of the run's frozen manifest; None for an unpinned run."""
+    manifest = manifest_of(params)
+    digest = manifest.get("digest") if manifest else None
+    return digest if isinstance(digest, str) else None
+
+
+# ── staging ────────────────────────────────────────────────────────────────
+
+
+def check_staged(manifest: Any, objects: Iterable[Any]) -> None:
+    """Refuse a staged object that is in the manifest but is no longer the
+    version the manifest froze (its ETag or size differs). *objects* carry
+    ``bucket``, ``key``, ``etag`` and ``size`` as the stager just read them;
+    the download then asks for that ETag (``If-Match``)."""
+    items = manifest.get("items") if isinstance(manifest, Mapping) else None
+    if not isinstance(items, list):
+        return
+    frozen = {(item["bucket"], item["key"]): item for item in items}
+    for obj in objects:
+        item = frozen.get((obj.bucket, obj.key))
+        if item is None:
+            continue
+        same = str(obj.etag).strip('"') == item["etag"] and obj.size == item["bytes"]
+        if not same:
+            raise SelectionRefused(
+                "input_changed",
+                f"{_ref_text(obj.bucket, obj.key)} changed after it was "
+                "selected: the run is pinned to the selected bytes",
+            )
+
+
+# ── the server's own reader ────────────────────────────────────────────────
+
+
+def _head(client: Any, bucket: str, key: str) -> tuple[str, int] | None:
+    """``(etag, size)`` from the store; None when the object is missing, the
+    store unreachable, or the answer has no strong ETag and size."""
+    try:
+        head = client.head_object(Bucket=bucket, Key=key)
+    except Exception:  # noqa: BLE001 - unreadable is "missing": never a guess
+        return None
+    if not isinstance(head, Mapping):
+        return None
+    etag, size = str(head.get("ETag") or ""), head.get("ContentLength")
+    if etag.startswith("W/") or not etag.strip('"') or not isinstance(size, int):
+        return None
+    return etag.strip('"'), size
+
+
+def store_reader(owner: str, project: str | None, params: Mapping[str, Any]) -> Reader:
+    """The reader a run uses: the run owner's bucket rule, the store the
+    runner would pick for these parameters, and the provenance table (an
+    unreachable table reads every object as unverified)."""
+    from umrs.data_catalog.provenance import lookup_many_best_effort, provenance_pool
+    from umrs.server.intent_proposal import proposal_s3
+    from umrs.server.step_staging import bucket_owned_by
+
+    client = proposal_s3(dict(params), project or "")
+    return Reader(
+        readable=lambda bucket: bucket_owned_by(bucket, owner),
+        live=lambda bucket, key: _head(client, bucket, key),
+        rows=lambda refs: lookup_many_best_effort(provenance_pool(), refs),
+    )
+
+
+def admit_run(
+    workflow_json: Any,
+    params: Mapping[str, Any],
+    *,
+    owner: str,
+    project: str | None,
+    internal: bool = False,
+) -> dict[str, Any]:
+    """:func:`admit` with the server's reader. An *internal* run (an ingest
+    trigger, whose parameters the server composed) freezes nothing and never
+    keeps a reserved key."""
+    if internal:
+        return without_manifest(params)
+    return admit(workflow_json, params, lambda: store_reader(owner, project, params))
+
+
+__all__ = [
+    "MANIFEST_VERSION",
+    "RESERVED_PARAM",
+    "Declaration",
+    "Reader",
+    "Request",
+    "SelectionRefused",
+    "admit",
+    "admit_run",
+    "check_registration",
+    "check_staged",
+    "declaration_of",
+    "digest_of",
+    "freeze",
+    "frozen_for",
+    "manifest_digest",
+    "manifest_of",
+    "parse_declaration",
+    "parse_request",
+    "pinned",
+    "run_value",
+    "stem_of",
+    "stems_of",
+    "store_reader",
+    "without_manifest",
+]

@@ -8,7 +8,7 @@ import json
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from fastapi import FastAPI
@@ -49,6 +49,117 @@ def engine(monkeypatch):
     monkeypatch.setattr(bundle_import, "KnowledgeImportEngine", lambda **_kw: eng)
     eng.seen = seen
     return eng
+
+
+def test_raw_writer_uses_project_storage_binding(monkeypatch):
+    from umrs.api import bundle_restore
+    from umrs.shared.storage.project_storage import ProjectS3Config
+
+    client = MagicMock()
+    bound = MagicMock(spec=ProjectS3Config)
+    bound.bucket = "bound-ingest"
+    bound.get_client.return_value = client
+    resolve = MagicMock(return_value=bound)
+    default_builder = MagicMock(return_value=(MagicMock(), "default-ingest"))
+    storage = MagicMock()
+    storage.put_artifact.return_value = ("digest", 4, None)
+    storage.key.return_value = "bound-key"
+    storage_type = MagicMock(return_value=storage)
+    monkeypatch.setattr("umrs.shared.storage.project_storage.project_s3_config", resolve)
+    monkeypatch.setattr("umrs.jobs.knowledge_adapters._build_s3_client", default_builder)
+    monkeypatch.setattr("umrs.knowledge.artifact_storage.ArtifactStorage", storage_type)
+
+    writer = bundle_restore._raw_object_writer()
+
+    assert writer("target-project", b"data") == "bound-key"
+    resolve.assert_called_once_with("target-project")
+    bound.get_client.assert_called_once_with()
+    storage_type.assert_called_once_with(client, "bound-ingest")
+    storage.put_artifact.assert_called_once_with("target-project", b"data")
+    storage.key.assert_called_once_with("target-project", "digest")
+    default_builder.assert_not_called()
+
+
+def test_raw_writer_refuses_an_unreadable_binding(monkeypatch):
+    from umrs.api import bundle_restore
+    from umrs.shared.storage.project_storage import ProjectStorageUnavailable
+
+    resolve = MagicMock(side_effect=ProjectStorageUnavailable("registry unreadable"))
+    default_builder = MagicMock(return_value=(MagicMock(), "default-ingest"))
+    storage_type = MagicMock()
+    monkeypatch.setattr("umrs.shared.storage.project_storage.project_s3_config", resolve)
+    monkeypatch.setattr("umrs.jobs.knowledge_adapters._build_s3_client", default_builder)
+    monkeypatch.setattr("umrs.knowledge.artifact_storage.ArtifactStorage", storage_type)
+
+    writer = bundle_restore._raw_object_writer()
+
+    with pytest.raises(ProjectStorageUnavailable, match="registry unreadable"):
+        writer("target-project", b"data")
+    resolve.assert_called_once_with("target-project")
+    default_builder.assert_not_called()
+    storage_type.assert_not_called()
+
+
+def test_raw_writer_keeps_the_default_store_for_an_unbound_project(monkeypatch):
+    from umrs.api import bundle_restore
+
+    client = MagicMock()
+    resolve = MagicMock(return_value=None)
+    default_builder = MagicMock(return_value=(client, "default-ingest"))
+    storage = MagicMock()
+    storage.put_artifact.return_value = ("digest", 4, None)
+    storage.key.return_value = "default-key"
+    storage_type = MagicMock(return_value=storage)
+    monkeypatch.setattr("umrs.shared.storage.project_storage.project_s3_config", resolve)
+    monkeypatch.setattr("umrs.jobs.knowledge_adapters._build_s3_client", default_builder)
+    monkeypatch.setattr("umrs.knowledge.artifact_storage.ArtifactStorage", storage_type)
+
+    writer = bundle_restore._raw_object_writer()
+
+    assert writer("unbound-project", b"data") == "default-key"
+    resolve.assert_called_once_with("unbound-project")
+    default_builder.assert_called_once_with({})
+    storage_type.assert_called_once_with(client, "default-ingest")
+    storage.put_artifact.assert_called_once_with("unbound-project", b"data")
+
+
+def test_raw_writer_does_not_share_bound_storage_between_projects(monkeypatch):
+    from umrs.api import bundle_restore
+    from umrs.shared.storage.project_storage import ProjectS3Config
+
+    clients = {"project-a": MagicMock(), "project-b": MagicMock()}
+    bindings = {}
+    for project_id, client in clients.items():
+        bound = MagicMock(spec=ProjectS3Config)
+        bound.bucket = f"{project_id}-ingest"
+        bound.get_client.return_value = client
+        bindings[project_id] = bound
+    resolve = MagicMock(side_effect=bindings.__getitem__)
+    default_builder = MagicMock(return_value=(MagicMock(), "default-ingest"))
+    storages = [MagicMock(), MagicMock()]
+    for index, storage in enumerate(storages):
+        storage.put_artifact.return_value = (f"digest-{index}", 1, None)
+        storage.key.side_effect = lambda project_id, digest: f"{project_id}/{digest}"
+    storage_type = MagicMock(side_effect=storages)
+    monkeypatch.setattr("umrs.shared.storage.project_storage.project_s3_config", resolve)
+    monkeypatch.setattr("umrs.jobs.knowledge_adapters._build_s3_client", default_builder)
+    monkeypatch.setattr("umrs.knowledge.artifact_storage.ArtifactStorage", storage_type)
+
+    writer = bundle_restore._raw_object_writer()
+
+    assert writer("project-a", b"first") == "project-a/digest-0"
+    assert writer("project-b", b"second") == "project-b/digest-1"
+    assert writer("project-a", b"again") == "project-a/digest-0"
+    assert storage_type.call_args_list == [
+        call(clients["project-a"], "project-a-ingest"),
+        call(clients["project-b"], "project-b-ingest"),
+    ]
+    assert storages[0].put_artifact.call_args_list == [
+        call("project-a", b"first"),
+        call("project-a", b"again"),
+    ]
+    storages[1].put_artifact.assert_called_once_with("project-b", b"second")
+    default_builder.assert_not_called()
 
 
 def _client():
