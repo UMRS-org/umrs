@@ -75,7 +75,7 @@ def _pool_fetch(
         pool.putconn(conn)
 
 
-def _project_share_facts(request: Request, project_id: str) -> tuple[str, str]:
+def project_share_facts(request: Request, project_id: str) -> tuple[str, str]:
     """(owner_id, data_class) of the resource's project; ``("", "")`` when the
     row is absent or unreadable."""
     row = _pool_fetch(request, _PROJECT_SHARE_FACTS_SQL, (project_id,), many=False)
@@ -165,7 +165,7 @@ def enforce_share_gate(
     added = _added_entries(access, target.access)
     if not target.project_id or not added:
         return
-    owner, data_class = _project_share_facts(request, target.project_id)
+    owner, data_class = project_share_facts(request, target.project_id)
     owner_ok = _is_project_owner_or_admin(identity, owner)
     if owner_ok and data_class == "non_sensitive":
         return
@@ -181,7 +181,7 @@ def confirmed_entries(
     all of them when such a caller sends the list for a ``non_sensitive``
     project, else those already confirmed. Another writer keeps an old entry
     without confirming it."""
-    owner, data_class = _project_share_facts(request, target.project_id)
+    owner, data_class = project_share_facts(request, target.project_id)
     if _is_project_owner_or_admin(identity, owner) and data_class == "non_sensitive":
         return list(access)
     return [entry for entry in access if entry in target.confirmed]

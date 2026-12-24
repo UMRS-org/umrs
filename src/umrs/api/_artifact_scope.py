@@ -70,29 +70,19 @@ async def readable_graphs_for(
 
 
 async def readable_artifact_ids(
-    request: Request, project_id: str, artifact_ids: list[str] | None = None
+    request: Request,
+    project_id: str,
+    artifact_ids: list[str] | None = None,
+    *,
+    via_catalog: bool = True,
 ) -> set[str]:
     """The project's artifacts this caller may see (optionally among
-    *artifact_ids*): a contribution in a readable graph."""
+    *artifact_ids*): a contribution in a readable graph. The delete gate
+    passes ``via_catalog=False``: a shared catalog grants read only."""
     from umrs.knowledge.contributions import readable_artifact_ids as readable
 
     from ._asyncpg_pool import knowledge_asyncpg_pool
 
-    graphs = await readable_graphs_for(request, project_id)
+    graphs = await readable_graphs_for(request, project_id, via_catalog=via_catalog)
     pool = await knowledge_asyncpg_pool(request)
     return await readable(pool, project_id, graphs, artifact_ids)
-
-
-async def artifact_access_for(
-    request: Request, project_id: str, artifact_id: str
-) -> Any:
-    """:class:`~umrs.knowledge.contributions.ArtifactAccess` of one artifact
-    for this caller (the delete gate). A graph readable only through a shared
-    catalog does not count: that share grants read, not delete (ADR-118 D-3)."""
-    from umrs.knowledge.contributions import artifact_access
-
-    from ._asyncpg_pool import knowledge_asyncpg_pool
-
-    graphs = await readable_graphs_for(request, project_id, via_catalog=False)
-    pool = await knowledge_asyncpg_pool(request)
-    return await artifact_access(pool, project_id, graphs, artifact_id)

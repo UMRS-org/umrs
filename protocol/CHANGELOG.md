@@ -106,6 +106,18 @@ removals happen only at a major version (see `errors.py`).
   `POST /umrs/knowledge/graphs/{graph_id}/proposals` from a caller who reads
   the graph only through a catalog. `effective_readers` of
   `PUT /umrs/knowledge/graphs/{graph_id}/access` gained `catalogs`.
+- `DELETE /umrs/knowledge/artifacts/{id}` and `DELETE /umrs/rag/documents/{id}`
+  follow the contributor and owner rule (ADR-118 D-4). No code is added.
+  - A project writer who did not add the artifact, and is not the project
+    owner or an admin, gets the existing `knowledge_guard.forbidden` (403)
+    with `error: "delete_not_contributor"` in its detail.
+  - A contributor who shares the artifact with others gets 200 with
+    `deleted: false`: only their contribution was removed, and the artifact is
+    still there. A client that prints "deleted" on any 200 must read the field.
+  - `counts` gains `contributions`.
+- `GET /umrs/k2/artifacts` may list an untraced contribution (`user_id: ""`)
+  beside the attributed ones: adding the same bytes no longer replaces it.
+  Attributed contributions come first.
 
 ## 0.3.0 — 2026-11-30
 

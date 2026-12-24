@@ -340,7 +340,7 @@ def pg_request(db_connection):
 @pytest.mark.usefixtures("members")
 class TestRealPostgres:
     def test_facts_and_rosters_read_the_schema(self, pg_request):
-        facts = _share_gate._project_share_facts(pg_request, "kn-s4-a")
+        facts = _share_gate.project_share_facts(pg_request, "kn-s4-a")
         assert facts == ("alice", "sensitive")
         assert _share_gate._circle_roster(pg_request, "kn-s4-a/lab") == ["carol"]
         assert _share_gate._circle_roster(pg_request, "kn-s4-a/old") == []

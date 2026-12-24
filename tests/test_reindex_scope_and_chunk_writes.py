@@ -32,6 +32,7 @@ from umrs.jobs import reindex
 from umrs.jobs.knowledge_adapters import KnowledgeEmbedResult
 from umrs.jobs.reindex import KnowledgeReindexBackend
 from umrs.jobs.store import DuplicateJobError
+from umrs.knowledge.contributions import STILL_CONTRIBUTED_SQL
 from umrs.knowledge.embedding_metadata import (
     EmbeddingMetadataError,
     select_stale_artifacts,
@@ -280,6 +281,8 @@ class _Conn:
     async def fetchval(self, sql, *args):
         if sql == ka._ARTIFACT_ROW_LOCK_SQL:
             return 1  # the artifact row exists
+        if sql == STILL_CONTRIBUTED_SQL:
+            return True  # nobody removed it
         assert sql == ka._FILE_NODE_SQL, sql
         return 1 if args[0] in self.files else None
 
