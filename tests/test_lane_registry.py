@@ -9,10 +9,11 @@ mounted route table is asserted against it in
 from __future__ import annotations
 
 import os
+from datetime import date
 from pathlib import Path
 
 import pytest
-from umrs.shared import lanes
+from umrs.shared import feature_flags, lanes
 from umrs.shared.lanes import SurfaceLane
 
 # The S2/S3 classification record — do not relane without a wave-log entry.
@@ -159,6 +160,15 @@ def test_schemas_identity_until_enabled(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.delenv("UMRS_LANE_SCHEMAS_ENABLED", raising=False)
     for lane in SurfaceLane:
         assert lanes.lane_db_schema(lane) == "public"
+
+
+def test_schema_lookup_works_after_new_year(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The flags ended on 2026-12-31 while the table moves were still open."""
+    monkeypatch.delenv("UMRS_LANE_SCHEMAS_ENABLED", raising=False)
+    monkeypatch.setattr(feature_flags, "_today", lambda: date(2027, 1, 1))
+    assert lanes.lane_db_schema(SurfaceLane.BETA) == "public"
+    monkeypatch.setenv("UMRS_LANE_SCHEMAS_ENABLED", "true")
+    assert lanes.lane_db_schema(SurfaceLane.BETA) == "lane_beta"
 
 
 def test_schema_resolution_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
