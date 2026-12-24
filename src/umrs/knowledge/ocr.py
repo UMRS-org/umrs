@@ -15,9 +15,9 @@ Invariants
   READY later is used without a restart:
 
   - no ``KNOWLEDGE_OCR_BASE_URL``: the project's READY ``ocr`` or ``vlm``
-    endpoint-registry row (``ocr`` rows first), through
-    ``registry_route.resolve_candidates``; ``KNOWLEDGE_OCR_MODEL``, when set,
-    names the row's model;
+    endpoint-registry row, through ``registry_route.resolve_candidates`` and
+    the optional ``extra.service_roles.knowledge_ocr`` role order;
+    ``KNOWLEDGE_OCR_MODEL``, when set, names the row's model;
   - ``KNOWLEDGE_OCR_BASE_URL`` and ``KNOWLEDGE_OCR_MODEL`` (the settings
     every deployment used before): still honoured, as a deprecated
     compatibility input whose URL passes the same ADR-062 class gate
@@ -181,18 +181,33 @@ def _legacy_target(project_id: str) -> tuple[str, str, str | None] | None:
 def _registry_target(project_id: str) -> tuple[str, str, str | None]:
     """(base_url, model, api_key) of the project's admitted OCR row."""
     from umrs.knowledge import llm_chat
+    from umrs.knowledge.service_roles import (
+        configured_roles,
+        resolve_service_role_candidates,
+    )
     from umrs.orchestrator import registry_route
 
     wanted = os.environ.get("KNOWLEDGE_OCR_MODEL", "").strip()
-    rows = registry_route.resolve_candidates(project_id, wanted or None, role="ocr")
+    if wanted:
+        rows = registry_route.resolve_candidates(project_id, wanted, role="ocr")
+    else:
+        rows = resolve_service_role_candidates(
+            project_id, "knowledge_ocr", role="ocr"
+        )
     if not rows:
         raise LookupError(
             "no READY ocr or vlm endpoint-registry row"
             + (f" serving {wanted!r}" if wanted else "")
             + f" for project {project_id!r}"
         )
-    # A dedicated OCR model before a general vision-language one.
-    row = min(rows, key=lambda r: (r.metadata or {}).get("model_type") != "ocr")
+    # A mapped order is authoritative only without an explicit model override;
+    # the legacy override/default path prefers dedicated OCR.
+    mapped = not wanted and configured_roles("knowledge_ocr") is not None
+    row = (
+        rows[0]
+        if mapped
+        else min(rows, key=lambda r: (r.metadata or {}).get("model_type") != "ocr")
+    )
     base_url = f"{str(row.litellm_url).rstrip('/')}/v1"
     return base_url, registry_route.served_name(row), llm_chat.resolve_service_key()
 
