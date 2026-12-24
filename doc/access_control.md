@@ -331,7 +331,7 @@ worker, a process of its own (`python -m umrs.transfer`):
 
 The worker also needs the server's database, object store and site settings.
 Under a login role of its own, that role needs `umrs_transfer` (migration
-0167: read of `data_sources`, the sealed columns included), read and write of
+0171: read of `data_sources`, the sealed columns included), read and write of
 the intake upload, provenance, disk ledger and job tables, and read of the
 schema version, session policy and project storage tables. Publish its port
 to no user. Without `UMRS_TRANSFER_URL` and the secret, an import and a tree

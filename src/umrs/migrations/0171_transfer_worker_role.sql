@@ -1,4 +1,4 @@
--- 0167: the transfer worker's read of data_sources (wave S-5 of ADR-131).
+-- 0171: the transfer worker's read of data_sources (wave S-5 of ADR-131).
 --
 -- 0165 gave the API role no SELECT on the sealed columns. The transfer worker
 -- (python -m umrs.transfer) is the process that reads them. It writes nothing

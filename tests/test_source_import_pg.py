@@ -1,5 +1,5 @@
 """Wave S-5 on PostgreSQL: the queued graph, the sealed read under the
-worker's role (migration 0167), and one import from job row to provenance."""
+worker's role (migration 0171), and one import from job row to provenance."""
 
 from __future__ import annotations
 
