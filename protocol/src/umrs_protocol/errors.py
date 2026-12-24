@@ -296,6 +296,10 @@ MCP_ERRORS = {
     # credential the present key does not open (register it again).
     "mcp.sealing_unavailable": 503,
     "mcp.credential_unreadable": 409,
+    # A server placed on the front end is called only at its running
+    # instance of the caller's project; without one the call is refused
+    # (the registry row's URL is never used for it).
+    "mcp.instance_not_running": 409,
 }
 
 KNOWLEDGE2_ERRORS = {

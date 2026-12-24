@@ -17,6 +17,15 @@ removals happen only at a major version (see `errors.py`).
 
 ### Added
 
+- `mcp.instance_not_running` (409): `POST /umrs/mcp/call` (and `/invoke`) to a
+  server registered with `placement: frontend` now goes only to the running
+  instance of the caller's project, at the address UMRS recorded when it
+  started that instance. Without one the call is refused with this code; the
+  registered `url` of such a server is no longer called. New routes
+  `GET /umrs/mcp/instances` (the caller's project's instances; the instance id
+  is the `mcp_server` job id; no address) and
+  `DELETE /umrs/mcp/instances/{id}` (cancels that job; another project's id
+  is `mcp.not_found`, 404).
 - the `hosts.*` and `enroll.*` families: agent hosts (`/umrs/hosts`, ADR-098
   D-5), off by default (`hosts.agent_api_disabled`, 404). A refused host token
   is a 401 that names the reason: `hosts.host_token_required`,
