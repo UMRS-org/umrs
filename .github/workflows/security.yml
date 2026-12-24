@@ -63,11 +63,19 @@ jobs:
       # exceptions were removed with the 2026-12-06 dependency remediation.
       # Remaining separately capped OpenTelemetry family:
       #     GHSA-mf5v-w3w3-f6cg, GHSA-xcq7-p3pf-p88h opentelemetry-api 1.45.2
+      # Accepted 2026-12-24, look again by 2027-01-31. No release that can be
+      # installed fixes them, and UMRS does not run the affected code:
+      #     GHSA-rr9w-vmjp-9cg9 pillow 13.0.0, the newest release: ImageMath
+      #       divide and modulo. UMRS does not use ImageMath.
+      #     GHSA-p9cj-vqc4-6qf6 transformers 5.17.0, fixed in 5.25.0: the
+      #       `transformers serve` command. UMRS does not run it; gliner 0.2.30,
+      #       the newest, needs transformers < 5.23.
       - name: Audit
         run: |
           accepted=(
             GHSA-mf5v-w3w3-f6cg GHSA-xcq7-p3pf-p88h
             PYSEC-2026-4403 PYSEC-2026-4405 PYSEC-2026-4406
+            GHSA-rr9w-vmjp-9cg9 GHSA-p9cj-vqc4-6qf6
           )
           ignore=()
           for id in "${accepted[@]}"; do ignore+=(--ignore-vuln "$id"); done

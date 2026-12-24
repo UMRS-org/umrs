@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from umrs.jobs.knowledge_adapters import (
@@ -32,6 +32,7 @@ from umrs.jobs.models import (
 )
 from umrs.knowledge.bundle_export import (
     KnowledgeExportEngine,
+    KnowledgeExportResult,
     verify_bundle_integrity,
     verify_signature,
 )
@@ -472,6 +473,109 @@ class TestKnowledgeExportBackend:
 
         assert "knowledge_export|" in ref
         assert export_attempt.metrics.get("result")  # result was written
+
+    def test_archive_upload_uses_project_storage_binding(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A bound project publishes through its own object-store binding."""
+        from umrs.shared.storage import project_storage
+
+        bundle = tmp_path / "bundle"
+        bundle.mkdir()
+        (bundle / "manifest.json").write_text("{}")
+        result = KnowledgeExportResult(
+            project_id="proj-a", bundle_path=str(bundle)
+        )
+        bound_config = MagicMock()
+        bound_config.bucket = "bound-bucket"
+        bound_client = bound_config.get_client.return_value
+        default_config = MagicMock()
+        default_config.bucket = "default-bucket"
+        default_client = default_config.get_client.return_value
+        resolve = MagicMock(return_value=bound_config)
+        get_default = MagicMock(return_value=default_config)
+        monkeypatch.setattr(project_storage, "project_s3_config", resolve)
+        monkeypatch.setattr(
+            "umrs.shared.storage.s3_config.get_s3_config", get_default
+        )
+
+        KnowledgeExportBackend._publish_archive(result, "job-9")
+
+        key = "proj-a/knowledge-exports/job-9.kb.tar.gz"
+        resolve.assert_called_once_with("proj-a")
+        bound_client.upload_file.assert_called_once_with(
+            ANY, "bound-bucket", key
+        )
+        get_default.assert_not_called()
+        default_client.upload_file.assert_not_called()
+        assert result.archive_key == key
+        assert result.degraded is False
+
+    def test_unreadable_project_binding_marks_archive_degraded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unreadable binding must not fall back to the default store."""
+        from umrs.shared.storage import project_storage
+        from umrs.shared.storage.project_storage import ProjectStorageUnavailable
+
+        bundle = tmp_path / "bundle"
+        bundle.mkdir()
+        (bundle / "manifest.json").write_text("{}")
+        result = KnowledgeExportResult(
+            project_id="proj-a", bundle_path=str(bundle)
+        )
+        default_config = MagicMock()
+        default_config.bucket = "default-bucket"
+        default_client = default_config.get_client.return_value
+        resolve = MagicMock(
+            side_effect=ProjectStorageUnavailable("registry unreadable")
+        )
+        get_default = MagicMock(return_value=default_config)
+        monkeypatch.setattr(project_storage, "project_s3_config", resolve)
+        monkeypatch.setattr(
+            "umrs.shared.storage.s3_config.get_s3_config", get_default
+        )
+
+        KnowledgeExportBackend._publish_archive(result, "job-9")
+
+        resolve.assert_called_once_with("proj-a")
+        get_default.assert_not_called()
+        default_client.upload_file.assert_not_called()
+        assert result.archive_key == ""
+        assert result.degraded is True
+        assert "archive publish failed: registry unreadable" in result.degraded_reason
+
+    def test_archive_upload_uses_default_storage_for_unbound_project(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unbound project retains the server-wide archive destination."""
+        from umrs.shared.storage import project_storage
+
+        bundle = tmp_path / "bundle"
+        bundle.mkdir()
+        (bundle / "manifest.json").write_text("{}")
+        result = KnowledgeExportResult(
+            project_id="proj-a", bundle_path=str(bundle)
+        )
+        default_config = MagicMock()
+        default_config.bucket = "default-bucket"
+        default_client = default_config.get_client.return_value
+        resolve = MagicMock(return_value=None)
+        get_default = MagicMock(return_value=default_config)
+        monkeypatch.setattr(project_storage, "project_s3_config", resolve)
+        monkeypatch.setattr(
+            "umrs.shared.storage.s3_config.get_s3_config", get_default
+        )
+
+        KnowledgeExportBackend._publish_archive(result, "job-9")
+
+        key = "proj-a/knowledge-exports/job-9.kb.tar.gz"
+        resolve.assert_called_once_with("proj-a")
+        default_client.upload_file.assert_called_once_with(
+            ANY, "default-bucket", key
+        )
+        assert result.archive_key == key
+        assert result.degraded is False
 
 
 class TestKnowledgeExportStatusChecker:
