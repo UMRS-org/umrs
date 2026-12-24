@@ -264,21 +264,24 @@ def _grow_parents(pool: Any) -> int:
     return size
 
 
+def _growth(pool: Any, query: Any) -> int:
+    """How many more blocks *query* reads once the parents hold manifests,
+    in units of one manifest."""
+    small = _blocks(pool, query)
+    manifest = _grow_parents(pool)
+    assert manifest > 100
+    return (_blocks(pool, query) - small) // manifest
+
+
+@pytest.mark.parametrize("query", [_claim, _count_running])
 @pytest.mark.parametrize("full", [False, True])
-def test_the_slot_count_never_reads_a_parents_manifest(pool, full):
+def test_the_slot_count_never_reads_a_parents_manifest(pool, full, query):
     """It read all of them once per queued chunk, and every poll took seconds."""
     store = _server(pool)
     for name in ("a", "b", "c"):
         _batch(store, name, chunks=300)
-    if full:
-        assert len(_start(store)) == CAP
-    queries = (_claim, _count_running)
-    before = [_blocks(pool, query) for query in queries]
-    manifest = _grow_parents(pool)
-    assert manifest > 100
-    after = [_blocks(pool, query) for query in queries]
-    for small, large in zip(before, after, strict=True):
-        assert large - small < manifest
+    assert len(_start(store) if full else []) == (CAP if full else 0)
+    assert _growth(pool, query) <= 0
     assert len(store.claim_next_jobs(limit=10)) == (0 if full else 10)
 
 

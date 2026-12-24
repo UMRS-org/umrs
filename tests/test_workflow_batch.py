@@ -537,8 +537,10 @@ def test_a_plan_under_the_callers_own_account_refuses_chunks():
 
 def test_a_run_without_a_durable_store_refuses_chunks(chunked, monkeypatch):
     client, store, refs = chunked
-    monkeypatch.setattr("umrs.api.workflows.get_optional_job_store", lambda: None)
-    r = _post(client, "trigger", {"parameters": {"videos": refs}})
+    # Undone here: after the ``routes`` patch it would put its mock back for good.
+    with monkeypatch.context() as without:
+        without.setattr("umrs.api.workflows.get_optional_job_store", lambda: None)
+        r = _post(client, "trigger", {"parameters": {"videos": refs}})
     assert _code(r) == (409, "selection.chunked_unavailable")
     assert store.jobs == {}
 
