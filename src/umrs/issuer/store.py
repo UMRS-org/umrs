@@ -1,4 +1,4 @@
-"""The issuer's database (migrations 0162 and 0163) and its read of the user records.
+"""The issuer's database (migrations 0162, 0163, 0166) and its read of the user records.
 
 Every value that could be used is stored as a hash. Each call is one
 transaction. What must happen once is one statement whose row count decides,
@@ -14,6 +14,7 @@ from typing import Any
 from umrs.shared.pg_calls import PgCalls
 
 from .config import ConfigError
+from .console import ConsoleCode
 
 #: A grant that ended is kept this long, so that it is refused by its own word.
 KEEP_ENDED_SEC = 30 * 86400
@@ -148,6 +149,15 @@ _REVOKE_KEY_LOGINS = f"""{_REVOKE}
  WHERE username = %s AND method = 'security_key' AND revoked_at IS NULL
    AND expires_at > to_timestamp(%s)
 """
+_ADD_CODE = """
+INSERT INTO login_console_codes
+       (code_hash, grant_hash, site, callback, challenge, expires_at)
+VALUES (%s, %s, %s, %s, %s, to_timestamp(%s))
+"""
+_TAKE_CODE = """
+DELETE FROM login_console_codes WHERE code_hash = %s
+RETURNING grant_hash, site, callback, challenge, extract(epoch FROM expires_at)::float8
+"""
 #: What the issuer does with each table, beside reading the user records.
 _RIGHTS = {
     "login_starts": ("SELECT", "INSERT", "DELETE"),
@@ -157,6 +167,8 @@ _RIGHTS = {
 }
 #: Asked for only when security keys are accepted.
 _KEY_RIGHTS = {"login_keys": ("SELECT", "INSERT", "UPDATE")}
+#: Asked for only when the web console of a site logs in here.
+_CONSOLE_RIGHTS = {"login_console_codes": ("SELECT", "INSERT", "DELETE")}
 _MAY = "SELECT has_table_privilege(%s, %s)"
 #: The audit rows are written with ``ON CONFLICT (event_id)``.
 _MAY_WRITE_AUDIT = "SELECT has_column_privilege('audit_events', 'event_id', 'SELECT')"
@@ -189,13 +201,16 @@ class IssuerStore:
 
         return int(self._calls.run(work, write=True))
 
-    def check(self, *, security_keys: bool = False) -> None:
+    def check(self, *, security_keys: bool = False, consoles: bool = False) -> None:
         """Fail now, at the start, when a table or a right is missing. Without
         this an audit right that is missing would only lose the rows."""
         self._read(_ACCOUNTS_OF, (self._sites, ""))
-        wanted = {**_RIGHTS, **(_KEY_RIGHTS if security_keys else {})}
+        wanted = dict(_RIGHTS)
         if security_keys:
             self._read(_KEY, ("",))
+            wanted |= _KEY_RIGHTS
+        if consoles:
+            wanted |= _CONSOLE_RIGHTS
         missing = [
             f"{right} on {table}"
             for table, rights in wanted.items()
@@ -328,6 +343,27 @@ class IssuerStore:
 
         rows: list[tuple[str, str]] = self._calls.run(work, write=True)
         return rows
+
+    # ── codes for a site's console ──────────────────────────────────────────
+
+    def add_code(self, code_hash: str, code: ConsoleCode) -> None:
+        values = (code.grant_hash, code.site, code.callback, code.challenge)
+        self._write(_ADD_CODE, (code_hash, *values, code.expires_at))
+
+    def take_code(self, code_hash: str) -> ConsoleCode | None:
+        """The code, for the one request that gets it. It is gone then,
+        whatever that request does with it."""
+
+        def work(cur: Any) -> Any:
+            cur.execute(_TAKE_CODE, (code_hash,))
+            return cur.fetchone()
+
+        row = self._calls.run(work, write=True)
+        return ConsoleCode(*row) if row else None
+
+    def sweep_codes(self, now: float) -> None:
+        sql = "DELETE FROM login_console_codes WHERE expires_at <= to_timestamp(%s)"
+        self._write(sql, (now,))
 
     # ── cleaning up ─────────────────────────────────────────────────────────
 

@@ -42,7 +42,7 @@ def _issuer(config: IssuerConfig) -> Any:
         raise ConfigError("the database is not configured: set DB_HOST or DATABASE_URL")
     pool = build_sync_pool_from_env()
     store = IssuerStore(pool, list(config.sites))
-    store.check(security_keys=config.security_keys)
+    store.check(security_keys=config.security_keys, consoles=config.consoles)
     set_audit_store(AuditStore(pool=pool))
     return Issuer(config, store)
 
@@ -89,6 +89,9 @@ def _check(_args: argparse.Namespace) -> int:
     )
     print(f"older platform tokens: {'accept' if config.old_token_secret else 'off'}")
     print(f"security keys: {'accept' if config.security_keys else 'off'}")
+    for site in config.sites.values():
+        if site.console_callback:
+            print(f"web console of {site.name}: {site.console_callback}")
     for warning in config.warnings():
         print(f"warning: {warning}")
     return 0

@@ -31,6 +31,9 @@ and exchanges wait.
   logging in.
 - The database holds SHA-256 hashes of grants, nonces and used tokens. Audit
   rows and logs hold none of them, and no token, code or signature.
+- A web console gets a site token only for a code that is good once, for about a
+  minute, for one site, its one configured address and the browser that began
+  the login. No address comes from the request, and no token is in an address.
 - Service tokens and the revocation of a person's logins are commands of the
   operator. No HTTP route offers them.
 
@@ -40,7 +43,7 @@ Run the issuer as its own system user. It needs no container socket, no SSH
 key and no environment file of a site server.
 
 1. **Migrate the database** with `umrs-server admin migrate`. Migrations
-   0162 and 0163 add the issuer's tables.
+   0162, 0163 and 0166 add the issuer's tables.
 
 2. **Create a database role** that can do only what the issuer needs:
 
@@ -54,7 +57,7 @@ key and no environment file of a site server.
    ```
 
    The issuer does not start when one of these rights is missing. Security
-   keys need one more; see below.
+   keys and web consoles need one more each; see below.
 
 3. **Create one key per site**, as the issuer's user:
 
@@ -136,7 +139,7 @@ message names it.
 | Setting | Meaning |
 |---|---|
 | `issuer` | The `iss` of every site token. Required. |
-| `sites.<name>` | `<name>` is the `name` in the site's `site.yaml`, under which its user records are stored. `key_file` is required; `other_key_file` is a second key to publish during a rotation; `label` and `path` are shown to clients. |
+| `sites.<name>` | `<name>` is the `name` in the site's `site.yaml`, under which its user records are stored. `key_file` is required; `other_key_file` is a second key to publish during a rotation; `label` and `path` are shown to clients. `console_callback`: see "Web consoles". |
 | `provider` | An OpenID Connect provider that knows the issuer as a public client with PKCE. Leave it out only while `old_tokens` or `security_keys` is `accept`. |
 | `provider.redirect_uri` | The one address registered at the provider: `<login path>/callback`, or a local address if the provider calls the client itself. |
 | `provider.client_callback` | Where `/callback` sends the browser on: the client on the person's own machine. |
@@ -149,7 +152,7 @@ message names it.
 | `security_keys` | `off` (default) or `accept`; see "Security keys". `issuer` has to be ASCII without blanks then. |
 | `trusted_proxies` | Addresses whose `X-Forwarded-For` is believed. Name the web server in front, or all clients share one request limit. |
 | `lifetimes` | `site_token_sec` (3600), `grant_sec` (604800), `admin_sec` (28800), `service_token_days` (30), `login_sec` (600). A file can shorten them, not lengthen them. |
-| `limits` | Requests per minute: `logins_per_address` (30), `logins_per_user` (10), `exchanges_per_address` (240), `exchanges_per_user` (60). `/callback` is counted apart, with the number of `logins_per_address`. |
+| `limits` | Requests per minute: `logins_per_address` (30), `logins_per_user` (10), `exchanges_per_address` (240), `exchanges_per_user` (60), `redemptions_per_address` (6000). `/callback` and `/console` are each counted apart, with the number of `logins_per_address`. `redemptions_per_address` is for `/console-token` alone: all requests of a site's gateway come from its one address, those with a made-up code too. |
 
 ## Whose login it is
 
@@ -306,6 +309,60 @@ has to rise with each login, except for keys that always send 0. A counter that
 does not rise can mean a copy of the key: the audit row says `counter` and names
 the account.
 
+## Web consoles
+
+The web console of a site can log in here instead of asking for a token. Give
+the issuer's role its right first:
+
+```sql
+GRANT SELECT, INSERT, DELETE ON login_console_codes TO umrs_issuer;
+```
+
+Then name the site's one address in `issuer.json` and restart:
+
+```json
+"site-a": {
+  "key_file": "/etc/umrs-issuer/keys/site-a.key",
+  "console_callback": "https://site-a.example.org/auth/web-login/callback"
+}
+```
+
+It is an https address without a query, at the root of the console's host. The
+host is a name of letters, digits, dots and hyphens, not an address of numbers. It
+must be, letter by letter, the one in the settings of that site's gateway.
+
+**A console needs a host name that serves this one site and nothing else.** A
+browser lets every page of a host read the addresses of the host's other pages,
+and the address of the way back holds the code. Cookies, too, go to every site of
+a host. So with more than one site the issuer does not start when a console has the host of another console or of
+`provider.redirect_uri`. It cannot see what else a host serves: that is for you
+to check. Two ports of one name are one host here, as they are for cookies.
+
+A console login goes through the provider,
+so `provider.redirect_uri` has to be this issuer's own
+`https://<login path>/callback`. `client_callback` is not used for it.
+The web server in front has to pass the cookie `__Secure-umrs-console-login` on
+to `/callback`. The issuer reads no other cookie, so remove the rest there. Keep
+the query of `/callback` and of `console_callback` out of every log and trace:
+it holds a code. Look also at the lines of requests that a web server answers
+itself (a limit, a backend that is down): those codes are not used up.
+
+1. The gateway sends the browser to `/console` with the site's name, a `state`
+   and a PKCE challenge (S256). The secret behind both stays in a cookie of that
+   browser.
+2. The issuer keeps the login in a cookie for its `/callback` only (`Secure`,
+   `HttpOnly`, `SameSite=Lax`) and sends the browser to the provider. The second
+   factor is asked for and checked as in every login.
+3. The browser goes back to `console_callback` with `code` and `state`, or with
+   `error` and `state`. `error` is a code of the table below without `login.`.
+4. The gateway sends the code and the verifier to `/console-token` and gets the
+   site token. The first request that names a code uses it up, whether or not it
+   is refused.
+
+The token lasts as every site token does, at most an hour, and the console's
+session ends with it. The person then logs in again; the provider may still
+remember them. `umrs-issuer revoke` also ends codes that are not used yet.
+
 ## Older platform tokens
 
 With `old_tokens: accept` and the deployment's `JWT_SECRET` in its environment,
@@ -364,7 +421,7 @@ Requests are `POST` with a JSON object of at most 16 KiB; answers are JSON.
 |---|---|---|
 | `GET /info` | | `issuer`, `login_methods` (`provider`, `old_token`, `security_key`) |
 | `/start` | `{}` | `login` (secret, for the client only), `state`, `authorize_url`, `expires_in` |
-| `GET /callback` | the provider's answer | a redirect to `client_callback` with `code` and `state`, or `error` and `state` |
+| `GET /callback` | the provider's answer | a redirect to `client_callback` with `code` and `state`, or `error` and `state`; for a console login, to its `console_callback` |
 | `/complete` | `login`, `state`, `code` | `grant`, `username`, `second_factor`, `expires_at` |
 | `/old-token` | `token` | as `/complete` |
 | `/key-start` | `{}` | `challenge`, `expires_in` |
@@ -376,6 +433,8 @@ Requests are `POST` with a JSON object of at most 16 KiB; answers are JSON.
 | `/sites` | `grant` | `sites`: `name`, `label`, `path` and `account` of every site. `account` is `enabled`, `disabled`, `absent` or `not_linked`; only `enabled` gives a token |
 | `/site-token` | `grant`, `site` | `token`, `site`, `username`, `roles`, `expires_at` |
 | `/logout` | `grant` | `ended` |
+| `GET /console` | `site`, `state` (32 to 128 letters, digits, `_`, `-`), `code_challenge` | a redirect to the provider |
+| `/console-token` | `site`, `callback`, `code`, `verifier` | as `/site-token` |
 | `GET /health` | | `status` |
 
 A client opens `authorize_url` in the browser and must compare the `state` that

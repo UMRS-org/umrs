@@ -51,6 +51,11 @@ class LoginSecrets:
         return self._derived("nonce")
 
     @property
+    def begun(self) -> str:
+        """What the database remembers, as a hash, until the login is completed."""
+        return self.nonce
+
+    @property
     def verifier(self) -> str:
         return self._derived("pkce verifier")
 
