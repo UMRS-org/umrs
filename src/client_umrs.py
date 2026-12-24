@@ -45,6 +45,7 @@ from umrs.client.control_commands import (
     configure_workflow_executions_parser,
     configure_workflow_list_parser,
     configure_workflow_logs_parser,
+    configure_workflow_manifest_parser,
     configure_workflow_run_parser,
     parse_duration_seconds,
     parse_json_object_arg,
@@ -3846,7 +3847,7 @@ def _is_caller_project_action(args) -> bool:
 _HTTPS_ACTIONS = {
     "workflow": (
         "workflow_action",
-        {"run", "status", "results", "cancel", "list", "executions"},
+        {"run", "status", "results", "manifest", "cancel", "list", "executions"},
     ),
     "job": ("job_action", {"list", "status", "cancel"}),
     "endpoint": ("endpoint_action", {"list", "status"}),
@@ -3929,6 +3930,10 @@ def _is_https_only(args) -> bool:
     return (
         _is_run_with_files(args)
         or _is_results_with_download(args)
+        or (
+            args.action == "workflow"
+            and getattr(args, "workflow_action", None) == "manifest"
+        )
         or _is_bucket_status(args)
         or _is_model_with_files(args)
         or args.action in {"grant", "quota", "hpc", "vision"}
@@ -4761,6 +4766,10 @@ def _workflow_https_result(transport, ctx):
         return workflow_http.executions(
             transport, user=args.user, status=args.status, limit=args.limit
         )
+    if action == "manifest":
+        return workflow_http.manifest(
+            transport, args.execution_id, limit=args.limit, cursor=args.cursor
+        )
     return getattr(workflow_http, action)(transport, args.execution_id)
 
 
@@ -4773,6 +4782,7 @@ def _action_workflow_https(ctx) -> int:
         "run": _print_workflow_run,
         "status": _print_workflow_status,
         "results": _print_workflow_results,
+        "manifest": _print_workflow_manifest,
         "cancel": _print_workflow_cancel,
         "list": _print_workflow_list,
         "executions": _print_workflow_executions,
@@ -4784,6 +4794,11 @@ def _action_workflow_https(ctx) -> int:
         ),
         show,
     )
+
+
+def _action_workflow_manifest_without_https(ctx) -> int:
+    """The native manifest route has no ZeroMQ equivalent."""
+    return _refuse_without_https(ctx, "workflow manifest")
 
 
 def _print_run_with_files(parsed: dict) -> None:
@@ -5223,6 +5238,7 @@ def _action_workflow(ctx):
         "validate-sandbox": _action_validate_sandbox,
         "visualize": _action_visualize_workflow,
         "export": _action_workflow_export,
+        "manifest": _action_workflow_manifest_without_https,
     }.get(wf_action)
     if own_handler is not None:
         return own_handler(ctx)
@@ -5494,6 +5510,11 @@ def _print_workflow_results(parsed: dict) -> None:
         print(f"\n{_bold('Artifacts')}:")
         for a in artifacts:
             print(f"  • {a.get('key', a) if isinstance(a, dict) else a}")
+
+
+def _print_workflow_manifest(parsed: dict) -> None:
+    """Print all native references; reading the manifest downloads no files."""
+    print(_json.dumps(parsed["manifest"], indent=2, default=str))
 
 
 def _print_workflow_errors(parsed: dict) -> None:
@@ -8729,6 +8750,12 @@ def main():
     # workflow status
     wst_p = wf_sub.add_parser("status", help="Show execution status for a workflow run")
     wst_p.add_argument("execution_id", help="Execution ID to inspect")
+
+    # workflow manifest
+    wm_p = wf_sub.add_parser(
+        "manifest", help="Read a workflow run's native result manifest"
+    )
+    configure_workflow_manifest_parser(wm_p)
 
     # workflow executions
     wex_p = wf_sub.add_parser("executions", help="List your workflow runs, newest first")
