@@ -258,7 +258,8 @@ def test_a_request_is_refs_with_an_optional_expected_digest():
         ({"refs": [_ref("a.mp4")], "manifest": []}, "invalid"),
         ([_ref("a.mp4"), _ref("a.mp4")], "duplicate_ref"),
         ({"stems": ["a"]}, "refs_required"),
-        ({"input_batch": "b-1"}, "input_batch_unavailable"),
+        ({"input_batch": ""}, "invalid"),
+        ({"input_batch": "b-1", "refs": [_ref("a.mp4")]}, "invalid"),
     ],
 )
 def test_a_request_the_server_cannot_read_as_objects_is_refused(value, name):
@@ -372,11 +373,6 @@ def test_the_stage_cap_bounds_a_selection_without_a_declared_limit(world, monkey
     monkeypatch.setattr(step_staging, "DEFAULT_CAPS", step_staging.StageCaps(max_in_bytes=25))
     with _Named("too_large"):
         _freeze(world, [_ref("cam_a/v1.mp4"), _ref("cam_a/v2.mp4")])
-
-
-def test_chunked_mode_is_refused_until_the_server_runs_it(world):
-    with _Named("chunked_unavailable"):
-        _freeze(world, [_ref("cam_a/v1.mp4")], mode="chunked", chunk_items=2)
 
 
 # ── a run's parameters ─────────────────────────────────────────────────────

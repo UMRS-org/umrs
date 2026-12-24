@@ -33,7 +33,11 @@ removals happen only at a major version (see `errors.py`).
   `selection.chunked_unavailable`, `selection.input_batch_unavailable` (409),
   `selection.too_many_items`, `selection.too_large` (413). A commit whose
   selected objects changed since the plan is the existing
-  `workflows.plan_stale`.
+  `workflows.plan_stale`. Since slice S8 the server runs `mode: "chunked"`
+  and expands `{"input_batch": id}`: `selection.chunked_unavailable` now
+  means a run under the caller's own HPC account or a server without the
+  durable job store, `selection.input_batch_unavailable` that the upload
+  records cannot be read.
 - `auth.<reason>` for the refusal words of a bearer token (`auth.wrong_site`,
   `auth.expired`, `auth.bad_signature`, ...; all 401) and
   `auth.idp_keys_unavailable` (503), the one that did not judge the token

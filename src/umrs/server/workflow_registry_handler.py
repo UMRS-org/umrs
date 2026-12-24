@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 
 from umrs_protocol.endpoint_policy import is_gate_step
 
+from umrs.server import workflow_batch
 from umrs.server.run_endpoint_listing import (
     check_trigger_overrides,
     run_starts_endpoints,
@@ -1552,8 +1553,10 @@ def _submit_durable_workflow_run(
     stamp_origin_session(spec, origin_session_id)
     _stamp_scope(spec, scope)
     if existing_job is None:
-        raw = job_backend.submit_workflow_run(
-            client_id, _workflow_run_job_payload(params, spec, idempotency_key)
+        raw = workflow_batch.submit_run(
+            job_backend,
+            client_id,
+            _workflow_run_job_payload(params, spec, idempotency_key),
         )
     else:
         raw = json.dumps(
@@ -1611,6 +1614,8 @@ def _submit_durable_workflow_run(
             f"Workflow '{workflow_name}' execution queued as durable job "
             f"{durable_job_id or '<unknown>'} ({step_count} steps)"
         ),
+        # ADR-115 S8: the runs of a chunked selection.
+        **workflow_batch.answer_chunks(job_backend, job),
     }
     if existing:
         # The idempotency key matched an existing job: no new run started.
@@ -2088,6 +2093,9 @@ def _hpc_admission(
         "principal": client_id,
     }
     params = payload.get("params", {})
+    refused = workflow_batch.refuse_for_identity(identity, params)
+    if refused:
+        return None, refused
     if replay_aware and _is_grant_admission(identity, payload):
         return _grant_hpc_admission(identity, payload, params, run, target)
     return admit_run(identity, payload, params, run, execution_exists, target)
@@ -2360,6 +2368,9 @@ def _run_in_process(
     the run's :class:`~umrs.server.run_intent_admission.RunAdmission`."""
     workflow_name = str(target.entry.get("name"))
     params = admission.params
+    refused = workflow_batch.refuse_without_store(params)
+    if refused:
+        return refused
     record, source_path, step_count = _launch_workflow_from_catalog(
         workflow_name=workflow_name,
         client_id=client_id,
@@ -2703,8 +2714,10 @@ def _handle_workflow_status(client_id: str, payload_str: str) -> str:
         execution = {**record.to_dict(), "serving": safe_serving(record, job)}
         return json.dumps({"status": "ok", "execution": execution}, default=str)
     from umrs.api.workflow_auth import execution_payload_from_job
+    from umrs.server.step_reaper import durable_job_store
 
     execution = {**execution_payload_from_job(job), "serving": job_only_serving()}
+    execution = workflow_batch.with_chunks(execution, durable_job_store(), job)
     return json.dumps({"status": "ok", "execution": execution}, default=str)
 
 

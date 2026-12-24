@@ -366,6 +366,7 @@ def check_service_run_budget(
         get_usage_ledger,
     )
     from umrs.server.intent_proposal import resource_estimates
+    from umrs.server.workflow_selection import chunk_count
 
     project = str(run["project"])
     if not project:
@@ -386,7 +387,9 @@ def check_service_run_budget(
         raise LedgerUnavailable(
             f"the service site's K4 pricing context is unavailable: {type(exc).__name__}"
         ) from exc
-    body = {"project": project, "steps": resource_estimates(req)}
+    # A chunked selection runs every step once per chunk (ADR-115 S8).
+    steps = resource_estimates(req) * max(1, chunk_count(params))
+    body = {"project": project, "steps": steps}
     check_run_budget(body, req.profile)
 
 

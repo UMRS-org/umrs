@@ -21,7 +21,7 @@ from umrs.metrics import METRICS
 
 from .lanes import ExtensionJobUnavailableError
 from .models import Job, JobAttempt, JobType
-from .store import JobStore, JobStoreError
+from .store import BatchSlotsFullError, JobStore, JobStoreError
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +255,10 @@ class Scheduler:
             # Submit to backend
             await self._submit_attempt(job_id, job, (attempt_id, attempt), backend)
 
+        except BatchSlotsFullError as e:
+            # Not a failure: the chunk is claimed again once a slot is free.
+            logger.debug("%s", e)
+            METRICS.scheduler_cycle("batch_slots_full")
         except JobStoreError as e:
             logger.error(f"JobStore error scheduling {job_id}: {e}")
             self._stats["jobs_failed"] += 1

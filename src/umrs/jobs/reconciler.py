@@ -381,6 +381,8 @@ class Reconciler:
                     (JobStatus.FAILED.value, job_id, JobStatus.RUNNING.value),
                 )
                 updated = cur.fetchone() is not None
+                if updated:  # a lost chunk ends its fan-out parent's wait
+                    self.job_store._reconcile_fan_out_parent(conn, job_id)
                 conn.commit()
                 return updated
         except Exception:

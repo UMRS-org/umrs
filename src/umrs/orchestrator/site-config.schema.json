@@ -42,6 +42,9 @@
     "database": {
       "$ref": "#/$defs/database"
     },
+    "batch_runs": {
+      "$ref": "#/$defs/batch_runs"
+    },
     "data_transfer": {
       "$ref": "#/$defs/data_transfer"
     },
@@ -380,6 +383,25 @@
         "superuser_password": { "type": "string" },
         "user_password": { "type": "string" },
         "registry_dsn": { "type": "string" }
+      }
+    },
+    "batch_runs": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Limits on chunked workflow selections (ADR-115 D-7)",
+      "properties": {
+        "chunk_items": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 200,
+          "description": "Most objects one chunk takes; a workflow may ask for fewer"
+        },
+        "max_concurrent_children_per_owner": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 4,
+          "description": "Most chunks of one person running at once at this site, over all their selections"
+        }
       }
     },
     "data_transfer": {

@@ -67,6 +67,19 @@ class WorkflowDescribeResponse(_OpenModel):
     triggers: Any = None
 
 
+class WorkflowChunk(_OpenModel):
+    """One run of a chunked selection (ADR-115 D-7)."""
+
+    index: int = Field(..., description="0-based place in the selection")
+    execution_id: str = Field(..., description="The chunk's own run")
+    durable_job_id: str
+    status: str
+    items: int = Field(..., description="Objects this chunk takes")
+    input_manifest_digest: str | None = Field(
+        default=None, description="sha256 of this chunk's own input manifest"
+    )
+
+
 class WorkflowTriggerResponse(_OpenModel):
     """``POST /umrs/workflows/{workflow_name}/trigger`` (operation ``workflow_run``)."""
 
@@ -93,6 +106,13 @@ class WorkflowTriggerResponse(_OpenModel):
     durable_job_id: str | None = None
     durable_job: dict[str, Any] | None = None
     message: str | None = None
+    chunks: list[WorkflowChunk] | None = Field(
+        default=None,
+        description=(
+            "The runs of a chunked selection (ADR-115 D-7); `execution_id` then "
+            "names their parent. Absent for one run"
+        ),
+    )
     intent_id: str | None = Field(
         default=None,
         description="sha256 of the signed intent of a run under your own HPC account (ADR-112)",
@@ -209,6 +229,13 @@ class WorkflowExecution(_OpenModel):
     cancel_requested: bool | None = None
     identity_provenance: str | None = None
     gates: dict[str, Any] | None = None
+    chunks: list[WorkflowChunk] | None = Field(
+        default=None,
+        description=(
+            "The runs of a chunked selection's parent; `progress` is the share "
+            "that succeeded (status route only)"
+        ),
+    )
     serving: WorkflowServing | None = Field(
         default=None, description="The run's serving status (status routes only)"
     )
@@ -303,7 +330,8 @@ class WorkflowPlanResponse(_OpenModel):
         description=(
             "The objects the run is pinned to, read by the server: "
             "{version, param, form, digest, items: [{bucket, key, etag, "
-            "sha256, bytes}]}"
+            "sha256, bytes}]}; a chunked selection adds `chunks`, how many "
+            "consecutive items each of its runs takes"
         ),
     )
     steps: list[WorkflowPlanStep]
@@ -322,14 +350,16 @@ class WorkflowPlanResponse(_OpenModel):
         description=(
             "Upper bound: the sum of every step's attempt bound x attempts, as "
             "if the steps ran one after another; queue wait and a crash "
-            "re-dispatch of the whole run are not counted"
+            "re-dispatch of the whole run are not counted. A chunked selection: "
+            "of all its runs together"
         ),
     )
     max_gpu_hours: float = Field(
         ...,
         description=(
             "Upper bound: sum over GPU steps of max_wall_seconds x gpus / 3600; "
-            "signed, and re-checked on commit"
+            "signed, and re-checked on commit. A chunked selection: of all its "
+            "runs together"
         ),
     )
     quota: WorkflowPlanQuota

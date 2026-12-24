@@ -111,6 +111,16 @@ class DataTransferConfig:
 
 
 @dataclass
+class BatchRunsConfig:
+    """``batch_runs``: the site's caps on chunked selections (ADR-115 S8)."""
+
+    #: The most objects one chunk takes; a workflow may ask for fewer.
+    chunk_items: int = 200
+    #: The most chunks of one person that run at once, over all selections.
+    max_concurrent_children_per_owner: int = 4
+
+
+@dataclass
 class ModelFoldersConfig:
     """``model_folders``: approved roots for user-owned model folders."""
 
@@ -516,6 +526,7 @@ class SiteConfig:
     step_executor: StepExecutorConfig = field(default_factory=StepExecutorConfig)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
     data_transfer: DataTransferConfig = field(default_factory=DataTransferConfig)
+    batch_runs: BatchRunsConfig = field(default_factory=BatchRunsConfig)
     # None = no ``sources`` block: the server lane of external data sources
     # is off (ADR-131 D-5; rules in ``site_sources``).
     sources: SourcesPolicy | None = None
@@ -1163,6 +1174,19 @@ def _parse_data_transfer(value: Any) -> DataTransferConfig:
     return DataTransferConfig(modes_allowed=modes, default_mode=default)
 
 
+def _parse_batch_runs(value: Any) -> BatchRunsConfig:
+    """Parse the top-level ``batch_runs`` block; every value is a positive
+    integer, and a missing one keeps its default."""
+    if value is None:
+        return BatchRunsConfig()
+    allowed = frozenset(BatchRunsConfig.__dataclass_fields__)
+    data = _hpc_mapping(value, "batch_runs", allowed)
+    for key, number in data.items():
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            raise ValueError(f"site.yaml batch_runs.{key} must be a positive integer")
+    return BatchRunsConfig(**data)
+
+
 def _parse_model_folders(value: Any) -> ModelFoldersConfig | None:
     """Parse the optional approved roots for user-owned model folders."""
     where = "model_folders"
@@ -1252,6 +1276,7 @@ def _parse_raw(raw: dict[str, Any]) -> SiteConfig:
         ),
         database=_dict_to_dataclass(DatabaseConfig, raw.get("database", {})),
         data_transfer=_parse_data_transfer(raw.get("data_transfer")),
+        batch_runs=_parse_batch_runs(raw.get("batch_runs")),
         sources=parse_sources(raw.get("sources")),
         model_folders=_parse_model_folders(raw.get("model_folders")),
         partition_profiles=profiles,

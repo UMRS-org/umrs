@@ -176,9 +176,56 @@ the version the store holds now. The refusals, each by name (the
 | `selection.extension_refused`, `selection.too_many_items`, `selection.too_large` | Outside what the workflow declares, or above the staging limit. |
 | `selection.stem_collision` | `form: "stems"` only: two objects have the same file name without its extension (case and Unicode form ignored). |
 | `selection.manifest_reserved`, `selection.refs_required`, `selection.duplicate_ref`, `selection.invalid` | The request itself: you sent `_input_manifest`, sent stems, named an object twice, or sent another shape. |
-| `selection.chunked_unavailable`, `selection.input_batch_unavailable` | `mode: "chunked"` and `{"input_batch": id}` are not served yet. |
+| `selection.chunked_unavailable` | `mode: "chunked"` under your own HPC account (a signature or grant covers one run), or on a server without the durable job store. |
+| `selection.input_batch_unavailable` | The server cannot read its upload records now. |
 
 A `form: "stems"` workflow receives the file names without extension and
 finds the objects itself. Its manifest records what you selected; the server
 does not control what such a step then reads. Use `form: "refs"` when the
 run must be tied to the selected bytes.
+
+### An input batch
+
+`{"input_batch": "<batch id>"}` selects the objects you uploaded under that
+batch id, in place of `refs`:
+
+```json
+{"parameters": {"videos": {"input_batch": "2026-12-field-trip"}}}
+```
+
+It covers your own upload records whose state is `verified`, at most 10,000.
+A file that was still uploading or being checked is left out, and so is one
+the server answered `already_present` (it made no new record): compare the
+plan's `input_manifest` with what you expect. A file that arrives between the
+plan and the commit makes the commit `workflows.plan_stale`.
+
+### Large selections: one run per chunk
+
+With `"mode": "chunked"` the server splits the selection and starts one run
+per chunk. You still make one plan and one commit:
+
+```json
+"selection": {"param": "videos", "form": "refs", "mode": "chunked",
+              "chunk_items": 50, "max_concurrent_children": 2}
+```
+
+- A chunk holds at most `chunk_items` objects (the site's own limit, 200 by
+  default, is a ceiling), and `max_items` and `max_total_bytes` then bound a
+  chunk, not the whole selection. A selection makes at most 500 chunks.
+- The plan's `input_manifest.chunks` lists the chunk sizes, and the digest
+  covers them. `max_wall_seconds` and `max_gpu_hours` are those of all chunks
+  together.
+- The commit answers the execution id of the whole selection, and `chunks`
+  with the execution id of each run. The status of the first shows the state
+  of every chunk; `progress` is the share that succeeded. Read results and
+  outputs from each chunk's own execution.
+- Every chunk is pinned to its own part of the manifest. The stems of a
+  `form: "stems"` selection must differ over all chunks.
+- At most 4 of your chunks run at once at a site by default, over all your
+  selections; the rest wait in the queue, also over a server restart.
+- A failed chunk stops no other chunk. The selection ends `failed` after the
+  last one, and only the failed chunk needs to run again: call
+  `POST /umrs/jobs/{durable_job_id}/reproduce` for that chunk, or for the
+  whole selection, which runs its failed and cancelled chunks again. After
+  you cancelled the whole selection, use the second.
+- Cancelling the whole selection cancels every chunk that has not ended.

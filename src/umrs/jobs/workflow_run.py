@@ -11,7 +11,7 @@ from typing import Any
 
 from umrs.shared.step_ingest import blob_ingest_flag
 
-from .models import Job, JobAttempt, JobType
+from .models import Job, JobAttempt, JobStatus, JobType
 from .monitor import AttemptCheckResult
 from .scheduler import OrchestratorBackend
 
@@ -29,6 +29,13 @@ def _spec_intent(spec: dict[str, Any]) -> dict[str, str] | None:
     return intent_from_spec(spec)
 
 
+def _refuse_batch_parent(job: Job) -> None:
+    """The parent of a chunked selection carries the whole selection and is
+    never a run (a copy of its spec, such as a fork, is not one either)."""
+    if (job.spec.get("_fan_out") or {}).get("children"):
+        raise ValueError("a chunked selection runs through its chunks, never itself")
+
+
 class WorkflowRunBackend(OrchestratorBackend):
     """Adapter hook for routing workflow_run jobs through JobService."""
 
@@ -43,6 +50,7 @@ class WorkflowRunBackend(OrchestratorBackend):
         if self._submitter is not None:
             return self._submitter(job, attempt)
         execution_id = job.spec.get("execution_id", attempt.attempt_id)
+        _refuse_batch_parent(job)
         workflow_name = job.spec.get("workflow_name")
         if not isinstance(workflow_name, str) or not workflow_name.strip():
             raise ValueError("workflow_run spec.workflow_name is required")
@@ -161,15 +169,50 @@ def cancel_workflow_execution_for_job(job: Job) -> None:
 def cancel_job_and_run(store: Any, job: Job, **cancel_kwargs: Any) -> None:
     """Cancel durable *job* through *store* (``cancel_kwargs`` go to
     ``cancel_job``), then a workflow_run job's registry record. An
-    InvalidTransitionError is raised after the registry cancel."""
+    InvalidTransitionError is raised after the registry cancel. The parent of
+    a chunked selection cancels its chunks too (ADR-115 S8)."""
     from .store import InvalidTransitionError
 
     try:
+        _refuse_complete_batch(job)
         store.cancel_job(job.job_id, **cancel_kwargs)
     except InvalidTransitionError:
         _cancel_run_of(job)
+        _cancel_chunks(store, job, **cancel_kwargs)
         raise
     _cancel_run_of(job)
+    _cancel_chunks(store, job, **cancel_kwargs)
+
+
+def _refuse_complete_batch(job: Job) -> None:
+    """A batch whose chunks all succeeded has ended, like a completed job."""
+    from .store import InvalidTransitionError
+
+    if getattr(job, "status", None) == JobStatus.ALL_COMPLETE:
+        raise InvalidTransitionError(f"Cannot cancel job {job.job_id} (already ended)")
+
+
+def _cancel_chunks(store: Any, job: Job, **cancel_kwargs: Any) -> None:
+    """Cancel every chunk of a chunked selection's parent with its run in
+    this process (the store's cascade ends the job rows only; nothing for any
+    other job). A chunk that has ended is left as it is; another store error
+    does not keep the remaining chunks running and is raised at the end, and
+    cancelling the parent again takes up what is left."""
+    from .store import InvalidTransitionError, JobStoreError
+
+    chunk_ids = getattr(job, "fan_out_child_job_ids", None)
+    if not chunk_ids or job.job_type != JobType.WORKFLOW_RUN:
+        return
+    failed: JobStoreError | None = None
+    for chunk in store.get_jobs_batch(list(chunk_ids)).values():
+        try:
+            cancel_job_and_run(store, chunk, **cancel_kwargs)
+        except InvalidTransitionError:
+            continue
+        except JobStoreError as exc:
+            failed = exc
+    if failed is not None:
+        raise failed
 
 
 def _cancel_run_of(job: Job) -> None:
@@ -188,7 +231,9 @@ def cancel_workflow_execution(execution_id: str, *, store: Any, job: Job | None)
 
     if job is not None and store is not None:
         with contextlib.suppress(InvalidTransitionError):
+            _refuse_complete_batch(job)
             store.cancel_job(job.job_id, reason="workflow_execution_cancelled")
+        _cancel_chunks(store, job, reason="workflow_execution_cancelled")
     return get_execution_registry().cancel(execution_id)
 
 
