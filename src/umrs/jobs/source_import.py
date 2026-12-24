@@ -16,7 +16,12 @@ The status checker does the handing over, not the submit:
   restart of the worker costs a waiting file none of its tries.
 * The owner's right to write the destination is checked at that moment, not
   only when the import was asked for: a share may have been revoked since, and
-  an old job may be run again (``set_destination_check``).
+  an old job may be run again (``set_destination_check``). Only a definite
+  "no" fails the file. A check that cannot be answered (no rule installed
+  yet, a database or a project's storage binding that does not answer) leaves
+  it waiting, and no file is checked for a while.
+* The free slots go to the waiting owners in turn (``_import_turns``), so the
+  attempt handed over is not always the one that was asked about.
 * One read of the worker answers for every attempt of a poll cycle, and after
   a worker that did not answer none is asked for a while: the monitor polls
   attempts one by one, so a hanging worker would hold up every other job.
@@ -38,6 +43,7 @@ from umrs.sources.worker_client import (
     configured_client,
 )
 
+from ._import_turns import Turns
 from .models import Job, JobAttempt, JobType
 from .monitor import AttemptCheckResult, BackendStatusChecker
 from .scheduler import OrchestratorBackend
@@ -50,18 +56,21 @@ SPEC_FIELDS = ("source_id", "path", "bucket", "key")
 FRESH_SECONDS = 2.0
 #: How long a worker that did not answer is left alone.
 SILENT_SECONDS = 15.0
+#: How long no destination is checked after a check that had no answer.
+UNSURE_SECONDS = 15.0
 #: Times one attempt is handed over: a file that takes the worker down with it
 #: must not do so for ever.
 MAX_STARTS = 3
 
 #: ``(bucket, key, user_id, project_id)`` -> why the user may not write there,
-#: or None. The API side installs it (this package does not import ``api``).
+#: or None. It raises when it cannot tell. The API side installs it (this
+#: package does not import ``api``).
 DestinationCheck = Callable[[str, str, str, str], "str | None"]
 _destination_check: DestinationCheck | None = None
 
 
 def set_destination_check(check: DestinationCheck | None) -> None:
-    """Install the rule for a destination; without one nothing is imported."""
+    """Install the rule for a destination; without one every import waits."""
     global _destination_check
     _destination_check = check
 
@@ -74,13 +83,22 @@ def validate_spec(spec: dict[str, Any]) -> None:
             raise ValueError(f"source_import spec.{name} is required")
 
 
+class DestinationUnknown(RuntimeError):
+    """Nobody can say now whether the owner may write the destination."""
+
+
 def _destination_refusal(job: Job) -> str | None:
+    """Why the job's owner may not write its destination, or None;
+    :class:`DestinationUnknown` when the check has no answer."""
     if _destination_check is None:
-        return "this process has no rule for destinations"
+        raise DestinationUnknown("this process has no rule for destinations yet")
     spec = job.spec
-    return _destination_check(
-        spec["bucket"], spec["key"], job.user_id, job.project_id or ""
-    )
+    try:
+        return _destination_check(
+            spec["bucket"], spec["key"], job.user_id, job.project_id or ""
+        )
+    except Exception as exc:  # any fault of the lookup is "cannot tell"
+        raise DestinationUnknown(type(exc).__name__) from exc
 
 
 class _WorkerView:
@@ -89,9 +107,11 @@ class _WorkerView:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._until = 0.0
+        self._unsure_until = 0.0
         self._attempts: dict[str, dict[str, Any]] | None = None
         self._free = 0
         self._starts: dict[str, int] = {}
+        self._turns = Turns()
 
     def _read(self, client: TransferWorkerClient | None) -> None:
         self._attempts = None
@@ -101,45 +121,80 @@ class _WorkerView:
         try:
             self._attempts, self._free = client.attempts()
             self._until = time.monotonic() + FRESH_SECONDS
+            self._turns.forget_all_but(self._attempts)
         except (WorkerUnavailable, WorkerRefused) as exc:
             logger.warning("transfer worker: %s", exc)
 
-    def _hand_over(
-        self, client: TransferWorkerClient, attempt_id: str, job: Job
-    ) -> dict[str, Any]:
-        if self._free <= 0:
-            return {"state": "running", "detail": "waiting for the transfer worker"}
+    def _choose(self, known: dict[str, dict[str, Any]]) -> tuple[str, Job] | None:
+        """The waiting attempt a free slot goes to, if there is one."""
+        if self._free <= 0 or time.monotonic() < self._unsure_until:
+            return None
+        running = [key for key, value in known.items() if value["state"] == "running"]
+        return self._turns.choose(running, self._free + len(running))
+
+    def _refusal(self, attempt_id: str, job: Job) -> str | None:
+        """Why the attempt ends here instead of at the worker, or None."""
         if self._starts.get(attempt_id, 0) >= MAX_STARTS:
-            return {"state": "failed", "reason": "lost: the worker stopped on it"}
+            return "lost: the worker stopped on it"
         refusal = _destination_refusal(job)
+        return f"destination_refused: {refusal}" if refusal else None
+
+    def _hand_over(
+        self, client: TransferWorkerClient, known: dict[str, dict[str, Any]]
+    ) -> None:
+        """Hand over the attempt whose turn it is, or note why it never is:
+        one check at most, so one status check never waits for many."""
+        chosen = self._choose(known)
+        if chosen is None:
+            return
+        attempt_id, job = chosen
+        try:
+            refusal = self._refusal(attempt_id, job)
+        except DestinationUnknown as exc:
+            logger.warning("import %s waits: %s", attempt_id, exc, exc_info=True)
+            self._unsure_until = time.monotonic() + UNSURE_SECONDS
+            return
         if refusal:
-            return {"state": "failed", "reason": f"destination_refused: {refusal}"}
+            self._turns.refuse(attempt_id, refusal)
+            return
         client.start(job.job_id, attempt_id)
         self._starts[attempt_id] = self._starts.get(attempt_id, 0) + 1
         self._free -= 1
-        taken = {"state": "running", "detail": "handed to the transfer worker"}
-        if self._attempts is not None:
-            self._attempts[attempt_id] = taken
-        return taken
+        self._turns.taken(attempt_id, job.user_id)
+        known[attempt_id] = {
+            "state": "running",
+            "detail": "handed to the transfer worker",
+        }
+
+    def _answer(self, attempt_id: str, known: dict[str, dict[str, Any]]) -> dict:
+        refusal = self._turns.refusal(attempt_id)
+        if refusal:
+            return {"state": "failed", "reason": refusal}
+        waiting = {"state": "running", "detail": "waiting for the transfer worker"}
+        return known.get(attempt_id, waiting)
 
     def state(self, attempt_id: str, job: Job) -> dict[str, Any] | None:
-        """How the attempt stands; one the worker does not have is handed
-        over. None when the worker does not answer."""
+        """How the attempt stands; one the worker does not have waits here
+        for its turn. None when the worker does not answer."""
         with self._lock:
             client = configured_client()
             if time.monotonic() >= self._until:
                 self._read(client)
-            if client is None or self._attempts is None:
+            known = self._attempts
+            if client is None or known is None:
                 return None
-            answer = self._attempts.get(attempt_id)
-            if answer is None:
+            if attempt_id in known:
+                self._turns.taken(attempt_id, job.user_id)
+            else:
+                self._turns.wait(attempt_id, job)
                 try:
-                    answer = self._hand_over(client, attempt_id, job)
+                    self._hand_over(client, known)
                 except (WorkerUnavailable, WorkerRefused) as exc:
-                    logger.warning("transfer worker: start %s: %s", attempt_id, exc)
+                    logger.warning("transfer worker: hand over: %s", exc)
                     self._attempts = None
                     self._until = time.monotonic() + SILENT_SECONDS
                     return None
+            answer = self._answer(attempt_id, known)
             if answer["state"] != "running":
                 self._starts.pop(attempt_id, None)
             return answer
@@ -183,6 +238,7 @@ class SourceImportStatusChecker(BackendStatusChecker):
 
 __all__ = [
     "BACKEND_NAME",
+    "DestinationUnknown",
     "SourceImportBackend",
     "SourceImportStatusChecker",
     "set_destination_check",

@@ -270,6 +270,31 @@ def bucket_owned_by(bucket: str, owner: str) -> bool:
     return registry is not None and _registered_owner(registry, bucket) == owner
 
 
+class BucketOwnershipUnknown(RuntimeError):
+    """:func:`bucket_owned_by` said no without having the answer."""
+
+
+def require_certain_denial(bucket: str, owner: str) -> None:
+    """Return when *bucket* is certainly not *owner*'s to use.
+
+    :func:`bucket_owned_by` says no on a lookup error, which is right for a
+    request the caller can repeat and wrong for a job that would end on it.
+    This asks again and lets the lookup's error through; an answer that turned
+    into yes, or a provisioned name with no registry to look it up in, is
+    :class:`BucketOwnershipUnknown`."""
+    from umrs.shared.storage.user_buckets import get_user_bucket_store, input_bucket_of
+
+    store = get_user_bucket_store()
+    entry = store.get(input_bucket_of(bucket))
+    can_access = getattr(store, "can_access", None)
+    if entry is not None and entry.owner_id == owner:
+        raise BucketOwnershipUnknown("the owner lookup failed a moment ago")
+    if can_access is not None and can_access(bucket, owner):
+        raise BucketOwnershipUnknown("the access lookup failed a moment ago")
+    if _bucket_registry is None and bucket.startswith(owner_bucket_prefix(owner)):
+        raise BucketOwnershipUnknown("this process has no bucket registry")
+
+
 def accessible_bucket_entry(buckets_cfg, bucket: str, user: str):
     """The bucket's server entry when *user* may read it — their own bucket
     or one whose ADR-080 access list admits them — else None, so another
@@ -1180,6 +1205,7 @@ def rewrite_output_keys(
 __all__ = [
     "DEFAULT_CAPS",
     "STAGE_REQUEST_METADATA_KEY",
+    "BucketOwnershipUnknown",
     "OutputUploadError",
     "StageCaps",
     "StagePlan",

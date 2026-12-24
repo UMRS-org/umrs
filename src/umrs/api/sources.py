@@ -503,11 +503,20 @@ def _children(
 def _destination_refusal(
     bucket: str, key: str, user: str, project_id: str
 ) -> str | None:
-    """Why *user* may not write *key* now: ``validate_target``'s own code."""
+    """Why *user* may not write *key* now: ``validate_target``'s own code.
+    Raises when that cannot be told: the server failed (5xx), or the bucket
+    counts as denied only because its owner could not be looked up."""
+    from umrs.server.step_staging import require_certain_denial
+
     try:
         validate_target(bucket, key, user, project_id, files_api.get_s3_config())
     except HTTPException as exc:
-        return str((exc.headers or {}).get("x-platform-error-code") or exc.status_code)
+        if exc.status_code >= 500:
+            raise
+        code = str((exc.headers or {}).get("x-platform-error-code") or exc.status_code)
+        if code == "files.bucket_denied":
+            require_certain_denial(bucket, user)
+        return code
     return None
 
 

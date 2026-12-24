@@ -1,0 +1,308 @@
+"""Which waiting import is handed to the transfer worker, and what a check of
+its destination without an answer does (ADR-131 D-4, wave S-5)."""
+
+from __future__ import annotations
+
+import sys
+import types
+from collections import Counter
+
+import psycopg2
+import pytest
+import source_import_site
+from fastapi import HTTPException
+from source_import_site import KEY
+from umrs.jobs import _import_turns as turns
+from umrs.jobs import source_import as lane
+
+site = source_import_site.site
+
+
+class _Client:
+    """A transfer worker that never finishes a file by itself."""
+
+    def __init__(self, free: int) -> None:
+        self.known: dict[str, dict] = {}
+        self.free, self.started = free, []
+
+    def attempts(self):
+        return dict(self.known), self.free
+
+    def start(self, _job_id: str, attempt_id: str) -> None:
+        self.started.append(attempt_id)
+        self.known[attempt_id] = {"state": "running"}
+        self.free -= 1
+
+
+class _Lane:
+    """The job lane under many attempts: *client* is the worker, *check* the
+    rule for destinations; ``now`` is its clock."""
+
+    def __init__(self, monkeypatch, client, check) -> None:
+        self.now, self.checks, self.rule = 1000.0, [], check
+        clock = types.SimpleNamespace(monotonic=lambda: self.now)
+        monkeypatch.setattr(lane, "time", clock)
+        monkeypatch.setattr(turns, "time", clock)
+        monkeypatch.setattr(lane, "_view", lane._WorkerView())
+        monkeypatch.setattr(lane, "configured_client", lambda: client)
+        monkeypatch.setattr(lane, "_destination_check", self._check if check else None)
+
+    def _check(self, _bucket, _key, user, _project) -> str | None:
+        self.checks.append(user)
+        return self.rule(user)
+
+    def poll(self, attempts: dict[str, list[str]]) -> dict[str, str]:
+        """One monitor cycle, *attempts* (per owner) in that order."""
+        self.now += lane.FRESH_SECONDS
+        found = {}
+        for user, ids in attempts.items():
+            spec = {"source_id": "s", "path": "p", "bucket": "b", "key": "k"}
+            job = types.SimpleNamespace(job_id="job-1", user_id=user, project_id="p", spec=spec)
+            for attempt_id in ids:
+                answer = lane._view.state(attempt_id, job)
+                found[attempt_id] = answer["state"] if answer else "unknown"
+        return found
+
+
+def _files(user: str, count: int) -> dict[str, list[str]]:
+    return {user: [f"{user}-{n}" for n in range(count)]}
+
+
+def _owners(attempt_ids) -> dict[str, int]:
+    return dict(Counter(attempt_id.split("-")[0] for attempt_id in attempt_ids))
+
+
+def _no_answer(_user: str) -> str:
+    raise RuntimeError("too many clients")
+
+
+@pytest.mark.parametrize("rule", [None, _no_answer])
+def test_a_check_without_an_answer_fails_no_file(monkeypatch, rule):
+    """No rule yet (the first poll of a start), or a database that does not
+    answer: every waiting file lost a try in one poll."""
+    client = _Client(free=8)
+    site_lane = _Lane(monkeypatch, client, rule)
+    files = _files("alice", 30)
+    assert set(site_lane.poll(files).values()) == {"running"}
+    assert len(site_lane.checks) == (0 if rule is None else 1)
+    monkeypatch.setattr(lane, "_destination_check", lambda *_a: None)
+    site_lane.poll(files)
+    assert client.started == []  # not asked again at once
+    site_lane.now += lane.UNSURE_SECONDS
+    site_lane.poll(files)
+    assert len(client.started) == 8
+
+
+def test_an_owner_whose_check_never_answers_does_not_stop_the_others(monkeypatch):
+    client = _Client(free=8)
+    site_lane = _Lane(monkeypatch, client, lambda u: _no_answer(u) if u == "bob" else None)
+    files = {**_files("bob", 3), **_files("alice", 2)}
+    for _ in range(4):
+        states = site_lane.poll(files)
+        site_lane.now += lane.UNSURE_SECONDS
+    assert sorted(client.started) == ["alice-0", "alice-1"]
+    assert {states[f"bob-{n}"] for n in range(3)} == {"running"}
+
+
+def test_only_the_refused_files_fail(monkeypatch):
+    client = _Client(free=8)
+    site_lane = _Lane(monkeypatch, client, lambda u: "files.bucket_denied" if u == "bob" else None)
+    files = {**_files("bob", 3), **_files("alice", 2)}
+    site_lane.poll(files)
+    states = site_lane.poll(files)
+    assert {k for k, v in states.items() if v == "failed"} == {"bob-0", "bob-1", "bob-2"}
+    assert sorted(client.started) == ["alice-0", "alice-1"]
+
+
+def _finish_one(client, files: dict[str, list[str]], owner: str) -> None:
+    done = next(k for k, v in client.known.items() if k.startswith(owner) and v)
+    del client.known[done]
+    files[owner].remove(done)
+    client.free += 1
+
+
+def test_one_large_import_does_not_hold_back_the_others(monkeypatch):
+    """Bob's one file waited until all of Alice's had ended."""
+    client = _Client(free=8)
+    site_lane = _Lane(monkeypatch, client, lambda _u: None)
+    files = _files("alice", 50)
+    site_lane.poll(files)
+    assert _owners(client.known) == {"alice": 8}  # nobody else waits
+    files.update(_files("bob", 20))
+    site_lane.poll(files)  # Bob's files are known to wait from here on
+    for _ in range(4):
+        _finish_one(client, files, "alice")
+        site_lane.poll(files)
+    assert _owners(client.known) == {"alice": 4, "bob": 4}
+    files.update(_files("carol", 1))
+    site_lane.poll(files)
+    _finish_one(client, files, "alice")
+    site_lane.poll(files)
+    assert _owners(client.known) == {"alice": 3, "bob": 4, "carol": 1}
+    for owner in ("carol", "bob", "bob", "alice"):
+        _finish_one(client, files, owner)
+        site_lane.poll(files)
+    assert _owners(client.known) == {"alice": 4, "bob": 4}
+
+
+def test_an_attempt_nobody_asks_about_waits_no_more(monkeypatch):
+    """Cancelled while it waited: it takes no slot and no other's share."""
+    client = _Client(free=0)
+    site_lane = _Lane(monkeypatch, client, lambda _u: None)
+    site_lane.poll({**_files("bob", 1), **_files("alice", 9)})
+    site_lane.now += turns.STALE_SECONDS + 1
+    client.free = 8
+    site_lane.poll(_files("alice", 9))
+    assert _owners(client.started) == {"alice": 8}
+
+
+# -- the ownership of a destination -----------------------------------------------------
+
+
+class _Lookups:
+    """``UserBucketStore`` whose lookups answer, or fail."""
+
+    def __init__(self, owner: str | None = None, *, down: bool = False) -> None:
+        self.owner, self.down = owner, down
+
+    def _asked(self) -> None:
+        if self.down:
+            raise psycopg2.OperationalError("too many clients")
+
+    def get(self, _bucket: str):
+        self._asked()
+        return self.owner and types.SimpleNamespace(owner_id=self.owner)
+
+    def owner_of(self, bucket: str):
+        found = self.get(bucket)
+        return found.owner_id if found else None
+
+    def can_access(self, _bucket: str, user: str) -> bool:
+        self._asked()
+        return user == self.owner
+
+
+@pytest.fixture
+def ownership(site, monkeypatch):
+    """The destination rule over real ownership code and chosen lookups."""
+    import umrs.api.sources as mod
+    from umrs.shared.storage import user_buckets
+
+    monkeypatch.setattr(mod.files_api, "get_s3_config", lambda: site.worker.default_store)
+
+    def ask(lookups: _Lookups, bucket: str = "team-data") -> str | None:
+        user_buckets.set_user_bucket_store(lookups)
+        return mod._destination_refusal(bucket, KEY, "alice", "proj-a")
+
+    yield ask
+    user_buckets.set_user_bucket_store(None)
+
+
+def test_a_denial_needs_an_answer(ownership):
+    """A lookup that fails reads as "not yours" elsewhere; here it raises."""
+    assert ownership(_Lookups("alice")) is None
+    assert ownership(_Lookups("bob")) == "files.bucket_denied"
+    with pytest.raises(psycopg2.OperationalError):
+        ownership(_Lookups("alice", down=True))
+
+
+def test_a_denial_that_a_second_look_takes_back_is_no_denial(ownership, monkeypatch):
+    import umrs.server.step_staging as staging
+
+    monkeypatch.setattr(staging, "bucket_owned_by", lambda _b, _u: False)
+    with pytest.raises(staging.BucketOwnershipUnknown):
+        ownership(_Lookups("alice"))
+
+
+def test_a_provisioned_name_without_a_registry_is_not_denied(ownership, monkeypatch):
+    import umrs.server.step_staging as staging
+
+    monkeypatch.setattr(staging, "_bucket_registry", None)
+    with pytest.raises(staging.BucketOwnershipUnknown):
+        ownership(_Lookups(), "alice.p.data")
+    monkeypatch.setattr(staging, "_bucket_registry", _registry())
+    assert ownership(_Lookups(), "alice.p.data") == "files.bucket_denied"
+
+
+def _registry():
+    """An empty ``BucketsCfg`` as the rule reads it."""
+    return types.SimpleNamespace(
+        get=lambda _bucket: None, find_by_output_path=lambda _bucket: (None, None)
+    )
+
+
+def test_an_unreadable_project_store_is_no_refusal(ownership):
+    from umrs.shared.storage import project_storage
+
+    class Unreadable:
+        def __getattr__(self, _name):
+            def fail(*_a, **_kw):
+                raise project_storage.ProjectStorageUnavailable("no answer")
+
+            return fail
+
+    project_storage.set_project_storage_resolver(Unreadable())
+    with pytest.raises(HTTPException) as caught:
+        ownership(_Lookups("alice"))
+    assert caught.value.status_code == 503
+
+
+# -- the server's start -------------------------------------------------------------------
+
+
+class _Started(Exception):
+    """The start reached the job runtime."""
+
+
+def _nothing(*_a, **_kw) -> None:
+    return None
+
+
+def test_the_server_installs_the_rule_before_the_job_runtime(monkeypatch):
+    """The runtime polls at once, and only the HTTP app, which starts later,
+    loaded the rule: the first batch of waiting files failed in between."""
+    import server_umrs
+    import umrs.api
+    import umrs.api.sources as loaded
+    import umrs.server.step_staging as staging
+    import umrs.workflow_plans as plans
+    from umrs.orchestrator import registry_backend
+
+    seen: list[object] = []
+
+    def start() -> None:
+        seen.append(lane._destination_check)
+        raise _Started
+
+    configured = types.SimpleNamespace(buckets_cfg=types.SimpleNamespace())
+    stubs = {
+        "configure_server_logging": _nothing,
+        "check_umrs_config_directory": lambda: "/nonexistent",
+        "create_umrs_server_db_user": _nothing,
+        "create_server_db_pool": _nothing,
+        "ThreadPoolManager": lambda: types.SimpleNamespace(
+            metrics=lambda: types.SimpleNamespace(max_workers=1)
+        ),
+        "TaskManager": lambda *_a, **_kw: types.SimpleNamespace(active_threads=None),
+        "perform_initial_config": lambda *_a, **_kw: (
+            types.SimpleNamespace(),
+            configured,
+            None,
+            None,
+        ),
+        "reconcile_status_on_startup": _nothing,
+        "start_durable_job_runtime_from_env": start,
+    }
+    for name, value in stubs.items():
+        monkeypatch.setattr(server_umrs, name, value)
+    monkeypatch.setattr(registry_backend, "drop_read_only_flag_in_owner", _nothing)
+    monkeypatch.setattr(plans, "enforce_plan_key_at_startup", _nothing)
+    monkeypatch.setattr(staging, "_bucket_registry", None)
+    monkeypatch.setattr(sys, "argv", ["server_umrs"])
+    # As in a fresh process: nothing has loaded the routes yet.
+    monkeypatch.setattr(umrs.api, "sources", loaded)
+    monkeypatch.delitem(sys.modules, "umrs.api.sources")
+    monkeypatch.setattr(lane, "_destination_check", None)
+    with pytest.raises(_Started):
+        server_umrs.main()
+    assert callable(seen[0])
