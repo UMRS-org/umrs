@@ -17,12 +17,14 @@ import pytest
 from issuer_fakes import CONFIG_ENV, account, read_config, settings
 from soft_key import PLAIN, SoftKey
 from umrs import migrations
+from umrs.admin.account_cascade import account_disabled
 from umrs.api import audit_events
 from umrs.api.audit_store import AuditStore
 from umrs.cli.admin.main import main as admin_main
 from umrs.issuer import cli
 from umrs.issuer.config import ConfigError
 from umrs.issuer.refusal import Refusal
+from umrs.issuer.service import Issuer
 from umrs.issuer.store import _LOCK_KEYS_OF, IssuerStore, SecurityKey
 
 MIGRATIONS = {
@@ -89,13 +91,15 @@ def test_the_documented_role_can_do_no_more(database):
 
 
 def test_a_database_without_the_tables_stops_the_start(database, pool):
-    database.run("ALTER TABLE login_grants RENAME TO login_grants_away")
-    try:
-        with pytest.raises(psycopg2.errors.UndefinedTable):
-            IssuerStore(pool, ["site-a"]).check()
-    finally:
-        database.run("ALTER TABLE login_grants_away RENAME TO login_grants")
-    IssuerStore(pool, ["site-a"]).check()
+    store = IssuerStore(pool, ["site-a"])
+    for table, keys in (("login_grants", False), ("login_keys", True), ("users", False)):
+        database.run(f"ALTER TABLE {table} RENAME TO {table}_away")
+        try:
+            with pytest.raises(ConfigError, match=f"no table {table}; run .*admin migrate"):
+                store.check(security_keys=keys)
+        finally:
+            database.run(f"ALTER TABLE {table}_away RENAME TO {table}")
+        store.check(security_keys=keys)
 
 
 RIGHTS = [
@@ -104,6 +108,8 @@ RIGHTS = [
     ("SELECT, INSERT", "login_used_tokens"),
     ("INSERT", "audit_events"),
     ("SELECT (event_id)", "audit_events"),
+    ("SELECT (disabled)", "users"),
+    ("SELECT (oidc_subject)", "users"),
 ]
 
 
@@ -247,6 +253,17 @@ def test_the_operator_adds_and_lists_a_key(key_command, tmp_path, capsys):
     assert key_command.add(SoftKey()) == 1  # off
 
 
+def test_the_operator_is_told_where_the_key_opens_the_account(key_command, database, capsys):
+    # site-c is no site of this issuer.
+    database.run("INSERT INTO users (venue, username) VALUES ('site-b', 'alice')")
+    database.run("INSERT INTO users (venue, username) VALUES ('site-c', 'alice')")
+    assert key_command.add(SoftKey()) == 0
+    assert "it opens the account alice at: site-a, site-b\n" in capsys.readouterr().out
+    database.run("UPDATE users SET disabled = true WHERE venue = 'site-b'")
+    assert key_command.add(SoftKey()) == 0
+    assert "it opens the account alice at: site-a\n" in capsys.readouterr().out
+
+
 def test_the_operator_removes_the_named_key_or_all(key_command, database, capsys):
     keys = [SoftKey() for _ in range(3)]
     assert [key_command.add(key) for key in keys] == [0, 0, 0]
@@ -280,20 +297,32 @@ def test_a_key_waits_for_the_others_of_its_account(database, pool):
         assert adding.result(timeout=30) == "full"
 
 
-def test_the_right_on_keys_is_needed_only_when_they_are_accepted(database, pool):
+@pytest.mark.parametrize("right", ["INSERT", "SELECT, INSERT, UPDATE"])
+def test_the_right_on_keys_is_needed_only_when_they_are_accepted(database, pool, right):
     role = database.run(
         "SELECT grantee FROM information_schema.role_table_grants"
         " WHERE table_name = 'login_keys' AND grantee LIKE 'issuer_%%'"
     )[0][0]
     store = IssuerStore(pool, ["site-a"])
-    database.run(f"REVOKE INSERT ON login_keys FROM {role}")
+    named = ", ".join(f"{one} on login_keys" for one in right.split(", "))
+    database.run(f"REVOKE {right} ON login_keys FROM {role}")
     try:
         store.check()
-        with pytest.raises(ConfigError, match="INSERT on login_keys"):
+        assert store.can_remove_keys() == (right == "INSERT")
+        with pytest.raises(ConfigError, match=f"lacks {named}"):
             store.check(security_keys=True)
     finally:
-        database.run(f"GRANT INSERT ON login_keys TO {role}")
+        database.run(f"GRANT {right} ON login_keys TO {role}")
     store.check(security_keys=True)
+
+
+def test_an_issuer_without_the_table_of_keys_still_sweeps(database, tmp_path, pool):
+    database.run("ALTER TABLE login_keys RENAME TO login_keys_away")
+    try:
+        config = read_config(tmp_path, settings(tmp_path))
+        Issuer(config, IssuerStore(pool, ["site-a"])).sweep()
+    finally:
+        database.run("ALTER TABLE login_keys_away RENAME TO login_keys")
 
 
 # ── the site's admin command and the issuer ─────────────────────────────────
@@ -308,7 +337,9 @@ def admin(database, tmp_path, monkeypatch):
     monkeypatch.setenv("UMRS_ADMIN_CLI_DB", "on")
     for name in ("UMRS_DATA_CATALOG_DB", "DATABASE_URL"):
         monkeypatch.setenv(name, database.url)
-    before = ("--user-files-dir", str(tmp_path / "user_files"), "--no-reload", "user")
+    files = str(tmp_path / "user_files")
+    monkeypatch.setenv("UMRS_USER_FILES_DIR", files)  # for account_disabled
+    before = ("--user-files-dir", files, "--no-reload", "user")
     return lambda *argv: admin_main([*before, *argv])
 
 
@@ -341,6 +372,47 @@ def test_the_subject_of_a_deleted_account_can_be_given_to_another(institution, a
     assert place.log_in(sub="subject-carol").username == "dave"
 
 
+@pytest.mark.parametrize("store", ["postgres"], indirect=True)
+def test_a_deprovision_ends_when_another_row_holds_the_subject(
+    institution, admin, database, tmp_path, monkeypatch
+):
+    """Carol was deleted where no database was configured: her row kept it."""
+    left = [[], ["bucket 'b': busy"]]
+    fake = SimpleNamespace(deprovision_user=lambda *_: left.pop())
+    monkeypatch.setitem(sys.modules, "umrs.server.provisioning", fake)
+    institution()
+    assert admin("add", "carol", "--oidc-subject", "subject-carol") == 0
+    (tmp_path / "user_files" / "carol.json").unlink()
+    assert admin("add", "dave", "--oidc-subject", "subject-carol") == 0  # with a warning
+    file = tmp_path / "user_files" / "dave.json"
+    row = "SELECT disabled, oidc_subject FROM users WHERE username = 'dave'"
+    for done in (False, True):
+        assert admin("delete", "dave", "--purge", "--deprovision", "-y") == int(not done)
+        assert database.run(row) == [(True, "")]
+        assert file.exists() is not done
+        assert account_disabled("subject-carol") is not done
+    assert left == []
+
+
+@pytest.mark.parametrize("store", ["postgres"], indirect=True)
+def test_a_disable_reaches_the_row_when_another_one_holds_the_subject(
+    institution, admin, database, tmp_path, capsys
+):
+    institution()
+    assert admin("add", "carol", "--oidc-subject", "subject-carol") == 0
+    (tmp_path / "user_files" / "carol.json").unlink()
+    assert admin("add", "dave") == 0
+    assert admin("set-oidc-subject", "dave", "subject-carol") == 1  # a link does not give way
+    capsys.readouterr()
+    assert admin("disable", "dave") == 0
+    said = capsys.readouterr().err
+    assert "written without it" in said
+    assert "users row not updated" not in said
+    row = "SELECT disabled, oidc_subject FROM users WHERE username = 'dave'"
+    assert database.run(row) == [(True, "")]
+    assert account_disabled("subject-carol") is True
+
+
 @pytest.fixture
 def database_away(database, monkeypatch):
     """``database_away(True)``: the admin command cannot reach the database."""
@@ -351,6 +423,32 @@ def database_away(database, monkeypatch):
             monkeypatch.setenv(name, url)
 
     return switch
+
+
+@pytest.mark.parametrize("disabled_before", [False, True])
+@pytest.mark.parametrize("stop", ["storage", "database", "database later", "plain purge"])
+@pytest.mark.parametrize("store", ["postgres"], indirect=True)
+def test_a_stopped_delete_keeps_the_login_subject_closed(
+    institution, admin, database_away, tmp_path, monkeypatch, stop, disabled_before
+):
+    """A gateway-verified token can carry the subject instead of the name."""
+
+    def deprovision(*_):
+        database_away(stop == "database later")
+        return ["bucket 'b': busy"] if stop == "storage" else []
+
+    fake = SimpleNamespace(deprovision_user=deprovision)
+    monkeypatch.setitem(sys.modules, "umrs.server.provisioning", fake)
+    institution()
+    file = _carol(admin, tmp_path)
+    assert account_disabled("subject-carol") is False
+    if disabled_before:
+        assert admin("disable", "carol") == 0
+    database_away(stop in ("database", "plain purge"))
+    more = [] if stop == "plain purge" else ["--deprovision"]
+    assert admin("delete", "carol", "--purge", *more, "-y") == 1
+    assert file.is_file()
+    assert account_disabled("subject-carol") is True
 
 
 def _carol(admin, tmp_path):
@@ -416,6 +514,7 @@ def test_a_downgrade_or_unlink_the_database_missed_is_no_success(
         database_away(False)
         assert admin(*command) == 0
 
+    missed_then_run_again("remove-from-project", "carol", "p1")
     missed_then_run_again("set-role", "carol", "user")
     assert place.issuer.exchange(grant, "site-a").roles == ["user"]
     missed_then_run_again("set-oidc-subject", "carol")

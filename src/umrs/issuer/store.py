@@ -158,7 +158,7 @@ _TAKE_CODE = """
 DELETE FROM login_console_codes WHERE code_hash = %s
 RETURNING grant_hash, site, callback, challenge, extract(epoch FROM expires_at)::float8
 """
-#: What the issuer does with each table, beside reading the user records.
+#: What the issuer does with each table.
 _RIGHTS = {
     "login_starts": ("SELECT", "INSERT", "DELETE"),
     "login_grants": ("SELECT", "INSERT", "UPDATE", "DELETE"),
@@ -170,8 +170,11 @@ _KEY_RIGHTS = {"login_keys": ("SELECT", "INSERT", "UPDATE")}
 #: Asked for only when the web console of a site logs in here.
 _CONSOLE_RIGHTS = {"login_console_codes": ("SELECT", "INSERT", "DELETE")}
 _MAY = "SELECT has_table_privilege(%s, %s)"
-#: The audit rows are written with ``ON CONFLICT (event_id)``.
-_MAY_WRITE_AUDIT = "SELECT has_column_privilege('audit_events', 'event_id', 'SELECT')"
+_EXISTS = "SELECT to_regclass(%s) IS NOT NULL"
+#: What it reads of tables whose other columns are not its business. The audit
+#: rows are written with ``ON CONFLICT (event_id)``.
+_READS = {"users": _ACCOUNT.split(", "), "audit_events": ["event_id"]}
+_MAY_READ = "SELECT has_column_privilege(%s, %s, 'SELECT')"
 
 
 def _account(row: Sequence[Any]) -> Account:
@@ -204,23 +207,39 @@ class IssuerStore:
     def check(self, *, security_keys: bool = False, consoles: bool = False) -> None:
         """Fail now, at the start, when a table or a right is missing. Without
         this an audit right that is missing would only lose the rows."""
-        self._read(_ACCOUNTS_OF, (self._sites, ""))
-        wanted = dict(_RIGHTS)
-        if security_keys:
-            self._read(_KEY, ("",))
-            wanted |= _KEY_RIGHTS
-        if consoles:
-            wanted |= _CONSOLE_RIGHTS
-        missing = [
+        wanted = {
+            **_RIGHTS,
+            **(_KEY_RIGHTS if security_keys else {}),
+            **(_CONSOLE_RIGHTS if consoles else {}),
+        }
+        absent = [table for table in {**_READS, **wanted} if not self._exists(table)]
+        if absent:
+            raise ConfigError(
+                f"the database has no table {', '.join(absent)}; run "
+                "`umrs-server admin migrate` on it"
+            )
+        missing = self._missing(wanted) + self._unreadable()
+        if missing:
+            raise ConfigError(f"the database role lacks {', '.join(missing)}")
+
+    def _exists(self, table: str) -> bool:
+        return bool(self._read(_EXISTS, (table,))[0][0])
+
+    def _missing(self, wanted: dict[str, tuple[str, ...]]) -> list[str]:
+        return [
             f"{right} on {table}"
             for table, rights in wanted.items()
             for right in rights
             if not self._read(_MAY, (table, right))[0][0]
         ]
-        if not self._read(_MAY_WRITE_AUDIT)[0][0]:
-            missing.append("SELECT (event_id) on audit_events")
-        if missing:
-            raise ConfigError(f"the database role lacks {', '.join(missing)}")
+
+    def _unreadable(self) -> list[str]:
+        return [
+            f"SELECT ({column}) on {table}"
+            for table, columns in _READS.items()
+            for column in columns
+            if not self._read(_MAY_READ, (table, column))[0][0]
+        ]
 
     # ── user records ────────────────────────────────────────────────────────
 
@@ -330,6 +349,12 @@ class IssuerStore:
 
         found: tuple[list[str], int] = self._calls.run(work, write=True)
         return found
+
+    def can_remove_keys(self) -> bool:
+        """Whether there is a table of keys that this role may change. An
+        issuer that does not accept keys runs without either."""
+        table = "login_keys"
+        return self._exists(table) and not self._missing({table: ("SELECT", "UPDATE")})
 
     def sweep_keys(self, now: float) -> list[tuple[str, str]]:
         """Remove the keys of people without an enabled record at any site;

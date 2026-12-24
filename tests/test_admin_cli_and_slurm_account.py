@@ -395,7 +395,7 @@ class TestAdminCLI:
             "umrs.server.provisioning",
             SimpleNamespace(deprovision_user=lambda cfg, *_a: removed.append(cfg["username"])),
         )
-        monkeypatch.setattr(cascade, "mirror_to_pg", lambda *_a: failing != "row")
+        monkeypatch.setattr(cascade, "mirror_to_pg", lambda *_a, **_k: failing != "row")
         monkeypatch.setattr(cascade, "cascade_account", lambda *_a: int(failing == "cascade"))
         d = tmp_path / "ufiles"
         UserStore(d).create("carol")
@@ -409,6 +409,7 @@ class TestAdminCLI:
         [
             (("set-role", "alice", "user"), 1),
             (("set-oidc-subject", "alice"), 1),
+            (("remove-from-project", "alice", "p1"), 1),
             (("add-to-project", "alice", "p1"), 0),
             (("add", "bob"), 0),
         ],
@@ -431,6 +432,8 @@ class TestAdminCLI:
         said = capsys.readouterr().err
         assert "users row not updated" in said
         assert ("run the command again" in said) == bool(missed)
+        # There may be no such record at all, as before `admin migrate`.
+        assert "old record" not in said
         # As before any database is set up: the user file is all there is.
         monkeypatch.setenv("UMRS_ADMIN_CLI_DB", "off")
         if command[0] != "add":
