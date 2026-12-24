@@ -1,0 +1,2 @@
+{"ir_id": "d41fx-ir-1", "artifact_id": "d41fx-art-1", "ir_type": "document", "version": 1, "content": {"title": "Document 1", "sections": [{"n": 1, "w": 0.5}]}, "content_hash": "d41fx-ir-hash-1", "status": "current", "created_at": "2026-08-02T00:00:00+00:00"}
+{"ir_id": "d41fx-ir-2", "artifact_id": "d41fx-art-2", "ir_type": "document", "version": 1, "content": {"title": "Document 2", "sections": [{"n": 2, "w": 0.5}]}, "content_hash": "d41fx-ir-hash-2", "status": "current", "created_at": "2026-08-02T00:00:00+00:00"}

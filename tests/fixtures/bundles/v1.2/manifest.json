@@ -1,0 +1,86 @@
+{
+  "catalog": {},
+  "collision_policy": "abort",
+  "embedding": {
+    "dimensions": 4,
+    "distance": "cosine",
+    "model": "d41fx-embedder",
+    "model_path": "/models/d41fx-embedder",
+    "normalization": "unknown",
+    "pending": false,
+    "revision": ""
+  },
+  "exported_at": "2026-08-02T00:00:00+00:00",
+  "format": "r4-kb",
+  "generator": "umrs",
+  "generator_version": "fixture",
+  "hash": "ab333be01a59482ae8c6ea8b129cc83f07de5a933f76cbe50c0b3947f6cdc3e2",
+  "identity": {
+    "contract": "cid-1",
+    "normalizations": {
+      "text-v1": 2
+    }
+  },
+  "mcp_configs": [],
+  "ownership": {
+    "contributors": [],
+    "licence": ""
+  },
+  "project_id": "d41fx-src",
+  "provenance_canonical": false,
+  "raw": {
+    "included": false
+  },
+  "reconciliation_snapshot": null,
+  "signature": "82037b6ce6748e6050b43354271b18806a2981f44b0c859d8d473d06fd3fc9d7",
+  "skills": [],
+  "tables": {
+    "a2l_links": {
+      "count": 1,
+      "file": "a2l_links.jsonl",
+      "sha256": "cbfcd6e4bc3d8a947d7d4e7f507c91f382e2e74b628d1d66e088c5ab02d7ed2b"
+    },
+    "a2l_refs": {
+      "count": 1,
+      "file": "a2l_refs.jsonl",
+      "sha256": "c42a69ea089ec7e0e03bd7c13366d3ecb78c9ed17d9207f51dc54b656bfa2633"
+    },
+    "artifacts": {
+      "count": 2,
+      "file": "artifacts.jsonl",
+      "sha256": "d03f302ee46dbffc0ea7761f9e0c41b76975381b446ab2fa68c8d572d32a92b1"
+    },
+    "catalog": {
+      "count": 1,
+      "file": "catalog.jsonl",
+      "sha256": "8641f4f1b4dfdb56df437a56d9ab2743dfc5345f5882cd99edc3b24478d862f4"
+    },
+    "documents": {
+      "count": 2,
+      "file": "documents.jsonl",
+      "sha256": "0131c1a1ddcebbe0a7fc24507c05183af41fb3f178cb80a8f761a75e88f312ee"
+    },
+    "edges": {
+      "count": 2,
+      "file": "edges.jsonl",
+      "sha256": "70476ae1216a2452cf184e8b1faf8b5804cb8527d21f829d974a7f3e21ebb30c"
+    },
+    "embeddings": {
+      "count": 0,
+      "file": "embeddings.jsonl",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "node_embeddings": {
+      "count": 2,
+      "file": "node_embeddings.jsonl",
+      "sha256": "3e5eac716bd6921dbe75def961b7c68eff45cee822928919d04583bb949ff720"
+    },
+    "nodes": {
+      "count": 3,
+      "file": "nodes.jsonl",
+      "sha256": "577f403fadbe5e0fb35c635f47871c051298b6d89188737d98891cf2aeb7a5fb"
+    }
+  },
+  "unsigned": false,
+  "version": "1.2"
+}

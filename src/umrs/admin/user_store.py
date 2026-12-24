@@ -26,6 +26,13 @@ from typing import Any
 
 from umrs.shared.config import resolve_server_user_files_dir
 
+from .user_authority import (
+    UserStoreUnavailable,
+    default_pool,
+    pg_is_authority,
+    run_pg,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -199,6 +206,15 @@ def _parse_slurm_accounts(raw: Any) -> dict[str, str]:
     return {str(k): str(v) for k, v in raw.items() if v}
 
 
+def _is_user_file(entry: Path) -> bool:
+    if not entry.is_file() or entry.suffix != ".json":
+        return False
+    if entry.name.startswith("_") or entry.name.startswith("."):
+        return False
+    # auto-generated client config templates (*.client.json) are no records
+    return not entry.name.endswith(".client.json")
+
+
 def validate_username(username: str) -> None:
     """Reject names that would be unsafe as filenames or Slurm/SQL identifiers."""
     if not username or not _VALID_USERNAME_RE.match(username):
@@ -266,6 +282,13 @@ class UserStore:
             return json.load(fh)
 
     def _write(self, path: Path, data: dict[str, Any]) -> None:
+        if pg_is_authority():
+            self._authority_write(path, data)
+            return
+        self._write_file(path, data)
+        self._pg_upsert(data)
+
+    def _write_file(self, path: Path, data: dict[str, Any]) -> None:
         self._ensure_dir()
         tmp = path.with_suffix(path.suffix + ".tmp")
         with tmp.open("w", encoding="utf-8") as fh:
@@ -277,7 +300,75 @@ class UserStore:
         except OSError:
             # Best-effort on shared filesystems.
             pass
-        self._pg_upsert(data)
+
+    # ----- pg authority (UMRS_USER_STORE_AUTHORITY=pg, hub step U-2) -------
+
+    def authority_venue(self) -> str:
+        """The venue whose ``users`` rows this store reads and writes."""
+        if self._venue is not None:
+            return self._venue
+        return pg_venue() if pg_lane_active() else site_venue()
+
+    def _authority_get(self, username: str) -> UserRecord | None:
+        """The live row: a closed record (a deleted account) is no user."""
+        validate_username(username)
+        row = pg_read_record(authority_pool(), self.authority_venue(), username)
+        return None if row is None or is_closed(row) else row
+
+    def _authority_write(self, path: Path, data: dict[str, Any]) -> None:
+        """The row first; the file is its export. A database failure writes
+        nothing; a file failure names the command that writes it again."""
+        record = UserRecord.from_json(data)
+        venue = self.authority_venue()
+        run_pg(
+            authority_pool(),
+            lambda cur: cur.execute(_UPSERT_SQL, _pg_row(record, venue)),
+        )
+        try:
+            self._write_file(path, data)
+        except OSError as exc:
+            raise UserStoreError(
+                f"the database record of {record.username!r} is written, its "
+                f"export file is not ({exc}); write it with "
+                "`umrs-server admin user export --to-json`"
+            ) from exc
+
+    def _authority_delete(self, username: str, path: Path) -> None:
+        """Close the row, then remove the file. The row stays as a closed
+        record (disabled, nothing personal kept), so no file left behind or
+        brought back can ever open the account again: the ``json`` start
+        does not copy a file over a disabled row."""
+        row = self._authority_get(username)
+        if row is None and not path.is_file():
+            raise UserStoreError(f"User {username!r} not found in the database")
+        venue = self.authority_venue()
+        closed = closed_record(username, row)
+        run_pg(
+            authority_pool(),
+            lambda cur: cur.execute(_UPSERT_SQL, _pg_row(closed, venue)),
+        )
+        path.unlink(missing_ok=True)
+
+    def _json_disable_evidence(self, identity: str) -> tuple[UserRecord | None, bool]:
+        """pg authority's ``json_lookup``: the files decide nothing, so an
+        enabled file is no account (a user only on file does not exist). A
+        DISABLED file is still returned: a disable holds in either lane.
+        ``scanned`` is always False, so the caller asks the authority."""
+        try:
+            own = UserRecord.from_json(self._read(self._path(identity)))
+            if own.disabled:
+                return own, False
+        except (OSError, ValueError, TypeError, AttributeError, UserStoreError):
+            pass
+        try:
+            mapped = [
+                r
+                for r in self.json_records()
+                if r.disabled and r.oidc_subject and r.oidc_subject == identity
+            ]
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None, False
+        return (mapped[0] if mapped else None), False
 
     def _pg_get(self, username: str) -> UserRecord | None:
         if self._venue is None:
@@ -308,11 +399,15 @@ class UserStore:
     # ----- public API -----------------------------------------------------
 
     def exists(self, username: str) -> bool:
+        if pg_is_authority():
+            return self._authority_get(username) is not None
         return self._path(username).is_file()
 
     def get(self, username: str) -> UserRecord:
         # D-06: PG-first when the lane is wired; JSON stays the fallback
         # (identical behavior unwired — every pre-0110 test rides that).
+        if pg_is_authority():
+            return self._authority_require(username)
         if pg_lane_active():
             record = self._pg_get(username)
             if record is not None:
@@ -323,6 +418,16 @@ class UserStore:
         if not path.is_file():
             raise UserStoreError(f"User {username!r} not found at {path}")
         return UserRecord.from_json(self._read(path))
+
+    def _authority_require(self, username: str) -> UserRecord:
+        """pg authority's ``get``: the row or "not found", never the file."""
+        record = self._authority_get(username)
+        if record is None:
+            raise UserStoreError(
+                f"User {username!r} not found in the database "
+                f"(venue {self.authority_venue()!r})"
+            )
+        return record
 
     def json_disabled(self, username: str) -> bool:
         """The JSON lane's disabled flag alone (False when unreadable): the
@@ -339,7 +444,12 @@ class UserStore:
         so ``(None, True)`` means no file maps ``identity`` and a caller
         need not scan again. The disable check reads it before the Postgres
         row (ADR-097 Amendment D-8, 2026-10-23), so a disable written to
-        JSON holds while PG is down."""
+        JSON holds while PG is down.
+
+        Under the pg authority only a disabled file is returned
+        (``_json_disable_evidence``)."""
+        if pg_is_authority():
+            return self._json_disable_evidence(identity)
         try:
             return UserRecord.from_json(self._read(self._path(identity))), True
         except (OSError, ValueError, TypeError, AttributeError, UserStoreError):
@@ -350,22 +460,35 @@ class UserStore:
             return None, False
 
     def list(self) -> builtins.list[UserRecord]:
+        if pg_is_authority():
+            rows = pg_list_records(authority_pool(), self.authority_venue())
+            return [row for row in rows if not is_closed(row)]
+        return [_held_as_disabled(record) for record in self.json_records()]
+
+    def json_files(self) -> builtins.list[Path]:
+        """The user files of this directory, by name (no hidden file, no
+        ``_`` file, no ``*.client.json`` template)."""
         if not self._dir.is_dir():
             return []
+        return [e for e in sorted(self._dir.iterdir()) if _is_user_file(e)]
+
+    def json_records(self) -> builtins.list[UserRecord]:
+        """Every readable user file, whichever store is the authority (the
+        ``json`` authority's ``list``; the drift check and the export)."""
         records: list[UserRecord] = []
-        for entry in sorted(self._dir.iterdir()):
-            if not entry.is_file() or entry.suffix != ".json":
-                continue
-            if entry.name.startswith("_") or entry.name.startswith("."):
-                continue
-            # Skip auto-generated client config templates (*.client.json).
-            if entry.name.endswith(".client.json"):
-                continue
+        for entry in self.json_files():
             try:
                 records.append(UserRecord.from_json(self._read(entry)))
             except (json.JSONDecodeError, OSError) as exc:
                 logger.warning("Skipping unreadable user file %s: %s", entry, exc)
         return records
+
+    def write_export_file(self, record: UserRecord) -> Path:
+        """Write ``record`` as its user file alone (atomic; no row is
+        touched): the PostgreSQL to JSON export."""
+        path = self._path(record.username)
+        self._write_file(path, record.to_json())
+        return path
 
     def create(
         self,
@@ -383,8 +506,7 @@ class UserStore:
         if role not in VALID_ROLES:
             raise UserStoreError(f"Invalid role {role!r}; must be one of {VALID_ROLES}")
         path = self._path(username)
-        if path.exists():
-            raise UserStoreError(f"User {username!r} already exists at {path}")
+        self._refuse_existing(username, path)
         # Reject duplicate OIDC subjects across different users.
         if oidc_subject:
             existing = self.lookup_by_oidc_subject(oidc_subject)
@@ -412,6 +534,17 @@ class UserStore:
         self._write(path, record.to_json())
         logger.info("Created user %s at %s", username, path)
         return record
+
+    def _refuse_existing(self, username: str, path: Path) -> None:
+        if pg_is_authority():
+            if self._authority_get(username) is not None:
+                raise UserStoreError(
+                    f"User {username!r} already exists in the database "
+                    f"(venue {self.authority_venue()!r})"
+                )
+            return
+        if path.exists():
+            raise UserStoreError(f"User {username!r} already exists at {path}")
 
     def update(self, username: str, **changes: Any) -> UserRecord:
         """Merge ``changes`` into the record. Unknown fields go to ``extras``."""
@@ -555,8 +688,13 @@ class UserStore:
         return self.update(username, projects=projects)
 
     def delete(self, username: str) -> Path:
-        """Hard delete the JSON file; returns the removed path."""
+        """Hard delete the JSON file; returns the removed path. Under the pg
+        authority the ``users`` row goes first, then its export file."""
         path = self._path(username)
+        if pg_is_authority():
+            self._authority_delete(username, path)
+            logger.info("Deleted user %s (database record and %s)", username, path)
+            return path
         if not path.is_file():
             raise UserStoreError(f"User {username!r} not found at {path}")
         path.unlink()
@@ -569,6 +707,7 @@ __all__ = [
     "UserRecord",
     "UserStore",
     "UserStoreError",
+    "UserStoreUnavailable",
     "validate_username",
 ]
 
@@ -585,6 +724,8 @@ _PG_POOL: Any = None
 # 0113: the site whose user directory this server owns. umrs-front's four
 # servers share one umrs_db; every row read or written is scoped to it.
 _PG_VENUE: str = ""
+# The accounts a json start did not copy from their file (``_row_refuses``).
+_PG_HELD: frozenset = frozenset()
 
 
 def configure_user_store_pg(
@@ -598,11 +739,16 @@ def configure_user_store_pg(
 
     Fail-open: a sync failure leaves the JSON lane authoritative (the
     pre-0110 behavior) — boot never dies on the accounts lane.
+
+    Under ``UMRS_USER_STORE_AUTHORITY=pg`` the lane is wired and nothing is
+    synced: the server's start check (``user_drift``) has compared the two.
     """
-    global _PG_POOL, _PG_VENUE
+    global _PG_POOL, _PG_VENUE, _PG_HELD
     _PG_POOL = pool
     _PG_VENUE = venue
-    if pool is None:
+    _PG_HELD = frozenset()
+    if pool is None or pg_is_authority():
+        # pg authority: the rows are the truth; the files never overwrite them
         return 0
     synced = 0
     try:
@@ -610,7 +756,11 @@ def configure_user_store_pg(
         conn = pool.getconn()
         try:
             cur = conn.cursor()
+            held = []
             for record in store.list():
+                if _row_refuses(cur, venue, record):
+                    held.append(record.username)
+                    continue
                 cur.execute(
                     _UPSERT_SQL,
                     _pg_row(record, venue),
@@ -619,11 +769,75 @@ def configure_user_store_pg(
             conn.commit()
         finally:
             pool.putconn(conn)
+        _PG_HELD = frozenset(held)
+        _report_held(venue, held)
         logger.info("user store PG lane synced (%d rows)", synced)
     except Exception as exc:  # noqa: BLE001 — fail-open by contract
         logger.warning("user store PG sync skipped (JSON stays authoritative): %s", exc)
         _PG_POOL = None
     return synced
+
+
+def _row_refuses(cur: Any, venue: str, record: UserRecord) -> bool:
+    """True when the file says enabled and the row says disabled (or is a
+    closed record). A start never re-enables or re-creates an account from
+    its file: after ``UMRS_USER_STORE_AUTHORITY=pg`` the file may be older
+    than a disable or a delete. Such a file is not copied; the account stays
+    refused until an administrator enables it or exports the rows."""
+    if record.disabled:
+        return False
+    cur.execute(_SELECT_ONE, (venue, record.username))
+    row = cur.fetchone()
+    return row is not None and bool(row[4])
+
+
+def _report_held(venue: str, held: list[str]) -> None:
+    if not held:
+        return
+    logger.error(
+        "user accounts DRIFT (venue %r): the file says enabled, the database "
+        "says disabled or closed, for: %s. These files are NOT copied and the "
+        "accounts stay refused. If the database is right, run "
+        "`umrs-server admin user export --to-json`; to open an account, run "
+        "`umrs-server admin user enable <name>` (a closed one: `user delete "
+        "--purge`, then `user add`).",
+        venue,
+        ", ".join(sorted(held)),
+    )
+
+
+def held_usernames() -> frozenset:
+    """The accounts whose enabled file the last start did not copy over a
+    disabled row (``json`` authority); they read as disabled."""
+    return _PG_HELD
+
+
+def _held_as_disabled(record: UserRecord) -> UserRecord:
+    if record.username in _PG_HELD:
+        record.disabled = True
+    return record
+
+
+#: ``extras`` key of a closed record: the row of an account deleted under
+#: the pg authority.
+CLOSED_KEY = "closed_at"
+
+
+def is_closed(record: UserRecord) -> bool:
+    return bool(record.disabled and (record.extras or {}).get(CLOSED_KEY))
+
+
+def closed_record(username: str, row: UserRecord | None) -> UserRecord:
+    """What a delete leaves of a row: its name and role, disabled."""
+    now = _now_iso()
+    return UserRecord(
+        username=username,
+        role=row.role if row is not None else "user",
+        disabled=True,
+        created_at=row.created_at if row is not None else now,
+        last_updated=now,
+        extras={CLOSED_KEY: now},
+    )
 
 
 def mirror_record_to_pg(pool: Any, record: UserRecord, *, venue: str) -> None:
@@ -646,9 +860,10 @@ def mirror_record_to_pg(pool: Any, record: UserRecord, *, venue: str) -> None:
 
 def reset_user_store_pg() -> None:
     """Test/reset seam: unwire the PG lane."""
-    global _PG_POOL, _PG_VENUE
+    global _PG_POOL, _PG_VENUE, _PG_HELD
     _PG_POOL = None
     _PG_VENUE = ""
+    _PG_HELD = frozenset()
 
 
 def pg_venue() -> str:
@@ -703,27 +918,20 @@ def _jsonb(value: Any, default: Any) -> Any:
     return value or default
 
 
-def pg_get(username: str, *, venue: str | None = None) -> UserRecord | None:
-    """PG-first read; None when absent/unwired (the caller falls back).
+_USER_COLUMNS = (
+    "username, fullname, email, role, disabled, slurm_account,"
+    " slurm_accounts, projects, quota, oidc_subject, curve_public_key,"
+    " curve_key_revoked_at, extras, created_at, last_updated"
+)
+_SELECT_ONE = (
+    "SELECT " + _USER_COLUMNS + " FROM users WHERE venue = %s AND username = %s"
+)
+_SELECT_VENUE = (
+    "SELECT " + _USER_COLUMNS + " FROM users WHERE venue = %s ORDER BY username"
+)
 
-    ``venue`` defaults to the one the lane was wired with."""
-    if _PG_POOL is None:
-        return None
-    conn = _PG_POOL.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT username, fullname, email, role, disabled, slurm_account,"
-            " slurm_accounts, projects, quota, oidc_subject, curve_public_key,"
-            " curve_key_revoked_at, extras, created_at, last_updated"
-            " FROM users WHERE venue = %s AND username = %s",
-            (_PG_VENUE if venue is None else venue, username),
-        )
-        row = cur.fetchone()
-    finally:
-        _PG_POOL.putconn(conn)
-    if row is None:
-        return None
+
+def _record_from_row(row: Any) -> UserRecord:
     return UserRecord(
         username=row[0],
         fullname=row[1],
@@ -741,3 +949,65 @@ def pg_get(username: str, *, venue: str | None = None) -> UserRecord | None:
         created_at=row[13],
         last_updated=row[14],
     )
+
+
+def pg_get(username: str, *, venue: str | None = None) -> UserRecord | None:
+    """PG-first read; None when absent/unwired (the caller falls back).
+
+    ``venue`` defaults to the one the lane was wired with."""
+    if _PG_POOL is None:
+        return None
+    conn = _PG_POOL.getconn()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            _SELECT_ONE,
+            (_PG_VENUE if venue is None else venue, username),
+        )
+        row = cur.fetchone()
+    finally:
+        _PG_POOL.putconn(conn)
+    if row is None:
+        return None
+    return _record_from_row(row)
+
+
+# ── U-2: the rows as the authority (UMRS_USER_STORE_AUTHORITY=pg) ────────────
+#
+# These never fall back to the files: every failure is UserStoreUnavailable.
+
+
+def authority_pool() -> Any:
+    """The wired pool, else one over this process's database settings
+    (raises ``UserStoreUnavailable`` when there are none)."""
+    return _PG_POOL if _PG_POOL is not None else default_pool()
+
+
+def _fetch_row(cur: Any, venue: str, username: str) -> Any:
+    cur.execute(
+        _SELECT_ONE,
+        (venue, username),
+    )
+    return cur.fetchone()
+
+
+def _fetch_rows(cur: Any, venue: str) -> list:
+    cur.execute(
+        _SELECT_VENUE,
+        (venue,),
+    )
+    return cur.fetchall()
+
+
+def pg_read_record(pool: Any, venue: str, username: str) -> UserRecord | None:
+    """One venue's row, or None; raises ``UserStoreUnavailable``."""
+    row = run_pg(pool, lambda cur: _fetch_row(cur, venue, username))
+    return None if row is None else _record_from_row(row)
+
+
+def pg_list_records(pool: Any, venue: str) -> list[UserRecord]:
+    """One venue's rows by username; raises ``UserStoreUnavailable``."""
+    return [
+        _record_from_row(row)
+        for row in run_pg(pool, lambda cur: _fetch_rows(cur, venue))
+    ]

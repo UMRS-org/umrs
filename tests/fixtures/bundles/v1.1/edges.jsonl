@@ -1,0 +1,2 @@
+{"edge_id": "d41fx-edge-part", "project_id": "d41fx-src", "source_id": "d41fx-node-chunk", "target_id": "d41fx-node-doc", "relation_type": "part_of", "content": {}}
+{"edge_id": "d41fx-edge-about", "project_id": "d41fx-src", "source_id": "d41fx-node-doc", "target_id": "d41fx-node-concept", "relation_type": "mentions", "content": {"weight": 0.75}}
