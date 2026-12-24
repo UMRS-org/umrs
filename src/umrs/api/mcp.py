@@ -26,7 +26,7 @@ import aiohttp
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
-from ..mcp import credentials as mcp_credentials
+from ..mcp import credential_seal as mcp_credentials
 from ..mcp import egress as mcp_egress
 from ..mcp.store import (
     MCPServerNotFoundError,

@@ -13,7 +13,7 @@ owns:
   owner (not only an admin) bind a store;
 * sealing of both locators at rest (AES-256-GCM, AAD = project + field; the
   key is ``UMRS_PROJECT_STORAGE_KEY`` or is derived from ``JWT_SECRET``;
-  ``umrs.mcp.credentials`` seals with the same key and its own AAD);
+  ``umrs.mcp.credential_seal`` seals with the same key and its own AAD);
 * the ``project_storage_bindings`` store (migration 0114);
 * the resolver the data paths call: answers are cached for a short TTL, a
   stale answer survives a failed refresh, and a project that was never
