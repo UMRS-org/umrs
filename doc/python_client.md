@@ -261,7 +261,8 @@ file can change it after the plan was approved, also between attempts.
 
 UMRS does not read the script. A `#SBATCH` line in it can ask for more than
 the arguments, so `estimate_complete` is true only when the arguments name
-`--time` and one GPU request with its count (`--gpus=0` for none), and nothing
+`--time`, a `--partition` the site has a profile of and one GPU request with
+its count (`--gpus=0` for none), and nothing
 UMRS cannot count, such as a job array. Where the partition allocates whole
 nodes, the plan counts every GPU of every node, and a GPU job must also name
 `--nodes`. With several partitions the plan counts the most expensive one.

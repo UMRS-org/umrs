@@ -135,6 +135,7 @@ def _site(name: str = "site-a") -> SimpleNamespace:
         name=name,
         extra={"ssh_user": "operator"},
         scheduler=SimpleNamespace(hpc_access=hpc, partition="gpu"),
+        partition_profiles={"gpu": SimpleNamespace(exclusive=False, gpus=4, gres="")},
     )
 
 
@@ -415,8 +416,15 @@ def test_auto_is_refused_when_the_arguments_do_not_bound_the_job(server):
     ],
 )
 def test_which_arguments_bound_a_job(monkeypatch, args, bounded):
-    monkeypatch.setattr(access, "current_site", lambda: None)
-    assert estimate_bounds_job(args) is bounded
+    monkeypatch.setattr(access, "current_site", _whole_node_site)
+    assert estimate_bounds_job(["-p", "sh", *args]) is bounded
+
+
+@pytest.mark.parametrize("named", [[], ["-p", "other"], ["-p", "sh,other"]])
+def test_a_partition_that_is_not_named_or_known_bounds_nothing(monkeypatch, named):
+    """The script's own line may choose one that allocates whole nodes."""
+    monkeypatch.setattr(access, "current_site", _whole_node_site)
+    assert estimate_bounds_job([*named, "--time=60", "--gpus=1", "-N1"]) is False
 
 
 def _whole_node_site() -> SimpleNamespace:

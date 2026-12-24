@@ -112,6 +112,7 @@ class JobPlanResponse(BaseModel):
         ...,
         description=(
             "Whether the arguments bound the GPU hours: they name --time, "
+            "a --partition the site has a profile of, "
             "one GPU request with its count (--gpus=0 for none) and, on a "
             "partition that allocates whole nodes, --nodes. False: "
             "max_gpu_hours may be too low and an `auto` commit is refused. "
@@ -241,6 +242,7 @@ def _refuse_auto(policy: Any, fields: dict[str, Any]) -> None:
     if not fields["estimate_complete"]:
         why = (
             "the sbatch arguments do not bound its GPU hours (name --time, "
+            "a --partition the site has a profile of, "
             "one GPU request with its count, --gpus=0 for none, and --nodes on "
             "a partition that allocates whole nodes)"
         )

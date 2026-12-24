@@ -5,8 +5,9 @@ estimate (:mod:`.hpc_ledger`), so a plan and the budget count alike.
 
 UMRS never reads the script: an ``#SBATCH`` line in it can ask for more than
 the arguments say. ``estimate_complete`` is therefore true only when the
-arguments name the time and one kind of GPU request with its count, the
-nodes where whole nodes are allocated, and nothing this module does not know
+arguments name the time, a partition the site has a profile of (``sbatch``
+arguments win over the script's lines), one kind of GPU request with its
+count, the nodes where whole nodes are allocated, and nothing this module does not know
 (an array, a second GPU option).
 """
 
@@ -18,6 +19,7 @@ from .hpc_ledger import (
     _multiplicity,
     _value,
     may_take_whole_nodes,
+    partition_is_known,
     script_estimate,
     script_estimate_complete,
 )
@@ -112,6 +114,7 @@ def estimate_bounds_job(args: list[str]) -> bool:
     named = _named_options(args) or {}
     return (
         _counts_gpus(named)
+        and partition_is_known(args)
         and _counts_nodes(named, args)
         and script_estimate(args).time_s > 0
         and script_estimate_complete(args)

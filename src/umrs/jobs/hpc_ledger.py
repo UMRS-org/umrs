@@ -172,6 +172,14 @@ def _script_pricings(args: list[str], cpus: int, gpus: int) -> list[dict[str, An
     ]
 
 
+def partition_is_known(args: list[str]) -> bool:
+    """Whether the arguments name the partition, and the site has a profile of
+    each: without one, or with the site's first as a guess, a job may land on
+    a partition that costs more than it was priced for."""
+    named = _value(args, ("--partition", "-p"))
+    return bool(named) and all(p is not None for p in _script_partitions(args))
+
+
 def may_take_whole_nodes(args: list[str]) -> bool:
     """Whether a partition the job may start on allocates whole nodes."""
     return any(price["exclusive"] for price in _script_pricings(args, 1, 0))
@@ -292,6 +300,7 @@ __all__ = [
     "SACCT_FIELDS",
     "job_unit",
     "may_take_whole_nodes",
+    "partition_is_known",
     "recovery_tag",
     "sacct_command",
     "sacct_row",
