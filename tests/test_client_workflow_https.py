@@ -118,6 +118,52 @@ def test_execution_commands_use_their_route(umrs, gateway, action, method, suffi
     assert request.full_url == f"{_GATEWAY}/gw/workflows/executions/a%2Fb{suffix}"
 
 
+def test_workflow_errors_uses_https(umrs, gateway):
+    execution = {
+        **_EXECUTION,
+        "status": "failed",
+        "error": "workflow failed",
+        "steps": [{"name": "extract", "status": "failed", "error": "extract failed"}],
+    }
+    error_logs = [
+        {
+            "timestamp": "2026-01-01T00:00:00Z",
+            "level": "ERROR",
+            "source": "step:extract",
+            "message": "extract failed",
+        }
+    ]
+    gateway.answer = HTTPResult(
+        200,
+        {"status": "ok", "execution": execution, "error_logs": error_logs, "count": 1},
+    )
+
+    code, out = umrs.command("workflow", "errors", "wf-1", "--tail", "20")
+
+    request = gateway.sent[0]
+    assert (code, request.method, request.full_url) == (
+        0,
+        "GET",
+        f"{_GATEWAY}/gw/workflows/executions/wf-1/errors?tail=20",
+    )
+    for part in ("workflow failed", "Failed Steps", "extract failed", "Error Logs"):
+        assert part in out
+
+    code, out = umrs.command("--output", "json", "workflow", "errors", "wf-1", "--tail", "20")
+
+    reply = json.loads(out)
+    assert code == 0
+    assert reply["execution"] == execution
+    assert reply["error_logs"] == error_logs
+
+    gateway.answer = HTTPResult(503, {"message": "temporarily unavailable"})
+
+    code, out = umrs.command("workflow", "errors", "wf-1")
+
+    assert code == 1
+    assert "temporarily unavailable" in out
+
+
 def test_manifest_reads_the_native_result_manifest(umrs, gateway):
     manifest = {
         "schema_version": 1,
