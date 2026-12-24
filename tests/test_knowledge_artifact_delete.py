@@ -41,6 +41,7 @@ _SQL_BY_TAG = {
     for sql in (
         core.LOCK_SQL,
         core.NODES_SQL,
+        core.ADOPT_UNTRACED_SQL,
         core.CONTRIBUTIONS_SQL,
         core.DELETE_CONTRIBUTIONS_SQL,
         core.NODES_IN_GRAPHS_SQL,
@@ -82,6 +83,12 @@ def _node(
         "source_ir": source_ir,
         "content": content,
     }
+
+
+def _graphs_naming(nodes: list[dict], artifact_id: str, default: str) -> set[str]:
+    """The graphs of the nodes whose content names the artifact."""
+    named = [n for n in nodes if n["content"].get("artifact_id") == artifact_id]
+    return {n["graph"] or default for n in named}
 
 
 class FakeDb:
@@ -217,6 +224,14 @@ class FakeDb:
         for e in hit:
             self.t["events"][e] = None
         return len(hit)
+
+    def _adopt_untraced(self, aid, pid, default):
+        """Nodes in a graph without a contribution: an untraced one."""
+        held = {g or default for a, g, u in self.t["contributions"] if a == aid and (g or u)}
+        nodes = [n for n in self.t["nodes"].values() if n["project"] == pid]
+        missing = _graphs_naming(nodes, aid, default) - held
+        self.t["contributions"] |= {(aid, g, "") for g in missing}
+        return len(missing)
 
     def _contributions(self, aid):
         return sorted((g, u) for a, g, u in self.t["contributions"] if a == aid)
@@ -746,6 +761,16 @@ def test_a_graph_another_contributor_holds_keeps_its_rows(client, db):
     assert body["counts"] == {"embeddings": 0, "edges": 0, "nodes": 0, "contributions": 1}
     assert db.t["nodes"] == before["nodes"] and db.t["edges"] == before["edges"]
     assert ("art-a", SHARED, "u2") in db.t["contributions"]
+
+
+def test_nodes_nobody_is_recorded_for_make_no_sole_contributor(client, db):
+    db.t["nodes"]["node-file-g-u2-art-a"] = _node(P, "file", graph=PERSONAL, artifact_id="art-a")
+
+    body = _delete(client, "art-a").json()
+
+    assert body["deleted"] is False and body["counts"]["nodes"] == 6
+    assert "node-file-g-u2-art-a" in db.t["nodes"]
+    assert ("art-a", PERSONAL, "") in db.t["contributions"]
 
 
 def test_a_document_that_stays_is_not_recorded_as_deleted(client, db, recorded):

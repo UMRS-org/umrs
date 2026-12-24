@@ -94,6 +94,13 @@ and `DELETE /umrs/rag/documents/{id}` follow those rows (ADR-118 D-4):
 
 A contribution without a user (an artifact the backfill could not trace) counts
 as somebody else's, so only the owner or an admin deletes such an artifact.
+Adding the same bytes again does not change that: the untraced contribution
+stays beside the new one, and is written if the artifact had none. A graph that
+holds the artifact's nodes and no contribution counts as untraced too.
+
+A contribution that was removed stays removed. An understand or embed job still
+queued for that graph writes nothing there and names the artifact as failed
+(`contribution removed`), until somebody adds the artifact to the graph again.
 
 Each delete records one `deleted` row in `knowledge_events`, in the same
 transaction, and one audit record: `knowledge.artifact_deleted`, or

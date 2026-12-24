@@ -12,7 +12,8 @@ the contribution rows (migration 0129) read under the artifact's row lock:
   was derived for a graph nobody else contributed the artifact to (nodes,
   vectors, edges). The artifact, its IR, findings and bytes stay;
 - anyone else is refused (:class:`NotContributor`). A row without a user
-  (untraced) is a contributor who is not the caller, whoever the caller is.
+  (untraced) is a contributor who is not the caller, whoever the caller is,
+  and so is whoever added it to a graph that holds its nodes and no row.
 
 Either way the same transaction records one ``deleted`` event (migration
 0168), whose ``details`` name the artifact, the graphs and the actor.
@@ -62,6 +63,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from .contributions import KEEP_UNTRACED_SQL
 from .graph_registry import default_graph_id
 
 logger = logging.getLogger(__name__)
@@ -143,6 +145,8 @@ ARTIFACT_STEPS: tuple[tuple[str, str], ...] = (
         ),
     ),
 )
+#: Graphs that hold the artifact's nodes and no contribution get an untraced one.
+ADOPT_UNTRACED_SQL = f"/* artifact_delete:adopt_untraced */ {KEEP_UNTRACED_SQL}"
 CONTRIBUTIONS_SQL = (
     "/* artifact_delete:contributions */ "
     "SELECT graph_id, user_id FROM knowledge_artifact_contributions WHERE artifact_id = $1"
@@ -402,11 +406,7 @@ async def delete_rows(
     rows = await tx.fetch(LOCK_SQL, artifact_id, project_id)
     if not rows:
         raise ArtifactNotFound(artifact_id, project_id)
-    default = default_graph_id(project_id)
-    held = [
-        (str(r[0] or default), str(r[1] or ""))
-        for r in await tx.fetch(CONTRIBUTIONS_SQL, artifact_id)
-    ]
+    held = await _held_rows(tx, artifact_id, project_id, caller)
     own = contribution_graphs(held, caller, artifact_id)
     if own is not None:
         others = {graph for graph, user in held if user != caller.user_id}
@@ -421,6 +421,18 @@ async def delete_rows(
     return report, object_targets(rows[0], project_id)
 
 
+async def _held_rows(
+    tx: Tx, artifact_id: str, project_id: str, caller: DeleteCaller
+) -> list[tuple[str, str]]:
+    """The artifact's ``(graph, user)`` rows. Graph '' is the default graph,
+    except on an untraced row, whose graph is then not known."""
+    default = default_graph_id(project_id)
+    if not caller.whole:
+        await tx.execute(ADOPT_UNTRACED_SQL, artifact_id, project_id, default)
+    rows = await tx.fetch(CONTRIBUTIONS_SQL, artifact_id)
+    return [(str(r[0] or (default if r[1] else "")), str(r[1] or "")) for r in rows]
+
+
 async def _record_event(
     tx: Tx, report: ArtifactDeleteReport, caller: DeleteCaller, graphs: set[str]
 ) -> None:
@@ -431,7 +443,7 @@ async def _record_event(
         "artifact_id": report.artifact_id,
         "project_id": report.project_id,
         "scope": "artifact" if report.deleted else "contribution",
-        "graph_ids": sorted(graphs),
+        "graph_ids": sorted(graphs - {""}),
         "actor": caller.user_id,
     }
     linked = None if report.deleted else report.artifact_id
@@ -475,8 +487,8 @@ async def _remove_contribution(
         counts=counts,
         notes=[
             (
-                "only your contribution was removed: another contributor still holds the "
-                "artifact, so it stays in the project"
+                "only your contribution was removed: another contributor, or one who "
+                "cannot be named, still holds the artifact, so it stays in the project"
             )
         ],
     )

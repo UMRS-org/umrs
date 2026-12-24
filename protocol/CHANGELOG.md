@@ -93,6 +93,9 @@ removals happen only at a major version (see `errors.py`).
     `deleted: false`: only their contribution was removed, and the artifact is
     still there. A client that prints "deleted" on any 200 must read the field.
   - `counts` gains `contributions`.
+- `GET /umrs/k2/artifacts` may list an untraced contribution (`user_id: ""`)
+  beside the attributed ones: adding the same bytes no longer replaces it.
+  Attributed contributions come first.
 
 ## 0.3.0 — 2026-11-30
 

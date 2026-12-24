@@ -53,7 +53,9 @@ _ARTIFACTS_SQL = """SELECT artifact_id, project_id, metadata, source_ref
   FROM knowledge_artifacts
  WHERE %s::text[] IS NULL OR project_id = ANY(%s::text[])"""
 _EXISTING_SQL = (
-    "SELECT artifact_id, graph_id, user_id FROM knowledge_artifact_contributions"
+    "SELECT artifact_id, graph_id, user_id FROM knowledge_artifact_contributions "
+    # The marker of an untraced artifact in no known graph: still to triage.
+    "WHERE graph_id <> '' OR user_id <> ''"
 )
 _INGEST_ATTEMPTS_SQL = """SELECT j.project_id, j.user_id, j.spec, t.metrics
   FROM jobs j JOIN job_attempts t ON t.job_id = j.job_id

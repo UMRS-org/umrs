@@ -449,6 +449,235 @@ def test_the_owner_deletes_their_own_artifact(world, sync_pool, monkeypatch) -> 
     assert not _exists(aid)
 
 
+# ── an untraced contributor is not displaced (review, 2026-12-24) ───────────
+
+
+def _run_sql(sql: str, *args: Any) -> list[tuple]:
+    async def _run() -> list[tuple]:
+        async with _Acquired() as conn:
+            return [tuple(r) for r in await conn.fetch(sql, *args)]
+
+    return asyncio.run(_run())
+
+
+def _forget_contributions(artifact_id: str) -> None:
+    _run_sql("DELETE FROM knowledge_artifact_contributions WHERE artifact_id = $1", artifact_id)
+
+
+def _holders(artifact_id: str) -> set[tuple[str, str]]:
+    sql = "SELECT graph_id, user_id FROM knowledge_artifact_contributions WHERE artifact_id = $1"
+    return {(g, u) for g, u in _run_sql(sql, artifact_id)}
+
+
+def _untraced(w: Any, content: str, *graphs: str) -> str:
+    """An artifact from before 0129: nodes in *graphs*, no contribution."""
+    aid = _ingest(w, user="alice", graph=w.default, content=content)
+    for graph in graphs:
+        asyncio.run(_derive(w.project, graph, aid))
+    _forget_contributions(aid)
+    return aid
+
+
+def test_adding_the_bytes_again_does_not_displace_an_untraced_contributor(
+    world, sync_pool, monkeypatch
+) -> None:
+    """A writer refused on an untraced artifact uploaded the same bytes into
+    its graphs, became its sole contributor and deleted it."""
+    aid = _untraced(world, "take-both", world.default, world.shared)
+    _plan(sync_pool, world.project, apply=True)
+    bob = _delete_client("bob", world, sync_pool, monkeypatch)
+    assert bob.delete(f"/umrs/knowledge/artifacts/{aid}").status_code == 403
+    before = asyncio.run(_left(world.project, aid))
+    for graph in (world.default, world.shared):
+        assert _ingest(world, user="bob", graph=graph, content="take-both") == aid
+
+    resp = bob.delete(f"/umrs/knowledge/artifacts/{aid}")
+
+    assert (resp.status_code, resp.json()["deleted"]) == (200, False), resp.text
+    assert resp.json()["counts"]["nodes"] == 0
+    assert _exists(aid)
+    after = asyncio.run(_left(world.project, aid))
+    assert after == {**before, "events": [(aid, None, "contribution", "bob")]}
+    assert _holders(aid) == {(world.default, ""), (world.shared, "")}
+
+
+def test_an_artifact_without_contributions_keeps_what_was_there(
+    world, sync_pool, monkeypatch
+) -> None:
+    """No backfill: the same bytes added to another graph took the first
+    graph's nodes with them."""
+    aid = _untraced(world, "no-rows", "")
+    _ingest(world, user="bob", graph=world.shared, content="no-rows")
+    asyncio.run(_derive(world.project, world.shared, aid))
+    bob = _delete_client("bob", world, sync_pool, monkeypatch)
+
+    resp = bob.delete(f"/umrs/knowledge/artifacts/{aid}")
+
+    assert (resp.status_code, resp.json()["deleted"]) == (200, False), resp.text
+    assert resp.json()["counts"]["nodes"] == 2  # the ones bob's graph derived
+    assert _exists(aid)
+    assert asyncio.run(_left(world.project, aid))["knowledge_nodes"] == [""]
+    assert _holders(aid) == {(world.default, "")}
+
+
+def test_an_artifact_in_no_known_graph_is_kept_and_stays_unlisted(
+    world, sync_pool, monkeypatch
+) -> None:
+    aid = _untraced(world, "nowhere")
+    _ingest(world, user="bob", graph=world.default, content="nowhere")
+    asyncio.run(_derive(world.project, world.default, aid))
+    bob = _delete_client("bob", world, sync_pool, monkeypatch)
+
+    resp = bob.delete(f"/umrs/knowledge/artifacts/{aid}")
+
+    assert (resp.json()["deleted"], resp.json()["counts"]["nodes"]) == (False, 2)
+    assert _exists(aid) and _holders(aid) == {("", "")}
+    assert aid not in _listed(bob)
+    plan, _ = _plan(sync_pool, world.project)
+    assert plan.graph_unknown == [aid]  # still reported for an admin to triage
+
+
+def test_nodes_in_a_graph_nobody_is_recorded_for_are_somebodys(
+    world, sync_pool, monkeypatch
+) -> None:
+    """The add predates this rule, so only the nodes tell."""
+    aid = _ingest(world, user="bob", graph=world.shared, content="rowless-d")
+    for graph in (world.default, world.shared):
+        asyncio.run(_derive(world.project, graph, aid))
+    bob = _delete_client("bob", world, sync_pool, monkeypatch)
+
+    resp = bob.delete(f"/umrs/knowledge/artifacts/{aid}")
+
+    assert resp.json()["deleted"] is False
+    assert asyncio.run(_left(world.project, aid))["knowledge_nodes"] == [world.default]
+    assert _holders(aid) == {(world.default, "")}
+
+
+def test_the_listing_names_the_attributed_contributor_first(world, sync_pool, monkeypatch) -> None:
+    aid = _untraced(world, "named", world.default)
+    _plan(sync_pool, world.project, apply=True)
+    _ingest(world, user="bob", graph=world.default, content="named")
+    rows = _listed(_client("bob", world.project, sync_pool, monkeypatch))[aid]["contributions"]
+    assert [(r["user_id"], r["title"]) for r in rows] == [("bob", "named.md"), ("", "named.md")]
+
+
+# ── a removed contribution stays removed (review, 2026-12-24) ───────────────
+
+
+async def _with_pool(use: Any) -> Any:
+    import asyncpg
+
+    async with asyncpg.create_pool(_db_url(), min_size=1, max_size=4, init=_codecs) as pool:
+        return await use(pool)
+
+
+async def _remove(pool: Any, w: Any, artifact_id: str, user: str) -> Any:
+    from umrs.knowledge.artifact_delete import DeleteCaller, delete_artifact
+
+    return await delete_artifact(pool, artifact_id, w.project, lambda: None, DeleteCaller(user))
+
+
+def _held_by_alice_and_bob(w: Any, content: str) -> str:
+    aid = _ingest(w, user="alice", graph=w.default, content=content)
+    _ingest(w, user="bob", graph=w.shared, content=content)
+    return aid
+
+
+async def _understand(pool: Any, w: Any, artifact_id: str, graph: str) -> Any:
+    """The understand job's per-artifact step for *graph*."""
+    from umrs.jobs import knowledge_adapters as ka
+    from umrs.knowledge.store import KnowledgeStore
+
+    result = ka.KnowledgeUnderstandResult()
+    await ka._understand_one_artifact(
+        SimpleNamespace(job_id="j", user_id="bob", project_id=w.project, spec={"graph_id": graph}),
+        SimpleNamespace(attempt_id="a"),
+        {"artifact_id": artifact_id, "content_hash": "h", "kind": "document"},
+        w.project,
+        graph,
+        KnowledgeStore(pool),
+        None,
+        "b",
+        result,
+    )
+    return result
+
+
+@pytest.fixture()
+def extraction(monkeypatch) -> SimpleNamespace:
+    """Understand without S3 or a model; ``during`` runs while it extracts."""
+    from umrs.jobs import knowledge_adapters as ka
+    from umrs.knowledge.store import KnowledgeNode
+
+    hook = SimpleNamespace(during=lambda: None)
+
+    def _nodes(artifact_id, ir_id, _kind, _content, _parsed, project_id, graph_id, **_k):
+        hook.during()
+        content = {"artifact_id": artifact_id}
+        node_id = f"node-file-{graph_id}-{artifact_id}"
+        node = KnowledgeNode(node_id, project_id, "f", "file", content=content, graph_id=graph_id)
+        return [node], []
+
+    monkeypatch.setattr(ka, "_understand_bytes", lambda *_a: b"# Note")
+    monkeypatch.setattr(ka, "_nodes_edges_for_artifact", _nodes)
+    monkeypatch.setattr(ka, "_derive_a2l_link", lambda *_a, **_k: None)
+    return hook
+
+
+def test_a_queued_understand_does_not_bring_a_removed_contribution_back(world, extraction) -> None:
+    aid = _held_by_alice_and_bob(world, "queued-u")
+
+    async def _go(pool: Any) -> Any:
+        assert (await _remove(pool, world, aid, "bob")).deleted is False
+        refused = await _understand(pool, world, aid, world.shared)
+        others = await _understand(pool, world, aid, world.default)
+        return refused, others
+
+    refused, others = asyncio.run(_with_pool(_go))
+
+    assert "contribution removed" in refused.failed_items[0]["error"]
+    assert others.failed_items == [] and others.nodes_created == 1  # alice's graph
+    assert asyncio.run(_left(world.project, aid))["knowledge_nodes"] == [world.default]
+    # Bob adds it again: the graph is built again.
+    _ingest(world, user="bob", graph=world.shared, content="queued-u")
+    again = asyncio.run(_with_pool(lambda p: _understand(p, world, aid, world.shared)))
+    assert again.failed_items == [] and again.nodes_created == 1
+
+
+def test_a_removal_during_the_extraction_is_seen_before_the_write(world, extraction) -> None:
+    aid = _held_by_alice_and_bob(world, "mid-u")
+    extraction.during = lambda: asyncio.run(_remove(_LoopFreePool(), world, aid, "bob"))
+
+    result = asyncio.run(_with_pool(lambda p: _understand(p, world, aid, world.shared)))
+
+    assert "contribution removed" in result.failed_items[0]["error"]
+    assert asyncio.run(_left(world.project, aid))["knowledge_nodes"] == []
+
+
+def test_the_embed_writer_sees_the_removal_its_lock_waited_for(world) -> None:
+    from umrs.jobs import knowledge_adapters as ka
+    from umrs.knowledge.artifact_delete import AsyncpgTx, DeleteCaller, delete_rows
+
+    aid = _held_by_alice_and_bob(world, "queued-e")
+    target = ka._ChunkTarget(aid, world.project, world.shared, f"{world.shared}-", "fixed-v0")
+
+    async def _embed() -> None:
+        async with _Acquired() as conn, conn.transaction():
+            await ka._require_artifact_row(conn, target)
+
+    async def _go() -> None:
+        await _embed()  # held by bob: allowed
+        async with _Acquired() as conn, conn.transaction():
+            await delete_rows(AsyncpgTx(conn), aid, world.project, DeleteCaller("bob"))
+            waiting = asyncio.create_task(_embed())
+            await asyncio.sleep(0.3)
+            assert not waiting.done()
+        with pytest.raises(ka._ArtifactRowAbsent, match="contribution removed"):
+            await waiting
+
+    asyncio.run(_go())
+
+
 # ── filters ─────────────────────────────────────────────────────────────────
 
 
@@ -591,7 +820,10 @@ def test_backfill_apply_is_idempotent_and_keeps_personal_items_hidden(
     assert ids["legacy_personal"] in for_alice
 
 
-def test_an_attributed_row_replaces_the_placeholder(world, sync_pool, monkeypatch) -> None:
+@pytest.mark.parametrize("minted", [True, False])
+def test_only_the_upload_that_wrote_the_artifact_replaces_the_placeholder(
+    world, sync_pool, monkeypatch, minted
+) -> None:
     from umrs.knowledge.contributions import Contribution, record_contribution
 
     aid = _ingest(world, user="alice", graph=world.default, content="placeheld")
@@ -603,12 +835,14 @@ def test_an_attributed_row_replaces_the_placeholder(world, sync_pool, monkeypatc
             )
             await record_contribution(conn, Contribution(aid, world.default, world.project))
             await record_contribution(
-                conn, Contribution(aid, world.default, world.project, "carol", "user")
+                conn,
+                Contribution(aid, world.default, world.project, "carol", "user", minted=minted),
             )
 
     asyncio.run(_run())
     listed = _listed(_client("bob", world.project, sync_pool, monkeypatch))
-    assert _who(listed[aid]) == {("carol", world.default)}
+    kept = set() if minted else {("", world.default)}
+    assert _who(listed[aid]) == {("carol", world.default)} | kept
 
 
 def test_backfill_cli_is_a_dry_run_by_default(world, sync_pool, capsys) -> None:
