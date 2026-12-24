@@ -33,6 +33,7 @@ from umrs.knowledge.access_scope import (
 )
 from umrs.knowledge.graph_registry import (
     GRAPH_STATUSES,
+    GraphAccessChanged,
     GraphRegistryStore,
     graph_id_is_default,
 )
@@ -57,6 +58,7 @@ from ._share_gate import (
     effective_readers,
     enforce_share_gate,
     project_tier,
+    raise_access_changed,
 )
 from .jobs import CallerIdentity, get_caller_identity
 from .typed_errors import PlatformError, raise_typed
@@ -540,18 +542,22 @@ async def get_graph_access(graph_id: str, request: Request) -> dict[str, Any]:
     return {"graph_id": graph.graph_id, "access": list(graph.access)}
 
 
-def _enforce_share_gate(
-    request: Request, graph: Any, access: list[str], identity: CallerIdentity
-) -> None:
-    """ADR-118 D-8 for one graph (``_share_gate``, shared with catalogs)."""
-    target = ShareTarget(
+def _share_target(graph: Any) -> ShareTarget:
+    """One graph as the share gate sees it."""
+    return ShareTarget(
         noun="graph",
         ref=graph.graph_id,
         project_id=graph.project_id or "",
         access=graph.access,
         error=PlatformError.knowledgegraphs,
     )
-    enforce_share_gate(request, target, access, identity)
+
+
+def _enforce_share_gate(
+    request: Request, graph: Any, access: list[str], identity: CallerIdentity
+) -> None:
+    """ADR-118 D-8 for one graph (``_share_gate``, shared with catalogs)."""
+    enforce_share_gate(request, _share_target(graph), access, identity)
 
 
 def _effective_readers(request: Request, graph: Any) -> dict[str, Any]:
@@ -571,7 +577,11 @@ def _effective_readers(request: Request, graph: Any) -> dict[str, Any]:
         request, graph_id=graph.graph_id, kind=graph.kind, project_id=graph.project_id
     )
     catalogs = [
-        {"catalog_id": g.catalog_id, "access": g.access, "members_only": g.members_only}
+        {
+            "catalog_id": g.catalog_id,
+            "access": g.access,
+            "outside_access": g.outside_access,
+        }
         for g in grants
     ]
     return {**readers, "catalogs": catalogs}
@@ -590,7 +600,8 @@ async def set_graph_access(
     ``system`` entries are admin-only. Lifecycle writes are unaffected.
     Adding an audience outside the graph's project needs the project owner
     or an admin and a ``non_sensitive`` project (ADR-118 D-8, 2026-11-24);
-    the response carries ``effective_readers``.
+    409 when the list changed during the request. The response carries
+    ``effective_readers``.
     # auth: verified
     """
     enforce_registry_write_authorization(request)
@@ -618,7 +629,10 @@ async def set_graph_access(
     )
     access = checked_access(body.access, caller, error=PlatformError.knowledgegraphs)
     _enforce_share_gate(request, graph, access, identity)
-    updated = registry.set_access(graph.graph_id, access)
+    try:
+        updated = registry.set_access(graph.graph_id, access, judged=graph.access)
+    except GraphAccessChanged:
+        raise_access_changed(_share_target(graph))
     from .audit_events import emit_audit
 
     emit_audit(

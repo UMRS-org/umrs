@@ -363,6 +363,8 @@ KNOWLEDGEGRAPHS_ERRORS = {
     "knowledgegraphs.bad_request": 400,
     # D-35 two-tier: promotion is a human decision — agents are refused.
     "knowledgegraphs.forbidden": 403,
+    # ADR-118 D-8: the access list changed while the request was judged.
+    "knowledgegraphs.conflict": 409,
 }
 
 USERSOURCES_ERRORS = {

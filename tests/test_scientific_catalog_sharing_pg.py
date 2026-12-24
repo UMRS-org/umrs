@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from psycopg2.pool import ThreadedConnectionPool
 from umrs.api import (
     _access,
     _artifact_scope,
@@ -24,7 +25,12 @@ from umrs.api import (
     rag_retrieve,
     scientific_catalogs,
 )
-from umrs.scientific_catalogs.store import CatalogSpec, ScientificCatalogStore
+from umrs.knowledge.graph_registry import GraphAccessChanged, GraphRegistryStore
+from umrs.scientific_catalogs.store import (
+    CatalogAccessChanged,
+    CatalogSpec,
+    ScientificCatalogStore,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -116,15 +122,19 @@ def _as(user: str, project: str) -> dict[str, str]:
     return {"X-User-ID": user, "X-Verified-Project-ID": project}
 
 
-def _catalog(pool, project: str, members: list[str], *, access=(), version="1.0.0") -> str:
-    """A stored catalog; *access* is written past the gate, as before it."""
+def _catalog(
+    pool, project: str, members: list[str], *, access=(), confirmed=None, version="1.0.0"
+) -> str:
+    """A stored catalog; *access* is written past the gate. Every entry is
+    confirmed unless *confirmed* says otherwise."""
     store = ScientificCatalogStore(pool.getconn())
     spec = CatalogSpec(
         project_id=project, name="methods", version=version, member_graph_ids=members
     )
     row = store.create(spec=spec, owner_id="alice")
     if access:
-        store.set_access(row["catalog_id"], list(access))
+        decided = access if confirmed is None else confirmed
+        store.set_access(row["catalog_id"], list(access), confirmed=decided)
     return row["catalog_id"]
 
 
@@ -229,6 +239,33 @@ class TestCatalogGrantsRead:
         )
         assert not _reads(client, "g-cs-open")
 
+    def test_a_retired_project_grants_nothing(self, client, pool):
+        """Its own members lose their live membership; so does the audience."""
+        _catalog(pool, "cs-open", ["g-cs-open"], access=["project:cs-other"])
+        assert _reads(client, "g-cs-open")
+        pool.getconn().cursor().execute(
+            "UPDATE projects SET status = 'retired' WHERE project_id = 'cs-open'"
+        )
+        assert not _reads(client, "g-cs-open")
+
+    def test_an_old_share_grants_no_outsider_until_the_owner_confirms(self, client, pool):
+        """bob stored it under the old rule, for the catalog row only. His
+        own PUT of the same list does not confirm it; alice's does."""
+        entries = ["project:cs-other", "user:carol"]
+        catalog_id = _catalog(pool, "cs-open", ["g-cs-open"], access=entries, confirmed=[])
+        row = client.get(f"{_CATALOGS}/{catalog_id}", headers=_as("dana", "cs-other"))
+        assert row.status_code == 200, row.text
+        assert not _reads(client, "g-cs-open")
+        assert _reads(client, "g-cs-open", "carol", "cs-third")
+        for user, opened in (("bob", False), ("alice", True)):
+            resp = client.put(
+                f"{_CATALOGS}/{catalog_id}/access",
+                json={"access": entries},
+                headers=_as(user, "cs-open"),
+            )
+            assert resp.status_code == 200, resp.text
+            assert _reads(client, "g-cs-open") is opened
+
     def test_a_project_without_a_record_grants_nothing(self, client, pool):
         pool.getconn().cursor().execute(
             "INSERT INTO knowledge_graphs (graph_id, name, owner_id, project_id)"
@@ -250,7 +287,11 @@ class TestCatalogGrantsRead:
         )
         assert resp.status_code == 200, resp.text
         assert resp.json()["effective_readers"]["catalogs"] == [
-            {"catalog_id": catalog_id, "access": ["project:cs-other"], "members_only": False}
+            {
+                "catalog_id": catalog_id,
+                "access": ["project:cs-other"],
+                "outside_access": ["project:cs-other"],
+            }
         ]
 
 
@@ -329,6 +370,50 @@ class TestRetrievalAndArtifactsAgree:
             request_, pool, "cs-other", via_catalog=False
         )
         assert graphs == ()
+
+
+@pytest.fixture
+def two_connections(db_url):
+    """Two sessions over one committed catalog and one committed graph."""
+    pool = ThreadedConnectionPool(2, 4, db_url)
+    first, second = pool.getconn(), pool.getconn()
+    spec = CatalogSpec(project_id="cs-race", name="methods", catalog_id="scat-cs-race")
+    ScientificCatalogStore(first).create(spec=spec, owner_id="alice")
+    with first, first.cursor() as cur:
+        cur.execute(
+            "INSERT INTO knowledge_graphs (graph_id, name, owner_id, project_id, access)"
+            " VALUES ('g-cs-race', 'cs-race', 'alice', 'cs-race', '[\"project:cs-other\"]')"
+        )
+    yield pool, first, second
+    second.rollback()
+    with first, first.cursor() as cur:
+        cur.execute("DELETE FROM scientific_catalogs WHERE project_id = 'cs-race'")
+        cur.execute("DELETE FROM knowledge_graphs WHERE project_id = 'cs-race'")
+    pool.closeall()
+
+
+def test_a_catalog_write_judged_on_a_changed_list_is_refused(two_connections):
+    _, first, second = two_connections
+    bob, alice = ScientificCatalogStore(first), ScientificCatalogStore(second)
+    bob.set_access("scat-cs-race", ["project:cs-other"])
+    judged = bob.get("scat-cs-race")
+    alice.set_access("scat-cs-race", [])
+    with pytest.raises(CatalogAccessChanged):
+        bob.set_access("scat-cs-race", ["project:cs-other", "user:bob"], judged=judged)
+    # the refused write holds no lock
+    second.cursor().execute("SET LOCAL lock_timeout = '2s'")
+    alice.set_access("scat-cs-race", ["user:carol"], judged=alice.get("scat-cs-race"))
+    assert bob.get("scat-cs-race")["access"] == ["user:carol"]
+
+
+def test_a_graph_write_judged_on_a_changed_list_is_refused(two_connections):
+    registry = GraphRegistryStore(two_connections[0])
+    judged = registry.get_graph("g-cs-race").access
+    assert judged == ["project:cs-other"]
+    registry.set_access("g-cs-race", [], judged=judged)
+    with pytest.raises(GraphAccessChanged):
+        registry.set_access("g-cs-race", ["project:cs-other", "user:bob"], judged=judged)
+    assert registry.get_graph("g-cs-race").access == []
 
 
 def test_the_catalogs_are_read_once_per_request(client, pool, monkeypatch):

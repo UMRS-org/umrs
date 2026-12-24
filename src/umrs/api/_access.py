@@ -211,16 +211,18 @@ def graph_access_admits(
 # created, so a grant holds only for a graph of the catalog's OWN project:
 # otherwise anyone could name a foreign graph in their own catalog and read
 # it. Personal and system graphs are never granted this way. A share made
-# before the D-8 gate reached catalogs (2026-12-24) may belong to a sensitive
-# project, so the class is read again here: outside readers need
-# ``non_sensitive``. A catalog whose project has no readable row grants
-# nothing (fail closed).
+# before the D-8 gate reached catalogs (2026-12-24) opened the catalog row
+# only, and any writer could make it. So a reader outside the project needs an
+# entry the project owner or an admin confirmed (0169) and a project that is
+# ``non_sensitive`` now. A catalog whose project is retired or has no readable
+# row grants nothing (fail closed).
 
 _CATALOG_GRANTS_ATTR = "k4_catalog_grants"
 _CATALOG_GRANTS_SQL = (
-    "SELECT c.catalog_id, c.project_id, c.access, c.member_graph_ids, p.data_class"
+    "SELECT c.catalog_id, c.project_id, c.access, c.member_graph_ids, p.data_class,"
+    " c.access_confirmed"
     " FROM scientific_catalogs c JOIN projects p ON p.project_id = c.project_id"
-    " WHERE c.status <> 'retired' AND c.access <> '[]'::jsonb"
+    " WHERE c.status <> 'retired' AND p.status <> 'retired' AND c.access <> '[]'::jsonb"
     " AND c.member_graph_ids <> '[]'::jsonb ORDER BY c.catalog_id"
 )
 
@@ -233,17 +235,27 @@ class CatalogGrant:
     project_id: str
     access: list[str]
     graph_ids: frozenset[str]
-    members_only: bool  # the project is not ``non_sensitive``
+    # the entries that admit readers outside the project: the confirmed ones,
+    # none when the project is not ``non_sensitive``
+    outside_access: list[str]
+
+
+def _outside_access(access: list[str], confirmed: Any, data_class: Any) -> list[str]:
+    """The stored entries that hold outside the project."""
+    if data_class != "non_sensitive" or not isinstance(confirmed, list):
+        return []
+    return [entry for entry in access if entry in confirmed]
 
 
 def _grant_from_row(row: Any) -> CatalogGrant:
+    access = row[2] if isinstance(row[2], list) else []
     members = row[3] if isinstance(row[3], list) else []
     return CatalogGrant(
         catalog_id=str(row[0]),
         project_id=str(row[1] or ""),
-        access=row[2] if isinstance(row[2], list) else [],
+        access=access,
         graph_ids=frozenset(str(m) for m in members),
-        members_only=row[4] != "non_sensitive",
+        outside_access=_outside_access(access, row[5], row[4]),
     )
 
 
@@ -282,16 +294,20 @@ def catalog_grants(raw_request: Any) -> tuple[CatalogGrant, ...]:
 def _grant_admits(
     raw_request: Any, grant: CatalogGrant, caller: ResourceCaller
 ) -> bool:
-    """The catalog's access list admits the caller, who is inside the project
-    when its class is not ``non_sensitive``."""
-    if not graph_access_admits(
-        raw_request,
-        project_id=grant.project_id,
-        stored_access=grant.access,
-        caller=caller,
-    ):
+    """The catalog's access list admits the caller, by an entry that holds
+    outside the project or as a project insider."""
+
+    def admitted_by(entries: list[str]) -> bool:
+        return graph_access_admits(
+            raw_request,
+            project_id=grant.project_id,
+            stored_access=entries,
+            caller=caller,
+        )
+
+    if not admitted_by(grant.access):
         return False
-    return not grant.members_only or project_insider(
+    return admitted_by(grant.outside_access) or project_insider(
         raw_request, caller, grant.project_id
     )
 

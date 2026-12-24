@@ -155,6 +155,9 @@ gate (`src/umrs/api/_share_gate.py`):
   project whose `data_class` is `non_sensitive`. An admin is not exempt from
   the class. A project without a readable record is refused.
 - Entries already stored may be kept or removed by every writer.
+- When another request changes the list while this one is judged, nothing is
+  written and the answer is 409, `knowledgegraphs.conflict` or
+  `scientificcatalogs.conflict`. Read the list and send the change again.
 
 A refusal is 403, `knowledgegraphs.forbidden` or
 `scientificcatalogs.forbidden`, and names the entries and the reason. The
@@ -178,32 +181,38 @@ or retrieval that names the graph, and in the artifact listing. The rule is
   checked when a catalog is created, so a foreign graph listed in a catalog is
   not readable through it;
 - the graph is not a personal graph;
-- the project is `non_sensitive` now, or the reader is inside the project. The
-  class is read on every request, so a project set to `sensitive` stops
-  granting at once.
+- the project is not retired;
+- the reader is inside the project, or is admitted by a **confirmed** entry
+  while the project is `non_sensitive`. The class is read on every request, so
+  a project set to `sensitive` stops granting at once.
+
+An entry is confirmed when the project's owner or an admin sends the list that
+holds it and the project is `non_sensitive` at that time. The catalog row names
+these entries in `access_confirmed`. Another writer may keep an entry, which
+keeps its state, but cannot confirm one.
 
 The share grants read only. Such a reader changes nothing on the graph, files
 no proposal on it (403 `proposals.forbidden`) and deletes no artifact through
 it. `effective_readers` of a graph names these catalogs under `catalogs`;
-`members_only` says that the class keeps outside readers out.
+`outside_access` holds the entries that admit readers outside the project.
 
 **Catalogs shared before 2026-12-24.** Nothing is rewritten. A stored list
 keeps its readers on the catalog row itself, except non-members in a circle of
-the catalog's own project. A catalog of a sensitive project, or of a project
-without a record, grants no graph read outside the project. A catalog of a
-`non_sensitive` project does start to grant read on its graphs, also when a
-member who is not the owner shared it under the old rule. Before the upgrade,
-list the shared catalogs and have each project's owner confirm them:
+the catalog's own project. None of these entries is confirmed (migration
+0169), so an old share grants no graph read outside the project; readers inside
+the project do read the graphs through it. To list the shares that wait for a
+decision:
 
 ```sql
 SELECT c.catalog_id, c.project_id, p.owner_id, p.data_class,
-       c.access, c.member_graph_ids
+       c.access, c.access_confirmed, c.member_graph_ids
   FROM scientific_catalogs c LEFT JOIN projects p USING (project_id)
- WHERE c.status <> 'retired' AND c.access <> '[]'::jsonb
+ WHERE c.status <> 'retired' AND NOT c.access_confirmed @> c.access
  ORDER BY c.project_id, c.catalog_id;
 ```
 
-To withdraw one, set its access list to `[]` or retire it.
+To confirm one, the project's owner or an admin sends the same list again with
+the `PUT` route. To withdraw one, set its access list to `[]` or retire it.
 
 ## External Data Sources
 

@@ -337,8 +337,9 @@ def granted(world, sync_pool):
             ),
             (
                 "INSERT INTO scientific_catalogs"
-                " (catalog_id, project_id, name, owner_id, member_graph_ids, access)"
-                " VALUES ($1, $1, 'methods', 'dana', $2, $3)",
+                " (catalog_id, project_id, name, owner_id, member_graph_ids,"
+                " access, access_confirmed)"
+                " VALUES ($1, $1, 'methods', 'dana', $2, $3, $3)",
                 other,
                 [graph],
                 [f"project:{world.project}"],

@@ -17,8 +17,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, NoReturn
 
 from fastapi import Request
 
@@ -38,6 +38,7 @@ class ShareTarget:
     project_id: str
     access: list[str]  # the stored list
     error: Callable[..., PlatformError]  # the family's typed error
+    confirmed: list[str] = field(default_factory=list)  # catalogs only (0169)
 
 
 _PROJECT_SHARE_FACTS_SQL = (
@@ -171,6 +172,31 @@ def enforce_share_gate(
     outside = _outside_entries(request, added, target.project_id, owner)
     if outside:
         raise_typed(_share_refusal(target, outside, data_class, owner_ok=owner_ok))
+
+
+def confirmed_entries(
+    request: Request, target: ShareTarget, access: list[str], identity: CallerIdentity
+) -> list[str]:
+    """The entries of the new list that the project owner or an admin decided:
+    all of them when such a caller sends the list for a ``non_sensitive``
+    project, else those already confirmed. Another writer keeps an old entry
+    without confirming it."""
+    owner, data_class = _project_share_facts(request, target.project_id)
+    if _is_project_owner_or_admin(identity, owner) and data_class == "non_sensitive":
+        return list(access)
+    return [entry for entry in access if entry in target.confirmed]
+
+
+def raise_access_changed(target: ShareTarget) -> NoReturn:
+    """409: another request replaced the list after the gate judged it."""
+    raise_typed(
+        target.error(
+            "conflict",
+            f"the access list of {target.noun} {target.ref} changed during this "
+            "request; nothing was written. Read the list and send the change again",
+        ),
+        cause=None,
+    )
 
 
 def _circle_roster(request: Request, ref: str) -> list[str] | None:

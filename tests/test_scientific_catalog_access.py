@@ -21,7 +21,7 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from umrs.api import _access
+from umrs.api import _access, scientific_catalogs
 from umrs.api.scientific_catalogs import ScientificCatalogStore, router
 
 
@@ -65,6 +65,9 @@ def _tuple_from_dict(d: dict) -> tuple:
         d["created_at"],
         d["updated_at"],
         d.get("access", []),
+        "",
+        "",
+        d.get("access_confirmed", []),
     )
 
 
@@ -85,6 +88,8 @@ class _Conn:
 
     def commit(self):
         pass
+
+    rollback = commit
 
     # -- SQL routing ------------------------------------------------------
     # (predicate on the SQL text, handler) in match order; anything else is
@@ -110,7 +115,9 @@ class _Conn:
         self._active_rows(params, cur)
 
     def _update_access(self, params, cur: _Cursor) -> None:
-        self.rows[params[1]]["access"] = json.loads(params[0])
+        access, confirmed, catalog_id = params
+        self.rows[catalog_id]["access"] = json.loads(access)
+        self.rows[catalog_id]["access_confirmed"] = json.loads(confirmed)
         cur._result = []
 
     def _project_facts(self, params, cur: _Cursor) -> None:
@@ -481,6 +488,56 @@ class TestShareGate:
         r = _put(conn, ["project:proj-b"], "bob")
         assert r.status_code == 200, r.text
         assert conn.rows["scat-x"]["access"] == ["project:proj-b"]
+
+    def test_a_share_withdrawn_meanwhile_is_not_restored(self, monkeypatch):
+        """bob's gate kept project:proj-b as stored; alice withdraws it before
+        bob's write, which must not put it back."""
+        conn = _Conn()
+        _row(conn, "scat-x", "proj-a", access=["project:proj-b"])
+        gate = scientific_catalogs.enforce_share_gate
+
+        def gate_then_withdraw(*args):
+            gate(*args)
+            monkeypatch.setattr(scientific_catalogs, "enforce_share_gate", gate)
+            assert _put(conn, [], "alice").status_code == 200
+
+        monkeypatch.setattr(scientific_catalogs, "enforce_share_gate", gate_then_withdraw)
+        r = _put(conn, ["project:proj-b", "user:bob"], "bob")
+        assert r.status_code == 409, r.text
+        assert r.headers["x-platform-error-code"] == "scientificcatalogs.conflict"
+        assert conn.rows["scat-x"]["access"] == []
+
+
+class TestConfirmedEntries:
+    """Only the owner's or an admin's decision opens the member graphs
+    outside the project; ``access_confirmed`` records it."""
+
+    def _confirmed(self, conn, access, user, admin=False) -> list[str]:
+        r = _put(conn, access, user, admin)
+        assert r.status_code == 200, r.text
+        assert r.json()["access_confirmed"] == conn.rows["scat-x"]["access_confirmed"]
+        return r.json()["access_confirmed"]
+
+    def test_a_writer_keeps_an_old_share_without_confirming_it(self):
+        conn = _Conn()
+        _row(conn, "scat-x", "proj-a", access=["project:proj-b"])
+        assert self._confirmed(conn, ["project:proj-b", "user:carol"], "bob") == []
+
+    @pytest.mark.parametrize(("user", "admin"), [("alice", False), ("ops", True)])
+    def test_the_owner_or_an_admin_confirms_by_sending_the_list(self, user, admin):
+        conn = _Conn()
+        _row(conn, "scat-x", "proj-a", access=["project:proj-b"])
+        assert self._confirmed(conn, ["project:proj-b"], user, admin) == ["project:proj-b"]
+        # a later change by a writer keeps the decision
+        kept = self._confirmed(conn, ["project:proj-b", "user:carol"], "bob")
+        assert kept == ["project:proj-b"]
+        assert self._confirmed(conn, ["user:carol"], "bob") == []
+
+    def test_nothing_is_confirmed_in_a_sensitive_project(self):
+        conn = _Conn()
+        conn.projects["proj-a"] = ("alice", "sensitive")
+        _row(conn, "scat-x", "proj-a", access=["project:proj-b"])
+        assert self._confirmed(conn, ["project:proj-b"], "alice") == []
 
 
 def test_store_set_access_sql():

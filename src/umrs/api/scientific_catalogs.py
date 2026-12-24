@@ -25,6 +25,7 @@ from fastapi import APIRouter, Depends, Request, status
 from pydantic import BaseModel, Field
 
 from umrs.scientific_catalogs.store import (
+    CatalogAccessChanged,
     CatalogNotFound,
     CatalogPatch,
     CatalogSpec,
@@ -34,9 +35,11 @@ from umrs.scientific_catalogs.store import (
 from ._access import checked_access, graph_access_admits, resource_caller
 from ._share_gate import (
     ShareTarget,
+    confirmed_entries,
     effective_readers,
     enforce_share_gate,
     project_tier,
+    raise_access_changed,
 )
 from .jobs import CallerIdentity, get_caller_identity
 from .typed_errors import PlatformError, raise_typed
@@ -349,8 +352,10 @@ def set_catalog_access(
     Governs READS beyond the owning project; ``system`` is admin-only.
     Lifecycle writes stay project-scoped. Adding an audience outside the
     catalog's project needs the project owner or an admin and a
-    ``non_sensitive`` project (ADR-118 D-8, 2026-12-24); the response
-    carries ``effective_readers``.
+    ``non_sensitive`` project (ADR-118 D-8, 2026-12-24). A list such a
+    caller sends is confirmed: only confirmed entries open the member graphs
+    outside the project. 409 when the list changed during the request; the
+    response carries ``effective_readers``.
     # auth: verified
     """
     try:
@@ -376,9 +381,14 @@ def set_catalog_access(
         project_id=project_id,
         access=row.get("access", []),
         error=PlatformError.scientificcatalogs,
+        confirmed=row.get("access_confirmed", []),
     )
     enforce_share_gate(request, target, access, identity)
-    updated = store.set_access(catalog_id, access)
+    confirmed = confirmed_entries(request, target, access, identity)
+    try:
+        updated = store.set_access(catalog_id, access, confirmed=confirmed, judged=row)
+    except CatalogAccessChanged:
+        raise_access_changed(target)
     from .audit_events import emit_audit
 
     emit_audit(
@@ -387,6 +397,7 @@ def set_catalog_access(
         details={
             "catalog_id": catalog_id,
             "access": access,
+            "access_confirmed": confirmed,
             "by": identity.user_id or "",
         },
     )
