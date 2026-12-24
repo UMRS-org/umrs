@@ -5,8 +5,10 @@
 # docs/development/rccs-step-lane-spec-2026-09-26.md §9)
 # =============================================================================
 # Runs on the login node over SSH from the converge, right after the checkout
-# is pinned. It never pulls from or pushes to a registry except the digest-
-# pinned base image, and never touches the node's default podman store.
+# is pinned. From a registry it only pulls the digest-pinned images that
+# Containerfile.step names, the base and each `COPY --from=` source (write that
+# as the first option of the line). It never pushes, and never touches the
+# node's default podman store.
 #
 # Usage:
 #   stage_step_image.sh --arch aarch64|x86_64 --archive-dir DIR
@@ -18,7 +20,7 @@
 #     --if-missing   exit 0 without building when the archive is present,
 #                    matches its .sha256 and holds the image its .id names
 #                    (this commit, arch, contract label and local name)
-#     --authfile     registry auth file for the base-image pull (an empty {}
+#     --authfile     registry auth file for the image pulls (an empty {}
 #                    file forces an anonymous pull past stale credentials)
 #     --tmp-dir      workspace root for the wheel + throwaway build store
 #                    (default /var/tmp; created if missing — 2026-10-28, #611:
