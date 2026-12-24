@@ -3,6 +3,7 @@ its destination without an answer does (ADR-131 D-4, wave S-5)."""
 
 from __future__ import annotations
 
+import itertools
 import sys
 import types
 from collections import Counter
@@ -40,6 +41,7 @@ class _Lane:
 
     def __init__(self, monkeypatch, client, check) -> None:
         self.now, self.checks, self.rule = 1000.0, [], check
+        self.step = 0.0  # seconds one question takes
         clock = types.SimpleNamespace(monotonic=lambda: self.now)
         monkeypatch.setattr(lane, "time", clock)
         monkeypatch.setattr(turns, "time", clock)
@@ -58,7 +60,8 @@ class _Lane:
         for user, ids in attempts.items():
             spec = {"source_id": "s", "path": "p", "bucket": "b", "key": "k"}
             job = types.SimpleNamespace(job_id="job-1", user_id=user, project_id="p", spec=spec)
-            for attempt_id in ids:
+            for attempt_id in list(ids):
+                self.now += self.step
                 answer = lane._view.state(attempt_id, job)
                 found[attempt_id] = answer["state"] if answer else "unknown"
         return found
@@ -151,9 +154,129 @@ def test_an_attempt_nobody_asks_about_waits_no_more(monkeypatch):
     site_lane = _Lane(monkeypatch, client, lambda _u: None)
     site_lane.poll({**_files("bob", 1), **_files("alice", 9)})
     site_lane.now += turns.STALE_SECONDS + 1
+    for _ in range(turns.STALE_ROUNDS):
+        site_lane.poll(_files("alice", 9))
     client.free = 8
     site_lane.poll(_files("alice", 9))
     assert _owners(client.started) == {"alice": 8}
+
+
+def _seconds_for(monkeypatch, unanswered: list[str], count: int) -> float:
+    """How long *count* files of Alice take when each cycle ends one file and
+    the checks of the *unanswered* owners never have an answer."""
+    client = _Client(free=2)
+    site_lane = _Lane(monkeypatch, client, lambda u: _no_answer(u) if u in unanswered else None)
+    files = {**{user: [f"{user}-0"] for user in unanswered}, **_files("alice", count)}
+    begin = site_lane.now
+    while files["alice"]:
+        assert site_lane.now - begin < 3600
+        site_lane.poll(files)
+        if client.known:
+            _finish_one(client, files, "alice")
+    assert _owners(client.started) == {"alice": count}
+    return site_lane.now - begin
+
+
+@pytest.mark.parametrize("unanswered", [["bob"], ["bob", "carol"], ["bob", "carol", "dave"]])
+def test_checks_that_never_answer_do_not_slow_the_others(monkeypatch, unanswered):
+    """Bob's one file stopped all hand-overs for 15 s, again and again. Two
+    new faults in a row may stop them, but only once per owner."""
+    alone = _seconds_for(monkeypatch, [], 60)
+    pauses = (len(unanswered) - 1) * (lane.UNSURE_SECONDS + lane.FRESH_SECONDS)
+    slowed = _seconds_for(monkeypatch, unanswered, 60)
+    assert slowed <= alone + pauses + 2 * lane.FRESH_SECONDS
+
+
+def test_an_owner_without_an_answer_takes_no_share_of_the_slots(monkeypatch):
+    client = _Client(free=8)
+    site_lane = _Lane(monkeypatch, client, lambda u: _no_answer(u) if u == "bob" else None)
+    site_lane.poll({**_files("bob", 3), **_files("alice", 20)})
+    assert _owners(client.known) == {"alice": 8}
+
+
+def test_the_pause_of_an_owner_without_an_answer_grows(monkeypatch):
+    """Up to a limit, and an answer ends it."""
+    down = [True]
+    client = _Client(free=1)
+    site_lane = _Lane(monkeypatch, client, lambda u: _no_answer(u) if down[0] else None)
+    asked = []
+    for _ in range(700):
+        before = len(site_lane.checks)
+        site_lane.poll(_files("bob", 2))
+        if len(site_lane.checks) > before:
+            asked.append(site_lane.now)
+    gaps = [late - early for early, late in itertools.pairwise(asked)]
+    longest = turns.LONGEST_PAUSES * lane.UNSURE_SECONDS
+    assert gaps == sorted(gaps)
+    assert gaps[0] <= lane.UNSURE_SECONDS + lane.FRESH_SECONDS
+    assert longest <= gaps[-1] <= longest + lane.FRESH_SECONDS
+    down[0] = False
+    site_lane.now += longest
+    site_lane.poll(_files("bob", 2))
+    assert len(client.started) == 1
+
+
+def test_a_shared_fault_is_not_asked_about_for_every_owner(monkeypatch):
+    """The database is away: the owners' checks do not follow each other, as
+    each may take long, and the files go on once it is back."""
+    down = [True]
+    client = _Client(free=8)
+    site_lane = _Lane(monkeypatch, client, lambda u: _no_answer(u) if down[0] else None)
+    files = {f"user{n}": [f"user{n}-0"] for n in range(12)}
+    begin = site_lane.now
+    while site_lane.now < begin + 300:
+        site_lane.poll(files)
+    assert len(site_lane.checks) <= 2 + 300 / lane.UNSURE_SECONDS
+    down[0] = False
+    site_lane.now += lane.UNSURE_SECONDS
+    site_lane.poll(files)
+    assert len(client.started) == 8
+
+
+def test_refused_files_fail_when_a_cycle_takes_long(monkeypatch):
+    """A refusal was dropped by age before its attempt was asked about."""
+    client = _Client(free=0)
+    site_lane = _Lane(monkeypatch, client, lambda _u: "files.bucket_denied")
+    site_lane.step = 3.0
+    files = _files("alice", 40)["alice"]
+    assert site_lane.step * len(files) > turns.STALE_SECONDS
+    site_lane.poll({"alice": files})
+    site_lane.poll({"alice": files[:30]})
+    client.free = 1  # a slot becomes free late in the cycle
+    states = site_lane.poll({"alice": files[30:]})
+    for _ in range(3):
+        waiting = [name for name in files if states.get(name) != "failed"]
+        states |= site_lane.poll({"alice": waiting})
+    assert set(states.values()) == {"failed"}
+    assert len(site_lane.checks) == len(files)
+
+
+def test_a_refusal_waits_out_many_cycles_of_the_others(monkeypatch):
+    client = _Client(free=0)
+    site_lane = _Lane(monkeypatch, client, lambda u: "files.bucket_denied" if u == "bob" else None)
+    site_lane.poll(_files("bob", 1))
+    client.free = 1
+    site_lane.poll(_files("carol", 1))  # this question refuses Bob's file
+    client.free = 0
+    for _ in range(int(2 * turns.STALE_SECONDS / lane.FRESH_SECONDS)):
+        site_lane.poll(_files("carol", 2))
+    client.free = 1
+    site_lane.poll(_files("carol", 1))
+    assert site_lane.poll(_files("bob", 1)) == {"bob-0": "failed"}
+    assert site_lane.checks.count("bob") == 1
+
+
+def test_an_owner_asked_about_long_ago_in_the_cycle_keeps_the_turn(monkeypatch):
+    client = _Client(free=8)
+    site_lane = _Lane(monkeypatch, client, lambda _u: None)
+    files = _files("alice", 60)
+    site_lane.poll(files)
+    site_lane.step = 3.0
+    early, late = files["alice"][:40], files["alice"][40:]
+    site_lane.poll({**_files("bob", 1), "alice": early})
+    _finish_one(client, files, "alice")
+    site_lane.poll({"alice": late})  # the same cycle, over a minute later
+    assert client.started[-1] == "bob-0"
 
 
 # -- the ownership of a destination -----------------------------------------------------

@@ -19,7 +19,8 @@ The status checker does the handing over, not the submit:
   an old job may be run again (``set_destination_check``). Only a definite
   "no" fails the file. A check that cannot be answered (no rule installed
   yet, a database or a project's storage binding that does not answer) leaves
-  it waiting, and no file is checked for a while.
+  it waiting, and its owner's files in that project are not checked for a
+  while; nobody's are when the fault looks shared (``_import_turns``).
 * The free slots go to the waiting owners in turn (``_import_turns``), so the
   attempt handed over is not always the one that was asked about.
 * One read of the worker answers for every attempt of a poll cycle, and after
@@ -56,7 +57,8 @@ SPEC_FIELDS = ("source_id", "path", "bucket", "key")
 FRESH_SECONDS = 2.0
 #: How long a worker that did not answer is left alone.
 SILENT_SECONDS = 15.0
-#: How long no destination is checked after a check that had no answer.
+#: How long the files a check without an answer sets aside are not checked, the
+#: first time.
 UNSURE_SECONDS = 15.0
 #: Times one attempt is handed over: a file that takes the worker down with it
 #: must not do so for ever.
@@ -107,7 +109,6 @@ class _WorkerView:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._until = 0.0
-        self._unsure_until = 0.0
         self._attempts: dict[str, dict[str, Any]] | None = None
         self._free = 0
         self._starts: dict[str, int] = {}
@@ -127,7 +128,7 @@ class _WorkerView:
 
     def _choose(self, known: dict[str, dict[str, Any]]) -> tuple[str, Job] | None:
         """The waiting attempt a free slot goes to, if there is one."""
-        if self._free <= 0 or time.monotonic() < self._unsure_until:
+        if self._free <= 0:
             return None
         running = [key for key, value in known.items() if value["state"] == "running"]
         return self._turns.choose(running, self._free + len(running))
@@ -152,8 +153,10 @@ class _WorkerView:
             refusal = self._refusal(attempt_id, job)
         except DestinationUnknown as exc:
             logger.warning("import %s waits: %s", attempt_id, exc, exc_info=True)
-            self._unsure_until = time.monotonic() + UNSURE_SECONDS
+            no_rule = _destination_check is None
+            self._turns.unanswered(job, UNSURE_SECONDS, everybody=no_rule)
             return
+        self._turns.answered(job)
         if refusal:
             self._turns.refuse(attempt_id, refusal)
             return
@@ -167,7 +170,7 @@ class _WorkerView:
         }
 
     def _answer(self, attempt_id: str, known: dict[str, dict[str, Any]]) -> dict:
-        refusal = self._turns.refusal(attempt_id)
+        refusal = self._turns.tell_refusal(attempt_id)
         if refusal:
             return {"state": "failed", "reason": refusal}
         waiting = {"state": "running", "detail": "waiting for the transfer worker"}

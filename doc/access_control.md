@@ -233,10 +233,13 @@ named, and keeps its remote path. No other route makes such a job, for admins
 either. The server hands a file over when the worker has a free slot, and
 checks at that moment that the job's owner may still write the destination
 bucket. Only a definite "no" fails the file. When the check has no answer (the
-database or a project's storage binding is away), the files wait, and none is
-checked again for 15 seconds. While files of more than one user wait, a user
-holds at most half of the worker's slots and the users take turns; a user who
-waits alone may hold them all. The server hands the worker identifiers only. The worker reads the job and the source itself
+database or a project's storage binding is away), the files wait: that user's
+files in that project are not checked again for 15 seconds, and other users'
+imports go on. The pause doubles while that user's checks stay without an
+answer, up to 4 minutes. After two users in a row without an answer, no file
+is checked for 15 seconds. While files of more than one user wait, a user holds
+at most half of the worker's slots and the users take turns; a user who waits
+alone may hold them all. The server hands the worker identifiers only. The worker reads the job and the source itself
 and checks again:
 
 - the job is still running this attempt, and the source is still its owner's
