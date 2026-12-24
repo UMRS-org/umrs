@@ -125,7 +125,7 @@ def test_build_llm_candidates_prefers_registry_chat_endpoint(monkeypatch):
         },
     )
 
-    candidates = rag_service._build_llm_candidates()
+    candidates = rag_service._build_llm_candidates("")
 
     assert candidates[0].model_name == "Qwen/Qwen3-0.6B"
     assert candidates[0].base_url == "http://ng-dgx-m0-09:8001/v1"
@@ -179,7 +179,7 @@ def test_build_llm_candidates_uses_starting_chat_endpoint_when_ready_state_lags(
         },
     )
 
-    candidates = rag_service._build_llm_candidates()
+    candidates = rag_service._build_llm_candidates("")
 
     assert candidates[0].model_name == "Qwen/Qwen3-0.6B"
     assert candidates[0].base_url == "http://ng-dgx-m0-09:8001/v1"
