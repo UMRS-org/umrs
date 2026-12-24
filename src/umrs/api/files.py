@@ -4,7 +4,8 @@ File handling API endpoints (U-402, U-403, U-404).
 Provides presigned URL generation for secure file access.
 
 Endpoints:
-- POST /umrs/files/presign - Generate presigned upload/download URLs
+- POST /umrs/files/presign - Generate presigned upload/download URLs (legacy;
+  downloads: POST /umrs/files/download-capability)
 - GET /umrs/files/{file_id}/metadata - Get file metadata
 """
 
@@ -70,6 +71,7 @@ from umrs.shared.warnings import (
     check_download_ready,
 )
 
+from ._direct_download import MAX_TTL_SEC as DOWNLOAD_MAX_TTL_SEC
 from ._direct_download import (
     DownloadCapabilityRequest,
     DownloadCapabilityResponse,
@@ -112,7 +114,11 @@ class PresignRequest(BaseModel):
         None, description="Bucket name (uses default if not specified)"
     )
     ttl_sec: int | None = Field(
-        None, ge=60, le=86400, description="TTL in seconds (60-86400)"
+        None,
+        ge=60,
+        le=86400,
+        description="TTL in seconds (60-86400). A download URL is signed for at "
+        f"most {DOWNLOAD_MAX_TTL_SEC}; the answer's ttl_sec is the one in force",
     )
     content_type: str | None = Field(
         None, description="Content-Type for upload operations"
@@ -324,7 +330,9 @@ def get_project_s3_config(
     return bucket_store(None, project_id, default)
 
 
-def bucket_store(bucket: str | None, project_id: str | None, default: S3Config) -> S3Config:
+def bucket_store(
+    bucket: str | None, project_id: str | None, default: S3Config
+) -> S3Config:
     """The store that holds *bucket* for the caller's project (ADR-115 D-3).
 
     ``resolve_bucket_store`` is the one rule the runner uses too: a bound
@@ -695,7 +703,9 @@ def _project_target(
     filename = file.filename or ""  # upload_file refused an empty one
     object_key = validate_key(key or _upload_key(filename, purpose), project_id)
     metadata = {"project_id": project_id, "filename": _safe_filename(filename)}
-    return _UploadTarget(config.bucket, object_key, config.get_client(), metadata, project_id)
+    return _UploadTarget(
+        config.bucket, object_key, config.get_client(), metadata, project_id
+    )
 
 
 def _owned_bucket_target(
@@ -713,7 +723,9 @@ def _owned_bucket_target(
     return _UploadTarget(bucket, object_key, client, {"filename": filename}, project_id)
 
 
-async def _put_streamed(file: UploadFile, target: _UploadTarget, content_type: str) -> Sha256Reader:
+async def _put_streamed(
+    file: UploadFile, target: _UploadTarget, content_type: str
+) -> Sha256Reader:
     """Stream the body to the store, hashing it (never held in memory:
     2026-10-21, a 1 GiB upload was +1 GiB peak RSS)."""
     reader = Sha256Reader(file.file)
@@ -764,7 +776,9 @@ async def _write_upload(
     content_type = file.content_type or "application/octet-stream"
     claim = None
     if target.create_only:
-        claim = _claim_create_only(request, target.s3_client, target, _header_str(x_user_id))
+        claim = _claim_create_only(
+            request, target.s3_client, target, _header_str(x_user_id)
+        )
     try:
         reader = await _store_charged(request, file, target, content_type, x_user_id)
     except BaseException:
@@ -772,7 +786,9 @@ async def _write_upload(
             _release_claim(claim, target.bucket, target.key)
         raise
     stored = hashed(target.bucket, target.key, reader, content_type)
-    _record_upload(request, target.s3_client, stored, project_id, x_user_id, target.source_kind)
+    _record_upload(
+        request, target.s3_client, stored, project_id, x_user_id, target.source_kind
+    )
     if project_id:
         # W4: every upload fires the ingest event so `triggers: on: ingest`
         # work. The md5 stands in for the ETag (a multipart ETag differs);
@@ -801,8 +817,10 @@ async def _write_upload(
     "/presign",
     response_model=PresignResponse,
     summary="Generate presigned URL",
-    description="""
+    description=f"""
     Generate a presigned URL for secure file upload or download (U-402).
+
+    For downloads, `POST /umrs/files/download-capability` supersedes this route.
 
     **Upload workflow:**
     1. Client requests presigned upload URL
@@ -812,10 +830,12 @@ async def _write_upload(
     **Download workflow:**
     1. Client requests presigned download URL
     2. Client downloads file directly from S3 using GET
-    3. URL expires after TTL
+    3. URL expires after `ttl_sec` of the answer: at most
+       {DOWNLOAD_MAX_TTL_SEC} seconds, also when more or nothing was asked for
 
     **Security:**
-    - URLs are time-limited (configurable TTL, max 24 hours)
+    - URLs are time-limited (upload: configurable TTL, max 24 hours;
+      download: max {DOWNLOAD_MAX_TTL_SEC} seconds)
     - Keys are namespaced by project_id
     - Signatures prevent tampering
     """,
@@ -833,7 +853,9 @@ async def generate_presigned_url(
     If blocking=true, waits until the download is ready or timeout.
 
     A signed store URL is direct transfer (ADR-128 D-2): a site whose
-    ``data_transfer`` setting does not allow it refuses by name.
+    ``data_transfer`` setting does not allow it refuses by name. For
+    downloads ``/download-capability`` supersedes this route, and the
+    lifetime here has the same upper bound.
     """
     require_direct()
     return await _generate_presigned_url_impl(
@@ -961,6 +983,16 @@ async def _presign_upload(
     )
 
 
+def _presign_ttl(request: PresignRequest, config: S3Config) -> int:
+    """The lifetime to sign for: the asked one (or the server's default)
+    within the server's maximum. A download is cut to a download
+    capability's maximum, never refused, so an older client still works."""
+    ttl = min(request.ttl_sec or config.default_ttl, config.max_ttl)
+    if request.operation == PresignedOperation.DOWNLOAD:
+        return min(ttl, DOWNLOAD_MAX_TTL_SEC)
+    return ttl
+
+
 async def _generate_presigned_url_impl(
     request: PresignRequest,
     project_id: str = Depends(get_project_id),
@@ -975,7 +1007,7 @@ async def _generate_presigned_url_impl(
 
     key = validate_key(request.key, project_id, warn_on_rename=True)
     _guard_presigned_write(request, bucket, key)
-    ttl_sec = min(request.ttl_sec or config.default_ttl, config.max_ttl)
+    ttl_sec = _presign_ttl(request, config)
 
     try:
         s3_client = config.get_client()
@@ -1013,7 +1045,7 @@ async def _generate_presigned_url_impl(
         return PresignResponse(
             url=url,
             method=method,
-            expires_at=expires_at.isoformat() + "Z",
+            expires_at=expires_at.isoformat().replace("+00:00", "Z"),
             ttl_sec=ttl_sec,
             key=key,
             bucket=bucket,
@@ -1041,7 +1073,12 @@ async def _generate_presigned_url_impl(
     "/presign/batch",
     response_model=PresignBatchResponse,
     summary="Generate multiple presigned URLs",
-    description="Generate presigned URLs for multiple files in a single request.",
+    description=(
+        "Generate presigned URLs for multiple files in a single request. Each item "
+        "has the bounds of `/umrs/files/presign`: a download URL lives at most "
+        f"{DOWNLOAD_MAX_TTL_SEC} seconds. For downloads, "
+        "`POST /umrs/files/download-capability` supersedes this route."
+    ),
 )
 async def generate_presigned_urls_batch(
     request: PresignBatchRequest,
@@ -1139,7 +1176,11 @@ def _require_owned_bucket(bucket: str, user_id: str | None) -> None:
     them — the HPC lane's own ownership rule."""
     from umrs.server.step_staging import bucket_owned_by
 
-    if not isinstance(user_id, str) or not user_id or not bucket_owned_by(bucket, user_id):
+    if (
+        not isinstance(user_id, str)
+        or not user_id
+        or not bucket_owned_by(bucket, user_id)
+    ):
         raise_typed(
             PlatformError.files(
                 "bucket_denied",
@@ -1319,7 +1360,11 @@ def _download_target(
                 "bucket_denied", f"Bucket not in download allowlist: {bucket_name}"
             )
         )
-    return config, bucket_name, _resolve_download_key(path, bucket_name, project_id, config)
+    return (
+        config,
+        bucket_name,
+        _resolve_download_key(path, bucket_name, project_id, config),
+    )
 
 
 @router.api_route(
@@ -1412,7 +1457,11 @@ def _list_kwargs(
         raise_typed(
             PlatformError.files("list_option_invalid", "Only delimiter=/ is supported")
         )
-    kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix.lstrip("/"), "MaxKeys": limit}
+    kwargs: dict[str, Any] = {
+        "Bucket": bucket,
+        "Prefix": prefix.lstrip("/"),
+        "MaxKeys": limit,
+    }
     if token:
         kwargs["ContinuationToken"] = token
     if delimiter:
@@ -1442,9 +1491,13 @@ def _with_provenance(
     object listed without an ETag reads legacy too: no row can prove it
     describes the listed version ("" would match any version's row)."""
     refs: list[ObjectRef] = [(bucket, obj.key, obj.etag) for obj in objects if obj.etag]
-    found = lookup_many_best_effort(getattr(request.app.state, "umrs_db_pool", None), refs)
+    found = lookup_many_best_effort(
+        getattr(request.app.state, "umrs_db_pool", None), refs
+    )
     return [
-        obj.model_copy(update={"provenance": _provenance_of(found, bucket, obj).as_dict()})
+        obj.model_copy(
+            update={"provenance": _provenance_of(found, bucket, obj).as_dict()}
+        )
         for obj in objects
     ]
 
@@ -1485,7 +1538,9 @@ async def list_owned_objects(
     try:
         page = await asyncio.to_thread(s3_client.list_objects_v2, **kwargs)
     except ClientError as e:
-        raise_typed(PlatformError.files("list_failed", f"Failed to list {bucket}"), cause=e)
+        raise_typed(
+            PlatformError.files("list_failed", f"Failed to list {bucket}"), cause=e
+        )
     objects = [_listed(item) for item in page.get("Contents") or []]
     if "provenance" in wanted:
         objects = await asyncio.to_thread(_with_provenance, request, bucket, objects)
@@ -1495,7 +1550,9 @@ async def list_owned_objects(
         objects=objects,
         prefixes=[str(p.get("Prefix")) for p in page.get("CommonPrefixes") or []],
         delimiter=delimiter,
-        next_token=page.get("NextContinuationToken") if page.get("IsTruncated") else None,
+        next_token=page.get("NextContinuationToken")
+        if page.get("IsTruncated")
+        else None,
     )
 
 
@@ -1766,10 +1823,13 @@ def _head_or_404(s3_client: Any, bucket: str, key: str) -> dict[str, Any]:
         return dict(s3_client.head_object(Bucket=bucket, Key=key))
     except ClientError as e:
         if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
-            raise_typed(PlatformError.files("not_found", f"File not found: {key}"), cause=e)
+            raise_typed(
+                PlatformError.files("not_found", f"File not found: {key}"), cause=e
+            )
         logger.error("S3 error getting file metadata: %s", e)
         raise_typed(
-            PlatformError.files("metadata_failed", "Failed to get file metadata"), cause=e
+            PlatformError.files("metadata_failed", "Failed to get file metadata"),
+            cause=e,
         )
 
 
@@ -1787,7 +1847,11 @@ def _metadata_from_head(bucket: str, key: str, head: dict[str, Any]) -> FileMeta
 
 
 def _raw_key_metadata(
-    request: Request, bucket: str, key: str, project_id: str | None, x_user_id: str | None
+    request: Request,
+    bucket: str,
+    key: str,
+    project_id: str | None,
+    x_user_id: str | None,
 ) -> FileMetadata:
     """``bucket/key`` as the bucket holds it (no project re-namespacing) in a
     bucket the caller owns or is shared, with its provenance at the live
@@ -1795,7 +1859,9 @@ def _raw_key_metadata(
     _require_owned_bucket(bucket, x_user_id)
     object_key = _raw_key(key)
     s3_client = bucket_store(bucket, project_id, get_s3_config()).get_client()
-    meta = _metadata_from_head(bucket, object_key, _head_or_404(s3_client, bucket, object_key))
+    meta = _metadata_from_head(
+        bucket, object_key, _head_or_404(s3_client, bucket, object_key)
+    )
     pool = getattr(request.app.state, "umrs_db_pool", None)
     found = lookup_many_best_effort(pool, [(bucket, object_key, meta.etag or "")])
     return meta.model_copy(update={"provenance": found[(bucket, object_key)].as_dict()})

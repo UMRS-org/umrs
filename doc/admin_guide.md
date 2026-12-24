@@ -430,6 +430,10 @@ Integer knobs below that are not an integer, or fall outside their bounds, keep 
 
 The server opens all its PostgreSQL connections at startup and keeps them: worker pool size + 15 for the task pool, and 4 for the shared pool of each process. Size PostgreSQL `max_connections` accordingly. A thread that needs a connection while all are in use waits for one (warning after 10 s, `PoolError` after 60 s) instead of failing at once.
 
+### Startup with an unknown step executor
+
+`UMRS_STEP_EXECUTOR` (in `site.yaml`, `step_executor.kind`) names where workflow steps run: `inproc`, `subprocess`, `podman`, `pool`, `remote`, `router`, `slurm`, `slurm-remote` or `podman-staged`. Unset or blank means `inproc`; case and surrounding spaces do not matter. With any other value, a `kind` that is not text included (YAML reads `off` as false), the server logs the value and the allowed names and exits with code 78, and a workflow run that meets one ends as `failed` with the same message. Before, an unknown name was read as `inproc`, so a misspelt container or cluster lane ran the steps inside the server. The check comes before the server starts its job scheduler, so queued workflow runs stay queued until the setting is corrected. Only the name is checked at startup; a missing `UMRS_STEP_IMAGE` still fails the run that needs it.
+
 ### Database names in user config files
 
 The server checks every experience of a user config file at the upload, the
