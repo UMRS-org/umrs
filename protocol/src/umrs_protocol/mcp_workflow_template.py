@@ -822,6 +822,13 @@ def _extra_ids(extra: bytes) -> Iterator[int]:
         extra = extra[4 + size :]
 
 
+def _sums_agree(info: zipfile.ZipInfo, flags: int, sums: list[int]) -> bool:
+    """With flag 8 the sums follow the data, and zero here means "not known yet"."""
+    unknown = {0} if flags & 8 else set()
+    wanted = (info.CRC, info.compress_size, info.file_size)
+    return all(ours in {theirs} | unknown for ours, theirs in zip(sums, wanted, strict=True))
+
+
 def _check_local_header(archive: bytes, info: zipfile.ZipInfo) -> int:
     """Refuse a local header that tells another story; return where the data ends."""
     start = info.header_offset
@@ -834,11 +841,8 @@ def _check_local_header(archive: bytes, info: zipfile.ZipInfo) -> int:
     extras = (info.extra, archive[name_end:data_start])
     if any(_UNICODE_PATH in _extra_ids(extra) for extra in extras):
         raise _entry_error(info, "has a second name in an extra field")
-    # With flag 8 the sums follow the data, and zero here means "not known yet".
-    unknown = {0} if flags & 8 else set()
-    wanted = (info.CRC, info.compress_size, info.file_size)
-    agree = all(ours in {theirs} | unknown for ours, theirs in zip(sums, wanted, strict=True))
-    if (flags, method) != (info.flag_bits, info.compress_type) or not agree:
+    same_kind = (flags, method) == (info.flag_bits, info.compress_type)
+    if not same_kind or not _sums_agree(info, flags, sums):
         raise _entry_error(info, "has a local header that differs from the directory")
     return data_start + info.compress_size
 
