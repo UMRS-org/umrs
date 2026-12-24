@@ -62,7 +62,8 @@ class JobPlanRequest(BaseModel):
 
 class JobPlanResponse(BaseModel):
     """``POST /umrs/jobs/plan`` (operation ``job_plan``). Send ``signed`` and
-    ``digest`` back unchanged to ``/umrs/jobs/commit`` before ``expires_at``."""
+    ``digest`` back unchanged to ``/umrs/jobs/commit`` before ``expires_at``.
+    The plan covers the script's path and arguments, not its content."""
 
     status: str = Field(..., description="'ok'")
     plan_id: str = Field(
@@ -85,8 +86,20 @@ class JobPlanResponse(BaseModel):
         default=None,
         description="Slurm account the arguments name; null = the script or Slurm decides",
     )
-    cpus: int = Field(..., description="CPUs of one attempt")
-    gpus: int = Field(..., description="GPUs of one attempt")
+    cpus: int | None = Field(
+        ...,
+        description=(
+            "CPUs of one attempt: --cpus-per-task x --ntasks, at least one task "
+            "per node; null = the arguments do not determine them"
+        ),
+    )
+    gpus: int = Field(
+        ...,
+        description=(
+            "GPUs of one attempt; every GPU of its nodes where the partition "
+            "allocates whole nodes"
+        ),
+    )
     max_attempts: int = Field(..., description="How often the script may run")
     attempt_seconds: int = Field(
         ..., description="Wall bound of one attempt (--time; 0 = not named)"
@@ -98,8 +111,9 @@ class JobPlanResponse(BaseModel):
     estimate_complete: bool = Field(
         ...,
         description=(
-            "Whether the arguments bound the GPU hours: they name --time and "
-            "one GPU request with its count (--gpus=0 for none). False: "
+            "Whether the arguments bound the GPU hours: they name --time, "
+            "one GPU request with its count (--gpus=0 for none) and, on a "
+            "partition that allocates whole nodes, --nodes. False: "
             "max_gpu_hours may be too low and an `auto` commit is refused. "
             "UMRS never reads the script's own #SBATCH lines"
         ),
@@ -184,14 +198,51 @@ def refuse_unplanned(
         )
 
 
+def _siblings(store: Any, job: Job) -> list[str]:
+    """The children of *job*'s fan-out parent, itself included; none when it
+    has no parent. A submitted spec may name any parent, so the parent's own
+    list decides, as in ``fan_out.lock_family``."""
+    block = (job.spec or {}).get("_fan_out")
+    parent_id = str(block.get("parent_job_id")) if isinstance(block, dict) else ""
+    parent = store.get_jobs_batch([parent_id]).get(parent_id) if parent_id else None
+    if parent is None or job.job_id not in parent.fan_out_child_job_ids:
+        return []
+    return list(parent.fan_out_child_job_ids)
+
+
+def _rerun_children(store: Any, job: Job) -> list[Job]:
+    """The fan-out children that a retry of *job* can run: a parent's, or
+    those that wait for the child *job*. One that completed never runs again."""
+    from ..jobs.fan_out import retry_reach
+
+    reached = job.fan_out_child_job_ids
+    family = reached or _siblings(store, job)
+    if not family:
+        return []
+    children = store.get_jobs_batch(family)
+    if not reached:
+        rows = {i: {"fan_out": c.spec.get("_fan_out")} for i, c in children.items()}
+        reached = retry_reach(rows, job.job_id)
+    done = (JobStatus.COMPLETED, JobStatus.ALL_COMPLETE)
+    found = [children[i] for i in reached if i in children]
+    return [child for child in found if child.status not in done]
+
+
+def refuse_unplanned_rerun(store: Any, job: Job) -> None:
+    """:func:`refuse_unplanned` for a job and all that its retry can run."""
+    targets = [job, *_rerun_children(store, job)]
+    refuse_unplanned(store, job.project_id, [(j.job_type, j.spec) for j in targets])
+
+
 def _refuse_auto(policy: Any, fields: dict[str, Any]) -> None:
     """Fail closed: an ``auto`` commit needs a threshold and a bounded quote
     within it."""
     hours = fields["max_gpu_hours"]
     if not fields["estimate_complete"]:
         why = (
-            "the sbatch arguments do not bound its GPU hours (name --time and "
-            "one GPU request with its count, --gpus=0 for none)"
+            "the sbatch arguments do not bound its GPU hours (name --time, "
+            "one GPU request with its count, --gpus=0 for none, and --nodes on "
+            "a partition that allocates whole nodes)"
         )
     elif policy.auto_commit_max_gpu_hours is None:
         why = "the project has no auto-commit threshold"
@@ -489,4 +540,9 @@ def register(router: APIRouter) -> None:
         return _start(store, fields, plan_id, x_r4_session_id)
 
 
-__all__ = ["JOB_PLAN_KEY_LABEL", "refuse_unplanned", "register"]
+__all__ = [
+    "JOB_PLAN_KEY_LABEL",
+    "refuse_unplanned",
+    "refuse_unplanned_rerun",
+    "register",
+]

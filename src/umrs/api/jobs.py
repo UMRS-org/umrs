@@ -58,7 +58,7 @@ from ..jobs.store import (
     JobStore,
     cross_site_venue_refusal,
 )
-from .job_plans import refuse_unplanned
+from .job_plans import refuse_unplanned, refuse_unplanned_rerun
 from .job_plans import register as _register_plan_routes
 from .read_cursor import decode_cursor, encode_cursor, scope_key
 from .read_fields import FieldsError, parse_fields, project
@@ -1934,7 +1934,7 @@ async def reproduce_job(
         raise_typed(PlatformError.jobs("not_found", f"Job not found: {job_id}"))
     _enforce_job_access(caller, job, action="reproduce")
     _enforce_own_site_row(job, store)
-    refuse_unplanned(store, job.project_id, [(job.job_type, job.spec)])
+    refuse_unplanned_rerun(store, job)
     drift = _drift_window(store, job_id)
     try:
         await asyncio.to_thread(store.retry_job, job_id)

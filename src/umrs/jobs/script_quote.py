@@ -5,8 +5,9 @@ estimate (:mod:`.hpc_ledger`), so a plan and the budget count alike.
 
 UMRS never reads the script: an ``#SBATCH`` line in it can ask for more than
 the arguments say. ``estimate_complete`` is therefore true only when the
-arguments name the time and one kind of GPU request with its count, and
-nothing this module does not know (an array, a second GPU option).
+arguments name the time and one kind of GPU request with its count, the
+nodes where whole nodes are allocated, and nothing this module does not know
+(an array, a second GPU option).
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from typing import Any
 from .hpc_ledger import (
     _multiplicity,
     _value,
+    may_take_whole_nodes,
     script_estimate,
     script_estimate_complete,
 )
@@ -82,11 +84,35 @@ def _counts_gpus(named: dict[str, str]) -> bool:
     return multiplier is None or multiplier in named
 
 
+def _counts_nodes(named: dict[str, str], args: list[str]) -> bool:
+    """Whether the nodes are named where a GPU job is charged whole ones."""
+    return (
+        "--nodes" in named
+        or script_estimate(args).gpus == 0
+        or not may_take_whole_nodes(args)
+    )
+
+
+def _counted_cpus(args: list[str]) -> int | None:
+    """CPUs of one attempt; None when the arguments do not determine them."""
+    named = _named_options(args) or {}
+    counts = [named.get(option, "1") for option in ("--ntasks", "--nodes")]
+    if (
+        not named.get("--cpus-per-task", "").isdigit()
+        or None in map(_multiplicity, counts)
+        or may_take_whole_nodes(args)
+    ):
+        return None
+    return int(script_estimate(args).cpus)
+
+
 def estimate_bounds_job(args: list[str]) -> bool:
     """Whether the estimate of *args* is an upper bound, as far as the
     arguments tell."""
+    named = _named_options(args) or {}
     return (
-        _counts_gpus(_named_options(args) or {})
+        _counts_gpus(named)
+        and _counts_nodes(named, args)
         and script_estimate(args).time_s > 0
         and script_estimate_complete(args)
     )
@@ -99,7 +125,7 @@ def quote_script(args: list[str], attempts: int) -> dict[str, Any]:
     return {
         "partition": _value(args, ("--partition", "-p")),
         "account": sbatch_account(args),
-        "cpus": asked.cpus,
+        "cpus": _counted_cpus(args),
         "gpus": asked.gpus,
         "attempt_seconds": asked.time_s,
         "max_wall_seconds": wall,

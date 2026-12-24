@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 from umrs import workflow_plans
 from umrs.api import jobs as jobs_api
 from umrs.hpc_accounts import usage_ledger
+from umrs.jobs.hpc_ledger import script_estimate_complete
 from umrs.jobs.models import Job, JobStatus, JobType
 from umrs.jobs.script_quote import estimate_bounds_job, quote_script
 from umrs.jobs.store import DuplicateJobError, InvalidTransitionError, JobStore
@@ -109,6 +110,12 @@ class _Store:
 
     def get_job(self, job_id: str) -> Job:
         return self.jobs[job_id]
+
+    def get_jobs_batch(self, job_ids: list[str]) -> dict[str, Job]:
+        return {i: self.jobs[i] for i in job_ids if i in self.jobs}
+
+    def get_latest_attempt_manifest(self, _job_id: str) -> None:
+        return None
 
     def retry_job(self, job_id: str) -> None:
         self.retried.append(job_id)
@@ -412,6 +419,73 @@ def test_which_arguments_bound_a_job(monkeypatch, args, bounded):
     assert estimate_bounds_job(args) is bounded
 
 
+def _whole_node_site() -> SimpleNamespace:
+    """``ex`` allocates whole nodes of 4 GPUs, ``sh`` does not."""
+    site = _site()
+    site.partition_profiles = {
+        "ex": SimpleNamespace(exclusive=True, gpus=4, gres=""),
+        "sh": SimpleNamespace(exclusive=False, gpus=4, gres=""),
+    }
+    return site
+
+
+@pytest.mark.parametrize(
+    ("args", "gpus", "bounded"),
+    [
+        (["-p", "ex", "-N8", "--gpus-per-node=4"], 32, True),
+        (["-p", "ex", "-N8", "--gpus-per-node=1"], 32, True),
+        (["-p", "ex", "-N8", "--gpus=8"], 32, True),
+        (["-p", "ex", "-N2-8", "--gpus=8"], 32, True),
+        (["-p", "ex", "-N1", "--gpus=1"], 4, True),
+        (["-p", "ex", "-N8", "--gpus=0"], 0, True),
+        (["-p", "ex", "--gpus=0"], 0, True),
+        (["-p", "ex", "--gpus=6"], 8, False),  # Slurm decides the nodes
+        (["-p", "ex", "-N1,3", "--gpus=1"], 4, False),
+        (["-p", "sh", "-N8", "--gpus=8"], 8, True),
+        (["-p", "ex,sh", "-N1", "--gpus=1"], 4, True),
+        (["-p", "sh,ex", "-N1", "--gpus=1"], 4, True),
+        (["-p", "sh,ex", "--gpus=1"], 4, False),
+    ],
+)
+def test_whole_nodes_are_counted_in_full(monkeypatch, args, gpus, bounded):
+    monkeypatch.setattr(access, "current_site", _whole_node_site)
+    quote = quote_script(["--time=60", *args], 1)
+    assert (quote["gpus"], quote["max_gpu_hours"]) == (gpus, float(gpus))
+    assert quote["estimate_complete"] is bounded
+
+
+def test_a_budget_accepts_a_partition_list(monkeypatch):
+    monkeypatch.setattr(access, "current_site", _whole_node_site)
+    assert script_estimate_complete(["-p", "ex,sh", "--time=60", "--gpus=1"])
+    assert not script_estimate_complete(["-p", "ex", "-Nx", "--time=60", "--gpus=1"])
+
+
+def test_auto_counts_every_node_of_an_exclusive_partition(server, monkeypatch):
+    monkeypatch.setattr(access, "current_site", _whole_node_site)
+    server.store.db_pool.policies["proj-a"] = (4.0, True)
+    args = ["-p", "ex", "--time=60", "-N8", "--gpus-per-node=4"]
+    plan = _plan(server, {"script_path": "/work/run.sh", "sbatch_args": args})
+    assert (plan["max_gpu_hours"], plan["auto_commit_allowed"]) == (32.0, False)
+    _refused(_commit(server, plan, auto=True), 403, "jobs.auto_commit_refused")
+
+
+@pytest.mark.parametrize(
+    ("args", "cpus"),
+    [
+        (["-p", "sh", "-N16", "-n1024", "-c4"], 4096),
+        (["-p", "sh", "-N2-4", "-c8"], 32),  # a task on every node
+        (["-c8"], 8),
+        (["-n1024"], None),
+        (["-c4", "--ntasks-per-node=64"], None),
+        (["-c4", "-n", "many"], None),
+        (["-p", "ex", "-c4"], None),  # the node's own count is not known
+    ],
+)
+def test_the_quoted_cpus_are_the_whole_jobs(monkeypatch, args, cpus):
+    monkeypatch.setattr(access, "current_site", _whole_node_site)
+    assert quote_script(["--time=60", "--gpus=0", *args], 1)["cpus"] == cpus
+
+
 def test_an_unnamed_target_is_not_invented(monkeypatch):
     monkeypatch.setattr(access, "current_site", _site)
     quote = quote_script(["--time=60"], 1)
@@ -451,6 +525,53 @@ def test_require_plan_refuses_the_reproduce_of_a_script_job(server):
     answer = server.client.post(f"/umrs/jobs/{job_id}/reproduce", headers=_h())
     _refused(answer, 403, "jobs.plan_required")
     assert server.store.retried == []
+
+
+def _family(server) -> dict[str, Job]:
+    """A fan-out made before the policy: ``script`` waits for ``mid`` and it
+    for ``data``; ``alone`` waits for nothing. The jobs by id."""
+    waits = {"data": [], "mid": ["data"], "script": ["mid"], "alone": []}
+    jobs = server.store.jobs
+    for name, dependencies in waits.items():
+        block = {"parent_job_id": "parent", "depends_on": dependencies}
+        kind = JobType.HPC_SCRIPT if name == "script" else JobType.KNOWLEDGE_VERIFY
+        jobs[name] = _member(name, kind, {"_fan_out": block})
+    jobs["parent"] = _member("parent", JobType.KNOWLEDGE_VERIFY, {})
+    jobs["parent"].fan_out_child_job_ids = list(waits)
+    server.store.db_pool.policies["proj-a"] = (None, True)
+    return jobs
+
+
+def _member(job_id: str, kind: JobType, spec: dict) -> Job:
+    return Job(
+        job_id=job_id,
+        project_id="proj-a",
+        user_id="alice",
+        job_type=kind,
+        spec=spec,
+        idempotency_key=job_id,
+        status=JobStatus.CANCELLED,
+    )
+
+
+def _reproduce(server, job_id: str, headers: dict | None = None):
+    return server.client.post(f"/umrs/jobs/{job_id}/reproduce", headers=headers or _h())
+
+
+@pytest.mark.parametrize("name", ["parent", "data", "mid", "script"])
+def test_require_plan_refuses_a_reproduce_that_reruns_a_script_child(server, name):
+    _family(server)
+    _refused(_reproduce(server, name), 403, "jobs.plan_required")
+    assert server.store.retried == []
+
+
+def test_a_reproduce_that_reruns_no_script_child_is_unchanged(server):
+    jobs = _family(server)
+    assert _reproduce(server, "alone").status_code == 200
+    jobs["script"].status = JobStatus.COMPLETED
+    assert _reproduce(server, "parent").status_code == 200
+    jobs["other"] = _member("other", JobType.KNOWLEDGE_VERIFY, jobs["data"].spec)
+    assert _reproduce(server, "other").status_code == 200  # no child of that parent
 
 
 def test_an_unreadable_policy_refuses_a_direct_script_job(server):
@@ -534,3 +655,22 @@ def test_the_stored_policy_binds_the_direct_route(pg):
     answer = pg.client.post("/umrs/jobs", json=body, headers=pg.headers)
     _refused(answer, 403, "jobs.plan_required")
     assert _plan(pg, headers=pg.headers)["require_plan"] is True
+
+
+@pytest.mark.integration
+def test_require_plan_refuses_the_reproduce_of_a_stored_parent(pg):
+    body = {
+        "project_id": "x",
+        "user_id": "x",
+        "job_type": "knowledge_verify",
+        "spec": {},
+        "fan_out_jobs": [{"job_type": "hpc_script", "spec": SPEC}],
+    }
+    made = pg.client.post("/umrs/jobs", json=body, headers=pg.headers)
+    assert made.status_code == 201, made.text
+    parent = made.json()["job_id"]
+    (child,) = pg.store.get_job(parent).fan_out_child_job_ids
+    pg.store.cancel_job(child)
+    pg.sql("INSERT INTO project_budgets (project_id, require_plan) VALUES (%s, TRUE)")
+    _refused(_reproduce(pg, parent, pg.headers), 403, "jobs.plan_required")
+    assert pg.store.get_job(child).status == JobStatus.CANCELLED

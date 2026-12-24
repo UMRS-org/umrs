@@ -255,13 +255,23 @@ Between the two, UMRS checks your access, the site and the project's GPU-hour
 budget again. A refusal names its reason: `jobs.plan_expired` and
 `jobs.plan_stale` mean plan again.
 
+The plan covers the script's path and arguments, not its content. UMRS runs
+what the file holds when each attempt is submitted, so whoever can write the
+file can change it after the plan was approved, also between attempts.
+
 UMRS does not read the script. A `#SBATCH` line in it can ask for more than
 the arguments, so `estimate_complete` is true only when the arguments name
 `--time` and one GPU request with its count (`--gpus=0` for none), and nothing
-UMRS cannot count, such as a job array. `auto: true` says that no person
-approved the commit: it is refused when `estimate_complete` is false, when the
-project has no `auto_commit_max_gpu_hours`, or above that threshold.
+UMRS cannot count, such as a job array. Where the partition allocates whole
+nodes, the plan counts every GPU of every node, and a GPU job must also name
+`--nodes`. With several partitions the plan counts the most expensive one.
+`cpus` is null when the arguments do not determine it.
+
+`auto: true` says that no person approved the commit: it is refused when
+`estimate_complete` is false, when the project has no
+`auto_commit_max_gpu_hours`, or above that threshold.
 
 In a project with `require_plan` set, `POST /umrs/jobs` refuses a script job
-with `jobs.plan_required`, and so does reproducing one. Every other project
-and every other kind of job works as before.
+with `jobs.plan_required`. So does reproducing one, or a fan-out job whose
+retry can run one again. Every other project and every other kind of job works
+as before.

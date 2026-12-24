@@ -31,6 +31,7 @@ class _FakeJob:
         self.job_type = JobType.WORKFLOW_RUN
         self.spec = {"workflow_name": "demo08"}
         self.commit_attempt_id = "att-2"
+        self.fan_out_child_job_ids = []
 
 
 class _FakeAttempt:
