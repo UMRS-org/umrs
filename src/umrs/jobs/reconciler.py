@@ -3,7 +3,7 @@ Reconciler - Boot-time crash recovery (U-713, U-721-U-723).
 
 On UMRS startup:
 1. Generate new umrs_instance_id
-2. Find all attempts with status IN ('SUBMITTED', 'RUNNING')
+2. Find all attempts with status IN ('CREATED', 'SUBMITTED', 'RUNNING')
    where umrs_instance_id != current (stale from previous instance)
 3. Mark them LOST
 4. Requeue parent jobs (if retries remain and policy allows)
@@ -281,7 +281,7 @@ class Reconciler:
         if lost is None or not never_began(job, lost, attempts):
             return tries_of(attempts)
         self.job_store.update_attempt_metrics(attempt_id, {NOT_COUNTED: NEVER_BEGAN})
-        return tries_of(attempts) - 1
+        return tries_of(a for a in attempts if a is not lost)
 
     def _requeue_lost_job(
         self, job_id: str, attempt_no: int, result: ReconcileResult

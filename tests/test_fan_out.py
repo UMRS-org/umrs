@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 from contextlib import closing
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from urllib.parse import urlsplit, urlunsplit
 
@@ -17,7 +18,7 @@ import psycopg2
 import pytest
 from umrs.jobs import download_safety, source_import
 from umrs.jobs.models import JobStatus, JobType, RestartPolicy
-from umrs.jobs.reconciler import reconcile_on_startup
+from umrs.jobs.reconciler import Reconciler, reconcile_on_startup
 from umrs.jobs.store import InvalidTransitionError, JobStore, JobStoreError
 from umrs.migrations import apply_migrations
 from umrs.shared.pg import BlockingThreadedConnectionPool
@@ -429,6 +430,47 @@ def test_the_free_restarts_run_out(pool, store, monkeypatch):
         store = _restart(pool)
         seen.append(_status(store, ids["a"]))
     assert seen == ["queued"] * 4 + ["failed"]
+
+
+def _hand_over(store, job_id: str) -> None:
+    store.mark_attempt_running(_start(store, job_id), status_detail="copying")
+
+
+def _rows(store, job_id: str) -> list[tuple]:
+    return [(a.status.value, a.ended_at) for a in store.get_attempts_for_job(job_id)]
+
+
+@pytest.mark.parametrize("kind", ["source_import", "data_ingestion"])
+def test_a_restart_ends_an_attempt_that_was_never_submitted_once(pool, store, kind):
+    _parent, ids = _graph(store, {"a": []}, kind=kind, max_attempts=2)
+    store.create_attempt(ids["a"], "backend")
+    store = _restart(pool)
+    ended = _rows(store, ids["a"])
+    assert ended[0][0] == "lost" and ended[0][1] is not None
+    again = reconcile_on_startup(JobStore(pool, site_name="site-a"))
+    assert again.lost_attempts == []
+    assert _rows(store, ids["a"]) == ended
+
+
+def test_a_file_that_was_never_submitted_does_not_add_a_try(pool, store):
+    _parent, ids = _graph(store, {"a": []}, kind="source_import", max_attempts=2)
+    store.create_attempt(ids["a"], "source_import")
+    store = _restart(pool)
+    for expected in ("queued", "failed"):
+        _hand_over(store, ids["a"])
+        store = _restart(pool)
+        assert _status(store, ids["a"]) == expected
+
+
+def test_an_attempt_that_is_already_left_out_is_not_subtracted_again(pool, store):
+    """An open attempt that carries the mark, beside two that were handed over."""
+    _parent, ids = _graph(store, {"a": []}, kind="source_import", max_attempts=2)
+    marked = store.create_attempt(ids["a"], "source_import")
+    store.update_attempt_metrics(marked, {"not_counted": "never_began"})
+    for _ in range(2):
+        assert Reconciler(store)._requeue_job(ids["a"], datetime.now(timezone.utc))
+        _hand_over(store, ids["a"])
+    assert _status(_restart(pool), ids["a"]) == "failed"
 
 
 def test_a_restart_costs_any_other_job_a_try(pool, store):

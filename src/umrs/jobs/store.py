@@ -1770,7 +1770,7 @@ class JobStore:
         """
         Mark attempt as LOST (UMRS crash recovery).
 
-        Transitions: SUBMITTED/RUNNING → LOST
+        Transitions: CREATED/SUBMITTED/RUNNING → LOST
         Does NOT automatically requeue - caller must handle that. The job's
         own terminal transition (and so the ``lost`` terminal listener call)
         belongs to that caller: the reconciler fires it when the job then
@@ -1788,7 +1788,7 @@ class JobStore:
                         ignored_at = %s,
                         ignore_reason = %s,
                         status_detail = 'marked lost during reconciliation'
-                    WHERE attempt_id = %s AND status IN (%s, %s)
+                    WHERE attempt_id = %s AND status IN (%s, %s, %s)
                     RETURNING job_id
                 """,
                 (
@@ -1797,6 +1797,7 @@ class JobStore:
                     now,
                     ignore_reason,
                     attempt_id,
+                    AttemptStatus.CREATED.value,
                     AttemptStatus.SUBMITTED.value,
                     AttemptStatus.RUNNING.value,
                 ),
