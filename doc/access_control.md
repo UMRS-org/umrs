@@ -218,18 +218,27 @@ worker, a process of its own (`python -m umrs.transfer`):
 
 The worker also needs the server's database, object store and site settings.
 Under a login role of its own, that role needs `umrs_transfer` (migration
-0167: read of `data_sources`, the sealed columns included). Publish its port
+0167: read of `data_sources`, the sealed columns included), read and write of
+the intake upload, provenance, disk ledger and job tables, and read of the
+schema version, session policy and project storage tables. Publish its port
 to no user. Without `UMRS_TRANSFER_URL` and the secret, an import and a tree
 read answer 503 `sources.server_lane_unavailable` and nothing is queued.
 
 `POST /umrs/sources/{id}/import` answers 202 with a parent job that has one
-`source_import` job per file, so a file that failed retries alone. A file
+`source_import` job per file, so a file that failed retries alone. Cancelling
+the parent cancels the files that have not ended; retrying it runs the failed
+and cancelled files again, and no other. A file
 lands under `prefix`, or under `intake/<kind>/<source name>` when none is
 named, and keeps its remote path. No other route makes such a job, for admins
-either. The server hands the worker identifiers only. The worker reads the job
-and the source itself and checks again:
+either. The server hands a file over when the worker has a free slot, and
+checks at that moment that the job's owner may still write the destination
+bucket. Files of all users wait in one line, oldest first. The server hands
+the worker identifiers only. The worker reads the job and the source itself
+and checks again:
 
-- the job is still running this attempt, and its owner may use the source;
+- the job is still running this attempt, and the source is still its owner's
+  or their project's. A removal from the project after the import was queued
+  is not seen here: cancel the import;
 - the source is server-lane and the site lists its kind and host now;
 - the owner's web policy (session policy rules) does not rule the host out;
 - each connection is `https` to that one host and port, read-only, to an

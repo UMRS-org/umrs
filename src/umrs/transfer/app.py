@@ -2,7 +2,7 @@
 
     GET  /health                   no authentication, says nothing else
     POST /v1/attempts              run one SOURCE_IMPORT attempt (idempotent)
-    GET  /v1/attempts/{id}         running | succeeded | failed
+    GET  /v1/attempts              every known attempt, and the free slots
     POST /v1/tree                  one directory of a source
 
 Every ``/v1`` call carries the shared secret as a bearer token. A call names
@@ -11,7 +11,7 @@ identifiers; the worker reads the job, the source and the site setting itself
 from a host the site does not list, or for a job that does not exist.
 
 Attempts run in a small thread pool and are kept in memory: after a restart
-the worker does not know them, and the server retries those jobs.
+the worker does not know them, and the server hands them over again.
 """
 
 from __future__ import annotations
@@ -37,8 +37,11 @@ logger = logging.getLogger(__name__)
 
 #: Files copied at once (each holds at most one 64 MiB part on disk).
 CONCURRENT_FILES = 4
+#: Attempts taken before they have a thread: the server keeps the rest, and
+#: checks the owner's right to the destination when it hands one over.
+WAITING_FILES = 4
 #: Finished attempts kept for the server to collect.
-KEPT_ATTEMPTS = 5000
+KEPT_ATTEMPTS = 1000
 #: Reasons that mean "not yours, or not there".
 _NOT_FOUND = frozenset({"not_found"})
 
@@ -88,10 +91,12 @@ class Attempts:
         self._pool.submit(self._work, job_id, attempt_id)
         return True
 
-    def get(self, attempt_id: str) -> dict[str, Any] | None:
+    def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            found = self._known.get(attempt_id)
-            return dict(found) if found else None
+            known = {key: dict(value) for key, value in self._known.items()}
+        running = sum(1 for value in known.values() if value["state"] == "running")
+        free = max(0, CONCURRENT_FILES + WAITING_FILES - running)
+        return {"attempts": known, "free": free}
 
     def close(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
@@ -145,11 +150,8 @@ def create_app(
         started = held.start(body["job_id"], body["attempt_id"])
         return JSONResponse({"state": "running", "started": started}, status_code=202)
 
-    async def status(request: Request) -> Response:
-        answer = held.get(request.path_params["attempt_id"])
-        if answer is None:
-            return _refusal(404, "unknown_attempt", "not an attempt of this process")
-        return JSONResponse(answer)
+    async def status(_request: Request) -> Response:
+        return JSONResponse(held.snapshot())
 
     async def tree(request: Request) -> Response:
         body = await _fields(request, "source_id", "user_id", "project_id", "path")
@@ -181,7 +183,7 @@ def create_app(
         routes=[
             Route("/health", health),
             Route("/v1/attempts", _guarded(token, start), methods=["POST"]),
-            Route("/v1/attempts/{attempt_id}", _guarded(token, status)),
+            Route("/v1/attempts", _guarded(token, status), methods=["GET"]),
             Route("/v1/tree", _guarded(token, tree), methods=["POST"]),
         ],
         lifespan=lifespan,

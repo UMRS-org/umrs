@@ -2,7 +2,7 @@
 
 The worker is a process of its own: it alone can open a stored credential
 and it alone contacts a source. This client tells it which job attempt to
-run, asks how that attempt stands, and asks for a directory listing. It
+run, asks how its attempts stand, and asks for a directory listing. It
 sends identifiers only; the worker reads the job and the source itself.
 
 ``UMRS_TRANSFER_URL`` names the worker on the internal network and
@@ -85,14 +85,13 @@ class TransferWorkerClient:
             "POST", "/v1/attempts", json={"job_id": job_id, "attempt_id": attempt_id}
         )
 
-    def attempt(self, attempt_id: str) -> dict[str, Any] | None:
-        """How the attempt stands; None when the worker does not know it."""
-        try:
-            return self._call("GET", f"/v1/attempts/{attempt_id}")
-        except WorkerRefused as exc:
-            if exc.code == "unknown_attempt":
-                return None
-            raise
+    def attempts(self) -> tuple[dict[str, dict[str, Any]], int]:
+        """Every attempt the worker knows, and how many more it takes now."""
+        body = self._call("GET", "/v1/attempts")
+        known, free = body.get("attempts"), body.get("free")
+        if not isinstance(known, dict) or not isinstance(free, int):
+            raise WorkerUnavailable("not an answer of the transfer worker")
+        return known, free
 
     def tree(
         self, source_id: str, user_id: str, project_id: str, path: str

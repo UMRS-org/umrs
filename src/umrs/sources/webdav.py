@@ -264,9 +264,29 @@ def _content_size(prop: Any, is_dir: bool) -> int | None:
 
 
 def _entry_cost(entry: SourceEntry) -> int:
-    """Bound both metadata and declared content represented by a listing."""
+    """What an entry holds in memory (never the size its file declares)."""
 
-    return len(entry.name) + len(entry.path) + (entry.size or 0)
+    texts = (entry.name, entry.path, entry.version, entry.content_type)
+    return sum(len(text or "") for text in texts)
+
+
+def _range_start(response: Any) -> int | None:
+    """The first byte a 206 answer says it holds."""
+
+    headers = getattr(response, "headers", None) or {}
+    named = {str(name).lower(): value for name, value in headers.items()}
+    unit, _, rest = str(named.get("content-range", "")).partition(" ")
+    first = rest.partition("-")[0].strip()
+    return int(first) if unit == "bytes" and first.isdecimal() else None
+
+
+def _require_range(response: Any, offset: int) -> None:
+    """A resumed read must go on at *offset*, and nowhere else."""
+
+    if int(getattr(response, "status_code", 200)) != 206:
+        raise SourceError("WebDAV server ignored the requested Range")
+    if _range_start(response) != offset:
+        raise SourceError("WebDAV server answered another byte range")
 
 
 def _listing_limits(
@@ -483,9 +503,8 @@ class WebDAVSource(SourceAdapter):
         )
         try:
             _check_status(response)
-            status = int(getattr(response, "status_code", 200))
-            if offset and status != 206:
-                raise SourceError("WebDAV server ignored the requested Range")
+            if offset:
+                _require_range(response, offset)
             return _ResponseStream(response)
         except Exception:
             _close_response(response)

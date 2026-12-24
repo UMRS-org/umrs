@@ -805,6 +805,7 @@ def verify_object(
     key: str,
     *,
     declared_sha256: str = "",
+    expected_etag: str = "",
 ) -> VerifyOutcome:
     """Re-read ``bucket/key`` inside UMRS, compare, and record the verdict on
     *conn* (the caller commits).
@@ -814,8 +815,12 @@ def verify_object(
     otherwise, with the reason. A legacy object (no row) is attested on
     demand: it gets a row with the computed hash. Raises
     :class:`ObjectUnreadable` when the object is gone or changed while it
-    was read (the ETag before and after differ): no verdict then."""
+    was read (the ETag before and after differ), or when *expected_etag* names
+    a version another write replaced: no verdict then (the declared hash is
+    that version's, so judging the newer bytes by it would condemn them)."""
     head, etag = _live_version(s3_client, bucket, key)
+    if expected_etag and etag != expected_etag:
+        raise ObjectUnreadable(f"{bucket}/{key}: a newer version replaced this one")
     with _VERIFY_SLOTS:
         got = _reread(s3_client, bucket, key)
     if _live_version(s3_client, bucket, key)[1] != etag:
@@ -838,7 +843,13 @@ def verify_object(
 
 
 def verify_object_pooled(
-    pool: Any, s3_client: Any, bucket: str, key: str, *, declared_sha256: str = ""
+    pool: Any,
+    s3_client: Any,
+    bucket: str,
+    key: str,
+    *,
+    declared_sha256: str = "",
+    expected_etag: str = "",
 ) -> VerifyOutcome:
     """:func:`verify_object` on a pooled connection, committed. Unlike the
     writers' best-effort calls this one raises: a verify with nowhere to
@@ -848,7 +859,12 @@ def verify_object_pooled(
     conn = pool.getconn()
     try:
         outcome = verify_object(
-            s3_client, conn, bucket, key, declared_sha256=declared_sha256
+            s3_client,
+            conn,
+            bucket,
+            key,
+            declared_sha256=declared_sha256,
+            expected_etag=expected_etag,
         )
         conn.commit()
         return outcome

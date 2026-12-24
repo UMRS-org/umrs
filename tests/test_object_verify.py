@@ -545,6 +545,23 @@ def test_a_declared_hash_that_differs_is_a_mismatch() -> None:
     assert (outcome.sha256_state, outcome.reason) == ("mismatch", "declared_sha256_differs")
 
 
+def test_a_version_replaced_before_its_verify_ran_condemns_nothing() -> None:
+    """The declared hash is the older version's: judging the newer bytes by it
+    wrote ``mismatch`` on them, and the janitor then deleted the good object."""
+    s3, db = _S3(), _Db()
+    _stored(s3)
+    with pytest.raises(provenance.ObjectUnreadable, match="newer version"):
+        provenance.verify_object(
+            s3,
+            _Conn(db),
+            OUT,
+            "intake/a.mp4",
+            declared_sha256="0" * 64,
+            expected_etag="an-older-version",
+        )
+    assert db.rows == {}
+
+
 def test_an_object_that_changes_while_read_has_no_verdict() -> None:
     s3, db = _S3(), _Db()
     _stored(s3)

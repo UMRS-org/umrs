@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import types
 
 import pytest
@@ -105,6 +106,48 @@ def test_a_retry_drops_what_its_lost_attempt_left(site, monkeypatch):
     assert site.db.state.reservations == {}
 
 
+def _verified_import(site) -> dict:
+    found = site.run()
+    site.uploads.transition(found["manifest_id"], "verifying", status="verified")
+    site.db.rows[("alice-data", KEY, FINAL_ETAG)][5] = "verified"
+    return found
+
+
+def test_an_object_deleted_since_is_fetched_again(site):
+    """Its provenance row outlives it."""
+    _verified_import(site)
+    site.s3.objects.clear()
+    assert site.run()["state"] == "verifying"
+    assert KEY in site.s3.objects
+
+
+def test_a_clients_copy_does_not_stand_for_the_servers(site):
+    """A client may claim any origin for bytes of its own."""
+    _verified_import(site)
+    row = site.db.rows[("alice-data", KEY, FINAL_ETAG)]
+    row[8] = json.dumps({**json.loads(row[8]), "lane": "client"})
+    assert site.run()["state"] == "verifying"
+    assert len(site.s3.ops("create")) == 2
+
+
+def test_a_job_store_away_for_a_moment_does_not_cost_the_copy(site):
+    site.queue.down = True
+    site.worker.pause = lambda _s: setattr(site.queue, "down", False)
+    assert site.run()["state"] == "verifying"
+    assert len(site.s3.ops("create")) == 1
+
+
+def test_a_completion_that_never_succeeds_leaves_no_object(site):
+    site.queue.down = True
+    assert site.refused() == "intake_refused"
+    assert site.s3.objects == {}
+
+
+def test_long_remote_metadata_is_bounded(site):
+    site.remote.etag = "v" * 300
+    assert site.refused() == "remote_refused"
+
+
 # -- the checks the worker makes itself --------------------------------------------------
 
 
@@ -153,7 +196,7 @@ def service(site):
 
 def test_every_call_needs_the_shared_secret(service):
     for headers in ({}, {"Authorization": "Bearer wrong"}):
-        assert service.get("/v1/attempts/att-1", headers=headers).status_code == 401
+        assert service.get("/v1/attempts", headers=headers).status_code == 401
         assert service.post("/v1/tree", json={}, headers=headers).status_code == 401
         assert service.post("/v1/attempts", json={}, headers=headers).status_code == 401
     assert service.get("/health").json() == {"status": "ok"}
@@ -177,27 +220,41 @@ def _client_over(service) -> TransferWorkerClient:
     return TransferWorkerClient("http://worker", TOKEN, transport=httpx.MockTransport(answer))
 
 
-def _until_done(client: TransferWorkerClient, attempt: str) -> dict:
-    import time
+ATTEMPT = types.SimpleNamespace(attempt_id="att-1")
 
+
+def _check(site):
+    """One status check that reads the worker again (no cached answer)."""
+    lane._view._until = 0.0
+    return asyncio.run(lane.SourceImportStatusChecker().check_status(ATTEMPT, site.job))
+
+
+@pytest.fixture
+def lane_over(monkeypatch):
+    """The job lane with *client* as its worker and a fresh view."""
+
+    def over(client, refusal: str | None = None) -> None:
+        monkeypatch.setattr(lane, "_view", lane._WorkerView())
+        monkeypatch.setattr(lane, "configured_client", lambda: client)
+        monkeypatch.setattr(lane, "_destination_check", lambda *_a: refusal)
+
+    return over
+
+
+def _until_done(site):
     for _ in range(500):
-        found = client.attempt(attempt)
-        if found["state"] != "running":
+        found = _check(site)
+        if found.status != "running":
             return found
         time.sleep(0.01)
     raise AssertionError("never finished")
 
 
-def test_the_job_lane_runs_an_attempt_to_its_result(site, service, monkeypatch):
+def test_the_job_lane_runs_an_attempt_to_its_result(site, service, lane_over):
     client = _client_over(service)
-    monkeypatch.setattr(lane, "configured_client", lambda: client)
-    attempt = types.SimpleNamespace(attempt_id="att-1")
-    check = lane.SourceImportStatusChecker().check_status
-    assert asyncio.run(check(attempt, site.job)).status == "failed"  # not known: lost
-    asyncio.run(lane.SourceImportBackend().submit_job(site.job, attempt))
-    asyncio.run(lane.SourceImportBackend().submit_job(site.job, attempt))
-    _until_done(client, "att-1")
-    done = asyncio.run(check(attempt, site.job))
+    lane_over(client)
+    asyncio.run(lane.SourceImportBackend().submit_job(site.job, ATTEMPT))
+    done = _until_done(site)
     assert (done.status, done.metrics["sha256"]) == ("succeeded", SHA)
     assert len(site.s3.ops("create")) == 1
     assert client.tree("src-1", "alice", "proj-a", "")[0]["name"] == "a.mp4"
@@ -205,13 +262,74 @@ def test_the_job_lane_runs_an_attempt_to_its_result(site, service, monkeypatch):
         client.tree("src-1", "bob", "proj-b", "")
 
 
-def test_a_worker_that_does_not_answer_says_nothing_of_the_attempt(site, monkeypatch):
-    monkeypatch.setattr(lane, "configured_client", lambda: None)
-    attempt = types.SimpleNamespace(attempt_id="att-1")
-    found = asyncio.run(lane.SourceImportStatusChecker().check_status(attempt, site.job))
-    assert found.status == "unknown"
-    with pytest.raises(WorkerUnavailable):
-        asyncio.run(lane.SourceImportBackend().submit_job(site.job, attempt))
+class _Client:
+    """``TransferWorkerClient`` as the lane uses it."""
+
+    def __init__(self, free: int = 1) -> None:
+        self.known, self.free, self.down = {}, free, False
+        self.reads, self.started = 0, []
+
+    def attempts(self):
+        self.reads += 1
+        if self.down:
+            raise WorkerUnavailable("ReadTimeout")
+        return dict(self.known), self.free
+
+    def start(self, job_id: str, attempt_id: str) -> None:
+        assert job_id == "job-1"
+        self.started.append(attempt_id)
+
+
+def test_an_outage_costs_an_attempt_nothing_and_is_asked_once(site, lane_over):
+    """Each check of a hanging worker took its whole timeout, one attempt
+    after the other, and held up every other job of the front."""
+    client = _Client()
+    client.down = True
+    lane_over(client)
+    asyncio.run(lane.SourceImportBackend().submit_job(site.job, ATTEMPT))
+    checker = lane.SourceImportStatusChecker()
+    for _ in range(20):
+        assert asyncio.run(checker.check_status(ATTEMPT, site.job)).status == "unknown"
+    assert client.reads == 1
+    client.down = False
+    assert _check(site).status == "running"
+    assert client.started == ["att-1"]
+
+
+def test_an_attempt_waits_for_a_free_slot(site, lane_over):
+    client = _Client(free=0)
+    lane_over(client)
+    assert (_check(site).status, client.started) == ("running", [])
+    client.free = 1
+    assert (_check(site).status, client.started) == ("running", ["att-1"])
+
+
+def test_an_attempt_a_restart_lost_is_handed_over_again_but_not_for_ever(site, lane_over):
+    client = _Client()
+    lane_over(client)
+    states = [_check(site).status for _ in range(lane.MAX_STARTS + 1)]
+    assert states == ["running"] * lane.MAX_STARTS + ["failed"]
+    assert len(client.started) == lane.MAX_STARTS
+
+
+def test_a_destination_the_owner_lost_is_not_written(site, lane_over):
+    """A share revoked after the import was queued, or an old job run again."""
+    client = _Client()
+    lane_over(client, refusal="files.forbidden")
+    found = _check(site)
+    assert (found.status, client.started) == ("failed", [])
+    assert "destination_refused: files.forbidden" in found.exit_reason
+
+
+def test_the_destination_rule_is_the_upload_routes_own(site, monkeypatch):
+    import umrs.api.sources as mod
+    import umrs.server.step_staging as staging
+
+    monkeypatch.setattr(mod.files_api, "get_s3_config", lambda: site.worker.default_store)
+    monkeypatch.setattr(staging, "bucket_owned_by", lambda b, u: (b, u) == ("alice-data", "alice"))
+    assert lane._destination_check is mod._destination_refusal
+    assert mod._destination_refusal("alice-data", KEY, "alice", "proj-a") is None
+    assert mod._destination_refusal("bob-data", KEY, "alice", "proj-a")
 
 
 def test_an_attempt_never_stays_running_after_a_crash():
@@ -221,7 +339,10 @@ def test_an_attempt_never_stays_running_after_a_crash():
     attempts = Attempts(crash)
     assert attempts.start("job-1", "att-1")
     attempts._pool.shutdown(wait=True)
-    assert attempts.get("att-1") == {"state": "failed", "reason": "failure: RuntimeError"}
+    assert attempts.snapshot() == {
+        "attempts": {"att-1": {"state": "failed", "reason": "failure: RuntimeError"}},
+        "free": 8,
+    }
 
 
 def test_nobody_submits_a_source_import_by_hand():

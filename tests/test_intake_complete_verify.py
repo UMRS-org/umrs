@@ -546,6 +546,16 @@ def test_a_mismatch_leaves_a_newer_version_in_place(client, store, s3, db):
     assert (s3.ops("delete"), store.get(manifest_id).status) == ([], "mismatch")
 
 
+def test_a_record_replaced_before_its_verdict_ends_and_releases(client, store, s3, db, ingest):
+    """No verdict can come for a version that is gone: the record stayed
+    ``verifying`` with its bytes reserved for good."""
+    manifest_id = _uploaded(client)
+    s3.objects[KEY]["ETag"] = '"someone-elses"'
+    _pass(store, db, s3)
+    assert (store.get(manifest_id).status, db.reserved_by("alice")) == ("aborted", 0)
+    assert (s3.ops("delete"), ingest.jobs) == ([], [])
+
+
 def test_no_verdict_yet_leaves_the_record_verifying(client, store, s3, db, ingest):
     manifest_id = _uploaded(client)
     assert _pass(store, db, s3)["verdicts"] == 0

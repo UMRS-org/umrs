@@ -14,6 +14,7 @@ Key methods:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -330,6 +331,52 @@ def claim_venue_scope(
 
 
 #: Parent spec keys a fan-out child inherits when it does not set them.
+_CHILD_DONE = frozenset({JobStatus.COMPLETED.value, JobStatus.ALL_COMPLETE.value})
+
+
+def _fan_out_of(row: Any) -> dict[str, Any]:
+    """The ``_fan_out`` block of a job row's spec."""
+    spec = row["spec"] if isinstance(row["spec"], dict) else json.loads(row["spec"])
+    return spec.get("_fan_out", {})
+
+
+def _fan_out_parent_of(cur: Any, child_job_id: str) -> Any:
+    """The parent row of a fan-out child; None for any other job."""
+    cur.execute("SELECT spec FROM jobs WHERE job_id = %s", (child_job_id,))
+    row = cur.fetchone()
+    if not row or not _fan_out_of(row).get("parent_job_id"):
+        return None
+    cur.execute(
+        "SELECT job_id, status, spec FROM jobs WHERE %s = ANY(fan_out_child_job_ids)",
+        (child_job_id,),
+    )
+    return cur.fetchone()
+
+
+def _unblocked_children(children: list[Any], statuses: dict[str, str]) -> list[str]:
+    """The planned children whose every dependency completed."""
+    return [
+        child["job_id"]
+        for child in children
+        if child["status"] == JobStatus.PLANNED.value
+        and all(
+            statuses.get(dependency) in _CHILD_DONE
+            for dependency in _fan_out_of(child).get("depends_on", [])
+        )
+    ]
+
+
+def _fan_out_status(statuses: set[str]) -> str:
+    """A parent's status from its children's."""
+    if JobStatus.FAILED.value in statuses:
+        return JobStatus.FAILED.value
+    if statuses and statuses <= _CHILD_DONE:
+        return JobStatus.ALL_COMPLETE.value
+    if statuses and statuses <= _CHILD_DONE | {JobStatus.CANCELLED.value}:
+        return JobStatus.CANCELLED.value
+    return JobStatus.RUNNING.value
+
+
 _FAN_OUT_INHERITED_KEYS = ("data_source", "source", "source_uri", "input_uri", "inputs")
 
 
@@ -418,9 +465,7 @@ class JobStore:
         # and an unscoped one wrote venue '' — claimable by every umrs-front
         # server sharing umrs_db (rccs runs refused by ai4s/octopus, R3
         # 2026-10-02). "" (no site.yaml) keeps the pre-venue ANY-claim lane.
-        self.site_name: str = (
-            configured_site_name() if site_name is None else site_name
-        )
+        self.site_name: str = configured_site_name() if site_name is None else site_name
         # WP-10 r2: optional venue-side VectorVersionStore for manifest
         # model-pin enrichment. Boot code may set this on a real venue; it
         # stays None anywhere the venue store is not wired and the manifest
@@ -814,59 +859,75 @@ class JobStore:
             conn.commit()
 
     def _reconcile_fan_out_parent(self, conn: Any, child_job_id: str) -> None:
-        """Unblock dependants and aggregate a fan-out parent after child completion."""
+        """Unblock dependants and aggregate a fan-out parent after a child
+        ended. A cancelled parent stays cancelled."""
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute("SELECT spec FROM jobs WHERE job_id = %s", (child_job_id,))
-            row = cur.fetchone()
-            if not row:
-                return
-            spec = (
-                row["spec"]
-                if isinstance(row["spec"], dict)
-                else json.loads(row["spec"])
-            )
-            parent_id = spec.get("_fan_out", {}).get("parent_job_id")
-            if not parent_id:
-                return
-            cur.execute(
-                "SELECT job_id, status, spec FROM jobs WHERE %s = ANY(fan_out_child_job_ids)",
-                (child_job_id,),
-            )
-            parent = cur.fetchone()
+            parent = _fan_out_parent_of(cur, child_job_id)
             if not parent:
                 return
             cur.execute(
                 "SELECT job_id, status, spec FROM jobs WHERE job_id = ANY(%s)",
-                (parent["spec"].get("_fan_out", {}).get("children", []),),
+                (_fan_out_of(parent).get("children", []),),
             )
             children = cur.fetchall()
             statuses = {child["job_id"]: child["status"] for child in children}
-            completed = {JobStatus.COMPLETED.value, JobStatus.ALL_COMPLETE.value}
-            for child in children:
-                child_spec = (
-                    child["spec"]
-                    if isinstance(child["spec"], dict)
-                    else json.loads(child["spec"])
+            for job_id in _unblocked_children(children, statuses):
+                cur.execute(
+                    """UPDATE jobs SET status = %s, next_run_at = NOW(),
+                       last_state_change_at = NOW() WHERE job_id = %s""",
+                    (JobStatus.QUEUED.value, job_id),
                 )
-                dependencies = child_spec.get("_fan_out", {}).get("depends_on", [])
-                if child["status"] == JobStatus.PLANNED.value and all(
-                    statuses.get(dependency) in completed for dependency in dependencies
-                ):
-                    cur.execute(
-                        """UPDATE jobs SET status = %s, next_run_at = NOW(),
-                           last_state_change_at = NOW() WHERE job_id = %s""",
-                        (JobStatus.QUEUED.value, child["job_id"]),
-                    )
-            if any(status == JobStatus.FAILED.value for status in statuses.values()):
-                parent_status = JobStatus.FAILED.value
-            elif statuses and all(status in completed for status in statuses.values()):
-                parent_status = JobStatus.ALL_COMPLETE.value
-            else:
-                parent_status = JobStatus.RUNNING.value
             cur.execute(
-                "UPDATE jobs SET status = %s, last_state_change_at = NOW() WHERE job_id = %s",
-                (parent_status, parent_id),
+                "UPDATE jobs SET status = %s, last_state_change_at = NOW() "
+                "WHERE job_id = %s AND status <> %s",
+                (
+                    _fan_out_status(set(statuses.values())),
+                    parent["job_id"],
+                    JobStatus.CANCELLED.value,
+                ),
             )
+
+    def _settle_fan_out_parent(self, child_job_id: str) -> None:
+        """:meth:`_reconcile_fan_out_parent` in a transaction of its own."""
+        with self._get_conn() as conn:
+            self._reconcile_fan_out_parent(conn, child_job_id)
+            conn.commit()
+
+    def _cancel_fan_out_children(self, child_ids: list[str], reason: str) -> None:
+        """Cancel the children that have not ended (the parent is already)."""
+        for child_id in child_ids:
+            with contextlib.suppress(InvalidTransitionError, JobNotFoundError):
+                self.cancel_job(child_id, reason)
+
+    def _retry_fan_out(self, parent: Job) -> None:
+        """Requeue a parent's failed and cancelled children, and only those:
+        the parent itself is never run."""
+        with self._get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE jobs SET status = %s, active_attempt_id = NULL, "
+                "last_state_change_at = NOW() "
+                "WHERE job_id = ANY(%s) AND status IN (%s, %s) RETURNING job_id",
+                (
+                    JobStatus.PLANNED.value,
+                    parent.fan_out_child_job_ids,
+                    JobStatus.FAILED.value,
+                    JobStatus.CANCELLED.value,
+                ),
+            )
+            requeued = [row[0] for row in cur.fetchall()]
+            if not requeued:
+                raise InvalidTransitionError(
+                    f"Cannot retry job {parent.job_id} (no child failed or was cancelled)"
+                )
+            cur.execute(
+                "UPDATE jobs SET status = %s, last_state_change_at = NOW() "
+                "WHERE job_id = %s",
+                (JobStatus.RUNNING.value, parent.job_id),
+            )
+            # Queues each planned child whose dependencies are complete.
+            self._reconcile_fan_out_parent(conn, requeued[0])
+            conn.commit()
+        logger.info("Requeued %d children of %s", len(requeued), parent.job_id)
 
     def get_job(self, job_id: str) -> Job:
         """Get job by ID."""
@@ -1999,7 +2060,9 @@ class JobStore:
         """
         Cancel a job (stop scheduling further attempts).
 
-        Does NOT kill running backend jobs.
+        Does NOT kill running backend jobs. A fan-out parent takes the
+        children that have not ended with it; a cancelled child settles its
+        parent.
         Holds advisory lock to prevent races with create_attempt, and waits
         out a short hold of it (``_CANCEL_LOCK_TRIES``): the scheduler's
         create_attempt holds it exactly while a run is being dispatched.
@@ -2019,7 +2082,7 @@ class JobStore:
                             active_attempt_id = NULL,
                             last_state_change_at = %s
                         WHERE job_id = %s AND status NOT IN (%s, %s, %s)
-                        RETURNING job_id
+                        RETURNING job_id, fan_out_child_job_ids
                     """,
                     (
                         JobStatus.CANCELLED.value,
@@ -2031,7 +2094,8 @@ class JobStore:
                     ),
                 )
 
-                if cur.fetchone() is None:
+                row = cur.fetchone()
+                if row is None:
                     raise InvalidTransitionError(
                         f"Cannot cancel job {job_id} (already terminal)"
                     )
@@ -2059,6 +2123,8 @@ class JobStore:
                 conn.commit()
                 logger.info(f"Cancelled job {job_id}: {reason}")
                 METRICS.job_cancelled("durable")
+        self._cancel_fan_out_children(list(row[1] or []), reason)
+        self._settle_fan_out_parent(job_id)
         self.fire_job_terminal(job_id, "cancelled", None, reason)
 
     def reopen_client_job(self, job_id: str) -> list[str]:
@@ -2138,9 +2204,14 @@ class JobStore:
         """
         Force requeue a job (admin operation).
 
-        Resets retry count and requeues immediately.
+        Resets retry count and requeues immediately. A fan-out parent
+        requeues its failed and cancelled children instead.
         Holds advisory lock to prevent races with create_attempt.
         """
+        job = self.get_job(job_id)
+        if job.fan_out_child_job_ids:
+            self._retry_fan_out(job)
+            return
         now = datetime.now(timezone.utc).replace(tzinfo=None)
 
         with self._get_conn() as conn, self._advisory_lock(conn, job_id):

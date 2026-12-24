@@ -15,7 +15,7 @@ from source_import_site import DATA, KEY, SHA, bound_source
 from umrs.data_catalog import provenance
 from umrs.data_catalog.intake_uploads import PgIntakeUploadStore
 from umrs.jobs.models import JobStatus, JobType
-from umrs.jobs.store import JobStore
+from umrs.jobs.store import InvalidTransitionError, JobStore
 from umrs.migrations import apply_migrations
 from umrs.shared.pg import BlockingThreadedConnectionPool
 from umrs.transfer.importer import ImportFailed, import_file
@@ -51,7 +51,10 @@ def database_url():
 def pg(site, database_url):
     """The worker of ``source_import_site`` with every row in PostgreSQL."""
     pool = BlockingThreadedConnectionPool(1, 8, dsn=database_url)
-    _admin(database_url, "TRUNCATE data_sources, jobs, intake_upload_manifests, object_provenance CASCADE")
+    _admin(
+        database_url,
+        "TRUNCATE data_sources, jobs, intake_upload_manifests, object_provenance CASCADE",
+    )
     worker = site.worker
     worker.pool, worker.jobs = pool, JobStore(pool)
     worker.sources, worker.uploads = TransferSourceStore(pool), PgIntakeUploadStore(pool)
@@ -96,6 +99,63 @@ def test_an_attempt_of_a_cancelled_job_does_not_run(pg):
     pg.worker.jobs.cancel_job(job_id)
     with pytest.raises(ImportFailed, match="superseded"):
         import_file(pg.worker, job_id, attempt_id)
+
+
+def _children(site, count: int) -> tuple[str, list[str]]:
+    jobs = site.worker.jobs
+    specs = [{**site.job.spec, "key": f"{KEY}-{n}"} for n in range(count)]
+    parent = jobs.create_fan_out_graph(
+        project_id="proj-a",
+        user_id="alice",
+        parent_job_type=JobType.SOURCE_IMPORT,
+        parent_spec={"source_id": "src-1", "files": count},
+        children=[{"job_type": "source_import", "spec": spec} for spec in specs],
+        max_attempts=1,
+    )
+    return parent, jobs.get_job(parent).fan_out_child_job_ids
+
+
+def _states(site, *job_ids: str) -> list[str]:
+    return [site.worker.jobs.get_job(job_id).status.value for job_id in job_ids]
+
+
+def _end(site, job_id: str, *, well: bool) -> None:
+    jobs = site.worker.jobs
+    attempt = jobs.create_attempt(job_id, "source_import")
+    jobs.mark_attempt_submitted(attempt, "ref")
+    if well:
+        jobs.mark_attempt_succeeded(attempt)
+    else:
+        jobs.mark_attempt_failed(attempt, exit_reason="source_import: x")
+
+
+def test_cancelling_an_import_cancels_its_unfinished_files(pg):
+    parent, children = _children(pg, 3)
+    _end(pg, children[0], well=True)
+    pg.worker.jobs.cancel_job(parent)
+    assert _states(pg, parent, *children) == ["cancelled", "completed", "cancelled", "cancelled"]
+
+
+def test_a_running_file_that_ends_does_not_revive_a_cancelled_import(pg):
+    parent, children = _children(pg, 2)
+    for child in children:
+        pg.worker.jobs.cancel_job(child)
+    assert _states(pg, parent) == ["cancelled"]
+
+
+def test_retrying_an_import_runs_only_what_did_not_succeed(pg):
+    parent, children = _children(pg, 3)
+    _end(pg, children[0], well=True)
+    _end(pg, children[1], well=False)
+    pg.worker.jobs.cancel_job(children[2])
+    assert _states(pg, parent) == ["failed"]
+    pg.worker.jobs.retry_job(parent)
+    assert _states(pg, parent, *children) == ["running", "completed", "queued", "queued"]
+    for child in children[1:]:
+        _end(pg, child, well=True)
+    assert _states(pg, parent) == ["all_complete"]
+    with pytest.raises(InvalidTransitionError):
+        pg.worker.jobs.retry_job(parent)
 
 
 def test_only_the_workers_role_reads_the_sealed_columns(pg, database_url):

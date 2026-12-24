@@ -44,13 +44,18 @@ from umrs.api import _intake_complete as complete
 from umrs.api import _intake_parts as parts
 from umrs.api import _intake_record as record
 from umrs.api import _source_rules as rules
+from umrs.api import files as files_api
 from umrs.data_catalog.intake_uploads import (
     STATUS_UPLOADING,
     STATUS_VERIFIED,
     STATUS_VERIFYING,
     IntakeUploadManifest,
 )
-from umrs.data_catalog.provenance import content_type_for, lookup_many_best_effort
+from umrs.data_catalog.provenance import (
+    content_type_for,
+    live_etag,
+    lookup_many_best_effort,
+)
 from umrs.jobs.models import TERMINAL_JOB_STATUSES, Job, JobType
 from umrs.jobs.source_import import validate_spec
 from umrs.knowledge import ingest_web_policy as web_policy
@@ -65,6 +70,10 @@ logger = logging.getLogger(__name__)
 
 #: Times one file's connection may be opened again after it dropped.
 MAX_REOPENS = 5
+#: Times the intake's completion is asked for.
+COMPLETE_TRIES = 4
+#: Longest remote version and checksum kept (the intake's own bounds).
+MAX_REMOTE_TEXT = 256
 _READ = 1 << 20
 #: A file may take this long, plus one second per MiB: a remote that sends a
 #: byte now and then does not hold a worker thread for ever.
@@ -164,9 +173,10 @@ def open_adapter(
 
 
 def _same_origin(origin: dict[str, Any] | None, wanted: dict[str, Any]) -> bool:
-    """The same version of the same remote file. A remote that names no
+    """The same version of the same remote file, fetched by this lane (a
+    client may claim any origin for its bytes). A remote that names no
     version is never the same: its file may have changed."""
-    keys = ("source_id", "remote_path", "remote_version")
+    keys = ("lane", "source_id", "remote_path", "remote_version")
     if not origin or not wanted.get("remote_version"):
         return False
     return all(origin.get(key) == wanted.get(key) for key in keys)
@@ -174,6 +184,13 @@ def _same_origin(origin: dict[str, Any] | None, wanted: dict[str, Any]) -> bool:
 
 def _summary(state: str, **found: Any) -> dict[str, Any]:
     return {"state": state, **found}
+
+
+def _live_etag(worker: Worker, job: Job) -> str | None:
+    """The version the destination holds now."""
+    bucket, key = job.spec["bucket"], job.spec["key"]
+    store = files_api.bucket_store(bucket, job.project_id, worker.default_store)
+    return live_etag(store.get_client(), bucket, key)
 
 
 def _already_verified(
@@ -184,6 +201,8 @@ def _already_verified(
     if row is None or row.sha256_state != "verified" or row.size != size:
         return None
     if not _same_origin(row.source_ref, origin):
+        return None
+    if _live_etag(worker, job) != row.etag:  # deleted or overwritten since
         return None
     return _summary("already_present", etag=row.etag, sha256=row.sha256, size=size)
 
@@ -227,6 +246,9 @@ def _abort(worker: Worker, manifest: IntakeUploadManifest) -> None:
     try:
         parts.abort_multipart(current, worker.default_store)
         record.abort(worker.uploads, worker.pool, current)
+        # A completion that failed after S3 made the object left it behind.
+        client = parts.store_client(current, worker.default_store)
+        complete.drop_if_ours(client, current)
     except Exception:
         logger.warning("import %s: not aborted", manifest.manifest_id, exc_info=True)
 
@@ -397,11 +419,29 @@ def _new_record(
         expected_parts=count,
         size_declared=size,
         part_size=part_size,
-        content_type=entry.content_type or content_type_for(job.spec["key"]),
+        content_type=(entry.content_type or content_type_for(job.spec["key"]))[:255],
         batch_id=job.spec.get("batch_id") or None,
         origin=origin,
         client_relpath=posixpath.normpath(job.spec["path"].lstrip("/")),
     )
+
+
+def _complete(worker: Worker, manifest_id: str) -> dict[str, Any]:
+    """The intake's completion. It is idempotent, so a store or job database
+    that is away for a moment does not cost the whole copy."""
+    for tries in range(COMPLETE_TRIES, 0, -1):
+        try:
+            return complete.complete_record(
+                worker.uploads.get(manifest_id),
+                store=worker.uploads,
+                pool=worker.pool,
+                default=worker.default_store,
+            )
+        except HTTPException as exc:
+            if exc.status_code < 500 or tries == 1:
+                raise
+            worker.pause(float(4 * (COMPLETE_TRIES - tries + 1)))
+    raise AssertionError("unreachable")
 
 
 def _finish(
@@ -412,10 +452,7 @@ def _finish(
         manifest.manifest_id, STATUS_UPLOADING, sha256_declared=sha256
     ):
         raise ImportFailed("aborted", "the upload was aborted")
-    current = worker.uploads.get(manifest.manifest_id)
-    answer = complete.complete_record(
-        current, store=worker.uploads, pool=worker.pool, default=worker.default_store
-    )
+    answer = _complete(worker, manifest.manifest_id)
     state = answer["status"]
     if state not in (STATUS_VERIFYING, STATUS_VERIFIED):
         raise ImportFailed("not_completed", f"the upload is {state}")
@@ -450,9 +487,10 @@ def _checksum(adapter: WebDAVSource, path: str) -> str | None:
     """The remote's own checksum, when it has one (kept for the record; the
     verdict is ``OBJECT_VERIFY``'s)."""
     try:
-        return adapter.checksum(path)
+        found = adapter.checksum(path)
     except SourceError:
         return None
+    return found if found and len(found) <= MAX_REMOTE_TEXT else None
 
 
 def _run(worker: Worker, job: Job, attempt_id: str) -> dict[str, Any]:
@@ -464,6 +502,8 @@ def _run(worker: Worker, job: Job, attempt_id: str) -> dict[str, Any]:
     entry = adapter.stat(path)
     if entry.is_dir or entry.size is None:
         raise ImportFailed("not_a_file", "it is a directory, or it names no size")
+    if len(entry.version or "") > MAX_REMOTE_TEXT:
+        raise ImportFailed("remote_refused", "the remote version is too long")
     origin = _origin(source, job, entry, _checksum(adapter, path))
     found = _already_here(worker, job, origin, entry.size)
     if found is not None:

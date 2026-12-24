@@ -25,9 +25,11 @@ and no error raised here carries a header or a body.
 from __future__ import annotations
 
 import base64
+import contextlib
 import http.client
 import ipaddress
-import time
+import socket
+import threading
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -42,8 +44,10 @@ from umrs.orchestrator.site_sources import DEFAULT_PORT, host_port_key
 
 READ_METHODS = frozenset({"GET", "HEAD", "PROPFIND"})
 DEFAULT_TIMEOUT = 30.0
-#: One body may take this long, plus a second per MiB it declares: a remote
-#: that sends a byte now and then never trips the socket timeout.
+#: The answer's headers may take this long, and its body that long plus a
+#: second per MiB it declares: a remote that sends a byte now and then never
+#: trips the socket timeout.
+HEADER_SECONDS = 60.0
 BODY_SECONDS = 600.0
 _MIB = 1 << 20
 _PRIVATE = tuple(
@@ -83,33 +87,44 @@ def checked_address(host: str, port: int) -> str:
     return addresses[0]
 
 
-class _Body:
-    """A response body with a time limit over all its reads."""
+class _Deadline:
+    """Shuts one connection's socket down when its time is up.
 
-    def __init__(self, response: Any) -> None:
-        self._response = response
-        self._until = time.monotonic() + BODY_SECONDS + (response.length or 0) / _MIB
+    The plain ``socket.shutdown`` ends the stream under the TLS layer, so a
+    blocked read ends (or fails) and never yields undecrypted bytes."""
 
-    def read(self, size: int) -> bytes:
-        """What one receive gives, at most *size* bytes; ``b""`` at the end."""
-        if time.monotonic() > self._until:
-            raise TimeoutError("the source sends too slowly")
-        return self._response.read1(size)
+    def __init__(self, sock: Any) -> None:
+        self._sock = sock
+        self._timer: threading.Timer | None = None
 
-    def close(self) -> None:
-        self._response.close()
+    def _expire(self) -> None:
+        with contextlib.suppress(OSError):
+            socket.socket.shutdown(self._sock, socket.SHUT_RDWR)
+
+    def set(self, seconds: float) -> None:
+        self.cancel()
+        self._timer = threading.Timer(seconds, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def cancel(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
 
 
 class GuardedResponse:
     """What the adapter reads of an ``http.client`` response."""
 
-    def __init__(self, response: Any, connection: Any) -> None:
-        self.raw = _Body(response)
+    def __init__(self, response: Any, connection: Any, deadline: _Deadline) -> None:
+        self.raw = response
         self.status_code = int(response.status)
         self.headers = dict(response.getheaders())
         self._connection = connection
+        self._deadline = deadline
+        deadline.set(BODY_SECONDS + (response.length or 0) / _MIB)
 
     def close(self) -> None:
+        self._deadline.cancel()
         self.raw.close()
         self._connection.close()
 
@@ -151,8 +166,11 @@ class GuardedSession:
         if self._authorization:
             sent["Authorization"] = self._authorization
         try:
+            connection.connect()
+            deadline = _Deadline(connection.sock)
+            deadline.set(HEADER_SECONDS)
             connection.request(method, path, body=data, headers=sent)
-            return GuardedResponse(connection.getresponse(), connection)
+            return GuardedResponse(connection.getresponse(), connection, deadline)
         except (OSError, http.client.HTTPException):
             connection.close()
             raise

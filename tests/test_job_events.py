@@ -159,16 +159,16 @@ def test_listeners_run_after_the_pooled_connection_is_returned(monkeypatch, path
         store, calls = _store(monkeypatch, _job(max_attempts=1), _fail_rows())
         store.mark_attempt_failed("att-1", "oom")
     elif path == "succeeded":
-        store, calls = _store(monkeypatch, _job(), [("job-1",)])
+        store, calls = _store(monkeypatch, _job(), [("job-1", None)])
         store.mark_attempt_succeeded("att-1")
     else:
-        store, calls = _store(monkeypatch, _job(), [("job-1",)])
+        store, calls = _store(monkeypatch, _job(), [("job-1", None)])
         store.cancel_job("job-1")
     assert calls["held_at_listener"] == [0]
 
 
 def test_succeeded_fires_ingest_and_listener(monkeypatch):
-    store, calls = _store(monkeypatch, _job(), [("job-1",)])
+    store, calls = _store(monkeypatch, _job(), [("job-1", None)])
     store.mark_attempt_succeeded("att-1")
     assert calls["ingest_ok"] == [("job-1", "att-1")]
     assert calls["listener"] == [("job-1", "succeeded", "att-1", "success")]
@@ -188,14 +188,14 @@ def test_requeued_failure_fires_nothing(monkeypatch):
 
 
 def test_cancel_fires_listener_only(monkeypatch):
-    store, calls = _store(monkeypatch, _job(), [("job-1",)])
+    store, calls = _store(monkeypatch, _job(), [("job-1", None)])
     store.cancel_job("job-1", reason="user_cancelled")
     assert calls["listener"] == [("job-1", "cancelled", None, "user_cancelled")]
     assert calls["ingest_ok"] == [] and calls["ingest_fail"] == []
 
 
 def test_listener_error_never_blocks_the_transition(monkeypatch):
-    store, calls = _store(monkeypatch, _job(), [("job-1",)])
+    store, calls = _store(monkeypatch, _job(), [("job-1", None)])
 
     def _boom(*_a):
         raise RuntimeError("listener down")
@@ -214,7 +214,7 @@ def test_process_listener_fires_for_every_store(monkeypatch):
     register_process_job_terminal_listener(fn)
     register_process_job_terminal_listener(fn)  # idempotent
     try:
-        store, _ = _store(monkeypatch, _job(), [("job-1",)])
+        store, _ = _store(monkeypatch, _job(), [("job-1", None)])
         store.cancel_job("job-1")
     finally:
         unregister_process_job_terminal_listener(fn)

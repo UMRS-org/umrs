@@ -26,6 +26,7 @@ if importlib.util.find_spec("defusedxml") is None:
     sys.modules["defusedxml"] = defusedxml
 
 from umrs.sources import (
+    SourceError,
     SourceLimitError,
     SourcePathError,
     WebDAVSource,
@@ -194,6 +195,24 @@ def test_list_depth_one_and_nested_folder_metadata() -> None:
     assert kwargs["headers"]["Depth"] == "1"
     assert kwargs["auth"] == ("alice", "app-password")
     assert kwargs["allow_redirects"] is False
+
+
+def test_large_files_do_not_use_up_the_listing_cap() -> None:
+    session = StubSession()
+    session._propfind = lambda _url, _kw: StubResponse(
+        body=_multistatus([_folder("data/"), _file("data/readme.txt", 5 << 40)])
+    )
+    (entry,) = _source(session).list("")
+    assert entry.size == 5 << 40
+
+
+def test_a_range_that_starts_elsewhere_is_refused() -> None:
+    session = StubSession()
+    session._get = lambda _url, _kw: StubResponse(
+        status_code=206, body=b"me", headers={"content-range": "bytes 0-1/7"}
+    )
+    with pytest.raises(SourceError, match="another byte range"):
+        _source(session).open("readme.txt", offset=5)
 
 
 def test_list_nested_folder_uses_relative_paths() -> None:

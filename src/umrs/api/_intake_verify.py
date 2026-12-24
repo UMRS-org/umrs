@@ -39,6 +39,7 @@ from botocore.exceptions import ClientError
 from fastapi import HTTPException
 
 from umrs.data_catalog.intake_uploads import (
+    STATUS_ABORTED,
     STATUS_MISMATCH,
     STATUS_VERIFIED,
     STATUS_VERIFYING,
@@ -56,6 +57,9 @@ logger = logging.getLogger(__name__)
 
 _ABSENT = frozenset({"404", "NoSuchKey", "NotFound"})
 MISMATCH_NOTE = "the stored bytes do not hash to the declared SHA-256"
+
+
+REPLACED_NOTE = "a newer upload replaced this object before it was verified"
 
 
 def verdict(pool: Any, manifest: IntakeUploadManifest) -> str | None:
@@ -223,6 +227,26 @@ def on_mismatch(
     )
 
 
+def end_replaced(
+    store: Any, pool: Any, manifest: IntakeUploadManifest, default: S3Config
+) -> str | None:
+    """A record without a verdict whose object a newer write replaced: no
+    verdict can come any more, so release the reservation and end it. The
+    newer object is not touched. None while the record's version is live."""
+    live = stored_etag(parts.store_client(manifest, default), manifest)
+    if live is None or live == manifest.final_etag:
+        return None
+    record.release(pool, manifest)
+    store.transition(
+        manifest.manifest_id,
+        STATUS_VERIFYING,
+        status=STATUS_ABORTED,
+        reserved_bytes=0,
+        error_note=REPLACED_NOTE,
+    )
+    return STATUS_ABORTED
+
+
 # -- the reconciler ---------------------------------------------------------------------
 
 
@@ -238,6 +262,8 @@ def reconcile(
         on_verified(store, pool, manifest)
     elif found == STATUS_MISMATCH:
         on_mismatch(store, pool, manifest, default)
+    elif manifest.final_etag:
+        return end_replaced(store, pool, manifest, default)
     return found
 
 

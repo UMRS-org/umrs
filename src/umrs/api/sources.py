@@ -36,13 +36,15 @@ Rules:
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any, NoReturn
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi import Path as FPath
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from umrs.audit.security_events import emit_data
+from umrs.jobs import source_import
 from umrs.knowledge.access_scope import CallerScope, project_writable
 from umrs.security.seal import SealedBlob, SealError
 from umrs.security.source_seal import (
@@ -83,6 +85,10 @@ router = APIRouter(
 
 MAX_IMPORT_PATHS = 1000
 MAX_KEY_CHARS = 1024
+#: Tries of one file. A restart of the server uses one up.
+IMPORT_ATTEMPTS = 5
+#: Tree reads at once: each waits on a remote in a thread every route shares.
+_TREE_SLOTS = threading.BoundedSemaphore(8)
 SOURCE_ID_PATTERN = r"^src-[0-9a-f]{16}$"
 
 #: Tests replace the store; a server builds it on the shared pool.
@@ -494,6 +500,20 @@ def _children(
     return children
 
 
+def _destination_refusal(
+    bucket: str, key: str, user: str, project_id: str
+) -> str | None:
+    """Why *user* may not write *key* now: ``validate_target``'s own code."""
+    try:
+        validate_target(bucket, key, user, project_id, files_api.get_s3_config())
+    except HTTPException as exc:
+        return str((exc.headers or {}).get("x-platform-error-code") or exc.status_code)
+    return None
+
+
+source_import.set_destination_check(_destination_refusal)
+
+
 def _queue(
     record: SourceRecord, body: ImportRequest, user: str, project_id: str
 ) -> str:
@@ -515,6 +535,7 @@ def _queue(
         parent_job_type=JobType.SOURCE_IMPORT,
         parent_spec=parent,
         children=children,
+        max_attempts=IMPORT_ATTEMPTS,
     )
 
 
@@ -599,12 +620,18 @@ def source_tree(
     worker = _worker()
     if refusal is not None or worker is None:
         raise_typed(refusal or _no_worker(record))
+    if not _TREE_SLOTS.acquire(blocking=False):
+        raise_typed(
+            PlatformError.sources("unavailable", "too many listings now; try again")
+        )
     try:
         entries = worker.tree(record.id, user, caller.project_id, path)
     except WorkerUnavailable as exc:
         raise_typed(_no_worker(record), cause=exc)
     except WorkerRefused as exc:
         raise_typed(_remote_failed(record, exc))
+    finally:
+        _TREE_SLOTS.release()
     return {"status": "ok", "source_id": record.id, "path": path, "entries": entries}
 
 

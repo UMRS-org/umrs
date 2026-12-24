@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import http.client
 import http.server
 import threading
+import time
 
 import pytest
 from umrs.knowledge import egress_fetch
@@ -77,10 +80,24 @@ class _Remote(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", "https://files.site-b.example/")
             self.end_headers()
             return
+        if self.path == "/drip-headers":
+            self._drip(b"HTTP/1.1 200 OK\r\nX-Long: ")
+            return
+        if self.path == "/drip-body":
+            self._drip(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+            return
         self.send_response(200)
         self.send_header("Content-Length", "5")
         self.end_headers()
         self.wfile.write(b"hello")
+
+    def _drip(self, start: bytes) -> None:
+        """A byte every 50 ms, each well inside the socket timeout."""
+        with contextlib.suppress(OSError):
+            self.wfile.write(start)
+            for _ in range(200):
+                self.wfile.write(b"x")
+                time.sleep(0.05)
 
     def log_message(self, *_args) -> None:
         return None
@@ -130,9 +147,16 @@ def test_a_redirect_is_returned_and_never_followed(remote):
     assert seen[0][1]["Authorization"] == "Bearer t"
 
 
-def test_a_body_that_takes_too_long_is_given_up(remote, monkeypatch):
-    monkeypatch.setattr(egress, "BODY_SECONDS", -60.0)
-    response = GuardedSession(KEY).request("GET", URL)
-    with pytest.raises(TimeoutError):
-        response.raw.read(5)
-    response.close()
+@pytest.mark.parametrize("path", ["drip-headers", "drip-body"])
+def test_a_remote_that_drips_is_given_up(remote, monkeypatch, path):
+    """Neither trips the socket timeout: a whole request has a time limit."""
+    monkeypatch.setattr(egress, "HEADER_SECONDS", 0.3)
+    monkeypatch.setattr(egress, "BODY_SECONDS", 0.3)
+    started = time.monotonic()
+    body = b""
+    with contextlib.suppress(OSError, http.client.HTTPException):
+        response = GuardedSession(KEY).request("GET", f"https://files.site-a.example/{path}")
+        body = response.raw.read(1000)
+        response.close()
+    assert len(body) < 1000
+    assert time.monotonic() - started < 3

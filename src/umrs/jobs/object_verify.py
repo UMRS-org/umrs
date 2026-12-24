@@ -82,7 +82,12 @@ def _verify(job: Job) -> Any:
     bucket, key = spec["bucket"].strip(), spec["key"].strip()
     client = _ingest_s3_client((job.project_id or "").strip(), bucket)
     return verify_object_pooled(
-        provenance_pool(), client, bucket, key, declared_sha256=spec.get("sha256") or ""
+        provenance_pool(),
+        client,
+        bucket,
+        key,
+        declared_sha256=spec.get("sha256") or "",
+        expected_etag=str(spec.get("etag") or "").strip('"'),
     )
 
 
