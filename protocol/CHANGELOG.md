@@ -15,9 +15,11 @@ removals happen only at a major version (see `errors.py`).
   the setting does not list the kind or the exact host),
   `sources.sealing_unavailable` (503, the server has no transfer recipient
   key; nothing is stored unsealed), `sources.client_lane_source` (409, an
-  import asked of a source the client fetches) and
+  import asked of a source the client fetches),
   `sources.server_lane_unavailable` (503, the import was valid and allowed
-  but no transfer worker runs on this server).
+  but no transfer worker runs on this server, or it does not answer) and
+  `sources.remote_failed` (502, the transfer worker could not read the
+  source).
 - `intake.server_lane_refused` (403): an upload record whose `origin` says
   `lane: "server"`. Only the transfer worker may say so, and no caller is
   one yet (`POST /umrs/uploads/manifests`).

@@ -753,16 +753,130 @@ def test_more_paths_than_the_cap_is_422(client):
     assert _import(client, source["id"], paths=paths).status_code == 422
 
 
-def test_there_is_no_route_that_reads_the_remote(client):
-    """Browsing a source is the transfer worker's: this process has no
-    ``tree`` route and no update route."""
+def test_there_is_no_credential_route_and_no_update_route(client):
+    """Browsing is the transfer worker's: without one it is a named 503."""
     source = _made(client)
     path = f"/umrs/sources/{source['id']}"
-    assert client.get(f"{path}/tree", headers=_headers()).status_code == 404
+    tree = client.get(f"{path}/tree", headers=_headers())
+    assert (tree.status_code, tree.headers[ERROR_HEADER]) == (
+        503,
+        "sources.server_lane_unavailable",
+    )
     assert client.get(f"{path}/credential", headers=_headers()).status_code == 404
     for method in ("put", "patch"):
         resp = getattr(client, method)(path, json={"lane": "server"}, headers=_headers())
         assert resp.status_code == 405
+
+
+# -- with a transfer worker (wave S-5) -------------------------------------------
+
+
+class _Worker:
+    """``TransferWorkerClient`` as the routes use it."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple] = []
+        self.fails: Exception | None = None
+
+    def tree(self, *asked):
+        self.asked.append(asked)
+        if self.fails is not None:
+            raise self.fails
+        return [{"name": "a.mp4", "path": "a.mp4", "is_dir": False}]
+
+
+class _JobStore:
+    def __init__(self) -> None:
+        self.graphs: list[dict] = []
+
+    def create_fan_out_graph(self, **graph) -> str:
+        self.graphs.append(graph)
+        return "job-parent"
+
+
+@pytest.fixture
+def worker(monkeypatch) -> _Worker:
+    import umrs.api.sources as mod
+
+    found = _Worker()
+    monkeypatch.setattr(mod, "_worker", lambda: found)
+    return found
+
+
+@pytest.fixture
+def jobs(monkeypatch) -> _JobStore:
+    import umrs.api.jobs as jobs_mod
+
+    found = _JobStore()
+    monkeypatch.setattr(jobs_mod, "get_job_store", lambda: found)
+    return found
+
+
+def test_an_import_queues_one_job_per_file(client, worker, jobs, audit):
+    source = _made(client)
+    resp = _import(client, source["id"], paths=["cam/a.mp4", "/cam/b.mp4"], batch_id="b-1")
+    assert resp.status_code == 202, resp.text
+    assert resp.json() == {"status": "queued", "job_id": "job-parent", "files": 2}
+    (graph,) = jobs.graphs
+    assert (graph["user_id"], graph["project_id"]) == ("alice", "proj-a")
+    assert [child["spec"] for child in graph["children"]] == [
+        {
+            "source_id": source["id"],
+            "path": path,
+            "bucket": "alice-data",
+            "key": f"intake/webdav/nc-lab/cam/{name}",
+            "batch_id": "b-1",
+        }
+        for path, name in (("cam/a.mp4", "a.mp4"), ("/cam/b.mp4", "b.mp4"))
+    ]
+    (event,) = _events(audit, "data.import_queued")
+    assert (event["details"]["job_id"], event["details"]["files"]) == ("job-parent", 2)
+    assert SECRET not in json.dumps(graph, default=str)
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"paths": ["a.mp4", "/a.mp4"]},  # one destination for two files
+        {"prefix": "../bob"},
+        {"paths": ["a" * 1020]},
+    ],
+)
+def test_a_destination_that_is_refused_queues_nothing(client, worker, jobs, over):
+    source = _made(client)
+    assert _import(client, source["id"], **over).status_code in (400, 403, 422)
+    assert jobs.graphs == []
+
+
+def test_the_tree_is_what_the_worker_reads(client, worker):
+    source = _made(client)
+    path = f"/umrs/sources/{source['id']}/tree"
+    resp = client.get(path, params={"path": "cam"}, headers=_headers())
+    assert resp.json()["entries"][0]["name"] == "a.mp4"
+    assert worker.asked == [(source["id"], "alice", "proj-a", "cam")]
+    assert client.get(path, headers=_headers("bob", "proj-b")).status_code == 404
+    assert client.get(path, params={"path": "../x"}, headers=_headers()).status_code == 400
+    assert len(worker.asked) == 1
+
+
+def test_a_failed_tree_names_the_reason(client, worker):
+    from umrs.sources.worker_client import WorkerRefused, WorkerUnavailable
+
+    source = _made(client)
+    answers = []
+    for exc in (
+        WorkerRefused("remote_refused", "HTTP status 401"),
+        WorkerRefused("not_found", "gone"),
+        WorkerUnavailable("ConnectError"),
+    ):
+        worker.fails = exc
+        resp = client.get(f"/umrs/sources/{source['id']}/tree", headers=_headers())
+        answers.append((resp.status_code, resp.headers[ERROR_HEADER]))
+    assert answers == [
+        (502, "sources.remote_failed"),
+        (404, "sources.not_found"),
+        (503, "sources.server_lane_unavailable"),
+    ]
 
 
 # -- the adapter a worker will build from a record ----------------------------------------------

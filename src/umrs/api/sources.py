@@ -4,7 +4,8 @@
     GET    /umrs/sources               the sources the caller may use
     GET    /umrs/sources/{id}          one of them
     DELETE /umrs/sources/{id}          disconnect (tombstone; the credential is erased)
-    POST   /umrs/sources/{id}/import   ask the server to import files from it
+    GET    /umrs/sources/{id}/tree     one directory of it (server lane)
+    POST   /umrs/sources/{id}/import   queue files of it for import (server lane)
 
 Rules:
 
@@ -23,9 +24,13 @@ Rules:
   the exact host (``_source_rules``). A ``client`` source holds no credential:
   the researcher's machine fetches, and the credential stays there.
 * This process never contacts a source. Browsing one (the ``tree`` read)
-  and fetching from one are the transfer worker's; until that worker runs,
-  an import that is valid and allowed is refused with
-  ``sources.server_lane_unavailable`` and nothing is queued.
+  and fetching from one are the transfer worker's (``umrs.transfer``), which
+  checks the source, its owner and the site setting again by itself. On a
+  server without a worker both answer ``sources.server_lane_unavailable``
+  and nothing is queued.
+* An import becomes one durable ``SOURCE_IMPORT`` job per file under one
+  parent, so a file that failed retries alone. The bucket and every
+  destination key are checked before anything is queued.
 """
 
 from __future__ import annotations
@@ -33,12 +38,12 @@ from __future__ import annotations
 import logging
 from typing import Any, NoReturn
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi import Path as FPath
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from umrs.audit.security_events import emit_data
-from umrs.knowledge.access_scope import CallerScope
+from umrs.knowledge.access_scope import CallerScope, project_writable
 from umrs.security.seal import SealedBlob, SealError
 from umrs.security.source_seal import (
     SourceBinding,
@@ -55,10 +60,16 @@ from umrs.sources.records import (
     new_source_id,
     visible_to,
 )
+from umrs.sources.worker_client import (
+    TransferWorkerClient,
+    WorkerRefused,
+    WorkerUnavailable,
+    configured_client,
+)
 
 from . import _source_rules as rules
 from . import files as files_api
-from ._intake_record import remote_path_problem
+from ._intake_record import remote_path_problem, validate_target
 from ._scope_identity import get_caller_scope
 from .typed_errors import PlatformError, raise_typed
 
@@ -71,6 +82,7 @@ router = APIRouter(
 )
 
 MAX_IMPORT_PATHS = 1000
+MAX_KEY_CHARS = 1024
 SOURCE_ID_PATTERN = r"^src-[0-9a-f]{16}$"
 
 #: Tests replace the store; a server builds it on the shared pool.
@@ -416,9 +428,9 @@ def _no_worker(record: SourceRecord) -> PlatformError:
         {
             "error": "server_lane_unavailable",
             "source_id": record.id,
-            "message": "server lane not available: this server runs no "
-            "transfer worker, so nothing was queued; a client can fetch "
-            "the files itself and upload them",
+            "message": "server lane not available: no transfer worker "
+            "answers on this server, so nothing was queued; a client can "
+            "fetch the files itself and upload them",
         },
     )
 
@@ -435,29 +447,165 @@ def _client_lane(record: SourceRecord) -> PlatformError:
     )
 
 
-@router.post("/{source_id}/import")
+def _server_lane_error(record: SourceRecord) -> PlatformError | None:
+    """Why the server may not fetch from *record*, else None."""
+    if record.lane == LANE_CLIENT:
+        return _client_lane(record)
+    return rules.server_lane_refusal(record.kind, record.host)
+
+
+def destination_key(record: SourceRecord, prefix: str, path: str) -> str:
+    """Where one remote file lands: the remote layout under *prefix*, or
+    under ``intake/<kind>/<source name>`` when the caller names none."""
+    base = prefix.strip("/") or f"intake/{record.kind}/{record.name}"
+    relative = "/".join(seg for seg in path.split("/") if seg)
+    key = f"{base}/{relative}"
+    if not relative or len(key) > MAX_KEY_CHARS:
+        raise_typed(
+            PlatformError.sources(
+                "bad_request", f"a destination key is 1 to {MAX_KEY_CHARS} characters"
+            )
+        )
+    return key
+
+
+def _children(
+    record: SourceRecord, body: ImportRequest, user: str, project_id: str
+) -> list[dict[str, Any]]:
+    """One ``SOURCE_IMPORT`` child per file, each with a key the caller may
+    write; one key that is refused refuses the request."""
+    default = files_api.get_s3_config()
+    children = []
+    for path in body.paths:
+        key = destination_key(record, body.prefix, path)
+        spec = {
+            "source_id": record.id,
+            "path": path,
+            "bucket": body.bucket,
+            "key": validate_target(body.bucket, key, user, project_id, default),
+        }
+        if body.batch_id:
+            spec["batch_id"] = body.batch_id
+        children.append({"job_type": "source_import", "spec": spec})
+    if len({child["spec"]["key"] for child in children}) != len(children):
+        raise_typed(
+            PlatformError.sources("bad_request", "two paths have one destination key")
+        )
+    return children
+
+
+def _queue(
+    record: SourceRecord, body: ImportRequest, user: str, project_id: str
+) -> str:
+    """The parent job's id, once every child is stored."""
+    from umrs.jobs.models import JobType
+
+    from .jobs import get_job_store
+
+    children = _children(record, body, user, project_id)
+    parent = {
+        "source_id": record.id,
+        "bucket": body.bucket,
+        "batch_id": body.batch_id,
+        "files": len(children),
+    }
+    return get_job_store().create_fan_out_graph(
+        project_id=project_id,
+        user_id=user,
+        parent_job_type=JobType.SOURCE_IMPORT,
+        parent_spec=parent,
+        children=children,
+    )
+
+
+@router.post("/{source_id}/import", status_code=status.HTTP_202_ACCEPTED)
 def import_from_source(
     body: ImportRequest,
     request: Request,
     source_id: str = FPath(..., pattern=SOURCE_ID_PATTERN),
     caller: CallerScope = Depends(get_caller_scope),
 ) -> dict[str, Any]:
-    """Ask the server to import files from a server-lane source into one of
-    the caller's buckets. Checked in this order: the source is the caller's
-    (404), the bucket is (403), the source is server-lane (409), the site
-    still allows its kind and host (409), a transfer worker runs (503).
+    """Queue files of a server-lane source for import into one of the
+    caller's buckets; answers the parent job. Checked in this order: the
+    source is the caller's (404), the bucket is (403), the caller may write
+    in their project (403), the source is server-lane (409), the site still
+    allows its kind and host (409), a transfer worker is set up (503), every
+    destination key may be written.
 
     # auth: verified
     """
     user = _require_user(caller)
     record = _visible(_get_store(request), source_id, caller)
     files_api._require_owned_bucket(body.bucket, user)
-    if record.lane == LANE_CLIENT:
-        _refuse_import(caller, record, body, _client_lane(record))
-    refusal = rules.server_lane_refusal(record.kind, record.host)
-    # No transfer worker exists yet (the SOURCE_IMPORT job is its wave):
-    # a request that passed every check is refused by name, never queued.
-    _refuse_import(caller, record, body, refusal or _no_worker(record))
+    if not caller.project_id or not project_writable(caller.project_id, caller):
+        raise_typed(
+            PlatformError.sources(
+                "forbidden", "an import needs a project you may write"
+            )
+        )
+    refusal = _server_lane_error(record)
+    if refusal is None and _worker() is None:
+        refusal = _no_worker(record)
+    if refusal is not None:
+        _refuse_import(caller, record, body, refusal)
+    job_id = _queue(record, body, user, caller.project_id)
+    _audit(
+        "data.import_queued",
+        caller,
+        record,
+        bucket=body.bucket,
+        files=len(body.paths),
+        job_id=job_id,
+    )
+    return {"status": "queued", "job_id": job_id, "files": len(body.paths)}
+
+
+# -- browse ----------------------------------------------------------------------
+
+
+def _worker() -> TransferWorkerClient | None:
+    """The site's transfer worker (tests replace it)."""
+    return configured_client()
+
+
+def _remote_failed(record: SourceRecord, exc: WorkerRefused) -> PlatformError:
+    """The worker's refusal; a source gone meanwhile is the usual 404."""
+    if exc.code == "not_found":
+        return PlatformError.sources("not_found", f"source {record.id} not found")
+    return PlatformError.sources(
+        "remote_failed",
+        {"error": "remote_failed", "reason": exc.code, "message": exc.message},
+    )
+
+
+@router.get("/{source_id}/tree")
+def source_tree(
+    request: Request,
+    source_id: str = FPath(..., pattern=SOURCE_ID_PATTERN),
+    path: str = Query("", max_length=1024),
+    caller: CallerScope = Depends(get_caller_scope),
+) -> dict[str, Any]:
+    """The entries of one directory of a server-lane source, as the transfer
+    worker reads them. A client-lane source is browsed by the client.
+
+    # auth: verified
+    """
+    user = _require_user(caller)
+    record = _visible(_get_store(request), source_id, caller)
+    problem = remote_path_problem(path) if path else None
+    if problem:
+        raise_typed(PlatformError.sources("bad_request", problem))
+    refusal = _server_lane_error(record)
+    worker = _worker()
+    if refusal is not None or worker is None:
+        raise_typed(refusal or _no_worker(record))
+    try:
+        entries = worker.tree(record.id, user, caller.project_id, path)
+    except WorkerUnavailable as exc:
+        raise_typed(_no_worker(record), cause=exc)
+    except WorkerRefused as exc:
+        raise_typed(_remote_failed(record, exc))
+    return {"status": "ok", "source_id": record.id, "path": path, "entries": entries}
 
 
 __all__ = ["router"]

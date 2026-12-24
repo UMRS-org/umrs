@@ -1645,6 +1645,12 @@ def _object_verify_backend() -> OrchestratorBackend:
     return ObjectVerifyBackend()
 
 
+def _source_import_backend() -> OrchestratorBackend:
+    from .source_import import SourceImportBackend
+
+    return SourceImportBackend()
+
+
 def _mcp_server_backend() -> OrchestratorBackend:
     from .mcp_server import build_mcp_server_services
 
@@ -1659,6 +1665,8 @@ _LAZY_BACKENDS: dict[JobType, Callable[[], OrchestratorBackend]] = {
     # ADR-115 D-5 (MB-S2c): OBJECT_VERIFY re-reads one object and records
     # its SHA-256 verdict on object_provenance.
     JobType.OBJECT_VERIFY: _object_verify_backend,
+    # ADR-131 S-5: SOURCE_IMPORT hands one file to the transfer worker.
+    JobType.SOURCE_IMPORT: _source_import_backend,
 }
 
 
@@ -1768,6 +1776,9 @@ def create_status_checker(
     from .object_verify import ObjectVerifyStatusChecker
 
     checker.register(JobType.OBJECT_VERIFY, ObjectVerifyStatusChecker())
+    from .source_import import SourceImportStatusChecker
+
+    checker.register(JobType.SOURCE_IMPORT, SourceImportStatusChecker())
     checker.register(JobType.CLEANUP, CleanupStatusChecker(registry=registry))
 
     if include_model_download:

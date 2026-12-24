@@ -355,16 +355,21 @@ def test_source_ref_holds_every_origin_key(client, db):
     assert ref["intake_upload"] == manifest_id
 
 
-def test_a_server_lane_record_is_recorded_as_server(client, store, db):
-    """A record whose origin says ``server`` (only the transfer worker's
-    create may say so; a caller's is refused, wave S-4) completes as such."""
+def test_a_server_lane_record_takes_nothing_from_its_owner(client, store, db):
+    """A record whose origin says ``server`` (only the transfer worker makes
+    one) takes no part and no completion from its owner, who could otherwise
+    put their own bytes under the server's word (wave S-5). They may abort it."""
     manifest_id = _create(client, origin={"kind": "webdav", "remote_path": "/c.mp4"})
+    _send(client, manifest_id)
     manifest = store.get(manifest_id)
     manifest.origin = {**manifest.origin, "lane": "server"}
     store.save(manifest)
-    _send(client, manifest_id)
-    assert _complete(client, manifest_id).status_code == 200
-    assert json.loads(db.row()["source_ref"])["lane"] == "server"
+    path = f"/umrs/uploads/manifests/{manifest_id}"
+    headers = {**_headers(), "X-Part-SHA256": _sha(PARTS[0])}
+    refused = client.put(f"{path}/parts/1", content=PARTS[0], headers=headers)
+    assert (refused.status_code, _complete(client, manifest_id).status_code) == (409, 409)
+    assert db.rows == {}
+    assert client.delete(path, headers=_headers()).status_code == 200
 
 
 def test_a_caller_cannot_make_a_server_lane_record(client, store):

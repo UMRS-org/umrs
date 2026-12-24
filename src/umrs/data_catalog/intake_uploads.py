@@ -98,8 +98,16 @@ class IntakeUploadManifest:
 
     @property
     def is_record(self) -> bool:
-        """Made by the I-1 create form (owner is a user, bytes reserved)."""
-        return bool(self.sha256_declared)
+        """An upload record (owner is a user, bytes reserved): made by the
+        I-1 create form, or by the transfer worker, whose record gets its
+        SHA-256 once the file was read."""
+        return bool(self.sha256_declared) or self.is_server_lane
+
+    @property
+    def is_server_lane(self) -> bool:
+        """The site's transfer worker fetches these bytes (ADR-131 D-6). No
+        create body can say so (``_intake_record.require_origin_lane``)."""
+        return (self.origin or {}).get("lane") == "server"
 
     def missing_parts(self) -> list[int]:
         have = set(self.received_parts)
@@ -519,6 +527,7 @@ _TRANSITION_COLUMNS = {
     "size_bytes": "size_bytes = %s",
     "reserved_bytes": "reserved_bytes = %s",
     "error_note": "error_note = %s",
+    "sha256_declared": "sha256_declared = %s",
     "assembled_at": "assembled_at = to_timestamp(%s)",
 }
 

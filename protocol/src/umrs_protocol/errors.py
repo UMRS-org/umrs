@@ -561,6 +561,8 @@ SOURCES_ERRORS = {
     "sources.client_lane_source": 409,
     # An import was valid and allowed, but no transfer worker runs here.
     "sources.server_lane_unavailable": 503,
+    # The transfer worker answered, but could not read the source.
+    "sources.remote_failed": 502,
 }
 
 KNOWLEDGEGUARD_ERRORS = {
