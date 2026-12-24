@@ -2160,13 +2160,15 @@ class StepExecutorNameError(ValueError):
     """A step executor name no lane has. Neither the server nor a run starts on it."""
 
 
-def _executor_name(raw: str | None) -> str:
-    """*raw* as a :data:`_BUILDERS` key; unset or blank is ``inproc``.
+def _executor_name(raw: Any) -> str:
+    """*raw* as a :data:`_BUILDERS` key; unset (None) or blank is ``inproc``.
 
-    An unknown name raises: read as ``inproc``, a misspelt container or
+    An unknown name raises, and so does a site file value that is not text
+    (YAML reads ``kind: off`` as false): read as ``inproc``, a misspelt container or
     cluster lane would run step code inside the server.
     """
-    chosen = (raw or "").strip().lower() or "inproc"
+    text = "" if raw is None else raw
+    chosen = (text.strip().lower() or "inproc") if isinstance(text, str) else None
     if chosen not in _BUILDERS:
         raise StepExecutorNameError(
             f"unknown step executor {raw!r}: UMRS_STEP_EXECUTOR "
@@ -2175,8 +2177,8 @@ def _executor_name(raw: str | None) -> str:
     return chosen
 
 
-def _site_executor_kind() -> str | None:
-    """``step_executor.kind`` of the site file, or None without a readable one."""
+def _site_executor_kind() -> Any:
+    """``step_executor.kind`` of the site file as written, or None without a readable one."""
     try:
         from umrs.orchestrator.site_config import get_site_config
 

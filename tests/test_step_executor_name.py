@@ -7,6 +7,7 @@ workflow's steps inside the server process.
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from umrs.orchestrator.site_config import reset_site_config
@@ -124,8 +125,69 @@ def test_the_workflows_own_mode_does_not_read_the_setting(tmp_path, monkeypatch)
 # -- the server start -------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("where", ["environment", "site file"])
-def test_an_unknown_executor_stops_the_server(monkeypatch, site, where):
+NOT_NAMES = [BAD, "5", "[podman]", "off"]  # as YAML: text, a number, a list, false
+
+
+class RuntimeStarted(Exception):
+    """main() got as far as the job scheduler, which dispatches queued runs."""
+
+
+@pytest.fixture
+def server_main(tmp_path, monkeypatch):
+    """server_umrs.main() with everything it does before the scheduler stubbed."""
+    pytest.importorskip("fastapi")
+    import server_umrs
+    from umrs.server import step_staging
+
+    for name in ("WEB_CONCURRENCY", "UMRS_REQUIRE_PLAN_KEY", "UMRS_REGISTRY_READ_ONLY"):
+        monkeypatch.delenv(name, raising=False)
+    for name in (
+        "configure_server_logging",
+        "EphemeralStore",
+        "ThreadPoolManager",
+        "create_umrs_server_db_user",
+        "create_server_db_pool",
+        "TaskManager",
+        "reconcile_status_on_startup",
+    ):
+        monkeypatch.setattr(server_umrs, name, MagicMock())
+    monkeypatch.setattr(step_staging, "register_bucket_registry", MagicMock())
+    monkeypatch.setattr(server_umrs, "check_umrs_config_directory", lambda: str(tmp_path))
+    config = tuple(MagicMock() for _ in range(4))
+    monkeypatch.setattr(server_umrs, "perform_initial_config", lambda *_a, **_k: config)
+    monkeypatch.setattr(
+        server_umrs, "start_durable_job_runtime_from_env", MagicMock(side_effect=RuntimeStarted)
+    )
+    monkeypatch.setattr(server_umrs.sys, "argv", ["umrs-server"])
+    return server_umrs.main
+
+
+@pytest.mark.parametrize("kind", [None, *NOT_NAMES])
+def test_the_server_refuses_before_it_dispatches_queued_runs(
+    monkeypatch, site, server_main, caplog, kind
+):
+    """Dispatched first, every queued run would end as failed for good.
+    ``None``: the bad name is the environment's."""
+    if kind is None:
+        monkeypatch.setenv(ENV, BAD)
+    else:
+        site(f"step_executor:\n  kind: {kind}\n")
+    monkeypatch.setenv("UMRS_HTTP_SIDECAR_ENABLED", "false")
+    with pytest.raises(SystemExit) as refused:
+        server_main()
+    assert refused.value.code == 78
+    assert "refuses to start: unknown step executor" in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["podman", "''", "null"])
+def test_the_server_starts_on_a_known_or_blank_executor(site, server_main, kind):
+    site(f"step_executor:\n  kind: {kind}\n")
+    with pytest.raises(RuntimeStarted):
+        server_main()
+
+
+@pytest.mark.parametrize("kind", [None, *NOT_NAMES])
+def test_an_unknown_executor_stops_an_app_started_without_main(monkeypatch, site, kind):
     pytest.importorskip("fastapi")
     from umrs.server import http_sidecar
 
@@ -135,10 +197,10 @@ def test_an_unknown_executor_stops_the_server(monkeypatch, site, where):
     def leave(code: int) -> None:
         raise Exited(code)
 
-    if where == "environment":
+    if kind is None:
         monkeypatch.setenv(ENV, BAD)
     else:
-        site(f"step_executor:\n  kind: {BAD}\n")
+        site(f"step_executor:\n  kind: {kind}\n")
     monkeypatch.setattr(http_sidecar, "_build_db_pool", lambda _app: None)
     monkeypatch.setattr(http_sidecar.logging, "shutdown", lambda: None)
     monkeypatch.setattr(http_sidecar.os, "_exit", leave)
