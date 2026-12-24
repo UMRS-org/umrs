@@ -25,7 +25,7 @@ name: UMRS Security
 on:
   pull_request:
   push:
-    branches: [main]   # CodeQL needs main's results to compare PRs against
+    branches: [main, devel]   # CodeQL compares a PR with its base branch's results
   schedule:
     - cron: '41 4 * * 1'   # Mondays 04:41 UTC: new advisories against an unchanged lock
   workflow_dispatch:

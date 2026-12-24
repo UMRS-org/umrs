@@ -27,6 +27,7 @@ from umrs.data_catalog.schema import CatalogObjectMeta, CatalogState
 _MIGRATIONS = Path(__file__).resolve().parents[1] / "src" / "umrs" / "migrations"
 _MIGRATION_SQL = _MIGRATIONS / "0054_catalog_objects.sql"
 _VISIBILITY_SQL = _MIGRATIONS / "0093_catalog_objects_visibility.sql"
+_FACETS_SQL = _MIGRATIONS / "0170_catalog_object_facets.sql"
 
 
 def ci_shape_db_url() -> str | None:
@@ -58,6 +59,7 @@ class _CatalogMetaStoreCases:
                 cur.execute("DROP TABLE IF EXISTS catalog_objects CASCADE")
                 cur.execute(_MIGRATION_SQL.read_text())
                 cur.execute(_VISIBILITY_SQL.read_text())
+                cur.execute(_FACETS_SQL.read_text())
             conn.commit()
         finally:
             pool.putconn(conn)
@@ -72,6 +74,7 @@ class _CatalogMetaStoreCases:
                 # Restore the migrated shape for later suites on a shared DB.
                 cur.execute(_MIGRATION_SQL.read_text())
                 cur.execute(_VISIBILITY_SQL.read_text())
+                cur.execute(_FACETS_SQL.read_text())
             conn.commit()
         finally:
             pool.putconn(conn)

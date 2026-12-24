@@ -51,6 +51,17 @@ def graph_id_is_default(graph_id: str, project_id: str | None) -> bool:
     return graph_id == default_graph_id(project_id)
 
 
+class GraphAccessChanged(Exception):
+    """Raised when the access list is no longer the one the caller judged."""
+
+
+def _access_list(value: Any) -> list[str]:
+    """A stored access column as a list of entries; anything else is []."""
+    if isinstance(value, str):
+        value = json.loads(value)
+    return [str(entry) for entry in value] if isinstance(value, list) else []
+
+
 def _iso(value: Any) -> str | None:
     """Serialize a datetime-ish column value; None/str pass through safely."""
     if value is None:
@@ -65,12 +76,7 @@ def _row_to_graph(row: dict[str, Any]) -> KnowledgeGraphMeta:
     for key in ("provenance",):
         if isinstance(data.get(key), str):
             data[key] = json.loads(data[key])
-    access = data.get("access")
-    if isinstance(access, str):
-        access = json.loads(access)
-    data["access"] = (
-        [str(entry) for entry in access] if isinstance(access, list) else []
-    )
+    data["access"] = _access_list(data.get("access"))
     return KnowledgeGraphMeta(**data)
 
 
@@ -500,15 +506,52 @@ class GraphRegistryStore(_SyncPoolStore):
             rows = cur.fetchall()
         return [_row_to_graph(row) for row in rows]
 
-    def set_access(self, graph_id: str, access: list[str]) -> KnowledgeGraphMeta | None:
-        """Replace the row's ADR-080 access list (validated upstream)."""
+    def list_graphs_by_id(
+        self, graph_ids: list[str], *, status: str | None = None
+    ) -> list[KnowledgeGraphMeta]:
+        """The rows of these ids; an id without a row is left out."""
+        where = "graph_id = ANY(%s)"
+        params: list[Any] = [graph_ids]
+        if status:
+            where += " AND status = %s"
+            params.append(status)
         with self._cursor() as cur:
+            cur.execute(
+                f"SELECT {_GRAPH_COLUMNS} FROM knowledge_graphs "
+                f"WHERE {where} ORDER BY created_at",
+                tuple(params),
+            )
+            rows = cur.fetchall()
+        return [_row_to_graph(row) for row in rows]
+
+    def set_access(
+        self, graph_id: str, access: list[str], *, judged: list[str] | None = None
+    ) -> KnowledgeGraphMeta | None:
+        """Replace the row's ADR-080 access list (validated upstream).
+
+        *judged* is the list the share gate read: when it was changed since,
+        nothing is written and GraphAccessChanged is raised.
+        """
+        with self._cursor() as cur:
+            if judged is not None:
+                _check_judged_access(cur, graph_id, judged)
             cur.execute(
                 "UPDATE knowledge_graphs SET access = %s::jsonb, updated_at = now() "
                 "WHERE graph_id = %s",
                 (json.dumps(list(access)), graph_id),
             )
         return self.get_graph(graph_id)
+
+
+def _check_judged_access(cur: Any, graph_id: str, judged: list[str]) -> None:
+    """Lock the graph row and compare its access list with *judged*."""
+    cur.execute(
+        "SELECT access FROM knowledge_graphs WHERE graph_id = %s FOR UPDATE",
+        (graph_id,),
+    )
+    row = cur.fetchone()
+    if row is not None and _access_list(row["access"]) != judged:
+        raise GraphAccessChanged(graph_id)
 
 
 _PROPOSAL_COLUMNS = (

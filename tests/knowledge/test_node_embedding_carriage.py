@@ -10,6 +10,13 @@ import pytest
 from umrs.knowledge import bundle_import as bi
 from umrs.knowledge.bundle_export import KnowledgeExportEngine, _parse_vector_text
 from umrs.knowledge.bundle_reader import ExportBundleWriter
+from umrs.knowledge.embedding_space_guard import SELECT_SPACES_SQL
+from umrs.knowledge.embedding_spaces import (
+    BUNDLED_SPACE,
+    COLUMNS,
+    UnregisteredEmbeddingModel,
+    space_to_row,
+)
 
 
 class _ExportPool:
@@ -87,9 +94,16 @@ def test_destination_trust_rule(row, dest, trusted):
 
 
 class _Conn:
-    def __init__(self, fail_ids=()):
+    def __init__(self, fail_ids=(), *, registered=True):
         self.inserted = []
         self._fail = set(fail_ids)
+        self._registered = registered
+
+    async def fetch(self, sql, *args):
+        assert sql == SELECT_SPACES_SQL and not args
+        if not self._registered:
+            return []
+        return [dict(zip(COLUMNS, space_to_row(BUNDLED_SPACE), strict=True))]
 
     async def execute(self, _sql, *args):
         if args[0] in self._fail:
@@ -156,6 +170,29 @@ async def test_import_lands_trusted_rows_under_destination_model(tmp_path, monke
         "[0.1,0.2]",
         "h",
     )
+
+
+@pytest.mark.asyncio
+async def test_import_refuses_unregistered_destination_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("UMRS_KNOWLEDGE_EMBED_MODEL", "/opt/models/not-registered")
+    rows = [
+        {
+            "node_id": "n1",
+            "model_name": "/other/not-registered",
+            "dimension": 2,
+            "embedding": [0.1, 0.2],
+            "content_hash": "h",
+        }
+    ]
+    conn = _Conn(registered=False)
+    engine = bi.KnowledgeImportEngine(store=SimpleNamespace(_pool=_Pool(conn)), secret_key="")
+    result = bi.KnowledgeImportResult()
+
+    with pytest.raises(UnregisteredEmbeddingModel, match="not-registered"):
+        await engine._restore_node_embeddings(_bundle(tmp_path, rows), result)
+
+    assert conn.inserted == []
+    assert (result.node_embedding_count, result.node_embeddings_pending) == (0, 0)
 
 
 @pytest.mark.asyncio

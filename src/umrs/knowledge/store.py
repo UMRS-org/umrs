@@ -1368,6 +1368,52 @@ class KnowledgeStore:
             )
             return [KnowledgeEdge(**dict(r)) for r in rows]
 
+    @staticmethod
+    def _graph_neighbors_selection(
+        project_id: str,
+        graph_id: str,
+        node_id: str,
+        relation: str | None,
+        direction: str,
+        relation_type: str | None,
+        select_clause: str,
+    ) -> tuple[str, tuple[Any, ...]]:
+        """Build the shared filtered one-hop edge/neighbor-node selection."""
+        if relation_type is not None:
+            if relation is not None and relation != relation_type:
+                raise ValueError("relation and relation_type must agree")
+            relation = relation_type
+        if direction not in ("outgoing", "incoming", "both"):
+            raise ValueError("direction must be outgoing|incoming|both")
+        graph_id = graph_id or default_graph_id(project_id)
+        legacy = graph_id == default_graph_id(project_id)
+        params = (project_id, graph_id, legacy, node_id, direction, relation)
+        return (
+            f"""WITH incident AS (
+                       SELECT e.edge_id, e.project_id, e.source_id, e.target_id,
+                              e.relation_type, e.content, e.created_at, e.graph_id,
+                              e.status, e.confidence,
+                              CASE WHEN e.source_id = $4 THEN e.target_id
+                                   ELSE e.source_id END AS neighbor_id
+                       FROM knowledge_edges e
+                       WHERE e.project_id = $1
+                         AND (e.graph_id = $2 OR (e.graph_id = '' AND $3))
+                         AND (
+                             ($5 = 'outgoing' AND e.source_id = $4)
+                             OR ($5 = 'incoming' AND e.target_id = $4)
+                             OR ($5 = 'both' AND (e.source_id = $4 OR e.target_id = $4))
+                         )
+                         AND ($6::text IS NULL OR e.relation_type = $6)
+                   )
+                   SELECT {select_clause}
+                   FROM incident i
+                   JOIN knowledge_nodes n
+                     ON n.node_id = i.neighbor_id
+                    AND n.project_id = $1
+                    AND (n.graph_id = $2 OR (n.graph_id = '' AND $3))""",
+            params,
+        )
+
     async def list_graph_neighbors(
         self,
         project_id: str,
@@ -1388,45 +1434,14 @@ class KnowledgeStore:
         Filtering and the neighbor join happen before the deterministic page.
         ``relation_type`` is accepted as an alias for the verb's field name.
         """
-        if relation_type is not None:
-            if relation is not None and relation != relation_type:
-                raise ValueError("relation and relation_type must agree")
-            relation = relation_type
-        if direction not in ("outgoing", "incoming", "both"):
-            raise ValueError("direction must be outgoing|incoming|both")
-        bounded_limit = max(0, min(int(limit), _GRAPH_NEIGHBORS_MAX_LIMIT))
-        bounded_offset = max(0, int(offset))
-        graph_id = graph_id or default_graph_id(project_id)
-        legacy = graph_id == default_graph_id(project_id)
-        params = (
+        selection, params = self._graph_neighbors_selection(
             project_id,
             graph_id,
-            legacy,
             node_id,
-            direction,
             relation,
-            bounded_limit,
-            bounded_offset,
-        )
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                """WITH incident AS (
-                       SELECT e.edge_id, e.project_id, e.source_id, e.target_id,
-                              e.relation_type, e.content, e.created_at, e.graph_id,
-                              e.status, e.confidence,
-                              CASE WHEN e.source_id = $4 THEN e.target_id
-                                   ELSE e.source_id END AS neighbor_id
-                       FROM knowledge_edges e
-                       WHERE e.project_id = $1
-                         AND (e.graph_id = $2 OR (e.graph_id = '' AND $3))
-                         AND (
-                             ($5 = 'outgoing' AND e.source_id = $4)
-                             OR ($5 = 'incoming' AND e.target_id = $4)
-                             OR ($5 = 'both' AND (e.source_id = $4 OR e.target_id = $4))
-                         )
-                         AND ($6::text IS NULL OR e.relation_type = $6)
-                   )
-                   SELECT i.edge_id, i.project_id, i.source_id, i.target_id,
+            direction,
+            relation_type,
+            """i.edge_id, i.project_id, i.source_id, i.target_id,
                           i.relation_type, i.content, i.created_at, i.graph_id,
                           i.status, i.confidence,
                           n.node_id AS neighbor_node_id,
@@ -1440,12 +1455,14 @@ class KnowledgeStore:
                           n.updated_at AS neighbor_updated_at,
                           n.graph_id AS neighbor_graph_id,
                           n.status AS neighbor_status,
-                          n.confidence AS neighbor_confidence
-                   FROM incident i
-                   JOIN knowledge_nodes n
-                     ON n.node_id = i.neighbor_id
-                    AND n.project_id = $1
-                    AND (n.graph_id = $2 OR (n.graph_id = '' AND $3))
+                          n.confidence AS neighbor_confidence""",
+        )
+        bounded_limit = max(0, min(int(limit), _GRAPH_NEIGHBORS_MAX_LIMIT))
+        bounded_offset = max(0, int(offset))
+        params += (bounded_limit, bounded_offset)
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"""{selection}
                    ORDER BY i.edge_id, n.node_id
                    LIMIT $7 OFFSET $8""",
                 *params,
@@ -1481,6 +1498,30 @@ class KnowledgeStore:
             )
             for row in rows
         ]
+
+    async def count_graph_neighbors(
+        self,
+        project_id: str,
+        graph_id: str,
+        node_id: str,
+        relation: str | None = None,
+        direction: str = "both",
+        *,
+        relation_type: str | None = None,
+    ) -> int:
+        """Count every row in the filtered one-hop selection, without paging."""
+        selection, params = self._graph_neighbors_selection(
+            project_id,
+            graph_id,
+            node_id,
+            relation,
+            direction,
+            relation_type,
+            "COUNT(*)",
+        )
+        async with self._pool.acquire() as conn:
+            value = await conn.fetchval(selection, *params)
+        return int(value or 0)
 
     async def insert_event(
         self,

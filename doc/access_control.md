@@ -173,6 +173,83 @@ Every server check asks one function,
 removal applies to the next request, also on a lease issued earlier. A list
 that cannot be read allows nothing.
 
+## Sharing Knowledge Outside a Project
+
+*Added 2026-12-24 (platform ADR-118, D-3 and D-8).*
+
+A knowledge graph and a Scientific Catalog each carry an access list: the
+readers beyond the members of its project. It is set with
+`PUT /umrs/knowledge/graphs/{graph_id}/access` and
+`PUT /umrs/scientific-catalogs/{catalog_id}/access`. Both routes apply one
+gate (`src/umrs/api/_share_gate.py`):
+
+- An entry inside the project may be added by everyone who may write the
+  resource. Inside means the project itself, a live member, or a circle of
+  the project whose whole roster is inside.
+- Any other entry (another project, a circle of another project, a user who
+  is not a member, `system`) needs the project's owner or an admin, **and** a
+  project whose `data_class` is `non_sensitive`. An admin is not exempt from
+  the class. A project without a readable record is refused.
+- Entries already stored may be kept or removed by every writer.
+- When another request changes the list while this one is judged, nothing is
+  written and the answer is 409, `knowledgegraphs.conflict` or
+  `scientificcatalogs.conflict`. Read the list and send the change again.
+
+A refusal is 403, `knowledgegraphs.forbidden` or
+`scientificcatalogs.forbidden`, and names the entries and the reason. The
+answer to a successful change carries `effective_readers`.
+
+Create, `PATCH` and a new version of a catalog take no access list: a new
+version starts private and is shared again through the gate.
+
+When a graph or a catalog is read, a circle of its own project admits only a
+reader who is inside the project, because a circle's manager may add anyone.
+
+### A shared catalog also grants read on its graphs
+
+A reader whom a catalog's access list admits may read the graphs in the
+catalog's `member_graph_ids`: in the registry routes and listing, in a query
+or retrieval that names the graph, and in the artifact listing. The rule is
+`graph_read_allowed` in `src/umrs/api/_access.py`. It holds only when:
+
+- the catalog is not retired;
+- the graph belongs to the catalog's own project. The member ids are not
+  checked when a catalog is created, so a foreign graph listed in a catalog is
+  not readable through it;
+- the graph is not a personal graph;
+- the project is not retired;
+- the reader is inside the project, or is admitted by a **confirmed** entry
+  while the project is `non_sensitive`. The class is read on every request, so
+  a project set to `sensitive` stops granting at once.
+
+An entry is confirmed when the project's owner or an admin sends the list that
+holds it and the project is `non_sensitive` at that time. The catalog row names
+these entries in `access_confirmed`. Another writer may keep an entry, which
+keeps its state, but cannot confirm one.
+
+The share grants read only. Such a reader changes nothing on the graph, files
+no proposal on it (403 `proposals.forbidden`) and deletes no artifact through
+it. `effective_readers` of a graph names these catalogs under `catalogs`;
+`outside_access` holds the entries that admit readers outside the project.
+
+**Catalogs shared before 2026-12-24.** Nothing is rewritten. A stored list
+keeps its readers on the catalog row itself, except non-members in a circle of
+the catalog's own project. None of these entries is confirmed (migration
+0169), so an old share grants no graph read outside the project; readers inside
+the project do read the graphs through it. To list the shares that wait for a
+decision:
+
+```sql
+SELECT c.catalog_id, c.project_id, p.owner_id, p.data_class,
+       c.access, c.access_confirmed, c.member_graph_ids
+  FROM scientific_catalogs c LEFT JOIN projects p USING (project_id)
+ WHERE c.status <> 'retired' AND NOT c.access_confirmed @> c.access
+ ORDER BY c.project_id, c.catalog_id;
+```
+
+To confirm one, the project's owner or an admin sends the same list again with
+the `PUT` route. To withdraw one, set its access list to `[]` or retire it.
+
 ## External Data Sources
 
 *Added 2026-12-24.*

@@ -18,9 +18,11 @@ import re
 import uuid
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from umrs.knowledge import embedding_space_guard as guard
+from umrs.knowledge import embedding_space_store as store
 from umrs.knowledge import embedding_spaces as es
 from umrs.knowledge.embedding_spaces import (
     BUNDLED_SPACE,
@@ -39,6 +41,13 @@ _MIGRATION = (
     / "umrs"
     / "migrations"
     / "0145_knowledge_embedding_spaces.sql"
+)
+_CANDIDATE_MIGRATION = (
+    Path(__file__).resolve().parents[1]
+    / "src"
+    / "umrs"
+    / "migrations"
+    / "0167_knowledge_embedding_space_candidates.sql"
 )
 ME5B = EmbeddingSpace(
     space_id="me5b",
@@ -111,6 +120,13 @@ def test_the_migration_seeds_exactly_the_bundled_space():
     ):
         assert f"'{value}'" in values, value
     assert re.search(r"\n\s*768,\n", values)
+
+
+def test_the_candidate_migration_matches_the_registry_statuses():
+    sql = _CANDIDATE_MIGRATION.read_text()
+    check = re.search(r"CHECK \(status IN \(([^)]+)\)\)", sql)
+    assert check
+    assert set(re.findall(r"'(\w+)'", check.group(1))) == es.VALID_STATUSES
 
 
 # ── resolution ──────────────────────────────────────────────────────────────
@@ -223,6 +239,38 @@ def test_a_retired_bundled_space_is_refused_even_by_its_own_name():
     retired = dataclasses.replace(BUNDLED_SPACE, status="retired")
     with pytest.raises(UnregisteredEmbeddingModel):
         _require(_Conn([retired]), "/opt/umrs/models/e5-base-v2")
+
+
+def test_candidate_spaces_are_visible_but_not_writable():
+    candidate = dataclasses.replace(ME5B, status="candidate", source="admin")
+    retired = dataclasses.replace(
+        ME5B,
+        space_id="retired_me5b",
+        model_name="/models/retired-me5b",
+        legacy_names=(),
+        status="retired",
+    )
+    registry = Mock()
+    registry.cursor.return_value.fetchall.return_value = [
+        es.space_to_row(BUNDLED_SPACE),
+        es.space_to_row(candidate),
+        es.space_to_row(retired),
+    ]
+
+    assert es.validate_space(candidate) is candidate
+    assert not candidate.active
+    assert store.list_spaces(registry) == [BUNDLED_SPACE, candidate]
+
+    conn = _Conn([BUNDLED_SPACE, candidate])
+    with pytest.raises(UnregisteredEmbeddingModel):
+        _require(conn, candidate.model_name, site=[ME5B])
+    assert conn.inserted == []
+
+    activated = dataclasses.replace(candidate, status="active")
+    conn = _Conn([BUNDLED_SPACE, activated])
+    space, site_reads = _require(conn, candidate.model_name, site=[ME5B])
+    assert space == activated
+    assert site_reads == []
 
 
 def test_a_site_declared_space_is_seeded_on_first_write():
@@ -530,6 +578,31 @@ def pg():
         cur.execute(f"DROP SCHEMA {schema} CASCADE")
     conn.commit()
     conn.close()
+
+
+@_needs_pg
+def test_pg_candidate_migration_preserves_rows_and_admits_candidate(pg):
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO knowledge_embedding_spaces "
+            "(space_id, model_name, dimension, status) "
+            "VALUES ('retired_before', '/models/retired-before', 768, 'retired')"
+        )
+        cur.execute("SELECT * FROM knowledge_embedding_spaces ORDER BY space_id")
+        before = cur.fetchall()
+        cur.execute(_CANDIDATE_MIGRATION.read_text())
+        cur.execute(_CANDIDATE_MIGRATION.read_text())  # idempotent
+        cur.execute("SELECT * FROM knowledge_embedding_spaces ORDER BY space_id")
+        assert cur.fetchall() == before
+        cur.execute(
+            "INSERT INTO knowledge_embedding_spaces "
+            "(space_id, model_name, dimension, status) "
+            "VALUES ('me5b', '/models/me5b', 768, 'candidate')"
+        )
+        cur.execute(
+            "SELECT status FROM knowledge_embedding_spaces WHERE space_id = 'me5b'"
+        )
+        assert cur.fetchone() == ("candidate",)
 
 
 @_needs_pg

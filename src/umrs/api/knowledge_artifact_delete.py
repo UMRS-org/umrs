@@ -19,7 +19,8 @@ Gates, in order:
 - the caller must be able to read it: an artifact whose every contribution
   sits in a graph the caller may not read (another member's personal graph)
   is 404 like an unknown id. One with no contribution row (the backfill not
-  yet run) is 404 too (fail closed);
+  yet run) is 404 too (fail closed). A graph readable only through a shared
+  catalog does not count: that share grants read, not delete (ADR-118 D-3);
 - the contributor and owner rule (ADR-118 D-4), applied inside the delete's
   transaction (``artifact_delete.contribution_graphs``): the project owner, an
   admin or the sole contributor deletes the artifact from every graph; another
@@ -98,7 +99,7 @@ async def require_readable(request: Request, artifact_id: str, project_id: str) 
     from ._artifact_scope import readable_artifact_ids
 
     if artifact_id not in await readable_artifact_ids(
-        request, project_id, [artifact_id]
+        request, project_id, [artifact_id], via_catalog=False
     ):
         missing = ArtifactNotFound(artifact_id, project_id)
         raise_typed(PlatformError.knowledge("not_found", str(missing)), cause=missing)
@@ -108,13 +109,13 @@ def _delete_caller(request: Request, project_id: str, user_id: str) -> DeleteCal
     """The caller as D-4 sees them: an admin, the project row's owner and the
     user of a personal project act on the whole artifact. A project row that
     is absent or unreadable names no owner (fail closed)."""
-    from .knowledge_graphs import _project_share_facts
+    from ._share_gate import project_share_facts
 
     if request_caller_scope(request).is_admin:
         return DeleteCaller(user_id, whole=True)
     if not user_id:
         return DeleteCaller()
-    owner, _data_class = _project_share_facts(request, project_id)
+    owner, _data_class = project_share_facts(request, project_id)
     return DeleteCaller(
         user_id, whole=user_id == owner or project_id == personal_project(user_id)
     )

@@ -441,6 +441,62 @@ def test_two_contributors_leaving_at_once_leave_nothing_behind(world) -> None:
     assert not _exists(aid)
 
 
+@pytest.fixture()
+def granted(world, sync_pool):
+    """A graph of another project, readable here only through a catalog that
+    project shares (ADR-118 D-3)."""
+    from umrs.knowledge.graph_registry import GraphRegistryStore
+
+    other = f"{world.project}-b"
+    graph = (
+        GraphRegistryStore(sync_pool)
+        .create_graph(f"catalog-{other}", owner_id="dana", project_id=other, kind="project")
+        .graph_id
+    )
+
+    async def _write(*statements: tuple[Any, ...]) -> None:
+        async with _Acquired() as conn:
+            for statement in statements:
+                await conn.execute(*statement)
+
+    asyncio.run(
+        _write(
+            (
+                "INSERT INTO projects (project_id, owner_id, data_class)"
+                " VALUES ($1, 'dana', 'non_sensitive')",
+                other,
+            ),
+            (
+                "INSERT INTO scientific_catalogs"
+                " (catalog_id, project_id, name, owner_id, member_graph_ids,"
+                " access, access_confirmed)"
+                " VALUES ($1, $1, 'methods', 'dana', $2, $3, $3)",
+                other,
+                [graph],
+                [f"project:{world.project}"],
+            ),
+        )
+    )
+    yield graph
+    asyncio.run(
+        _write(
+            ("DELETE FROM scientific_catalogs WHERE catalog_id = $1", other),
+            ("DELETE FROM projects WHERE project_id = $1", other),
+            ("DELETE FROM knowledge_graphs WHERE graph_id = $1", graph),
+        )
+    )
+
+
+def test_a_catalog_share_lists_an_artifact_but_deletes_none(
+    world, granted, sync_pool, monkeypatch
+) -> None:
+    aid = _ingest(world, user="alice", graph=granted, content="granted")
+    assert aid in _listed(_client("bob", world.project, sync_pool, monkeypatch))
+    bob = _delete_client("bob", world, sync_pool, monkeypatch)
+    assert bob.delete(f"/umrs/knowledge/artifacts/{aid}").status_code == 404
+    assert _exists(aid)
+
+
 def test_the_owner_deletes_their_own_artifact(world, sync_pool, monkeypatch) -> None:
     aid = _ingest(world, user="alice", graph=world.default, content="mine-d")
     alice = _delete_client("alice", world, sync_pool, monkeypatch)
