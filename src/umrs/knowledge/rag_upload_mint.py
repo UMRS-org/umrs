@@ -19,6 +19,8 @@ import logging
 from typing import Any
 
 from umrs.knowledge.contributions import Contribution, record_contribution_guarded_sync
+from umrs.knowledge.embedding_space_guard import require_writer_space_sync
+from umrs.knowledge.embedding_space_site import site_embedding_spaces
 from umrs.knowledge.graph_registry import default_graph_id
 
 logger = logging.getLogger(__name__)
@@ -231,6 +233,12 @@ def mint_rag_upload(
     conn = pool.getconn()
     try:
         with conn.cursor() as cur:
+            if chunks and embeddings:
+                # Refuse an unregistered vector before any mint write. The
+                # caller preserves the upload's best-effort boundary.
+                require_writer_space_sync(
+                    conn, model_name, site_spaces=site_embedding_spaces
+                )
             _upsert_artifact(
                 cur,
                 artifact_id=artifact_id,

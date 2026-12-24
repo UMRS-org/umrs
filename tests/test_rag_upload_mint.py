@@ -6,15 +6,41 @@ proxy P1a mint (ragdoc-<id> / -chunk<i>), best-effort skip paths.
 
 from __future__ import annotations
 
+import pytest
 from umrs.knowledge import rag_upload_mint
+from umrs.knowledge.embedding_spaces import (
+    COLUMNS,
+    EmbeddingSpace,
+    UnregisteredEmbeddingModel,
+    space_from_row,
+    space_to_row,
+)
+
+_E5_LARGE = EmbeddingSpace(space_id="test_e5_large", model_name="e5-large", dimension=2)
+_MODEL_M = EmbeddingSpace(space_id="test_m", model_name="m", dimension=1)
+_SITE_E5_LARGE = EmbeddingSpace(
+    space_id="site_e5_large", model_name="e5-large", dimension=2, source="site"
+)
 
 
 class _Cur:
-    def __init__(self) -> None:
+    def __init__(self, registry: list[EmbeddingSpace] | None = None) -> None:
         self.calls: list[tuple[str, tuple]] = []
+        self.registry = list(registry) if registry is not None else [_E5_LARGE, _MODEL_M]
+        self._rows: list[tuple] = []
+        self.rowcount = 0
 
     def execute(self, sql: str, params: tuple = ()) -> None:
         self.calls.append((sql, params))
+        statement = " ".join(sql.split())
+        if statement.startswith("SELECT ") and " FROM knowledge_embedding_spaces " in statement:
+            self._rows = [space_to_row(space) for space in self.registry]
+        elif statement.startswith("INSERT INTO knowledge_embedding_spaces "):
+            self.registry.append(space_from_row(dict(zip(COLUMNS, params, strict=True))))
+            self.rowcount = 1
+
+    def fetchall(self) -> list[tuple]:
+        return self._rows
 
     def __enter__(self):
         return self
@@ -115,6 +141,48 @@ def test_mint_embedding_row_params():
     assert dim == 2 and vec == "[0.1,0.2]" and md5 == "aaa"
 
 
+def test_mint_admits_a_registered_embedding_model():
+    cur = _Cur(registry=[_E5_LARGE])
+    conn = _Conn(cur)
+    pool = _Pool(conn)
+
+    assert _mint_two(pool) == 2
+
+    assert len(_embedding_calls(cur)) == 2
+    assert not any("INSERT INTO knowledge_embedding_spaces" in sql for sql, _ in cur.calls)
+    assert conn.committed and not conn.rolled_back
+
+
+def test_mint_seeds_and_admits_a_site_declared_embedding_model(monkeypatch):
+    cur = _Cur(registry=[])
+    conn = _Conn(cur)
+    pool = _Pool(conn)
+    monkeypatch.setattr(
+        rag_upload_mint, "site_embedding_spaces", lambda: [_SITE_E5_LARGE], raising=False
+    )
+
+    assert _mint_two(pool) == 2
+
+    assert cur.registry == [_SITE_E5_LARGE]
+    assert len(_embedding_calls(cur)) == 2
+    assert conn.committed and not conn.rolled_back
+
+
+def test_mint_refuses_an_unregistered_embedding_model(monkeypatch):
+    cur = _Cur(registry=[])
+    conn = _Conn(cur)
+    pool = _Pool(conn)
+    monkeypatch.setattr(rag_upload_mint, "site_embedding_spaces", lambda: [], raising=False)
+
+    with pytest.raises(UnregisteredEmbeddingModel) as err:
+        _mint_two(pool)
+
+    assert err.value.model_name == "e5-large"
+    assert not _embedding_calls(cur)
+    assert conn.rolled_back and not conn.committed
+    assert pool.returned == 1
+
+
 def test_mint_part_of_edges_target_doc_node():
     cur, _, pool = _mk_pool()
     _mint_two(pool)
@@ -172,8 +240,12 @@ def test_mint_skips_without_pool_or_model():
 
 def test_mint_rolls_back_and_raises_on_sql_error():
     cur = _Cur()
+    execute = cur.execute
 
     def _boom(sql, params=()):
+        if " FROM knowledge_embedding_spaces " in " ".join(sql.split()):
+            execute(sql, params)
+            return
         raise RuntimeError("db down")
 
     cur.execute = _boom  # type: ignore[method-assign]
