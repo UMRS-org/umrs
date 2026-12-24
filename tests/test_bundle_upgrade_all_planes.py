@@ -18,7 +18,6 @@ half-way with the rows before it already written.
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import os
 import shutil
@@ -28,6 +27,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from tests.fixtures.bundles import generate as fx
 from umrs.knowledge import bundle_collisions
 from umrs.knowledge.bundle_collisions import BundleCollisionError, BundleFormatError
 from umrs.knowledge.bundle_export import KnowledgeExportEngine, verify_bundle_integrity
@@ -35,12 +35,7 @@ from umrs.knowledge.bundle_import import KnowledgeImportEngine, KnowledgeImportR
 from umrs.knowledge.store import KnowledgeStore
 from umrs.knowledge.text_embedder import TEXT_EMBEDDER_ENV
 
-_GENERATE = Path(__file__).parent / "fixtures" / "bundles" / "generate.py"
-_spec = importlib.util.spec_from_file_location("d41_bundle_fixtures", _GENERATE)
-assert _spec is not None and _spec.loader is not None
-fx = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(fx)
-
+_FIXTURES = Path(fx.__file__).parent
 VERSIONS = fx.VERSIONS
 DST = "d41fx-dst"
 OTHER = "d41fx-other"
@@ -135,7 +130,7 @@ async def _fetch(pool: Any, sql: str, *args: Any) -> list[Any]:
 def _bundle(tmp_path: Path, version: str, name: str = "bundle") -> Path:
     """A private copy of the committed fixture of ``version``."""
     dest = tmp_path / name
-    shutil.copytree(_GENERATE.parent / f"v{version}", dest)
+    shutil.copytree(_FIXTURES / f"v{version}", dest)
     return dest
 
 
