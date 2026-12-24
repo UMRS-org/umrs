@@ -343,6 +343,28 @@ def _serialize_job(job, attempts: list[Any] | None = None) -> dict[str, Any]:
     return data
 
 
+def _known_user_record(client_id: str) -> Any:
+    """The user's record; None for a user the store does not know (an id that
+    cannot be a username is one). Raises when the store cannot be read."""
+    from umrs.admin.user_store import UserStore, UserStoreError, validate_username
+
+    try:
+        validate_username(client_id)
+    except UserStoreError:
+        return None
+    store = UserStore()
+    return store.get(client_id) if store.exists(client_id) else None
+
+
+def _site_name_or_none() -> str | None:
+    try:
+        from umrs.orchestrator.site_config import load_site_config
+
+        return load_site_config().name
+    except Exception:
+        return None
+
+
 class DurableJobCommandBackend:
     """PostgreSQL-backed adapter for the ZMQ job command surface."""
 
@@ -365,8 +387,12 @@ class DurableJobCommandBackend:
 
         Returns ``None`` (no error) when:
         - The backend is not Slurm (compose / k8s dev deployments).
-        - The UserStore is not available (graceful fallback).
+        - The user is unknown to the UserStore (dev setups).
         - The user has a ``slurm_account`` configured (flat or per-site).
+
+        A UserStore that cannot be read refuses the submit: with a Slurm
+        backend, "no answer" is not "has an account". Only the site name may
+        fail to load; the flat account field is then used.
 
         Users without a ``slurm_account`` can still use shared system-tier
         endpoints and local inference — they just cannot submit HPC jobs.
@@ -377,33 +403,21 @@ class DurableJobCommandBackend:
             return None
 
         try:
-            from umrs.admin.user_store import UserStore
-
-            store = UserStore()
-            if not store.exists(client_id):
-                return None  # Unknown user — allow through for dev setups
-            record = store.get(client_id)
-
-            # Resolve per-site account first, then fall back to flat field.
-            site_name: str | None = None
-            try:
-                from umrs.orchestrator.site_config import load_site_config
-
-                site_name = load_site_config().name
-            except Exception:
-                pass
-            resolved_account = record.resolve_slurm_account(site_name)
-            if not resolved_account:
-                return (
-                    f"User {client_id!r} has no slurm_account configured. "
-                    f"Ask an admin to run: "
-                    f"umrs-server admin user set-slurm-account {client_id} <account>"
-                )
+            record = _known_user_record(client_id)
         except Exception:
-            # UserStore unavailable — allow through so development
-            # and compose deployments are not blocked.
-            pass
-        return None
+            logger.exception("Slurm account check: user store unreadable")
+            return (
+                "Your Slurm account could not be checked because the user store "
+                "is not available, so the job was not submitted. Try again "
+                "later, or ask an admin to check the server log."
+            )
+        if record is None or record.resolve_slurm_account(_site_name_or_none()):
+            return None
+        return (
+            f"User {client_id!r} has no slurm_account configured. "
+            f"Ask an admin to run: "
+            f"umrs-server admin user set-slurm-account {client_id} <account>"
+        )
 
     def _submit_endpoint_cleanup(self, client_id: str, job) -> str:
         """The server's own cleanup job for a completed provision job.
