@@ -2525,12 +2525,14 @@ async def _store_ir(
     """Insert the IR write-once under the artifact's next row version and
     retire the older ones. True = inserted, False = there already, None =
     failed (recorded on *result*)."""
+    from umrs.knowledge.store import ir_type_for
+
     version = await _next_ir_version(store, artifact_id)
     try:
         inserted = await store.insert_ir(
             ir_id=ir.ir_id,
             artifact_id=artifact_id,
-            ir_type=kind,
+            ir_type=ir_type_for(kind),
             content=ir.to_dict(),
             content_hash=ir.content_hash,
             version=version,

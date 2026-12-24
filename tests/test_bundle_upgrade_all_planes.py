@@ -349,6 +349,23 @@ async def test_the_exported_bundle_reimports_as_identical(
     assert await _snapshot(pool) == before
 
 
+@needs_db
+@pytest.mark.parametrize(
+    ("given", "stored"), [(None, "document"), ("cuda", "code"), ("no-such-type", "document")]
+)
+async def test_a_document_row_with_no_allowed_ir_type_is_restored(
+    given: str | None, stored: str, tmp_path: Path, pool: Any
+) -> None:
+    """Such a row broke the ir_type CHECK (0055) and aborted the import; a
+    second import still finds it identical."""
+    bundle = _edited(_bundle(tmp_path, "1.2"), "documents.jsonl", _set(0, "ir_type", given))
+    assert (await _import(pool, bundle)).document_count == 2
+    rows = await _fetch(pool, "SELECT ir_type FROM knowledge_ir WHERE ir_id = 'd41fx-ir-1'")
+    assert [r["ir_type"] for r in rows] == [stored]
+    again = await _import(pool, bundle)
+    assert _not_all_identical(again.plane_decisions) == []
+
+
 def _not_all_identical(decisions: dict[str, dict[str, int]]) -> list[str]:
     """Planes where the gate found a row that is not already stored."""
     return [
