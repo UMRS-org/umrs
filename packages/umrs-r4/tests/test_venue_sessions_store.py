@@ -134,13 +134,13 @@ class TestPostgresShapes:
         assert params == ("running", "lease-1", "172.20.8.2", "s1")
         assert row.state == "running"
 
-    def test_taken_subnets_reads_active_rows(self):
+    def test_taken_subnets_reads_every_live_sandbox(self):
         pool = FakePool(script=[[_pg_row(), _pg_row("s2")]])
         store = VenueSessionStore(pool)
         assert store.taken_subnets() == {"172.30.0.0/24"}
         sql, params = pool.record[0]
         assert "state = ANY(%s)" in sql
-        assert params == (["provisioning", "running"],)
+        assert params == (["provisioning", "running", "paused"],)
 
     def test_job_link_sql(self):
         pool = FakePool(script=[_pg_row(), _pg_row(), None, _pg_row()])

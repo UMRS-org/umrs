@@ -553,7 +553,7 @@ class FrontendVenueService:
         existing = self.store.get(session_id)
         if existing is not None and existing.user_id != owner:
             raise VenueError("not_found", "session snapshot not mirrored for this owner")
-        if existing is not None and existing.is_active:
+        if existing is not None and existing.holds_sandbox:
             raise VenueError(
                 "already_running",
                 f"session runtime already {existing.state}",

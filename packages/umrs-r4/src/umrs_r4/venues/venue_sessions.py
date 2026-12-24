@@ -89,6 +89,11 @@ class VenueSessionRow:
     def is_active(self) -> bool:
         return self.state in ACTIVE_STATES
 
+    @property
+    def holds_sandbox(self) -> bool:
+        """True while podman may still run its sandbox; a paused one does."""
+        return self.state in DRAIN_STATES
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,
@@ -167,19 +172,10 @@ class VenueSessionStore:
         row = self._fetchone(f"{_SELECT} WHERE session_id = %s", (session_id,))
         return _row_from_tuple(row) if row else None
 
-    def list_active(self) -> list[VenueSessionRow]:
-        if self._pool is None:
-            return [r for r in self._rows.values() if r.is_active]
-        rows = self._fetchall(
-            f"{_SELECT} WHERE state = ANY(%s) ORDER BY started_at",
-            (list(ACTIVE_STATES),),
-        )
-        return [_row_from_tuple(r) for r in rows]
-
     def list_for_drain(self) -> list[VenueSessionRow]:
         """Every non-host_lost row that can still own a sandbox or lease."""
         if self._pool is None:
-            return [r for r in self._rows.values() if r.state in DRAIN_STATES]
+            return [r for r in self._rows.values() if r.holds_sandbox]
         rows = self._fetchall(
             f"{_SELECT} WHERE state = ANY(%s) ORDER BY started_at",
             (list(DRAIN_STATES),),
@@ -208,7 +204,8 @@ class VenueSessionStore:
         return [(_row_from_tuple(r[:-1]), str(r[-1] or "")) for r in rows]
 
     def taken_subnets(self) -> set[str]:
-        return {r.subnet for r in self.list_active() if r.subnet}
+        """Subnets of live sandboxes; a paused one keeps its network."""
+        return {r.subnet for r in self.list_for_drain() if r.subnet}
 
     def get_by_job_id(self, job_id: str) -> VenueSessionRow | None:
         if not job_id:
