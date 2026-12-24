@@ -37,6 +37,7 @@ from umrs.api.llm_usage import (
 from umrs.api.typed_errors import PlatformError, raise_typed
 from umrs.knowledge.llm_chat import resolve_service_key
 from umrs.metrics import METRICS
+from umrs.model_registry.capabilities import combined_effort, published_effort
 from umrs.orchestrator.endpoint_access import (
     EndpointCaller,
     endpoint_owner_id,
@@ -1159,8 +1160,14 @@ def _optional_bool(value: object) -> bool | None:
 #   max_output_tokens         serving-profile ``max_output_tokens``, else the
 #                             model's generation_config ``max_new_tokens``
 #   reasoning                 registry capability / model-family flag
-#   supports_reasoning_effort registry ``reasoning_effort_levels`` non-empty
-# The last three are recorded on the endpoint at provision time
+#   supports_reasoning_effort registry ``reasoning_effort_levels`` non-empty, or
+#                             a model family known to take an effort
+# An entry whose ``supports_reasoning_effort`` is true also carries
+# ``reasoning_effort_levels`` (those registry levels, in their order) when they
+# are known; that field is absent, not null, otherwise (as for an endpoint
+# provisioned before 2026-12-25). Endpoints listed under one id share both
+# effort fields (``combined_effort``).
+# All but context_window are recorded on the endpoint at provision time
 # (``umrs.model_registry.capabilities.endpoint_limit_metadata``); endpoints
 # provisioned before 2026-10-05 list them as null until re-provisioned.
 _MODEL_LIMIT_FIELDS = (
@@ -1191,7 +1198,29 @@ def _with_model_limits(normalized: dict, endpoint: RegisteredEndpoint) -> dict:
     for key in _MODEL_LIMIT_FIELDS:
         if normalized.get(key) is None:
             normalized[key] = limits[key]
+    _set_effort_levels(normalized, endpoint)
     return normalized
+
+
+def _set_effort_levels(normalized: dict, endpoint: RegisteredEndpoint) -> None:
+    """Keep the upstream's valid effort levels, else use the endpoint's; none
+    unless the entry says the model takes an effort."""
+    key = "reasoning_effort_levels"
+    sent = published_effort(normalized).get(key)
+    normalized.pop(key, None)
+    levels = sent or published_effort(endpoint.metadata or {}).get(key)
+    if levels and normalized["supports_reasoning_effort"] is True:
+        normalized[key] = levels
+
+
+def _one_entry(rows: list[dict]) -> dict:
+    """The first of the entries listed under one id, with the effort fields
+    that hold for all of them: a request may be routed to any."""
+    if len(rows) == 1:
+        return rows[0]
+    entry = {**rows[0], "supports_reasoning_effort": None}
+    entry.pop("reasoning_effort_levels", None)
+    return {**entry, **combined_effort(rows)}
 
 
 def _normalize_model_list_entry(
@@ -1265,7 +1294,7 @@ def _merge_model_entries(
     only one entry for all variants (e.g. only one ``GLM-5.2-FP8`` for
     both ``-pd`` and non-``-pd`` deployments).
     """
-    merged: dict[str, dict] = {}
+    merged: dict[str, list[dict]] = {}
     for ep, entries in zip(endpoints, results):
         for entry in entries:
             if not entry.get("id") and not ep.model:
@@ -1273,8 +1302,8 @@ def _merge_model_entries(
             normalized, dedup_key = _normalize_model_list_entry(entry, ep)
             if not dedup_key:
                 continue
-            merged.setdefault(dedup_key, normalized)
-    return merged
+            merged.setdefault(dedup_key, []).append(normalized)
+    return {key: _one_entry(rows) for key, rows in merged.items()}
 
 
 @router.get("/v1/models")

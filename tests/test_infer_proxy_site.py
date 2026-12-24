@@ -18,6 +18,7 @@ import httpx
 import pytest
 from test_infer_proxy import _app, _lease, _request, _stream_response
 from umrs.infer_proxy.app import create_app
+from umrs.infer_proxy.site_models import models_listing
 from umrs.orchestrator.endpoint_registry import EndpointRegistry, EndpointStatus
 from umrs.shared.site_source import SITE_SOURCE_ID
 
@@ -154,6 +155,53 @@ def test_only_the_model_verbs_pass(monkeypatch):
         app, "GET", "/s/sess-1/site/v1/models", headers={"authorization": "Bearer tok-session"}
     )
     assert listing.json()["data"] == [{"id": "qwen3-8b", "object": "model"}]
+
+
+def test_the_site_listing_says_which_efforts_a_model_takes(monkeypatch):
+    def row(name, **metadata):
+        return {"model": name, "metadata": {"served_model_name": name, **metadata}}
+
+    levels = ["none", "high", "max"]
+    registry = _registry(
+        **{
+            "ep-1": row("a", supports_reasoning_effort=True, reasoning_effort_levels=levels),
+            "ep-2": row("b", supports_reasoning_effort=False),
+            "ep-3": row("c"),
+        }
+    )
+    app, _seen, _broker = _site_app(monkeypatch, registry=registry)
+    res = _request(
+        app, "GET", "/s/sess-1/site/v1/models", headers={"authorization": "Bearer tok-session"}
+    )
+    assert res.json()["data"] == [
+        {
+            "id": "a",
+            "object": "model",
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": levels,
+        },
+        {"id": "b", "object": "model", "supports_reasoning_effort": False},
+        {"id": "c", "object": "model"},
+    ]
+
+
+@pytest.mark.parametrize("order", [("ep-1", "ep-2"), ("ep-2", "ep-1")])
+def test_rows_serving_one_name_list_the_efforts_they_share(order):
+    rows = {
+        "ep-1": {"supports_reasoning_effort": True, "reasoning_effort_levels": ["none", "high"]},
+        "ep-2": {"supports_reasoning_effort": True, "reasoning_effort_levels": ["high", "max"]},
+    }
+    registry = _registry(
+        **{job: {"metadata": {"served_model_name": "m", **rows[job]}} for job in order}
+    )
+    assert models_listing(registry, "proj-a")["data"] == [
+        {
+            "id": "m",
+            "object": "model",
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": ["high"],
+        }
+    ]
 
 
 def test_a_public_passthrough_row_is_refused_for_a_sensitive_project(monkeypatch):

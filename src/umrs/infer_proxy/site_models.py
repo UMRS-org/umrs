@@ -112,11 +112,19 @@ def request_model(body: bytes) -> tuple[dict[str, Any], str]:
 
 
 def models_listing(registry: Any, project: str) -> dict[str, Any]:
-    """``GET /v1/models`` on the site source: the project's served names."""
+    """``GET /v1/models`` on the site source: the project's served names, each
+    with the reasoning-effort fields its rows agree on."""
+    from umrs.model_registry.capabilities import combined_effort
+
     if not project:
         raise SiteSourceRefused(403, "site_scope_missing")
-    names = sorted({served_name(ep) for ep in _ready(registry, project)})
-    return {"object": "list", "data": [{"id": n, "object": "model"} for n in names]}
+    rows: dict[str, list[dict[str, Any]]] = {}
+    for endpoint in _ready(registry, project):
+        rows.setdefault(served_name(endpoint), []).append(endpoint.metadata or {})
+    data = [
+        {"id": name, "object": "model", **combined_effort(rows[name])} for name in sorted(rows)
+    ]
+    return {"object": "list", "data": data}
 
 
 def upstream_url(endpoint: Any, path: str) -> str:
