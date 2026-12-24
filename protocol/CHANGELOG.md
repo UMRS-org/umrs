@@ -23,7 +23,9 @@ removals happen only at a major version (see `errors.py`).
   `hosts.host_token_invalid`, `hosts.host_token_expired`,
   `hosts.host_token_replayed`, `hosts.host_unenrolled`. Also
   `hosts.bad_request` (400), `hosts.not_registered` (404, no heartbeat yet),
-  `hosts.body_too_large` (413) and `hosts.unavailable` (503). A refused
+  `hosts.body_too_large` (413) and `hosts.unavailable` (503, no site database
+  or the hosts janitor does not run). A heartbeat token is signed for that use
+  and one body; any other token there is `hosts.host_token_invalid`. A refused
   enrollment is `enroll.token_invalid`, `enroll.token_used` or
   `enroll.token_expired` (401), `enroll.key_invalid` (400) or
   `enroll.already_enrolled` (409).

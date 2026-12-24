@@ -27,9 +27,12 @@ the lease:
     agent A      A                ok (no IP check: pasta defeats it)
     agent A      B                rail.host_mismatch (403)
 
-A heartbeat also *spends* its token (:meth:`HostKeyStore.spend_token`): only a
-token issued later than the last one spent passes, else
-``host_token_replayed``.
+A heartbeat needs its own token (:func:`sign_heartbeat_token`), whose payload
+also carries ``"use": "heartbeat"`` and ``"body"``, the SHA-256 of the request
+body. Each token opens only its own use, so one presented to the rail, the
+inference proxy or ``/umrs/hosts/self`` is no heartbeat, and the reverse. The
+heartbeat also *spends* it (:meth:`HostKeyStore.spend_token`): only a token
+issued later than the last one spent passes, else ``host_token_replayed``.
 
 Refusals are named; no token, key or signature is ever logged.
 
@@ -44,11 +47,13 @@ import base64
 import binascii
 import hashlib
 import json
+import re
 import secrets
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, TypeVar
 
 from umrs.hosts.runtime import INLINE_HOST_ID
 
@@ -56,6 +61,10 @@ from umrs.hosts.runtime import INLINE_HOST_ID
 HOST_TOKEN_HEADER = "x-umrs-host-token"
 TOKEN_PREFIX = "umrs-host.v1."
 TOKEN_AUDIENCE = "umrs-host"
+#: The ``use`` of a heartbeat token; every other host token has none.
+HEARTBEAT_USE = "heartbeat"
+#: A host id that can enroll; no other id is ever looked up.
+HOST_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 #: Host tokens are short-lived: an agent signs a fresh one every few minutes.
 MAX_TOKEN_SECONDS = 300
 CLOCK_SKEW_S = 30
@@ -71,6 +80,7 @@ HOST_AUTH_REASONS = (
     "host_token_required",
     "host_token_replayed",
 )
+T = TypeVar("T")
 
 
 class HostAuthError(Exception):
@@ -176,18 +186,23 @@ class _MemoryIdentity:
             return ALREADY_ENROLLED
         row.used_at = _now()
         key.host_id, key.enrolled_at = row.host_id, _now()
+        old = self.keys.get((venue, row.host_id))
+        if old is not None and old.public_key == key.public_key:
+            key.last_token_iat = old.last_token_iat
         self.keys[(venue, row.host_id)] = key
         return ""
 
     def key(self, venue: str, host_id: str) -> HostKey | None:
         return self.keys.get((venue, host_id))
 
-    def spend(self, venue: str, host_id: str, issued_at: int) -> bool:
+    def spend(
+        self, venue: str, host_id: str, issued_at: int, then: Callable[[Any], T]
+    ) -> T | None:
         key = self.keys.get((venue, host_id))
         if key is None or key.last_token_iat >= issued_at:
-            return False
+            return None
         key.last_token_iat = issued_at
-        return True
+        return then(None)
 
     def keys_of(self, venue: str) -> list[HostKey]:
         return [k for (v, _), k in sorted(self.keys.items()) if v == venue]
@@ -229,11 +244,14 @@ _KEY_INSERT_SQL = (
     " VALUES (%s, %s, %s, %s) ON CONFLICT (venue, host_id) DO NOTHING"
     " RETURNING host_id"
 )
+#: A new key starts with no token spent; the same key keeps its marker.
 _KEY_UPSERT_SQL = (
     "INSERT INTO host_keys (venue, host_id, public_key, key_id)"
     " VALUES (%s, %s, %s, %s) ON CONFLICT (venue, host_id) DO UPDATE SET"
     " public_key = EXCLUDED.public_key, key_id = EXCLUDED.key_id,"
-    " enrolled_at = now()"
+    " enrolled_at = now(), last_token_iat = CASE"
+    " WHEN host_keys.public_key = EXCLUDED.public_key"
+    " THEN host_keys.last_token_iat ELSE 0 END"
 )
 _SPEND_SQL = (
     "UPDATE host_keys SET last_token_iat = %s WHERE venue = %s AND host_id = %s"
@@ -313,8 +331,23 @@ class _PgIdentity:
         rows = self._run([(sql, (venue, host_id))])
         return _key_row(rows[0]) if rows else None
 
-    def spend(self, venue: str, host_id: str, issued_at: int) -> bool:
-        return bool(self._run([(_SPEND_SQL, (issued_at, venue, host_id, issued_at))]))
+    def spend(
+        self, venue: str, host_id: str, issued_at: int, then: Callable[[Any], T]
+    ) -> T | None:
+        """The host's ``host_keys`` row stays locked until ``then`` is done, so
+        two beats of one host are stored in the order of their tokens."""
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(_SPEND_SQL, (issued_at, venue, host_id, issued_at))
+                done = then(cur) if cur.fetchone() else None
+            conn.commit()
+            return done
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            self._pool.putconn(conn)
 
     def keys_of(self, venue: str) -> list[HostKey]:
         sql = f"SELECT {_KEY_COLUMNS} FROM host_keys WHERE venue = %s ORDER BY host_id"
@@ -389,12 +422,15 @@ class HostKeyStore:
     def public_key(self, host_id: str) -> HostKey | None:
         return self._backend.key(self.venue, host_id)
 
-    def spend_token(self, claims: HostClaims) -> None:
-        """Use a verified token once: a token issued no later than the last one
-        spent is refused, so a host signs a fresh token for each heartbeat, at
-        most one a second."""
-        if self._backend.spend(self.venue, claims.host_id, claims.issued_at):
-            return
+    def spend_token(self, claims: HostClaims, then: Callable[[Any], T]) -> T:
+        """Use a verified token once and do ``then`` in the same transaction.
+
+        ``then`` gets the cursor (None in memory) and must not return None. A
+        token issued no later than the last one spent is refused, so a host
+        signs a fresh token for each heartbeat, at most one a second."""
+        done = self._backend.spend(self.venue, claims.host_id, claims.issued_at, then)
+        if done is not None:
+            return done
         gone = self.public_key(claims.host_id) is None
         raise HostAuthError("host_unenrolled" if gone else "host_token_replayed")
 
@@ -415,6 +451,10 @@ class HostClaims:
     venue: str
     issued_at: int
     expires_at: int
+    #: '' or :data:`HEARTBEAT_USE`.
+    use: str = ""
+    #: SHA-256 (hex) of the one body a heartbeat token is signed for.
+    body_sha256: str = ""
 
 
 def sign_host_token(
@@ -425,7 +465,33 @@ def sign_host_token(
     ttl_s: int = MAX_TOKEN_SECONDS,
     now: float | None = None,
 ) -> str:
-    """Host side: a fresh token signed with the host's ed25519 private key."""
+    """Host side: a fresh token signed with the host's ed25519 private key.
+
+    It opens everything a host may call except the heartbeat."""
+    return _sign(private_key, venue, host_id, ttl_s, now, {})
+
+
+def sign_heartbeat_token(
+    private_key: Any,
+    body: bytes,
+    *,
+    venue: str,
+    host_id: str,
+    now: float | None = None,
+) -> str:
+    """Host side: the token of one heartbeat, for exactly these body bytes."""
+    extra = {"use": HEARTBEAT_USE, "body": hashlib.sha256(body).hexdigest()}
+    return _sign(private_key, venue, host_id, MAX_TOKEN_SECONDS, now, extra)
+
+
+def _sign(
+    private_key: Any,
+    venue: str,
+    host_id: str,
+    ttl_s: int,
+    now: float | None,
+    extra: dict[str, str],
+) -> str:
     issued = int(time.time() if now is None else now)
     payload = {
         "aud": TOKEN_AUDIENCE,
@@ -434,6 +500,7 @@ def sign_host_token(
         "iat": issued,
         "exp": issued + min(int(ttl_s), MAX_TOKEN_SECONDS),
         "nonce": secrets.token_hex(8),
+        **extra,
     }
     body = b64url(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode())
     signature = private_key.sign((TOKEN_PREFIX + body).encode("ascii"))
@@ -455,10 +522,15 @@ def _claims(payload: bytes, venue: str) -> HostClaims:
     if not isinstance(data, dict) or data.get("aud") != TOKEN_AUDIENCE:
         raise ValueError("audience")
     claims = HostClaims(
-        str(data["host"]), str(data["venue"]), int(data["iat"]), int(data["exp"])
+        str(data["host"]),
+        str(data["venue"]),
+        int(data["iat"]),
+        int(data["exp"]),
+        str(data.get("use", "")),
+        str(data.get("body", "")),
     )
-    if not claims.host_id or claims.venue != venue:
-        raise ValueError("venue")
+    if not HOST_ID.fullmatch(claims.host_id) or claims.venue != venue:
+        raise ValueError("host or venue")
     if claims.expires_at - claims.issued_at > MAX_TOKEN_SECONDS:
         raise ValueError("lifetime")
     return claims
@@ -494,19 +566,27 @@ def _check_window(claims: HostClaims, now: float) -> None:
 
 
 def verify_host_token(
-    token: str, store: HostKeyStore, *, now: float | None = None
+    token: str, store: HostKeyStore, *, now: float | None = None, use: str = ""
 ) -> HostClaims:
     """Server side: the claims of a valid token, else :class:`HostAuthError`.
 
-    Order: shape and venue → enrolled key → signature → time window, so an
-    expired token is reported expired only when it was genuinely signed."""
+    Order: shape and venue → enrolled key → signature → use → time window, so
+    an expired token is reported expired only when it was genuinely signed."""
     signed, signature, claims = _parse(token, store.venue)
     key = store.public_key(claims.host_id)
     if key is None:
         raise HostAuthError("host_unenrolled")
     _check_signature(key, signed, signature)
+    if claims.use != use:
+        raise HostAuthError("host_token_invalid")
     _check_window(claims, time.time() if now is None else now)
     return claims
+
+
+def check_token_body(claims: HostClaims, body: bytes) -> None:
+    """Refuse a heartbeat token that was signed for another body."""
+    if claims.body_sha256 != hashlib.sha256(body).hexdigest():
+        raise HostAuthError("host_token_invalid")
 
 
 def presented_host(
@@ -555,7 +635,9 @@ def lease_host_refusal(lease: Any, presented: str) -> str:
 __all__ = [
     "ALREADY_ENROLLED",
     "CLOCK_SKEW_S",
+    "HEARTBEAT_USE",
     "HOST_AUTH_REASONS",
+    "HOST_ID",
     "HOST_MISMATCH",
     "HOST_TOKEN_HEADER",
     "MAX_TOKEN_SECONDS",
@@ -564,11 +646,13 @@ __all__ = [
     "HostClaims",
     "HostKey",
     "HostKeyStore",
+    "check_token_body",
     "host_keys_from_state",
     "key_id",
     "lease_host",
     "lease_host_refusal",
     "presented_host",
+    "sign_heartbeat_token",
     "sign_host_token",
     "verify_host_token",
 ]

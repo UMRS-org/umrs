@@ -1,16 +1,17 @@
 """Agent host routes: enroll, heartbeat, own state (ADR-098 D-3..D-5, SH-H3a).
 
     POST /umrs/hosts/enroll      one-time enrollment token -> the host's key
-    POST /umrs/hosts/heartbeat   host token; stamps the beat and stores what
-                                 the host reports about itself
+    POST /umrs/hosts/heartbeat   heartbeat token, signed for this body; stamps
+                                 the beat and stores what the host reports
     GET  /umrs/hosts/self        host token; the host's state and drain
 
 No user identity is read here, and a host token is read nowhere else but on
 the worker rail and the inference relay, beside a lease. The host id is the
 one the verified token names and the site is this server's: a body that names
 either is refused. Every route is a 404 unless ``UMRS_HOST_AGENT_API_ENABLED``
-is on (owner and end date: ``umrs.shared.feature_flags``) and the hosts
-janitor runs, because without it a silent host would never turn ``down``.
+is on (owner and end date: ``umrs.shared.feature_flags``), and a 503 while
+this process does not run the hosts janitor (``UMRS_HOSTS_ENABLED`` off is a
+404), because without it a silent host might never turn ``down``.
 
 A heartbeat states the whole profile each time, since placement reads a
 missing capacity as "no limit". It never clears an admin's drain, and roles
@@ -30,10 +31,12 @@ from umrs_protocol.errors import PlatformError
 from umrs.api.typed_errors import raise_typed
 from umrs.hosts.enroll import EnrollmentError, redeem_enrollment
 from umrs.hosts.identity import (
+    HEARTBEAT_USE,
     HOST_TOKEN_HEADER,
     HostAuthError,
     HostClaims,
     HostKeyStore,
+    check_token_body,
     host_keys_from_state,
     verify_host_token,
 )
@@ -50,13 +53,16 @@ MAX_LABELS = 32
 AGENT_ROLES = ("session",)
 
 
-def _require_enabled() -> None:
+def _require_enabled(request: Request) -> None:
     if not (is_enabled("UMRS_HOST_AGENT_API_ENABLED") and hosts_enabled()):
         raise_typed(
             PlatformError.hosts(
                 "agent_api_disabled", "agent hosts are not enabled at this site"
             )
         )
+    maintenance = getattr(request.app.state, "host_maintenance", None)
+    if maintenance is None or not maintenance.running:
+        raise_typed(PlatformError.hosts("unavailable", "the hosts janitor is down"))
 
 
 router = APIRouter(
@@ -160,16 +166,25 @@ def _refuse_token(exc: HostAuthError) -> NoReturn:
     raise_typed(PlatformError.hosts(exc.reason, "host token refused"), cause=exc)
 
 
-def host_claims(request: Request) -> HostClaims:
-    """The verified host token of the request, else a named 401."""
+def verified_host(request: Request, use: str) -> HostClaims:
+    """The verified host token of the request, signed for ``use``, else a
+    named 401."""
     store = _key_store(request)
     token = request.headers.get(HOST_TOKEN_HEADER)
     try:
         if not token:
             raise HostAuthError("host_token_required")
-        return verify_host_token(token, store)
+        return verify_host_token(token, store, use=use)
     except HostAuthError as exc:
         _refuse_token(exc)
+
+
+def host_claims(request: Request) -> HostClaims:
+    return verified_host(request, "")
+
+
+def heartbeat_claims(request: Request) -> HostClaims:
+    return verified_host(request, HEARTBEAT_USE)
 
 
 # ── routes ────────────────────────────────────────────────────────────────
@@ -224,23 +239,30 @@ def enroll_host(
 @router.post("/heartbeat", summary="Report a live agent host")
 def heartbeat(
     request: Request,
-    claims: HostClaims = Depends(host_claims),
+    claims: HostClaims = Depends(heartbeat_claims),
     raw: bytes = Depends(_bounded_body),
 ) -> dict[str, Any]:
     """Stamp the heartbeat and store the reported profile; answers the state.
 
-    # auth: host token, spent by this call (ADR-098 D-5)
+    # auth: heartbeat token signed for this body, spent by this call (ADR-098 D-5)
 
     The first heartbeat registers the host."""
-    body = _parse(HeartbeatBody, raw)
     registry = _registry(request)
     try:
-        _key_store(request).spend_token(claims)
+        check_token_body(claims, raw)
+        profile = _parse(HeartbeatBody, raw).model_dump()
+        host = _key_store(request).spend_token(
+            claims,
+            lambda cur: registry.register(
+                claims.host_id,
+                launch_mode="agent",
+                roles=AGENT_ROLES,
+                cur=cur,
+                **profile,
+            ),
+        )
     except HostAuthError as exc:
         _refuse_token(exc)
-    host = registry.register(
-        claims.host_id, launch_mode="agent", roles=AGENT_ROLES, **body.model_dump()
-    )
     return _state_view(host)
 
 
@@ -257,4 +279,4 @@ def own_state(
     return _state_view(host)
 
 
-__all__ = ["AGENT_ROLES", "MAX_BODY_BYTES", "MAX_LABELS", "host_claims", "router"]
+__all__ = ["AGENT_ROLES", "MAX_BODY_BYTES", "MAX_LABELS", "router"]

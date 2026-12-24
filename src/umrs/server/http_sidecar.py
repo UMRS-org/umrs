@@ -1299,7 +1299,7 @@ def _create_app():
         _rehydrate_loop_drivers()
         account_sweep = _start_account_sweep()
         _start_ledger_sweep()
-        hosts = _start_hosts()
+        hosts = application.state.host_maintenance = _start_hosts()
         security_watch = _start_security_watch(application)
         try:
             yield

@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -23,7 +25,15 @@ from fastapi.testclient import TestClient
 from tests.test_hosts_identity import pg_pool  # noqa: F401  (fixture)
 from umrs.api.hosts import MAX_BODY_BYTES, router
 from umrs.hosts.enroll import enrollment_request, generate_host_key, issue_enrollment
-from umrs.hosts.identity import HOST_TOKEN_HEADER, HostKeyStore, sign_host_token
+from umrs.hosts.identity import (
+    HOST_TOKEN_HEADER,
+    HostAuthError,
+    HostKeyStore,
+    b64url,
+    presented_host,
+    sign_heartbeat_token,
+    sign_host_token,
+)
 from umrs.hosts.janitor import HostJanitor, HostSession
 from umrs.hosts.placement import HOST_UNAVAILABLE, PlacementRefused, PlacementRequest, place
 from umrs.hosts.registry import HostRegistry
@@ -50,6 +60,14 @@ USER = {
 }
 
 
+JANITOR = SimpleNamespace(running=True)
+LIES = {**PROFILE, "isolation": {"runtime": "runsc", "egress": "nft"}}
+
+
+def raw_json(body: Any) -> bytes:
+    return json.dumps(body).encode()
+
+
 class Site:
     """One site's routes over its own registry and key store."""
 
@@ -59,13 +77,14 @@ class Site:
         app = FastAPI()
         app.state.host_key_store = self.keys
         app.state.host_registry = self.registry
+        app.state.host_maintenance = JANITOR
         app.include_router(router)
         self.http = TestClient(app)
         self.clock = int(time.time()) - 60
 
-    def enroll(self, host_id: str = HOST) -> Any:
-        key = generate_host_key()
-        issued = issue_enrollment(self.keys, host_id)
+    def enroll(self, host_id: str = HOST, *, rekey: bool = False, key: Any = None) -> Any:
+        key = key or generate_host_key()
+        issued = issue_enrollment(self.keys, host_id, rekey=rekey)
         r = self.http.post("/umrs/hosts/enroll", json=enrollment_request(issued.token, key))
         assert r.status_code == 200, r.text
         return key
@@ -75,9 +94,21 @@ class Site:
         self.clock += 1
         return sign_host_token(key, venue=venue, host_id=host_id, now=self.clock)
 
-    def beat(self, token: str, body: Any = None) -> Any:
+    def beat_token(self, key: Any, body: Any = PROFILE, host_id: str = HOST, venue=VENUE) -> str:
+        self.clock += 1
+        return sign_heartbeat_token(
+            key, raw_json(body), venue=venue, host_id=host_id, now=self.clock
+        )
+
+    def send(self, token: str, body: Any = PROFILE) -> Any:
         headers = {HOST_TOKEN_HEADER: token}
-        return self.http.post("/umrs/hosts/heartbeat", json=body or PROFILE, headers=headers)
+        return self.http.post("/umrs/hosts/heartbeat", content=raw_json(body), headers=headers)
+
+    def beat(self, key: Any, body: Any = PROFILE) -> Any:
+        return self.send(self.beat_token(key, body), body)
+
+    def own_state(self, token: str) -> Any:
+        return self.http.get("/umrs/hosts/self", headers={HOST_TOKEN_HEADER: token})
 
 
 def code(response: Any) -> tuple[int, str | None]:
@@ -109,9 +140,41 @@ def test_routes_are_404_unless_enabled(site, monkeypatch, method, path, name, va
 
 def test_without_a_database_is_a_named_503():
     app = FastAPI()
+    app.state.host_maintenance = JANITOR
     app.include_router(router)
     r = TestClient(app).get("/umrs/hosts/self")
     assert code(r) == (503, "hosts.unavailable")
+
+
+@pytest.mark.parametrize("method,path", ROUTES)
+@pytest.mark.parametrize("maintenance", [None, SimpleNamespace(running=False)])
+def test_without_a_running_janitor_is_a_named_503(site, method, path, maintenance):
+    site.http.app.state.host_maintenance = maintenance
+    r = site.http.request(method, f"/umrs/hosts/{path}")
+    assert code(r) == (503, "hosts.unavailable")
+
+
+def _failed_start(*_a: Any, **_kw: Any) -> None:
+    raise RuntimeError("database not up yet")
+
+
+@pytest.mark.parametrize("starts", [True, False])
+def test_the_sidecar_opens_the_routes_only_with_its_janitor(monkeypatch, starts):
+    from umrs.api import _asyncpg_pool
+    from umrs.hosts import janitor
+    from umrs.server import http_sidecar
+
+    real = janitor.start_inline_host
+    start = (lambda _pool: real(None, venue=VENUE)) if starts else _failed_start
+    monkeypatch.setattr(janitor, "start_inline_host", start)
+    monkeypatch.setattr(_asyncpg_pool, "_resolve_knowledge_dsn", lambda: ("unused", None))
+    monkeypatch.setattr(http_sidecar, "_build_db_pool", lambda _app: None)
+    app = http_sidecar._create_app()
+    app.state.host_key_store = HostKeyStore(venue=VENUE)
+    with TestClient(app) as http:
+        r = http.get("/umrs/hosts/self")
+    opened = (401, "hosts.host_token_required")
+    assert code(r) == (opened if starts else (503, "hosts.unavailable"))
 
 
 # ── enrollment ──────────────────────────────────────────────────────────────
@@ -191,9 +254,9 @@ def test_bad_key_does_not_spend_the_token(site):
 def test_heartbeat_registers_then_updates_the_profile(site):
     key = site.enroll()
     assert site.registry.get(HOST) is None
-    assert site.beat(site.token(key)).json()["state"] == "active"
+    assert site.beat(key).json()["state"] == "active"
     changed = {**PROFILE, "capacity": {**PROFILE["capacity"], "max_sessions": 9}, "labels": {}}
-    assert site.beat(site.token(key), changed).status_code == 200
+    assert site.beat(key, changed).status_code == 200
     host = site.registry.get(HOST)
     assert (host.launch_mode, host.roles, host.venue) == ("agent", ("session",), VENUE)
     assert (host.capacity["max_sessions"], host.labels) == (9, {})
@@ -202,9 +265,9 @@ def test_heartbeat_registers_then_updates_the_profile(site):
 
 def test_heartbeat_keeps_a_drain_and_reports_it(site):
     key = site.enroll()
-    site.beat(site.token(key))
+    site.beat(key)
     site.registry.drain(HOST, "kernel update")
-    body = site.beat(site.token(key)).json()
+    body = site.beat(key).json()
     assert (body["state"], body["draining"]) == ("draining", True)
     headers = {HOST_TOKEN_HEADER: site.token(key)}
     assert site.http.get("/umrs/hosts/self", headers=headers).json() == body
@@ -219,45 +282,76 @@ def test_own_state_before_the_first_heartbeat(site):
 
 def test_a_heartbeat_token_is_spent_once(site):
     key = site.enroll()
-    older, newer = site.token(key), site.token(key)
-    assert site.beat(newer).status_code == 200
+    older, newer = site.beat_token(key), site.beat_token(key)
+    assert site.send(newer).status_code == 200
     stamped = site.registry.get(HOST)
-    lies = {**PROFILE, "isolation": {"runtime": "runsc", "egress": "nft"}}
     for token in (newer, older):
-        assert code(site.beat(token, lies)) == (401, "hosts.host_token_replayed")
+        assert code(site.send(token)) == (401, "hosts.host_token_replayed")
     assert site.registry.get(HOST) == stamped
-    assert site.beat(site.token(key)).status_code == 200
+    assert site.beat(key).status_code == 200
 
 
-def _cases(site: Site) -> dict[str, tuple[str, str]]:
+def test_a_token_opens_only_its_own_use(site):
+    """A token seen on /self, the rail or the proxy is no heartbeat; and back."""
+    key = site.enroll()
+    assert site.beat(key).status_code == 200
+    stamped = site.registry.get(HOST)
+    general = site.token(key)
+    assert site.own_state(general).status_code == 200
+    assert presented_host({HOST_TOKEN_HEADER: general}, site.keys) == HOST
+    assert code(site.send(general, LIES)) == (401, "hosts.host_token_invalid")
+    beat = site.beat_token(key)
+    assert code(site.own_state(beat)) == (401, "hosts.host_token_invalid")
+    with pytest.raises(HostAuthError) as exc:
+        presented_host({HOST_TOKEN_HEADER: beat}, site.keys)
+    assert exc.value.reason == "host_token_invalid"
+    assert site.registry.get(HOST) == stamped
+
+
+def test_a_heartbeat_token_is_for_one_body(site):
+    token = site.beat_token(site.enroll())
+    assert code(site.send(token, LIES)) == (401, "hosts.host_token_invalid")
+    assert site.registry.get(HOST) is None
+    assert site.send(token).status_code == 200
+
+
+def _cases(site: Site) -> dict[str, tuple[Any, str]]:
     key, other = site.enroll(), site.enroll("hostd-2")
-    old = sign_host_token(key, venue=VENUE, host_id=HOST, now=time.time() - 400)
     return {
-        "missing": ("", "host_token_required"),
-        "garbage": ("umrs-host.v1.x.y", "host_token_invalid"),
-        "expired": (old, "host_token_expired"),
-        "other site": (site.token(key, venue="site-b"), "host_token_invalid"),
-        "other host's key": (site.token(other, HOST), "host_token_invalid"),
-        "unenrolled": (site.token(key, "hostd-9"), "host_unenrolled"),
+        "missing": (lambda _sign: "", "host_token_required"),
+        "garbage": (lambda _sign: "umrs-host.v1.x.y", "host_token_invalid"),
+        "expired": (lambda sign: sign(key, now=time.time() - 400), "host_token_expired"),
+        "other site": (lambda sign: sign(key, venue="site-b"), "host_token_invalid"),
+        "other host's key": (lambda sign: sign(other), "host_token_invalid"),
+        "unenrolled": (lambda sign: sign(key, host_id="hostd-9"), "host_unenrolled"),
     }
+
+
+def _signers() -> tuple[Any, Any]:
+    """Sign for a heartbeat, and for anything else."""
+    names = {"venue": VENUE, "host_id": HOST}
+    return (
+        lambda key, **kw: sign_heartbeat_token(key, raw_json(PROFILE), **{**names, **kw}),
+        lambda key, **kw: sign_host_token(key, **{**names, **kw}),
+    )
 
 
 @pytest.mark.parametrize(
     "case", ["missing", "garbage", "expired", "other site", "other host's key", "unenrolled"]
 )
 def test_host_token_refused_by_name(site, case):
-    token, reason = _cases(site)[case]
-    headers = {HOST_TOKEN_HEADER: token}
-    assert code(site.beat(token)) == (401, f"hosts.{reason}")
-    assert code(site.http.get("/umrs/hosts/self", headers=headers)) == (401, f"hosts.{reason}")
+    make, reason = _cases(site)[case]
+    for_beat, general = _signers()
+    assert code(site.send(make(for_beat))) == (401, f"hosts.{reason}")
+    assert code(site.own_state(make(general))) == (401, f"hosts.{reason}")
     assert site.registry.hosts() == []
 
 
 def test_unenrolled_host_is_refused_from_the_next_request(site):
     key = site.enroll()
-    assert site.beat(site.token(key)).status_code == 200
+    assert site.beat(key).status_code == 200
     site.keys.unenroll(HOST)
-    assert code(site.beat(site.token(key))) == (401, "hosts.host_unenrolled")
+    assert code(site.beat(key)) == (401, "hosts.host_unenrolled")
 
 
 # ── bodies ──────────────────────────────────────────────────────────────────
@@ -284,16 +378,17 @@ _BAD_BODIES = {
 
 @pytest.mark.parametrize("name", sorted(_BAD_BODIES))
 def test_bad_heartbeat_body_is_400_and_spends_nothing(site, name):
-    token = site.token(site.enroll())
-    headers = {HOST_TOKEN_HEADER: token}
-    raw = json.dumps(_BAD_BODIES[name])
-    r = site.http.post("/umrs/hosts/heartbeat", content=raw, headers=headers)
-    assert code(r) == (400, "hosts.bad_request")
+    key = site.enroll()
+    good = site.beat_token(key)
+    assert code(site.beat(key, _BAD_BODIES[name])) == (400, "hosts.bad_request")
     assert site.registry.get(HOST) is None
-    assert site.beat(token).status_code == 200
+    assert site.send(good).status_code == 200
 
 
-@pytest.mark.parametrize("raw", [b"", b"{", b"[" * 9000, b'{"token": NaN}', b"\xff"])
+@pytest.mark.parametrize(
+    "raw",
+    [b"", b"{", b"[" * 9000, b'{"token": NaN}', b"\xff", b'{"token":"\\ud800","public_key":"x"}'],
+)
 def test_malformed_json_is_400(site, raw):
     r = site.http.post("/umrs/hosts/enroll", content=raw)
     assert code(r) == (400, "hosts.bad_request")
@@ -314,7 +409,7 @@ def test_body_is_bounded(site):
 
 def test_enrolled_agent_host_gets_no_work(site):
     site.registry.register(INLINE_HOST_ID)
-    site.beat(site.token(site.enroll()))
+    site.beat(site.enroll())
     hosts = site.registry.hosts()
     assert {h.host_id for h in hosts} == {HOST, INLINE_HOST_ID}
     assert place(hosts, PlacementRequest(), {INLINE_HOST_ID: 50}).host_id == INLINE_HOST_ID
@@ -337,7 +432,7 @@ class _OneSession:
 
 def test_missed_heartbeats_end_in_host_lost(site):
     key, sessions = site.enroll(), _OneSession()
-    site.beat(site.token(key))
+    site.beat(key)
     janitor = HostJanitor(
         site.registry, broker=SecretBroker(), sessions=[sessions], down_after_s=90
     )
@@ -347,7 +442,7 @@ def test_missed_heartbeats_end_in_host_lost(site):
     report = janitor.sweep()
     assert (report.down, report.lost) == ([HOST], ["sess-1"])
     assert sessions.lost[0].startswith("host_lost")
-    assert site.beat(site.token(key)).json()["state"] == "active"
+    assert site.beat(key).json()["state"] == "active"
 
 
 @pytest.fixture()
@@ -358,6 +453,7 @@ def sidecar() -> TestClient:
         app = http_sidecar._create_app()
     app.state.host_key_store = HostKeyStore(venue=VENUE)
     app.state.host_registry = HostRegistry(venue=VENUE)
+    app.state.host_maintenance = JANITOR
     return TestClient(app)
 
 
@@ -420,18 +516,66 @@ def test_pg_one_token_enrolls_one_of_many_racers(pg_pool):  # noqa: F811
 
 def test_pg_one_token_makes_one_of_many_heartbeats(pg_pool):  # noqa: F811
     site = Site(pg_pool)
-    token = site.token(site.enroll())
-    answers = _together(site.beat, [token] * 8)
+    token = site.beat_token(site.enroll())
+    answers = _together(site.send, [token] * 8)
     assert sorted(r.status_code for r in answers) == [200] + [401] * 7
 
 
 def test_pg_heartbeat_keeps_the_drain_and_updates_the_profile(pg_pool):  # noqa: F811
     site = Site(pg_pool)
     key = site.enroll()
-    site.beat(site.token(key))
+    site.beat(key)
     site.registry.drain(HOST, "disk")
-    assert site.beat(site.token(key), {**PROFILE, "labels": {}}).json()["draining"] is True
+    assert site.beat(key, {**PROFILE, "labels": {}}).json()["draining"] is True
     host = site.registry.get(HOST)
     assert (host.state, host.labels, host.capacity["cpus"]) == ("draining", {}, 16)
     assert site.keys.unenroll(HOST)
-    assert code(site.beat(site.token(key))) == (401, "hosts.host_unenrolled")
+    assert code(site.beat(key)) == (401, "hosts.host_unenrolled")
+
+
+def test_pg_a_rekeyed_host_beats_at_once(pg_pool):  # noqa: F811
+    """The old key's marker is not the new key's; the same key keeps its own."""
+    site = Site(pg_pool)
+    old = site.enroll()
+    slow_clock = site.clock
+    site.clock += 28  # the old key's clock ran ahead
+    spent = site.beat_token(old)
+    assert site.send(spent).status_code == 200
+    site.enroll(rekey=True, key=old)
+    assert code(site.send(spent)) == (401, "hosts.host_token_replayed")
+    new = site.enroll(rekey=True)
+    site.clock = slow_clock
+    assert site.beat(new).status_code == 200
+    assert code(site.send(spent)) == (401, "hosts.host_token_invalid")
+
+
+@pytest.mark.parametrize("host", ["\ud800", "a\x00b", "hostd-1\n", "Hostd", ""])
+def test_pg_a_host_id_no_host_can_have_is_a_named_401(pg_pool, host):  # noqa: F811
+    now = int(time.time())
+    claims = {"aud": "umrs-host", "venue": VENUE, "host": host, "iat": now, "exp": now + 60}
+    token = f"umrs-host.v1.{b64url(json.dumps(claims).encode())}.{b64url(b'x' * 64)}"
+    assert code(Site(pg_pool).own_state(token)) == (401, "hosts.host_token_invalid")
+
+
+def test_pg_overlapping_beats_keep_the_newer_profile(pg_pool):  # noqa: F811
+    """The older beat stops between spending its token and storing its profile."""
+    site = Site(pg_pool)
+    key = site.enroll()
+    older, newer = site.beat_token(key), site.beat_token(key, LIES)
+    stopped, resume = threading.Event(), threading.Event()
+    register = site.registry.register
+
+    def slow(host_id: str, **kw: Any) -> Any:
+        if kw["isolation"] == PROFILE["isolation"]:
+            stopped.set()
+            resume.wait(10)
+        return register(host_id, **kw)
+
+    with patch.object(site.registry, "register", slow), ThreadPoolExecutor(2) as workers:
+        first = workers.submit(site.send, older)
+        assert stopped.wait(10)
+        second = workers.submit(site.send, newer, LIES)
+        time.sleep(0.5)  # the newer beat ends here, or waits for the older one
+        resume.set()
+        assert (first.result(10).status_code, second.result(10).status_code) == (200, 200)
+    assert site.registry.get(HOST).isolation == LIES["isolation"]

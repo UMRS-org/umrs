@@ -194,6 +194,10 @@ class HostMaintenance:
             )
         self._missing_logged = True
 
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
     def start(self) -> None:
         if self._thread is not None:
             return

@@ -18,7 +18,6 @@ this module is the whole server-side rule, so the route stays a thin shell.
 from __future__ import annotations
 
 import hashlib
-import re
 import secrets
 from dataclasses import dataclass
 from datetime import datetime
@@ -26,6 +25,7 @@ from typing import Any
 
 from umrs.hosts.identity import (
     ALREADY_ENROLLED,
+    HOST_ID,
     EnrollmentError,
     HostKey,
     HostKeyStore,
@@ -37,7 +37,6 @@ from umrs.hosts.runtime import INLINE_HOST_ID
 ENROLL_TOKEN_PREFIX = "umrs-enroll-"
 DEFAULT_ENROLL_TTL_S = 3600
 MAX_ENROLL_TTL_S = 86400
-_HOST_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 
 
 def enrollment_token_hash(token: str) -> str:
@@ -51,7 +50,7 @@ def check_host_id(host_id: str) -> str:
             "enroll.host_reserved",
             f"{INLINE_HOST_ID!r} is the inline host: it never enrolls",
         )
-    if not _HOST_ID.match(host_id or ""):
+    if not HOST_ID.fullmatch(host_id or ""):
         raise EnrollmentError(
             "enroll.host_invalid",
             "host id: 1-63 of a-z 0-9 . _ - starting with a letter or digit",
