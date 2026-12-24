@@ -138,6 +138,19 @@ class DiskLedger:
         row = cur.fetchone()
         return int(row[0]) if row else 0
 
+    def held(self, user_id: str) -> tuple[int, int]:
+        """(usage, reserved) at one moment: one statement, so without the
+        per-user lock a settle cannot fall between the two numbers."""
+        cur = self._conn.cursor()
+        cur.execute(
+            "SELECT COALESCE((SELECT bytes_used FROM user_disk_usage "
+            "WHERE user_id = %s), 0), COALESCE((SELECT SUM(bytes) "
+            "FROM user_disk_reservations WHERE user_id = %s), 0)",
+            (user_id, user_id),
+        )
+        usage, reserved = cur.fetchone()
+        return int(usage), int(reserved)
+
     def reserve(
         self, user_id: str, *, reservation_id: str, byte_size: int
     ) -> dict[str, int]:

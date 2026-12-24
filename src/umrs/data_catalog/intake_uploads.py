@@ -285,16 +285,24 @@ class InMemoryIntakeUploadStore:
             return True
 
     def stale(
-        self, *, status: str, before: float, limit: int = 100
+        self, *, status: str, before: float, limit: int = 100, min_reserved: int = 0
     ) -> list[IntakeUploadManifest]:
-        """Records in *status* untouched since *before*, oldest first."""
+        """Records in *status* untouched since *before* that hold at least
+        *min_reserved* bytes, the longest untouched first."""
         found = [
             m
             for m in self._manifests.values()
-            if m.status == status and m.updated_at < before
+            if m.status == status
+            and m.updated_at < before
+            and m.reserved_bytes >= min_reserved
         ]
         found.sort(key=lambda m: m.updated_at)
         return found[:limit]
+
+    def drop_lost_reservations(self, before: float) -> int:
+        """Always 0: these records are one process's, so a reservation without
+        one here may belong to an upload another process holds."""
+        return 0
 
 
 # ── Postgres store ────────────────────────────────────────────────────────────
@@ -473,17 +481,32 @@ class PgIntakeUploadStore:
         return self._write_returning(sql, params) is not None
 
     def stale(
-        self, *, status: str, before: float, limit: int = 100
+        self, *, status: str, before: float, limit: int = 100, min_reserved: int = 0
     ) -> list[IntakeUploadManifest]:
-        """Records in *status* untouched since *before*, oldest first."""
+        """Records in *status* untouched since *before* that hold at least
+        *min_reserved* bytes, the longest untouched first."""
         conn = self._pool.getconn()
         try:
             with conn.cursor() as cur:
-                cur.execute(_STALE, (status, before, limit))
+                cur.execute(_STALE, (status, before, min_reserved, limit))
                 rows = cur.fetchall()
         finally:
             self._pool.putconn(conn)
         return [_manifest_from_row(row) for row in rows]
+
+    def drop_lost_reservations(self, before: float) -> int:
+        """Delete the disk reservations made before *before* that have no
+        record (the process stopped between the two writes); how many. It
+        runs on this store's own database, where the records are."""
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(_DROP_LOST, (before,))
+                dropped = cur.rowcount
+            conn.commit()
+            return dropped
+        finally:
+            self._pool.putconn(conn)
 
     def _write_returning(self, sql: str, params: tuple[Any, ...]) -> Any:
         conn = self._pool.getconn()
@@ -517,8 +540,13 @@ _RECORD_PART = """UPDATE intake_upload_manifests
 
 _STALE = (
     f"{_SELECT} WHERE status = %s AND updated_at < to_timestamp(%s) "
-    "ORDER BY updated_at LIMIT %s"
+    "AND reserved_bytes >= %s ORDER BY updated_at LIMIT %s"
 )
+
+_DROP_LOST = """DELETE FROM user_disk_reservations AS held
+    WHERE held.created_at < to_timestamp(%s) AND NOT EXISTS (
+        SELECT 1 FROM intake_upload_manifests
+        WHERE manifest_id = held.reservation_id)"""
 
 #: The columns a transition may set (column names never come from a caller).
 _TRANSITION_COLUMNS = {

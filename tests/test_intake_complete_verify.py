@@ -32,6 +32,7 @@ from umrs.api.disk_ledger import DiskLedger
 from umrs.data_catalog import provenance
 from umrs.data_catalog.intake_uploads import (
     InMemoryIntakeUploadStore,
+    IntakeUploadManifest,
     PgIntakeUploadStore,
 )
 from umrs.jobs.models import JobStatus, JobType
@@ -833,6 +834,46 @@ def test_a_failed_expiry_cleanup_is_finished_by_a_later_pass(client, store, s3, 
     assert (db.state.reservations, store.get(manifest_id).reserved_bytes) == ({}, 0)
 
 
+def _expired(store, db, name: str, *, at: float, held: int = 0, upload: str | None = None):
+    """An expired record last touched at *at*, with *held* bytes reserved."""
+    store.create(
+        IntakeUploadManifest(
+            manifest_id=name,
+            project_id="proj-a",
+            owner="alice",
+            target_key=name,
+            target_bucket="alice-data",
+            expected_parts=1,
+            status="expired",
+            reserved_bytes=held,
+            created_at=at,
+            updated_at=at,
+            s3_upload_id=upload,
+        )
+    )
+    if held:
+        DiskLedger(db).reserve("alice", reservation_id=name, byte_size=held)
+
+
+def test_an_old_leftover_is_cleaned_behind_many_newer_expired_records(store, s3, db):
+    """The pass read the 100 newest expired records and never saw it."""
+    _expired(store, db, "ul-old", at=1.0, held=500)
+    for index in range(janitor_mod.BATCH + 1):
+        _expired(store, db, f"ul-{index}", at=10.0 + index)
+    assert _pass(store, db, s3)["expired_cleaned"] == 1
+    assert (db.state.reservations, store.get("ul-old").reserved_bytes) == ({}, 0)
+
+
+def test_leftovers_that_fail_again_do_not_hold_up_the_others(store, s3, db, monkeypatch):
+    monkeypatch.setattr(janitor_mod, "BATCH", 2)
+    for index in range(2):
+        _expired(store, db, f"ul-bad{index}", at=1.0 + index, held=10, upload="gone-store")
+    _expired(store, db, "ul-good", at=5.0, held=500)
+    s3.fail["abort"] = "InternalError"
+    assert [_pass(store, db, s3)["expired_cleaned"] for _ in range(2)] == [0, 1]
+    assert sorted(db.state.reservations) == ["ul-bad0", "ul-bad1"]
+
+
 def test_the_ttl_falls_back_to_72_hours(monkeypatch):
     for value, hours in (("", 72), ("junk", 72), ("-1", 72), ("0.5", 0.5)):
         monkeypatch.setenv(janitor_mod.TTL_ENV, value)
@@ -862,7 +903,12 @@ def test_wire_janitor_registers_the_intake_pass(monkeypatch, store, s3, db):
     passes: dict = {}
     fake = type("J", (), {"add_periodic_pass": lambda _s, n, w: passes.update({n: w})})()
     janitor_mod.wire_janitor(fake, lambda: db)
-    assert passes["intake_uploads"]() == {"expired": 0, "expired_cleaned": 0, "verdicts": 0}
+    assert passes["intake_uploads"]() == {
+        "expired": 0,
+        "expired_cleaned": 0,
+        "verdicts": 0,
+        "reservations_dropped": 0,
+    }
 
 
 # -- schema and stores ----------------------------------------------------------------------

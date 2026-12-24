@@ -99,9 +99,7 @@ def quota_units(request: Request) -> QuotaUnitsResponse:
     cpu_current = count_active_agent_units(pool, user_id=caller.user_id)
     conn = pool.getconn()
     try:
-        ledger = DiskLedger(conn)
-        disk_usage = ledger.usage(caller.user_id)
-        disk_reserved = ledger.reserved(caller.user_id)
+        disk_usage, disk_reserved = DiskLedger(conn).held(caller.user_id)
     finally:
         pool.putconn(conn)
     sessions, tokens_today = _remote_session_poles(pool, caller.user_id)

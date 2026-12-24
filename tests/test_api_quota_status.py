@@ -49,9 +49,7 @@ class _Conn:
 
     def execute(self, sql, _params=None):
         if "FROM user_disk_usage" in sql:
-            self._cur = _Cursor([(self._disk,)])
-        elif "FROM user_disk_reservations" in sql:
-            self._cur = _Cursor([(self._reserved,)])
+            self._cur = _Cursor([(self._disk, self._reserved)])
         elif "COUNT(*) FROM jobs" in sql:
             self._cur = _Cursor([(2,)])
         else:
