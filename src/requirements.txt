@@ -2,6 +2,9 @@
 # transformers, pillow, python-multipart, bentoml and pypdf are the smallest
 # versions fixing the CRITICAL/HIGH CVEs Trivy reported in the uv locks; a
 # floor makes `pip install -r` upgrade a host that already has an older one.
+# This list carries the base dependencies and the server extra of
+# pyproject.toml; tests/test_requirements_txt_matches_pyproject.py fails when
+# one is missing and names what is left out on purpose.
 torch
 torchvision
 sentence-transformers>=5.6.0
@@ -21,8 +24,12 @@ configparser
 pandas
 tabulate
 spacy
+# Known-bad release: en_core_web_sm does not load with it (see pyproject.toml).
+preshed!=3.0.14
 PyJWT[crypto]>=2.15.0
-jsonschema
+jsonschema>=4.18
+# umrs.sources (WebDAV) imports it, so the HTTP app is not created without it.
+defusedxml>=0.7.1
 fastapi
 # fastapi >= 0.16x has built-in telemetry that calls
 # opentelemetry._logs.get_logger(name, version, schema_url, attributes=...);
@@ -33,6 +40,8 @@ opentelemetry-api<1.46
 opentelemetry-sdk<1.46
 uvicorn[standard]
 requests
+httpx
+charset-normalizer
 python-multipart>=0.0.30
 # The asyncpg pool (umrs/api/_asyncpg_pool.py) and the a2l store: a server-core
 # dependency in pyproject.toml that this list lacked until 2026-12-14, so the
@@ -49,6 +58,7 @@ bentoml>=1.4.39
 opencv-python-headless
 pyyaml
 rich>=13.0
+textual>=0.47
 matplotlib
 timm
 # Document text extraction (umrs.data_catalog.extract). The server extra
