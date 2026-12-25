@@ -24,29 +24,19 @@ from datetime import datetime, timezone
 
 from umrs.metrics import METRICS
 
-from .fan_out import lock_family
+from .fan_out import RUNS_ON, lock_family
 from .models import AttemptStatus, Job, JobStatus, JobType
 from .store import JobStore, JobStoreError, claim_venue_scope
 from .tries import NEVER_BEGAN, NOT_COUNTED, never_began, tries_of
 
 logger = logging.getLogger(__name__)
 
-#: Whether attempt ``a`` is the one job ``j`` runs on. A RUNNING row without an
-#: active attempt runs on its newest one; a fan-out parent has none.
-_RUNS_ON = """
-    (j.active_attempt_id = a.attempt_id
-     OR (j.active_attempt_id IS NULL AND j.fan_out_child_job_ids IS NULL
-         AND NOT EXISTS (SELECT 1 FROM job_attempts n
-                         WHERE n.job_id = j.job_id
-                           AND n.attempt_no > a.attempt_no)))
-"""
-
 #: The guard of both moves: RUNNING on this attempt, and the attempt LOST.
 #: Parameters: :func:`_lost_on`.
 _LOST_ON = f"""
     j.job_id = %s AND j.status = %s
     AND a.job_id = j.job_id AND a.attempt_id = %s AND a.status = %s
-    AND {_RUNS_ON}
+    AND {RUNS_ON}
 """
 
 
@@ -190,7 +180,7 @@ class Reconciler:
                     JOIN jobs j ON j.job_id = a.job_id
                     WHERE (a.status IN (%s, %s, %s)
                            OR (a.status = %s AND j.status = %s
-                               AND {_RUNS_ON}))
+                               AND {RUNS_ON}))
                       AND {venue_scope}
                       AND (a.umrs_instance_id IS NULL OR a.umrs_instance_id != %s)
                     ORDER BY a.created_at ASC
