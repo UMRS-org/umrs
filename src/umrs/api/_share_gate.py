@@ -22,7 +22,7 @@ from typing import Any, NoReturn
 
 from fastapi import Request
 
-from ._access import user_in_project
+from ._access import circle_insider_project, user_in_project
 from .jobs import CallerIdentity
 from .typed_errors import PlatformError, raise_typed
 
@@ -207,13 +207,14 @@ def _circle_roster(request: Request, ref: str) -> list[str] | None:
 
 
 def _circle_readers(request: Request, ref: str, project_id: str) -> dict[str, Any]:
-    """A circle entry's readers. On a circle of the resource's OWN project the
-    KN-S4b read gate admits only project insiders, so roster members outside
-    the project are listed as ``not_admitted``, not as readers."""
+    """A circle entry's readers. Where the KN-S4b read gate admits only
+    insiders of the circle's project (``circle_insider_project``), roster
+    members outside it are listed as ``not_admitted``, not as readers."""
     roster = _circle_roster(request, ref)
-    if roster is None or not project_id or ref.partition("/")[0] != project_id:
+    inside = circle_insider_project(ref, project_id)
+    if roster is None or not inside:
         return {"users": roster}
-    admitted = [u for u in roster if user_in_project(request, u, project_id)]
+    admitted = [u for u in roster if user_in_project(request, u, inside)]
     return {"users": admitted, "not_admitted": [u for u in roster if u not in admitted]}
 
 

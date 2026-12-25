@@ -260,7 +260,9 @@ async def _console_outcome(
 
 async def _callback(request: Request) -> Response:
     """The provider's answer, passed on to the client on the person's own
-    machine. Only the client that began the login can use it."""
+    machine. Only the client that began the login can use it. ``iss`` is our
+    configured address: a client that began at another service, which passed its
+    login on to us, sees that and hands the code to nobody."""
 
     async def work() -> Response:
         request.app.state.limits["callbacks"].check(_address(request))
@@ -269,9 +271,8 @@ async def _callback(request: Request) -> Response:
         provider = request.app.state.issuer.config.provider
         if provider is None or not provider.client_callback:
             raise Refusal("method_off", "This issuer has no callback")
-        return RedirectResponse(
-            f"{provider.client_callback}?{urlencode(_callback_answer(request))}", 303
-        )
+        answer = {**_callback_answer(request), "iss": provider.login_address}
+        return RedirectResponse(f"{provider.client_callback}?{urlencode(answer)}", 303)
 
     return await _guarded(request, work)
 
