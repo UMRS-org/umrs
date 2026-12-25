@@ -47,13 +47,14 @@ class _Slurm:
             return [" ".join(row if "%i" in command else row[1:]) for row in self.queue]
         if "Elapsed" in command:
             return ["|".join(row) for row in self.rows]
-        return [self._short(row, "JobID" in command) for row in self.rows][:1]
+        width = 30 if "State%30" in command else 10
+        return [self._short(row, "JobID" in command, width) for row in self.rows][:1]
 
     @staticmethod
-    def _short(row: list[str], with_id: bool) -> str:
-        """The columns ``sacct`` cuts at ten characters, marked with a ``+``."""
-        state = row[1] if len(row[1]) <= 10 else row[1].split(" ")[0][:9] + "+"
-        return f"{row[0]:>30} {state:>10} " if with_id else f"{state:>10} "
+    def _short(row: list[str], with_id: bool, width: int) -> str:
+        """``sacct`` cuts a column at its width (10 by default), marked with a ``+``."""
+        state = row[1] if len(row[1]) <= width else row[1][: width - 1] + "+"
+        return f"{row[0]:>30} {state:>{width}} " if with_id else f"{state:>{width}} "
 
 
 def _check(
@@ -300,9 +301,12 @@ def test_the_end_of_an_array_settles_the_time_of_all_tasks_once(ledger):
         ("77 FAILED", "FAILED", "failed", "slurm state FAILED"),
         ("", "COMPLETED", "succeeded", "success"),
         ("", "NODE_FAIL", "failed", "slurm state NODE_FAIL"),
-        ("", "CANCELLED by 5", "failed", "slurm state CANCELLED+"),
+        ("", "CANCELLED by 5", "failed", "slurm state CANCELLED"),
+        ("", "OUT_OF_MEMORY", "failed", "slurm state OUT_OF_MEMORY"),
+        ("", "BOOT_FAIL", "failed", "slurm state BOOT_FAIL"),
+        ("", "DEADLINE", "failed", "slurm state DEADLINE"),
     ],
 )
-def test_a_job_that_is_no_array_keeps_its_status(queue, state, status, said):
+def test_a_job_that_is_no_array_has_the_state_slurm_gives(queue, state, status, said):
     result = _check([_row("77", state)], queue=queue)
     assert (result.status, result.exit_reason or result.status_detail) == (status, said)

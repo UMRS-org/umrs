@@ -28,18 +28,6 @@ from .monitor import AttemptCheckResult, BackendStatusChecker
 
 _SLURM_SUBMIT_RE = re.compile(r"Submitted batch job (\d+)")
 
-# squeue states → running (anything not terminal). sacct states → terminal map.
-_SACCT_TERMINAL = {
-    "COMPLETED": "succeeded",
-    "FAILED": "failed",
-    "CANCELLED": "failed",
-    "CANCELLED+": "failed",
-    "TIMEOUT": "failed",
-    "NODE_FAIL": "failed",
-    "OUT_OF_MEMORY": "failed",
-    "PREEMPTED": "failed",
-}
-
 
 def _valid_sbatch_args(args: object) -> bool:
     return isinstance(args, list) and all(
@@ -223,9 +211,11 @@ def _parse_ref(ref: str) -> tuple[str, str]:
 
 
 def _id_and_state(line: str) -> tuple[bool, str]:
-    """Whether a ``<job id> <state>`` line is of an array (``77_3``), and its state."""
+    """Whether a ``<job id> <state>`` line is of an array (``77_3``), and its state.
+
+    ``sacct`` adds the person to a cancelled job: ``CANCELLED by 1000``."""
     fields = line.split()
-    return len(fields) > 1 and "_" in fields[0], fields[-1]
+    return len(fields) > 1 and "_" in fields[0], fields[min(1, len(fields) - 1)]
 
 
 async def _slurm_state(ssh, slurm_id: str) -> tuple[str, bool]:
@@ -241,7 +231,7 @@ async def _slurm_state(ssh, slurm_id: str) -> tuple[str, bool]:
             return state, False
     if not rows:
         a = await ssh.run_remote(
-            f"sacct -n -j {job} -o JobID%30,State 2>/dev/null | head -1", timeout=30
+            f"sacct -n -j {job} -o JobID%30,State%30 2>/dev/null | head -1", timeout=30
         )
         rows = [_id_and_state(line) for line in a.stdout.splitlines() if line.strip()]
     array, state = rows[0] if rows else (False, "")
@@ -277,7 +267,7 @@ class HpcScriptStatusChecker(BackendStatusChecker):
             return AttemptCheckResult.failed(
                 f"Slurm job {slurm_id} not found in squeue/sacct (state unknown)"
             )
-        if state not in _SACCT_TERMINAL:
+        if not is_terminal(state):
             return AttemptCheckResult.running(detail=f"slurm state {state}")
         await _settle_ledger(ssh, slurm_id, attempt, job)
         return _terminal_result(state, slurm_id)
