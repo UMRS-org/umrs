@@ -548,6 +548,6 @@ def register(router: APIRouter) -> None:
 __all__ = [
     "JOB_PLAN_KEY_LABEL",
     "refuse_unplanned",
-    "rerun_jobs",
     "register",
+    "rerun_jobs",
 ]
