@@ -140,6 +140,7 @@ umrs-client = "umrs.client.cli:main"  # backwards-compatible alias
 umrs-mcp = "umrs.agent_mcp.__main__:main"
 umrs-server = "umrs.server.main:main"
 umrs-issuer = "umrs.issuer.cli:main"  # the login issuer (ADR-137)
+umrs-hostd = "umrs.hosts.agent.cli:main"  # the agent of an agent host (ADR-098)
 
 [tool.uv]
 # uv lock resolution only (pip ignores it): src/uv.lock resolves for Python
