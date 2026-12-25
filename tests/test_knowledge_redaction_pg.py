@@ -205,7 +205,7 @@ class World:
             {
                 "kind": "chunk", "chunk_index": 0, "chunk_start": 0,
                 "chunk_end": len(self.text), "excerpt": self.text[:40],
-                "chunk_md5": hashlib.md5(self.text.encode()).hexdigest(),  # noqa: S324
+                "chunk_md5": hashlib.md5(self.text.encode(), usedforsecurity=False).hexdigest(),
                 "header_chars": len(header),
             },
             search_text=header + self.text, attrs={"by": self.person},
