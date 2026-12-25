@@ -488,9 +488,9 @@ def _answer_spec(
         exclude_graph_ids=tuple(exclude_graph_ids),
         include_ambient=include_ambient,
         threshold=threshold,
-        reads=reads,
         **profile_fields(model, {"k_max": k_max or None, "threshold": threshold}),
         **graph_fields(project_id, lambda: model),
+        reads=reads,
     )
 
 
@@ -641,6 +641,7 @@ class SpineKnowledgeStore:
             project_id=self._project_id,
             **profile_fields(model, {"k_max": self._k_max}),
             **graph_fields(self._project_id),
+            reads=NO_SCOPE,  # a hosted loop carries no scope token
         )
 
     def search_artifacts(

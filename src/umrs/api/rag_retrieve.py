@@ -337,8 +337,8 @@ def run_retrieve(
 
     scoped = dataclasses.replace(
         resolve_graphs(request, db, spec, graphs, exclude_graphs),
-        reads=read_scope(request),
         **graph_fields(spec.project_id),
+        reads=read_scope(request),
     )
     result = pipeline.retrieve(
         db,
