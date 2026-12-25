@@ -103,7 +103,7 @@ def read_venues(path: str) -> Mapping[str, Venue]:
 
 def _load(path: Path) -> Any:
     try:
-        return yaml.load(path.read_bytes(), Loader=_Loader)  # noqa: S506 - a SafeLoader
+        return yaml.load(path.read_bytes(), Loader=_Loader)  # a SafeLoader
     except OSError as exc:
         raise VenuesFileError(f"unreadable: {exc.strerror}") from exc
     except (yaml.YAMLError, RecursionError) as exc:
