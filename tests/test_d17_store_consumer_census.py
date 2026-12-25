@@ -51,6 +51,8 @@ STORE_CONSUMER_CENSUS = {
     "api/knowledge_v2.py": "server_default",
     "api/rag_spine.py": "server_default",
     "jobs/knowledge_adapters.py": "server_default",
+    # ADR-118 D-6: an erased document's uploads and stored export bundles.
+    "knowledge/redaction.py": "server_default",
     "knowledge/retrieval/backfill.py": "server_default",
     # Other server-side readers and maintenance commands use the default store.
     "api/catalog.py": "server_default",

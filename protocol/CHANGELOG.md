@@ -17,6 +17,14 @@ removals happen only at a major version (see `errors.py`).
 
 ### Added
 
+- `POST /umrs/knowledge/redactions` (admin only) shows, or with
+  `dry_run: false` and `confirm` makes, the redaction of one artifact, node or
+  person's identifier in a project. It answers existing codes:
+  `knowledge_guard.forbidden` (403), `.conflict` (409, the confirmed dry run no
+  longer holds), `.not_found` (404), `.unavailable` (503) and
+  `knowledge2.bad_request` (400). `POST /umrs/knowledge/upload` now answers
+  `knowledge_guard.conflict` (409) for bytes that were erased from the project,
+  and `knowledge_events` has the new type `redacted`. No code is added.
 - `jobs.plan_invalid`, `jobs.plan_mismatch`, `jobs.auto_commit_refused`,
   `jobs.plan_required` (403), `jobs.plan_expired`, `jobs.plan_stale` (409) and
   `jobs.policy_unavailable` (503): the refusals of `POST /umrs/jobs/plan` and
