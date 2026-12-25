@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import re
 import sqlite3
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fake_pg_pool import FakePool
@@ -16,6 +19,8 @@ from test_knowledge_graph_neighbors_store import (
     _node,
 )
 from umrs.api.knowledge_agent_reads import router as agent_reads_router
+from umrs.knowledge.agent_lineage import _fit_root
+from umrs.knowledge.agent_text import json_size
 from umrs.knowledge.graph_registry import default_graph_id
 from umrs.knowledge.store import _GRAPH_NEIGHBORS_MAX_LIMIT
 
@@ -118,6 +123,234 @@ def _get(client: TestClient, graph: str = _GRAPH, **params: Any) -> Any:
 def _edge_ids(response: Any) -> list[str]:
     assert response.status_code == 200, response.text
     return [row["edge"]["edge_id"] for row in response.json()["neighbors"]]
+
+
+_SQL_PARAMETER = re.compile(
+    r"((?:[A-Za-z_][\w.]*|COALESCE\([^)]*\)))\s*=\s*ANY\(\$(\d+)::text\[\]\)"
+    r"|\$(\d+)(?:::[\w\[\]]+)?"
+)
+
+
+def _lineage_sql(sql: str, params: tuple[Any, ...]) -> tuple[str, list[Any]]:
+    """Translate the two PostgreSQL array predicates used by lineage reads."""
+    ordered: list[Any] = []
+
+    def parameter(match: re.Match[str]) -> str:
+        if match.group(2) is not None:
+            values = params[int(match.group(2)) - 1]
+            ordered.extend(values)
+            return f"{match.group(1)} IN ({', '.join('?' for _ in values)})"
+        ordered.append(params[int(match.group(3)) - 1])
+        return "?"
+
+    return _SQL_PARAMETER.sub(parameter, sql), ordered
+
+
+class _LineageAsyncConn(_FakeAsyncConn):
+    async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        self.queries.append((sql, params))
+        translated, ordered = _lineage_sql(sql, params)
+        rows = [dict(row) for row in self._db.execute(translated, ordered)]
+        for row in rows:
+            for key in ("content", "edge_content"):
+                if isinstance(row.get(key), str):
+                    row[key] = json.loads(row[key])
+        return rows
+
+    async def execute(self, sql: str, *params: Any) -> str:
+        self.queries.append((sql, params))
+        return "SELECT 1"
+
+    @asynccontextmanager
+    async def transaction(self, *, readonly: bool = False) -> Any:
+        del readonly
+        yield self
+
+
+class _LineagePool(_FakeAsyncPool):
+    """The neighbors SQLite fixture with the typed columns lineage needs."""
+
+    def __init__(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> None:
+        super().__init__(
+            [
+                {
+                    key: value
+                    for key, value in row.items()
+                    if key not in {"node_class", "invalidated_at"}
+                }
+                for row in nodes
+            ],
+            [
+                {
+                    key: value
+                    for key, value in row.items()
+                    if key not in {"relation_class", "invalidated_at"}
+                }
+                for row in edges
+            ],
+        )
+        self._db.execute("ALTER TABLE knowledge_nodes ADD COLUMN node_class TEXT")
+        self._db.execute("ALTER TABLE knowledge_nodes ADD COLUMN invalidated_at TEXT")
+        self._db.execute("ALTER TABLE knowledge_edges ADD COLUMN relation_class TEXT")
+        self._db.execute("ALTER TABLE knowledge_edges ADD COLUMN invalidated_at TEXT")
+        self._db.executemany(
+            "UPDATE knowledge_nodes SET node_class = ?, invalidated_at = ? WHERE node_id = ?",
+            [
+                (row.get("node_class", "prov:Entity"), row.get("invalidated_at"), row["node_id"])
+                for row in nodes
+            ],
+        )
+        self._db.executemany(
+            "UPDATE knowledge_edges SET relation_class = ?, invalidated_at = ? WHERE edge_id = ?",
+            [
+                (row.get("relation_class"), row.get("invalidated_at"), row["edge_id"])
+                for row in edges
+            ],
+        )
+        # TestClient runs the route on its portal thread.
+        self._db.commit()
+        threadsafe_db = sqlite3.connect(":memory:", check_same_thread=False)
+        self._db.backup(threadsafe_db)
+        self._db.close()
+        self._db = threadsafe_db
+        self._db.row_factory = sqlite3.Row
+        self.conn = _LineageAsyncConn(self._db)
+
+
+def _lineage_client(
+    monkeypatch: Any,
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    *,
+    graphs: int = 4,
+) -> TestClient:
+    return _client(
+        [_graph_row()] * graphs,
+        monkeypatch,
+        knowledge_pool=_LineagePool(nodes, edges),
+    )
+
+
+def _lineage_get(
+    client: TestClient, node_id: str = "n-center", graph: str = _GRAPH, **params: Any
+) -> Any:
+    return client.get(
+        f"/umrs/knowledge/graphs/{graph}/nodes/{node_id}/lineage",
+        params=params,
+        headers={"X-Project-ID": _PROJECT},
+    )
+
+
+def _prov_edge(
+    edge_id: str,
+    source_id: str,
+    target_id: str,
+    relation: str = "prov:wasDerivedFrom",
+    **overrides: Any,
+) -> dict[str, Any]:
+    invalidated_at = overrides.pop("invalidated_at", None)
+    row = _edge(
+        edge_id,
+        source_id,
+        target_id,
+        relation_type=relation,
+        **overrides,
+    )
+    row["invalidated_at"] = invalidated_at
+    return row
+
+
+def _chain_nodes() -> list[dict[str, Any]]:
+    return [
+        _node(node_id)
+        for node_id in (
+            "n-center",
+            "n-a1",
+            "n-a2",
+            "n-a3",
+            "n-a4",
+            "n-a5",
+            "n-d1",
+            "n-d2",
+        )
+    ]
+
+
+def _chain_edges() -> list[dict[str, Any]]:
+    return [
+        _prov_edge("e-a1", "n-center", "n-a1"),
+        _prov_edge("e-a2", "n-a1", "n-a2", "prov:used"),
+        _prov_edge("e-a3", "n-a2", "n-a3", "prov:wasGeneratedBy"),
+        _prov_edge("e-a4", "n-a3", "n-a4", "prov:wasAttributedTo"),
+        _prov_edge("e-a5", "n-a4", "n-a5"),
+        _prov_edge("e-d1", "n-d1", "n-center"),
+        _prov_edge("e-d2", "n-d2", "n-d1", "prov:used"),
+    ]
+
+
+def _tree_row(
+    node_id: str,
+    depth: int,
+    direction: str,
+    relation: str | None,
+    edge_id: str | None,
+) -> dict[str, Any]:
+    return {
+        "node": {
+            "id": node_id,
+            "label": node_id,
+            "class": "prov:Entity",
+            "node_type": "concept",
+            "tier": "established",
+        },
+        "depth": depth,
+        "direction": direction,
+        "rel": relation,
+        "edge_id": edge_id,
+        "indent": "  " * depth,
+    }
+
+
+def _expected_lineage_tree() -> list[dict[str, Any]]:
+    return [
+        _tree_row("n-center", 0, "root", None, None),
+        _tree_row("n-a1", 1, "ancestor", "prov:wasDerivedFrom", "e-a1"),
+        _tree_row("n-a2", 2, "ancestor", "prov:used", "e-a2"),
+        _tree_row("n-d1", 1, "descendant", "prov:wasDerivedFrom", "e-d1"),
+        _tree_row("n-d2", 2, "descendant", "prov:used", "e-d2"),
+    ]
+
+
+def _assert_lineage_metadata(page: dict[str, Any]) -> None:
+    assert {key: page[key] for key in ("graph_id", "node_id", "max_depth", "depth")} == {
+        "graph_id": _GRAPH,
+        "node_id": "n-center",
+        "max_depth": 2,
+        "depth": 2,
+    }
+    assert {key: page[key] for key in ("depth_limit_reached", "truncated", "cap_bytes")} == {
+        "depth_limit_reached": True,
+        "truncated": False,
+        "cap_bytes": 2048,
+    }
+    assert {key: page[key] for key in ("shown", "omitted")} == {"shown": 4, "omitted": 0}
+
+
+def _assert_lineage_directions(client: TestClient) -> None:
+    ancestors = _lineage_get(client, direction="ancestors").json()["tree"]
+    descendants = _lineage_get(client, direction="descendants").json()["tree"]
+    assert {row["direction"] for row in ancestors} == {"root", "ancestor"}
+    assert {row["direction"] for row in descendants} == {"root", "descendant"}
+
+
+def _assert_lineage_anonymous_refused(monkeypatch: Any) -> None:
+    monkeypatch.setenv("UMRS_AUTH_MODE", "strict")
+    app = FastAPI()
+    app.include_router(agent_reads_router)
+    app.state.umrs_db_pool = FakePool([_graph_row()])
+    client = TestClient(app)
+    assert _lineage_get(client, headers={}).status_code == 401
+    assert app.state.umrs_db_pool.record == []
 
 
 def _assert_pagination(client: TestClient) -> tuple[Any, Any]:
@@ -288,3 +521,115 @@ def test_neighbors_filters_node_type_before_pagination(monkeypatch: Any) -> None
 
     # The unfiltered route keeps its existing page and legacy-node behavior.
     assert _edge_ids(_get(client, limit=2)) == ["e-01", "e-02"]
+
+
+def test_lineage_route_returns_bounded_prov_tree(monkeypatch: Any) -> None:
+    client = _lineage_client(monkeypatch, _chain_nodes(), _chain_edges())
+
+    response = _lineage_get(client, max_depth=2)
+
+    assert response.status_code == 200, response.text
+    page = response.json()
+    _assert_lineage_metadata(page)
+    assert page["tree"] == _expected_lineage_tree()
+
+
+def test_lineage_depth_four_cycles_and_graph_misses(monkeypatch: Any) -> None:
+    nodes = _chain_nodes() + [_node("n-foreign", graph_id="g-foreign")]
+    edges = _chain_edges() + [
+        _prov_edge("e-cycle", "n-a2", "n-center"),
+        _prov_edge("e-invalid", "n-center", "n-a5", invalidated_at="2026-01-02"),
+        _prov_edge("e-other", "n-center", "n-foreign"),
+        _prov_edge("e-not-prov", "n-center", "n-a5", relation="r4:relatedTo"),
+    ]
+    client = _lineage_client(monkeypatch, nodes, edges)
+
+    page = _lineage_get(client, max_depth=4).json()
+    ids = [item["node"]["id"] for item in page["tree"]]
+    assert ids == ["n-center", "n-a1", "n-a2", "n-a3", "n-a4", "n-d1", "n-d2"]
+    assert len(ids) == len(set(ids))
+    assert page["depth"] == 4
+    assert page["depth_limit_reached"] is True
+    assert _lineage_get(client, max_depth=5).status_code == 422
+    _assert_lineage_directions(client)
+
+    miss_client = _lineage_client(monkeypatch, nodes, edges)
+    unknown = _lineage_get(miss_client, "n-unknown")
+    foreign = _lineage_get(miss_client, "n-foreign")
+    assert unknown.status_code == foreign.status_code == 404
+    assert unknown.json() == foreign.json()
+    _assert_lineage_anonymous_refused(monkeypatch)
+
+
+def test_lineage_response_is_utf8_capped_and_deterministic(monkeypatch: Any) -> None:
+    nodes = [_node("n-center")]
+    edges = []
+    for index in range(30):
+        node_id = f"n-{index:02d}"
+        nodes.append(_node(node_id))
+        nodes[-1]["label"] = "漢" * 140
+        edges.append(_prov_edge(f"e-{index:02d}", "n-center", node_id))
+    client = _lineage_client(monkeypatch, nodes, edges)
+
+    first = _lineage_get(client, max_depth=1)
+    second = _lineage_get(client, max_depth=1)
+    assert first.status_code == second.status_code == 200
+    assert first.content == second.content
+    assert len(first.content) <= 2048
+    page = first.json()
+    assert page["truncated"] is True
+    assert page["omitted"] > 0
+    assert page["tree"][0]["node"]["id"] == "n-center"
+
+
+def test_lineage_root_alone_respects_the_byte_cap(monkeypatch: Any) -> None:
+    root = _node("n-center")
+    root["label"] = "漢" * 140
+    client = _lineage_client(monkeypatch, [root], [])
+
+    response = _lineage_get(client, max_depth=0)
+
+    assert response.status_code == 200
+    assert len(response.content) <= 2048
+    assert response.json()["tree"][0]["node"]["id"] == "n-center"
+
+
+def test_lineage_uses_the_canonical_prov_relation(monkeypatch: Any) -> None:
+    nodes = [_node("n-center"), _node("n-child"), _node("n-legacy")]
+    canonical = _prov_edge("e-canonical", "n-center", "n-child")
+    canonical["relation_class"] = "custom:NotProv"
+    legacy = _prov_edge("e-legacy", "n-center", "n-legacy", relation="custom:NotProv")
+    legacy["relation_class"] = "prov:wasDerivedFrom"
+    client = _lineage_client(monkeypatch, nodes, [canonical, legacy])
+
+    page = _lineage_get(client, max_depth=1).json()
+
+    assert [row["node"]["id"] for row in page["tree"]] == ["n-center", "n-legacy"]
+
+
+def test_lineage_root_class_and_term_id_respect_the_byte_cap(monkeypatch: Any) -> None:
+    root = _node("n-center")
+    root["node_class"] = "x" * 3000
+    client = _lineage_client(monkeypatch, [root], [])
+
+    response = _lineage_get(client, max_depth=0)
+
+    assert response.status_code == 200
+    assert len(response.content) <= 2048
+    raw_page = {
+        "tree": [
+            {
+                "node": {
+                    "id": "n-center",
+                    "label": "n-center",
+                    "node_class": "x" * 3000,
+                    "term_id": "x" * 3000,
+                }
+            }
+        ]
+    }
+    _fit_root(raw_page)
+    assert json_size(raw_page) <= 2048
+    root_node = raw_page["tree"][0]["node"]
+    assert len(root_node["node_class"]) < 3000
+    assert len(root_node["term_id"]) < 3000
