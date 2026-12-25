@@ -76,6 +76,7 @@ CLASSIFIED_FIXED: dict[str, SurfaceLane] = {
     "vision": SurfaceLane.BETA,
     "a2l": SurfaceLane.BETA,
     "components": SurfaceLane.BETA,
+    "step-images": SurfaceLane.BETA,  # ADR-110 I2c owner-scoped registrations
     "usage": SurfaceLane.BETA,
     "web": SurfaceLane.BETA,
     "egress": SurfaceLane.INTERNAL,

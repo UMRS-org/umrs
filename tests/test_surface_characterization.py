@@ -205,6 +205,7 @@ def test_lane_assignments_match_record(app):
         "vision": "v1beta",
         "a2l": "v1beta",
         "components": "v1beta",
+        "step-images": "v1beta",  # ADR-110 I2c owner-scoped registrations
         "usage": "v1beta",
         "web": "v1beta",
         "egress": "internal",
