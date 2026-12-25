@@ -6,7 +6,8 @@ SH-H3a and SH-H3b).
                                  the beat and stores what the host reports
     GET  /umrs/hosts/self        host token; the host's state and drain
     POST /umrs/hosts/claim       claim token; at most one assignment, with the
-                                 worker's lease token, and the open stop orders
+                                 worker's lease token, the open stop orders
+                                 and the ids of what the host holds
     POST /umrs/hosts/report      report token; started, heartbeat or ended of
                                  one assignment of the calling host
     POST /umrs/hosts/ack-stop    ack-stop token; the sandbox is torn down
@@ -16,7 +17,8 @@ spends it: a second use, or a token of another route, is refused by name.
 The token is spent even when the call is then refused (a draining host, an
 unknown assignment), so no refused call can be replayed later. An assignment
 of another host or another site is unknown here (404). The claim answer holds
-the worker's lease token once; it is never logged or stored.
+the worker's lease token; it is never logged or stored, and a claim repeated
+before the start was reported replaces it.
 
 No user identity is read here, and a host token is read nowhere else but on
 the worker rail and the inference relay, beside a lease. The host id is the
@@ -438,12 +440,15 @@ def claim_work(
     claims: HostClaims = Depends(claim_claims),
     raw: bytes = Depends(_bounded_body),
 ) -> dict[str, Any]:
-    """At most one assignment, and the host's open stop orders.
+    """At most one assignment, the host's open stop orders and the ids of
+    the assignments it holds (``live``).
 
     # auth: claim token signed for this body, spent by this call (ADR-098 D-5)
 
-    ``assignment`` is null when nothing is offered. Its ``lease.token`` is the
-    worker's and is given this once."""
+    ``assignment`` is null when nothing is offered. A host that claimed one
+    and never reported ``started`` gets that one again, with a new
+    ``lease.token`` for the same lease: the token of the earlier answer opens
+    nothing more."""
     work = _work(request)
     claim = _spend(
         request,
@@ -457,6 +462,7 @@ def claim_work(
     return {
         "assignment": _handed(claim),
         "stops": [_stop_order(item) for item in claim.stops],
+        "live": claim.live,
         "poll_seconds": CLAIM_POLL_SECONDS,
         **_timing(),
     }

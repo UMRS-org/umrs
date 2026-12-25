@@ -67,7 +67,7 @@ from umrs_r4.quotas.session_cap import (
     start_in_flight,
 )
 from umrs_r4.trust.chat_turn_questions import cancel_session_questions
-from umrs_r4.venues.agent_sessions import AgentSessions, settle_row
+from umrs_r4.venues.agent_sessions import AgentSessions, settle_row, stop_pending
 from umrs_r4.venues.frontend_config import (
     FrontendVenueConfig,
     SubnetPoolExhausted,
@@ -110,6 +110,18 @@ class JobSubmitter(Protocol):
     def get_attempts_for_job(self, job_id: str) -> list[Any]: ...
 
     def cancel_job(self, job_id: str, reason: str = "") -> Any: ...
+
+
+def _refuse_while_stopping(row: Any, verb: str) -> None:
+    """A session whose agent host was ordered to stop is ending: pausing or
+    resuming it would overwrite the row's ``stopping:`` note and tell the
+    owner something the host will not do. ``detail.reason`` names it."""
+    if stop_pending(row):
+        raise VenueError(
+            "conflict",
+            f"stop_pending: the session is stopping on host {row.host_id} and cannot be {verb}",
+            reason="stop_pending",
+        )
 
 
 class VenueError(Exception):
@@ -855,6 +867,7 @@ class FrontendVenueService:
         row = self.store.get(session_id)
         if row is None or row.user_id != owner:
             raise VenueError("not_found", "no venue runtime for this session")
+        _refuse_while_stopping(row, "paused")
         if row.state == "paused":
             return self._describe(row)
         paused = self.store.mark_paused(session_id, reason=f"paused by {actor}")
@@ -872,6 +885,7 @@ class FrontendVenueService:
         row = self.store.get(session_id)
         if row is None or row.user_id != owner:
             raise VenueError("not_found", "no venue runtime for this session")
+        _refuse_while_stopping(row, "resumed")
         resumed = self.store.mark_resumed(session_id)
         if resumed is None:
             raise VenueError("conflict", f"cannot resume from state {row.state!r}")

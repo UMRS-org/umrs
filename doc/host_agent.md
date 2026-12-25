@@ -97,6 +97,11 @@ know the host any more.
 | Event | The agent |
 |---|---|
 | Work is offered | checks the assignment, starts the sandbox, reports `started`, then `heartbeat` twice per heartbeat period |
+| A claim answer did not arrive | claims again and is handed the same assignment, with a new lease token (the one in the lost answer is dead) |
+| A first report is still owed (`started`, or `ended` for a refused assignment) | does not claim until the server has it: a claim would hand that assignment out again and replace the token of its sandbox |
+| A sandbox runs | writes a fresh host token for its sidecar every 100 s and signals the sidecar (`podman kill --signal HUP egress-nginx-<session>`); the worker is not restarted. Also while the server is away |
+| A claim answer's `live` does not list a sandbox | tears it down: the server no longer holds it |
+| A claim answer's `live` lists an assignment with no sandbox here | reports it `ended` (`sandbox_missing`) |
 | The assignment asks for something outside the launch code (a flag, a mount, an image not on the list, a malformed value) | starts nothing, logs `refused by this host: <rule>`, reports `ended` with that reason |
 | A stop order (in a claim answer or a report answer) | tears the sandbox down, then confirms (`ack-stop`); retries the teardown until nothing is left |
 | The worker container exits or is gone | tears the rest down, reports `ended` (`exited(code=N)`, `sandbox_missing`) |
@@ -111,6 +116,17 @@ A host whose agent is silent for the server's `down_after_seconds` (90 s by
 default) is marked down, and the server ends its assignments (`host_lost`).
 So sandboxes left running over a restart survive only a short one.
 
+A running assignment the host sends no report on, while the host itself still
+heartbeats, ends `report_timeout` after six heartbeat periods (180 s by
+default; never less than twice `down_after_seconds`). Its lease is revoked,
+the session reads `host_lost`, and the host is told to tear the sandbox down
+by its next report or claim.
+
+A heartbeat is taken only when its token is newer, by its second, than the
+last one. An agent started again within the second of its last heartbeat is
+therefore refused once (`host_token_replayed` in the log); it tries again
+after a second.
+
 ## Secrets
 
 The agent holds one secret of its own, the private key, and passes one on,
@@ -120,14 +136,40 @@ container; it is not put in an argument list, an environment variable, a log
 line or a file. Host tokens, the enrollment token and the key are never
 logged, also at `DEBUG`.
 
+### The host token beside the lease
+
+A lease issued to an agent host is bound to that host. The server takes it on
+the worker rail and the inference relay only together with a token of the
+same host (`x-umrs-host-token`); with none it answers `host_token_required`,
+with another host's `rail.host_mismatch` (403). The worker never holds that
+token. The sidecar (nginx in the sandbox's egress pod) adds it to every call
+it forwards, and replaces whatever the worker sent under that name.
+
+- The token is in one file, `<session_dir>/<session>/host/token.conf` (mode
+  0600, directory 0700), a single `proxy_set_header` line. The directory is
+  mounted read-only into the nginx container only, and `nginx.conf` includes
+  the file in its two proxied locations. The worker container has no mount of
+  it.
+- It is not in an argument list, not in a container's environment (so not in
+  `podman inspect`), not in `nginx.conf` and not in a log.
+- A host token lives 300 s. The agent replaces the file (by a rename) every
+  100 s and sends nginx `SIGHUP`, which re-reads the configuration without
+  dropping requests in flight. Two renewals in a row may fail before a token
+  expires; a failed one is tried again at the next poll.
+- While the agent is not running nothing renews the token: after 300 s the
+  worker's calls are refused (`host_token_expired`) until the agent is back,
+  which renews at once.
+- The file is removed with the sandbox.
+
+The same launch code in inline mode (the UMRS front's own sandboxes) is given
+no token: its sidecar configuration and podman arguments are unchanged.
+
 ## Limits of this version
 
 - One thread: while a sandbox is being started or torn down, nothing else is
   sent. Podman steps time out after 30 s each.
-- A claim answer that is lost on the way cannot be asked for again. The
-  server ends that assignment (`start_timeout`) and the user starts the
-  session again.
-- The sidecar does not yet present a host token on the worker rail and the
-  inference relay, which the server requires for a lease bound to an agent
-  host. Until that is added to the launch code, a sandbox starts and is
-  reported, but its worker's calls are refused (`host_token_required`).
+- A host starts one sandbox at a time: it is handed a second assignment only
+  after it reported the first `started` (or `ended`).
+- The sandbox document's `infer_host` and `rail_upstream` are the addresses
+  the front's own sandboxes use. Whether an agent host reaches them is for
+  the deployment to settle; the agent does not check it.
