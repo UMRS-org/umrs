@@ -17,6 +17,12 @@ durable runtime provisions on claim and its status checker owns the
 lease/idle/exit sweep. ``status`` merges the job's status + attempt detail
 onto the row; ``stop`` tears down directly (the user is waiting) and
 cancels the job so the two records agree.
+
+Agent hosts (ADR-098 D-3, 2026-12-25): where the site enabled them, placement
+may choose one. The row records the host; the job then offers the sandbox to
+it instead of provisioning, ``status`` and ``stop`` follow the assignment
+(``umrs_r4.venues.agent_sessions``), and ``stop`` is an order the host
+confirms. This process's podman is never driven for such a session.
 """
 
 from __future__ import annotations
@@ -30,6 +36,7 @@ from typing import Any, Protocol
 
 from umrs.hosts import INLINE_HOST_ID, HostRecord, HostRegistry, HostRuntime
 from umrs.hosts.placement import (
+    AGENT_LAUNCH_MODES,
     PlacementRefused,
     PlacementRequest,
     parse_cpus,
@@ -60,6 +67,7 @@ from umrs_r4.quotas.session_cap import (
     start_in_flight,
 )
 from umrs_r4.trust.chat_turn_questions import cancel_session_questions
+from umrs_r4.venues.agent_sessions import AgentSessions, settle_row
 from umrs_r4.venues.frontend_config import (
     FrontendVenueConfig,
     SubnetPoolExhausted,
@@ -133,6 +141,7 @@ class FrontendVenueService:
         questions_factory: Callable[[Any], Any] | None = None,
         host_registry: HostRegistry | None = None,
         host_load: Callable[[], Mapping[str, int]] | None = None,
+        host_work: Any | None = None,
     ) -> None:
         self.config = config
         self.broker = broker
@@ -167,6 +176,15 @@ class FrontendVenueService:
         # profile (in memory; the routes wire the Postgres registry).
         self.host_registry = host_registry
         self._host_load = host_load
+        # ADR-098 D-3: ``umrs.hosts.work.HostWork`` when agent hosts take work
+        # (the routes wire it under UMRS_HOST_AGENT_API_ENABLED), else None:
+        # placement then chooses inline hosts only and every session is
+        # provisioned by this process, as before agent hosts.
+        self.agent = (
+            AgentSessions(host_work, store, pool, questions_factory=questions_factory)
+            if host_work is not None
+            else None
+        )
 
     # ── helpers ───────────────────────────────────────────────────────
 
@@ -232,8 +250,15 @@ class FrontendVenueService:
             "attempt_detail": ((last.exit_reason or last.status_detail or None) if last else None),
         }
 
+    def _settled(self, row: VenueSessionRow | None, actor: str = "monitor") -> Any:
+        """The row after its agent host's word (ADR-098 D-3); the row itself
+        for a session on this process's own host."""
+        return settle_row(self.agent, row, actor=actor)
+
     def _describe(self, row: VenueSessionRow) -> dict[str, Any]:
         out = row.to_dict()
+        if row.on_agent_host:
+            out["placement"] = {"host_id": row.host_id}
         out["job"] = self._job_view(row.job_id)
         lease = self.broker.get_lease(row.lease_id) if row.lease_id else None
         out["lease"] = (
@@ -444,6 +469,7 @@ class FrontendVenueService:
             web_policy=policy["web"]["mode"],
             job_id=job_id,
             policy=policy,
+            host_id=host.host_id,
         )
         return job_id
 
@@ -550,7 +576,7 @@ class FrontendVenueService:
         self._require_not_running(owner, session_id)
 
     def _require_not_running(self, owner: str, session_id: str) -> None:
-        existing = self.store.get(session_id)
+        existing = self._settled(self.store.get(session_id))
         if existing is not None and existing.user_id != owner:
             raise VenueError("not_found", "session snapshot not mirrored for this owner")
         if existing is not None and existing.holds_sandbox:
@@ -637,8 +663,10 @@ class FrontendVenueService:
         """The host this session runs on: resources, then the policy's
         labels and the data-class isolation floor, then the least loaded;
         a pin is that host or a typed refusal (``host_unavailable``), never
-        another; no eligible host is ``no_host``."""
+        another; no eligible host is ``no_host``. An agent host is a
+        candidate only where this service can hand it work."""
         sensitive = bool(project) and (data_class_for_project(self.pool, project) == "sensitive")
+        modes = {"launch_modes": AGENT_LAUNCH_MODES} if self.agent is not None else {}
         request = PlacementRequest(
             role="session",
             pin=pin,
@@ -647,6 +675,7 @@ class FrontendVenueService:
             memory_gb=parse_memory_gb(self.config.worker_memory),
             labels=placement_labels(policy),
             sensitive=sensitive,
+            **modes,
         )
         load = self._host_load() if self._host_load is not None else {}
         try:
@@ -707,13 +736,13 @@ class FrontendVenueService:
         row = self.store.get(session_id)
         if row is None or row.user_id != owner:
             return None
-        return self._describe(self._settle_dead_job(row))
+        return self._describe(self._settle_dead_job(self._settled(row)))
 
     def _settle_dead_job(self, row: VenueSessionRow) -> VenueSessionRow:
         """A job that died before its backend ran (claim refused, lane absent,
         cancelled while queued) never touches the row, which would sit in
         ``provisioning`` forever — project the job's verdict onto it."""
-        if row.state != "provisioning" or not row.job_id:
+        if row.state != "provisioning" or not row.job_id or self._held_by_host(row):
             return row
         view = self._job_view(row.job_id)
         if not view or view["status"] not in ("failed", "cancelled"):
@@ -722,6 +751,13 @@ class FrontendVenueService:
         failed = self.store.mark_failed(row.session_id, str(reason)[:400])
         self._project_registry(row.user_id, row.session_id, state="error")
         return failed or row
+
+    def _held_by_host(self, row: VenueSessionRow) -> bool:
+        """True while an agent host may still hold the session's sandbox: its
+        end is the assignment's, whatever became of the job meanwhile."""
+        if not row.on_agent_host:
+            return False
+        return self.agent is None or self.agent.holds(row)
 
     def stop(
         self,
@@ -738,8 +774,11 @@ class FrontendVenueService:
         if row is None or row.user_id != owner:
             raise VenueError("not_found", "no venue runtime for this session")
         self._require_session_in_site(row)
+        row = self._settled(row)
         if row.state in ENDED_STATES:
             return self._describe(row)
+        if row.on_agent_host:
+            return self._stop_on_host(row, actor=actor, cause=cause, actor_id=actor_id)
         self._require_teardown(session_id)
         stopped = self.store.mark_stopped(session_id, reason=f"stopped by {actor}")
         self._project_registry(owner, session_id, state="stopped")
@@ -755,6 +794,41 @@ class FrontendVenueService:
         self._cancel_job(row.job_id, actor)
         assert stopped is not None
         return self._describe(stopped)
+
+    def _stop_on_host(
+        self, row: VenueSessionRow, *, actor: str, cause: str, actor_id: str
+    ) -> dict[str, Any]:
+        """Stop a session on an agent host: an order to that host, never this
+        process's podman. The lease is revoked at once; the row is ``stopped``
+        only when the host confirmed or nothing was left on it, else it is
+        answered as it is (reason ``stopping: …``) and ends when the host
+        confirms."""
+        if self.agent is None:
+            raise VenueError(
+                "unavailable",
+                f"session runs on host {row.host_id!r} and agent hosts are not "
+                "enabled on this server; enable them to stop it",
+            )
+        who = actor_id or row.user_id
+        after = self.agent.request_stop(
+            row,
+            cause="owner" if cause == "owner" else "admin",
+            detail=f"stopped by {actor}",
+            actor=who,
+        )
+        if after.state in ENDED_STATES:
+            self._cancel_job(row.job_id, actor)
+        else:
+            audit_venue(
+                "session.stop_requested",
+                actor=who,
+                session_id=row.session_id,
+                owner=row.user_id,
+                cause=cause,
+                host_id=row.host_id,
+                job_id=row.job_id,
+            )
+        return self._describe(after)
 
     def _require_teardown(self, session_id: str) -> None:
         """Raise a sanitized retryable error before any stopped/cancel metadata."""
@@ -850,10 +924,10 @@ class FrontendVenueService:
         row = self.store.get(session_id)
         if row is None:
             return None
-        out = self._describe(self._settle_dead_job(row))
+        out = self._describe(self._settle_dead_job(self._settled(row)))
         out["user_id"] = row.user_id
         out["project"] = self._job_project(row.job_id)
-        return admin_view(out)
+        return admin_view(out, row.host_id)
 
     def admin_stop(self, *, session_id: str, admin: str, note: str = "") -> dict[str, Any]:
         """Stop any user's session (the owner stop path, actor = the admin)."""
@@ -870,7 +944,7 @@ class FrontendVenueService:
         )
         out["user_id"] = row.user_id
         out["project"] = self._job_project(row.job_id)
-        return admin_view(out)
+        return admin_view(out, row.host_id)
 
     def admin_drain(self, *, admin: str, note: str = "") -> dict[str, Any]:
         """Actually tear down every frontend sandbox before R4 is disabled.
@@ -943,6 +1017,8 @@ class FrontendVenueService:
         row = self.store.get(session_id)
         if row is None:
             return True  # a job without its legacy row still owns named resources
+        if row.on_agent_host:
+            return False  # another machine's sandbox: stopped by order only
         return row.state != "host_lost" and self._session_in_site(row)
 
     def _cancel_nonterminal_job(self, job: Any, actor: str) -> bool:
@@ -1060,10 +1136,10 @@ class FrontendVenueService:
 
 IDEMPOTENCY_KEY_MAX = 64  # jobs.idempotency_key VARCHAR(64)
 
-# The host an admin view names: the API's own podman host (ADR-098 inline
-# mode). Placement (SH-H2) can only choose inline hosts until umrs-hostd
-# (SH-H3) adds the agent mode, and the inline host's id is this one; the
-# placed id also rides the job spec (``host_id``).
+# The host an admin view names when a row carries none: the API's own podman
+# host (ADR-098 inline mode). The placed host is on the session row and the
+# job spec (``host_id``); it is an agent host only where agent hosts take
+# work (2026-12-25, SH-H3c; before, placement chose inline hosts only).
 SESSION_HOST = INLINE_HOST_ID
 
 
@@ -1092,14 +1168,14 @@ _ADMIN_HIDDEN_RUNTIME = ("partial", "tool_activity")
 _ADMIN_HIDDEN_DETAIL_PHASES = ("awaiting_user", "awaiting_approval")
 
 
-def admin_view(out: dict[str, Any]) -> dict[str, Any]:
+def admin_view(out: dict[str, Any], host: str = SESSION_HOST) -> dict[str, Any]:
     """An owner-shaped session dict made fit for an admin (host + no content)."""
     runtime = {
         k: v for k, v in (out.get("runtime") or {}).items() if k not in _ADMIN_HIDDEN_RUNTIME
     }
     if runtime.get("phase") in _ADMIN_HIDDEN_DETAIL_PHASES and "detail" in runtime:
         runtime["detail"] = ""
-    return {**out, "runtime": runtime, "host": SESSION_HOST}
+    return {**out, "runtime": runtime, "host": host}
 
 
 def _audit_owner_verb(event: str, owner: str, session_id: str, actor: str, actor_id: str) -> None:
@@ -1111,7 +1187,8 @@ def _audit_owner_verb(event: str, owner: str, session_id: str, actor: str, actor
 
 
 def _admin_row(row: VenueSessionRow, project: str) -> dict[str, Any]:
-    return admin_view({**row.to_dict(), "user_id": row.user_id, "project": project})
+    shown = {**row.to_dict(), "user_id": row.user_id, "project": project}
+    return admin_view(shown, row.host_id)
 
 
 def _idempotency_key(session_id: str) -> str:

@@ -290,6 +290,12 @@ class HostWork:
         with self._backend.tx() as tx:
             return self._backend.live_session(tx, self.venue, session_id)
 
+    def latest_for_session(self, session_id: str) -> Assignment | None:
+        """The session's newest assignment, ended or not: what a caller that
+        follows a session reads once the assignment is no longer live."""
+        with self._backend.tx() as tx:
+            return self._backend.latest_session(tx, self.venue, session_id)
+
     def live_on_host(self, host_id: str) -> list[Assignment]:
         with self._backend.tx() as tx:
             return self._live(tx, host_id)
