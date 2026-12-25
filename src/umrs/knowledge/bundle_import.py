@@ -657,24 +657,10 @@ def _rows_if_any(path: Path) -> Iterator[dict[str, Any]]:
 
 def _documents(path: Path) -> list[tuple[str, str, str]]:
     """``(id, content hash, scan id)`` of every artifact row of the bundle."""
-<<<<<<< HEAD
-    try:
-        return [
-            (
-                str(r.get("artifact_id") or ""),
-                str(r.get("content_hash") or ""),
-                _scan_of(r),
-            )
-            for r in _iter_rows(path)
-        ]
-    except FileNotFoundError:  # a bundle may have no artifacts
-        return []
-=======
     return [
         (str(r.get("artifact_id") or ""), str(r.get("content_hash") or ""), _scan_of(r))
         for r in _rows_if_any(path)
     ]
->>>>>>> export-proposal-marks
 
 
 def _left_out_documents(bundle_path: Path) -> list[tuple[str, str, str]]:
@@ -693,16 +679,8 @@ def _refused_rows(
     bundle, its id and hash."""
     if not refused:
         return []
-<<<<<<< HEAD
-    rows = _iter_rows(path) if path.exists() else ()
-    found = [r for r in rows if str(r.get("artifact_id") or "") in refused]
-    away = [
-        {"artifact_id": name, "content_hash": digest} for name, digest, _ in left_out
-    ]
-=======
     found = [r for r in _rows_if_any(path) if str(r.get("artifact_id") or "") in refused]
     away = [{"artifact_id": name, "content_hash": digest} for name, digest, _ in left_out]
->>>>>>> export-proposal-marks
     return found + [r for r in away if r["artifact_id"] in refused]
 
 
