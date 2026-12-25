@@ -12,6 +12,7 @@ from umrs.hosts import HostRegistry
 from umrs.hosts.registry import _Change
 from umrs.session_policy import PolicyRule
 from umrs.shared import project_data_class
+
 from umrs_r4.venues import frontend_service
 
 
