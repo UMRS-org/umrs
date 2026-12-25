@@ -315,13 +315,48 @@ def spec_save_refusal(job_type: JobType, spec: Any) -> str | None:
     """Why a client-submitted spec may not be queued as a knowledge job, or
     None: a /save (K1.6) is built only by ``POST /umrs/k2/ingest``, which
     scans the text and takes the establisher from the caller. Shared by the
-    ZMQ and HTTP submit paths, admin or not (review of K1 part B, 2026-10-24)."""
+    ZMQ and HTTP submit paths, admin or not (review of K1 part B, 2026-10-24).
+    A ``knowledge_embed`` is the server's alone: its sources pair an artifact
+    with any object key, so a client could replace a document's text."""
     from umrs.knowledge.session_turns import client_spec_refusal
 
+    if job_type == JobType.KNOWLEDGE_EMBED:
+        return (
+            "knowledge_embed is queued by the server only: submit "
+            "knowledge_ingest, or knowledge_reindex to embed again"
+        )
     if job_type not in SAVE_GUARDED_JOB_TYPES:
         return None
     refusal = client_spec_refusal(spec)
     return f"{job_type.value}: {refusal}" if refusal else None
+
+
+#: Job types that write knowledge rows, themselves or through the automatic
+#: ingest of their outputs (``jobs.adapters.enqueue_auto_ingest``).
+KNOWLEDGE_WRITING_JOB_TYPES = frozenset(
+    {
+        JobType.KNOWLEDGE_INGEST.value,
+        JobType.KNOWLEDGE_UNDERSTAND.value,
+        JobType.WORKFLOW_RUN.value,
+        JobType.PIPELINE_RUN.value,
+        JobType.DATA_INGESTION.value,
+    }
+)
+
+
+def stamp_origin_actor(job_type: Any, spec: dict[str, Any], actor: Any) -> None:
+    """Record who submits a knowledge-writing job: ``spec.origin_actor`` is
+    ``agent``, or absent for the person (ADR-118 D-7). A client's own value is
+    kept only when it claims less (``agent``). Other job types are untouched:
+    the field would split their idempotency key. Shared by the HTTP and ZMQ
+    submits and the workflow run."""
+    from umrs.knowledge.actors import AGENT_ACTOR, normalize_actor
+
+    if str(getattr(job_type, "value", job_type)) not in KNOWLEDGE_WRITING_JOB_TYPES:
+        return
+    claimed = spec.pop("origin_actor", None)
+    if AGENT_ACTOR in (normalize_actor(actor), normalize_actor(claimed)):
+        spec["origin_actor"] = AGENT_ACTOR
 
 
 def _raise_for_spec_save(job_type: JobType, spec: Any) -> None:
@@ -569,6 +604,8 @@ class DurableJobCommandBackend:
             _raise_for_spec_project(job_type, spec, project_id)
             _raise_for_spec_save(job_type, spec)
             _raise_for_spec_venue(spec, self._job_store)
+            # The ZMQ lane names no actor: a client may only say "agent".
+            stamp_origin_actor(job_type, spec, None)
             priority = int(payload.get("priority", 0))
             max_attempts = int(payload.get("max_attempts", 3))
             restart_policy = _parse_restart_policy(

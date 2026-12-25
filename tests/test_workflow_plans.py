@@ -713,6 +713,31 @@ def test_require_plan_refuses_a_run_definition_trigger(wf):
     assert store.jobs == {}
 
 
+def _started(client: TestClient, how: str, headers: dict[str, str]) -> None:
+    """Start relax the *how* way; every one of them queues a durable run."""
+    if how == "commit":
+        r = _commit(client, _plan(client), **headers)
+    elif how == "trigger":
+        r = client.post(
+            "/umrs/workflows/relax/trigger", json={"parameters": {}}, headers=_h(**headers)
+        )
+    else:
+        definition = {"name": "nightly", "workflow_name": "relax", "params": {"steps": 1}}
+        client.put("/umrs/workflows/run-definitions", json=definition, headers=_h())
+        r = client.post("/umrs/workflows/run-definitions/nightly/trigger", headers=_h(**headers))
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.parametrize("how", ["trigger", "commit", "definition"])
+@pytest.mark.parametrize(("headers", "actor"), [({"x-r4-actor": "agent"}, "agent"), ({}, None)])
+def test_a_run_records_the_agent_that_started_it(wf, how, headers, actor):
+    """ADR-118 D-7: the automatic ingest of its outputs reads this field."""
+    client, store, _ = wf
+    _started(client, how, headers)
+    (job,) = store.jobs.values()
+    assert job.spec.get("origin_actor") == actor
+
+
 def test_a_project_without_the_policy_triggers_as_before(wf):
     client, store, _ = wf
     store.db_pool.policies["proj-other"] = (None, True)

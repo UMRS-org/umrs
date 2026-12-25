@@ -430,6 +430,7 @@ def _probe_routes(app: FastAPI) -> None:
             "hmac": request.headers.get("x-verified-hmac"),
             "admin": request.headers.get("x-verified-is-admin"),
             "auth": request.headers.get("authorization"),
+            "actors": [request.headers.getlist(f"x-{p}-actor") for p in ("umrs", "r4")],
             "body": (await request.body()).decode() or None,
         }
 
@@ -965,6 +966,16 @@ class TestRailGateway:
         from umrs_protocol.handshake_hmac import verify_claims
 
         assert verify_claims("test-handshake-secret", seen["hmac"], "alice", seen["project"], False)
+
+    @pytest.mark.parametrize("sent", [{}, {"X-R4-Actor": "user", "x-umrs-actor": "user"}])
+    def test_every_rail_call_is_an_agents(self, gw, sent):
+        """ADR-118 D-7: the rail says so itself, whatever the sandbox sends."""
+        r = gw.client.post(
+            "/umrs/companion/sessions/sess-1/rail/gw/workflows/run",
+            headers={**gw.rail_headers, **sent},
+            json={},
+        )
+        assert r.json()["actors"] == [["agent"], ["agent"]]
 
     def test_project_comes_from_the_lease(self, gw):
         lease = next(iter(gw.broker.list_leases(scope="inference")))

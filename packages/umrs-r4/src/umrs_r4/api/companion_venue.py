@@ -46,6 +46,7 @@ from pydantic import BaseModel, Field
 from umrs.api.session_policy_errors import policy_typed  # re-export (U3 S1 item 5)
 from umrs.api.typed_errors import PlatformError, raise_typed
 from umrs.hosts.identity import HOST_TOKEN_HEADER
+from umrs.knowledge.actors import AGENT_ACTOR
 from umrs.session_policy import PolicyError
 
 from umrs_r4.api._companion_queue_claim import QueueAckBody
@@ -735,8 +736,12 @@ RAIL_GW_READ_ONLY_FAMILIES: frozenset[str] = frozenset(
     {"knowledge", "catalog", "scientific-catalogs", "rag"}
 )
 RAIL_GW_METHODS: tuple[str, ...] = ("GET", "POST", "DELETE")
+# ADR-118 D-7: whatever a sandbox sends is an agent's call. Both header names
+# are replaced, never forwarded, so no sandbox can pass as the person.
+_RAIL_ACTOR = {"x-umrs-actor": AGENT_ACTOR, "x-r4-actor": AGENT_ACTOR}
 _RAIL_GW_DROP_HEADERS = frozenset(
     {
+        *_RAIL_ACTOR,
         "host",
         "content-length",
         "connection",
@@ -781,7 +786,8 @@ def rail_project_for(principal: RailPrincipal, request: Request) -> str:
 
 
 def mint_rail_identity(owner: str, project: str) -> dict[str, str]:
-    """Gateway-equivalent verified identity headers for the lease owner."""
+    """Gateway-equivalent verified identity headers for the lease owner, and
+    the agent mark of every rail call."""
     from umrs.shared.handshake import handshake_secret
     from umrs_protocol.handshake_hmac import sign_claims
 
@@ -790,6 +796,7 @@ def mint_rail_identity(owner: str, project: str) -> dict[str, str]:
         "x-project-id": project,
         "x-verified-project-id": project,
         "x-verified-is-admin": "false",
+        **_RAIL_ACTOR,
     }
     secret = handshake_secret()
     if secret:
