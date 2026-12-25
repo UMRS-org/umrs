@@ -65,4 +65,5 @@ timm
 # has them; without them here CI and setup_server.sh hosts extract nothing
 # from PDF/PPTX ("extract_dependency_missing"), 2026-10-18.
 pypdf>=7.2.0
+pypdfium2>=5.0
 python-pptx>=1.0

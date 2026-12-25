@@ -589,12 +589,15 @@ extra:
 ```
 
 - The text is stored as a document of its own, `<name>.ocr.md`, with the model and
-  the page numbers in `metadata.ocr`. All its graph rows are proposed until a
-  person establishes them.
+  the page numbers in `metadata.ocr`. Each chunk records its `pages`. All graph
+  rows are proposed until a person establishes them.
 - One document gets at most 50 pages and 5 minutes. The job result names what was
-  not read.
+  not read: the pages after a limit, pages that cannot be rendered and pages
+  without text.
 - Without a model the PDF is listed in the job result under `skipped_stages` with
   the reason. After a model is added, upload the PDF again.
+- A server without the Python package `pypdfium2` lists the PDF there too. The
+  server images install it.
 - A sensitive project never uses a model outside the site.
 - A PDF with text on any page is not sent to OCR; its scanned pages stay unread.
 

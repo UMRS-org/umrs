@@ -4267,11 +4267,11 @@ class _ChunkTarget:
     scope: str
     scheme: str
     # S-W5b: set for an OCR text, whose chunks are written proposed.
-    proposed_stamp: dict[str, Any] | None = None
+    ocr: ocr_chain.OcrChunks | None = None
 
     @property
     def tier(self) -> str:
-        return "established" if self.proposed_stamp is None else "proposed"
+        return "established" if self.ocr is None else "proposed"
 
     @property
     def file_node_id(self) -> str:
@@ -4311,7 +4311,7 @@ def _chunk_content(
         "excerpt": body.replace("\x00", "")[:500],
         "origin": "knowledge_embed",
         "chunk_scheme": target.scheme,
-        **(target.proposed_stamp or {}),
+        **(target.ocr.fields(chunk) if target.ocr else {}),
     }
     if nul:
         content["nul_in_body"] = True
@@ -4370,7 +4370,7 @@ async def _write_chunk(
             content={
                 "kind": "part_of",
                 "origin": "knowledge_embed",
-                **(target.proposed_stamp or {}),
+                **(target.ocr.stamp if target.ocr else {}),
             },
             status=target.tier,
             graph_id=target.graph_id,
@@ -4480,8 +4480,8 @@ async def _write_embedded_chunks(
         is_ocr = await _require_artifact_row(conn, wanted)
         target = await _resolve_target(conn, wanted)
         if is_ocr:
-            stamp_as = await ocr_chain.chunk_stamp(conn, target.file_node_id)
-            target = replace(target, proposed_stamp=stamp_as)
+            ocr = await ocr_chain.ocr_chunks(conn, artifact_id, target.file_node_id)
+            target = replace(target, ocr=ocr)
         md5s = [
             await _write_chunk(store, conn, target, i, chunk, vector, model_name)
             for i, (chunk, vector) in enumerate(pairs)

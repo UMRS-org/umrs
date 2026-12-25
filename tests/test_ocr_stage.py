@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -28,7 +29,9 @@ from test_memfix_large_documents import _pdf, _pdf_with_figures
 from umrs.jobs import knowledge_adapters as ka
 from umrs.jobs import knowledge_ocr_chain as chain
 from umrs.jobs.models import JobType
+from umrs.jobs.store import DuplicateJobError
 from umrs.knowledge import ocr_stage, service_roles
+from umrs.knowledge.chunking import chunk_text
 
 pytest.importorskip("pypdfium2")
 Image = pytest.importorskip("PIL.Image")
@@ -50,19 +53,21 @@ def _scan(pages: int = 1) -> bytes:
 
 
 class _Ocr:
-    """Answers page n with ``answers[n]`` (default: a sentence) or an error."""
+    """Answers call n with a sentence, nothing (n in ``blank``) or an error."""
 
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
         self.status = 200
         self.answer = "Porosity of sample {n} was 41 percent."
+        self.blank: set[int] = set()
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:  # noqa: N802
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 outer.requests.append(json.loads(body))
-                text = outer.answer.format(n=len(outer.requests))
+                n = len(outer.requests)
+                text = "" if n in outer.blank else outer.answer.format(n=n)
                 reply = json.dumps({"choices": [{"message": {"content": text}}]}).encode()
                 self.send_response(outer.status)
                 self.send_header("Content-Length", str(len(reply)))
@@ -112,7 +117,14 @@ def stage(monkeypatch, ocr):
 
 
 def _record(jobs: list[Any]) -> Any:
+    """``submit_job``: a used idempotency key is refused, as the store does."""
+
     def submit(submission: Any) -> str:
+        key = submission.idempotency_key
+        keys = [getattr(job, "idempotency_key", None) for job in jobs]
+        if key and key in keys:
+            raise DuplicateJobError(f"job-{keys.index(key) + 1}")
+        assert len(key or "") <= 64  # the column's width
         jobs.append(submission)
         return f"job-{len(jobs)}"
 
@@ -173,6 +185,32 @@ def test_a_scanned_pdf_is_queued_for_ocr_and_is_no_failure(stage, monkeypatch):
         {"kind": "scanned_pdf", "uri": "scan.pdf", "artifact_id": "scan"}
     ]
     assert (queued.spec["graph_id"], queued.spec["origin_actor"]) == ("g", "agent")
+
+
+def test_a_retry_of_the_understand_job_queues_no_second_ocr_job(stage, monkeypatch):
+    """A deck without text beside the scan fails the attempt, so it is retried."""
+    deck = {**_put(stage, "deck", b"PK\x03\x04 no slides"), "metadata": {"source_name": "a.pptx"}}
+    sources = [_put(stage, "scan", _scan()), deck]
+    results = [_understand(stage, monkeypatch, sources) for _attempt in range(3)]
+    assert len(stage.jobs) == 1
+    assert [r.ocr_jobs for r in results] == [[{"artifact_id": "scan", "job_id": "job-1"}]] * 3
+    assert [item["artifact_id"] for item in results[2].failed_items] == ["deck"]
+
+
+def test_a_server_that_cannot_render_queues_nothing_and_says_so(stage, monkeypatch, ocr):
+    monkeypatch.setattr(ocr_stage, "_can_render", lambda: False)
+    result = _understand(stage, monkeypatch, [_put(stage, "scan", _scan())])
+    assert (result.failed_items, stage.jobs, ocr.requests) == ([], [], [])
+    (skip,) = result.skipped_stages
+    assert skip["skipped"] == "no_renderer" and "pypdfium2 is not installed" in skip["reason"]
+
+
+def test_a_client_may_not_submit_the_ocr_source():
+    from umrs.server.job_tracking_handler import spec_save_refusal
+
+    spec = {"sources": [{"kind": "scanned_pdf", "uri": "x", "artifact_id": "scan"}] * 50}
+    refusal = spec_save_refusal(JobType.KNOWLEDGE_INGEST, spec)
+    assert refusal and "scanned_pdf sources are queued by the understand job only" in refusal
 
 
 def test_without_a_role_the_pdf_is_skipped_with_a_reason(stage, monkeypatch, ocr):
@@ -265,9 +303,12 @@ def test_the_text_records_its_pages_and_its_model(stage, monkeypatch, ocr):
     assert source["metadata"]["ocr"] == {
         "artifact_id": "scan",
         "model": MODEL,
-        "pages": [1, 2],
+        "pages": (1, 2),
+        "page_starts": (0, source["content"].index("## Page 2")),
+        "pages_unrendered": (),
         "pages_read": 2,
         "pages_total": 2,
+        "stopped_by": "",
     }
     assert (result.failed_items, result.skipped_stages) == ([], [])
     image = ocr.requests[0]["messages"][0]["content"][1]["image_url"]["url"]
@@ -286,8 +327,41 @@ def test_the_page_cap_is_kept_and_named(stage, monkeypatch, ocr):
 def test_the_time_limit_keeps_the_pages_read_so_far(stage, monkeypatch, ocr):
     monkeypatch.setattr(ocr_stage, "OCR_BUDGET_S", -1.0)
     source, result = _read(stage, monkeypatch, _scan(3))
-    assert source["metadata"]["ocr"]["pages"] == [1] and len(ocr.requests) == 1
+    assert source["metadata"]["ocr"]["pages"] == (1,) and len(ocr.requests) == 1
     assert [skip["skipped"] for skip in result.skipped_stages] == ["time_budget"]
+
+
+def test_pages_that_gave_no_text_are_named(stage, monkeypatch, ocr):
+    ocr.blank = {2, 4}
+    source, result = _read(stage, monkeypatch, _scan(4))
+    assert source["metadata"]["ocr"]["pages"] == (1, 3)
+    (skip,) = result.skipped_stages
+    assert skip["skipped"] == "pages_without_text"
+    assert skip["reason"] == "scan.pdf: OCR found no text on pages 2, 4"
+
+
+def _damage_page_3(pdf: bytes) -> bytes:
+    """The page object is no page any more; the document still opens."""
+    head, tail = pdf.rsplit(b"/Type /Page\n", 1)
+    return head + b"/Type /Xxxx\n" + tail
+
+
+def test_a_damaged_page_is_named_and_the_others_are_read(stage, monkeypatch, ocr):
+    source, result = _read(stage, monkeypatch, _damage_page_3(_scan(3)))
+    assert len(ocr.requests) == 2 and result.failed_items == []
+    record = source["metadata"]["ocr"]
+    assert (record["pages"], record["pages_unrendered"]) == ((1, 2), (3,))
+    (skip,) = result.skipped_stages
+    assert skip["skipped"] == "pages_not_renderable"
+    assert "page 3 could not be rendered" in skip["reason"]
+
+
+def test_a_missing_renderer_is_not_retried(monkeypatch, tmp_path):
+    gone = SimpleNamespace(returncode=ocr_stage._NO_RENDERER_EXIT, stdout=b"", stderr=b"")
+    monkeypatch.setattr(ocr_stage.subprocess, "run", lambda *_a, **_k: gone)
+    with pytest.raises(ocr_stage.OcrSkipped) as skipped:
+        ocr_stage.render_pages(tmp_path / "a.pdf", tmp_path, 1)
+    assert skipped.value.code == "no_renderer"
 
 
 def test_an_endpoint_error_fails_the_attempt_so_that_the_job_retries(stage, monkeypatch, ocr):
@@ -330,10 +404,54 @@ def test_pages_without_text_are_skipped_not_stored(stage, monkeypatch, ocr):
 
 def test_a_text_read_before_is_used_again(stage, monkeypatch, ocr):
     stage.s3.objects[(BUCKET, "old")] = b"## Page 1\n\nstored"
-    kept = {"artifact_id": "scan", "model": "m", "pages": [1]}
-    source, _result = _read(stage, monkeypatch, _scan(), text_ref="old", ocr=kept)
+    kept = _stored_record(pages_read=1, pages_total=1)
+    source, result = _read(stage, monkeypatch, _scan(), text_ref="old", ocr=kept)
     assert source["content"] == "## Page 1\n\nstored" and source["metadata"]["ocr"] == kept
+    assert (ocr.requests, result.skipped_stages) == ([], [])
+
+
+def _stored_record(**fields: Any) -> dict[str, Any]:
+    record = {"artifact_id": "scan", "model": "m", "pages": [1], "page_starts": [0]}
+    return {**record, "pages_unrendered": [], "stopped_by": "", **fields}
+
+
+def test_a_partial_text_used_again_still_names_what_is_missing(stage, monkeypatch, ocr):
+    stage.s3.objects[(BUCKET, "old")] = b"## Page 1\n\nstored"
+    kept = _stored_record(
+        pages_read=3, pages_total=400, pages_unrendered=[2], stopped_by="time_budget"
+    )
+    _source, result = _read(stage, monkeypatch, _scan(), text_ref="old", ocr=kept)
+    assert [(skip["skipped"], skip["reason"]) for skip in result.skipped_stages] == [
+        (
+            "time_budget",
+            "scan.pdf: OCR read the first 3 of 400 pages (the time limit for one "
+            "document); split the PDF to read the rest",
+        ),
+        ("pages_not_renderable", "scan.pdf: page 2 could not be rendered (damaged?)"),
+        ("pages_without_text", "scan.pdf: OCR found no text on page 3"),
+    ]
     assert ocr.requests == []
+
+
+def test_each_chunk_records_the_pages_it_covers(stage, monkeypatch, ocr):
+    """fixed-v0 windows: most hold no page heading, one spans two pages."""
+    ocr.answer = "sample {n} " + "word " * 500
+    ocr.blank = {2}
+    source, _result = _read(stage, monkeypatch, _scan(4))
+    record = source["metadata"]["ocr"]
+    target = ka._ChunkTarget(
+        "a", "p", "g", "", "fixed-v0", chain.OcrChunks({}, record["pages"], record["page_starts"])
+    )
+    chunks = chunk_text(source["content"], tokenizer=_words, max_tokens=256)
+    contents = [ka._chunk_content(target, i, chunk)[0] for i, chunk in enumerate(chunks)]
+    assert [list(content["pages"]) for content in contents] == [[1], [1, 3], [3], [3, 4], [4], [4]]
+    assert [content["section"] for content in contents][:2] == ["Page 1", "Pages 1, 3"]
+
+
+def _words(text: str, **_kw: Any) -> dict[str, Any]:
+    """A tokenizer: one token per word."""
+    spans = [match.span() for match in re.finditer(r"\S+", text)]
+    return {"input_ids": list(range(len(spans))), "offset_mapping": spans}
 
 
 def test_the_rendering_process_gets_no_server_secrets(monkeypatch, tmp_path):
@@ -342,10 +460,10 @@ def test_the_rendering_process_gets_no_server_secrets(monkeypatch, tmp_path):
 
     def run(_command: Any, *, env: dict[str, str], **_kw: Any) -> Any:
         seen.append(env)
-        return SimpleNamespace(returncode=0, stdout=b'{"pages": 0}', stderr=b"")
+        return SimpleNamespace(returncode=0, stdout=b'{"pages": 0, "rendered": []}', stderr=b"")
 
     monkeypatch.setattr(ocr_stage.subprocess, "run", run)
-    assert ocr_stage.render_pages(tmp_path / "a.pdf", tmp_path, 1) == ([], 0)
+    assert ocr_stage.render_pages(tmp_path / "a.pdf", tmp_path, 1) == ({}, 0)
     assert set(seen[0]) <= {"PYTHONPATH", "PATH", "LD_LIBRARY_PATH"}
 
 
@@ -446,6 +564,7 @@ def _assert_proposed_as_one_run(world: Any) -> None:  # noqa: F811
     nodes = _rows("SELECT * FROM knowledge_nodes WHERE project_id = $1", world.project)
     (chunk,) = [node for node in nodes if node["content"].get("kind") == "chunk"]
     assert "Porosity of sample 2" in chunk["content"]["excerpt"]
+    assert (chunk["content"]["pages"], chunk["content"]["section"]) == ([1, 2], "Pages 1, 2")
     # One run for the review: the document and its chunks.
     assert {node["content"]["job_id"] for node in nodes} == {f"job-{world.project}-3"}
 

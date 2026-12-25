@@ -8,10 +8,11 @@ the understand job does not fail for it.
 
 The ingest job reads the pages (:func:`text_source`) and stores the text as
 an artifact of its own, ``<name>.ocr.md``, with ``metadata.ocr`` = the PDF's
-artifact id, the model and the page numbers. The usual understand and embed
-jobs follow, so retrieval reads the text like any other document. Its rows
-are always ``proposed`` (:func:`row_actor`, :func:`chunk_stamp`): only a
-person establishes them.
+artifact id, the model, the page numbers and where each page starts. The
+usual understand and embed jobs follow, so retrieval reads the text like any
+other document, and each chunk records its ``pages``. The text's rows are
+always ``proposed`` (:func:`row_actor`, :func:`ocr_chunks`): only a person
+establishes them.
 
 A PDF with text on any page is never sent to OCR. Pages of such a PDF that
 are only scans stay unread, as before this step.
@@ -19,24 +20,30 @@ are only scans stay unread, as before this step.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import tempfile
+from bisect import bisect_left, bisect_right
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from umrs.knowledge import ocr_stage
 from umrs.knowledge.actors import AGENT_ACTOR
+from umrs.knowledge.ocr_stage import SOURCE_KIND
 
 logger = logging.getLogger(__name__)
-
-SOURCE_KIND = "scanned_pdf"
 
 _IS_OCR_TEXT_SQL = (
     "SELECT 'ocr' FROM knowledge_artifacts WHERE artifact_id = $1 AND metadata ? 'ocr'"
 )
-_ROW_JOB_SQL = "SELECT content->>'job_id' FROM knowledge_nodes WHERE node_id = $1"
+_OCR_CHUNKS_SQL = """
+SELECT metadata->'ocr' AS ocr,
+       (SELECT content->>'job_id' FROM knowledge_nodes WHERE node_id = $2) AS job_id
+  FROM knowledge_artifacts WHERE artifact_id = $1
+"""
 # The PDF's active row in the job's own project, and its OCR text when an
 # earlier job stored one.
 _SCAN_SQL = """
@@ -124,31 +131,37 @@ def _skipped(artifact_id: str, exc: ocr_stage.OcrSkipped) -> dict[str, Any]:
 
 
 def _enqueue(job: Any, project_id: str, src: dict[str, Any]) -> str:
-    """One ingest job for one PDF, so that each retries on its own."""
+    """One ingest job for one PDF, so that each retries on its own. A retry of
+    the understand job finds the job its first attempt queued."""
     from .knowledge_adapters import _job_extract_mode, _run_scope_path
     from .models import JobType
     from .service import JobSubmission, get_job_service
+    from .store import DuplicateJobError
 
     artifact_id = src["artifact_id"]
+    key = hashlib.sha256(f"{job.job_id}:{artifact_id}".encode()).hexdigest()[:32]
     name = str((src.get("metadata") or {}).get("source_name") or artifact_id)
-    return get_job_service().submit_job(
-        JobSubmission(
-            project_id=project_id,
-            user_id=getattr(job, "user_id", "") or "",
-            job_type=JobType.KNOWLEDGE_INGEST,
-            spec={
-                "sources": [{"kind": SOURCE_KIND, "uri": name, "artifact_id": artifact_id}],
-                "project_id": project_id,
-                "parent_job_id": job.job_id,
-                "graph_id": job.spec.get("graph_id", ""),
-                "origin_actor": AGENT_ACTOR,
-                "extract_mode": _job_extract_mode(job),
-                **_run_scope_path(job),
-            },
-            priority=job.priority,
-            max_attempts=3,
-        )
+    submission = JobSubmission(
+        project_id=project_id,
+        user_id=getattr(job, "user_id", "") or "",
+        job_type=JobType.KNOWLEDGE_INGEST,
+        spec={
+            "sources": [{"kind": SOURCE_KIND, "uri": name, "artifact_id": artifact_id}],
+            "project_id": project_id,
+            "parent_job_id": job.job_id,
+            "graph_id": job.spec.get("graph_id", ""),
+            "origin_actor": AGENT_ACTOR,
+            "extract_mode": _job_extract_mode(job),
+            **_run_scope_path(job),
+        },
+        priority=job.priority,
+        max_attempts=3,
+        idempotency_key=f"ocr:{key}",
     )
+    try:
+        return get_job_service().submit_job(submission)
+    except DuplicateJobError as exc:
+        return exc.existing_job_id
 
 
 # ── the ingest job's side ────────────────────────────────────────────────────
@@ -162,8 +175,8 @@ def text_source(
     job: Any, s3: tuple[Any, str], src_spec: dict[str, Any], result: Any
 ) -> dict[str, Any] | None:
     """The source with its text, ready to store, or None with the reason on
-    ``result``. Only the artifact id is read from ``src_spec``: a client can
-    submit one, so the PDF is looked up in the job's own project."""
+    ``result``. Only the artifact id is read from ``src_spec``; the PDF is
+    looked up in the job's own project."""
     artifact_id = str(src_spec.get("artifact_id") or "")
     try:
         return _read_scan(job, s3, artifact_id, result)
@@ -193,21 +206,13 @@ def _read_scan(
         stored = ka._fetch_artifact_bytes(*s3, row["text_ref"])
         if stored is None:
             raise ocr_stage.OcrFailed("the stored OCR text is unreadable")
-        return _source(name, stored.decode("utf-8"), dict(row["ocr"]))
-    read = _transcribe_object(ocr_stage.require_backend(project_id), s3, row["source_ref"])
-    if read.is_partial:
-        result.skipped_stages.append(_skipped(artifact_id, _partial(name, read)))
-    return _source(
-        name,
-        read.text,
-        {
-            "artifact_id": artifact_id,
-            "model": read.model,
-            "pages": list(read.pages),
-            "pages_read": read.pages_read,
-            "pages_total": read.pages_total,
-        },
-    )
+        text, ocr = stored.decode("utf-8"), dict(row["ocr"])
+    else:
+        backend = ocr_stage.require_backend(project_id)
+        read = asdict(_transcribe_object(backend, s3, row["source_ref"]))
+        text, ocr = read.pop("text"), {"artifact_id": artifact_id, **read}
+    result.skipped_stages.extend(_skipped(artifact_id, gap) for gap in _gaps(name, ocr))
+    return _source(name, text, ocr)
 
 
 async def _scan_row(artifact_id: str, project_id: str) -> Any:
@@ -239,7 +244,7 @@ def _transcribe_object(backend: Any, s3: tuple[Any, str], source_ref: str) -> An
 
 def _refuse_text_layer(pdf: Path) -> None:
     """The understand job extracts text only under a ``.pdf`` name, so a PDF
-    with text can arrive here (a URL without a suffix, a client's own spec)."""
+    with text can arrive here (a URL without a suffix)."""
     from umrs.data_catalog.extract import extract_document_file
 
     with pdf.open("rb") as stream:
@@ -252,14 +257,28 @@ def _refuse_text_layer(pdf: Path) -> None:
         )
 
 
-def _partial(name: str, read: ocr_stage.OcrText) -> ocr_stage.OcrSkipped:
-    capped = read.pages_read >= ocr_stage.MAX_OCR_PAGES
-    why = "the page limit" if capped else "the time limit"
-    return ocr_stage.OcrSkipped(
-        "page_cap" if capped else "time_budget",
-        f"{name}: OCR read the first {read.pages_read} of {read.pages_total} pages "
-        f"({why} for one document); split the PDF to read the rest",
-    )
+def _gaps(name: str, ocr: dict[str, Any]) -> list[ocr_stage.OcrSkipped]:
+    """What an OCR text lacks, from the record stored with it: one entry each
+    for the pages after a limit, the damaged pages and the pages without text."""
+    gaps = []
+    if ocr["stopped_by"]:
+        why = "page" if ocr["stopped_by"] == "page_cap" else "time"
+        gaps.append(
+            ocr_stage.OcrSkipped(
+                ocr["stopped_by"],
+                f"{name}: OCR read the first {ocr['pages_read']} of {ocr['pages_total']} "
+                f"pages (the {why} limit for one document); split the PDF to read the rest",
+            )
+        )
+    damaged = ocr["pages_unrendered"]
+    empty = sorted(set(range(1, ocr["pages_read"] + 1)) - {*ocr["pages"], *damaged})
+    if damaged:
+        reason = f"{name}: {ocr_stage.page_list(damaged)} could not be rendered (damaged?)"
+        gaps.append(ocr_stage.OcrSkipped("pages_not_renderable", reason))
+    if empty:
+        reason = f"{name}: OCR found no text on {ocr_stage.page_list(empty)}"
+        gaps.append(ocr_stage.OcrSkipped("pages_without_text", reason))
+    return gaps
 
 
 def _source(name: str, text: str, ocr: dict[str, Any]) -> dict[str, Any]:
@@ -281,12 +300,32 @@ async def row_actor(store: Any, artifact_id: str, origin_actor: str) -> str:
     return AGENT_ACTOR if found == "ocr" else origin_actor
 
 
-async def chunk_stamp(conn: Any, file_node_id: str) -> dict[str, Any]:
-    """What the chunks of an OCR text record (they are written ``proposed``).
-    The job id is the file node's, so a review establishes the document and
-    its chunks as one run."""
-    job_id = await conn.fetchval(_ROW_JOB_SQL, file_node_id)
-    return {"origin_actor": AGENT_ACTOR, "job_id": job_id or ""}
+@dataclass(frozen=True)
+class OcrChunks:
+    """What the chunks of one OCR text record; they are written ``proposed``."""
+
+    stamp: dict[str, Any]
+    pages: list[int]
+    page_starts: list[int]
+
+    def fields(self, chunk: dict[str, Any]) -> dict[str, Any]:
+        """The stamp and the scan's pages ``chunk`` covers. ``section`` is what
+        a search hit shows; the sent-v1 scheme writes its own over it."""
+        start, end = chunk.get("start"), chunk.get("end")
+        if not isinstance(start, int) or not isinstance(end, int):
+            return self.stamp
+        first = max(bisect_right(self.page_starts, start) - 1, 0)
+        pages = self.pages[first : max(bisect_left(self.page_starts, end), first + 1)]
+        section = ocr_stage.page_list(pages).capitalize()
+        return {**self.stamp, "pages": pages, "section": section}
+
+
+async def ocr_chunks(conn: Any, artifact_id: str, file_node_id: str) -> OcrChunks:
+    """The job id is the file node's, so a review establishes the document
+    and its chunks as one run."""
+    row = await conn.fetchrow(_OCR_CHUNKS_SQL, artifact_id, file_node_id)
+    stamp = {"origin_actor": AGENT_ACTOR, "job_id": row["job_id"] or ""}
+    return OcrChunks(stamp, row["ocr"]["pages"], row["ocr"]["page_starts"])
 
 
 # ── what `r4 job describe` prints ────────────────────────────────────────────

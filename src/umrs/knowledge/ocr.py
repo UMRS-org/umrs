@@ -89,7 +89,7 @@ def _pdf_to_page_images(content: bytes) -> list[bytes]:
             return []
         if total > len(images):
             logger.warning("OCR reads the first %d of %d pages", len(images), total)
-        return [image.read_bytes() for image in images]
+        return [image.read_bytes() for image in images.values()]
 
 
 class LiteLLMOCRBackend:
