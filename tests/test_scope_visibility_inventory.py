@@ -28,7 +28,7 @@ _READS = re.compile(r"(?<!DELETE )\b(?:FROM|JOIN)\s+knowledge_(?:nodes|edges|art
 #: ``ReadScope``, or one of the functions that render it.
 _PREDICATE = re.compile(
     r"\{\{?\w*visible\}|\{[nef]_rows\}|\{mention\}"
-    r"|visible_sql\(|scope_sql\(|reads\.(?:rows|edges)\("
+    r"|(?:visible|shared)_sql\(|scope_sql\(|reads\.(?:rows|edges)\("
 )
 
 #: Statements whose WHERE clause comes whole from a gate: reader -> the
@@ -61,7 +61,7 @@ GATED = {
 _WRITE = "a write or its precondition: it must see the row it would change"
 _MAINTENANCE = "maintenance over whole projects, no caller's answer"
 _BY_ID = "reads rows whose ids already passed the predicate"
-_WHOLE = "copies or checks a whole project; the scope is open for it (S-W3b, what is left)"
+_HIDDEN_LATER = "a health check over every row; _HIDDEN_SQL takes out what the reader does not see"
 #: What reads without the predicate, and why. A key is a file or a reader.
 EXCLUDED = {
     "api/a2l.py::_linkable_knowledge_id": _WRITE,
@@ -76,9 +76,10 @@ EXCLUDED = {
     "jobs/reindex.py": _MAINTENANCE,
     "knowledge/access_scope.py::artifact_alive_predicate": "whether the row's artifact exists",
     "knowledge/artifact_delete.py": _WRITE,
-    "knowledge/bundle_a2l.py": _WHOLE,
+    "knowledge/bundle_a2l.py::_LOCAL_SQL": _WRITE,
     "knowledge/bundle_collisions.py": _WRITE,
-    "knowledge/bundle_export.py": _WHOLE,
+    "knowledge/bundle_export.py::_REDACTED_NODES_SQL": "ids of erased rows, read only to leave them out",
+    "knowledge/bundle_left_out.py::COUNT_SQL": "counts what a bundle leaves out; no id and no text",
     "knowledge/contribution_backfill.py": _MAINTENANCE,
     "knowledge/contributions.py::KEEP_UNTRACED_SQL": _WRITE,
     "knowledge/contributions.py::_ARTIFACT_STORED_SQL": _WRITE,
@@ -86,7 +87,8 @@ EXCLUDED = {
     "knowledge/embedding_metadata.py": _MAINTENANCE,
     "knowledge/node_embedding_backfill.py": _MAINTENANCE,
     "knowledge/orphan_repair.py": _MAINTENANCE,
-    "knowledge/plane_reconciler.py": _WHOLE,
+    "knowledge/plane_reconciler.py::_DOCS_SQL": _HIDDEN_LATER,
+    "knowledge/plane_reconciler.py::_CHUNKS_SQL": _HIDDEN_LATER,
     "knowledge/redaction.py": "an erasure by an admin must reach the rows of every scope",
     "knowledge/retrieval/backfill.py": _MAINTENANCE,
     "knowledge/scope_decisions.py": _WRITE,
@@ -219,4 +221,6 @@ def test_the_routes_store_helper_makes_each_caller_name_its_reader() -> None:
         "api/knowledge_graphs.py::establish_edge",
         # The graph of a chunk under review, before the reviewer's rights are checked.
         "api/rag_retrieve.py::_review_reads",
+        # The operator's command line, with a DSN of its own.
+        "knowledge/plane_reconciler.py::main",
     }

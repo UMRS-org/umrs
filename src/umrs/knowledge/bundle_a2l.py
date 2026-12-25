@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from umrs.scopes.visibility import shared_sql
+
 from .bundle_collisions import BundleCollisionError, numbered_rows
 
 LINKS_EXPORT_SQL = (
@@ -33,13 +35,15 @@ LINKS_EXPORT_SQL = (
     "l.a2l_artifact_id, l.job_id, l.attempt_id, l.edge_kind, l.link_status, "
     "l.derived_at FROM knowledge_a2l_links l "
     "JOIN knowledge_artifacts a ON a.id = l.knowledge_artifact_id "
-    "WHERE a.project_id = $1 ORDER BY a.artifact_id, l.a2l_artifact_id"
+    f"WHERE a.project_id = $1 AND {shared_sql('a', tier='tier')} "
+    "ORDER BY a.artifact_id, l.a2l_artifact_id"
 )
 REFS_EXPORT_SQL = (
     "SELECT a.artifact_id AS artifact_ref, r.artifact_id, r.a2l_hash, r.a2l_id, "
     "r.source, r.synced_at FROM a2l_artifact_refs r "
     "JOIN knowledge_artifacts a ON a.id = r.artifact_id "
-    "WHERE a.project_id = $1 ORDER BY a.artifact_id, r.a2l_hash"
+    f"WHERE a.project_id = $1 AND {shared_sql('a', tier='tier')} "
+    "ORDER BY a.artifact_id, r.a2l_hash"
 )
 
 

@@ -4055,6 +4055,7 @@ def _nodes_edges_for_artifact(
 # Written into the attempt result only when set (truthy).
 _OPTIONAL_RESULT_KEYS = (
     "archive_key",
+    "work_level_proposals_left_out",
     "partial_reads",
     "extract_notes",
     "same_as_proposed",
@@ -5935,6 +5936,7 @@ class KnowledgeExportBackend(OrchestratorBackend, _ExportIntegrityMixin):
                 f"knowledge_export|project={project_id}|"
                 f"artifacts={result.artifact_count}|"
                 f"embeds={result.embedding_count}|"
+                f"left_out={sum(result.work_level_proposals_left_out.values())}|"
                 f"hash={result.manifest_hash}"
                 f"{f'|archive={result.archive_key}' if result.archive_key else ''}"
                 f"{degraded_suffix}"

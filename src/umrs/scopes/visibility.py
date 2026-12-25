@@ -45,6 +45,16 @@ def visible_sql(alias: str, project: str, paths: str, *, tier: str = "status") -
     )
 
 
+def shared_sql(alias: str = "", *, tier: str = "status") -> str:
+    """:func:`visible_sql` for the reader without a scope, with no parameter:
+    what a copy that leaves the project may hold (a knowledge bundle)."""
+    a = f"{alias}." if alias else ""
+    return (
+        f"({a}{tier} = 'established' OR "
+        f"({a}discard_event IS NULL AND {a}scope_path IS NULL))"
+    )
+
+
 def edge_visible_sql(alias: str, project: str, paths: str) -> str:
     """:func:`visible_sql` for an edge: the edge and both of its ends. The
     placeholders appear twice, in the same order."""
@@ -117,4 +127,12 @@ NO_SCOPE = ReadScope()
 #: The server's own work: no row is hidden.
 EVERY_ROW = ReadScope(everything=True)
 
-__all__ = ["EVERY_ROW", "NO_SCOPE", "ReadScope", "current_sql", "edge_visible_sql", "visible_sql"]
+__all__ = [
+    "EVERY_ROW",
+    "NO_SCOPE",
+    "ReadScope",
+    "current_sql",
+    "edge_visible_sql",
+    "shared_sql",
+    "visible_sql",
+]
