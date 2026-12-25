@@ -9,6 +9,7 @@ over one project that holds a row of every kind.
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Callable, Iterator
 from types import SimpleNamespace
@@ -416,6 +417,16 @@ def test_a_person_opens_every_row_the_inbox_lists_before_establishing_it(
     passage = _ok(client.get(f"/umrs/rag/passages/{url}", params={"review": 1}))
     for shown in (node, passage):
         assert (shown["tier"], shown["scope_path"]) == ROWS["sibling"]
+
+
+def test_a_reviewer_reads_the_whole_statement_of_a_finding(http: Any, world: World) -> None:
+    said = "zeolite " + "holds water " * 60
+    finding = f"finding-{world.project}"
+    tag = ("proposed", "s-1/loop-b")
+    world.node(finding, "zeolite", json.dumps({"statement": said}), tag, world.project)
+    client, url = http(None), f"/umrs/knowledge/graphs/{world.graph}/nodes/{finding}"
+    assert _ok(client.get(url, params={"review": 1}))["statement"] == said.strip()
+    assert client.get(url).status_code == 404  # outside a review it stays hidden
 
 
 def _review_statuses(client: Any, w: World, **headers: str) -> set[int]:

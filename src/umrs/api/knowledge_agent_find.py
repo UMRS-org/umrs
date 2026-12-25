@@ -44,7 +44,7 @@ from ..knowledge.agent_find import (
     run_find,
     typing_context,
 )
-from ..knowledge.agent_node import RELS_MAX, fetch_edges, fetch_node, node_page
+from ..knowledge.agent_node import RELS_MAX, fetch_edges, fetch_node, node_page, stated
 from ..knowledge.agent_path import DEPTH_MAX, path_page, shortest_paths
 from ..knowledge.agent_text import CURSOR_MAX, CursorError, decode_cursor
 from ..knowledge.graph_registry import graph_id_is_default
@@ -192,7 +192,7 @@ def _rels(raw: str | None) -> list[str] | None:
 
 
 async def _node(
-    pool: Any, scope: GraphScope, node_id: str, rels: list[str] | None
+    pool: Any, scope: GraphScope, node_id: str, rels: list[str] | None, review: bool
 ) -> dict[str, Any] | None:
     async with bounded_read(pool) as conn:
         row = await fetch_node(conn, scope, node_id)
@@ -200,7 +200,8 @@ async def _node(
             return None
         edges = await fetch_edges(conn, scope, node_id, rels)
         ctx = await typing_context(conn, scope)
-    return node_page(scope, row, edges, ctx)
+    page = node_page(scope, row, edges, ctx)
+    return {**page, "statement": stated(row)} if review else page
 
 
 @router.get("/{graph_id}/nodes/{node_id}")
@@ -213,14 +214,15 @@ async def get_graph_node(
 ) -> dict[str, Any]:
     """One node with class, tier, attributes, grouped edges and evidence.
     ``review`` opens what the review inbox lists, for a person who may
-    establish it (:func:`review_scope`)."""
+    establish it (:func:`review_scope`), with the whole ``statement`` of a
+    finding: the inbox shows only its start."""
     scope = _readable_scope(request, graph_id)
     if review:
         scope = _review(request, scope)
     selected = _rels(rels)
     pool = await _knowledge_pool(request)
     try:
-        page = await _node(pool, scope, node_id, selected)
+        page = await _node(pool, scope, node_id, selected, review)
     except QueryCanceledError as exc:
         _timed_out(exc)
     if page is None:
