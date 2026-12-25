@@ -7,7 +7,8 @@ before any SSH), submitted after the Slurm job id, settled from the
 lifecycle's ``sacct`` row at the terminal state (source ``sacct``). The
 estimate of an ``hpc_script`` comes from its own ``sbatch`` arguments
 (``--time``, ``--cpus-per-task``, ``--gpus`` / ``--gres=gpu:N``); a value
-the arguments do not name counts as one CPU, no GPU, no time.
+the arguments do not name counts as one CPU, no GPU, no time. On an exclusive
+partition a GPU job counts every GPU of every node it may get.
 """
 
 from __future__ import annotations
@@ -111,55 +112,124 @@ def _gpu_resources(args: list[str]) -> tuple[int, bool]:
     return (int(match.group(1)), True) if match else (0, False)
 
 
-def _script_partition(args: list[str]) -> Any:
-    from umrs.orchestrator import partition_choice as pc
+def _configured_partition(site: Any) -> str:
+    """The first partition the site configures for a job's step, or ""."""
+    from umrs.orchestrator.partition_choice import split_partitions
+
+    for part in ("step_executor", "scheduler"):
+        value = getattr(getattr(site, part, None), "partition", "")
+        if value:
+            return (split_partitions(str(value)) or [str(value)])[0]
+    return ""
+
+
+def _script_partitions(args: list[str]) -> list[Any]:
+    """The profile of each partition the job may start on (None = no profile):
+    every one the arguments name, else the first the site configures."""
+    from umrs.orchestrator.partition_choice import split_partitions
     from umrs.shared.hpc_user_work_access import current_site
 
     site = current_site()
     if site is None:
-        return None
-    step_executor = getattr(site, "step_executor", None)
-    configured = str(getattr(step_executor, "partition", "") or "")
-    scheduler = getattr(site, "scheduler", None)
-    configured = configured or str(getattr(scheduler, "partition", "") or "")
-    name = (
-        _value(args, ("--partition", "-p"))
-        or (pc.split_partitions(configured) or [configured])[0]
-    )
+        return [None]
+    named = split_partitions(_value(args, ("--partition", "-p")))
+    names = named or [_configured_partition(site)]
     getter = getattr(site, "get_partition_profile", None)
-    if callable(getter):
-        return getter(name)
-    return (getattr(site, "partition_profiles", {}) or {}).get(name)
+    if not callable(getter):
+        getter = (getattr(site, "partition_profiles", {}) or {}).get
+    return [getter(name) for name in names]
 
 
-def _script_pricing(args: list[str], cpus: int, gpus: int) -> dict[str, Any]:
+def _node_bound(args: list[str]) -> int | None:
+    """The most nodes ``--nodes`` allows (1 when not named)."""
+    return _multiplicity(_value(args, ("--nodes", "-N")) or "1")
+
+
+def _whole_nodes(price: dict[str, Any], nodes: int, gpus: int) -> dict[str, Any]:
+    """The K4 price of one node as the price of the job's *nodes*, and of no
+    fewer nodes than its *gpus* need. A shared partition has none."""
+    if not price["exclusive"]:
+        return price
+    per_node = price["max_gpus"]
+    if per_node > 0:
+        nodes = max(nodes, -(-gpus // per_node))
+    return {
+        "exclusive": True,
+        "max_cpus": price["max_cpus"] * nodes,
+        "max_gpus": per_node * nodes,
+    }
+
+
+def _script_pricings(args: list[str], cpus: int, gpus: int) -> list[dict[str, Any]]:
+    """The K4 price of the whole job on each partition it may start on."""
     from umrs.hpc_accounts.usage_ledger import requested_partition
 
-    return requested_partition(_script_partition(args), cpus=cpus, gpus=gpus)
+    nodes = _node_bound(args) or 1
+    share = {"cpus": -(-cpus // nodes), "gpus": -(-gpus // nodes)}
+    return [
+        _whole_nodes(requested_partition(profile, **share), nodes, gpus)
+        for profile in _script_partitions(args)
+    ]
+
+
+def partition_is_known(args: list[str]) -> bool:
+    """Whether the arguments name the partition, and the site has a profile of
+    each: without one, or with the site's first as a guess, a job may land on
+    a partition that costs more than it was priced for."""
+    named = _value(args, ("--partition", "-p"))
+    return bool(named) and all(p is not None for p in _script_partitions(args))
+
+
+def may_take_whole_nodes(args: list[str]) -> bool:
+    """Whether a partition the job may start on allocates whole nodes."""
+    return any(price["exclusive"] for price in _script_pricings(args, 1, 0))
+
+
+def _whole_nodes_counted(args: list[str], gpus: int) -> bool:
+    """Whether the GPUs of every node are known where whole ones are given."""
+    whole = [
+        price
+        for price in _script_pricings(args, 1, gpus)
+        if price["exclusive"] or "--exclusive" in args
+    ]
+    return not whole or (
+        _node_bound(args) is not None
+        and all(price.get("max_gpus", 0) > 0 for price in whole)
+    )
 
 
 def script_estimate_complete(sbatch_args: list[str]) -> bool:
     """Whether ``sbatch_args`` bound the GPU-seconds the job may consume."""
     args = [str(a) for a in sbatch_args]
     gpus, complete = _gpu_resources(args)
-    if gpus > 0:
-        complete = complete and _time_seconds(_value(args, ("--time", "-t"))) > 0
-    exclusive = "--exclusive" in args or _script_pricing(args, 1, gpus)["exclusive"]
-    if exclusive and gpus > 0:
-        complete = complete and _script_pricing(args, 1, gpus).get("max_gpus", 0) > 0
-    return complete
+    if not complete or gpus == 0:
+        return complete
+    seconds = _time_seconds(_value(args, ("--time", "-t")))
+    return seconds > 0 and _whole_nodes_counted(args, gpus)
+
+
+def _script_cpus(args: list[str]) -> int:
+    """``--cpus-per-task`` for every task, at least one task per node."""
+    per_task = _value(args, ("--cpus-per-task", "-c")) or "1"
+    tasks = _multiplicity(_value(args, ("--ntasks", "-n")) or "1") or 1
+    count = int(per_task) if per_task.isdigit() else 1
+    return count * max(tasks, _node_bound(args) or 1)
 
 
 def script_estimate(sbatch_args: list[str]) -> Any:
-    """Resources an ``hpc_script`` asks for, from its arguments and K4 profile."""
+    """Resources an ``hpc_script`` asks for, from its arguments and K4 profile;
+    the largest when it may start on more than one partition."""
     from umrs.hpc_accounts.usage_ledger import estimate
 
     args = [str(a) for a in sbatch_args]
-    cpus = _value(args, ("--cpus-per-task", "-c")) or "1"
+    cpus = _script_cpus(args)
     gpus = _gpu_resources(args)[0]
     seconds = _time_seconds(_value(args, ("--time", "-t")))
-    cpu_count = int(cpus) if cpus.isdigit() else 1
-    return estimate(cpu_count, gpus, seconds, _script_pricing(args, cpu_count, gpus))
+    prices = _script_pricings(args, cpus, gpus)
+    return max(
+        (estimate(cpus, gpus, seconds, price) for price in prices),
+        key=lambda asked: (asked.gpus, asked.cpus),
+    )
 
 
 def recovery_tag(prefix: str, *identity: Any) -> str:
@@ -229,6 +299,8 @@ def settle_job_from_sacct(unit: Any, slurm_id: str, text: str) -> None:
 __all__ = [
     "SACCT_FIELDS",
     "job_unit",
+    "may_take_whole_nodes",
+    "partition_is_known",
     "recovery_tag",
     "sacct_command",
     "sacct_row",

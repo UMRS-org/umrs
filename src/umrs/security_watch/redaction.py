@@ -108,10 +108,13 @@ _USERINFO_RE = re.compile(
 )
 _EMAIL_RE = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE)
 _IPV4_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
-_IPV6_RE = re.compile(
-    r"(?<![\w.])(?:\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\]|"
-    r"[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:]*)(?![\w.])"
-)
+# Candidate runs only, with nothing after the repetition that can fail, so the
+# scan is linear on any input; ``_replace_ipv6`` decides what a run is. The
+# earlier pattern had three adjacent ``[0-9A-Fa-f:]*`` groups and went
+# polynomial on long runs of ``:``.
+_IPV6_RE = re.compile(r"(?<![\w.])(?:\[[0-9A-Fa-f:.]+\]|[0-9A-Fa-f:]+)")
+_WORD_OR_DOT_RE = re.compile(r"[\w.]")
+_MAX_IP_TEXT = 45  # the longest textual IPv6 address (with an embedded IPv4)
 
 
 def prompt_json(value: Any) -> str:
@@ -251,6 +254,34 @@ def _replace_ip(match: re.Match[str]) -> str:
     return REDACTED_IP
 
 
+def _ipv6_or_same(text: str) -> str:
+    """``<ip>`` for an address: a bracketed one needs one colon, a bare one two."""
+    needed = 1 if text.startswith("[") else 2
+    if text.count(":") < needed or len(text) > _MAX_IP_TEXT + 2:
+        return text
+    try:
+        ipaddress.ip_address(text.strip("[]"))
+    except ValueError:
+        return text
+    return REDACTED_IP
+
+
+def _replace_ipv6(match: re.Match[str]) -> str:
+    """Redact a candidate run that is an address.
+
+    A run glued to a following word character or dot is not one as a whole:
+    only the part before its last colon can be (``::1:zz``), and a bracketed
+    one is read again from the inside (``[::1]x``).
+    """
+    text = match.group(0)
+    if not _WORD_OR_DOT_RE.match(match.string, match.end()):
+        return _ipv6_or_same(text)
+    if text.startswith("["):
+        return "[" + _IPV6_RE.sub(_replace_ipv6, text[1:])
+    cut = text.rfind(":")
+    return text if cut < 1 else _ipv6_or_same(text[:cut]) + text[cut:]
+
+
 def _mask_key_value(match: re.Match[str]) -> str:
     value = match.group(2)
     quote = value[0] if value.startswith(('"', "'")) else ""
@@ -267,7 +298,7 @@ def _redact_untrusted(text: str) -> str:
     clean = _USERINFO_RE.sub(lambda match: match.group(1) + REDACTED + "@", clean)
     clean = _EMAIL_RE.sub(REDACTED, clean)
     clean = _IPV4_RE.sub(_replace_ip, clean)
-    return _IPV6_RE.sub(_replace_ip, clean)
+    return _IPV6_RE.sub(_replace_ipv6, clean)
 
 
 def _printable(text: str, *, multiline: bool = False) -> str:

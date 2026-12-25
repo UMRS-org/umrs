@@ -233,10 +233,13 @@ def enforce_plan_key_at_startup(environ: Mapping[str, str] | None = None) -> Non
         )
 
 
-def plan_digest(signed: dict[str, Any]) -> str:
-    """Hex HMAC-SHA256 of the canonical signed dict."""
+def plan_digest(signed: dict[str, Any], label: bytes | None = None) -> str:
+    """Hex HMAC-SHA256 of the canonical signed dict. A *label* names another
+    kind of plan and signs with that kind's own key (:func:`server_key`), so
+    one kind never verifies as the other."""
     body = canonical_json(signed).encode("utf-8")
-    return hmac.new(_signing_key(), body, hashlib.sha256).hexdigest()
+    key = _signing_key() if label is None else server_key(label)
+    return hmac.new(key, body, hashlib.sha256).hexdigest()
 
 
 def plan_id_for(digest: str) -> str:
@@ -258,12 +261,13 @@ def sign_plan(
     return signed, digest, plan_id_for(digest)
 
 
-def verify_plan(signed: Any, digest: Any) -> bool:
-    """Whether *digest* is this server's signature over *signed*."""
+def verify_plan(signed: Any, digest: Any, label: bytes | None = None) -> bool:
+    """Whether *digest* is this server's signature over *signed* (as a plan
+    of the kind *label* names; a workflow plan without one)."""
     if not isinstance(signed, dict) or not isinstance(digest, str):
         return False
     try:
-        return hmac.compare_digest(plan_digest(signed), digest)
+        return hmac.compare_digest(plan_digest(signed, label), digest)
     except (TypeError, ValueError):  # a non-ASCII digest, an unencodable dict
         return False
 

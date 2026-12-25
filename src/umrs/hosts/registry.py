@@ -18,6 +18,13 @@ database would otherwise down a fresh host, its own inline host included.
 Admin transitions are compare-and-set on the state they checked, so a
 racing janitor or admin is refused by name instead of overwritten.
 
+``remove`` forgets the host in one transaction: its unused enrollment
+tokens, its key and its row, in the lock order a heartbeat takes (key, then
+row). A heartbeat in flight therefore either lands first, and the removal
+reads the state it left, or waits and finds no key: it can no longer bring
+the row back between two deletes. A host that still has work assigned
+(``umrs.hosts.work``) is refused ``hosts.host_busy``.
+
 Dual backend like ``SecretBroker``: in memory without a pool (tests, dev),
 Postgres (migration ``<n>_hosts.sql``) with one. Every query is scoped to this
 registry's venue, so one site never reads, drains or downs another's hosts.
@@ -29,6 +36,8 @@ import json
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+from umrs.hosts.identity import FORGET_HOST_SQL
 
 HOST_STATES = ("active", "draining", "down")
 #: States placement may choose (SH-H2 reads :meth:`HostRegistry.placeable`).
@@ -235,12 +244,23 @@ class _MemoryHosts:
         current.state, current.reason, current.updated_at = "down", reason, _now()
         return True
 
-    def delete(self, venue: str, host_id: str, from_states: tuple[str, ...]) -> bool:
+    def delete(
+        self,
+        venue: str,
+        host_id: str,
+        from_states: tuple[str, ...],
+        keys: Any = None,
+        work: Any = None,
+    ) -> str:
         current = self._rows.get((venue, host_id))
         if current is None or current.state not in from_states:
-            return False
+            return _RACED
+        if work is not None and work.live_on_host(host_id):
+            return _BUSY
+        if keys is not None:
+            keys.unenroll(host_id)
         del self._rows[(venue, host_id)]
-        return True
+        return ""
 
 
 _UPSERT_SQL = (
@@ -281,6 +301,16 @@ _DELETE_SQL = (
     "DELETE FROM hosts WHERE venue = %s AND host_id = %s AND state = ANY(%s)"
     " RETURNING host_id"
 )
+_LOCK_SQL = "SELECT state FROM hosts WHERE venue = %s AND host_id = %s FOR UPDATE"
+# A statement of its own, after the row lock: it must see an assignment
+# committed while this transaction waited for that lock.
+_BUSY_SQL = (
+    "SELECT 1 FROM host_assignments WHERE venue = %s AND host_id = %s"
+    " AND state <> 'ended' LIMIT 1"
+)
+#: ``delete`` verdicts other than "" (deleted).
+_RACED = "raced"
+_BUSY = "busy"
 
 
 class _PgHosts:
@@ -337,9 +367,43 @@ class _PgHosts:
         params = (reason, venue, host_id, float(down_after_s))
         return self._one(_MARK_DOWN_SQL, params) is not None
 
-    def delete(self, venue: str, host_id: str, from_states: tuple[str, ...]) -> bool:
-        params = (venue, host_id, list(from_states))
-        return self._one(_DELETE_SQL, params) is not None
+    def delete(
+        self,
+        venue: str,
+        host_id: str,
+        from_states: tuple[str, ...],
+        _keys: Any = None,
+        _work: Any = None,
+    ) -> str:
+        """One transaction: key and unused tokens, then the row. Anything but
+        "" rolls all of it back."""
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                verdict = self._delete_in(cur, (venue, host_id), from_states)
+            conn.rollback() if verdict else conn.commit()
+            return verdict
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            self._pool.putconn(conn)
+
+    @staticmethod
+    def _delete_in(
+        cur: Any, host: tuple[str, str], from_states: tuple[str, ...]
+    ) -> str:
+        for sql in FORGET_HOST_SQL:
+            cur.execute(sql, host)
+        cur.execute(_LOCK_SQL, host)
+        row = cur.fetchone()
+        if row is None or row[0] not in from_states:
+            return _RACED
+        cur.execute(_BUSY_SQL, host)
+        if cur.fetchone() is not None:
+            return _BUSY
+        cur.execute(_DELETE_SQL, (*host, list(from_states)))
+        return "" if cur.fetchone() else _RACED
 
     def _one(self, sql: str, params: tuple) -> Any:
         rows = self._all(sql, params)
@@ -445,10 +509,24 @@ class HostRegistry:
         self._apply(host_id, _Change(("draining",), "active", "", ""), _check_undrain)
         return self._require(host_id)
 
-    def remove(self, host_id: str) -> HostRecord:
+    def remove(self, host_id: str, *, keys: Any = None, work: Any = None) -> HostRecord:
+        """Forget a drained or down host: row, key and unused enrollment
+        tokens together, or nothing.
+
+        On Postgres that is one transaction whatever the arguments. In memory
+        ``keys`` (a ``HostKeyStore``) is unenrolled and ``work`` (a
+        ``HostWork``) is asked for live assignments."""
         record = self._require(host_id)
         _check_remove(record)
-        if not self._backend.delete(self.venue, host_id, _REMOVABLE_STATES):
+        verdict = self._backend.delete(
+            self.venue, host_id, _REMOVABLE_STATES, keys, work
+        )
+        if verdict == _BUSY:
+            raise HostRegistryError(
+                "hosts.host_busy",
+                f"host {host_id!r} still has work assigned: wait for it to end",
+            )
+        if verdict:
             self._refuse_raced(host_id, _check_remove)
         return record
 

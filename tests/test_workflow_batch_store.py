@@ -325,7 +325,9 @@ def test_a_lost_chunk_ends_its_parent(pool):
     store = _server(pool)
     parent = _batch(store, "a", chunks=1)
     (chunk,) = _start(store)
-    assert Reconciler(store)._fail_job(chunk, "lost") is True
+    lost = _attempt(store, chunk)
+    assert store.mark_attempt_lost(lost)
+    assert Reconciler(store)._fail_job(chunk, lost) is True
     assert store.get_job(parent).status == JobStatus.FAILED
 
 

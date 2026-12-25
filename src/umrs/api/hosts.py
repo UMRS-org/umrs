@@ -1,9 +1,22 @@
-"""Agent host routes: enroll, heartbeat, own state (ADR-098 D-3..D-5, SH-H3a).
+"""Agent host routes: enroll, heartbeat, own state, work (ADR-098 D-3..D-5,
+SH-H3a and SH-H3b).
 
     POST /umrs/hosts/enroll      one-time enrollment token -> the host's key
     POST /umrs/hosts/heartbeat   heartbeat token, signed for this body; stamps
                                  the beat and stores what the host reports
     GET  /umrs/hosts/self        host token; the host's state and drain
+    POST /umrs/hosts/claim       claim token; at most one assignment, with the
+                                 worker's lease token, and the open stop orders
+    POST /umrs/hosts/report      report token; started, heartbeat or ended of
+                                 one assignment of the calling host
+    POST /umrs/hosts/ack-stop    ack-stop token; the sandbox is torn down
+
+A work route takes a token signed for that route and for the exact body, and
+spends it: a second use, or a token of another route, is refused by name.
+The token is spent even when the call is then refused (a draining host, an
+unknown assignment), so no refused call can be replayed later. An assignment
+of another host or another site is unknown here (404). The claim answer holds
+the worker's lease token once; it is never logged or stored.
 
 No user identity is read here, and a host token is read nowhere else but on
 the worker rail and the inference relay, beside a lease. The host id is the
@@ -15,13 +28,14 @@ this process does not run the hosts janitor (``UMRS_HOSTS_ENABLED`` off is a
 
 A heartbeat states the whole profile each time, since placement reads a
 missing capacity as "no limit". It never clears an admin's drain, and roles
-are the server's to give, not the host's to claim. Placement still chooses
-inline hosts only (``umrs.hosts.runtime.LAUNCH_MODES``).
+are the server's to give, not the host's to claim. Work reaches an agent host
+only through ``umrs.hosts.work.HostWork.offer``.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Annotated, Any, Literal, NoReturn, TypeVar
 
 from fastapi import APIRouter, Depends, Request
@@ -31,8 +45,11 @@ from umrs_protocol.errors import PlatformError
 from umrs.api.typed_errors import raise_typed
 from umrs.hosts.enroll import EnrollmentError, redeem_enrollment
 from umrs.hosts.identity import (
+    ACK_STOP_USE,
+    CLAIM_USE,
     HEARTBEAT_USE,
     HOST_TOKEN_HEADER,
+    REPORT_USE,
     HostAuthError,
     HostClaims,
     HostKeyStore,
@@ -42,6 +59,15 @@ from umrs.hosts.identity import (
 )
 from umrs.hosts.janitor import down_after_seconds, heartbeat_seconds, hosts_enabled
 from umrs.hosts.registry import HostRecord, HostRegistry
+from umrs.hosts.work import (
+    CLAIM_POLL_SECONDS,
+    MAX_REASON,
+    Assignment,
+    Claim,
+    HostWork,
+    Outcome,
+    assignment_view,
+)
 from umrs.shared.feature_flags import is_enabled
 from umrs.venues.session_audit import audit_venue
 
@@ -112,7 +138,30 @@ class HeartbeatBody(_Body):
     isolation: Isolation
 
 
+AssignmentId = Annotated[str, StringConstraints(pattern=r"^asg-[0-9a-f]{32}$")]
+#: A host's own words for why a sandbox ended: they reach the audit log.
+ReasonText = Annotated[
+    str, StringConstraints(pattern=r"^[A-Za-z0-9 ._:/=,()-]*$", max_length=MAX_REASON)
+]
+
+
+class ClaimBody(_Body):
+    """Empty: a claim asks for whatever is next."""
+
+
+class ReportBody(_Body):
+    assignment_id: AssignmentId
+    event: Literal["started", "heartbeat", "ended"]
+    #: With ``ended`` only.
+    reason: ReasonText = ""
+
+
+class AckStopBody(_Body):
+    assignment_id: AssignmentId
+
+
 BodyT = TypeVar("BodyT", bound=_Body)
+ResultT = TypeVar("ResultT")
 
 
 async def _bounded_body(request: Request) -> bytes:
@@ -162,6 +211,25 @@ def _registry(request: Request) -> HostRegistry:
     return cached
 
 
+def _work(request: Request) -> HostWork:
+    """This site's assignments: the janitor's own store when it has one."""
+    state = request.app.state
+    cached = getattr(state, "host_work", None)
+    if cached is not None:
+        return cached
+    janitor = getattr(getattr(state, "host_maintenance", None), "janitor", None)
+    work = getattr(janitor, "work", None)
+    if work is None:
+        from umrs.jobs.secret_broker import SecretBroker
+
+        registry = _registry(request)
+        pool = getattr(state, "umrs_db_pool", None)
+        broker = SecretBroker(db_pool=pool, venue=registry.venue)
+        work = HostWork(pool, registry=registry, broker=broker)
+    state.host_work = work
+    return work
+
+
 def _refuse_token(exc: HostAuthError) -> NoReturn:
     raise_typed(PlatformError.hosts(exc.reason, "host token refused"), cause=exc)
 
@@ -185,6 +253,18 @@ def host_claims(request: Request) -> HostClaims:
 
 def heartbeat_claims(request: Request) -> HostClaims:
     return verified_host(request, HEARTBEAT_USE)
+
+
+def claim_claims(request: Request) -> HostClaims:
+    return verified_host(request, CLAIM_USE)
+
+
+def report_claims(request: Request) -> HostClaims:
+    return verified_host(request, REPORT_USE)
+
+
+def ack_stop_claims(request: Request) -> HostClaims:
+    return verified_host(request, ACK_STOP_USE)
 
 
 # ── routes ────────────────────────────────────────────────────────────────
@@ -277,6 +357,155 @@ def own_state(
     if host is None:
         raise_typed(PlatformError.hosts("not_registered", "send a heartbeat first"))
     return _state_view(host)
+
+
+# ── work (SH-H3b) ─────────────────────────────────────────────────────────
+
+_WORK_REFUSALS = {
+    "not_registered": "send a heartbeat first",
+    "host_draining": "a draining host gets no new work",
+    "host_down": "the host is down: send a heartbeat first",
+    "assignment_not_found": "no such assignment on this host",
+    "assignment_conflict": "the assignment was never claimed",
+    "stop_not_requested": "no stop was ordered for this assignment",
+}
+
+
+def _spend(
+    request: Request,
+    claims: HostClaims,
+    raw: bytes,
+    model: type[BodyT],
+    act: Callable[[BodyT, Any], ResultT],
+) -> ResultT:
+    """Check the token's body, parse it, then spend the token and act in one
+    transaction. A bad body spends nothing; ``act`` must not raise to refuse."""
+    try:
+        check_token_body(claims, raw)
+        body = _parse(model, raw)
+        return _key_store(request).spend_once(claims, lambda cur: act(body, cur))
+    except HostAuthError as exc:
+        _refuse_token(exc)
+
+
+def _refuse_work(code: str) -> NoReturn:
+    raise_typed(PlatformError.hosts(code, _WORK_REFUSALS[code]))
+
+
+def _settled(outcome: Outcome) -> dict[str, Any]:
+    if outcome.refusal or outcome.assignment is None:
+        _refuse_work(outcome.refusal)
+    return assignment_view(outcome.assignment)
+
+
+def _iso(value: Any) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _handed(claim: Claim) -> dict[str, Any] | None:
+    """The claimed assignment as the host gets it: the two documents and the
+    worker's lease. No owner name beyond the sandbox's, no user token."""
+    item = claim.assignment
+    if item is None:
+        return None
+    lease = claim.lease
+    return {
+        "assignment_id": item.assignment_id,
+        "session_id": item.session_id,
+        "role": item.role,
+        "sandbox": item.sandbox,
+        "worker": item.worker,
+        "lease": {
+            "lease_id": lease.lease_id,
+            "token": claim.token,
+            "expires_at": _iso(lease.expires_at),
+            "max_lifetime_at": _iso(lease.max_lifetime_at),
+        },
+    }
+
+
+def _stop_order(item: Assignment) -> dict[str, str]:
+    return {
+        "assignment_id": item.assignment_id,
+        "session_id": item.session_id,
+        "reason": item.stop_reason,
+    }
+
+
+@router.post("/claim", summary="Take the next assignment of the calling host")
+def claim_work(
+    request: Request,
+    claims: HostClaims = Depends(claim_claims),
+    raw: bytes = Depends(_bounded_body),
+) -> dict[str, Any]:
+    """At most one assignment, and the host's open stop orders.
+
+    # auth: claim token signed for this body, spent by this call (ADR-098 D-5)
+
+    ``assignment`` is null when nothing is offered. Its ``lease.token`` is the
+    worker's and is given this once."""
+    work = _work(request)
+    claim = _spend(
+        request,
+        claims,
+        raw,
+        ClaimBody,
+        lambda _body, cur: work.claim(claims.host_id, cur),
+    )
+    if claim.refusal:
+        _refuse_work(claim.refusal)
+    return {
+        "assignment": _handed(claim),
+        "stops": [_stop_order(item) for item in claim.stops],
+        "poll_seconds": CLAIM_POLL_SECONDS,
+        **_timing(),
+    }
+
+
+@router.post("/report", summary="Report on an assignment of the calling host")
+def report_work(
+    request: Request,
+    claims: HostClaims = Depends(report_claims),
+    raw: bytes = Depends(_bounded_body),
+) -> dict[str, Any]:
+    """``started``, ``heartbeat`` or ``ended`` of one assignment.
+
+    # auth: report token signed for this body, spent by this call (ADR-098 D-5)
+
+    The answer's ``stop_requested`` tells the host to tear the sandbox down."""
+    work = _work(request)
+    return _settled(
+        _spend(
+            request,
+            claims,
+            raw,
+            ReportBody,
+            lambda body, cur: work.report(
+                claims.host_id, body.assignment_id, body.event, body.reason, cur
+            ),
+        )
+    )
+
+
+@router.post("/ack-stop", summary="Confirm that a stopped sandbox is torn down")
+def ack_stop(
+    request: Request,
+    claims: HostClaims = Depends(ack_stop_claims),
+    raw: bytes = Depends(_bounded_body),
+) -> dict[str, Any]:
+    """The sandbox of a ``stopping`` assignment is gone: it ends.
+
+    # auth: ack-stop token signed for this body, spent by this call (ADR-098 D-5)"""
+    work = _work(request)
+    return _settled(
+        _spend(
+            request,
+            claims,
+            raw,
+            AckStopBody,
+            lambda body, cur: work.ack_stop(claims.host_id, body.assignment_id, cur),
+        )
+    )
 
 
 __all__ = ["AGENT_ROLES", "MAX_BODY_BYTES", "MAX_LABELS", "router"]

@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from umrs.api import jobs as jobs_api
 from umrs.api.jobs import router
+from umrs.jobs.models import JobType
 from umrs.jobs.store import JobNotFoundError
 
 
@@ -27,8 +28,10 @@ class _FakeJob:
         self.job_id = "job-1"
         self.project_id = project_id
         self.user_id = user_id
+        self.job_type = JobType.WORKFLOW_RUN
         self.spec = {"workflow_name": "demo08"}
         self.commit_attempt_id = "att-2"
+        self.fan_out_child_job_ids = []
 
 
 class _FakeAttempt:

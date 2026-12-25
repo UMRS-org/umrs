@@ -248,6 +248,24 @@ class WorkflowExecutionResponse(_OpenModel):
     execution: WorkflowExecution | None = None
 
 
+class WorkflowLogRecord(_OpenModel):
+    """One workflow lifecycle or step event, matching ``WORKFLOW_LOGS``."""
+
+    timestamp: str
+    level: str
+    source: str
+    message: str
+
+
+class WorkflowLogsResponse(_OpenModel):
+    """Bounded diagnostic events for one visible workflow execution."""
+
+    status: str = Field(..., description="'ok'")
+    execution: dict[str, Any]
+    logs: list[WorkflowLogRecord]
+    count: int
+
+
 class WorkflowResultsBody(_OpenModel):
     """Per-step and final outputs gathered so far."""
 

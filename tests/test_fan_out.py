@@ -479,7 +479,9 @@ def test_an_attempt_that_is_already_left_out_is_not_subtracted_again(pool, store
     marked = store.create_attempt(ids["a"], "source_import")
     store.update_attempt_metrics(marked, {"not_counted": "never_began"})
     for _ in range(2):
-        assert Reconciler(store)._requeue_job(ids["a"], datetime.now(timezone.utc))
+        lost = store.get_job(ids["a"]).active_attempt_id
+        assert store.mark_attempt_lost(lost)
+        assert Reconciler(store)._requeue_job(ids["a"], lost, datetime.now(timezone.utc))
         _hand_over(store, ids["a"])
     assert _status(_restart(pool), ids["a"]) == "failed"
 

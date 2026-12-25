@@ -32,6 +32,11 @@ the whole object, charge at complete) is removed with it: its parts could
 only arrive through the presign route removed in wave I-2, so a legacy
 manifest's complete is now 409.
 
+A5d (2026-12-25, ADR-128 D-2): ``POST …/parts/{n}/capability`` answers one
+presigned ``UploadPart`` URL for a record created with ``mode: direct``
+(``_intake_direct``); it is the only intake answer that carries a store URL.
+Create, complete and abort of the S3 multipart upload stay the server's.
+
 Wave I-4 (2026-12-20): ``POST /umrs/uploads/lookup`` answers, for up to
 1000 local files, ``present_verified``, ``in_progress``, ``present_changed``
 or ``absent`` in a bucket the caller may use (``_intake_lookup``).
@@ -47,7 +52,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi import Path as FPath
 from pydantic import Field, model_validator
 from starlette.concurrency import run_in_threadpool
@@ -63,6 +68,7 @@ from umrs.data_catalog.intake_uploads import (
 from ..knowledge.access_scope import writable_project_for
 from ..shared.storage.s3_config import S3Config, get_s3_config
 from . import _intake_complete as complete
+from . import _intake_direct as direct
 from . import _intake_lookup as lookup
 from . import _intake_parts as parts
 from . import _intake_record as record
@@ -247,6 +253,31 @@ async def put_part(
     store = await run_in_threadpool(_get_store)
     return await parts.receive_part(
         request, manifest, part_no, x_part_sha256, store=store, default=get_s3_config()
+    )
+
+
+@router.post(
+    "/manifests/{manifest_id}/parts/{part_no}/capability",
+    response_model=dict[str, Any],
+)
+def part_capability(
+    request: Request,
+    response: Response,
+    manifest_id: str = FPath(...),
+    part_no: int = FPath(...),
+    body: direct.PartCapabilityRequest | None = None,
+) -> dict[str, Any]:
+    """One presigned ``UploadPart`` URL for a part of the caller's own
+    ``mode: direct`` record (A5d; ``_intake_direct``). The URL is a bearer
+    capability: never logged, never stored, not to be cached."""
+    manifest = _require_manifest(manifest_id, request)
+    response.headers["Cache-Control"] = "private, no-store"
+    return direct.issue_part_capability(
+        manifest,
+        part_no,
+        body.ttl_sec if body else None,
+        store=_get_store(),
+        default=get_s3_config(),
     )
 
 
