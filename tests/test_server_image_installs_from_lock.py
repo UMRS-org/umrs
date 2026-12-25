@@ -146,6 +146,14 @@ def test_the_lean_cpu_lock_excludes_ingest_and_cuda():
     assert {"sentence-transformers", "spacy"} <= set(lean)
 
 
+def test_every_server_image_can_render_pdf_pages_for_ocr():
+    locks = (FULL, CPU, LOCK_DIR / "requirements-cpu-lean.lock.txt")
+    assert all("pypdfium2" in _pins(lock) for lock in locks)
+    assert '"pypdfium2>=' in (UMRS / "src" / "pyproject.toml").read_text()
+    core_libraries = SMOKE.read_text().split("INGEST_LIBRARIES", 1)[0]
+    assert '"pypdfium2",' in core_libraries
+
+
 def test_the_lean_image_installs_cpu_torch():
     text = DOCKERFILE.read_text()
     assert 'if [ "${UMRS_LEAN}" = "1" ]; then' in text

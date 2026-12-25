@@ -2073,7 +2073,13 @@ class JobStore:
             logger.info("Settled terminal job %s drain attempts %s", job_id, settled)
         return settled
 
-    def cancel_job(self, job_id: str, reason: str = "user_cancelled") -> list[Job]:
+    def cancel_job(
+        self,
+        job_id: str,
+        reason: str = "user_cancelled",
+        *,
+        attempt_id: str | None = None,
+    ) -> list[Job]:
         """
         Cancel a job (stop scheduling further attempts).
 
@@ -2085,6 +2091,9 @@ class JobStore:
         out a short hold of it (``_CANCEL_LOCK_TRIES``): the scheduler's
         create_attempt holds it exactly while a run is being dispatched.
 
+        With *attempt_id* it cancels only while the job runs on that attempt:
+        what a backend says about one attempt never ends a newer one.
+
         Returns:
             Every job this cancelled, *job_id* first. Work of theirs that
             runs in this process is the caller's to stop
@@ -2094,6 +2103,10 @@ class JobStore:
             self._get_conn() as conn,
             self._advisory_lock(conn, job_id, tries=_CANCEL_LOCK_TRIES),
         ):
+            if attempt_id and not fan_out.lock_running_on(conn, job_id, attempt_id):
+                raise InvalidTransitionError(
+                    f"Cannot cancel job {job_id} (not running on {attempt_id})"
+                )
             rows = fan_out.cancel_family(conn, job_id, reason)
             if not rows:
                 raise InvalidTransitionError(

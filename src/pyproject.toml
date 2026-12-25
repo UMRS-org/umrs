@@ -98,6 +98,8 @@ server-core = [
     "opencv-python-headless",
     "sysv_ipc",
     "pypdf>=7.2.0",
+    # Renders the pages of a scanned PDF for OCR (umrs/knowledge/ocr_stage.py).
+    "pypdfium2>=5.0",
     "python-pptx>=1.0",
 ]
 # Full client transport plus the server runtime and ML stack.

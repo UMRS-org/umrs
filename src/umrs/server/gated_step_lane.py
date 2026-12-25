@@ -60,9 +60,9 @@ from dataclasses import dataclass, field, replace
 from typing import Any, BinaryIO
 
 from umrs.pipeline_sdk.step import StepContext, StepResult
+from umrs.shared.slurm_accounting import TERMINAL_STATES
 
 from .slurm_step_executor import (
-    TERMINAL_STATES,
     UNKNOWN,
     UNREACHABLE,
     PollClock,

@@ -24,6 +24,8 @@ and exchanges wait.
 - A login needs an ID token of the configured provider, made for the configured
   client, carrying the nonce the issuer gave out for this login. A login can be
   completed once, within ten minutes.
+- The answer of a login in the browser names this issuer's own address. A client
+  that began its login at another address does not hand on the code.
 - Where security keys are accepted, a login with one needs the key's touch and
   its PIN, confirmed under the key's own signature.
 - An identity that no record names, that two accounts share, or whose records
@@ -142,8 +144,8 @@ message names it.
 | `issuer` | The `iss` of every site token. Required. |
 | `sites.<name>` | `<name>` is the `name` in the site's `site.yaml`, under which its user records are stored. `key_file` is required; `other_key_file` is a second key to publish during a rotation; `label` and `path` are shown to clients. `console_callback`: see "Web consoles". |
 | `provider` | An OpenID Connect provider that knows the issuer as a public client with PKCE. Leave it out only while `old_tokens` or `security_keys` is `accept`. |
-| `provider.redirect_uri` | The one address registered at the provider: `<login path>/callback`, or a local address if the provider calls the client itself. |
-| `provider.client_callback` | Where `/callback` sends the browser on: the client on the person's own machine. |
+| `provider.redirect_uri` | The one address registered at the provider: `https://<host><login path>/callback`. With `client_callback` the issuer does not start with another form, because its answers name this address without `/callback`. r4 needs this form, and the host has to be the one of the gateways' addresses. A local address is only for another kind of client that the provider calls itself. |
+| `provider.client_callback` | Where `/callback` sends the browser on: the client on the person's own machine. r4 needs it. |
 | `provider.subject_claim` | The claim that holds the `oidc_subject` of the user records. Default `sub`. Choose only a claim that people cannot change and that is never given to somebody else. |
 | `provider.max_login_age_sec` | How long ago the person may have logged in at the provider. Default 3600, at most 86400. |
 | `provider.accepted_acr`, `provider.accepted_amr` | The values that prove a second factor; see below. |
@@ -451,7 +453,7 @@ Requests are `POST` with a JSON object of at most 16 KiB; answers are JSON.
 |---|---|---|
 | `GET /info` | | `issuer`, `login_methods` (`provider`, `old_token`, `security_key`) |
 | `/start` | `{}` | `login` (secret, for the client only), `state`, `authorize_url`, `expires_in` |
-| `GET /callback` | the provider's answer | a redirect to `client_callback` with `code` and `state`, or `error` and `state`; for a console login, to its `console_callback` |
+| `GET /callback` | the provider's answer | a redirect to `client_callback` with `code`, `state` and `iss`, or `error`, `state` and `iss`; for a console login, to its `console_callback` |
 | `/complete` | `login`, `state`, `code` | `grant`, `username`, `second_factor`, `expires_at` |
 | `/old-token` | `token` | as `/complete` |
 | `/key-start` | `{}` | `challenge`, `expires_in` |
@@ -469,6 +471,13 @@ Requests are `POST` with a JSON object of at most 16 KiB; answers are JSON.
 
 A client opens `authorize_url` in the browser and must compare the `state` that
 comes back with its own before it calls `/complete`.
+
+It must also compare `iss`, after the model of RFC 9207. `iss` is the address of
+this issuer as clients know it: `provider.redirect_uri` without `/callback`. The
+client calls `/complete` only when exactly one `iss` came and it is the address
+where it called `/start`. Otherwise another service passed its login on to this
+issuer, and the code must go to nobody. There is no setting that leaves `iss`
+out, and the issuer does not pass on one that a request brings.
 
 A refusal has the header `x-platform-error-code` and the same word as
 `error_id`:
