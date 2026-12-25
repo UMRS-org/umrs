@@ -2591,6 +2591,28 @@ async def _store_ir(
     return bool(inserted)
 
 
+async def _ir_to_graph(
+    store: Any,
+    job: Job,
+    ir: Any,
+    artifact_id: str,
+    kind: str,
+    result: KnowledgeUnderstandResult,
+) -> bool:
+    """Store the IR; whether its graph rows are still to be written. Every
+    other outcome is recorded on *result*."""
+    if await _stands_on_another_ir(store, job, artifact_id, ir.ir_id):
+        _note_kept(result, artifact_id, 1)
+        return False
+    inserted = await _store_ir(store, ir, artifact_id, kind, result)
+    if inserted is None:
+        return False
+    if await _already_understood(store, job, artifact_id, inserted, ir.ir_id):
+        result.already_ir += 1
+        return False
+    return True
+
+
 _DEGRADING_NOTE = "semantic extraction unavailable"
 
 
@@ -2779,14 +2801,7 @@ async def _understand_one_artifact(
         extracted=parsed,
         extractor_version=_KNOWLEDGE_EXTRACTOR_VERSION,
     )
-    if await _stands_on_another_ir(store, job, artifact_id, ir.ir_id):
-        _note_kept(result, artifact_id, 1)
-        return
-    inserted = await _store_ir(store, ir, artifact_id, kind, result)
-    if inserted is None:
-        return
-    if await _already_understood(store, job, artifact_id, inserted, ir.ir_id):
-        result.already_ir += 1
+    if not await _ir_to_graph(store, job, ir, artifact_id, kind, result):
         return
 
     # Inserted now, or present from an attempt that died before its nodes.
@@ -6289,7 +6304,7 @@ async def _write_root_rows(store: Any, nodes: list, edges: list) -> int:
     for edge in edges:
         try:
             kept += await store.upsert_edge(edge) is False
-        except Exception as exc:  # noqa: BLE001 — logged by name, the rest still go in
+        except Exception as exc:
             # Authorization constraint: never silently swallow a graph
             # write failure — context needed for audit.
             logger.warning(
