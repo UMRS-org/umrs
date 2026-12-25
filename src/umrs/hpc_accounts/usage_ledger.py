@@ -414,7 +414,7 @@ def _check_budget(
             reserved_s,
             request_s,
             budget_s,
-            detail=f"project {project}: the GPU-time estimate is unbounded; name valid --time and GPU resources",
+            detail=f"project {project}: the GPU-time estimate is unbounded; name valid --time and GPU resources, and --nodes for GPUs per node",
         )
     if used_s + reserved_s + request_s > budget_s:
         raise BudgetExceeded(project, used_s, reserved_s, request_s, budget_s)

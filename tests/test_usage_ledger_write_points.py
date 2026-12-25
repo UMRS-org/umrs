@@ -245,7 +245,14 @@ def test_script_estimate_reads_typed_gpu_forms_and_slurm_times(args, expected):
     assert tuple(hpc_ledger.script_estimate(args)) == expected
 
 
-@pytest.mark.parametrize("args", [["--gpus=1"], ["--time=10", "--gpus=a100:wat"]])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--gpus=1"],
+        ["--time=10", "--gpus=a100:wat"],
+        ["--time=10", "--gres=gpu:1", "--ntasks=4"],
+    ],
+)
 def test_unknown_gpu_estimates_are_refused_under_a_budget_before_ssh(args):
     from umrs.jobs.hpc_script import HpcScriptBackend
 
@@ -258,7 +265,7 @@ def test_unknown_gpu_estimates_are_refused_under_a_budget_before_ssh(args):
         called.append("ssh")
         return _Ssh("Submitted batch job 4242\n")
 
-    with pytest.raises(LedgerRefused, match="hpcaccess.budget_exceeded"):
+    with pytest.raises(LedgerRefused, match="hpcaccess.budget_exceeded.*unbounded.*--nodes"):
         asyncio.run(
             HpcScriptBackend(ssh=factory, identity=lambda _j: IDENTITY).submit_job(job, _attempt())
         )
