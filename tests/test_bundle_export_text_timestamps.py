@@ -65,6 +65,8 @@ def test_nodes_and_edges_with_text_timestamps_serialize():
         content={},
         content_hash="h",
         source_ir=None,
+        status="established",
+        confidence=0.0,
         created_at="2026-10-12",
         updated_at=None,
     )
@@ -75,6 +77,8 @@ def test_nodes_and_edges_with_text_timestamps_serialize():
         target_id="m",
         relation_type="r",
         content={},
+        status="established",
+        confidence=0.0,
         created_at="t",
     )
     engine = _engine()

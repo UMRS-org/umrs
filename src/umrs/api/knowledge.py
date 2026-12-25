@@ -918,7 +918,8 @@ async def knowledge_reconcile(
     project. Output is the checker's authoritative consistency state: UI
     surfaces are read-side projections consuming this payload only.
     The caller is resolved by ``get_project_id`` (JWT or signed tuple).
-    Only documents the caller's work level sees are named or counted.
+    Only documents the caller's work level sees, in graphs the caller may
+    read, are named or counted.
     """
     pool = getattr(request.app.state, "umrs_db_pool", None)
     if pool is None:
@@ -929,9 +930,12 @@ async def knowledge_reconcile(
         )
     from umrs.knowledge.plane_reconciler import scan_project
 
+    from .rag_retrieve import readable_graphs
+
     reads = read_scope(request)  # a refused scope token is not a failed scan
     try:
-        report = scan_project(pool, project_id, reads)
+        graphs = readable_graphs(request, pool, project_id)
+        report = scan_project(pool, project_id, reads, graphs)
     except Exception as exc:
         logger.exception("plane reconciliation failed for %s", project_id)
         raise_typed(PlatformError.knowledge("failure", str(exc)), cause=exc)

@@ -15,6 +15,7 @@ audited and forwarded to the job.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 from pathlib import Path
@@ -118,8 +119,9 @@ class _ExportPool:
             else dict(zip(("owner_id", "data_class"), self.facts, strict=True))
         )
 
-    def acquire(self):
-        raise RuntimeError("no connection in this fake")
+    @contextlib.asynccontextmanager
+    async def acquire(self):
+        yield self
 
     def close(self):
         return None
@@ -386,7 +388,8 @@ async def test_a_member_cannot_forge_the_owners_acknowledgement_on_post_jobs(tmp
 async def test_the_owner_submitting_the_job_exports_the_chunk_text(tmp_path, monkeypatch):
     ref = await _run_export_job(tmp_path, monkeypatch, "alice")
     assert ref.startswith("knowledge_export|project=p|")
-    assert _rows(tmp_path / "p")["n-a1"]["text"] == _DOC_A[0:37]
+    (bundle,) = (tmp_path / "p").glob("*/p")  # each export has its own directory
+    assert _rows(bundle)["n-a1"]["text"] == _DOC_A[0:37]
 
 
 # The chunk-text fallback (a chunk whose stored search_text does not match)
@@ -408,7 +411,8 @@ async def test_the_chunk_text_fallback_reads_only_what_the_embed_job_chunked(tmp
     await _submit_export_job(
         tmp_path, monkeypatch, "alice", pool, nodes, [_artifact("art-a", _REF_A, doc)]
     )
-    assert _rows(tmp_path / "p")["n-a2"]["text"] == _DOC_A[38:]
+    (bundle,) = (tmp_path / "p").glob("*/p")
+    assert _rows(bundle)["n-a2"]["text"] == _DOC_A[38:]
     assert 0 < sum(s3.reads) <= 64 * 1024 + 1, s3.reads
 
 

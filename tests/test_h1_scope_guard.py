@@ -160,6 +160,12 @@ NOT_A_PROJECT_GUARD_FOR: dict[str, dict[str, str]] = {
             " _resolve_job_create_identity_primitive (IDENTITY-ONLY)"
         ),
     },
+    "POST /umrs/knowledge/restore": {
+        "umrs.knowledge.access_scope.project_writable": (
+            "decides whether the rows arrive established or proposed (_may_establish); it refuses"
+            " nobody, _require_operator does"
+        ),
+    },
 }
 
 # HMAC-verified gateway identity or another authenticated principal.

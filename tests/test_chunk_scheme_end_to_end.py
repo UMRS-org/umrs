@@ -312,6 +312,9 @@ class _AsyncConn:
         self.writes = {
             store_mod._UPSERT_NODE_SQL: db.upsert_node,
             store_mod._UPSERT_NODE_TEXT_SQL: db.upsert_node,
+            # An import only adds rows.
+            store_mod._insert_of(store_mod._UPSERT_NODE_SQL): db.upsert_node,
+            store_mod._insert_of(store_mod._UPSERT_NODE_TEXT_SQL): db.upsert_node,
             ka._DELETE_ORPHAN_CHUNKS_SQL: db.delete_orphans,
             ka._DELETE_STALE_VECTORS_SQL: db.delete_stale_vectors,
             embedding_metadata._STAMP_CHUNKS_SQL: db.stamp,
@@ -327,7 +330,7 @@ class _AsyncConn:
         raise AssertionError(f"unexpected write: {sql[:120]}")
 
     @contextlib.asynccontextmanager
-    async def transaction(self):
+    async def transaction(self, **_options: Any):
         yield self  # the writer's one transaction per artifact (wave F)
 
     async def fetchval(self, sql: str, *args: Any) -> Any:

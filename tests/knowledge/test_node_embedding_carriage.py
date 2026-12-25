@@ -46,7 +46,7 @@ async def test_export_writes_eligible_node_vectors(tmp_path):
         store=SimpleNamespace(_pool=_ExportPool()), output_dir=tmp_path, secret_key="k"
     )
     writer = ExportBundleWriter(tmp_path / "b")
-    n = await engine._dump_node_embeddings("p", writer, frozenset({"n-partial"}))
+    n = await engine._dump_node_embeddings("p", writer, frozenset({"n-keep"}))
     rows = [
         json.loads(x) for x in (tmp_path / "b" / "node_embeddings.jsonl").read_text().splitlines()
     ]
