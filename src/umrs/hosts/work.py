@@ -11,6 +11,7 @@ it and confirms a stop. One row of ``host_assignments`` per sandbox::
     offered ──request_stop──▶ ended                    "withdrawn: <reason>"
     offered,  not claimed within ``offer_s``  ──▶ ended   "offer_expired"
     claimed,  not started within ``start_s``  ──▶ ended   "start_timeout"
+    running,  no report within ``report_s``   ──▶ ended   "report_timeout"
     stopping, not confirmed within ``start_s`` ──▶ ended  "stop_timeout"
     anything live on a host that turned down  ──▶ ended   "host_lost: …"
 
@@ -23,11 +24,18 @@ the ``SandboxConfig`` fields and the extension's ``WorkerSpec``. Both are
 references. :func:`offer` refuses a document in which any text looks like a
 credential, so a caller's mistake cannot reach a host. The worker's lease is
 issued at the claim, bound to the claiming host (D-6), and its token is in
-that one answer only: it is not stored, and a claim cannot be repeated.
+the claim's answer only: it is not stored.
 
-A claim hands out at most one assignment, the oldest offer of that host,
-under the lock of the host's row: only an ``active`` host claims; a draining,
-down or unknown one is refused by name. Every query is scoped to this site.
+A claim hands out at most one assignment under the lock of the host's row:
+only an ``active`` host claims; a draining, down or unknown one is refused by
+name. A host that holds a ``claimed`` assignment whose start it never
+reported is handed that assignment again, not a second one: the answer may
+have been lost. The lease is the same; its token cannot be read back, so it
+is replaced and the token of the lost answer opens nothing more. Otherwise
+the host gets its oldest offer. So a host reports ``started`` (or ``ended``)
+before it claims again. Every claim answer also names the assignments the
+server holds for the host (``live``), so a host can end a sandbox the server
+no longer knows. Every query is scoped to this site.
 
 Core: nothing here imports an extension (ADR-117 D-3). The caller that offers
 work (the session service of an extension) and the agent process are not in
@@ -56,6 +64,12 @@ CLAIM_POLL_SECONDS = 5.0
 #: A claimed sandbox has this many heartbeat periods to report ``started``,
 #: and a stop order as many to be confirmed.
 START_BEATS = 20
+#: A running sandbox is reported on twice per heartbeat period. After this
+#: many periods without a report (and never less than twice the time after
+#: which a silent host is down) the assignment ends ``report_timeout``.
+REPORT_BEATS = 6
+#: What a host holds: the states its claim answer lists as ``live``.
+HELD_STATES = ("claimed", "running", "stopping")
 MAX_DOCUMENT_BYTES = 64 * 1024
 MAX_REASON = 200
 REPORT_EVENTS = ("started", "heartbeat", "ended")
@@ -111,6 +125,8 @@ class Claim:
     token: str = field(default="", repr=False)
     lease: Any = None
     stops: list[Assignment] = field(default_factory=list)
+    #: Ids of every assignment the host holds after this claim.
+    live: list[str] = field(default_factory=list)
 
 
 # ── documents ─────────────────────────────────────────────────────────────
@@ -212,6 +228,7 @@ class HostWork:
         broker: Any,
         offer_s: float | None = None,
         start_s: float | None = None,
+        report_s: float | None = None,
     ) -> None:
         self._backend: Any = PgWork(pool) if pool is not None else MemoryWork(registry)
         self.venue = registry.venue
@@ -219,6 +236,8 @@ class HostWork:
         beat = heartbeat_seconds()
         self.offer_s = offer_s if offer_s is not None else down_after_seconds(beat)
         self.start_s = start_s if start_s is not None else START_BEATS * beat
+        silent = max(REPORT_BEATS * beat, 2 * down_after_seconds(beat))
+        self.report_s = report_s if report_s is not None else silent
 
     # ── the server's side ─────────────────────────────────────────────
 
@@ -306,11 +325,13 @@ class HostWork:
             return [self._end(tx, item, reason) for item in self._live(tx, host_id)]
 
     def expire(self) -> list[Assignment]:
-        """End offers nobody claimed, claims that never started and stop
-        orders nobody confirmed (see the module table)."""
+        """End offers nobody claimed, claims that never started, running
+        sandboxes nobody reports on and stop orders nobody confirmed (see the
+        module table). Every end revokes the lease."""
         rules = (
             ("offered", "offered_at", self.offer_s, "offer_expired"),
             ("claimed", "claimed_at", self.start_s, "start_timeout"),
+            ("running", "reported_at", self.report_s, "report_timeout"),
             ("stopping", "stop_requested_at", self.start_s, "stop_timeout"),
         )
         ended: list[Assignment] = []
@@ -323,7 +344,8 @@ class HostWork:
     # ── the host's side (``cur``: the transaction that spent its token) ──
 
     def claim(self, host_id: str, cur: Any = None) -> Claim:
-        """At most one assignment for ``host_id``, and its open stop orders."""
+        """At most one assignment for ``host_id``, its open stop orders and
+        the ids of everything it holds."""
         with self._backend.tx(cur) as tx:
             host = self._backend.host(tx, self.venue, host_id)
             if host is None:
@@ -331,10 +353,12 @@ class HostWork:
             if host.state != "active":
                 return Claim(refusal=_CLAIM_REFUSALS[host.state])
             stops = self._backend.on_host(tx, self.venue, host_id, ("stopping",))
-            offers = self._backend.on_host(tx, self.venue, host_id, ("offered",), 1)
-            if not offers:
-                return Claim(stops=stops)
-            return self._hand_out(tx, offers[0], stops)
+            claim = self._hand_again(tx, host_id, stops) or self._next(
+                tx, host_id, stops
+            )
+            held = self._backend.on_host(tx, self.venue, host_id, HELD_STATES)
+            claim.live = [item.assignment_id for item in held]
+            return claim
 
     def report(
         self,
@@ -385,6 +409,27 @@ class HostWork:
         item = self._backend.one(tx, self.venue, assignment_id)
         return item if item is not None and item.host_id == host_id else None
 
+    def _next(self, tx: Any, host_id: str, stops: list[Assignment]) -> Claim:
+        """The host's oldest offer, handed out; or nothing."""
+        offers = self._backend.on_host(tx, self.venue, host_id, ("offered",), 1)
+        return self._hand_out(tx, offers[0], stops) if offers else Claim(stops=stops)
+
+    def _hand_again(
+        self, tx: Any, host_id: str, stops: list[Assignment]
+    ) -> Claim | None:
+        """The assignment this host claimed and never reported started,
+        with a new token for the same lease; None when it holds none. One
+        whose lease is no longer valid ends by name and is not handed out."""
+        for item in self._backend.on_host(tx, self.venue, host_id, ("claimed",)):
+            rekeyed = self.broker.rekey_lease(item.lease_id, actor=WORK_ACTOR)
+            if rekeyed is None:
+                self._end(tx, item, "lease_lost")
+                continue
+            lease, token = rekeyed
+            self._audit("lease.rekey", item, lease_id=lease.lease_id)
+            return Claim(assignment=item, token=token, lease=lease, stops=stops)
+        return None
+
     def _hand_out(self, tx: Any, item: Assignment, stops: list[Assignment]) -> Claim:
         sandbox = item.sandbox
         lease, token = self.broker.issue_lease(
@@ -433,7 +478,9 @@ class HostWork:
 
 __all__ = [
     "CLAIM_POLL_SECONDS",
+    "HELD_STATES",
     "MAX_REASON",
+    "REPORT_BEATS",
     "REPORT_EVENTS",
     "Assignment",
     "Claim",

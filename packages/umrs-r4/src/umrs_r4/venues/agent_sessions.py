@@ -14,6 +14,8 @@ offers, it orders a stop, and it projects the assignment's state onto the
     ended  host_lost: …             host_lost
     ended  offer_expired            failed         audit cause provision_failed
     ended  start_timeout            failed         audit cause provision_failed
+    ended  lease_lost               failed         audit cause provision_failed
+    ended  report_timeout           host_lost      audit cause host_lost
     ended  host: <reason>           failed         audit cause exit
     ended  withdrawn | stopped | stop_timeout
                                     stopped (failed when the worker exited),
@@ -61,9 +63,30 @@ STOP_CAUSES = ("owner", "admin", "idle", "lease_end", "exit", "done", "cancel")
 #: Stop causes after which the session failed (the others stopped it).
 _FAILED_CAUSES = ("exit",)
 
+#: Ends the server gave by name: (row state, reason text, audit cause). A
+#: running sandbox its host stopped reporting on is lost like one on a host
+#: that went down: nobody knows what it does, and its lease is revoked.
 _ENDS_BY_NAME = {
-    "offer_expired": "host {host} did not claim the session (offer_expired)",
-    "start_timeout": "host {host} did not start the session (start_timeout)",
+    "offer_expired": (
+        "failed",
+        "host {host} did not claim the session (offer_expired)",
+        "provision_failed",
+    ),
+    "start_timeout": (
+        "failed",
+        "host {host} did not start the session (start_timeout)",
+        "provision_failed",
+    ),
+    "lease_lost": (
+        "failed",
+        "host {host} did not start the session before its lease ended (lease_lost)",
+        "provision_failed",
+    ),
+    "report_timeout": (
+        "host_lost",
+        "host {host} stopped reporting on the session (report_timeout)",
+        "host_lost",
+    ),
 }
 _PROJECTED = {"stopped": "stopped", "failed": "error", "host_lost": "error"}
 
@@ -106,8 +129,8 @@ def session_end(item: Any, row: VenueSessionRow) -> SessionEnd:
     if reason.startswith("host_lost"):
         return SessionEnd("host_lost", reason, "host_lost")
     if reason in _ENDS_BY_NAME:
-        text = _ENDS_BY_NAME[reason].format(host=item.host_id)
-        return SessionEnd("failed", text, "provision_failed")
+        state, text, cause = _ENDS_BY_NAME[reason]
+        return SessionEnd(state, text.format(host=item.host_id), cause)
     if reason.startswith("host: "):
         text = f"host {item.host_id} ended the session: {reason[6:]}"
         return SessionEnd("failed", text, "exit")
@@ -245,6 +268,12 @@ def build_host_work(pool: Any, broker: Any, site: str | None = None) -> Any:
     return HostWork(pool, registry=HostRegistry(pool, venue=site), broker=broker)
 
 
+def stop_pending(row: Any) -> bool:
+    """True while the row's host has been ordered to stop and has not
+    confirmed: the session is ending, and no other verb may change it."""
+    return bool(row.on_agent_host and row.reason.startswith(STOPPING))
+
+
 def settle_row(agent: AgentSessions | None, row: Any, *, actor: str = "monitor") -> Any:
     """``agent.settle(row)``, or the row itself where agent hosts are off."""
     if agent is None or row is None:
@@ -260,4 +289,5 @@ __all__ = [
     "build_host_work",
     "session_end",
     "settle_row",
+    "stop_pending",
 ]

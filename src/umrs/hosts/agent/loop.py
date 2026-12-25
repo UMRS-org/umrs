@@ -13,7 +13,16 @@ is a :class:`Tracked` in one of three phases::
 What is owed to the server stays in the phase until the server has it, so a
 server that was away gets every report when it is back. While it is away the
 agent backs off (:class:`Backoff`: doubling, capped, with jitter) and touches
-no running sandbox.
+no running sandbox, except that it keeps each sidecar's host token fresh
+(``umrs.hosts.agent.relay``).
+
+A claim is the one call that hands out a lease token, so the agent claims
+only when it owes no first report: an assignment whose ``started`` did not
+reach the server is still ``claimed`` there, and the next claim would hand
+it out again with a new token. A claim answer's ``live`` names every
+assignment the server holds for this host: a sandbox that is not in it is
+torn down, and an assignment in it that has no sandbox here is reported
+ended.
 
     409 host_draining   no new claims until a heartbeat says the drain is over
     409 host_down       heartbeat first, then claim again
@@ -45,12 +54,14 @@ from umrs.hosts.agent.client import (
 )
 from umrs.hosts.agent.config import AgentConfig
 from umrs.hosts.agent.guard import (
+    ASSIGNMENT_ID,
     SESSION_ID,
     Offer,
     OfferRefused,
     assignment_id_of,
     read_offer,
 )
+from umrs.hosts.agent.relay import REFRESH_SECONDS
 from umrs.hosts.agent.sandbox import Found, Started
 
 logger = logging.getLogger(__name__)
@@ -65,6 +76,7 @@ BACKOFF_CAP_SECONDS = 60.0
 MIN_PAUSE_SECONDS = 0.2
 MAX_PAUSE_SECONDS = 5.0
 MAX_REASON = 200
+MAX_LIVE = 4096
 _GONE = ("assignment_not_found", "assignment_conflict")
 _NOT_REASON = re.compile(r"[^A-Za-z0-9 ._:/=,()-]")
 
@@ -119,11 +131,26 @@ class Tracked:
     reason: str = ""
     report_at: float = 0.0
     retry_at: float = 0.0
+    #: When the sidecar's host token is next renewed (0 = at once).
+    token_at: float = 0.0
 
 
-def _after_start(offer: Offer, started: Started) -> Tracked:
+def _live_ids(value: Any) -> set[str] | None:
+    """The ``live`` list of a claim answer; None when the answer has none
+    that can be read (an older server): nothing is then concluded from it."""
+    if not isinstance(value, list) or len(value) > MAX_LIVE:
+        return None
+    if not all(isinstance(v, str) and ASSIGNMENT_ID.fullmatch(v) for v in value):
+        return None
+    return set(value)
+
+
+def _after_start(offer: Offer, started: Started, now: float) -> Tracked:
     if started.ok:
-        return Tracked(offer.assignment_id, offer.session_id)
+        # The start wrote the sidecar's token: the next one is due later.
+        return Tracked(
+            offer.assignment_id, offer.session_id, token_at=now + REFRESH_SECONDS
+        )
     return Tracked(
         offer.assignment_id,
         offer.session_id,
@@ -178,7 +205,10 @@ class Agent:
 
     def tick(self) -> None:
         now = self._clock()
-        if self.removed or now < self._retry_at:
+        if self.removed:
+            return
+        self._renew_tokens(now)
+        if now < self._retry_at:
             return
         try:
             self._round(now)
@@ -206,6 +236,18 @@ class Agent:
         self._claim(now)
         for item in list(self.tracked.values()):
             self._advance(item, now)
+
+    def _renew_tokens(self, now: float) -> None:
+        """A fresh host token for the sidecar of each running sandbox, those
+        of an earlier run included. It touches this host only, so it is done
+        while the server is away too."""
+        if not self._recover():
+            return
+        for item in self.tracked.values():
+            if item.phase != RUNNING or not item.session_id or now < item.token_at:
+                continue
+            renewed = self._sandboxes.refresh(item.session_id)
+            item.token_at = now + (REFRESH_SECONDS if renewed else self._poll)
 
     def _call(self, method: str, *args: Any) -> dict[str, Any]:
         """One call; any answer of the server, a refusal too, ends a backoff."""
@@ -339,6 +381,8 @@ class Agent:
     def _may_claim(self, now: float) -> bool:
         if not self.claiming or self.draining or now < self._claim_at:
             return False
+        if any(not item.started for item in self.tracked.values()):
+            return False  # a first report is owed: see the module text
         limit = self._config.max_sessions
         return not limit or len(self.tracked) < limit
 
@@ -358,6 +402,27 @@ class Agent:
             self._stop_order(order)
         if answer.get("assignment") is not None:
             self._accept(answer["assignment"])
+        self._reconcile(_live_ids(answer.get("live")))
+
+    def _reconcile(self, live: set[str] | None) -> None:
+        """Hold this host's sandboxes against what the server holds for it."""
+        if live is None:
+            return
+        for item in self.tracked.values():
+            gone = item.assignment_id not in live
+            if gone and item.phase == RUNNING and item.started:
+                item.phase, item.close = STOPPING, FORGET
+                logger.warning(
+                    "assignment %s: the server no longer holds it: stopping its sandbox",
+                    item.assignment_id,
+                )
+        for assignment_id in sorted(live - set(self.tracked)):
+            logger.warning(
+                "assignment %s: held by the server, no sandbox here", assignment_id
+            )
+            self.tracked[assignment_id] = Tracked(
+                assignment_id, "", phase=ENDED, started=True, reason="sandbox_missing"
+            )
 
     def _claim_refused(self, exc: Refusal) -> None:
         if exc.name == "host_draining":
@@ -407,7 +472,8 @@ class Agent:
         logger.info(
             "assignment %s: starting sandbox %s", assignment_id, offer.session_id
         )
-        self.tracked[assignment_id] = _after_start(offer, self._sandboxes.start(offer))
+        started = self._sandboxes.start(offer)
+        self.tracked[assignment_id] = _after_start(offer, started, self._clock())
 
     # ── leaving ───────────────────────────────────────────────────────
 

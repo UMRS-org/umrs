@@ -16,6 +16,8 @@ from fastapi import HTTPException, Request
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response
 
+from umrs.config.venues import venue_map, venues_file
+
 from . import _verified_headers
 
 VENUE_HEADER = "x-umrs-venue"
@@ -59,7 +61,7 @@ def _has_gateway_url(venue: str) -> bool:
 
 
 def _declared_venues() -> set[str]:
-    """Read explicit venue declarations from the front deployment settings."""
+    """The declarations in the environment, used while there is no venues file."""
     declared = set(_csv_env("UMRS_KNOWN_VENUES"))
     declared.update(_venue_env_values())
     for cluster in _csv_env("UMRS_FRONT_CLUSTERS"):
@@ -95,12 +97,17 @@ def _venue_env_values() -> set[str]:
 
 
 def known_venues() -> set[str]:
-    """Return the local site and venues explicitly known to this deployment."""
-    return {server_venue(), *_declared_venues()} - {""}
+    """The venues of the venues file, or the local site and the declared ones."""
+    mapped = set(venue_map(server_venue()))
+    return mapped if venues_file() else mapped | _declared_venues()
 
 
 def _is_known_venue(venue: str, local: str) -> bool:
-    return venue == local or venue in _declared_venues() or _has_gateway_url(venue)
+    if venue in venue_map(local):
+        return True
+    if venues_file():
+        return False
+    return venue in _declared_venues() or _has_gateway_url(venue)
 
 
 def resolve_request_venue(request: Request) -> str:
