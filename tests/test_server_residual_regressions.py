@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 from umrs.hpc_accounts import usage_ledger as ul
-from umrs.hpc_accounts.ledger_sweep import UsageLedgerSweep
+from umrs.hpc_accounts.ledger_sweep import PlatformResolver, UsageLedgerSweep
 from umrs.jobs import hpc_ledger
 from umrs.knowledge import umrs_workflow_port
 from umrs.orchestrator.hpc_identity import HpcIdentity, Lane
@@ -389,11 +389,45 @@ def test_sweep_loads_taken_scheduler_ids_once_per_cycle() -> None:
         (["--gpus-per-node=a100:4", "--nodes=2", "--time=60"], 8, 3600),
         (["--gpus-per-task=3", "--ntasks=4", "--time=60"], 12, 3600),
         (["--gpus-per-node=2", "--nodes=2-4", "--time=60"], 8, 3600),
+        (["--gres=gpu", "--time=60"], 1, 3600),
+        (["--gres=gpu:a100", "--time=60"], 1, 3600),
+        (["--gres=gpu:a:1,gpu:b:1", "--time=60"], 2, 3600),
+        (["--gres=gpu:2", "-N", "4", "--time=60"], 8, 3600),
+        (["--gres=gpu:a100_1g.5gb:2", "-N4", "--time=60"], 8, 3600),
+        (["--gres=gpu:0", "-n4", "--time=60"], 0, 3600),
+        (["--gpus=a:1,b:3", "--time=60"], 4, 3600),
+        (["--gpus-per-task=2", "-N4", "--time=60"], 8, 3600),
+        (["--gpus-per-task=1", "-N2", "--ntasks-per-node=4", "--time=60"], 8, 3600),
+        (["--gpus=1", "--time=60", "--array=0-9"], 1, 36000),
+        (["--gpus=1", "--time=60", "--array=0-9%2"], 1, 36000),
+        (["--gpus=1", "--time=60", "-a", "1,3,5-9:2"], 1, 18000),
+        (["--gres=gpu:2", "-N2", "--time=60", "-a0-15:4%2"], 4, 14400),
     ],
 )
 def test_full_slurm_estimate_grammar(args, gpus, seconds) -> None:
     est = hpc_ledger.script_estimate(args)
     assert (est.gpus, est.time_s) == (gpus, seconds)
+    assert hpc_ledger.script_estimate_complete(args)
+
+
+@pytest.mark.parametrize(
+    ("args", "gpus"),
+    [
+        (["--gres=gpu:2,shard:4"], 2),
+        (["--gres=gpu:1", "--ntasks=4"], 1),  # Slurm decides the nodes
+        (["--gpus-per-node=2", "--nodes=many"], 2),
+        (["--gpus-per-task=1", "-N2", "--ntasks-per-node=x"], 1),
+        (["--gpus=1", "--array=9-0"], 1),
+        (["--gpus=1", "--array=0-9:0"], 1),
+        (["--gpus=1", "--array=1,,2"], 1),
+        (["--gpus=1", "--array=$TASKS"], 1),
+    ],
+)
+def test_a_total_slurm_decides_or_we_cannot_read_is_not_complete(args, gpus) -> None:
+    args = [*args, "--time=60"]
+    assert hpc_ledger.script_estimate_complete(args) is False
+    est = hpc_ledger.script_estimate(args)
+    assert (est.gpus, est.time_s) == (gpus, 3600)
 
 
 def test_unknown_gpu_multiplicity_makes_the_budget_estimate_incomplete() -> None:
@@ -540,3 +574,58 @@ def test_research_loop_service_run_uses_whole_run_service_budget(monkeypatch) ->
     with pytest.raises(RuntimeError, match="hpcaccess.budget_exceeded"):
         umrs_workflow_port._grant_run(entry, "alice", None, {"project_id": "p1"}, None)
     assert calls and calls[0][2]["project"] == "p1"
+
+
+# ── job arrays: every task is counted, at submit and at the settlement ───────
+
+
+ARRAY_ROWS = """\
+77_3|COMPLETED|00:30:00|cpu=4,gres/gpu=2|4|2026-11-09T02:00:00|2026-11-09T02:30:00
+77_1|FAILED|1-00:00:00|cpu=4,gres/gpu=2|4|2026-11-09T01:00:00|2026-11-10T01:00:00
+77_[4-9%2]|CANCELLED by 5|00:00:00||0|None|2026-11-10T01:00:00
+"""
+RUNNING_TASK = "77_2|RUNNING|00:10:00|cpu=4,gres/gpu=2|4|2026-11-09T01:00:00|Unknown\n"
+
+
+def _submitted_array(monkeypatch):
+    ledger = ul.InMemoryUsageLedger()
+    monkeypatch.setattr(ul, "_ledger", ledger)
+    unit = ul.LedgerUnit("v", "att-1", "alice", "hpc_script", "run.sh")
+    args = ["--gres=gpu:2", "--time=1-00", "--array=1-9%2"]
+    ledger.pending(unit, hpc_ledger.script_estimate(args))
+    ledger.submitted(unit, "77", None)
+    assert ledger.current_totals("v")["reserved_gpu_hours"] == 2 * 24 * 9
+    return ledger, unit
+
+
+def _settle_array(ledger, unit, text: str, by_sweep: bool) -> dict[str, Any]:
+    """The ledger's row after the job's own check, or the sweep, read *text*."""
+    if by_sweep:
+        service = PlatformResolver(lambda _command: (0, text))
+        UsageLedgerSweep(ledger, "v", gated=None, service=service).run_once()
+    else:
+        hpc_ledger.settle_from_sacct(unit, text)
+    (row,) = ledger.current("v")
+    return row
+
+
+@pytest.mark.parametrize("by_sweep", [False, True])
+def test_an_array_is_settled_with_the_time_of_all_its_tasks(monkeypatch, by_sweep) -> None:
+    ledger, unit = _submitted_array(monkeypatch)
+    for unfinished in (
+        ARRAY_ROWS + RUNNING_TASK,
+        ARRAY_ROWS + RUNNING_TASK.replace("RUNNING|00:10:00", "COMPLETED|INVALID"),
+    ):
+        assert _settle_array(ledger, unit, unfinished, by_sweep)["state"] == "submitted"
+    row = _settle_array(ledger, unit, ARRAY_ROWS, by_sweep)
+    assert (row["source"], row["alloc_gpus"], row["alloc_cpus"]) == ("sacct", 2, 4)
+    assert (row["gpu_hours"], row["elapsed_s"]) == (49.0, 88200)
+    assert (row["started_at"].day, row["ended_at"].day) == (9, 10)
+
+
+def test_a_pending_array_is_found_by_its_name() -> None:
+    """A crash between ``sbatch`` and the ledger's write; it was recorded as
+    never submitted before."""
+    resolver = PlatformResolver(lambda _c: (0, "77_1|T1\n77_[2-9]|T1\n78|T2\n79.batch|T3\n"))
+    since = datetime.now(timezone.utc)
+    assert resolver.match({"tag": "run.sh"}, since) == [("77", "T1"), ("78", "T2")]

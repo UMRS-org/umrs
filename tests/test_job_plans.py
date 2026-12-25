@@ -406,7 +406,8 @@ def test_auto_is_refused_when_the_arguments_do_not_bound_the_job(server):
         (["--gpus=1"], False),  # no time
         (["--time=0", "--gpus=0"], False),  # Slurm reads 0 as no limit
         (["--time=60", "--gpus-per-node=4"], False),
-        (["--time=60", "--gres=gpu:4", "--nodes=2"], False),
+        (["--time=60", "--gres=gpu:4", "--nodes=2"], True),
+        (["--time=60", "--gres=gpu:4"], False),
         (["--time=60", "--gpus=0", "--gres=gpu:8"], False),
         (["--time=60", "--gpus=0", "--gre=gpu:8"], False),  # an abbreviation
         (["--time=60", "--gpus=1", "--array=0-99"], False),

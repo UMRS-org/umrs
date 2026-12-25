@@ -181,5 +181,7 @@ def test_monitor_persists_cancellation_metrics() -> None:
 
     assert events == ["metrics", "cancel"]
     store.update_attempt_metrics.assert_called_once_with(attempt.attempt_id, metrics)
-    store.cancel_job.assert_called_once_with(job.job_id, reason="stop requested")
+    store.cancel_job.assert_called_once_with(
+        job.job_id, reason="stop requested", attempt_id=attempt.attempt_id
+    )
     store.mark_attempt_failed.assert_not_called()

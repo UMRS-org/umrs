@@ -1,6 +1,12 @@
-"""Session crash recovery (MEM-A4).
+"""Session crash recovery (MEM-A4). NOT WIRED: nothing in UMRS calls it.
 
-On UMRS restart, recovers in-flight session state from persisted
+A restart is recovered by ``Reconciler`` alone. Before this module is wired
+(checked 2026-12-25): ``JobStore`` has no ``db_enabled``, the query names a
+table ``attempts`` (it is ``job_attempts``) and a status ``LOST`` (stored as
+``lost``) with no venue, age or job status, ``Job.can_retry`` needs the tries
+used, and ``latest_checkpoint`` needs the job id.
+
+As designed: on UMRS restart, recovers in-flight session state from persisted
 ``ExecutionTraceStore`` rows and re-links them to the durable
 Job/Attempt model via the ``Reconciler``.
 

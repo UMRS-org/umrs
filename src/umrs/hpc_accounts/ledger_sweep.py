@@ -306,7 +306,9 @@ class PlatformResolver:
         )
         if rc != 0:
             return None
-        pairs = [line.split("|", 1) for line in out.splitlines() if "|" in line]
+        # An array's rows are its tasks (``101_4``); the job is the array.
+        rows = [line.split("|", 1) for line in out.splitlines() if "|" in line]
+        pairs = dict.fromkeys((job.split("_")[0], submit) for job, submit in rows)
         return [
             (job.strip(), submit.strip())
             for job, submit in pairs
@@ -314,13 +316,12 @@ class PlatformResolver:
         ]
 
     def sacct(self, job_ids: list[str]) -> dict[str, dict[str, Any]] | None:
-        from umrs.jobs.hpc_ledger import SACCT_FIELDS, sacct_row
+        from umrs.jobs.hpc_ledger import SACCT_FIELDS, sacct_rows
 
         rc, out = self._run(f"sacct -n -X -P -j {','.join(job_ids)} -o {SACCT_FIELDS}")
         if rc != 0:
             return None
-        rows = [sacct_row(line) for line in out.splitlines()]
-        return {r["job_id"]: r for r in rows if r}
+        return dict(sacct_rows(out))
 
 
 def _platform_run(command: str) -> tuple[int, str]:
