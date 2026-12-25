@@ -1,5 +1,6 @@
 """Security regression tests for UMRS endpoint lifecycle routes."""
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from umrs.api import endpoints as endpoints_api
@@ -182,6 +183,41 @@ def test_deprovision_endpoint_hides_cross_project_job_id(monkeypatch):
     assert attacker_response.status_code == 404
     assert owner_response.status_code == 204
     assert service.deprovisions == [("job-123", False)]
+
+
+@pytest.mark.parametrize(
+    ("owner", "actor", "expected"),
+    [
+        ("alice", "agent", 204),
+        ("bob", "agent", 403),
+        (None, "agent", 403),
+        ("bob", None, 204),
+    ],
+)
+def test_an_agent_stops_only_what_its_own_user_started(monkeypatch, owner, actor, expected):
+    service = _StubOrchestrationService()
+    registry = EndpointRegistry()
+    registry.register(
+        project_id="project-a",
+        model="qwen3-8b",
+        job_id="job-1",
+        host="pending",
+        port=11434,
+        backend="slurm",
+        metadata={"owner_id": owner} if owner else {},
+    )
+    monkeypatch.setattr(
+        "umrs.orchestrator.service.get_orchestration_service", lambda: service
+    )
+    headers = {"X-Project-ID": "project-a", "X-User-ID": "alice"}
+    if actor:
+        headers["X-UMRS-Actor"] = actor
+
+    with TestClient(_app_with_registry(registry)) as client:
+        response = client.delete("/umrs/endpoints/job-1/deprovision", headers=headers)
+
+    assert response.status_code == expected
+    assert service.deprovisions == ([("job-1", False)] if expected == 204 else [])
 
 
 def test_deprovision_returns_202_when_backend_still_stopping(monkeypatch):

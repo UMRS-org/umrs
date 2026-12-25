@@ -131,8 +131,8 @@ def _compute_operations() -> list[Operation]:
             "/umrs/endpoints/{job_id}/deprovision",
             "Stop an inference endpoint and release its GPUs. Answers 'stopped', or "
             "'stopping' while its job still ends; anything else is an error and the "
-            "endpoint may still run. It can belong to another member of the project "
-            "and be in use: stop only one you started or were asked to stop.",
+            "endpoint may still run. Only an endpoint that your own user started can "
+            "be stopped; another member of the project may be using it.",
             {"job_id": _string("job_id of endpoint_provision or endpoint_list.")},
             required=("job_id",),
             locations={"job_id": "path"},
