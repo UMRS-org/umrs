@@ -144,12 +144,13 @@ class TestLiteLLMBackend:
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))
 
-    def test_the_pages_of_a_real_pdf_are_rendered(self):
-        """No image ever carried PyMuPDF, so this fallback read nothing."""
-        pytest.importorskip("pypdfium2")
-        image = pytest.importorskip("PIL.Image").new("RGB", (100, 140), "white")
-        pdf = io.BytesIO()
-        image.save(pdf, "PDF")
-        (page,) = ocr_module._pdf_to_page_images(pdf.getvalue())
-        assert page.startswith(b"\x89PNG")
-        assert ocr_module._pdf_to_page_images(b"%PDF broken") == []
+
+def test_the_pages_of_a_real_pdf_are_rendered():
+    """No image ever carried PyMuPDF, so this fallback read nothing."""
+    pytest.importorskip("pypdfium2")
+    image = pytest.importorskip("PIL.Image").new("RGB", (100, 140), "white")
+    pdf = io.BytesIO()
+    image.save(pdf, "PDF")
+    (page,) = ocr_module._pdf_to_page_images(pdf.getvalue())
+    assert page.startswith(b"\x89PNG")
+    assert ocr_module._pdf_to_page_images(b"%PDF broken") == []
