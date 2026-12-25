@@ -34,6 +34,10 @@ MAX_TOKEN_CHARS = 4096
 MAX_COMMAND = 64
 MAX_ENV = 64
 MAX_TEXT = 4096
+#: One value of the worker's environment. Larger than an argument: the r4
+#: worker is told its web allowlist in one variable, and the server takes
+#: 64 domains of up to 253 characters.
+MAX_ENV_TEXT = 32 * 1024
 
 _HOST = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:]{2,45}\]"
@@ -220,16 +224,18 @@ def read_sandbox(document: Any, allowed: frozenset[str]) -> SandboxConfig:
     return cfg
 
 
-def _text(value: Any) -> bool:
+def _text(value: Any, most: int = MAX_TEXT) -> bool:
     return (
         isinstance(value, str)
-        and len(value) <= MAX_TEXT
+        and len(value) <= most
         and not any(ch in value for ch in "\x00\r\n")
     )
 
 
 def _env_pair(pair: Any) -> tuple[str, str]:
-    if not (isinstance(pair, list) and len(pair) == 2 and _text(pair[1])):
+    if not (isinstance(pair, list) and len(pair) == 2):
+        raise OfferRefused("env_invalid")
+    if not _text(pair[1], MAX_ENV_TEXT):
         raise OfferRefused("env_invalid")
     name = pair[0]
     if not _matches(_ENV_NAME)(name):

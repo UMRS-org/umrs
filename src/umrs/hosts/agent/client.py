@@ -40,6 +40,7 @@ from umrs.hosts.identity import (
     CLAIM_USE,
     REPORT_USE,
     sign_heartbeat_token,
+    sign_host_token,
     sign_use_token,
 )
 
@@ -221,8 +222,8 @@ def encode_body(body: dict[str, Any]) -> bytes:
 
 
 class HostApi:
-    """The six calls of an agent host. ``wall`` is the clock tokens are
-    stamped with."""
+    """The six calls of an agent host, and the token its sidecars present.
+    ``wall`` is the clock tokens are stamped with."""
 
     def __init__(
         self,
@@ -272,6 +273,14 @@ class HostApi:
 
     def ack_stop(self, assignment_id: str) -> dict[str, Any]:
         return self._work(ACK_STOP_USE, {"assignment_id": assignment_id})
+
+    def relay_token(self) -> str:
+        """A fresh host token for a sandbox's sidecar: what the worker rail
+        and the inference relay take beside a lease bound to this host. It
+        is not sent from here (``umrs.hosts.agent.relay``)."""
+        return sign_host_token(
+            self._key, venue=self._site, host_id=self._host_id, now=self._wall()
+        )
 
     def _work(self, use: str, document: dict[str, Any]) -> dict[str, Any]:
         body = encode_body(document)
