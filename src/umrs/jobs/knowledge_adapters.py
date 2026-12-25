@@ -4703,6 +4703,14 @@ async def _drop_stale_vectors(
     return _deleted_rows(status)
 
 
+async def _with_ocr(conn: Any, target: _ChunkTarget, is_ocr: bool) -> _ChunkTarget:
+    """*target* with what its chunks take from the OCR of their document."""
+    if not is_ocr:
+        return target
+    ocr = await ocr_chain.ocr_chunks(conn, target.artifact_id, target.file_node_id)
+    return replace(target, ocr=ocr)
+
+
 async def _write_embedded_chunks(
     store: Any,
     artifact_id: str,
@@ -4751,10 +4759,7 @@ async def _write_embedded_chunks(
     async with pool.acquire() as conn, conn.transaction():
         await _require_embedding_space(conn, model_name)
         is_ocr = await _require_artifact_row(conn, wanted)
-        target = await _resolve_target(conn, wanted)
-        if is_ocr:
-            ocr = await ocr_chain.ocr_chunks(conn, artifact_id, target.file_node_id)
-            target = replace(target, ocr=ocr)
+        target = await _with_ocr(conn, await _resolve_target(conn, wanted), is_ocr)
         tier = await _chunk_tier(conn, target, _agent_stamp(job), cap)
         if tier is None:
             logger.info("embed: %s keeps its established chunks", artifact_id)
