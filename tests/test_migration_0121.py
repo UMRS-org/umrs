@@ -154,8 +154,9 @@ def test_0121_applies_and_the_link_statement_reaches_it(pg_conn: Any) -> None:
         _leave_only_the_label_index(cur)
         cur.execute("SET LOCAL enable_seqscan = off")
         cur.execute("SET LOCAL enable_indexscan = off")
-        sql = graph_lane._LINK_SQL.format(where=where)
-        cur.execute("EXPLAIN " + sql, ["zeolite adsorption", *params, *params, 8])
+        mention, seen = spec.reads.edges("e")
+        sql = graph_lane._LINK_SQL.format(where=where, mention=mention)
+        cur.execute("EXPLAIN " + sql, ["zeolite adsorption", *params, *params, *seen, 8])
         plan = "\n".join(row[0] for row in cur.fetchall())
     assert f"Bitmap Index Scan on {graph_lane.LABEL_INDEX}" in plan, plan
     conditions = _label_index_conditions(plan)

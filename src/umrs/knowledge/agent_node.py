@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from .agent_find import GraphScope, json_object, node_summary
+from .agent_find import GraphScope, json_object, node_summary, scope_sql
 from .agent_text import clean_text, clean_value, json_size
 from .term_types import TypingContext
 
@@ -50,20 +50,20 @@ _EVIDENCE_FIELDS = 6
 _NODE_SQL = (
     "SELECT n.node_id, n.label, n.node_type, n.node_class, n.status, n.attrs, "
     "n.content, n.invalidated_at, n.invalid_reason, n.created_at, n.updated_at "
-    "FROM knowledge_nodes n WHERE n.node_id = $4 AND n.project_id = $1 "
-    "AND (n.graph_id = $2 OR (n.graph_id = '' AND $3))"
+    "FROM knowledge_nodes n WHERE n.node_id = $6 "
+    f"AND {scope_sql('n')}"
 )
-_EDGES_SQL = """WITH incident AS (
+_EDGES_SQL = f"""WITH incident AS (
     SELECT e.edge_id, e.status AS edge_tier,
            COALESCE(e.relation_class, e.relation_type) AS rel,
-           CASE WHEN e.source_id = $4 THEN 'outgoing' ELSE 'incoming' END AS direction,
-           CASE WHEN e.source_id = $4 THEN e.target_id ELSE e.source_id END AS other_id
+           CASE WHEN e.source_id = $6 THEN 'outgoing' ELSE 'incoming' END AS direction,
+           CASE WHEN e.source_id = $6 THEN e.target_id ELSE e.source_id END AS other_id
     FROM knowledge_edges e
-    WHERE e.project_id = $1 AND (e.graph_id = $2 OR (e.graph_id = '' AND $3))
-      AND (e.source_id = $4 OR e.target_id = $4)
+    WHERE {scope_sql("e")}
+      AND (e.source_id = $6 OR e.target_id = $6)
       AND e.invalidated_at IS NULL
-      AND ($5::text[] IS NULL OR e.relation_type = ANY($5::text[])
-           OR e.relation_class = ANY($5::text[]))
+      AND ($7::text[] IS NULL OR e.relation_type = ANY($7::text[])
+           OR e.relation_class = ANY($7::text[]))
 ), ranked AS (
     SELECT i.edge_id, i.edge_tier, i.rel, i.direction,
            o.node_id, o.label, o.node_type, o.node_class, o.status,
@@ -71,11 +71,10 @@ _EDGES_SQL = """WITH incident AS (
            count(*) OVER (PARTITION BY i.rel, i.direction) AS group_total
     FROM incident i
     JOIN knowledge_nodes o
-      ON o.node_id = i.other_id AND o.project_id = $1
-     AND (o.graph_id = $2 OR (o.graph_id = '' AND $3))
+      ON o.node_id = i.other_id AND {scope_sql("o")}
 )
-SELECT * FROM ranked WHERE rank <= $6
-ORDER BY rel, direction, edge_id LIMIT $7"""
+SELECT * FROM ranked WHERE rank <= $8
+ORDER BY rel, direction, edge_id LIMIT $9"""
 
 
 async def fetch_node(conn: Any, scope: GraphScope, node_id: str) -> Any:

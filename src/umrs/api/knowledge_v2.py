@@ -682,7 +682,9 @@ async def list_artifacts(
     K1.2 (2026-10-24): through the contributions table (0129) and the
     retrieve verb's graph-readable predicate, so another member's
     personal-graph artifacts never appear; each artifact lists its readable
-    contributions (who, which graph, which actor). The ``kind``/``status``
+    contributions (who, which graph, which actor), its ``tier`` and its
+    ``scope_path``. A caller without a work-level scope finds the proposals
+    of every scope here; one with a scope only those it reads (ADR-108 D-4). The ``kind``/``status``
     filters used to be accepted and ignored.
     """
     from umrs.knowledge.contributions import ArtifactFilters
@@ -729,6 +731,7 @@ async def _readable_artifact_page(
     from umrs.knowledge.contributions import list_readable_artifacts
 
     from ._artifact_scope import readable_graphs_for
+    from .scope_tokens import read_scope
 
     readable = await readable_graphs_for(request, project_id)
     pool = await knowledge_asyncpg_pool(request)
@@ -740,6 +743,7 @@ async def _readable_artifact_page(
         page=page,
         page_size=page_size,
         viewer=_job_owner(request),
+        reads=read_scope(request).for_review(),
     )
 
 
@@ -894,10 +898,11 @@ async def knowledge_readiness(
         # do NOT call build_durable_job_db_pool_from_env() here, which opens
         # a brand-new connection pool on every request and leaks it.
         from umrs.api._asyncpg_pool import knowledge_asyncpg_pool
+        from umrs.api.scope_tokens import read_scope
         from umrs.knowledge.store import KnowledgeStore
 
         pool = await knowledge_asyncpg_pool(request)
-        store = KnowledgeStore(pool)
+        store = KnowledgeStore(pool, reads=read_scope(request))
         artifact_rows, _total = await store.list_artifacts(project_id=project_id)
         active_count = sum(1 for a in artifact_rows if a.status == "active")
         verified_count = _verified_artifact_count(artifact_rows)

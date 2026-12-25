@@ -156,7 +156,7 @@ _NODE_COLUMNS = (
 _MENTIONED_BY = (
     "ARRAY(SELECT e.content->>'artifact_id' FROM knowledge_edges e "
     "WHERE e.target_id = m.node_id AND e.relation_type = 'mentions' "
-    "AND e.content->>'artifact_id' IS NOT NULL)"
+    "AND e.content->>'artifact_id' IS NOT NULL AND {mention})"
 )
 _MATCHED = (
     "cardinality(ARRAY(SELECT unnest(d.label_lex) INTERSECT "
@@ -461,9 +461,10 @@ def _scope_blocked(cur: Any, spec: RetrieveSpec) -> str:
 
 def _linked(cur: Any, spec: RetrieveSpec) -> list[LinkedEntity]:
     where, params = _semantic_where(spec)
+    mention, mention_params = spec.reads.edges("e")
     cur.execute(
-        _LINK_SQL.format(where=where),
-        [spec.query, *params, *params, LINK_GROUP_LIMIT],
+        _LINK_SQL.format(where=where, mention=mention),
+        [spec.query, *params, *params, *mention_params, LINK_GROUP_LIMIT],
     )
     return link(cur.fetchall())
 

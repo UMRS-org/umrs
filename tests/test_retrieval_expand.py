@@ -159,7 +159,7 @@ class _Pool:
         if "LEFT JOIN" in sql:
             self.reads.append(sorted(params[0]))
             self.rows = [self._row(nid) for nid in params[0] if nid in self.chunks]
-        elif sql == expand._SCOPE_SQL:
+        elif sql.startswith(expand._SCOPE_SQL.split(" AND {visible}")[0]):
             self.rows = [(nid, *self.foreign.get(nid, _scope_of(nid))) for nid in params[0]]
 
     def _row(self, node_id):

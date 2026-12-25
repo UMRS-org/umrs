@@ -240,7 +240,7 @@ def test_list_and_get_are_scoped_to_the_project():
         "s3_key": "projects/p/k/abc",
     }
     assert store.get_artifact("art-1")["artifact_id"] == "art-1"
-    assert executed[0][1] == ("p",) and executed[1][1] == ("p", "art-1")
+    assert executed[0][1][-3:] == ("p", "", []) and executed[1][1][-1] == "art-1"
     assert "k.project_id = %s" in executed[0][0]
 
 

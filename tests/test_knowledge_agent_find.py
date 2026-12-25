@@ -145,7 +145,7 @@ def test_where_terms_and_values_are_bounded_and_typed(
 
 def test_class_filter_is_closure_expanded_and_unknown_classes_refused() -> None:
     plan = _plan(class_name="r4:Asset")
-    classes = plan.params[3]
+    classes = plan.params[5]
     assert plan.class_id == "r4:Asset"
     assert {"r4:Asset", "r4:Video", "r4:Image"} <= set(classes)
     assert "r4:Claim" not in classes
@@ -155,7 +155,7 @@ def test_class_filter_is_closure_expanded_and_unknown_classes_refused() -> None:
 
 def test_a_graph_without_a_seeded_registry_filters_on_facets_only() -> None:
     plan = compile_find(None, _SCOPE, FindQuery(node_type="concept", q="x"))
-    assert "n.node_type = $4" in plan.where_sql
+    assert "n.node_type = $6" in plan.where_sql
     with pytest.raises(FindError, match="no typed schema"):
         compile_find(None, _SCOPE, FindQuery(class_name="r4:Video"))
 

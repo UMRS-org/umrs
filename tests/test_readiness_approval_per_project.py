@@ -95,7 +95,7 @@ def client(monkeypatch):
     reports = [SimpleNamespace(confidence=0.62, degraded=False)]
 
     class _Store:
-        def __init__(self, _pool):
+        def __init__(self, _pool, *, reads):
             pass
 
         async def list_artifacts(self, **_kw):

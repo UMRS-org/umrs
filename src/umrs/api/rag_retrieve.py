@@ -48,6 +48,7 @@ from umrs.knowledge.retrieval.types import (
     Reranker,
     RetrieveSpec,
 )
+from umrs.scopes.visibility import ReadScope
 
 from .typed_errors import PlatformError, raise_typed
 
@@ -64,7 +65,8 @@ LEGACY_TOP_K = 5  # the pre-ADR-093 /rag/query default, for threshold mode
 _NODE_SQL = (
     "SELECT n.project_id, n.graph_id, n.visibility, n.content->>'chunk_index', "
     "n.content->>'artifact_id' "
-    "FROM knowledge_nodes n WHERE n.node_id = %s AND n.content->>'kind' = 'chunk'"
+    "FROM knowledge_nodes n WHERE n.node_id = %s AND n.content->>'kind' = 'chunk' "
+    "AND {visible}"
 )
 # A neighbour id is string arithmetic on the centre's id, and any caller can
 # import a node under a chosen id: only chunks of the centre's own project,
@@ -75,7 +77,7 @@ _NEIGHBOURS_SQL = (
     "AND n.project_id IS NOT DISTINCT FROM %s "
     "AND n.graph_id IS NOT DISTINCT FROM %s "
     "AND n.visibility IS NOT DISTINCT FROM %s "
-    "AND n.content->>'artifact_id' IS NOT DISTINCT FROM %s"
+    "AND n.content->>'artifact_id' IS NOT DISTINCT FROM %s AND {visible}"
 )
 # Every graph holding rows of one project (the whole-project scope's graphs).
 _PROJECT_GRAPHS_SQL = (
@@ -331,9 +333,11 @@ def run_retrieve(
 ) -> dict[str, Any]:
     """Synchronous (DB, HTTP to the rag service): the route runs it in a thread."""
     from .rag_spine import _artifact_fetcher
+    from .scope_tokens import read_scope
 
     scoped = dataclasses.replace(
         resolve_graphs(request, db, spec, graphs, exclude_graphs),
+        reads=read_scope(request),
         **graph_fields(spec.project_id),
     )
     result = pipeline.retrieve(
@@ -470,16 +474,23 @@ def _window(center: Candidate, window: int) -> list[Candidate]:
 
 
 def _scoped(
-    db: Any, row: tuple, center: Candidate, pieces: list[Candidate]
+    db: Any,
+    row: tuple,
+    center: Candidate,
+    pieces: list[Candidate],
+    reads: ReadScope,
 ) -> list[Candidate]:
     """The centre plus the neighbours that share its project, graph, tier and
-    artifact — the predicate the centre passed, nothing wider."""
+    artifact, in the caller's scope (``reads``) — the predicate the centre
+    passed, nothing wider."""
     others = [c.node_id for c in pieces if c is not center]
     if not others:
         return [center]
     owner, graph_id, visibility, _index, artifact_id = row[:5]
-    params = (others, owner, graph_id, visibility, artifact_id)
-    allowed = {str(r[0]) for r in query_rows(db, _NEIGHBOURS_SQL, params)}
+    visible, scope_params = reads.rows("n")
+    params = (others, owner, graph_id, visibility, artifact_id, *scope_params)
+    sql = _NEIGHBOURS_SQL.format(visible=visible)
+    allowed = {str(r[0]) for r in query_rows(db, sql, params)}
     return [c for c in pieces if c is center or c.node_id in allowed]
 
 
@@ -509,16 +520,19 @@ def fetch_passage(
     """One chunk (and up to ``window`` neighbours each side), or ``None`` when
     the caller may not see it — existence is not disclosed."""
     from .rag_spine import _artifact_fetcher
+    from .scope_tokens import read_scope
 
-    rows = query_rows(db, _NODE_SQL, (node_id,))
+    reads = read_scope(request)
+    visible, scope_params = reads.rows("n")
+    rows = query_rows(db, _NODE_SQL.format(visible=visible), (node_id, *scope_params))
     if not rows or not node_visible(request, db, project_id, rows[0]):
         return None
     index = rows[0][3]
     center = Candidate(
         node_id=node_id, chunk_index=int(index) if str(index or "").isdigit() else 0
     )
-    pieces = _scoped(db, rows[0], center, _window(center, window))
-    hydrate(db, pieces, _artifact_fetcher())
+    pieces = _scoped(db, rows[0], center, _window(center, window), reads)
+    hydrate(db, pieces, _artifact_fetcher(), reads=reads)
     text, span, covered = _passage_body(center, pieces)
     return {
         "source_id": node_id,

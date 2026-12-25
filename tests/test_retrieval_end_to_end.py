@@ -425,7 +425,7 @@ class FakeDB:
         ]
 
     def _scoped_neighbours(self, _sql: str, params: list[Any]) -> list[tuple]:
-        ids, _owner, _graph, _visibility, artifact = params
+        ids, _owner, _graph, _visibility, artifact, *_scope = params
         found = (self.corpus.nodes.get(n) for n in ids)
         return [(n.node_id,) for n in found if n is not None and n.artifact_id == artifact]
 

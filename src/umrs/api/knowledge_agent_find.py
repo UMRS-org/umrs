@@ -50,6 +50,7 @@ from ..knowledge.graph_registry import graph_id_is_default
 from ._access import graph_read_allowed
 from ._scope_identity import get_caller_scope
 from .knowledge_graphs import _knowledge_pool, _registry
+from .scope_tokens import read_scope
 from .typed_errors import PlatformError, raise_typed
 
 router = APIRouter(prefix="/umrs/knowledge/graphs", tags=["knowledge-graphs"])
@@ -123,6 +124,7 @@ def _readable_scope(request: Request, identifier: str) -> GraphScope:
         project_id=project_id,
         graph_id=graph.graph_id,
         legacy=bool(project_id) and graph_id_is_default(graph.graph_id, project_id),
+        reads=read_scope(request),
     )
 
 

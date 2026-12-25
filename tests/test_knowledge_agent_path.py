@@ -40,7 +40,7 @@ class _MemoryConn:
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
         if sql is agent_path._HOP_SQL:
             self.hops += 1
-            return self._hop(set(params[3]), set(params[4]), params[5])
+            return self._hop(set(params[5]), set(params[6]), params[7])
         return [
             {
                 "node_id": n,
@@ -50,7 +50,7 @@ class _MemoryConn:
                 "status": "established",
             }
             for n in self.nodes
-            if n in params[3]
+            if n in params[5]
         ]
 
     def _hop(self, sources: set[str], targets: set[str], rels: Any) -> list[dict[str, Any]]:

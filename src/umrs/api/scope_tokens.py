@@ -7,6 +7,7 @@
   the caller's own user and project.
 - :func:`scope_of` / :func:`require_grant`: what the routes a level calls use
   to read ``x-r4-scope``.
+- :func:`read_scope`: which tagged knowledge rows the request may read.
 
 A token never adds a right. It must match the request's verified user and
 project, and it only narrows what that caller may do: grants say which
@@ -28,6 +29,7 @@ from umrs.scopes.tokens import (
     decode,
     issue,
 )
+from umrs.scopes.visibility import NO_SCOPE, ReadScope
 
 from .jobs import CallerIdentity, get_caller_identity
 from .typed_errors import PlatformError, raise_typed
@@ -161,6 +163,19 @@ def verified_scope(request: Request, *, project: str) -> ScopeClaims | None:
 
     caller = request_caller_scope(request)
     return scope_of(request, user=caller.user_id, project=project)
+
+
+def read_scope(request: Request) -> ReadScope:
+    """Who reads (ADR-108 D-4): the path of the request's verified token in the
+    caller's own project; without a token, a reader that has no scope. A bad,
+    revoked or foreign token is refused, never read as "no scope"."""
+    if not _scope_token(request):
+        return NO_SCOPE
+    from ._scope_identity import request_caller_scope
+
+    caller = request_caller_scope(request)
+    claims = scope_of(request, user=caller.user_id, project=caller.project_id)
+    return NO_SCOPE if claims is None else ReadScope(claims.project, claims.path)
 
 
 def require_grant(claims: ScopeClaims | None, wanted: str) -> None:

@@ -247,7 +247,7 @@ def test_only_a_signed_admin_shares_a_corpus_with_system(client, seen):
 def test_the_spine_query_reads_ambient_rows_only_for_a_signed_admin(client, monkeypatch):
     calls: list[bool] = []
 
-    def answer(_request, _pool, _body, _project, admin):
+    def answer(_request, _pool, _body, _project, admin, _reads):
         calls.append(admin)
         return SimpleNamespace(passages=[], answer="", reason="none", model="")
 

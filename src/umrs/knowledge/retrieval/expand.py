@@ -35,6 +35,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from umrs.scopes.visibility import NO_SCOPE, ReadScope
+
 from .dense import query_rows
 from .hydrate import hydrate
 from .types import Candidate, FetchBytes
@@ -50,7 +52,8 @@ _RANGE = "_range"  # content key: the chunk indices a stitched passage covers
 _SCOPE_SQL = (
     "SELECT n.node_id, n.project_id, n.graph_id, n.visibility, "
     "n.content->>'artifact_id' FROM knowledge_nodes n "
-    "WHERE n.node_id = ANY(%s) AND n.content->>'kind' = 'chunk'"
+    "WHERE n.node_id = ANY(%s) AND n.content->>'kind' = 'chunk' "
+    "AND {visible}"
 )
 
 
@@ -266,13 +269,14 @@ class _Growth:
         return known and self.same(host, neighbour) and is_full(neighbour)
 
 
-def _scopes(pool: Any, node_ids: Iterable[str]) -> dict[str, tuple]:
+def _scopes(pool: Any, node_ids: Iterable[str], reads: ReadScope) -> dict[str, tuple]:
     """``node id -> (project, graph, visibility, artifact)`` in one read
     (none for a single passage: nothing to join it to)."""
     ids = sorted(set(node_ids))
     if len(ids) < 2:
         return {}
-    rows = query_rows(pool, _SCOPE_SQL, (ids,))
+    visible, params = reads.rows("n")
+    rows = query_rows(pool, _SCOPE_SQL.format(visible=visible), (ids, *params))
     return {str(row[0]): tuple(row[1:5]) for row in rows}
 
 
@@ -360,21 +364,29 @@ def merge_neighbours(
     pack_tokens: int | None = None,
     fetch_bytes: FetchBytes | None = None,
     documents: dict[str, str | None] | None = None,
+    reads: ReadScope = NO_SCOPE,
 ) -> list[Candidate]:
     """Grow each kept, verified passage by its neighbours (one read for all
     of them), best rank first, then merge touching passages of one artifact.
 
     ``pack_tokens`` caps the pack (D-5: ``k_max x 450``): growth stops when
     it is reached, so the lowest-ranked passages lose theirs first. A
-    neighbour outside its host's project, graph, tier or artifact is never
+    neighbour outside its host's project, graph, tier or artifact, or one the
+    caller's work-level scope (``reads``) does not see, is never
     hydrated or stitched (one scope read for hosts and neighbours).
     """
     growable = [c for c in kept if is_full(c)]
     wanted = _wanted(growable, {c.node_id for c in kept})
-    growth = _Growth(_scopes(pool, [*wanted, *(c.node_id for c in growable)]))
+    growth = _Growth(_scopes(pool, [*wanted, *(c.node_id for c in growable)], reads))
     wanted = _in_scope(wanted, growable, growth.scopes)
     if wanted:
-        hydrate(pool, list(wanted.values()), fetch_bytes, documents=documents)
+        hydrate(
+            pool,
+            list(wanted.values()),
+            fetch_bytes,
+            documents=documents,
+            reads=reads,
+        )
     fetched = {nid: c for nid, c in wanted.items() if c.text}
     room = _pack_room(kept, pack_tokens)
     for host in growable:

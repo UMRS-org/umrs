@@ -15,6 +15,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from umrs.scopes.visibility import NO_SCOPE, ReadScope
+
 #: ``auto`` follows the site default (env), ``on``/``off`` override it.
 STAGE_MODES: tuple[str, ...] = ("auto", "on", "off")
 CUTOFF_MODES: tuple[str, ...] = ("adaptive", "fixed")
@@ -89,6 +91,8 @@ class RetrieveSpec:
     reader_model: str = ""
     graph_lane: str = "off"
     graph_gate: str = ""
+    #: The caller's work-level scope (ADR-108 D-4): which tagged rows it sees.
+    reads: ReadScope = NO_SCOPE
 
     @property
     def query(self) -> str:

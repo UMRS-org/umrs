@@ -22,6 +22,8 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
+from umrs.scopes.visibility import ReadScope
+
 from .graph_registry import default_graph_id
 from .term_registry import SnapshotCache
 from .typed_write import (
@@ -476,9 +478,16 @@ class KnowledgeStore:
         {"class", "function", "file", "module", "concept", "entity", "relationship"}
     )
 
-    def __init__(self, pool) -> None:  # type: ignore[misc]  # asyncpg Pool
-        """Initialize store with an asyncpg connection pool."""
+    def __init__(self, pool, *, reads: ReadScope | None = None) -> None:  # type: ignore[misc]  # asyncpg Pool
+        """Initialize store with an asyncpg connection pool.
+
+        ``reads`` (ADR-108 D-4): whose reads these are. The lists, the counts
+        and the graph walks then leave out the tagged proposals that reader
+        does not see. None is the server's own work (jobs, maintenance):
+        every row. A route that answers a caller always passes it.
+        """
         self._pool = pool
+        self._reads = reads or ReadScope(everything=True)
         # ADR-081 W2a: graph typing contexts, resolved once per TTL.
         self._snapshots = SnapshotCache()
 
@@ -990,10 +999,13 @@ class KnowledgeStore:
         readiness-coverage metric; table-family deterministic by design)."""
         if not project_id:
             return 0
+        visible, scope_params = self._reads.rows(first=2)
         async with self._pool.acquire() as conn:
             val = await conn.fetchval(
-                "SELECT count(*) FROM knowledge_nodes WHERE project_id = $1",
+                "SELECT count(*) FROM knowledge_nodes WHERE project_id = $1 "
+                f"AND {visible}",
                 project_id,
+                *scope_params,
             )
         return int(val or 0)
 
@@ -1094,6 +1106,11 @@ class KnowledgeStore:
                 params.append(kind)
                 param_idx += 1
 
+            visible, scope_params = self._reads.rows(first=param_idx, tier="tier")
+            conditions.append(visible)
+            params.extend(scope_params)
+            param_idx += len(scope_params)
+
             where = " AND ".join(conditions)
             offset = (page - 1) * page_size
 
@@ -1193,12 +1210,15 @@ class KnowledgeStore:
         if status is not None:
             params.append(status)
             clauses += f" AND COALESCE(status, 'current') = ${len(params)}"
+        visible, scope_params = self._reads.rows(first=len(params) + 1, tier="tier")
+        params.extend(scope_params)
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT ir_id, artifact_id, version, ir_type, "
                 "content, content_hash, status, created_at "
                 "FROM knowledge_ir WHERE artifact_id IN ("
-                "SELECT artifact_id FROM knowledge_artifacts WHERE project_id = $1)"
+                "SELECT artifact_id FROM knowledge_artifacts WHERE project_id = $1 "
+                f"AND {visible})"
                 f"{clauses} ORDER BY created_at",
                 *params,
             )
@@ -1225,6 +1245,8 @@ class KnowledgeStore:
             is_default = graph_id == default_graph_id(project_id)
             params.extend([graph_id, is_default])
             graph_clause = " AND (graph_id = $2 OR (graph_id = '' AND $3))"
+        visible, scope_params = self._reads.rows(first=len(params) + 1)
+        params.extend(scope_params)
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 f"""SELECT node_id, project_id, label, node_type,
@@ -1232,7 +1254,7 @@ class KnowledgeStore:
                           created_at, updated_at, graph_id,
                           status, confidence
                    FROM knowledge_nodes
-                   WHERE project_id = $1{graph_clause}
+                   WHERE project_id = $1{graph_clause} AND {visible}
                    ORDER BY created_at""",
                 *params,
             )
@@ -1263,7 +1285,10 @@ class KnowledgeStore:
             raise ValueError(f"direction must be outgoing|incoming, got {direction!r}")
         max_depth = max(1, min(int(max_depth), 512))
         is_default = graph_id == default_graph_id(project_id)
-        graph_clause = " AND (graph_id = $5 OR (graph_id = '' AND $6))"
+        visible, scope_params = self._reads.edges("e", first=7)
+        graph_clause = (
+            f" AND (e.graph_id = $5 OR (e.graph_id = '' AND $6)) AND {visible}"
+        )
         if direction == "outgoing":
             sql = f"""
                 WITH RECURSIVE walk AS (
@@ -1327,6 +1352,7 @@ class KnowledgeStore:
             relation_type,
             graph_id,
             is_default,
+            *scope_params,
         ]
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(sql, *params)
@@ -1356,20 +1382,22 @@ class KnowledgeStore:
             is_default = graph_id == default_graph_id(project_id)
             params.extend([graph_id, is_default])
             graph_clause = " AND (graph_id = $2 OR (graph_id = '' AND $3))"
+        visible, scope_params = self._reads.edges(first=len(params) + 1)
+        params.extend(scope_params)
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 f"""SELECT edge_id, project_id, source_id, target_id,
                           relation_type, content, created_at, graph_id,
                           status, confidence
                    FROM knowledge_edges
-                   WHERE project_id = $1{graph_clause}
+                   WHERE project_id = $1{graph_clause} AND {visible}
                    ORDER BY created_at""",
                 *params,
             )
             return [KnowledgeEdge(**dict(r)) for r in rows]
 
-    @staticmethod
     def _graph_neighbors_selection(
+        self,
         project_id: str,
         graph_id: str,
         node_id: str,
@@ -1393,6 +1421,9 @@ class KnowledgeStore:
         if node_type is not None:
             node_type_clause = " AND n.node_type = $7"
             params += (node_type,)
+        first = len(params) + 1
+        edge_visible, scope_params = self._reads.edges("e", first=first)
+        params += tuple(scope_params)
         return (
             f"""WITH incident AS (
                        SELECT e.edge_id, e.project_id, e.source_id, e.target_id,
@@ -1409,6 +1440,7 @@ class KnowledgeStore:
                              OR ($5 = 'both' AND (e.source_id = $4 OR e.target_id = $4))
                          )
                          AND ($6::text IS NULL OR e.relation_type = $6)
+                         AND {edge_visible}
                    )
                    SELECT {select_clause}
                    FROM incident i
@@ -1622,12 +1654,15 @@ class KnowledgeStore:
         Returns (entries, total_count).
         """
         async with self._pool.acquire() as conn:
+            visible, scope_params = self._reads.rows(first=2, tier="tier")
             where = "project_id = $1 AND kind = 'catalog' AND status = 'active'"
+            where += f" AND {visible}"
+            params = [project_id, *scope_params]
             offset = (page - 1) * page_size
 
             total_row = await conn.fetchrow(
                 f"SELECT COUNT(*) FROM knowledge_artifacts WHERE {where}",
-                project_id,
+                *params,
             )
             total = int(total_row["count"]) if total_row else 0
 
@@ -1638,8 +1673,8 @@ class KnowledgeStore:
                     FROM knowledge_artifacts
                     WHERE {where}
                     ORDER BY created_at DESC
-                    LIMIT ${2} OFFSET ${3}""",
-                project_id,
+                    LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}""",
+                *params,
                 page_size,
                 offset,
             )

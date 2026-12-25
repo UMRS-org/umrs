@@ -373,7 +373,7 @@ def _core_lanes(found):
             candidate.lane_ranks["dense"] = rank
         return LaneResult(name="dense", candidates=list(found)[:limit], info={"in_scope": 100})
 
-    def hydrate(_pool, candidates, _fetch, *, documents=None):
+    def hydrate(_pool, candidates, _fetch, *, documents=None, reads=None):
         for candidate in candidates:
             candidate.text, candidate.text_source = f"text of {candidate.node_id}", "artifact"
 

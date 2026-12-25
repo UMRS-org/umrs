@@ -121,7 +121,7 @@ def _dense_lane(candidates, in_scope=100):
     return lane
 
 
-def _fake_hydrate(pool, candidates, fetch_bytes, *, documents=None):
+def _fake_hydrate(pool, candidates, fetch_bytes, *, documents=None, reads=None):
     for c in candidates:
         if c.text_source:
             continue
@@ -554,10 +554,16 @@ def test_legacy_mode_issues_the_b0_statement():
     encode = lambda texts: ("/models/e5-base-v2", [vector for _ in texts], "")  # noqa: E731
     pipeline.retrieve(pool, _spec(threshold=0.7, k_max=5), encode=encode, lanes={"null": None})
     [(sql, params)] = [(s, p) for s, p in pool.calls if "<=>" in s]
-    assert sql[sql.index("FROM ") :] == _B0_SQL[_B0_SQL.index("FROM ") :]
+    # B0 plus the work-level predicate (ADR-108 D-4), which passes every untagged row.
+    owned = "((n.project_id = %s OR n.visibility = 'system') AND n.visibility != 'ambient')"
+    assert owned in _B0_SQL
+    b0 = _B0_SQL.replace(owned, dense.gate_clause(_spec())[0])
+    assert sql[sql.index("FROM ") :] == b0[b0.index("FROM ") :]
     assert params == (
         dense.vector_literal(vector),
         "p1",
+        "",
+        [],
         "/models/e5-base-v2",
         dense.same_space_pattern("/models/e5-base-v2"),
         5,
@@ -624,8 +630,8 @@ def test_the_dense_read_is_an_hnsw_pool_re_sorted_exactly():
     assert sql.startswith("SET LOCAL hnsw.iterative_scan = relaxed_order; ")
     assert sql.endswith("ORDER BY distance ASC, c.node_id LIMIT %s")
     literal = dense.vector_literal([1.0, 0.0])
-    assert params == (literal, selected, selected, ["g-y"], literal, 100, 50)
-    assert count[1] == (selected, selected, ["g-y"])
+    assert params == (literal, selected, selected, "", [], ["g-y"], literal, 100, 50)
+    assert count[1] == (selected, selected, "", [], ["g-y"])
 
 
 def test_the_dense_lane_reports_its_space_and_scope():
@@ -1008,7 +1014,7 @@ def test_a_selected_default_graph_of_another_project_reads_its_legacy_rows():
     selected = [default_graph_id("pB"), "g-x"]
     gate, params = dense.gate_clause(_spec(project_id="pA", graph_ids=tuple(selected)))
     assert f"(n.graph_id = '' AND {_SQL_DEFAULT_GRAPH} = ANY(%s))" in gate
-    assert params == [selected, selected] and gate.count("%s") == 2
+    assert params == [selected, selected, "", []] and gate.count("%s") == 4
 
 
 # ── review fix: the scope's last re-embed keys the null (core-11) ───────────

@@ -7,10 +7,11 @@ the same connection, inside the same transaction**
 (``knowledge_adapters._write_scoped_rows``), so a row is never committed
 proposed-but-untagged.
 
-Only rows that are still untagged and proposed are tagged: an id that
-already held an established or root row keeps it (an upsert never changes
-a stored row's tier either), and a row another scope tagged first keeps
-that scope.
+Only rows that are still untagged and proposed are tagged: an established
+row stays untagged (an upsert never changes a stored row's tier either), and
+a row another scope tagged first keeps that scope. An untagged *proposed* row
+that the pass writes again is tagged, and so leaves the answers of the
+callers outside the scope (``umrs.scopes.visibility``) until it is reviewed.
 """
 
 from __future__ import annotations

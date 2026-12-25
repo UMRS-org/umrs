@@ -236,7 +236,7 @@ class TestDurableRowsPayload:
         )
 
         class _FakeStore:
-            def __init__(self, _pool):
+            def __init__(self, _pool, *, reads):
                 pass
 
             async def list_nodes(self, project_id):

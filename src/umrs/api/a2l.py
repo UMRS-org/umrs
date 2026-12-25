@@ -13,8 +13,10 @@ from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel
 
 from umrs.api._scope_identity import request_caller_scope
+from umrs.api.scope_tokens import read_scope
 from umrs.api.typed_errors import PlatformError, raise_typed
 from umrs.knowledge.access_scope import CallerScope, project_readable, project_writable
+from umrs.scopes.visibility import NO_SCOPE, ReadScope
 
 router = APIRouter(prefix="/umrs/a2l", tags=["a2l"])
 
@@ -118,14 +120,16 @@ async def resolve_a2l_by_hash(req: ResolveRequest, request: Request) -> dict[str
     """
     project = _scoped_project(request, req.project_id)
     empty = {"a2l_id": "", "artifact_id": "", "a2l_hash": req.content_hash}
+    visible, scope_params = read_scope(request).rows("k", first=3, tier="tier")
     try:
         row = await _knowledge_store()._pool.fetchrow(  # type: ignore[union-attr]
             "SELECT a.a2l_id, a.artifact_id::text AS artifact_id, a.synced_at "
             "FROM a2l_artifact_refs a "
             "JOIN knowledge_artifacts k ON k.id = a.artifact_id "
-            "WHERE a.a2l_hash = $1 AND k.project_id = $2 LIMIT 1",
+            f"WHERE a.a2l_hash = $1 AND k.project_id = $2 AND {visible} LIMIT 1",
             req.content_hash,
             project,
+            *scope_params,
         )
     except Exception:
         # Best-effort: return empty if DB is unreachable
@@ -153,8 +157,9 @@ async def list_a2l_artifacts(
 ) -> dict[str, Any]:
     """List A2L mappings for artifacts in a project the caller may read."""
     project = _scoped_project(request, project_id)
+    reads = read_scope(request)
     try:
-        query, params = _build_artifact_query(project, artifact_ids)
+        query, params = _build_artifact_query(project, artifact_ids, reads)
         rows = await _knowledge_store()._pool.fetch(query, *params)  # type: ignore[union-attr]
         return {
             "artifacts": [
@@ -172,7 +177,9 @@ async def list_a2l_artifacts(
         return {"artifacts": []}
 
 
-def _build_artifact_query(project_id: str, artifact_ids_filter: str):
+def _build_artifact_query(
+    project_id: str, artifact_ids_filter: str, reads: ReadScope = NO_SCOPE
+):
     """Build the SQL query and params for artifact lookup."""
     params: list[Any] = [project_id]
     where = "WHERE k.project_id = $1"
@@ -182,6 +189,9 @@ def _build_artifact_query(project_id: str, artifact_ids_filter: str):
             placeholders = ",".join(f"${i + 2}" for i in range(len(id_list)))
             where += f" AND k.artifact_id IN ({placeholders})"
             params.extend(id_list)
+    visible, scope_params = reads.rows("k", first=len(params) + 1, tier="tier")
+    where += f" AND {visible}"
+    params.extend(scope_params)
 
     query = f"""SELECT k.artifact_id, a.a2l_id, a.a2l_hash, a.synced_at, a.source
                 FROM a2l_artifact_refs a

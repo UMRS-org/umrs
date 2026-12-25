@@ -36,6 +36,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from umrs.scopes.visibility import NO_SCOPE, ReadScope
+
 from .graph_registry import default_graph_id
 
 logger = logging.getLogger(__name__)
@@ -255,13 +257,14 @@ _MATCHED_ARTIFACTS = """FROM matched m
   JOIN knowledge_artifacts a ON a.artifact_id = m.artifact_id
  WHERE a.project_id = $1
    AND ($6::text IS NULL OR a.kind = $6)
-   AND ($7::text IS NULL OR a.status = $7)"""
+   AND ($7::text IS NULL OR a.status = $7)
+   AND {visible}"""
 
 _LIST_SQL = (
     _READABLE_CTE
     + """SELECT a.artifact_id, a.content_hash, a.kind, a.project_id, a.source_ref,
        a.size_bytes, a.mime_type, a.status, a.metadata, a.created_at,
-       a.updated_at, a.embedding_status, m.last_added
+       a.updated_at, a.embedding_status, a.tier, a.scope_path, m.last_added
 """
     + _MATCHED_ARTIFACTS
     + "\n ORDER BY m.last_added DESC, a.artifact_id\n LIMIT $8 OFFSET $9"
@@ -337,16 +340,27 @@ async def list_readable_artifacts(
     page: int = 1,
     page_size: int = 25,
     viewer: str = "",
+    reads: ReadScope = NO_SCOPE,
 ) -> tuple[list[dict[str, Any]], int]:
     """A page of the project's readable artifacts, newest contribution first,
     each with its readable contributions; plus the filtered total.
     *readable_graph_ids* is the allowlist (``_artifact_scope``); *viewer*
     (the caller's user id) decides which /save metadata shows
-    (:func:`public_metadata`)."""
+    (:func:`public_metadata`); *reads* is its work-level scope (ADR-108 D-4)."""
     head = (project_id, list(readable_graph_ids), *_filter_params(filters))
+    counted, scope_params = reads.rows("a", first=8, tier="tier")
+    listed_sql, _same = reads.rows("a", first=10, tier="tier")
+    window = (page_size, (page - 1) * page_size)
     async with pool.acquire() as conn:
-        total = int(await conn.fetchval(_COUNT_SQL, *head) or 0)
-        rows = await conn.fetch(_LIST_SQL, *head, page_size, (page - 1) * page_size)
+        total = int(
+            await conn.fetchval(
+                _COUNT_SQL.format(visible=counted), *head, *scope_params
+            )
+            or 0
+        )
+        rows = await conn.fetch(
+            _LIST_SQL.format(visible=listed_sql), *head, *window, *scope_params
+        )
         ids = [str(r["artifact_id"]) for r in rows]
         found = await conn.fetch(
             _CONTRIBUTIONS_SQL, project_id, list(readable_graph_ids), ids
@@ -363,12 +377,12 @@ async def list_readable_artifacts(
 
 _ONE_SQL = """SELECT a.artifact_id, a.content_hash, a.kind, a.project_id, a.source_ref,
        a.size_bytes, a.mime_type, a.status, a.metadata, a.created_at,
-       a.updated_at, a.embedding_status,
+       a.updated_at, a.embedding_status, a.tier, a.scope_path,
        (SELECT MAX(c.created_at) FROM knowledge_artifact_contributions c
          WHERE c.artifact_id = a.artifact_id AND c.project_id = $1
            AND c.graph_id = ANY($2::text[])) AS last_added
   FROM knowledge_artifacts a
- WHERE a.project_id = $1 AND a.artifact_id = $3"""
+ WHERE a.project_id = $1 AND a.artifact_id = $3 AND {visible}"""
 
 
 async def readable_artifact(
@@ -377,12 +391,20 @@ async def readable_artifact(
     readable_graph_ids: tuple[str, ...],
     artifact_id: str,
     viewer: str = "",
+    reads: ReadScope = NO_SCOPE,
 ) -> dict[str, Any] | None:
     """One artifact as the listing shows it (readable contributions, the
     viewer's metadata), or None when the caller may not read it."""
     graphs = list(readable_graph_ids)
+    visible, scope_params = reads.rows("a", first=4, tier="tier")
     async with pool.acquire() as conn:
-        row = await conn.fetchrow(_ONE_SQL, project_id, graphs, artifact_id)
+        row = await conn.fetchrow(
+            _ONE_SQL.format(visible=visible),
+            project_id,
+            graphs,
+            artifact_id,
+            *scope_params,
+        )
         found = await conn.fetch(_CONTRIBUTIONS_SQL, project_id, graphs, [artifact_id])
     if row is None or not found:
         return None
@@ -417,7 +439,7 @@ _READABLE_CHUNK = """n.project_id = $1 AND n.content->>'kind' = 'chunk'
 _CHUNK_COUNTS_SQL = f"""SELECT n.content->>'artifact_id' AS artifact_id, COUNT(*) AS chunks
   FROM knowledge_nodes n
  WHERE {_READABLE_CHUNK}
-   AND n.content->>'artifact_id' = ANY($3::text[])
+   AND n.content->>'artifact_id' = ANY($3::text[]) AND {{visible}}
  GROUP BY 1"""
 
 
@@ -426,15 +448,21 @@ async def artifact_chunk_counts(
     project_id: str,
     artifact_ids: list[str],
     readable_graph_ids: tuple[str, ...] = (),
+    reads: ReadScope = NO_SCOPE,
 ) -> dict[str, int]:
     """Chunk nodes per artifact in the readable graphs (the embed job writes
     them; 0 = not indexed yet). Only *artifact_ids* are counted: the caller
     has already applied the graph-readable predicate."""
     if not artifact_ids:
         return {}
+    visible, scope_params = reads.rows("n", first=4)
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            _CHUNK_COUNTS_SQL, project_id, list(readable_graph_ids), artifact_ids
+            _CHUNK_COUNTS_SQL.format(visible=visible),
+            project_id,
+            list(readable_graph_ids),
+            artifact_ids,
+            *scope_params,
         )
     return {str(r["artifact_id"]): int(r["chunks"]) for r in rows}
 
@@ -468,13 +496,14 @@ _STATS_SQL = """WITH ids AS (
 ), docs AS (
     SELECT a.artifact_id, a.embedding_status, a.embedding_model, a.embedding_dim
       FROM ids JOIN knowledge_artifacts a ON a.artifact_id = ids.artifact_id
-     WHERE a.project_id = $1 AND a.status = 'active'
+     WHERE a.project_id = $1 AND a.status = 'active' AND {artifact_visible}
 )
 SELECT (SELECT COUNT(*) FROM docs) AS documents,
        (SELECT COUNT(*) FROM docs WHERE embedding_status = 'current') AS embedded,
        (SELECT COUNT(*) FROM knowledge_nodes n
          WHERE n.project_id = $1 AND n.content->>'kind' = 'chunk'
            AND (n.graph_id = ANY($2::text[]) OR n.graph_id = '')
+           AND {node_visible}
            AND n.content->>'artifact_id' IN (SELECT artifact_id FROM docs)) AS chunks,
        (SELECT embedding_model FROM docs WHERE embedding_model <> ''
          GROUP BY embedding_model ORDER BY COUNT(*) DESC, embedding_model
@@ -483,13 +512,23 @@ SELECT (SELECT COUNT(*) FROM docs) AS documents,
 
 
 async def readable_corpus_stats(
-    pool: Any, project_id: str, readable_graph_ids: tuple[str, ...]
+    pool: Any,
+    project_id: str,
+    readable_graph_ids: tuple[str, ...],
+    reads: ReadScope = NO_SCOPE,
 ) -> dict[str, Any]:
     """Counts over the project's active artifacts readable through
     *readable_graph_ids*: documents, chunks, embedded documents, and the
     embedding model most of them carry."""
+    artifact_visible, scope_params = reads.rows("a", first=3, tier="tier")
+    node_visible, _same = reads.rows("n", first=3)
+    sql = _STATS_SQL.format(
+        artifact_visible=artifact_visible, node_visible=node_visible
+    )
     async with pool.acquire() as conn:
-        row = await conn.fetchrow(_STATS_SQL, project_id, list(readable_graph_ids))
+        row = await conn.fetchrow(
+            sql, project_id, list(readable_graph_ids), *scope_params
+        )
     data = dict(row) if row else {}
     return {
         "documents": int(data.get("documents") or 0),

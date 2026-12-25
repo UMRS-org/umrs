@@ -78,13 +78,13 @@ def _knowledge_pool(
             node_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, label TEXT NOT NULL,
             node_type TEXT NOT NULL, content TEXT NOT NULL, content_hash TEXT NOT NULL,
             source_ir TEXT, created_at TEXT, updated_at TEXT, graph_id TEXT NOT NULL,
-            status TEXT NOT NULL, confidence REAL NOT NULL
+            status TEXT NOT NULL, confidence REAL NOT NULL, scope_path TEXT
         );
         CREATE TABLE knowledge_edges (
             edge_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source_id TEXT NOT NULL,
             target_id TEXT NOT NULL, relation_type TEXT NOT NULL, content TEXT NOT NULL,
             created_at TEXT, graph_id TEXT NOT NULL, status TEXT NOT NULL,
-            confidence REAL NOT NULL
+            confidence REAL NOT NULL, scope_path TEXT
         );
         """
     )

@@ -20,6 +20,7 @@ from ._access import graph_read_allowed
 from ._scope_identity import get_caller_scope
 from .knowledge_agent_find import _ID_MAX, _NODE_MISSING, _readable_scope, _timed_out
 from .knowledge_graphs import _knowledge_pool, _knowledge_store, _registry
+from .scope_tokens import read_scope
 from .typed_errors import PlatformError, raise_typed
 
 router = APIRouter(prefix="/umrs/knowledge/graphs", tags=["knowledge-graphs"])
@@ -69,7 +70,7 @@ async def get_graph_neighbors(
             PlatformError.knowledgegraphs("not_found", f"Graph {graph_id} not found")
         )
 
-    store = _knowledge_store(await _knowledge_pool(request))
+    store = _knowledge_store(await _knowledge_pool(request), read_scope(request))
     rows = await store.list_graph_neighbors(
         project_id=graph.project_id or scope.project_id or "",
         graph_id=graph.graph_id,
