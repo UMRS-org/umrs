@@ -28,6 +28,7 @@ __all__ = [
     "fetch_edges",
     "fetch_node",
     "node_page",
+    "stated",
 ]
 
 #: ADR-085 D-1: the node answer is at most 2.5 KB.
@@ -37,6 +38,8 @@ EDGES_PER_GROUP = 5
 #: Edge rows read for one node (groups times EDGES_PER_GROUP at most).
 EDGE_ROWS_MAX = 60
 RELS_MAX = 8
+#: The longest text a reviewer gets with a node, outside the cap above.
+STATED_MAX = 20_000
 ATTRS_MAX = 12
 _EVIDENCE_KEYS = (
     "evidence",
@@ -212,6 +215,12 @@ def _steps(
         bare,
         lambda: page.update(edges={}),
     ]
+
+
+def stated(row: Mapping[str, Any]) -> str:
+    """What a finding says, for the person who reviews it ("" when the node
+    has no statement of its own, such as a piece of a document)."""
+    return clean_text(json_object(row["content"]).get("statement") or "", STATED_MAX)
 
 
 def node_page(
