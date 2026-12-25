@@ -13,8 +13,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from umrs import migrations
 from umrs.api.knowledge_proposals import _PerGraphStats
+from umrs.api.projects import router as projects_router
 from umrs.knowledge import proposal_retention as mod
 from umrs.knowledge.graph_registry import ProposalStore
 
@@ -33,6 +36,11 @@ class _Pool:
 
     def putconn(self, _conn: Any) -> None:
         return None
+
+    def commit(self) -> None:
+        return None
+
+    rollback = commit
 
     def __enter__(self) -> _Pool:
         return self
@@ -220,3 +228,32 @@ def test_the_command_only_reports(
     assert mod.main() == 0
     assert '"pr-p": 1' in capsys.readouterr().out
     assert pool.ids() == {"old"}
+
+
+@pytest.mark.integration
+def test_the_days_an_owner_sets_are_the_days_the_purge_uses(pool: _Pool) -> None:
+    app = FastAPI()
+    app.state.umrs_db_pool = pool
+    app.include_router(projects_router)
+    client = TestClient(app)
+
+    def set_days(days: int | None) -> int:
+        answer = client.patch(
+            "/umrs/projects/pr-p",
+            json={"action": "set_proposal_retention", "declined_proposal_retention_days": days},
+            headers={"X-User-ID": "u", "X-Verified-Project-ID": "pr-p"},
+        )
+        assert answer.status_code == 200, answer.text
+        return answer.json()["project"]["declined_proposal_retention_days"]
+
+    pool.propose("p", 11)
+    retention = mod.ProposalRetention(pool)
+    assert [set_days(days) for days in (1, 36500, 10)] == [1, 36500, 10]
+    assert retention.due(NOW) == {"pr-p": 1}
+    assert set_days(None) == 90
+    assert retention.due(NOW) == {}
+    listed = client.get(
+        "/umrs/projects", headers={"X-User-ID": "u", "X-Verified-Project-ID": "pr-p"}
+    ).json()["projects"]
+    shown = {p["project_id"]: p["declined_proposal_retention_days"] for p in listed}
+    assert shown == {"pr-p": 90, "pr-short": 10, "pr-long": 200}

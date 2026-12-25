@@ -16,6 +16,7 @@ from typing import Any
 from ..shared.access_scopes import (
     AccessListError,
     ResourceCaller,
+    scope_admits,
     scopes_admit,
     stored_access_scopes,
     validate_access,
@@ -108,11 +109,11 @@ def checked_access(
 # projects are unchanged (each was named at write time). Unreadable
 # membership answers "outside" (fail closed).
 #
-# A graph with no project_id (a personal graph, or a legacy row with a NULL
-# project) has no "own project" circle, so every entry on it is judged as
-# named at write time, like a circle of another project: its owner chose the
-# circle and accepted that circle's managers. There is no project to be
-# inside of, so the gate has nothing to check (ADR-118 D-8 note, 2026-11-24).
+# A graph with no project_id (a personal graph) is gated on the project the
+# entry names: ``circle:<p>/<c>`` admits only an insider of <p>, so a person
+# who left <p> but is still on the roster reads nothing (ADR-118 D-8,
+# 2026-12-25). A legacy row of a project kind with a NULL project does not
+# depend on its entries: the tier ladder lets every signed-in caller read it.
 
 _INSIDERS_ATTR = "kn_s4b_insiders"
 
@@ -175,13 +176,19 @@ def project_insider(raw_request: Any, caller: ResourceCaller, project_id: str) -
     return user_in_project(raw_request, caller.user_id, project_id)
 
 
-def _own_project_circle(scope: Any, project_id: str) -> bool:
-    """A ``circle:`` entry naming a circle of the graph's own project."""
-    return (
-        scope.kind == "circle"
-        and bool(project_id)
-        and scope.id.partition("/")[0] == project_id
-    )
+def circle_insider_project(circle_ref: str, project_id: str) -> str:
+    """The project a reader admitted by ``circle:<circle_ref>`` must be inside
+    on a resource of *project_id* ("" = it has no project), or "" when the
+    roster alone decides (a circle of another project)."""
+    named = circle_ref.partition("/")[0]
+    return named if project_id in ("", named) else ""
+
+
+def _insider_project(scope: Any, project_id: str) -> str:
+    """``circle_insider_project`` of one entry; "" for every other kind."""
+    if scope.kind != "circle":
+        return ""
+    return circle_insider_project(scope.id, project_id)
 
 
 def graph_access_admits(
@@ -192,17 +199,20 @@ def graph_access_admits(
     caller: ResourceCaller,
 ) -> bool:
     """ADR-080 access list of one knowledge graph or Scientific Catalog, with
-    KN-S4b: an entry for a circle of the resource's own project admits only a
-    project insider."""
-    project = project_id or ""
-    scopes = stored_access_scopes(stored_access)
-    own = [s for s in scopes if _own_project_circle(s, project)]
-    rest = [s for s in scopes if s not in own]
-    if scopes_admit(rest, caller):
+    KN-S4b: an entry for a circle of the resource's own project, or any circle
+    entry when the resource has no project, admits only an insider of the
+    circle's project."""
+    gated = [
+        (scope, _insider_project(scope, project_id or ""))
+        for scope in stored_access_scopes(stored_access)
+    ]
+    if scopes_admit([scope for scope, inside in gated if not inside], caller):
         return True
-    if not own or not scopes_admit(own, caller):
-        return False
-    return project_insider(raw_request, caller, project)
+    return any(
+        scope_admits(scope, caller) and project_insider(raw_request, caller, inside)
+        for scope, inside in gated
+        if inside
+    )
 
 
 # ── ADR-118 D-3 (K-4): a catalog's access list grants read on its graphs ──

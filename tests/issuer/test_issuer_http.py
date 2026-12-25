@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 import psycopg2
 import pytest
-from issuer_fakes import account
+from issuer_fakes import account, settings
 from starlette.testclient import TestClient
 from umrs.issuer import app as issuer_app
 from umrs.issuer.app import create_app
@@ -16,6 +16,7 @@ from umrs.issuer.limits import address_key
 
 from umrs_protocol.errors import ERROR_CODE_HEADER
 
+LOGIN_ADDRESS = "https://login.example.org/umrs"
 POSTS = ("/start", "/complete", "/old-token", "/site-token", "/sites", "/logout")
 
 
@@ -212,10 +213,25 @@ def test_the_callback_goes_to_the_configured_address_only(client):
         "state": "s1",
         "redirect_uri": "https://elsewhere.example",
         "cli_port": "1",
+        "iss": "https://elsewhere.example",
     }
     answer = http.get("/callback", params=query)
     assert answer.status_code == 303
-    assert answer.headers["location"] == "http://127.0.0.1:18338/callback?code=the-code&state=s1"
+    where, _, passed = answer.headers["location"].partition("?")
+    assert where == "http://127.0.0.1:18338/callback"
+    # One iss, our own address: what the request says about it does not count.
+    assert parse_qsl(passed) == [("code", "the-code"), ("state", "s1"), ("iss", LOGIN_ADDRESS)]
+
+
+def test_the_callback_names_the_address_of_the_login_page(client, tmp_path):
+    """Not ``issuer``, the text in the site tokens, which can be another one."""
+    here = "https://login.example.org/one/umrs-login"
+    provider = {**settings(tmp_path)["provider"], "redirect_uri": f"{here}/callback"}
+    http, place = client(issuer="the-institution", provider=provider)
+    page = place.issuer.start()["authorize_url"]
+    assert parse_qs(urlsplit(page).query)["redirect_uri"] == [f"{here}/callback"]
+    answer = http.get("/callback", params={"code": "c", "state": "s"})
+    assert parse_qs(urlsplit(answer.headers["location"]).query)["iss"] == [here]
 
 
 def test_the_callback_passes_on_an_error_by_its_word(client):
@@ -225,6 +241,7 @@ def test_the_callback_passes_on_an_error_by_its_word(client):
         assert parse_qs(urlsplit(answer.headers["location"]).query) == {
             "error": [passed],
             "state": ["s1"],
+            "iss": [LOGIN_ADDRESS],
         }
 
 
@@ -244,8 +261,6 @@ def test_the_callback_refuses_anything_else(client, query):
 
 
 def test_no_callback_when_the_provider_calls_the_client_itself(client, tmp_path):
-    from issuer_fakes import settings
-
     provider = {**settings(tmp_path)["provider"], "redirect_uri": "http://127.0.0.1:18338/callback"}
     del provider["client_callback"]
     http, _place = client(provider=provider)

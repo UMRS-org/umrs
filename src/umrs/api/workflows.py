@@ -49,6 +49,7 @@ from ..core.TaskCmdStatus import TaskCmd
 from ..core.zmq_correlation import dumps_with_correlation_id
 from ..jobs.models import JobStatus
 from ..jobs.store import JobNotFoundError, JobStore
+from ..knowledge.actors import HUMAN_ACTOR
 from ..server.file_handling import (
     MAX_UPLOAD_BYTES,
     UploadOutcome,
@@ -91,7 +92,7 @@ from ._access import checked_access, resource_caller
 from ._verified_headers import get_verified_memberships
 from .jobs import CallerIdentity, get_caller_identity, get_optional_job_store
 from .read_shaping_models import WorkflowExecutionListResponse
-from .request_headers import session_id_header
+from .request_headers import caller_actor, session_id_header
 from .typed_errors import PlatformError, raise_typed
 from .workflow_auth import (
     enforce_http_execution_access,
@@ -1375,6 +1376,7 @@ def trigger_run_definition(
     x_verified_is_admin: str | None = Header(None),
     x_verified_hmac: str | None = Header(None),
     x_r4_session_id: str | None = Depends(session_id_header),  # either name (U3 S6b)
+    origin_actor: str = Depends(caller_actor),
     memberships: frozenset[str] = Depends(get_verified_memberships),
 ):
     """Replay one persisted (workflow_name, version, params) — exact same
@@ -1403,6 +1405,7 @@ def trigger_run_definition(
         x_verified_is_admin=x_verified_is_admin,
         x_verified_hmac=x_verified_hmac,
         x_r4_session_id=x_r4_session_id,
+        origin_actor=origin_actor,
         memberships=memberships,
         scope_request=scope_request,
     )
@@ -2314,12 +2317,14 @@ def _run_workflow_payload(
     signed: tuple[str | None, str | None] = (None, None),
     grant_id: str | None = None,
     scope: dict[str, str] | None = None,
+    actor: str = HUMAN_ACTOR,
 ) -> dict[str, Any]:
     """The RUN_WORKFLOW payload; a well-formed ``x-r4-session-id`` rides as
     ``_origin_session_id`` so the durable job carries ``spec.origin.session_id``
     (ADR-105 D-5). Absent or malformed: the payload is unchanged. *version*
     is the version the trigger resolved (ADR-113 D-3). *scope* is the
-    verified work level of a scoped trigger (ADR-108 D-6), as ``_scope``."""
+    verified work level of a scoped trigger (ADR-108 D-6), as ``_scope``;
+    *actor* is who asks for the run (ADR-118 D-7), as ``_origin_actor``."""
     from ..jobs.job_events import valid_session_id
 
     payload: dict[str, Any] = {
@@ -2327,6 +2332,7 @@ def _run_workflow_payload(
         "version": version,
         "params": params,
         "_identity_verified": identity_verified,
+        "_origin_actor": actor,
     }
     sid = valid_session_id(session_header)
     if sid is not None:
@@ -2358,6 +2364,7 @@ def trigger_workflow(
     x_verified_is_admin: str | None = Header(None),
     x_verified_hmac: str | None = Header(None),
     x_r4_session_id: str | None = Depends(session_id_header),  # either name (U3 S6b)
+    origin_actor: str = Depends(caller_actor),
     memberships: frozenset[str] = Depends(get_verified_memberships),
 ):
     """Start a run. Refused (typed 403 ``workflows.plan_required``) when the
@@ -2377,7 +2384,7 @@ def trigger_workflow(
     )
     resolved = _resolve_trigger(workflow_name, request, caller, memberships)
     claims = _refuse_unscoped_trigger(scope_request, resolved.name, resolved)
-    resolved = replace(resolved, scope=_scope_stamp(claims))
+    resolved = replace(resolved, scope=_scope_stamp(claims), actor=origin_actor)
     _refuse_hpc_user_work_trigger(workflow_name, resolved)
     if not resolved.signed[0]:
         _refuse_unplanned_trigger(workflow_name, resolved.project_id)
@@ -2568,6 +2575,8 @@ class _ResolvedTrigger:
     #: ADR-108 D-6: the verified scope of a scoped trigger (path, repo,
     #: branch, commit), stamped on the durable job; None when unscoped.
     scope: dict[str, str] | None = None
+    #: ADR-118 D-7: ``agent`` or ``user``; the run's outputs are ingested as theirs.
+    actor: str = HUMAN_ACTOR
 
     @property
     def name(self) -> str:
@@ -2667,6 +2676,7 @@ def _dispatch_trigger(
             resolved.signed,
             resolved.grant_id,
             resolved.scope,
+            resolved.actor,
         )
     )
     # Wave-6 F1: the durable trust bridge reflects the verified flag, never
@@ -3024,6 +3034,7 @@ def commit_workflow(
     x_verified_is_admin: str | None = Header(None),
     x_verified_hmac: str | None = Header(None),
     x_r4_session_id: str | None = Depends(session_id_header),  # either name (U3 S6b)
+    origin_actor: str = Depends(caller_actor),
     memberships: frozenset[str] = Depends(get_verified_memberships),
 ):
     """Start the run a plan describes (ADR-105 D-4): verify the signature,
@@ -3051,7 +3062,9 @@ def commit_workflow(
     _refuse_stale_plan(signed, _plan_fields(resolved, quote, manifest))
     # The run handler freezes the selection once more: bind it to the plan.
     resolved = replace(
-        resolved, params=selection_api.pinned_params(workflow_json, resolved, signed)
+        resolved,
+        params=selection_api.pinned_params(workflow_json, resolved, signed),
+        actor=origin_actor,
     )
     if request.auto:
         _refuse_auto_commit(resolved.project_id, quote.max_gpu_hours)

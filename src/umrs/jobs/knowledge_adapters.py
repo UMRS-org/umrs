@@ -144,7 +144,9 @@ class KnowledgeEmbedResult:
     """Result of a KNOWLEDGE_EMBED job attempt."""
 
     nodes_embedded: int = 0
-    skipped: int = 0  # artifacts with no decodable text
+    # Artifacts with no decodable text, or whose established chunks an agent's
+    # job left alone (ADR-118 D-7).
+    skipped: int = 0
     failed_items: list[dict[str, Any]] = field(default_factory=list)
     degraded: bool = False
     degraded_reason: str = ""
@@ -4270,10 +4272,6 @@ class _ChunkTarget:
     ocr: ocr_chain.OcrChunks | None = None
 
     @property
-    def tier(self) -> str:
-        return "established" if self.ocr is None else "proposed"
-
-    @property
     def file_node_id(self) -> str:
         return f"node-file-{self.scope}{self.artifact_id}"
 
@@ -4330,6 +4328,77 @@ def _chunk_content(
     return content, None if nul else search_text
 
 
+# ADR-118 D-7: the tier of the artifact's file node and of its stored chunks.
+_DOCUMENT_TIERS_SQL = (
+    "SELECT n.node_type = 'file', n.status, n.content->>'origin_actor', "
+    "n.content->>'job_id' FROM knowledge_nodes n "
+    "WHERE n.node_id IN (SELECT unnest($1::text[]) "
+    "UNION SELECT e.source_id FROM knowledge_edges e "
+    "WHERE e.target_id = ANY($1::text[]) AND e.relation_type = 'part_of') "
+    "AND (n.node_type = 'file' OR n.content->>'kind' = 'chunk')"
+)
+
+
+def _chunk_edge_id(target: _ChunkTarget, index: int) -> str:
+    return f"edge-{target.chunk_id(index)}-part-of-{target.file_node_id}"
+
+
+def _agent_stamp(job: Any) -> dict[str, Any]:
+    """The stamp of an embed job an agent or a work level caused, else ``{}``.
+    It names the understand job, so one "establish run" takes the document
+    and its chunks."""
+    from umrs.knowledge.actors import AGENT_ACTOR, normalize_actor
+    from umrs.knowledge.scope_overlay import scoped_spec_path
+
+    spec = getattr(job, "spec", None) or {}
+    by_agent = normalize_actor(spec.get("origin_actor")) == AGENT_ACTOR
+    if not (by_agent or scoped_spec_path(spec)):
+        return {}
+    return {
+        "origin_actor": AGENT_ACTOR,
+        "job_id": str(spec.get("parent_job_id") or job.job_id),
+    }
+
+
+async def _chunk_stamp(
+    conn: Any, target: _ChunkTarget, own: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The stamp this write's chunks carry (``{}``: established), or None when
+    the write must not happen: an agent never rewrites chunks that are
+    established. Another job (a re-embed) keeps a proposed document proposed.
+    The chunks of an OCR text are always proposed (S-W5b)."""
+    ids = [target.file_node_id, target.chunk_id(0)]
+    rows = await conn.fetch(_DOCUMENT_TIERS_SQL, ids)
+    if own and any(not row[0] and row[1] == "established" for row in rows):
+        return None
+    if target.ocr:
+        return target.ocr.stamp
+    return own or _stored_stamp(rows)
+
+
+def _stored_stamp(rows: list[Any]) -> dict[str, Any]:
+    """The stamp of the document's first proposed row, else ``{}``."""
+    from umrs.knowledge.actors import AGENT_ACTOR
+
+    stored = next((row for row in rows if row[1] == "proposed"), None)
+    if stored is None:
+        return {}
+    stamp = {"origin_actor": stored[2] or AGENT_ACTOR, "job_id": stored[3]}
+    return {key: value for key, value in stamp.items() if value}
+
+
+async def _tag_chunks(conn: Any, target: _ChunkTarget, count: int, job: Any) -> None:
+    """ADR-108 D-4: a scoped job's chunk rows carry its ``scope_path``."""
+    from umrs.knowledge.scope_tagging import tag_graph_rows
+
+    scope = _job_scope(job, target.project_id)
+    if scope is None:
+        return
+    nodes = [target.chunk_id(i) for i in range(count)]
+    edges = [_chunk_edge_id(target, i) for i in range(count)]
+    await tag_graph_rows(conn, target.project_id, nodes, edges, scope[1])
+
+
 async def _write_chunk(
     store: Any,
     conn: Any,
@@ -4338,45 +4407,39 @@ async def _write_chunk(
     chunk: dict[str, Any],
     vector: Any,
     model_name: str,
+    stamp: dict[str, Any] | None = None,
 ) -> str:
     """One chunk node, its part_of edge and its vector, on ``conn`` (the
-    artifact's transaction); returns the chunk's md5 (the body's)."""
+    artifact's transaction); returns the chunk's md5 (the body's). With a
+    ``stamp`` the two rows land proposed and carry it."""
     from umrs.knowledge.store import KnowledgeEdge, KnowledgeNode
 
     chunk_id = target.chunk_id(index)
     content, search_text = _chunk_content(target, index, chunk)
     chunk_md5 = content["chunk_md5"]
-    await store.upsert_node(
-        KnowledgeNode(
-            node_id=chunk_id,
-            project_id=target.project_id,
-            label=f"chunk {index} of {target.artifact_id}",
-            node_type="entity",
-            content=content,
-            content_hash=chunk_md5,
-            status=target.tier,
-            graph_id=target.graph_id,
-            search_text=search_text,
-        ),
-        conn=conn,
+    node = KnowledgeNode(
+        node_id=chunk_id,
+        project_id=target.project_id,
+        label=f"chunk {index} of {target.artifact_id}",
+        node_type="entity",
+        content=content,
+        content_hash=chunk_md5,
+        graph_id=target.graph_id,
+        search_text=search_text,
     )
-    await store.upsert_edge(
-        KnowledgeEdge(
-            edge_id=f"edge-{chunk_id}-part-of-{target.file_node_id}",
-            project_id=target.project_id,
-            source_id=chunk_id,
-            target_id=target.file_node_id,
-            relation_type="part_of",
-            content={
-                "kind": "part_of",
-                "origin": "knowledge_embed",
-                **(target.ocr.stamp if target.ocr else {}),
-            },
-            status=target.tier,
-            graph_id=target.graph_id,
-        ),
-        conn=conn,
+    edge = KnowledgeEdge(
+        edge_id=_chunk_edge_id(target, index),
+        project_id=target.project_id,
+        source_id=chunk_id,
+        target_id=target.file_node_id,
+        relation_type="part_of",
+        content={"kind": "part_of", "origin": "knowledge_embed"},
+        graph_id=target.graph_id,
     )
+    if stamp:
+        (node,), (edge,) = _as_proposed_tier([node], [edge], stamp=stamp)
+    await store.upsert_node(node, conn=conn)
+    await store.upsert_edge(edge, conn=conn)
     await store.upsert_node_embedding(
         chunk_id, model_name, vector, content_hash=chunk_md5, conn=conn
     )
@@ -4440,8 +4503,11 @@ async def _write_embedded_chunks(
     graph_id: str,
     embedded: dict[str, Any],
     result: KnowledgeEmbedResult,
+    job: Any = None,
 ) -> None:
     """Write chunk nodes + part_of edges + vectors for one artifact.
+
+    ``job`` gives the rows their tier (:func:`_chunk_stamp`, ADR-118 D-7).
 
     Honest writes (ADR-093 D-11): after writing n chunks, the artifact's
     chunks n.. from an earlier cut are deleted with their vectors, and so are
@@ -4482,10 +4548,16 @@ async def _write_embedded_chunks(
         if is_ocr:
             ocr = await ocr_chain.ocr_chunks(conn, artifact_id, target.file_node_id)
             target = replace(target, ocr=ocr)
+        tier = await _chunk_stamp(conn, target, _agent_stamp(job))
+        if tier is None:
+            logger.info("embed: %s keeps its established chunks", artifact_id)
+            result.skipped += 1
+            return
         md5s = [
-            await _write_chunk(store, conn, target, i, chunk, vector, model_name)
+            await _write_chunk(store, conn, target, i, chunk, vector, model_name, tier)
             for i, (chunk, vector) in enumerate(pairs)
         ]
+        await _tag_chunks(conn, target, len(pairs), job)
         removed = await _drop_chunks_from(conn, target, len(pairs), cap) if pairs else 0
         stale = await _drop_stale_vectors(conn, target, md5s, model_name)
     result.nodes_embedded += len(pairs)
@@ -4570,14 +4642,16 @@ async def _require_artifact_row(conn: Any, target: _ChunkTarget) -> bool:
 # nodes in the graph listed: an imported named-graph bundle restores its rows
 # into graph '' under their source scope (ids ``node-file-g-<src>-<art>``),
 # and a re-embed must replace those chunks in place, not write a chunk 0
-# whose edge has no target (review chunk-data-6, 2026-10-10).
+# whose edge has no target (review chunk-data-6, 2026-10-10). The lock makes
+# two embed writers of one document wait for each other (``_chunk_stamp``).
 _FILE_NODE_SQL = (
-    "SELECT 1 FROM knowledge_nodes WHERE node_id = $1 AND project_id = $2 FOR SHARE"
+    "SELECT 1 FROM knowledge_nodes WHERE node_id = $1 AND project_id = $2 "
+    "FOR NO KEY UPDATE"
 )
 _FILE_NODES_SQL = (
     "SELECT node_id FROM knowledge_nodes WHERE project_id = $1 "
     "AND node_type = 'file' AND content->>'artifact_id' = $2 "
-    "AND graph_id = ANY($3::text[]) FOR SHARE"
+    "AND graph_id = ANY($3::text[]) FOR NO KEY UPDATE"
 )
 _FILE_NODE_PREFIX = "node-file-"
 
@@ -4831,6 +4905,7 @@ async def _embed_sources(
     chunk_embedder: Any,
     s3: tuple[Any, str],
     result: KnowledgeEmbedResult,
+    job: Any = None,
 ) -> None:
     """Embed every source in batches; a failed chunk+embed call fails its
     batch's artifacts by name, a failed write fails its artifact alone.
@@ -4855,7 +4930,7 @@ async def _embed_sources(
             )
             continue
         for (src, _), res in zip(prepared, embedded):
-            await _write_isolated(store, src, project_id, graph_id, res, result)
+            await _write_isolated(store, src, project_id, graph_id, res, result, job)
 
 
 async def _write_isolated(
@@ -4865,6 +4940,7 @@ async def _write_isolated(
     graph_id: str,
     embedded: dict[str, Any],
     result: KnowledgeEmbedResult,
+    job: Any = None,
 ) -> None:
     """One artifact's chunk write; a failure fails that artifact alone, by
     name (until 2026-10-10 one bad row failed the 16-artifact batch, and
@@ -4872,7 +4948,7 @@ async def _write_isolated(
     artifact_id = str(src.get("artifact_id") or "")
     try:
         await _write_embedded_chunks(
-            store, artifact_id, project_id, graph_id, embedded, result
+            store, artifact_id, project_id, graph_id, embedded, result, job
         )
     except Exception as exc:  # noqa: BLE001 — per-artifact isolation, named
         logger.error("embed write failed for %s: %s", artifact_id, exc)
@@ -4957,6 +5033,7 @@ class KnowledgeEmbedBackend(OrchestratorBackend):
                 chunk_embedder,
                 (s3_client, s3_bucket),
                 result,
+                job,
             )
             await _record_permanent_failures(pool, result, chunk_embedder)
 
@@ -4997,6 +5074,8 @@ def _enqueue_embed_job(
                 "project_id": project_id,
                 "parent_job_id": job.job_id,
                 "graph_id": job.spec.get("graph_id", ""),
+                **_run_origin_actor(job),
+                **_run_scope_path(job),
             },
             priority=job.priority,
             max_attempts=3,
@@ -5850,6 +5929,14 @@ def _run_scope_path(job: Any) -> dict[str, str]:
     return {"scope_path": str(path)} if path else {}
 
 
+def _run_origin_actor(job: Any) -> dict[str, str]:
+    """ADR-118 D-7: a chained job inherits its parent's ``origin_actor``: the
+    ingest of a run's outputs, and the embed of an understood document."""
+    spec = getattr(job, "spec", None)
+    actor = spec.get("origin_actor") if isinstance(spec, dict) else None
+    return {"origin_actor": str(actor)} if actor else {}
+
+
 def _enqueue_ingest_job(
     deduped: list[dict[str, Any]],
     bucket: str,
@@ -5897,6 +5984,7 @@ def _enqueue_ingest_job(
                 # its receipt finds this ingest (understand jobs carry it too).
                 "parent_job_id": job.job_id,
                 "extract_mode": extract_mode or auto_extract_mode(),
+                **_run_origin_actor(job),
                 **_run_scope_path(job),
             },
             priority=job.priority,

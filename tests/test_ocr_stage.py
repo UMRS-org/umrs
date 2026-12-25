@@ -602,3 +602,29 @@ def test_another_projects_pdf_is_not_read(stage, world, ocr):  # noqa: F811
     assert chain.text_source(_job({}, "other"), (stage.s3, BUCKET), spec, result) is None
     assert [skip["skipped"] for skip in result.skipped_stages] == ["document_gone"]
     assert ocr.requests == []
+
+
+class _TierRows:
+    """A connection whose document has these (is file, status) rows."""
+
+    def __init__(self, *rows: tuple[bool, str]) -> None:
+        self.rows = [(is_file, status, None, None) for is_file, status in rows]
+
+    async def fetch(self, *_args: Any) -> list[Any]:
+        return self.rows
+
+
+@pytest.mark.parametrize(
+    ("rows", "own", "expected"),
+    [
+        ([(True, "established")], {}, {"job_id": "job-ocr"}),
+        ([(True, "proposed")], {"job_id": "job-agent"}, {"job_id": "job-ocr"}),
+        ([(True, "established"), (False, "established")], {"job_id": "job-agent"}, None),
+    ],
+)
+def test_ocr_chunks_stay_proposed_and_an_agent_keeps_established_ones(
+    rows: list[tuple[bool, str]], own: dict[str, Any], expected: dict[str, Any] | None
+) -> None:
+    ocr = ka.ocr_chain.OcrChunks({"job_id": "job-ocr"}, [1], [0])
+    target = ka._ChunkTarget("art-1", "p1", "", "", ka.FIXED_V0, ocr)
+    assert asyncio.run(ka._chunk_stamp(_TierRows(*rows), target, own)) == expected

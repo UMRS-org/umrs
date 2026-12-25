@@ -82,7 +82,8 @@ def _registry(request: Request) -> GraphRegistryStore:
 def _shared_read_admits(request: Request, graph: Any, scope: CallerScope) -> bool:
     """ADR-080: does the row's access list admit this caller (beyond the tier
     ladder)? Circle membership resolves lazily against the request pool; a
-    circle of the graph's own project admits only a project insider (KN-S4b)."""
+    circle of the graph's own project, or any circle on a graph without a
+    project, admits only an insider of the circle's project (KN-S4b)."""
     caller = resource_caller(
         request,
         user_id=scope.user_id,
