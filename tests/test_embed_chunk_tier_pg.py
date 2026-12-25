@@ -1,0 +1,186 @@
+"""ADR-118 D-7: the chunks of an agent's document are proposed, and no agent
+rewrites a person's chunks.
+
+A chunk holds the document's text. The understand job queued its embed job
+without the actor, so an agent's text landed established beside its proposed
+file node; and an embed job wrote whatever object its spec named over the
+stored chunks. Needs a migrated test database (``UMRS_TEST_DB_URL``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import uuid
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from umrs.jobs import knowledge_adapters as ka
+
+_URL = os.environ.get("UMRS_TEST_DB_URL")
+pytestmark = pytest.mark.skipif(not _URL, reason="needs UMRS_TEST_DB_URL")
+AGENT = {"origin_actor": "agent"}
+
+
+class _Lane:
+    lane, scheme = "test", "fixed-v0"
+
+    def chunk_and_embed(self, texts: list[str]) -> list[dict[str, Any]]:
+        chunks = [[{"text": w, "start": 0, "end": len(w)} for w in t.split()] for t in texts]
+        return [{"chunks": c, "vectors": [[1.0] + [0.0] * 767] * len(c)} for c in chunks]
+
+
+async def _connect() -> Any:
+    import asyncpg
+
+    conn = await asyncpg.connect(_URL)
+    await conn.set_type_codec(
+        "jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog"
+    )
+    return conn
+
+
+class _Doc:
+    """One artifact and its file node; ``embed`` runs the chunk writer."""
+
+    def __init__(self) -> None:
+        self.project = f"tier-{uuid.uuid4().hex[:8]}"
+        self.art = f"art-{self.project}"
+
+    def sql(self, statement: str, *args: Any) -> list[Any]:
+        async def go() -> list[Any]:
+            conn = await _connect()
+            try:
+                return await conn.fetch(statement, *args)
+            finally:
+                await conn.close()
+
+        return asyncio.run(go())
+
+    def seed(self, status: str = "established", **content: Any) -> None:
+        self.sql(
+            "INSERT INTO knowledge_artifacts (artifact_id, content_hash, kind, project_id, "
+            "source_ref, status) VALUES ($1, $1, 'document', $2, 'own/key', 'active')",
+            self.art,
+            self.project,
+        )
+        self.sql(
+            "INSERT INTO knowledge_nodes (node_id, project_id, label, node_type, content, "
+            "content_hash, status) VALUES ($1, $2, $1, 'file', $3, 'h', $4)",
+            f"node-file-{self.art}",
+            self.project,
+            {"artifact_id": self.art, **content},
+            status,
+        )
+
+    def embed(self, text: str, **spec: Any) -> str:
+        """Run an embed job over *text*, one chunk per word; its backend ref."""
+        self.stored_bytes = text.encode()
+        spec["sources"] = [{"artifact_id": self.art, "source_ref": "any/key"}]
+        job = SimpleNamespace(job_id="job-embed", project_id=self.project, spec=spec)
+        attempt = SimpleNamespace(attempt_id="att-1", metrics={})
+        ref = asyncio.run(ka.KnowledgeEmbedBackend().submit_job(job, attempt))
+        assert json.loads(attempt.metrics["result"])["failed_items"] == []
+        return ref
+
+    def rows(self, table: str = "knowledge_nodes") -> list[tuple[Any, ...]]:
+        """``(status, origin_actor, job_id, scope_path)`` of each chunk row."""
+        kind = "chunk" if table == "knowledge_nodes" else "part_of"
+        found = self.sql(
+            "SELECT status, content->>'origin_actor', content->>'job_id', scope_path "
+            f"FROM {table} WHERE project_id = $1 AND content->>'kind' = $2 ORDER BY 1, 2",
+            self.project,
+            kind,
+        )
+        return [tuple(row) for row in found]
+
+    def texts(self) -> list[str]:
+        found = self.sql(
+            "SELECT search_text FROM knowledge_nodes WHERE project_id = $1 "
+            "AND content->>'kind' = 'chunk' ORDER BY node_id",
+            self.project,
+        )
+        return [row[0] for row in found]
+
+
+@pytest.fixture
+def doc(monkeypatch):
+    monkeypatch.setenv("UMRS_KNOWLEDGE_EMBED_MODEL", "/srv/models/e5-base-v2")
+    monkeypatch.delenv("UMRS_KNOWLEDGE_CHUNK_SCHEME", raising=False)
+    monkeypatch.setattr(ka, "_resolve_knowledge_dsn", lambda: _URL)
+    monkeypatch.setattr(ka, "_chunk_embedder_for_site", lambda: (_Lane(), ""))
+    monkeypatch.setattr(ka, "_build_s3_client", lambda _spec: (None, "bucket"))
+    made = _Doc()
+    monkeypatch.setattr(
+        ka,
+        "read_chunked_bytes",
+        lambda *_a: ka._Bounded(made.stored_bytes, len(made.stored_bytes)),
+    )
+    yield made
+    for table in ("knowledge_nodes", "knowledge_artifacts"):
+        made.sql(f"DELETE FROM {table} WHERE project_id = $1", made.project)
+
+
+@pytest.mark.parametrize("spec", [AGENT, {"scope_path": "s-1/loop-2"}])
+def test_an_agents_chunks_land_proposed_under_its_understand_job(doc, spec):
+    doc.seed("proposed", **AGENT)
+    doc.embed("one two", parent_job_id="job-understand", **spec)
+    row = ("proposed", "agent", "job-understand", spec.get("scope_path"))
+    assert doc.rows() == doc.rows("knowledge_edges") == [row] * 2
+
+
+def test_a_persons_chunks_land_established_as_before(doc):
+    doc.seed()
+    doc.embed("one", parent_job_id="job-understand")
+    row = ("established", None, None, None)
+    assert doc.rows() == doc.rows("knowledge_edges") == [row]
+
+
+def test_an_agent_never_rewrites_established_chunks(doc):
+    doc.seed()
+    doc.embed("person text")
+    ref = doc.embed("agent", **AGENT)
+    assert doc.texts() == ["person", "text"]
+    assert [row[:2] for row in doc.rows()] == [("established", None)] * 2
+    assert "|embedded=0|skipped=1|" in ref
+
+
+def test_an_agent_may_rewrite_its_own_proposed_chunks(doc):
+    doc.seed("proposed", **AGENT)
+    doc.embed("old tail", parent_job_id="job-1", **AGENT)
+    doc.embed("new", parent_job_id="job-2", **AGENT)
+    assert doc.texts() == ["new"]
+    assert doc.rows() == [("proposed", "agent", "job-2", None)]
+
+
+def test_a_reembed_keeps_the_tier_of_an_agents_document(doc):
+    """A reindex names no actor, and its new cut has more chunks."""
+    doc.seed("proposed", job_id="job-1", **AGENT)
+    doc.embed("one", parent_job_id="job-1", **AGENT)
+    doc.embed("one two", parent_job_id="job-reindex", reason="knowledge_reindex")
+    assert doc.rows() == [("proposed", "agent", "job-1", None)] * 2
+
+
+def test_an_agents_embed_waits_for_a_persons(doc):
+    """Else both see a document without chunks, and the later one overwrites."""
+    doc.seed()
+    target = ka._ChunkTarget(doc.art, doc.project, "", "", "fixed-v0")
+
+    async def go() -> bool:
+        person, agent = await _connect(), await _connect()
+        try:
+            async with agent.transaction():
+                async with person.transaction():
+                    await ka._resolve_target(person, target)
+                    waiting = asyncio.create_task(ka._resolve_target(agent, target))
+                    await asyncio.sleep(0.3)
+                    waited = not waiting.done()
+                await waiting
+                return waited
+        finally:
+            await person.close()
+            await agent.close()
+
+    assert asyncio.run(go())

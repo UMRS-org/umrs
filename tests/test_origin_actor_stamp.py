@@ -106,6 +106,20 @@ def test_a_child_spec_of_pairs_is_refused(submit):
     assert (answer.status_code, row) == (400, None), answer.text
 
 
+@pytest.mark.parametrize("headers", [{}, AGENT])
+@pytest.mark.parametrize("as_child", [False, True])
+def test_no_client_submits_an_embed_job(submit, headers, as_child):
+    """Its sources pair a document with any object key: the text of a
+    person's established chunks could be replaced."""
+    spec = {"sources": [{"artifact_id": "art-1", "source_ref": "another/key"}]}
+    body: dict[str, Any] = {"job_type": "knowledge_embed", "spec": spec}
+    if as_child:
+        body = {"job_type": "knowledge_verify", "fan_out_jobs": [body]}
+    answer, row = submit(headers, **body)
+    assert (answer.status_code, row) == (400, None), answer.text
+    assert "queued by the server only" in answer.text
+
+
 def test_a_job_that_writes_no_knowledge_keeps_its_spec(submit):
     """Its spec is its idempotency key: the actor must not split it."""
     _, row = submit(AGENT, job_type="knowledge_verify", spec={"n": 1})
@@ -138,3 +152,18 @@ def test_the_ingest_of_a_runs_outputs_inherits_the_actor(monkeypatch, run_spec):
     ]
     origins = [ka._ingest_contributor(job, "proj-a").origin_actor for job in sent]
     assert origins == [run_spec.get("origin_actor", "user")] * 2
+
+
+def test_the_embed_job_inherits_the_understand_jobs_actor(monkeypatch):
+    sent: list[Any] = []
+    service = SimpleNamespace(submit_job=lambda job: sent.append(job) or "job-2")
+    monkeypatch.setattr("umrs.jobs.service.get_job_service", lambda: service)
+    for spec in ({"origin_actor": "agent", "scope_path": "s-1"}, {"origin_actor": ""}):
+        job = SimpleNamespace(job_id="job-1", priority=0, spec=spec)
+        ka._enqueue_embed_job("proj-a", "alice", job, [{"artifact_id": "a1"}])
+    assert [job.job_type for job in sent] == [JobType.KNOWLEDGE_EMBED] * 2
+    carried = [{k: j.spec.get(k) for k in ("origin_actor", "scope_path")} for j in sent]
+    assert carried == [
+        {"origin_actor": "agent", "scope_path": "s-1"},
+        {"origin_actor": None, "scope_path": None},
+    ]

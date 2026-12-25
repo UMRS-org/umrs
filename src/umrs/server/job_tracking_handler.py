@@ -315,9 +315,16 @@ def spec_save_refusal(job_type: JobType, spec: Any) -> str | None:
     """Why a client-submitted spec may not be queued as a knowledge job, or
     None: a /save (K1.6) is built only by ``POST /umrs/k2/ingest``, which
     scans the text and takes the establisher from the caller. Shared by the
-    ZMQ and HTTP submit paths, admin or not (review of K1 part B, 2026-10-24)."""
+    ZMQ and HTTP submit paths, admin or not (review of K1 part B, 2026-10-24).
+    A ``knowledge_embed`` is the server's alone: its sources pair an artifact
+    with any object key, so a client could replace a document's text."""
     from umrs.knowledge.session_turns import client_spec_refusal
 
+    if job_type == JobType.KNOWLEDGE_EMBED:
+        return (
+            "knowledge_embed is queued by the server only: submit "
+            "knowledge_ingest, or knowledge_reindex to embed again"
+        )
     if job_type not in SAVE_GUARDED_JOB_TYPES:
         return None
     refusal = client_spec_refusal(spec)
