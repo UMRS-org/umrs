@@ -60,6 +60,7 @@ from ..server.job_tracking_handler import DurableJobCommandBackend
 from ..server.workflow_batch import with_chunks
 from ..server.workflow_registry_handler import (
     ResolvedWorkflow,
+    _iso_utc,
     _resolve_workflow_catalog_entry,
     _workflow_run_context,
     adopt_workflow,
@@ -100,15 +101,19 @@ from .workflow_auth import (
     strict_auth_mode,
     workflow_job_status,
 )
-from .workflow_execution_reads import ExecutionListQuery, WorkflowErrorsResponse
+from .workflow_execution_reads import (
+    ExecutionListQuery,
+    WorkflowErrorsResponse,
+    execution_error_logs,
+)
 from .workflow_execution_reads import list_executions as _list_executions
-from .workflow_execution_reads import read_execution_errors as _read_execution_errors
 from .workflow_export import ExportResult, ExportTooLarge, build_export_zip
 from .workflow_models import (
     WorkflowCommitResponse,
     WorkflowDescribeResponse,
     WorkflowExecutionResponse,
     WorkflowListResponse,
+    WorkflowLogsResponse,
     WorkflowPlanResponse,
     WorkflowResultsResponse,
     WorkflowTriggerResponse,
@@ -3116,7 +3121,118 @@ def get_workflow_execution_errors(
     identity: CallerIdentity = Depends(get_caller_identity),
 ) -> WorkflowErrorsResponse:
     """HTTPS counterpart of WORKFLOW_ERRORS; never reads durable job logs."""
-    return _read_execution_errors(identity, execution_id, tail=tail)
+    record, execution = _diagnostic_execution(execution_id, identity)
+    error_logs = execution_error_logs(record, tail=tail) if record is not None else []
+    return WorkflowErrorsResponse(
+        status="ok",
+        execution=execution,
+        error_logs=error_logs,
+        count=len(error_logs),
+    )
+
+
+def _diagnostic_execution(execution_id: str, identity: CallerIdentity):
+    """Resolve and authorize diagnostics exactly as execution status does."""
+    record, job = resolve_execution_context(
+        execution_id, store=get_optional_job_store()
+    )
+    enforce_http_execution_access(
+        identity, record=record, job=job, execution_id=execution_id
+    )
+    execution = record.to_dict() if record is not None else _execution_payload_from_job(job)
+    return record, execution
+
+
+def _diagnostic_log(timestamp, level: str, source: str, message: str) -> dict[str, Any]:
+    return {
+        "timestamp": _iso_utc(timestamp),
+        "level": level,
+        "source": source,
+        "message": message,
+    }
+
+
+def _workflow_diagnostic_logs(record) -> list[dict[str, Any]]:
+    entries = [
+        _diagnostic_log(
+            record.submitted_at,
+            "INFO",
+            "workflow",
+            f"Workflow '{record.workflow_name}' submitted",
+        )
+    ]
+    if record.started_at:
+        entries.append(
+            _diagnostic_log(
+                record.started_at, "INFO", "workflow", "Workflow execution started"
+            )
+        )
+    if record.finished_at:
+        entries.append(
+            _diagnostic_log(
+                record.finished_at,
+                "INFO" if record.status == "succeeded" else "ERROR",
+                "workflow",
+                f"Workflow finished with status '{record.status}'",
+            )
+        )
+    return entries
+
+
+def _step_diagnostic_logs(step_name: str, step) -> list[dict[str, Any]]:
+    entries = []
+    if step.started_at:
+        entries.append(
+            _diagnostic_log(
+                step.started_at,
+                "INFO",
+                f"step:{step_name}",
+                f"Step '{step_name}' started",
+            )
+        )
+    if step.finished_at:
+        entries.append(
+            _diagnostic_log(
+                step.finished_at,
+                "ERROR" if step.status == "failed" else "INFO",
+                f"step:{step_name}",
+                f"Step '{step_name}' {step.status}"
+                + (f": {step.error}" if step.error else ""),
+            )
+        )
+    return entries
+
+
+def _execution_diagnostic_logs(record, tail: int) -> list[dict[str, Any]]:
+    entries = _workflow_diagnostic_logs(record)
+    for step_name, step in record.steps.items():
+        entries.extend(_step_diagnostic_logs(step_name, step))
+    entries.sort(key=lambda entry: entry.get("timestamp", ""))
+    return entries[-tail:]
+
+
+@router.get(
+    "/executions/{execution_id}/logs",
+    operation_id="workflow_logs",
+    response_model=WorkflowLogsResponse,
+    response_model_exclude_unset=True,
+    summary="Get bounded workflow execution logs",
+    description=(
+        "Workflow lifecycle and step events from the in-process execution "
+        "registry, with the same caller and execution ACL as workflow status."
+    ),
+)
+def get_workflow_execution_logs(
+    execution_id: str,
+    tail: int = Query(200, ge=1, description="Maximum number of log records"),
+    identity: CallerIdentity = Depends(get_caller_identity),
+) -> WorkflowLogsResponse:
+    """HTTPS counterpart of WORKFLOW_LOGS; never reads durable job logs."""
+    record, execution = _diagnostic_execution(execution_id, identity)
+    logs = _execution_diagnostic_logs(record, tail) if record is not None else []
+    return WorkflowLogsResponse(
+        status="ok", execution=execution, logs=logs, count=len(logs)
+    )
 
 
 @router.get(
