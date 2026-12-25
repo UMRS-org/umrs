@@ -345,7 +345,8 @@ class GraphRegistryStore(_SyncPoolStore):
         """Graph-scope (+ legacy default-fallback) node rows for graph_content."""
         with self._cursor() as cur:
             cur.execute(
-                "SELECT node_id, project_id, label, node_type, created_at, graph_id "
+                "SELECT node_id, project_id, label, node_type, created_at, graph_id, "
+                "status, confidence "
                 "FROM knowledge_nodes "
                 "WHERE graph_id = %s OR (%s AND graph_id = '' AND project_id = %s) "
                 "ORDER BY created_at DESC LIMIT %s",
@@ -359,7 +360,8 @@ class GraphRegistryStore(_SyncPoolStore):
         """Graph-scope (+ legacy default-fallback) edge rows for graph_content."""
         with self._cursor() as cur:
             cur.execute(
-                "SELECT edge_id, source_id, target_id, relation_type, created_at, graph_id "
+                "SELECT edge_id, source_id, target_id, relation_type, created_at, graph_id, "
+                "status, confidence "
                 "FROM knowledge_edges "
                 "WHERE graph_id = %s OR (%s AND graph_id = '' AND project_id = %s) "
                 "ORDER BY created_at DESC LIMIT %s",
@@ -733,6 +735,7 @@ def _content_node_dict(row: Any) -> dict[str, Any]:
         "project_id": str(row.get("project_id") or ""),
         "graph_id": str(row.get("graph_id") or ""),
         "created_at": _iso(row.get("created_at")),
+        **_content_review_fields(row),
     }
 
 
@@ -745,4 +748,16 @@ def _content_edge_dict(row: Any) -> dict[str, Any]:
         "type": str(row.get("relation_type") or "related"),
         "graph_id": str(row.get("graph_id") or ""),
         "created_at": _iso(row.get("created_at")),
+        **_content_review_fields(row),
+    }
+
+
+def _content_review_fields(row: Any) -> dict[str, Any]:
+    """Read review fields when present, retaining legacy row compatibility."""
+    if "status" not in row and "confidence" not in row:
+        return {}
+    confidence = row.get("confidence")
+    return {
+        "status": row.get("status"),
+        "confidence": float(confidence) if confidence is not None else None,
     }
