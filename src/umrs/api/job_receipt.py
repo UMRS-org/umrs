@@ -28,9 +28,11 @@ from typing import Any
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
+from umrs_protocol import result_manifest as rm
 
 from ..jobs.models import Job, JobAttempt
 from ..jobs.store import JobNotFoundError, JobStore
+from ..shared.storage.s3_config import get_s3_config
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -107,6 +109,7 @@ class JobReceiptResponse(BaseModel):
     workflow_name: str | None = None
     workflow_version: str | None = None
     commit_attempt: ReceiptAttempt | None = None
+    result_manifest: rm.ResultManifest | None = None
     outputs: list[ReceiptOutput] = Field(default_factory=list)
     artifacts: list[ReceiptArtifact] = Field(default_factory=list)
     a2l_artifacts: list[ReceiptA2LArtifact] = Field(default_factory=list)
@@ -263,6 +266,47 @@ def _spec_text(job: Job, key: str) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _batch_result_manifest(
+    job: Job, attempt: JobAttempt | None
+) -> rm.ResultManifest | None:
+    """The native result of a completed batch-inference commit attempt."""
+    identity = (_status(job.job_type), _status(job.status))
+    if identity != ("batch_infer", "completed"):
+        return None
+    if attempt is None:
+        return None
+    metrics = attempt.metrics or {}
+    key = metrics.get("s3_key")
+    size = metrics.get("size_bytes")
+    if not isinstance(key, str) or not key:
+        return None
+    output = rm.OutputEntry(
+        bucket=get_s3_config().bucket,
+        key=key,
+        role=rm.ROLE_FINAL,
+        partial=False,
+        storage=rm.STORAGE_OBJECT_STORE,
+        size_bytes=size if isinstance(size, int) else None,
+        media_type="application/x-ndjson",
+        checksum=rm.Checksum(value="", state="unknown"),
+    )
+    return rm.ResultManifest(
+        execution_id=job.job_id,
+        status=_status(job.status),
+        kind="batch_infer",
+        partial=False,
+        project_id=job.project_id,
+        job_id=job.job_id,
+        attempt_id=attempt.attempt_id,
+        attempt_no=attempt.attempt_no,
+        started_at=attempt.started_at.isoformat() if attempt.started_at else None,
+        finished_at=attempt.ended_at.isoformat() if attempt.ended_at else None,
+        models=[rm.ModelIdentity(job.spec["model"])],
+        outputs=[output],
+        outputs_total=1,
+    )
+
+
 def build_receipt(store: JobStore, job: Job) -> JobReceiptResponse:
     """The receipt of a job the caller may read."""
     attempt = _commit_attempt(store, job)
@@ -275,6 +319,7 @@ def build_receipt(store: JobStore, job: Job) -> JobReceiptResponse:
         workflow_name=_spec_text(job, "workflow_name"),
         workflow_version=_spec_text(job, "workflow_version"),
         commit_attempt=_attempt_view(attempt) if attempt else None,
+        result_manifest=_batch_result_manifest(job, attempt),
         outputs=_outputs(attempt),
         **_joined(store, job),
     )
