@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import Any
 
 from umrs.jobs.models import JobType, RestartPolicy, compute_idempotency_key
@@ -32,6 +33,9 @@ def trigger_post_upload_ingestion(
     ``dispatch_triggers=False`` (wave I-3, ADR-115 D-6): the object is
     catalogued and ingested, but no per-file ``on: ingest`` workflow trigger
     fires; an intake upload carrying a ``batch_id`` leaves them to its batch.
+
+    A repeat of the same bytes under the same key is ingested again, because
+    the stub replaced its row, but fires no workflow trigger again.
     """
     acl_scope = project_id
     try:
@@ -56,7 +60,7 @@ def trigger_post_upload_ingestion(
         logger.exception("Failed to write pending catalog stub for %s", s3_key)
 
     try:
-        job_id = _enqueue_ingestion_job(
+        job_id, is_new = _enqueue_or_repeat(
             bucket=bucket,
             s3_key=s3_key,
             object_etag=object_etag,
@@ -67,7 +71,7 @@ def trigger_post_upload_ingestion(
         logger.exception("Failed to enqueue DATA_INGESTION for %s", s3_key)
         return None
 
-    if not dispatch_triggers:
+    if not (is_new and dispatch_triggers):
         return job_id
     _dispatch_workflow_triggers(
         project_id=project_id,
@@ -105,6 +109,21 @@ def _dispatch_workflow_triggers(
         logger.exception("Workflow trigger dispatch failed for %s", s3_key)
 
 
+def _enqueue_or_repeat(**job: Any) -> tuple[str, bool]:
+    """Queue the ingest; returns the job id and whether the upload is new.
+
+    A job of the same upload may have read the row before the pending stub
+    was written, whatever its status says now, so a repeat gets its own job.
+    That job does nothing when the row is ready by the time it runs.
+    """
+    from umrs.jobs.store import DuplicateJobError
+
+    try:
+        return _enqueue_ingestion_job(**job), True
+    except DuplicateJobError:
+        return _enqueue_ingestion_job(**job, repeat=True), False
+
+
 def _enqueue_ingestion_job(
     *,
     bucket: str,
@@ -112,7 +131,9 @@ def _enqueue_ingestion_job(
     object_etag: str,
     project_id: str,
     owner: str,
+    repeat: bool = False,
 ) -> str:
+    """Create and queue the job; ``repeat`` gives it a key of its own."""
     from umrs.api.jobs import get_job_store
 
     store = get_job_store()
@@ -128,6 +149,8 @@ def _enqueue_ingestion_job(
         JobType.DATA_INGESTION,
         spec,
     )
+    if repeat:
+        idempotency_key = f"{idempotency_key}:{uuid.uuid4().hex[:16]}"
     job_id = store.create_job(
         project_id=project_id,
         user_id=owner,
