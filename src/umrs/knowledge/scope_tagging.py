@@ -16,7 +16,8 @@ A document is one artifact per project however many callers ingest its bytes.
 :func:`widen_document` runs when a second caller does: the tags of the stored
 proposal become the scope both share, none for a caller without a scope, and
 :func:`document_scope` gives a pass that was still running the same answer.
-Both take the artifact's row lock first.
+:func:`share_document` does it after each understand pass, for the caller who
+came first and whose pass ran last. All take the artifact's row lock first.
 """
 
 from __future__ import annotations
@@ -50,7 +51,7 @@ _DOCUMENT_SCOPE_SQL = (
     " WHERE artifact_id = $1 AND project_id = $2 FOR SHARE"
 )
 _LOCK_DOCUMENT_SQL = (
-    "SELECT 1 FROM knowledge_artifacts"
+    "SELECT tier, scope_path FROM knowledge_artifacts"
     " WHERE artifact_id = $1 AND project_id = $2 FOR NO KEY UPDATE"
 )
 # A run's record of the artifact has the artifact's id in the default graph.
@@ -112,6 +113,31 @@ async def document_scope(
     return common_scope(row["scope_path"], scope_path)
 
 
+async def lock_document(db: Any, project_id: str, artifact_id: str) -> Any:
+    """The artifact's ``(tier, scope_path)``, locked: the first statement of
+    every transaction that changes the rows of a stored document."""
+    return await db.fetchrow(_LOCK_DOCUMENT_SQL, artifact_id, project_id)
+
+
+async def share_document(
+    db: Any,
+    project_id: str,
+    artifact_id: str,
+    graph_ids: Sequence[str],
+    scope_path: str | None,
+) -> int:
+    """:func:`widen_document` for a caller the artifact is already visible
+    to, else nothing: a job may name any artifact of the project, and only an
+    ingest shows that its caller holds the bytes."""
+    row = await lock_document(db, project_id, artifact_id)
+    if row is None or (
+        row["tier"] == "proposed"
+        and common_scope(row["scope_path"], scope_path) != row["scope_path"]
+    ):
+        return 0
+    return await widen_document(db, project_id, artifact_id, graph_ids, scope_path)
+
+
 async def widen_document(
     db: Any,
     project_id: str,
@@ -124,7 +150,7 @@ async def widen_document(
     visible to it too. They stay proposed. The caller owns the transaction;
     returns the rows changed."""
     where = (artifact_id, project_id, list(graph_ids))
-    await db.fetchval(_LOCK_DOCUMENT_SQL, artifact_id, project_id)
+    await lock_document(db, project_id, artifact_id)
     changed = 0
     for table, (tier, rows) in _DOCUMENT_ROWS.items():
         tagged = f"{rows} AND {tier} = 'proposed' AND scope_path"
@@ -199,7 +225,9 @@ __all__ = [
     "TAG_NODES_SQL",
     "common_scope",
     "document_scope",
+    "lock_document",
     "missing_rows",
+    "share_document",
     "tag_graph_rows",
     "updated_count",
     "widen_document",

@@ -47,9 +47,12 @@ class Documents(World):
         spec |= {"scope_path": path} if path else {}
         return SimpleNamespace(job_id="j", user_id="alice", project_id=self.project, spec=spec)
 
-    def ingest(self, path: str | None, fresh: str, graph: str = "") -> str:
+    def ingest(
+        self, path: str | None, fresh: str, graph: str = "", bytes_: str = "bytes", **meta: Any
+    ) -> str:
         """One caller uploads the same bytes; the artifact id that holds them."""
-        descs = [{"artifact_id": f"{fresh}-{self.project}", "content_hash": "bytes"}]
+        art = f"{fresh}-{self.project}"
+        descs = [{"artifact_id": art, "content_hash": bytes_, "metadata": meta}]
         attach_scope_path(descs, path)
         contributor = ka._ingest_contributor(self.job(path, graph_id=graph), self.project)
         stored = ka._store_artifacts_in_db_sync(self.project, descs, contributor=contributor)
@@ -81,6 +84,12 @@ class Documents(World):
             store, art, self.project, "", embedded, result, self.job(path, **spec)
         )
         asyncio.run(write)
+
+    def share(self, path: str | None, art: str, graph: str = "") -> None:
+        """The end of an understand pass that found the document written."""
+        result, store = ka.KnowledgeUnderstandResult(), KnowledgeStore(_FetchPool())
+        asyncio.run(ka._share_understood(store, self.job(path, graph_id=graph), art, result))
+        assert result.failed_items == []
 
     def whole(self, path: str | None, art: str) -> None:
         self.understand(path, art, "zeolite")
@@ -152,6 +161,46 @@ def test_an_established_document_is_there_for_everybody(
     assert [row.artifact_id for row in hosted] == [art]
 
 
+def _ocr(scan: str) -> dict[str, Any]:
+    """The metadata of the text OCR read from ``scan``."""
+    return {"ocr": {"artifact_id": scan, "pages": [1], "page_starts": [0]}}
+
+
+def _scan_and_text(world: Documents) -> tuple[str, str]:
+    """A loop's scanned PDF, which has no rows of its own, and its OCR text."""
+    scan = world.ingest(SIBLING, "scan", bytes_="pdf")
+    text = world.ingest(SIBLING, "text", **_ocr(scan))
+    world.whole(SIBLING, text)
+    return scan, text
+
+
+@pytest.mark.parametrize("node", ["node-file-{}", "node-chunk-{}-0"])
+def test_an_established_ocr_text_takes_its_scan_with_it(
+    http: Any,  # noqa: F811
+    world: Documents,
+    node: str,
+) -> None:
+    _scan, text = _scan_and_text(world)
+    assert _found(http(None), text) == (False, 0)
+    _establish(node.format(text))
+    assert _found(http(None), text)[1] == 2
+
+
+def test_an_ocr_text_never_promotes_another_projects_scan(world: Documents) -> None:
+    other = f"{world.project}-other"
+    world.run(
+        "INSERT INTO knowledge_artifacts (artifact_id, content_hash, kind, project_id, "
+        "source_ref, tier, scope_path) VALUES (%s, 'h', 'document', %s, 'k', 'proposed', 's-1')",
+        f"art-{other}",
+        other,
+    )
+    text = world.ingest(SIBLING, "text", **_ocr(f"art-{other}"))
+    world.understand(SIBLING, text)
+    _establish(f"node-file-{text}")
+    tiers = world.run("SELECT tier FROM knowledge_artifacts WHERE project_id = %s", other)
+    assert tiers == [("proposed",)]
+
+
 def test_a_node_never_promotes_another_projects_artifact(world: Documents) -> None:
     """``content.artifact_id`` is node data: an imported node may name any."""
     other = f"{world.project}-other"
@@ -184,12 +233,18 @@ def test_0177_promotes_the_documents_established_before(world: Documents) -> Non
         )
         content = f'{{"kind": "chunk", "artifact_id": "{art}"}}'
         world.node(f"n-{art}", art, content, (status, "s-1"), world.project)
+    scan, text = _scan_and_text(world)
+    world.run(
+        "UPDATE knowledge_nodes SET status = 'established' WHERE node_id = %s", f"node-file-{text}"
+    )
     sql = Path(migrations.__file__).parent / "0177_promote_established_documents.sql"
     for _ in range(2):  # idempotent
         world.run(sql.read_text(encoding="utf-8"))
     assert world.tags("knowledge_artifacts", "artifact_id") == {
         done: ("established", "s-1"),
         waiting: ("proposed", "s-1"),
+        scan: ("established", SIBLING),
+        text: ("established", SIBLING),
     }
 
 
@@ -254,6 +309,53 @@ def test_a_private_upload_does_not_open_the_loops_rows_in_another_graph(world: D
     world.whole(SIBLING, art)
     world.ingest(None, "person", graph="g-private")
     assert set(world.tags("knowledge_artifacts", "artifact_id").values()) == {("proposed", None)}
+    assert set(world.tags("knowledge_nodes", "node_id").values()) == {("proposed", SIBLING)}
+
+
+def _first_upload(world: Documents, kind: str) -> tuple[str, str]:
+    """A person's document whose later jobs still wait, and its actor."""
+    meta = _ocr("scan") if kind == "ocr text" else {}
+    art = world.ingest(None, "person", **meta)
+    return art, "user" if kind == "upload" else "agent"
+
+
+@pytest.mark.parametrize("kind", ["upload", "ocr text", "agent's document"])
+@pytest.mark.parametrize("understood", [True, False])
+def test_a_loop_that_writes_first_does_not_hide_a_persons_upload(
+    http: Any,  # noqa: F811
+    world: Documents,
+    kind: str,
+    understood: bool,
+) -> None:
+    """The loop's jobs overtake the person's: before their embed job, or
+    before both."""
+    art, actor = _first_upload(world, kind)
+    if understood:
+        world.understand(None, art, "zeolite", actor=actor)
+    assert world.ingest(SIBLING, "loop") == art
+    if not understood:
+        world.understand(SIBLING, art, "zeolite")
+    world.embed(SIBLING, art, "zeolite IL-6", origin_actor="agent")
+    if not understood:
+        world.share(None, art)
+    assert _found(http(None), art) == (True, 1), "the person's embed job may never run"
+    assert {tag for _tier, tag in world.every_tag()} == {None}
+
+
+def test_a_pass_over_a_document_its_caller_cannot_see_opens_nothing(world: Documents) -> None:
+    """A job may name any artifact of the project; an ingest had the bytes."""
+    art = world.ingest(SIBLING, "loop")
+    world.whole(SIBLING, art)
+    for path in (None, OWN):
+        world.share(path, art)
+    assert world.every_tag() == {("proposed", SIBLING)}
+
+
+def test_a_pass_opens_only_the_graph_it_ran_in(world: Documents) -> None:
+    art = world.ingest(None, "person", graph="g-private")
+    world.ingest(SIBLING, "loop")
+    world.whole(SIBLING, art)
+    world.share(None, art, graph="g-private")
     assert set(world.tags("knowledge_nodes", "node_id").values()) == {("proposed", SIBLING)}
 
 

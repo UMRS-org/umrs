@@ -2111,6 +2111,22 @@ async def _understand_context(
     return _UnderstandContext(vocab=vocab, mode=mode, deadline=deadline)
 
 
+async def _share_understood(
+    store: Any, job: Job, artifact_id: str, result: KnowledgeUnderstandResult
+) -> None:
+    """S-W3b: whatever this pass wrote or found, the document's rows are now
+    visible to its caller: a loop that ingested the same bytes later may have
+    written them first, under its own tag."""
+    graph_id = str(job.spec.get("graph_id") or "")
+    try:
+        await store.share_document(
+            artifact_id, job_project(job), graph_id, **_job_scope_kwargs(job)
+        )
+    except Exception as exc:  # noqa: BLE001 — fails this artifact alone, by name
+        logger.error("Document %s not shared with its caller: %s", artifact_id, exc)
+        result.failed_items.append({"artifact_id": artifact_id, "error": f"scope: {exc}"})
+
+
 async def _run_understand(
     job: Job,
     attempt: JobAttempt,
@@ -2169,6 +2185,7 @@ async def _run_understand(
             origin_actor=origin_actor,
             ctx=ctx,
         )
+        await _share_understood(store, job, artifact_id, result)
 
     await ocr_chain.after_understand(
         job, project_id, artifacts_to_process, result, (s3_client, bucket)
@@ -2925,8 +2942,11 @@ async def _drop_superseded_rows(
     """Remove the unreviewed semantic rows an older IR of the artifact wrote
     and this extraction did not write again, in one transaction. ``where`` is
     ``(project_id, graph_id, artifact_id, ir_id)``. Established or reviewed
-    rows, and nodes with such an edge, are never touched. Best-effort: a
-    failure is logged and rolled back, and the stale rows stay as before."""
+    rows, and nodes with such an edge, are never touched. The artifact is
+    locked first, as in a widening, which updates the same rows. Best-effort:
+    a failure is logged and rolled back, and the stale rows stay as before."""
+    from umrs.knowledge.scope_tagging import lock_document
+
     pool = getattr(store, "_pool", None)
     if pool is None:
         return
@@ -2934,6 +2954,7 @@ async def _drop_superseded_rows(
     edge_ids = [e.edge_id for e in edges]
     try:
         async with pool.acquire() as conn, conn.transaction():
+            await lock_document(conn, project_id, artifact_id)
             await conn.execute(
                 _DROP_STALE_SEM_EDGES_SQL, project_id, graph_id, artifact_id, edge_ids
             )
@@ -4638,15 +4659,15 @@ async def _chunk_scope(
     conn: Any, target: _ChunkTarget, job: Any, rows: list[Any]
 ) -> str | None:
     """ADR-108 D-4: the tag of the chunks this write adds. A document's chunks
-    share one: that of its stored proposed chunks or, for a job without a
-    scope (a re-embed), of its proposed file node; else the job's scope."""
+    share one: that of its stored proposed chunks, else of its file node (no
+    tag when that is established: everybody sees it); else the job's scope."""
     from umrs.knowledge.scope_tagging import document_scope
 
+    # The file node (row[0] true) after the chunks.
+    stored = sorted((r for r in rows if r[0] or r[1] == "proposed"), key=lambda r: bool(r[0]))
+    if stored:
+        return stored[0][5] if stored[0][1] == "proposed" else None
     scope = _job_scope(job, target.project_id)
-    # A chunk (row[0] false) before the file node.
-    stored = sorted((r for r in rows if r[1] == "proposed"), key=lambda r: bool(r[0]))
-    if stored and (scope is None or not stored[0][0]):
-        return stored[0][5]
     if scope is None:
         return None
     return await document_scope(conn, target.project_id, target.artifact_id, scope[1])

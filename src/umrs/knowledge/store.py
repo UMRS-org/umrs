@@ -307,13 +307,20 @@ _NODE_FOR_PROMOTION_SQL = (
 )
 # S-W3b: a document's artifact is promoted with its file node or a chunk, the
 # rows that carry its name and its text. An artifact that stayed proposed was
-# hidden from every reader outside the scope that ingested it, for good. Runs
-# before the node is locked: the artifact is every writer's first lock.
+# hidden from every reader outside the scope that ingested it, for good. The
+# scan an OCR text was read from has no rows of its own: it goes with the text.
+# Runs before the node is locked: the artifact is every writer's first lock,
+# two of them in id order.
 _PROMOTE_ARTIFACT_SQL = (
-    "UPDATE knowledge_artifacts a SET tier = 'established' FROM knowledge_nodes n "
-    "WHERE n.node_id = $1 AND a.artifact_id = n.content->>'artifact_id' "
-    "AND a.project_id = n.project_id AND a.tier = 'proposed' "
-    "AND (n.node_type = 'file' OR n.content->>'kind' = 'chunk')"
+    "UPDATE knowledge_artifacts SET tier = 'established' WHERE artifact_id IN ("
+    "SELECT a.artifact_id FROM knowledge_nodes n "
+    "JOIN knowledge_artifacts d ON d.artifact_id = n.content->>'artifact_id' "
+    "AND d.project_id = n.project_id "
+    "JOIN knowledge_artifacts a ON a.project_id = n.project_id "
+    "AND a.artifact_id IN (d.artifact_id, d.metadata->'ocr'->>'artifact_id') "
+    "WHERE n.node_id = $1 AND a.tier = 'proposed' "
+    "AND (n.node_type = 'file' OR n.content->>'kind' = 'chunk') "
+    "ORDER BY a.artifact_id FOR NO KEY UPDATE OF a)"
 )
 _REVIEWED_ARRAY = (
     "CASE WHEN jsonb_typeof(n.content->'aliases_reviewed') = 'array' "
@@ -632,6 +639,22 @@ class KnowledgeStore:
         async with self._pool.acquire() as conn, conn.transaction():
             await widen_document(conn, project_id, artifact_id, graphs, scope_path)
 
+    async def share_document(
+        self,
+        artifact_id: str,
+        project_id: str,
+        graph_id: str = "",
+        scope_path: str | None = None,
+    ) -> None:
+        """An understand pass of a caller the artifact is visible to left the
+        document's rows in ``graph_id``: they are shown to that caller, who may
+        have ingested the bytes first (``scope_tagging.share_document``)."""
+        from .scope_tagging import share_document
+
+        graphs = graph_members(project_id, graph_id)
+        async with self._pool.acquire() as conn, conn.transaction():
+            await share_document(conn, project_id, artifact_id, graphs, scope_path)
+
     async def _stored_after_race(
         self, artifact_id: str, content_hash: str, project_id: str
     ) -> str:
@@ -886,9 +909,10 @@ class KnowledgeStore:
         locked from the read to the write (one transaction), so a concurrent
         re-ingest is not overwritten with the content read before it.
 
-        A document's file node or chunk takes its artifact with it, and a
-        node written under a work level then gives its label to the nodes an
-        established ``same_as`` edge joins it to (S-W3b).
+        A document's file node or chunk takes its artifact with it (an OCR
+        text's also the scan it was read from), and a node written under a
+        work level then gives its label to the nodes an established
+        ``same_as`` edge joins it to (S-W3b).
         """
         async with self._pool.acquire() as conn, conn.transaction():
             await conn.execute(_PROMOTE_ARTIFACT_SQL, node_id)

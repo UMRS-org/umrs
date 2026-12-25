@@ -168,7 +168,11 @@ def _understand(stage: Any, monkeypatch: Any, sources: list[dict[str, Any]]) -> 
     async def no_skills(*_args: Any, **_kw: Any) -> int:
         return 0
 
+    async def no_rows(*_args: Any, **_kw: Any) -> None:
+        return None
+
     monkeypatch.setattr(ka, "_understand_one_artifact", one)
+    monkeypatch.setattr("umrs.knowledge.store.KnowledgeStore.share_document", no_rows)
     monkeypatch.setattr(ka, "_compile_skill_proposals", no_skills)
     job = _job({"graph_id": "g", "extract_mode": "off", "sources": sources})
     return asyncio.run(ka._run_understand(job, None, "p", sources, object(), stage.s3, BUCKET))

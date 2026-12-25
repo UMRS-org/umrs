@@ -357,6 +357,20 @@ def test_a_second_run_with_the_same_output_sees_its_own_record(site, graph, seco
     assert first.job_id not in _runs_seen(site, second.get("scope_path"))
 
 
+@pytest.mark.parametrize("first", [{}, {"origin_actor": "agent"}, {"scope_path": _LOOP_A}])
+def test_a_loop_whose_jobs_run_first_does_not_keep_the_document(site, first):
+    """The first caller's understand job finds the document written and tagged
+    by the loop that ingested the same bytes after it."""
+    site.finish_run(site.graph, **first)
+    site.run_job(site.sent.pop(0))
+    waiting = site.sent.pop(0)
+    site.finish_run(site.graph, scope_path=_LOOP_B)
+    site.drain()
+    site.run_job(waiting)
+    rows = "SELECT DISTINCT scope_path FROM knowledge_nodes WHERE graph_id = %s AND node_type = 'file'"
+    assert site.sql(rows, site.graph) == [("s-1" if "scope_path" in first else None,)]
+
+
 def test_two_loops_that_record_the_same_output_at_once_both_see_theirs(site, monkeypatch):
     record, runs = ka._record_producer, []
 
