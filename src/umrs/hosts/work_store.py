@@ -140,6 +140,16 @@ class MemoryWork:
                 return replace(row)
         return None
 
+    def latest_session(
+        self, _tx: Any, venue: str, session_id: str
+    ) -> Assignment | None:
+        rows = [
+            r
+            for r in self._rows.values()
+            if (r.venue, r.session_id) == (venue, session_id)
+        ]
+        return replace(rows[-1]) if rows else None
+
     def on_host(
         self,
         _tx: Any,
@@ -196,6 +206,11 @@ _ONE_SQL = (
 _SESSION_SQL = (
     f"SELECT {_LIST} FROM host_assignments WHERE venue = %s AND session_id = %s"
     " AND state <> 'ended' FOR UPDATE"
+)
+# A read: the caller projects it and changes nothing here.
+_LATEST_SQL = (
+    f"SELECT {_LIST} FROM host_assignments WHERE venue = %s AND session_id = %s"
+    " ORDER BY offered_at DESC, assignment_id DESC LIMIT 1"
 )
 _ON_HOST_SQL = (
     f"SELECT {_LIST} FROM host_assignments WHERE venue = %s AND host_id = %s"
@@ -274,6 +289,13 @@ class PgWork:
 
     def live_session(self, tx: Any, venue: str, session_id: str) -> Assignment | None:
         tx.execute(_SESSION_SQL, (venue, session_id))
+        row = tx.fetchone()
+        return _assignment(row) if row else None
+
+    def latest_session(
+        self, tx: Any, venue: str, session_id: str
+    ) -> Assignment | None:
+        tx.execute(_LATEST_SQL, (venue, session_id))
         row = tx.fetchone()
         return _assignment(row) if row else None
 

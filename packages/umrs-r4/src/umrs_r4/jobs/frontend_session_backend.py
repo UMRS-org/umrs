@@ -26,6 +26,12 @@ The lease's hard cap is the smaller of the policy's ``lifetime.wall_clock_s``
 and ``UMRS_VENUE_MAX_LIFETIME_SECONDS`` (ADR-099 D-7). The spec's ``policy``
 (the start's resolved session policy) passes through validation unchanged.
 
+A session placed on an agent host (``spec.host_id`` is not this process's
+own host; ADR-098 D-3) is never provisioned here: ``submit_job`` offers its
+sandbox to that host and the status check follows the assignment
+(``umrs_r4.jobs.agent_session_lane``). No path falls back to the inline
+runtime.
+
 The job's ``venue`` column carries the SITE that must claim it (the API
 container that received the start; every umrs-front container holds the
 podman socket, so the claim just has to be exclusive). The session's own
@@ -45,7 +51,14 @@ from umrs.jobs.monitor import AttemptCheckResult, BackendStatusChecker
 from umrs.jobs.scheduler import OrchestratorBackend
 from umrs.venues.session_audit import audit_session_stop, audit_venue
 
+from umrs_r4.jobs.agent_session_lane import (
+    check_on_host,
+    offer_to_host,
+    spec_host,
+    stop_on_host,
+)
 from umrs_r4.trust.chat_turn_questions import cancel_session_questions
+from umrs_r4.venues.agent_sessions import AgentSessions, settle_row
 
 logger = logging.getLogger(__name__)
 
@@ -160,12 +173,24 @@ def _policy_kwarg(spec: dict[str, Any]) -> dict[str, Any]:
 class FrontendSessionBackend(OrchestratorBackend):
     """Provision on submit; end (teardown + registry + snapshot) on demand."""
 
-    def __init__(self, *, config: Any, provisioner: Any, store: Any, broker: Any, pool: Any):
+    def __init__(
+        self,
+        *,
+        config: Any,
+        provisioner: Any,
+        store: Any,
+        broker: Any,
+        pool: Any,
+        work: Any = None,
+    ):
         self.config = config
         self.provisioner = provisioner
         self.store = store
         self.broker = broker
         self.pool = pool
+        # ``umrs.hosts.work.HostWork`` when agent hosts take work, else None:
+        # a session placed on an agent host then fails by name.
+        self.agent = AgentSessions(work, store, pool) if work is not None else None
 
     @property
     def backend_name(self) -> str:
@@ -174,7 +199,31 @@ class FrontendSessionBackend(OrchestratorBackend):
     async def submit_job(self, job: Job, attempt: JobAttempt) -> str:
         del attempt
         spec = validate_frontend_session_spec(job.spec or {})
+        host_id = spec_host(job.spec)
+        if host_id:
+            return await asyncio.to_thread(self._offer, job.job_id, spec, host_id)
         return await asyncio.to_thread(self._provision, job.job_id, spec)
+
+    def _offer(self, job_id: str, spec: dict[str, Any], host_id: str) -> str:
+        """The agent-host form of :meth:`_provision`: an offer, no podman."""
+        self._refuse_lost_standing(spec["session_id"], spec["owner"], spec["project"])
+        return offer_to_host(self, job_id, spec, host_id)
+
+    def sandbox_config(self, spec: dict[str, Any], subnet: str) -> Any:
+        """The session's sandbox config: what the inline runtime provisions
+        and what an agent host is offered."""
+        return self.config.provision_config(
+            session_id=spec["session_id"],
+            owner=spec["owner"],
+            source_ids=tuple(spec["source_ids"]),
+            default_source_id=spec["default_source_id"],
+            subnet=subnet,
+            web_policy=spec["web_policy"],
+            web_allow_domains=tuple(spec["web_allow_domains"]),
+            project=spec["project"],
+            worker_command=worker_command_for(spec),
+            max_lifetime_seconds=policy_seconds(spec["policy"], "wall_clock_s"),
+        )
 
     def _provision(self, job_id: str, spec: dict[str, Any]) -> str:
         from umrs_r4.venues.frontend_config import allocate_subnet
@@ -200,19 +249,7 @@ class FrontendSessionBackend(OrchestratorBackend):
                 job_id=job_id,
                 **_policy_kwarg(spec),
             )
-        cfg = self.config.provision_config(
-            session_id=sid,
-            owner=owner,
-            source_ids=tuple(spec["source_ids"]),
-            default_source_id=spec["default_source_id"],
-            subnet=subnet,
-            web_policy=spec["web_policy"],
-            web_allow_domains=tuple(spec["web_allow_domains"]),
-            project=spec["project"],
-            worker_command=worker_command_for(spec),
-            max_lifetime_seconds=policy_seconds(spec["policy"], "wall_clock_s"),
-        )
-        result = self.provisioner.provision(cfg)
+        result = self.provisioner.provision(self.sandbox_config(spec, subnet))
         if result.state != "running":
             reason = result.reason or "provision failed"
             self.store.mark_failed(sid, reason)
@@ -276,7 +313,9 @@ class FrontendSessionBackend(OrchestratorBackend):
     def on_cancel(self, job_id: str) -> None:
         """Cancel-bus listener: a durable cancel tears the sandbox down."""
         row = self.store.get_by_job_id(job_id)
-        if row is not None and row.holds_sandbox:
+        if row is not None and row.holds_sandbox and row.on_agent_host:
+            stop_on_host(self, row, cause="cancel", detail="cancelled")
+        elif row is not None and row.holds_sandbox:
             self.end_session(row, reason="cancelled", cause="cancel")
 
 
@@ -317,10 +356,23 @@ class FrontendSessionStatusChecker(BackendStatusChecker):
         row = self._backend.store.get(sid)
         if row is None:
             return AttemptCheckResult.failed("venue registry row missing")
+        if row.on_agent_host:
+            row = await asyncio.to_thread(settle_row, self._backend.agent, row)
         ended = _ended_result(row)
         if ended is not None:
             return ended
+        if row.on_agent_host:
+            idle = self._idle_seconds(job)
+            return await asyncio.to_thread(self._check_on_host, row, idle)
         return await asyncio.to_thread(self._check_live, row, self._idle_seconds(job))
+
+    def _check_on_host(self, row: Any, idle_seconds: int) -> AttemptCheckResult:
+        """The agent-host form of :meth:`_check_live`: the same rules, a stop
+        order to the host where the inline form tears down."""
+        after = check_on_host(self._backend, row, idle_seconds, self._idle)
+        return _ended_result(after) or AttemptCheckResult.running(
+            detail=f"host={after.host_id} {_running_detail(after)}"
+        )
 
     def _check_live(self, row: Any, idle_seconds: int) -> AttemptCheckResult:
         backend = self._backend
@@ -389,6 +441,7 @@ def build_frontend_session_lane(pool: Any, config: Any | None = None):
     from umrs.jobs.download_safety import register_cancel_listener
     from umrs.jobs.secret_broker import SecretBroker
 
+    from umrs_r4.venues.agent_sessions import build_host_work
     from umrs_r4.venues.frontend_config import FrontendVenueConfig
     from umrs_r4.venues.frontend_podman import FrontendPodmanProvisioner
     from umrs_r4.venues.venue_sessions import VenueSessionStore
@@ -403,6 +456,7 @@ def build_frontend_session_lane(pool: Any, config: Any | None = None):
         store=VenueSessionStore(pool),
         broker=broker,
         pool=pool,
+        work=build_host_work(pool, broker),
     )
     register_cancel_listener(backend.on_cancel)
     return backend, FrontendSessionStatusChecker(backend)

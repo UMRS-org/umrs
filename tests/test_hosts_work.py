@@ -320,6 +320,31 @@ def test_an_unclaimed_offer_is_withdrawn_by_a_stop(site):
     assert site.work.request_stop("sess-1") is None
 
 
+def _latest_after_two_starts(site: WorkSite) -> None:
+    """A caller that follows a session reads its newest assignment, ended or
+    not, and never another session's."""
+    site.up()
+    site.work.offer(HOST, sandbox(), WORKER, job_id="job-1")
+    site.work.request_stop("sess-1", "stopped by user")
+    assert site.work.for_session("sess-1") is None
+    ended = site.work.latest_for_session("sess-1")
+    assert (ended.job_id, ended.end_reason) == ("job-1", "withdrawn: stopped by user")
+    second = site.work.offer(HOST, sandbox(), WORKER, job_id="job-2")
+    latest = site.work.latest_for_session("sess-1")
+    assert (latest.assignment_id, latest.state) == (second.assignment_id, "offered")
+    assert site.work.latest_for_session("sess-2") is None
+
+
+def test_the_latest_assignment_of_a_session_outlives_its_end(site):
+    _latest_after_two_starts(site)
+
+
+def test_pg_the_latest_assignment_of_a_session_outlives_its_end(pg_pool):
+    _latest_after_two_starts(WorkSite(pg_pool))
+    other = WorkSite(pg_pool, venue="site-b")
+    assert other.work.latest_for_session("sess-1") is None
+
+
 def test_a_session_has_one_live_assignment(site):
     site.up()
     site.work.offer(HOST, sandbox(), WORKER)

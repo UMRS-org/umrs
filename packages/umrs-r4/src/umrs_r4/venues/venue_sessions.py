@@ -50,7 +50,12 @@ _COLUMNS = (
     "job_id",
     "policy",
 )
-_SELECT = f"SELECT {', '.join(_COLUMNS)} FROM companion_venue_sessions"
+#: ``host_id`` of a row placed on this process's own host (0149's default;
+#: the value of ``umrs.hosts.INLINE_HOST_ID``).
+LOCAL_HOST = "local"
+#: What a read selects: the columns above, then the host placement chose.
+_READ_COLUMNS = (*_COLUMNS, "host_id")
+_SELECT = f"SELECT {', '.join(_READ_COLUMNS)} FROM companion_venue_sessions"
 
 
 def _now() -> datetime:
@@ -84,6 +89,14 @@ class VenueSessionRow:
     job_id: str = ""
     # Resolved session policy at start (0125, ADR-099 D-1); {} before 0125.
     policy: dict[str, Any] = field(default_factory=dict)
+    # The host placement chose (0149; ``local`` = this process's own host).
+    host_id: str = LOCAL_HOST
+
+    @property
+    def on_agent_host(self) -> bool:
+        """True when another machine runs the sandbox (ADR-098 D-3): this
+        process then never drives podman for the session."""
+        return self.host_id != LOCAL_HOST
 
     @property
     def is_active(self) -> bool:
@@ -133,7 +146,7 @@ def _runtime_dict(value: Any) -> dict[str, Any]:
 
 
 def _row_from_tuple(row: Any) -> VenueSessionRow:
-    data = dict(zip(_COLUMNS, row, strict=False))
+    data = dict(zip(_READ_COLUMNS, row, strict=False))
     return VenueSessionRow(
         session_id=str(data["session_id"]),
         user_id=str(data["user_id"]),
@@ -154,6 +167,7 @@ def _row_from_tuple(row: Any) -> VenueSessionRow:
         stopped_at=data.get("stopped_at"),
         job_id=_s(data, "job_id"),
         policy=_runtime_dict(data.get("policy")),
+        host_id=_s(data, "host_id", LOCAL_HOST),
     )
 
 
@@ -230,10 +244,12 @@ class VenueSessionStore:
         web_policy: str,
         job_id: str = "",
         policy: dict[str, Any] | None = None,
+        host_id: str = LOCAL_HOST,
     ) -> VenueSessionRow:
         """Reserve the row for a (re)start. ``policy`` is the resolved session
         policy (ADR-099); ``None`` keeps the stored one (the session job's
-        own re-reservation does not resolve it again)."""
+        own re-reservation does not resolve it again). ``host_id`` is the
+        host placement chose (ADR-098 D-9)."""
         now = _now()
         row = VenueSessionRow(
             session_id=session_id,
@@ -249,6 +265,7 @@ class VenueSessionStore:
             updated_at=now,
             job_id=job_id,
             policy=dict(policy or {}),
+            host_id=host_id or LOCAL_HOST,
         )
         if self._pool is None:
             if policy is None:
@@ -261,10 +278,11 @@ class VenueSessionStore:
             INSERT INTO companion_venue_sessions
                 (session_id, user_id, venue, state, reason, lease_id, egress_ip, subnet,
                  source_names, source_ids, default_source_id, default_source_name,
-                 web_policy, runtime, started_at, updated_at, stopped_at, job_id, policy)
+                 web_policy, runtime, started_at, updated_at, stopped_at, host_id,
+                 job_id, policy)
             VALUES (%s, %s, 'frontend', 'provisioning', '', '', '', %s,
                     %s, %s::uuid[], %s::uuid, %s, %s, '{}'::jsonb, now(), now(), NULL, %s,
-                    COALESCE(%s::jsonb, '{}'::jsonb))
+                    %s, COALESCE(%s::jsonb, '{}'::jsonb))
             ON CONFLICT (session_id) DO UPDATE SET
                 user_id = EXCLUDED.user_id,
                 state = 'provisioning', reason = '', lease_id = '', egress_ip = '',
@@ -278,6 +296,7 @@ class VenueSessionStore:
                 started_at = now(), updated_at = now(), stopped_at = NULL,
                 job_id = CASE WHEN EXCLUDED.job_id <> '' THEN EXCLUDED.job_id
                               ELSE companion_venue_sessions.job_id END,
+                host_id = EXCLUDED.host_id,
                 policy = COALESCE(%s::jsonb, companion_venue_sessions.policy)
             """,
             (
@@ -289,6 +308,7 @@ class VenueSessionStore:
                 default_source_id or None,
                 default_source_name,
                 web_policy,
+                host_id or LOCAL_HOST,
                 job_id,
                 policy_json,
                 policy_json,
@@ -337,6 +357,33 @@ class VenueSessionStore:
         if current is None or current.state != "paused":
             return None
         return self._transition(session_id, state="running", reason="resumed")
+
+    def change_if(
+        self,
+        session_id: str,
+        from_states: tuple[str, ...],
+        *,
+        state: str | None = None,
+        reason: str | None = None,
+        lease_id: str | None = None,
+    ) -> VenueSessionRow | None:
+        """Compare-and-set: change the row only while its state is one of
+        ``from_states``; None when it is not (it ended or moved meanwhile, and
+        keeps what it has). ``state=None`` keeps the state. A state of
+        :data:`ENDED_STATES` stamps ``stopped_at``."""
+        if state is not None and state not in VALID_STATES:
+            raise ValueError(f"invalid venue state {state!r}")
+        fields = {"reason": reason, "lease_id": lease_id}
+        stopped = state in ENDED_STATES
+        if self._pool is None:
+            current = self._rows.get(session_id)
+            if current is None or current.state not in from_states:
+                return None
+            return _transition_memory(current, state or current.state, fields, stopped)
+        sql, params = _change_sql(session_id, state, fields, stopped)
+        if not self._changed(sql, (*params, list(from_states))):
+            return None
+        return self.get(session_id)
 
     def update_runtime(self, session_id: str, runtime: dict[str, Any]) -> VenueSessionRow | None:
         """Merge worker-reported runtime fields (phase, turn_seq, partial…)."""
@@ -393,6 +440,20 @@ class VenueSessionStore:
             with conn.cursor() as cur:
                 cur.execute(sql, params)
                 return list(cur.fetchall())
+        finally:
+            self._pool.putconn(conn)
+
+    def _changed(self, sql: str, params: tuple) -> bool:
+        """Run one ``UPDATE … RETURNING`` and commit; True when a row matched."""
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                matched = cur.fetchone() is not None
+            commit = getattr(conn, "commit", None)
+            if callable(commit):
+                commit()
+            return matched
         finally:
             self._pool.putconn(conn)
 
@@ -467,7 +528,7 @@ def _memory_admin_rows(
 
 def _admin_list_sql(user_id: str, state: str, project: str, limit: int) -> tuple[str, tuple]:
     """Rows joined to their session job for the project (one query)."""
-    cols = ", ".join(f"s.{c}" for c in _COLUMNS)
+    cols = ", ".join(f"s.{c}" for c in _READ_COLUMNS)
     sql = (
         f"SELECT {cols}, COALESCE(j.project_id, '') "
         "FROM companion_venue_sessions s "
@@ -509,3 +570,24 @@ def _transition_sql(
         f"UPDATE companion_venue_sessions SET {', '.join(sets)} WHERE session_id = %s",
         tuple(params),
     )
+
+
+def _change_sql(
+    session_id: str, state: str | None, fields: dict[str, str | None], stopped: bool
+) -> tuple[str, tuple]:
+    """:func:`_transition_sql` guarded by the row's current state (the caller
+    appends the states it may leave)."""
+    sets = ["updated_at = now()"]
+    params: list[Any] = []
+    for key, value in {"state": state, **fields}.items():
+        if value is not None:
+            sets.append(f"{key} = %s")
+            params.append(value)
+    if stopped:
+        sets.append("stopped_at = now()")
+    params.append(session_id)
+    sql = (
+        f"UPDATE companion_venue_sessions SET {', '.join(sets)}"
+        " WHERE session_id = %s AND state = ANY(%s) RETURNING session_id"
+    )
+    return sql, tuple(params)

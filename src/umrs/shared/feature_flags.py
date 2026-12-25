@@ -101,7 +101,8 @@ FLAGS: dict[str, FeatureFlag] = {
         owner="session hosts (ADR-098, gap rows D-09/D-48)",
         introduced_in="SH-H3a (host agent API)",
         expires=_d("2027-06-30"),
-        purpose="Serve /umrs/hosts to outbound agent hosts. Off by default: the "
+        purpose="Serve /umrs/hosts to outbound agent hosts, and let session "
+        "placement choose an enrolled agent host (SH-H3c). Off by default: the "
         "routes take no user identity. Retire once the first agent host has "
         "run sessions; past the date the routes refuse every host.",
     ),

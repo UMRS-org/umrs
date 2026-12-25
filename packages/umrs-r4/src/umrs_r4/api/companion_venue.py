@@ -153,7 +153,17 @@ def build_venue_service(pool: Any, *, job_store: Any = None) -> FrontendVenueSer
         policy_store=PolicyRuleStore(pool),
         host_registry=hosts,
         host_load=load,
+        host_work=_host_work(pool, broker, site),
     )
+
+
+def _host_work(pool: Any, broker: Any, site: str) -> Any:
+    """ADR-098 D-3: this site's assignments when agent hosts take work
+    (``UMRS_HOST_AGENT_API_ENABLED`` and the hosts registry on), else None:
+    placement then chooses inline hosts only, as before."""
+    from umrs_r4.venues.agent_sessions import build_host_work
+
+    return build_host_work(pool, broker, site)
 
 
 def _host_sources(pool: Any, site: str) -> tuple[Any, Any]:
