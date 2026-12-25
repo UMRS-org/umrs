@@ -91,6 +91,7 @@ MODEL_CALL_CENSUS = {
     "knowledge/llm_chat.py": "given_backend",  # the transport of the gated callers
     "orchestrator/slurm_vision_script.py": "given_backend",  # job script text
     "pipeline_sdk/endpoint.py": "given_backend",  # the step's forwarder socket
+    "pipeline_sdk/model_key.py": "given_backend",  # which key goes to a base already chosen
     "pipeline_sdk/templates/llm_step.py": "given_backend",
     "pipeline_sdk/templates/vision_step.py": "given_backend",
     "security_watch/model_contract.py": "given_backend",  # transport injected
