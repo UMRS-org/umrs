@@ -181,7 +181,7 @@ def test_the_platform_resolver_parses_sacct():
         calls.append(command)
         if "--name" in command:
             return 0, "101|2026-11-09T01:00:00\n102|2026-11-09T01:01:00\n"
-        return 0, "101|COMPLETED|00:01:00|cpu=1|1|2026-11-09T01:00:00|2026-11-09T01:01:00\n"
+        return 0, "101|COMPLETED|00:01:00|cpu=1|1|2026-11-09T01:00:00|2026-11-09T01:01:00|cpu\n"
 
     resolver = PlatformResolver(run)
     assert resolver.match({"tag": "umrs-step-x"}, T0) == [("101", "2026-11-09T01:00:00"), ("102", "2026-11-09T01:01:00")]

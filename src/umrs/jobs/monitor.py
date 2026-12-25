@@ -395,7 +395,8 @@ class AttemptMonitor:
             return []
 
     def _apply_cancelled(self, attempt: JobAttempt, result) -> None:
-        """Mark the job cancelled after its backend confirms cancellation."""
+        """Mark the job cancelled after its backend confirms cancellation,
+        unless it has left this attempt (InvalidTransitionError)."""
         self._timeout_streaks.pop(attempt.attempt_id, None)
         reason = (result.exit_reason or "cancelled").removeprefix("cancelled: ")
         if result.metrics:
@@ -403,6 +404,7 @@ class AttemptMonitor:
         self.job_store.cancel_job(
             attempt.job_id,
             reason=reason,
+            attempt_id=attempt.attempt_id,
         )
         METRICS.monitor_check("cancelled")
         logger.info(f"Attempt {attempt.attempt_id} cancelled")

@@ -39,6 +39,11 @@ CONSOLE_CALLBACK_PATH = "/auth/web-login/callback"
 #: A host with one spelling, so that two can be compared as text: a browser reads
 #: others (percent signs, other alphabets, numbers) as a host written differently.
 _PLAIN_HOST = re.compile(r"([a-z0-9-]+\.)*[a-z][a-z0-9-]*")
+#: Our own callback route under a login path that a client can find: it takes
+#: plain segments only, and never the bare origin.
+_OWN_CALLBACK = re.compile(
+    r"https://[^/]+(/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)+/callback"
+)
 
 
 class ConfigError(ValueError):
@@ -90,6 +95,13 @@ class ProviderSettings:
     accepted_amr: tuple[str, ...] = ()
     #: Sent as ``acr_values`` when a second factor is asked for.
     requested_acr: str = ""
+
+    @property
+    def login_address(self) -> str:
+        """Where clients reach this issuer: our callback route is under it. The
+        ``iss`` that names the issuer to a client (after RFC 9207). The setting
+        ``issuer`` names it to the sites and may be any text."""
+        return self.redirect_uri.removesuffix("/callback")
 
 
 @dataclass(frozen=True)
@@ -436,7 +448,18 @@ def _provider(
         requested_acr=" ".join(requested) if asked else "",
     )
     section.done()
+    _check_client_callback(found)
     return found
+
+
+def _check_client_callback(provider: ProviderSettings) -> None:
+    """Our callback route tells the client which issuer answers. The client
+    compares that with the address it began at, so it has to be the same one."""
+    if provider.client_callback and not _OWN_CALLBACK.fullmatch(provider.redirect_uri):
+        raise ConfigError(
+            "provider.client_callback needs a provider.redirect_uri that is this "
+            "issuer's own https address <login path>/callback"
+        )
 
 
 def _old_token_secret(mode: str, env: Mapping[str, str]) -> str:

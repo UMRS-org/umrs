@@ -163,6 +163,7 @@ def _listed_row(row: Any) -> dict[str, Any]:
         "data_class": row[7] if len(row) > 7 else "sensitive",
         "ask_mode": row[8] if len(row) > 8 else "",
         "pause_triggers": _as_triggers(row[9] if len(row) > 9 else None),
+        "declined_proposal_retention_days": row[10] if len(row) > 10 else None,
     }
 
 
@@ -176,7 +177,8 @@ class ProjectStore:
         cur = self._conn.cursor()
         cur.execute(
             "SELECT project_id, name, owner_id, status, retired_at, created_at,"
-            " updated_at, data_class, ask_mode, pause_triggers"
+            " updated_at, data_class, ask_mode, pause_triggers,"
+            " declined_proposal_retention_days"
             " FROM projects WHERE project_id = %s",
             (project_id,),
         )
@@ -194,6 +196,7 @@ class ProjectStore:
             "data_class": row[7] if len(row) > 7 else "sensitive",
             "ask_mode": row[8] if len(row) > 8 else "",
             "pause_triggers": _as_triggers(row[9] if len(row) > 9 else None),
+            "declined_proposal_retention_days": row[10] if len(row) > 10 else None,
         }
 
     def create(
@@ -281,7 +284,8 @@ class ProjectStore:
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         cur.execute(
             "SELECT project_id, name, owner_id, status, retired_at, created_at,"
-            " updated_at, data_class, ask_mode, pause_triggers"
+            " updated_at, data_class, ask_mode, pause_triggers,"
+            " declined_proposal_retention_days"
             " FROM projects" + where + " ORDER BY created_at",
             tuple(params),
         )
@@ -346,6 +350,20 @@ class ProjectStore:
         if row is None:
             raise RuntimeError(f"project update lost (project_id={project_id})")
         return row
+
+    def set_proposal_retention(
+        self, project_id: str, days: int | None
+    ) -> dict[str, Any]:
+        """ADR-118 D-6: days a declined knowledge proposal is kept (None = the
+        default; the ROUTE enforces owner-or-admin, the column its limits)."""
+        cur = self._conn.cursor()
+        cur.execute(
+            "UPDATE projects SET declined_proposal_retention_days = %s,"
+            " updated_at = now() WHERE project_id = %s",
+            (days, project_id),
+        )
+        self._conn.commit()
+        return self.get(project_id)
 
     def get_budget(self, project_id: str) -> dict[str, Any]:
         """Budget row for the project (zeros = uncapped when absent; no
@@ -474,6 +492,17 @@ class ProjectPatchBody(BaseModel):
             "or non-http(s) scheme)"
         ),
     )
+    # The limits are the column's CHECK (migration 0173). Strict: ``true`` is not 1.
+    declined_proposal_retention_days: int | None = Field(
+        default=None,
+        strict=True,
+        ge=1,
+        le=36500,
+        description=(
+            "ADR-118 D-6: with action='set_proposal_retention' — days a declined "
+            "knowledge proposal is kept; null = the default"
+        ),
+    )
 
 
 def _store_dep(request: Request):
@@ -523,12 +552,18 @@ def _explicit_ask_policy(body: ProjectPatchBody) -> tuple[str, list[str]]:
 
 def _authorize_patch(row: dict[str, Any], action: str, identity: Any) -> None:
     """The PATCH action is known and the caller is the owner or an admin."""
-    if action not in ("retire", "set_data_class", "set_ask_policy", *PROVIDER_ACTIONS):
+    if action not in (
+        "retire",
+        "set_data_class",
+        "set_ask_policy",
+        "set_proposal_retention",
+        *PROVIDER_ACTIONS,
+    ):
         raise_typed(
             PlatformError.projects(
                 "bad_request",
                 "action must be 'retire', 'set_data_class', 'set_ask_policy', "
-                "'allow_provider' or 'remove_provider'",
+                "'set_proposal_retention', 'allow_provider' or 'remove_provider'",
             )
         )
     if not identity.is_admin and (identity.user_id or "") != row["owner_id"]:
@@ -577,8 +612,59 @@ def _set_data_class_audited(
     return updated
 
 
+def _require_person(request: Request) -> None:
+    """Refuse an agent's request and one made inside a work-level scope."""
+    from umrs.shared.compat_names import is_agent_request, is_scoped_request
+
+    if is_agent_request(request.headers) or is_scoped_request(request.headers):
+        raise_typed(
+            PlatformError.projects(
+                "forbidden",
+                "the retention of declined proposals is set by a person, not by an agent",
+            )
+        )
+
+
+def _set_proposal_retention_audited(
+    store: ProjectStore, row: dict[str, Any], body: ProjectPatchBody, identity: Any
+) -> dict[str, Any]:
+    """'set_proposal_retention' (ADR-118 D-6): write the days and audit the act.
+
+    A shorter time makes the next purge delete more, so the audit event keeps
+    the stored value before and after (None = the default).
+    """
+    if "declined_proposal_retention_days" not in body.model_fields_set:
+        raise_typed(
+            PlatformError.projects(
+                "bad_request",
+                "set_proposal_retention requires declined_proposal_retention_days: "
+                "a number of days, or null for the default",
+            )
+        )
+    days = body.declined_proposal_retention_days
+    updated = store.set_proposal_retention(row["project_id"], days)
+    from .audit_events import emit_audit
+
+    actor = (identity.user_id or "").strip()
+    emit_audit(
+        "project.proposal_retention_changed",
+        actor=actor,
+        project_id=row["project_id"],
+        outcome="success",
+        scope="project",
+        details={
+            "from_days": row.get("declined_proposal_retention_days"),
+            "to_days": days,
+            "owner_id": row["owner_id"],
+            "by_admin": bool(identity.is_admin) and actor != row["owner_id"],
+        },
+    )
+    return updated
+
+
 def _row_response(row: dict[str, Any]) -> dict[str, Any]:
     from umrs.knowledge.ask_policy import stage_for
+    from umrs.knowledge.proposal_retention import DEFAULT_RETENTION_DAYS
 
     return {
         "project_id": row["project_id"],
@@ -592,6 +678,9 @@ def _row_response(row: dict[str, Any]) -> dict[str, Any]:
         "maturity_stage": stage_for(
             row.get("ask_mode", ""), list(row.get("pause_triggers") or [])
         ),
+        # ADR-118 D-6: the days in effect (the project's own or the default)
+        "declined_proposal_retention_days": row.get("declined_proposal_retention_days")
+        or DEFAULT_RETENTION_DAYS,
         "retired_at": row.get("retired_at"),
         "created_at": row.get("created_at"),
         "updated_at": row.get("updated_at"),
@@ -795,13 +884,16 @@ def get_project(
 def patch_project(
     project_id: str,
     body: ProjectPatchBody,
+    request: Request,
     store: ProjectStore = Depends(_store_dep),
     identity: CallerIdentity = Depends(get_caller_identity),
 ) -> dict[str, Any]:
     """Owner-or-admin actions: 'retire' (tombstone, never DELETE),
     'set_data_class' (ADR-062), 'set_ask_policy' (D-33 default; explicit
-    fields or an ADR-066 amendment 3 maturity stage) and 'allow_provider' /
-    'remove_provider' (the project's own provider hosts, migration 0164).
+    fields or an ADR-066 amendment 3 maturity stage), 'allow_provider' /
+    'remove_provider' (the project's own provider hosts, migration 0164) and
+    'set_proposal_retention' (ADR-118 D-6: days a declined knowledge proposal
+    is kept, null = the default; never on an agent's request).
     # auth: verified
     """
     try:
@@ -821,6 +913,10 @@ def patch_project(
         return {"status": "ok", "project": _row_response(row)}
     if body.action == "set_data_class":
         row = _set_data_class_audited(store, row, body, identity)
+        return {"status": "ok", "project": _row_response(row)}
+    if body.action == "set_proposal_retention":
+        _require_person(request)
+        row = _set_proposal_retention_audited(store, row, body, identity)
         return {"status": "ok", "project": _row_response(row)}
     row = store.retire(project_id)
     return {"status": "ok", "project": _row_response(row)}

@@ -44,6 +44,18 @@ _LIVE = frozenset({_PLANNED, _QUEUED, _RUNNING})
 _DONE = frozenset({JobStatus.COMPLETED.value, JobStatus.ALL_COMPLETE.value})
 _STOPPED = frozenset({_FAILED, _CANCELLED})
 
+_ACTIVE = sorted(status.value for status in ACTIVE_ATTEMPT_STATUSES)
+
+#: Whether attempt ``a`` is the one job ``j`` runs on. A RUNNING row without an
+#: active attempt runs on its newest one; a fan-out parent has none.
+RUNS_ON = """
+    (j.active_attempt_id = a.attempt_id
+     OR (j.active_attempt_id IS NULL AND j.fan_out_child_job_ids IS NULL
+         AND NOT EXISTS (SELECT 1 FROM job_attempts n
+                         WHERE n.job_id = j.job_id
+                           AND n.attempt_no > a.attempt_no)))
+"""
+
 _HAS_BLOCK = "jsonb_typeof(spec->'_fan_out') = 'object'"
 
 Row = dict[str, Any]
@@ -216,6 +228,21 @@ def lock_family_of_attempt(conn: Any, attempt_id: str) -> None:
         lock_family(conn, row["job_id"])
 
 
+def lock_running_on(conn: Any, job_id: str, attempt_id: str) -> bool:
+    """:func:`lock_family`, and whether the job runs on that live attempt."""
+    lock_family(conn, job_id)
+    with _cursor(conn) as cur:
+        cur.execute(
+            f"""
+            SELECT 1 FROM jobs j JOIN job_attempts a ON a.job_id = j.job_id
+            WHERE j.job_id = %s AND a.attempt_id = %s
+              AND j.status = %s AND a.status = ANY(%s) AND {RUNS_ON}
+            """,
+            (job_id, attempt_id, _RUNNING, _ACTIVE),
+        )
+        return cur.fetchone() is not None
+
+
 def _read_children(cur: Any, parent: Row) -> tuple[dict[str, Row], dict[str, str]]:
     cur.execute(
         "SELECT job_id, status, spec->'_fan_out' AS fan_out FROM jobs "
@@ -260,7 +287,7 @@ def _end_attempts(cur: Any, rows: list[Row], reason: str) -> None:
             _now(),
             f"cancelled: {reason}",
             [row["job_id"] for row in rows],
-            sorted(status.value for status in ACTIVE_ATTEMPT_STATUSES),
+            _ACTIVE,
         ),
     )
 
