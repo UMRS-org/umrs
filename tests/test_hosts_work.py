@@ -222,12 +222,19 @@ def test_the_janitor_reads_no_assignment_unless_enabled(monkeypatch):
 # ── the happy path and the assignment's states ──────────────────────────────
 
 
-ANSWER_KEYS = {"assignment", "stops", "poll_seconds", "heartbeat_seconds", "down_after_seconds"}
+ANSWER_KEYS = {
+    "assignment",
+    "stops",
+    "live",
+    "poll_seconds",
+    "heartbeat_seconds",
+    "down_after_seconds",
+}
 ASSIGNMENT_KEYS = {"assignment_id", "session_id", "role", "sandbox", "worker", "lease"}
 LEASE_KEYS = {"lease_id", "token", "expires_at", "max_lifetime_at"}
 
 
-def test_a_claim_hands_out_one_sandbox_once(site):
+def test_a_claim_hands_out_one_sandbox_and_no_other_once_it_started(site):
     key = site.up()
     assert site.claim(key).json()["assignment"] is None
     assert site.work.offer(HOST, sandbox(), WORKER, job_id="job-1").state == "offered"
@@ -240,7 +247,8 @@ def test_a_claim_hands_out_one_sandbox_once(site):
     )
     assert given["sandbox"] == sandbox_document(sandbox())
     assert given["worker"] == worker_document(WORKER)
-    assert site.claim(key).json()["assignment"] is None  # handed out once
+    site.report(key, given["assignment_id"], "started")
+    assert site.claim(key).json()["assignment"] is None  # nothing else is offered
 
 
 def test_the_lease_is_the_workers_and_bound_to_the_claiming_host(site):
@@ -432,7 +440,9 @@ def test_a_work_token_is_no_heartbeat_and_no_general_token(site, use):
 def test_a_work_token_is_for_one_body(site):
     key = site.up()
     first = site.claimed(key, "sess-1")["assignment_id"]
+    site.report(key, first, "started")
     second = site.claimed(key, "sess-2")["assignment_id"]
+    assert second != first
     signed = {"assignment_id": first, "event": "heartbeat"}
     token = site.use_token(key, "report", signed)
     for sent in (
@@ -777,15 +787,40 @@ def test_pg_claim_report_stop_ack(pg_pool):
     assert again.offered_at is not None
 
 
+def _statuses(answers: list[Any]) -> list[int]:
+    return [r.status_code for r in answers]
+
+
+def _states(site: WorkSite) -> list[str]:
+    return [a.state for a in site.work.live_on_host(HOST)]
+
+
+def _handed(answers: list[Any]) -> tuple[set[str], set[str], set[str]]:
+    """(assignment ids, lease ids, lease tokens) of the answers that hold one."""
+    held = list(filter(None, (r.json()["assignment"] for r in answers)))
+    return (
+        {given["assignment_id"] for given in held},
+        {given["lease"]["lease_id"] for given in held},
+        {given["lease"]["token"] for given in held},
+    )
+
+
 def test_pg_two_claims_at_once_get_one_assignment(pg_pool):
     site = WorkSite(pg_pool)
     key = site.up()
     site.work.offer(HOST, sandbox(), WORKER)
     tokens = [site.use_token(key, "claim", {}) for _ in range(8)]
     answers = _together(lambda t: site.post("claim", t, {}), tokens)
-    assert [r.status_code for r in answers] == [200] * 8
-    handed = [r.json()["assignment"] for r in answers if r.json()["assignment"]]
-    assert len(handed) == 1
+    assert _statuses(answers) == [200] * 8
+    # One assignment and one lease, whichever answers carry it: a claim
+    # repeated before the start is reported gets the same one again, and
+    # only the token of the last answer opens anything.
+    ids, leases, tokens = _handed(answers)
+    assert (len(ids), len(leases)) == (1, 1)
+    broker = SecretBroker(db_pool=pg_pool, venue=VENUE)
+    known = list(filter(None, map(broker.lease_by_plaintext_token, tokens)))
+    assert len(known) == 1
+    assert _states(site) == ["claimed"]
     conn = pg_pool.getconn()
     with conn.cursor() as cur:
         cur.execute("SELECT count(*) FROM secret_leases WHERE session_id = 'sess-1'")

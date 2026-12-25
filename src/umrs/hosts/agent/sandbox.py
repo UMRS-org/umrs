@@ -13,6 +13,10 @@ seams that runtime already has:
   server, so binding and revoking are no-ops here;
 - the *podman runner* adds three labels to the worker container. That is
   how a restarted agent finds the sandboxes it started.
+
+With a ``relay`` (``umrs.hosts.agent.relay``) the runtime also gives the
+sidecar the host's token, which the server asks for beside a lease of an
+agent host, and :meth:`Sandboxes.refresh` renews it.
 """
 
 from __future__ import annotations
@@ -26,7 +30,13 @@ from types import SimpleNamespace
 from typing import Any
 
 from umrs.hosts.agent.guard import ASSIGNMENT_ID, SESSION_ID, Offer
-from umrs.hosts.inline import InlineHostRuntime, TeardownError
+from umrs.hosts.agent.relay import RelayRefused
+from umrs.hosts.inline import (
+    HOST_TOKEN_DIR,
+    InlineHostRuntime,
+    TeardownError,
+    sidecar_name,
+)
 from umrs.hosts.runtime import (
     SESSION_DIR_ROOT,
     PodmanRunner,
@@ -122,16 +132,24 @@ class Sandboxes:
         *,
         podman: PodmanRunner = default_podman_runner,
         session_root: Path = SESSION_DIR_ROOT,
+        relay: Any = None,
     ) -> None:
         self._host_id = host_id
         self._podman = podman
         self._root = Path(session_root)
+        #: ``umrs.hosts.agent.relay.RelayToken``; None = no host token is
+        #: given to a sidecar (its worker's lease is then refused).
+        self._relay = relay
 
     def _runtime(
         self, broker: _HandedLease, spec: WorkerSpec, podman: PodmanRunner
     ) -> InlineHostRuntime:
         return InlineHostRuntime(
-            broker, lambda _cfg: spec, podman=podman, session_root=self._root
+            broker,
+            lambda _cfg: spec,
+            podman=podman,
+            session_root=self._root,
+            host_token=self._relay.write if self._relay is not None else None,
         )
 
     def start(self, offer: Offer) -> Started:
@@ -152,7 +170,13 @@ class Sandboxes:
         except TeardownError as exc:
             logger.warning("sandbox %s: %s", offer.session_id, exc)
             return Started(False, "teardown", clean=False)
+        except RelayRefused:
+            logger.warning(
+                "sandbox %s: no host token for its sidecar", offer.session_id
+            )
+            return Started(False, "host_token", clean=False)
         except _PODMAN_FAILURES as exc:
+            # The class only: an error text may quote what it was given.
             logger.warning(
                 "sandbox %s: podman %s", offer.session_id, type(exc).__name__
             )
@@ -180,6 +204,31 @@ class Sandboxes:
             logger.warning("sandbox %s: podman %s", session_id, type(exc).__name__)
             return False
         return True
+
+    def refresh(self, session_id: str) -> bool:
+        """A fresh host token for the sandbox's sidecar, which is then told
+        to read it. False when it could not be done (try again soon); True
+        also when this host gives its sidecars no token."""
+        if self._relay is None:
+            return True
+        try:
+            if not (self._root / session_id).is_dir():
+                return False
+            self._relay.write(self._root / session_id / HOST_TOKEN_DIR)
+            proc = self._podman("kill", "--signal", "HUP", sidecar_name(session_id))
+        except (*_PODMAN_FAILURES, ValueError) as exc:
+            logger.warning(
+                "sandbox %s: host token not renewed (%s)",
+                session_id,
+                type(exc).__name__,
+            )
+            return False
+        if proc.returncode != 0:
+            # No podman text: only that it failed.
+            logger.warning(
+                "sandbox %s: the sidecar did not take the signal", session_id
+            )
+        return proc.returncode == 0
 
     def found(self) -> list[Found] | None:
         """The worker containers that carry this host's label, running or
