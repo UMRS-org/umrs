@@ -10,7 +10,8 @@ The server side is off by default (`UMRS_HOST_AGENT_API_ENABLED`).
 
 ## What the host needs
 
-- Python with `umrs[server]` and `cryptography` installed, as the user that
+- Python with `umrs`, `umrs-protocol` and `cryptography` installed (no extra of
+  `umrs`: the agent imports nothing of the server), as the user that
   owns the sandboxes (not root).
 - Rootless podman for that user, a podman network named `egress-net`, and the
   images listed below already pulled or pullable.
