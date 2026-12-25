@@ -29,6 +29,8 @@ class _Graph:
     def __init__(self) -> None:
         self.project = f"keep-{uuid.uuid4().hex[:8]}"
         self.art = f"art-{self.project}"
+        self.file = f"node-file-{self.art}"
+        self.queued: list[Any] = []
 
     def run(self, steps: Any) -> Any:
         async def go() -> Any:
@@ -66,9 +68,9 @@ class _Graph:
 def graph(monkeypatch):
     monkeypatch.setattr(ka, "_resolve_knowledge_dsn", lambda: _URL)
     monkeypatch.setattr(ka, "_build_s3_client", lambda _spec: (None, "bucket"))
-    monkeypatch.setattr(ka, "_enqueue_embed_job", lambda *_a: None)
     monkeypatch.setattr(ka, "_derive_a2l_link", lambda *_a, **_kw: None)
     made = _Graph()
+    monkeypatch.setattr(ka, "_enqueue_embed_job", lambda *a: made.queued.extend(a[3]))
     monkeypatch.setattr(ka, "_understand_bytes", lambda *_a: made.stored_bytes)
     made.sql(
         "INSERT INTO knowledge_artifacts (artifact_id, content_hash, kind, project_id, "
@@ -156,13 +158,105 @@ def test_an_agents_job_leaves_an_established_document_alone(graph, monkeypatch, 
     with monkeypatch.context() as older:
         older.setattr(ka, "_KNOWLEDGE_EXTRACTOR_VERSION", "1.1.0")
         graph.understand(b"the person's text")
-    file_node = f"node-file-{graph.art}"
-    before, irs = graph.node(file_node), _current_irs(graph)
+    before, irs = graph.node(graph.file), _current_irs(graph)
+    graph.queued.clear()
     found = graph.understand(b"the agent's text", **actor)
-    assert graph.node(file_node) == before
+    assert graph.node(graph.file) == before
     assert _current_irs(graph) == irs == [before["source_ir"]]
     assert (found["established_kept"], found["nodes_created"]) == (1, 0)
+    assert "established document" in found["kept_documents"][0]["reason"]
     assert graph.ref.endswith("|kept=1")
+    assert graph.queued == []  # its embed job would bring the agent's bytes
+
+
+def _in_graph(graph: _Graph, name: str) -> tuple[str, str]:
+    """A named graph's id and the id of its file node of the artifact."""
+    graph_id = f"g-{name}-{graph.project}"
+    return graph_id, f"node-file-{graph_id}-{graph.art}"
+
+
+@pytest.mark.parametrize("actor", [AGENT, SCOPED])
+def test_an_agent_may_propose_the_document_in_another_graph(graph, monkeypatch, actor):
+    """The person's document, its IR included, stays what it was."""
+    with monkeypatch.context() as older:
+        older.setattr(ka, "_KNOWLEDGE_EXTRACTOR_VERSION", "1.1.0")
+        graph.understand(b"same text")
+    before = graph.node(graph.file)
+    graph.queued.clear()
+    other, file_node = _in_graph(graph, "b")
+    found = graph.understand(b"same text", graph_id=other, **actor)
+    assert graph.node(file_node)["status"] == "proposed"
+    assert graph.node(graph.file) == before
+    assert _current_irs(graph) == [before["source_ir"]]
+    assert "established_kept" not in found
+    assert len(graph.queued) == 1
+
+
+def test_a_stale_copy_elsewhere_does_not_stop_an_agent(graph, monkeypatch):
+    with monkeypatch.context() as older:
+        older.setattr(ka, "_KNOWLEDGE_EXTRACTOR_VERSION", "1.1.0")
+        graph.understand(b"same text")
+    graph.understand(b"same text", graph_id=_in_graph(graph, "b")[0])
+    irs = _current_irs(graph)
+    other, file_node = _in_graph(graph, "c")
+    graph.understand(b"same text", graph_id=other, **AGENT)
+    assert graph.node(file_node)["source_ir"] == irs[0]
+    assert _current_irs(graph) == irs
+
+
+def test_an_agent_leaves_a_document_a_person_is_adding(graph, monkeypatch):
+    """The person's IR is stored, its file node is not: extraction runs."""
+    extract, found = ka._nodes_edges_for_artifact, []
+
+    def extracting(*args: Any, **kw: Any) -> Any:
+        if not found:
+            found.append({})
+            found.append(graph.understand(b"the agent's text", **AGENT))
+        return extract(*args, **kw)
+
+    monkeypatch.setattr(ka, "_nodes_edges_for_artifact", extracting)
+    graph.understand(b"the person's text")
+    node = graph.node(graph.file)
+    assert (node["status"], node["content"]["excerpt"]) == ("established", "the person's text")
+    assert _current_irs(graph) == [node["source_ir"]]
+    assert "not written it yet" in found[1]["kept_documents"][0]["reason"]
+
+
+def test_an_agents_new_reading_of_its_own_document_becomes_current(graph, monkeypatch):
+    with monkeypatch.context() as older:
+        older.setattr(ka, "_KNOWLEDGE_EXTRACTOR_VERSION", "1.1.0")
+        graph.understand(b"old", **AGENT)
+    graph.understand(b"new", **AGENT)
+    node = graph.node(graph.file)
+    assert node["content"]["excerpt"] == "new"
+    assert _current_irs(graph) == [node["source_ir"]]
+
+
+def test_a_person_makes_an_agents_reading_current(graph):
+    """An IR an agent's job stored as superseded is not stuck there."""
+    graph.understand(b"the person's text")
+    other, file_node = _in_graph(graph, "b")
+    graph.understand(b"other text", graph_id=other, **AGENT)
+    irs, agents = _current_irs(graph), graph.node(file_node)["source_ir"]
+    assert irs == [graph.node(graph.file)["source_ir"]] != [agents]
+    graph.understand(b"other text", graph_id=other)
+    assert _current_irs(graph) == [agents]
+
+
+def test_two_understand_jobs_decide_on_an_ir_one_after_the_other(graph):
+    async def steps(store: KnowledgeStore) -> bool:
+        async def second() -> None:
+            async with ka._artifact_ir_lock(store, graph.art):
+                pass
+
+        async with ka._artifact_ir_lock(store, graph.art):
+            waiting = asyncio.create_task(second())
+            await asyncio.sleep(0.3)
+            waited = not waiting.done()
+        await waiting
+        return waited
+
+    assert graph.run(steps)
 
 
 def test_a_persons_reingest_still_updates_the_document(graph, monkeypatch):
@@ -170,7 +264,7 @@ def test_a_persons_reingest_still_updates_the_document(graph, monkeypatch):
         older.setattr(ka, "_KNOWLEDGE_EXTRACTOR_VERSION", "1.1.0")
         graph.understand(b"old text")
     found = graph.understand(b"new text")
-    assert graph.node(f"node-file-{graph.art}")["content"]["excerpt"] == "new text"
+    assert graph.node(graph.file)["content"]["excerpt"] == "new text"
     assert "established_kept" not in found
 
 
@@ -187,7 +281,7 @@ def test_an_established_row_of_an_agents_document_is_kept_and_counted(graph, act
         "WHERE project_id = $1 AND node_id LIKE 'node-sem-%'",
         graph.project,
     )
-    graph.sql("DELETE FROM knowledge_nodes WHERE node_id = $1", f"node-file-{graph.art}")
+    graph.sql("DELETE FROM knowledge_nodes WHERE node_id = $1", graph.file)
     found = graph.understand(_GRAPH_JSON, **actor)
     kept = graph.sql(
         "SELECT content->>'note' FROM knowledge_nodes "
@@ -237,3 +331,12 @@ def test_an_agents_run_keeps_a_persons_artifact_node(graph, monkeypatch, spec):
     _record(graph, monkeypatch, "produced", spec)
     node = graph.node(graph.art)
     assert (node["status"], node["content"]["produced_by_job_id"]) == ("established", first)
+
+
+@pytest.mark.parametrize("spec", [AGENT, SCOPED])
+def test_a_persons_run_establishes_the_artifact_node_it_replaces(graph, monkeypatch, spec):
+    agents = _record(graph, monkeypatch, "produced", spec)
+    run = _record(graph, monkeypatch, "produced", {})
+    node = graph.node(graph.art)
+    assert (node["status"], node["content"]["produced_by_job_id"]) == ("established", run)
+    assert graph.node(f"prod-job-{agents}")["status"] == "proposed"

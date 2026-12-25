@@ -595,6 +595,7 @@ class KnowledgeStore:
         content: dict[str, Any],
         content_hash: str,
         version: int = 1,
+        status: str = "current",
     ) -> bool:
         """Insert IR write-once (ON CONFLICT DO NOTHING for idempotency).
 
@@ -605,7 +606,7 @@ class KnowledgeStore:
                 result = await conn.execute(
                     """INSERT INTO knowledge_ir
                        (ir_id, artifact_id, version, ir_type, content, content_hash, status)
-                       VALUES ($1, $2, $3, $4, $5, $6, 'current')
+                       VALUES ($1, $2, $3, $4, $5, $6, $7)
                        ON CONFLICT (ir_id) DO NOTHING""",
                     ir_id,
                     artifact_id,
@@ -613,6 +614,7 @@ class KnowledgeStore:
                     ir_type,
                     content,
                     content_hash,
+                    status,
                 )
                 inserted = result != "INSERT 0 0"
                 return inserted

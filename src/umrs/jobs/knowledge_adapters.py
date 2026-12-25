@@ -25,7 +25,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
     from umrs.knowledge.artifact_storage import ArtifactStorage
@@ -131,8 +131,9 @@ class KnowledgeUnderstandResult:
     # ADR-116 D-7: proposed same_as edges written at the end of the run.
     same_as_proposed: int = 0
     # ADR-118 D-7: established rows an agent's job left as they were. A
-    # document it left whole counts as one.
+    # document it left whole counts as one, and kept_documents says why.
     established_kept: int = 0
+    kept_documents: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -153,6 +154,8 @@ class KnowledgeEmbedResult:
     # Vectors of rewritten chunks that another model name held in the same
     # space, or that recorded the text the chunk had before (integrator).
     vectors_removed: int = 0
+    # ADR-118 D-7: established chunks the store kept, vector included.
+    established_kept: int = 0
     # Artifacts whose text was read only up to _embed_read_bytes (cycle-3 P1):
     # their last chunks may end at the cut, so they are not written.
     cut_texts: set[str] = field(default_factory=set)
@@ -1046,9 +1049,12 @@ class KnowledgeUnderstandBackend(OrchestratorBackend):
         # no site embedder is configured. An artifact this stage failed by
         # name has no file node to hang chunks on: it is not sent on, where it
         # would only fail its three embed attempts (ADR-093 D-11, wave F).
+        # Nor is a document this stage left whole (ADR-118 D-7).
         embed_sources = [
             src
-            for src in _not_failed(sources, result.failed_items)
+            for src in _not_failed(
+                sources, result.failed_items + result.kept_documents
+            )
             if not names_no_object(str(src.get("source_ref") or ""))
         ]
         if embed_sources:
@@ -2291,9 +2297,12 @@ _CURRENT_IR_SQL = (
 _NEXT_IR_VERSION_SQL = (
     "SELECT COALESCE(MAX(version), 0) + 1 FROM knowledge_ir WHERE artifact_id = $1"
 )
+_IR_STATUS_SQL = "SELECT status FROM knowledge_ir WHERE ir_id = $1"
 _RETIRE_OLDER_IRS_SQL = (
-    "UPDATE knowledge_ir SET status = 'superseded' "
-    "WHERE artifact_id = $1 AND ir_id <> $2 AND status = 'current'"
+    "UPDATE knowledge_ir "
+    "SET status = CASE WHEN ir_id = $2 THEN 'current' ELSE 'superseded' END "
+    "WHERE artifact_id = $1 AND ((ir_id <> $2 AND status = 'current') "
+    "OR (ir_id = $2 AND status = 'superseded'))"
 )
 
 
@@ -2325,8 +2334,8 @@ async def _next_ir_version(store: Any, artifact_id: str) -> int:
 
 
 async def _retire_older_irs(store: Any, artifact_id: str, ir_id: str) -> None:
-    """Mark the artifact's other current IRs superseded, so one IR (this
-    extractor's) is current. Best-effort, logged."""
+    """Make this IR the artifact's one current IR: the others are marked
+    superseded. Best-effort, logged."""
     try:
         await store._pool.execute(  # type: ignore[union-attr]
             _RETIRE_OLDER_IRS_SQL, artifact_id, ir_id
@@ -2414,24 +2423,59 @@ async def _already_understood(
     return not inserted and await _graph_written(store, job, artifact_id, ir_id)
 
 
-_ESTABLISHED_DOCUMENT_SQL = (
-    "SELECT 1 FROM knowledge_nodes WHERE project_id = $1 AND node_type = 'file' "
-    "AND content->>'artifact_id' = $2 AND status = 'established' "
-    "AND source_ir IS DISTINCT FROM $3 LIMIT 1"
+# ADR-118 D-7: how an agent's IR ($3) of artifact $2 stands to what is there.
+# "Pending": an IR of this extractor ($5) without a file node, which a job
+# stores before it extracts. "Held": a current IR no proposed document alone
+# stands on.
+_AGENT_IR_SQL = """
+WITH files AS (
+    SELECT status, source_ir, graph_id FROM knowledge_nodes
+     WHERE project_id = $1 AND node_type = 'file' AND content->>'artifact_id' = $2),
+others AS (
+    SELECT i.content->>'extractor_version' = $5 AS this_extractor,
+           (SELECT bool_and(f.status = 'proposed') FROM files f
+             WHERE f.source_ir = i.ir_id) AS all_proposed
+      FROM knowledge_ir i
+     WHERE i.artifact_id = $2 AND i.ir_id <> $3 AND i.status = 'current')
+SELECT EXISTS (SELECT 1 FROM files WHERE status = 'established'
+                AND graph_id = ANY($4::text[]) AND source_ir IS DISTINCT FROM $3),
+       EXISTS (SELECT 1 FROM others WHERE this_extractor AND all_proposed IS NULL),
+       EXISTS (SELECT 1 FROM others WHERE all_proposed IS NOT TRUE)
+"""
+
+
+async def _agent_ir_plan(
+    store: Any, job: Job, artifact_id: str, ir_id: str
+) -> tuple[str, bool]:
+    """``(why the job leaves the document whole or "", whether its IR may
+    become the artifact's current one)`` (ADR-118 D-7). An agent never reads
+    an established document of the target graph another way (other bytes, or
+    another extractor), and never retires an IR that is not an agent's: the
+    bundle export and the dashboard read the current one."""
+    if not _caused_by_agent(job):
+        return "", True
+    project_id = job_project(job)
+    graphs = _graph_family(project_id, str(job.spec.get("graph_id") or ""))
+    args = (project_id, artifact_id, ir_id, graphs, _KNOWLEDGE_EXTRACTOR_VERSION)
+    established, pending, held = await store._pool.fetchrow(_AGENT_IR_SQL, *args)
+    if established:
+        return "the graph holds an established document read otherwise", False
+    if pending:
+        return "another job has read the document otherwise and not written it yet", False
+    return "", not held
+
+
+# Two understand jobs of one artifact decide on its IR one after the other.
+_ARTIFACT_IR_LOCK_SQL = (
+    "SELECT 1 FROM knowledge_artifacts WHERE artifact_id = $1 FOR NO KEY UPDATE"
 )
 
 
-async def _stands_on_another_ir(
-    store: Any, job: Job, artifact_id: str, ir_id: str
-) -> bool:
-    """ADR-118 D-7: whether an agent's job reads the artifact otherwise than a
-    document a person established (other bytes, or another extractor). Its IR
-    would become the artifact's current one, which the bundle export and the
-    dashboard read, so the job leaves the whole document alone."""
-    if not _caused_by_agent(job):
-        return False
-    args = (job_project(job), artifact_id, ir_id)
-    return bool(await store._pool.fetchval(_ESTABLISHED_DOCUMENT_SQL, *args))
+@asynccontextmanager
+async def _artifact_ir_lock(store: Any, artifact_id: str) -> Any:
+    async with store._pool.acquire() as conn, conn.transaction():
+        await conn.execute(_ARTIFACT_IR_LOCK_SQL, artifact_id)
+        yield
 
 
 def _understand_bytes(
@@ -2556,11 +2600,17 @@ async def _understand_input(
 
 
 async def _store_ir(
-    store: Any, ir: Any, artifact_id: str, kind: str, result: KnowledgeUnderstandResult
+    store: Any,
+    ir: Any,
+    artifact_id: str,
+    kind: str,
+    result: KnowledgeUnderstandResult,
+    current: bool = True,
 ) -> bool | None:
     """Insert the IR write-once under the artifact's next row version and
-    retire the older ones. True = inserted, False = there already, None =
-    failed (recorded on *result*).
+    retire the older ones; with ``current`` False it is stored as superseded
+    and retires none. True = inserted, False = there already, None = failed
+    (recorded on *result*).
 
     A kind with no IR type is refused, not stored as a document: a run output
     is first sent here as "s3_uri", and that write-once IR would block the
@@ -2581,14 +2631,38 @@ async def _store_ir(
             content=ir.to_dict(),
             content_hash=ir.content_hash,
             version=version,
+            **({} if current else {"status": "superseded"}),
         )
     except Exception as exc:  # noqa: BLE001 — best-effort adapter path, reported not raised
         logger.error("IR insert failed: %s: %s", artifact_id, exc)
         result.failed_items.append({"artifact_id": artifact_id, "error": str(exc)})
         return None
-    if inserted:
+    if current and (inserted or await _is_superseded(store, ir.ir_id)):
         await _retire_older_irs(store, artifact_id, ir.ir_id)
     return bool(inserted)
+
+
+async def _is_superseded(store: Any, ir_id: str) -> bool:
+    return await store._pool.fetchval(_IR_STATUS_SQL, ir_id) == "superseded"
+
+
+async def _decide_ir(
+    store: Any,
+    job: Job,
+    ir: Any,
+    artifact_id: str,
+    kind: str,
+    result: KnowledgeUnderstandResult,
+) -> bool | None:
+    """:func:`_store_ir` as :func:`_agent_ir_plan` allows it, under the
+    artifact's lock. None also for a document the job leaves whole."""
+    async with _artifact_ir_lock(store, artifact_id):
+        kept, current = await _agent_ir_plan(store, job, artifact_id, ir.ir_id)
+        if kept:
+            result.kept_documents.append({"artifact_id": artifact_id, "reason": kept})
+            _note_kept(result, artifact_id, 1)
+            return None
+        return await _store_ir(store, ir, artifact_id, kind, result, current)
 
 
 async def _ir_to_graph(
@@ -2601,10 +2675,12 @@ async def _ir_to_graph(
 ) -> bool:
     """Store the IR; whether its graph rows are still to be written. Every
     other outcome is recorded on *result*."""
-    if await _stands_on_another_ir(store, job, artifact_id, ir.ir_id):
-        _note_kept(result, artifact_id, 1)
+    try:
+        inserted = await _decide_ir(store, job, ir, artifact_id, kind, result)
+    except Exception as exc:  # noqa: BLE001 — fails this artifact alone, by name
+        logger.error("IR of %s not stored: %s", artifact_id, exc)
+        result.failed_items.append({"artifact_id": artifact_id, "error": f"IR: {exc}"})
         return False
-    inserted = await _store_ir(store, ir, artifact_id, kind, result)
     if inserted is None:
         return False
     if await _already_understood(store, job, artifact_id, inserted, ir.ir_id):
@@ -3841,6 +3917,7 @@ _OPTIONAL_RESULT_KEYS = (
     "extract_notes",
     "same_as_proposed",
     "established_kept",
+    "kept_documents",
 )
 
 
@@ -4346,15 +4423,25 @@ def _chunk_content(
     return content, None if nul else search_text
 
 
-# ADR-118 D-7: the tier of the artifact's file node and of its stored chunks.
+# ADR-118 D-7: the tier of the artifact's file node and of its stored chunks,
+# locked so that nobody establishes one while the job writes.
 _DOCUMENT_TIERS_SQL = (
     "SELECT n.node_type = 'file', n.status, n.content->>'origin_actor', "
-    "n.content->>'job_id' FROM knowledge_nodes n "
+    "n.content->>'job_id', n.node_id FROM knowledge_nodes n "
     "WHERE n.node_id IN (SELECT unnest($1::text[]) "
     "UNION SELECT e.source_id FROM knowledge_edges e "
     "WHERE e.target_id = ANY($1::text[]) AND e.relation_type = 'part_of') "
-    "AND (n.node_type = 'file' OR n.content->>'kind' = 'chunk')"
+    "AND (n.node_type = 'file' OR n.content->>'kind' = 'chunk') "
+    "FOR NO KEY UPDATE OF n"
 )
+
+
+class _ChunkTier(NamedTuple):
+    """The stamp of a write's proposed chunks (``{}``: all established), and
+    the stored chunks that are established and stay so."""
+
+    stamp: dict[str, Any]
+    established: frozenset[str] = frozenset()
 
 
 def _chunk_edge_id(target: _ChunkTarget, index: int) -> str:
@@ -4385,18 +4472,21 @@ def _agent_stamp(job: Any) -> dict[str, Any]:
     }
 
 
-async def _chunk_stamp(
-    conn: Any, target: _ChunkTarget, own: dict[str, Any]
-) -> dict[str, Any] | None:
-    """The stamp this write's chunks carry (``{}``: established), or None when
-    the write must not happen: an agent never rewrites chunks that are
-    established. Another job (a re-embed) keeps a proposed document proposed."""
-    ids = [target.file_node_id, target.chunk_id(0)]
+async def _chunk_tier(
+    conn: Any, target: _ChunkTarget, own: dict[str, Any], bound: int
+) -> _ChunkTier | None:
+    """The tier this write's chunks take, or None when the write must not
+    happen: an agent never rewrites chunks that are established. Another job
+    (a re-embed) writes them all, and keeps a proposed document proposed.
+    ``bound``: the chunk ids the write can touch without a part_of edge."""
+    ids = [target.file_node_id, *(target.chunk_id(i) for i in range(bound))]
     rows = await conn.fetch(_DOCUMENT_TIERS_SQL, ids)
+    established = frozenset(
+        str(row[4]) for row in rows if not row[0] and row[1] == "established"
+    )
     if own:
-        kept = any(not row[0] and row[1] == "established" for row in rows)
-        return None if kept else own
-    return _stored_stamp(rows)
+        return None if established else _ChunkTier(own)
+    return _ChunkTier(_stored_stamp(rows), established)
 
 
 def _stored_stamp(rows: list[Any]) -> dict[str, Any]:
@@ -4430,11 +4520,13 @@ async def _write_chunk(
     chunk: dict[str, Any],
     vector: Any,
     model_name: str,
-    stamp: dict[str, Any] | None = None,
-) -> str:
+    tier: _ChunkTier,
+) -> str | None:
     """One chunk node, its part_of edge and its vector, on ``conn`` (the
-    artifact's transaction); returns the chunk's md5 (the body's). With a
-    ``stamp`` the two rows land proposed and carry it."""
+    artifact's transaction); returns the chunk's md5 (the body's), or None
+    when the store kept an established chunk, whose vector then stays too.
+    With a stamp the rows land proposed and carry it, except a chunk that is
+    established already."""
     from umrs.knowledge.store import KnowledgeEdge, KnowledgeNode
 
     chunk_id = target.chunk_id(index)
@@ -4459,9 +4551,11 @@ async def _write_chunk(
         content={"kind": "part_of", "origin": "knowledge_embed"},
         graph_id=target.graph_id,
     )
-    if stamp:
-        (node,), (edge,) = _as_proposed_tier([node], [edge], stamp=stamp)
-    await store.upsert_node(node, conn=conn)
+    if tier.stamp:
+        (proposed,), (edge,) = _as_proposed_tier([node], [edge], stamp=tier.stamp)
+        node = node if chunk_id in tier.established else proposed
+    if await store.upsert_node(node, conn=conn) is False:
+        return None
     await store.upsert_edge(edge, conn=conn)
     await store.upsert_node_embedding(
         chunk_id, model_name, vector, content_hash=chunk_md5, conn=conn
@@ -4497,21 +4591,22 @@ async def _drop_chunks_from(
 
 
 async def _drop_stale_vectors(
-    conn: Any, target: _ChunkTarget, md5s: list[str], model_name: str
+    conn: Any, target: _ChunkTarget, md5s: list[str | None], model_name: str
 ) -> int:
     """Delete the written chunks' vectors under other model names that are
     stale: same space, or another text's md5, on ``conn`` (the artifact's
-    transaction). Returns the rows removed."""
+    transaction). A None md5 is a chunk that was not written. Returns the
+    rows removed."""
     from umrs.knowledge.retrieval.dense import same_space_pattern
     from umrs.knowledge.text_embedder import embedding_space
 
-    if not md5s:
+    written = {target.chunk_id(i): md5 for i, md5 in enumerate(md5s) if md5}
+    if not written:
         return 0
-    ids = [target.chunk_id(i) for i in range(len(md5s))]
     status = await conn.execute(
         _DELETE_STALE_VECTORS_SQL,
-        ids,
-        list(md5s),
+        list(written),
+        list(written.values()),
         model_name,
         embedding_space(model_name),
         same_space_pattern(model_name),
@@ -4530,7 +4625,7 @@ async def _write_embedded_chunks(
 ) -> None:
     """Write chunk nodes + part_of edges + vectors for one artifact.
 
-    ``job`` gives the rows their tier (:func:`_chunk_stamp`, ADR-118 D-7).
+    ``job`` gives the rows their tier (:func:`_chunk_tier`, ADR-118 D-7).
 
     Honest writes (ADR-093 D-11): after writing n chunks, the artifact's
     chunks n.. from an earlier cut are deleted with their vectors, and so are
@@ -4568,7 +4663,7 @@ async def _write_embedded_chunks(
         await _require_embedding_space(conn, model_name)
         await _require_artifact_row(conn, wanted)
         target = await _resolve_target(conn, wanted)
-        tier = await _chunk_stamp(conn, target, _agent_stamp(job))
+        tier = await _chunk_tier(conn, target, _agent_stamp(job), cap)
         if tier is None:
             logger.info("embed: %s keeps its established chunks", artifact_id)
             result.skipped += 1
@@ -4580,7 +4675,9 @@ async def _write_embedded_chunks(
         await _tag_chunks(conn, target, len(pairs), job)
         removed = await _drop_chunks_from(conn, target, len(pairs), cap) if pairs else 0
         stale = await _drop_stale_vectors(conn, target, md5s, model_name)
-    result.nodes_embedded += len(pairs)
+    kept = md5s.count(None)
+    result.nodes_embedded += len(pairs) - kept
+    result.established_kept += kept
     if not pairs:
         return
     result.chunks_removed += removed
@@ -4658,7 +4755,7 @@ async def _require_artifact_row(conn: Any, target: _ChunkTarget) -> None:
 # into graph '' under their source scope (ids ``node-file-g-<src>-<art>``),
 # and a re-embed must replace those chunks in place, not write a chunk 0
 # whose edge has no target (review chunk-data-6, 2026-10-10). The lock makes
-# two embed writers of one document wait for each other (``_chunk_stamp``).
+# two embed writers of one document wait for each other (``_chunk_tier``).
 _FILE_NODE_SQL = (
     "SELECT 1 FROM knowledge_nodes WHERE node_id = $1 AND project_id = $2 "
     "FOR NO KEY UPDATE"
@@ -5058,7 +5155,7 @@ class KnowledgeEmbedBackend(OrchestratorBackend):
         return (
             f"knowledge_embed|project={project_id}|lane={chunk_embedder.lane}|"
             f"embedded={result.nodes_embedded}|skipped={result.skipped}|"
-            f"failed={len(result.failed_items)}"
+            f"failed={len(result.failed_items)}|kept={result.established_kept}"
         )
 
 
@@ -6277,16 +6374,28 @@ def _artifact_ids(deduped: list[dict[str, Any]]) -> list[str]:
     return [aid for art in deduped if (aid := art.get("artifact_id", ""))]
 
 
+# KN-1: the upsert keeps a stored row's tier, so a person's record over an
+# agent's stayed proposed. The upsert replaced the content: a stamp here is
+# an agent's later write.
+_ESTABLISH_RECORDS_SQL = (
+    "UPDATE knowledge_nodes SET status = 'established' WHERE project_id = $1 "
+    "AND node_id = ANY($2::text[]) AND status = 'proposed' "
+    "AND content->>'origin_actor' IS NULL"
+)
+
+
 async def _write_run_rows(store: Any, nodes: list, edges: list, job: Any) -> None:
     """Write a run's own records in the tier of who caused it (KN-1):
     proposed and stamped with the run for an agent's or a scoped run,
     established for a person's. A scoped run's rows go in and are tagged in
     one transaction (ADR-108 D-4): a failure fails them all. A root run's
     take one statement each; an edge that fails is logged by name and the
-    rest still go in."""
+    rest still go in. A person's record also establishes the proposed row it
+    replaced."""
     from umrs.knowledge.actors import AGENT_ACTOR
 
-    if _caused_by_agent(job):
+    by_agent = _caused_by_agent(job)
+    if by_agent:
         stamp = {"origin_actor": AGENT_ACTOR, "job_id": job.job_id}
         nodes, edges = _as_proposed_tier(nodes, edges, stamp=stamp)
     scope = _job_scope(job, nodes[0].project_id)
@@ -6294,6 +6403,9 @@ async def _write_run_rows(store: Any, nodes: list, edges: list, job: Any) -> Non
         kept = sum(await _write_scoped_rows(store, nodes, edges, scope))
     else:
         kept = await _write_root_rows(store, nodes, edges)
+    if not by_agent:
+        ids = [node.node_id for node in nodes]
+        await store._pool.execute(_ESTABLISH_RECORDS_SQL, nodes[0].project_id, ids)
     if kept:
         logger.info("run %s left %d established graph rows as they were", job.job_id, kept)
 
