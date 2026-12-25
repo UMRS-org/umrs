@@ -464,6 +464,7 @@ def _semantic_row(row: Any) -> SemanticNodeRow:
 
 #: Postgres SQLSTATE of a unique violation (asyncpg ``UniqueViolationError``).
 _UNIQUE_VIOLATION = "23505"
+_REDACTED = "UR001"  # raised by a trigger of migration 0178
 
 
 def is_unique_violation(exc: BaseException) -> bool:
@@ -474,6 +475,10 @@ def is_unique_violation(exc: BaseException) -> bool:
 class ArtifactWriteError(RuntimeError):
     """An artifact row that was not written, named (ADR-093 D-11, wave F):
     the caller must not send its id down the chain."""
+
+
+class ArtifactRedacted(ArtifactWriteError):
+    """The project erased these bytes on request (migration 0178)."""
 
 
 _INSERT_ARTIFACT_SQL = """INSERT INTO knowledge_artifacts
@@ -611,6 +616,8 @@ class KnowledgeStore:
                     *scoped,
                 )
         except Exception as exc:
+            if getattr(exc, "sqlstate", None) == _REDACTED:
+                raise ArtifactRedacted(str(exc)) from exc
             if not (content_hash and is_unique_violation(exc)):
                 raise
             return await self._stored_after_race(artifact_id, content_hash, project_id)

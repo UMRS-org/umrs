@@ -1171,6 +1171,7 @@ def _run_ingest_sync(
     success_descs: list[dict[str, Any]] = []
 
     from umrs.knowledge.client_provenance import attach_provenance, attach_scope_path
+    from umrs.knowledge.redaction import discard_refused
 
     for src_spec in source_refs:
         start = len(success_descs)
@@ -1199,6 +1200,7 @@ def _run_ingest_sync(
     stored = _store_artifacts_in_db_sync(
         project_id, success_descs, contributor=_ingest_contributor(job, project_id)
     )
+    discard_refused(s3_client, bucket, project_id, success_descs, stored.failed)
     _drop_rowless(stored, result, success_ids, success_descs)
 
     KnowledgeEvent(
@@ -2495,7 +2497,8 @@ async def _graph_written(
 
 _ARTIFACT_ROW_SQL = (
     "SELECT 1 FROM knowledge_artifacts WHERE artifact_id = $1 "
-    "AND project_id = $2 AND status = 'active'"
+    "AND project_id = $2 AND status = 'active' "
+    "AND NOT coalesce(metadata, '{}'::jsonb) ? 'redacted'"
 )
 
 
@@ -2517,6 +2520,8 @@ async def _artifact_row_absent(store: Any, job: Job, artifact_id: str) -> str:
     """Why the artifact's active row cannot be confirmed in the job's
     project, or why the job's graph takes no more rows of it, or ``""``. A
     probe error answers absent: fail closed, by name."""
+    from umrs.knowledge.redaction import derivation_refusal
+
     project_id = job_project(job)
     graphs = _graph_family(project_id, str(job.spec.get("graph_id") or ""))
     try:
@@ -2525,9 +2530,10 @@ async def _artifact_row_absent(store: Any, job: Job, artifact_id: str) -> str:
         )
         if found:
             return await _contribution_removed(store._pool, artifact_id, graphs)
+        redacted = await derivation_refusal(store._pool, artifact_id)
     except Exception as exc:  # noqa: BLE001 — fail closed, named
         return f"artifact row unreadable: {exc}"
-    return (
+    return redacted or (
         f"artifact row absent: {artifact_id} has no active row in project "
         f"{project_id} (re-ingest it)"
     )
@@ -4910,7 +4916,8 @@ def _kept_chunks(
 _ARTIFACT_ROW_LOCK_SQL = (
     "SELECT CASE WHEN metadata ? 'ocr' THEN 'ocr' ELSE 'row' END "
     "FROM knowledge_artifacts WHERE artifact_id = $1 "
-    "AND project_id = $2 AND status = 'active' FOR SHARE"
+    "AND project_id = $2 AND status = 'active' "
+    "AND NOT coalesce(metadata, '{}'::jsonb) ? 'redacted' FOR SHARE"
 )
 
 
@@ -4927,8 +4934,11 @@ async def _require_artifact_row(conn: Any, target: _ChunkTarget) -> bool:
         _ARTIFACT_ROW_LOCK_SQL, target.artifact_id, target.project_id
     )
     if not row:
+        from umrs.knowledge.redaction import derivation_refusal
+
         raise _ArtifactRowAbsent(
-            f"artifact row absent: {target.artifact_id} has no active row in "
+            await derivation_refusal(conn, target.artifact_id)
+            or f"artifact row absent: {target.artifact_id} has no active row in "
             f"project {target.project_id}; no chunk written (re-ingest it)"
         )
     graphs = _graph_family(target.project_id, target.graph_id)

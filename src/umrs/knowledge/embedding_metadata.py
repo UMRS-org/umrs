@@ -120,7 +120,11 @@ def _stale_where(
     clauses, scheme_params = _scheme_clauses(chunk_scheme, project_id)
     stale += clauses
     params += scheme_params
-    where = f"status = 'active' AND ({' OR '.join(stale)})"
+    # A document held by a redaction (migration 0178) is not embedded again.
+    where = (
+        "status = 'active' AND NOT coalesce(metadata, '{}'::jsonb) ? 'redacted' "
+        f"AND ({' OR '.join(stale)})"
+    )
     if project_id:
         where += " AND project_id = %s"
         params.append(project_id)

@@ -96,8 +96,20 @@ _ARTIFACT_REFS_SQL = (
     "FROM knowledge_artifacts WHERE project_id = $1 AND status = 'active'"
 )
 _PROJECT_FACTS_SQL = "SELECT owner_id, data_class FROM projects WHERE project_id = $1"
+_REDACTED_NODES_SQL = (
+    "SELECT node_id FROM knowledge_nodes "
+    "WHERE project_id = $1 AND invalid_reason = 'redacted'"
+)
 # Artifact texts held at once while slicing (chunks arrive grouped by artifact).
 _DOCUMENT_CACHE = 8
+
+
+def _without_held(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The rows whose file may go into the raw plane. The file of a document
+    that names an erased person stays here (ADR-118 D-6); the mark is dropped
+    from its row, because an importer is not bound by it."""
+    held = [r for r in rows if (r["metadata"] or {}).pop("redacted", None)]
+    return [r for r in rows if r not in held]
 
 
 class BundleIntegrityError(RuntimeError):
@@ -591,6 +603,7 @@ class KnowledgeExportEngine:
         # documented ad-hoc read (reconciliation_snapshot: null).
         snapshot = self._resolve_export_snapshot(project_id)
         excluded = snapshot.excluded_node_ids if snapshot is not None else frozenset()
+        excluded |= await self._redacted_nodes(project_id)
         table_counts = await self._dump_core_tables(project_id, writer, excluded)
         table_counts["node_embeddings"] = (
             await self._dump_node_embeddings(project_id, writer, excluded),
@@ -664,6 +677,11 @@ class KnowledgeExportEngine:
             degraded=bool(self._embeddings_note),
             degraded_reason=self._embeddings_note,
         )
+
+    async def _redacted_nodes(self, project_id: str) -> frozenset[str]:
+        """The tombstones of erased nodes (ADR-118 D-6): no bundle has them."""
+        rows = await self._read_rows(_REDACTED_NODES_SQL, project_id)
+        return frozenset(str(r["node_id"]) for r in rows)
 
     # ── Serialization helpers ─────────────────────────────────────────────────
 
@@ -793,7 +811,7 @@ class KnowledgeExportEngine:
         artifact_rows = [self._serialize_artifact(a) for a in artifacts]
         for row in artifact_rows:
             self._stamp_identity(row)
-        self._artifact_rows = artifact_rows
+        self._artifact_rows = _without_held(artifact_rows)
         await writer.write_artifacts(artifact_rows)
         logger.info(
             "Exported %d/%d artifacts for project=%s",
@@ -802,6 +820,7 @@ class KnowledgeExportEngine:
             project_id,
         )
 
+        # An erased document has an archived IR and is not listed here.
         irs = await self._store.list_irs(project_id=project_id)
         doc_rows = [self._serialize_ir(ir) for ir in irs]
         await writer.write_documents(doc_rows)
@@ -1272,7 +1291,8 @@ class KnowledgeExportEngine:
 
 _CATALOG_EXPORT_SQL = """SELECT s3_key, project_id, state, summary,
        deterministic_summary, perception_summary, perception_model, tags,
-       filename_signals, detected_modality, visibility, created_at, updated_at
+       filename_signals, detected_modality, visibility, node_id, created_at,
+       updated_at
   FROM catalog_objects
  WHERE project_id = $1 AND visibility <> 'ambient'
  ORDER BY created_at, s3_key"""
@@ -1295,6 +1315,8 @@ def _catalog_export_row(r: Any) -> dict[str, Any]:
         "filename_signals": _json_list(r["filename_signals"]),
         "detected_modality": r["detected_modality"] or "unknown",
         "visibility": r["visibility"],
+        # The document it describes: an importer that erased it skips the row.
+        "node_id": r["node_id"] or "",
         "created_at": _iso(r["created_at"]),
         "updated_at": _iso(r["updated_at"]),
     }

@@ -48,6 +48,7 @@ from .contributions import (
     title_for,
 )
 from .graph_registry import default_graph_id
+from .redaction import MARKER
 
 _ARTIFACTS_SQL = """SELECT artifact_id, project_id, metadata, source_ref
   FROM knowledge_artifacts
@@ -231,6 +232,14 @@ def _existing(conn: Any, artifacts: dict[str, _Artifact]) -> set[tuple[str, str,
     return {(str(a), str(g), str(u)) for a, g, u in rows if str(a) in artifacts}
 
 
+def _without_erased(
+    rows: list[Contribution], existing: set[tuple[str, str, str]]
+) -> list[Contribution]:
+    """Not the rows of a graph where an erased person contributed the artifact
+    (ADR-118 D-6): the job records still name them."""
+    return [r for r in rows if (r.artifact_id, r.graph_id, MARKER) not in existing]
+
+
 def _add_traced(plan: BackfillPlan, rows: list[Contribution], seen: set[tuple[str, str, str]]) -> None:
     """Each row once, skipping keys already written or planned."""
     for row in rows:
@@ -246,7 +255,7 @@ def plan_backfill(conn: Any, projects: list[str] | None = None) -> BackfillPlan:
     existing = _existing(conn, artifacts)
     attributed = {key[0] for key in existing}
     plan = BackfillPlan(already=len(attributed & set(artifacts)))
-    traced = _ingest_rows(conn, artifacts)
+    traced = _without_erased(_ingest_rows(conn, artifacts), existing)
     by_job = {row.artifact_id for row in traced} | attributed
     rest = [a for a in artifacts.values() if a.artifact_id not in by_job]
     graphs = _node_graphs(conn, rest)

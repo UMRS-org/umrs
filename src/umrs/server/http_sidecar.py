@@ -1258,6 +1258,7 @@ def _create_app():
     from umrs.api.knowledge_ontologies import router as knowledge_ontologies_router
     from umrs.api.knowledge_proposals import router as knowledge_proposals_router
     from umrs.api.knowledge_query import router as knowledge_query_router
+    from umrs.api.knowledge_redaction import router as knowledge_redaction_router
     from umrs.api.knowledge_upload import router as knowledge_upload_router
     from umrs.api.llm import router as llm_router
     from umrs.api.loop import router as loops_router
@@ -1447,6 +1448,7 @@ def _create_app():
     app.include_router(knowledge_upload_router)
     app.include_router(knowledge_attrition_router)
     app.include_router(knowledge_artifact_delete_router)
+    app.include_router(knowledge_redaction_router)  # ADR-118 D-6
     app.include_router(knowledge_v2_router)
     app.include_router(events_sse_router)
     app.include_router(llm_router)

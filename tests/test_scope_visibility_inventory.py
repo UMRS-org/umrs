@@ -87,6 +87,7 @@ EXCLUDED = {
     "knowledge/node_embedding_backfill.py": _MAINTENANCE,
     "knowledge/orphan_repair.py": _MAINTENANCE,
     "knowledge/plane_reconciler.py": _WHOLE,
+    "knowledge/redaction.py": "an erasure by an admin must reach the rows of every scope",
     "knowledge/retrieval/backfill.py": _MAINTENANCE,
     "knowledge/scope_tagging.py": _WRITE,
     "knowledge/typed_write.py": _WRITE,
