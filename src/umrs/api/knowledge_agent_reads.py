@@ -10,11 +10,15 @@ import json
 from dataclasses import asdict
 from typing import Any
 
-from fastapi import APIRouter, Query, Request
+from asyncpg.exceptions import QueryCanceledError
+from fastapi import APIRouter, Path, Query, Request
 
+from ..knowledge.agent_find import bounded_read
+from ..knowledge.agent_lineage import DEPTH_MAX, lineage_page, read_lineage
 from ..knowledge.store import _GRAPH_NEIGHBORS_MAX_LIMIT
 from ._access import graph_read_allowed
 from ._scope_identity import get_caller_scope
+from .knowledge_agent_find import _ID_MAX, _NODE_MISSING, _readable_scope, _timed_out
 from .knowledge_graphs import _knowledge_pool, _knowledge_store, _registry
 from .typed_errors import PlatformError, raise_typed
 
@@ -86,3 +90,30 @@ async def get_graph_neighbors(
         "offset": offset,
         "limit": limit,
     }
+
+
+@router.get("/{graph_id}/nodes/{node_id}/lineage")
+async def get_graph_lineage(
+    graph_id: str,
+    request: Request,
+    node_id: str = Path(..., min_length=1, max_length=_ID_MAX),
+    max_depth: int = Query(DEPTH_MAX, ge=0, le=DEPTH_MAX),
+    direction: str = Query("both", pattern="^(ancestors|descendants|both)$"),
+) -> dict[str, Any]:
+    """A graph-local PROV ancestor/descendant tree (``kg_lineage``)."""
+    scope = _readable_scope(request, graph_id)
+    pool = await _knowledge_pool(request)
+    try:
+        async with bounded_read(pool) as conn:
+            result = await read_lineage(
+                conn,
+                scope,
+                node_id,
+                max_depth=max_depth,
+                direction=direction,
+            )
+    except QueryCanceledError as exc:
+        _timed_out(exc)
+    if result.missing:
+        raise_typed(PlatformError.knowledgegraphs("not_found", _NODE_MISSING))
+    return lineage_page(scope, node_id, max_depth, result)
