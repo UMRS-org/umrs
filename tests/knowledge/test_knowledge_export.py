@@ -189,6 +189,7 @@ def fake_pool() -> MagicMock:
         pass
 
     pool.acquire = fake_acquire
+    pool.fetch = AsyncMock(return_value=[])  # no document stays behind
     pool.wait_closed = fake_wait_closed
 
     return pool
