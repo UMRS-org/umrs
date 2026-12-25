@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from umrs.audit.security_events import redact_details
 from umrs.security_watch.detectors import Hit
+from umrs.security_watch.redaction import redact_model_summary
 from umrs.shared.pg_calls import PgCalls
 
 if TYPE_CHECKING:
@@ -34,6 +35,8 @@ ACTIONS = frozenset(
         "revoke_companion_trust",
     }
 )
+VERDICTS = ("correct", "wrong", "unclear")
+MAX_LABEL_NOTE = 500
 MAX_EVIDENCE = 40
 MAX_PAGE = 500
 _SEVERITY = {
@@ -46,6 +49,24 @@ _INCIDENT_COLUMNS = (
     "incident_day, created_ts, tier"
 )
 _ACTION_COLUMNS = "action_id, incident_id, rule_id, action, target_id, mode, created_ts"
+_LABEL_COLUMNS = (
+    "label_id, action_id, incident_id, verdict, labelled_by, labelled_ts, note"
+)
+# One row per action type: would-be actions, first and last of them, and the
+# verdict counts of each action's newest label (older labels are kept, unread).
+_LABEL_COUNTS = (
+    "SELECT a.action, COUNT(*), MIN(a.created_ts), MAX(a.created_ts), "
+    "COUNT(*) FILTER (WHERE l.verdict = 'correct'), "
+    "COUNT(*) FILTER (WHERE l.verdict = 'wrong'), "
+    "COUNT(*) FILTER (WHERE l.verdict = 'unclear') "
+    "FROM security_watch_actions a "
+    "JOIN security_incidents i ON i.incident_id = a.incident_id "
+    "LEFT JOIN (SELECT DISTINCT ON (action_id) action_id, verdict "
+    "FROM security_watch_action_labels ORDER BY action_id, label_seq DESC) l "
+    "ON l.action_id = a.action_id "
+    "WHERE a.mode = 'shadow' AND (%s = '' OR i.venue = %s) "
+    "GROUP BY a.action ORDER BY a.action"
+)
 _ENRICHMENT_COLUMNS = (
     "incident_id, triage_state, triage_misuse, triage_severity, "
     "triage_needs_human, triage_scores, triage_model_role, triage_model_id, "
@@ -170,6 +191,75 @@ class ShadowAction:
             "mode": self.mode,
             "created_ts": self.created_ts,
         }
+
+
+@dataclass(frozen=True)
+class ActionLabel:
+    """One human verdict on one shadow action. Never shown to the watch's model."""
+
+    label_id: str
+    action_id: str
+    incident_id: str
+    verdict: str
+    labelled_by: str
+    labelled_ts: float
+    note: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "label_id": self.label_id,
+            "action_id": self.action_id,
+            "incident_id": self.incident_id,
+            "verdict": self.verdict,
+            "labelled_by": self.labelled_by,
+            "labelled_ts": self.labelled_ts,
+            "note": self.note,
+        }
+
+
+@dataclass(frozen=True)
+class LabelCounts:
+    """Per action type: would-be actions and the newest label of each."""
+
+    action: str
+    would_be_actions: int = 0
+    first_shadow_ts: float | None = None
+    last_shadow_ts: float | None = None
+    correct: int = 0
+    wrong: int = 0
+    unclear: int = 0
+
+
+def _label(row: Any) -> ActionLabel:
+    return ActionLabel(
+        label_id=str(row[0]),
+        action_id=str(row[1]),
+        incident_id=str(row[2]),
+        verdict=str(row[3]),
+        labelled_by=str(row[4]),
+        labelled_ts=float(row[5]),
+        note=str(row[6] or ""),
+    )
+
+
+def _label_counts(row: Any) -> LabelCounts:
+    return LabelCounts(
+        action=str(row[0]),
+        would_be_actions=int(row[1]),
+        first_shadow_ts=_optional_float(row[2]),
+        last_shadow_ts=_optional_float(row[3]),
+        correct=int(row[4]),
+        wrong=int(row[5]),
+        unclear=int(row[6]),
+    )
+
+
+def clean_label_note(note: Any) -> str:
+    """A label's note: at most 500 characters in, redacted, at most 500 kept."""
+    text = note if isinstance(note, str) else ""
+    if len(text) > MAX_LABEL_NOTE:
+        raise ValueError(f"label note exceeds {MAX_LABEL_NOTE} characters")
+    return redact_model_summary(text).strip()[:MAX_LABEL_NOTE]
 
 
 def _safe_id(value: Any) -> str:
@@ -638,3 +728,69 @@ class IncidentStore:
             return cur.fetchall()
 
         return [_action(row) for row in self._calls.run(_work)]
+
+    def label_action(
+        self,
+        *,
+        incident_id: str,
+        action_id: str,
+        verdict: str,
+        labelled_by: str,
+        note: str = "",
+        now: float | None = None,
+    ) -> ActionLabel | None:
+        """Append one human label; ``None`` when the incident has no such action.
+
+        Only an INSERT into the label table: the incident, the shadow action and
+        every notification stay as they were. An earlier label is superseded for
+        the precision read and kept.
+        """
+        if verdict not in VERDICTS:
+            raise ValueError(f"unknown label verdict {verdict!r}")
+        if not str(labelled_by or "").strip():
+            raise ValueError("a label needs the admin who gave it")
+        values = (
+            f"label:{uuid.uuid4().hex}",
+            verdict,
+            _safe_id(str(labelled_by).strip()),
+            time.time() if now is None else now,
+            clean_label_note(note),
+            action_id,
+            incident_id,
+        )
+
+        def _work(cur: Any) -> Any:
+            cur.execute(
+                f"INSERT INTO security_watch_action_labels ({_LABEL_COLUMNS}) "
+                "SELECT %s, a.action_id, a.incident_id, %s, %s, %s, %s "
+                "FROM security_watch_actions a "
+                "WHERE a.action_id = %s AND a.incident_id = %s "
+                f"RETURNING {_LABEL_COLUMNS}",
+                values,
+            )
+            return cur.fetchone()
+
+        row = self._calls.run(_work, write=True)
+        return _label(row) if row else None
+
+    def labels_for(self, incident_id: str) -> list[ActionLabel]:
+        """Every label of the incident's actions, oldest first (admin read only)."""
+
+        def _work(cur: Any) -> list[Any]:
+            cur.execute(
+                f"SELECT {_LABEL_COLUMNS} FROM security_watch_action_labels "
+                "WHERE incident_id = %s ORDER BY label_seq",
+                (incident_id,),
+            )
+            return cur.fetchall()
+
+        return [_label(row) for row in self._calls.run(_work)]
+
+    def label_counts(self, *, venue: str = "") -> list[LabelCounts]:
+        """Would-be actions and newest-label verdict counts per action type."""
+
+        def _work(cur: Any) -> list[Any]:
+            cur.execute(_LABEL_COUNTS, (venue, venue))
+            return cur.fetchall()
+
+        return [_label_counts(row) for row in self._calls.run(_work)]
