@@ -61,6 +61,14 @@ class _S3Config:
         return self.s3
 
 
+class _Jobs:
+    def create_job(self, **_kwargs):
+        return "step-image-job"
+
+    def enqueue_job(self, _job_id):
+        return None
+
+
 def _headers(user: str) -> dict[str, str]:
     return {"X-User-ID": user, "X-Verified-Project-ID": "project"}
 
@@ -79,6 +87,7 @@ def client_setup(monkeypatch):
         "bucket_owned_by",
         lambda bucket, user: bucket == f"{user}.bucket",
     )
+    monkeypatch.setattr("umrs.api.jobs.get_optional_job_store", lambda: _Jobs())
     return TestClient(app), store, s3
 
 

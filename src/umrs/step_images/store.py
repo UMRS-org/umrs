@@ -40,6 +40,7 @@ STEP_IMAGE_COLUMNS = (
     "created_at",
     "updated_at",
 )
+_STORE_COLUMNS = STEP_IMAGE_COLUMNS + ("object_version",)
 
 
 class StepImageTagConflict(ValueError):
@@ -64,11 +65,24 @@ def _now() -> str:
 
 def image_view(row: dict[str, Any]) -> dict[str, Any]:
     """Return a detached row with database timestamps in wire form."""
-    return {key: _iso(copy.deepcopy(row.get(key))) for key in STEP_IMAGE_COLUMNS}
+    view = {key: _iso(copy.deepcopy(row.get(key))) for key in STEP_IMAGE_COLUMNS}
+    if "object_version" in row:
+        view["object_version"] = _iso(copy.deepcopy(row["object_version"]))
+    return view
 
 
 def _ref(owner: str, name: str, tag: str) -> str:
     return f"{owner}/{name}:{tag}"
+
+
+def _same_object(row: dict[str, Any], archive_sha256: str, object_version: str | None) -> bool:
+    expected = object_version if object_version is not None else archive_sha256
+    stored_version = row.get("object_version")
+    if stored_version:
+        return expected == stored_version or (
+            object_version is None and expected == row.get("archive_sha256")
+        )
+    return row.get("archive_sha256") == expected
 
 
 def _check_caps(
@@ -112,8 +126,8 @@ def _validate_caps(
             raise ValueError(f"{label} must not be negative")
 
 
-_SELECT = f"SELECT {', '.join(STEP_IMAGE_COLUMNS)} FROM step_images"
-_RETURNING = f" RETURNING {', '.join(STEP_IMAGE_COLUMNS)}"
+_SELECT = f"SELECT {', '.join(_STORE_COLUMNS)} FROM step_images"
+_RETURNING = f" RETURNING {', '.join(_STORE_COLUMNS)}"
 _GET_SQL = _SELECT + " WHERE owner = %s AND name = %s AND tag = %s"
 _LIST_SQL = _SELECT + " WHERE owner = %s ORDER BY name, tag"
 _USAGE_SQL = (
@@ -125,11 +139,14 @@ _LOCK_OWNER_SQL = (
 _INSERT_SQL = (
     "INSERT INTO step_images"
     " (owner, name, tag, image_id, archive_sha256, diff_ids, base_image_id,"
-    " size_bytes, pinned) VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s)"
+    " size_bytes, pinned, object_version) VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)"
     + _RETURNING
 )
 _SET_STATUS_SQL = (
     "UPDATE step_images SET status = %s, reasons = %s::jsonb, updated_at = now()"
+    ", image_id = COALESCE(%s, image_id), archive_sha256 = COALESCE(%s, archive_sha256)"
+    ", diff_ids = COALESCE(%s::jsonb, diff_ids), base_image_id = COALESCE(%s, base_image_id)"
+    ", size_bytes = COALESCE(%s, size_bytes)"
     " WHERE owner = %s AND name = %s AND tag = %s AND status = 'pending'" + _RETURNING
 )
 _SET_PINNED_SQL = (
@@ -147,7 +164,7 @@ _DELETE_SQL = (
 
 
 def _row(row: tuple[Any, ...]) -> dict[str, Any]:
-    return image_view(dict(zip(STEP_IMAGE_COLUMNS, row)))
+    return image_view(dict(zip(_STORE_COLUMNS, row)))
 
 
 class StepImageStore:
@@ -200,6 +217,7 @@ class StepImageStore:
         size_bytes: int,
         *,
         pinned: bool = False,
+        object_version: str | None = None,
     ) -> dict[str, Any]:
         """Insert a pending image, or return the unchanged registered tag."""
         conn = self._pool.getconn()
@@ -210,7 +228,7 @@ class StepImageStore:
                 found = cur.fetchone()
                 if found is not None:
                     result = _row(found)
-                    if result["archive_sha256"] != archive_sha256:
+                    if not _same_object(result, archive_sha256, object_version):
                         raise StepImageTagConflict(
                             f"{_ref(owner, name, tag)} is already registered with another "
                             "archive SHA-256; tags never move"
@@ -239,6 +257,7 @@ class StepImageStore:
                             base_image_id,
                             size_bytes,
                             pinned,
+                            object_version or archive_sha256,
                         ),
                     )
                     result = _row(cur.fetchone())
@@ -257,6 +276,12 @@ class StepImageStore:
         tag: str,
         status: str,
         reasons: list[str],
+        *,
+        image_id: str | None = None,
+        archive_sha256: str | None = None,
+        diff_ids: list[str] | None = None,
+        base_image_id: str | None = None,
+        size_bytes: int | None = None,
     ) -> dict[str, Any] | None:
         if self.get(owner, name, tag) is None:
             return None
@@ -264,9 +289,11 @@ class StepImageStore:
             raise StepImageStatusError(
                 "step image status can become verified or rejected"
             )
-        rows = self._rows(
-            _SET_STATUS_SQL, (status, json.dumps(reasons), owner, name, tag)
-        )
+        rows = self._rows(_SET_STATUS_SQL, (
+            status, json.dumps(reasons), image_id, archive_sha256,
+            json.dumps(diff_ids) if diff_ids is not None else None,
+            base_image_id, size_bytes, owner, name, tag,
+        ))
         if rows:
             return _row(rows[0])
         current = self.get(owner, name, tag)
@@ -333,12 +360,13 @@ class InMemoryStepImageStore:
         size_bytes: int,
         *,
         pinned: bool = False,
+        object_version: str | None = None,
     ) -> dict[str, Any]:
         key = (owner, name, tag)
         with self._lock:
             existing = self._rows.get(key)
             if existing is not None:
-                if existing["archive_sha256"] != archive_sha256:
+                if not _same_object(existing, archive_sha256, object_version):
                     raise StepImageTagConflict(
                         f"{_ref(owner, name, tag)} is already registered with another "
                         "archive SHA-256; tags never move"
@@ -370,6 +398,7 @@ class InMemoryStepImageStore:
                 "last_used_at": None,
                 "created_at": now,
                 "updated_at": now,
+                "object_version": object_version or archive_sha256,
             }
             return image_view(self._rows[key])
 
@@ -380,6 +409,12 @@ class InMemoryStepImageStore:
         tag: str,
         status: str,
         reasons: list[str],
+        *,
+        image_id: str | None = None,
+        archive_sha256: str | None = None,
+        diff_ids: list[str] | None = None,
+        base_image_id: str | None = None,
+        size_bytes: int | None = None,
     ) -> dict[str, Any] | None:
         with self._lock:
             row = self._rows.get((owner, name, tag))
@@ -396,6 +431,15 @@ class InMemoryStepImageStore:
                 )
             row["status"] = status
             row["reasons"] = list(reasons)
+            for key, value in {
+                "image_id": image_id,
+                "archive_sha256": archive_sha256,
+                "diff_ids": diff_ids,
+                "base_image_id": base_image_id,
+                "size_bytes": size_bytes,
+            }.items():
+                if value is not None:
+                    row[key] = copy.deepcopy(value)
             row["updated_at"] = _now()
             return image_view(row)
 

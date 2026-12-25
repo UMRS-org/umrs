@@ -1645,6 +1645,12 @@ def _object_verify_backend() -> OrchestratorBackend:
     return ObjectVerifyBackend()
 
 
+def _step_image_check_backend() -> OrchestratorBackend:
+    from umrs.step_images.check_job import StepImageCheckBackend
+
+    return StepImageCheckBackend()
+
+
 def _source_import_backend() -> OrchestratorBackend:
     from .source_import import SourceImportBackend
 
@@ -1665,6 +1671,8 @@ _LAZY_BACKENDS: dict[JobType, Callable[[], OrchestratorBackend]] = {
     # ADR-115 D-5 (MB-S2c): OBJECT_VERIFY re-reads one object and records
     # its SHA-256 verdict on object_provenance.
     JobType.OBJECT_VERIFY: _object_verify_backend,
+    # ADR-110 I2d: archive inspection stays in the durable job runtime.
+    JobType.STEP_IMAGE_CHECK: _step_image_check_backend,
     # ADR-131 S-5: SOURCE_IMPORT hands one file to the transfer worker.
     JobType.SOURCE_IMPORT: _source_import_backend,
 }
@@ -1776,6 +1784,9 @@ def create_status_checker(
     from .object_verify import ObjectVerifyStatusChecker
 
     checker.register(JobType.OBJECT_VERIFY, ObjectVerifyStatusChecker())
+    from umrs.step_images.check_job import StepImageCheckStatusChecker
+
+    checker.register(JobType.STEP_IMAGE_CHECK, StepImageCheckStatusChecker())
     from .source_import import SourceImportStatusChecker
 
     checker.register(JobType.SOURCE_IMPORT, SourceImportStatusChecker())

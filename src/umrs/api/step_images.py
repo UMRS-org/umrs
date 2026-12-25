@@ -1,9 +1,10 @@
 """Owner-scoped registration of uploaded step-image archives (ADR-110 D-3).
 
-These routes register metadata only. They never upload or read archive bytes,
-and they do not make an image executable or trusted by a site (ADR-110 D-8).
-Until archive inspection runs, ``archive_sha256`` holds the object version
-(``VersionId``, or its ETag when the bucket has no version id).
+These routes register metadata and queue inspection only. They never upload
+or read archive bytes, and they do not make an image executable or trusted by
+a site (ADR-110 D-8). Until archive inspection runs, ``archive_sha256`` holds
+the object version (``VersionId``, or its ETag when the bucket has no version
+id).
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from umrs.step_images.store import (
@@ -77,6 +78,37 @@ def _object_version(head: dict[str, Any]) -> str:
     )
 
 
+def _queue_check(
+    *,
+    owner: str,
+    project_id: str,
+    body: RegisterStepImage,
+    version: str,
+    size_bytes: int,
+) -> None:
+    """Use the process's existing durable job store, when one is configured."""
+    from umrs.api.jobs import get_optional_job_store
+    from umrs.step_images.check_job import enqueue_check
+
+    job_store = get_optional_job_store()
+    if job_store is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Step-image check queue is unavailable; retry registration",
+        )
+    enqueue_check(
+        owner=owner,
+        name=body.name,
+        tag=body.tag,
+        bucket=body.bucket,
+        key=body.key,
+        version=version,
+        size_bytes=size_bytes,
+        project_id=project_id,
+        job_store=job_store,
+    )
+
+
 def _register(
     request: Request,
     body: RegisterStepImage,
@@ -90,16 +122,26 @@ def _register(
     client = bucket_store(body.bucket, project_id, default).get_client()
     head = _head_or_404(client, body.bucket, key)
     try:
-        return _store(request).register(
+        version = _object_version(head)
+        row = _store(request).register(
             owner=caller.user_id,
             name=body.name,
             tag=body.tag,
             image_id="",
-            archive_sha256=_object_version(head),
+            archive_sha256=version,
             diff_ids=[],
             base_image_id=None,
             size_bytes=int(head.get("ContentLength", 0)),
+            object_version=version,
         )
+        _queue_check(
+            owner=caller.user_id,
+            project_id=project_id,
+            body=body,
+            version=version,
+            size_bytes=int(head.get("ContentLength", 0)),
+        )
+        return row
     except StepImageTagConflict as exc:
         raise_typed(PlatformError.models("conflict", str(exc)), cause=exc)
     except StepImageCapExceeded as exc:

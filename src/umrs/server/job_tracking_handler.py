@@ -175,7 +175,10 @@ ADMIN_ONLY_JOB_TYPES = frozenset({JobType.SESSION_GC})
 
 
 #: Job types only one route makes, after checks the generic submit lacks.
-ROUTE_ONLY_JOB_TYPES = {JobType.SOURCE_IMPORT: "POST /umrs/sources/{id}/import"}
+ROUTE_ONLY_JOB_TYPES = {
+    JobType.SOURCE_IMPORT: "POST /umrs/sources/{id}/import",
+    JobType.STEP_IMAGE_CHECK: "POST /umrs/step-images",
+}
 
 
 def spec_resource_refusal(
