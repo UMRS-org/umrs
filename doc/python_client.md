@@ -262,10 +262,15 @@ file can change it after the plan was approved, also between attempts.
 UMRS does not read the script. A `#SBATCH` line in it can ask for more than
 the arguments, so `estimate_complete` is true only when the arguments name
 `--time`, a `--partition` the site has a profile of and one GPU request with
-its count (`--gpus=0` for none), and nothing
-UMRS cannot count, such as a job array. Where the partition allocates whole
+its count (`--gpus=0` for none), and nothing else that changes the amount,
+such as a job array. Where the partition allocates whole
 nodes, the plan counts every GPU of every node, and a GPU job must also name
 `--nodes`. With several partitions the plan counts the most expensive one.
+`max_gpu_hours` counts `--gres` and `--gpus-per-node` on every node, and every
+task of an array the arguments name; its `%limit` does not lower the hours.
+Of a range such as `--nodes=1-4` it counts the most nodes, but no more than
+`--ntasks`; on a shared partition the finished job is charged what it got.
+For an array `attempt_seconds` is the time of all its tasks together.
 `cpus` is null when the arguments do not determine it.
 
 `auto: true` says that no person approved the commit: it is refused when

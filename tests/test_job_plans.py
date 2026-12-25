@@ -22,6 +22,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from umrs import workflow_plans
+from umrs.api import job_plans
 from umrs.api import jobs as jobs_api
 from umrs.hpc_accounts import usage_ledger
 from umrs.jobs.hpc_ledger import script_estimate_complete
@@ -283,6 +284,35 @@ def test_a_repeat_is_answered_when_the_first_used_the_budget(server, monkeypatch
     assert _commit(server, plan).json()["job_id"] == first["job_id"]
 
 
+def _quote_otherwise(monkeypatch) -> None:
+    """The server now computes another amount, as after an upgrade."""
+    quote = job_plans._quote
+    monkeypatch.setattr(
+        job_plans, "_quote", lambda *args: {**quote(*args), "gpus": 99}
+    )
+
+
+def test_a_repeat_after_the_quote_changed_answers_the_started_job(server, monkeypatch):
+    """Told to plan again, the caller would run the script twice."""
+    plan = _plan(server)
+    first = _commit(server, plan).json()
+    _quote_otherwise(monkeypatch)
+    again = _commit(server, plan)
+    assert again.status_code == 200, again.text
+    assert (again.json()["job_id"], again.json()["existing_job"]) == (first["job_id"], True)
+
+
+@pytest.mark.parametrize("unqueued", [False, True])
+def test_a_script_that_did_not_start_is_still_checked(server, monkeypatch, unqueued):
+    plan = _plan(server)
+    if unqueued:
+        job_id = _commit(server, plan).json()["job_id"]
+        server.store.jobs[job_id].status = JobStatus.PLANNED
+    _quote_otherwise(monkeypatch)
+    assert "gpus changed" in _refused(_commit(server, plan), 409, "jobs.plan_stale")
+    assert all(j.status == JobStatus.PLANNED for j in server.store.jobs.values())
+
+
 def test_a_commit_queues_a_job_an_earlier_one_left_unqueued(server):
     plan = _plan(server)
     job_id = _commit(server, plan).json()["job_id"]
@@ -406,7 +436,8 @@ def test_auto_is_refused_when_the_arguments_do_not_bound_the_job(server):
         (["--gpus=1"], False),  # no time
         (["--time=0", "--gpus=0"], False),  # Slurm reads 0 as no limit
         (["--time=60", "--gpus-per-node=4"], False),
-        (["--time=60", "--gres=gpu:4", "--nodes=2"], False),
+        (["--time=60", "--gres=gpu:4", "--nodes=2"], True),
+        (["--time=60", "--gres=gpu:4"], False),
         (["--time=60", "--gpus=0", "--gres=gpu:8"], False),
         (["--time=60", "--gpus=0", "--gre=gpu:8"], False),  # an abbreviation
         (["--time=60", "--gpus=1", "--array=0-99"], False),

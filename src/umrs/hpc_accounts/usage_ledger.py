@@ -354,15 +354,29 @@ def _usage_time(value: Any) -> Any:
         return None
 
 
+def _charged_gpus(usage: dict[str, Any], estimated: int) -> int:
+    """The measured GPUs where the job shares its nodes with others: an
+    estimate counts the most nodes ``--nodes`` allows, and the job may get
+    fewer. Else (none measured, whole nodes or an unknown partition) never
+    fewer than *estimated*."""
+    from umrs.jobs.hpc_ledger import shares_nodes
+
+    measured = int(usage.get("alloc_gpus") or 0)
+    if 0 < measured < estimated and shares_nodes(str(usage.get("partition") or "")):
+        return measured
+    return max(measured, estimated)
+
+
 def _settled_row(
     unit: LedgerUnit, current: Any, usage: dict[str, Any], source: str
 ) -> dict[str, Any]:
-    """A measurement never counts fewer CPUs or GPUs than the attempt's
-    current row (its estimate: an accounting that does not track GPUs, or
-    tracks only typed ones, reports none; review 2026-11-09)."""
+    """A measurement never counts fewer CPUs than the attempt's current row,
+    nor fewer GPUs but as :func:`_charged_gpus` says (its estimate: an
+    accounting that does not track GPUs, or tracks only typed ones, reports
+    none; review 2026-11-09)."""
     row = _base_row(unit, current)
     cpus = max(int(usage.get("alloc_cpus") or 0), int(row["alloc_cpus"]))
-    gpus = max(int(usage.get("alloc_gpus") or 0), int(row["alloc_gpus"]))
+    gpus = _charged_gpus(usage, int(row["alloc_gpus"]))
     _with_amounts(row, cpus, gpus, int(usage.get("elapsed_s") or 0))
     row.update(state=str(usage.get("state") or "UNKNOWN").upper(), source=source)
     row.update(
@@ -414,7 +428,7 @@ def _check_budget(
             reserved_s,
             request_s,
             budget_s,
-            detail=f"project {project}: the GPU-time estimate is unbounded; name valid --time and GPU resources",
+            detail=f"project {project}: the GPU-time estimate is unbounded; name valid --time and GPU resources, and --nodes for GPUs per node",
         )
     if used_s + reserved_s + request_s > budget_s:
         raise BudgetExceeded(project, used_s, reserved_s, request_s, budget_s)
@@ -1111,6 +1125,7 @@ def usage_from_sacct(row: dict[str, Any]) -> dict[str, Any] | None:
         "alloc_gpus": parse_alloc_tres_gpus(str(row.get("alloc_tres") or "")),
         "start": _sacct_time(row.get("start")),
         "end": _sacct_time(row.get("end")),
+        "partition": str(row.get("partition") or ""),
     }
 
 

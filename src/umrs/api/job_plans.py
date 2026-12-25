@@ -529,13 +529,17 @@ def register(router: APIRouter) -> None:
         """
         from ..workflow_plans import plan_id_for
 
-        fields = _resolve(_verified(request, caller), caller)
+        planned = _verified(request, caller)
+        plan_id = plan_id_for(request.digest)
+        job = store.get_job_by_idempotency_key(caller.project_id, plan_id)
+        # Before the checks: a caller told to plan again would run it twice.
+        # A job that was never queued has not run and passes them first.
+        if job is not None and job.status != JobStatus.PLANNED:
+            return _answer_existing(store, job, request.signed, plan_id)
+        fields = _resolve(planned, caller)
         _refuse_stale(request.signed, fields)
         if request.auto:
             _refuse_auto(_plan_policy(store, caller.project_id), fields)
-        plan_id = plan_id_for(request.digest)
-        # Before the budget: the first commit may have used the hours.
-        job = store.get_job_by_idempotency_key(caller.project_id, plan_id)
         if job is not None:
             return _answer_existing(store, job, fields, plan_id)
         _refuse_over_budget(fields)

@@ -8,7 +8,9 @@ lifecycle's ``sacct`` row at the terminal state (source ``sacct``). The
 estimate of an ``hpc_script`` comes from its own ``sbatch`` arguments
 (``--time``, ``--cpus-per-task``, ``--gpus`` / ``--gres=gpu:N``); a value
 the arguments do not name counts as one CPU, no GPU, no time. On an exclusive
-partition a GPU job counts every GPU of every node it may get.
+partition a GPU job counts every GPU of every node it may get. A job array
+counts the resources of one task for the time of all its tasks, in the
+estimate and in the settlement.
 """
 
 from __future__ import annotations
@@ -18,10 +20,22 @@ import os
 import re
 from typing import Any
 
-_GRES_GPU = re.compile(r"gpu(?::[A-Za-z0-9_-]+)?:(\d+)")
+#: One GPU entry of ``--gres``: ``gpu[:type][:count]``, count 1 when not named.
+_GRES_GPU = re.compile(r"gpu(?::(?!\d+$)[A-Za-z0-9_.-]+)?(?::(\d+))?")
 _GPUS = re.compile(r"(?:gpu:)?(?:[A-Za-z0-9_.-]+:)?(\d+)")
-SACCT_FIELDS = "JobID,State,Elapsed,AllocTRES,AllocCPUS,Start,End"
-_SACCT_KEYS = ("job_id", "state", "elapsed", "alloc_tres", "alloc_cpus", "start", "end")
+#: One entry of ``--array``: ``n``, ``first-last`` or ``first-last:step``.
+_ARRAY_ENTRY = re.compile(r"(\d{1,9})(?:-(\d{1,9})(?::([1-9]\d{0,8}))?)?")
+SACCT_FIELDS = "JobID,State,Elapsed,AllocTRES,AllocCPUS,Start,End,Partition"
+_SACCT_KEYS = (
+    "job_id",
+    "state",
+    "elapsed",
+    "alloc_tres",
+    "alloc_cpus",
+    "start",
+    "end",
+    "partition",
+)
 
 
 def _value(args: list[str], flags: tuple[str, ...]) -> str | None:
@@ -84,32 +98,73 @@ def _multiplicity(text: str) -> int | None:
     return None
 
 
-def _multiplied_gpus(value: str, multiplier_text: str) -> tuple[int, bool]:
-    match = _GPUS.fullmatch(value.strip())
-    multiplier = _multiplicity(multiplier_text)
-    if match is None or multiplier is None:
-        return 0, False
-    return int(match.group(1)) * multiplier, True
+def _once(_args: list[str]) -> int:
+    return 1
+
+
+def _job_nodes(args: list[str]) -> int | None:
+    """The most nodes the job may get; None when Slurm decides (several tasks
+    and no ``--nodes``)."""
+    nodes = _value(args, ("--nodes", "-N"))
+    if nodes is None and _multiplicity(_value(args, ("--ntasks", "-n")) or "1") != 1:
+        return None
+    return _node_bound(args)
+
+
+def _job_tasks(args: list[str]) -> int | None:
+    """``--ntasks``, else the tasks of every node (Slurm starts one on each)."""
+    tasks = _value(args, ("--ntasks", "-n"))
+    if tasks is not None:
+        return _multiplicity(tasks)
+    nodes = _node_bound(args)
+    per_node = _multiplicity(_value(args, ("--ntasks-per-node",)) or "1")
+    return None if nodes is None or per_node is None else nodes * per_node
+
+
+#: Each GPU option, the form of its entries, and how often its count applies.
+_GPU_REQUESTS = (
+    (("--gpus", "-G"), _GPUS, _once),
+    (("--gpus-per-node",), _GPUS, _job_nodes),
+    (("--gpus-per-task",), _GPUS, _job_tasks),
+    (("--gres",), _GRES_GPU, _job_nodes),
+)
+
+
+def _listed_gpus(value: str, entry: re.Pattern[str]) -> tuple[int, bool]:
+    """The GPUs a comma-separated list names, and whether all of it was read."""
+    found = [entry.fullmatch(part.strip()) for part in value.split(",")]
+    return sum(int(match.group(1) or 1) for match in found if match), all(found)
 
 
 def _gpu_resources(args: list[str]) -> tuple[int, bool]:
-    """Requested GPU count and whether its total is bounded."""
-    direct = _value(args, ("--gpus", "-G"))
-    if direct is not None:
-        return _multiplied_gpus(direct, "1")
-    per_node = _value(args, ("--gpus-per-node",))
-    if per_node is not None:
-        nodes = _value(args, ("--nodes", "-N")) or "1"
-        return _multiplied_gpus(per_node, nodes)
-    per_task = _value(args, ("--gpus-per-task",))
-    if per_task is not None:
-        tasks = _value(args, ("--ntasks", "-n")) or "1"
-        return _multiplied_gpus(per_task, tasks)
-    gres = _value(args, ("--gres",))
-    if gres is None:
-        return 0, True
-    match = _GRES_GPU.fullmatch(gres.strip())
-    return (int(match.group(1)), True) if match else (0, False)
+    """Requested GPU count (of one array task) and whether its total is
+    bounded. When it is not, the count is only what could be read."""
+    for flags, entry, times_of in _GPU_REQUESTS:
+        value = _value(args, flags)
+        if value is not None:
+            count, read = _listed_gpus(value, entry)
+            times = times_of(args)
+            return count * (times or 1), read and (count == 0 or times is not None)
+    return 0, True
+
+
+def _entry_tasks(entry: str) -> int:
+    """The tasks one entry of ``--array`` names; 0 when it is not valid."""
+    match = _ARRAY_ENTRY.fullmatch(entry.strip())
+    if match is None:
+        return 0
+    first, last, step = match.groups()
+    return max(0, (int(last or first) - int(first)) // int(step or 1) + 1)
+
+
+def _array_tasks(args: list[str]) -> int | None:
+    """How many tasks ``--array`` starts: 1 without it, None when unreadable.
+    Its ``%limit`` spreads them in time and changes no total."""
+    value = _value(args, ("--array", "-a"))
+    if value is None:
+        return 1
+    counts = [_entry_tasks(entry) for entry in re.sub(r"%\d+$", "", value).split(",")]
+    return sum(counts) if all(counts) else None
 
 
 def _configured_partition(site: Any) -> str:
@@ -133,16 +188,40 @@ def _script_partitions(args: list[str]) -> list[Any]:
     if site is None:
         return [None]
     named = split_partitions(_value(args, ("--partition", "-p")))
-    names = named or [_configured_partition(site)]
+    return _partition_profiles(site, named or [_configured_partition(site)])
+
+
+def _partition_profiles(site: Any, names: list[str]) -> list[Any]:
     getter = getattr(site, "get_partition_profile", None)
     if not callable(getter):
         getter = (getattr(site, "partition_profiles", {}) or {}).get
     return [getter(name) for name in names]
 
 
+def shares_nodes(partition: str) -> bool:
+    """Whether every partition of ``sacct``'s *partition* is known to be shared.
+    One without a profile is not known."""
+    from umrs.hpc_accounts.usage_ledger import requested_partition
+    from umrs.orchestrator.partition_choice import split_partitions
+    from umrs.shared.hpc_user_work_access import current_site
+
+    site, names = current_site(), split_partitions(partition)
+    if site is None or not names:
+        return False
+    return all(
+        profile is not None
+        and not requested_partition(profile, cpus=1, gpus=1)["exclusive"]
+        for profile in _partition_profiles(site, names)
+    )
+
+
 def _node_bound(args: list[str]) -> int | None:
-    """The most nodes ``--nodes`` allows (1 when not named)."""
-    return _multiplicity(_value(args, ("--nodes", "-N")) or "1")
+    """The most nodes ``--nodes`` allows (1 when not named). ``sbatch`` lowers
+    it to ``--ntasks`` when both are named."""
+    nodes = _multiplicity(_value(args, ("--nodes", "-N")) or "1")
+    named = _value(args, ("--ntasks", "-n"))
+    tasks = _multiplicity(named) if named else None
+    return nodes and min(nodes, tasks or nodes)
 
 
 def _whole_nodes(price: dict[str, Any], nodes: int, gpus: int) -> dict[str, Any]:
@@ -205,7 +284,11 @@ def script_estimate_complete(sbatch_args: list[str]) -> bool:
     if not complete or gpus == 0:
         return complete
     seconds = _time_seconds(_value(args, ("--time", "-t")))
-    return seconds > 0 and _whole_nodes_counted(args, gpus)
+    return (
+        seconds > 0
+        and _array_tasks(args) is not None
+        and _whole_nodes_counted(args, gpus)
+    )
 
 
 def _script_cpus(args: list[str]) -> int:
@@ -218,7 +301,8 @@ def _script_cpus(args: list[str]) -> int:
 
 def script_estimate(sbatch_args: list[str]) -> Any:
     """Resources an ``hpc_script`` asks for, from its arguments and K4 profile;
-    the largest when it may start on more than one partition."""
+    the largest when it may start on more than one partition. The time is that
+    of every array task together."""
     from umrs.hpc_accounts.usage_ledger import estimate
 
     args = [str(a) for a in sbatch_args]
@@ -226,10 +310,11 @@ def script_estimate(sbatch_args: list[str]) -> Any:
     gpus = _gpu_resources(args)[0]
     seconds = _time_seconds(_value(args, ("--time", "-t")))
     prices = _script_pricings(args, cpus, gpus)
-    return max(
+    task = max(
         (estimate(cpus, gpus, seconds, price) for price in prices),
         key=lambda asked: (asked.gpus, asked.cpus),
     )
+    return task._replace(time_s=task.time_s * (_array_tasks(args) or 1))
 
 
 def recovery_tag(prefix: str, *identity: Any) -> str:
@@ -269,7 +354,7 @@ def script_tag(spec: dict[str, Any]) -> str:
 def sacct_command(slurm_id: str) -> str:
     import shlex
 
-    return f"sacct -n -X -P -j {shlex.quote(slurm_id)} -o {SACCT_FIELDS} 2>/dev/null | head -1"
+    return f"sacct -n -X -P -j {shlex.quote(slurm_id)} -o {SACCT_FIELDS} 2>/dev/null"
 
 
 def sacct_row(text: str) -> dict[str, str]:
@@ -278,20 +363,73 @@ def sacct_row(text: str) -> dict[str, str]:
     return dict(zip(_SACCT_KEYS, fields)) if len(fields) == len(_SACCT_KEYS) else {}
 
 
-def settle_from_sacct(unit: Any, text: str) -> None:
-    """Settle *unit* from a ``sacct`` line when it is terminal and measured."""
-    from umrs.hpc_accounts.usage_ledger import usage_from_sacct, write_after
+def _started(tasks: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [task for task in tasks if task["start"][:1].isdigit()]
 
-    usage = usage_from_sacct(sacct_row(text))
+
+def _array_row(tasks: list[dict[str, str]]) -> dict[str, str]:
+    """The rows of an array's tasks as one: the time of all of them together
+    on the largest task's resources. Not terminal while a task is not, and
+    without a time (so never settled) when one task's cannot be read."""
+    from umrs.hpc_accounts.usage_ledger import usage_from_sacct
+    from umrs.shared.slurm_accounting import parse_alloc_tres_gpus
+
+    seconds = 0
+    for task in tasks:
+        usage = usage_from_sacct(task)
+        if usage is None:
+            return {**task, "elapsed": ""}
+        seconds += usage["elapsed_s"]
+    ran = _started(tasks)
+    return {
+        **tasks[0],
+        "elapsed": f"{seconds // 3600}:{seconds % 3600 // 60:02}:{seconds % 60:02}",
+        "alloc_tres": max(
+            (task["alloc_tres"] for task in tasks), key=parse_alloc_tres_gpus
+        ),
+        "alloc_cpus": str(max(_count(task["alloc_cpus"]) for task in tasks)),
+        "start": min((task["start"] for task in ran), default=""),
+        "end": max(task["end"] for task in tasks),
+        "partition": ",".join(sorted({task["partition"] for task in ran})),
+    }
+
+
+def _count(text: str) -> int:
+    return int(text) if text.strip().isdigit() else 0
+
+
+def sacct_rows(text: str) -> dict[str, dict[str, str]]:
+    """``sacct -P`` output by job id; the tasks of an array as one row."""
+    tasks: dict[str, list[dict[str, str]]] = {}
+    for row in filter(None, map(sacct_row, text.splitlines())):
+        tasks.setdefault(row["job_id"].split("_")[0], []).append(row)
+    return {
+        job: _array_row(rows) if "_" in rows[0]["job_id"] else rows[0]
+        for job, rows in tasks.items()
+    }
+
+
+def _job_usage(text: str) -> dict[str, Any] | None:
+    """The settlement of the one job *text* is about (its first)."""
+    from umrs.hpc_accounts.usage_ledger import usage_from_sacct
+
+    return usage_from_sacct(next(iter(sacct_rows(text).values()), {}))
+
+
+def settle_from_sacct(unit: Any, text: str) -> None:
+    """Settle *unit* from its ``sacct`` output when it is terminal and measured."""
+    from umrs.hpc_accounts.usage_ledger import write_after
+
+    usage = _job_usage(text)
     if usage is not None:
         write_after("settled", unit, usage, "sacct")
 
 
 def settle_job_from_sacct(unit: Any, slurm_id: str, text: str) -> None:
     """Settle through the original scheduler owner, including adopted jobs."""
-    from umrs.hpc_accounts.usage_ledger import usage_from_sacct, write_job_after
+    from umrs.hpc_accounts.usage_ledger import write_job_after
 
-    usage = usage_from_sacct(sacct_row(text))
+    usage = _job_usage(text)
     if usage is not None:
         write_job_after("settled", unit, slurm_id, usage, "sacct")
 
@@ -304,9 +442,11 @@ __all__ = [
     "recovery_tag",
     "sacct_command",
     "sacct_row",
+    "sacct_rows",
     "script_estimate",
     "script_estimate_complete",
     "script_tag",
     "settle_from_sacct",
     "settle_job_from_sacct",
+    "shares_nodes",
 ]
