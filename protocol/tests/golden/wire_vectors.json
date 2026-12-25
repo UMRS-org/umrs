@@ -604,6 +604,7 @@
       "scimem.unavailable": 503,
       "scopeidentity.unauthorized": 401,
       "scopes.bad_request": 400,
+      "scopes.conflict": 409,
       "scopes.forbidden": 403,
       "scopes.grant_missing": 403,
       "scopes.invalid": 401,

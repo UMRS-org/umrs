@@ -17,7 +17,7 @@ from umrs import migrations
 from umrs.knowledge.events import _VALID_EVENT_TYPES
 
 #: The newest migration that sets the check: it repeats the whole list.
-LATEST = migrations.MIGRATIONS_DIR / "0178_knowledge_redaction.sql"
+LATEST = migrations.MIGRATIONS_DIR / "0179_scope_decisions.sql"
 MIGRATION = migrations.MIGRATIONS_DIR / "0168_knowledge_deleted_event.sql"
 
 

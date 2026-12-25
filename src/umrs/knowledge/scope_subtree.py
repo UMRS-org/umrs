@@ -16,6 +16,7 @@ from __future__ import annotations
 #: The columns a subtree condition may name (never caller text in SQL).
 SCOPE_COLUMNS = frozenset(
     {"scope_path", "a.scope_path", "n.scope_path", "e.scope_path"}
+    | {"spec->>'scope_path'"}  # of a job
 )
 
 

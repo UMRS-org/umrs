@@ -79,7 +79,8 @@ class _FakeAsyncPool:
                 graph_id TEXT NOT NULL,
                 status TEXT NOT NULL,
                 confidence REAL NOT NULL,
-                scope_path TEXT
+                scope_path TEXT,
+                discard_event TEXT
             );
             CREATE TABLE knowledge_edges (
                 edge_id TEXT PRIMARY KEY,
@@ -92,7 +93,8 @@ class _FakeAsyncPool:
                 graph_id TEXT NOT NULL,
                 status TEXT NOT NULL,
                 confidence REAL NOT NULL,
-                scope_path TEXT
+                scope_path TEXT,
+                discard_event TEXT
             );
             """
         )

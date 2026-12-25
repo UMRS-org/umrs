@@ -1,4 +1,5 @@
-"""Where scope-token revocations live (ADR-108 D-3, migration 0132).
+"""Where scope-token revocations live (ADR-108 D-3, migration 0132), and who
+owns a scope's root (D-5, migration 0179).
 
 Every front shares the database, so a level stopped on one front is refused
 on all of them. A failed revocation read is ``scopes.unavailable`` (fail
@@ -18,12 +19,16 @@ class RevocationStore(Protocol):
 
     def is_revoked(self, user: str, project: str, path: str) -> bool: ...
 
+    def owner(self, user: str, project: str, path: str) -> str:
+        """Who owns the path's root in the project: the first user to ask."""
+
 
 class MemoryRevocationStore:
     """For a process without a database (tests, stand-alone dev)."""
 
     def __init__(self) -> None:
         self._rows: set[tuple[str, str, str]] = set()
+        self._owners: dict[tuple[str, str], str] = {}
         self._lock = threading.Lock()
 
     def revoke(self, user: str, project: str, prefix: str) -> None:
@@ -34,6 +39,14 @@ class MemoryRevocationStore:
         with self._lock:
             rows = [p for u, pr, p in self._rows if (u, pr) == (user, project)]
         return any(revoked_by(path, prefix) for prefix in rows)
+
+    def owner(self, user: str, project: str, path: str) -> str:
+        with self._lock:
+            return self._owners.setdefault((project, _root(path)), user)
+
+
+def _root(path: str) -> str:
+    return path.partition("/")[0]
 
 
 _PREFIXES_OF = """
@@ -47,6 +60,12 @@ _INSERT = """
 INSERT INTO scope_token_revocations (user_id, project_id, path_prefix)
 VALUES (%s, %s, %s) ON CONFLICT DO NOTHING
 """
+
+_CLAIM = """
+INSERT INTO scope_owners (project_id, root, user_id)
+VALUES (%s, %s, %s) ON CONFLICT DO NOTHING
+"""
+_OWNER = "SELECT user_id FROM scope_owners WHERE project_id = %s AND root = %s"
 
 
 class PgRevocationStore:
@@ -65,7 +84,7 @@ class PgRevocationStore:
             return row
         except Exception as exc:  # every database failure is the same refusal (re-raised)
             conn.rollback()
-            raise ScopeError("unavailable", "scope revocations could not be read") from exc
+            raise ScopeError("unavailable", "the scope records could not be read") from exc
         finally:
             self._pool.putconn(conn)
 
@@ -74,6 +93,10 @@ class PgRevocationStore:
 
     def is_revoked(self, user: str, project: str, path: str) -> bool:
         return self._run(_PREFIXES_OF, (user, project, path, path), fetch=True) is not None
+
+    def owner(self, user: str, project: str, path: str) -> str:
+        self._run(_CLAIM, (project, _root(path), user), fetch=False)
+        return str(self._run(_OWNER, (project, _root(path)), fetch=True)[0])
 
 
 _MEMORY = MemoryRevocationStore()

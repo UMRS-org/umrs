@@ -210,7 +210,8 @@ CREATE TABLE knowledge_nodes (
     project_id TEXT NOT NULL,
     content JSONB NOT NULL DEFAULT '{}'::jsonb,
     status TEXT NOT NULL DEFAULT 'established',
-    scope_path TEXT
+    scope_path TEXT,
+    discard_event TEXT
 )
 """
 

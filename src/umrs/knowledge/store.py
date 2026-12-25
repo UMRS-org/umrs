@@ -353,15 +353,15 @@ _COPY_REVIEWED_ALIASES_SQL = (
     "AND (p.status = 'established' OR p.scope_path IS NULL) "
     f"{_ALIAS_IS_NEW}"
 )
-# The label of a tagged node ($1) being promoted, into the nodes an established
-# same_as edge joins it to.
+# The label of a node ($1) being promoted, into the nodes an established same_as
+# edge joins it to. Its tag is not asked: a merge may have taken it off since.
 _COPY_PROMOTED_ALIAS_SQL = (
     f"{_SET_REVIEWED_ALIAS}"
     "FROM knowledge_nodes p JOIN knowledge_edges e "
     "ON (e.source_id = p.node_id OR e.target_id = p.node_id) "
     "AND e.project_id = p.project_id AND e.relation_type = 'same_as' "
     "AND e.status = 'established' "
-    "WHERE p.node_id = $1 AND p.scope_path IS NOT NULL "
+    "WHERE p.node_id = $1 "
     "AND n.node_id IN (e.source_id, e.target_id) AND n.node_id <> p.node_id "
     "AND n.project_id = p.project_id "
     f"{_ALIAS_IS_NEW}"

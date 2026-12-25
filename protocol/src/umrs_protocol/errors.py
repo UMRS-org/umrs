@@ -632,6 +632,8 @@ SCOPES_ERRORS = {
     "scopes.revoked": 401,
     "scopes.forbidden": 403,
     "scopes.grant_missing": 403,
+    # D-5: a merge while scopes beneath still hold proposals of their own.
+    "scopes.conflict": 409,
     "scopes.unavailable": 503,
 }
 
