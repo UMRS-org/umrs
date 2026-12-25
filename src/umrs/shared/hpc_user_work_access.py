@@ -13,6 +13,10 @@ workflow runner) all read the administrator bit from the user record's role
 door is therefore not refused later for its admin status, and the reverse
 holds too (review 2026-11-08).
 
+A hosted agent session is the exception: the calls it makes are admitted as
+an ordinary user's, whoever owns it (:func:`without_admin`). The later checks
+only see what that admission let through.
+
 Callers always pass the **verified** project. An unreadable site config is an
 undeclared site and an unreadable user record is a non-admin, so every
 failure here refuses (fail closed); nothing retries under another identity.
@@ -46,7 +50,9 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from umrs.orchestrator.hpc_identity import (
@@ -129,6 +135,20 @@ def _user_record(user_id: str | None) -> Any:
 def user_is_admin(user_id: str | None) -> bool:
     """Admin by the user record's role here; absent or unreadable is not."""
     return getattr(_user_record(user_id), "role", "") == "admin"
+
+
+_WITHOUT_ADMIN: ContextVar[bool] = ContextVar("umrs_without_admin", default=False)
+
+
+@contextmanager
+def without_admin() -> Iterator[None]:
+    """In the ``with`` body, user work is admitted as an ordinary user's: a
+    hosted agent session does not have the administrator rights of its owner."""
+    token = _WITHOUT_ADMIN.set(True)
+    try:
+        yield
+    finally:
+        _WITHOUT_ADMIN.reset(token)
 
 
 def user_in_project(user_id: str | None, project_id: str | None) -> bool:
@@ -261,8 +281,8 @@ def resolve_user_work(
 ) -> HpcIdentity:
     """The USER_WORK identity at this site, or :class:`HpcAccessRefused`.
 
-    ``is_admin`` comes from the user record (the one admin source). The
-    person's enrolment is read first (:func:`read_enrolment`). *gated* says
+    ``is_admin`` comes from the user record (the one admin source), and is
+    false for a hosted agent session (:func:`without_admin`). The person's enrolment is read first (:func:`read_enrolment`). *gated* says
     the caller is a lane with a gated path (staged steps); any other lane
     that resolves to ``user_account`` refuses ``lane_not_gated`` (I-1: it
     never runs under the platform login instead)."""
@@ -272,7 +292,7 @@ def resolve_user_work(
         lane=Lane.USER_WORK,
         user_id=user_id,
         project_id=project_id,
-        is_admin=user_is_admin(user_id),
+        is_admin=not _WITHOUT_ADMIN.get() and user_is_admin(user_id),
         slurm_account=slurm_account,
         enrolment=read_enrolment(site, user_id, project_id),
     )
@@ -334,4 +354,5 @@ __all__ = [
     "user_is_admin",
     "user_work_record_mode",
     "user_work_refusal",
+    "without_admin",
 ]

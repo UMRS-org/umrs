@@ -97,7 +97,7 @@ from ._access import checked_access, resource_caller
 from ._verified_headers import get_verified_memberships
 from .jobs import CallerIdentity, get_caller_identity, get_optional_job_store
 from .read_shaping_models import WorkflowExecutionListResponse
-from .request_headers import caller_actor, session_id_header
+from .request_headers import caller_actor, require_person, session_id_header
 from .typed_errors import PlatformError, raise_typed
 from .workflow_auth import (
     enforce_http_execution_access,
@@ -1137,7 +1137,11 @@ class GateDecisionRequest(BaseModel):
     """Manual gate approval decision (W5)."""
 
     approved: bool = Field(..., description="True = approve, False = reject")
-    approver: str | None = Field(default=None, max_length=255)
+    approver: str | None = Field(
+        default=None,
+        max_length=255,
+        description="Not used: the approver recorded is the verified caller",
+    )
     comment: str | None = Field(default=None, max_length=2000)
 
 
@@ -2981,6 +2985,7 @@ def _plan_quota(user_id: str) -> dict[str, Any]:
 def plan_workflow(
     workflow_name: str,
     request: WorkflowPlanRequest,
+    scope_request: Request,
     x_user_id: str | None = Header(None),
     x_verified_project_id: str | None = Header(None),
     x_verified_is_admin: str | None = Header(None),
@@ -2988,8 +2993,9 @@ def plan_workflow(
     memberships: frozenset[str] = Depends(get_verified_memberships),
 ):
     """Resolve and sign a run plan (ADR-105 D-4). The same identity,
-    authorization, resolution and parameter validation as trigger; nothing
-    is written (no job, no catalog change). Commit before ``expires_at``.
+    authorization, resolution, parameter validation and scope check as
+    trigger; nothing is written (no job, no catalog change). Commit before
+    ``expires_at``.
     # auth: verified
     """
     from ..workflow_plans import sign_plan
@@ -3003,6 +3009,7 @@ def plan_workflow(
     resolved = _resolve_trigger(
         workflow_name, request.as_trigger(), caller, memberships
     )
+    _refuse_unscoped_trigger(scope_request, resolved.name, resolved)
     resolved = _with_plan_graph(resolved)
     manifest = selection_api.frozen_manifest(_selection_workflow(resolved), resolved)
     quoted = _quote_resolved(workflow_name, resolved)
@@ -3119,6 +3126,7 @@ def _refuse_auto_commit(project_id: str, max_gpu_hours: float) -> None:
 def commit_workflow(
     workflow_name: str,
     request: WorkflowCommitRequest,
+    scope_request: Request,
     x_user_id: str | None = Header(None),
     x_verified_project_id: str | None = Header(None),
     x_verified_is_admin: str | None = Header(None),
@@ -3128,9 +3136,10 @@ def commit_workflow(
     memberships: frozenset[str] = Depends(get_verified_memberships),
 ):
     """Start the run a plan describes (ADR-105 D-4): verify the signature,
-    expiry and caller, re-resolve (a changed target is ``plan_stale``), check
-    ``auto`` against the project's threshold, then trigger with the plan id
-    as the idempotency key: a second commit answers the run already started.
+    expiry, caller and work level (as trigger does), re-resolve (a changed
+    target is ``plan_stale``), check ``auto`` against the project's threshold,
+    then trigger with the plan id as the idempotency key: a second commit
+    answers the run already started.
     The project's ``require_plan`` does not apply here.
     # auth: verified
     """
@@ -3145,6 +3154,7 @@ def commit_workflow(
         workflow_name, _trigger_from_plan(signed), caller, memberships
     )
     _refuse_foreign_plan(signed, resolved)
+    claims = _refuse_unscoped_trigger(scope_request, resolved.name, resolved)
     workflow_json = _selection_workflow(resolved)
     manifest = selection_api.frozen_manifest(
         workflow_json, resolved, queue_in=get_optional_job_store()
@@ -3156,6 +3166,7 @@ def commit_workflow(
     resolved = replace(
         resolved,
         params=selection_api.pinned_params(workflow_json, resolved, signed),
+        scope=_scope_stamp(claims),
         actor=origin_actor,
     )
     if request.auto:
@@ -3712,9 +3723,11 @@ async def approve_execution_gate(
     execution_id: str,
     step_name: str,
     request: GateDecisionRequest,
+    http_request: Request,
     identity: CallerIdentity = Depends(get_caller_identity),
 ):
-    """W5: approve or reject a waiting manual-gate step.
+    """W5: approve or reject a waiting manual-gate step. A person decides:
+    an agent's request is refused (403), and the verified caller is recorded.
 
     Releases the parked worker thread; the decision lands in the
     execution's ``results.gate_audit`` trail (durable via the record's
@@ -3722,6 +3735,7 @@ async def approve_execution_gate(
     """
     from ..server.workflow_execution_registry import get_execution_registry
 
+    require_person(http_request, PlatformError.workflows, "answering a workflow gate")
     store = get_optional_job_store()
     record, job = resolve_execution_context(execution_id, store=store)
     enforce_http_execution_access(
@@ -3745,7 +3759,7 @@ async def approve_execution_gate(
         _reject_gate_decision(gate_state, execution_id, step_name)
 
     registry = get_execution_registry()
-    approver = request.approver or getattr(identity, "user_id", None) or record.user_id
+    approver = identity.user_id or "anonymous"
     updated = registry.resolve_approval(
         execution_id,
         step_name,

@@ -250,6 +250,52 @@ def _commit(client: TestClient, plan: dict, *, auto: bool = False, **headers: st
     return client.post("/umrs/workflows/relax/commit", json=body, headers=_h(**headers))
 
 
+def _level(*grants: str, root: str = "s-1") -> dict[str, str]:
+    """The scope header of alice's work level ``<root>/loop-7`` with *grants*."""
+    from umrs.scopes import tokens
+
+    token, _ = tokens.issue(
+        user="alice", project="proj-a", path=f"{root}/loop-7", grants=grants, secret=SECRET
+    )
+    return {"x-r4-scope": token}
+
+
+# ── a work level may plan and commit only what it may trigger ─────────────
+
+
+def test_a_level_needs_the_workflow_grant_to_plan_and_to_commit(wf):
+    client, store, _ = wf
+    narrow = _level("ingest", "workflow:other")
+    body = {"parameters": {"steps": 3}}
+    planned = client.post("/umrs/workflows/relax/plan", json=body, headers=_h(**narrow))
+    committed = _commit(client, _plan(client), **narrow)
+    for refused in (planned, committed):
+        assert refused.status_code == 403, refused.text
+        assert refused.headers[CODE] == "scopes.grant_missing"
+    assert store.jobs == {}
+
+
+def test_a_revoked_level_cannot_commit_the_plan_it_made(wf):
+    from umrs.scopes.store import store_for
+
+    client, store, _ = wf
+    level = _level("workflow:relax", root="s-revoked")
+    plan = _plan(client, **level)
+    store_for(client.app).revoke("alice", "proj-a", "s-revoked")
+    refused = _commit(client, plan, **level)
+    assert refused.status_code == 401, refused.text
+    assert refused.headers[CODE] == "scopes.revoked"
+    assert store.jobs == {}
+
+
+def test_a_commit_records_the_level_it_was_made_in(wf):
+    client, store, _ = wf
+    level = _level("workflow:relax")
+    assert _commit(client, _plan(client, **level), **level).status_code == 200
+    (job,) = store.jobs.values()
+    assert job.spec["scope"]["path"] == "s-1/loop-7"
+
+
 # ── signing (pure) ────────────────────────────────────────────────────────
 
 _FIELDS = {

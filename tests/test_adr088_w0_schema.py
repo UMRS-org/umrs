@@ -220,6 +220,7 @@ def test_user_store_role_disable_and_quota_changes_are_audited(
 
 
 def test_project_budget_write_is_audited(captured: _Capture) -> None:
+    from fastapi import Request
     from umrs.api._identity import CallerIdentity
     from umrs.api.projects import BudgetBody, put_project_budget
 
@@ -235,7 +236,8 @@ def test_project_budget_write_is_audited(captured: _Capture) -> None:
 
     body = BudgetBody(max_gpu_hours=5.0)
     identity = CallerIdentity(user_id="root", project_id="p1", is_admin=True)
-    put_project_budget("p1", body, store=_Store(), identity=identity)
+    person = Request({"type": "http", "headers": []})
+    put_project_budget("p1", body, person, store=_Store(), identity=identity)
     (row,) = captured.of("admin.quota_changed")
     assert row["details"]["subject_kind"] == "project"
     assert row["details"]["fields"] == ["max_gpu_hours"]

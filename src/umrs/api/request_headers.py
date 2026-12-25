@@ -8,10 +8,14 @@ routes cannot depend on ``identity`` for these.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from fastapi import Request
 
 from umrs.knowledge.actors import AGENT_ACTOR, HUMAN_ACTOR
 from umrs.shared.compat_names import header, is_agent_request, is_scoped_request
+
+from .typed_errors import PlatformError, raise_typed
 
 
 def session_id_header(request: Request) -> str | None:
@@ -27,4 +31,15 @@ def caller_actor(request: Request) -> str:
     return AGENT_ACTOR if marked else HUMAN_ACTOR
 
 
-__all__ = ["caller_actor", "session_id_header"]
+def require_person(
+    request: Request, error: Callable[[str, str], PlatformError], what: str
+) -> None:
+    """Refuse (``forbidden`` of *error*'s family) an agent's request and one
+    made inside a work level: *what* is for a person to decide."""
+    if caller_actor(request) == AGENT_ACTOR:
+        raise_typed(
+            error("forbidden", f"{what} is a person's decision, not an agent's")
+        )
+
+
+__all__ = ["caller_actor", "require_person", "session_id_header"]
