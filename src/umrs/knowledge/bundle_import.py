@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -46,9 +47,11 @@ from . import (
     canonical_identity,
     catalog_origin,
 )
+from .artifact_delete import RAG_ARTIFACT_PREFIX
 from .bundle_collisions import BundleFormatError
 from .bundle_export import tables_pinned, verify_bundle_integrity
 from .bundle_reader import chunk_search_text
+from .redaction import refused_documents
 from .retrieval.hydrate import artifact_slice
 from .store import (
     ArtifactWriteError,
@@ -627,6 +630,60 @@ async def _search_text_column(store: Any) -> bool:
         return False
 
 
+def _scan_of(row: dict[str, Any]) -> str:
+    """The scan an OCR text was read from ("" for every other artifact)."""
+    ocr = canonical_identity.metadata_dict(row.get("metadata")).get("ocr")
+    return str(ocr.get("artifact_id") or "") if isinstance(ocr, dict) else ""
+
+
+def _documents(path: Path) -> list[tuple[str, str, str]]:
+    """``(id, content hash, scan id)`` of every artifact row of the bundle."""
+    if not path.exists():
+        return []
+    return [
+        (str(r.get("artifact_id") or ""), str(r.get("content_hash") or ""), _scan_of(r))
+        for r in _iter_rows(path)
+    ]
+
+
+def _file_names(row: dict[str, Any]) -> set[str]:
+    """What names an artifact in the key or the node id of a catalog row."""
+    artifact_id = str(row.get("artifact_id") or "")
+    staged = str(
+        canonical_identity.metadata_dict(row.get("metadata")).get("staged_from") or ""
+    )
+    return {
+        artifact_id,
+        artifact_id.removeprefix(RAG_ARTIFACT_PREFIX),
+        str(row.get("content_hash") or ""),
+        staged.removeprefix("s3://").partition("/")[2],
+    } - {""}
+
+
+class _Erased:
+    """Bundle artifacts that the target project erased on request (ADR-118
+    D-6). Their rows are refused; their files and catalog rows are skipped."""
+
+    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
+        rows = rows or []
+        self.ids = {str(r.get("artifact_id") or "") for r in rows}
+        self.hashes = {str(r.get("content_hash") or "") for r in rows} - {""}
+        names = sorted({name for row in rows for name in _file_names(row)})
+        whole = "|".join(re.escape(name) for name in names)
+        self._names = re.compile(f"(?<![A-Za-z0-9])(?:{whole})(?![A-Za-z0-9])")
+
+    def raw(self, row: dict[str, Any]) -> bool:
+        return (
+            str(row.get("artifact_id") or "") in self.ids
+            or str(row.get("content_hash") or "") in self.hashes
+        )
+
+    def catalog(self, row: dict[str, Any]) -> bool:
+        """The object is a file of such a document, or is linked to its node."""
+        named = f"{row.get('s3_key') or row.get('name')} {row.get('node_id') or ''}"
+        return bool(self.ids) and self._names.search(named) is not None
+
+
 class _Unwritten:
     """Bundle artifacts with no row of their own in the target, and the rows
     derived from them that the restore therefore skips (ADR-093 D-11, wave F).
@@ -665,8 +722,10 @@ class _Unwritten:
         return True
 
     def skips_node(self, row: dict[str, Any]) -> bool:
-        content = row.get("content") if isinstance(row.get("content"), dict) else {}
-        owned = str(content.get("artifact_id") or "") in self.stored
+        content = canonical_identity.metadata_dict(row.get("content"))
+        # A chunk of a rag upload has only its document id.
+        document = f"{RAG_ARTIFACT_PREFIX}{content.get('document_id') or ''}"
+        owned = str(content.get("artifact_id") or document) in self.stored
         if not (owned or str(row.get("source_ir") or "") in self.irs):
             return False
         self.nodes.add(str(row.get("node_id") or ""))
@@ -736,6 +795,7 @@ class KnowledgeImportEngine:
         self._degraded_seen: set[str] = set()
         self._unwritten = _Unwritten()
         self._decisions = bundle_collisions.Decisions("")
+        self._erased = _Erased()
 
     async def import_project(
         self,
@@ -786,6 +846,7 @@ class KnowledgeImportEngine:
             logger.info("Retargeting bundle restore: %s -> %s", source_project, target)
 
         await self._preflight(bundle_path, target, result)
+        self._erased = await self._erased_here(bundle_path, target)
         stored_raw = await self._store_raw(bundle_path, raw_rows, target, result)
         outer = self._store
         async with bundle_transaction.one_transaction(outer) as bound:
@@ -816,6 +877,17 @@ class KnowledgeImportEngine:
             result.verified,
         )
         return result
+
+    async def _erased_here(self, bundle_path: Path, target: str) -> _Erased:
+        """The bundle's documents that the target erased, known before the
+        first file is stored. An unreadable answer stops the import."""
+        path, pool = bundle_path / _TABLE_FILES["artifacts"], self._pool()
+        documents = _documents(path)
+        if pool is None or not documents:
+            return _Erased()
+        refused = await refused_documents(pool, target, documents)
+        rows = _iter_rows(path) if refused else ()
+        return _Erased([r for r in rows if str(r.get("artifact_id") or "") in refused])
 
     async def _preflight(
         self, bundle_path: Path, target: str, result: KnowledgeImportResult
@@ -943,9 +1015,12 @@ class KnowledgeImportEngine:
         """Store each object in the destination's own storage, before the
         restore's transaction opens (object writes can be slow, and the
         keys are content-addressed: an object left by an import that then
-        aborts is harmless). Returns ``(artifact id, object key)`` pairs."""
+        aborts is harmless). A document the project erased is not stored; it
+        counts as unbound. Returns ``(artifact id, object key)`` pairs."""
         stored: list[tuple[str, str]] = []
-        for row in rows:
+        wanted = [row for row in rows if not self._erased.raw(row)]
+        result.raw_unbound += len(rows) - len(wanted)
+        for row in wanted:
             content = bundle_raw.read_object(bundle_path, row)
             try:
                 key = await asyncio.to_thread(self._raw_writer, project_id, content)
@@ -1365,6 +1440,8 @@ class KnowledgeImportEngine:
         count = 0
         async with pool.acquire() as conn:
             for row in _iter_rows(path):
+                if self._erased.catalog(row):
+                    continue
                 try:
                     await conn.execute(
                         _CATALOG_IMPORT_SQL, *_catalog_import_params(row, project_id)

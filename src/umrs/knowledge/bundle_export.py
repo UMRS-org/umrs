@@ -1289,7 +1289,8 @@ class KnowledgeExportEngine:
 
 _CATALOG_EXPORT_SQL = """SELECT s3_key, project_id, state, summary,
        deterministic_summary, perception_summary, perception_model, tags,
-       filename_signals, detected_modality, visibility, created_at, updated_at
+       filename_signals, detected_modality, visibility, node_id, created_at,
+       updated_at
   FROM catalog_objects
  WHERE project_id = $1 AND visibility <> 'ambient'
  ORDER BY created_at, s3_key"""
@@ -1312,6 +1313,8 @@ def _catalog_export_row(r: Any) -> dict[str, Any]:
         "filename_signals": _json_list(r["filename_signals"]),
         "detected_modality": r["detected_modality"] or "unknown",
         "visibility": r["visibility"],
+        # The document it describes: an importer that erased it skips the row.
+        "node_id": r["node_id"] or "",
         "created_at": _iso(r["created_at"]),
         "updated_at": _iso(r["updated_at"]),
     }

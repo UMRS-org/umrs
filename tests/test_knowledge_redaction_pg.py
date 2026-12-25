@@ -82,6 +82,9 @@ class _Files:
     def head_object(self, Key: str, **_where: Any) -> dict:  # noqa: N803
         return {"ContentLength": len(self.held[Key])}
 
+    def holds(self, _bucket: str, key: str) -> bool:
+        return key in self.held
+
     def delete(self, _bucket: str, key: str) -> None:
         self.held.pop(key, None)
 
@@ -402,7 +405,7 @@ class World:
     # ── asking ──
 
     def redactor(self, **limits: int) -> Redactor:
-        return Redactor(_Pool(), lambda: self.files, _Bundles(self.files), **limits)
+        return Redactor(_Pool(), lambda _project: [self.files], _Bundles(self.files), **limits)
 
     def target(self, kind: str) -> Target:
         named = {"artifact": self.art, "node": self.sem, "person": self.person}
@@ -411,11 +414,11 @@ class World:
     def plan(self, kind: str) -> Any:
         return asyncio.run(self.redactor().plan(self.target(kind)))
 
-    def redact(self, kind: str, **limits: int) -> Any:
+    def redact(self, kind: str, target_id: str = "", **limits: int) -> Any:
+        target = Target(kind, target_id, self.project) if target_id else self.target(kind)
+        shown = asyncio.run(self.redactor().plan(target))
         return asyncio.run(
-            self.redactor(**limits).run(
-                self.target(kind), confirm=self.plan(kind).digest, actor="dana", reason="case 7"
-            )
+            self.redactor(**limits).run(target, confirm=shown.digest, actor="dana", reason="case 7")
         )
 
     def value(self, statement: str) -> Any:
@@ -871,7 +874,7 @@ def _export(w: World, folder: Any) -> str:
     from umrs.knowledge.store import KnowledgeStore
 
     exporter = KnowledgeExportEngine(
-        KnowledgeStore(_Pool()), folder, secret_key="k" * 32,
+        KnowledgeStore(_FetchPool()), folder, secret_key="k" * 32,
         artifact_reader=w.files.held.get, include_raw=True,
         raw_acknowledgement={"acknowledged_by": "dana"},
     )  # fmt: skip
@@ -982,7 +985,8 @@ def test_the_contribution_backfill_does_not_bring_a_person_back(world) -> None:
     ("text", "hit"),
     [("carol", True), ("by carol.", True), ("(carol)", True), ("carolの測定", True),
      ("carol-b", False), ("carol.b", False), ("a.carol", False), ("carol@site-a", False),
-     ("caroline", False), ("Carol", False)],
+     ("caroline", False), ("Carol", False), ("ask @carol", True), ("a@carol", False),
+     ("carol.pdf", True), ("carol.txt.", True), ("carol.pdfs", False), ("carol's", True)],
 )  # fmt: skip
 def test_an_identifier_is_a_whole_word(text, hit) -> None:
     assert sql("SELECT $1::text ~ $2", text, person_pattern("carol"))[0][0] is hit
@@ -992,6 +996,333 @@ def test_an_identifier_is_a_whole_word(text, hit) -> None:
 def test_a_word_of_the_structure_is_no_person(word) -> None:
     with pytest.raises(ValueError):
         check_identifier(word, "p-1")
+
+
+# ── found by the review ──────────────────────────────────────────────────────
+
+
+def _staged(w: World, name: str, **metadata: Any) -> str:
+    """The document came from an upload of that name; its staged key."""
+    key = f"knowledge-uploads/{w.project}/u1/{name}"
+    w.files.held[key] = w.text.encode()
+    meta = {"staged_from": f"s3://{_BUCKET}/{key}", "source_name": name, **metadata}
+    sql("UPDATE knowledge_artifacts SET metadata = $2 WHERE artifact_id = $1", w.art, meta)
+    return key
+
+
+def _metadata(w: World) -> dict[str, Any]:
+    return w.value("SELECT metadata FROM knowledge_artifacts WHERE artifact_id = $1")
+
+
+def test_a_staged_upload_named_after_the_person_is_deleted(world) -> None:
+    """Its reference was rewritten first, and no later run found the file."""
+    w = world()
+    key = _staged(w, "Carol Smith CV.pdf")
+    first = w.redact("person", "Carol Smith")
+    assert first.remaining is None and first.counts["files"] == 1
+    assert first.plan.documents == [w.art] and key not in w.files.held
+    assert w.key in w.files.held  # the document itself stays, and is listed
+    assert _metadata(w) == {"source_name": f"{MARKER} CV.pdf", "redacted": "identifiers"}
+    second = w.redact("artifact")
+    assert second.counts["files"] == 1 and w.files.held == {}
+
+
+def test_the_only_copy_of_a_document_keeps_its_reference(world) -> None:
+    w = world()
+    key = _staged(w, "Carol Smith CV.pdf")
+    del w.files.held[w.key]
+    sql(
+        "UPDATE knowledge_artifacts SET source_ref = $2 WHERE artifact_id = $1",
+        w.art,
+        f"s3://{_BUCKET}/{key}",
+    )
+    outcome = w.redact("person", "Carol Smith")
+    assert outcome.remaining is None and key in w.files.held
+    assert _metadata(w)["staged_from"].endswith(key)
+    assert any("are kept" in note for note in outcome.to_dict()["notes"])
+    w.redact("artifact")
+    assert w.files.held == {}
+
+
+def test_a_document_that_only_records_the_person_is_listed_and_not_held(world) -> None:
+    w = world()
+    meta = {"provenance": {"path": "/home/zed99/notes.md"}}
+    sql("UPDATE knowledge_artifacts SET metadata = $2 WHERE artifact_id = $1", w.art, meta)
+    assert w.redact("person", "zed99").plan.documents == [w.art]
+    assert "redacted" not in _metadata(w)
+
+
+def _named_node(w: World, slug: str, label: str, **content: Any) -> str:
+    node_id = f"node-sem-{slug}-{w.art}"
+    w._node(node_id, label, "entity", {"source": label, **content})
+    return node_id
+
+
+@pytest.mark.parametrize(
+    ("person", "slug", "label"),
+    [("alice", "alice-b", "alice-b"), ("li", "li-ion-battery", "Li-ion battery"),
+     ("li", "li", "Li")],
+)  # fmt: skip
+def test_a_node_of_another_name_is_not_replaced(world, person, slug, label) -> None:
+    w = world()
+    other = _named_node(w, slug, label)
+    edge = f"e-x-{w.tag}"
+    _insert(
+        "knowledge_edges", edge_id=edge, project_id=w.project, source_id=other,
+        target_id=w.file, relation_type="mentions", content={}, graph_id=w.graph,
+    )  # fmt: skip
+    outcome = w.redact("person", person)
+    assert outcome.plan.documents == [] and outcome.plan.replaced_nodes == []
+    assert sql("SELECT label FROM knowledge_nodes WHERE node_id = $1", other)[0][0] == label
+    assert sql("SELECT 1 FROM knowledge_edges WHERE edge_id = $1", edge)
+    # ... but what another node says about the person is replaced in place.
+    friend = _named_node(w, f"{person}-friend", "someone else", note=f"knows {person}")
+    w.redact("person", person)
+    content = sql("SELECT content FROM knowledge_nodes WHERE node_id = $1", friend)[0][0]
+    assert content["note"] == f"knows {MARKER}"
+
+
+def test_the_dry_run_names_the_nodes_it_will_replace(world) -> None:
+    w = world()
+    node = _named_node(w, "alice-doe", "alice Doe")
+    by_id = _named_node(w, "alice", "A. D.", note="this is alice")
+    outcome = w.redact("person", "alice")
+    shown = outcome.plan.to_dict()["replaced_nodes"]
+    assert shown == [{"id": by_id, "label": "A. D."}, {"id": node, "label": "alice Doe"}]
+    assert "replaced_nodes" not in outcome.to_dict()
+    assert sql("SELECT 1 FROM knowledge_nodes WHERE node_id = ANY($1)", [node, by_id]) == []
+
+
+def test_other_spellings_are_counted_and_left(world) -> None:
+    w = world()
+    chunk = f"node-chunk-{w.art}-5"
+    text = (
+        "Carol01 wrote.\nCarol01, mail carol01@site-a.org, ask @carol01, see carol01.pdf "
+        "and carol01's; carol01-notes, carol012"
+    )
+    w._node(chunk, "c5", "entity", {"kind": "chunk", "text": "x"}, search_text=text)
+    sql(
+        "UPDATE knowledge_graphs SET provenance = $2 WHERE graph_id = $1",
+        w.graph,
+        {"note for carol01": 1},
+    )
+    shown = asyncio.run(w.redactor().plan(Target("person", "carol01", w.project))).to_dict()
+    left = {"rows": 1, "spellings": ["Carol01", "carol01-notes", "carol01@site-a.org"]}
+    assert shown["similar"] == {"knowledge_nodes": left}
+    assert any("other spellings" in note for note in shown["notes"])
+    done = w.redact("person", "carol01").to_dict()
+    assert done["done"] is True and done["similar"] == shown["similar"]
+    now = sql("SELECT search_text FROM knowledge_nodes WHERE node_id = $1", chunk)[0][0]
+    assert f"ask @{MARKER}, see {MARKER}.pdf and {MARKER}'s; carol01-notes" in now
+    provenance = "SELECT provenance FROM knowledge_graphs WHERE graph_id = $1"
+    assert sql(provenance, w.graph)[0][0] == {f"note for {MARKER}": 1}
+
+
+def test_a_column_that_is_not_replaced_is_reported(world) -> None:
+    """The object key of a data file, for example."""
+    w = world()
+    sql(
+        "UPDATE catalog_objects SET s3_key = $2 WHERE s3_key = $1",
+        f"data/{w.tag}.csv",
+        f"data/{w.person}/x.csv",
+    )
+    done = w.redact("person").to_dict()
+    assert done["similar"] == {"catalog_objects": {"rows": 1, "spellings": [w.person]}}
+
+
+def test_a_full_person_run_leaves_no_other_spelling(world) -> None:
+    assert world().redact("person").plan.similar == {}
+
+
+def _dies_after(calls: int, files: _Files) -> _Bundles:
+    """A bundle shelf that answers so many times, then never again."""
+    left = [calls]
+
+    class Dying(_Bundles):
+        def stored(self, project_id: str) -> list[str]:
+            left[0] -= 1
+            if left[0] < 0:
+                raise OSError("no answer")
+            return super().stored(project_id)
+
+        def delete(self, _project_id: str, _names: list[str]) -> None:
+            raise OSError("no answer")
+
+    return Dying(files)
+
+
+@pytest.fixture
+def rag(world, sync_pool) -> Any:
+    """A document as the rag upload writes it, then its text."""
+    from umrs.knowledge.rag_upload_mint import mint_rag_upload
+
+    w = world()
+    document = f"doc-{w.hash[:12]}-aa11bb22"
+    minted = mint_rag_upload(
+        sync_pool, project_id=w.project, document_id=document, filename="notes.md",
+        mime_type="text/markdown", chunks=[{"md5": "m", "start": 0, "end": 9}],
+        embeddings=[_VECTOR], model_name=_MODEL,
+    )  # fmt: skip
+    chunk = f"ragdoc-{document}-chunk0"
+    assert minted == 1
+    sql("UPDATE knowledge_nodes SET search_text = 'zed99 said so' WHERE node_id = $1", chunk)
+    yield SimpleNamespace(world=w, artifact=f"artifact-rag-{document}", chunk=chunk)
+    sql_redacting("DELETE FROM knowledge_edges WHERE source_id = $1", chunk)
+    sql_redacting("DELETE FROM knowledge_nodes WHERE project_id = $1", w.project)
+
+
+def sql_redacting(statement: str, *args: Any) -> None:
+    async def go() -> None:
+        async with _Acquired() as conn, conn.transaction():
+            await conn.execute("SELECT set_config('umrs.redacting', 'on', true)")
+            await conn.execute(statement, *args)
+
+    asyncio.run(go())
+
+
+def test_a_rag_document_that_names_the_person_is_listed_and_held(rag) -> None:
+    w = rag.world
+    outcome = w.redact("person", "zed99")
+    assert outcome.plan.documents == [rag.artifact]
+    sql("UPDATE knowledge_nodes SET search_text = 'zed99 again' WHERE node_id = $1", rag.chunk)
+    text = sql("SELECT search_text FROM knowledge_nodes WHERE node_id = $1", rag.chunk)[0][0]
+    assert text == f"{MARKER} said so"
+
+
+def test_the_document_of_a_rag_chunk_is_named(rag) -> None:
+    outcome = rag.world.redact("node", rag.chunk)
+    assert outcome.plan.documents == [rag.artifact]
+    assert any("redact it too" in note for note in outcome.to_dict()["notes"])
+    assert rag.world.redact("node", rag.chunk).plan.documents == [rag.artifact]
+
+
+def test_a_title_that_equals_the_marker_does_not_hide_a_document(world) -> None:
+    w = world()
+    sql("UPDATE knowledge_artifacts SET title = $2 WHERE artifact_id = $1", w.art, w.person)
+    w.redact("person")
+    outcome = w.redact("artifact")
+    assert (outcome.counts["files"], outcome.counts["artifacts"]) == (1, 1)
+    assert w.files.held == {} and _where(w.secret) == set()
+
+
+def test_a_text_that_equals_the_marker_does_not_hide_a_row(world) -> None:
+    w = world()
+    for table, column in (
+        ("knowledge_graph_proposals", "reason"), ("evidence_items", "content"),
+        ("scientific_memory_entries", "content"), ("memory_items", "content"),
+        ("verification_sessions", "question"), ("verification_findings", "title"),
+        ("skills", "skill_md"), ("compiled_skills", "skill_name"),
+        ("catalog_objects", "deterministic_summary"),
+    ):  # fmt: skip
+        sql(f"UPDATE {table} t SET {column} = $1 WHERE t::text ~ $2", MARKER, w.tag)  # noqa: S608
+    outcome = w.redact("artifact")
+    assert outcome.remaining is None and _where(w.secret) == set()
+    status = "SELECT status FROM knowledge_graph_proposals WHERE proposal_id = $1"
+    assert sql(status, f"prop-{w.tag}")[0][0] == "declined"
+
+
+def test_the_file_goes_from_the_projects_own_store_too(world) -> None:
+    w = world()
+    own = _Files()
+    own.held[w.key] = w.text.encode()
+    redactor = Redactor(_Pool(), lambda _project: [w.files, own], _Bundles(w.files))
+    target = w.target("artifact")
+    shown = asyncio.run(redactor.plan(target))
+    assert shown.counts["files"] == 1
+    asyncio.run(redactor.run(target, confirm=shown.digest, actor="dana", reason="case 7"))
+    assert own.held == {} and w.files.held == {}
+
+
+def test_a_file_that_is_still_there_is_not_counted_as_deleted(world) -> None:
+    w = world()
+    w.files.delete = lambda _bucket, _key: None  # type: ignore[method-assign]
+    outcome = w.redact("artifact")
+    assert outcome.to_dict()["done"] is False and outcome.counts["files"] == 0
+
+
+def test_the_stores_of_a_bound_project(monkeypatch) -> None:
+    from umrs.api import knowledge_redaction as api
+    from umrs.shared.storage import project_storage
+
+    own = SimpleNamespace(bucket="site-b", get_client=_Files)
+    monkeypatch.setattr(api, "object_store", _Files)
+    monkeypatch.setattr(project_storage, "project_s3_config", lambda p: own if p == "p-1" else None)
+    assert [s.content_bucket for s in api.file_stores("p-1")] == [_BUCKET, "site-b"]
+    assert [s.content_bucket for s in api.file_stores("p-2")] == [_BUCKET]
+    monkeypatch.setattr(api, "object_store", lambda: None)
+    assert api.file_stores("p-1") == []
+
+
+def test_the_store_says_whether_it_holds_an_object() -> None:
+    from botocore.exceptions import ClientError
+    from umrs.api.knowledge_artifact_delete import S3ObjectStore
+
+    def head(Bucket: str, Key: str) -> dict:  # noqa: N803
+        if Key != "there":
+            raise ClientError({"Error": {"Code": Key}}, "HeadObject")
+        return {}
+
+    store = S3ObjectStore(SimpleNamespace(head_object=head), _BUCKET, _BUCKET)
+    assert store.holds(_BUCKET, "there") is True and store.holds(_BUCKET, "404") is False
+    with pytest.raises(ClientError):
+        store.holds(_BUCKET, "403")
+
+
+def _import(w: World, bundle: Any) -> Any:
+    from umrs.knowledge.artifact_storage import ArtifactStorage
+    from umrs.knowledge.bundle_import import KnowledgeImportEngine
+    from umrs.knowledge.store import KnowledgeStore
+
+    def write(project_id: str, content: bytes) -> str:
+        storage = ArtifactStorage(w.files, _BUCKET)
+        return storage.key(project_id, storage.put_artifact(project_id, content)[0])
+
+    engine = KnowledgeImportEngine(
+        store=KnowledgeStore(_FetchPool()), secret_key="k" * 32, raw_writer=write
+    )
+    return asyncio.run(engine.import_project(bundle, target_project_id=w.project))
+
+
+def _foreign_bundle(w: World, other: World, folder: Any) -> Any:
+    """A bundle of another installation with the same bytes, under its ids."""
+    sql("UPDATE scientific_catalogs SET licence = 'CC-BY-4.0' WHERE project_id = $1", other.project)
+    _export(other, folder)
+    _clean([other])
+    return next(folder.rglob("manifest.json")).parent
+
+
+def test_an_import_brings_no_file_and_no_summary_back(world, tmp_path) -> None:
+    w, other = world(), world()
+    sql(
+        "UPDATE knowledge_artifacts SET content_hash = $2 WHERE artifact_id = $1",
+        w.art,
+        other.hash,
+    )
+    kept = f"data/{other.tag}-free.csv"
+    _insert("catalog_objects", project_id=other.project, s3_key=kept, summary="free")
+    # What another document says about the erased one is that document's own text.
+    sql_redacting("DELETE FROM knowledge_nodes WHERE node_id = $1", f"node-other-{other.tag}")
+    bundle = _foreign_bundle(w, other, tmp_path / "b")
+    assert list((bundle / "raw").iterdir())
+    w.redact("artifact")
+    result = _import(w, bundle)
+    assert result.raw_unbound == 1 and w.files.held == {}
+    assert _where(other.secret) == set()
+    keys = sql("SELECT s3_key FROM catalog_objects WHERE project_id = $1", w.project)
+    assert kept in {k[0] for k in keys}  # a row of another document is imported
+    # A file that an import stored before this rule is found by its hash.
+    again = f"projects/{w.project}/knowledge/artifacts/{other.hash}"
+    w.files.held[again] = other.text.encode()
+    assert w.redact("artifact").counts["files"] == 1 and w.files.held == {}
+
+
+def test_a_chunk_of_a_refused_rag_document_is_not_imported() -> None:
+    from umrs.knowledge.bundle_import import _Unwritten
+
+    unwritten = _Unwritten()
+    unwritten.artifact("artifact-rag-doc-1", "")
+    assert unwritten.skips_node({"node_id": "n", "content": {"document_id": "doc-1"}})
+    assert not unwritten.skips_node({"node_id": "n", "content": {"document_id": "doc-2"}})
 
 
 # ── the route ────────────────────────────────────────────────────────────────
@@ -1023,7 +1354,7 @@ def route(world, sync_pool, monkeypatch) -> Any:
     monkeypatch.setenv("UMRS_AUTH_MODE", "strict")
     monkeypatch.setenv("UMRS_HANDSHAKE_HMAC_SECRET", _SECRET_KEY)
     monkeypatch.setattr(api, "knowledge_asyncpg_pool", pool)
-    monkeypatch.setattr(api, "object_store", lambda: w.files)
+    monkeypatch.setattr(api, "file_stores", lambda _project: [w.files])
     monkeypatch.setattr(api, "StoredBundles", lambda: _Bundles(w.files))
     monkeypatch.setattr(api, "_refuse_disabled", lambda _actor: None)
     monkeypatch.setattr(api, "emit_audit", lambda e, **kw: audit.append({"event": e, **kw}))
@@ -1075,6 +1406,30 @@ def test_the_audit_never_holds_the_removed_text(route, kind) -> None:
         "person": route.world.person,
     }
     assert gone[kind] not in text
+
+
+def test_a_run_that_loses_the_store_halfway_is_recorded(route, monkeypatch) -> None:
+    from umrs.api import knowledge_redaction as api
+
+    w = route.world
+    digest = route.post().json()["digest"]
+    route.audit.clear()
+    monkeypatch.setattr(api, "StoredBundles", lambda: _dies_after(1, w.files))
+    answer = route.post(dry_run=False, confirm=digest)
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["done"] is False and "OSError" in answer.json()["error"]
+    (record,) = route.audit
+    assert (record["event"], record["outcome"]) == ("knowledge.redacted", "failure")
+    assert record["details"]["counts"]["files"] == 1 and record["details"]["done"] is False
+
+
+def test_a_store_that_is_down_changes_nothing(route, monkeypatch) -> None:
+    from umrs.api import knowledge_redaction as api
+
+    before = _contents(route.world.project)
+    monkeypatch.setattr(api, "file_stores", lambda _project: [])
+    assert route.post(dry_run=False, confirm="x").status_code == 503
+    assert _contents(route.world.project) == before
 
 
 @pytest.mark.parametrize(
@@ -1139,13 +1494,18 @@ def test_stored_bundles_are_found_in_the_store_and_on_disk(tmp_path, monkeypatch
     files = _Files()
     files.held = {"p-1/knowledge-exports/j.kb.tar.gz": b"x", "p-2/knowledge-exports/k": b"y"}
     monkeypatch.setenv("UMRS_KB_EXPORT_DIR", str(tmp_path))
-    monkeypatch.setattr(StoredBundles, "_store", lambda _self, _project: (files, _BUCKET))
+    own = _Files()
+    own.held = {"p-1/knowledge-exports/k.kb.tar.gz": b"z"}
+    stores = [(own, "site-b"), (files, _BUCKET)]
+    monkeypatch.setattr(StoredBundles, "_stores", lambda _self, _project: stores)
     (tmp_path / "p-1").mkdir()
     (tmp_path / "p-1" / "nodes.jsonl").write_text("text")
     shelf = StoredBundles()
     names = shelf.stored("p-1")
-    assert names == ["p-1/knowledge-exports/j.kb.tar.gz", "local:p-1"]
+    exports = "p-1/knowledge-exports/"
+    assert names == [f"{exports}j.kb.tar.gz", f"{exports}k.kb.tar.gz", "local:p-1"]
     shelf.delete("p-1", names)
-    assert shelf.stored("p-1") == [] and list(files.held) == ["p-2/knowledge-exports/k"]
+    assert shelf.stored("p-1") == [] and own.held == {}
+    assert list(files.held) == ["p-2/knowledge-exports/k"]
     with pytest.raises(ValueError):
         shelf.stored("../p-1")

@@ -50,8 +50,8 @@ RETURNS text AS $$
     END
 $$ LANGUAGE sql IMMUTABLE PARALLEL SAFE;
 
--- A JSON value with every match of the pattern replaced: in every string, and
--- in a key that is the match and nothing else.
+-- A JSON value with every match of the pattern replaced, in every string and
+-- in every key.
 CREATE OR REPLACE FUNCTION knowledge_redact_json(value jsonb, pattern text)
 RETURNS jsonb AS $$
 BEGIN
@@ -65,7 +65,7 @@ BEGIN
         WHEN 'object' THEN
             RETURN coalesce((
                 SELECT jsonb_object_agg(
-                    regexp_replace(e.k, '^(?:' || pattern || ')$', '[redacted]'),
+                    regexp_replace(e.k, pattern, '[redacted]', 'g'),
                     knowledge_redact_json(e.v, pattern))
                 FROM jsonb_each(value) AS e(k, v)), '{}'::jsonb);
         ELSE
@@ -96,12 +96,30 @@ CREATE OR REPLACE FUNCTION knowledge_nodes_redacted(ids text[]) RETURNS boolean 
            AND n.invalid_reason = 'redacted')
 $$ LANGUAGE sql STABLE;
 
--- The document a node was derived from.
+-- The document a node was derived from. A chunk of a rag upload has only its
+-- document id (knowledge/rag_upload_mint.py).
 CREATE OR REPLACE FUNCTION knowledge_node_artifact(content jsonb, source_ir text)
 RETURNS text AS $$
     SELECT coalesce(content->>'artifact_id',
-                    (SELECT i.artifact_id FROM knowledge_ir i WHERE i.ir_id = source_ir))
+                    (SELECT i.artifact_id FROM knowledge_ir i WHERE i.ir_id = source_ir),
+                    'artifact-rag-' || (content->>'document_id'))
 $$ LANGUAGE sql STABLE;
+
+-- Whether a new row of the project would bring an erased document back: the
+-- same id or bytes, or a text read from an erased or held scan.
+CREATE OR REPLACE FUNCTION knowledge_document_erased(
+    in_project text, new_id text, new_hash text, scan text) RETURNS boolean AS $$
+BEGIN
+    RETURN EXISTS (
+        SELECT 1 FROM knowledge_artifacts a
+         WHERE a.project_id = in_project AND a.status = 'redacted'
+           AND (a.artifact_id = new_id
+                OR a.content_hash = nullif(new_hash, '')
+                OR knowledge_bytes_key(a.artifact_id, a.content_hash)
+                   = knowledge_bytes_key(new_id, new_hash))
+    ) OR knowledge_artifact_held(scan);
+END;
+$$ LANGUAGE plpgsql;
 
 CREATE OR REPLACE FUNCTION knowledge_artifacts_keep_redacted() RETURNS trigger AS $$
 BEGIN
@@ -132,14 +150,8 @@ BEGIN
         AND (a.artifact_id = NEW.artifact_id
              OR (NEW.content_hash <> '' AND a.content_hash = NEW.content_hash))
         FOR KEY SHARE;
-    IF EXISTS (
-        SELECT 1 FROM knowledge_artifacts a
-         WHERE a.project_id = NEW.project_id AND a.status = 'redacted'
-           AND (a.artifact_id = NEW.artifact_id
-                OR a.content_hash = nullif(NEW.content_hash, '')
-                OR knowledge_bytes_key(a.artifact_id, a.content_hash)
-                   = knowledge_bytes_key(NEW.artifact_id, NEW.content_hash))
-    ) OR knowledge_artifact_held(NEW.metadata->'ocr'->>'artifact_id') THEN
+    IF knowledge_document_erased(NEW.project_id, NEW.artifact_id, NEW.content_hash,
+                                 NEW.metadata->'ocr'->>'artifact_id') THEN
         RAISE EXCEPTION USING ERRCODE = 'UR001', MESSAGE =
             'knowledge redacted: this document was erased from project '
             || NEW.project_id || ' on request and is not stored again';

@@ -17,7 +17,9 @@ knowledge_artifacts          document: status ``redacted``, no title, content,
                              to recognise the same bytes. Rows with the same
                              bytes go together, and so do a scanned PDF and
                              its OCR text. Person: replaced in the text
-stored file, staged upload   document: deleted from the object store
+stored file, staged upload   document: deleted from the project's own store and
+                             from the server's. Person: a staged upload with
+                             the name in its key is deleted, its copy stays
 knowledge_ir                 content replaced, no longer current
 knowledge_nodes              label, content, attributes and search text
                              replaced. An id made from a name in the text is
@@ -51,10 +53,14 @@ Neither is anything outside the database and the platform's own prefixes:
 exports already downloaded, backups, object versions kept by the store, logs,
 the rag endpoint's own index, and the original file in a user's bucket.
 
-A person's identifier is matched exactly, as a whole word. A document whose
-text names the person is *held*: its rows are final and nothing is derived
-from it again, but its stored file still names the person. The report lists
-these documents; redact each as a document to erase the file too.
+A person's identifier is matched exactly, as a whole word (``@name`` and
+``name.pdf`` count). Other spellings (another case, an e-mail address, a longer
+name) may be somebody else, so they are not replaced: the report counts them
+by table and lists them, to be redacted in a run of their own. A document
+whose text or file name names the person is *held*: its rows are final and
+nothing is derived from it again, but its stored file may still name the
+person. The report lists these documents, and those that only record the
+person; redact each as a document to erase the file too.
 
 No umrs.api or umrs.server imports (foundation boundary).
 """
@@ -74,6 +80,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .artifact_delete import (
+    CONTENT_PREFIX,
     RAG_ARTIFACT_PREFIX,
     ObjectStore,
     ObjectTarget,
@@ -190,6 +197,9 @@ class Step:
     sets: str = ""
     sql: str = ""
     before: str = ""
+    #: For a person: the rows of the project, and the columns replaced in them.
+    scope: str = ""
+    columns: tuple[str, ...] = ()
 
     def select(self) -> str:
         return f"SELECT {self.key} FROM {self.table} t WHERE {self.where} ORDER BY 1"
@@ -239,6 +249,23 @@ def _naming(*columns: str) -> str:
     return f"({text}) ~ ANY(@mentions::text[])"
 
 
+def _erase(
+    name: str, table: str, key: str, where: str, sets: dict[str, str], also: str = ""
+) -> Step:
+    """The columns of *sets* get their erased values. A row is done when it
+    has all of them: a text that happens to equal the marker proves nothing.
+    ``also`` is set too, and not compared."""
+    left = " OR ".join(f"t.{c} IS DISTINCT FROM {v}" for c, v in sets.items())
+    assigned = [f"{column} = {value}" for column, value in sets.items()]
+    return Step(
+        name,
+        table,
+        key,
+        f"{where} AND ({left})",
+        ", ".join(assigned + [also] * bool(also)),
+    )
+
+
 #: Moves a node to a hashed id; its edges and vectors go with the old row.
 _REPLACE_NODES_SQL = """WITH gone AS (
     DELETE FROM knowledge_nodes t
@@ -249,7 +276,8 @@ INSERT INTO knowledge_nodes
      invalidated_at, invalid_reason)
 SELECT knowledge_redacted_id(node_id), project_id, '[redacted]', node_type, node_class,
        jsonb_strip_nulls(jsonb_build_object(
-           'redacted', true, 'artifact_id', content->'artifact_id')), '', graph_id,
+           'redacted', true, 'artifact_id', content->'artifact_id',
+           'document_id', content->'document_id')), '', graph_id,
        visibility, status, confidence, created_at, now(), scope_path, now(), 'redacted'
   FROM gone
 ON CONFLICT (node_id) DO NOTHING"""
@@ -258,7 +286,7 @@ _ERASE_NODE = f"""label = {_M}, attrs = '{{}}'::jsonb, search_text = NULL,
     natural_key = NULL, content_hash = '', updated_at = now(),
     content = jsonb_strip_nulls(jsonb_build_object(
         'redacted', true, 'artifact_id', t.content->'artifact_id',
-        'chunk_index', t.content->'chunk_index',
+        'document_id', t.content->'document_id', 'chunk_index', t.content->'chunk_index',
         'kind', CASE WHEN t.content->>'kind' = 'chunk' THEN 'chunk' END)),
     invalidated_at = coalesce(t.invalidated_at, now()), invalidated_by = NULL,
     invalid_reason = 'redacted'"""
@@ -272,30 +300,35 @@ _ALIASES = "(t.content->'aliases_reviewed')"
 
 #: A document or a node: what is linked to it, before the node itself.
 LINKED_STEPS: tuple[Step, ...] = (
-    Step(
+    _erase(
         "proposals", "knowledge_graph_proposals", "t.proposal_id",
-        f"t.target_graph_id IN {_MY_GRAPHS} AND t.reason <> {_M} AND "
+        f"t.target_graph_id IN {_MY_GRAPHS} AND "
         + _naming("source_artifacts", "proposed_operations", "missing_information",
                   "reason", "execution"),
-        f"reason = {_M}, missing_information = '[]'::jsonb, execution = NULL, "
-        f"source_artifacts = {_ERASED_LIST}, proposed_operations = {_ERASED_LIST}, "
-        "status = CASE WHEN t.status IN ('pending', 'approved') THEN 'declined' "
-        "ELSE t.status END, decided_at = coalesce(t.decided_at, now()), "
-        "updated_at = now()",
+        {
+            "reason": _M, "missing_information": "'[]'::jsonb", "execution": "NULL",
+            "source_artifacts": _ERASED_LIST, "proposed_operations": _ERASED_LIST,
+            "status": "CASE WHEN t.status IN ('pending', 'approved') THEN 'declined' "
+            "ELSE t.status END",
+        },
+        "decided_at = coalesce(t.decided_at, now()), updated_at = now()",
     ),
-    Step(
+    _erase(
         "evidence", "evidence_items", "t.evidence_id",
-        f"{_OWN_PROJECT} AND t.content <> {_M} AND (t.source_id = ANY(@nodes::text[]) "
+        f"{_OWN_PROJECT} AND (t.source_id = ANY(@nodes::text[]) "
         f"OR {_naming('source_id', 'content_uri', 'metadata')})",
-        f"content = {_M}, content_uri = '', citation = '', metadata = {_ERASED}, "
-        "source_id = knowledge_redacted_id(t.source_id)",
+        {
+            "content": _M, "content_uri": "''", "citation": "''", "metadata": _ERASED,
+            "source_id": "knowledge_redacted_id(t.source_id)",
+        },
     ),
-    Step(
+    _erase(
         "scientific_memory", "scientific_memory_entries", "t.entry_id",
-        f"{_OWN_PROJECT} AND t.content <> {_M} AND "
-        + _naming("refs", "content_uri", "metadata"),
-        f"content = {_M}, summary = {_M}, content_uri = '', metadata = {_ERASED}, "
-        "tags = '[]'::jsonb, refs = '[]'::jsonb",
+        f"{_OWN_PROJECT} AND " + _naming("refs", "content_uri", "metadata"),
+        {
+            "content": _M, "summary": _M, "content_uri": "''", "metadata": _ERASED,
+            "tags": "'[]'::jsonb", "refs": "'[]'::jsonb",
+        },
     ),
     Step(
         "memory_vectors", "memory_vectors", "t.vector_id::text",
@@ -303,17 +336,15 @@ LINKED_STEPS: tuple[Step, ...] = (
         "m.project_id = @project AND (coalesce(m.metadata::text, '') || ' ' || "
         "coalesce(m.document_source_uri, '')) ~ ANY(@mentions::text[]))",
     ),
-    Step(
+    _erase(
         "memory_items", "memory_items", "t.memory_id::text",
-        f"{_OWN_PROJECT} AND t.content <> {_M} AND "
-        + _naming("metadata", "document_source_uri"),
-        f"content = {_M}, metadata = {_ERASED}, document_source_uri = NULL",
+        f"{_OWN_PROJECT} AND " + _naming("metadata", "document_source_uri"),
+        {"content": _M, "metadata": _ERASED, "document_source_uri": "NULL"},
     ),
-    Step(
+    _erase(
         "verification_sessions", "verification_sessions", "t.session_id",
-        f"{_OWN_PROJECT} AND t.question <> {_M} AND "
-        + _naming("evidence_ids", "graph_traversal", "question"),
-        f"question = {_M}, graph_traversal = '', evidence_ids = '[]'::jsonb",
+        f"{_OWN_PROJECT} AND " + _naming("evidence_ids", "graph_traversal", "question"),
+        {"question": _M, "graph_traversal": "''", "evidence_ids": "'[]'::jsonb"},
     ),
     Step(
         "vocabulary_gaps", "knowledge_vocab_gaps",
@@ -375,24 +406,28 @@ ARTIFACT_STEPS: tuple[Step, ...] = (
         f"t.artifact_id = ANY(@artifacts::text[]) AND t.title NOT IN ('', {_M})",
         f"title = {_M}",
     ),
-    Step(
+    _erase(
         "findings", "verification_findings", "t.finding_key",
-        f"t.artifact_id = ANY(@artifacts::text[]) AND t.title <> {_M}",
-        f"title = {_M}, description = {_M}, evidence = {_M}, waived_evidence = NULL",
+        "t.artifact_id = ANY(@artifacts::text[])",
+        {"title": _M, "description": _M, "evidence": _M, "waived_evidence": "NULL"},
     ),
-    Step(
+    _erase(
         "skills", "skills", "t.skill_id",
-        f"{_OWN_PROJECT} AND t.skill_md <> {_M} AND "
-        "(t.manifest->'source_artifact_ids' ?| @artifacts::text[] "
+        f"{_OWN_PROJECT} AND (t.manifest->'source_artifact_ids' ?| @artifacts::text[] "
         "OR t.review_state->'source_artifact_ids' ?| @artifacts::text[])",
-        "name = 'redacted-' || md5(t.skill_id), enabled = false, updated_at = now(), "
-        f"skill_md = {_M}, manifest = {_ERASED}, review_state = {_ERASED}",
+        {
+            "name": "'redacted-' || md5(t.skill_id)", "enabled": "false",
+            "skill_md": _M, "manifest": _ERASED, "review_state": _ERASED,
+        },
+        "updated_at = now()",
     ),
-    Step(
+    _erase(
         "compiled_skills", "compiled_skills", "t.skill_id",
-        f"{_OWN_PROJECT} AND t.compiled_from && @irs::text[] AND t.skill_name <> {_M}",
-        f"skill_name = {_M}, skill_content = {_ERASED}, content_hash = '', "
-        "status = 'archived'",
+        f"{_OWN_PROJECT} AND t.compiled_from && @irs::text[]",
+        {
+            "skill_name": _M, "skill_content": _ERASED, "content_hash": "''",
+            "status": "'archived'",
+        },
     ),
     Step(
         "events", "knowledge_events", "t.event_id",
@@ -414,27 +449,31 @@ ARTIFACT_STEPS: tuple[Step, ...] = (
         "catalog_deleted", "catalog_objects", "t.s3_key",
         f"{_OWN_PROJECT} AND t.s3_key = ANY(@object_keys::text[])",
     ),
-    Step(
+    _erase(
         "catalog", "catalog_objects", "t.s3_key",
-        f"{_OWN_PROJECT} AND {_NODE} AND NOT t.s3_key = ANY(@object_keys::text[]) "
-        f"AND t.deterministic_summary <> {_M}",
-        f"summary = {_M}, deterministic_summary = {_M}, perception_summary = NULL, "
-        "tags = '[]'::jsonb, filename_signals = '[]'::jsonb, facets = '{}'::jsonb, "
-        "extracted_text_ref = NULL, extracted_knowledge_ref = NULL, error_note = NULL",
+        f"{_OWN_PROJECT} AND {_NODE} AND NOT t.s3_key = ANY(@object_keys::text[])",
+        {
+            "summary": _M, "deterministic_summary": _M, "perception_summary": "NULL",
+            "tags": "'[]'::jsonb", "filename_signals": "'[]'::jsonb",
+            "facets": "'{}'::jsonb", "extracted_text_ref": "NULL",
+            "extracted_knowledge_ref": "NULL", "error_note": "NULL",
+        },
     ),
 )  # fmt: skip
 
 #: Last: until it is done, the row still names the files to delete.
-ARTIFACT_ROW = Step(
+ARTIFACT_ROW = _erase(
     "artifacts",
     "knowledge_artifacts",
     "t.artifact_id",
-    "t.artifact_id = ANY(@artifacts::text[]) AND t.project_id = @project "
-    f"AND t.title IS DISTINCT FROM {_M}",
-    f"title = {_M}, content = {_M}, source_uri = {_M}, source_ref = {_M}, "
-    "status = 'redacted', metadata = jsonb_strip_nulls(jsonb_build_object("
-    "'redacted', true, 'ocr', CASE WHEN t.metadata ? 'ocr' THEN jsonb_build_object("
-    "'artifact_id', t.metadata->'ocr'->'artifact_id') END))",
+    "t.artifact_id = ANY(@artifacts::text[]) AND t.project_id = @project",
+    {
+        **dict.fromkeys(("title", "content", "source_uri", "source_ref"), _M),
+        "status": "'redacted'",
+        "metadata": "jsonb_strip_nulls(jsonb_build_object('redacted', true, "
+        "'ocr', CASE WHEN t.metadata ? 'ocr' THEN jsonb_build_object("
+        "'artifact_id', t.metadata->'ocr'->'artifact_id') END))",
+    },
 )
 
 
@@ -476,7 +515,15 @@ def _person(
     values |= instead or {}
     sets = [f"{column} = {value}" for column, value in values.items()]
     where = f"{scope} AND ({' OR '.join(named)})"
-    return Step(name or table, table, key, where, ", ".join(sets))
+    return Step(
+        name or table,
+        table,
+        key,
+        where,
+        ", ".join(sets),
+        scope=scope,
+        columns=text + jsons,
+    )
 
 
 def _still_unique(key: str, *columns: str) -> str:
@@ -519,6 +566,19 @@ _IS_CHUNK = (
     f"AND {_NODE_SAYS}"
 )  # fmt: skip
 
+_STAGED = "t.metadata->>'staged_from'"
+#: A staged upload whose key names the person is deleted, and so is the
+#: reference to it. While the file is kept, so is the reference: the redaction
+#: of the document needs it to find the file.
+_UNSTAGED = "t.metadata - 'staged_from'"
+_NEW_METADATA = (
+    f"CASE WHEN {_STAGED} = ANY(@kept_files::text[]) THEN "
+    f"{_new_json('t.metadata')} || jsonb_build_object('staged_from', {_STAGED}) "
+    f"WHEN {_STAGED} = ANY(@staged_files::text[]) THEN "
+    f"{_new_json(_UNSTAGED)} ELSE {_new_json('t.metadata')} END"
+)
+_ARTIFACT_TEXT = ("title", "content", "source_uri")
+
 PERSON_STEPS: tuple[Step, ...] = (
     Step(
         "vectors", "knowledge_node_embeddings", "t.node_id || '|' || t.model_name",
@@ -531,6 +591,7 @@ PERSON_STEPS: tuple[Step, ...] = (
         f"t.graph_id IN {_PROJECT_GRAPHS} AND (t.value ~ @pattern::text "
         "OR t.writer ~ @pattern::text "
         "OR t.sample_id = ANY(@named_nodes::text[]))",
+        scope=f"t.graph_id IN {_PROJECT_GRAPHS}", columns=("value", "writer"),
     ),
     Step("edges_deleted", "knowledge_edges", "t.edge_id", _TOUCHES.format("named_nodes")),
     Step(
@@ -549,12 +610,22 @@ PERSON_STEPS: tuple[Step, ...] = (
         f"content = CASE WHEN {_IS_CHUNK} THEN {_NEW_CHUNK} ELSE {_new_json('t.content')} END, "
         f"content_hash = CASE WHEN {_IS_CHUNK} THEN md5({_NEW_BODY}) ELSE t.content_hash END, "
         "updated_at = now()",
+        scope=f"{_OWN_PROJECT} AND NOT t.node_id = ANY(@named_nodes::text[])",
+        columns=("label", "search_text", "content", "attrs", "natural_key"),
     ),
-    _person("knowledge_edges", "t.edge_id", ("relation_type",), ("content",), name="edges"),
+    _person("knowledge_edges", "t.edge_id", ("relation_type",), ("content",), name="edges",
+            scope=f"{_OWN_PROJECT} AND NOT {_TOUCHES.format('named_nodes')}"),
     _person("knowledge_ir", "t.ir_id", (), ("content",), name="ir",
             scope=f"t.artifact_id IN {_PROJECT_ARTIFACTS}"),
-    _person("knowledge_artifacts", "t.artifact_id", ("title", "content", "source_uri"),
-            ("metadata",), name="artifacts"),
+    Step(
+        "artifacts", "knowledge_artifacts", "t.artifact_id",
+        f"{_OWN_PROJECT} AND ({' OR '.join(f't.{c} ~ @pattern::text' for c in _ARTIFACT_TEXT)} "
+        "OR (strpos(t.metadata::text, @json_name::text) > 0 "
+        f"AND {_NEW_METADATA} IS DISTINCT FROM t.metadata))",
+        ", ".join([*(f"{c} = {_new_text(c)}" for c in _ARTIFACT_TEXT),
+                   f"metadata = {_NEW_METADATA}"]),
+        scope=_OWN_PROJECT, columns=(*_ARTIFACT_TEXT, "metadata"),
+    ),
     _person("knowledge_artifact_contributions",
             "t.artifact_id || '|' || t.graph_id || '|' || t.user_id",
             ("title",), name="contribution_titles"),
@@ -568,6 +639,7 @@ PERSON_STEPS: tuple[Step, ...] = (
         "knowledge_artifact_contributions o WHERE t.project_id = @project AND "
         "t.user_id = @person AND o.artifact_id = t.artifact_id AND "
         f"o.graph_id = t.graph_id AND o.user_id = {_M}",
+        scope=_OWN_PROJECT, columns=("user_id",),
     ),
     _person("knowledge_events", "t.event_id", ("source_ref",), ("details",), name="events",
             scope=f"(t.artifact_id IN {_PROJECT_ARTIFACTS} "
@@ -637,6 +709,43 @@ _ALL_STEPS = (*LINKED_STEPS, *NODE_STEPS, *ARTIFACT_STEPS, ARTIFACT_ROW, *PERSON
 #: Every table a redaction changes.
 REACHED = frozenset(step.table for step in _ALL_STEPS)
 
+
+def _similar_sql(table: str, scope: str, columns: tuple[str, ...]) -> str:
+    """The rows of a table that hold another spelling of the identifier after
+    the run, and those spellings: the replaced columns as they will be, every
+    other column as it is. The project id is not looked at."""
+    changed = ", ".join(f"'{c}', t.{c}" for c in columns)
+    dropped = ", ".join(
+        ("project_id", "embedding", "vector", "search_vector", *columns)
+    )
+    after = (
+        f"(to_jsonb(t) - '{{{dropped}}}'::text[])::text || ' ' || "
+        f"{_new_json(f'jsonb_build_object({changed})')}::text"
+    )
+    return (
+        "WITH held AS (SELECT regexp_replace(replace(replace("  # \\n is no letter
+        f"{after}, @project::text, ' '), {_M}, ' '), '\\\\[bfnrt]', ' ', 'g') AS line "
+        f"FROM {table} t WHERE {scope} "
+        "AND strpos(lower(to_jsonb(t)::text), lower(@json_name::text)) > 0), "
+        "others AS (SELECT line FROM held WHERE line ~ @spelling::text) "
+        "SELECT (SELECT count(*) FROM others), ARRAY(SELECT DISTINCT rtrim(m[1], '.') "
+        "FROM others, regexp_matches(line, @spelled::text, 'g') m ORDER BY 1 LIMIT 20)"
+    )
+
+
+def _similar_reads() -> dict[str, str]:
+    """:func:`_similar_sql` per table with an identifier in named columns."""
+    scopes: dict[str, str] = {}
+    columns: dict[str, tuple[str, ...]] = {}
+    for step in PERSON_STEPS:
+        if step.columns:
+            scopes[step.table] = step.scope
+            columns[step.table] = columns.get(step.table, ()) + step.columns
+    return {t: _similar_sql(t, scopes[t], columns[t]) for t in scopes}
+
+
+_SIMILAR = _similar_reads()
+
 #: Words that structure the stored JSON; replacing them would break it.
 _RESERVED = frozenset(
     (
@@ -654,15 +763,27 @@ _RESERVED = frozenset(
 )
 
 
+#: A name before one of these is the name of a file.
+_EXTENSIONS = "pdf|docx?|pptx?|xlsx?|csv|tsv|txt|md|rtf|html?|json|xml|ya?ml|py|ipynb|png|jpe?g|tiff?|zip"
+
+
 def person_pattern(identifier: str) -> str:
     """The identifier as a whole word: ``alice`` is not in ``alice-b``,
-    ``alice.b`` or ``alice@site-a``. Case counts. Postgres regex."""
+    ``alice.b`` or ``alice@site-a``, but it is in ``@alice`` and
+    ``alice.pdf``. Case counts. Postgres regex."""
     # A letter outside ASCII is no part of the word: Japanese has no spaces.
+    end = "(?![A-Za-z0-9_@-])"
     return (
-        r"(?<![A-Za-z0-9_@-]|[A-Za-z0-9_]\.)"
+        r"(?<![A-Za-z0-9_-]|[A-Za-z0-9_]\.|[A-Za-z0-9_.-]@)"
         + re.escape(identifier)
-        + r"(?![A-Za-z0-9_@-]|\.[A-Za-z0-9_])"
+        + rf"{end}(?!\.(?!(?:{_EXTENSIONS}){end})[A-Za-z0-9_])"
     )
+
+
+def _spelling(json_name: str) -> str:
+    """The identifier in any case and next to any sign, but not inside a
+    longer word: a short one is a part of many."""
+    return rf"(?i)(?<![A-Za-z0-9]){re.escape(json_name)}(?![A-Za-z0-9])"
 
 
 def check_identifier(identifier: str, project_id: str) -> None:
@@ -680,14 +801,13 @@ def check_identifier(identifier: str, project_id: str) -> None:
 
 
 def _slug(identifier: str) -> str:
-    """The identifier as the extractor writes it into a node id, between
-    hyphens. A long one is cut there after 31 characters
-    (``knowledge_adapters._id_slug``)."""
+    """The identifier as the extractor writes it into a node id. A long one
+    is cut and given a hash (``knowledge_adapters._id_slug``)."""
     words = "".join(c if c.isalnum() else " " for c in identifier.lower()).split()
     slug = "-".join(words)
-    if not slug:
-        return ""
-    return f"-{slug}-" if len(slug) <= 31 else f"-{slug[:31]}"
+    if len(slug) <= 40:
+        return slug
+    return f"{slug[:31]}-{hashlib.sha256(slug.encode()).hexdigest()[:8]}"
 
 
 # ── the plan ─────────────────────────────────────────────────────────────────
@@ -705,7 +825,7 @@ _ARTIFACTS_SQL = """WITH RECURSIVE document AS (
                = knowledge_bytes_key(d.artifact_id, d.content_hash)
             OR a.artifact_id = d.scan
             OR a.metadata->'ocr'->>'artifact_id' = d.artifact_id))
-SELECT a.artifact_id, a.content_hash, a.source_ref, a.metadata, a.title
+SELECT a.artifact_id, a.content_hash, a.source_ref, a.metadata
   FROM knowledge_artifacts a JOIN document USING (artifact_id) ORDER BY 1"""
 _IRS_SQL = "SELECT ir_id FROM knowledge_ir WHERE artifact_id = ANY($1::text[])"
 #: As ``artifact_delete.NODES_SQL``, for several documents.
@@ -721,17 +841,40 @@ UNION SELECT n.node_id FROM knowledge_nodes n
   JOIN knowledge_edges e ON e.source_id = n.node_id AND e.relation_type = 'part_of'
   JOIN own f ON f.node_id = e.target_id AND f.node_type = 'file'
  WHERE n.project_id = $1 AND n.content->>'kind' = 'chunk'"""
-_ONE_NODE_SQL = """SELECT node_id, content->>'artifact_id' FROM knowledge_nodes
- WHERE project_id = $1 AND node_id IN ($2, knowledge_redacted_id($2))"""
+_ONE_NODE_SQL = """SELECT n.node_id, a.artifact_id FROM knowledge_nodes n
+  LEFT JOIN knowledge_artifacts a ON a.project_id = n.project_id
+   AND a.artifact_id = knowledge_node_artifact(n.content, n.source_ir)
+ WHERE n.project_id = $1 AND n.node_id IN ($2, knowledge_redacted_id($2))"""
 #: Of the nodes, the ones to erase under a new id, and the labels to look for.
 _NAMED_SQL = """SELECT node_id, label FROM knowledge_nodes
  WHERE node_id = ANY($1::text[]) AND knowledge_redacted_id(node_id) <> node_id"""
-_PERSON_NODES_SQL = """SELECT node_id FROM knowledge_nodes
- WHERE project_id = $1 AND knowledge_redacted_id(node_id) <> node_id
-   AND strpos(lower('-' || node_id || '-'), $2) > 0"""
-#: Documents whose own text names the person, and the scan such a text was
-#: read from.
+#: Nodes of the person: the id holds the name, and so does the label. The slug
+#: alone proves nothing (``alice`` is in the id of ``alice-b``); an id made of
+#: this name only is enough when the node says it anywhere.
+_PERSON_NODES_SQL = f"""SELECT t.node_id, t.label FROM knowledge_nodes t
+ WHERE {_OWN_PROJECT} AND knowledge_redacted_id(t.node_id) <> t.node_id
+   AND strpos(lower('-' || t.node_id || '-'), '-' || @slug || '-') > 0
+   AND (t.label ~ @pattern::text OR ({_NODE_SAYS} AND t.node_id IN (
+        'node-sem-' || @slug || '-' || (t.content->>'artifact_id'),
+        'node-sem-' || t.graph_id || '-' || @slug || '-' || (t.content->>'artifact_id'))))
+ ORDER BY 1"""
+#: Documents whose record names the person: listed.
+_RECORDING_DOCUMENTS_SQL = f"""SELECT t.artifact_id FROM knowledge_artifacts t
+ WHERE {_OWN_PROJECT} AND t.status <> 'redacted'
+   AND (concat_ws(' ', t.title, t.content, t.source_uri, t.source_ref) ~ @pattern::text
+        OR {_json_names("t.metadata")})"""
+#: Of the documents, the staged uploads whose key names the person.
+_STAGED_SQL = f"""SELECT t.artifact_id, t.content_hash, t.source_ref, t.metadata
+  FROM knowledge_artifacts t
+ WHERE t.artifact_id = ANY(@documents::text[]) AND {_STAGED} ~ @pattern::text"""
+#: Documents whose own text or file name names the person, and the scan such a
+#: text was read from: held.
 _NAMING_DOCUMENTS_SQL = f"""WITH naming AS (
+SELECT t.artifact_id FROM knowledge_artifacts t
+ WHERE {_OWN_PROJECT} AND t.status <> 'redacted' AND concat_ws(' ', t.title, t.content,
+       t.metadata->>'title', t.metadata->>'source_name', t.metadata->>'filename',
+       t.metadata->>'staged_from') ~ @pattern::text
+UNION
 SELECT t.artifact_id FROM knowledge_ir t
   JOIN knowledge_artifacts a ON a.artifact_id = t.artifact_id
  WHERE a.project_id = @project AND a.status <> 'redacted' AND {_CONTENT_NAMES}
@@ -786,6 +929,9 @@ class Plan:
     #: person, the documents that name them.
     documents: list[str] = field(default_factory=list)
     chunks_without_text: int = 0
+    #: For a person: nodes that go with their id, and other spellings left.
+    replaced_nodes: list[dict[str, str]] = field(default_factory=list)
+    similar: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def counts(self) -> dict[str, int]:
@@ -831,6 +977,8 @@ class Plan:
             "documents": self.documents[:LISTED],
             "documents_total": len(self.documents),
             "chunks_without_text": self.chunks_without_text,
+            "replaced_nodes": self.replaced_nodes[:LISTED],
+            "similar": self.similar,
             "notes": _notes(self),
         }
 
@@ -848,8 +996,19 @@ def _notes(plan: Plan) -> list[str]:
         )
     if plan.target.kind == "person" and plan.documents:
         notes.append(
-            "the stored files of the listed documents still name the person: "
+            "the stored files of the listed documents may still name the person: "
             "redact each as an artifact to erase the file"
+        )
+    if plan.values.get("kept_files"):
+        notes.append(
+            f"{len(plan.values['kept_files'])} stored files with the identifier in "
+            "their name are kept, and so are the references to them: redact the "
+            "listed documents"
+        )
+    if plan.similar:
+        notes.append(
+            "other spellings of the identifier are left in the rows counted under "
+            "'similar': make a dry run for each spelling that is this person"
         )
     if plan.chunks_without_text:
         notes.append(
@@ -857,6 +1016,38 @@ def _notes(plan: Plan) -> list[str]:
             "searched: run python -m umrs.knowledge.retrieval.backfill first"
         )
     return notes
+
+
+class FileStore(ObjectStore, Protocol):
+    """A store that can also say whether it holds an object."""
+
+    def holds(self, bucket: str, key: str) -> bool: ...
+
+
+def _places(stores: list[FileStore], item: ObjectTarget) -> list[tuple[FileStore, str]]:
+    """Where the file may be: a content key in the content bucket of every
+    store, a staged upload in the bucket it names, if that is the platform's."""
+    return [
+        (store, item.bucket or store.content_bucket)
+        for store in stores
+        if not item.bucket or item.bucket in store.buckets
+    ]
+
+
+def _held_in(
+    stores: list[FileStore], item: ObjectTarget
+) -> list[tuple[FileStore, str]]:
+    return [
+        (s, bucket) for s, bucket in _places(stores, item) if s.holds(bucket, item.key)
+    ]
+
+
+def _delete_file(stores: list[FileStore], item: ObjectTarget) -> None:
+    """Delete the file wherever it is, and make sure that it is gone."""
+    for store, bucket in _held_in(stores, item):
+        store.delete(bucket, item.key)
+        if store.holds(bucket, item.key):
+            raise StoreUnavailable("the store still holds the file")
 
 
 class BundleShelf(Protocol):
@@ -873,12 +1064,25 @@ class StoredBundles:
 
     _LOCAL = "local:"
 
-    def _store(self, project_id: str) -> tuple[Any, str]:
+    def _stores(self, project_id: str) -> list[tuple[Any, str]]:
+        """The project's own store, when it has one, and the server's: a
+        bundle from before the binding is still there."""
         from umrs.shared.storage.project_storage import project_s3_config
         from umrs.shared.storage.s3_config import get_s3_config
 
-        config = project_s3_config(project_id) or get_s3_config()
-        return config.get_client(), config.bucket
+        configs = (project_s3_config(project_id), get_s3_config())
+        return [(c.get_client(), c.bucket) for c in configs if c is not None]
+
+    def _archives(self, project_id: str) -> list[tuple[Any, str, str]]:
+        prefix = f"{project_id}/knowledge-exports/"
+        return [
+            (client, bucket, str(item["Key"]))
+            for client, bucket in self._stores(project_id)
+            for page in client.get_paginator("list_objects_v2").paginate(
+                Bucket=bucket, Prefix=prefix
+            )
+            for item in page.get("Contents", [])
+        ]
 
     def _folder(self, project_id: str) -> Path:
         root = os.getenv("UMRS_KB_EXPORT_DIR") or str(Path(os.getcwd()) / ".kb_exports")
@@ -888,21 +1092,16 @@ class StoredBundles:
         return folder
 
     def stored(self, project_id: str) -> list[str]:
-        client, bucket = self._store(project_id)
-        pages = client.get_paginator("list_objects_v2").paginate(
-            Bucket=bucket, Prefix=f"{project_id}/knowledge-exports/"
-        )
-        names = [str(o["Key"]) for page in pages for o in page.get("Contents", [])]
+        names = {key for _client, _bucket, key in self._archives(project_id)}
         local = [self._LOCAL + project_id] if self._folder(project_id).is_dir() else []
         return sorted(names) + local
 
     def delete(self, project_id: str, names: list[str]) -> None:
-        client, bucket = self._store(project_id)
-        for name in names:
-            if name.startswith(self._LOCAL):
-                shutil.rmtree(self._folder(project_id))
-            else:
-                client.delete_object(Bucket=bucket, Key=name)
+        for client, bucket, key in self._archives(project_id):
+            if key in names:
+                client.delete_object(Bucket=bucket, Key=key)
+        if self._LOCAL + project_id in names:
+            shutil.rmtree(self._folder(project_id))
 
 
 @dataclass
@@ -918,8 +1117,10 @@ class Outcome:
 
     def to_dict(self) -> dict[str, Any]:
         left = self.remaining
+        # The removed labels are shown in the dry run only.
+        shown = {k: v for k, v in self.plan.to_dict().items() if k != "replaced_nodes"}
         return {
-            **self.plan.to_dict(),
+            **shown,
             "redaction_id": self.redaction_id,
             "counts": dict(self.counts),
             "total": sum(self.counts.values()),
@@ -940,14 +1141,14 @@ class Redactor:
     def __init__(
         self,
         pool: Any,
-        store_factory: Callable[[], ObjectStore | None],
+        stores: Callable[[str], list[FileStore]],
         bundles: BundleShelf,
         *,
         batch: int = BATCH,
         max_rows: int = MAX_ROWS,
     ) -> None:
         self._pool = pool
-        self._store_factory = store_factory
+        self._stores = stores
         self._bundles = bundles
         self._batch = batch
         self._max_rows = max_rows
@@ -962,11 +1163,13 @@ class Redactor:
             conn.transaction(isolation="repeatable_read", readonly=True),
         ):
             plan = await _RESOLVE[target.kind](conn, target)
+            if plan.objects:
+                await self._choose_files(conn, plan)
             for step in plan.steps:
                 sql, args = bind(step.select(), plan.values)
                 plan.keys[step.name] = [str(r[0]) for r in await conn.fetch(sql, *args)]
-        if plan.objects:
-            plan.objects = await self._deletable(plan)
+            if target.kind == "person":
+                plan.similar = await _similar(conn, plan.values)
         if any(plan.keys.values()):  # else the stored bundles hold nothing to erase
             plan.bundles = await self._list_bundles(target.project_id)
         return plan
@@ -979,25 +1182,36 @@ class Redactor:
                 f"the stored export bundles cannot be listed ({type(exc).__name__})"
             ) from exc
 
-    async def _deletable(self, plan: Plan) -> list[ObjectTarget]:
-        """The files that go: in a bucket of the platform, and not used by
-        another document."""
-        store = await self._store()
-        kept: list[ObjectTarget] = []
-        async with self._pool.acquire() as conn:
-            for item in plan.objects:
-                shared = await conn.fetchval(_OTHER_REFS_SQL, plan.documents, item.ref)
-                if not shared and (not item.bucket or item.bucket in store.buckets):
-                    kept.append(item)
-        return kept
+    async def _choose_files(self, conn: Any, plan: Plan) -> None:
+        """Leave in the plan the files that go: those a store still holds, in
+        a bucket of the platform, and not used by another document. The others
+        that are still there are its ``kept_files``."""
+        stores = await self._open_stores(plan.target.project_id)
+        going: list[ObjectTarget] = []
+        for item in plan.objects:
+            try:
+                held = await asyncio.to_thread(_held_in, stores, item)
+            except Exception as exc:
+                raise StoreUnavailable(
+                    f"a stored file cannot be looked up ({type(exc).__name__})"
+                ) from exc
+            shared = await conn.fetchval(_OTHER_REFS_SQL, plan.documents, item.ref)
+            if held and not shared:
+                going.append(item)
+            elif held or not _places(stores, item):
+                plan.values["kept_files"].append(item.ref)
+        plan.objects = going
 
-    async def _store(self) -> ObjectStore:
-        store = await asyncio.to_thread(self._store_factory)
-        if store is None:
+    async def _open_stores(self, project_id: str) -> list[FileStore]:
+        try:
+            stores = await asyncio.to_thread(self._stores, project_id)
+        except Exception as exc:
             raise StoreUnavailable(
-                "the object store is not available; nothing was changed"
-            )
-        return store
+                f"the object store is not available ({type(exc).__name__})"
+            ) from exc
+        if not stores:
+            raise StoreUnavailable("the object store is not available")
+        return stores
 
     # ── the run ──────────────────────────────────────────────────────────────
 
@@ -1009,6 +1223,8 @@ class Redactor:
         Rows go in batches, one transaction each. A run that stops halfway
         leaves the target marked, so nothing new is derived from it; the
         outcome then says what is left and the digest that goes on with it.
+        After the target is marked no error leaves this method: the caller
+        always has an outcome to record.
         """
         plan = await self.plan(target)
         if plan.digest != confirm:
@@ -1027,9 +1243,17 @@ class Redactor:
         except Exception as exc:  # noqa: BLE001 — batches before it stand: say so
             # Only the type: a database message may quote the row.
             outcome.error = f"{type(exc).__name__} at {outcome.at}"
-        left = await self.plan(target)
-        outcome.remaining = left if left.total else None
+        await self._look_again(outcome)
         return outcome
+
+    async def _look_again(self, outcome: Outcome) -> None:
+        """What is left. A run that cannot say so is not done."""
+        try:
+            left = await self.plan(outcome.plan.target)
+        except Exception as exc:  # noqa: BLE001 — rows are erased already: say so
+            outcome.error = outcome.error or f"{type(exc).__name__} at the last check"
+            return
+        outcome.remaining = left if left.total else None
 
     async def _mark(
         self, plan: Plan, outcome: Outcome, actor: str, reason: str
@@ -1051,9 +1275,10 @@ class Redactor:
         }
         linked = plan.target.id if plan.target.kind == "artifact" else None
         async with self._writing() as conn:
-            if mark and plan.documents:
-                await conn.execute(_LOCK_SQL, plan.documents)
-                await conn.execute(mark, plan.documents)
+            marked = plan.values.get("held", plan.documents)
+            if mark and marked:
+                await conn.execute(_LOCK_SQL, marked)
+                await conn.execute(mark, marked)
             await conn.execute(
                 _EVENT_SQL, uuid.uuid4().hex, linked, json.dumps(details)
             )
@@ -1064,13 +1289,12 @@ class Redactor:
     async def _change(self, plan: Plan, outcome: Outcome) -> None:
         """Files and bundles first: while one of them is left, so are the rows
         that name it, and the next run finds it."""
-        store = await self._store() if plan.objects else None
-        for item in plan.objects:
-            assert store is not None
-            await asyncio.to_thread(
-                store.delete, item.bucket or store.content_bucket, item.key
-            )
-        outcome.counts["files"] = len(plan.objects)
+        outcome.counts["files"] = 0
+        if plan.objects:
+            stores = await self._open_stores(plan.target.project_id)
+            for item in plan.objects:
+                await asyncio.to_thread(_delete_file, stores, item)
+                outcome.counts["files"] += 1
         outcome.at = "export_bundles"
         await self._delete_bundles(plan, plan.bundles)
         outcome.counts["export_bundles"] = len(plan.bundles)
@@ -1148,14 +1372,21 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return loaded if isinstance(loaded, dict) else {}
 
 
+_SHA256 = re.compile("[0-9a-f]{64}")
+
+
 def _files(rows: list[Any], project_id: str) -> list[ObjectTarget]:
-    """The files of the documents whose row still names them."""
+    """The files the documents name, and the content key of their bytes: an
+    erased row names no file, but an old import may have stored it again."""
     found: dict[str, ObjectTarget] = {}
     for row in rows:
-        if row[4] == MARKER:
-            continue
-        for item in object_targets((*row[:3], _as_dict(row[3])), project_id):
-            found[item.ref] = item
+        meta = _as_dict(row[3])
+        refs = [row[2]]
+        if _SHA256.fullmatch(str(row[1] or "")):
+            refs.append(CONTENT_PREFIX.format(project_id=project_id) + row[1])
+        for ref in refs:
+            for item in object_targets((row[0], row[1], ref, meta), project_id):
+                found[item.ref] = item
     return [found[ref] for ref in sorted(found)]
 
 
@@ -1178,6 +1409,7 @@ async def _resolve_artifact(conn: Any, target: Target) -> Plan:
         "irs": irs,
         "mentions": [_mention(i) for i in documents],
         "object_keys": [f.key for f in files],
+        "kept_files": [],
         **await _node_values(conn, nodes),
     }
     steps = (*LINKED_STEPS, *NODE_STEPS, *ARTIFACT_STEPS, ARTIFACT_ROW)
@@ -1198,24 +1430,75 @@ async def _resolve_node(conn: Any, target: Target) -> Plan:
     return Plan(target, (*LINKED_STEPS, *NODE_STEPS), values, documents=documents)
 
 
+async def _read(conn: Any, sql: str, values: dict[str, Any]) -> list[Any]:
+    bound, args = bind(sql, values)
+    return await conn.fetch(bound, *args)
+
+
+async def _similar(conn: Any, values: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Per table, the rows with another spelling of the identifier."""
+    found = {}
+    for table, sql in _SIMILAR.items():
+        (count, spellings), *_ = await _read(conn, sql, values)
+        if count:
+            found[table] = {"rows": int(count), "spellings": list(spellings)}
+    return found
+
+
+def _staged_of(row: Any, project_id: str) -> tuple[dict[str, ObjectTarget], bool]:
+    """The staged uploads a document names, and whether it has its own copy."""
+    targets = object_targets((*row[:3], _as_dict(row[3])), project_id)
+    staged = {t.ref: t for t in targets if t.bucket}
+    return staged, len(staged) < len(targets)
+
+
+def _staged_files(rows: list[Any], values: dict[str, Any]) -> list[ObjectTarget]:
+    """The staged uploads to delete. One whose document has no other copy is
+    kept, with the reference to it, until the document is redacted."""
+    going: dict[str, ObjectTarget] = {}
+    kept: set[str] = set()
+    for row in rows:
+        staged, copied = _staged_of(row, values["project"])
+        values["staged_files"] += staged
+        if copied:
+            going |= staged
+        else:
+            kept |= set(staged)
+    values["kept_files"] = sorted(kept)
+    return [going[ref] for ref in sorted(set(going) - kept)]
+
+
 async def _resolve_person(conn: Any, target: Target) -> Plan:
-    named = await conn.fetch(_PERSON_NODES_SQL, target.project_id, _slug(target.id))
-    values = {
+    json_name = json.dumps(target.id, ensure_ascii=False)[1:-1]
+    spelling = _spelling(json_name)
+    values: dict[str, Any] = {
         "project": target.project_id,
         "person": target.id,
         "pattern": person_pattern(target.id),
-        "json_name": json.dumps(target.id, ensure_ascii=False)[1:-1],
-        "named_nodes": [str(r[0]) for r in named],
+        "json_name": json_name,
+        "slug": _slug(target.id),
+        "spelling": spelling,
+        "spelled": rf"(?i)([A-Za-z0-9_.@-]*{spelling[4:]}[A-Za-z0-9_.@-]*)",
+        "staged_files": [],
+        "kept_files": [],
     }
-    sql, args = bind(_NAMING_DOCUMENTS_SQL, values)
+    named = await _read(conn, _PERSON_NODES_SQL, values)
+    values["named_nodes"] = [str(r[0]) for r in named]
+    held = {str(r[0]) for r in await _read(conn, _NAMING_DOCUMENTS_SQL, values)}
+    recording = {str(r[0]) for r in await _read(conn, _RECORDING_DOCUMENTS_SQL, values)}
+    values["held"] = sorted(held)
+    values["documents"] = sorted(held | recording)
+    staged = await _read(conn, _STAGED_SQL, values)
     return Plan(
         target,
         PERSON_STEPS,
         values,
-        documents=[str(r[0]) for r in await conn.fetch(sql, *args)],
+        objects=_staged_files(staged, values),
+        documents=values["documents"],
         chunks_without_text=int(
             await conn.fetchval(_UNREAD_CHUNKS_SQL, target.project_id)
         ),
+        replaced_nodes=[{"id": str(r[0]), "label": str(r[1])} for r in named],
     )
 
 
@@ -1247,6 +1530,23 @@ ERASED_BYTES_SQL = (
     "SELECT 1 FROM knowledge_artifacts WHERE project_id = %s AND status = 'redacted' "
     "AND knowledge_bytes_key(artifact_id, content_hash) = left(%s, 12) LIMIT 1"
 )
+
+
+_REFUSED_SQL = (
+    "SELECT d.id FROM unnest($2::text[], $3::text[], $4::text[]) AS d(id, hash, scan) "
+    "WHERE knowledge_document_erased($1, d.id, d.hash, nullif(d.scan, ''))"
+)
+
+
+async def refused_documents(
+    pool: Any, project_id: str, documents: list[tuple[str, str, str]]
+) -> set[str]:
+    """The ids of the ``(id, content hash, scan id)`` that the project erased:
+    the database will refuse their rows, so nothing else of them is stored."""
+    ids, hashes, scans = (list(column) for column in zip(*documents, strict=True))
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(_REFUSED_SQL, project_id, ids, hashes, scans)
+    return {str(r[0]) for r in rows}
 
 
 async def derivation_refusal(conn: Any, artifact_id: str) -> str:
@@ -1294,6 +1594,7 @@ __all__ = [
     "REACHED",
     "BadIdentifier",
     "BundleShelf",
+    "FileStore",
     "Outcome",
     "Plan",
     "PlanChanged",
@@ -1306,4 +1607,5 @@ __all__ = [
     "derivation_refusal",
     "discard_refused",
     "person_pattern",
+    "refused_documents",
 ]

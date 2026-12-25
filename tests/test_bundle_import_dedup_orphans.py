@@ -36,6 +36,8 @@ class _Conn:
         return False
 
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        if "knowledge_document_erased" in sql:
+            return []  # no document of the bundle was erased here
         assert sql == SELECT_SPACES_SQL and not params
         return [dict(zip(COLUMNS, space_to_row(BUNDLED_SPACE), strict=True))]
 

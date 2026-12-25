@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from umrs.knowledge.redaction import (
     BadIdentifier,
+    FileStore,
     Outcome,
     Plan,
     PlanChanged,
@@ -36,12 +37,26 @@ from ._knowledge_mutation_guard import AGENT_ACTOR, request_actor
 from ._scope_identity import request_caller_scope
 from .admin_auth import _refuse_disabled
 from .audit_events import emit_audit
-from .knowledge_artifact_delete import object_store
+from .knowledge_artifact_delete import S3ObjectStore, object_store
 from .scope_tokens import verified_scope
 from .typed_errors import PlatformError, raise_typed
 
 router = APIRouter(prefix="/umrs/knowledge", tags=["knowledge"])
 logger = logging.getLogger(__name__)
+
+
+def file_stores(project_id: str) -> list[FileStore]:
+    """Every store that may hold a file of the project: the server's, where
+    uploads and ingest write, and the project's own (ADR-077), where a bundle
+    import writes. Empty when the server's store does not answer."""
+    from umrs.shared.storage.project_storage import project_s3_config
+
+    default = object_store()
+    if default is None:
+        return []
+    bound = project_s3_config(project_id)
+    own = [S3ObjectStore(bound.get_client(), bound.bucket, "")] if bound else []
+    return [default, *own]
 
 
 class RedactionTarget(BaseModel):
@@ -146,15 +161,18 @@ async def redact_knowledge(body: RedactionRequest, request: Request) -> dict[str
     # auth: admin
 
     The dry run answers the counts per kind, the documents concerned and a
-    ``digest``. The real run takes that digest as ``confirm``; 409 when the
-    target changed since, and nothing is erased. ``done: false`` means that
-    rows are left: send the new ``digest`` to go on. 404 when the project holds
-    no such artifact or node; 503 when the object store does not answer.
+    ``digest``; for a person also the nodes to be replaced and the other
+    spellings that are left (``similar``). The real run takes that digest as
+    ``confirm``; 409 when the target changed since, and nothing is erased.
+    ``done: false`` means that rows are left: send the new ``digest`` to go on,
+    or make a new dry run when it is empty. 404 when the project holds no such
+    artifact or node; 503, with nothing changed, when the object store does not
+    answer.
     """
     actor = _admin(request, body.project_id)
     _check_person(body, actor)
     pool = await knowledge_asyncpg_pool(request)
-    redactor = Redactor(pool, object_store, StoredBundles())
+    redactor = Redactor(pool, file_stores, StoredBundles())
     plan, run = await _perform(redactor, body, actor)
     _audit(body, actor, plan, run)
     return {"dry_run": run is None, **(run or plan).to_dict()}
