@@ -104,6 +104,12 @@ def test_a_trigger_queues_the_verification_and_starts_no_run(lane):
     )
     assert job.spec == {"bucket": BUCKET, "key": OLD, "etag": "e9"}
     assert job.status is JobStatus.QUEUED
+
+
+def test_the_refusal_names_the_jobs_and_what_to_do(lane):
+    client, store, _world = lane
+    r = _trigger(client, OLD, "cam_a/v1.mp4")
+    (job,) = store.jobs.values()
     detail = r.json()["detail"]
     assert detail["verify_jobs"] == [{"job_id": job.job_id, "bucket": BUCKET, "key": OLD}]
     assert (detail["retryable"], detail["unverified"], detail["not_queued"]) == (True, 1, 0)
