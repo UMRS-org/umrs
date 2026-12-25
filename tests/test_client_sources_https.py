@@ -34,8 +34,8 @@ class _Gateway:
         self.sent = []
         self.answer = HTTPResult(200, {"status": "ok", "sources": []})
 
-    def open(self, _transport, request):
-        self.sent.append(request)
+    def open(self, _transport, request, **_kwargs):
+        self.sent.append((request.get_method(), request.full_url, request))
         return self.answer
 
 
@@ -45,7 +45,7 @@ def gateway(monkeypatch):
     monkeypatch.setattr(
         transport_module.GatewayTransport,
         "_open",
-        lambda self, request: fake.open(self, request),
+        lambda self, request, **kwargs: fake.open(self, request, **kwargs),
     )
     return fake
 
@@ -103,8 +103,9 @@ def test_source_list_and_tree_commands_use_the_https_api(umrs, gateway):
     out = _run_success(umrs, "source", "list", "--json")
 
     assert json.loads(out)["sources"] == [_SOURCE]
-    assert gateway.sent[-1].get_method() == "GET"
-    assert gateway.sent[-1].full_url == f"{_GATEWAY}/gw/sources"
+    method, url, _request = gateway.sent[-1]
+    assert method == "GET"
+    assert url == f"{_GATEWAY}/gw/sources"
 
     gateway.answer = HTTPResult(
         200,
@@ -118,9 +119,9 @@ def test_source_list_and_tree_commands_use_the_https_api(umrs, gateway):
     out = _run_success(umrs, "source", "tree", "src-1", "--path", "images/2026", "--json")
 
     assert json.loads(out)["entries"] == [_DIRECTORY, _FILE]
-    request = gateway.sent[-1]
-    assert request.get_method() == "GET"
-    parsed = urlsplit(request.full_url)
+    method, url, _request = gateway.sent[-1]
+    assert method == "GET"
+    parsed = urlsplit(url)
     assert parsed.path == "/site/gw/sources/src-1/tree"
     assert parse_qs(parsed.query) == {"path": ["images/2026"]}
 
@@ -155,4 +156,75 @@ def test_source_reads_do_not_fall_back_to_a_named_zmq_server(umrs, gateway):
 
     assert code == 1
     assert "not a ZeroMQ server" in out
+    assert gateway.sent == []
+
+
+def test_source_pull_queues_import(umrs, gateway):
+    gateway.answer = HTTPResult(200, {"status": "queued", "job_id": "job-parent", "files": 2})
+
+    out = _run_success(
+        umrs,
+        "source",
+        "pull",
+        "src-1",
+        "/images/a.txt",
+        "/images/b.txt",
+        "--bucket",
+        "alice-data",
+        "--prefix",
+        "intake/images",
+        "--batch-id",
+        "batch-1",
+    )
+
+    assert "job-parent" in out
+    assert "2" in out
+    method, url, request = gateway.sent[0]
+    assert method == "POST"
+    assert url == f"{_GATEWAY}/gw/sources/src-1/import"
+    assert json.loads(request.data) == {
+        "paths": ["/images/a.txt", "/images/b.txt"],
+        "bucket": "alice-data",
+        "prefix": "intake/images",
+        "batch_id": "batch-1",
+    }
+
+    gateway.answer = HTTPResult(200, {"status": "queued", "job_id": "job-json", "files": 1})
+    out = _run_success(
+        umrs,
+        "source",
+        "pull",
+        "src-1",
+        "/images/a.txt",
+        "--bucket",
+        "alice-data",
+        "--json",
+    )
+    reply = json.loads(out)
+    assert reply["job_id"] == "job-json"
+    assert reply["files"] == 1
+
+
+def test_source_pull_reports_import_errors(umrs, gateway):
+    gateway.answer = HTTPResult(400, {"detail": "invalid import"})
+
+    code, out = umrs.command(
+        "source", "pull", "src-1", "/images/a.txt", "--bucket", "alice-data"
+    )
+
+    assert code == 1
+    assert "invalid import" in out
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("source", "pull", "src-1", "--bucket", "alice-data"),
+        ("source", "pull", "src-1", "/images/a.txt"),
+    ],
+)
+def test_source_pull_requires_paths_and_bucket(umrs, gateway, arguments):
+    code, _out = umrs.command(*arguments)
+
+    assert code == 2
     assert gateway.sent == []

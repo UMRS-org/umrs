@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,18 @@ from umrs.session_policy.model import normalize_allow_domain
 from umrs.venues.session_audit import audit_venue
 
 logger = logging.getLogger(__name__)
+
+# The sidecar of an agent host presents the host's token beside the worker's
+# lease (ADR-098 D-6). The token is not in ``nginx.conf``: that file includes
+# one line from a directory of the session, mounted read-only into the nginx
+# container, which the host's agent rewrites before the token expires and
+# then has nginx read again. Unused in inline mode.
+HOST_TOKEN_DIR = "host"
+HOST_TOKEN_FILE = "token.conf"
+HOST_TOKEN_MOUNT = "/etc/nginx/umrs-host"
+HOST_TOKEN_INCLUDE = f"{HOST_TOKEN_MOUNT}/{HOST_TOKEN_FILE}"
+#: Writes the token file into the directory it is given (created by it).
+HostTokenWriter = Callable[[Path], None]
 
 
 def _iso_or_none(value: Any) -> str | None:
@@ -87,10 +100,19 @@ def _infer_tls_block(cfg: SandboxConfig) -> str:
       proxy_pass {scheme}://$um_infer;{tls}"""
 
 
-def render_nginx_conf(cfg: SandboxConfig, *, rail_path: str = "") -> str:
+def _include_line(path: str) -> str:
+    return f"      include {path};\n" if path else ""
+
+
+def render_nginx_conf(
+    cfg: SandboxConfig, *, rail_path: str = "", host_token_include: str = ""
+) -> str:
     """Inference-listener nginx.conf (design §3.4). No $http_authorization logged.
 
-    ``rail_path``: the worker spec's rail location ("" = no rail listener)."""
+    ``rail_path``: the worker spec's rail location ("" = no rail listener).
+    ``host_token_include``: a file, as the nginx container sees it, that sets
+    the host token header in both proxied locations ("" = none, and the
+    text is the inline mode's, byte for byte)."""
     return f"""worker_processes 1;
 error_log stderr warn;
 pid /tmp/nginx.pid;
@@ -115,17 +137,19 @@ http {{
       proxy_read_timeout 3600s;
       proxy_send_timeout 3600s;
       proxy_connect_timeout 10s;
-    }}
+{_include_line(host_token_include)}    }}
   }}
   server {{
     listen 8443;
     return 404;  # ingress listener placeholder — gateway-side routing lands with venue wiring
   }}
-{_rail_server_block(cfg, rail_path)}}}
+{_rail_server_block(cfg, rail_path, host_token_include)}}}
 """
 
 
-def _rail_server_block(cfg: SandboxConfig, rail_path: str) -> str:
+def _rail_server_block(
+    cfg: SandboxConfig, rail_path: str, host_token_include: str = ""
+) -> str:
     """Worker rail listener (design §1.1 worker principal; flow matrix row
     "sidecar → UMRS API (renew, journal)").
 
@@ -153,10 +177,15 @@ def _rail_server_block(cfg: SandboxConfig, rail_path: str) -> str:
       proxy_buffering off;
       proxy_read_timeout 120s;
       proxy_connect_timeout 10s;
-    }}
+{_include_line(host_token_include)}    }}
     location / {{ return 404; }}
   }}
 """
+
+
+def sidecar_name(session_id: str) -> str:
+    """The nginx container of a session on an agent host."""
+    return f"egress-nginx-{session_id}"
 
 
 def _squid_deny_set(cfg: SandboxConfig) -> str:
@@ -357,7 +386,11 @@ class InlineHostRuntime:
 
     ``worker_spec`` is the extension's contribution: called once per
     provision with the session's config, it names the worker image,
-    command, environment and rail path."""
+    command, environment and rail path.
+
+    ``host_token`` is given by an agent host only (see
+    :data:`HOST_TOKEN_DIR`): the sidecar then includes the token file it
+    writes. Without it nothing below differs from the inline mode."""
 
     def __init__(
         self,
@@ -365,11 +398,13 @@ class InlineHostRuntime:
         worker_spec: WorkerSpecFn,
         podman: PodmanRunner = default_podman_runner,
         session_root: Path = SESSION_DIR_ROOT,
+        host_token: HostTokenWriter | None = None,
     ) -> None:
         self._broker = broker
         self._worker_spec = worker_spec
         self._podman = podman
         self._root = Path(session_root)
+        self._host_token = host_token
         self._controllers: frozenset[str] | None = None
         self._controllers_probed = False
 
@@ -451,7 +486,7 @@ class InlineHostRuntime:
         session_dir = self._root / cfg.session_id
         session_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         (session_dir / "nginx.conf").write_text(
-            render_nginx_conf(cfg, rail_path=rail_path)
+            self._nginx_conf(cfg, session_dir, rail_path)
         )
         if cfg.web_policy != "none":
             (session_dir / "squid.conf").write_text(render_squid_conf(cfg))
@@ -462,6 +497,29 @@ class InlineHostRuntime:
         (session_dir / "entrypoint-selftest.sh").write_text(SELFTEST_SCRIPT)
         (session_dir / "entrypoint-selftest.sh").chmod(0o700)
         result.steps.append("configs")
+
+    def _nginx_conf(self, cfg: SandboxConfig, session_dir: Path, rail_path: str) -> str:
+        if self._host_token is None:
+            return render_nginx_conf(cfg, rail_path=rail_path)
+        # Written before nginx starts: a missing include stops it.
+        self._host_token(session_dir / HOST_TOKEN_DIR)
+        return render_nginx_conf(
+            cfg, rail_path=rail_path, host_token_include=HOST_TOKEN_INCLUDE
+        )
+
+    def _nginx_host_args(
+        self, cfg: SandboxConfig, session_dir: Path
+    ) -> tuple[str, ...]:
+        """A name to signal the container by and the token directory, on an
+        agent host; nothing in inline mode."""
+        if self._host_token is None:
+            return ()
+        return (
+            "--name",
+            sidecar_name(cfg.session_id),
+            "-v",
+            f"{session_dir}/{HOST_TOKEN_DIR}:{HOST_TOKEN_MOUNT}:ro,z",
+        )
 
     def _step_egress_pod(self, cfg: SandboxConfig, result: ProvisionResult) -> None:
         session_dir = self._root / cfg.session_id
@@ -496,6 +554,7 @@ class InlineHostRuntime:
             "/var/cache/nginx:rw,size=32m",
             "--tmpfs",
             "/var/run:rw,size=4m",
+            *self._nginx_host_args(cfg, session_dir),
             "-v",
             f"{session_dir}/nginx.conf:/etc/nginx/nginx.conf:ro,z",
             cfg.nginx_image,

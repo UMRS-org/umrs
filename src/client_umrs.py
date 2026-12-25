@@ -3858,7 +3858,7 @@ _HTTPS_ACTIONS = {
     "hpc": ("hpc_action", {"show", "link", "unlink"}),
     "vision": ("vision_action", {"submit", "status", "get", "cancel"}),
     "project": ("project_action", {"list", "info"}),
-    "source": ("source_action", {"list", "tree"}),
+    "source": ("source_action", {"list", "tree", "pull"}),
 }
 
 
@@ -5184,13 +5184,24 @@ def _action_project_https(ctx) -> int:
 
 
 def _source_https_request(transport, args) -> dict:
-    """Read the source catalogue or one directory through the shared transport."""
+    """Read a source or queue its import through the shared transport."""
     from umrs.client.http_reply import data_reply
 
     if args.source_action == "list":
         result = transport.request("GET", "/umrs/sources")
         return data_reply(result, "sources")
     source_id = quote(args.source_id, safe="")
+    if args.source_action == "pull":
+        body = {
+            "paths": args.paths,
+            "bucket": args.bucket,
+            "prefix": args.prefix,
+            "batch_id": args.batch_id,
+        }
+        result = transport.request(
+            "POST", f"/umrs/sources/{source_id}/import", json_body=body
+        )
+        return data_reply(result, "job_id")
     result = transport.request(
         "GET", f"/umrs/sources/{source_id}/tree", params={"path": args.path}
     )
@@ -5219,8 +5230,31 @@ def _print_source_tree(parsed: dict) -> None:
         print(f"{kind:<9}  {entry.get('path') or entry.get('name', '?')}")
 
 
+def _print_source_pull(parsed: dict) -> None:
+    print(f"{_green('✓')} Source import queued")
+    print(f"  {_bold('Job ID')}: {parsed['job_id']}")
+    print(f"  {_bold('Files')}: {parsed['files']}")
+
+
 def _action_source_https(ctx) -> int:
-    show = _print_source_list if ctx.args.source_action == "list" else _print_source_tree
+    show = {
+        "list": _print_source_list,
+        "tree": _print_source_tree,
+        "pull": _print_source_pull,
+    }[ctx.args.source_action]
+    if ctx.args.source_action == "pull":
+        try:
+            transport = _https_transport(ctx)
+            parsed = (
+                _source_https_request(transport, ctx.args)
+                if transport
+                else _missing_token_reply(ctx)
+            )
+        except ValueError as exc:
+            parsed = {"status": "error", "message": str(exc)}
+        if parsed.get("status") == "queued":
+            parsed["status"] = "ok"
+        return _show_https_reply(ctx, parsed, show)
     return _run_https_command(
         ctx, lambda transport: _source_https_request(transport, ctx.args), show
     )
@@ -8904,8 +8938,8 @@ def main():
         help="Attempt a real container build (podman/docker) to verify the Dockerfile",
     )
 
-    # --- External source catalogue (read-only over HTTPS) ---
-    source_p = subparsers.add_parser("source", help="Read external data sources")
+    # --- External source catalogue (over HTTPS) ---
+    source_p = subparsers.add_parser("source", help="Read and import external data sources")
     source_sub = source_p.add_subparsers(dest="source_action", required=True)
     source_list_p = source_sub.add_parser("list", help="List visible sources")
     source_list_p.add_argument(
@@ -8928,6 +8962,24 @@ def main():
         const="json",
         default=argparse.SUPPRESS,
         help="Emit the server directory entries as JSON",
+    )
+    source_pull_p = source_sub.add_parser("pull", help="Queue source files for import")
+    source_pull_p.add_argument("source_id", help="Source identifier")
+    source_pull_p.add_argument(
+        "paths", nargs="+", help="Remote file paths relative to the source root"
+    )
+    source_pull_p.add_argument("--bucket", required=True, help="Destination bucket")
+    source_pull_p.add_argument(
+        "--prefix", default="", help="Destination key prefix (default: server source prefix)"
+    )
+    source_pull_p.add_argument("--batch-id", help="Optional import batch identifier")
+    source_pull_p.add_argument(
+        "--json",
+        dest="output",
+        action="store_const",
+        const="json",
+        default=argparse.SUPPRESS,
+        help="Emit the queued import response as JSON",
     )
 
     # --- Monitor (TUI dashboard) ---

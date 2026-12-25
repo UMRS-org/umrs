@@ -139,16 +139,16 @@ class World:
         self.files = files
         self.tag = tag
         self.project = f"red-{tag}"
-        self.secret = f"velvet{tag}"
+        self.phrase = f"velvet{tag}"
         self.person = f"carol-{tag}"
         self.graph = f"g-{tag}"
-        self.text = f"The {self.secret} alloy was measured by {self.person} at site-a."
+        self.text = f"The {self.phrase} alloy was measured by {self.person} at site-a."
         self.hash = hashlib.sha256(self.text.encode()).hexdigest()
         self.art = f"art-{tag}"
         self.key = f"projects/{self.project}/knowledge/artifacts/{self.hash}"
         self.file = f"node-file-{self.art}"
         self.chunk = f"node-chunk-{self.art}-0"
-        self.sem = f"node-sem-{self.secret}-{self.art}"
+        self.sem = f"node-sem-{self.phrase}-{self.art}"
 
     # ── seeding ──
 
@@ -170,10 +170,10 @@ class World:
         )  # fmt: skip
         _insert(
             "knowledge_artifacts", artifact_id=self.art, project_id=self.project,
-            kind="document", status="active", title=f"{self.secret}.md",
-            source_uri=f"file:///{self.secret}.md", content=self.text,
+            kind="document", status="active", title=f"{self.phrase}.md",
+            source_uri=f"file:///{self.phrase}.md", content=self.text,
             content_hash=self.hash, source_ref=self.key,
-            metadata={"filename": f"{self.secret}.md", "author": self.person},
+            metadata={"filename": f"{self.phrase}.md", "author": self.person},
         )  # fmt: skip
         _insert(
             "knowledge_ir", ir_id=f"ir-{self.tag}", artifact_id=self.art,
@@ -182,7 +182,7 @@ class World:
         _insert(
             "knowledge_artifact_contributions", artifact_id=self.art, graph_id=self.graph,
             project_id=self.project, user_id=self.person, origin_actor="user",
-            title=f"{self.secret}.md",
+            title=f"{self.phrase}.md",
         )  # fmt: skip
         _insert(
             "knowledge_events", event_id=f"ev-{self.tag}", event_type="parsed",
@@ -198,31 +198,31 @@ class World:
         )  # fmt: skip
 
     def _nodes(self) -> None:
-        header = f"{self.secret}.md\n"
-        self._node(self.file, f"{self.secret}.md", "file", {"path": f"{self.secret}.md"})
+        header = f"{self.phrase}.md\n"
+        self._node(self.file, f"{self.phrase}.md", "file", {"path": f"{self.phrase}.md"})
         self._node(
             self.chunk, "chunk 0", "entity",
             {
                 "kind": "chunk", "chunk_index": 0, "chunk_start": 0,
                 "chunk_end": len(self.text), "excerpt": self.text[:40],
-                "chunk_md5": hashlib.md5(self.text.encode()).hexdigest(),  # noqa: S324
+                "chunk_md5": hashlib.md5(self.text.encode(), usedforsecurity=False).hexdigest(),
                 "header_chars": len(header),
             },
             search_text=header + self.text, attrs={"by": self.person},
         )  # fmt: skip
         self._node(
             self.sem,
-            self.secret,
+            self.phrase,
             "concept",
-            {"source": self.secret},
+            {"source": self.phrase},
             source_ir=f"ir-{self.tag}",
-            natural_key=f"{self.secret} {self.person}",
+            natural_key=f"{self.phrase} {self.person}",
         )
         self._node(
             f"node-other-{self.tag}",
             "alloy",
             "concept",
-            {"artifact_id": "", "aliases_reviewed": [self.secret, "metal"]},
+            {"artifact_id": "", "aliases_reviewed": [self.phrase, "metal"]},
         )
         for node in (self.chunk, self.sem):
             _insert(
@@ -235,7 +235,7 @@ class World:
             )
         for name, source, relation in (
             ("part", self.chunk, "part_of"),
-            ("sem", self.sem, f"alloy of {self.secret}"),
+            ("sem", self.sem, f"alloy of {self.phrase}"),
         ):
             _insert(
                 "knowledge_edges", edge_id=f"e-{name}-{self.tag}", project_id=self.project,
@@ -247,38 +247,38 @@ class World:
         t, project = self.tag, self.project
         _insert(
             "knowledge_graph_proposals", proposal_id=f"prop-{t}", target_graph_id=self.graph,
-            reason=f"add {self.secret}", source_artifacts=[self.art],
-            proposed_operations=[{"node_id": self.sem, "label": self.secret}],
-            missing_information=[self.secret], created_by=self.person, status="pending",
+            reason=f"add {self.phrase}", source_artifacts=[self.art],
+            proposed_operations=[{"node_id": self.sem, "label": self.phrase}],
+            missing_information=[self.phrase], created_by=self.person, status="pending",
         )  # fmt: skip
         _insert(
             "evidence_items", evidence_id=f"evi-{t}", project_id=project,
             source_id=self.chunk, content=self.text, content_uri=self.key,
-            citation=f"{self.secret}, {self.person}", metadata={"quote": self.text},
+            citation=f"{self.phrase}, {self.person}", metadata={"quote": self.text},
         )  # fmt: skip
         _insert(
             "scientific_memory_entries", entry_id=f"sm-{t}", project_id=project,
-            content=self.text, summary=self.secret, metadata={"artifact": self.art},
-            tags=[self.secret], refs=[self.chunk], created_by=self.person,
+            content=self.text, summary=self.phrase, metadata={"artifact": self.art},
+            tags=[self.phrase], refs=[self.chunk], created_by=self.person,
         )  # fmt: skip
         _insert(
             "verification_reports", report_id=f"r-{t}", project_id=project, version=1, spec_name="s"
         )
         _insert(
             "verification_findings", finding_key=f"f-{t}", report_id=f"r-{t}",
-            artifact_id=self.art, category="c", severity="info", title=self.secret,
+            artifact_id=self.art, category="c", severity="info", title=self.phrase,
             description=self.text, evidence=self.text,
         )  # fmt: skip
         _insert(
             "verification_sessions", session_id=f"vs-{t}", project_id=project,
-            question=f"is {self.secret} by {self.person}?", evidence_ids=[self.chunk],
+            question=f"is {self.phrase} by {self.person}?", evidence_ids=[self.chunk],
             graph_traversal=self.text,
         )  # fmt: skip
         _insert(
             "knowledge_vocab_gaps",
             graph_id=self.graph,
             kind="class",
-            value=self.secret,
+            value=self.phrase,
             writer="w",
             sample_id=self.sem,
         )
@@ -288,13 +288,13 @@ class World:
             violations=[{"node": self.sem, "by": self.person}],
         )  # fmt: skip
         _insert(
-            "skills", skill_id=f"sk-{t}", name=f"use {self.secret}", scope="project",
+            "skills", skill_id=f"sk-{t}", name=f"use {self.phrase}", scope="project",
             owner_id=self.person, project_id=project, skill_md=self.text,
             manifest={"source_artifact_ids": [self.art], "text": self.text},
         )  # fmt: skip
         _insert(
             "compiled_skills", skill_id=f"cs-{t}", project_id=project,
-            skill_name=self.secret, compiled_from=[f"ir-{t}"],
+            skill_name=self.phrase, compiled_from=[f"ir-{t}"],
             skill_content={"text": self.text}, content_hash="h",
         )  # fmt: skip
 
@@ -322,14 +322,14 @@ class World:
         )  # fmt: skip
         _insert(
             "object_provenance", bucket=_BUCKET, key=self.key, etag="e", size=9,
-            source_kind="local_upload", source_ref={"name": self.secret}, uploader=self.person,
+            source_kind="local_upload", source_ref={"name": self.phrase}, uploader=self.person,
             project_id=project,
         )  # fmt: skip
         for key, node in ((self.key, ""), (f"data/{t}.csv", self.file)):
             _insert(
                 "catalog_objects", project_id=project, s3_key=key, owner=self.person,
-                summary=self.text, deterministic_summary=self.text, tags=[self.secret],
-                filename_signals=[self.secret], facets={"by": self.person}, node_id=node,
+                summary=self.text, deterministic_summary=self.text, tags=[self.phrase],
+                filename_signals=[self.phrase], facets={"by": self.person}, node_id=node,
             )  # fmt: skip
 
     def _people(self) -> None:
@@ -535,7 +535,7 @@ def test_every_table_of_the_schema_is_in_the_inventory() -> None:
 def test_the_seed_puts_the_text_into_every_reached_table(world) -> None:
     """Else the scans below prove nothing about a table."""
     w = world()
-    held = {c.split(".")[0] for c in _where(w.secret) | _where(w.person) | _where("[0.7311,")}
+    held = {c.split(".")[0] for c in _where(w.phrase) | _where(w.person) | _where("[0.7311,")}
     assert held == REACHED
 
 
@@ -546,7 +546,7 @@ def test_a_redacted_document_is_gone_from_every_table(world) -> None:
     w = world()
     outcome = w.redact("artifact")
     assert outcome.error == "" and outcome.remaining is None
-    assert _where(w.secret) == set()
+    assert _where(w.phrase) == set()
     assert _where("[0.7311,") == set()
     assert w.files.held == {}
 
@@ -625,7 +625,7 @@ def test_nothing_larger_than_the_shown_dry_run_is_erased(world) -> None:
 def test_a_large_target_goes_in_parts(world) -> None:
     w = world()
     for index in range(1, 8):
-        w._node(f"node-chunk-{w.art}-{index}", w.secret, "entity", {"kind": "chunk"})
+        w._node(f"node-chunk-{w.art}-{index}", w.phrase, "entity", {"kind": "chunk"})
     first = w.redact("artifact", batch=2, max_rows=6)
     assert first.remaining is not None and first.to_dict()["done"] is False
     # Halfway, the document is already closed for every writer.
@@ -633,7 +633,7 @@ def test_a_large_target_goes_in_parts(world) -> None:
     for _ in range(20):
         if w.redact("artifact", batch=2, max_rows=6).remaining is None:
             break
-    assert _where(w.secret) == set()
+    assert _where(w.phrase) == set()
 
 
 def test_a_file_that_cannot_be_deleted_is_named_as_left(world) -> None:
@@ -725,7 +725,7 @@ def test_a_scan_and_its_ocr_text_go_together(world, named) -> None:
         "project_id": w.project,
         "content_hash": hashlib.sha256(text.encode()).hexdigest(),
         "content": w.text,
-        "title": f"{w.secret}.ocr.md",
+        "title": f"{w.phrase}.ocr.md",
         "status": "active",
         "metadata": {"ocr": {"artifact_id": w.art, "model": "m"}},
     }
@@ -734,7 +734,7 @@ def test_a_scan_and_its_ocr_text_go_together(world, named) -> None:
     plan = asyncio.run(w.redactor().plan(target))
     assert plan.documents == sorted([w.art, text])
     asyncio.run(w.redactor().run(target, confirm=plan.digest, actor="dana", reason="case 7"))
-    assert _where(w.secret) == set()
+    assert _where(w.phrase) == set()
     # An OCR job that was running reads the scan again: other text, same scan.
     late = {**ocr, "artifact_id": f"{text}-2", "content_hash": "f" * 64}
     with pytest.raises(asyncpg.PostgresError, match="knowledge redacted"):
@@ -787,8 +787,8 @@ def test_understand_and_embed_write_nothing_more(world, kind) -> None:
     assert "knowledge redacted" in asyncio.run(ka._artifact_row_absent(store, job, w.art))
     before = _contents(w.project)
     chunk = f"node-chunk-{w.art}-9"
-    w._node(chunk, w.secret, "entity", {"kind": "chunk", "text": w.text})
-    w._node(w.sem + "-2", w.secret, "concept", {"source": w.text})
+    w._node(chunk, w.phrase, "entity", {"kind": "chunk", "text": w.text})
+    w._node(w.sem + "-2", w.phrase, "concept", {"source": w.text})
     _insert(
         "knowledge_ir",
         ir_id=f"ir2-{w.tag}",
@@ -871,10 +871,10 @@ def _lanes(w: World, pool: Any, query: str) -> dict[str, list[str]]:
 
 def test_no_retrieval_lane_finds_the_document(world, sync_pool) -> None:
     w = world()
-    before = _lanes(w, sync_pool, w.secret)
+    before = _lanes(w, sync_pool, w.phrase)
     assert w.chunk in before["dense"] and w.chunk in before["lexical"]
     w.redact("artifact")
-    assert not any(_lanes(w, sync_pool, w.secret).values())
+    assert not any(_lanes(w, sync_pool, w.phrase).values())
 
 
 def _export(w: World, folder: Any) -> str:
@@ -894,10 +894,10 @@ def _export(w: World, folder: Any) -> str:
 
 def test_no_export_carries_the_document(world, tmp_path) -> None:
     w = world()
-    assert w.secret in _export(w, tmp_path / "before")
+    assert w.phrase in _export(w, tmp_path / "before")
     w.redact("artifact")
     after = _export(w, tmp_path / "after")
-    assert w.secret not in after and w.chunk not in after
+    assert w.phrase not in after and w.chunk not in after
 
 
 def test_no_export_carries_the_person(world, tmp_path) -> None:
@@ -905,7 +905,7 @@ def test_no_export_carries_the_person(world, tmp_path) -> None:
     assert w.person in _export(w, tmp_path / "before")
     w.redact("person")
     after = _export(w, tmp_path / "after")
-    assert w.person not in after and w.secret in after
+    assert w.person not in after and w.phrase in after
 
 
 # ── a node ───────────────────────────────────────────────────────────────────
@@ -918,7 +918,7 @@ def test_a_node_is_erased_and_its_document_named(world) -> None:
     assert sql("SELECT 1 FROM knowledge_nodes WHERE node_id = $1", w.sem) == []
     assert not {c for c in _where(w.sem) if c.split(".")[0] in REACHED}
     before = _contents(w.project)
-    w._node(w.sem, w.secret, "concept", {"source": w.secret})  # understand again
+    w._node(w.sem, w.phrase, "concept", {"source": w.phrase})  # understand again
     assert _contents(w.project) == before
     assert w.value("SELECT status FROM knowledge_artifacts WHERE artifact_id = $1") == "active"
 
@@ -941,7 +941,7 @@ def test_a_person_is_gone_from_every_table(world) -> None:
     assert outcome.error == "" and outcome.remaining is None
     assert _where(w.person) == set()
     assert outcome.plan.documents == [w.art]  # its file still names them
-    assert w.secret in w.value("SELECT content FROM knowledge_artifacts WHERE artifact_id = $1")
+    assert w.phrase in w.value("SELECT content FROM knowledge_artifacts WHERE artifact_id = $1")
 
 
 def test_a_changed_chunk_is_read_from_its_own_text(world, sync_pool) -> None:
@@ -1210,7 +1210,7 @@ def test_a_title_that_equals_the_marker_does_not_hide_a_document(world) -> None:
     w.redact("person")
     outcome = w.redact("artifact")
     assert (outcome.counts["files"], outcome.counts["artifacts"]) == (1, 1)
-    assert w.files.held == {} and _where(w.secret) == set()
+    assert w.files.held == {} and _where(w.phrase) == set()
 
 
 def test_a_text_that_equals_the_marker_does_not_hide_a_row(world) -> None:
@@ -1224,7 +1224,7 @@ def test_a_text_that_equals_the_marker_does_not_hide_a_row(world) -> None:
     ):  # fmt: skip
         sql(f"UPDATE {table} t SET {column} = $1 WHERE t::text ~ $2", MARKER, w.tag)  # noqa: S608
     outcome = w.redact("artifact")
-    assert outcome.remaining is None and _where(w.secret) == set()
+    assert outcome.remaining is None and _where(w.phrase) == set()
     status = "SELECT status FROM knowledge_graph_proposals WHERE proposal_id = $1"
     assert sql(status, f"prop-{w.tag}")[0][0] == "declined"
 
@@ -1315,7 +1315,7 @@ def test_an_import_brings_no_file_and_no_summary_back(world, tmp_path) -> None:
     w.redact("artifact")
     result = _import(w, bundle)
     assert result.raw_unbound == 1 and w.files.held == {}
-    assert _where(other.secret) == set()
+    assert _where(other.phrase) == set()
     keys = sql("SELECT s3_key FROM catalog_objects WHERE project_id = $1", w.project)
     assert kept in {k[0] for k in keys}  # a row of another document is imported
     # A file that an import stored before this rule is found by its hash.
@@ -1396,7 +1396,7 @@ def test_the_route_shows_then_redacts(route) -> None:
     done = route.post(dry_run=False, confirm=shown.json()["digest"])
     assert done.status_code == 200, done.text
     assert done.json()["done"] is True and done.json()["counts"] == shown.json()["counts"]
-    assert _where(route.world.secret) == set()
+    assert _where(route.world.phrase) == set()
 
 
 @pytest.mark.parametrize("kind", ["artifact", "node", "person"])
@@ -1409,8 +1409,8 @@ def test_the_audit_never_holds_the_removed_text(route, kind) -> None:
     assert ran["details"]["counts"] == planned["details"]["counts"]
     text = json.dumps(route.audit)
     gone = {
-        "artifact": route.world.secret,
-        "node": route.world.secret,
+        "artifact": route.world.phrase,
+        "node": route.world.phrase,
         "person": route.world.person,
     }
     assert gone[kind] not in text

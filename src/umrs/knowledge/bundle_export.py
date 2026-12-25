@@ -292,8 +292,10 @@ def _redact_value(value: Any, action: str) -> Any:
         )
     if isinstance(value, str):
         return f"sha256:{hashlib.sha256(value.encode('utf-8')).hexdigest()[:12]}"
+    if isinstance(value, dict):
+        return {key: _redact_value(item, action) for key, item in value.items()}
     if isinstance(value, list):
-        return [_redact_value(v, action) if isinstance(v, str) else v for v in value]
+        return [_redact_value(item, action) for item in value]
     return value
 
 

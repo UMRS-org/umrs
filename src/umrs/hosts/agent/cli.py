@@ -34,6 +34,7 @@ from umrs.hosts.agent.config import (
     load_private_key,
 )
 from umrs.hosts.agent.loop import Agent
+from umrs.hosts.agent.relay import RelayToken
 from umrs.hosts.agent.sandbox import Sandboxes
 from umrs.hosts.enroll import ENROLL_TOKEN_PREFIX
 
@@ -94,9 +95,15 @@ def build_agent(
     config: AgentConfig, *, transport: Any = None, podman: Any = None
 ) -> Agent:
     key = load_private_key(config.key_file)
+    api = _api(config, key, transport)
     more = {"podman": podman} if podman is not None else {}
-    sandboxes = Sandboxes(config.host_id, session_root=config.session_dir, **more)
-    return Agent(config, _api(config, key, transport), sandboxes)
+    sandboxes = Sandboxes(
+        config.host_id,
+        session_root=config.session_dir,
+        relay=RelayToken(api.relay_token),
+        **more,
+    )
+    return Agent(config, api, sandboxes)
 
 
 def _on_signals(stop: threading.Event) -> None:

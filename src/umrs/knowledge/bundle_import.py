@@ -638,12 +638,13 @@ def _scan_of(row: dict[str, Any]) -> str:
 
 def _documents(path: Path) -> list[tuple[str, str, str]]:
     """``(id, content hash, scan id)`` of every artifact row of the bundle."""
-    if not path.exists():
+    try:
+        return [
+            (str(r.get("artifact_id") or ""), str(r.get("content_hash") or ""), _scan_of(r))
+            for r in _iter_rows(path)
+        ]
+    except FileNotFoundError:  # a bundle may have no artifacts
         return []
-    return [
-        (str(r.get("artifact_id") or ""), str(r.get("content_hash") or ""), _scan_of(r))
-        for r in _iter_rows(path)
-    ]
 
 
 def _file_names(row: dict[str, Any]) -> set[str]:
