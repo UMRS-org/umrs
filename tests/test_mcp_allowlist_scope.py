@@ -130,8 +130,40 @@ async def test_hatch_connect_tells_a_member_what_works(store) -> None:
     answer = await _post("/servers", _hatch_body(), _who("proj-a"))
     assert answer.status_code == 422
     message = answer.json()["detail"]
-    assert "Hatch" in message and "placement: frontend" in message
+    assert "Hatch" in message and "ask the operator" in message
+    assert "placement: frontend, with a URL that is not private" in message
     assert len(message) <= 400  # r4 prints no more of it
+
+
+@pytest.mark.parametrize(
+    ("url", "status"), [("http://127.0.0.1:9101", 422), ("http://instance.invalid", 201)]
+)
+async def test_a_front_end_server_needs_a_url_that_is_not_private(store, url, status) -> None:
+    """The refusal and the document say so; UMRS never calls this URL."""
+    body = _hatch_body() | {"url": url, "placement": "frontend"}
+    assert (await _post("/servers", body, _who("proj-a"))).status_code == status
+
+
+@pytest.mark.parametrize("host", HOSTS)
+async def test_a_refused_call_says_how_to_get_past_the_projects_row(store, host) -> None:
+    """It hides the global server that an administrator's `hatch connect` made."""
+    server_id = "mcp-0123456789ab"
+    store.put(f"http://{host}:9101", "proj-a", server_id=server_id)
+    answer = await _post("/call", {"tool": "search"}, _who("proj-a"))
+    body = answer.json()
+    message = body["detail"] if "detail" in body else body["content"][0]["text"]
+    assert "goes before a global one" in message
+    assert f"r4 mcp unregister {server_id}" in message
+    assert "127.0.0.1 is not a public address" in message or "::1 is not" in message
+    assert message.index(server_id) < 400  # r4 prints no more of a refusal
+
+
+async def test_a_refused_call_of_a_global_server_names_no_project_row(store, monkeypatch) -> None:
+    monkeypatch.setenv("MCP_URL_ALLOWLIST", "")
+    store.put("http://127.0.0.1:9101", None)
+    answer = await _post("/call", {"tool": "search"}, _who("proj-a"))
+    assert answer.status_code == 422
+    assert "unregister" not in answer.text and "MCP_URL_ALLOWLIST" in answer.text
 
 
 async def test_hatch_connect_of_an_administrator_is_registered_and_called(store) -> None:

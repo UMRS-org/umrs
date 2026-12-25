@@ -51,17 +51,41 @@ _BLOCKED_HOSTNAMES = {
 }
 
 
+_PRIVATE_RULE = (
+    "UMRS calls a private address only when MCP_URL_ALLOWLIST names it and an "
+    "administrator registered the server."
+)
 #: Ends every refusal of a non-public address. r4 prints the first 400
 #: characters of a refusal; `r4 mcp hatch connect` gets this one.
 _PRIVATE_HELP = (
-    "UMRS calls a private address only when MCP_URL_ALLOWLIST names it and an "
-    "administrator registered the server. Ask an administrator to register it "
-    "(for a Hatch package too), or have it run on the front end "
-    "(placement: frontend)"
+    f"{_PRIVATE_RULE} Ask an administrator to register it (for a Hatch package "
+    "too), or ask the operator to set it up on the front end (placement: "
+    "frontend, with a URL that is not private)"
 )
 
 
-def _check_blocked_ip(hostname: str, use_allowlist: bool) -> None:
+def _call_help(server: Any) -> str:
+    """Ends the refusal of a call. A project's row goes before a global server,
+    so the text says how to get past one that no administrator registered. It
+    names the id: for an administrator the name means the global row."""
+    if allowlist_counts(server):
+        return _PRIVATE_HELP
+    return (
+        "this server is a project's own and goes before a global one. Delete it "
+        f"(r4 mcp unregister {server.server_id}), or ask an administrator to "
+        f"register it again for the project. {_PRIVATE_RULE}"
+    )
+
+
+def _call_error_text(server: Any, error: Exception) -> str:
+    """The error of a call; a refused host name gets the same help."""
+    text = str(error)
+    return f"{text}; {_call_help(server)}" if "MCP egress refused" in text else text
+
+
+def _check_blocked_ip(
+    hostname: str, use_allowlist: bool, private_help: str = _PRIVATE_HELP
+) -> None:
     """Raise 422 when the hostname parses as an IP that is not a public address.
 
     A host name is judged where it resolves: at registration by
@@ -76,7 +100,7 @@ def _check_blocked_ip(hostname: str, use_allowlist: bool) -> None:
             PlatformError.mcp(
                 "unprocessable",
                 f"MCP server URL resolves to a blocked network: {refusal}; "
-                f"{_PRIVATE_HELP}",
+                f"{private_help}",
             )
         )
 
@@ -94,7 +118,9 @@ async def _refuse_blocked_resolution(url: str, use_allowlist: bool = False) -> N
         )
 
 
-def _validate_mcp_url(url: str, use_allowlist: bool = False) -> None:
+def _validate_mcp_url(
+    url: str, use_allowlist: bool = False, private_help: str = _PRIVATE_HELP
+) -> None:
     """
     Validate MCP server URL to prevent SSRF attacks.
 
@@ -134,7 +160,7 @@ def _validate_mcp_url(url: str, use_allowlist: bool = False) -> None:
             )
         )
 
-    _check_blocked_ip(hostname, use_allowlist)
+    _check_blocked_ip(hostname, use_allowlist, private_help)
 
 
 logger = logging.getLogger(__name__)
@@ -839,7 +865,9 @@ async def call_tool(
             metadata=request.metadata,
             auth_headers=_upstream_auth_headers(server),
             post=functools.partial(
-                _post_tool_call_once, use_allowlist=allowlist_counts(server)
+                _post_tool_call_once,
+                use_allowlist=allowlist_counts(server),
+                private_help=_call_help(server),
             ),
         )
         return ToolCallResponse(
@@ -850,7 +878,7 @@ async def call_tool(
     except _MCPProxyError as e:
         logger.error("MCP proxy error: %s", e)
         return ToolCallResponse(
-            content=[{"type": "text", "text": str(e)}],
+            content=[{"type": "text", "text": _call_error_text(server, e)}],
             isError=True,
             server=server.name,
         )
@@ -1169,13 +1197,14 @@ async def _post_tool_call_once(
     extra_headers: dict[str, str] | None = None,
     *,
     use_allowlist: bool = False,
+    private_help: str = _PRIVATE_HELP,
 ) -> tuple[str, Any]:
     """One proxy attempt.
 
     Returns ("ok", result) when the tool call succeeded, ("retry", None) for
     a retryable HTTP error. Raises _MCPProxyError on hard failures.
     """
-    _validate_mcp_url(url, use_allowlist)
+    _validate_mcp_url(url, use_allowlist, private_help)
     async with mcp_egress.checked_session(
         session_timeout, use_allowlist=use_allowlist
     ) as session:

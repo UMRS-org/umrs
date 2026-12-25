@@ -120,7 +120,9 @@ class CheckedResolver(AbstractResolver):
         for info in infos:
             refusal = address_refusal(str(info["host"]), use_allowlist=self._use_allowlist)
             if refusal:
-                raise OSError(f"MCP egress refused: {host} ({refusal})")
+                raise OSError(
+                    errno.EACCES, f"MCP egress refused: {host} ({refusal})"
+                )
         return infos
 
     def open_socket(self, addr_info: aiohttp.AddrInfoType) -> socket.socket:

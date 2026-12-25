@@ -687,14 +687,19 @@ user's machine and registers it, at a loopback address by default, without a
 which all projects can call. For one project, an administrator registers the
 address with that `project_id` (`POST /umrs/mcp/servers`). Anybody else gets
 the refusal, which names what works: an administrator registers the server, or
-it runs on the front end. The package makes its own gateway calls with the
+the operator sets it up on the front end. A project's own row goes before the
+global one, so a project that connected the package earlier must delete its row
+first (see Upgrading). The package makes its own gateway calls with the
 credential of the person who started it, whoever calls its tools.
 
 The rule holds at registration (422 `mcp.unprocessable`), at every tool call
 and at the health check of an `mcp_server` job, for an address and for a name
 that resolves to one. The address judged is the one UMRS connects to, however
 the URL spells it. A redirect is never followed. A project that needs its own
-server on the front end uses `placement: frontend` (below).
+server on the front end uses `placement: frontend` (below). The operator adds
+a manifest for that server name first. The registration still needs a `url`,
+which UMRS never calls and which must not be a private address, for example
+`http://instance.invalid`.
 
 Upgrading (2026-12-26): older versions applied the list to every server.
 `MCP_URL_ALLOWLIST` keeps its value, and global servers keep working. A
@@ -712,6 +717,14 @@ WHERE COALESCE(TRIM(project_id), '') <> '' AND placement <> 'frontend'
 To keep one, register it again as an administrator, with the same name,
 `project_id`, tools and credential. That updates the row and marks it. Do not
 set the mark by SQL without knowing what listens at the address.
+
+To use a global server instead, delete the project's row. It goes before the
+global one, also when only the tool name is the same, so calls from that
+project stay refused while it exists. `r4 mcp hatch connect` of an
+administrator makes the global server and leaves the project's row. A member
+of the project deletes it with `r4 mcp unregister hatch-<package>`. An
+administrator gives the server id, which the refusal and `r4 mcp list` show:
+for an administrator the name means the global server.
 
 ## MCP Front-End Instances
 
