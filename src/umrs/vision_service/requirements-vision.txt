@@ -3,11 +3,13 @@
 transformers>=4.50.0
 numpy
 opencv-python-headless
-Pillow
+# Security floors: Pillow 13.0.0 fixes CVE-2026-112403 and others in image files,
+# bentoml 1.4.39 fixes CVE-2026-44345 and others in its build commands.
+Pillow>=13.0.0
 pyyaml
 matplotlib
 boto3
-bentoml==1.4.35
+bentoml>=1.4.39
 requests
 setuptools
 einops

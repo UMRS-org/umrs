@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import time
 
 import pytest
 from fastapi import FastAPI
@@ -246,6 +247,18 @@ def test_chat_failure_is_a_reason_naming_the_model(monkeypatch):
     monkeypatch.setattr(llm_chat, "chat_completion", boom)
     answer, model, reason, _cmap = rag_spine.compose_answer("q", _hydrated(), "p1")
     assert answer == "" and model == "m" and "TimeoutError" in reason
+
+
+def test_many_open_think_tags_do_not_stall_the_answer(monkeypatch):
+    """The model decides this text; the old filter took half a minute here."""
+    raw = "x" + "<think>" * 40_000
+    monkeypatch.setattr(llm_chat, "chat_completion", lambda *_a, **_k: raw)
+    start = time.process_time()
+    answer, *_rest = rag_spine.compose_answer(
+        "q", _hydrated(), "p1", target=("http://x", "m"), max_tokens=None
+    )
+    assert answer == raw
+    assert time.process_time() - start < 5
 
 
 # ── the route ───────────────────────────────────────────────────────────────

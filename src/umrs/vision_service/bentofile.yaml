@@ -12,11 +12,11 @@ python:
     - transformers>=4.50.0
     - numpy
     - opencv-python
-    - Pillow
+    - Pillow>=13.0.0
     - pyyaml
     - matplotlib
     - boto3
-    - bentoml
+    - bentoml>=1.4.39
 docker:
   python_version: "3.11"
   system_packages:

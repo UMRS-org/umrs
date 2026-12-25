@@ -8,6 +8,7 @@ from umrs.shared.storage.user_s3cfg import (
     mirror_to_user_files,
     prune_stale_user_files,
     user_files_dir,
+    write_user_s3cfg,
 )
 from umrs.shared.utils import normalize_json
 
@@ -534,10 +535,7 @@ def minio_s3_create_user(
         """
 
         s3cfg_content = textwrap.dedent(user_cfg)
-        expanded_path = os.path.expanduser(user_s3_configuration_file)
-        os.makedirs(os.path.dirname(expanded_path), exist_ok=True)
-        with open(expanded_path, "w") as file:
-            file.write(s3cfg_content)
+        write_user_s3cfg(user_s3_configuration_file, s3cfg_content)
         print(f"==> Configuration file written to: {user_s3_configuration_file}")
 
         # Mirror to UMRS_CONFIG/user_files/ so _read_user_s3cfg's priority-1

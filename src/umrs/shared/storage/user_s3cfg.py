@@ -63,10 +63,7 @@ def mirror_to_user_files(username: str, s3cfg_content: str) -> None:
     if not target_dir:
         return
     try:
-        with open(
-            os.path.join(target_dir, f"s3cfg_{username}"), "w", encoding="utf-8"
-        ) as fh:
-            fh.write(s3cfg_content)
+        write_user_s3cfg(os.path.join(target_dir, f"s3cfg_{username}"), s3cfg_content)
     except OSError:
         pass
 

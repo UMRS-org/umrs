@@ -1,7 +1,9 @@
+import time
 from datetime import datetime, timedelta
 from datetime import timezone as _tz
 from types import SimpleNamespace
 
+import pytest
 from umrs.api import rag_service
 from umrs.orchestrator.endpoint_registry import EndpointStatus, RegisteredEndpoint
 
@@ -68,6 +70,26 @@ def test_strip_reasoning_blocks_removes_think_sections():
     raw = "<think>internal chain</think>Final answer"
 
     assert rag_service._strip_reasoning_blocks(raw) == "Final answer"
+
+
+@pytest.mark.parametrize(
+    ("raw", "answer"),
+    [
+        ("<think>a</think> one <THINK>b</THINK>\n two <think>open", "one two <think>open"),
+        ("<think>never closed", "<think>never closed"),
+        ("no block</think>", "no block</think>"),
+    ],
+)
+def test_strip_reasoning_blocks_keeps_the_rest(raw, answer):
+    assert rag_service._strip_reasoning_blocks(raw) == answer
+
+
+def test_many_open_think_tags_are_read_in_linear_time():
+    """The model behind an endpoint decides this text; 700 KB took minutes."""
+    raw = "x" + "<think>" * 100_000
+    start = time.process_time()
+    assert rag_service._strip_reasoning_blocks(raw) == raw
+    assert time.process_time() - start < 5
 
 
 def test_extract_rewritten_queries_strips_reasoning_blocks_and_quotes():
