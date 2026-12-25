@@ -9,6 +9,11 @@ sweeps this site's registry:
    leases are revoked, so the inference proxy and the rail refuse them at
    once. The user restores from the journal (resume elsewhere is RS-5).
 
+With agent hosts enabled (``work``, ``umrs.hosts.work``) the same step ends
+what was assigned to the down host and not yet ended (an offer nobody
+claimed included) and revokes those leases; then offers, claims and stop
+orders that outlived their time end by name.
+
 Step 2 runs for every down host on every tick, not only the one just marked,
 so a crash between the two steps loses nothing. The janitor is site-scoped:
 it reads only its venue's hosts (sites share one database).
@@ -69,6 +74,9 @@ class SweepReport:
     down: list[str] = field(default_factory=list)
     lost: list[str] = field(default_factory=list)
     revoked: int = 0
+    #: Assignment ids ended ``host_lost`` and ended for outliving their time.
+    assignments_lost: list[str] = field(default_factory=list)
+    assignments_expired: list[str] = field(default_factory=list)
 
 
 def _float_env(name: str, default: float) -> float:
@@ -100,11 +108,14 @@ class HostJanitor:
         broker: Any,
         sessions: Sequence[HostSessions] = (),
         down_after_s: float,
+        work: Any = None,
     ) -> None:
         self.registry = registry
         self.broker = broker
         self.sessions = list(sessions)
         self.down_after_s = down_after_s
+        #: ``umrs.hosts.work.HostWork`` when agent hosts take work, else None.
+        self.work = work
 
     def sweep(self) -> SweepReport:
         report = SweepReport()
@@ -115,6 +126,10 @@ class HostJanitor:
                 self._audit_down(host, reason)
         for host in self.registry.hosts(("down",)):
             self._end_sessions(host, report)
+        if self.work is not None:
+            report.assignments_expired += [
+                item.assignment_id for item in self.work.expire()
+            ]
         return report
 
     def _end_sessions(self, host: HostRecord, report: SweepReport) -> None:
@@ -122,6 +137,19 @@ class HostJanitor:
         for provider in self.sessions:
             for session in provider.sessions_on_host(host.venue, host.host_id):
                 self._lose(provider, session, host, reason, report)
+        if self.work is not None:
+            self._lose_assignments(host, reason, report)
+
+    def _lose_assignments(
+        self, host: HostRecord, reason: str, report: SweepReport
+    ) -> None:
+        """What was assigned to the down host ends; every lease of those
+        sessions is revoked, whoever issued it."""
+        for item in self.work.lose_host(host.host_id, reason):
+            report.assignments_lost.append(item.assignment_id)
+            report.revoked += int(
+                self.broker.revoke_by_session(item.session_id, actor=JANITOR_ACTOR)
+            )
 
     def _lose(
         self,
@@ -277,6 +305,18 @@ def inline_roles() -> tuple[str, ...]:
     return ("session",) if site_mcp_settings().problem() else ("session", "mcp")
 
 
+def _agent_work(db_pool: Any, registry: HostRegistry, broker: Any) -> Any:
+    """This site's assignments when agent hosts are enabled, else None (the
+    sweep then never reads the assignments table)."""
+    from umrs.shared.feature_flags import is_enabled
+
+    if not is_enabled("UMRS_HOST_AGENT_API_ENABLED"):
+        return None
+    from umrs.hosts.work import HostWork
+
+    return HostWork(db_pool, registry=registry, broker=broker)
+
+
 def start_inline_host(
     db_pool: Any, *, broker: Any = None, venue: str | None = None
 ) -> HostMaintenance:
@@ -298,6 +338,7 @@ def start_inline_host(
         broker=broker,
         sessions=extension_host_sessions(db_pool),
         down_after_s=down_after_seconds(interval),
+        work=_agent_work(db_pool, registry, broker),
     )
     maintenance = HostMaintenance(registry, janitor, interval=interval)
     maintenance.start()

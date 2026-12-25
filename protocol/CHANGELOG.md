@@ -204,6 +204,15 @@ removals happen only at a major version (see `errors.py`).
 - `GET /umrs/k2/artifacts` may list an untraced contribution (`user_id: ""`)
   beside the attributed ones: adding the same bytes no longer replaces it.
   Attributed contributions come first.
+- work routes for agent hosts (ADR-098 D-3, still behind
+  `hosts.agent_api_disabled`): `POST /umrs/hosts/claim`, `/report` and
+  `/ack-stop`. Each takes a host token signed for that route and that body and
+  spends it; a second use is `hosts.host_token_replayed`, a token of another
+  route `hosts.host_token_invalid`. New codes: `hosts.host_draining` and
+  `hosts.host_down` (409, a claim from a host that is not active),
+  `hosts.assignment_not_found` (404, also for an assignment of another host
+  or site), `hosts.assignment_conflict` (409, a report on an assignment that
+  was never claimed) and `hosts.stop_not_requested` (409).
 
 ## 0.3.0 — 2026-11-30
 

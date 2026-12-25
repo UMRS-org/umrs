@@ -21,6 +21,14 @@ unregistered, draining or down pin, or one that fails a stage, is refused
 ``host_unavailable``; it is never re-placed on another host. No eligible
 host is ``no_host``. Callers map both to their own error family.
 
+An agent host is a candidate only for a caller that can hand work to one:
+``PlacementRequest.launch_modes`` then is :data:`AGENT_LAUNCH_MODES`
+(``umrs.hosts.work`` delivers it). The default stays inline only. The stages
+are the same for both modes, with one difference: an agent host meets the
+sensitive floor only by ``egress == "nft"``, never by a tier it reports.
+Placement reads a row's state; ``umrs.hosts.work.HostWork.offer`` reads it
+again under the row's lock and refuses a host that changed meanwhile.
+
 Pure: no database, no extension import (ADR-117 D-3). The registry rows and
 the per-host load come in as arguments.
 """
@@ -34,6 +42,9 @@ from typing import Any
 
 from umrs.hosts.registry import PLACEABLE_STATES, HostRecord
 from umrs.hosts.runtime import LAUNCH_MODES
+
+#: Launch modes of a caller that offers work to agent hosts (SH-H3b).
+AGENT_LAUNCH_MODES = (*LAUNCH_MODES, "agent")
 
 HOST_UNAVAILABLE = "host_unavailable"
 NO_HOST = "no_host"
@@ -71,7 +82,8 @@ class PlacementRequest:
     #: Required labels, ``key`` or ``key=value`` (ADR-099 ``placement.labels``).
     labels: tuple[str, ...] = ()
     sensitive: bool = False
-    #: Launch modes this server can drive (``agent`` arrives with SH-H3).
+    #: Launch modes the caller can drive: :data:`AGENT_LAUNCH_MODES` when it
+    #: offers work to agent hosts, else inline only.
     launch_modes: tuple[str, ...] = LAUNCH_MODES
 
 
@@ -304,6 +316,7 @@ def place(
 
 
 __all__ = [
+    "AGENT_LAUNCH_MODES",
     "DEFAULT_ISOLATION",
     "HOST_UNAVAILABLE",
     "NO_HOST",
