@@ -227,7 +227,7 @@ def _reconciler(monkeypatch, job: Job) -> tuple[Reconciler, list, list]:
     monkeypatch.setattr(JobStore, "_ensure_schema", lambda _self: None)
     store = JobStore(MagicMock(), "inst")
     fired: list = []
-    monkeypatch.setattr(store, "mark_attempt_lost", lambda *_a: None)
+    monkeypatch.setattr(store, "mark_attempt_lost", lambda *_a: True)
     monkeypatch.setattr(store, "get_job", lambda _id: job)
     monkeypatch.setattr(store, "get_attempt", lambda _id: None)
     lost = JobAttempt(attempt_id="att-1", job_id="job-1", attempt_no=1, backend="b")
@@ -235,9 +235,9 @@ def _reconciler(monkeypatch, job: Job) -> tuple[Reconciler, list, list]:
     store.add_job_terminal_listener(lambda _j, s, _a, r: fired.append((s, r)))
     rec = Reconciler(store)
     moves: list = []
-    monkeypatch.setattr(rec, "_fail_job", lambda jid, _reason: moves.append(("fail", jid)) or True)
+    monkeypatch.setattr(rec, "_fail_job", lambda jid, _att: moves.append(("fail", jid)) or True)
     monkeypatch.setattr(
-        rec, "_requeue_job", lambda jid, _when: moves.append(("requeue", jid)) or True
+        rec, "_requeue_job", lambda jid, _att, _when: moves.append(("requeue", jid)) or True
     )
     return rec, fired, moves
 
@@ -257,7 +257,7 @@ def _job_id_and_guard(rest: list, jobs: dict) -> tuple[str, list]:
 
 
 class _JobsCursor:
-    """``UPDATE jobs ... WHERE job_id = %s [AND status = %s]`` on a dict."""
+    """``UPDATE jobs ... WHERE job_id = %s [AND status = %s ...]`` on a dict."""
 
     def __init__(self, jobs):
         self._jobs = jobs
