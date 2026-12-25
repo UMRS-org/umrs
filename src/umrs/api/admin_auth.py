@@ -9,9 +9,10 @@ an account that is not disabled. Moved verbatim from ``admin_sessions``
 
 from __future__ import annotations
 
+import json
 from typing import Any, NoReturn
 
-from fastapi import Header
+from fastapi import Header, HTTPException
 
 from umrs.venues.session_audit import audit_venue
 
@@ -49,12 +50,29 @@ def _refuse_disabled(actor: str) -> None:
     _refuse("forbidden", f"account '{actor}' is disabled")
 
 
+def require_venue_admin(identity: object, surface: str) -> None:
+    """Apply the venue rule after an HTTP credential has said admin."""
+    from umrs.admin import venue_admin
+
+    from .venue_admin_gate import _refusal
+
+    role = venue_admin.checked_role(identity, surface)
+    if role == venue_admin.ADMIN or venue_admin.venue_admin_mode() != "enforce":
+        return
+    refusal = _refusal(role)
+    raise HTTPException(
+        status_code=refusal.status_code,
+        detail=json.loads(refusal.body)["detail"],
+    )
+
+
 def _admin_from_claims(claims: dict[str, Any]) -> str:
-    from .endpoints import _claim_is_admin
+    from .endpoints import _claim_values
 
     actor = str(claims.get("sub") or "")
-    if not _claim_is_admin(claims):
+    if "admin" not in _claim_values(claims, "roles", "groups"):
         _denied(actor)
+    require_venue_admin(actor, "http_session")
     _refuse_disabled(actor)
     return actor or "admin"
 
@@ -75,6 +93,7 @@ def _admin_from_headers(
         _refuse("unauthorized", "admin credential required (no verified project)")
     if not caller.is_admin:
         _denied(caller.user_id)
+    require_venue_admin(caller.user_id, "http_session")
     _refuse_disabled(caller.user_id)
     return caller.user_id
 
@@ -97,4 +116,4 @@ def require_session_admin(
     )
 
 
-__all__ = ["require_session_admin"]
+__all__ = ["require_session_admin", "require_venue_admin"]

@@ -16,11 +16,14 @@ headers on the ops and usage routers.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from umrs.admin import venue_admin
+from umrs.admin.user_store import UserStore
 
 from umrs_protocol.handshake_hmac import sign_claims
 
@@ -53,6 +56,19 @@ def _unsigned(user: str, project: str, admin: bool = False) -> dict[str, str]:
 def _strict(monkeypatch):
     monkeypatch.setenv("UMRS_AUTH_MODE", "strict")
     monkeypatch.setenv("UMRS_HANDSHAKE_HMAC_SECRET", SECRET)
+
+
+@pytest.fixture
+def venue_users(tmp_path, monkeypatch):
+    monkeypatch.setenv("UMRS_USER_FILES_DIR", str(tmp_path))
+    monkeypatch.setenv("UMRS_VENUE_ADMIN", "enforce")
+    venue_admin._logged_at.clear()
+    store = UserStore(tmp_path)
+    store.create("root", role="admin")
+    store.create("plain", role="user")
+    store.create("disabled", role="admin")
+    store.set_disabled("disabled", True)
+    return store
 
 
 # ── ops: require_ops_admin ───────────────────────────────────────────────────
@@ -251,6 +267,57 @@ def test_admin_token_still_creates_a_share_without_identity(gov, monkeypatch):
     assert resp.status_code == 200, resp.text
 
 
+def test_ops_admin_enforce_requires_enabled_venue_record(
+    ops_client, venue_users
+):
+    client = ops_client
+    for user in ("plain", "disabled", "absent"):
+        refused = client.get("/umrs/ops/health", headers=_headers(user, "ops", admin=True))
+        assert refused.status_code == 403
+        assert refused.json()["detail"]["error"] == "venue_admin_required"
+
+    assert client.get(
+        "/umrs/ops/health", headers=_headers("root", "ops", admin=True)
+    ).status_code == 200
+
+
+def test_ops_admin_non_admin_credential_cannot_be_promoted(ops_client, venue_users):
+    assert ops_client.get(
+        "/umrs/ops/health", headers=_headers("root", "ops", admin=False)
+    ).status_code == 403
+
+
+def test_ops_legacy_token_enforce_refuses_without_identity(ops_client, venue_users, monkeypatch):
+    monkeypatch.setenv("UMRS_AUTH_MODE", "mvp")
+    monkeypatch.setenv("UMRS_ADMIN_TOKEN", "tok")
+    legacy = {"params": {"caller_user_id": "root", "is_admin": "true"}}
+    assert ops_client.get(
+        "/umrs/ops/health", headers={"x-admin-token": "tok"}, **legacy
+    ).status_code == 403
+
+
+@pytest.mark.parametrize("mode", ["off", "report"])
+def test_ops_admin_off_and_report_preserve_answers(
+    ops_client, venue_users, monkeypatch, caplog, mode
+):
+    monkeypatch.setenv("UMRS_AUTH_MODE", "mvp")
+    monkeypatch.setenv("UMRS_ADMIN_TOKEN", "tok")
+    monkeypatch.setenv("UMRS_VENUE_ADMIN", mode)
+    venue_admin._logged_at.clear()
+    legacy = {"params": {"caller_user_id": "root", "is_admin": "true"}}
+    with caplog.at_level(logging.WARNING, logger=venue_admin.__name__):
+        assert ops_client.get(
+            "/umrs/ops/health", headers=_headers("plain", "ops", admin=True)
+        ).status_code == 200
+        assert ops_client.get(
+            "/umrs/ops/health", headers={"x-admin-token": "tok"}, **legacy
+        ).status_code == 200
+    if mode == "report":
+        assert "surface=http_ops" in caplog.text
+        assert "record=user" in caplog.text
+        assert "record=absent" in caplog.text
+
+
 # ── usage ───────────────────────────────────────────────────────────────────
 
 
@@ -341,6 +408,46 @@ def test_signed_admin_reads_billing_and_any_user(usage):
     resp = client.get("/umrs/usage/summary", params={"user_id": "bob"}, headers=admin)
     assert resp.status_code == 200, resp.text
     assert "bob" in pool.log[-1][1]
+
+
+def test_usage_admin_enforce_requires_enabled_venue_record(
+    usage, venue_users
+):
+    client, pool = usage
+    for user in ("plain", "disabled", "absent"):
+        refused = client.get(
+            "/umrs/usage/billing", headers=_headers(user, "ops", admin=True)
+        )
+        assert refused.status_code == 403
+        assert refused.json()["detail"]["error"] == "venue_admin_required"
+    assert not pool.log
+
+    assert client.get(
+        "/umrs/usage/billing", headers=_headers("root", "ops", admin=True)
+    ).status_code == 200
+
+
+def test_usage_admin_non_admin_credential_cannot_be_promoted(usage, venue_users):
+    client, _pool = usage
+    assert client.get(
+        "/umrs/usage/billing", headers=_headers("root", "ops", admin=False)
+    ).status_code == 403
+
+
+@pytest.mark.parametrize("mode", ["off", "report"])
+def test_usage_admin_off_and_report_preserve_answers(
+    usage, venue_users, monkeypatch, caplog, mode
+):
+    client, _pool = usage
+    monkeypatch.setenv("UMRS_VENUE_ADMIN", mode)
+    venue_admin._logged_at.clear()
+    with caplog.at_level(logging.WARNING, logger=venue_admin.__name__):
+        assert client.get(
+            "/umrs/usage/billing", headers=_headers("plain", "ops", admin=True)
+        ).status_code == 200
+    if mode == "report":
+        assert "surface=http_usage" in caplog.text
+        assert "record=user" in caplog.text
 
 
 def test_signed_user_reads_own_usage(usage):
