@@ -3933,6 +3933,14 @@ def _is_model_with_files(args) -> bool:
     )
 
 
+def _is_model_certification(args) -> bool:
+    return args.action == "model" and getattr(args, "model_action", None) == "certify"
+
+
+def _is_model_https_only(args) -> bool:
+    return _is_model_with_files(args) or _is_model_certification(args)
+
+
 def _is_bucket_status(args) -> bool:
     """It has no ZeroMQ form: without an HTTPS gateway it only prints an error."""
     if args.action != "bucket":
@@ -3949,7 +3957,7 @@ def _is_https_only(args) -> bool:
             and getattr(args, "workflow_action", None) == "manifest"
         )
         or _is_bucket_status(args)
-        or _is_model_with_files(args)
+        or _is_model_https_only(args)
         or args.action in {"grant", "quota", "hpc", "vision", "source"}
         or _is_caller_project_action(args)
         or getattr(args, "bucket_action", None) == "access"
@@ -4976,6 +4984,69 @@ def _print_model_from_folder(parsed: dict) -> None:
     print(_kv("files", f"s3://{folder['bucket']}/{folder['key']}"))
 
 
+def _print_model_certification(parsed: dict) -> None:
+    """Identify the record without echoing prompts, messages or notes."""
+    print(f"{_green('✓')} Certification evidence recorded")
+    print(_kv("model_id", parsed.get("model_id", "?")))
+    print(_kv("cert_id", parsed.get("cert_id", "?")))
+    print(_kv("certified_at", parsed.get("certified_at", "?")))
+    print(_kv("smoke_test_passed", parsed.get("smoke_test_passed", False)))
+
+
+def _smoke_test_messages(raw: str | None) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    try:
+        messages = _json.loads(raw)
+    except _json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON for smoke-test-messages: {exc}") from exc
+    if not isinstance(messages, list) or not all(
+        isinstance(message, dict) for message in messages
+    ):
+        raise ValueError("smoke-test-messages must decode to a JSON array of objects")
+    return messages
+
+
+def _model_certification_evidence(args) -> dict[str, Any]:
+    config = (
+        parse_json_object_arg(args.certified_config, field_name="certified-config")
+        if args.certified_config
+        else {}
+    )
+    return {
+        "launcher_fingerprint": args.launcher_fingerprint,
+        "sif_version": args.sif_version,
+        "sif_sha256": args.sif_sha256,
+        "certified_config": config,
+        "smoke_test_passed": args.smoke_test_passed,
+        "smoke_test_duration_ms": args.smoke_test_duration_ms,
+        "smoke_test_output_hash": args.smoke_test_output_hash,
+        "smoke_test_prompt": args.smoke_test_prompt,
+        "smoke_test_messages": _smoke_test_messages(args.smoke_test_messages),
+        "tester": args.tester,
+        "notes": args.notes,
+    }
+
+
+def _action_model_certification(ctx) -> int:
+    """Record external smoke-test evidence; never run a smoke test here."""
+    if _names_zmq_server(ctx.args) or not _is_https_gateway(
+        _get_gateway_url_from_ctx(ctx)
+    ):
+        return _refuse_without_https(ctx, "model certify")
+
+    from umrs.client import model_http
+
+    args = ctx.args
+    return _run_https_command(
+        ctx,
+        lambda transport: model_http.certify(
+            transport, args.model_id, _model_certification_evidence(args)
+        ),
+        _print_model_certification,
+    )
+
+
 def _action_model_with_files(ctx) -> int:
     """``umrs model run``, and ``umrs model register --from FOLDER``."""
     from umrs.client import run_command
@@ -4998,6 +5069,8 @@ def _action_model_with_files(ctx) -> int:
 
 
 def _action_model_entry(ctx) -> int:
+    if _is_model_certification(ctx.args):
+        return _action_model_certification(ctx)
     handler = _action_model_with_files if _is_model_with_files(ctx.args) else _action_model
     return handler(ctx)
 
@@ -8843,6 +8916,59 @@ def main():
         "run", help="Run a registered script model on your files"
     )
     configure_model_run_parser(mrun_p)
+
+    # model certify (HTTPS only; records an external smoke test)
+    mc_p = model_sub.add_parser(
+        "certify",
+        help="Record externally obtained model certification evidence (administrator)",
+    )
+    mc_p.add_argument("model_id", help="Model identifier")
+    mc_p.add_argument(
+        "--launcher-fingerprint",
+        required=True,
+        help="Fingerprint of the launcher used for the external smoke test",
+    )
+    mc_p.add_argument("--sif-version", default="", help="SIF version tested")
+    mc_p.add_argument("--sif-sha256", default="", help="SHA-256 of the SIF tested")
+    mc_p.add_argument(
+        "--certified-config",
+        metavar="JSON",
+        help="JSON object describing the certified runtime configuration",
+    )
+    smoke_result = mc_p.add_mutually_exclusive_group()
+    smoke_result.add_argument(
+        "--smoke-test-passed",
+        dest="smoke_test_passed",
+        action="store_true",
+        help="Record that the external smoke test passed",
+    )
+    smoke_result.add_argument(
+        "--smoke-test-failed",
+        dest="smoke_test_passed",
+        action="store_false",
+        help="Explicitly record that the external smoke test failed",
+    )
+    mc_p.set_defaults(smoke_test_passed=False)
+    mc_p.add_argument(
+        "--smoke-test-duration-ms",
+        type=float,
+        default=0.0,
+        metavar="MS",
+        help="Duration of the external smoke test in milliseconds",
+    )
+    mc_p.add_argument(
+        "--smoke-test-output-hash", default="", help="Hash of the smoke-test output"
+    )
+    mc_p.add_argument(
+        "--smoke-test-prompt", default="", help="Prompt used by the external smoke test"
+    )
+    mc_p.add_argument(
+        "--smoke-test-messages",
+        metavar="JSON",
+        help="JSON array of message objects used by the external smoke test",
+    )
+    mc_p.add_argument("--tester", default="", help="Person who ran the external test")
+    mc_p.add_argument("--notes", default="", help="Notes about the certification evidence")
 
     # model list
     ml_p = model_sub.add_parser("list", help="List registered models")
