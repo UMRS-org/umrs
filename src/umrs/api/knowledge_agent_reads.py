@@ -13,17 +13,36 @@ from typing import Any
 from asyncpg.exceptions import QueryCanceledError
 from fastapi import APIRouter, Path, Query, Request
 
-from ..knowledge.agent_find import bounded_read
+from ..knowledge.agent_find import (
+    FindError,
+    FindQuery,
+    Predicate,
+    bounded_read,
+    compile_find,
+    find_page,
+    run_find,
+    typing_context,
+)
 from ..knowledge.agent_lineage import DEPTH_MAX, lineage_page, read_lineage
+from ..knowledge.agent_text import CURSOR_MAX, CursorError, decode_cursor
 from ..knowledge.store import _GRAPH_NEIGHBORS_MAX_LIMIT
 from ._access import graph_read_allowed
 from ._scope_identity import get_caller_scope
-from .knowledge_agent_find import _ID_MAX, _NODE_MISSING, _readable_scope, _timed_out
+from .knowledge_agent_find import (
+    _ID_MAX,
+    _NODE_MISSING,
+    _bad_request,
+    _readable_scope,
+    _timed_out,
+)
 from .knowledge_graphs import _knowledge_pool, _knowledge_store, _registry
 from .scope_tokens import read_scope
 from .typed_errors import PlatformError, raise_typed
 
 router = APIRouter(prefix="/umrs/knowledge/graphs", tags=["knowledge-graphs"])
+
+_RUN_KEY_MAX = 500
+_RUNS_LIMIT_MAX = 50
 
 
 def _row_dict(row: Any) -> dict[str, Any]:
@@ -35,6 +54,35 @@ def _row_dict(row: Any) -> dict[str, Any]:
         except (TypeError, ValueError):
             pass
     return payload
+
+
+@router.get("/{graph_id}/runs")
+async def get_graph_runs(
+    graph_id: str,
+    request: Request,
+    run_key: str = Query(..., min_length=1, max_length=_RUN_KEY_MAX),
+    limit: int = Query(20, ge=1, le=_RUNS_LIMIT_MAX),
+    cursor: str | None = Query(None, max_length=CURSOR_MAX),
+) -> dict[str, Any]:
+    """Current ``r4:Run`` rows with exactly this ``r4:runKey``."""
+    if not run_key.strip():
+        _bad_request("run_key must be non-empty text")
+    scope = _readable_scope(request, graph_id)
+    pool = await _knowledge_pool(request)
+    query = FindQuery(
+        class_name="r4:Run",
+        where=(Predicate("r4:runKey", "eq", run_key),),
+    )
+    try:
+        async with bounded_read(pool) as conn:
+            plan = compile_find(await typing_context(conn, scope), scope, query)
+            offset = decode_cursor(cursor, plan.digest)
+            found = await run_find(conn, plan, offset=offset, limit=limit)
+    except (FindError, CursorError) as exc:
+        _bad_request(str(exc), exc)
+    except QueryCanceledError as exc:
+        _timed_out(exc)
+    return find_page(plan, scope, found, offset=offset, limit=limit)
 
 
 @router.get("/{graph_id}/neighbors")
