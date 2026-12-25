@@ -1386,8 +1386,11 @@ def _create_app():
     app.add_middleware(CorrelationIDMiddleware)
 
     # H-4a: trust the edge venue only with the signed gateway identity.
+    # A wrong venues file (UMRS_VENUES_FILE) stops the start.
     from umrs.api.request_venue import RequestVenueMiddleware
+    from umrs.config.venues import check_venues
 
+    logger.info("venues: %s", check_venues())
     app.add_middleware(RequestVenueMiddleware)
 
     # JSON bodies above UMRS_MAX_JSON_BODY_BYTES (default 64 MiB) are a 413
@@ -1594,14 +1597,16 @@ def _create_app_or_refuse():
     Any build failure leaves the daemon running without its sidecar, except
     a database behind its migrations under ``UMRS_REQUIRE_MIGRATED=1``, a
     misspelt ``UMRS_VENUE_ADMIN``, ``UMRS_USER_WORK_REQUIRES_RECORD`` or
-    ``UMRS_STEP_EXECUTOR`` and a wrong ``JWT_*`` token setting: those stop the
-    whole server process with exit code :data:`REFUSE_TO_START_EXIT_CODE`. The sidecar runs on a daemon thread, so
+    ``UMRS_STEP_EXECUTOR``, a wrong ``JWT_*`` token setting and a wrong
+    ``UMRS_VENUES_FILE``: those stop the whole server process with exit code
+    :data:`REFUSE_TO_START_EXIT_CODE`. The sidecar runs on a daemon thread, so
     raising here would stop only the thread; a SIGTERM to itself is ignored
     when the server is PID 1 in a container (no handler is installed, and the
     kernel drops default-action signals to a namespace's init), so it exits
     with ``os._exit`` after flushing the log.
     """
     from umrs.admin.venue_admin import VenueAdminModeError
+    from umrs.config.venues import VenuesFileError
     from umrs.server.migration_guard import PendingMigrationsError
     from umrs.server.step_executor import StepExecutorNameError
     from umrs.shared.hpc_user_work_access import UserWorkRecordModeError
@@ -1615,6 +1620,7 @@ def _create_app_or_refuse():
         UserWorkRecordModeError,
         StepExecutorNameError,
         JWTSettingsError,
+        VenuesFileError,
     ) as exc:
         logger.critical("UMRS server refuses to start: %s", exc)
         logging.shutdown()

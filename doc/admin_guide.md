@@ -730,6 +730,44 @@ reachable (for a closed one: `user delete --purge`, then `user add`). The same
 holds for a `user enable` that changed only the file because the command could
 not reach the database: run it again.
 
+### Which venues a server knows (`UMRS_VENUES_FILE`)
+
+A gateway tells the server which venue a request is for: the first part of the
+request path, `/site-a/gw/...`. The server refuses a venue that it does not
+know (400 `unknown_venue`). `UMRS_VENUES_FILE` names one file that lists them:
+
+```yaml
+version: 1
+venues:
+  site-a:
+    site_file: site-a.yaml
+    label: Site A
+    path: /site-a
+  site-b:
+    site_file: site-b.yaml
+```
+
+| Setting | Meaning |
+|---|---|
+| `version` | Must be `1`. |
+| `venues.<name>` | The `name` in that site's `site.yaml`, and the first part of its gateway path. At most 32 letters, digits, `.`, `_` or `-`. |
+| `site_file` | The site's `site.yaml`. A relative path starts at the folder of this file. Required. |
+| `label` | The name to show to people. Default: the venue name. |
+| `path` | The gateway path. When given, it must be `/<name>`. |
+
+The server ends with 78 at the start, and says why, when the file is wrong: an
+unknown version or setting, a venue named twice (`site-a` and `Site.A` count as
+one name), a site file that cannot be read or has another `name`, or a file
+without this server's own site. A change needs a restart.
+
+With the file, only its venues are known. Without it nothing changes: the
+server knows its own site and the venues that its environment declares
+(`UMRS_KNOWN_VENUES`, `UMRS_FRONT_CLUSTERS`, `UMRS_<VENUE>_PUBLIC_GATEWAY_URL`
+and settings that end in `_VENUE`). A stand-alone server needs no file.
+
+The file only says which venues exist. A server still runs the work of its own
+site alone.
+
 ## Monitoring and Troubleshooting
 
 ### Expected Launch Log Summary
