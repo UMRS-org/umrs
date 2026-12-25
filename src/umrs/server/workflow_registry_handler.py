@@ -1526,6 +1526,7 @@ def _submit_durable_workflow_run(
     source_sha256: str | None = None,
     intent: dict[str, str] | None = None,
     scope: dict[str, str] | None = None,
+    origin_actor: Any = None,
     existing_job: dict[str, Any] | None = None,
 ) -> str:
     spec: dict[str, Any] = {
@@ -1549,9 +1550,12 @@ def _submit_durable_workflow_run(
     idempotency_key = _stamp_intent(spec, intent, idempotency_key)
     # ADR-105 D-5: the triggering session tags its own durable job.
     from umrs.jobs.job_events import stamp_origin_session
+    from umrs.server.job_tracking_handler import stamp_origin_actor
 
     stamp_origin_session(spec, origin_session_id)
     _stamp_scope(spec, scope)
+    # ADR-118 D-7: the ingest of the run's outputs inherits who asked for it.
+    stamp_origin_actor("workflow_run", spec, origin_actor)
     if existing_job is None:
         raw = workflow_batch.submit_run(
             job_backend,
@@ -2200,6 +2204,8 @@ def _durable_admission_answer(
         source_sha256=target.digest,
         intent=admission.intent_spec(),
         scope=_verified_scope(payload, identity_verified),
+        # No trust needed: the stamp only ever lowers the tier.
+        origin_actor=payload.get("_origin_actor"),
         existing_job=existing_job,
     )
     if refused and _response_field(answer, "status") != "ok":

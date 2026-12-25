@@ -63,7 +63,7 @@ from .job_plans import register as _register_plan_routes
 from .read_cursor import decode_cursor, encode_cursor, scope_key
 from .read_fields import FieldsError, parse_fields, project
 from .read_shaping_models import ReadSummary
-from .request_headers import session_id_header
+from .request_headers import caller_actor, session_id_header
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -761,6 +761,7 @@ async def create_job(
     x_verified_is_admin: str | None = Header(None),
     x_verified_hmac: str | None = Header(None),
     x_r4_session_id: str | None = Depends(session_id_header),  # either name (U3 S6b)
+    origin_actor: str = Depends(caller_actor),
     store: JobStore = Depends(get_job_store),
 ) -> JobCreateResponse:
     """
@@ -808,6 +809,7 @@ async def create_job(
         # ADR-105 D-5: the calling session tags its own job (client-asserted
         # lineage; event reads stay scoped to the verified caller).
         stamp_origin_session(spec, x_r4_session_id)
+        _stamp_origin_actors(job_type, spec, request.fan_out_jobs, origin_actor)
         project_id, user_id, is_admin = _resolve_job_create_identity_primitive(
             x_user_id,
             request.project_id,
@@ -1111,6 +1113,27 @@ def _enforce_spec_save(
         refusal = spec_save_refusal(target_type, target_spec)
         if refusal:
             raise_typed(PlatformError.jobs("bad_request", refusal))
+
+
+def _stamp_origin_actors(
+    job_type: JobType,
+    spec: dict[str, Any],
+    fan_out_jobs: list[dict[str, Any]] | None,
+    actor: str,
+) -> None:
+    """``job_tracking_handler.stamp_origin_actor`` on the parent's spec and on
+    every fan-out child's (ADR-118 D-7). A child's spec must be an object: the
+    store also turned a list of pairs into one, past every spec check."""
+    from ..server.job_tracking_handler import stamp_origin_actor
+
+    stamp_origin_actor(job_type, spec, actor)
+    for child in fan_out_jobs or []:
+        child["spec"] = child.get("spec") or {}
+        if not isinstance(child["spec"], dict):
+            raise_typed(
+                PlatformError.jobs("bad_request", "a fan-out child's spec is an object")
+            )
+        stamp_origin_actor(str(child.get("job_type") or ""), child["spec"], actor)
 
 
 def _enforce_own_site_venue(

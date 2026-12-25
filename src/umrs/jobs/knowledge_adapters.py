@@ -5793,6 +5793,14 @@ def _run_scope_path(job: Any) -> dict[str, str]:
     return {"scope_path": str(path)} if path else {}
 
 
+def _run_origin_actor(job: Any) -> dict[str, str]:
+    """ADR-118 D-7: the ingest of a run's outputs inherits the run's
+    ``origin_actor``, so an agent's run lands them as an agent's."""
+    spec = getattr(job, "spec", None)
+    actor = spec.get("origin_actor") if isinstance(spec, dict) else None
+    return {"origin_actor": str(actor)} if actor else {}
+
+
 def _enqueue_ingest_job(
     deduped: list[dict[str, Any]],
     bucket: str,
@@ -5840,6 +5848,7 @@ def _enqueue_ingest_job(
                 # its receipt finds this ingest (understand jobs carry it too).
                 "parent_job_id": job.job_id,
                 "extract_mode": extract_mode or auto_extract_mode(),
+                **_run_origin_actor(job),
                 **_run_scope_path(job),
             },
             priority=job.priority,

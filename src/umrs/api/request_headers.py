@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from fastapi import Request
 
-from umrs.shared.compat_names import header
+from umrs.knowledge.actors import AGENT_ACTOR, HUMAN_ACTOR
+from umrs.shared.compat_names import header, is_agent_request, is_scoped_request
 
 
 def session_id_header(request: Request) -> str | None:
@@ -18,4 +19,12 @@ def session_id_header(request: Request) -> str | None:
     return header(request.headers, "session-id") or None
 
 
-__all__ = ["session_id_header"]
+def caller_actor(request: Request) -> str:
+    """``agent`` for a request an actor header marks or a work level's scope
+    token accompanies, else ``user``. The scope token is not checked here: it
+    only lowers the sender's own rights (ADR-118 D-7)."""
+    marked = is_agent_request(request.headers) or is_scoped_request(request.headers)
+    return AGENT_ACTOR if marked else HUMAN_ACTOR
+
+
+__all__ = ["caller_actor", "session_id_header"]
