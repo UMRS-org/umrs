@@ -845,7 +845,7 @@ def _notes(plan: Plan) -> list[str]:
 class BundleShelf(Protocol):
     """The export bundles the server still stores for a project."""
 
-    def list(self, project_id: str) -> list[str]: ...
+    def stored(self, project_id: str) -> list[str]: ...
 
     def delete(self, project_id: str, names: list[str]) -> None: ...
 
@@ -870,7 +870,7 @@ class StoredBundles:
             raise ValueError("the project id is no folder name")
         return folder
 
-    def list(self, project_id: str) -> list[str]:
+    def stored(self, project_id: str) -> list[str]:
         client, bucket = self._store(project_id)
         pages = client.get_paginator("list_objects_v2").paginate(
             Bucket=bucket, Prefix=f"{project_id}/knowledge-exports/"
@@ -956,7 +956,7 @@ class Redactor:
 
     async def _list_bundles(self, project_id: str) -> list[str]:
         try:
-            return await asyncio.to_thread(self._bundles.list, project_id)
+            return await asyncio.to_thread(self._bundles.stored, project_id)
         except Exception as exc:
             raise StoreUnavailable(
                 f"the stored export bundles cannot be listed ({type(exc).__name__})"

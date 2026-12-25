@@ -105,7 +105,7 @@ class _Bundles:
     def __init__(self, files: _Files) -> None:
         self._files = files
 
-    def list(self, project_id: str) -> list[str]:
+    def stored(self, project_id: str) -> list[str]:
         prefix = f"{project_id}/knowledge-exports/"
         return sorted(k for k in self._files.held if k.startswith(prefix))
 
@@ -1098,9 +1098,9 @@ def test_stored_bundles_are_found_in_the_store_and_on_disk(tmp_path, monkeypatch
     (tmp_path / "p-1").mkdir()
     (tmp_path / "p-1" / "nodes.jsonl").write_text("text")
     shelf = StoredBundles()
-    names = shelf.list("p-1")
+    names = shelf.stored("p-1")
     assert names == ["p-1/knowledge-exports/j.kb.tar.gz", "local:p-1"]
     shelf.delete("p-1", names)
-    assert shelf.list("p-1") == [] and list(files.held) == ["p-2/knowledge-exports/k"]
+    assert shelf.stored("p-1") == [] and list(files.held) == ["p-2/knowledge-exports/k"]
     with pytest.raises(ValueError):
-        shelf.list("../p-1")
+        shelf.stored("../p-1")
