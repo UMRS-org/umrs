@@ -164,6 +164,123 @@ def test_workflow_errors_uses_https(umrs, gateway):
     assert "temporarily unavailable" in out
 
 
+def _workflow_logs_entries():
+    return [
+        {
+            "timestamp": "2026-01-01T00:00:00Z",
+            "level": "INFO",
+            "source": "workflow",
+            "message": "first log",
+        },
+        {
+            "timestamp": "2026-01-01T00:00:01Z",
+            "level": "INFO",
+            "source": "step:extract",
+            "message": "second log",
+        },
+    ]
+
+
+def _workflow_logs_answers(logs):
+    return iter(
+        (
+            HTTPResult(
+                200,
+                {"status": "ok", "execution": _EXECUTION, "logs": logs[:1], "count": 1},
+            ),
+            HTTPResult(
+                200,
+                {
+                    "status": "ok",
+                    "execution": {**_EXECUTION, "status": "succeeded"},
+                    "logs": logs,
+                    "count": 2,
+                },
+            ),
+        )
+    )
+
+
+def _install_workflow_logs_answers(gateway, monkeypatch, answers):
+    def open_next(_transport, request):
+        gateway.sent.append(request)
+        return next(answers)
+
+    monkeypatch.setattr(gateway, "open", open_next)
+
+
+def _assert_workflow_logs_read(umrs, gateway, logs):
+    code, out = umrs.command("workflow", "logs", "wf-1", "--tail", "20")
+    request = gateway.sent[0]
+    assert (code, request.method, request.full_url) == (
+        0,
+        "GET",
+        f"{_GATEWAY}/gw/workflows/executions/wf-1/logs?tail=20",
+    )
+    assert request.get_header("Authorization") == "Bearer file-token"
+    assert len(gateway.sent) == 1
+    assert "first log" in out and "second log" in out
+
+    code, out = umrs.command("--output", "json", "workflow", "logs", "wf-1", "--tail", "20")
+    reply = json.loads(out)
+    assert code == 0
+    assert reply["execution"] == _EXECUTION
+    assert reply["logs"] == logs
+
+
+def _assert_workflow_logs_follow(code, out, gateway, sleeps):
+    assert (code, len(gateway.sent), sleeps) == (0, 2, [0.25])
+    assert all(request.full_url.endswith("/logs?tail=20") for request in gateway.sent)
+    assert out.count("first log") == 1
+    assert out.count("second log") == 1
+    assert "Following logs" in out
+    assert "Workflow reached terminal state: succeeded" in out
+
+
+def _assert_workflow_logs_json_follow(code, out, gateway, logs):
+    replies = [json.loads(line) for line in out.splitlines()]
+    assert code == 0
+    assert len(replies) == 2
+    assert replies[0]["logs"] == logs[:1]
+    assert replies[1]["logs"] == logs[1:]
+    assert replies[0]["count"] == 1
+    assert replies[1]["count"] == 1
+    assert len(gateway.sent) == 2
+
+
+def test_workflow_logs_uses_https(umrs, gateway, monkeypatch):
+    logs = _workflow_logs_entries()
+    gateway.answer = HTTPResult(
+        200, {"status": "ok", "execution": _EXECUTION, "logs": logs, "count": 2}
+    )
+    _assert_workflow_logs_read(umrs, gateway, logs)
+
+    gateway.sent.clear()
+    _install_workflow_logs_answers(gateway, monkeypatch, _workflow_logs_answers(logs))
+    sleeps = []
+    monkeypatch.setattr(client_umrs.time, "sleep", sleeps.append)
+    code, out = umrs.command(
+        "workflow", "logs", "wf-1", "--follow", "--tail", "20", "--interval", "0.25"
+    )
+    _assert_workflow_logs_follow(code, out, gateway, sleeps)
+
+    gateway.sent.clear()
+    _install_workflow_logs_answers(gateway, monkeypatch, _workflow_logs_answers(logs))
+    code, out = umrs.command(
+        "--output",
+        "json",
+        "workflow",
+        "logs",
+        "wf-1",
+        "--follow",
+        "--tail",
+        "20",
+        "--interval",
+        "0.25",
+    )
+    _assert_workflow_logs_json_follow(code, out, gateway, logs)
+
+
 def test_manifest_reads_the_native_result_manifest(umrs, gateway):
     manifest = {
         "schema_version": 1,
