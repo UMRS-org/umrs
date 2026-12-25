@@ -130,6 +130,9 @@ class KnowledgeUnderstandResult:
     extract_notes: list[str] = field(default_factory=list)
     # ADR-116 D-7: proposed same_as edges written at the end of the run.
     same_as_proposed: int = 0
+    # ADR-118 D-7: established rows an agent's job left as they were. A
+    # document it left whole counts as one.
+    established_kept: int = 0
 
 
 @dataclass
@@ -1062,7 +1065,7 @@ class KnowledgeUnderstandBackend(OrchestratorBackend):
             f"knowledge_understand|project={project_id}|"
             f"ir_ids={len(result.ir_ids)}|already={result.already_ir}|fail={len(result.failed_items)}"
             f"|no_object={result.no_object}|partial={len(result.partial_reads)}"
-            f"|same_as={result.same_as_proposed}"
+            f"|same_as={result.same_as_proposed}|kept={result.established_kept}"
         )
 
 
@@ -2411,6 +2414,26 @@ async def _already_understood(
     return not inserted and await _graph_written(store, job, artifact_id, ir_id)
 
 
+_ESTABLISHED_DOCUMENT_SQL = (
+    "SELECT 1 FROM knowledge_nodes WHERE project_id = $1 AND node_type = 'file' "
+    "AND content->>'artifact_id' = $2 AND status = 'established' "
+    "AND source_ir IS DISTINCT FROM $3 LIMIT 1"
+)
+
+
+async def _stands_on_another_ir(
+    store: Any, job: Job, artifact_id: str, ir_id: str
+) -> bool:
+    """ADR-118 D-7: whether an agent's job reads the artifact otherwise than a
+    document a person established (other bytes, or another extractor). Its IR
+    would become the artifact's current one, which the bundle export and the
+    dashboard read, so the job leaves the whole document alone."""
+    if not _caused_by_agent(job):
+        return False
+    args = (job_project(job), artifact_id, ir_id)
+    return bool(await store._pool.fetchval(_ESTABLISHED_DOCUMENT_SQL, *args))
+
+
 def _understand_bytes(
     s3_client: Any, bucket: str, src: dict[str, Any], result: KnowledgeUnderstandResult
 ) -> bytes | None:
@@ -2599,39 +2622,50 @@ async def _write_rows(
     job (ADR-108 D-4) writes and tags them in one transaction."""
     try:
         if scope is not None:
-            await _write_scoped_rows(store, nodes, edges, scope)
+            kept = await _write_scoped_rows(store, nodes, edges, scope)
         else:
-            for node in nodes:
-                await store.upsert_node(node)
-            for edge in edges:
-                await store.upsert_edge(edge)
+            kept = await _upsert_rows(store, nodes, edges)
     except Exception as exc:  # noqa: BLE001 — best-effort adapter path, reported not raised
         logger.error("Node/edge upsert failed: %s: %s", artifact_id, exc)
         result.failed_items.append(
             {"artifact_id": artifact_id, "error": f"graph: {exc}"}
         )
         return False
-    result.nodes_created += len(nodes)
-    result.edges_created += len(edges)
+    result.nodes_created += len(nodes) - kept[0]
+    result.edges_created += len(edges) - kept[1]
+    _note_kept(result, artifact_id, sum(kept))
     return True
+
+
+def _note_kept(result: KnowledgeUnderstandResult, artifact_id: str, kept: int) -> None:
+    if kept:
+        result.established_kept += kept
+        logger.info("understand: %s: %d established rows kept", artifact_id, kept)
+
+
+async def _upsert_rows(
+    store: Any, nodes: list, edges: list, **conn: Any
+) -> tuple[int, int]:
+    """Upsert the rows; how many nodes and edges the store left as they were
+    (an agent's write over an established row, ADR-118 D-7)."""
+    kept_nodes = [await store.upsert_node(node, **conn) is False for node in nodes]
+    kept_edges = [await store.upsert_edge(edge, **conn) is False for edge in edges]
+    return sum(kept_nodes), sum(kept_edges)
 
 
 async def _write_scoped_rows(
     store: Any, nodes: list, edges: list, scope: tuple[str, str]
-) -> None:
+) -> tuple[int, int]:
     """ADR-108 D-4 (S-W3a): a scoped pass's upserts and their ``scope_path``
     tags on one connection in one transaction, so no proposed row is
     committed untagged (it would read as a root proposal). The rows are
     already proposed (``_tiered_rows``); ``tag_graph_rows`` tags only
-    untagged proposed rows."""
+    untagged proposed rows. Returns :func:`_upsert_rows`' counts."""
     from umrs.knowledge.scope_tagging import tag_graph_rows
 
     project_id, scope_path = scope
     async with store._pool.acquire() as conn, conn.transaction():
-        for node in nodes:
-            await store.upsert_node(node, conn=conn)
-        for edge in edges:
-            await store.upsert_edge(edge, conn=conn)
+        kept = await _upsert_rows(store, nodes, edges, conn=conn)
         await tag_graph_rows(
             conn,
             project_id,
@@ -2639,6 +2673,7 @@ async def _write_scoped_rows(
             [e.edge_id for e in edges],
             scope_path,
         )
+    return kept
 
 
 # A re-extraction (ADR-116 extractor bump) writes new semantic rows beside
@@ -2744,6 +2779,9 @@ async def _understand_one_artifact(
         extracted=parsed,
         extractor_version=_KNOWLEDGE_EXTRACTOR_VERSION,
     )
+    if await _stands_on_another_ir(store, job, artifact_id, ir.ir_id):
+        _note_kept(result, artifact_id, 1)
+        return
     inserted = await _store_ir(store, ir, artifact_id, kind, result)
     if inserted is None:
         return
@@ -3782,7 +3820,13 @@ def _nodes_edges_for_artifact(
 
 
 # Written into the attempt result only when set (truthy).
-_OPTIONAL_RESULT_KEYS = ("archive_key", "partial_reads", "extract_notes", "same_as_proposed")
+_OPTIONAL_RESULT_KEYS = (
+    "archive_key",
+    "partial_reads",
+    "extract_notes",
+    "same_as_proposed",
+    "established_kept",
+)
 
 
 def _write_result(attempt: JobAttempt, result: Any) -> None:
@@ -4302,20 +4346,27 @@ def _chunk_edge_id(target: _ChunkTarget, index: int) -> str:
     return f"edge-{target.chunk_id(index)}-part-of-{target.file_node_id}"
 
 
-def _agent_stamp(job: Any) -> dict[str, Any]:
-    """The stamp of an embed job an agent or a work level caused, else ``{}``.
-    It names the understand job, so one "establish run" takes the document
-    and its chunks."""
+def _caused_by_agent(job: Any) -> bool:
+    """Whether an agent or a work level caused the job: it only proposes."""
     from umrs.knowledge.actors import AGENT_ACTOR, normalize_actor
     from umrs.knowledge.scope_overlay import scoped_spec_path
 
     spec = getattr(job, "spec", None) or {}
     by_agent = normalize_actor(spec.get("origin_actor")) == AGENT_ACTOR
-    if not (by_agent or scoped_spec_path(spec)):
+    return by_agent or bool(scoped_spec_path(spec))
+
+
+def _agent_stamp(job: Any) -> dict[str, Any]:
+    """The stamp of an embed job an agent or a work level caused, else ``{}``.
+    It names the understand job, so one "establish run" takes the document
+    and its chunks."""
+    from umrs.knowledge.actors import AGENT_ACTOR
+
+    if not _caused_by_agent(job):
         return {}
     return {
         "origin_actor": AGENT_ACTOR,
-        "job_id": str(spec.get("parent_job_id") or job.job_id),
+        "job_id": str(job.spec.get("parent_job_id") or job.job_id),
     }
 
 
@@ -6060,9 +6111,8 @@ def _create_produced_by_edges(
 ) -> None:
     """Create PRODUCED_BY edges in the knowledge graph (best-effort).
 
-    ADR-108 D-4 (review of S-W3a): a scoped run's provenance rows land
-    proposed and tagged with its scope in one transaction, as its
-    extracted rows do; a root run's are written exactly as before."""
+    The rows inherit who caused the run (KN-1): an agent's or a scoped run's
+    land proposed, as its extracted rows do (``_write_run_rows``)."""
     from umrs.knowledge.store import KnowledgeStore
 
     if not (deduped and _resolve_knowledge_dsn()):
@@ -6078,7 +6128,6 @@ def _create_produced_by_edges(
             step=step,
             graph_id=str(job.spec.get("graph_id") or ""),
         )
-        scope = _job_scope(job, project_id)
 
         async def _create_edges():
             async with _open_pool() as pool:
@@ -6090,11 +6139,8 @@ def _create_produced_by_edges(
                         len(deduped),
                     )
                     return
-                store = KnowledgeStore(pool)
-                if scope is not None:
-                    await _write_scoped_provenance(store, deduped, where, scope)
-                    return
-                await _write_root_provenance(store, deduped, where)
+                rows = _provenance_rows(deduped, where)
+                await _write_run_rows(KnowledgeStore(pool), *rows, job)
 
         try:
             _fire_coroutine(_create_edges(), "produced_by_edges")
@@ -6216,52 +6262,54 @@ def _artifact_ids(deduped: list[dict[str, Any]]) -> list[str]:
     return [aid for art in deduped if (aid := art.get("artifact_id", ""))]
 
 
-async def _write_root_provenance(
-    store: Any, deduped: list[dict[str, Any]], where: _ProvenanceWhere
-) -> None:
-    """The pre-0151 provenance writes: the job node, each artifact's node,
-    then each produced_by edge, one statement each; an edge that fails is
-    logged by name and the rest still go in."""
-    await store.upsert_node(_prod_job_node(where))
-    for art in deduped:
-        if art.get("artifact_id", ""):
-            await store.upsert_node(_artifact_node(art, where))
-    for aid in _artifact_ids(deduped):
+async def _write_run_rows(store: Any, nodes: list, edges: list, job: Any) -> None:
+    """Write a run's own records in the tier of who caused it (KN-1):
+    proposed and stamped with the run for an agent's or a scoped run,
+    established for a person's. A scoped run's rows go in and are tagged in
+    one transaction (ADR-108 D-4): a failure fails them all. A root run's
+    take one statement each; an edge that fails is logged by name and the
+    rest still go in."""
+    from umrs.knowledge.actors import AGENT_ACTOR
+
+    if _caused_by_agent(job):
+        stamp = {"origin_actor": AGENT_ACTOR, "job_id": job.job_id}
+        nodes, edges = _as_proposed_tier(nodes, edges, stamp=stamp)
+    scope = _job_scope(job, nodes[0].project_id)
+    if scope is not None:
+        kept = sum(await _write_scoped_rows(store, nodes, edges, scope))
+    else:
+        kept = await _write_root_rows(store, nodes, edges)
+    if kept:
+        logger.info("run %s left %d established graph rows as they were", job.job_id, kept)
+
+
+async def _write_root_rows(store: Any, nodes: list, edges: list) -> int:
+    """The nodes, then each edge; how many established rows were kept."""
+    kept, _ = await _upsert_rows(store, nodes, [])
+    for edge in edges:
         try:
-            await store.upsert_edge(_produced_edge(aid, where))
-        except Exception as edge_exc:
+            kept += await store.upsert_edge(edge) is False
+        except Exception as exc:  # noqa: BLE001 — logged by name, the rest still go in
             # Authorization constraint: never silently swallow a graph
             # write failure — context needed for audit.
             logger.warning(
-                "produced_by edge write failed "
-                "source_node=%s (artifact/entity) "
-                "target_node=%s (job/entity) "
-                "relation=produced_by error=%r",
-                aid,
-                where.prod_entity_id,
-                edge_exc,
+                "%s edge write failed source_node=%s target_node=%s error=%r",
+                edge.relation_type,
+                edge.source_id,
+                edge.target_id,
+                exc,
                 exc_info=True,
             )
+    return kept
 
 
-async def _write_scoped_provenance(
-    store: Any,
-    deduped: list[dict[str, Any]],
-    where: _ProvenanceWhere,
-    scope: tuple[str, str],
-) -> None:
-    """ADR-108 D-4: a scoped run's provenance rows, proposed and stamped
-    like an agent's, written and tagged in one transaction
-    (``_write_scoped_rows``). A failure fails them all (logged by the
-    caller's guard); none is committed untagged."""
-    from umrs.knowledge.actors import AGENT_ACTOR
-
+def _provenance_rows(
+    deduped: list[dict[str, Any]], where: _ProvenanceWhere
+) -> tuple[list, list]:
+    """The job node and each artifact's node, then each produced_by edge."""
     nodes = [_prod_job_node(where)]
     nodes += [_artifact_node(art, where) for art in deduped if art.get("artifact_id")]
-    edges = [_produced_edge(aid, where) for aid in _artifact_ids(deduped)]
-    stamp = {"origin_actor": AGENT_ACTOR, "job_id": where.job.job_id}
-    nodes, edges = _as_proposed_tier(nodes, edges, stamp=stamp)
-    await _write_scoped_rows(store, nodes, edges, scope)
+    return nodes, [_produced_edge(aid, where) for aid in _artifact_ids(deduped)]
 
 
 def enqueue_knowledge_ingest(
@@ -6363,91 +6411,71 @@ def _enqueue_ingest_chain(
     return enqueued
 
 
-def enqueue_ingest_failure(
-    job_id: str,
-    attempt_no: int,
-    exit_reason: str,
-    user_id: str,
-    project_id: str,
-) -> None:
+def _failure_rows(job: Any, attempt_no: int, exit_reason: str) -> tuple[list, list]:
+    """A failed run's node, its failure node and the caused_by edge. The
+    run's node comes first so the edge's FK resolves (same invariant as
+    produced_by edges)."""
+    from umrs.knowledge.store import KnowledgeEdge, KnowledgeNode
+
+    job_id, project_id = job.job_id, job.project_id
+    fail_entity_id = f"fail-{job_id}-{attempt_no}"
+    run = KnowledgeNode(
+        node_id=f"prod-job-{job_id}",
+        project_id=project_id,
+        label=f"job:{job_id}",
+        node_type="entity",
+        content={"job_id": job_id, "user_id": job.user_id},
+        content_hash=_sha256_hex(f"provenance-{job_id}".encode()),
+        source_ir=None,
+    )
+    failure = KnowledgeNode(
+        node_id=fail_entity_id,
+        project_id=project_id,
+        label=f"job:{job_id} FAILED",
+        node_type="entity",
+        content={
+            "job_id": job_id,
+            "attempt_no": attempt_no,
+            "exit_reason": exit_reason,
+            "user_id": job.user_id,
+        },
+        content_hash=_sha256_hex(f"failure-{job_id}-{exit_reason}".encode()),
+        source_ir=None,
+    )
+    edge = KnowledgeEdge(
+        edge_id=f"edge-{job_id}-failure-{fail_entity_id}",
+        project_id=project_id,
+        source_id=run.node_id,
+        target_id=fail_entity_id,
+        relation_type="caused_by",
+        content={"reason": exit_reason},
+    )
+    return [run, failure], [edge]
+
+
+def enqueue_ingest_failure(job: Any, attempt_no: int, exit_reason: str) -> None:
     """Log that auto-ingest was skipped due to job failure.
 
-    Creates a FAILURE node in the knowledge graph for traceability.
+    Creates a FAILURE node in the knowledge graph for traceability, in the
+    tier of who caused the run (KN-1).
     """
-    from umrs.knowledge.store import KnowledgeNode
-
     try:
         if not _resolve_knowledge_dsn():
             return
 
-        from umrs.knowledge.store import KnowledgeEdge, KnowledgeStore
+        from umrs.knowledge.store import KnowledgeStore
 
         async def _log_failure() -> None:
             try:
-                fail_entity_id = f"fail-{job_id}-{attempt_no}"
                 async with _open_pool() as pool:
                     if pool is None:
                         return
-                    store = KnowledgeStore(pool)
-                    # The caused_by edge references the produced-by job node;
-                    # upsert it first so the FK resolves (same invariant as
-                    # produced_by edges).
-                    await store.upsert_node(
-                        KnowledgeNode(
-                            node_id=f"prod-job-{job_id}",
-                            project_id=project_id,
-                            label=f"job:{job_id}",
-                            node_type="entity",
-                            content={"job_id": job_id, "user_id": user_id},
-                            content_hash=_sha256_hex(f"provenance-{job_id}".encode()),
-                            source_ir=None,
-                        )
-                    )
-                    await store.upsert_node(
-                        KnowledgeNode(
-                            node_id=fail_entity_id,
-                            project_id=project_id,
-                            label=f"job:{job_id} FAILED",
-                            node_type="entity",
-                            content={
-                                "job_id": job_id,
-                                "attempt_no": attempt_no,
-                                "exit_reason": exit_reason,
-                                "user_id": user_id,
-                            },
-                            content_hash=_sha256_hex(
-                                f"failure-{job_id}-{exit_reason}".encode()
-                            ),
-                            source_ir=None,
-                        )
-                    )
-                    # Link the failed job to this failure node
-                    try:
-                        await store.upsert_edge(
-                            KnowledgeEdge(
-                                edge_id=f"edge-{job_id}-failure-{fail_entity_id}",
-                                project_id=project_id,
-                                source_id=f"prod-job-{job_id}",
-                                target_id=fail_entity_id,
-                                relation_type="caused_by",
-                                content={"reason": exit_reason},
-                            )
-                        )
-                    except Exception as edge_exc:
-                        logger.warning(
-                            "caused_by edge write failed "
-                            "source_node=%s (job/entity) "
-                            "target_node=%s (failure/entity) "
-                            "relation=caused_by error=%r",
-                            f"prod-job-{job_id}",
-                            fail_entity_id,
-                            edge_exc,
-                            exc_info=True,
-                        )
+                    rows = _failure_rows(job, attempt_no, exit_reason)
+                    await _write_run_rows(KnowledgeStore(pool), *rows, job)
             except Exception:
                 logger.warning(
                     "ingest failure graph write aborted job=%s attempt_no=%s",
-                    job_id,
+                    job.job_id,
                     attempt_no,
                     exc_info=True,
                 )
@@ -6456,7 +6484,7 @@ def enqueue_ingest_failure(
             _fire_coroutine(_log_failure(), "ingest_failure_log")
         except Exception:
             logger.warning(
-                "ingest failure log scheduling failed job=%s", job_id, exc_info=True
+                "ingest failure log scheduling failed job=%s", job.job_id, exc_info=True
             )
     except Exception:
         logger.warning("enqueue_ingest_failure aborted", exc_info=True)

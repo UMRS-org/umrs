@@ -28,6 +28,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from .actors import keep_established_sql, row_written
 from .edge_typing import prepare_edge
 from .graph_registry import default_graph_id
 from .node_typing import prepare_row
@@ -96,14 +97,16 @@ UPSERT_TYPED_NODE_SQL = f"""INSERT INTO knowledge_nodes
        attrs = knowledge_nodes.attrs || EXCLUDED.attrs,
        natural_key = coalesce(EXCLUDED.natural_key, knowledge_nodes.natural_key),
        search_text = CASE WHEN $16::text IS NOT NULL THEN $16::text
-                          WHEN {_KEEP_SEARCH_TEXT} THEN knowledge_nodes.search_text END"""
+                          WHEN {_KEEP_SEARCH_TEXT} THEN knowledge_nodes.search_text END
+   {keep_established_sql("knowledge_nodes")}"""
 
-UPSERT_TYPED_EDGE_SQL = """INSERT INTO knowledge_edges
+UPSERT_TYPED_EDGE_SQL = f"""INSERT INTO knowledge_edges
    (edge_id, project_id, source_id, target_id, relation_type, content,
     graph_id, status, confidence, relation_class)
    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
    ON CONFLICT (edge_id) DO UPDATE
-   SET content = $6, relation_class = EXCLUDED.relation_class"""
+   SET content = $6, relation_class = EXCLUDED.relation_class
+   {keep_established_sql("knowledge_edges")}"""
 
 # Endpoint classes for the relation domain/range check: the caller's project
 # only, so another project's row never informs (or leaks into) a decision.
@@ -262,9 +265,10 @@ async def endpoint_classes(
 
 async def write_typed_node(
     db: Any, cache: SnapshotCache, node: KnowledgeNode, *, writer: str
-) -> PreparedNode | None:
-    """One typed node (``upsert_node`` path). None = registry not seeded and
-    the caller must write :func:`untyped_fallback` itself."""
+) -> bool | None:
+    """One typed node (``upsert_node`` path): whether the row was written
+    (False: ``keep_established_sql``). None = registry not seeded and the
+    caller must write :func:`untyped_fallback` itself."""
     ctx = await context_for(
         cache, db, project_id=node.project_id, graph_id=node_graph(node)
     )
@@ -272,14 +276,14 @@ async def write_typed_node(
         return None
     prepared = prepare_row(ctx, _draft(node))
     refuse_if_enforcing(ctx, prepared.violations)
-    await db.execute(UPSERT_TYPED_NODE_SQL, *typed_node_params(node, prepared))
+    status = await db.execute(UPSERT_TYPED_NODE_SQL, *typed_node_params(node, prepared))
     await record_gaps(db, graph_id=node_graph(node), writer=writer, gaps=prepared.gaps)
-    return prepared
+    return row_written(status)
 
 
 async def write_typed_edge(
     db: Any, cache: SnapshotCache, edge: KnowledgeEdge, *, writer: str
-) -> PreparedEdge | None:
+) -> bool | None:
     """One typed edge (``upsert_edge`` path); None as :func:`write_typed_node`."""
     graph_id = edge.graph_id or default_graph_id(edge.project_id)
     ctx = await context_for(cache, db, project_id=edge.project_id, graph_id=graph_id)
@@ -295,9 +299,9 @@ async def write_typed_edge(
         target_class=classes.get(edge.target_id),
     )
     refuse_if_enforcing(ctx, prepared.violations)
-    await db.execute(UPSERT_TYPED_EDGE_SQL, *typed_edge_params(edge, prepared))
+    status = await db.execute(UPSERT_TYPED_EDGE_SQL, *typed_edge_params(edge, prepared))
     await record_gaps(db, graph_id=graph_id, writer=writer, gaps=prepared.gaps)
-    return prepared
+    return row_written(status)
 
 
 def check_batch(batch: WriteBatch) -> None:
@@ -369,10 +373,14 @@ async def write_batch(
         return None
     prepared = await _prepare_batch(db, ctx, batch)
     refuse_if_enforcing(ctx, prepared.violations())
-    for node, p in prepared.nodes:
-        await db.execute(UPSERT_TYPED_NODE_SQL, *typed_node_params(node, p))
-    for edge, pe in prepared.edges:
-        await db.execute(UPSERT_TYPED_EDGE_SQL, *typed_edge_params(edge, pe))
+    nodes = [
+        row_written(await db.execute(UPSERT_TYPED_NODE_SQL, *typed_node_params(node, p)))
+        for node, p in prepared.nodes
+    ]
+    edges = [
+        row_written(await db.execute(UPSERT_TYPED_EDGE_SQL, *typed_edge_params(edge, pe)))
+        for edge, pe in prepared.edges
+    ]
     gaps = await record_gaps(
         db, graph_id=batch.graph_id, writer=batch.writer, gaps=prepared.gaps()
     )
@@ -380,7 +388,7 @@ async def write_batch(
         batch_id=batch.batch_id or f"kwb-{uuid.uuid4().hex}",
         ontology_ref=ctx.ontology_ref,
         mode=ctx.mode,
-        counts={"nodes": len(prepared.nodes), "edges": len(prepared.edges)},
+        counts={"nodes": sum(nodes), "edges": sum(edges)},
         violations=prepared.violations(),
         gaps=gaps,
         missing_required={

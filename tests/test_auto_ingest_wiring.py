@@ -146,8 +146,8 @@ def test_failure_hook_wired(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         ka,
         "enqueue_ingest_failure",
-        lambda job_id, attempt_no, exit_reason, user_id, project_id: captured.append(
-            (job_id, attempt_no, exit_reason, user_id, project_id)
+        lambda job, attempt_no, exit_reason: captured.append(
+            (job.job_id, attempt_no, exit_reason, job.user_id, job.project_id)
         ),
     )
     store = _CapturingStore()
