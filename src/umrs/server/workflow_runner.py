@@ -39,6 +39,7 @@ from umrs.audit.step_events import (
     LANE_UNAVAILABLE,
     emit_step_refusal,
 )
+from umrs.knowledge.llm_chat import resolve_service_key
 from umrs.metrics import METRICS
 from umrs.pipeline_sdk.dag import DAGScheduler, DAGValidationError
 from umrs.pipeline_sdk.step import (
@@ -1279,6 +1280,7 @@ def _apply_step_routing(
     decision: RoutingDecision,
     spec: dict[str, Any],
     source_path: str | None,
+    executor: StepExecutor | None = None,
 ) -> list[str]:
     """Merge the routing decision into the step config; an uploaded step's
     config then loses the routed key, headers and routing record — it is
@@ -1287,7 +1289,11 @@ def _apply_step_routing(
     routed = [
         k for k in _ROUTED_CONFIG_KEYS if k not in config and getattr(decision, k, None)
     ]
-    _apply_routing_decision_to_config(config, decision)
+    _apply_routing_decision_to_config(
+        config,
+        decision,
+        reads_server_env=getattr(executor, "reads_server_env", False) is True,
+    )
     if is_uploaded_step(str(spec.get("entrypoint") or ""), source_path):
         for key in _PLATFORM_CREDENTIAL_KEYS:
             config.pop(key, None)
@@ -1385,7 +1391,7 @@ def _execute_step(
         )
         return step_name, None, f"routing failed: {routing_err}"
 
-    routed_keys = _apply_step_routing(config, decision, spec, source_path)
+    routed_keys = _apply_step_routing(config, decision, spec, source_path, executor)
     decision_dict = _redacted_decision(decision)
     decision_dict["wave_index"] = wave_index
 
@@ -2504,20 +2510,32 @@ def list_artifacts(record: ExecutionRecord) -> Iterable[tuple[str, int]]:
         yield key, len(body)
 
 
+def _step_reads_site_key(decision: RoutingDecision, reads_server_env: bool) -> bool:
+    """True when the step reads the site's key for its site endpoint itself; a
+    worker elsewhere cannot, and has only the key in its config."""
+    return (
+        reads_server_env and decision.uses_site_key and resolve_service_key() is not None
+    )
+
+
 def _apply_routing_decision_to_config(
-    config: dict[str, Any], decision: RoutingDecision
+    config: dict[str, Any],
+    decision: RoutingDecision,
+    *,
+    reads_server_env: bool = False,
 ) -> None:
     """Merge a routing decision into the per-step config dict.
 
     Existing values in ``config`` win — workflow authors can still pin a
     specific ``api_base`` / ``model`` per step. The decision is stored
     under ``_routing`` (underscore prefix = internal) so newer templates
-    can introspect *how* they were resolved.
+    can introspect *how* they were resolved. ``reads_server_env``: the step
+    runs where the server's environment is.
     """
     config["_routing"] = _redacted_decision(decision)
     if decision.api_base:
         config.setdefault("api_base", decision.api_base)
-    if decision.api_key:
+    if decision.api_key and not _step_reads_site_key(decision, reads_server_env):
         config.setdefault("api_key", decision.api_key)
     if decision.model:
         config.setdefault("model", decision.model)

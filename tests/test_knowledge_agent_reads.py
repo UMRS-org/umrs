@@ -19,10 +19,13 @@ from test_knowledge_graph_neighbors_store import (
     _node,
 )
 from umrs.api.knowledge_agent_reads import router as agent_reads_router
+from umrs.knowledge.agent_find import FIND_CAP_BYTES
 from umrs.knowledge.agent_lineage import _fit_root
 from umrs.knowledge.agent_text import json_size
 from umrs.knowledge.graph_registry import default_graph_id
 from umrs.knowledge.store import _GRAPH_NEIGHBORS_MAX_LIMIT
+from umrs.knowledge.term_registry import bundled_snapshot
+from umrs.knowledge.term_types import TypingContext
 
 _GRAPH = default_graph_id(_PROJECT)
 
@@ -637,3 +640,87 @@ def test_lineage_root_class_and_term_id_respect_the_byte_cap(monkeypatch: Any) -
     root_node = raw_page["tree"][0]["node"]
     assert len(root_node["node_class"]) < 3000
     assert len(root_node["term_id"]) < 3000
+
+
+def _run_row(node_id: str, run_key: str, *, invalidated_at: str | None = None) -> dict[str, Any]:
+    row = _node(node_id, node_type="entity")
+    row.update(
+        node_class="r4:Run",
+        attrs={"r4:runKey": run_key, "r4:workflow": "wf-shared"},
+        invalidated_at=invalidated_at,
+    )
+    return row
+
+
+def _assert_run_page(response: Any, expected: list[str]) -> dict[str, Any]:
+    assert response.status_code == 200, response.text
+    page = response.json()
+    assert [row["id"] for row in page["rows"]] == expected
+    assert all(row["id"] != "run-other" for row in page["rows"])
+    assert all(row["id"] != "run-old" for row in page["rows"])
+    assert len(response.content) <= FIND_CAP_BYTES
+    return page
+
+
+def _run_find_page(
+    rows: list[dict[str, Any]], plan: Any, *, offset: int, limit: int
+) -> tuple[list[dict[str, Any]], int, int]:
+    key = json.loads(plan.params[-1])["r4:runKey"]
+    matches = [row for row in rows if row["attrs"]["r4:runKey"] == key]
+    live = sorted(
+        (row for row in matches if row["invalidated_at"] is None),
+        key=lambda row: row["node_id"],
+    )
+    return live[offset : offset + limit + 1], len(live), len(matches) - len(live)
+
+
+def test_exact_run_key_reuses_the_current_run(monkeypatch: Any) -> None:
+    rows = [
+        _run_row("run-b", "key-a"),
+        _run_row("run-a", "key-a"),
+        _run_row("run-other", "key-b"),
+        _run_row("run-old", "key-a", invalidated_at="2026-01-02"),
+    ]
+    pool = _LineagePool([], [])
+    client = _client([_graph_row()] * 10, monkeypatch, knowledge_pool=pool)
+    context = TypingContext.from_snapshot(bundled_snapshot())
+
+    async def fake_typing_context(_conn: Any, _scope: Any) -> TypingContext:
+        return context
+
+    async def fake_run_find(_conn: Any, plan: Any, *, offset: int, limit: int) -> Any:
+        assert plan.class_id == "r4:Run"
+        assert plan.order_sql == "n.node_id"
+        assert "n.attrs @>" in plan.where_sql
+        assert plan.cols == ()
+        assert plan.include_invalidated is False
+        return _run_find_page(rows, plan, offset=offset, limit=limit)
+
+    monkeypatch.setattr(
+        "umrs.api.knowledge_agent_reads.typing_context", fake_typing_context
+    )
+    monkeypatch.setattr("umrs.api.knowledge_agent_reads.run_find", fake_run_find)
+    url = f"/umrs/knowledge/graphs/{_GRAPH}/runs"
+    headers = {"X-Project-ID": _PROJECT}
+
+    first = client.get(url, params={"run_key": "key-a", "limit": 1}, headers=headers)
+
+    page = _assert_run_page(first, ["run-a"])
+    assert page["rows"][0]["attrs"]["r4:runKey"] == "key-a"
+    assert page["total"] == 2
+    assert page["more"] is True
+
+    second = client.get(
+        url,
+        params={"run_key": "key-a", "limit": 1, "cursor": page["next_cursor"]},
+        headers=headers,
+    )
+    _assert_run_page(second, ["run-b"])
+
+    before = len(pool.conn.queries)
+    responses = [
+        client.get(url, params=params, headers=headers)
+        for params in ({}, {"run_key": ""}, {"run_key": " "}, {"run_key": "x" * 501})
+    ]
+    assert [response.status_code for response in responses] == [422, 422, 400, 422]
+    assert len(pool.conn.queries) == before

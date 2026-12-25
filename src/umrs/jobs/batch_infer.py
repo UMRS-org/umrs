@@ -45,10 +45,12 @@ from typing import Any
 
 import httpx
 
+from ..knowledge.llm_chat import resolve_service_key
 from ..orchestrator.endpoint_registry import (
     EndpointStatus,
     get_registry,
 )
+from ..orchestrator.registry_route import uses_site_key
 from ..shared.storage.s3_config import get_s3_config
 from .download_safety import DownloadCancelledError
 from .models import Job, JobAttempt, JobType
@@ -77,6 +79,8 @@ class BatchTaskContext:
     endpoint_port: int
     endpoint_model: str
     endpoint_tier: str
+    # Whether the endpoint takes the site's service key (never the key).
+    uses_site_key: bool = False
     progress: dict[str, Any] = field(default_factory=dict)
 
 
@@ -209,6 +213,7 @@ def _build_context(job: Job, attempt: JobAttempt) -> BatchTaskContext:
         endpoint_tier=str(
             endpoint.metadata.get("tier") or endpoint.metadata.get("owner_type") or ""
         ),
+        uses_site_key=uses_site_key(endpoint),
     )
 
 
@@ -217,6 +222,21 @@ def _iter_s3_prompts(ctx: BatchTaskContext, config: Any) -> list[str]:
         return list(ctx.prompts)
     client = config.get_client()
     return _read_prompts_from_s3(ctx.prompts_ref, client)
+
+
+def _row_headers(ctx: BatchTaskContext) -> dict[str, str]:
+    """The site's service key for a site endpoint; no key for any other."""
+    key = resolve_service_key() if ctx.uses_site_key else None
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def _upstream_error(response: httpx.Response) -> str:
+    """The row's error. A refused key's reply may quote parts of the key, and
+    the row is stored for the user: its text is left out."""
+    error = f"upstream_status_{response.status_code}"
+    if response.status_code in (401, 403):
+        return error
+    return f"{error}: {response.text[:200]}"
 
 
 async def _run_one_row(
@@ -233,7 +253,12 @@ async def _run_one_row(
         "stream": False,
     }
     try:
-        response = await client.post(url, json=payload, timeout=_PER_ROW_TIMEOUT_SEC)
+        response = await client.post(
+            url,
+            json=payload,
+            headers=_row_headers(ctx),
+            timeout=_PER_ROW_TIMEOUT_SEC,
+        )
     except httpx.RequestError as exc:
         return {
             "ok": False,
@@ -243,7 +268,7 @@ async def _run_one_row(
     if response.status_code != 200:
         return {
             "ok": False,
-            "error": f"upstream_status_{response.status_code}: {response.text[:200]}",
+            "error": _upstream_error(response),
             "prompt": prompt_text,
         }
     try:

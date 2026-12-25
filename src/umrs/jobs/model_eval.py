@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..orchestrator.endpoint_registry import EndpointStatus, get_registry
+from ..orchestrator.registry_route import uses_site_key
 from ..shared.storage.s3_config import get_s3_config
 from .batch_infer import (
     _read_prompts_from_s3,
@@ -67,6 +68,7 @@ class EvalTaskContext:
     endpoint_port: int
     endpoint_model: str
     endpoint_tier: str
+    uses_site_key: bool = False
     progress: dict[str, Any] = field(default_factory=dict)
 
 
@@ -198,6 +200,7 @@ def _build_context(job: Job, attempt: JobAttempt) -> EvalTaskContext:
         endpoint_tier=str(
             endpoint.metadata.get("tier") or endpoint.metadata.get("owner_type") or ""
         ),
+        uses_site_key=uses_site_key(endpoint),
     )
 
 
@@ -333,6 +336,7 @@ class ModelEvalBackend:
             endpoint_port=ctx.endpoint_port,
             endpoint_model=ctx.endpoint_model,
             endpoint_tier=ctx.endpoint_tier,
+            uses_site_key=ctx.uses_site_key,
         )
 
     async def _drive_rows(

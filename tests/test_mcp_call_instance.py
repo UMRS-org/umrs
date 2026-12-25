@@ -86,7 +86,7 @@ class Front:
         app.include_router(mcp_api.router)
         self._app = app
 
-    async def _row_url_called(self, _timeout, url, *_rest):
+    async def _row_url_called(self, _timeout, url, *_rest, **_options):
         """Stands for the egress-checked path every registered URL takes."""
         self.row_url_calls.append(url)
         return ("ok", {"content": [{"type": "text", "text": "from the row URL"}]})

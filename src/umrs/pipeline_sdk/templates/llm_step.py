@@ -31,12 +31,15 @@ from umrs.pipeline_sdk.mock_policy import (
     mock_fallback_allowed,
     no_mock_reason,
 )
+from umrs.pipeline_sdk.model_key import step_model_key
 from umrs.pipeline_sdk.staged_s3 import is_staged
 from umrs.pipeline_sdk.step import Step, StepContext, StepResult
 
 logger = logging.getLogger(__name__)
 
 
+#: Config keys a prompt template cannot read.
+_NOT_IN_PROMPT = frozenset({"api_key", "headers"})
 _PLACEHOLDER_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 
 
@@ -61,9 +64,7 @@ class LLMStep(Step):
             or os.environ.get("UMRS_PLATFORM_GATEWAY_URL")  # neutral (U3 S6c)
             or os.environ.get("R4_GATEWAY_URL")
         )
-        self.api_key: str | None = config.get("api_key") or os.environ.get(
-            "OPENAI_API_KEY"
-        )
+        self.api_key: str | None = step_model_key(config, self.api_base)
 
     # ------------------------------------------------------------------
     # Run
@@ -148,7 +149,10 @@ class LLMStep(Step):
                 name: getattr(result, "extra", {}) or {}
                 for name, result in (ctx.parent_results or {}).items()
             },
-            "params": ctx.config,
+            # The prompt is sent and stored: no key or header value in it.
+            "params": {
+                k: v for k, v in ctx.config.items() if k not in _NOT_IN_PROMPT
+            },
         }
 
         def _replace(match: re.Match[str]) -> str:

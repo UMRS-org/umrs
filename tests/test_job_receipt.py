@@ -285,6 +285,163 @@ def test_batch_infer_receipt_contains_native_result_manifest(
     assert "verification" not in body["result_manifest"]["outputs"][0]
 
 
+def _pipeline_receipt(
+    artifacts: list[Any],
+    spec: dict[str, Any] | None = None,
+    *,
+    commit: bool = True,
+) -> dict[str, Any]:
+    job = _job()
+    job.job_type = JobType.PIPELINE_RUN
+    job.spec = spec or {}
+    job.commit_attempt_id = "att-pipeline" if commit else None
+    attempt = _attempt("att-pipeline", 4, {"artifacts": artifacts})
+    attempt.started_at = NOW
+
+    class _PipelineStore(_Store):
+        def get_job(self, _job_id: str) -> Job:
+            return job
+
+        def get_attempts_for_job(self, _job_id: str) -> list[JobAttempt]:
+            return [attempt]
+
+    return _receipt(_PipelineStore()).json()
+
+
+def _assert_pipeline_identity(manifest: dict[str, Any]) -> None:
+    assert manifest["kind"] == "pipeline_run"
+    assert manifest["schema_version"] == 1
+    assert manifest["status"] == "completed"
+    assert manifest["partial"] is False
+    assert (manifest["job_id"], manifest["attempt_id"], manifest["attempt_no"]) == (
+        JOB_ID,
+        "att-pipeline",
+        4,
+    )
+    assert manifest["source"] == {
+        "name": "document-ingest",
+        "version": "2.4.0",
+        "sha256": "f" * 64,
+    }
+
+
+def _assert_pipeline_outputs(manifest: dict[str, Any]) -> None:
+    assert manifest["outputs_total"] == 2
+    assert manifest["outputs"] == [
+        {
+            "bucket": "pipeline-results",
+            "key": "run-1/documents.json",
+            "step": "extract",
+            "role": "step_output",
+            "partial": False,
+            "storage": "object_store",
+            "version": None,
+            "etag": None,
+            "size_bytes": 42,
+            "media_type": None,
+            "checksum": {
+                "value": "a" * 64,
+                "state": "pending",
+                "algorithm": "sha256",
+            },
+        },
+        {
+            "bucket": "pipeline-results",
+            "key": "run-1/index.bin",
+            "step": None,
+            "role": "step_output",
+            "partial": False,
+            "storage": "object_store",
+            "version": None,
+            "etag": None,
+            "size_bytes": None,
+            "media_type": None,
+            "checksum": {
+                "value": "b" * 64,
+                "state": "pending",
+                "algorithm": "sha256",
+            },
+        },
+    ]
+
+
+def test_pipeline_receipt_has_native_result_manifest() -> None:
+    artifacts = [
+        {
+            "artifact_id": "pipe-art-1",
+            "name": "documents.json",
+            "source_ref": "s3://pipeline-results/run-1/documents.json",
+            "content_hash": "a" * 64,
+            "size_bytes": 42,
+            "step": "extract",
+        },
+        {
+            "artifact_id": "pipe-art-2",
+            "name": "index.bin",
+            "uri": "s3://pipeline-results/run-1/index.bin",
+            "sha256": "b" * 64,
+        },
+    ]
+    body = _pipeline_receipt(
+        artifacts,
+        {
+            "pipeline_name": "document-ingest",
+            "pipeline_version": "2.4.0",
+            "source_sha256": "f" * 64,
+        },
+    )
+    manifest = body["result_manifest"]
+    _assert_pipeline_identity(manifest)
+    _assert_pipeline_outputs(manifest)
+    assert body["outputs"][0]["source_ref"] == artifacts[0]["source_ref"]
+
+
+def test_pipeline_manifest_warns_for_non_object_artifacts() -> None:
+    manifest = _pipeline_receipt(
+        [
+            {"name": "local", "uri": "file:///tmp/result.txt", "size_bytes": 3},
+            {"name": "native", "source_ref": "s3://bucket/result.txt"},
+        ]
+    )["result_manifest"]
+    assert [(out["bucket"], out["key"]) for out in manifest["outputs"]] == [
+        ("bucket", "result.txt")
+    ]
+    assert manifest["outputs"][0]["checksum"] is None
+    assert manifest["warnings"] == [
+        {"section": "outputs", "reason": "a recorded artifact is not an S3 object"}
+    ]
+
+
+def test_pipeline_manifest_requires_durable_artifact_records() -> None:
+    assert _pipeline_receipt([])["result_manifest"] is None
+    assert _pipeline_receipt([], commit=False)["result_manifest"] is None
+
+
+def test_pipeline_manifest_warns_for_unreadable_artifact_entries() -> None:
+    manifest = _pipeline_receipt(["not-an-artifact"])["result_manifest"]
+    assert manifest["outputs"] == []
+    assert manifest["warnings"] == [
+        {"section": "outputs", "reason": "a recorded artifact is not an object"}
+    ]
+
+
+def test_pipeline_manifest_uses_the_receipts_recorded_reference() -> None:
+    body = _pipeline_receipt(
+        [
+            {
+                "source_ref": "s3://canonical/result.json",
+                "uri": "s3://other/result.json",
+            },
+            {"uri": "", "bucket": "explicit", "s3_key": "result.json"},
+        ]
+    )
+    assert [
+        (out["bucket"], out["key"])
+        for out in body["result_manifest"]["outputs"]
+    ] == [("canonical", "result.json"), ("explicit", "result.json")]
+    assert body["outputs"][0]["source_ref"] == "s3://canonical/result.json"
+
+
 def test_receipt_joins_every_record_of_the_job() -> None:
     assert _sections(_receipt(_Store()).json()) == {
         "artifacts": ["results/t.csv"],

@@ -105,6 +105,9 @@ class RoutingDecision:
     # service, else its row's value; None off the registry path). ADR-109
     # D-5: it picks the paths a staged step's forwarder allows.
     serving_backend: str | None = None
+    # The chosen endpoint takes the site's service key. Only the fact is kept
+    # here, never the key (umrs.pipeline_sdk.model_key reads it).
+    uses_site_key: bool = False
     # Affinity tiebreaker applied inside the registry-capability path.
     # ``affinity_used`` is True when the chosen endpoint matched at least
     # one parent's endpoint id; ``affinity_matched_parents`` lists the
@@ -981,6 +984,7 @@ class StepRouter:
             model_type=step.model_type
             or (str(entry.get("model_type")) if entry.get("model_type") else None),
             serving_backend=endpoint_serving_backend(ep),
+            uses_site_key=ep.get("uses_site_key") is True,
             affinity_used=bool(hints is not None and chosen["aff_score"] > 0),
             affinity_matched_parents=list(chosen["matches"]),
             load_score=float(chosen["load_norm"]),
@@ -1532,7 +1536,11 @@ def _registry_endpoint(
     ep = _live_row(
         model_name, project, user_id, variant, lambda row: _class_admits(row, project)
     )
-    return ep.to_dict() if ep is not None else None
+    if ep is None:
+        return None
+    from umrs.orchestrator.registry_route import uses_site_key
+
+    return {**ep.to_dict(), "uses_site_key": uses_site_key(ep)}
 
 
 def _registry_refused(
