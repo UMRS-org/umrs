@@ -381,6 +381,11 @@ class DurableJobCommandBackend:
         self._db_pool = db_pool
 
     @property
+    def job_store(self) -> JobStore:
+        """The job store itself (a selection's verification jobs)."""
+        return self._job_store
+
+    @property
     def store_pool(self) -> Any:
         """The job store's ``umrs_db`` pool (None for a store without one):
         the RUN_WORKFLOW path reads the project's plan policy over it."""

@@ -28,20 +28,20 @@ collects the verdict. A malformed spec or a missing database fails at
 submit; the HTTP seam refuses a malformed spec with 400 (``api.jobs``).
 
 Registered in ``jobs.adapters`` (a lazy lane); ``jobs.store`` is untouched.
-Later slices call :func:`umrs.data_catalog.provenance.verify_object_pooled`
-(selection on a legacy ref, MB-S4) or enqueue this job (intake complete,
-MB-S5).
+The intake's completion and a workflow selection of never-verified objects
+(:func:`queue_objects`, ADR-115 D-7) enqueue this job.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import weakref
 from typing import Any
 
-from .models import Job, JobAttempt, JobType
+from .models import Job, JobAttempt, JobType, compute_idempotency_key
 from .monitor import AttemptCheckResult, BackendStatusChecker
 from .scheduler import OrchestratorBackend
 from .tries import VERIFY_WAITING_DETAIL
@@ -62,6 +62,46 @@ def validate_spec(spec: dict[str, Any]) -> None:
     declared = spec.get("sha256", "")
     if declared and not (isinstance(declared, str) and _SHA256.match(declared)):
         raise ValueError("object_verify spec.sha256 must be 64 lowercase hex characters")
+
+
+def queue_objects(
+    store: Any, project_id: str, user_id: str, objects: list[tuple[str, str, str]]
+) -> list[str]:
+    """One job id per ``(bucket, key, etag)``, in order: the caller's queued
+    or running job for that object, else a new one. Two concurrent calls make
+    one job: the key names the newest finished job of the object."""
+    newest = store.newest_verify_jobs(project_id, user_id, objects)
+    job_ids = []
+    for bucket, key, etag in objects:
+        job_id, is_open = newest.get((bucket, key), ("", False))
+        if not is_open:
+            spec = {"bucket": bucket, "key": key, "etag": etag}
+            job_id = _create(store, project_id, user_id, spec, after=job_id)
+        job_ids.append(job_id)
+    return job_ids
+
+
+def _create(
+    store: Any, project_id: str, user_id: str, spec: dict[str, Any], *, after: str
+) -> str:
+    from .store import DuplicateJobError, InvalidTransitionError
+
+    identity = {**spec, "after": after, "site": str(store.site_name or "")}
+    try:
+        job_id = store.create_job(
+            project_id=project_id,
+            user_id=user_id,
+            job_type=JobType.OBJECT_VERIFY,
+            spec=spec,
+            idempotency_key=compute_idempotency_key(
+                project_id, user_id, JobType.OBJECT_VERIFY, identity
+            ),
+        )
+    except DuplicateJobError as exc:
+        job_id = exc.existing_job_id
+    with contextlib.suppress(InvalidTransitionError):  # queued already
+        store.enqueue_job(job_id)
+    return str(job_id)
 
 
 def _ref(attempt_id: str) -> str:

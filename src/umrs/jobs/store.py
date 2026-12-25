@@ -1134,6 +1134,43 @@ class JobStore:
             )
             return {(str(user), str(pid or "")) for user, pid in cur.fetchall()}
 
+    def newest_verify_jobs(
+        self, project_id: str, user_id: str, objects: list[tuple[str, str, str]]
+    ) -> dict[tuple[str, str], tuple[str, bool]]:
+        """``(job_id, queued or running)`` of the user's newest
+        ``OBJECT_VERIFY`` at this site for each ``(bucket, key, etag)``; one
+        that has not ended wins. A job that names no ETag reads the object as
+        it is now, so it counts; one that was never queued does not."""
+        buckets, keys, etags = zip(*objects, strict=True) if objects else ((), (), ())
+        ended = sorted(status.value for status in TERMINAL_JOB_STATUSES)
+        with self._get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT DISTINCT ON (o.bucket, o.key)
+                       o.bucket, o.key, j.job_id, NOT (j.status = ANY(%s)) AS open
+                FROM unnest(%s::text[], %s::text[], %s::text[]) AS o(bucket, key, etag)
+                JOIN jobs j ON j.spec->>'bucket' = o.bucket AND j.spec->>'key' = o.key
+                 AND COALESCE(trim(both '"' from j.spec->>'etag'), '') IN ('', o.etag)
+                WHERE j.project_id = %s AND j.user_id = %s AND j.job_type = %s
+                  AND j.status <> %s AND j.venue IN (%s, '')
+                ORDER BY o.bucket, o.key, open DESC, j.created_at DESC, j.job_id DESC
+                """,
+                (
+                    ended,
+                    list(buckets),
+                    list(keys),
+                    list(etags),
+                    project_id,
+                    user_id,
+                    JobType.OBJECT_VERIFY.value,
+                    JobStatus.PLANNED.value,
+                    self.site_name,
+                ),
+            )
+            return {
+                (b, k): (str(job_id), bool(o)) for b, k, job_id, o in cur.fetchall()
+            }
+
     def live_extension_jobs(self, job_type: JobType) -> list[Job]:
         """Every live row of an extension lane, including terminal jobs with
         an active attempt (whose sandbox can still exist)."""

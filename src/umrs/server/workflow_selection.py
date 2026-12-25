@@ -23,6 +23,11 @@ The server, never the caller, decides what those refs are:
 * the extension, the count and the total size are within the declaration
   and the stage cap.
 
+A selection whose only defect is never-hashed or ``pending`` objects is
+refused with those objects (``SelectionRefused.unverified``), and
+:mod:`umrs.server.selection_verify` queues their ``OBJECT_VERIFY`` jobs for a
+trigger or a commit. A plan writes nothing (ADR-105 D-4), so it only refuses.
+
 The result is the **input manifest**: ``[{bucket, key, etag, sha256,
 bytes}]`` sorted by object, and its digest (``sha256:`` over the canonical
 JSON of ``{"version": 1, "items": [...]}``). Both ride in the run's
@@ -61,7 +66,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, NoReturn
 
 #: The server-owned run parameter that carries the frozen manifest.
 RESERVED_PARAM = "_input_manifest"
@@ -98,6 +103,8 @@ _READERS = 8
 #: The most chunks of one selection: every chunk is a job row.
 MAX_CHUNKS = 500
 _VERIFIED = "verified"
+#: What ``OBJECT_VERIFY`` can settle; a ``mismatch`` stays a refusal.
+_VERIFIABLE = ("legacy", "pending")
 
 #: ``selection.<name>`` -> HTTP status (``umrs_protocol.errors.SELECTION_ERRORS``).
 _HTTP_STATUS = {
@@ -110,6 +117,7 @@ _HTTP_STATUS = {
     "bucket_denied": 403,
     "object_missing": 404,
     "input_unverified": 409,
+    "input_verifying": 409,
     "input_changed": 409,
     "digest_mismatch": 409,
     "stem_collision": 409,
@@ -121,10 +129,23 @@ _HTTP_STATUS = {
 
 
 class SelectionRefused(ValueError):
-    """A selection refused by name: ``code`` is ``selection.<name>``."""
+    """A selection refused by name: ``code`` is ``selection.<name>``.
 
-    def __init__(self, name: str, message: str) -> None:
+    ``unverified``: the ``(bucket, key, etag, size)`` an ``OBJECT_VERIFY``
+    can settle, when they are the only defect; ``verification``: what was
+    queued for them (:mod:`umrs.server.selection_verify`)."""
+
+    def __init__(
+        self,
+        name: str,
+        message: str,
+        *,
+        unverified: Iterable[tuple[str, str, str, int]] = (),
+        verification: Mapping[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
+        self.unverified = tuple(unverified)
+        self.verification = dict(verification or {})
         self.name = name
         self.code = f"selection.{name}"
         self.http_status = _HTTP_STATUS[name]
@@ -476,22 +497,47 @@ def _live_refs(
     return found
 
 
-def _refuse_unattested(row: Any, newest: Any, ref: str, size: int) -> None:
+def _state(row: Any) -> str:
+    """``legacy``: the server never hashed this object. ``row.legacy`` alone
+    says that its origin is unknown, which stays so once it is verified."""
+    if row is None or (row.legacy and row.sha256 is None):
+        return "legacy"
+    return str(row.sha256_state)
+
+
+def _attested(row: Any, newest: Any, ref: str, size: int) -> bool:
     """*row* is the object's provenance at the live ETag, *newest* its
-    newest row of any version."""
-    state = "legacy" if getattr(row, "legacy", True) else row.sha256_state
+    newest row of any version. False: never hashed or ``pending``, which a
+    verification can settle. Any other defect is refused here."""
+    state = _state(row)
     if state == _VERIFIED and row.sha256 and row.size == size:
-        return
-    if state == "legacy" and not getattr(newest, "legacy", True):
+        return True
+    if state == "legacy" and _state(newest) != "legacy":
         raise SelectionRefused(
             "input_changed",
             f"{ref} was replaced after the server verified it; verify the "
             "object the store holds now (OBJECT_VERIFY) and select again",
         )
+    if state in _VERIFIABLE:
+        return False
     raise SelectionRefused(
         "input_unverified",
-        f"{ref} is not server-verified (sha256 state: {state}); submit an "
-        "OBJECT_VERIFY job for it and select again",
+        f"{ref} is not server-verified (sha256 state: {state}); upload the file "
+        "again, or submit an OBJECT_VERIFY job for it, and select again",
+    )
+
+
+def _refuse_unverified(
+    unverified: list[tuple[str, str, str, int]], state: str
+) -> NoReturn:
+    bucket, key, _etag, _size = unverified[0]
+    raise SelectionRefused(
+        "input_unverified",
+        f"{len(unverified)} selected object(s) are not server-verified (first: "
+        f"{_ref_text(bucket, key)}, sha256 state: {state}). A plan queues nothing: "
+        "submit an OBJECT_VERIFY job for each, or trigger the run, which queues "
+        "them and answers their job ids (it starts once every object is verified)",
+        unverified=unverified,
     )
 
 
@@ -500,10 +546,13 @@ def _manifest_items(
 ) -> list[dict[str, Any]]:
     at_etag = reader.rows([(b, k, etag) for b, k, etag, _size in live])
     newest = reader.rows([(b, k, "") for b, k, _etag, _size in live])
-    items = []
+    items: list[dict[str, Any]] = []
+    unverified: list[tuple[str, str, str, int]] = []
     for bucket, key, etag, size in live:
         row = at_etag.get((bucket, key))
-        _refuse_unattested(row, newest.get((bucket, key)), _ref_text(bucket, key), size)
+        if not _attested(row, newest.get((bucket, key)), _ref_text(bucket, key), size):
+            unverified.append((bucket, key, etag, size))
+            continue
         items.append(
             {
                 "bucket": bucket,
@@ -513,7 +562,9 @@ def _manifest_items(
                 "bytes": size,
             }
         )
-    return sorted(items, key=lambda item: (item["bucket"], item["key"]))
+    if unverified:
+        _refuse_unverified(unverified, _state(at_etag.get(unverified[0][:2])))
+    return items
 
 
 def _run_byte_limit(declared: Declaration) -> int:
@@ -649,9 +700,12 @@ def freeze(declared: Declaration, request: Request, reader: Reader) -> dict[str,
     if declared.form == "stems":
         stems_of(refs)
     _check_readable(reader, refs)
-    items = _manifest_items(reader, _live_refs(reader, refs))
+    live = sorted(_live_refs(reader, refs))
+    # Sizes first: a selection no run takes is not worth verifying.
+    sizes = [{"bucket": b, "key": k, "bytes": size} for b, k, _etag, size in live]
+    split = _split(declared, sizes)
+    items = _manifest_items(reader, live)
     _check_uploaded(request, items)
-    split = _split(declared, items)
     digest = manifest_digest(items, split.get("chunks"))
     _check_expected((request.expected, declared.selection_digest), digest)
     return {

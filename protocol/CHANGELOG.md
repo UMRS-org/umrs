@@ -87,6 +87,19 @@ removals happen only at a major version (see `errors.py`).
 - `intake.server_lane_refused` (403): an upload record whose `origin` says
   `lane: "server"`. Only the transfer worker may say so, and no caller is
   one yet (`POST /umrs/uploads/manifests`).
+- `selection.input_verifying` (409, `Retry-After`): a trigger or a commit
+  selected objects the server has not hashed yet (`legacy` or `pending`). It
+  queued their `OBJECT_VERIFY` jobs, or found the caller's own still open, and
+  started no run. The error's `details` hold `retryable`,
+  `retry_after_seconds`, `unverified`, `not_queued` and `verify_jobs`
+  (`job_id`, `bucket`, `key`); send the same selection again when they ended.
+  One request covers at most 100 objects and the bytes one run may stage.
+  Before, this was `selection.input_unverified`, which now means: a plan or an
+  intent proposal (they queue nothing), a `mismatch`, or a server that could
+  not queue. In a project with `require_plan`, a trigger answers this code
+  before `workflows.plan_required` while its objects are not verified. A
+  selection that is too large is refused `selection.too_large` before any
+  object is verified.
 - the `selection.*` family (ADR-115 D-7): the refusals of a workflow's
   `selection` block and of the objects a run selects, on
   `POST /umrs/workflows/upload` (`selection.invalid_declaration`, 400) and on
