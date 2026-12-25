@@ -220,11 +220,18 @@ def test_deposit_returns_without_waiting_for_a_slot(make):
     submit = FakeSubmit()
     d = make(submit)
     d.deposit("resnet", *group("b1"))
-    submit.wait_jobs(1)
-    t0 = time.monotonic()
-    for i in range(50):
-        d.deposit("resnet", *group(f"b{i + 2}"))
-    assert time.monotonic() - t0 < 0.5
+    first = submit.wait_jobs(1)[0]
+
+    def deposit_all():
+        for i in range(50):
+            d.deposit("resnet", *group(f"b{i + 2}"))
+
+    # The only slot stays taken: a deposit that waited for it would never end.
+    depositor = threading.Thread(target=deposit_all, daemon=True)
+    depositor.start()
+    depositor.join(10 * TIMEOUT)
+    assert not depositor.is_alive()
+    assert not first["future"].done()
     assert d.snapshot()["waiting"] == {"resnet": 50}
     assert d.has_waiting()
 

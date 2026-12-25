@@ -8,8 +8,11 @@ writer; ``storage/minio.py`` keeps its historical names as aliases.
 
 from __future__ import annotations
 
+import logging
 import os
 import textwrap
+
+logger = logging.getLogger(__name__)
 
 
 def render_user_s3cfg(
@@ -39,11 +42,19 @@ def render_user_s3cfg(
 
 
 def write_user_s3cfg(path: str, content: str) -> str:
-    """Write *content* to *path* (0600, parent dirs created); returns the path."""
+    """Write *content* to *path* (0600, parent dirs created); returns the path.
+
+    ``os.open`` sets the mode of a new file only, so one from an earlier
+    release (0644) is closed here, before the keys are written.
+    """
     expanded = os.path.expanduser(path)
     os.makedirs(os.path.dirname(expanded) or ".", exist_ok=True)
     fd = os.open(expanded, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        try:
+            os.fchmod(fd, 0o600)
+        except PermissionError:  # the file of another user: its owner has to
+            logger.warning("%s stays readable for others: not our file", expanded)
         fh.write(content)
     return expanded
 
