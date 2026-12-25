@@ -99,6 +99,8 @@ def read_venues(path: str) -> Mapping[str, Venue]:
         return _parse(_load(Path(path)), Path(path).parent)
     except VenuesFileError as exc:
         raise VenuesFileError(f"{path}: {exc}") from exc
+    except Exception as exc:  # PyYAML also raises plain errors for a bad value
+        raise VenuesFileError(f"{path}: not usable YAML: {exc}") from exc
 
 
 def _load(path: Path) -> Any:
@@ -106,8 +108,6 @@ def _load(path: Path) -> Any:
         return yaml.load(path.read_bytes(), Loader=_Loader)  # a SafeLoader
     except OSError as exc:
         raise VenuesFileError(f"unreadable: {exc.strerror}") from exc
-    except (yaml.YAMLError, RecursionError) as exc:
-        raise VenuesFileError(f"not usable YAML: {exc}") from exc
 
 
 def _parse(document: Any, base: Path) -> dict[str, Venue]:

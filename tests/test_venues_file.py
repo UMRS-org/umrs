@@ -132,6 +132,13 @@ WRONG = {
     "no venue": ("version: 1\nvenues: {}", "at least one"),
     "empty file": ("", "must hold version"),
     "not YAML": ("version: [", "not usable YAML"),
+    "impossible date": (
+        "version: 1\nvenues: {site-a: {site_file: site-a.yaml, label: 2026-02-30}}",
+        "not usable YAML: day is out of range",
+    ),
+    "not a truth value": ("version: !!bool x\nvenues: {}", "not usable YAML"),
+    "text as mapping": ("version: 1\nvenues: !!map x", "not usable YAML"),
+    "endless number": (f"version: 0x{'f' * 9000}\nvenues: {{}}", "not usable YAML"),
     "same name": (
         f"version: 1\nvenues:\n  site-a: {ENTRY}\n  site-a: {ENTRY}",
         "named twice: site-a",
@@ -191,14 +198,15 @@ def test_a_missing_file_is_refused(folder, monkeypatch):
         venues.check_venues()
 
 
-def test_the_server_does_not_start_on_a_wrong_file(configure, monkeypatch):
+@pytest.mark.parametrize("case", ["newer version", "impossible date", "not a truth value"])
+def test_the_server_does_not_start_on_a_wrong_file(configure, monkeypatch, case):
     class Exited(Exception):
         pass
 
     def leave(code: int) -> None:
         raise Exited(code)
 
-    configure("version: 2\nvenues: {}")
+    configure(WRONG[case][0])
     monkeypatch.setattr(http_sidecar, "_build_db_pool", lambda _app: None)
     monkeypatch.setattr(http_sidecar.logging, "shutdown", lambda: None)
     monkeypatch.setattr(http_sidecar.os, "_exit", leave)
