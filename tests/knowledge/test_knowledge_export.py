@@ -888,6 +888,7 @@ class TestBundleFormat:
                 {
                     "id": "1",
                     "name": "Cat1",
+                    "s3_key": "test-project/cat1.txt",
                     "project_id": "test-project",
                     "metadata": {},
                     "created_at": None,
