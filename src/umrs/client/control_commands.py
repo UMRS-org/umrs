@@ -270,6 +270,10 @@ def configure_job_status_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("job_id", help="Job ID to inspect")
 
 
+def configure_job_receipt_parser(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("job_id", help="Job ID whose stored receipt to inspect")
+
+
 def configure_job_list_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--project", default=None, help="Filter by project ID")
     parser.add_argument(
@@ -712,6 +716,8 @@ def build_control_command_parser(
     configure_job_cancel_parser(job_cancel)
     job_status = job_subparsers.add_parser("status", add_help=add_help)
     configure_job_status_parser(job_status)
+    job_receipt = job_subparsers.add_parser("receipt", add_help=add_help)
+    configure_job_receipt_parser(job_receipt)
     job_list = job_subparsers.add_parser("list", add_help=add_help)
     configure_job_list_parser(job_list)
 
@@ -958,6 +964,7 @@ __all__ = [
     "configure_grant_parser",
     "configure_hpc_parser",
     "configure_job_cancel_parser",
+    "configure_job_receipt_parser",
     "configure_job_submit_parser",
     "configure_maintenance_parser",
     "configure_model_download_parser",

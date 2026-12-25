@@ -39,6 +39,14 @@ def test_shared_control_parser_uses_job_and_workflow_defaults():
     assert workflow_args.params == "{}"
 
 
+def test_shared_control_parser_accepts_job_receipt():
+    args = build_control_command_parser().parse_args(["job", "receipt", "job-1"])
+
+    assert args.action == "job"
+    assert args.job_action == "receipt"
+    assert args.job_id == "job-1"
+
+
 def test_parse_json_object_arg_rejects_non_object_payloads():
     try:
         parse_json_object_arg("[]", field_name="params")

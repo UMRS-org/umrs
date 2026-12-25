@@ -59,6 +59,16 @@ def get_job(transport: GatewayTransport, job_id: str) -> dict[str, Any]:
     return {"status": "ok", "job": result.body} if "job_id" in reply else reply
 
 
+def get_job_receipt(transport: GatewayTransport, job_id: str) -> dict[str, Any]:
+    """The stored output references and native result manifest of one job."""
+    result = transport.request(
+        "GET", f"{_JOBS}/{quote(job_id, safe='')}/receipt"
+    )
+    reply = data_reply(result, "job_id")
+    # Keep the receipt's own job status separate from the command reply status.
+    return {"status": "ok", "receipt": result.body} if "job_id" in reply else reply
+
+
 def cancel_job(transport: GatewayTransport, job_id: str) -> dict[str, Any]:
     """Cancel one owned job, without repeating an uncertain request."""
     result = transport.request(
