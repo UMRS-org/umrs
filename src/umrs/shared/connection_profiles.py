@@ -131,12 +131,13 @@ def local_store_url(server_host: str, tunnel_mode: bool) -> str | None:
     return _default_service_url(server_host, STORE_PORT, False)
 
 
-def _forwarded_store_url(profile: ConnectionProfile) -> str | None:
-    """The local end of an SSH forward to the store port, when one is listed."""
+def _unnamed_store_url(profile: ConnectionProfile) -> str | None:
+    """The store address of a profile that names none: the local end of an SSH
+    forward to the store port, else a server on this machine, else None."""
     for forward in profile.local_forwards:
         if forward["remote_port"] == STORE_PORT:
             return _default_service_url("127.0.0.1", forward["local_port"], True)
-    return None
+    return local_store_url(profile.server_host, profile.tunnel_mode)
 
 
 def _coerce_minio_url(profile: ConnectionProfile) -> str | None:
@@ -154,12 +155,12 @@ def _coerce_minio_url(profile: ConnectionProfile) -> str | None:
     if env_host:
         return _default_service_url(env_host, int(env_port or STORE_PORT), False)
 
-    return (
-        profile.s3_url
-        or profile.minio_url
-        or _forwarded_store_url(profile)
-        or local_store_url(profile.server_host, profile.tunnel_mode)
-    )
+    if profile.s3_url:
+        return profile.s3_url
+    if profile.minio_url:
+        return profile.minio_url
+
+    return _unnamed_store_url(profile)
 
 
 def _coerce_rag_url(profile: ConnectionProfile) -> str:
@@ -426,9 +427,7 @@ def _fill_default_service_urls(profile: ConnectionProfile) -> None:
     """What the profile does not name: the RAG URL defaults to the server host,
     the store address only to a forward or to a server on this machine."""
     if not profile.s3_url and not profile.minio_url:
-        profile.s3_url = _forwarded_store_url(profile) or local_store_url(
-            profile.server_host, profile.tunnel_mode
-        )
+        profile.s3_url = _unnamed_store_url(profile)
         profile.minio_url = profile.s3_url
     if not profile.rag_url:
         profile.rag_url = _default_service_url(
