@@ -1,10 +1,12 @@
 """Tests for the optional OCR fallback (Phase 2).
 
 All tests use a fake backend or monkeypatched environment — no network calls
-and no PyMuPDF dependency are required.
+and no PDF renderer are required.
 """
 
 from __future__ import annotations
+
+import io
 
 import pytest
 from umrs.knowledge import ocr as ocr_module
@@ -116,7 +118,7 @@ class TestLiteLLMBackend:
         assert backend.ocr("image.png", b"\x89PNG not a pdf") == ""
 
     def test_pdf_without_rasterizer_returns_empty(self, monkeypatch):
-        # Simulate PyMuPDF being unavailable.
+        # Simulate a renderer that is not installed.
         monkeypatch.setattr(ocr_module, "_pdf_to_page_images", lambda _content: [])
         backend = LiteLLMOCRBackend("http://litellm/v1", "glm-ocr")
         assert backend.ocr("scan.pdf", PDF_BYTES) == ""
@@ -141,3 +143,13 @@ class TestLiteLLMBackend:
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+    def test_the_pages_of_a_real_pdf_are_rendered(self):
+        """No image ever carried PyMuPDF, so this fallback read nothing."""
+        pytest.importorskip("pypdfium2")
+        image = pytest.importorskip("PIL.Image").new("RGB", (100, 140), "white")
+        pdf = io.BytesIO()
+        image.save(pdf, "PDF")
+        (page,) = ocr_module._pdf_to_page_images(pdf.getvalue())
+        assert page.startswith(b"\x89PNG")
+        assert ocr_module._pdf_to_page_images(b"%PDF broken") == []

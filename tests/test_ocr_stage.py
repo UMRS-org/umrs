@@ -1,0 +1,477 @@
+"""OCR of scanned PDFs in the durable ingest chain (S-W5b, ADR-106 amendment).
+
+The model is a local HTTP server that speaks chat completions, the pages are
+really rendered, and the object store and the job service are in memory. The
+tests that read rows back need the CI-shape Postgres.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from pypdf import PdfReader
+from test_c3_knowledge_bounded_reads import _S3
+from test_k1_contributions_pg import (  # noqa: F401 — sync_pool/world: fixtures
+    _Acquired,
+    _db_url,
+    sync_pool,
+    world,
+)
+from test_memfix_large_documents import _pdf, _pdf_with_figures
+from umrs.jobs import knowledge_adapters as ka
+from umrs.jobs import knowledge_ocr_chain as chain
+from umrs.jobs.models import JobType
+from umrs.knowledge import ocr_stage, service_roles
+
+pytest.importorskip("pypdfium2")
+Image = pytest.importorskip("PIL.Image")
+
+needs_pg = pytest.mark.skipif(_db_url() is None, reason="no CI-shape Postgres")
+BUCKET = "kb"
+MODEL = "ocr-model"
+
+
+def _scan(pages: int = 1) -> bytes:
+    """A PDF whose pages are only images."""
+    images = [Image.new("RGB", (200, 280), (255, 255, 255 - n)) for n in range(pages)]
+    out = io.BytesIO()
+    images[0].save(out, "PDF", save_all=True, append_images=images[1:])
+    return out.getvalue()
+
+
+# ── the fake OCR service, object store and job service ─────────────────────
+
+
+class _Ocr:
+    """Answers page n with ``answers[n]`` (default: a sentence) or an error."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.status = 200
+        self.answer = "Porosity of sample {n} was 41 percent."
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                outer.requests.append(json.loads(body))
+                text = outer.answer.format(n=len(outer.requests))
+                reply = json.dumps({"choices": [{"message": {"content": text}}]}).encode()
+                self.send_response(outer.status)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+            def log_message(self, *_args: Any) -> None:
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+
+@pytest.fixture()
+def ocr():
+    service = _Ocr()
+    yield service
+    service.server.shutdown()
+    service.server.server_close()
+
+
+@pytest.fixture()
+def stage(monkeypatch, ocr):
+    """The chain's surroundings: ``rows`` is the endpoint registry, ``jobs``
+    what was submitted, ``s3`` the object store."""
+    state = SimpleNamespace(rows=[_row(ocr.url)], jobs=[], s3=_S3({}), data_class="")
+    for name in ("ENABLED", "BASE_URL", "MODEL", "API_KEY"):
+        monkeypatch.delenv(f"KNOWLEDGE_OCR_{name}", raising=False)
+    monkeypatch.setattr(service_roles, "load_site_config", lambda: SimpleNamespace(extra={}))
+    monkeypatch.setattr(
+        "umrs.orchestrator.registry_route.registry_rows", lambda *_a, **_k: state.rows
+    )
+    monkeypatch.setattr(
+        "umrs.shared.endpoint_locality.project_data_class", lambda *_a, **_k: state.data_class
+    )
+    monkeypatch.setattr(
+        "umrs.shared.endpoint_locality.project_allows_host", lambda *_a, **_k: False
+    )
+    monkeypatch.setattr(
+        "umrs.jobs.service.get_job_service", lambda: SimpleNamespace(submit_job=_record(state.jobs))
+    )
+    monkeypatch.setattr(ka, "_build_s3_client", lambda _spec: (state.s3, BUCKET))
+    monkeypatch.setattr(ka, "_bridge_a2l_ref", lambda *_a, **_k: None)
+    monkeypatch.setattr(ka, "_derive_a2l_link", lambda *_a, **_k: None)
+    return state
+
+
+def _record(jobs: list[Any]) -> Any:
+    def submit(submission: Any) -> str:
+        jobs.append(submission)
+        return f"job-{len(jobs)}"
+
+    return submit
+
+
+def _row(url: str, *, locality: str = "private") -> Any:
+    meta = {"model_type": "ocr", "locality": locality}
+    return SimpleNamespace(project_id="p", model=MODEL, litellm_url=url, metadata=meta)
+
+
+def _job(spec: dict[str, Any], project: str = "p", job_id: str = "job-parent") -> Any:
+    return SimpleNamespace(
+        job_id=job_id, project_id=project, user_id="alice", priority=0, spec=spec
+    )
+
+
+def _put(stage: Any, key: str, content: bytes) -> dict[str, Any]:
+    stage.s3.objects[(BUCKET, key)] = content
+    return {
+        "artifact_id": key,
+        "content_hash": "h",
+        "kind": "document",
+        "source_ref": key,
+        "metadata": {"source_name": f"{key}.pdf"},
+    }
+
+
+# ── the understand job: queue, skip, or leave alone ────────────────────────
+
+
+def _understand(stage: Any, monkeypatch: Any, sources: list[dict[str, Any]]) -> Any:
+    """The understand loop up to each artifact's text."""
+
+    async def one(_job, _attempt, src, _p, _g, _store, s3, bucket, result, **_k):
+        content = ka._understand_bytes(s3, bucket, src, result)
+        text, reason = ka._text_content(src, content)
+        if text is None:
+            result.failed_items.append({"artifact_id": src["artifact_id"], "error": reason})
+
+    async def no_skills(*_args: Any, **_kw: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(ka, "_understand_one_artifact", one)
+    monkeypatch.setattr(ka, "_compile_skill_proposals", no_skills)
+    job = _job({"graph_id": "g", "extract_mode": "off", "sources": sources})
+    return asyncio.run(ka._run_understand(job, None, "p", sources, object(), stage.s3, BUCKET))
+
+
+def test_a_scanned_pdf_is_queued_for_ocr_and_is_no_failure(stage, monkeypatch):
+    result = _understand(stage, monkeypatch, [_put(stage, "scan", _scan())])
+    assert result.failed_items == []
+    assert result.ocr_jobs == [{"artifact_id": "scan", "job_id": "job-1"}]
+    (queued,) = stage.jobs
+    assert queued.job_type is JobType.KNOWLEDGE_INGEST
+    assert (queued.project_id, queued.user_id, queued.max_attempts) == ("p", "alice", 3)
+    assert queued.spec["sources"] == [
+        {"kind": "scanned_pdf", "uri": "scan.pdf", "artifact_id": "scan"}
+    ]
+    assert (queued.spec["graph_id"], queued.spec["origin_actor"]) == ("g", "agent")
+
+
+def test_without_a_role_the_pdf_is_skipped_with_a_reason(stage, monkeypatch, ocr):
+    stage.rows = []
+    result = _understand(stage, monkeypatch, [_put(stage, "scan", _scan())])
+    assert (result.failed_items, stage.jobs, ocr.requests) == ([], [], [])
+    (skip,) = result.skipped_stages
+    assert (skip["artifact_id"], skip["stage"]) == ("scan", "ocr")
+    assert (skip["skipped"], skip["role"]) == ("role_unavailable", "knowledge_ocr")
+    assert "no OCR model serves this project" in skip["reason"]
+
+
+def test_a_skipped_pdf_does_not_fail_its_job_and_the_job_says_why(stage, monkeypatch):
+    stage.rows = []
+    attempt = SimpleNamespace(
+        metrics={}, backend_ref="knowledge_understand|project=p|ir_ids=0|already=0|fail=0"
+    )
+    ka._write_result(attempt, _understand(stage, monkeypatch, [_put(stage, "scan", _scan())]))
+    checked = asyncio.run(ka.KnowledgeUnderstandStatusChecker().check_status(attempt, None))
+    assert checked.status == "succeeded"
+    assert "no OCR model serves this project" in checked.status_detail
+
+
+def test_a_sensitive_project_is_never_sent_to_a_public_model(stage, monkeypatch, ocr):
+    stage.rows, stage.data_class = [_row(ocr.url, locality="public")], "sensitive"
+    result = _understand(stage, monkeypatch, [_put(stage, "scan", _scan())])
+    assert [skip["skipped"] for skip in result.skipped_stages] == ["source_class_refused"]
+    assert "the document was not sent" in result.skipped_stages[0]["reason"]
+    assert (stage.jobs, ocr.requests) == ([], [])
+
+
+def test_a_pdf_with_text_on_any_page_never_goes_to_ocr(stage, monkeypatch, ocr):
+    """Decision: OCR is for a PDF without any text. A PDF that mixes text
+    pages and scans keeps the text it has; its scanned pages stay unread."""
+    mixed = _mixed_pdf()
+    assert [bool(page.extract_text()) for page in PdfReader(io.BytesIO(mixed)).pages] == [True, False]
+    sources = [_put(stage, "text", _pdf(0)), _put(stage, "mixed", mixed)]
+    result = _understand(stage, monkeypatch, sources)
+    assert (result.failed_items, result.skipped_stages, result.ocr_jobs) == ([], [], [])
+    assert (stage.jobs, ocr.requests) == ([], [])
+
+
+def _mixed_pdf() -> bytes:
+    """Page 1 has text, page 2 is only an image."""
+    whole = _pdf_with_figures(2, 300)
+    return whole.replace(b"page 2) Tj", b"      ) TX")
+
+
+def test_a_deck_without_text_stays_a_failure(stage, monkeypatch):
+    deck = {**_put(stage, "deck", b"PK\x03\x04 no slides"), "metadata": {"source_name": "a.pptx"}}
+    result = _understand(stage, monkeypatch, [deck])
+    assert [item["artifact_id"] for item in result.failed_items] == ["deck"]
+    assert (result.skipped_stages, stage.jobs) == ([], [])
+
+
+def test_a_failed_enqueue_leaves_the_pdf_failed_by_name(stage, monkeypatch):
+    monkeypatch.setattr("umrs.jobs.service.get_job_service", lambda: None)
+    result = _understand(stage, monkeypatch, [_put(stage, "scan", _scan())])
+    assert [item["artifact_id"] for item in result.failed_items] == ["scan"]
+    assert result.ocr_jobs == []
+
+
+# ── the ingest job: read the pages ─────────────────────────────────────────
+
+
+def _read(stage: Any, monkeypatch: Any, content: bytes | None, **stored: Any) -> tuple[Any, Any]:
+    """``text_source`` for a PDF whose row the project holds (None: no row)."""
+    row = None
+    if content is not None:
+        _put(stage, "scan", content)
+        row = {"source_ref": "scan", "name": "scan.pdf", "text_ref": None, "ocr": None, **stored}
+
+    async def scan_row(artifact_id: str, project_id: str) -> Any:
+        assert (artifact_id, project_id) == ("scan", "p")
+        return row
+
+    monkeypatch.setattr(chain, "_scan_row", scan_row)
+    result = ka.KnowledgeIngestResult()
+    spec = {"kind": "scanned_pdf", "uri": "x", "artifact_id": "scan", "content": "client text"}
+    return chain.text_source(_job({}), (stage.s3, BUCKET), spec, result), result
+
+
+def test_the_text_records_its_pages_and_its_model(stage, monkeypatch, ocr):
+    source, result = _read(stage, monkeypatch, _scan(2))
+    assert source["content"] == (
+        "## Page 1\n\nPorosity of sample 1 was 41 percent.\n\n"
+        "## Page 2\n\nPorosity of sample 2 was 41 percent."
+    )
+    assert source["metadata"]["source_name"] == "scan.pdf.ocr.md"
+    assert source["metadata"]["ocr"] == {
+        "artifact_id": "scan",
+        "model": MODEL,
+        "pages": [1, 2],
+        "pages_read": 2,
+        "pages_total": 2,
+    }
+    assert (result.failed_items, result.skipped_stages) == ([], [])
+    image = ocr.requests[0]["messages"][0]["content"][1]["image_url"]["url"]
+    assert ocr.requests[0]["model"] == MODEL and image.startswith("data:image/png;base64,")
+
+
+def test_the_page_cap_is_kept_and_named(stage, monkeypatch, ocr):
+    monkeypatch.setattr(ocr_stage, "MAX_OCR_PAGES", 2)
+    source, result = _read(stage, monkeypatch, _scan(5))
+    assert len(ocr.requests) == 2
+    assert source["metadata"]["ocr"]["pages_total"] == 5
+    (skip,) = result.skipped_stages
+    assert skip["skipped"] == "page_cap" and "first 2 of 5 pages" in skip["reason"]
+
+
+def test_the_time_limit_keeps_the_pages_read_so_far(stage, monkeypatch, ocr):
+    monkeypatch.setattr(ocr_stage, "OCR_BUDGET_S", -1.0)
+    source, result = _read(stage, monkeypatch, _scan(3))
+    assert source["metadata"]["ocr"]["pages"] == [1] and len(ocr.requests) == 1
+    assert [skip["skipped"] for skip in result.skipped_stages] == ["time_budget"]
+
+
+def test_an_endpoint_error_fails_the_attempt_so_that_the_job_retries(stage, monkeypatch, ocr):
+    ocr.status = 503
+    source, result = _read(stage, monkeypatch, _scan())
+    assert source is None and result.skipped_stages == []
+    assert "OCR of page 1 failed: HTTP Error 503" in result.failed_items[0]["error"]
+    attempt = SimpleNamespace(
+        metrics={}, backend_ref="knowledge_ingest|project=p|artifacts=0|failed=1"
+    )
+    ka._write_result(attempt, result)
+    checked = asyncio.run(ka.KnowledgeIngestStatusChecker().check_status(attempt, None))
+    assert checked.status == "failed" and "HTTP Error 503" in checked.exit_reason
+
+
+@pytest.mark.parametrize(
+    ("content", "code"),
+    [
+        (None, "document_gone"),
+        (b"%PDF-1.7 damaged", "not_renderable"),
+        (b"plain text", "not_a_pdf"),
+        (_pdf(0), "has_text_layer"),
+    ],
+)
+def test_what_a_retry_cannot_change_is_skipped_without_a_model_call(
+    stage, monkeypatch, ocr, content, code
+):
+    source, result = _read(stage, monkeypatch, content)
+    assert source is None and result.failed_items == []
+    assert [skip["skipped"] for skip in result.skipped_stages] == [code]
+    assert ocr.requests == []
+
+
+def test_pages_without_text_are_skipped_not_stored(stage, monkeypatch, ocr):
+    ocr.answer = " \x00 "
+    source, result = _read(stage, monkeypatch, _scan())
+    assert source is None
+    assert [skip["skipped"] for skip in result.skipped_stages] == ["no_text"]
+
+
+def test_a_text_read_before_is_used_again(stage, monkeypatch, ocr):
+    stage.s3.objects[(BUCKET, "old")] = b"## Page 1\n\nstored"
+    kept = {"artifact_id": "scan", "model": "m", "pages": [1]}
+    source, _result = _read(stage, monkeypatch, _scan(), text_ref="old", ocr=kept)
+    assert source["content"] == "## Page 1\n\nstored" and source["metadata"]["ocr"] == kept
+    assert ocr.requests == []
+
+
+def test_the_rendering_process_gets_no_server_secrets(monkeypatch, tmp_path):
+    monkeypatch.setenv("POSTGRES_PASSWORD", "hidden")
+    seen: list[dict[str, str]] = []
+
+    def run(_command: Any, *, env: dict[str, str], **_kw: Any) -> Any:
+        seen.append(env)
+        return SimpleNamespace(returncode=0, stdout=b'{"pages": 0}', stderr=b"")
+
+    monkeypatch.setattr(ocr_stage.subprocess, "run", run)
+    assert ocr_stage.render_pages(tmp_path / "a.pdf", tmp_path, 1) == ([], 0)
+    assert set(seen[0]) <= {"PYTHONPATH", "PATH", "LD_LIBRARY_PATH"}
+
+
+# ── the whole chain on Postgres ────────────────────────────────────────────
+
+
+class _Embedder:
+    lane = "test"
+
+    def chunk_and_embed(self, texts: list[str]) -> list[dict[str, Any]]:
+        return [
+            {"chunks": [{"text": t, "start": 0, "end": len(t)}], "vectors": [[0.1] * 768]}
+            for t in texts
+        ]
+
+
+def _run_job(backend: Any, submission: Any, job_id: str) -> Any:
+    job = _job(submission.spec, submission.project_id, job_id)
+    attempt = SimpleNamespace(attempt_id=f"{job_id}-a", metrics={}, backend_ref="")
+    attempt.backend_ref = asyncio.run(backend.submit_job(job, attempt))
+    return json.loads(attempt.metrics["result"])
+
+
+def _run_chain(stage: Any, w: Any, monkeypatch: Any) -> list[Any]:
+    """Every queued job in order, each through its real backend."""
+    ingest = ka.KnowledgeIngestBackend()
+    ingest._s3_client, ingest._bucket = stage.s3, BUCKET
+    backends = {
+        JobType.KNOWLEDGE_INGEST: ingest,
+        JobType.KNOWLEDGE_UNDERSTAND: ka.KnowledgeUnderstandBackend(),
+        JobType.KNOWLEDGE_EMBED: ka.KnowledgeEmbedBackend(),
+    }
+    monkeypatch.setattr(ka, "_chunk_embedder_for_site", lambda: (_Embedder(), ""))
+    done: list[Any] = []
+    while len(done) < len(stage.jobs):
+        submission = stage.jobs[len(done)]
+        job_id = f"job-{w.project}-{len(done) + 1}"
+        done.append((submission.job_type, _run_job(backends[submission.job_type], submission, job_id)))
+    return done
+
+
+def _upload(stage: Any, w: Any, content: bytes) -> str:
+    """A PDF stored and understood as an upload is; its artifact id."""
+    import hashlib
+
+    digest = hashlib.sha256(content).hexdigest()
+    desc = {**_put(stage, f"pdf-{w.project}", content), "content_hash": digest}
+    ka._store_artifacts_in_db_sync(w.project, [desc])
+    _submit_understand(stage, w, desc)
+    return desc["artifact_id"]
+
+
+def _submit_understand(stage: Any, w: Any, desc: dict[str, Any]) -> None:
+    spec = {"sources": [desc], "graph_id": w.default, "extract_mode": "off"}
+    stage.jobs.append(
+        SimpleNamespace(job_type=JobType.KNOWLEDGE_UNDERSTAND, project_id=w.project, spec=spec)
+    )
+
+
+def _rows(sql: str, *args: Any) -> list[dict[str, Any]]:
+    async def fetch() -> list[dict[str, Any]]:
+        async with _Acquired() as conn:
+            return [dict(row) for row in await conn.fetch(sql, *args)]
+
+    return asyncio.run(fetch())
+
+
+@needs_pg
+def test_a_scan_becomes_proposed_chunks_with_its_pages_and_model(
+    stage, world, monkeypatch, ocr  # noqa: F811
+):
+    scan = _upload(stage, world, _scan(2))
+    done = _run_chain(stage, world, monkeypatch)
+    assert [kind.value for kind, _ in done] == [
+        "knowledge_understand",
+        "knowledge_ingest",
+        "knowledge_understand",
+        "knowledge_embed",
+    ]
+    assert all(result["failed_items"] == [] for _kind, result in done)
+    nodes = _rows("SELECT * FROM knowledge_nodes WHERE project_id = $1", world.project)
+    assert {node["status"] for node in nodes} == {"proposed"}
+    (chunk,) = [node for node in nodes if node["content"].get("kind") == "chunk"]
+    assert "Porosity of sample 2" in chunk["content"]["excerpt"]
+    # One run for the review: the document and its chunks.
+    assert {node["content"]["job_id"] for node in nodes} == {f"job-{world.project}-3"}
+    edges = _rows("SELECT status FROM knowledge_edges WHERE project_id = $1", world.project)
+    assert {edge["status"] for edge in edges} == {"proposed"}
+    (text,) = _rows(
+        "SELECT metadata FROM knowledge_artifacts WHERE project_id = $1 AND metadata ? 'ocr'",
+        world.project,
+    )
+    assert text["metadata"]["ocr"]["artifact_id"] == scan
+    assert (text["metadata"]["ocr"]["pages"], text["metadata"]["ocr"]["model"]) == ([1, 2], MODEL)
+
+
+@needs_pg
+def test_a_second_pass_calls_no_model_and_never_establishes_the_text(
+    stage, world, monkeypatch, ocr  # noqa: F811
+):
+    scan = _scan()
+    _upload(stage, world, scan)
+    _run_chain(stage, world, monkeypatch)
+    (text,) = _rows(
+        "SELECT * FROM knowledge_artifacts WHERE project_id = $1 AND metadata ? 'ocr'",
+        world.project,
+    )
+    stage.jobs.clear()
+    _upload(stage, world, scan)
+    # A person's own pass over the OCR text, into another graph.
+    desc = {key: text[key] for key in ("artifact_id", "content_hash", "kind", "source_ref")}
+    _submit_understand(stage, SimpleNamespace(project=world.project, default=world.shared), desc)
+    _run_chain(stage, world, monkeypatch)
+    assert len(ocr.requests) == 1
+    nodes = _rows(
+        "SELECT status, graph_id FROM knowledge_nodes WHERE project_id = $1", world.project
+    )
+    assert world.shared in {node["graph_id"] for node in nodes}
+    assert {node["status"] for node in nodes} == {"proposed"}
+
+
+@needs_pg
+def test_another_projects_pdf_is_not_read(stage, world, ocr):  # noqa: F811
+    scan = _upload(stage, world, _scan())
+    result = ka.KnowledgeIngestResult()
+    spec = {"kind": "scanned_pdf", "uri": "x", "artifact_id": scan}
+    assert chain.text_source(_job({}, "other"), (stage.s3, BUCKET), spec, result) is None
+    assert [skip["skipped"] for skip in result.skipped_stages] == ["document_gone"]
+    assert ocr.requests == []

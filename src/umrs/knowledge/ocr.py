@@ -6,6 +6,9 @@ A *scanned* document has no embedded text layer, so that path yields an empty
 string and the artifact contributes nothing to the knowledge graph. This module
 provides an **opt-in** OCR fallback for exactly that case.
 
+The durable ingest chain does not use this fallback or its switch: it calls
+the same routed backend through :mod:`umrs.knowledge.ocr_stage`.
+
 Invariants
 ----------
 * OCR is **disabled by default**. It only activates when
@@ -37,8 +40,10 @@ import base64
 import json
 import logging
 import os
+import tempfile
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from .extract import _is_binary_document_bytes, resolve_extraction_content
@@ -67,30 +72,24 @@ def _truthy(value: str | None) -> bool:
 
 
 def _pdf_to_page_images(content: bytes) -> list[bytes]:
-    """Rasterize PDF pages to PNG bytes using PyMuPDF, if available.
+    """The PDF's first pages as PNG bytes (``ocr_stage.render_pages``).
 
-    Returns an empty list when PyMuPDF is not installed or rasterization
-    fails — the caller then skips OCR gracefully.
+    Returns an empty list when they cannot be rendered — the caller then
+    skips OCR gracefully.
     """
-    try:
-        import fitz  # type: ignore  # PyMuPDF
-    except ImportError:
-        logger.debug("PyMuPDF not installed; OCR rasterization unavailable")
-        return []
+    from .ocr_stage import MAX_OCR_PAGES, OcrFailed, OcrSkipped, render_pages
 
-    images: list[bytes] = []
-    try:
-        doc = fitz.open(stream=content, filetype="pdf")
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf = Path(tmp) / "scan.pdf"
+        pdf.write_bytes(content)
         try:
-            for page in doc:
-                pixmap = page.get_pixmap(dpi=150)
-                images.append(pixmap.tobytes("png"))
-        finally:
-            doc.close()
-    except (RuntimeError, ValueError) as exc:  # pragma: no cover - depends on fitz
-        logger.warning("PDF rasterization failed: %s", exc)
-        return []
-    return images
+            images, total = render_pages(pdf, Path(tmp), MAX_OCR_PAGES)
+        except (OcrFailed, OcrSkipped) as exc:
+            logger.warning("PDF rasterization failed: %s", exc)
+            return []
+        if total > len(images):
+            logger.warning("OCR reads the first %d of %d pages", len(images), total)
+        return [image.read_bytes() for image in images]
 
 
 class LiteLLMOCRBackend:
@@ -114,7 +113,12 @@ class LiteLLMOCRBackend:
         self._api_key = api_key
         self._prompt = prompt
         self._timeout = timeout
+        self.model = model
         self.name = f"litellm:{model}"
+
+    def transcribe_page(self, image_png: bytes) -> str:
+        """The text of one page image; a failed call raises."""
+        return self._transcribe_image(image_png)
 
     def _transcribe_image(self, image_png: bytes) -> str:
         data_uri = "data:image/png;base64," + base64.b64encode(image_png).decode(
@@ -223,15 +227,20 @@ class RoutedOCRBackend:
     def _target(self) -> tuple[str, str, str | None]:
         return _legacy_target(self._project_id) or _registry_target(self._project_id)
 
+    def backend(self) -> LiteLLMOCRBackend:
+        """The admitted backend; raises ``LookupError`` when nothing serves
+        OCR here, ``RegistryRouteRefused`` when the project's class admits none."""
+        base_url, model, api_key = self._target()
+        return LiteLLMOCRBackend(base_url=base_url, model=model, api_key=api_key)
+
     def ocr(self, filename: str, content: bytes) -> str:
         from umrs.orchestrator.registry_route import RegistryRouteRefused
 
         try:
-            base_url, model, api_key = self._target()
+            backend = self.backend()
         except (LookupError, RegistryRouteRefused) as exc:  # best-effort: never raises
             logger.warning("OCR skipped for %s: %s", filename, exc)
             return ""
-        backend = LiteLLMOCRBackend(base_url=base_url, model=model, api_key=api_key)
         self.name = backend.name
         return backend.ocr(filename, content)
 

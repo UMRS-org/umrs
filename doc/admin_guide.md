@@ -576,6 +576,28 @@ The server opens all its PostgreSQL connections at startup and keeps them: worke
 
 `UMRS_STEP_EXECUTOR` (in `site.yaml`, `step_executor.kind`) names where workflow steps run: `inproc`, `subprocess`, `podman`, `pool`, `remote`, `router`, `slurm`, `slurm-remote` or `podman-staged`. Unset or blank means `inproc`; case and surrounding spaces do not matter. With any other value, a `kind` that is not text included (YAML reads `off` as false), the server logs the value and the allowed names and exits with code 78, and a workflow run that meets one ends as `failed` with the same message. Before, an unknown name was read as `inproc`, so a misspelt container or cluster lane ran the steps inside the server. The check comes before the server starts its job scheduler, so queued workflow runs stay queued until the setting is corrected. Only the name is checked at startup; a missing `UMRS_STEP_IMAGE` still fails the run that needs it.
 
+### OCR of scanned PDFs in knowledge ingest
+
+A PDF from which no text can be extracted is sent to an OCR job when the project
+has a READY endpoint of type `ocr` or `vlm`. To choose the models, or to turn the
+step off, map the stage in `site.yaml`; an empty list means no OCR:
+
+```yaml
+extra:
+  service_roles:
+    knowledge_ocr: [svc-ocr]
+```
+
+- The text is stored as a document of its own, `<name>.ocr.md`, with the model and
+  the page numbers in `metadata.ocr`. All its graph rows are proposed until a
+  person establishes them.
+- One document gets at most 50 pages and 5 minutes. The job result names what was
+  not read.
+- Without a model the PDF is listed in the job result under `skipped_stages` with
+  the reason. After a model is added, upload the PDF again.
+- A sensitive project never uses a model outside the site.
+- A PDF with text on any page is not sent to OCR; its scanned pages stay unread.
+
 ### Database names in user config files
 
 The server checks every experience of a user config file at the upload, the
