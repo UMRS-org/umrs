@@ -34,6 +34,14 @@ inference proxy or ``/umrs/hosts/self`` is no heartbeat, and the reverse. The
 heartbeat also *spends* it (:meth:`HostKeyStore.spend_token`): only a token
 issued later than the last one spent passes, else ``host_token_replayed``.
 
+The work routes (:data:`WORK_USES`: ``claim``, ``report``, ``ack-stop``) take
+tokens of the same shape (:func:`sign_use_token`), one per call. Those are
+spent by their ``nonce`` (:meth:`HostKeyStore.spend_once`), so a host may send
+several in one second and in any order; a second use of one is
+``host_token_replayed``. The key is checked again in the spending
+transaction, so a token verified just before its host was unenrolled or
+rekeyed opens nothing.
+
 Refusals are named; no token, key or signature is ever logged.
 
 Dual backend like ``HostRegistry``: in memory without a pool (tests, dev),
@@ -49,9 +57,10 @@ import hashlib
 import json
 import re
 import secrets
+import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, TypeVar
 
@@ -63,6 +72,16 @@ TOKEN_PREFIX = "umrs-host.v1."
 TOKEN_AUDIENCE = "umrs-host"
 #: The ``use`` of a heartbeat token; every other host token has none.
 HEARTBEAT_USE = "heartbeat"
+#: The uses of the work routes (``/umrs/hosts/claim``, ``/report``, ``/ack-stop``).
+CLAIM_USE = "claim"
+REPORT_USE = "report"
+ACK_STOP_USE = "ack-stop"
+WORK_USES = (CLAIM_USE, REPORT_USE, ACK_STOP_USE)
+#: What a work token's ``nonce`` must look like (``_sign`` writes 16 hex).
+NONCE = re.compile(r"[0-9a-f]{16,64}")
+#: Spent nonces are kept this long after their token expired: longer than any
+#: difference between this process's clock and the database's.
+NONCE_KEEP_SECONDS = 3600
 #: A host id that can enroll; no other id is ever looked up.
 HOST_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 #: Host tokens are short-lived: an agent signs a fresh one every few minutes.
@@ -161,6 +180,8 @@ class _Enrollment:
 class _MemoryIdentity:
     enrollments: dict[tuple[str, str], _Enrollment] = field(default_factory=dict)
     keys: dict[tuple[str, str], HostKey] = field(default_factory=dict)
+    nonces: set[tuple[str, str, str]] = field(default_factory=set)
+    lock: Any = field(default_factory=threading.RLock)
 
     def add_enrollment(
         self,
@@ -203,6 +224,17 @@ class _MemoryIdentity:
             return None
         key.last_token_iat = issued_at
         return then(None)
+
+    def spend_once(self, claims: HostClaims, then: Callable[[Any], T]) -> T | str:
+        with self.lock:
+            key = self.keys.get((claims.venue, claims.host_id))
+            if key is None or key.key_id != claims.key_id:
+                return "host_unenrolled"
+            mark = (claims.venue, claims.host_id, claims.nonce)
+            if mark in self.nonces:
+                return "host_token_replayed"
+            self.nonces.add(mark)
+            return then(None)
 
     def keys_of(self, venue: str) -> list[HostKey]:
         return [k for (v, _), k in sorted(self.keys.items()) if v == venue]
@@ -258,6 +290,18 @@ _SPEND_SQL = (
     " AND last_token_iat < %s RETURNING host_id"
 )
 _KEY_COLUMNS = "host_id, venue, public_key, key_id, enrolled_at"
+_KEY_HELD_SQL = (
+    "SELECT 1 FROM host_keys WHERE venue = %s AND host_id = %s AND key_id = %s"
+    " FOR SHARE"
+)
+_NONCE_PRUNE_SQL = (
+    "DELETE FROM host_token_nonces WHERE venue = %s AND host_id = %s"
+    " AND expires_at < now() - make_interval(secs => %s)"
+)
+_NONCE_SPEND_SQL = (
+    "INSERT INTO host_token_nonces (venue, host_id, nonce, expires_at)"
+    " VALUES (%s, %s, %s, to_timestamp(%s)) ON CONFLICT DO NOTHING RETURNING nonce"
+)
 _DELETE_PENDING_SQL = (
     "DELETE FROM host_enrollments WHERE venue = %s AND host_id = %s"
     " AND used_at IS NULL RETURNING host_id"
@@ -265,6 +309,11 @@ _DELETE_PENDING_SQL = (
 _DELETE_KEY_SQL = (
     "DELETE FROM host_keys WHERE venue = %s AND host_id = %s RETURNING host_id"
 )
+
+
+#: Forgetting a host, in lock order (enrollments, then the key): what
+#: ``unenroll`` runs, and ``HostRegistry.remove`` in its own transaction.
+FORGET_HOST_SQL = (_DELETE_PENDING_SQL, _DELETE_KEY_SQL)
 
 
 def _key_row(row: Any) -> HostKey:
@@ -349,13 +398,39 @@ class _PgIdentity:
         finally:
             self._pool.putconn(conn)
 
+    def spend_once(self, claims: HostClaims, then: Callable[[Any], T]) -> T | str:
+        """One transaction: the key still held (share lock), the nonce spent,
+        then ``then``. A refusal is a reason and spends nothing."""
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                reason = self._spend_nonce(cur, claims)
+                done = reason or then(cur)
+            conn.rollback() if reason else conn.commit()
+            return done
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            self._pool.putconn(conn)
+
+    @staticmethod
+    def _spend_nonce(cur: Any, claims: HostClaims) -> str:
+        host = (claims.venue, claims.host_id)
+        cur.execute(_KEY_HELD_SQL, (*host, claims.key_id))
+        if cur.fetchone() is None:
+            return "host_unenrolled"
+        cur.execute(_NONCE_PRUNE_SQL, (*host, float(NONCE_KEEP_SECONDS)))
+        cur.execute(_NONCE_SPEND_SQL, (*host, claims.nonce, claims.expires_at))
+        return "" if cur.fetchone() else "host_token_replayed"
+
     def keys_of(self, venue: str) -> list[HostKey]:
         sql = f"SELECT {_KEY_COLUMNS} FROM host_keys WHERE venue = %s ORDER BY host_id"
         return [_key_row(r) for r in self._run([(sql, (venue,))])]
 
     def delete(self, venue: str, host_id: str) -> bool:
         params = (venue, host_id)
-        statements = [(_DELETE_PENDING_SQL, params), (_DELETE_KEY_SQL, params)]
+        statements = [(sql, params) for sql in FORGET_HOST_SQL]
         return bool(self._run(statements))
 
     def _run(self, statements: list[tuple[str, tuple]]) -> list[Any]:
@@ -434,6 +509,21 @@ class HostKeyStore:
         gone = self.public_key(claims.host_id) is None
         raise HostAuthError("host_unenrolled" if gone else "host_token_replayed")
 
+    def spend_once(self, claims: HostClaims, then: Callable[[Any], T]) -> T:
+        """Use a verified work token once and do ``then`` in the same
+        transaction (``then`` gets the cursor, None in memory).
+
+        Refused ``host_unenrolled`` when the key the token was verified with
+        is no longer the host's, ``host_token_replayed`` on a second use. What
+        ``then`` returns is committed with the spent nonce, so a route that
+        refuses the call afterwards has still used the token up."""
+        if not NONCE.fullmatch(claims.nonce) or not claims.key_id:
+            raise HostAuthError("host_token_invalid")
+        done = self._backend.spend_once(claims, then)
+        if isinstance(done, str):
+            raise HostAuthError(done)
+        return done
+
     def keys(self) -> list[HostKey]:
         return self._backend.keys_of(self.venue)
 
@@ -451,10 +541,13 @@ class HostClaims:
     venue: str
     issued_at: int
     expires_at: int
-    #: '' or :data:`HEARTBEAT_USE`.
+    #: '', :data:`HEARTBEAT_USE` or one of :data:`WORK_USES`.
     use: str = ""
-    #: SHA-256 (hex) of the one body a heartbeat token is signed for.
+    #: SHA-256 (hex) of the one body a heartbeat or work token is signed for.
     body_sha256: str = ""
+    nonce: str = ""
+    #: Fingerprint of the enrolled key that verified the token.
+    key_id: str = ""
 
 
 def sign_host_token(
@@ -481,6 +574,23 @@ def sign_heartbeat_token(
 ) -> str:
     """Host side: the token of one heartbeat, for exactly these body bytes."""
     extra = {"use": HEARTBEAT_USE, "body": hashlib.sha256(body).hexdigest()}
+    return _sign(private_key, venue, host_id, MAX_TOKEN_SECONDS, now, extra)
+
+
+def sign_use_token(
+    private_key: Any,
+    use: str,
+    body: bytes,
+    *,
+    venue: str,
+    host_id: str,
+    now: float | None = None,
+) -> str:
+    """Host side: the token of one call to a work route (``use`` is one of
+    :data:`WORK_USES`), for exactly these body bytes."""
+    if use not in WORK_USES:
+        raise ValueError(f"not a work use: {use!r}")
+    extra = {"use": use, "body": hashlib.sha256(body).hexdigest()}
     return _sign(private_key, venue, host_id, MAX_TOKEN_SECONDS, now, extra)
 
 
@@ -528,6 +638,7 @@ def _claims(payload: bytes, venue: str) -> HostClaims:
         int(data["exp"]),
         str(data.get("use", "")),
         str(data.get("body", "")),
+        str(data.get("nonce", "")),
     )
     if not HOST_ID.fullmatch(claims.host_id) or claims.venue != venue:
         raise ValueError("host or venue")
@@ -580,11 +691,11 @@ def verify_host_token(
     if claims.use != use:
         raise HostAuthError("host_token_invalid")
     _check_window(claims, time.time() if now is None else now)
-    return claims
+    return replace(claims, key_id=key.key_id)
 
 
 def check_token_body(claims: HostClaims, body: bytes) -> None:
-    """Refuse a heartbeat token that was signed for another body."""
+    """Refuse a heartbeat or work token that was signed for another body."""
     if claims.body_sha256 != hashlib.sha256(body).hexdigest():
         raise HostAuthError("host_token_invalid")
 
@@ -633,14 +744,19 @@ def lease_host_refusal(lease: Any, presented: str) -> str:
 
 
 __all__ = [
+    "ACK_STOP_USE",
     "ALREADY_ENROLLED",
+    "CLAIM_USE",
     "CLOCK_SKEW_S",
+    "FORGET_HOST_SQL",
     "HEARTBEAT_USE",
     "HOST_AUTH_REASONS",
     "HOST_ID",
     "HOST_MISMATCH",
     "HOST_TOKEN_HEADER",
     "MAX_TOKEN_SECONDS",
+    "REPORT_USE",
+    "WORK_USES",
     "EnrollmentError",
     "HostAuthError",
     "HostClaims",
@@ -654,5 +770,6 @@ __all__ = [
     "presented_host",
     "sign_heartbeat_token",
     "sign_host_token",
+    "sign_use_token",
     "verify_host_token",
 ]

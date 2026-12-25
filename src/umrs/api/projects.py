@@ -848,7 +848,10 @@ class BudgetBody(BaseModel):
     )
     require_plan: bool | None = Field(
         default=None,
-        description="True refuses direct triggers: plan then commit is the only way",
+        description=(
+            "True refuses direct workflow triggers and script jobs: plan then "
+            "commit is the only way"
+        ),
     )
 
     @field_validator("require_plan", mode="before")

@@ -10,6 +10,10 @@ On UMRS startup:
 3. Mark them LOST
 4. Requeue parent jobs (if retries remain and policy allows)
 
+Two passes may find the same attempt. Step 4 moves a job only while it still
+runs on that LOST attempt, so one pass moves it, once, and a job that has
+started a newer attempt is left alone.
+
 NO backend cleanup (scancel/delete) - rely on attempt-scoped isolation.
 """
 
@@ -26,6 +30,29 @@ from .store import JobStore, JobStoreError, claim_venue_scope
 from .tries import NEVER_BEGAN, NOT_COUNTED, never_began, tries_of
 
 logger = logging.getLogger(__name__)
+
+#: Whether attempt ``a`` is the one job ``j`` runs on. A RUNNING row without an
+#: active attempt runs on its newest one; a fan-out parent has none.
+_RUNS_ON = """
+    (j.active_attempt_id = a.attempt_id
+     OR (j.active_attempt_id IS NULL AND j.fan_out_child_job_ids IS NULL
+         AND NOT EXISTS (SELECT 1 FROM job_attempts n
+                         WHERE n.job_id = j.job_id
+                           AND n.attempt_no > a.attempt_no)))
+"""
+
+#: The guard of both moves: RUNNING on this attempt, and the attempt LOST.
+#: Parameters: :func:`_lost_on`.
+_LOST_ON = f"""
+    j.job_id = %s AND j.status = %s
+    AND a.job_id = j.job_id AND a.attempt_id = %s AND a.status = %s
+    AND {_RUNS_ON}
+"""
+
+
+def _lost_on(job_id: str, attempt_id: str) -> tuple[str, str, str, str]:
+    """The parameters of :data:`_LOST_ON`."""
+    return job_id, JobStatus.RUNNING.value, attempt_id, AttemptStatus.LOST.value
 
 
 class ReconcileResult:
@@ -163,7 +190,7 @@ class Reconciler:
                     JOIN jobs j ON j.job_id = a.job_id
                     WHERE (a.status IN (%s, %s, %s)
                            OR (a.status = %s AND j.status = %s
-                               AND j.active_attempt_id = a.attempt_id))
+                               AND {_RUNS_ON}))
                       AND {venue_scope}
                       AND (a.umrs_instance_id IS NULL OR a.umrs_instance_id != %s)
                     ORDER BY a.created_at ASC
@@ -263,13 +290,11 @@ class Reconciler:
 
         # Mark attempt as LOST
         ignore_reason = f"umrs_restart_no_cleanup (prev={old_instance_id})"
-        self.job_store.mark_attempt_lost(attempt_id, ignore_reason)
-        result.lost_attempts.append(attempt_id)
-        METRICS.job_lost("reconciler")
-        METRICS.reconciler_items("lost")
-
-        if job.job_type == JobType.MODEL_DOWNLOAD:
-            self._record_model_download_recovery(job, attempt_id, result)
+        if self.job_store.mark_attempt_lost(attempt_id, ignore_reason):
+            self._record_lost(job, attempt_id, result)
+        # Else it had ended: a finished attempt moved its job itself, and one
+        # another pass marked may have lost that pass. The guard of the move
+        # tells them apart, so go on.
 
         # Only process if job is still in RUNNING status
         # (could have been cancelled or completed by other means)
@@ -279,9 +304,17 @@ class Reconciler:
 
         # Check if we should retry
         if job.can_retry(tries):
-            self._requeue_lost_job(job_id, attempt_no, result)
+            self._requeue_lost_job(job_id, attempt_id, attempt_no, result)
         else:
             self._fail_lost_job(job_id, attempt_id, attempt_no, result)
+
+    def _record_lost(self, job: Job, attempt_id: str, result: ReconcileResult) -> None:
+        """Count an attempt this pass marked LOST."""
+        result.lost_attempts.append(attempt_id)
+        METRICS.job_lost("reconciler")
+        METRICS.reconciler_items("lost")
+        if job.job_type == JobType.MODEL_DOWNLOAD:
+            self._record_model_download_recovery(job, attempt_id, result)
 
     def _tries_after_loss(self, job: Job, attempt_id: str) -> int:
         """The tries *job* has used once this attempt is lost. Marks the
@@ -294,7 +327,7 @@ class Reconciler:
         return tries_of(a for a in attempts if a is not lost)
 
     def _requeue_lost_job(
-        self, job_id: str, attempt_no: int, result: ReconcileResult
+        self, job_id: str, attempt_id: str, attempt_no: int, result: ReconcileResult
     ) -> None:
         """Retries left: RUNNING → QUEUED, guarded like :meth:`_fail_lost_job`.
 
@@ -305,8 +338,8 @@ class Reconciler:
         next_run = datetime.now(timezone.utc)  # Run immediately on crash recovery
 
         # Requeue the job
-        if not self._requeue_job(job_id, next_run):
-            logger.info(f"Job {job_id} left RUNNING concurrently; not requeued")
+        if not self._requeue_job(job_id, attempt_id, next_run):
+            logger.info(f"Job {job_id} left attempt {attempt_id}; not requeued")
             return
         result.requeued_jobs.append(job_id)
         METRICS.retry_attempt("reconciler")
@@ -323,8 +356,8 @@ class Reconciler:
         ``lost`` event fires (ADR-105 D-5 review U3).
         """
         reason = f"exhausted retries after crash (last attempt: {attempt_no})"
-        if not self._fail_job(job_id, reason):
-            logger.info(f"Job {job_id} left RUNNING concurrently; not failed")
+        if not self._fail_job(job_id, attempt_id):
+            logger.info(f"Job {job_id} left attempt {attempt_id}; not failed")
             return
         # ADR-105 D-5: the lost attempt ended the job — tell the listeners.
         self.job_store.fire_job_terminal(job_id, "lost", attempt_id, reason)
@@ -353,27 +386,29 @@ class Reconciler:
             job.spec.get("target_path", "<missing>"),
         )
 
-    def _requeue_job(self, job_id: str, next_run: datetime) -> bool:
+    def _requeue_job(self, job_id: str, attempt_id: str, next_run: datetime) -> bool:
         """
-        Requeue a job for scheduling.
+        Requeue a job whose attempt was lost.
 
         Transitions: RUNNING → QUEUED, guarded: True only when the row was
-        still RUNNING (a concurrent cancel is never resurrected).
+        still RUNNING on that attempt (a concurrent cancel is never
+        resurrected, a newer attempt never doubled).
         """
         conn = self.job_store.db_pool.getconn()
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    """
-                    UPDATE jobs SET
+                    f"""
+                    UPDATE jobs AS j SET
                         status = %s,
                         active_attempt_id = NULL,
                         next_run_at = %s,
                         last_state_change_at = NOW()
-                    WHERE job_id = %s AND status = %s
-                    RETURNING job_id
+                    FROM job_attempts a
+                    WHERE {_LOST_ON}
+                    RETURNING j.job_id
                 """,
-                    (JobStatus.QUEUED.value, next_run, job_id, JobStatus.RUNNING.value),
+                    (JobStatus.QUEUED.value, next_run, *_lost_on(job_id, attempt_id)),
                 )
                 updated = cur.fetchone() is not None
                 conn.commit()
@@ -384,12 +419,13 @@ class Reconciler:
         finally:
             self.job_store.db_pool.putconn(conn)
 
-    def _fail_job(self, job_id: str, reason: str) -> bool:
+    def _fail_job(self, job_id: str, attempt_id: str) -> bool:
         """
-        Mark a job as failed (no more retries).
+        Mark a job whose attempt was lost as failed (no more retries).
 
         Transitions: RUNNING → FAILED, guarded: True only when the row was
-        still RUNNING (a concurrent cancel/complete is never overwritten).
+        still RUNNING on that attempt (a concurrent cancel/complete is never
+        overwritten, a newer attempt never ended).
         Its fan-out parent is settled in the same transaction.
         """
         blocked: list[Job] = []
@@ -398,15 +434,16 @@ class Reconciler:
             lock_family(conn, job_id)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
-                    UPDATE jobs SET
+                    f"""
+                    UPDATE jobs AS j SET
                         status = %s,
                         active_attempt_id = NULL,
                         last_state_change_at = NOW()
-                    WHERE job_id = %s AND status = %s
-                    RETURNING job_id
+                    FROM job_attempts a
+                    WHERE {_LOST_ON}
+                    RETURNING j.job_id
                 """,
-                    (JobStatus.FAILED.value, job_id, JobStatus.RUNNING.value),
+                    (JobStatus.FAILED.value, *_lost_on(job_id, attempt_id)),
                 )
                 updated = cur.fetchone() is not None
             if updated:
