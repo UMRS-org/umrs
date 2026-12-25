@@ -381,6 +381,7 @@ def test_a_wrong_console_address_stops_the_start(tmp_path, address):
 def test_a_console_needs_our_own_callback_route(tmp_path, address):
     document = _with_consoles(tmp_path)
     document["provider"]["redirect_uri"] = address
+    del document["provider"]["client_callback"]  # it has a rule of its own
     with pytest.raises(ConfigError, match="console_callback"):
         read_config(tmp_path, document)
     del document["provider"]
@@ -404,6 +405,7 @@ def test_the_login_path_has_a_host_that_can_be_compared(tmp_path):
     document = _with_consoles(tmp_path)
     address = "https://\uff53ite-a.example.org/callback"
     document["provider"]["redirect_uri"] = address
+    del document["provider"]["client_callback"]  # it has a rule of its own
     with pytest.raises(ConfigError, match="console_callback needs a provider.redirect_uri"):
         read_config(tmp_path, document)
 
