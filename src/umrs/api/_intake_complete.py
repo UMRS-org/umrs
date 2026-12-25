@@ -23,6 +23,12 @@ it leaves the record ``uploading`` and a repeated complete finishes it: S3
 answers ``NoSuchUpload`` for an upload it already completed, and the object
 then names this record in its metadata (``upload_manifest_id``, set at the
 first part).
+
+A ``mode: direct`` record (ADR-128 D-2, step A5d; ``_intake_direct``) holds no
+client-confirmed parts: its parts went from the client to the store. For it
+the server lists the parts the store holds, and refuses (409) before
+completing when one is missing or the stored sizes do not sum to the
+declared, reserved size.
 """
 
 from __future__ import annotations
@@ -49,6 +55,7 @@ from umrs.data_catalog.provenance import (
 )
 from umrs.shared.storage.s3_config import S3Config
 
+from . import _intake_direct as direct
 from . import _intake_parts as parts
 from .typed_errors import PlatformError, raise_typed
 
@@ -104,7 +111,9 @@ def missing_parts(manifest: IntakeUploadManifest) -> list[int]:
 
 
 def require_completable(manifest: IntakeUploadManifest) -> None:
-    """409 unless *manifest* is an ``uploading`` record holding every part."""
+    """409 unless *manifest* is an ``uploading`` record holding every part.
+    A direct record's parts are checked in the store instead
+    (:func:`parts_of`); it only needs its multipart upload here."""
     if not manifest.is_record:
         _refuse(
             "a legacy manifest cannot be completed (its parts were presigned, "
@@ -112,6 +121,8 @@ def require_completable(manifest: IntakeUploadManifest) -> None:
         )
     if manifest.status != STATUS_UPLOADING:
         _refuse(f"the upload is {manifest.status}; it cannot be completed")
+    if direct.is_direct(manifest) and manifest.s3_upload_id:
+        return
     missing = missing_parts(manifest)
     if missing or not manifest.s3_upload_id:
         _refuse(
@@ -132,6 +143,14 @@ def part_list(manifest: IntakeUploadManifest) -> list[dict[str, Any]]:
         {"PartNumber": n, "ETag": f'"{manifest.parts_detail[str(n)]["etag"]}"'}
         for n in range(1, manifest.expected_parts + 1)
     ]
+
+
+def parts_of(client: Any, manifest: IntakeUploadManifest) -> list[dict[str, Any]]:
+    """The parts to complete: the recorded ones, or for a direct record the
+    ones the store holds, checked (``_intake_direct.parts_to_complete``)."""
+    if direct.is_direct(manifest):
+        return direct.parts_to_complete(client, manifest)
+    return part_list(manifest)
 
 
 def object_of_record(client: Any, manifest: IntakeUploadManifest) -> str | None:
@@ -184,7 +203,7 @@ def finish_multipart(client: Any, manifest: IntakeUploadManifest) -> str:
             Bucket=manifest.target_bucket,
             Key=manifest.target_key,
             UploadId=manifest.s3_upload_id,
-            MultipartUpload={"Parts": part_list(manifest)},
+            MultipartUpload={"Parts": parts_of(client, manifest)},
         )
     except (ClientError, BotoCoreError) as exc:
         return _refused(client, manifest, exc)
