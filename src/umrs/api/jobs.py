@@ -58,7 +58,7 @@ from ..jobs.store import (
     JobStore,
     cross_site_venue_refusal,
 )
-from .job_plans import refuse_unplanned, refuse_unplanned_rerun
+from .job_plans import refuse_unplanned, rerun_jobs
 from .job_plans import register as _register_plan_routes
 from .read_cursor import decode_cursor, encode_cursor, scope_key
 from .read_fields import FieldsError, parse_fields, project
@@ -1072,6 +1072,40 @@ def _enforce_hpc_user_work(
         raise_typed(platform_error(refused))
 
 
+def _refuse_rerun(
+    request: Request, caller: CallerIdentity, store: JobStore, job: Job
+) -> None:
+    """The checks of a first start, for *job* and all that its retry can run."""
+    from ..orchestrator.hpc_identity import platform_error
+    from ..server.hpc_user_work import job_user_work_refusal
+
+    jobs = rerun_jobs(store, job)
+    refuse_unplanned(store, job.project_id, [(j.job_type, j.spec) for j in jobs])
+    for one in {_start_key(j): j for j in jobs}.values():  # a batch is many alike
+        _refuse_unscoped_rerun(request, caller, one)
+        refused = job_user_work_refusal(one)
+        if refused is not None:
+            raise_typed(platform_error(refused))
+
+
+def _start_key(job: Job) -> tuple[Any, ...]:
+    """What the checks of :func:`_refuse_rerun` read of *job*."""
+    names = ("workflow_name", "source_path", "workflow_version", "venue")
+    read = [str(job.spec.get(name) or "") for name in names]
+    verified = str(job.spec.get("verified_project_id") or "")
+    return (job.job_type, job.user_id, job.project_id, verified, *read)
+
+
+def _refuse_unscoped_rerun(request: Request, caller: CallerIdentity, job: Job) -> None:
+    """A work level's request needs its ``workflow:<name>`` grant, as trigger."""
+    from .scope_tokens import require_grant, scope_of
+
+    if job.job_type != JobType.WORKFLOW_RUN:
+        return
+    claims = scope_of(request, user=caller.user_id or "", project=job.project_id)
+    require_grant(claims, f"workflow:{job.spec.get('workflow_name')}")
+
+
 # Data releases a knowledge export carries only through POST /knowledge/export,
 # which gates them on the verified caller (owner, data class, licence) and
 # audits them; a raw spec here skipped both (review chunk-data-2, 2026-10-10).
@@ -1615,7 +1649,12 @@ async def list_job_manifests(
     operation_id="job_cancel",
     response_model=JobActionResponse,
     summary="Cancel a job",
-    description="Cancel a job. Stops scheduling further attempts but does not kill running backend jobs.",
+    description=(
+        "Cancel a job and stop scheduling further attempts. A script job that "
+        "runs on Slurm is cancelled there too; the message says when it may still "
+        "run. Work on other backends is asked to stop; an endpoint is stopped "
+        "with its own stop call."
+    ),
 )
 async def cancel_job(
     job_id: str,
@@ -1633,23 +1672,28 @@ async def cancel_job(
     uninterruptible sub-passes (the HF single-snapshot opacity, named
     6b-3a) the interrupt lands at pass boundary, never silently dropped.
     A fan-out parent takes the children that have not ended with it, and
-    each of them is broadcast.
+    each of them is broadcast. A script job is cancelled on Slurm as well,
+    and the message says what Slurm answered.
     """
     try:
         job = store.get_job(job_id)
         _enforce_job_access(caller, job, action="cancel")
 
+        from ..jobs.hpc_script_cancel import stop_scripts
         from ..jobs.workflow_run import cancel_job_and_run
 
         # A workflow_run's run is cancelled too, also when the durable job had
         # ended (the 409 below); never after another store error (F2). Off
         # the event loop: a parent may take a thousand jobs with it.
-        await asyncio.to_thread(cancel_job_and_run, store, job, reason=reason)
+        cancelled = await asyncio.to_thread(
+            cancel_job_and_run, store, job, reason=reason
+        )
+        on_slurm = await asyncio.to_thread(stop_scripts, store, cancelled)
         return JobActionResponse(
             job_id=job_id,
             action="cancel",
             success=True,
-            message=f"Job cancelled: {reason}",
+            message=". ".join(filter(None, [f"Job cancelled: {reason}", on_slurm])),
         )
 
     except JobNotFoundError:
@@ -1944,10 +1988,13 @@ async def presign_for_attempt(
 )
 async def reproduce_job(
     job_id: str,
+    request: Request,
     caller: CallerIdentity = Depends(get_caller_identity),
     store: JobStore = Depends(get_job_store),
 ) -> dict[str, Any]:
-    """Reproduce (replay) one job through the durable runtime (G-P7-2).
+    """Reproduce (replay) one job through the durable runtime (G-P7-2). It
+    starts work, so the checks of a first start apply again: the project's plan
+    policy, the work level's grant for a workflow, and HPC admission.
     # auth: verified
     """
     # auth: verified
@@ -1957,7 +2004,7 @@ async def reproduce_job(
         raise_typed(PlatformError.jobs("not_found", f"Job not found: {job_id}"))
     _enforce_job_access(caller, job, action="reproduce")
     _enforce_own_site_row(job, store)
-    refuse_unplanned_rerun(store, job)
+    _refuse_rerun(request, caller, store, job)
     drift = _drift_window(store, job_id)
     try:
         await asyncio.to_thread(store.retry_job, job_id)

@@ -613,6 +613,18 @@ def test_a_reproduce_that_reruns_no_script_child_is_unchanged(server):
     assert _reproduce(server, "other").status_code == 200  # no child of that parent
 
 
+def test_a_reproduce_is_admitted_to_the_cluster_as_a_first_start_is(server, monkeypatch):
+    """An administrator's hosted session is admitted as an ordinary user's."""
+    job = server.store.jobs["old"] = _member("old", JobType.HPC_SCRIPT, SPEC)
+    job.project_id = "proj-x"  # not a project of the site
+    headers = _h(project="proj-x")
+    monkeypatch.setattr(access, "user_is_admin", lambda _user: True)
+    with access.without_admin():
+        _refused(_reproduce(server, "old", headers), 403, "hpcaccess.project_not_allowed")
+    assert server.store.retried == []
+    assert _reproduce(server, "old", headers).status_code == 200
+
+
 def test_an_unreadable_policy_refuses_a_direct_script_job(server):
     server.store.db_pool.broken = True
     _refused(_direct(server), 503, "jobs.policy_unavailable")

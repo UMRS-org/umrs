@@ -127,10 +127,13 @@ def _compute_operations() -> list[Operation]:
         ),
         _operation(
             "endpoint_stop",
-            "POST",
-            "/umrs/jobs/{job_id}/cancel",
-            "Stop an inference endpoint by cancelling its durable provisioning job.",
-            {"job_id": _string("Endpoint provisioning job ID.")},
+            "DELETE",
+            "/umrs/endpoints/{job_id}/deprovision",
+            "Stop an inference endpoint and release its GPUs. Answers 'stopped', or "
+            "'stopping' while its job still ends; anything else is an error and the "
+            "endpoint may still run. Only an endpoint that your own user started can "
+            "be stopped; another member of the project may be using it.",
+            {"job_id": _string("job_id of endpoint_provision or endpoint_list.")},
             required=("job_id",),
             locations={"job_id": "path"},
             risk="elevated",

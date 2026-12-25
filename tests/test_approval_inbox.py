@@ -200,6 +200,21 @@ class TestRoutes:
         again = client.post("/umrs/companion/approvals/a-1/decision", json={"decision": "once"})
         assert again.status_code == 409
 
+    @pytest.mark.parametrize(
+        "mark", [{"x-umrs-actor": "agent"}, {"x-r4-actor": "agent"}, {"x-r4-scope": "t"}]
+    )
+    def test_an_agent_cannot_answer(self, mark):
+        tool_approvals.request_approval("loop-a", 1, ACTION, approval_id="a-1", user_id="alice")
+        url = "/umrs/companion/approvals/a-1/decision"
+        refused = _app("alice").post(url, json={"decision": "once"}, headers=mark)
+        assert refused.status_code == 403
+        assert refused.headers["x-platform-error-code"] == "companion.forbidden"
+        assert "person" in refused.json()["detail"]
+        assert tool_approvals.get("a-1")["status"] == "pending"
+        person = _app("alice").post(url, json={"decision": "once"}, headers={"x-r4-actor": "user"})
+        assert person.status_code == 200
+        assert tool_approvals.get("a-1")["decided_by"] == "alice"
+
     def test_always_flips_loop_to_auto_without_an_extension(self, monkeypatch):
         from umrs.api import loop as loop_api
         from umrs.knowledge.loop import LoopPhase, LoopStatus, ResearchLoop

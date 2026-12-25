@@ -437,6 +437,20 @@ class TestLoopBudget:
         assert ok.status_code == 200
         assert ok.json()["budget"]["max_wall_clock_hours"] == 2.0
 
+    @pytest.mark.parametrize("mark", ["x-r4-actor", "x-umrs-actor"])
+    def test_an_agent_cannot_set_the_limits(self, mark) -> None:
+        store = ProjectStore(_BudgetConn())
+        store.create("p-own", owner_id="alice")
+        for body in ({"max_gpu_hours": 9.0}, {"require_plan": False}):
+            r = _client(store).put(
+                "/umrs/projects/p-own/budget",
+                json=body,
+                headers={**_headers("alice"), mark: "agent"},
+            )
+            assert r.status_code == 403, r.text
+            assert r.headers["x-platform-error-code"] == "projects.forbidden"
+        assert store.get_budget("p-own")["max_gpu_hours"] == 0.0
+
 
 # ── ADR-062 (D-51): per-project data class ──────────────────────────────
 

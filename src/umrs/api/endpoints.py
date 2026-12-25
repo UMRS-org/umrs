@@ -67,6 +67,7 @@ from ..orchestrator.readiness import get_readiness_poller
 from ..orchestrator.registry_route import gate_rows
 from ..orchestrator.role_probes import ROLE_PROBES
 from ..shared.auth import JWTError, resolve_jwt_secret, validate_jwt
+from ..shared.compat_names import is_agent_request
 from .audit_events import emit_audit as _emit_audit
 from .audit_events import query_audit_events as _query_audit_events
 from .typed_errors import PlatformError, raise_typed
@@ -418,6 +419,26 @@ def _forbid_unless_manager(
         raise_typed(
             PlatformError.endpoints("not_found", "Endpoint not found"),
         )
+
+
+def _caller_is_agent(request: Request) -> bool:
+    """Whether the request carries an agent's mark."""
+    return is_agent_request(request.headers)
+
+
+def _forbid_agent_on_others(endpoint: RegisteredEndpoint, user_id: Any) -> None:
+    """An agent stops only what its own user started; a person of the project
+    may still stop any project endpoint. A row without an owner is refused."""
+    owner = endpoint_owner_id(endpoint)
+    if owner and owner == user_id:
+        return
+    raise_typed(
+        PlatformError.endpoints(
+            "forbidden",
+            "An agent can stop only an endpoint that its own user started. "
+            "A person of the project can stop this one.",
+        ),
+    )
 
 
 def _require_identity_for_mutation(project_id: str | None, action: str) -> None:
@@ -4488,6 +4509,7 @@ async def deprovision_endpoint(
     registry: EndpointRegistry = Depends(get_registry),
     is_admin: bool = Depends(_caller_is_admin),
     requesting_user: str | None = Depends(_get_requesting_user),
+    is_agent: bool = Depends(_caller_is_agent),
 ) -> None:
     """Deprovision (stop and cleanup) an endpoint."""
     from ..orchestrator.service import get_orchestration_service
@@ -4502,6 +4524,8 @@ async def deprovision_endpoint(
     _forbid_unless_manager(
         endpoint, project_id, user_id=requesting_user, is_admin=is_admin
     )
+    if is_agent is True:  # an in-process caller leaves the Depends default
+        _forbid_agent_on_others(endpoint, requesting_user)
     _refuse_co_served(endpoint, "stop")
 
     service = get_orchestration_service()

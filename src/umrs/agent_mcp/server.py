@@ -6,7 +6,7 @@ import json
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -213,6 +213,8 @@ class UMRSAgentMCPServer:
             return self._guide(arguments)
         if name == "endpoint_list":
             return self._endpoint_list(arguments)
+        if name == "endpoint_stop":
+            return self._endpoint_stop(arguments)
         if name == "workflow_wait":
             return self._workflow_wait(arguments)
         if name == "workflow_upload":
@@ -270,6 +272,19 @@ class UMRSAgentMCPServer:
         if not include_stopped or not model:
             return self._format(result)
         return self._format(self._filter_endpoint_model(result, str(model)))
+
+    def _endpoint_stop(self, arguments: dict[str, Any]) -> ToolResult:
+        """The route answers an ended endpoint with an empty 204: say so."""
+        operation = self._operations["endpoint_stop"]
+        problem = argument_problem(operation, arguments)
+        if problem:
+            return ToolResult(problem, True)
+        path, _query, _body = operation.split(arguments)
+        result = self.transport.request(operation.method, path)
+        if result.status == 204:
+            body = {"job_id": arguments["job_id"], "status": "stopped"}
+            result = replace(result, body=body)
+        return self._format(result)
 
     def _filter_endpoint_model(self, result: HTTPResult, model: str) -> HTTPResult:
         body = result.body

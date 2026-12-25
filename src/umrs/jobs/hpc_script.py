@@ -6,8 +6,10 @@ submits it on the login node via the SSH ControlMaster and owns the
 lifecycle mapping (squeue/sacct → attempt states). A job array gets one
 status from all its tasks (:mod:`.hpc_array`).
 
-Ref grammar: ``hpc_script|script=<path>|slurm=<job-id>`` (slurm is the
-scheduler-side id; the durable job id remains the caller's handle).
+Ref grammar: ``hpc_script|script=<path>|slurm=<job-id>[|cluster=<name>]``
+(slurm is the scheduler-side id; the durable job id remains the caller's
+handle; cluster is there when ``sbatch`` named one, ``--clusters``: job ids
+are per cluster).
 
 ADR-112 wave D (plan §6 C/D.0 D2): each submit writes the usage ledger
 (pending before ``sbatch``, binding; submitted after the job id), and the
@@ -26,7 +28,7 @@ from .hpc_array import MISSING_SINCE, array_result, is_terminal
 from .models import Job, JobAttempt, JobType
 from .monitor import AttemptCheckResult, BackendStatusChecker
 
-_SLURM_SUBMIT_RE = re.compile(r"Submitted batch job (\d+)")
+_SLURM_SUBMIT_RE = re.compile(r"Submitted batch job (\d+)(?: on cluster (\S+))?")
 
 
 def _valid_sbatch_args(args: object) -> bool:
@@ -153,10 +155,23 @@ class HpcScriptBackend:
         result = await ssh.run_remote(
             _sbatch_command(script_path, spec["sbatch_args"]), timeout=60
         )
-        slurm_id = _submitted_id(result, unit)
+        slurm_id, cluster = _submitted(result, unit)
         attempt.metrics["slurm_job_id"] = slurm_id
         _ledger_after("submitted", unit, slurm_id, None)
-        return f"hpc_script|script={script_path}|slurm={slurm_id}"
+        ref = f"hpc_script|script={script_path}|slurm={slurm_id}"
+        return f"{ref}|cluster={cluster}" if cluster else ref
+
+    async def withdraw_job(self, backend_ref: str) -> None:
+        """Cancel the Slurm job just submitted: its durable job was cancelled
+        while ``sbatch`` ran. Raises when Slurm does not take the cancel."""
+        from .hpc_script_cancel import scancel, slurm_job_of
+
+        job = slurm_job_of(backend_ref)
+        if job is None or self._ssh_factory is None:
+            return
+        refused = await scancel(await self._ssh_factory(), [job.id], job.cluster)
+        if refused:
+            raise RuntimeError(f"{job} may still run: {refused}")
 
 
 def _ledger_pending(job: Job, attempt: JobAttempt, identity: Any, spec: dict) -> Any:
@@ -186,11 +201,12 @@ def _ledger_after(op: str, unit: Any, *args: Any) -> None:
     write_after(op, unit, *args)
 
 
-def _submitted_id(result: Any, unit: Any) -> str:
-    """The Slurm job id ``sbatch`` printed; a refusal is ``not_submitted``."""
+def _submitted(result: Any, unit: Any) -> tuple[str, str]:
+    """The Slurm job id ``sbatch`` printed and the cluster it named ('' for
+    the login's own); a refusal is ``not_submitted``."""
     m = _SLURM_SUBMIT_RE.search(result.stdout) if result.ok else None
     if m is not None:
-        return m.group(1)
+        return m.group(1), m.group(2) or ""
     _ledger_after("not_submitted", unit, "sacct")
     if not result.ok:
         raise RuntimeError(
