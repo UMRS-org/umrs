@@ -1782,6 +1782,8 @@ def _store_artifacts_in_db_sync(
                 fresh = desc.get("artifact_id", "")
                 try:
                     await _store_one_artifact(store, desc, project_id, stored.deduped)
+                    if desc.get("artifact_id", "") != fresh:
+                        await _widen_stored(store, desc, project_id, contributor)
                     written.add(index)
                 except Exception as exc:  # noqa: BLE001 — per-artifact, named below
                     errors[index] = str(exc) or type(exc).__name__
@@ -1851,6 +1853,18 @@ async def _store_one_artifact(
     if held_by and held_by != fresh:  # a concurrent upload stored the bytes
         deduped[fresh] = held_by
         desc["artifact_id"] = held_by
+
+
+async def _widen_stored(
+    store: Any, desc: dict[str, Any], project_id: str, contributor: Any
+) -> None:
+    """S-W3b: the project held these bytes already. A proposal another work
+    level made of them is shown to this ingest's caller too; else the upload
+    succeeds and its own document is missing from every answer."""
+    graph_id = str(getattr(contributor, "graph_id", "") or "")
+    await store.widen_document(
+        desc["artifact_id"], project_id, graph_id, **_scope_kwargs(desc)
+    )
 
 
 def _drop_rowless(
@@ -2599,7 +2613,7 @@ async def _write_rows(
     job (ADR-108 D-4) writes and tags them in one transaction."""
     try:
         if scope is not None:
-            await _write_scoped_rows(store, nodes, edges, scope)
+            await _write_scoped_rows(store, nodes, edges, scope, artifact_id)
         else:
             for node in nodes:
                 await store.upsert_node(node)
@@ -2617,28 +2631,41 @@ async def _write_rows(
 
 
 async def _write_scoped_rows(
-    store: Any, nodes: list, edges: list, scope: tuple[str, str]
+    store: Any,
+    nodes: list,
+    edges: list,
+    scope: tuple[str, str],
+    artifact_id: str = "",
 ) -> None:
     """ADR-108 D-4 (S-W3a): a scoped pass's upserts and their ``scope_path``
     tags on one connection in one transaction, so no proposed row is
     committed untagged (it would read as a root proposal). The rows are
-    already proposed (``_tiered_rows``); ``tag_graph_rows`` tags only
-    untagged proposed rows."""
-    from umrs.knowledge.scope_tagging import tag_graph_rows
+    already proposed (``_tiered_rows``); only rows this pass adds are tagged.
+    ``artifact_id``: the document they belong to, which another caller may
+    have ingested too since (``document_scope``)."""
+    from umrs.knowledge.scope_tagging import document_scope, missing_rows
 
-    project_id, scope_path = scope
+    project_id, path = scope
     async with store._pool.acquire() as conn, conn.transaction():
+        tag = await document_scope(conn, project_id, artifact_id, path) if artifact_id else path
+        new = await missing_rows(
+            conn, [n.node_id for n in nodes], [e.edge_id for e in edges]
+        )
         for node in nodes:
             await store.upsert_node(node, conn=conn)
         for edge in edges:
             await store.upsert_edge(edge, conn=conn)
-        await tag_graph_rows(
-            conn,
-            project_id,
-            [n.node_id for n in nodes],
-            [e.edge_id for e in edges],
-            scope_path,
-        )
+        await _tag_new_rows(conn, project_id, new, tag)
+
+
+async def _tag_new_rows(
+    conn: Any, project_id: str, new: tuple[list[str], list[str]], tag: str | None
+) -> None:
+    """Tag the added ``(node ids, edge ids)``; nothing without a tag."""
+    from umrs.knowledge.scope_tagging import tag_graph_rows
+
+    if tag:
+        await tag_graph_rows(conn, project_id, *new, tag)
 
 
 # A re-extraction (ADR-116 extractor bump) writes new semantic rows beside
@@ -4290,7 +4317,7 @@ def _chunk_content(
 # ADR-118 D-7: the tier of the artifact's file node and of its stored chunks.
 _DOCUMENT_TIERS_SQL = (
     "SELECT n.node_type = 'file', n.status, n.content->>'origin_actor', "
-    "n.content->>'job_id' FROM knowledge_nodes n "
+    "n.content->>'job_id', n.scope_path FROM knowledge_nodes n "
     "WHERE n.node_id IN (SELECT unnest($1::text[]) "
     "UNION SELECT e.source_id FROM knowledge_edges e "
     "WHERE e.target_id = ANY($1::text[]) AND e.relation_type = 'part_of') "
@@ -4344,16 +4371,35 @@ def _stored_stamp(rows: list[Any]) -> dict[str, Any]:
     return {key: value for key, value in stamp.items() if value}
 
 
-async def _tag_chunks(conn: Any, target: _ChunkTarget, count: int, job: Any) -> None:
-    """ADR-108 D-4: a scoped job's chunk rows carry its ``scope_path``."""
-    from umrs.knowledge.scope_tagging import tag_graph_rows
+async def _chunk_scope(conn: Any, target: _ChunkTarget, job: Any) -> str | None:
+    """ADR-108 D-4: the tag of the chunks this write adds. A document's chunks
+    share one: that of its stored proposed chunks or, for a job without a
+    scope (a re-embed), of its proposed file node; else the job's scope."""
+    from umrs.knowledge.scope_tagging import document_scope
 
     scope = _job_scope(job, target.project_id)
+    ids = [target.file_node_id, target.chunk_id(0)]
+    rows = await conn.fetch(_DOCUMENT_TIERS_SQL, ids)
+    # A chunk (row[0] false) before the file node.
+    stored = sorted((r for r in rows if r[1] == "proposed"), key=lambda r: bool(r[0]))
+    if stored and (scope is None or not stored[0][0]):
+        return stored[0][4]
     if scope is None:
-        return
-    nodes = [target.chunk_id(i) for i in range(count)]
-    edges = [_chunk_edge_id(target, i) for i in range(count)]
-    await tag_graph_rows(conn, target.project_id, nodes, edges, scope[1])
+        return None
+    return await document_scope(conn, target.project_id, target.artifact_id, scope[1])
+
+
+async def _new_chunk_rows(
+    conn: Any, target: _ChunkTarget, count: int
+) -> tuple[list[str], list[str]]:
+    """The chunk and edge ids of the first ``count`` chunks not stored yet."""
+    from umrs.knowledge.scope_tagging import missing_rows
+
+    return await missing_rows(
+        conn,
+        [target.chunk_id(i) for i in range(count)],
+        [_chunk_edge_id(target, i) for i in range(count)],
+    )
 
 
 async def _write_chunk(
@@ -4507,11 +4553,13 @@ async def _write_embedded_chunks(
             logger.info("embed: %s keeps its established chunks", artifact_id)
             result.skipped += 1
             return
+        scope_tag = await _chunk_scope(conn, target, job)
+        new = await _new_chunk_rows(conn, target, len(pairs))
         md5s = [
             await _write_chunk(store, conn, target, i, chunk, vector, model_name, tier)
             for i, (chunk, vector) in enumerate(pairs)
         ]
-        await _tag_chunks(conn, target, len(pairs), job)
+        await _tag_new_rows(conn, project_id, new, scope_tag)
         removed = await _drop_chunks_from(conn, target, len(pairs), cap) if pairs else 0
         stale = await _drop_stale_vectors(conn, target, md5s, model_name)
     result.nodes_embedded += len(pairs)

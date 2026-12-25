@@ -384,6 +384,56 @@ def test_a_scoped_reader_of_a_review_surface_keeps_its_scope(
     assert seen == VIEWERS["loop"][1] - ({"promoted"} if read == "inbox" else set())
 
 
+def _inbox_ids(client: Any, w: World) -> tuple[set[str], set[str]]:
+    """(every node the inbox names, ends of its edges included; its chunks)."""
+    inbox = _ok(client.get(f"/umrs/knowledge/graphs/{w.graph}/proposed"))
+    ids = {row["id"] for row in inbox["nodes"]}
+    ends = {row[end] for row in inbox["edges"] for end in ("source_id", "target_id")}
+    return ids | ends, {i for i in ids if i.startswith("node-chunk-")}
+
+
+def test_a_person_opens_every_row_the_inbox_lists_before_establishing_it(
+    http: Any, world: World
+) -> None:
+    client = http(None)
+    nodes, chunks = _inbox_ids(client, world)
+    assert world.chunk("sibling") in chunks
+    base = f"/umrs/knowledge/graphs/{world.graph}/nodes"
+    for node in nodes:
+        assert client.get(f"{base}/{node}", params={"review": 1}).status_code == 200, node
+    for chunk in chunks:
+        response = client.get(f"/umrs/rag/passages/{chunk}", params={"review": 1})
+        assert response.status_code == 200, chunk
+    url = world.chunk("sibling")
+    node = _ok(client.get(f"{base}/{url}", params={"review": 1}))["node"]
+    passage = _ok(client.get(f"/umrs/rag/passages/{url}", params={"review": 1}))
+    for shown in (node, passage):
+        assert (shown["tier"], shown["scope_path"]) == ROWS["sibling"]
+
+
+def _review_statuses(client: Any, w: World, **headers: str) -> set[int]:
+    node = w.chunk("sibling")
+    return {
+        client.get(url, params={"review": 1}, headers=headers).status_code
+        for url in (
+            f"/umrs/knowledge/graphs/{w.graph}/nodes/{node}",
+            f"/umrs/rag/passages/{node}",
+        )
+    }
+
+
+def test_only_a_person_who_may_establish_opens_a_proposal(
+    http: Any, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from umrs.api import knowledge_graphs
+
+    assert _review_statuses(http(None), world) == {200}
+    assert _review_statuses(http(None), world, **{"x-r4-actor": "agent"}) == {403}
+    assert _review_statuses(http(OWN), world) == {404}, "a scope is never left by a review"
+    monkeypatch.setattr(knowledge_graphs, "_graph_admits_write", lambda *_a: False)
+    assert _review_statuses(http(None), world) == {404}
+
+
 def test_the_corpus_stats_count_what_the_listing_lists(http: Any, world: World) -> None:
     for scope, listed in ((None, 7), (OWN, 4)):
         stats = _ok(http(scope).get("/umrs/rag/stats"))

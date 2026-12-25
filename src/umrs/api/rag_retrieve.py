@@ -48,7 +48,7 @@ from umrs.knowledge.retrieval.types import (
     Reranker,
     RetrieveSpec,
 )
-from umrs.scopes.visibility import ReadScope
+from umrs.scopes.visibility import EVERY_ROW, ReadScope
 
 from .typed_errors import PlatformError, raise_typed
 
@@ -64,7 +64,7 @@ LEGACY_TOP_K = 5  # the pre-ADR-093 /rag/query default, for threshold mode
 
 _NODE_SQL = (
     "SELECT n.project_id, n.graph_id, n.visibility, n.content->>'chunk_index', "
-    "n.content->>'artifact_id' "
+    "n.content->>'artifact_id', n.status, n.scope_path "
     "FROM knowledge_nodes n WHERE n.node_id = %s AND n.content->>'kind' = 'chunk' "
     "AND {visible}"
 )
@@ -509,6 +509,25 @@ def _passage_body(
     return center.text, center.span, list(chunk_range(center))
 
 
+def _node_row(db: Any, node_id: str, reads: ReadScope) -> tuple | None:
+    visible, params = reads.rows("n")
+    rows = query_rows(db, _NODE_SQL.format(visible=visible), (node_id, *params))
+    return rows[0] if rows else None
+
+
+def _review_reads(request: Request, db: Any, node_id: str) -> ReadScope | None:
+    """``review=1``: every scope's proposals, for a person who may write the
+    chunk's graph (``knowledge_graphs.review_scope``)."""
+    from .knowledge_graphs import _refuse_agent_promotion, review_scope
+
+    _refuse_agent_promotion(request)
+    row = _node_row(db, node_id, EVERY_ROW)
+    if row is None:
+        return None
+    owner = str(row[0] or "")
+    return review_scope(request, row_graph_id(owner, str(row[1] or "")), owner)
+
+
 def fetch_passage(
     request: Request,
     db: Any,
@@ -516,22 +535,23 @@ def fetch_passage(
     node_id: str,
     window: int,
     max_chars: int,
+    review: bool = False,
 ) -> dict[str, Any] | None:
     """One chunk (and up to ``window`` neighbours each side), or ``None`` when
-    the caller may not see it — existence is not disclosed."""
+    the caller may not see it — existence is not disclosed. ``review`` opens
+    a proposal of any work level for the person who reviews it."""
     from .rag_spine import _artifact_fetcher
     from .scope_tokens import read_scope
 
-    reads = read_scope(request)
-    visible, scope_params = reads.rows("n")
-    rows = query_rows(db, _NODE_SQL.format(visible=visible), (node_id, *scope_params))
-    if not rows or not node_visible(request, db, project_id, rows[0]):
+    reads = _review_reads(request, db, node_id) if review else read_scope(request)
+    row = None if reads is None else _node_row(db, node_id, reads)
+    if reads is None or row is None or not node_visible(request, db, project_id, row):
         return None
-    index = rows[0][3]
+    index, tier, scope_path = row[3], row[5], row[6]
     center = Candidate(
         node_id=node_id, chunk_index=int(index) if str(index or "").isdigit() else 0
     )
-    pieces = _scoped(db, rows[0], center, _window(center, window), reads)
+    pieces = _scoped(db, row, center, _window(center, window), reads)
     hydrate(db, pieces, _artifact_fetcher(), reads=reads)
     text, span, covered = _passage_body(center, pieces)
     return {
@@ -543,6 +563,8 @@ def fetch_passage(
         "window": window,
         "chunks": covered,
         "text_source": center.text_source,
+        "tier": tier,
+        "scope_path": scope_path,
     }
 
 
@@ -552,8 +574,10 @@ async def get_passage(
     project_id: str | None = Query(None),
     window: int = Query(0, ge=0, le=2),
     max_chars: int = Query(4000, ge=1, le=4000),
+    review: bool = Query(False, description="Open a proposal of any scope to review it"),
 ) -> dict[str, Any]:
     """The full text of one retrieved passage (the retrieve verb's handle).
+    ``review`` opens a chunk the review inbox lists.
     # auth: verified
     """
     from . import rag as rag_api
@@ -561,7 +585,7 @@ async def get_passage(
     _user, verified = rag_api._require_rag_scope(request, project_id, write=False)
     db = _db(request)
     found = await asyncio.to_thread(
-        fetch_passage, request, db, project_id or verified, node_id, window, max_chars
+        fetch_passage, request, db, project_id or verified, node_id, window, max_chars, review
     )
     if found is None:
         raise_typed(PlatformError.rag("not_found", "passage not found"))

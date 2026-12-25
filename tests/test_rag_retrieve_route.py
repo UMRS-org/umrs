@@ -432,7 +432,8 @@ def _passage_client(
         def execute(self, sql, params=None):
             self.calls.append((sql, params))
             if "n.node_id = %s" in sql:
-                self.rows = [(owner, graph, visibility, "0", "a")] if params[0] in rows else []
+                row = (owner, graph, visibility, "0", "a", "established", None)
+                self.rows = [row] if params[0] in rows else []
             elif "IS NOT DISTINCT FROM" in sql:
                 ids, *centre, _project, _paths = params
                 self.rows = [(n,) for n in ids if list(scope.get(n, ())) == centre]
@@ -471,6 +472,8 @@ def test_a_visible_passage_comes_back_with_its_full_text(monkeypatch):
         "window": 0,
         "chunks": [0, 0],
         "text_source": "artifact",
+        "tier": "established",
+        "scope_path": None,
     }
 
 

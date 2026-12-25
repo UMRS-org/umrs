@@ -39,7 +39,7 @@ from umrs.knowledge.graph_registry import (
     GraphRegistryStore,
     graph_id_is_default,
 )
-from umrs.scopes.visibility import ReadScope
+from umrs.scopes.visibility import EVERY_ROW, ReadScope
 
 from ._access import (
     catalog_graph_ids,
@@ -1025,6 +1025,9 @@ async def list_proposed_rows(
     run is reachable past the newest ``limit`` rows. A person sees the
     proposals of every work-level scope, each with its ``scope_path``; a
     request under a scope only those its scope reads (ADR-108 D-4).
+    ``?review=1`` on ``GET {graph_id}/nodes/{id}`` and
+    ``GET /umrs/rag/passages/{id}`` opens a listed row before it is
+    established.
     """
     graph = _registry(request).resolve_graph(graph_id)
     scope = CallerScope(
@@ -1281,7 +1284,9 @@ async def _knowledge_pool(request: Request) -> Any:
     return pool
 
 
-def _knowledge_store(pool: Any, reads: ReadScope | None = None) -> KnowledgeStore:
+def _knowledge_store(pool: Any, reads: ReadScope) -> KnowledgeStore:
+    """``reads``: whose rows the store's lists hold; a write that must find
+    the row it changes passes ``EVERY_ROW``."""
     from umrs.knowledge.store import KnowledgeStore
 
     return KnowledgeStore(pool, reads=reads)
@@ -1317,6 +1322,17 @@ def _graph_admits_write(
     return graph_writable(
         kind=meta.kind, project_id=meta.project_id, owner_id=meta.owner_id, caller=scope
     )
+
+
+def review_scope(request: Request, graph_id: str, row_project: str) -> ReadScope | None:
+    """Who opens one proposal by its id to review it (``review=1``): a person
+    who may establish it sees those of every work level, each labelled with
+    its ``scope_path``. An agent is refused by name; None when the caller may
+    not write the graph (the route's 404, as on establish)."""
+    _refuse_agent_promotion(request)
+    if not _graph_admits_write(request, graph_id, row_project, get_caller_scope(request)):
+        return None
+    return read_scope(request).for_review()
 
 
 async def _require_establishable(
@@ -1373,7 +1389,7 @@ async def establish_node(
     await _require_establishable(
         request, pool, graph_id=graph_id, kind="node", row_id=node_id, identity=identity
     )
-    store = _knowledge_store(pool)
+    store = _knowledge_store(pool, EVERY_ROW)
     established_by = (identity.user_id or "user").strip() or "user"
     refs = list(body.evidence_refs) if body else []
     confidence = body.confidence if body else None
@@ -1410,7 +1426,7 @@ async def establish_edge(
     await _require_establishable(
         request, pool, graph_id=graph_id, kind="edge", row_id=edge_id, identity=identity
     )
-    store = _knowledge_store(pool)
+    store = _knowledge_store(pool, EVERY_ROW)
     established_by = (identity.user_id or "user").strip() or "user"
     refs = list(body.evidence_refs) if body else []
     confidence = body.confidence if body else None

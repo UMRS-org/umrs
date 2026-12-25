@@ -49,7 +49,8 @@ _EVIDENCE_FIELDS = 6
 
 _NODE_SQL = (
     "SELECT n.node_id, n.label, n.node_type, n.node_class, n.status, n.attrs, "
-    "n.content, n.invalidated_at, n.invalid_reason, n.created_at, n.updated_at "
+    "n.content, n.invalidated_at, n.invalid_reason, n.created_at, n.updated_at, "
+    "n.scope_path "
     "FROM knowledge_nodes n WHERE n.node_id = $6 "
     f"AND {scope_sql('n')}"
 )
@@ -150,6 +151,8 @@ def _node_block(row: Mapping[str, Any], ctx: TypingContext | None) -> dict[str, 
     node["missing"] = _missing(row["node_class"], attrs, ctx)
     node["created_at"] = _stamp(row["created_at"])
     node["updated_at"] = _stamp(row["updated_at"])
+    if row.get("scope_path"):
+        node["scope_path"] = row["scope_path"]
     if row["invalidated_at"] is not None:
         node["invalidated"] = {
             "at": _stamp(row["invalidated_at"]),

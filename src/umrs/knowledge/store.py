@@ -302,6 +302,16 @@ _EDGE_FOR_PROMOTION_SQL = (
 _NODE_FOR_PROMOTION_SQL = (
     "SELECT status FROM knowledge_nodes WHERE node_id = $1 FOR UPDATE"
 )
+# S-W3b: a document's artifact is promoted with its file node or a chunk, the
+# rows that carry its name and its text. An artifact that stayed proposed was
+# hidden from every reader outside the scope that ingested it, for good. Runs
+# before the node is locked: the artifact is every writer's first lock.
+_PROMOTE_ARTIFACT_SQL = (
+    "UPDATE knowledge_artifacts a SET tier = 'established' FROM knowledge_nodes n "
+    "WHERE n.node_id = $1 AND a.artifact_id = n.content->>'artifact_id' "
+    "AND a.project_id = n.project_id AND a.tier = 'proposed' "
+    "AND (n.node_type = 'file' OR n.content->>'kind' = 'chunk')"
+)
 _REVIEWED_ARRAY = (
     "CASE WHEN jsonb_typeof(n.content->'aliases_reviewed') = 'array' "
     "THEN n.content->'aliases_reviewed' ELSE '[]'::jsonb END"
@@ -312,17 +322,39 @@ _REVIEWED_ARRAY = (
 # statement over both directions; a non-object content is left alone. Both
 # nodes must be in the edge's project ($3): an imported edge may name any
 # node id, and this must never write into, or read a label from, another
-# project.
-_COPY_REVIEWED_ALIASES_SQL = (
+# project. A tagged proposal gives no label away (S-W3b): it is hidden from
+# readers of the other node, who would read it there. Its own promotion
+# copies it then (_COPY_PROMOTED_ALIAS_SQL).
+_SET_REVIEWED_ALIAS = (
     "UPDATE knowledge_nodes n SET content = jsonb_set(n.content, '{aliases_reviewed}', "
     f"{_REVIEWED_ARRAY} || to_jsonb(p.label)), updated_at = now() "
-    "FROM (VALUES ($1::text, $2::text), ($2::text, $1::text)) AS pair(me, partner) "
-    "JOIN knowledge_nodes p ON p.node_id = pair.partner AND p.project_id = $3 "
-    "WHERE n.node_id = pair.me AND n.project_id = $3 "
+)
+_ALIAS_IS_NEW = (
     "AND jsonb_typeof(n.content) = 'object' "
     "AND p.label <> '' AND lower(p.label) <> lower(n.label) "
     f"AND NOT ({_REVIEWED_ARRAY} ? p.label) "
     f"AND jsonb_array_length({_REVIEWED_ARRAY}) < {ALIASES_REVIEWED_MAX}"
+)
+_COPY_REVIEWED_ALIASES_SQL = (
+    f"{_SET_REVIEWED_ALIAS}"
+    "FROM (VALUES ($1::text, $2::text), ($2::text, $1::text)) AS pair(me, partner) "
+    "JOIN knowledge_nodes p ON p.node_id = pair.partner AND p.project_id = $3 "
+    "WHERE n.node_id = pair.me AND n.project_id = $3 "
+    "AND (p.status = 'established' OR p.scope_path IS NULL) "
+    f"{_ALIAS_IS_NEW}"
+)
+# The label of a tagged node ($1) being promoted, into the nodes an established
+# same_as edge joins it to.
+_COPY_PROMOTED_ALIAS_SQL = (
+    f"{_SET_REVIEWED_ALIAS}"
+    "FROM knowledge_nodes p JOIN knowledge_edges e "
+    "ON (e.source_id = p.node_id OR e.target_id = p.node_id) "
+    "AND e.project_id = p.project_id AND e.relation_type = 'same_as' "
+    "AND e.status = 'established' "
+    "WHERE p.node_id = $1 AND p.scope_path IS NOT NULL "
+    "AND n.node_id IN (e.source_id, e.target_id) AND n.node_id <> p.node_id "
+    "AND n.project_id = p.project_id "
+    f"{_ALIAS_IS_NEW}"
 )
 
 
@@ -580,6 +612,23 @@ class KnowledgeStore:
         logger.debug("Artifact inserted: %s (hash=%s)", artifact_id, content_hash)
         return artifact_id
 
+    async def widen_document(
+        self,
+        artifact_id: str,
+        project_id: str,
+        graph_id: str = "",
+        scope_path: str | None = None,
+    ) -> None:
+        """A second caller ingested the bytes of a stored document into
+        ``graph_id`` (``""``: the project's default graph): a proposal another
+        work level made of it is shown to that caller too
+        (``scope_tagging.widen_document``)."""
+        from .scope_tagging import widen_document
+
+        graphs = graph_members(project_id, graph_id)
+        async with self._pool.acquire() as conn, conn.transaction():
+            await widen_document(conn, project_id, artifact_id, graphs, scope_path)
+
     async def _stored_after_race(
         self, artifact_id: str, content_hash: str, project_id: str
     ) -> str:
@@ -821,8 +870,13 @@ class KnowledgeStore:
         value keeps the extraction confidence, never invented). The row is
         locked from the read to the write (one transaction), so a concurrent
         re-ingest is not overwritten with the content read before it.
+
+        A document's file node or chunk takes its artifact with it, and a
+        node written under a work level then gives its label to the nodes an
+        established ``same_as`` edge joins it to (S-W3b).
         """
         async with self._pool.acquire() as conn, conn.transaction():
+            await conn.execute(_PROMOTE_ARTIFACT_SQL, node_id)
             row = await conn.fetchrow(_NODE_FOR_PROMOTION_SQL, node_id)
             if row is None:
                 return False
@@ -834,6 +888,7 @@ class KnowledgeStore:
             merged = _reviewed_content(content, established_by, evidence_refs)
             sets, params = _promotion_sets(merged, confidence)
             sets += ", updated_at=now()"
+            await conn.execute(_COPY_PROMOTED_ALIAS_SQL, node_id)
             await conn.execute(
                 f"UPDATE knowledge_nodes SET {sets} WHERE node_id=$1",
                 node_id,
@@ -856,7 +911,8 @@ class KnowledgeStore:
         promotion on Postgres with UndefinedColumn). Promoting a ``same_as``
         edge also appends each endpoint's label to the other node's
         ``content.aliases_reviewed`` in the same transaction (ADR-116 D-7),
-        which the graph retrieval lane matches beside ``content.aliases``.
+        which the graph retrieval lane matches beside ``content.aliases``; the
+        label of a tagged proposal waits for that node's own promotion.
         """
         async with self._pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(_EDGE_FOR_PROMOTION_SQL, edge_id)

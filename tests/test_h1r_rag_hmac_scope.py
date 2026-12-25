@@ -85,7 +85,7 @@ def seen(monkeypatch):
         record["retrieve"] = (spec.project_id, spec.include_ambient)
         return {"passages": []}
 
-    def fetch(_request, _db, project_id, node_id, _window, _max):
+    def fetch(_request, _db, project_id, node_id, _window, _max, _review):
         record["passage"] = (project_id, node_id, rag_retrieve.is_admin(_request))
         return {"source_id": node_id}
 

@@ -140,7 +140,9 @@ def _lineage_sql(sql: str, params: tuple[Any, ...]) -> tuple[str, list[Any]]:
             values = params[int(match.group(2)) - 1]
             ordered.extend(values)
             return f"{match.group(1)} IN ({', '.join('?' for _ in values)})"
-        ordered.append(params[int(match.group(3)) - 1])
+        value = params[int(match.group(3)) - 1]
+        # An array outside ANY() is only asked whether it is NULL.
+        ordered.append(len(value) if isinstance(value, list) else value)
         return "?"
 
     return _SQL_PARAMETER.sub(parameter, sql), ordered

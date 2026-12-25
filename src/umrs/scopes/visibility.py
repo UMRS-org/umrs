@@ -8,8 +8,9 @@ path (``scope_path``, migration 0151). One predicate decides who reads it:
   only for a caller of the row's own project;
 - **a caller without a scope sees no tagged proposal** in an answer (retrieve,
   query, graph reads, counts). The review surfaces (the review inbox, the
-  artifact listings) use :meth:`ReadScope.for_review`: there a caller without
-  a scope sees every row of the project, with its tier and its scope.
+  by-id reads with ``review=1``, the artifact listings) use
+  :meth:`ReadScope.for_review`: there a caller without a scope sees every row
+  of the project, with its tier and its scope.
 
 The predicate only narrows: the project (and graph) filter of each statement
 stays the outer one. The path comes from the verified token
@@ -94,5 +95,7 @@ def _marks(first: int | None) -> tuple[str, str]:
 
 #: A reader without a scope: established and untagged rows only.
 NO_SCOPE = ReadScope()
+#: The server's own work: no row is hidden.
+EVERY_ROW = ReadScope(everything=True)
 
-__all__ = ["NO_SCOPE", "ReadScope", "edge_visible_sql", "visible_sql"]
+__all__ = ["EVERY_ROW", "NO_SCOPE", "ReadScope", "edge_visible_sql", "visible_sql"]

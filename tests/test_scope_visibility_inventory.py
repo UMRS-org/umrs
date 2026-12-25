@@ -14,10 +14,13 @@ Not seen here: a table name that reaches the SQL as a parameter
 from __future__ import annotations
 
 import ast
+import inspect
 import re
 from collections.abc import Iterator
 from functools import cache
 from pathlib import Path
+
+import pytest
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "umrs"
 _READS = re.compile(r"(?<!DELETE )\b(?:FROM|JOIN)\s+knowledge_(?:nodes|edges|artifacts)\b")
@@ -84,6 +87,7 @@ EXCLUDED = {
     "knowledge/orphan_repair.py": _MAINTENANCE,
     "knowledge/plane_reconciler.py": _WHOLE,
     "knowledge/retrieval/backfill.py": _MAINTENANCE,
+    "knowledge/scope_tagging.py": _WRITE,
     "knowledge/typed_write.py": _WRITE,
     "scopes/visibility.py": "the predicate itself",
     **{
@@ -92,6 +96,8 @@ EXCLUDED = {
             "_EDGE_FOR_PROMOTION_SQL",
             "_NODE_FOR_PROMOTION_SQL",
             "_COPY_REVIEWED_ALIASES_SQL",
+            "_COPY_PROMOTED_ALIAS_SQL",
+            "_PROMOTE_ARTIFACT_SQL",
             "KnowledgeStore.active_artifact_for",
             "KnowledgeStore.establish_node",
             "KnowledgeStore.artifacts_by_canonical_document",
@@ -118,13 +124,15 @@ def _units(body: list[ast.stmt], prefix: str = "") -> Iterator[tuple[str, ast.AS
             yield from _units(node.body, f"{node.name}.")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             yield prefix + node.name, node
-        elif isinstance(node, ast.Assign):
-            yield prefix + ast.unparse(node.targets[0]), node
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+            yield prefix + ast.unparse(target), node
 
 
 def _code(node: ast.AST) -> str:
     """The unit's source without its docstring."""
-    doc = ast.get_docstring(node) if not isinstance(node, ast.Assign) else None
+    has_doc = not isinstance(node, (ast.Assign, ast.AnnAssign))
+    doc = ast.get_docstring(node) if has_doc else None
     if doc is not None:
         node.body = node.body[1:] or [ast.Pass()]  # type: ignore[attr-defined]
     return ast.unparse(node)
@@ -162,6 +170,14 @@ def test_every_reader_of_a_tiered_table_uses_the_predicate() -> None:
     )
 
 
+@pytest.mark.parametrize("target", ["BARE", "BARE: str"])
+def test_a_bare_sql_constant_is_a_reader_however_it_is_written(target: str) -> None:
+    body = ast.parse(f'{target} = "SELECT label FROM knowledge_nodes"').body
+    assert [(name, bool(_READS.search(_code(node)))) for name, node in _units(body)] == [
+        ("BARE", True)
+    ]
+
+
 def test_every_gate_reads_the_callers_scope() -> None:
     sources = _sources()
     for gate in set(GATED.values()):
@@ -186,3 +202,18 @@ def test_a_route_that_reads_through_the_store_names_its_reader() -> None:
         and "SpineKnowledgeStore(" not in code
     ]
     assert not bare, f"{bare} build a KnowledgeStore without reads=read_scope(request)"
+
+
+def test_the_routes_store_helper_makes_each_caller_name_its_reader() -> None:
+    """Its ``reads`` once defaulted to every row, so a route that forgot it
+    showed every scope's proposals and the test above did not see it."""
+    from umrs.api.knowledge_graphs import _knowledge_store
+
+    assert inspect.signature(_knowledge_store).parameters["reads"].default is inspect.Parameter.empty
+    everything = {key for key, code in _sources().items() if re.search(r"\bEVERY_ROW\)", code)}
+    assert everything == {
+        "api/knowledge_graphs.py::establish_node",
+        "api/knowledge_graphs.py::establish_edge",
+        # The graph of a chunk under review, before the reviewer's rights are checked.
+        "api/rag_retrieve.py::_review_reads",
+    }

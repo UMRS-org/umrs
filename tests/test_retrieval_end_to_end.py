@@ -411,7 +411,8 @@ class FakeDB:
         node = self.corpus.nodes.get(params[0])
         if node is None or node.kind != "chunk":
             return []
-        return [(PROJECT, "", "project", str(node.index), node.artifact_id)]
+        tier = ("established", None)
+        return [(PROJECT, "", "project", str(node.index), node.artifact_id, *tier)]
 
     def _project_graphs(self, _sql: str, _params: list[Any]) -> list[tuple]:
         return []  # every corpus row is a legacy '' row: no graph to hide
