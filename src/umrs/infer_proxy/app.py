@@ -265,9 +265,13 @@ def _verbatim_error_status(reason: str) -> int:
     return 401 if reason.startswith(("token", "lease", "ip", "sid", "host_")) else 403
 
 
-def _request_host(request: Request) -> tuple[str, Any]:
+def _request_host(request: Request, lease: Any) -> tuple[str, Any]:
     """(verified host id or '', refusal) from the optional host token,
-    checked before the lease (ADR-098 D-5/D-6)."""
+    judged before the lease (ADR-098 D-5/D-6).
+
+    One relay serves every site of a shared database and has no site of its
+    own, so the lease says whose keys count: a host enrolled at another
+    site is refused, also under the same id."""
     from umrs.hosts.identity import (
         HostAuthError,
         host_keys_from_state,
@@ -276,6 +280,9 @@ def _request_host(request: Request) -> tuple[str, Any]:
 
     try:
         store = host_keys_from_state(request.app.state)
+        venue = str(getattr(lease, "venue", "") or "")
+        if store is not None and venue:
+            store = store.for_venue(venue)
         return presented_host(request.headers, store), None
     except HostAuthError as exc:
         return "", _json_error(exc.status, exc.reason)
@@ -294,11 +301,11 @@ def _prepare(request: Request, *, workstation: bool = False) -> _Prepared:
     token = extract_session_token(request.headers)
     if not token:
         return _Prepared(error=_json_error(401, "token_invalid"))
-    host, refusal = _request_host(request)
-    if refusal is not None:
-        return _Prepared(error=refusal)
     pool = getattr(request.app.state, "umrs_db_pool", None)
     lease = lease_by_token(pool, token)
+    host, refusal = _request_host(request, lease)
+    if refusal is not None:
+        return _Prepared(error=refusal)
     client_ip = _client_ip(request)
     verdict = check_route_lease(
         lease,
@@ -819,12 +826,13 @@ async def _proxy_site(request: Request) -> Any:
     token = extract_session_token(request.headers)
     if not token:
         return _json_error(401, "token_invalid")
-    host, refusal = _request_host(request)
+    pool = getattr(request.app.state, "umrs_db_pool", None)
+    lease = lease_by_token(pool, token)
+    host, refusal = _request_host(request, lease)
     if refusal is not None:
         return refusal
-    pool = getattr(request.app.state, "umrs_db_pool", None)
     verdict = check_route_lease(
-        lease_by_token(pool, token),
+        lease,
         workstation=False,
         sid=request.path_params["sid"],
         client_ip=_client_ip(request),
