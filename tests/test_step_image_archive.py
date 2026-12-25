@@ -122,6 +122,43 @@ def _good() -> tuple[bytes, list[str]]:
     )
 
 
+def _repair_tar_checksum(raw: bytearray, offset: int) -> None:
+    raw[offset + 148 : offset + 156] = b"        "
+    checksum = sum(raw[offset : offset + 512])
+    raw[offset + 148 : offset + 156] = f"{checksum:06o}\0 ".encode("ascii")
+
+
+def _solaris_pax_archive() -> tuple[bytes, list[str]]:
+    data, ids = _archive(
+        _Image(
+            layers=[_layer()],
+            extra=[_Member("extra.txt", b"x", pax={"comment": "x" * 8192})],
+        )
+    )
+    offset = data.find(b"././@PaxHeader")
+    assert offset >= 0
+    raw = bytearray(data)
+    raw[offset + 156 : offset + 157] = tarfile.SOLARIS_XHDTYPE
+    _repair_tar_checksum(raw, offset)
+    return bytes(raw), ids
+
+
+def _gnu_sparse_archive() -> tuple[bytes, list[str]]:
+    data, ids = _archive(_Image(layers=[_layer()]))
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
+        end = max(member.offset_data + (member.size + 511) // 512 * 512 for member in tar)
+    info = tarfile.TarInfo("sparse")
+    info.type = tarfile.GNUTYPE_SPARSE
+    info.size = 0
+    header = bytearray(info.tobuf(format=tarfile.GNU_FORMAT))
+    header[482] = 1  # The GNU sparse extension flag.
+    _repair_tar_checksum(header, 0)
+    extensions = bytearray(20 * 512)
+    for offset in range(0, 19 * 512, 512):
+        extensions[offset + 504] = 1
+    return data[:end] + header + extensions + data[end:], ids
+
+
 def _reject(image: _Image, reason: str, *, bases: list[list[str]] | None = None) -> None:
     data, diff_ids = _archive(image)
     default_bases = [diff_ids[:1]] if len(diff_ids) > 1 else [diff_ids]
@@ -304,6 +341,26 @@ def test_pax_metadata_is_charged_to_the_metadata_limit(monkeypatch: pytest.Monke
         extra=[_Member("extra.txt", b"x", pax={"comment": "x" * 8192})],
     )
     data, ids = _archive(image)
+    monkeypatch.setattr(archive, "MAX_METADATA_BYTES", 2048)
+    result = archive.check_archive(data, "amd64", [ids])
+    assert result.status == "rejected"
+    assert "metadata_size" in result.reasons
+
+
+def test_solaris_pax_metadata_is_charged_to_the_metadata_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data, ids = _solaris_pax_archive()
+    monkeypatch.setattr(archive, "MAX_METADATA_BYTES", 2048)
+    result = archive.check_archive(data, "amd64", [ids])
+    assert result.status == "rejected"
+    assert "metadata_size" in result.reasons
+
+
+def test_gnu_sparse_metadata_is_charged_to_the_metadata_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data, ids = _gnu_sparse_archive()
     monkeypatch.setattr(archive, "MAX_METADATA_BYTES", 2048)
     result = archive.check_archive(data, "amd64", [ids])
     assert result.status == "rejected"

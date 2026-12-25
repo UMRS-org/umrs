@@ -60,7 +60,14 @@ _HEX64 = re.compile(r"[0-9a-fA-F]{64}\Z")
 _ABSOLUTE_PATH = re.compile(r"^[A-Za-z]:")
 _FATAL_REASONS = frozenset({"member_count", "metadata_size", "unpacked_size"})
 _EXTENDED_METADATA_TYPES = frozenset(
-    {tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK}
+    {
+        tarfile.XHDTYPE,
+        tarfile.XGLTYPE,
+        tarfile.SOLARIS_XHDTYPE,
+        tarfile.GNUTYPE_LONGNAME,
+        tarfile.GNUTYPE_LONGLINK,
+        tarfile.GNUTYPE_SPARSE,
+    }
 )
 _LAYER_TYPES = frozenset(
     {
@@ -191,6 +198,22 @@ class _CountingReader:
     def close(self) -> None:
         # The outer tar owns the underlying stream, not this adapter.
         return None
+
+
+class _MetadataChargingReader:
+    """Charge GNU sparse extension blocks while tarfile reads them."""
+
+    def __init__(self, source: IO[bytes], budget: _Budget) -> None:
+        self.source = source
+        self.budget = budget
+
+    def read(self, size: int = -1) -> bytes:
+        data = self.source.read(size)
+        self.budget.add_metadata(len(data))
+        return data
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.source, name)
 
 
 class _HashingReader:
@@ -471,20 +494,28 @@ def _close_layer(compressed: IO[bytes] | None, raw: _CountingReader | None) -> N
 
 def _limited_tarinfo(budget: _Budget) -> type[tarfile.TarInfo]:
     class LimitedTarInfo(tarfile.TarInfo):
-        @classmethod
-        def frombuf(cls, buf: bytes, encoding: str, errors: str) -> tarfile.TarInfo:
-            info = super().frombuf(buf, encoding, errors)
-            if info.type in _EXTENDED_METADATA_TYPES:
-                _charge_extended_metadata(info, budget)
-            return info
+        def _proc_member(self, tar):
+            if self.type in _EXTENDED_METADATA_TYPES:
+                _charge_extended_metadata(self, budget)
+            return super()._proc_member(tar)
+
+        def _proc_sparse(self, tar):
+            fileobj = tar.fileobj
+            tar.fileobj = _MetadataChargingReader(fileobj, budget)
+            try:
+                return super()._proc_sparse(tar)
+            finally:
+                tar.fileobj = fileobj
 
     return LimitedTarInfo
 
 
 def _charge_extended_metadata(info: tarfile.TarInfo, budget: _Budget) -> None:
+    if info.type == tarfile.GNUTYPE_SPARSE:
+        return
+    budget.member(info.name, info.linkname)
     if info.size < 0 or info.size > MAX_METADATA_BYTES:
         raise _Reject("metadata_size")
-    budget.member(info.name, info.linkname)
     budget.add_metadata(info.size)
 
 
