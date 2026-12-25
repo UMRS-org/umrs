@@ -98,6 +98,20 @@ _UPSERT_NODE_TEXT_SQL = f"""INSERT INTO knowledge_nodes
        END
    {keep_established_sql("knowledge_nodes")}"""
 
+_UPSERT_EDGE_SQL = f"""INSERT INTO knowledge_edges
+   (edge_id, project_id, source_id, target_id, relation_type, content,
+    graph_id, status, confidence)
+   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+   ON CONFLICT (edge_id) DO UPDATE
+   SET content = $6
+   {keep_established_sql("knowledge_edges")}"""
+
+
+def _insert_of(upsert: str) -> str:
+    """The upsert statement without its update: a stored row stays as it is."""
+    return upsert.partition(" DO UPDATE")[0] + " DO NOTHING"
+
+
 _SEARCH_TEXT_PROBE_SQL = (
     "SELECT EXISTS (SELECT 1 FROM pg_attribute "
     "WHERE attrelid = to_regclass('knowledge_nodes') AND attname = 'search_text' "
@@ -504,10 +518,12 @@ _INSERT_SCOPED_ARTIFACT_SQL = """INSERT INTO knowledge_artifacts
    WHERE knowledge_artifacts.project_id = EXCLUDED.project_id"""
 
 
-def _artifact_insert(scope_path: str | None) -> tuple[str, tuple[Any, ...]]:
+def _artifact_insert(
+    scope_path: str | None, proposed: bool = False
+) -> tuple[str, tuple[Any, ...]]:
     """The insert statement and its extra parameters for the write's scope."""
-    if scope_path:
-        return _INSERT_SCOPED_ARTIFACT_SQL, (scope_path,)
+    if scope_path or proposed:
+        return _INSERT_SCOPED_ARTIFACT_SQL, (scope_path or None,)
     return _INSERT_ARTIFACT_SQL, ()
 
 
@@ -524,6 +540,10 @@ class KnowledgeStore:
     ALLOWED_NODE_TYPES: frozenset[str] = frozenset(
         {"class", "function", "file", "module", "concept", "entity", "relationship"}
     )
+
+    #: True on the store of a bundle import (``bundle_transaction``): a node
+    #: or edge that is stored already is never updated.
+    _insert_only = False
 
     def __init__(self, pool, *, reads: ReadScope | None = None) -> None:  # type: ignore[misc]  # asyncpg Pool
         """Initialize store with an asyncpg connection pool.
@@ -573,13 +593,15 @@ class KnowledgeStore:
         metadata: dict[str, Any] | None = None,
         *,
         scope_path: str | None = None,
+        proposed: bool = False,
     ) -> str:
         """Insert (or reactivate) artifact metadata; return the artifact id
         that holds these bytes in the project.
 
         ``scope_path`` (ADR-108 D-4, checked by the caller): a new row lands
         ``tier='proposed'`` with that tag in the same statement; None (the
-        root scope) writes exactly the pre-0151 row.
+        root scope) writes exactly the pre-0151 row. ``proposed``: a new row
+        lands proposed without a tag (a bundle's proposal).
 
         That is ``artifact_id`` itself when it was inserted or reactivated,
         or the stored id when the project already holds the same bytes
@@ -602,7 +624,7 @@ class KnowledgeStore:
         # datetime values for them — persist as ISO-8601 strings.
         ts = _utcnow().isoformat()
         params = (artifact_id, content_hash, kind, project_id, source_ref)
-        sql, scoped = _artifact_insert(scope_path)
+        sql, scoped = _artifact_insert(scope_path, proposed)
         try:
             async with self._pool.acquire() as conn:
                 status = await conn.execute(
@@ -826,6 +848,9 @@ class KnowledgeStore:
             node = untyped_fallback(node)
         return await self._upsert_node_untyped(node, conn)
 
+    def _write_sql(self, upsert: str) -> str:
+        return _insert_of(upsert) if self._insert_only else upsert
+
     async def _upsert_node_untyped(self, node: KnowledgeNode, conn: Any = None) -> bool:
         """The pre-W2a node upsert (see :meth:`upsert_node`)."""
         async with self._using(conn) as db:
@@ -846,10 +871,10 @@ class KnowledgeStore:
             ]
             if _carries_search_text(node) and await _has_search_text(self._pool, db):
                 status = await db.execute(
-                    _UPSERT_NODE_TEXT_SQL, *params, node.search_text
+                    self._write_sql(_UPSERT_NODE_TEXT_SQL), *params, node.search_text
                 )
             else:
-                status = await db.execute(_UPSERT_NODE_SQL, *params)
+                status = await db.execute(self._write_sql(_UPSERT_NODE_SQL), *params)
             return row_written(status)
 
     async def upsert_edge(
@@ -879,13 +904,7 @@ class KnowledgeStore:
         """The pre-W2a edge upsert (see :meth:`upsert_edge`)."""
         async with self._using(conn) as db:
             status = await db.execute(
-                f"""INSERT INTO knowledge_edges
-                   (edge_id, project_id, source_id, target_id, relation_type, content,
-                    graph_id, status, confidence)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                   ON CONFLICT (edge_id) DO UPDATE
-                   SET content = $6
-                   {keep_established_sql("knowledge_edges")}""",
+                self._write_sql(_UPSERT_EDGE_SQL),
                 edge.edge_id,
                 edge.project_id,
                 edge.source_id,

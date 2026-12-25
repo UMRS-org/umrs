@@ -22,6 +22,7 @@ from typing import IO, Any
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
+from umrs.knowledge.actors import AGENT_ACTOR
 from umrs.knowledge.graph_registry import default_graph_id
 
 from ._knowledge_mutation_guard import (
@@ -213,6 +214,21 @@ def _importer(request: Request) -> str:
     return request_caller_scope(request).user_id or ""
 
 
+def _may_establish(request: Request, project_id: str) -> bool:
+    """May this caller bring rows in as established: whom the establish routes
+    let promote them. That is a person who may write the project; never an
+    agent, whose approved proposal lets it add rows and is not a review of
+    them, and never a request under a work level, which writes proposals."""
+    from umrs.knowledge.access_scope import project_writable
+
+    from ._scope_identity import request_caller_scope
+    from .scope_tokens import read_scope
+
+    if request_actor(request) == AGENT_ACTOR or read_scope(request).path is not None:
+        return False
+    return project_writable(project_id, request_caller_scope(request))
+
+
 async def _import_bundle_dir(
     request: Request,
     pool: Any,
@@ -222,6 +238,7 @@ async def _import_bundle_dir(
     verify: bool,
     allow_unsigned: bool,
     write_upgrade: bool,
+    may_establish: bool,
     accept_raw: bool = True,
 ):
     """Run the import engine over one bundle directory (restore + import)."""
@@ -234,6 +251,7 @@ async def _import_bundle_dir(
             secret_key=os.getenv("UMRS_SECRET_KEY", ""),
             raw_writer=_raw_object_writer(),
             imported_by=_importer(request),
+            may_establish=may_establish,
             **ref_stores,
         )
         try:
@@ -277,6 +295,7 @@ async def restore_bundle(request: Request, body: RestoreRequest) -> dict[str, An
         verify=body.verify,
         allow_unsigned=body.allow_unsigned,
         write_upgrade=body.write_upgrade,
+        may_establish=_may_establish(request, body.project_id or ""),
     )
 
     if actor == "agent":
@@ -339,7 +358,8 @@ async def import_bundle_archive(
     caller's verified project. The manifest is verified; an unsigned or
     foreign-key bundle needs the explicit ``allow_unsigned=true`` opt-out
     (recorded as unverified in the result). Agent actors need an approved
-    graph-extension proposal (``x-proposal-id``), as for every write.
+    graph-extension proposal (``x-proposal-id``), as for every write; what an
+    agent imports arrives proposed.
     """
     import asyncio
     import tempfile
@@ -356,6 +376,7 @@ async def import_bundle_archive(
             target_graph_id=default_graph_id(project_id),
             proposal_id=proposal_id,
         )
+    may_establish = _may_establish(request, project_id)
     guard_ingest(
         project_id,
         "knowledge.import",
@@ -377,6 +398,7 @@ async def import_bundle_archive(
             verify=True,
             allow_unsigned=allow_unsigned,
             write_upgrade=False,
+            may_establish=may_establish,
             accept_raw=accept_raw,
         )
     if actor == "agent":

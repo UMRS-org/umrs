@@ -46,6 +46,7 @@ from umrs.knowledge.agent_text import (
 )
 from umrs.knowledge.term_registry import bundled_snapshot
 from umrs.knowledge.term_types import TypingContext
+from umrs.scopes.visibility import ReadScope
 
 _HOSTILE = "x'); DROP TABLE knowledge_nodes; --"
 _CTX = TypingContext.from_snapshot(bundled_snapshot())
@@ -291,6 +292,40 @@ def test_anonymous_and_forged_callers_are_refused_before_any_lookup(
             assert response.status_code == 401
         # The registry was never asked: existence cannot leak to them.
         assert client.app.state.umrs_db_pool.record == []
+
+
+def test_find_include_invalidated_requires_reviewer_scope(monkeypatch: Any) -> None:
+    monkeypatch.setenv("UMRS_AUTH_MODE", "mvp")
+    client = make_client([graph_row("g-x", "p-mine")] * 2, monkeypatch)
+    readable = GraphScope("p-mine", "g-x", False)
+    reviewed = GraphScope("p-mine", "g-x", False, ReadScope(everything=True, review=True))
+    calls: list[tuple[str, GraphScope]] = []
+
+    def fake_review(request: Any, scope: GraphScope) -> GraphScope:
+        assert request.headers["X-Project-ID"] == "p-mine"
+        calls.append(("review", scope))
+        return reviewed
+
+    async def fake_find(pool: Any, scope: GraphScope, body: Any) -> dict[str, Any]:
+        assert isinstance(pool, _NoPool)
+        calls.append(("find", scope))
+        return {"include_invalidated": body.include_invalidated}
+
+    monkeypatch.setattr("umrs.api.knowledge_agent_find._review", fake_review)
+    monkeypatch.setattr("umrs.api.knowledge_agent_find._find", fake_find)
+    headers = {"X-Project-ID": "p-mine"}
+    url = "/umrs/knowledge/graphs/g-x/find"
+
+    response = client.post(url, json={"include_invalidated": True}, headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"include_invalidated": True}
+    assert calls == [("review", readable), ("find", reviewed)]
+
+    calls.clear()
+    response = client.post(url, json={"include_invalidated": False}, headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"include_invalidated": False}
+    assert calls == [("find", readable)]
 
 
 def test_request_bounds_are_refused_before_the_database(monkeypatch: Any) -> None:

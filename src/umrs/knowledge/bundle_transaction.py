@@ -1,9 +1,11 @@
-"""One transaction for a knowledge bundle restore (DEC-D41-032, S-D41a).
+"""One transaction for a knowledge bundle (DEC-D41-032, S-D41a).
 
 The restore writes through ``KnowledgeStore`` methods that each take a pool
 connection of their own. :func:`one_transaction` hands the engine the same
 store bound to a single connection inside a single transaction, so a
 collision or a database error found at any plane leaves nothing behind.
+:func:`one_snapshot` does the same for the reads of an export, so its tables
+are of one moment.
 """
 
 from __future__ import annotations
@@ -92,6 +94,36 @@ def _database_errors() -> tuple[type[Exception], ...]:
     return (PostgresError,)
 
 
+def _pin(store: Any, conn: Any) -> tuple[Any, _PinnedPool]:
+    """A copy of ``store`` whose pool is this one connection."""
+    pinned = _PinnedPool(conn)
+    bound = copy.copy(store)
+    bound._pool = pinned
+    return bound, pinned
+
+
+@contextlib.asynccontextmanager
+async def one_snapshot(store: Any) -> AsyncIterator[Any]:
+    """``store`` bound to one read-only transaction that sees the database as
+    it is now, whatever others commit meanwhile. A store without a pool, or
+    whose connections have no transactions (test doubles), is yielded as it
+    is."""
+    pool = getattr(store, "_pool", None)
+    if pool is None:
+        yield store
+        return
+    async with pool.acquire() as conn:
+        if not hasattr(conn, "transaction"):
+            yield store
+            return
+        bound, pinned = _pin(store, conn)
+        try:
+            async with conn.transaction(isolation="repeatable_read", readonly=True):
+                yield bound
+        finally:
+            pinned.release()
+
+
 @contextlib.asynccontextmanager
 async def one_transaction(store: Any) -> AsyncIterator[Any]:
     """``store`` bound to one connection inside one transaction: the restore
@@ -109,19 +141,18 @@ async def one_transaction(store: Any) -> AsyncIterator[Any]:
         if not hasattr(conn, "transaction"):
             yield store
             return
-        pinned = _PinnedPool(conn)
-        bound = copy.copy(store)
-        bound._pool = pinned
+        bound, pinned = _pin(store, conn)
+        # An import adds rows and never changes one (ADR-032 #4).
+        bound._insert_only = True
         try:
             async with conn.transaction():
                 yield bound
         except _database_errors() as exc:
             raise BundleFormatError(
-                "import aborted, nothing was written: "
-                f"{type(exc).__name__}: {exc}"
+                f"import aborted, nothing was written: {type(exc).__name__}: {exc}"
             ) from exc
         finally:
             pinned.release()
 
 
-__all__ = ["one_transaction"]
+__all__ = ["one_snapshot", "one_transaction"]

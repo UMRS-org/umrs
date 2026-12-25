@@ -3848,7 +3848,7 @@ def _is_caller_project_action(args) -> bool:
 _HTTPS_ACTIONS = {
     "workflow": (
         "workflow_action",
-        {"run", "status", "results", "manifest", "cancel", "list", "executions", "errors"},
+        {"run", "status", "results", "manifest", "cancel", "list", "executions", "errors", "logs"},
     ),
     "job": ("job_action", {"list", "status", "cancel"}),
     "endpoint": ("endpoint_action", {"list", "status"}),
@@ -4774,6 +4774,8 @@ def _workflow_https_result(transport, ctx):
         )
     if action == "errors":
         return workflow_http.errors(transport, args.execution_id, tail=args.tail)
+    if action == "logs":
+        return workflow_http.logs(transport, args.execution_id, tail=args.tail)
     return getattr(workflow_http, action)(transport, args.execution_id)
 
 
@@ -4782,6 +4784,8 @@ def _action_workflow_https(ctx) -> int:
     from umrs.client import workflow_http
 
     action = ctx.args.workflow_action
+    if action == "logs":
+        return _action_workflow_logs_https(ctx)
     show = {
         "run": _print_workflow_run,
         "status": _print_workflow_status,
@@ -4799,6 +4803,53 @@ def _action_workflow_https(ctx) -> int:
         ),
         show,
     )
+
+
+def _workflow_logs_https_reply(ctx, transport) -> dict:
+    from umrs.client import workflow_http
+
+    return workflow_http.cli_reply("logs", _workflow_https_result(transport, ctx))
+
+
+def _action_workflow_logs_https(ctx) -> int:
+    """Read workflow logs over HTTPS, polling without a log cursor."""
+    if not getattr(ctx.args, "follow", False):
+        return _run_https_command(
+            ctx,
+            lambda transport: _workflow_logs_https_reply(ctx, transport),
+            _print_workflow_logs,
+        )
+    return _follow_workflow_logs_https(ctx)
+
+
+def _follow_workflow_logs_https(ctx) -> int:
+    """Poll the bounded logs route and display only entries not printed yet."""
+    try:
+        transport = _https_transport(ctx)
+    except ValueError as exc:
+        return _show_https_reply(
+            ctx, {"status": "error", "message": str(exc)}, _print_workflow_logs
+        )
+    if transport is None:
+        return _show_https_reply(ctx, _missing_token_reply(ctx), _print_workflow_logs)
+
+    _print_workflow_logs_follow_header(ctx)
+    printed = 0
+    try:
+        while True:
+            parsed = _workflow_logs_https_reply(ctx, transport)
+            if parsed.get("status") != "ok":
+                return _show_https_reply(ctx, parsed, _print_workflow_logs)
+            printed = _display_workflow_logs_follow_page(ctx, parsed, printed)
+            execution = parsed.get("execution") or {}
+            if execution.get("status") in ("succeeded", "failed", "cancelled"):
+                if ctx.args.output != "json":
+                    _print_workflow_logs_terminal(execution)
+                return 0
+            time.sleep(getattr(ctx.args, "interval", 2.0))
+    except KeyboardInterrupt:
+        print(f"\n{_dim('Stopped following logs.')}")
+        return 0
 
 
 def _action_workflow_manifest_without_https(ctx) -> int:
@@ -5652,32 +5703,69 @@ def _print_workflow_run(parsed: dict) -> None:
     print(f"  {_dim('Stream logs:')} umrs workflow logs {execution_id} --follow")
 
 
-def _print_workflow_logs(parsed: dict) -> None:
-    """Pretty-print the ``workflow logs`` response."""
+def _print_workflow_logs_header(parsed: dict) -> None:
     execution = parsed.get("execution", parsed)
-    logs = parsed.get("logs", [])
     status = execution.get("status", "?")
     exec_id = execution.get("execution_id", "?")
 
     print(f"{_bold('Execution ID')}: {exec_id}")
     print(f"{_bold('Status')}: {status}")
+
+
+def _print_workflow_log_entries(logs: list) -> None:
+    for log_entry in logs:
+        timestamp = log_entry.get("timestamp", "")
+        level = log_entry.get("level", "INFO")
+        source = log_entry.get("source", "")
+        message = log_entry.get("message", "")
+        if level == "ERROR":
+            level_str = _red(level)
+        elif level == "WARN":
+            level_str = _yellow(level)
+        else:
+            level_str = _dim(level)
+        source_str = _dim(f"[{source}]") if source else ""
+        print(f"  [{timestamp}] {level_str} {source_str} {message}")
+
+
+def _print_workflow_logs(parsed: dict) -> None:
+    """Pretty-print the ``workflow logs`` response."""
+    _print_workflow_logs_header(parsed)
+    logs = parsed.get("logs", [])
     if logs:
         print(f"\n{_bold('Logs')}:")
-        for log_entry in logs:
-            timestamp = log_entry.get("timestamp", "")
-            level = log_entry.get("level", "INFO")
-            source = log_entry.get("source", "")
-            message = log_entry.get("message", "")
-            if level == "ERROR":
-                level_str = _red(level)
-            elif level == "WARN":
-                level_str = _yellow(level)
-            else:
-                level_str = _dim(level)
-            source_str = _dim(f"[{source}]") if source else ""
-            print(f"  [{timestamp}] {level_str} {source_str} {message}")
+        _print_workflow_log_entries(logs)
     else:
         print(f"\n  {_dim('No logs available.')}")
+
+
+def _print_workflow_logs_follow_page(parsed: dict, printed: int) -> int:
+    logs = parsed.get("logs", [])
+    _print_workflow_log_entries(logs[printed:])
+    return len(logs)
+
+
+def _print_workflow_logs_follow_header(ctx) -> None:
+    if ctx.args.output == "json":
+        return
+    print(f"{_bold('Execution ID')}: {ctx.args.execution_id}")
+    print(f"{_dim('Following logs (Ctrl+C to stop)...')}")
+
+
+def _display_workflow_logs_follow_page(ctx, parsed: dict, printed: int) -> int:
+    if ctx.args.output != "json":
+        return _print_workflow_logs_follow_page(parsed, printed)
+    logs = parsed.get("logs", [])
+    new_logs = logs[printed:]
+    page = {**parsed, "logs": new_logs, "count": len(new_logs)}
+    print(_json.dumps(page, ensure_ascii=False))
+    return len(logs)
+
+
+def _print_workflow_logs_terminal(execution: dict) -> None:
+    if execution.get("error"):
+        print(f"\n{_red('Error')}: {execution['error']}")
+    print(f"\n{_dim('Workflow reached terminal state:')} {execution.get('status', '')}")
 
 
 def _action_workflow_logs(ctx):

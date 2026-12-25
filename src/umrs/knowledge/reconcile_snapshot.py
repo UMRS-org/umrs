@@ -19,6 +19,7 @@ import hashlib
 import json
 import logging
 import os
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -39,8 +40,11 @@ class _OneConnPool:
         return None
 
 
-def scan_reconcile_report(project_id: str, *, db_url: str = "") -> Any | None:
-    """Run the plane reconciler for one project; None when no DSN / on failure."""
+def scan_reconcile_report(
+    project_id: str, *, db_url: str = "", graphs: Collection[str] | None = None
+) -> Any | None:
+    """Run the plane reconciler for one project; None when no DSN / on failure.
+    ``graphs``: only their rows are named or counted."""
     dsn = db_url or os.getenv("UMRS_DB_URL") or os.getenv("DATABASE_URL", "")
     if not dsn:
         return None
@@ -53,7 +57,7 @@ def scan_reconcile_report(project_id: str, *, db_url: str = "") -> Any | None:
 
         conn = psycopg2.connect(dsn, **pg_connect_kwargs("reconcile-snapshot"))
         try:
-            return scan_project(_OneConnPool(conn), project_id)
+            return scan_project(_OneConnPool(conn), project_id, graphs=graphs)
         finally:
             conn.close()
     except Exception as exc:  # noqa: BLE001 - snapshot is best-effort metadata
@@ -135,9 +139,11 @@ def export_snapshot_from_report(report: Any) -> ExportSnapshot:
     return ExportSnapshot(summary=summary, excluded_node_ids=frozenset(excluded))
 
 
-def take_export_snapshot(project_id: str, *, db_url: str = "") -> ExportSnapshot | None:
+def take_export_snapshot(
+    project_id: str, *, db_url: str = "", graphs: Collection[str] | None = None
+) -> ExportSnapshot | None:
     """The checked snapshot for an export, or None (no DSN / scan failure)."""
-    report = scan_reconcile_report(project_id, db_url=db_url)
+    report = scan_reconcile_report(project_id, db_url=db_url, graphs=graphs)
     return export_snapshot_from_report(report) if report is not None else None
 
 

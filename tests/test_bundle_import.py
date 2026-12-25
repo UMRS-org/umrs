@@ -64,6 +64,9 @@ class _FakePool:
     def acquire(self):
         return _FakeConn(self)
 
+    async def fetch(self, _sql, *_params):
+        return []
+
 
 class _FakeStore:
     """Recording stand-in for KnowledgeStore write methods."""
@@ -471,14 +474,16 @@ class TestCrossStoreRoundTrip:
                     content={},
                     content_hash="nh1",
                     source_ir="",
-                    graph_id="g",
+                    graph_id="",
+                    status="established",
+                    confidence=0.0,
                     created_at=None,
                     updated_at=None,
                 )
             ]
         )
         store_a.list_edges = AsyncMock(return_value=[])
-        store_a._pool.fetch = AsyncMock(return_value=[])
+        store_a._pool = _FakePool()
 
         exporter = KnowledgeExportEngine(
             store=store_a, output_dir=tmp_path, secret_key=_SECRET, allow_unsigned=False

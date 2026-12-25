@@ -213,15 +213,37 @@ def test_garbage_bytes_refused(engine):
     engine.import_project.assert_not_called()
 
 
+_AGENT = {"x-r4-actor": "agent", "x-r4-session-id": "s"}
+
+
 def test_agent_import_needs_a_proposal(engine):
     resp = _client().post(
         "/umrs/knowledge/import",
         files={"file": ("b.kb.tar.gz", _archive(), "application/gzip")},
-        headers={"X-Project-ID": "caller-proj", "x-r4-actor": "agent", "x-r4-session-id": "s"},
+        headers={"X-Project-ID": "caller-proj", **_AGENT},
     )
     assert resp.status_code == 409, resp.text
     assert "proposal_required" in resp.text
     engine.import_project.assert_not_called()
+
+
+@pytest.mark.parametrize(("headers", "expected"), [({}, True), (_AGENT, False)])
+def test_only_a_person_brings_rows_in_as_established(engine, monkeypatch, headers, expected):
+    """An approved proposal lets an agent add rows; it is not a review of them."""
+    from umrs.api import bundle_restore
+    from umrs.knowledge import bundle_import
+
+    made = MagicMock(return_value=engine)
+    monkeypatch.setattr(bundle_import, "KnowledgeImportEngine", made)
+    for check in ("enforce_graph_mutation_authorization", "mark_proposal_executed"):
+        monkeypatch.setattr(bundle_restore, check, MagicMock())
+    resp = _client().post(
+        "/umrs/knowledge/import",
+        files={"file": ("b.kb.tar.gz", _archive(), "application/gzip")},
+        headers={"X-Project-ID": "caller-proj", **headers},
+    )
+    assert resp.status_code == 200, resp.text
+    assert made.call_args.kwargs["may_establish"] is expected
 
 
 # ── export: caller's project only; archive published under its prefix ───────
