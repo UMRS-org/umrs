@@ -21,7 +21,12 @@ from umrs.metrics import METRICS
 
 from .lanes import ExtensionJobUnavailableError
 from .models import Job, JobAttempt, JobType
-from .store import BatchSlotsFullError, JobStore, JobStoreError
+from .store import (
+    BatchSlotsFullError,
+    InvalidTransitionError,
+    JobStore,
+    JobStoreError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -330,7 +335,11 @@ class Scheduler:
             self._fail_submitted_attempt(job_id, attempt_id, backend, e)
             return
         # Mark submitted
-        self.job_store.mark_attempt_submitted(attempt_id, backend_ref)
+        try:
+            self.job_store.mark_attempt_submitted(attempt_id, backend_ref)
+        except InvalidTransitionError:  # the job was cancelled meanwhile
+            await self._withdraw(attempt_id, backend, backend_ref)
+            raise
         _persist_backend_metrics(self.job_store, attempt_id, attempt)
 
         self._stats["jobs_scheduled"] += 1
@@ -341,6 +350,20 @@ class Scheduler:
         logger.info(
             f"Job {job_id} submitted (attempt={attempt_id}, backend_ref={backend_ref})"
         )
+
+    async def _withdraw(self, attempt_id: str, backend: Any, backend_ref: str) -> None:
+        """Take back what *backend* accepted for an attempt that has ended,
+        when it can; the attempt says how that went."""
+        withdraw = getattr(backend, "withdraw_job", None)
+        if withdraw is None:
+            return
+        try:
+            await withdraw(backend_ref)
+            detail = f"cancelled while it was submitted ({backend_ref})"
+        except Exception as e:  # noqa: BLE001 — recorded on the attempt
+            detail = f"cancelled while it was submitted; not withdrawn: {e}"
+            logger.warning("attempt %s (%s): %s", attempt_id, backend_ref, detail)
+        self.job_store.update_attempt_status_detail(attempt_id, detail)
 
     def _fail_refused_attempt(
         self, job_id: str, attempt_id: str, refused: Exception

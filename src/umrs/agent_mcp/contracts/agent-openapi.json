@@ -5268,7 +5268,7 @@
     },
     "/umrs/jobs/{job_id}/cancel": {
       "post": {
-        "description": "Cancel a job. Stops scheduling further attempts but does not kill running backend jobs.",
+        "description": "Cancel a job and stop scheduling further attempts. A script job that runs on Slurm is cancelled there too; the message says when it may still run. Work on other backends is asked to stop; an endpoint is stopped with its own stop call.",
         "operationId": "job_cancel",
         "parameters": [
           {

@@ -188,6 +188,22 @@ def test_script_job_plan_is_safe_and_its_commit_is_companion_only():
     ]
 
 
+@pytest.mark.parametrize(
+    ("status", "body", "is_error", "told"),
+    [
+        (204, {}, False, {"job_id": "ep-1", "status": "stopped"}),
+        (202, {"job_id": "ep-1", "status": "stopping"}, False, {"job_id": "ep-1", "status": "stopping"}),
+        (409, {"detail": "could not terminate"}, True, {"detail": "could not terminate"}),
+    ],
+)
+def test_endpoint_stop_stops_the_endpoint_and_says_how_it_went(status, body, is_error, told):
+    transport = FakeTransport(status, body)
+    result = _server(transport).call_tool("endpoint_stop", {"job_id": "ep-1"})
+    assert [call[:2] for call in transport.calls] == [("DELETE", "/umrs/endpoints/ep-1/deprovision")]
+    assert result.is_error is is_error
+    assert result.structured_content["error" if is_error else "result"] == told
+
+
 def test_every_tool_maps_to_a_mounted_umrs_route(monkeypatch):
     from umrs.server import http_sidecar
 

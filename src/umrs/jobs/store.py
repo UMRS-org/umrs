@@ -2139,7 +2139,8 @@ class JobStore:
         """
         Cancel a job (stop scheduling further attempts).
 
-        Does NOT kill running backend jobs. A fan-out parent takes the
+        Does NOT kill running backend jobs (a script job on Slurm is its
+        caller's to stop: ``hpc_script_cancel.stop_scripts``). A fan-out parent takes the
         children that have not ended with it; a cancelled child takes those
         that waited for it, and settles its parent (``jobs.fan_out``). All of
         it is one transaction.

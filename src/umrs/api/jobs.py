@@ -1615,7 +1615,12 @@ async def list_job_manifests(
     operation_id="job_cancel",
     response_model=JobActionResponse,
     summary="Cancel a job",
-    description="Cancel a job. Stops scheduling further attempts but does not kill running backend jobs.",
+    description=(
+        "Cancel a job and stop scheduling further attempts. A script job that "
+        "runs on Slurm is cancelled there too; the message says when it may still "
+        "run. Work on other backends is asked to stop; an endpoint is stopped "
+        "with its own stop call."
+    ),
 )
 async def cancel_job(
     job_id: str,
@@ -1633,23 +1638,28 @@ async def cancel_job(
     uninterruptible sub-passes (the HF single-snapshot opacity, named
     6b-3a) the interrupt lands at pass boundary, never silently dropped.
     A fan-out parent takes the children that have not ended with it, and
-    each of them is broadcast.
+    each of them is broadcast. A script job is cancelled on Slurm as well,
+    and the message says what Slurm answered.
     """
     try:
         job = store.get_job(job_id)
         _enforce_job_access(caller, job, action="cancel")
 
+        from ..jobs.hpc_script_cancel import stop_scripts
         from ..jobs.workflow_run import cancel_job_and_run
 
         # A workflow_run's run is cancelled too, also when the durable job had
         # ended (the 409 below); never after another store error (F2). Off
         # the event loop: a parent may take a thousand jobs with it.
-        await asyncio.to_thread(cancel_job_and_run, store, job, reason=reason)
+        cancelled = await asyncio.to_thread(
+            cancel_job_and_run, store, job, reason=reason
+        )
+        on_slurm = await asyncio.to_thread(stop_scripts, store, cancelled)
         return JobActionResponse(
             job_id=job_id,
             action="cancel",
             success=True,
-            message=f"Job cancelled: {reason}",
+            message=". ".join(filter(None, [f"Job cancelled: {reason}", on_slurm])),
         )
 
     except JobNotFoundError:

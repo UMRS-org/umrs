@@ -496,19 +496,23 @@ def _cancel_job(
         logger.warning("cascade: job %s not cancelled", job.job_id, exc_info=True)
         return None
     if broadcast:
-        _notify_in_process(cancelled)
+        _notify_in_process(job_store, cancelled)
     return {one.job_id for one in cancelled}
 
 
-def _notify_in_process(jobs: list[Any]) -> None:
-    """Server process only: the cancel bus (downloads, fine-tunes, ...) and
-    the in-process workflow registry."""
+def _notify_in_process(job_store: Any, jobs: list[Any]) -> None:
+    """Server process only: the cancel bus (downloads, fine-tunes, ...), the
+    in-process workflow registry, and the script jobs on Slurm."""
+    from umrs.jobs.hpc_script_cancel import stop_scripts
     from umrs.jobs.workflow_run import notify_cancelled
 
     try:
         notify_cancelled(jobs)
     except Exception:
         logger.info("cascade: a cancelled job's run goes on", exc_info=True)
+    on_slurm = stop_scripts(job_store, jobs)
+    if on_slurm:
+        logger.info("cascade: %s", on_slurm)
 
 
 def write_cascade_audit(pool: Any, result: CascadeResult, actor: str) -> bool:

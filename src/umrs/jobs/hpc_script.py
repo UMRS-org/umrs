@@ -158,6 +158,18 @@ class HpcScriptBackend:
         _ledger_after("submitted", unit, slurm_id, None)
         return f"hpc_script|script={script_path}|slurm={slurm_id}"
 
+    async def withdraw_job(self, backend_ref: str) -> None:
+        """Cancel the Slurm job just submitted: its durable job was cancelled
+        while ``sbatch`` ran. Raises when Slurm does not take the cancel."""
+        from .hpc_script_cancel import scancel, slurm_id_of
+
+        slurm_id = slurm_id_of(backend_ref)
+        if not slurm_id or self._ssh_factory is None:
+            return
+        refused = await scancel(await self._ssh_factory(), [slurm_id])
+        if refused:
+            raise RuntimeError(f"Slurm job {slurm_id} may still run: {refused}")
+
 
 def _ledger_pending(job: Job, attempt: JobAttempt, identity: Any, spec: dict) -> Any:
     """The binding pending write (raises before any SSH when refused)."""
