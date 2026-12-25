@@ -425,7 +425,17 @@ def test_a_scan_becomes_proposed_chunks_with_its_pages_and_model(
         "knowledge_understand",
         "knowledge_embed",
     ]
-    assert all(result["failed_items"] == [] for _kind, result in done)
+    assert [result["failed_items"] for _kind, result in done] == [[]] * 4
+    _assert_proposed_as_one_run(world)
+    (text,) = _rows(
+        "SELECT metadata FROM knowledge_artifacts WHERE project_id = $1 AND metadata ? 'ocr'",
+        world.project,
+    )
+    assert text["metadata"]["ocr"]["artifact_id"] == scan
+    assert (text["metadata"]["ocr"]["pages"], text["metadata"]["ocr"]["model"]) == ([1, 2], MODEL)
+
+
+def _assert_proposed_as_one_run(world: Any) -> None:  # noqa: F811
     nodes = _rows("SELECT * FROM knowledge_nodes WHERE project_id = $1", world.project)
     assert {node["status"] for node in nodes} == {"proposed"}
     (chunk,) = [node for node in nodes if node["content"].get("kind") == "chunk"]
@@ -434,12 +444,6 @@ def test_a_scan_becomes_proposed_chunks_with_its_pages_and_model(
     assert {node["content"]["job_id"] for node in nodes} == {f"job-{world.project}-3"}
     edges = _rows("SELECT status FROM knowledge_edges WHERE project_id = $1", world.project)
     assert {edge["status"] for edge in edges} == {"proposed"}
-    (text,) = _rows(
-        "SELECT metadata FROM knowledge_artifacts WHERE project_id = $1 AND metadata ? 'ocr'",
-        world.project,
-    )
-    assert text["metadata"]["ocr"]["artifact_id"] == scan
-    assert (text["metadata"]["ocr"]["pages"], text["metadata"]["ocr"]["model"]) == ([1, 2], MODEL)
 
 
 @needs_pg

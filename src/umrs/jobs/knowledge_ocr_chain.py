@@ -180,17 +180,17 @@ def text_source(
 def _read_scan(
     job: Any, s3: tuple[Any, str], artifact_id: str, result: Any
 ) -> dict[str, Any]:
-    from .knowledge_adapters import _fetch_artifact_bytes, _run_coroutine_sync, job_project
+    from . import knowledge_adapters as ka
 
-    project_id = job_project(job)
-    row = _run_coroutine_sync(_scan_row(artifact_id, project_id), "ocr-scan")
+    project_id = ka.job_project(job)
+    row = ka._run_coroutine_sync(_scan_row(artifact_id, project_id), "ocr-scan")
     if row is None:
         raise ocr_stage.OcrSkipped(
             "document_gone", "scanned PDF not read: it is no longer in the project"
         )
     name = str(row["name"] or artifact_id)
     if row["text_ref"]:  # read before: the chain only has to place it in this graph
-        stored = _fetch_artifact_bytes(*s3, row["text_ref"])
+        stored = ka._fetch_artifact_bytes(*s3, row["text_ref"])
         if stored is None:
             raise ocr_stage.OcrFailed("the stored OCR text is unreadable")
         return _source(name, stored.decode("utf-8"), dict(row["ocr"]))
@@ -294,12 +294,16 @@ async def chunk_stamp(conn: Any, file_node_id: str) -> dict[str, Any]:
 
 def stage_detail(attempt: Any) -> str | None:
     """The skipped stages and queued OCR jobs of a succeeded attempt."""
-    try:
-        stored = json.loads((getattr(attempt, "metrics", None) or {}).get("result") or "{}")
-    except (AttributeError, TypeError, ValueError):
-        return None
+    stored = _stored_result(attempt)
     lines = list(dict.fromkeys(item["reason"] for item in stored.get("skipped_stages") or []))
     queued = [item["job_id"] for item in stored.get("ocr_jobs") or []]
     if queued:
         lines.append(f"{len(queued)} scanned PDF(s) sent to OCR: {', '.join(queued[:3])}")
     return "; ".join(lines) or None
+
+
+def _stored_result(attempt: Any) -> dict[str, Any]:
+    try:
+        return json.loads((getattr(attempt, "metrics", None) or {}).get("result") or "{}")
+    except (AttributeError, TypeError, ValueError):
+        return {}

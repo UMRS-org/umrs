@@ -143,7 +143,7 @@ def render_pages(pdf: Path, workdir: Path, limit: int) -> tuple[list[Path], int]
     env = {"PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
     env.update({k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH") if k in os.environ})
     try:
-        done = subprocess.run(  # noqa: S603 — this interpreter, our own module
+        done = subprocess.run(
             command, env=env, capture_output=True, timeout=_RENDER_TIMEOUT_S, check=False
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
