@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -326,6 +327,110 @@ def test_the_counts_do_not_tell_of_a_personal_graph(private: Private, tmp_path: 
     assert told == without
 
 
+def _forget_contribution(p: Private) -> None:
+    p.w.run("DELETE FROM knowledge_artifact_contributions WHERE artifact_id = %s", p.w.art("diary"))
+
+
+def _mark_unknown(p: Private) -> None:
+    """What a later upload of the same bytes writes for the earlier holder."""
+    p.w.run(
+        "UPDATE knowledge_artifact_contributions SET graph_id = '', user_id = '', "
+        "origin_actor = 'unknown' WHERE artifact_id = %s",
+        p.w.art("diary"),
+    )
+
+
+@pytest.mark.parametrize("lose", [_forget_contribution, _mark_unknown])
+@pytest.mark.parametrize("nodes", ["none", "from its text", "file"])
+def test_a_document_whose_graph_is_not_recorded_stays_out(
+    private: Private,
+    tmp_path: Path,
+    lose: Any,
+    nodes: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    w = private.w
+    lose(private)
+    kept = {"none": "", "from its text": f"fact-{private.name}", "file": f"file-{private.name}"}
+    w.run(
+        "DELETE FROM knowledge_nodes WHERE graph_id = %s AND node_id <> %s",
+        private.graph,
+        kept[nodes],
+    )
+    files = _files(_export(w, tmp_path)[0])
+    assert {n for n, text in files.items() if private.name in text} == set()
+    assert ("leaves out 1 artifacts" in caplog.text) is (nodes == "none")
+
+
+@pytest.mark.parametrize("evidence", ["text", "document_id", "rag upload"])
+def test_a_shared_document_from_before_contributions_travels(
+    world: Project,  # noqa: F811
+    tmp_path: Path,
+    evidence: str,
+) -> None:
+    """A node in a copied graph says where it is."""
+    art = world.art("untagged")
+    fact = f"fact-{world.project}-untagged"
+    world.run("DELETE FROM knowledge_artifact_contributions WHERE artifact_id = %s", art)
+    world.run(
+        "DELETE FROM knowledge_nodes WHERE node_id = ANY(%s)",
+        [world.chunk("untagged"), f"file-{world.project}-untagged"],
+    )
+    if evidence != "text":
+        document = art
+        if evidence == "rag upload":
+            document = f"upload-{world.project}"
+            art = f"artifact-rag-{document}"
+            world.run(
+                "INSERT INTO knowledge_artifacts (artifact_id, content_hash, kind, project_id, "
+                "source_ref) VALUES (%s, %s, 'document', %s, 'k')",
+                art,
+                document,
+                world.project,
+            )
+        world.run(
+            "UPDATE knowledge_nodes SET source_ir = NULL, "
+            "content = jsonb_build_object('document_id', %s::text) WHERE node_id = %s",
+            document,
+            fact,
+        )
+    bundle, _result = _export(world, tmp_path)
+    assert art in {row["artifact_id"] for row in _rows(bundle, "artifacts")}
+
+
+def _diary_in_both(p: Private) -> None:
+    """The document node of a shared copy, which has no chunk yet."""
+    w = p.w
+    content = json.dumps({"kind": "document", "document_id": w.art("diary")})
+    w.node(f"copy-{w.project}", "copy", content, ("established", None), w.project)
+    w.run(
+        "INSERT INTO knowledge_artifact_contributions (artifact_id, graph_id, user_id, "
+        "project_id) VALUES (%s, %s, 'bob', %s)",
+        w.art("diary"),
+        w.graph,
+        w.project,
+    )
+
+
+def test_the_scan_describes_only_the_copy_that_is_read(private: Private, tmp_path: Path) -> None:
+    """With and without the private copy, the manifest and the answer are the same."""
+    from umrs.api.knowledge import _reconcile_payload
+    from umrs.knowledge.plane_reconciler import scan_project
+
+    w = private.w
+    _diary_in_both(private)
+    told = []
+    for step in ("with", "without"):
+        report = scan_project(w.pool, w.project, graphs=["", w.graph])
+        snapshot = _manifest(_export(w, tmp_path / step)[0])["reconciliation_snapshot"]
+        snapshot.pop("captured_at")
+        told.append((snapshot, _reconcile_payload(report, sample_limit=50)))
+        w.run("DELETE FROM knowledge_nodes WHERE graph_id = %s", private.graph)
+    assert told[0] == told[1]
+    (diary,) = [a for a in told[0][1]["assets"] if a["document_id"] == w.art("diary")]
+    assert (diary["state"], diary["chunk_nodes"], diary["has_embeddings"]) == ("PARTIAL", 0, False)
+
+
 def _steady(snapshot: dict[str, Any]) -> dict[str, Any]:
     """The scan without its time and digest."""
     return {k: v for k, v in snapshot.items() if k not in ("captured_at", "content_hash")}
@@ -511,7 +616,37 @@ def test_two_exports_of_one_project_do_not_share_a_directory(
     ka._drop_working_copy(published)
     ka._drop_working_copy(kept)
     assert (published.bundle_path, paths[0].parent.exists()) == ("", False)
-    assert (kept.bundle_path, paths[1].is_dir()) == (str(paths[1]), True)
+    assert (kept.bundle_path != "", Path(kept.bundle_path).is_dir()) == (True, True)
+
+
+def _old_folder(folder: Path, written: float) -> Path:
+    """An export that started long ago and wrote its last file then."""
+    table = folder / "p" / "nodes.jsonl"
+    table.parent.mkdir(parents=True)
+    table.write_text("")
+    for path, at in ((table, written), (table.parent, 0), (folder, 0)):
+        os.utime(path, (at, at))
+    return folder
+
+
+def test_only_the_newest_unpublished_export_stays(
+    world: Project,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    project = tmp_path / world.project
+    running = _old_folder(project / ("a" * 32), written=time.time())
+    _old_folder(project / ("b" * 32), written=0)
+    for _ in range(3):
+        result = _job_export(world, monkeypatch, tmp_path)
+        result.degraded_reason = "no store"
+        ka._drop_working_copy(result)
+    kept = project / "unpublished" / world.project
+    assert {p.name for p in project.iterdir()} == {running.name, "unpublished"}
+    assert Path(result.bundle_path) == kept
+    assert (kept / "signature.sig").is_file()
+    assert str(kept) in caplog.text
 
 
 def test_a_failed_export_leaves_no_directory(tmp_path: Path) -> None:

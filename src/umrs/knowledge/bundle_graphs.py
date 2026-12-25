@@ -9,14 +9,19 @@ same rule, asked for a member without a name. The owner's own personal graph
 stays out too, because a bundle does not carry graphs: its rows would arrive
 in the target project's default graph.
 
-An artifact has no graph. It stays out when all that is known to hold it (its
-contributions and the nodes made of it) is in graphs that stay out.
+An artifact has no graph. Its contributions say which graphs hold it, as in the
+artifact listing (``contributions``); one in a copied graph lets it travel.
+Without a contribution the nodes made of it decide, and all of them must be in
+copied graphs. With neither, nobody knows whose it is, and it stays out: the
+contribution backfill names what an ingest job or a node can tell.
 
-Nothing in the bundle counts or names what stayed out for this reason.
+Nothing in the bundle counts or names what stayed out for this reason. The
+server log counts the artifacts that nobody can place.
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -27,6 +32,8 @@ from .access_scope import USER_PREFIX, CallerScope, graph_readable
 from .contributions import SAVE_METADATA_KEYS
 from .graph_registry import _access_list, default_graph_id
 
+logger = logging.getLogger(__name__)
+
 _GRAPHS_SQL = """SELECT h.graph_id, g.graph_id AS registered, g.kind, g.project_id,
        g.owner_id, g.access
   FROM (SELECT graph_id FROM knowledge_nodes WHERE project_id = $1
@@ -36,21 +43,32 @@ _GRAPHS_SQL = """SELECT h.graph_id, g.graph_id AS registered, g.kind, g.project_
   LEFT JOIN knowledge_graphs g ON g.graph_id = h.graph_id"""
 
 # $2: the graphs that are copied; $3: the default graph, which owns the ''
-# nodes. A contribution in graph '' says that its graph is not known.
-_ARTIFACTS_SQL = """WITH held AS (
-    SELECT artifact_id, graph_id, user_id FROM knowledge_artifact_contributions
-     WHERE project_id = $1 AND graph_id <> ''
-    UNION ALL
-    SELECT content->>'artifact_id', coalesce(nullif(graph_id, ''), $3::text), NULL
-      FROM knowledge_nodes WHERE project_id = $1 AND content->>'artifact_id' <> ''
+# nodes. A contribution in graph '' says that its graph is not known. The ids
+# of a node are those of ``knowledge_node_artifact`` (migration 0178), and the
+# document id alone: a file node has no more.
+_ARTIFACTS_SQL = """WITH contributed AS (
+    SELECT artifact_id, bool_or(graph_id = ANY($2::text[])) AS shown,
+           array_agg(user_id) FILTER (WHERE graph_id = ANY($2::text[])) AS savers
+      FROM knowledge_artifact_contributions
+     WHERE project_id = $1 AND graph_id <> '' GROUP BY artifact_id
+), derived AS (
+    SELECT k.artifact_id,
+           bool_and(coalesce(nullif(n.graph_id, ''), $3::text) = ANY($2::text[])) AS shown
+      FROM knowledge_nodes n
+      LEFT JOIN knowledge_ir i ON i.ir_id = n.source_ir
+     CROSS JOIN LATERAL (VALUES (n.content->>'artifact_id'), (i.artifact_id),
+           (n.content->>'document_id'),
+           ('artifact-rag-' || (n.content->>'document_id'))) k(artifact_id)
+     WHERE n.project_id = $1 GROUP BY k.artifact_id
 )
 SELECT a.artifact_id, a.tier,
-       coalesce(bool_and(h.graph_id <> ALL($2::text[])), FALSE) AS away,
-       coalesce(bool_or(h.graph_id = ANY($2::text[])
-                        AND h.user_id = a.metadata->>'saved_by'), FALSE) AS saver_shown
-  FROM knowledge_artifacts a LEFT JOIN held h ON h.artifact_id = a.artifact_id
- WHERE a.project_id = $1
- GROUP BY a.artifact_id, a.tier"""
+       NOT coalesce(c.shown, d.shown, FALSE) AS away,
+       coalesce(c.shown, d.shown) IS NULL AND a.status = 'active' AS unknown,
+       coalesce(a.metadata->>'saved_by' = ANY(c.savers), FALSE) AS saver_shown
+  FROM knowledge_artifacts a
+  LEFT JOIN contributed c ON c.artifact_id = a.artifact_id
+  LEFT JOIN derived d ON d.artifact_id = a.artifact_id
+ WHERE a.project_id = $1"""
 
 
 def member_reads(graph: Mapping[str, Any], project_id: str) -> bool:
@@ -104,6 +122,18 @@ class CopiedGraphs:
             }
 
 
+def _log_unknown(project_id: str, rows: list[Any]) -> None:
+    """For the operator only: the project's members are not told."""
+    count = sum(bool(r["unknown"]) for r in rows)
+    if count:
+        logger.warning(
+            "export of %s leaves out %d artifacts whose graph is not known; see "
+            "python -m umrs.knowledge.contribution_backfill",
+            project_id,
+            count,
+        )
+
+
 async def copied_graphs(pool: Any, project_id: str) -> CopiedGraphs:
     """Read them. A failed read stops the export."""
     default = default_graph_id(project_id)
@@ -111,6 +141,7 @@ async def copied_graphs(pool: Any, project_id: str) -> CopiedGraphs:
     ids = {str(r["graph_id"]) for r in found if _copied(r, project_id)}
     graphs = sorted(ids | {"", default})
     rows = await pool.fetch(_ARTIFACTS_SQL, project_id, graphs, default)
+    _log_unknown(project_id, rows)
     return CopiedGraphs(
         graphs,
         sorted(r["artifact_id"] for r in rows if r["away"]),

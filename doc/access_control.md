@@ -257,13 +257,21 @@ routes, asked for a member without a name (`src/umrs/knowledge/bundle_graphs.py`
 - The rows of a personal graph stay out, for its owner too: a bundle carries no
   graphs, so they would arrive in the default graph of the target. A graph of
   another project stays out unless its access list names this project.
-- A document stays out when every graph known to hold it does, with its text,
-  vectors, links, stored file, catalog row and the name of an unreviewed skill
-  made from it. A document that a shared graph holds too stays in, without what
-  the member saved with it (title, tags, session).
-- Nothing in the bundle or the answer counts them.
-- `GET /umrs/knowledge/reconcile` names and counts only documents in graphs that
-  its caller may read, and no vectors of another project.
+- A document travels when it was added to a graph that is copied, as its
+  contributions say (the rule of the artifact listing). It then travels without
+  what a member saved with it in a private graph (title, tags, session).
+  Otherwise it stays out, with its text, vectors, links, stored file, catalog row
+  and the name of an unreviewed skill made from it.
+- For a document without a contribution, the nodes made of it decide: all of them
+  must be in graphs that are copied. A document with neither stays out, because
+  its graph is not known. The server log counts these. To let the ones that a job
+  record or a node can place travel again, run
+  `python -m umrs.knowledge.contribution_backfill` (a dry run; `--apply` writes).
+  It lists the others.
+- Nothing in the bundle or the answer counts what stays out.
+- `GET /umrs/knowledge/reconcile` and the scan in the manifest read only the rows
+  of graphs that the reader may read. The state of a document that a private graph
+  holds too is the state of the shared copy.
 - Archives from before this rule may hold such rows. Delete the ones under
   `<project>/knowledge-exports/`.
 
@@ -287,9 +295,15 @@ routes, asked for a member without a name (`src/umrs/knowledge/bundle_graphs.py`
 **One moment.** An export reads the database in one read-only snapshot and the
 object store after it. Each export job writes in a directory of its own,
 `<UMRS_KB_EXPORT_DIR>/<project>/<id>/<project>`, and removes it after the archive
-is published. A directory that stays belongs to an export whose archive could not
-be published. Files directly in `<UMRS_KB_EXPORT_DIR>/<project>` are from before
-this rule. An operator may delete both.
+is published.
+
+- The newest export that could not be published stays in
+  `<UMRS_KB_EXPORT_DIR>/<project>/unpublished/<project>`, in place of the one
+  before it. The server log names it.
+- An export removes the directories of the same project in which nothing was
+  written for a day: their process died.
+- Files directly in `<UMRS_KB_EXPORT_DIR>/<project>` are from before this rule. An
+  operator may delete them, and the unpublished copy.
 
 ## Compute Isolation
 

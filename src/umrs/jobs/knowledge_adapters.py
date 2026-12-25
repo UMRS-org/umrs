@@ -5800,8 +5800,30 @@ def _export_folder(project_id: str) -> Path:
     return Path(root) / project_id / uuid.uuid4().hex
 
 
+#: The newest export of a project that was not published, beside the running ones.
+_UNPUBLISHED = "unpublished"
+#: Seconds without a write after which an export's directory is abandoned.
+_EXPORT_ABANDONED_S = 24 * 3600
+
+
+def _last_write(folder: Path) -> float:
+    """When something in the directory was written last; now, if it is going."""
+    try:
+        return max(p.stat().st_mtime for p in (folder, *folder.rglob("*")))
+    except OSError:
+        return time.time()
+
+
+def _sweep_abandoned(project: Path) -> None:
+    """Remove what an export whose process died left in the project's folder."""
+    for folder in project.glob("[0-9a-f]" * 32):
+        if time.time() - _last_write(folder) > _EXPORT_ABANDONED_S:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
 async def _exported(engine: Any, project_id: str, folder: Path) -> Any:
     """Run the export; a failed one leaves no half-written directory."""
+    _sweep_abandoned(folder.parent)
     try:
         return await engine.export_project(project_id)
     except BaseException:
@@ -5810,15 +5832,26 @@ async def _exported(engine: Any, project_id: str, folder: Path) -> Any:
 
 
 def _drop_working_copy(result: KnowledgeExportResult) -> None:
-    """The published archive is the export; what is not published stays for
-    an operator."""
-    if not result.archive_key:
+    """The published archive is the export. The newest one that is not
+    published stays for an operator, in place of the one before it."""
+    if not result.bundle_path:
         return
     bundle = Path(result.bundle_path)
-    shutil.rmtree(bundle, ignore_errors=True)
-    with suppress(OSError):
-        bundle.parent.rmdir()
-    result.bundle_path = ""
+    if result.archive_key:
+        shutil.rmtree(bundle.parent, ignore_errors=True)
+        result.bundle_path = ""
+        return
+    kept = bundle.parent.with_name(_UNPUBLISHED)
+    shutil.rmtree(kept, ignore_errors=True)
+    with suppress(OSError):  # another export was faster: this one is swept later
+        bundle.parent.rename(kept)
+        result.bundle_path = str(kept / bundle.name)
+    logger.warning(
+        "knowledge export of %s is not published (%s); the bundle is in %s",
+        result.project_id,
+        result.degraded_reason,
+        result.bundle_path,
+    )
 
 
 class _ExportIntegrityMixin:
