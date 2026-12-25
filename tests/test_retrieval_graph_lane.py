@@ -511,17 +511,20 @@ _CELLS_NODES = (
     "SELECT 'node-sem-cells-art-' || lpad(g::text, 4, '0') AS node_id, 'cells'::text AS label,"
     " jsonb_build_object('artifact_id', 'art-' || lpad(g::text, 4, '0'),"
     " 'semantic_type', 'concept') AS content, 'default'::text AS project_id,"
-    " 'project'::text AS visibility, 'entity'::text AS node_type, ''::text AS graph_id"
+    " 'project'::text AS visibility, 'entity'::text AS node_type, ''::text AS graph_id,"
+    " 'established'::text AS status, NULL::text AS scope_path"
     " FROM generate_series(0, 400) AS g"
     " UNION ALL SELECT 'node-sem-tp53-art-x', 'TP53',"
     " jsonb_build_object('artifact_id', 'art-x', 'semantic_type', 'gene'),"
-    " 'default', 'project', 'entity', ''"
+    " 'default', 'project', 'entity', '', 'established', NULL"
     " UNION ALL SELECT 'node-sem-apoptosis-art-y', 'apoptosis',"
     " jsonb_build_object('artifact_id', 'art-y', 'semantic_type', 'process'),"
-    " 'default', 'project', 'entity', ''"
+    " 'default', 'project', 'entity', '', 'established', NULL"
 )
 _NO_EDGES = (
-    "SELECT ''::text AS target_id, ''::text AS relation_type, '{}'::jsonb AS content WHERE false"
+    "SELECT ''::text AS source_id, ''::text AS target_id, ''::text AS relation_type,"
+    " '{}'::jsonb AS content, ''::text AS project_id, ''::text AS status,"
+    " ''::text AS scope_path WHERE false"
 )
 
 
@@ -604,7 +607,7 @@ def test_every_statement_reads_the_dense_lanes_kg05_scope():
     semantic = [*gate_params, "node-sem-%", ["g-u2-personal"]]
     expected = {
         "graph:scope": [graph_lane.LABEL_INDEX, *semantic, graph_lane.LABEL_SCAN_MAX_ROWS + 1],
-        "graph:link": [QUERY, *semantic, *semantic, graph_lane.LINK_GROUP_LIMIT],
+        "graph:link": [QUERY, *semantic, *semantic, "", [], "", [], graph_lane.LINK_GROUP_LIMIT],
     }
     for marker, params_expected in expected.items():
         [(sql, params)] = pool.statements(marker)
@@ -629,7 +632,7 @@ def _cand(node_id: str, cosine: float, artifact: str) -> Candidate:
     )
 
 
-def _hydrate(_pool, candidates, _fetch, *, documents=None):
+def _hydrate(_pool, candidates, _fetch, *, documents=None, reads=None):
     for c in candidates:
         if not c.node_id.endswith("-notext"):
             c.text, c.text_source, c.source_name = (

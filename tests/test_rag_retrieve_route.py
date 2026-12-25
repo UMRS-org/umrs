@@ -432,9 +432,10 @@ def _passage_client(
         def execute(self, sql, params=None):
             self.calls.append((sql, params))
             if "n.node_id = %s" in sql:
-                self.rows = [(owner, graph, visibility, "0", "a")] if params[0] in rows else []
+                row = (owner, graph, visibility, "0", "a", "established", None)
+                self.rows = [row] if params[0] in rows else []
             elif "IS NOT DISTINCT FROM" in sql:
-                ids, *centre = params
+                ids, *centre, _project, _paths = params
                 self.rows = [(n,) for n in ids if list(scope.get(n, ())) == centre]
             elif "LEFT JOIN" in sql:
                 self.rows = [rows[n] for n in params[0] if n in rows]
@@ -471,6 +472,8 @@ def test_a_visible_passage_comes_back_with_its_full_text(monkeypatch):
         "window": 0,
         "chunks": [0, 0],
         "text_source": "artifact",
+        "tier": "established",
+        "scope_path": None,
     }
 
 
@@ -522,7 +525,7 @@ def test_the_window_reads_neighbours_under_the_centres_own_scope(monkeypatch):
     http = _passage_client(monkeypatch)
     http.get("/umrs/rag/passages/node-chunk-g-a-0", params={"window": 1})
     [(sql, params)] = [c for c in http.app.state.umrs_db_pool.calls if "IS NOT DISTINCT" in c[0]]
-    assert params == (["node-chunk-g-a-1"], "p1", "g", "project", "a")
+    assert params == (["node-chunk-g-a-1"], "p1", "g", "project", "a", "", [])
     for column in ("project_id", "graph_id", "visibility", "content->>'artifact_id'"):
         assert f"n.{column} IS NOT DISTINCT FROM %s" in sql
 

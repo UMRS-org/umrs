@@ -64,6 +64,7 @@ from umrs.knowledge.retrieval.types import (
     Reranker,
     RetrieveSpec,
 )
+from umrs.scopes.visibility import NO_SCOPE, ReadScope
 
 logger = logging.getLogger(__name__)
 
@@ -426,10 +427,12 @@ def answer_from_spine(
     encode: BatchEncoder | None = None,
     rerank: Reranker | None = None,
     exclude_graph_ids: Sequence[str] = (),
+    reads: ReadScope = NO_SCOPE,
 ) -> SpineAnswer:
     """Retrieve through the core, then answer. ``reason`` is set whenever
     ``answer`` is empty. ``threshold`` keeps the legacy absolute mode.
     ``exclude_graph_ids``: graphs of the project the caller may not read.
+    ``reads``: the caller's work-level scope (ADR-108 D-4).
 
     The registry's answer model is resolved first: it sizes the profile
     (D-14) and gates the graph lane, then answers."""
@@ -446,6 +449,7 @@ def answer_from_spine(
         threshold=threshold,
         include_ambient=include_ambient,
         exclude_graph_ids=exclude_graph_ids,
+        reads=reads,
     )
     result = retrieve(
         pool,
@@ -473,6 +477,7 @@ def _answer_spec(
     threshold: float | None,
     include_ambient: bool,
     exclude_graph_ids: Sequence[str],
+    reads: ReadScope,
 ) -> RetrieveSpec:
     """The spec /rag/query retrieves with, sized by the answer model."""
     from .rag_retrieve import graph_fields, profile_fields
@@ -485,6 +490,7 @@ def _answer_spec(
         threshold=threshold,
         **profile_fields(model, {"k_max": k_max or None, "threshold": threshold}),
         **graph_fields(project_id, lambda: model),
+        reads=reads,
     )
 
 
@@ -527,8 +533,9 @@ _ARTIFACT_ROWS_SQL = (
     "SELECT k.artifact_id, k.kind, k.source_ref, k.metadata->>'source_name', "
     "(SELECT n.content->>'excerpt' FROM knowledge_nodes n "
     " WHERE n.node_type = 'file' AND n.node_id LIKE 'node-file-%%' || k.artifact_id "
+    " AND {excerpt_visible}"
     " LIMIT 1) "
-    "FROM knowledge_artifacts k WHERE k.project_id = %s"
+    "FROM knowledge_artifacts k WHERE k.project_id = %s AND {visible}"
 )
 _SOURCE_REFS_SQL = "SELECT artifact_id, source_ref FROM knowledge_artifacts WHERE artifact_id = ANY(%s)"
 
@@ -634,6 +641,7 @@ class SpineKnowledgeStore:
             project_id=self._project_id,
             **profile_fields(model, {"k_max": self._k_max}),
             **graph_fields(self._project_id),
+            reads=NO_SCOPE,  # a hosted loop carries no scope token
         )
 
     def search_artifacts(
@@ -677,11 +685,16 @@ class SpineKnowledgeStore:
         return rows[0] if rows else None
 
     def _artifact_rows(self, tail: str, params: tuple) -> list[dict[str, Any]]:
+        # A hosted loop carries no scope token (ADR-108 D-4: no tagged proposal).
+        visible, scope_params = NO_SCOPE.rows("k", tier="tier")
+        excerpt, excerpt_params = NO_SCOPE.rows("n")
+        sql = _ARTIFACT_ROWS_SQL.format(visible=visible, excerpt_visible=excerpt)
+        args = (*excerpt_params, self._project_id, *scope_params, *params)
         pool = self._pool()
         conn = pool.getconn()
         try:
             with conn.cursor() as cur:
-                cur.execute(f"{_ARTIFACT_ROWS_SQL} {tail}", (self._project_id, *params))
+                cur.execute(f"{sql} {tail}", args)
                 rows = cur.fetchall()
             conn.rollback()  # read-only; return the connection idle
         finally:

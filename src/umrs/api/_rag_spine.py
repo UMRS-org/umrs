@@ -10,6 +10,9 @@ default, ``UMRS_RAG_UPLOAD_FACADE``) both now answer from the spine, through
 the graph-readable predicate (``_artifact_scope``), so they list exactly
 what ``GET /k2/artifacts`` lists and never another member's personal-graph
 file. ``UMRS_RAG_UPLOAD_FACADE=endpoint`` keeps the old proxy.
+
+Like that listing they are a review surface (ADR-108 D-4): a caller without a
+work-level scope finds the tagged proposals too, each with its tier and scope.
 """
 
 from __future__ import annotations
@@ -18,6 +21,8 @@ import os
 from typing import Any
 
 from fastapi import Request
+
+from .scope_tokens import read_scope
 
 #: Most documents ``GET /rag/documents`` lists (newest contribution first).
 SPINE_DOCUMENTS_MAX = 500
@@ -52,6 +57,10 @@ def _filename(row: dict[str, Any], contributions: list[dict[str, Any]]) -> str:
     )
 
 
+#: The artifact's own columns a document row shows as text.
+_LABELS = ("kind", "status", "embedding_status", "tier", "scope_path")
+
+
 def _document(row: dict[str, Any], chunks: int) -> dict[str, Any]:
     """One readable artifact as a rag document row."""
     contributions = list(row.get("contributions") or [])
@@ -61,10 +70,8 @@ def _document(row: dict[str, Any], chunks: int) -> dict[str, Any]:
         "project_id": str(row.get("project_id") or ""),
         "chunks": chunks,
         "metadata": {
-            "kind": row.get("kind") or "",
+            **{name: row.get(name) or "" for name in _LABELS},
             "size_bytes": row.get("size_bytes") or 0,
-            "status": row.get("status") or "",
-            "embedding_status": row.get("embedding_status") or "",
             "added_at": str(row.get("last_added") or row.get("created_at") or ""),
             "contributors": _users(contributions, "user_id"),
             "graphs": _users(contributions, "graph_id"),
@@ -88,6 +95,7 @@ async def spine_documents(
     from ._artifact_scope import readable_graphs_for
     from ._asyncpg_pool import knowledge_asyncpg_pool
 
+    reads = read_scope(request).for_review()
     graphs = await readable_graphs_for(request, project_id)
     pool = await knowledge_asyncpg_pool(request)
     rows, _total = await list_readable_artifacts(
@@ -98,9 +106,10 @@ async def spine_documents(
         page=1,
         page_size=SPINE_DOCUMENTS_MAX,
         viewer=viewer,
+        reads=reads,
     )
     counts = await artifact_chunk_counts(
-        pool, project_id, [str(r["artifact_id"]) for r in rows], graphs
+        pool, project_id, [str(r["artifact_id"]) for r in rows], graphs, reads
     )
     return [_document(row, counts.get(str(row["artifact_id"]), 0)) for row in rows]
 
@@ -116,12 +125,13 @@ async def spine_document(
     from ._artifact_scope import readable_graphs_for
     from ._asyncpg_pool import knowledge_asyncpg_pool
 
+    reads = read_scope(request).for_review()
     graphs = await readable_graphs_for(request, project_id)
     pool = await knowledge_asyncpg_pool(request)
-    row = await readable_artifact(pool, project_id, graphs, document_id, viewer)
+    row = await readable_artifact(pool, project_id, graphs, document_id, viewer, reads)
     if row is None:
         return None
-    counts = await artifact_chunk_counts(pool, project_id, [document_id], graphs)
+    counts = await artifact_chunk_counts(pool, project_id, [document_id], graphs, reads)
     return _document(row, counts.get(document_id, 0))
 
 
@@ -132,9 +142,10 @@ async def spine_stats(request: Request, project_id: str) -> dict[str, Any]:
     from ._artifact_scope import readable_graphs_for
     from ._asyncpg_pool import knowledge_asyncpg_pool
 
+    reads = read_scope(request).for_review()
     graphs = await readable_graphs_for(request, project_id)
     pool = await knowledge_asyncpg_pool(request)
-    stats = await readable_corpus_stats(pool, project_id, graphs)
+    stats = await readable_corpus_stats(pool, project_id, graphs, reads)
     documents = stats["documents"]
     return {
         **stats,

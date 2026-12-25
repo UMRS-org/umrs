@@ -88,14 +88,14 @@ def test_the_store_reads_only_proposed_rows_of_the_graph():
     _CursorStore(cursor).proposed_rows(_meta(G_A, "proj-a"), limit=5)
     (nodes_sql, params), (edges_sql, _) = cursor.calls
     assert "status = 'proposed'" in nodes_sql and "status = 'proposed'" in edges_sql
-    assert params == (G_A, False, "proj-a", None, None, 5)
+    assert params == (G_A, False, "proj-a", "", [], None, None, 5)
 
 
 def test_the_default_graph_keeps_the_legacy_rows():
     cursor = _Cursor([[], []])
     default_a = default_graph_id("proj-a")
     _CursorStore(cursor).proposed_rows(_meta(default_a, "proj-a"))
-    assert cursor.calls[0][1] == (default_a, True, "proj-a", None, None, 200)
+    assert cursor.calls[0][1] == (default_a, True, "proj-a", "", [], None, None, 200)
 
 
 def test_rows_carry_kind_summary_origin_and_run():
@@ -141,7 +141,8 @@ class _FakeQueue:
     def __init__(self) -> None:
         self.read: list[tuple[str, int]] = []
 
-    def proposed_rows(self, graph, *, limit, run_id=None):
+    def proposed_rows(self, graph, *, limit, run_id=None, reads):
+        self.reads = reads
         self.read.append((graph.graph_id, limit) if run_id is None else (graph.graph_id, limit, run_id))
         node = {"kind": "node", "id": "art-f1", "run_id": "loop-7", "origin": "loop"}
         return {"nodes": [node], "edges": [], "truncated": False}
@@ -170,6 +171,7 @@ def test_a_member_lists_the_proposed_rows_of_their_graph(client):
     assert body["graph_id"] == G_A and body["project_id"] == "proj-a"
     assert body["nodes"][0]["run_id"] == "loop-7"
     assert queue.read == [(G_A, 200), (G_A, 5)]
+    assert queue.reads.everything  # a person finds every scope's proposals
 
 
 def test_the_route_narrows_to_one_run(client):
@@ -185,7 +187,7 @@ def test_the_store_filters_by_the_run_key_row_run_id_reads():
     cursor = _Cursor([[], []])
     _CursorStore(cursor).proposed_rows(_meta(G_A, "proj-a"), run_id="loop-7")
     sql, params = cursor.calls[0]
-    assert params == (G_A, False, "proj-a", "loop-7", "loop-7", 200)
+    assert params == (G_A, False, "proj-a", "", [], "loop-7", "loop-7", 200)
     for key in ("source_loop", "loop_id", "job_id", "artifact_id"):
         assert f"content->>'{key}'" in sql
 

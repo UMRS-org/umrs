@@ -37,6 +37,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..api._asyncpg_pool import knowledge_asyncpg_pool
 from ..api.files import get_project_id
+from ..scopes.visibility import NO_SCOPE, ReadScope, visible_sql
+from .scope_tokens import read_scope
 from .typed_errors import PlatformError, raise_typed
 
 router = APIRouter(prefix="/umrs/knowledge", tags=["knowledge"])
@@ -46,7 +48,7 @@ logger = logging.getLogger(__name__)
 # artifact they cut; another node's vector counts as its own document).
 # Entity-resolution label vectors (model ``<embedder>#label``, ADR-116 D-7)
 # are not corpus vectors and are left out.
-_CORPUS_VECTORS_SQL = """
+_CORPUS_VECTORS_SQL = f"""
     SELECT kne.node_id AS id,
            COALESCE(kn.content->>'artifact_id', kn.node_id) AS document_id,
            kn.content->>'corpus_venue' AS corpus_venue,
@@ -55,6 +57,7 @@ _CORPUS_VECTORS_SQL = """
     JOIN knowledge_nodes kn ON kn.node_id = kne.node_id
     WHERE kn.project_id = $1
       AND kne.model_name NOT LIKE '%#label'
+      AND {visible_sql("kn", "$2", "$3")}
 """
 _CORPUS_SOURCE = "knowledge_node_embeddings"
 
@@ -136,7 +139,9 @@ def _finalize(out: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-async def _report_for_project(pool: Any, project_id: str) -> dict[str, Any]:
+async def _report_for_project(
+    pool: Any, project_id: str, reads: ReadScope = NO_SCOPE
+) -> dict[str, Any]:
     """Fetch the vector age buckets for one project (Honest CSV receipts)."""
     now = _utcnow()
     out: dict[str, Any] = {
@@ -160,21 +165,25 @@ async def _report_for_project(pool: Any, project_id: str) -> dict[str, Any]:
             "newest": None,
         }
 
-    rows = await _corpus_vector_rows(pool, project_id)
+    rows = await _corpus_vector_rows(pool, project_id, reads)
     for row in rows:
         _accumulate_row(out, row, now)
     out["source"] = _CORPUS_SOURCE
     return _finalize(out)
 
 
-async def _corpus_vector_rows(pool: Any, project_id: str) -> list[Any]:
+async def _corpus_vector_rows(
+    pool: Any, project_id: str, reads: ReadScope
+) -> list[Any]:
     """The project's stored vectors; a typed 503 when this deployment has no
     per-project vector table (never a 500)."""
     from asyncpg.exceptions import UndefinedColumnError, UndefinedTableError
 
     try:
         async with pool.acquire() as conn:
-            return list(await conn.fetch(_CORPUS_VECTORS_SQL, project_id))
+            return list(
+                await conn.fetch(_CORPUS_VECTORS_SQL, project_id, *reads.params)
+            )
     except (UndefinedTableError, UndefinedColumnError) as exc:
         raise_typed(
             PlatformError.knowledge(
@@ -220,9 +229,10 @@ async def corpus_attrition_report(
     else:
         awaitable = [project_id]
 
+    reads = read_scope(request)
     reports: dict[str, Any] = {"projects": {}}
     for pid in awaitable:
-        reports["projects"][pid] = await _report_for_project(pool, pid)
+        reports["projects"][pid] = await _report_for_project(pool, pid, reads)
 
     return {
         "status": "ok",

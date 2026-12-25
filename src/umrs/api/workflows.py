@@ -50,6 +50,11 @@ from ..core.zmq_correlation import dumps_with_correlation_id
 from ..jobs.models import JobStatus
 from ..jobs.store import JobNotFoundError, JobStore
 from ..knowledge.actors import HUMAN_ACTOR
+from ..knowledge.run_graph import (
+    REFUSAL_CODES,
+    RunGraphRefused,
+    admitted_run_graph,
+)
 from ..server.file_handling import (
     MAX_UPLOAD_BYTES,
     UploadOutcome,
@@ -156,6 +161,16 @@ class WorkflowTriggerRequest(BaseModel):
             "when absent. `name@X` in the path names one too."
         ),
     )
+    graph_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+        description=(
+            "The knowledge graph (id or name) the run's outputs are added to; "
+            "the project's default graph when absent. You must be able to "
+            "write it, now and when the run ends"
+        ),
+    )
     intent: str | None = Field(
         default=None,
         description=(
@@ -223,6 +238,16 @@ class WorkflowPlanRequest(BaseModel):
     version: str | None = Field(
         default=None, description="The workflow version to plan (ADR-113 D-3)"
     )
+    graph_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+        description=(
+            "The knowledge graph (id or name) the run's outputs are added to; "
+            "the project's default graph when absent. You must be able to "
+            "write it, now and when the run ends"
+        ),
+    )
 
     def as_trigger(self) -> WorkflowTriggerRequest:
         return WorkflowTriggerRequest(
@@ -231,6 +256,7 @@ class WorkflowPlanRequest(BaseModel):
             input_files=self.input_files,
             project_id=self.project_id,
             version=self.version,
+            graph_id=self.graph_id,
         )
 
 
@@ -652,25 +678,28 @@ def _resolve_visible(
 
 def _typed_handler_error(data: dict[str, Any]) -> None:
     """A handler error carrying an ADR-113 version code, an ADR-112
-    ``hpcaccess.*`` code or an endpoint-override code: its typed error."""
+    ``hpcaccess.*`` code, an endpoint-override code or a run graph's: its
+    typed error."""
     code = data.get("code")
     if isinstance(code, str) and code in ERROR_HTTP_STATUS:
         _raise_version_error(
             WorkflowVersionError(code, str(data.get("message") or code))
         )
     _raise_hpcaccess(code, data)
-    _raise_endpoint_override_error(code, data)
+    _raise_named_refusal(code, data)
     selection_api.raise_handler_refusal(code, data)
 
 
-#: The trigger's endpoint-override refusals (umrs.server.run_endpoint_listing).
-_ENDPOINT_OVERRIDE_CODES = frozenset(
-    {"workflows.serve_for_above_ceiling", "workflows.endpoint_overrides_need_provision"}
-)
+#: The trigger's endpoint-override refusals (umrs.server.run_endpoint_listing)
+#: and those of the graph it names (umrs.knowledge.run_graph).
+_NAMED_REFUSALS = REFUSAL_CODES | {
+    "workflows.serve_for_above_ceiling",
+    "workflows.endpoint_overrides_need_provision",
+}
 
 
-def _raise_endpoint_override_error(code: Any, data: dict[str, Any]) -> None:
-    if not isinstance(code, str) or code not in _ENDPOINT_OVERRIDE_CODES:
+def _raise_named_refusal(code: Any, data: dict[str, Any]) -> None:
+    if not isinstance(code, str) or code not in _NAMED_REFUSALS:
         return
     raise_typed(
         PlatformError.workflows(code.split(".", 1)[1], str(data.get("message")))
@@ -1131,6 +1160,30 @@ class RunDefinitionRequest(BaseModel):
             "default version at save time when absent"
         ),
     )
+    graph_id: str | None = Field(
+        default=None,
+        description=(
+            "Refused (workflows.graph_not_supported): a definition stores no "
+            "graph; name it when you trigger or plan the workflow"
+        ),
+    )
+
+
+class RunDefinitionTriggerRequest(BaseModel):
+    graph_id: str | None = Field(
+        default=None,
+        description="Refused (workflows.graph_not_supported), as when it is saved",
+    )
+
+
+def _refuse_definition_graph(graph_id: str | None) -> None:
+    if graph_id:
+        raise_typed(
+            PlatformError.workflows(
+                "graph_not_supported",
+                "a run definition stores no graph: trigger the workflow with graph_id",
+            )
+        )
 
 
 def _resolve_definition_for_caller(
@@ -1209,6 +1262,7 @@ async def save_run_definition(
     )
     from ..server.run_definition_registry import save_definition
 
+    _refuse_definition_graph(request.graph_id)
     caller = _header_str(x_user_id) or ""
     entry = _definition_target(
         request,
@@ -1371,6 +1425,7 @@ def _refuse_changed_definition(
 def trigger_run_definition(
     name: str,
     scope_request: Request,
+    request_body: RunDefinitionTriggerRequest | None = None,
     x_user_id: str | None = Header(None),
     x_verified_project_id: str | None = Header(None),
     x_verified_is_admin: str | None = Header(None),
@@ -1384,8 +1439,10 @@ def trigger_run_definition(
     saved before ADR-113 runs the default version).
 
     No param overrides are accepted on purpose: a run definition is the
-    reproducibility record; overriding would defeat it.
+    reproducibility record; overriding would defeat it. The body is not
+    read, except that a ``graph_id`` in it is refused by name.
     """
+    _refuse_definition_graph(request_body.graph_id if request_body else None)
     caller = _header_str(x_user_id) or ""
     is_admin = _header_str(x_verified_is_admin) == "true"
     record = _resolve_definition_for_caller(name, caller, is_admin)
@@ -2318,13 +2375,15 @@ def _run_workflow_payload(
     grant_id: str | None = None,
     scope: dict[str, str] | None = None,
     actor: str = HUMAN_ACTOR,
+    graph_id: str | None = None,
 ) -> dict[str, Any]:
     """The RUN_WORKFLOW payload; a well-formed ``x-r4-session-id`` rides as
     ``_origin_session_id`` so the durable job carries ``spec.origin.session_id``
     (ADR-105 D-5). Absent or malformed: the payload is unchanged. *version*
     is the version the trigger resolved (ADR-113 D-3). *scope* is the
     verified work level of a scoped trigger (ADR-108 D-6), as ``_scope``;
-    *actor* is who asks for the run (ADR-118 D-7), as ``_origin_actor``."""
+    *actor* is who asks for the run (ADR-118 D-7), as ``_origin_actor``;
+    *graph_id* is the graph it names for its outputs, checked by the handler."""
     from ..jobs.job_events import valid_session_id
 
     payload: dict[str, Any] = {
@@ -2344,6 +2403,8 @@ def _run_workflow_payload(
         payload["grant_id"] = grant_id
     if scope:  # ADR-108 D-6: the handler stamps it on the durable job spec
         payload["_scope"] = dict(scope)
+    if graph_id:
+        payload["graph_id"] = graph_id
     return payload
 
 
@@ -2577,6 +2638,9 @@ class _ResolvedTrigger:
     scope: dict[str, str] | None = None
     #: ADR-118 D-7: ``agent`` or ``user``; the run's outputs are ingested as theirs.
     actor: str = HUMAN_ACTOR
+    #: Plan slice K5: the graph the outputs go to, as the request (an id or a
+    #: name) or the plan (the id) gives it; None: the project's default.
+    graph_id: str | None = None
 
     @property
     def name(self) -> str:
@@ -2652,6 +2716,7 @@ def _resolve_trigger(
         caller.identity_verified(),
         (request.intent, request.signature),
         getattr(request, "grant_id", None),
+        graph_id=getattr(request, "graph_id", None),
     )
 
 
@@ -2677,6 +2742,7 @@ def _dispatch_trigger(
             resolved.grant_id,
             resolved.scope,
             resolved.actor,
+            resolved.graph_id,
         )
     )
     # Wave-6 F1: the durable trust bridge reflects the verified flag, never
@@ -2868,6 +2934,7 @@ def _plan_fields(
         },
         "input_files": params.get("input_files"),
         "input_manifest_digest": selection_api.digest(manifest),
+        "graph_id": resolved.graph_id,
         "lane": quote.lane,
         "partition": quote.partition,
         "account": quote.account,
@@ -2875,6 +2942,21 @@ def _plan_fields(
         "max_wall_seconds": quote.max_wall_seconds,
         "max_gpu_hours": quote.max_gpu_hours,
     }
+
+
+def _with_plan_graph(resolved: _ResolvedTrigger) -> _ResolvedTrigger:
+    """*resolved* with the id of the graph it names, checked as the run
+    handler checks it: a plan signs the graph itself, not its name."""
+    try:
+        graph_id = admitted_run_graph(
+            getattr(get_optional_job_store(), "db_pool", None),
+            resolved.graph_id,
+            user_id=resolved.user_id,
+            project_id=resolved.verified_project,
+        )
+    except RunGraphRefused as refused:
+        selection_api.raise_graph_refusal(refused)
+    return replace(resolved, graph_id=graph_id)
 
 
 def _plan_quota(user_id: str) -> dict[str, Any]:
@@ -2921,6 +3003,7 @@ def plan_workflow(
     resolved = _resolve_trigger(
         workflow_name, request.as_trigger(), caller, memberships
     )
+    resolved = _with_plan_graph(resolved)
     manifest = selection_api.frozen_manifest(_selection_workflow(resolved), resolved)
     quoted = _quote_resolved(workflow_name, resolved)
     quote = selection_api.batch_quote(quoted, manifest)
@@ -2987,6 +3070,7 @@ def _trigger_from_plan(signed: dict[str, Any]) -> WorkflowTriggerRequest:
         parameters=parameters,
         project_id=None if project in (None, "", "default") else project,
         version=str(version) if version not in (None, "") else None,
+        graph_id=signed.get("graph_id") or None,
     )
 
 

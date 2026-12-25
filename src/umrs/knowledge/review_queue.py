@@ -24,6 +24,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from umrs.scopes.visibility import NO_SCOPE, ReadScope
+
 from .graph_registry import (
     KnowledgeGraphMeta,
     _iso,
@@ -42,15 +44,16 @@ _RUN_EXPR = "COALESCE(" + ", ".join(f"NULLIF(content->>'{k}', '')" for k in _RUN
 _RUN_FILTER = f"(%s::text IS NULL OR {_RUN_EXPR} = %s)"
 
 _NODES_SQL = (
-    "SELECT node_id, label, node_type, confidence, content, created_at, graph_id "
+    "SELECT node_id, label, node_type, confidence, content, created_at, graph_id, "
+    "scope_path "
     "FROM knowledge_nodes WHERE status = 'proposed' AND " + _GRAPH_SCOPE + " "
-    "AND " + _RUN_FILTER + " ORDER BY created_at DESC LIMIT %s"
+    "AND {visible} AND " + _RUN_FILTER + " ORDER BY created_at DESC LIMIT %s"
 )
 _EDGES_SQL = (
     "SELECT edge_id, source_id, target_id, relation_type, confidence, content, "
-    "created_at, graph_id FROM knowledge_edges "
+    "created_at, graph_id, scope_path FROM knowledge_edges "
     "WHERE status = 'proposed' AND " + _GRAPH_SCOPE + " "
-    "AND " + _RUN_FILTER + " ORDER BY created_at DESC LIMIT %s"
+    "AND {visible} AND " + _RUN_FILTER + " ORDER BY created_at DESC LIMIT %s"
 )
 
 
@@ -84,6 +87,7 @@ def _common(row: Any, content: dict[str, Any]) -> dict[str, Any]:
         "created_at": _iso(row.get("created_at")),
         "origin": row_origin(content),
         "run_id": row_run_id(content),
+        "scope_path": row.get("scope_path"),
     }
 
 
@@ -121,18 +125,31 @@ class ReviewQueueStore(_SyncPoolStore):
     """Read-only: proposed nodes and edges of one registered graph."""
 
     def proposed_rows(
-        self, graph: KnowledgeGraphMeta, *, limit: int = 200, run_id: str | None = None
+        self,
+        graph: KnowledgeGraphMeta,
+        *,
+        limit: int = 200,
+        run_id: str | None = None,
+        reads: ReadScope = NO_SCOPE,
     ) -> dict[str, Any]:
+        """``reads``: whose proposals; ``ReadScope.for_review`` lets a person
+        find those of every work-level scope (ADR-108 D-4)."""
         project_id = graph.project_id or ""
         legacy_default = bool(
             project_id and graph_id_is_default(graph.graph_id, project_id)
         )
         run = run_id or None
-        params = (graph.graph_id, legacy_default, project_id, run, run, limit)
+        head, tail = (graph.graph_id, legacy_default, project_id), (run, run, limit)
+        node_visible, node_params = reads.rows()
+        edge_visible, edge_params = reads.edges()
         with self._cursor() as cur:
-            cur.execute(_NODES_SQL, params)
+            cur.execute(
+                _NODES_SQL.format(visible=node_visible), (*head, *node_params, *tail)
+            )
             nodes = [_node_dict(row) for row in cur.fetchall()]
-            cur.execute(_EDGES_SQL, params)
+            cur.execute(
+                _EDGES_SQL.format(visible=edge_visible), (*head, *edge_params, *tail)
+            )
             edges = [_edge_dict(row) for row in cur.fetchall()]
         return {
             "nodes": nodes,

@@ -493,6 +493,8 @@ def world() -> Any:
 
 
 def _clean(made: list[World]) -> None:
+    if not made:
+        return  # an empty pattern matches every row of the database
     tags = "|".join(w.tag for w in made)
     projects = [w.project for w in made]
 
@@ -512,6 +514,12 @@ def _clean(made: list[World]) -> None:
             )
 
     asyncio.run(go())
+
+
+def test_a_cleanup_without_a_world_deletes_nothing() -> None:
+    before = sql("SELECT count(*) AS n FROM knowledge_terms")[0]["n"]
+    _clean([])
+    assert before and sql("SELECT count(*) AS n FROM knowledge_terms")[0]["n"] == before
 
 
 # ── the inventory ────────────────────────────────────────────────────────────

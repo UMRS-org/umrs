@@ -1232,9 +1232,12 @@ async def get_knowledge_panel(
         )
     from ..knowledge.store import KnowledgeStore
     from ..knowledge.verification_store import VerificationStore
+    from .scope_tokens import read_scope
 
     return await _knowledge_panel_payload(
-        project_id, KnowledgeStore(pool), VerificationStore(pool)
+        project_id,
+        KnowledgeStore(pool, reads=read_scope(request)),
+        VerificationStore(pool),
     )
 
 

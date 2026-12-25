@@ -107,7 +107,7 @@ def test_s3_object_lane_wins_over_filename():
     sql = pool._conn._cur.queries[0][0]
     assert "s3_object" in sql
     params = pool._conn._cur.queries[0][1]
-    assert params == ("spring8", "spring8/scan1.h5")
+    assert params == ("spring8", "spring8/scan1.h5", "", [])
 
 
 def test_filename_lane_matches_exactly_one_doc_node():

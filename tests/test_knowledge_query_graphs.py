@@ -269,7 +269,7 @@ class TestGraphLaneTokens:
         assert sql.count("(s.body LIKE %s)::int") == 3
         assert sql.count("(s.lab LIKE %s)::int") == 3
         patterns = ["%fwi%", "%inversion%", "%residuals%"]
-        assert list(params) == [["g-exp"], [], *patterns, *patterns, 20]
+        assert list(params) == [["g-exp"], [], "", [], *patterns, *patterns, 20]
 
     def test_nodes_rank_by_matched_tokens_then_label_matches(self):
         _, record = self._search("FWI inversion", [])
@@ -441,7 +441,7 @@ class TestWholeProjectExclusions:
         backend.exclude_graph_ids = ("g-other",)
         gate, params = backend._gate("proj-a")
         assert gate.endswith(" AND n.graph_id <> ALL(%s)")
-        assert params == ("proj-a", ["g-other"])
+        assert params == ("proj-a", "", [], ["g-other"])
 
     def test_excluding_the_default_graph_drops_its_legacy_rows(self):
         from umrs.api.knowledge_query import _EmbeddingsSearchBackend

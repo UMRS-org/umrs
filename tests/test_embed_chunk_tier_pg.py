@@ -59,7 +59,9 @@ class _Doc:
 
         return asyncio.run(go())
 
-    def seed(self, status: str = "established", **content: Any) -> None:
+    def seed(
+        self, status: str = "established", scope_path: str | None = None, **content: Any
+    ) -> None:
         self.sql(
             "INSERT INTO knowledge_artifacts (artifact_id, content_hash, kind, project_id, "
             "source_ref, status) VALUES ($1, $1, 'document', $2, 'own/key', 'active')",
@@ -68,11 +70,12 @@ class _Doc:
         )
         self.sql(
             "INSERT INTO knowledge_nodes (node_id, project_id, label, node_type, content, "
-            "content_hash, status) VALUES ($1, $2, $1, 'file', $3, 'h', $4)",
+            "content_hash, status, scope_path) VALUES ($1, $2, $1, 'file', $3, 'h', $4, $5)",
             f"node-file-{self.art}",
             self.project,
             {"artifact_id": self.art, **content},
             status,
+            scope_path,
         )
 
     def embed(self, text: str, **spec: Any) -> str:
@@ -143,7 +146,7 @@ def doc(monkeypatch):
 
 @pytest.mark.parametrize("spec", [AGENT, {"scope_path": "s-1/loop-2"}])
 def test_an_agents_chunks_land_proposed_under_its_understand_job(doc, spec):
-    doc.seed("proposed", **AGENT)
+    doc.seed("proposed", spec.get("scope_path"), **AGENT)
     doc.embed("one two", parent_job_id="job-understand", **spec)
     row = ("proposed", "agent", "job-understand", spec.get("scope_path"))
     assert doc.rows() == doc.rows("knowledge_edges") == [row] * 2

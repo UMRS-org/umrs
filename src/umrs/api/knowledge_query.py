@@ -49,12 +49,14 @@ from umrs.knowledge.graph_registry import (
     default_graph_id,
     graph_id_is_default,
 )
+from umrs.scopes.visibility import NO_SCOPE, ReadScope
 from umrs.search_api import SearchScope, UnifiedSearch
 
 from ._access import graph_meta_readable
 from ._scope_identity import request_caller_scope
 from .catalog_store import get_optional_catalog_meta_store
 from .jobs import CallerIdentity, get_caller_identity
+from .scope_tokens import read_scope
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -250,8 +252,10 @@ class _GraphSearchBackend:
         selected: list[KnowledgeGraphMeta],
         *,
         include_ambient: bool = False,
+        reads: ReadScope = NO_SCOPE,
     ) -> None:
         self._include_ambient = include_ambient
+        self._reads = reads
         self._pool = pool
         self._scope = _GraphScope.of(selected)
         self._by_id = {g.graph_id: g for g in selected}
@@ -275,13 +279,20 @@ class _GraphSearchBackend:
         gate = visibility_predicate(
             owned_sql=self._scope.owned_sql(), include_ambient=self._include_ambient
         )
+        visible, scope_params = self._reads.rows()
         conn = self._pool.getconn()
         try:
             with conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        _graph_lane_sql(gate, len(patterns)),
-                        (*self._scope.params(), *patterns, *patterns, limit),
+                        _graph_lane_sql(f"{gate} AND {visible}", len(patterns)),
+                        (
+                            *self._scope.params(),
+                            *scope_params,
+                            *patterns,
+                            *patterns,
+                            limit,
+                        ),
                     )
                     rows = cur.fetchall()
         finally:
@@ -501,8 +512,10 @@ class _EmbeddingsSearchBackend:
         include_ambient: bool = False,
         encoder: QueryEncoder | None = None,
         graph_scope: _GraphScope | None = None,
+        reads: ReadScope = NO_SCOPE,
     ) -> None:
         self._pool = pool
+        self._reads = reads
         self._include_ambient = include_ambient
         self._encoder = encoder
         self._graph_scope = graph_scope
@@ -516,18 +529,21 @@ class _EmbeddingsSearchBackend:
         self.dense_hits: list[dict[str, Any]] | None = None
 
     def _gate(self, project_id: str | None) -> tuple[str, tuple[Any, ...]]:
-        """ADR-050 tier gate on the owning node, owned by graph or by project."""
-        alive = f" AND {artifact_alive_predicate('n')}"  # wave F: no orphan chunk
+        """ADR-050 tier gate on the owning node, owned by graph or by project,
+        and the rows the caller's work-level scope sees (ADR-108 D-4)."""
+        visible, scope_params = self._reads.rows("n")
+        # wave F: no orphan chunk
+        alive = f" AND {artifact_alive_predicate('n')} AND {visible}"
         if self._graph_scope is None:
             exclude, params = _exclusion_sql(self.exclude_graph_ids, project_id)
             gate = visibility_predicate("n", include_ambient=self._include_ambient)
-            return gate + alive + exclude, (project_id, *params)
+            return gate + alive + exclude, (project_id, *scope_params, *params)
         gate = visibility_predicate(
             "n",
             owned_sql=self._graph_scope.owned_sql("n"),
             include_ambient=self._include_ambient,
         )
-        return gate + alive, self._graph_scope.params()
+        return gate + alive, (*self._graph_scope.params(), *scope_params)
 
     def search_embeddings(
         self,
@@ -672,6 +688,7 @@ def _embeddings_backend_for(
     include_ambient: bool = False,
     encoder: QueryEncoder | None = None,
     graph_scope: _GraphScope | None = None,
+    reads: ReadScope = NO_SCOPE,
 ) -> tuple[_EmbeddingsSearchBackend | None, str | None]:
     """Wire the 0075 backend iff the table exists; honesty reason otherwise."""
     if pool is None:
@@ -697,6 +714,7 @@ def _embeddings_backend_for(
             include_ambient=include_ambient,
             encoder=encoder,
             graph_scope=graph_scope,
+            reads=reads,
         ),
         None,
     )
@@ -752,6 +770,7 @@ def _retrieve_spec(
     graph_scope: _GraphScope | None,
     include_ambient: bool,
     exclude_graph_ids: Sequence[str] = (),
+    reads: ReadScope = NO_SCOPE,
 ) -> Any:
     """The retrieval core's request for this K3 query (``None``: core absent).
 
@@ -770,6 +789,7 @@ def _retrieve_spec(
         exclude_graph_ids=tuple(exclude_graph_ids),
         include_ambient=include_ambient,
         k_max=_site_k_max(),
+        reads=reads,
     )
 
 
@@ -845,8 +865,10 @@ class _RAGSearchBackend:
         *,
         include_ambient: bool = False,
         graph_scope: _GraphScope | None = None,
+        reads: ReadScope = NO_SCOPE,
     ) -> None:
         self._pool = pool
+        self._reads = reads
         self._include_ambient = include_ambient
         self._graph_scope = graph_scope
         # Graphs a whole-project read leaves out (query_knowledge binds them).
@@ -868,6 +890,7 @@ class _RAGSearchBackend:
             graph_scope=self._graph_scope,
             include_ambient=self._include_ambient,
             exclude_graph_ids=self.exclude_graph_ids,
+            reads=self._reads,
         )
         lane, self.lane_report = _run_lexical_lane(self._pool, spec, limit)
         if lane is None or lane.status != "ok":
@@ -882,6 +905,7 @@ def _rag_backend_for(
     *,
     include_ambient: bool = False,
     graph_scope: _GraphScope | None = None,
+    reads: ReadScope = NO_SCOPE,
 ) -> tuple[_RAGSearchBackend | None, str | None]:
     """Wire the central-corpus RAG backend iff knowledge_nodes exists."""
     if pool is None:
@@ -906,7 +930,10 @@ def _rag_backend_for(
         )
     return (
         _RAGSearchBackend(
-            pool, include_ambient=include_ambient, graph_scope=graph_scope
+            pool,
+            include_ambient=include_ambient,
+            graph_scope=graph_scope,
+            reads=reads,
         ),
         None,
     )
@@ -1167,6 +1194,7 @@ def query_knowledge(
     # never see ambient rows on any lane.
     include_ambient = bool(identity.is_admin)
     scope_for_graphs = request_caller_scope(request)
+    reads = read_scope(request)
     backend, reason, selected, excluded = _graph_backend_for(
         pool,
         resolved_project,
@@ -1174,6 +1202,7 @@ def query_knowledge(
         exclude_graphs,
         include_ambient=include_ambient,
         readable=lambda graph: graph_meta_readable(request, graph, scope_for_graphs),
+        reads=reads,
     )
     # ADR-093 C7: a named selection binds every lane, not only the graph lane.
     graph_scope = _GraphScope.of(selected) if _split_csv(graphs) else None
@@ -1182,9 +1211,10 @@ def query_knowledge(
         include_ambient=include_ambient,
         encoder=_encode_query if _query_encoder_url() else None,
         graph_scope=graph_scope,
+        reads=reads,
     )
     rag_backend, rag_reason = _rag_backend_for(
-        pool, include_ambient=include_ambient, graph_scope=graph_scope
+        pool, include_ambient=include_ambient, graph_scope=graph_scope, reads=reads
     )
     lane_excluded = _bind_lane_exclusions(
         _LaneScope(request, pool, resolved_project, graphs, exclude_graphs),
@@ -1217,6 +1247,7 @@ def query_knowledge(
         graph_scope=graph_scope,
         include_ambient=include_ambient,
         exclude_graph_ids=lane_excluded,
+        reads=reads,
     )
     payload["sufficiency"] = _sufficiency_block(
         _SufficiencyInputs(pool, spec, emb_backend, rag_backend)
@@ -1289,6 +1320,7 @@ def _graph_backend_for(
     *,
     include_ambient: bool = False,
     readable: GraphReadable | None = None,
+    reads: ReadScope = NO_SCOPE,
 ) -> tuple[_GraphSearchBackend | None, str | None, list, list]:
     """Build the graph backend or an honesty reason, plus selection truth."""
     if pool is None:
@@ -1305,7 +1337,9 @@ def _graph_backend_for(
     if not selected:
         return None, "no graphs selected (empty or fully excluded)", selected, excluded
     return (
-        _GraphSearchBackend(pool, selected, include_ambient=include_ambient),
+        _GraphSearchBackend(
+            pool, selected, include_ambient=include_ambient, reads=reads
+        ),
         None,
         selected,
         excluded,

@@ -11,6 +11,10 @@ from typing import Any
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel
 
+from umrs.scopes.visibility import NO_SCOPE, ReadScope
+
+from .scope_tokens import read_scope
+
 router = APIRouter(prefix="/umrs/knowledge", tags=["knowledge"])
 
 
@@ -66,11 +70,12 @@ async def get_artifact_lineage(
     from umrs.api.knowledge import _readable_project
 
     project = _readable_project(request, project_id, "Knowledge lineage")
+    reads = read_scope(request)
     try:
         from umrs.knowledge.store import get_store
 
         store = get_store()
-        return await _query_lineage(store, artifact_id, project, depth)
+        return await _query_lineage(store, artifact_id, project, depth, reads)
     except Exception:
         return _empty(artifact_id)
 
@@ -92,25 +97,30 @@ async def _query_lineage(
     artifact_id: str,
     project_id: str,
     depth: int,
+    reads: ReadScope = NO_SCOPE,
 ) -> dict[str, Any]:
-    """Execute the lineage query inside ``project_id``."""
+    """Execute the lineage query inside ``project_id``, over the artifacts the
+    caller's work-level scope sees (ADR-108 D-4)."""
+    visible, scope_params = reads.rows(first=3, tier="tier")
     async with store._pool.acquire() as conn:  # type: ignore[union-attr]
         root = await conn.fetchrow(
-            """
+            f"""
             SELECT id::text AS id, project_id
             FROM knowledge_artifacts
             WHERE (id::text = $1 OR artifact_id = $1) AND project_id = $2
+              AND {visible}
             LIMIT 1
             """,
             artifact_id,
             project_id,
+            *scope_params,
         )
         if root is None:
             return _empty(artifact_id)
         ancestors = await _ancestors(conn, str(root["id"]), project_id, depth)
         a2l_ids = [a["artifact_id"] for a in ancestors if a["artifact_type"] == "a2l"]
         descendants = await _descendants(
-            conn, str(root["id"]), a2l_ids, project_id, depth
+            conn, str(root["id"]), a2l_ids, project_id, depth, reads
         )
     return {
         "artifact_id": artifact_id,
@@ -151,13 +161,19 @@ async def _ancestors(
 
 
 async def _descendants(
-    conn: Any, root_id: str, a2l_ids: list[str], project_id: str, depth: int
+    conn: Any,
+    root_id: str,
+    a2l_ids: list[str],
+    project_id: str,
+    depth: int,
+    reads: ReadScope = NO_SCOPE,
 ) -> list[dict[str, Any]]:
     """Other knowledge artifacts of the same project linked to the same A2L refs."""
     if not a2l_ids:
         return []
+    visible, scope_params = reads.rows("ka", first=5, tier="tier")
     rows = await conn.fetch(
-        """
+        f"""
         SELECT l.knowledge_artifact_id::text AS knowledge_artifact_id,
                l.edge_kind,
                l.derived_at
@@ -166,12 +182,14 @@ async def _descendants(
         WHERE l.a2l_artifact_id = ANY($1::text[])
           AND l.knowledge_artifact_id::text != $2
           AND ka.project_id = $3
+          AND {visible}
         LIMIT $4
         """,
         a2l_ids,
         root_id,
         project_id,
         depth,
+        *scope_params,
     )
     return [
         {

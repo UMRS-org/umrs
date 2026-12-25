@@ -22,6 +22,7 @@ are JSON; the KGL line format stays a client rendering.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Literal, NoReturn
 
 from asyncpg.exceptions import QueryCanceledError
@@ -49,7 +50,8 @@ from ..knowledge.agent_text import CURSOR_MAX, CursorError, decode_cursor
 from ..knowledge.graph_registry import graph_id_is_default
 from ._access import graph_read_allowed
 from ._scope_identity import get_caller_scope
-from .knowledge_graphs import _knowledge_pool, _registry
+from .knowledge_graphs import _knowledge_pool, _registry, review_scope
+from .scope_tokens import read_scope
 from .typed_errors import PlatformError, raise_typed
 
 router = APIRouter(prefix="/umrs/knowledge/graphs", tags=["knowledge-graphs"])
@@ -123,7 +125,16 @@ def _readable_scope(request: Request, identifier: str) -> GraphScope:
         project_id=project_id,
         graph_id=graph.graph_id,
         legacy=bool(project_id) and graph_id_is_default(graph.graph_id, project_id),
+        reads=read_scope(request),
     )
+
+
+def _review(request: Request, scope: GraphScope) -> GraphScope:
+    """``scope`` as a reviewer of the graph reads it, or the node's 404."""
+    reads = review_scope(request, scope.graph_id, scope.project_id)
+    if reads is None:
+        raise_typed(PlatformError.knowledgegraphs("not_found", _NODE_MISSING))
+    return replace(scope, reads=reads)
 
 
 def _timed_out(exc: Exception) -> NoReturn:
@@ -198,9 +209,14 @@ async def get_graph_node(
     request: Request,
     node_id: str = Path(..., min_length=1, max_length=_ID_MAX),
     rels: str | None = Query(None, max_length=1000),
+    review: bool = Query(False, description="Open a proposal of any scope to review it"),
 ) -> dict[str, Any]:
-    """One node with class, tier, attributes, grouped edges and evidence."""
+    """One node with class, tier, attributes, grouped edges and evidence.
+    ``review`` opens what the review inbox lists, for a person who may
+    establish it (:func:`review_scope`)."""
     scope = _readable_scope(request, graph_id)
+    if review:
+        scope = _review(request, scope)
     selected = _rels(rels)
     pool = await _knowledge_pool(request)
     try:

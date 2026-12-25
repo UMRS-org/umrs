@@ -411,7 +411,8 @@ class FakeDB:
         node = self.corpus.nodes.get(params[0])
         if node is None or node.kind != "chunk":
             return []
-        return [(PROJECT, "", "project", str(node.index), node.artifact_id)]
+        tier = ("established", None)
+        return [(PROJECT, "", "project", str(node.index), node.artifact_id, *tier)]
 
     def _project_graphs(self, _sql: str, _params: list[Any]) -> list[tuple]:
         return []  # every corpus row is a legacy '' row: no graph to hide
@@ -425,7 +426,7 @@ class FakeDB:
         ]
 
     def _scoped_neighbours(self, _sql: str, params: list[Any]) -> list[tuple]:
-        ids, _owner, _graph, _visibility, artifact = params
+        ids, _owner, _graph, _visibility, artifact, *_scope = params
         found = (self.corpus.nodes.get(n) for n in ids)
         return [(n.node_id,) for n in found if n is not None and n.artifact_id == artifact]
 

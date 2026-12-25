@@ -32,6 +32,7 @@ from umrs.knowledge.graph_types import (
     KnowledgeNode,
     RelationType,
 )
+from umrs.scopes.visibility import NO_SCOPE
 
 from .ontology import canonical_relation, canonical_to_sat
 from .store import KnowledgeEdge as CanonicalEdge
@@ -193,6 +194,9 @@ def _resolve_pool(request: Any | None) -> Any | None:
 def _maybe_knowledge_store() -> KnowledgeStore | None:
     """Resolve a durable KnowledgeStore when the knowledge DSN is configured.
 
+    It reads without a work-level scope (ADR-108 D-4): what a loop or a
+    dashboard reasons over holds no tagged proposal.
+
     The pool is built inside the dedicated store-worker thread's loop
     (`_store_worker`), so mutations dispatched back to that loop stay on
     the pool's owning loop from EVERY caller context (sync, api, pytest).
@@ -206,13 +210,13 @@ def _maybe_knowledge_store() -> KnowledgeStore | None:
         from .store import get_store  # type: ignore[attr-defined]
 
         try:
-            return get_store()
+            return KnowledgeStore(get_store()._pool, reads=NO_SCOPE)
         except RuntimeError:
             _worker_pool = _store_worker().build_pool(dsn)
             from .store import set_pool
 
             set_pool(_worker_pool)
-            return get_store()
+            return KnowledgeStore(_worker_pool, reads=NO_SCOPE)
     except Exception:
         logger.debug("canonical store unavailable; mirror-only view", exc_info=True)
         return None

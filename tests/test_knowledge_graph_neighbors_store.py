@@ -28,6 +28,10 @@ class _FakeAsyncConn:
 
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
         self.queries.append((sql, params))
+        sql = re.sub(
+            r"= ANY\((\$\d+)::text\[\]\)", r"IN (SELECT value FROM json_each(\1))", sql
+        )
+        params = tuple(json.dumps(p) if isinstance(p, list) else p for p in params)
         placeholders = re.findall(r"\$(\d+)", sql)
         sqlite_sql = re.sub(r"\$\d+", "?", sql).replace("::text", "")
         ordered_params = [params[int(number) - 1] for number in placeholders]
@@ -74,7 +78,8 @@ class _FakeAsyncPool:
                 updated_at TEXT,
                 graph_id TEXT NOT NULL,
                 status TEXT NOT NULL,
-                confidence REAL NOT NULL
+                confidence REAL NOT NULL,
+                scope_path TEXT
             );
             CREATE TABLE knowledge_edges (
                 edge_id TEXT PRIMARY KEY,
@@ -86,7 +91,8 @@ class _FakeAsyncPool:
                 created_at TEXT,
                 graph_id TEXT NOT NULL,
                 status TEXT NOT NULL,
-                confidence REAL NOT NULL
+                confidence REAL NOT NULL,
+                scope_path TEXT
             );
             """
         )

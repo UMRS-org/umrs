@@ -29,6 +29,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+from umrs.scopes.visibility import NO_SCOPE, ReadScope, visible_sql
+
 from .agent_text import (
     OFFSET_MAX,
     clean_text,
@@ -62,6 +64,7 @@ __all__ = [
     "json_object",
     "node_summary",
     "run_find",
+    "scope_sql",
     "typing_context",
 ]
 
@@ -80,7 +83,18 @@ COUNT_CAP = 10_000
 NAME_MAX = 200
 VALUE_MAX = 500
 
-_SCOPE_SQL = "{a}.project_id = $1 AND ({a}.graph_id = $2 OR ({a}.graph_id = '' AND $3))"
+
+def scope_sql(alias: str) -> str:
+    """The rows of :class:`GraphScope` over ``alias`` (its ``params``, ``$1`` to
+    ``$5``): the graph's, among those the caller's work-level scope sees
+    (``$5`` NULL: a review, which sees them all)."""
+    return (
+        f"{alias}.project_id = $1 AND ({alias}.graph_id = $2 "
+        f"OR ({alias}.graph_id = '' AND $3)) "
+        f"AND ($5::text[] IS NULL OR {visible_sql(alias, '$4', '$5')})"
+    )
+
+
 _ROW_COLUMNS = (
     "n.node_id, n.label, n.node_type, n.node_class, n.status, n.attrs, n.invalidated_at"
 )
@@ -138,10 +152,14 @@ class GraphScope:
     project_id: str
     graph_id: str
     legacy: bool
+    #: The caller's work-level scope (ADR-108 D-4).
+    reads: ReadScope = NO_SCOPE
 
     @property
     def params(self) -> tuple[Any, ...]:
-        return (self.project_id, self.graph_id, self.legacy)
+        project, paths = self.reads.params
+        seen = None if self.reads.everything else paths
+        return (self.project_id, self.graph_id, self.legacy, project, seen)
 
 
 @dataclass(frozen=True)
@@ -319,7 +337,7 @@ def _related_sql(ctx: TypingContext | None, related: Related, params: _Params) -
     node = params.add(_text(related.node, "related.node", 256))
     clause = (
         "EXISTS (SELECT 1 FROM knowledge_edges e WHERE "
-        + _SCOPE_SQL.format(a="e")
+        + scope_sql("e")
         + " AND e.invalidated_at IS NULL AND "
         + _RELATED_SQL[related.direction].format(p=node)
     )
@@ -334,7 +352,7 @@ def _related_sql(ctx: TypingContext | None, related: Related, params: _Params) -
     return (
         clause
         + f") AND EXISTS (SELECT 1 FROM knowledge_nodes r WHERE r.node_id = {node} AND "
-        + _SCOPE_SQL.format(a="r")
+        + scope_sql("r")
         + ")"
     )
 
@@ -387,7 +405,7 @@ def compile_find(
     can be filtered by ``node_type``, ``q`` and ``related`` only.
     """
     params = _Params(list(scope.params))
-    clauses = [_SCOPE_SQL.format(a="n")]
+    clauses = [scope_sql("n")]
     class_id = None
     if query.class_name is not None:
         class_id, class_ids = _class_ids(ctx, query.class_name)
