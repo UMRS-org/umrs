@@ -140,6 +140,10 @@ _MARK_USED_SQL = (
     "UPDATE step_images SET last_used_at = now(), updated_at = now()"
     " WHERE owner = %s AND name = %s AND tag = %s" + _RETURNING
 )
+_DELETE_SQL = (
+    "DELETE FROM step_images WHERE owner = %s AND name = %s AND tag = %s"
+    " RETURNING owner"
+)
 
 
 def _row(row: tuple[Any, ...]) -> dict[str, Any]:
@@ -283,6 +287,10 @@ class StepImageStore:
         rows = self._rows(_MARK_USED_SQL, (owner, name, tag))
         return _row(rows[0]) if rows else None
 
+    def delete(self, owner: str, name: str, tag: str) -> bool:
+        """Remove one owner's registry row, leaving its archive object alone."""
+        return bool(self._rows(_DELETE_SQL, (owner, name, tag)))
+
 
 class InMemoryStepImageStore:
     """The same contract over a dictionary, including atomic owner caps."""
@@ -410,6 +418,10 @@ class InMemoryStepImageStore:
             row["last_used_at"] = _now()
             row["updated_at"] = _now()
             return image_view(row)
+
+    def delete(self, owner: str, name: str, tag: str) -> bool:
+        with self._lock:
+            return self._rows.pop((owner, name, tag), None) is not None
 
 
 __all__ = [
