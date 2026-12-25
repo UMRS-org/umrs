@@ -48,6 +48,7 @@ from .models import (
     JobStatus,
     JobType,
     RestartPolicy,
+    VerifyJobs,
     compute_idempotency_key,
     default_idempotency_key,
     generate_attempt_id,
@@ -1133,6 +1134,61 @@ class JobStore:
                 (JobType.SOURCE_IMPORT.value, list(statuses), self.site_name),
             )
             return {(str(user), str(pid or "")) for user, pid in cur.fetchall()}
+
+    def newest_verify_jobs(
+        self, project_id: str, user_id: str, objects: list[tuple[str, str, str]]
+    ) -> dict[tuple[str, str], VerifyJobs]:
+        """The user's ``OBJECT_VERIFY`` jobs at this site for each
+        ``(bucket, key, etag)``: the newest one (one that has not ended wins)
+        and the failed ones. A job that names no ETag reads the object as it
+        is now, so it can be the newest, but its failure may be another
+        version's and is not counted. One that was never queued is left out."""
+        buckets, keys, etags = zip(*objects, strict=True) if objects else ((), (), ())
+        with self._get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                WITH found AS (
+                    SELECT o.bucket, o.key, j.job_id, j.created_at,
+                           NOT (j.status = ANY(%s)) AS open,
+                           j.status = %s
+                             AND trim(both '"' from j.spec->>'etag') = o.etag AS failed
+                    FROM unnest(%s::text[], %s::text[], %s::text[])
+                         AS o(bucket, key, etag)
+                    JOIN jobs j
+                      ON j.spec->>'bucket' = o.bucket AND j.spec->>'key' = o.key
+                     AND COALESCE(trim(both '"' from j.spec->>'etag'), '')
+                         IN ('', o.etag)
+                    WHERE j.project_id = %s AND j.user_id = %s AND j.job_type = %s
+                      AND j.status <> %s AND j.venue IN (%s, '')
+                ), per_object AS (
+                    SELECT bucket, key, bool_or(open) AS open,
+                           (array_agg(job_id ORDER BY open DESC, created_at DESC,
+                                      job_id DESC))[1] AS newest,
+                           COUNT(*) FILTER (WHERE failed) AS failures,
+                           (array_agg(job_id ORDER BY created_at DESC, job_id DESC)
+                              FILTER (WHERE failed))[1] AS last_failed
+                    FROM found GROUP BY bucket, key
+                )
+                SELECT bucket, key, newest, open, failures, COALESCE(last_failed, ''),
+                       COALESCE((SELECT a.exit_reason FROM job_attempts a
+                                 WHERE a.job_id = last_failed
+                                 ORDER BY a.attempt_no DESC LIMIT 1), '')
+                FROM per_object
+                """,
+                (
+                    sorted(status.value for status in TERMINAL_JOB_STATUSES),
+                    JobStatus.FAILED.value,
+                    list(buckets),
+                    list(keys),
+                    list(etags),
+                    project_id,
+                    user_id,
+                    JobType.OBJECT_VERIFY.value,
+                    JobStatus.PLANNED.value,
+                    self.site_name,
+                ),
+            )
+            return {(row[0], row[1]): VerifyJobs(*row[2:]) for row in cur.fetchall()}
 
     def live_extension_jobs(self, job_type: JobType) -> list[Job]:
         """Every live row of an extension lane, including terminal jobs with
