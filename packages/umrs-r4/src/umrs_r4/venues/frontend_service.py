@@ -56,7 +56,7 @@ from umrs.shared.project_data_class import (
     DataClassUnreadable,
     data_class_for_project,
     is_institutional_url,
-    needs_sensitive_placement,
+    sensitive_placement,
 )
 from umrs.shared.site_source import SITE_SOURCE_ID, SITE_SOURCE_NAME
 from umrs.shared.venue_placement import declared_cpu_hosts
@@ -691,7 +691,7 @@ class FrontendVenueService:
         a pin is that host or a typed refusal (``host_unavailable``), never
         another; no eligible host is ``no_host``. An agent host is a
         candidate only where this service can hand it work."""
-        sensitive = needs_sensitive_placement(self.pool, project)
+        sensitive, note = sensitive_placement(self.pool, project)
         modes = {"launch_modes": AGENT_LAUNCH_MODES} if self.agent is not None else {}
         request = PlacementRequest(
             role="session",
@@ -707,7 +707,7 @@ class FrontendVenueService:
         try:
             return place(self._registry().hosts(), request, load)
         except PlacementRefused as exc:
-            raise VenueError(exc.code, exc.message, **exc.detail) from exc
+            raise VenueError(exc.code, exc.message + note, **exc.detail) from exc
 
     def _reserve_subnet(self) -> str:
         try:

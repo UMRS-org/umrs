@@ -825,7 +825,9 @@ def _gated_llm_backends(
     rows = _llm_registry_rows()
     admitted = gate_rows(rows, project_id)
     if rows and not admitted:
-        refusal = refusal or route_refusal(project_id, None)
+        refusal = refusal or route_refusal(
+            project_id, None, unreadable=admitted.unreadable
+        )
     return base_url, admitted, refusal
 
 

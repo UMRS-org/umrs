@@ -366,9 +366,12 @@ that cannot be read allows nothing.
 
 *Added 2026-12-26.* When the class itself cannot be read (a database error, a
 missing right, a project that is not registered), a request that would go to a
-public provider is refused with 503 and the name `data_class_unreadable`. It
-can be tried again. Requests to the site's own models go on. A session or an
-MCP server of such a project is placed as one of a sensitive project. An
+public provider is refused with 503 and the name `data_class_unreadable`.
+After a failed read it can be tried again; a project that is not registered,
+which can include `default`, must be registered first (`POST /umrs/projects`).
+Requests to the site's own models go on. After a failed read, a session or an
+MCP server is placed as one of a sensitive project, and a refusal names the
+failed read. A project that is not registered is placed as before. An
 inference proxy with its own database role needs to read `project_id` and
 `data_class` of `projects` and the provider list; migration 0180 grants this
 to `umrs_infer`.

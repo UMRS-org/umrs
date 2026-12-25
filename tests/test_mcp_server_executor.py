@@ -533,22 +533,7 @@ def store(monkeypatch):
     pool.closeall()
 
 
-def _register(pool, project: str) -> None:
-    """The project's row: an unregistered project is placed as a sensitive one."""
-    conn = pool.getconn()
-    try:
-        with conn, conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO projects (project_id, owner_id, data_class)"
-                " VALUES (%s, 'u', 'non_sensitive') ON CONFLICT DO NOTHING",
-                (project,),
-            )
-    finally:
-        pool.putconn(conn)
-
-
 def _new_attempt(store, project: str, max_attempts: int = 2):
-    _register(store.db_pool, project)
     job_id = store.create_job(
         project_id=project,
         user_id="u",
@@ -646,7 +631,7 @@ def test_the_policy_cap_refuses_a_start(store, site, tmp_path) -> None:
 
 @_needs_pg
 def test_a_sensitive_project_needs_the_isolation_floor(store, site, tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(mcp_executor, "needs_sensitive_placement", lambda *_: True)
+    monkeypatch.setattr(mcp_executor, "sensitive_placement", lambda *_: (True, ""))
     monkeypatch.setattr(janitor, "_site_extra", lambda: {})
     podman = FakePodman()
     executor = _executor(store, site(_manifest()), tmp_path, podman)
@@ -663,9 +648,20 @@ def test_an_unreadable_class_needs_the_isolation_floor_too(
     monkeypatch.setattr(project_data_class, "data_class_for_project", _no_class)
     podman = FakePodman()
     executor = _executor(store, site(_manifest()), tmp_path, podman)
-    with pytest.raises(McpLaunchError, match=r"^mcp\.no_host: .*isolation"):
+    with pytest.raises(McpLaunchError, match=r"^mcp\.no_host: .*isolation.*database read failed"):
         executor.start(*_new_attempt(store, _project()), "docs")
     assert podman.calls == []
+
+
+@_needs_pg
+def test_an_unregistered_project_starts_on_a_default_front(
+    store, site, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(janitor, "_site_extra", lambda: {})
+    podman = FakePodman()
+    executor = _executor(store, site(_manifest()), tmp_path, podman)
+    executor.start(*_new_attempt(store, _project()), "docs")
+    assert len(podman.containers) == 1
 
 
 def _no_class(_pool, project):

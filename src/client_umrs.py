@@ -59,7 +59,7 @@ from umrs.client.download_results import (
     incomplete_error_payload,
     parse_process_objects_readiness,
 )
-from umrs.client.login import apply_jwt_connection_hints
+from umrs.client.login import apply_jwt_connection_hints, login_store_url
 from umrs.client.metadata import check_and_build_metadata
 from umrs.client.upload_batching import (
     BatchedNotifier,
@@ -2765,7 +2765,7 @@ def _write_login_profile(args, api_key, gateway_url, username) -> tuple[str, Pat
             "health_check_timeout_ms": 5000,
         },
         "services": _profile_services(
-            local_store_url(args.host, mode == "ssh_tunnel"),
+            login_store_url(args.host, mode == "ssh_tunnel", gateway_url, api_key),
             f"http://{args.host}:8081",
         ),
     }
@@ -7174,9 +7174,10 @@ def _store_refusal(ctx) -> str:
     if host and (connection.tunnel_mode or not is_this_machine(host)):
         return ""
     return (
-        "The server offers no direct storage access: connection profile "
-        f"{profile!r} names no storage address. {_THROUGH_THE_SERVER[ctx.args.action]} "
-        "If the site publishes a storage address, set UMRS_S3_URL to it."
+        "The server offers no direct storage access that this client knows of: "
+        f"connection profile {profile!r} names no storage address. "
+        f"{_THROUGH_THE_SERVER[ctx.args.action]} If the site publishes a storage "
+        "address, set UMRS_S3_URL or services.s3_url in the profile to it."
     )
 
 

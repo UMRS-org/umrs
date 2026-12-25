@@ -244,12 +244,26 @@ class DataClassUnreadable(RuntimeError):
         )
 
 
+class ProjectNotRegistered(DataClassUnreadable):
+    """The project has no row, so it has no class. Trying again does not help
+    until somebody registers it."""
+
+    def __init__(self, project: str) -> None:
+        super().__init__(project, "the project is not registered")
+        text = (
+            f"{DATA_CLASS_UNREADABLE}: project {project!r} is not registered, so it "
+            "has no data class and nothing is sent outside the site for it. "
+            "Register the project (POST /umrs/projects) or ask the site's operator."
+        )
+        self.args = (text,)
+
+
 def data_class_for_project(pool: Any, project: str) -> str:
     """The project row's ``data_class`` (migration 0107).
 
     ``""`` when *project* is empty or its row holds no class. Raises
-    :class:`DataClassUnreadable` without a pool, without a row for *project*,
-    and when the read fails.
+    :class:`DataClassUnreadable` without a pool and when the read fails, and
+    its :class:`ProjectNotRegistered` when *project* has no row.
     """
     if not project:
         return ""
@@ -270,15 +284,22 @@ def data_class_for_project(pool: Any, project: str) -> str:
         logger.warning("data_class lookup failed for %s", project, exc_info=True)
         raise DataClassUnreadable(project, "the database read failed") from exc
     if row is None:
-        raise DataClassUnreadable(project, "the project is not registered")
+        raise ProjectNotRegistered(project)
     return str(row[0] or "")
 
 
-def needs_sensitive_placement(pool: Any, project: str) -> bool:
-    """Must this project's work run on a host with controlled egress? Yes for
-    a ``sensitive`` project and for one whose class cannot be read."""
+def sensitive_placement(pool: Any, project: str) -> tuple[bool, str]:
+    """Must this project's work run on a host with controlled egress, and what
+    to add to a refusal of that placement.
+
+    Yes for a ``sensitive`` project and after a failed read; the note then
+    names the failed read. A project without a row is placed as before: its
+    public sources are refused at the session start and in the proxy.
+    """
     try:
-        return data_class_for_project(pool, project) == "sensitive"
+        return data_class_for_project(pool, project) == "sensitive", ""
+    except ProjectNotRegistered:
+        return False, ""
     except DataClassUnreadable as exc:
         logger.warning("placed as a sensitive project: %s", exc)
-        return True
+        return True, f" ({exc})"

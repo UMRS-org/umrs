@@ -133,8 +133,13 @@ server instead:
 After an upload through the server, start indexing with
 `POST /umrs/buckets/<bucket>/ready` (section 6). `knn` has no such form yet.
 
+If your site publishes a storage address, `umrs login` through the gateway
+writes it to the profile. Where login could not get it, set `UMRS_S3_URL` or
+`services.s3_url` in the profile to the published address.
+
 A profile written by an earlier `umrs login` or `umrs profile init` may still
-hold a guessed `minio_url`. Log in again, or remove that line.
+hold a guessed `minio_url`. First set the published address, if there is one;
+then log in again or remove that line.
 
 A file whose bytes and metadata already match the stored object is not sent
 again (`UMRS_S3_UPLOAD_SKIP_UNCHANGED=0` turns this off). botocore retries

@@ -476,20 +476,22 @@ class TestSourceClassGate:
         assert resp.status_code == 200
 
     @pytest.mark.parametrize(
-        ("pool", "cause"),
+        ("pool", "cause", "advice", "retry"),
         [
-            (_FakePool(fail=True), "database read failed"),
-            (_FakePool({}), "not registered"),
-            (None, "no database connection"),
+            (_FakePool(fail=True), "database read failed", "Try again", "5"),
+            (_FakePool({}), "not registered", "Register the project", None),
+            (None, "no database connection", "Try again", "5"),
         ],
     )
-    def test_an_unreadable_class_refuses_a_public_source(self, monkeypatch, pool, cause):
-        """Nothing is sent, and the answer says to try again."""
+    def test_an_unreadable_class_refuses_a_public_source(
+        self, monkeypatch, pool, cause, advice, retry
+    ):
+        """Nothing is sent, and the answer says what helps."""
         resp, seen, broker = self._chat(monkeypatch, lease=_lease(project="proj-x"), pool=pool)
         body = resp.json()
         assert (resp.status_code, body["error"]) == (503, "data_class_unreadable")
-        assert cause in body["message"] and "Try again" in body["message"]
-        assert resp.headers["retry-after"] == "5"
+        assert cause in body["message"] and advice in body["message"]
+        assert resp.headers.get("retry-after") == retry
         assert not seen
         assert ("deny", "data_class_unreadable") in broker.ops
 

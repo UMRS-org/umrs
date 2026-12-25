@@ -49,6 +49,7 @@ from umrs.pipeline_sdk.workflow import StepSpec
 from umrs.security.destination import destination_refusal, parse_allowlist
 from umrs.shared.compat_names import PLATFORM_GATEWAY_NAMES
 from umrs.shared.endpoint_locality import SOURCE_CLASS_REFUSED
+from umrs.shared.project_data_class import DataClassUnreadable
 
 logger = logging.getLogger(__name__)
 
@@ -237,9 +238,9 @@ AliasLookup = Callable[[str], tuple[str, ...]]
 #: service replicas excluded (ADR-123 slice 2 interest leases).
 UsableLookup = Callable[[str, "str | None", "str | None"], list[str]]
 
-#: ``find_refused(model_name, project_id, variant) -> bool``: a live endpoint
-#: of the model exists for the caller, but the project's class refuses it.
-RefusedLookup = Callable[[str, "str | None", "str | None"], bool]
+#: ``find_refused(model_name, project_id, variant) -> str``: why the project's
+#: class refuses the model's live endpoint for the caller ("" when it does not).
+RefusedLookup = Callable[[str, "str | None", "str | None"], str]
 
 #: What a step that found no endpoint tells its user to do (2026-12-04).
 _START_ONE_HINT = (
@@ -1106,11 +1107,8 @@ class StepRouter:
     ) -> StepRoutingError:
         """Why no endpoint serves the step: the class gate by name when a
         refused row was the only match, else "none found"."""
-        refused = self._refused_model(step, project_id)
-        if refused:
-            from umrs.orchestrator.registry_route import refusal
-
-            reason = str(refusal(project_id or "", refused))
+        reason = self._refused_reason(step, project_id)
+        if reason:
             return StepRoutingError(f"Step '{step.name}': {reason}. {_START_ONE_HINT}")
         return StepRoutingError(
             f"Step '{step.name}' requires "
@@ -1119,14 +1117,15 @@ class StepRouter:
             f"{_START_ONE_HINT}"
         )
 
-    def _refused_model(self, step: StepSpec, project_id: str | None) -> str:
+    def _refused_reason(self, step: StepSpec, project_id: str | None) -> str:
         if self.find_refused is None:
             return ""
         variant = _step_variant(step)
         for entry in self.registry_candidates(step):
             name = str(entry.get("name") or "")
-            if name and self.find_refused(name, project_id, variant):
-                return name
+            reason = self.find_refused(name, project_id, variant) if name else ""
+            if reason:
+                return reason
         return ""
 
     def _env_fallback_decision(
@@ -1529,13 +1528,28 @@ def _class_admits(ep: Any, project: str) -> bool:
 
 
 def _registry_endpoint(
-    model_name: str, project: str, user_id: str | None, variant: str | None = None
+    model_name: str,
+    project: str,
+    user_id: str | None,
+    variant: str | None = None,
+    unreadable: dict[str, DataClassUnreadable | None] | None = None,
 ) -> dict[str, Any] | None:
     """The live row a step of the caller is routed to: an own or shared one
-    (:func:`_live_row`) that the project's class admits."""
-    ep = _live_row(
-        model_name, project, user_id, variant, lambda row: _class_admits(row, project)
-    )
+    (:func:`_live_row`) that the project's class admits (ADR-062, gap D-63).
+    *unreadable* keeps, per model, why the class could not be read."""
+    from umrs.orchestrator.registry_route import gate_rows
+
+    causes: list[DataClassUnreadable] = []
+
+    def admits(row: Any) -> bool:
+        admitted = gate_rows([row], project)
+        if admitted.unreadable is not None:
+            causes.append(admitted.unreadable)
+        return bool(admitted)
+
+    ep = _live_row(model_name, project, user_id, variant, admits)
+    if unreadable is not None:
+        unreadable[model_name] = causes[0] if causes else None
     if ep is None:
         return None
     from umrs.orchestrator.registry_route import uses_site_key
@@ -1544,11 +1558,26 @@ def _registry_endpoint(
 
 
 def _registry_refused(
-    model_name: str, project: str, user_id: str | None, variant: str | None = None
-) -> bool:
-    """True when the caller has a live row and the project's class refuses it."""
+    model_name: str,
+    project: str,
+    user_id: str | None,
+    variant: str | None = None,
+    unreadable: DataClassUnreadable | None = None,
+) -> str:
+    """Why the project's class refuses the caller's live row, or ``""``.
+    *unreadable* is the cause the lookup of this row met: a class that can be
+    read again by now does not turn it into "none found"."""
+    from umrs.orchestrator.registry_route import gate_rows, refusal
+
     ep = _live_row(model_name, project, user_id, variant, lambda _row: True)
-    return ep is not None and not _class_admits(ep, project)
+    if ep is None:
+        return ""
+    if unreadable is None:
+        admitted = gate_rows([ep], project)
+        if admitted:
+            return ""
+        unreadable = admitted.unreadable
+    return str(refusal(project, model_name, unreadable=unreadable))
 
 
 def _registry_pending(
@@ -1644,6 +1673,7 @@ def build_registry_backed_router(
     run's triggering user: an endpoint of another project is routable when
     its ADR-078 access list admits that user in the run's project.
     """
+    unreadable: dict[str, DataClassUnreadable | None] = {}
 
     def _find_endpoint(
         model_name: str,
@@ -1652,7 +1682,7 @@ def build_registry_backed_router(
         variant: str | None = None,
     ) -> dict[str, Any] | None:
         return _registry_endpoint(
-            model_name, proj or project_id or "", user_id, variant
+            model_name, proj or project_id or "", user_id, variant, unreadable
         )
 
     def _find_pending(
@@ -1674,8 +1704,14 @@ def build_registry_backed_router(
 
     def _find_refused(
         model_name: str, proj: str | None, variant: str | None = None
-    ) -> bool:
-        return _registry_refused(model_name, proj or project_id or "", user_id, variant)
+    ) -> str:
+        return _registry_refused(
+            model_name,
+            proj or project_id or "",
+            user_id,
+            variant,
+            unreadable.get(model_name),
+        )
 
     return StepRouter(
         find_models=_find_models,

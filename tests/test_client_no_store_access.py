@@ -9,6 +9,7 @@ config dir, no socket, no store.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ FRONT = "front.example"
 
 @pytest.fixture(autouse=True)
 def _config_dir(tmp_path, monkeypatch):
+    _connect_info(monkeypatch, None)
     monkeypatch.setenv("UMRS_CONFIG", str(tmp_path / "cfg"))
     for name in ("URL", "HOST", "PORT"):
         monkeypatch.delenv(f"UMRS_S3_{name}", raising=False)
@@ -80,8 +82,22 @@ def test_the_environment_is_kept(monkeypatch):
 # ── the profiles the client writes ────────────────────────────────────────
 
 
-def _login(host: str) -> dict:
-    args = argparse.Namespace(host=host, mode="direct", profile_name="p", port=5555)
+def _connect_info(monkeypatch, s3_url: str | None) -> list:
+    """The gateway's answer to connect-info (None: the call fails)."""
+    calls: list = []
+
+    def urlopen(request, timeout):
+        calls.append(request.full_url)
+        if s3_url is None:
+            raise OSError("no answer")
+        return io.BytesIO(json.dumps({"services": {"s3_url": s3_url}}).encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    return calls
+
+
+def _login(host: str, mode: str = "direct") -> dict:
+    args = argparse.Namespace(host=host, mode=mode, profile_name="p", port=5555)
     _name, path = client_umrs._write_login_profile(args, "t", "https://gw.example", "alice")
     return json.loads(path.read_text())["services"]
 
@@ -89,6 +105,25 @@ def _login(host: str) -> dict:
 def test_login_writes_no_guess():
     assert "minio_url" not in _login(FRONT)
     assert _login("127.0.0.1")["minio_url"] == "http://127.0.0.1:9000"
+
+
+def test_login_writes_the_address_the_server_advertises(monkeypatch):
+    calls = _connect_info(monkeypatch, "https://store.example")
+    assert _login(FRONT)["minio_url"] == "https://store.example"
+    assert calls == ["https://gw.example/gw/ops/connect-info"]
+    assert cp.resolve_connection("p").minio_url == "https://store.example"
+
+
+@pytest.mark.parametrize("mode", ["direct", "ssh_tunnel"])
+@pytest.mark.parametrize("url", ["http://localhost:9000", "http://127.0.0.1:9000", "store", ""])
+def test_login_ignores_an_address_only_the_server_can_use(monkeypatch, url, mode):
+    _connect_info(monkeypatch, url)
+    assert "minio_url" not in _login(FRONT, mode)
+
+
+def test_login_takes_the_port_a_server_on_this_machine_advertises(monkeypatch):
+    _connect_info(monkeypatch, "http://localhost:9100")
+    assert _login("127.0.0.1")["minio_url"] == "http://localhost:9100"
 
 
 def _init(monkeypatch, *options: str) -> dict:
@@ -147,7 +182,8 @@ def test_an_old_command_says_what_works_instead(tmp_path, capsys, action, instea
     handler = client_umrs._ACTION_HANDLERS[action]
     assert handler(ctx) == 1
     message = json.loads(capsys.readouterr().out)["message"]
-    assert "offers no direct storage access" in message and instead in message
+    assert "offers no direct storage access that this client knows of" in message
+    assert instead in message and "services.s3_url" in message
     assert ctx.control_mq.closed
 
 

@@ -53,6 +53,7 @@ from umrs.orchestrator.endpoint_registry import (
 from umrs.orchestrator.provision_roster import is_role_alias, role_alias_models
 from umrs.orchestrator.registry_route import gate_rows, refusal
 from umrs.server.correlation import get_request_id
+from umrs.shared.project_data_class import DataClassUnreadable
 
 if TYPE_CHECKING:
     from umrs.api._identity import CallerIdentity
@@ -351,13 +352,11 @@ def _discover_endpoint(
         lambda: _alias_endpoint(registry, project_id, model, caller),
         lambda: _shared_fallback(registry, caller, model, base_model, variant),
     )
-    refused = None
+    refused: list[DataClassUnreadable | None] = []
     for strategy in strategies:
-        endpoint = strategy()
-        pick = _admitted_pick(registry, project_id, caller, endpoint)
+        pick = _admitted_pick(registry, project_id, caller, strategy(), refused)
         if pick:
             return pick
-        refused = refused or endpoint
     _raise_unavailable(project_id, model, refused)
 
 
@@ -366,21 +365,31 @@ def _admitted_pick(
     project_id: str,
     caller: EndpointCaller | None,
     endpoint: RegisteredEndpoint | None,
+    refused: list[DataClassUnreadable | None],
 ) -> RegisteredEndpoint | None:
     """The strategy's pick when the ADR-062 class admits it; else the
     least-loaded admitted replica of the same model and variant, so a refused
-    public row does not hide the project's own replica (DEC-063, 2026-11-24)."""
-    if endpoint is None or gate_rows([endpoint], project_id):
+    public row does not hide the project's own replica (DEC-063, 2026-11-24). Each refused
+    pick adds to *refused* why its class was not read (None: it was read)."""
+    if endpoint is None:
+        return None
+    admitted = gate_rows([endpoint], project_id)
+    if admitted:
         return endpoint
+    refused.append(admitted.unreadable)
     rows = _routable_rows(registry, project_id, caller, (endpoint.model,))
     return _least_loaded([ep for ep in rows if ep.variant == endpoint.variant])
 
 
-def _raise_unavailable(project_id: str, model: str, refused: object) -> NoReturn:
+def _raise_unavailable(
+    project_id: str, model: str, refused: list[DataClassUnreadable | None]
+) -> NoReturn:
     """No endpoint: named ``source_class_refused`` when the only matches were
-    public rows the project's ADR-062 class refuses (DEC-063, 2026-11-24)."""
-    if refused is not None:
-        exc = refusal(project_id, model)
+    public rows the project's ADR-062 class refuses (DEC-063, 2026-11-24), or
+    ``data_class_unreadable`` when the class could not be read for one."""
+    if refused:
+        cause = next((exc for exc in refused if exc is not None), None)
+        exc = refusal(project_id, model, unreadable=cause)
         raise_typed(PlatformError.llm("unavailable", str(exc)), cause=exc)
     raise_typed(
         PlatformError.llm(

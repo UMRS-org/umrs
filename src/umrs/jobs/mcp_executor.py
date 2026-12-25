@@ -65,7 +65,7 @@ from umrs.mcp.credential_seal import (
 from umrs.mcp.project_scope import project_key
 from umrs.session_policy import mcp_max_instances, placement_labels
 from umrs.session_policy.store import PolicyRuleStore, effective_limits_for
-from umrs.shared.project_data_class import needs_sensitive_placement
+from umrs.shared.project_data_class import sensitive_placement
 
 from .models import AttemptStatus, Job, JobStatus, JobType
 from .monitor import AttemptCheckResult
@@ -278,17 +278,18 @@ class McpFrontExecutor:
         policy = effective_limits_for(
             PolicyRuleStore(pool), venue=site, user_id=job.user_id, project_id=project
         )
+        sensitive, note = sensitive_placement(pool, project)
         request = PlacementRequest(
             role="mcp",
             cpus=parse_cpus(cfg.cpus),
             memory_gb=parse_memory_gb(cfg.memory),
             labels=placement_labels(policy),
-            sensitive=needs_sensitive_placement(pool, project),
+            sensitive=sensitive,
         )
         try:
             place(_site_hosts(pool, site), request)
         except PlacementRefused as exc:
-            raise McpLaunchError(f"mcp.{exc.code}", exc.message) from exc
+            raise McpLaunchError(f"mcp.{exc.code}", exc.message + note) from exc
         InstanceSlots(pool, site).claim(
             cfg.attempt_id, project, mcp_max_instances(policy), self.reap()
         )

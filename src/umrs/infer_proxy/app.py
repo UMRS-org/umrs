@@ -72,6 +72,7 @@ from umrs.security.sealed_sources import SealedSourceStore
 from umrs.shared.project_data_class import (
     PUBLIC_PROVIDER_KINDS,
     DataClassUnreadable,
+    ProjectNotRegistered,
     data_class_for_project,
     is_institutional_url,
 )
@@ -243,12 +244,14 @@ _CREDENTIAL_QUERY_KEYS = frozenset({"key", "api_key", "api-key", "access_token"}
 
 
 def _class_unreadable(request: Request, lease: Any, exc: DataClassUnreadable) -> Any:
-    """503, retryable: nobody knows whether the project's data may leave."""
+    """503: nobody knows whether the project's data may leave. ``Retry-After``
+    only where trying again can help."""
+    retry = {} if isinstance(exc, ProjectNotRegistered) else {"retry-after": "5"}
     _audit_broker(request, lease.lease_id, "deny", exc.reason)
     return JSONResponse(
         {"error": exc.reason, "message": str(exc)},
         status_code=503,
-        headers={"retry-after": "5"},
+        headers=retry,
     )
 
 
