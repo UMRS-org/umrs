@@ -31,7 +31,7 @@ from umrs.jobs import knowledge_ocr_chain as chain
 from umrs.jobs.models import JobType
 from umrs.jobs.store import DuplicateJobError
 from umrs.knowledge import ocr_stage, service_roles
-from umrs.knowledge.chunking import chunk_text
+from umrs.knowledge.chunking import FIXED_V0, chunk_text
 
 pytest.importorskip("pypdfium2")
 Image = pytest.importorskip("PIL.Image")
@@ -625,6 +625,6 @@ class _TierRows:
 def test_ocr_chunks_stay_proposed_and_an_agent_keeps_established_ones(
     rows: list[tuple[bool, str]], own: dict[str, Any], expected: dict[str, Any] | None
 ) -> None:
-    ocr = ka.ocr_chain.OcrChunks({"job_id": "job-ocr"}, [1], [0])
-    target = ka._ChunkTarget("art-1", "p1", "", "", ka.FIXED_V0, ocr)
+    ocr = chain.OcrChunks({"job_id": "job-ocr"}, [1], [0])
+    target = ka._ChunkTarget("art-1", "p1", "", "", FIXED_V0, ocr)
     assert asyncio.run(ka._chunk_stamp(_TierRows(*rows), target, own)) == expected
