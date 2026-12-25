@@ -50,6 +50,7 @@ LIBRARIES = (
     "cv2",
     "sysv_ipc",
     "pypdf",
+    "pypdfium2",
     "pptx",
     "rich",
 )
