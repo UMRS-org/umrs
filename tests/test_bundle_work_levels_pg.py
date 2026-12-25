@@ -101,7 +101,14 @@ class Project(World):
         )
 
     def drop(self) -> None:
+        self.run(
+            "SELECT set_config('umrs.redacting', 'on', true); "
+            "DELETE FROM knowledge_artifacts WHERE project_id = %s",
+            self.project,
+        )
         super().drop()
+        for table in ("skills", "scientific_catalogs"):
+            self.run(f"DELETE FROM {table} WHERE project_id = %s", self.project)
         self.run("DELETE FROM catalog_objects WHERE project_id = %s", self.project)
 
 
@@ -115,6 +122,12 @@ def world(sync_pool: Any, monkeypatch: pytest.MonkeyPatch) -> Iterator[Project]:
     w.seed()
     yield w
     w.drop()
+
+
+class _ValuePool(_FetchPool):
+    async def fetchval(self, sql: str, *params: Any) -> Any:
+        row = await self.fetchrow(sql, *params)
+        return row[0] if row else None
 
 
 def _export(w: Project, root: Path) -> tuple[Path, Any]:
@@ -159,10 +172,13 @@ def test_the_manifest_and_the_answer_count_what_was_left_out(
     bundle, result = _export(world, tmp_path)
     # Three nodes each, and the edge of the sibling between shared nodes.
     left_out = {"artifacts": len(TAGGED), "nodes": 3 * len(TAGGED), "edges": 1}
-    assert _manifest(bundle)["work_level_proposals_left_out"] == left_out
+    # The established edge from the hub to the chunk of each hidden document.
+    edges = len(ROWS.keys() - SHARED)
     attempt = SimpleNamespace(metrics={})
     ka._write_result(attempt, result)
-    assert json.loads(attempt.metrics["result"])["work_level_proposals_left_out"] == left_out
+    for answer in (_manifest(bundle), json.loads(attempt.metrics["result"])):
+        assert answer["work_level_proposals_left_out"] == left_out
+        assert answer["edges_to_left_out_nodes"] == edges
 
 
 def test_the_counts_and_the_signature_match_the_tables(world: Project, tmp_path: Path) -> None:
@@ -239,6 +255,178 @@ def test_the_working_copy_keeps_no_file_of_an_earlier_export(
     bundle, _result = _export(world, tmp_path)
     assert not raw.exists()
     assert not (bundle / "raw_objects.jsonl").exists()
+
+
+# ── a document that the target erased ───────────────────────────────────────
+
+
+def _from_ir(w: Project) -> str:
+    return "sibling"
+
+
+def _from_content(w: Project) -> str:
+    w.run(
+        "UPDATE knowledge_nodes SET source_ir = NULL, content = content || "
+        "jsonb_build_object('artifact_id', %s::text) WHERE node_id = %s",
+        w.art("sibling"),
+        f"fact-{w.project}-sibling",
+    )
+    return "sibling"
+
+
+def _from_an_older_ir(w: Project) -> str:
+    """The document is in the bundle, the record the fact came from is not."""
+    w.run("UPDATE knowledge_ir SET status = 'superseded' WHERE artifact_id = %s", w.art("untagged"))
+    return "untagged"
+
+
+def _tombstone(w: Project, name: str, state: str) -> None:
+    """The same bytes under an id of the target, erased or held there."""
+    w.run(
+        "INSERT INTO knowledge_artifacts (artifact_id, content_hash, kind, project_id, "
+        "source_ref, tier, status, metadata) VALUES (%s, %s, 'document', %s, 'k', "
+        "'established', %s, %s::jsonb)",
+        f"art-{w.project}-local",
+        w.art(name),
+        w.project,
+        "redacted" if state == "erased" else "active",
+        json.dumps({"redacted": {"at": "2026-12-01"}}),
+    )
+
+
+@pytest.mark.parametrize("derived", [_from_ir, _from_content, _from_an_older_ir])
+@pytest.mark.parametrize("state", ["erased", "held"])
+def test_a_fact_of_an_erased_document_is_not_imported(
+    world: Project, tmp_path: Path, derived: Any, state: str
+) -> None:
+    """The fact is established and travels; its document stays here, so only
+    the fact's row can tell the target what it comes from."""
+    name = derived(world)
+    fact = f"fact-{world.project}-{name}"
+    world.run("UPDATE knowledge_nodes SET status = 'established' WHERE node_id = %s", fact)
+    world.edge("to-fact", world.hub, fact, ("established", None))
+    world.run(
+        "INSERT INTO knowledge_node_embeddings (node_id, model_name, dimension, embedding) "
+        "SELECT %s, model_name, dimension, embedding FROM knowledge_node_embeddings "
+        "WHERE node_id = %s",
+        fact,
+        world.chunk("untagged"),
+    )
+    bundle, _result = _export(world, tmp_path)
+    assert fact in _values(bundle, "nodes.node_id") & _values(bundle, "node_embeddings.node_id")
+    world.drop()
+    _tombstone(world, name, state)
+    _import(world, bundle)
+    rows = "SELECT node_id FROM knowledge_nodes WHERE project_id = %s"
+    stored = {row[0] for row in world.run(rows, world.project)}
+    assert fact not in stored
+    assert f"fact-{world.project}-promoted" in stored
+    ends = "SELECT target_id FROM knowledge_edges WHERE project_id = %s"
+    assert (fact,) not in world.run(ends, world.project)
+
+
+def test_the_summary_of_an_erased_file_is_not_imported(world: Project, tmp_path: Path) -> None:
+    """A level read a file of the project: the catalog row travels, with the
+    hash of the file and not with the document of the level."""
+    key = f"{world.project}/data/table.csv"
+    world.run(
+        "UPDATE knowledge_artifacts SET metadata = %s::jsonb, content_hash = %s "
+        "WHERE artifact_id = %s",
+        json.dumps({"staged_from": f"s3://bucket/{key}"}),
+        "a" * 64,
+        world.art("sibling"),
+    )
+    # The key of the stored copy ends in the hash, which is another one now.
+    world.run("DELETE FROM catalog_objects WHERE s3_key = %s", world.stored("sibling"))
+    world.catalogue(key)
+    bundle, _result = _export(world, tmp_path)
+    assert world.named((bundle / "catalog.jsonl").read_text()) == SHARED
+    world.drop()
+    _tombstone(world, "none", "erased")
+    world.run(
+        "SELECT set_config('umrs.redacting', 'on', true); "
+        "UPDATE knowledge_artifacts SET content_hash = %s WHERE artifact_id = %s",
+        "a" * 64,
+        f"art-{world.project}-local",
+    )
+    _import(world, bundle)
+    stored = world.run("SELECT s3_key FROM catalog_objects WHERE project_id = %s", world.project)
+    assert {row[0] for row in stored} == set(map(world.stored, SHARED))
+
+
+def test_the_export_stops_when_the_documents_cannot_be_read(
+    world: Project, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from umrs.knowledge import bundle_left_out
+
+    monkeypatch.setattr(bundle_left_out, "DOCUMENTS_SQL", "SELECT $1::text FROM no_such_table")
+    with pytest.raises(Exception, match="no_such_table"):
+        _export(world, tmp_path)
+
+
+# ── skills compiled from a document ─────────────────────────────────────────
+
+
+def _skill(w: Project, name: str, status: str = "pending_review") -> str:
+    """The row that the understand job registers for a document."""
+    from umrs.knowledge.compiled_skill import CompiledSkill
+
+    skill = CompiledSkill(
+        f"skill-{w.project}-{name}",
+        w.project,
+        f"{w.project}-{name}: {status}",
+        "",
+        [],
+        [],
+        [],
+        [f"ir-{w.project}-{name}"],
+        [w.art(name)],
+    )
+    w.run(
+        "INSERT INTO skills (skill_id, name, version, scope, owner_id, project_id, skill_md, "
+        "manifest, review_state, enabled) VALUES (%s, %s, '1.0.0', 'project', 'compiler', %s, "
+        "'', %s::jsonb, %s::jsonb, %s)",
+        skill.skill_id,
+        skill.title,
+        w.project,
+        json.dumps(ka._compiled_manifest(skill)),
+        json.dumps(ka._proposal_review_state(skill) | {"status": status}),
+        status == "approved",
+    )
+    return skill.skill_id
+
+
+def test_the_manifest_names_no_unreviewed_skill_of_a_left_out_document(
+    world: Project, tmp_path: Path
+) -> None:
+    ids = [_skill(world, name) for name in ROWS if name not in ("foreign", "ancestor")]
+    ids.append(_skill(world, "ancestor", "approved"))
+    world.run(
+        "INSERT INTO scientific_catalogs (catalog_id, project_id, name, version, status, "
+        "owner_id, skill_ids) VALUES (%s, %s, 'c', '1', 'active', 'alice', %s::jsonb)",
+        f"cat-{world.project}",
+        world.project,
+        json.dumps(ids),
+    )
+    manifest = _manifest(_export(world, tmp_path)[0])
+    listed = json.dumps(manifest["skills"])
+    assert world.named(listed) == SHARED | {"ancestor"}
+    members = json.dumps(manifest["catalog"]["members"])
+    names = {n for n in ROWS if f"{world.project}-{n}: " in members}
+    assert names == SHARED | {"ancestor"}
+
+
+def test_no_skill_is_compiled_from_a_proposal_of_a_work_level(world: Project) -> None:
+    for name in ROWS.keys() - {"foreign"}:
+        world.run(
+            "UPDATE knowledge_ir SET content = %s::jsonb WHERE artifact_id = %s",
+            json.dumps({"objective": f"{world.project}-{name}", "methodology": "weigh it"}),
+            world.art(name),
+        )
+    store = KnowledgeStore(_ValuePool())
+    assert asyncio.run(ka._compile_skill_proposals(store, world.project)) == len(SHARED)
+    rows = world.run("SELECT name FROM skills WHERE project_id = %s", world.project)
+    assert world.named(" ".join(row[0] for row in rows)) == SHARED
 
 
 # ── the same rows elsewhere ─────────────────────────────────────────────────

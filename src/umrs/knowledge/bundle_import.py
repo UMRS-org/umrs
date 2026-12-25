@@ -42,6 +42,7 @@ from typing import Any
 from . import (
     bundle_a2l,
     bundle_collisions,
+    bundle_left_out,
     bundle_raw,
     bundle_transaction,
     canonical_identity,
@@ -51,7 +52,7 @@ from .artifact_delete import RAG_ARTIFACT_PREFIX
 from .bundle_collisions import BundleFormatError
 from .bundle_export import tables_pinned, verify_bundle_integrity
 from .bundle_reader import chunk_search_text
-from .redaction import refused_documents
+from .redaction import held_documents, refused_documents
 from .retrieval.hydrate import artifact_slice
 from .store import (
     ArtifactWriteError,
@@ -647,6 +648,29 @@ def _documents(path: Path) -> list[tuple[str, str, str]]:
         return []
 
 
+def _left_out_documents(bundle_path: Path) -> list[tuple[str, str, str]]:
+    """The documents that rows of the bundle come from and that are not in it."""
+    found: dict[tuple[str, str, str], None] = {}
+    for table in ("nodes", "catalog"):
+        path = bundle_path / _TABLE_FILES[table]
+        for row in _iter_rows(path) if path.exists() else ():
+            found |= dict.fromkeys(bundle_left_out.documents_of(row))
+    return list(found)
+
+
+def _refused_rows(
+    path: Path, left_out: list[tuple[str, str, str]], refused: set[str]
+) -> list[dict[str, Any]]:
+    """The artifact rows of the refused documents; of one that is not in the
+    bundle, its id and hash."""
+    if not refused:
+        return []
+    rows = _iter_rows(path) if path.exists() else ()
+    found = [r for r in rows if str(r.get("artifact_id") or "") in refused]
+    away = [{"artifact_id": name, "content_hash": digest} for name, digest, _ in left_out]
+    return found + [r for r in away if r["artifact_id"] in refused]
+
+
 def _file_names(row: dict[str, Any]) -> set[str]:
     """What names an artifact in the key or the node id of a catalog row."""
     artifact_id = str(row.get("artifact_id") or "")
@@ -682,7 +706,10 @@ class _Erased:
     def catalog(self, row: dict[str, Any]) -> bool:
         """The object is a file of such a document, or is linked to its node."""
         named = f"{row.get('s3_key') or row.get('name')} {row.get('node_id') or ''}"
-        return bool(self.ids) and self._names.search(named) is not None
+        if not self.ids:
+            return False
+        read_from = {d[0] for d in bundle_left_out.documents_of(row)}
+        return not self.ids.isdisjoint(read_from) or bool(self._names.search(named))
 
 
 class _Unwritten:
@@ -700,6 +727,9 @@ class _Unwritten:
         self.nodes: set[str] = set()
         # Nodes another project holds: no vector of the bundle lands on them.
         self.foreign_nodes: set[str] = set()
+        # Documents that are not in the bundle and that the target erased, or
+        # holds because they name an erased person.
+        self.refused: set[str] = set()
         self.rows = 0
 
     def foreign(self, decisions: bundle_collisions.Decisions) -> None:
@@ -727,7 +757,9 @@ class _Unwritten:
         # A chunk of a rag upload has only its document id.
         document = f"{RAG_ARTIFACT_PREFIX}{content.get('document_id') or ''}"
         owned = str(content.get("artifact_id") or document) in self.stored
-        if not (owned or str(row.get("source_ir") or "") in self.irs):
+        away = {d[0] for d in bundle_left_out.documents_of(row)}
+        read = str(row.get("source_ir") or "") in self.irs
+        if not (owned or read or away & self.refused):
             return False
         self.nodes.add(str(row.get("node_id") or ""))
         self.rows += 1
@@ -883,12 +915,13 @@ class KnowledgeImportEngine:
         """The bundle's documents that the target erased, known before the
         first file is stored. An unreadable answer stops the import."""
         path, pool = bundle_path / _TABLE_FILES["artifacts"], self._pool()
-        documents = _documents(path)
-        if pool is None or not documents:
+        documents, left_out = _documents(path), _left_out_documents(bundle_path)
+        if pool is None or not (documents or left_out):
             return _Erased()
-        refused = await refused_documents(pool, target, documents)
-        rows = _iter_rows(path) if refused else ()
-        return _Erased([r for r in rows if str(r.get("artifact_id") or "") in refused])
+        refused = await refused_documents(pool, target, documents + left_out)
+        if left_out:
+            self._unwritten.refused = refused | await held_documents(pool, target, left_out)
+        return _Erased(_refused_rows(path, left_out, refused))
 
     async def _preflight(
         self, bundle_path: Path, target: str, result: KnowledgeImportResult

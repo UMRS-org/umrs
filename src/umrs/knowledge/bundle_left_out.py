@@ -10,13 +10,22 @@ or establish them first.
 A catalog row describes a file, not a proposal. It stays out only when it is
 linked to a node that was left out, or when its file exists for a left-out
 document: the stored copy or the upload staged for it.
+
+A row that travels without its document names it in ``left_out_documents``, by
+id and hash, without its name or text: an importer that erased those bytes on
+request (ADR-118 D-6) must still know the row.
 """
 
 from __future__ import annotations
 
+from collections.abc import Collection, Iterable
 from typing import Any
 
 from umrs.scopes.visibility import current_sql, shared_sql
+
+from .artifact_delete import RAG_ARTIFACT_PREFIX
+
+LEFT_OUT_DOCUMENTS = "left_out_documents"
 
 _TAGGED = "project_id = $1 AND scope_path IS NOT NULL"
 COUNT_SQL = f"""SELECT
@@ -25,7 +34,40 @@ COUNT_SQL = f"""SELECT
   (SELECT count(*) FROM knowledge_nodes WHERE {_TAGGED} AND status = 'proposed'
       AND {current_sql("")} AND invalid_reason IS DISTINCT FROM 'redacted') AS nodes,
   (SELECT count(*) FROM knowledge_edges WHERE {_TAGGED} AND status = 'proposed'
-      AND {current_sql("")}) AS edges"""
+      AND {current_sql("")}) AS edges,
+  (SELECT count(*) FROM knowledge_edges e WHERE e.project_id = $1
+      AND {shared_sql("e")} AND EXISTS (
+        SELECT 1 FROM knowledge_nodes n
+         WHERE n.node_id IN (e.source_id, e.target_id) AND NOT {shared_sql("n")}
+           AND n.invalid_reason IS DISTINCT FROM 'redacted')) AS edges_to_left_out"""
+
+# The documents that a row of the bundle may come from and that the bundle
+# does not tell: the document is not in it, or the row's text record is an
+# older one of the document.
+DOCUMENTS_SQL = f"""SELECT a.artifact_id, a.content_hash,
+       coalesce(a.metadata->'ocr'->>'artifact_id', '') AS scan_id,
+       coalesce(a.metadata->>'staged_from', '') AS staged_from,
+       ARRAY(SELECT i.ir_id FROM knowledge_ir i
+              WHERE i.artifact_id = a.artifact_id) AS ir_ids
+  FROM knowledge_artifacts a
+ WHERE a.project_id = $1
+   AND (a.status <> 'active' OR NOT {shared_sql("a", tier="tier")}
+        OR EXISTS (SELECT 1 FROM knowledge_ir i
+                    WHERE i.artifact_id = a.artifact_id
+                      AND coalesce(i.status, 'current') <> 'current'))"""
+
+
+def compiled_skill_sql(alias: str) -> str:
+    """The skill is not an unreviewed one compiled from a left-out document:
+    its name is text of the document."""
+    return (
+        f"({alias}.review_state->>'status' IS NOT DISTINCT FROM 'approved' "
+        "OR NOT EXISTS (SELECT 1 FROM knowledge_artifacts a "
+        f"WHERE a.project_id = {alias}.project_id AND NOT {shared_sql('a', tier='tier')} "
+        f"AND ({alias}.manifest->'source_artifact_ids' ? a.artifact_id "
+        f"OR {alias}.review_state->'source_artifact_ids' ? a.artifact_id)))"
+    )
+
 
 CATALOG_SQL = f"""SELECT s3_key, project_id, state, summary,
        deterministic_summary, perception_summary, perception_model, tags,
@@ -53,4 +95,80 @@ def counted(rows: list[dict[str, Any]]) -> dict[str, int]:
     return {name: int(rows[0].get(name) or 0) for name in tables} if rows else {}
 
 
-__all__ = ["CATALOG_SQL", "COUNT_SQL", "counted"]
+def edges_to_left_out(rows: list[dict[str, Any]]) -> int:
+    """The edges that would travel but for an end that was left out."""
+    return int(rows[0].get("edges_to_left_out") or 0) if rows else 0
+
+
+class Documents:
+    """The answer of :data:`DOCUMENTS_SQL`, put on the rows that need it."""
+
+    def __init__(self, rows: Iterable[Any], exported: Collection[str]) -> None:
+        self._exported = exported
+        self._by_id: dict[str, dict[str, str]] = {}
+        self._by_ir: dict[str, str] = {}
+        self._by_file: dict[str, list[str]] = {}
+        for row in rows:
+            name = str(row["artifact_id"])
+            self._by_id[name] = {
+                "artifact_id": name,
+                "content_hash": str(row["content_hash"] or ""),
+                "scan_id": str(row["scan_id"]),
+            }
+            self._by_ir |= dict.fromkeys(row["ir_ids"], name)
+            file = str(row["staged_from"]).removeprefix("s3://").partition("/")[2]
+            self._by_file.setdefault(file, []).append(name)
+
+    def _away(self, names: Iterable[str]) -> list[str]:
+        return sorted(n for n in names if n in self._by_id and n not in self._exported)
+
+    def mark_node(self, row: dict[str, Any], ir_ids: Collection[str]) -> None:
+        """A node whose IR is not in the bundle names none: the import would
+        fail on it. It then names the document."""
+        content = row["content"] if isinstance(row["content"], dict) else {}
+        document = str(content.get("document_id") or "")
+        named = {str(content.get("artifact_id") or ""), document}
+        names = set(self._away(named | {f"{RAG_ARTIFACT_PREFIX}{document}"}))
+        if row["source_ir"] not in ir_ids:
+            names |= {self._by_ir.get(row["source_ir"], "")} & self._by_id.keys()
+            row["source_ir"] = None
+        if names:
+            row[LEFT_OUT_DOCUMENTS] = [self._by_id[name] for name in sorted(names)]
+
+    def mark_catalog(self, rows: list[dict[str, Any]]) -> None:
+        """A row of a file that a left-out document was read from gets the
+        hash of the file, and not who read it."""
+        for row in rows:
+            names = self._away(self._by_file.get(row["s3_key"], ()))
+            found = [self._by_id[name] for name in names]
+            if found:
+                row[LEFT_OUT_DOCUMENTS] = [_hash_only(d) for d in found]
+
+
+def _hash_only(document: dict[str, str]) -> dict[str, str]:
+    digest = document["content_hash"]
+    return {"content_hash": digest} if digest else document
+
+
+def documents_of(row: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """``(id, content hash, scan id)`` of the documents a bundle row names as
+    left out. Without an id, the hash is the id."""
+    listed = row.get(LEFT_OUT_DOCUMENTS)
+    found = (
+        [d for d in listed if isinstance(d, dict)] if isinstance(listed, list) else []
+    )
+    keys = ("artifact_id", "content_hash", "scan_id")
+    parts = [tuple(str(d.get(key) or "") for key in keys) for d in found]
+    return [(name or digest, digest, scan) for name, digest, scan in parts]
+
+
+__all__ = [
+    "CATALOG_SQL",
+    "COUNT_SQL",
+    "DOCUMENTS_SQL",
+    "Documents",
+    "compiled_skill_sql",
+    "counted",
+    "documents_of",
+    "edges_to_left_out",
+]

@@ -1550,6 +1550,29 @@ async def refused_documents(
     return {str(r[0]) for r in rows}
 
 
+_HELD_SQL = (
+    "SELECT d.id FROM unnest($2::text[], $3::text[]) AS d(id, hash) "
+    "WHERE knowledge_artifact_held(d.id) OR EXISTS ("
+    "SELECT 1 FROM knowledge_artifacts a WHERE a.project_id = $1 "
+    "AND coalesce(a.metadata, '{}'::jsonb) ? 'redacted' "
+    "AND (a.content_hash = nullif(d.hash, '') "
+    "OR knowledge_bytes_key(a.artifact_id, a.content_hash) "
+    "= knowledge_bytes_key(d.id, d.hash)))"
+)
+
+
+async def held_documents(
+    pool: Any, project_id: str, documents: list[tuple[str, str, str]]
+) -> set[str]:
+    """The ids of the ``(id, content hash, scan id)`` whose bytes the project
+    holds because they name an erased person: nothing derived of them comes
+    in. The database knows a row by its document's id only."""
+    ids, hashes, _scans = (list(column) for column in zip(*documents, strict=True))
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(_HELD_SQL, project_id, ids, hashes)
+    return {str(r[0]) for r in rows}
+
+
 async def derivation_refusal(conn: Any, artifact_id: str) -> str:
     """Why nothing more is derived from the document, or ``""``."""
     state = await conn.fetchval(_STATE_SQL, artifact_id)
@@ -1607,6 +1630,7 @@ __all__ = [
     "check_identifier",
     "derivation_refusal",
     "discard_refused",
+    "held_documents",
     "person_pattern",
     "refused_documents",
 ]

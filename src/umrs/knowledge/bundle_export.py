@@ -41,7 +41,8 @@ the bundle keeps the v1.2 shape: excerpts only, raw bytes only with
 ``include_raw``.
 
 Work levels (ADR-108): what the bundle leaves out is in ``bundle_left_out``;
-``work_level_proposals_left_out`` in the manifest counts it.
+``work_level_proposals_left_out`` and ``edges_to_left_out_nodes`` in the
+manifest count it.
 """
 
 from __future__ import annotations
@@ -233,9 +234,10 @@ _GRAPHS_SQL = (
     " WHERE graph_id = ANY($1::text[]) AND project_id = $2"
 )
 _SKILLS_SQL = (
-    "SELECT skill_id, scope, name, version FROM skills"
+    "SELECT skill_id, scope, name, version FROM skills s"
     " WHERE skill_id = ANY($1::text[])"
-    " AND (scope = 'system' OR (scope = 'project' AND project_id = $2))"
+    " AND (scope = 'system' OR (scope = 'project' AND project_id = $2"
+    f" AND {bundle_left_out.compiled_skill_sql('s')}))"
 )
 _MCPS_SQL = (
     "SELECT server_id, name, version FROM mcp_servers"
@@ -537,6 +539,8 @@ class KnowledgeExportResult:
     signature: str = ""  # HMAC-SHA256 of manifest
     # Proposals of work levels that stay here, by table ({} = none).
     work_level_proposals_left_out: dict[str, int] = field(default_factory=dict)
+    # Edges that are no such proposal and stay here because an end does.
+    edges_to_left_out_nodes: int = 0
     degraded: bool = False
     degraded_reason: str = ""
 
@@ -652,10 +656,11 @@ class KnowledgeExportEngine:
             catalog_record,
         )
         self._manifest["raw"] = raw_block
-        left_out = bundle_left_out.counted(
-            await self._read_rows(bundle_left_out.COUNT_SQL, project_id)
-        )
+        counts = await self._read_rows(bundle_left_out.COUNT_SQL, project_id)
+        left_out = bundle_left_out.counted(counts)
+        edges_to_left_out = bundle_left_out.edges_to_left_out(counts)
         self._manifest["work_level_proposals_left_out"] = left_out
+        self._manifest["edges_to_left_out_nodes"] = edges_to_left_out
         self._stamp_chunk_text(self._manifest)
         if self._embeddings_note:
             self._manifest["embeddings_note"] = self._embeddings_note
@@ -702,6 +707,7 @@ class KnowledgeExportEngine:
             manifest_hash=manifest_hash,
             signature=signature,
             work_level_proposals_left_out=left_out if any(left_out.values()) else {},
+            edges_to_left_out_nodes=edges_to_left_out,
             degraded=bool(self._embeddings_note),
             degraded_reason=self._embeddings_note,
         )
@@ -856,8 +862,16 @@ class KnowledgeExportEngine:
             "Exported %d IR documents for project=%s", len(doc_rows), project_id
         )
 
+        left_out = bundle_left_out.Documents(
+            await self._left_out_documents(project_id),
+            {row["artifact_id"] for row in artifact_rows},
+        )
+        ir_ids = {row["ir_id"] for row in doc_rows}
         node_count = await self._dump_nodes(
-            project_id, writer, excluded_node_ids, {row["ir_id"] for row in doc_rows}
+            project_id,
+            writer,
+            excluded_node_ids,
+            lambda row: left_out.mark_node(row, ir_ids),
         )
 
         edges = await self._store.list_edges(project_id=project_id)
@@ -874,6 +888,7 @@ class KnowledgeExportEngine:
         await writer.write_embeddings([])
 
         cat_rows = await self._list_catalog(project_id=project_id)
+        left_out.mark_catalog(cat_rows)
         await writer.write_catalog(cat_rows)
         logger.info(
             "Exported %d catalog entries for project=%s", len(cat_rows), project_id
@@ -887,6 +902,13 @@ class KnowledgeExportEngine:
             "embeddings": (0, "embeddings.jsonl"),
             "catalog": (len(cat_rows), "catalog.jsonl"),
         }
+
+    async def _left_out_documents(self, project_id: str) -> list[Any]:
+        """A failed read stops the export: a row would travel without the
+        document that an importer has to know."""
+        return await self._store._pool.fetch(  # type: ignore[union-attr]
+            bundle_left_out.DOCUMENTS_SQL, project_id
+        )
 
     async def _all_artifacts(self, project_id: str) -> tuple[list[Any], int]:
         """Every active artifact of the project, page by page (2026-10-11:
@@ -913,17 +935,17 @@ class KnowledgeExportEngine:
         project_id: str,
         writer: ExportBundleWriter,
         excluded_node_ids: frozenset[str],
-        ir_ids: set[str],
+        mark: Callable[[dict[str, Any]], None],
     ) -> int:
         """Write nodes.jsonl (snapshot-excluded nodes dropped); chunk rows
-        carry their full text only with the chunk_text opt-in. A node whose IR
-        is not in the bundle names none: the import would fail on it."""
+        carry their full text only with the chunk_text opt-in. ``mark`` names
+        the document that a node leaves behind."""
         nodes = await self._store.list_nodes(project_id=project_id)
         node_rows = [
             self._serialize_node(n) for n in nodes if n.node_id not in excluded_node_ids
         ]
         for row in node_rows:
-            row["source_ir"] = row["source_ir"] if row["source_ir"] in ir_ids else None
+            mark(row)
         await self._attach_chunk_text(project_id, node_rows)
         await writer.write_nodes(node_rows)
         logger.info("Exported %d nodes for project=%s", len(node_rows), project_id)
@@ -1232,8 +1254,9 @@ class KnowledgeExportEngine:
         registries are unreachable.
         """
         skill_rows = await self._fetch_refs(
-            "SELECT name, version, scope FROM skills "
-            "WHERE scope = 'system' OR (scope = 'project' AND project_id = $1)",
+            "SELECT name, version, scope FROM skills s "
+            "WHERE scope = 'system' OR (scope = 'project' AND project_id = $1 "
+            f"AND {bundle_left_out.compiled_skill_sql('s')})",
             project_id,
         )
         mcp_rows = await self._fetch_refs(
