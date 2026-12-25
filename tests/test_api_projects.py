@@ -54,6 +54,7 @@ _COLUMNS = (
     "data_class",
     "ask_mode",
     "pause_triggers",
+    "declined_proposal_retention_days",
 )
 
 
@@ -89,20 +90,36 @@ class _Conn:
             else:
                 raise RuntimeError("duplicate key value violates unique constraint")
         else:
-            self.rows[pid] = (pid, name, owner, "active", None, None, None, data_class, "", "[]")
+            self.rows[pid] = (
+                pid,
+                name,
+                owner,
+                "active",
+                None,
+                None,
+                None,
+                data_class,
+                "",
+                "[]",
+                None,
+            )
         cur._result = []
 
     def _handle_update(self, sql, params, cur: _Cursor):
         now = datetime.now(timezone.utc)
         base = self.rows[params[-1]]
+        if "declined_proposal_retention_days" in sql:
+            self.rows[params[-1]] = (*base[:6], now, *base[7:10], params[0])
+            return
         # row shape: (pid, name, owner, status, retired, created, updated,
-        #             data_class, ask_mode, pause_triggers)
+        #             data_class, ask_mode, pause_triggers, retention days)
         pid, name, owner, status, r1, r2, r3 = base[:7]
         dc = base[7] if len(base) > 7 else "sensitive"
         am = base[8] if len(base) > 8 else ""
         pt = base[9] if len(base) > 9 else "[]"
+        days = base[10]
         if "data_class" in sql:
-            self.rows[params[-1]] = (pid, name, owner, status, r1, r2, now, params[0], am, pt)
+            self.rows[params[-1]] = (pid, name, owner, status, r1, r2, now, params[0], am, pt, days)
         elif "ask_mode" in sql:
             self.rows[params[-1]] = (
                 pid,
@@ -115,9 +132,10 @@ class _Conn:
                 dc,
                 params[0],
                 params[1],
+                days,
             )
         else:
-            self.rows[params[-1]] = (pid, name, owner, "retired", now, r2, now, dc, am, pt)
+            self.rows[params[-1]] = (pid, name, owner, "retired", now, r2, now, dc, am, pt, days)
         cur._result = []
 
     def _handle_select_by_id(self, sql, params, cur: _Cursor):
@@ -257,7 +275,19 @@ class TestStoreLifecycle:
                 if sql.lstrip().upper().startswith("INSERT"):
                     self.rows.setdefault(
                         params[0],
-                        (params[0], "", "bob", "active", None, None, None, "sensitive", "", "[]"),
+                        (
+                            params[0],
+                            "",
+                            "bob",
+                            "active",
+                            None,
+                            None,
+                            None,
+                            "sensitive",
+                            "",
+                            "[]",
+                            None,
+                        ),
                     )
                 super()._handle(sql, params, cur)
 
@@ -552,6 +582,89 @@ class TestDataClass:
         client = _client(store)
         r = client.get("/umrs/projects/proj-dc", headers=_headers("alice"))
         assert r.json()["project"]["data_class"] == "sensitive"
+
+
+# ── ADR-118 D-6: how long declined knowledge proposals are kept (0173) ────
+
+
+_DAYS = "declined_proposal_retention_days"
+
+
+class TestProposalRetention:
+    @pytest.fixture
+    def events(self, monkeypatch) -> list[tuple[str, dict]]:
+        from umrs.api import audit_events
+
+        seen: list[tuple[str, dict]] = []
+        monkeypatch.setattr(
+            audit_events, "emit_audit", lambda event, **kw: seen.append((event, kw))
+        )
+        return seen
+
+    @pytest.fixture
+    def client(self) -> TestClient:
+        store = ProjectStore(_Conn())
+        store.create("proj-pr", owner_id="alice")
+        return _client(store)
+
+    def _patch(self, client, fields: dict, headers: dict[str, str]):
+        body = {"action": "set_proposal_retention", **fields}
+        return client.patch("/umrs/projects/proj-pr", json=body, headers=headers)
+
+    def _days(self, client) -> int:
+        answer = client.get("/umrs/projects/proj-pr", headers=_headers("alice"))
+        return answer.json()["project"][_DAYS]
+
+    def test_the_owner_sets_and_an_admin_clears_the_days(self, client) -> None:
+        assert self._days(client) == 90
+        answer = self._patch(client, {_DAYS: 30}, _headers("alice"))
+        assert answer.status_code == 200, answer.text
+        assert answer.json()["project"][_DAYS] == self._days(client) == 30
+        cleared = self._patch(client, {_DAYS: None}, _headers("root", admin=True))
+        assert cleared.json()["project"][_DAYS] == self._days(client) == 90
+
+    def test_each_change_is_audited_with_both_values(self, client, events) -> None:
+        self._patch(client, {_DAYS: 30}, _headers("alice"))
+        self._patch(client, {_DAYS: None}, _headers("root", admin=True))
+        assert [
+            (name, kw["actor"], kw["project_id"], kw["outcome"], kw["details"])
+            for name, kw in events
+        ] == [
+            (
+                "project.proposal_retention_changed",
+                actor,
+                "proj-pr",
+                "success",
+                {"from_days": before, "to_days": after, "owner_id": "alice", "by_admin": admin},
+            )
+            for actor, before, after, admin in (
+                ("alice", None, 30, False),
+                ("root", 30, None, True),
+            )
+        ]
+
+    @pytest.mark.parametrize(
+        ("user", "marks"),
+        [
+            ("mallory", {}),
+            ("alice", {"x-r4-actor": "agent"}),
+            ("alice", {"x-umrs-actor": "agent"}),
+            ("alice", {"x-r4-scope": "loop-token"}),
+        ],
+    )
+    def test_others_and_agents_are_refused(self, client, events, user, marks) -> None:
+        answer = self._patch(client, {_DAYS: 1}, {**_headers(user), **marks})
+        assert answer.status_code == 403, answer.text
+        assert (self._days(client), events) == (90, [])
+
+    @pytest.mark.parametrize(
+        ("fields", "status"),
+        [({}, 400), *(({_DAYS: bad}, 422) for bad in (0, -1, 36501, True, "30", 1.5))],
+    )
+    def test_a_bad_or_missing_value_changes_nothing(self, client, events, fields, status) -> None:
+        answer = self._patch(client, fields, _headers("alice"))
+        assert answer.status_code == status, answer.text
+        assert (self._days(client), events) == (90, [])
 
 
 # ── D-33 tail: the persisted per-project ask-policy default (0111) ────
