@@ -13,15 +13,32 @@ import json
 from dataclasses import replace
 from typing import Any, NoReturn
 
-from umrs_protocol.errors import SELECTION_ERRORS
+from fastapi import HTTPException
+from umrs_protocol.errors import ERROR_CODE_HEADER, SELECTION_ERRORS
 
 from ..server import workflow_batch
 from ..server import workflow_selection as selection
+from ..server.selection_verify import queue_verification
 from .typed_errors import PlatformError, raise_typed
+
+
+def _raise_verifying(code: str, message: str, verification: dict[str, Any]) -> NoReturn:
+    """The refusal that names the verification jobs: they ride in the error's
+    ``details`` (``error_responses``), with ``Retry-After`` when a retry helps."""
+    headers = {ERROR_CODE_HEADER: code}
+    if verification["retryable"]:
+        headers["Retry-After"] = str(verification["retry_after_seconds"])
+    raise HTTPException(
+        status_code=SELECTION_ERRORS[code],
+        detail={"message": message, **verification},
+        headers=headers,
+    )
 
 
 def raise_refusal(refused: selection.SelectionRefused) -> NoReturn:
     """A selection refusal as its typed HTTP error."""
+    if refused.verification:
+        _raise_verifying(refused.code, str(refused), refused.verification)
     raise_typed(
         PlatformError(
             code=refused.code, message=str(refused), http_status=refused.http_status
@@ -35,6 +52,8 @@ def raise_handler_refusal(code: Any, data: dict[str, Any]) -> None:
     returns for any other code."""
     if not isinstance(code, str) or code not in SELECTION_ERRORS:
         return
+    if data.get("verification"):
+        _raise_verifying(code, str(data.get("message")), data["verification"])
     raise_typed(
         PlatformError(
             code=code,
@@ -50,14 +69,45 @@ def _reader(resolved: Any) -> Any:
     )
 
 
-def frozen_manifest(workflow_json: Any, resolved: Any) -> dict[str, Any] | None:
+def frozen_manifest(
+    workflow_json: Any, resolved: Any, *, queue_in: Any = None
+) -> dict[str, Any] | None:
     """The input manifest the resolved trigger selects, read by the server
-    now; None when it selects nothing. Refusals are typed HTTP errors."""
+    now; None when it selects nothing. Refusals are typed HTTP errors.
+
+    A plan writes nothing (ADR-105 D-4). A commit passes its job store as
+    *queue_in*: objects that are not verified yet are queued for
+    verification, as the run handler does for a trigger."""
     try:
         frozen = selection.frozen_for(workflow_json, resolved.params, _reader(resolved))
     except selection.SelectionRefused as refused:
+        if queue_in is not None:
+            refused = _queued(refused, resolved, queue_in)
         raise_refusal(refused)
     return None if frozen is None else frozen[2]
+
+
+def _queued(refused: Any, resolved: Any, store: Any) -> Any:
+    return queue_verification(
+        refused, store, owner=resolved.user_id, project=resolved.verified_project
+    )
+
+
+def verify_before_plan(workflow_json: Any, resolved: Any, store: Any) -> None:
+    """For a trigger its project refuses ``plan_required``: raises
+    ``selection.input_verifying`` when the selection had objects to verify
+    (``input_unverified`` when that failed too often), and returns otherwise. Such a project's plan needs verified objects and
+    writes nothing, so without this nothing would queue them."""
+    from ..server.step_executor import StepExecutionError
+
+    try:
+        selection.frozen_for(workflow_json, resolved.params, _reader(resolved))
+    except selection.SelectionRefused as refused:
+        found = _queued(refused, resolved, store)
+        if found.verification:
+            raise_refusal(found)
+    except StepExecutionError:  # the store cannot be read: plan_required stands
+        return
 
 
 def frozen_params(workflow_json: Any, resolved: Any) -> dict[str, Any]:
@@ -125,5 +175,6 @@ __all__ = [
     "raise_handler_refusal",
     "raise_own_account_batch",
     "raise_refusal",
+    "verify_before_plan",
     "with_digest",
 ]

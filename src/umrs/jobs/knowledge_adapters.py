@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -36,6 +36,7 @@ import boto3
 from ..knowledge import canonical_identity
 from ..knowledge.bundle_export import KnowledgeExportResult
 from ..knowledge.text_embedder import TEXT_EMBEDDER_ENV, configured_text_embedder
+from . import knowledge_ocr_chain as ocr_chain
 from .models import Job, JobAttempt, JobType
 from .scheduler import OrchestratorBackend
 
@@ -104,6 +105,8 @@ class KnowledgeIngestResult:
     failed_items: list[dict[str, Any]] = field(default_factory=list)
     degraded: bool = False
     degraded_reason: str = ""
+    # S-W5b: what OCR did not read, each with its reason (knowledge_ocr_chain).
+    skipped_stages: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -130,6 +133,10 @@ class KnowledgeUnderstandResult:
     extract_notes: list[str] = field(default_factory=list)
     # ADR-116 D-7: proposed same_as edges written at the end of the run.
     same_as_proposed: int = 0
+    # S-W5b: scanned PDFs, not read ({artifact_id, reason, ...}) or sent to an
+    # OCR job of their own ({artifact_id, job_id}); neither is a failed item.
+    skipped_stages: list[dict[str, Any]] = field(default_factory=list)
+    ocr_jobs: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -592,7 +599,8 @@ def _read_bounded(
 
 
 _NO_EXTRACTABLE_TEXT = (
-    "document with no extractable text (a scanned PDF? no OCR in this lane)"
+    "document with no extractable text (a scanned PDF? its OCR text, when the "
+    "site serves OCR, is a document of its own)"
 )
 # A binary document past READ_CAP is extracted from a file on disk up to
 # this size (the knowledge upload cap is 512 MiB); past it, it fails by name.
@@ -925,7 +933,7 @@ class KnowledgeIngestBackend(OrchestratorBackend):
                 f"|artifacts=0|failed={len(source_refs)}"
             )
 
-        result_str, success_descs = _run_ingest_sync(
+        ingest_args = (
             job,
             attempt,
             self._s3_client,
@@ -934,6 +942,11 @@ class KnowledgeIngestBackend(OrchestratorBackend):
             project_id,
             allow_domains,
         )
+        if ocr_chain.has_scans(source_refs):  # minutes of model calls: off the loop
+            ingested = await asyncio.to_thread(_run_ingest_sync, *ingest_args)
+        else:
+            ingested = _run_ingest_sync(*ingest_args)
+        result_str, success_descs = ingested
         # Where provenance reads a job's outputs (jobs/provenance.py); the
         # scheduler persists attempt.metrics after submit.
         attempt.metrics["artifacts"] = [
@@ -1045,7 +1058,9 @@ class KnowledgeUnderstandBackend(OrchestratorBackend):
         # would only fail its three embed attempts (ADR-093 D-11, wave F).
         embed_sources = [
             src
-            for src in _not_failed(sources, result.failed_items)
+            for src in _not_failed(
+                sources, [*result.failed_items, *result.skipped_stages, *result.ocr_jobs]
+            )
             if not names_no_object(str(src.get("source_ref") or ""))
         ]
         if embed_sources:
@@ -1158,6 +1173,11 @@ def _ingest_source(
     if not uri:
         result.failed_items.append({"source": source_kind, "error": "no uri/path"})
         return
+    if source_kind == ocr_chain.SOURCE_KIND:
+        read = ocr_chain.text_source(job, (s3_client, bucket), src_spec, result)
+        if read is None:
+            return
+        src_spec = read
     # inline_text: content travels in the spec — fixes client-local files
     # for remote gateways (the job runs server-side; local paths fail).
     # session_turns (K1.6 /save): verbatim chat text, built by the route.
@@ -1287,20 +1307,21 @@ def _ingest_one_source(
 
 
 _INLINE_TEXT_MAX_BYTES = 2 * 1024 * 1024
-_INLINE_KINDS = frozenset({"inline_text", "session_turns"})
+_INLINE_KINDS = frozenset({"inline_text", "session_turns", ocr_chain.SOURCE_KIND})
 
 
 def _saved_metadata(src_spec: dict[str, Any]) -> dict[str, Any]:
     """Metadata safe to carry from a source into its artifact descriptor.
 
-    Session metadata is built by the ingest route. Connector inline text
+    Session metadata is built by the ingest route, an OCR text's by
+    ``knowledge_ocr_chain.text_source``. Connector inline text
     carries only its display name and connector identity; arbitrary inline
     metadata must not replace the canonical identity stamp.
     """
     meta = src_spec.get("metadata")
     if not isinstance(meta, dict):
         return {}
-    if src_spec.get("kind") == "session_turns":
+    if src_spec.get("kind") in ("session_turns", ocr_chain.SOURCE_KIND):
         return dict(meta)
     if src_spec.get("kind") != "inline_text":
         return {}
@@ -2064,6 +2085,9 @@ async def _run_understand(
             ctx=ctx,
         )
 
+    await ocr_chain.after_understand(
+        job, project_id, artifacts_to_process, result, (s3_client, bucket)
+    )
     if not result.degraded:
         await _propose_skills(store, project_id, result)
     await _propose_same_as(store, job, project_id, target_graph_id, ctx, result)
@@ -2782,6 +2806,7 @@ async def _understand_one_artifact(
     # D-35: agent-authored content (and, K1.6, a kept assistant answer)
     # enters the two-tier graph as proposed — the establish seam (human) is
     # the only promotion; a vouched answer names its establisher.
+    origin_actor = await ocr_chain.row_actor(store, artifact_id, origin_actor)
     nodes, edges = _tiered_rows(nodes, edges, job, origin_actor)
     # Extraction can take minutes: a delete may have come in between.
     absent = await _artifact_row_absent(store, job, artifact_id)
@@ -3782,7 +3807,14 @@ def _nodes_edges_for_artifact(
 
 
 # Written into the attempt result only when set (truthy).
-_OPTIONAL_RESULT_KEYS = ("archive_key", "partial_reads", "extract_notes", "same_as_proposed")
+_OPTIONAL_RESULT_KEYS = (
+    "archive_key",
+    "partial_reads",
+    "extract_notes",
+    "same_as_proposed",
+    "skipped_stages",
+    "ocr_jobs",
+)
 
 
 def _write_result(attempt: JobAttempt, result: Any) -> None:
@@ -3851,7 +3883,10 @@ class KnowledgeIngestStatusChecker(BackendStatusChecker):
                         f"ingest: all {failed} source(s) failed, 0 artifacts stored", attempt
                     )
                 )
-            return AttemptCheckResult.succeeded(metrics={"verified_after_submit": True})
+            return AttemptCheckResult.succeeded(
+                metrics={"verified_after_submit": True},
+                detail=ocr_chain.stage_detail(attempt),
+            )
         return AttemptCheckResult.failed("Unexpected backend reference")
 
 
@@ -3880,7 +3915,10 @@ class KnowledgeUnderstandStatusChecker(BackendStatusChecker):
                         f"understand: all {failed} artifact(s) failed, no IR produced", attempt
                     )
                 )
-            return AttemptCheckResult.succeeded(metrics={"verified_after_submit": True})
+            return AttemptCheckResult.succeeded(
+                metrics={"verified_after_submit": True},
+                detail=ocr_chain.stage_detail(attempt),
+            )
         return AttemptCheckResult.failed("Unexpected backend reference")
 
 
@@ -4230,6 +4268,8 @@ class _ChunkTarget:
     graph_id: str
     scope: str
     scheme: str
+    # S-W5b: set for an OCR text, whose chunks are written proposed.
+    ocr: ocr_chain.OcrChunks | None = None
 
     @property
     def file_node_id(self) -> str:
@@ -4269,6 +4309,7 @@ def _chunk_content(
         "excerpt": body.replace("\x00", "")[:500],
         "origin": "knowledge_embed",
         "chunk_scheme": target.scheme,
+        **(target.ocr.fields(chunk) if target.ocr else {}),
     }
     if nul:
         content["nul_in_body"] = True
@@ -4324,13 +4365,15 @@ async def _chunk_stamp(
 ) -> dict[str, Any] | None:
     """The stamp this write's chunks carry (``{}``: established), or None when
     the write must not happen: an agent never rewrites chunks that are
-    established. Another job (a re-embed) keeps a proposed document proposed."""
+    established. Another job (a re-embed) keeps a proposed document proposed.
+    The chunks of an OCR text are always proposed (S-W5b)."""
     ids = [target.file_node_id, target.chunk_id(0)]
     rows = await conn.fetch(_DOCUMENT_TIERS_SQL, ids)
-    if own:
-        kept = any(not row[0] and row[1] == "established" for row in rows)
-        return None if kept else own
-    return _stored_stamp(rows)
+    if own and any(not row[0] and row[1] == "established" for row in rows):
+        return None
+    if target.ocr:
+        return target.ocr.stamp
+    return own or _stored_stamp(rows)
 
 
 def _stored_stamp(rows: list[Any]) -> dict[str, Any]:
@@ -4453,6 +4496,14 @@ async def _drop_stale_vectors(
     return _deleted_rows(status)
 
 
+async def _with_ocr(conn: Any, target: _ChunkTarget, is_ocr: bool) -> _ChunkTarget:
+    """The target, for an OCR text with what its chunks record (S-W5b)."""
+    if not is_ocr:
+        return target
+    ocr = await ocr_chain.ocr_chunks(conn, target.artifact_id, target.file_node_id)
+    return replace(target, ocr=ocr)
+
+
 async def _write_embedded_chunks(
     store: Any,
     artifact_id: str,
@@ -4500,8 +4551,8 @@ async def _write_embedded_chunks(
     pairs, total = _kept_chunks(chunks, vectors, cap, artifact_id in result.cut_texts)
     async with pool.acquire() as conn, conn.transaction():
         await _require_embedding_space(conn, model_name)
-        await _require_artifact_row(conn, wanted)
-        target = await _resolve_target(conn, wanted)
+        is_ocr = await _require_artifact_row(conn, wanted)
+        target = await _with_ocr(conn, await _resolve_target(conn, wanted), is_ocr)
         tier = await _chunk_stamp(conn, target, _agent_stamp(job))
         if tier is None:
             logger.info("embed: %s keeps its established chunks", artifact_id)
@@ -4558,8 +4609,10 @@ def _kept_chunks(
 
 # Wave F: the artifact's active row, locked against a delete for the length
 # of the write (FOR SHARE).
+# It answers 'ocr' for the text OCR read (S-W5b), else 'row'.
 _ARTIFACT_ROW_LOCK_SQL = (
-    "SELECT 1 FROM knowledge_artifacts WHERE artifact_id = $1 "
+    "SELECT CASE WHEN metadata ? 'ocr' THEN 'ocr' ELSE 'row' END "
+    "FROM knowledge_artifacts WHERE artifact_id = $1 "
     "AND project_id = $2 AND status = 'active' FOR SHARE"
 )
 
@@ -4568,13 +4621,15 @@ class _ArtifactRowAbsent(RuntimeError):
     """The artifact has no active row in the project: nothing is written."""
 
 
-async def _require_artifact_row(conn: Any, target: _ChunkTarget) -> None:
+async def _require_artifact_row(conn: Any, target: _ChunkTarget) -> bool:
     """Refuse by name an artifact without its active row in the project, or
     one removed from the target graph. The second is its own statement: it
-    must see what a delete the lock waited for has committed."""
-    if not await conn.fetchval(
+    must see what a delete the lock waited for has committed. True: the
+    artifact is an OCR text."""
+    row = await conn.fetchval(
         _ARTIFACT_ROW_LOCK_SQL, target.artifact_id, target.project_id
-    ):
+    )
+    if not row:
         raise _ArtifactRowAbsent(
             f"artifact row absent: {target.artifact_id} has no active row in "
             f"project {target.project_id}; no chunk written (re-ingest it)"
@@ -4583,6 +4638,7 @@ async def _require_artifact_row(conn: Any, target: _ChunkTarget) -> None:
     removed = await _contribution_removed(conn, target.artifact_id, graphs)
     if removed:
         raise _ArtifactRowAbsent(removed)
+    return row == "ocr"
 
 
 # The chunks of an artifact hang on its file node in the graph (part_of; the
@@ -4657,8 +4713,6 @@ async def _resolve_target(conn: Any, target: _ChunkTarget) -> _ChunkTarget:
     scope the artifact's file node in this graph carries. Refused by name
     when there is none (or several), or when it cannot be read — never a
     chunk without its edge."""
-    from dataclasses import replace
-
     scopes = await _file_node_scopes(conn, target)
     if target.scope in scopes:
         return target
