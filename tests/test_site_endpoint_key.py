@@ -21,6 +21,7 @@ from umrs.orchestrator.endpoint_registry import EndpointRegistry
 from umrs.pipeline_sdk.step import StepContext
 from umrs.pipeline_sdk.templates import vision_step
 from umrs.pipeline_sdk.templates.llm_step import LLMStep
+from umrs.server import step_executor
 from umrs.server import step_router as sr
 from umrs.server import workflow_runner as wr
 from umrs.server.step_executor import (
@@ -98,13 +99,17 @@ class _Recorder(InProcessExecutor):
     def __init__(self):
         super().__init__()
         self.handed = b""
+        self.hidden: tuple[str, ...] = ()  # server variables its steps do not see
 
     def execute(self, *, entrypoint, config, ctx):
         self.handed += pickle.dumps([config, ctx.config, ctx.metadata])
-        return super().execute(entrypoint=entrypoint, config=config, ctx=ctx)
+        with pytest.MonkeyPatch.context() as env:
+            for name in self.hidden:
+                env.delenv(name)
+            return super().execute(entrypoint=entrypoint, config=config, ctx=ctx)
 
 
-def _run(prompt="hello", **config):
+def _run(prompt="hello", lane=None, **config):
     record = ExecutionRecord(execution_id="e1", workflow_name="w", user_id="alice")
     step = {
         "name": "s1",
@@ -112,7 +117,7 @@ def _run(prompt="hello", **config):
         "model_type": "llm",
         "config": {"prompt_template": prompt, **config},
     }
-    lane = _Recorder()
+    lane = lane or _Recorder()
     wr.run_workflow_record(
         record,
         source_path=None,
@@ -151,6 +156,30 @@ def test_without_a_site_key_the_openai_key_is_still_sent(site, calls, monkeypatc
     _row(site)
     _run()
     assert _auth(calls) == [("site-a", f"Bearer {OTHER_KEY}")]
+
+
+@pytest.mark.parametrize(
+    ("lane_class", "sent"),
+    [
+        (step_executor.InProcessExecutor, SITE_KEY),
+        (step_executor.SubprocessExecutor, SITE_KEY),
+        (step_executor.PodmanExecutor, OTHER_KEY),
+        (step_executor.WorkerPoolExecutor, OTHER_KEY),
+        (step_executor.RemotePoolExecutor, OTHER_KEY),
+        (step_executor.RouterPoolExecutor, OTHER_KEY),
+    ],
+)
+def test_a_step_sends_a_key_from_every_lane(site, calls, monkeypatch, lane_class, sent):
+    """The server has both keys. A worker elsewhere has neither in its
+    environment: the OPENAI_API_KEY in its config is all it has."""
+    monkeypatch.setenv("OPENAI_API_KEY", OTHER_KEY)
+    _row(site)
+    lane = _Recorder()
+    lane.reads_server_env = getattr(lane_class, "reads_server_env", False)
+    lane.hidden = () if sent == SITE_KEY else ("OPENAI_API_KEY", "LITELLM_MASTER_KEY")
+    _run(lane=lane)
+    assert _auth(calls) == [("site-a", f"Bearer {sent}")]
+    assert SITE_KEY.encode() not in lane.handed
 
 
 def test_an_authors_own_key_is_kept_and_not_put_in_the_prompt(site, calls):
