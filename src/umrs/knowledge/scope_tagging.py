@@ -18,6 +18,9 @@ proposal become the scope both share, none for a caller without a scope, and
 :func:`document_scope` gives a pass that was still running the same answer.
 :func:`share_document` does it after each understand pass, for the caller who
 came first and whose pass ran last. All take the artifact's row lock first.
+
+A document discarded with its scope (``umrs.knowledge.scope_decisions``) comes
+back when its bytes are ingested again, with the tag of that caller alone.
 """
 
 from __future__ import annotations
@@ -51,7 +54,7 @@ _DOCUMENT_SCOPE_SQL = (
     " WHERE artifact_id = $1 AND project_id = $2 FOR SHARE"
 )
 _LOCK_DOCUMENT_SQL = (
-    "SELECT tier, scope_path FROM knowledge_artifacts"
+    "SELECT tier, scope_path, discard_event FROM knowledge_artifacts"
     " WHERE artifact_id = $1 AND project_id = $2 FOR NO KEY UPDATE"
 )
 # A run's record of the artifact has the artifact's id in the default graph.
@@ -114,8 +117,8 @@ async def document_scope(
 
 
 async def lock_document(db: Any, project_id: str, artifact_id: str) -> Any:
-    """The artifact's ``(tier, scope_path)``, locked: the first statement of
-    every transaction that changes the rows of a stored document."""
+    """The artifact's ``(tier, scope_path, discard_event)``, locked: the first
+    statement of every transaction that changes the rows of a stored document."""
     return await db.fetchrow(_LOCK_DOCUMENT_SQL, artifact_id, project_id)
 
 
@@ -132,7 +135,10 @@ async def share_document(
     row = await lock_document(db, project_id, artifact_id)
     if row is None or (
         row["tier"] == "proposed"
-        and common_scope(row["scope_path"], scope_path) != row["scope_path"]
+        and (
+            row["discard_event"]
+            or common_scope(row["scope_path"], scope_path) != row["scope_path"]
+        )
     ):
         return 0
     return await widen_document(db, project_id, artifact_id, graph_ids, scope_path)
@@ -151,7 +157,7 @@ async def widen_document(
     returns the rows changed."""
     where = (artifact_id, project_id, list(graph_ids))
     await lock_document(db, project_id, artifact_id)
-    changed = 0
+    changed = await _take_back(db, where, scope_path)
     for table, (tier, rows) in _DOCUMENT_ROWS.items():
         tagged = f"{rows} AND {tier} = 'proposed' AND scope_path"
         for (stored,) in await db.fetch(
@@ -168,6 +174,23 @@ async def widen_document(
                         stored,
                     )
                 )
+    return changed
+
+
+async def _take_back(
+    db: Any, where: tuple[str, str, list[str]], scope_path: str | None
+) -> int:
+    """The document's discarded rows are current again, for ``scope_path``: the
+    scope that discarded them has no claim left. Returns the rows changed."""
+    changed = 0
+    for table, (tier, rows) in _DOCUMENT_ROWS.items():
+        status = await db.execute(
+            f"UPDATE {table} SET scope_path = $4::text, discard_event = NULL "
+            f"WHERE {rows} AND {tier} = 'proposed' AND discard_event IS NOT NULL",
+            *where,
+            scope_path,
+        )
+        changed += updated_count(status)
     return changed
 
 

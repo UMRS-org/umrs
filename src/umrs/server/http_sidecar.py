@@ -1501,6 +1501,10 @@ def _create_app():
     from umrs.api.scope_tokens import router as scopes_router
 
     app.include_router(scopes_router)
+    # ADR-108 D-5: merge or discard what a work level proposed.
+    from umrs.api.scope_decisions import router as scope_decisions_router
+
+    app.include_router(scope_decisions_router)
     # ADR-106 amendment (2026-11-07): the public service-model badge, its own
     # anonymous "status" family (nginx /<site>/status/models.json only).
     from umrs.api.status_badge import router as status_badge_router

@@ -512,19 +512,19 @@ _CELLS_NODES = (
     " jsonb_build_object('artifact_id', 'art-' || lpad(g::text, 4, '0'),"
     " 'semantic_type', 'concept') AS content, 'default'::text AS project_id,"
     " 'project'::text AS visibility, 'entity'::text AS node_type, ''::text AS graph_id,"
-    " 'established'::text AS status, NULL::text AS scope_path"
+    " 'established'::text AS status, NULL::text AS scope_path, NULL::text AS discard_event"
     " FROM generate_series(0, 400) AS g"
     " UNION ALL SELECT 'node-sem-tp53-art-x', 'TP53',"
     " jsonb_build_object('artifact_id', 'art-x', 'semantic_type', 'gene'),"
-    " 'default', 'project', 'entity', '', 'established', NULL"
+    " 'default', 'project', 'entity', '', 'established', NULL, NULL"
     " UNION ALL SELECT 'node-sem-apoptosis-art-y', 'apoptosis',"
     " jsonb_build_object('artifact_id', 'art-y', 'semantic_type', 'process'),"
-    " 'default', 'project', 'entity', '', 'established', NULL"
+    " 'default', 'project', 'entity', '', 'established', NULL, NULL"
 )
 _NO_EDGES = (
     "SELECT ''::text AS source_id, ''::text AS target_id, ''::text AS relation_type,"
     " '{}'::jsonb AS content, ''::text AS project_id, ''::text AS status,"
-    " ''::text AS scope_path WHERE false"
+    " ''::text AS scope_path, NULL::text AS discard_event WHERE false"
 )
 
 

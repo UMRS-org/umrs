@@ -89,6 +89,7 @@ EXCLUDED = {
     "knowledge/plane_reconciler.py": _WHOLE,
     "knowledge/redaction.py": "an erasure by an admin must reach the rows of every scope",
     "knowledge/retrieval/backfill.py": _MAINTENANCE,
+    "knowledge/scope_decisions.py": _WRITE,
     "knowledge/scope_tagging.py": _WRITE,
     "knowledge/typed_write.py": _WRITE,
     "scopes/visibility.py": "the predicate itself",

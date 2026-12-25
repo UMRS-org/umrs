@@ -29,7 +29,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-from umrs.scopes.visibility import NO_SCOPE, ReadScope, visible_sql
+from umrs.scopes.visibility import NO_SCOPE, ReadScope, current_sql, visible_sql
 
 from .agent_text import (
     OFFSET_MAX,
@@ -87,11 +87,12 @@ VALUE_MAX = 500
 def scope_sql(alias: str) -> str:
     """The rows of :class:`GraphScope` over ``alias`` (its ``params``, ``$1`` to
     ``$5``): the graph's, among those the caller's work-level scope sees
-    (``$5`` NULL: a review, which sees them all)."""
+    (``$5`` NULL: a review, which sees all but the discarded ones)."""
     return (
         f"{alias}.project_id = $1 AND ({alias}.graph_id = $2 "
         f"OR ({alias}.graph_id = '' AND $3)) "
-        f"AND ($5::text[] IS NULL OR {visible_sql(alias, '$4', '$5')})"
+        f"AND (($5::text[] IS NULL AND {current_sql(alias)}) "
+        f"OR {visible_sql(alias, '$4', '$5')})"
     )
 
 

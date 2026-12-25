@@ -138,7 +138,7 @@ NOT_REACHED: dict[str, tuple[str, ...]] = {
         "login_used_tokens", "platform_notifications", "project_allowed_providers",
         "project_budgets", "project_site_allocations", "project_storage_bindings",
         "projects", "resource_ownership", "resource_quotas", "resource_shares",
-        "scope_token_revocations", "secret_leases", "session_policy_rules",
+        "scope_owners", "scope_token_revocations", "secret_leases", "session_policy_rules",
         "site_accounts", "source_grants", "user_buckets", "user_config",
         "user_disk_objects", "user_disk_reservations", "user_disk_usage",
         "user_sources_sealed", "users",
@@ -273,12 +273,13 @@ _REPLACE_NODES_SQL = """WITH gone AS (
 INSERT INTO knowledge_nodes
     (node_id, project_id, label, node_type, node_class, content, content_hash, graph_id,
      visibility, status, confidence, created_at, updated_at, scope_path,
-     invalidated_at, invalid_reason)
+     discard_event, invalidated_at, invalid_reason)
 SELECT knowledge_redacted_id(node_id), project_id, '[redacted]', node_type, node_class,
        jsonb_strip_nulls(jsonb_build_object(
            'redacted', true, 'artifact_id', content->'artifact_id',
            'document_id', content->'document_id')), '', graph_id,
-       visibility, status, confidence, created_at, now(), scope_path, now(), 'redacted'
+       visibility, status, confidence, created_at, now(), scope_path,
+       discard_event, now(), 'redacted'
   FROM gone
 ON CONFLICT (node_id) DO NOTHING"""
 
