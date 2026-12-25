@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import functools
 import json as _json
 import os
 import sys
@@ -79,6 +80,8 @@ from umrs.shared.connection_profiles import (
     discover_connection_profiles,
     get_profile_path,
     import_connection_profile,
+    is_this_machine,
+    local_store_url,
     names_control_server,
     resolve_connection,
     set_current_profile_name,
@@ -282,6 +285,10 @@ def _is_dev_mode():
 # ---------------------------------------------------------------------------
 # Text formatters
 # ---------------------------------------------------------------------------
+def _shown_store(connection) -> str:
+    return connection.minio_url or _dim("(none: no direct storage access)")
+
+
 def _format_profile_text(connection, selected_profile, errors):
     lines = []
     lines.append(_section("Connection Profile"))
@@ -295,7 +302,7 @@ def _format_profile_text(connection, selected_profile, errors):
     lines.append(_kv("tunnel_mode", str(connection.tunnel_mode).lower()))
     lines.append("")
     lines.append(_section("Services"))
-    lines.append(_kv("minio_url", connection.minio_url))
+    lines.append(_kv("minio_url", _shown_store(connection)))
     lines.append(_kv("rag_url", connection.rag_url))
     if connection.profile_path:
         lines.append("")
@@ -636,7 +643,7 @@ def _info_s3_buckets(cfg, endpoint: str) -> str:
 def _info_s3(connection, s3cfg_path: str | None) -> list[str]:
     import configparser as _cp
 
-    lines = [_section("S3 / MinIO"), _kv("minio_url", connection.minio_url)]
+    lines = [_section("S3 / MinIO"), _kv("minio_url", _shown_store(connection))]
     if not s3cfg_path:
         return [*lines, _kv("s3cfg", _dim("(no s3cfg discovered)"))]
     expanded = os.path.expanduser(s3cfg_path)
@@ -2519,6 +2526,14 @@ def _handle_admin_command(args):
     raise ValueError(f"Unknown token action: {args.token_action}")
 
 
+def _profile_services(minio_url: str | None, rag_url: str) -> dict[str, str]:
+    """A profile's ``services``; no store address is written when none is known."""
+    services = {"rag_url": rag_url}
+    if minio_url:
+        services["minio_url"] = minio_url
+    return services
+
+
 def _handle_profile_init(args):
     import json as _json_mod
 
@@ -2554,7 +2569,7 @@ def _handle_profile_init(args):
         except (EOFError, KeyboardInterrupt):
             print()
             return 1
-    minio_url = args.minio_url or f"http://{host}:9000"
+    minio_url = args.minio_url or local_store_url(host, args.mode == "ssh_tunnel")
     rag_url = args.rag_url or f"http://{host}:8081"
 
     profile_data = {
@@ -2570,10 +2585,7 @@ def _handle_profile_init(args):
             "tunnel_mode": args.mode == "ssh_tunnel",
             "health_check_timeout_ms": 5000,
         },
-        "services": {
-            "minio_url": minio_url,
-            "rag_url": rag_url,
-        },
+        "services": _profile_services(minio_url, rag_url),
     }
 
     if args.mode == "ssh_tunnel":
@@ -2752,10 +2764,10 @@ def _write_login_profile(args, api_key, gateway_url, username) -> tuple[str, Pat
             "tunnel_mode": mode == "ssh_tunnel",
             "health_check_timeout_ms": 5000,
         },
-        "services": {
-            "minio_url": f"http://{args.host}:9000",
-            "rag_url": f"http://{args.host}:8081",
-        },
+        "services": _profile_services(
+            local_store_url(args.host, mode == "ssh_tunnel"),
+            f"http://{args.host}:8081",
+        ),
     }
     if gateway_url:
         profile_data["gateway_url"] = gateway_url.rstrip("/")
@@ -7112,6 +7124,78 @@ def _client_s3cfg_path(s3_configuration_file):
     return expanded
 
 
+# What to use instead, per command, when the server offers no direct storage
+# access. BUCKET is the full bucket name (`umrs list_buckets`).
+_THROUGH_THE_SERVER = {
+    "upload_file": (
+        "Send the file through the server: `r4 files upload PATH --bucket BUCKET`, "
+        "or umrs.client.connect().upload(BUCKET, PATH) in Python."
+    ),
+    "upload_dir": (
+        "Send the folder through the server: `r4 files upload DIR --bucket BUCKET "
+        "--recursive`, or umrs.client.connect().upload(BUCKET, DIR) in Python."
+    ),
+    "download_results": (
+        "Get the files through the server: `r4 files download KEY --bucket BUCKET`."
+    ),
+    "knn": "This search has no form that goes through the server yet.",
+}
+
+
+def _s3cfg_host(user) -> str:
+    """The store host the user's s3cfg names, or ``""`` without a usable file."""
+    import configparser
+    from urllib.parse import urlsplit
+
+    path = (user or {}).get("s3_configuration_file")
+    if not path:
+        return ""
+    try:
+        endpoint, _verify = _s3_endpoint_from_cfg(
+            _read_s3cfg(Path(_client_s3cfg_path(path)))
+        )
+        return urlsplit(endpoint).hostname or ""
+    except (OSError, ValueError, configparser.Error):
+        return ""
+
+
+def _store_refusal(ctx) -> str:
+    """Why this command cannot reach the object store, or ``""``.
+
+    An s3cfg with a host of its own is an explicit setting and is used. One
+    that names this machine is not, unless a tunnel leads to the server: the
+    server wrote its own local address into it.
+    """
+    connection = getattr(ctx, "connection", None)
+    profile = getattr(connection, "profile_name", None)
+    if profile is None or connection.minio_url:
+        return ""
+    host = _s3cfg_host(ctx.user)
+    if host and (connection.tunnel_mode or not is_this_machine(host)):
+        return ""
+    return (
+        "The server offers no direct storage access: connection profile "
+        f"{profile!r} names no storage address. {_THROUGH_THE_SERVER[ctx.args.action]} "
+        "If the site publishes a storage address, set UMRS_S3_URL to it."
+    )
+
+
+def _needs_store(action):
+    """An action that talks to the object store itself: refuse it, before
+    anything is sent, when the server offers no direct storage access."""
+
+    @functools.wraps(action)
+    def checked(ctx):
+        refusal = _store_refusal(ctx)
+        if not refusal:
+            return action(ctx)
+        print(api_json(status="error", message=refusal, output_format=ctx.args.output))
+        ctx.control_mq.close()
+        return 1
+
+    return checked
+
+
 def _profile_minio_override(ctx):
     """The profile's minio_url when a profile file was given (-c), else None.
 
@@ -7170,6 +7254,7 @@ def _knn_print(args, bucket_alias, response):
     return 0
 
 
+@_needs_store
 def _action_knn(ctx):
     """Upload a local image, then ask the server for its k nearest neighbours
     in the bucket (port of upstream 487e3efb / e04b3d4e / bd0e6bc1).
@@ -7220,6 +7305,7 @@ def _add_knn_parser(subparsers):
     )
 
 
+@_needs_store
 def _action_s3_transfer(ctx):
     """Handle upload_file, upload_dir, and download_results actions."""
     args = ctx.args
@@ -9238,7 +9324,12 @@ def main():
         help="Data port range end (default: 5563)",
     )
     pn_p.add_argument(
-        "--minio-url", default=None, help="MinIO URL (default: http://<host>:9000)"
+        "--minio-url",
+        default=None,
+        help=(
+            "Object store URL, when the site publishes one "
+            "(default: none; http://<host>:9000 for a server on this machine)"
+        ),
     )
     pn_p.add_argument(
         "--rag-url", default=None, help="RAG URL (default: http://<host>:8081)"

@@ -68,7 +68,7 @@ class ConnectionPane(Static):
             ("Data Base Port", str(info.get("data_base_port", 5556))),
             ("Tunnel Mode", str(info.get("tunnel_mode", False))),
             ("Health Timeout (ms)", str(info.get("health_check_timeout_ms", 5000))),
-            ("MinIO URL", info.get("minio_url", "—")),
+            ("MinIO URL", info.get("minio_url") or "—"),
             ("RAG URL", info.get("rag_url", "—")),
         ]
         ssh_host = info.get("ssh_host")

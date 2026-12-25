@@ -114,6 +114,28 @@ umrs -c conf_umrs.json upload_dir ./images/ alice-images
 
 Upload automatically triggers embedding computation on the server.
 
+### When the server offers no direct storage access
+
+`upload_file`, `upload_dir`, `download_results` (also as `umrs data ...`) and
+`knn` talk to the object store themselves. They need its address: from
+`UMRS_S3_URL`, from `services.s3_url` in the connection profile, or from the
+s3cfg file of your user configuration. The client does not guess one. Only for
+a server on this machine (`localhost` or a loopback address, no tunnel) it uses
+port 9000 there.
+
+Without an address these commands end with an error and send nothing. Use the
+server instead:
+
+- `r4 files upload <file> --bucket <bucket>`, with `--recursive` for a folder;
+- `r4 files download <key> --bucket <bucket>`;
+- from Python, `umrs.client.connect().upload(bucket, path)`.
+
+After an upload through the server, start indexing with
+`POST /umrs/buckets/<bucket>/ready` (section 6). `knn` has no such form yet.
+
+A profile written by an earlier `umrs login` or `umrs profile init` may still
+hold a guessed `minio_url`. Log in again, or remove that line.
+
 A file whose bytes and metadata already match the stored object is not sent
 again (`UMRS_S3_UPLOAD_SKIP_UNCHANGED=0` turns this off). botocore retries
 transient errors of each S3 request (upload, part, HEAD, ...) up to

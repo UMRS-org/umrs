@@ -64,7 +64,7 @@ class ConnectionPane(Static):
         if services:
             lines.append("")
             lines.append("[bold]Services[/bold]")
-            lines.append(f"  MinIO: {services.get('minio_url', '?')}")
+            lines.append(f"  MinIO: {services.get('minio_url') or '—'}")
             lines.append(f"  RAG: {services.get('rag_url', '?')}")
 
         gw_url = conn_info.get("gateway_url") or info.get("gateway_url")
