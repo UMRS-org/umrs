@@ -46,12 +46,12 @@ async def get_graph_neighbors(
     ),
 ) -> dict[str, Any]:
     """Return one bounded page of incident edges and their neighbor nodes."""
+    scope = get_caller_scope(request)
     graph = _registry(request).resolve_graph(graph_id)
     if graph is None:
         raise_typed(
             PlatformError.knowledgegraphs("not_found", f"Graph {graph_id} not found")
         )
-    scope = get_caller_scope(request)
     if not graph_read_allowed(
         request,
         graph_id=graph.graph_id,
