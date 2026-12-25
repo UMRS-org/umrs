@@ -177,8 +177,8 @@ for a local stdio server; supported features remain host- and version-specific.
 Each stdio-only process serves one user and one gateway/site, with no
 cross-site failover. The gateway requires HTTPS except for loopback
 development. Safe discovery is the default: `agent_brief`, model and endpoint
-reads, workflow and durable-job reads, RAG reads, and non-mutating
-`workflow_plan`. Elevated operations require explicit operator opt-in with
+reads, workflow and durable-job reads, RAG reads, and the non-mutating
+`workflow_plan` and `job_plan`. Elevated operations require explicit operator opt-in with
 `--allow-elevated` (or `UMRS_MCP_MAX_RISK=elevated`), which exposes
 `workflow_run`, `workflow_cancel`, `job_cancel`, and `job_retry`; the user must
 separately request the mutation, and UMRS authorization still applies.

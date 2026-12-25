@@ -63,7 +63,7 @@ except on loopback, and credential-bearing URLs are refused.
 
 The server builds its core tools from the packaged 23-operation ADR-105/124
 `agent-tools.json` and `agent-openapi.json` contracts plus reviewed native
-operations. It provides 32 safe tools by default and 43 tools when started
+operations. It provides 33 safe tools by default and 44 tools when started
 with `--allow-elevated` (also available as `UMRS_MCP_MAX_RISK=elevated`).
 There is no unrestricted raw-HTTP or arbitrary-path tool. Local risk exposure
 is not authorization: the user must request the specific mutation and UMRS
@@ -72,7 +72,7 @@ remains authoritative.
 | Area | Tools |
 |---|---|
 | Discovery | `platform_health`, `platform_guide`, `agent_brief` |
-| Durable jobs | `job_list`, `job_status`, `job_events`, `job_receipt`, `job_cancel`, `job_retry` |
+| Durable jobs | `job_list`, `job_status`, `job_events`, `job_receipt`, `job_plan`, `job_cancel`, `job_retry` |
 | Workflows | `workflow_list`, `workflow_describe`, `workflow_executions`, `workflow_plan`, `workflow_run`, `workflow_trigger`, `workflow_status`, `workflow_wait`, `workflow_results`, `workflow_cancel`, `workflow_upload` |
 | Models and endpoints | `model_list`, `model_get`, `endpoint_list`, `endpoint_status`, `endpoint_provision`, `endpoint_stop` |
 | Knowledge and RAG | `knowledge_graph_list`, `knowledge_graph_get`, `knowledge_graph_content`, `knowledge_query`, `knowledge_propose`, `knowledge_proposal_list`, `knowledge_proposal_get`, `knowledge_ingest`, `rag_query`, `rag_list_documents`, `rag_get_document` |
@@ -92,8 +92,9 @@ The following are not exposed as MCP tools:
 - offline administration, account/credential/key minting, secret-broker and
   internal orchestrator routes;
 - `workflow_commit` and `job_commit` as generic MCP tools; the contract marks
-  commit `companion-only`. An ordinary saved plan can instead be reviewed and
-  committed once through the separate human CLI below. Signed intent, grants,
+  commit `companion-only`. An ordinary saved workflow plan can instead be
+  reviewed and committed once through the separate human CLI below; it does not
+  accept a `job_plan` result. Signed intent, grants,
   own-account execution and all other delegation stay in the trusted ADR-112
   path; `require_plan` alone is not execution authorization;
 - human decisions, including knowledge-proposal approval and skill review;

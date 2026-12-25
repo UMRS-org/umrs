@@ -241,9 +241,9 @@ jobs:
           elevated = UMRSAgentMCPServer(
               MCPConfig("http://127.0.0.1", None, max_risk="elevated"), object()
           )
-          assert len(safe.operations) == 32
-          assert len(elevated.operations) == 43
-          assert "workflow_commit" not in {item.name for item in elevated.operations}
+          assert len(safe.operations) == 33
+          assert len(elevated.operations) == 44
+          assert not {"workflow_commit", "job_commit"} & {item.name for item in elevated.operations}
           expected_skills = ["compute", "knowledge", "platform", "workflows"]
           assert skill_names() == expected_skills
           package = resources.files("umrs.agent_mcp")

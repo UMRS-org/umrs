@@ -23,6 +23,10 @@ A submitted job is not a successful result. Use `job_status`, `job_list`, and
 `job_events`; inspect attempts before declaring a job stuck. `job_retry` and
 `job_cancel` act only on explicit IDs.
 
+`job_plan` answers what a job script would use and starts nothing. Its GPU-hour
+quote holds only when `estimate_complete` is true. Committing the plan is not
+an MCP tool.
+
 `file_list` lists objects in an owned bucket without exposing storage
 credentials or presigned URLs.
 

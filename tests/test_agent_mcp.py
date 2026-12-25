@@ -153,6 +153,7 @@ def test_inventory_covers_umrs_agent_capabilities_without_companion_only_tools()
     assert {
         "job_list",
         "job_events",
+        "job_plan",
         "workflow_list",
         "workflow_plan",
         "workflow_run",
@@ -166,11 +167,25 @@ def test_inventory_covers_umrs_agent_capabilities_without_companion_only_tools()
         "mcp_invoke",
         "skill_get",
     } <= names
-    assert len(names) == 43
-    assert "workflow_commit" not in names
+    assert len(names) == 44
+    assert not {"workflow_commit", "job_commit"} & names
     assert "rag_upload" not in names
     assert "knowledge_proposal_decide" not in names
     assert server.skipped_operations["rag_upload"].startswith("request body is multipart/")
+
+
+def test_script_job_plan_is_safe_and_its_commit_is_companion_only():
+    from umrs.agent_mcp.operations import load_contract
+
+    manifest, _openapi = load_contract()
+    rows = {row["operation_id"]: row for row in manifest["operations"]}
+    assert [
+        (rows[name]["tool"], rows[name]["risk"], rows[name]["scope"])
+        for name in ("job_plan", "job_commit")
+    ] == [
+        ("job_plan", "safe", "mcp-eligible"),
+        ("job_commit", "elevated", "companion-only"),
+    ]
 
 
 def test_every_tool_maps_to_a_mounted_umrs_route(monkeypatch):
@@ -801,7 +816,7 @@ def test_real_stdio_round_trip_has_only_json_on_stdout(tmp_path):
     assert len(lines) == 3
     messages = [json.loads(line) for line in lines]
     assert [message["id"] for message in messages] == [1, 2, 3]
-    assert len(messages[1]["result"]["tools"]) == 32
+    assert len(messages[1]["result"]["tools"]) == 33
     assert "endpoint_provision" in messages[2]["result"]["contents"][0]["text"]
 
 
@@ -827,7 +842,7 @@ def test_safe_default_and_explicit_elevated_inventory():
         mutations.isdisjoint(safe_names),
         mutations <= elevated_names,
         {"job_events", "job_receipt", "model_get", "workflow_executions"} <= safe_names,
-    ) == (32, 43, True, True, True)
+    ) == (33, 44, True, True, True)
 
 
 def test_nested_schema_validation_sends_no_http_request():

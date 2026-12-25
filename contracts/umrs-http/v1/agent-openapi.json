@@ -733,6 +733,70 @@
         "title": "JobActionResponse",
         "type": "object"
       },
+      "JobCommitRequest": {
+        "description": "``POST /umrs/jobs/commit`` body: a plan's ``signed`` and ``digest``.",
+        "properties": {
+          "auto": {
+            "default": false,
+            "description": "True when no person approved this commit: the project's threshold decides",
+            "title": "Auto",
+            "type": "boolean"
+          },
+          "digest": {
+            "description": "The plan's digest (64 lowercase hex characters)",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Digest",
+            "type": "string"
+          },
+          "signed": {
+            "additionalProperties": true,
+            "description": "The plan's signed dict, unchanged",
+            "title": "Signed",
+            "type": "object"
+          }
+        },
+        "required": [
+          "signed",
+          "digest"
+        ],
+        "title": "JobCommitRequest",
+        "type": "object"
+      },
+      "JobCommitResponse": {
+        "description": "``POST /umrs/jobs/commit`` (operation ``job_commit``).",
+        "properties": {
+          "existing_job": {
+            "description": "True when this plan was already committed: that job",
+            "title": "Existing Job",
+            "type": "boolean"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "plan_id": {
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "status",
+          "message",
+          "plan_id",
+          "existing_job"
+        ],
+        "title": "JobCommitResponse",
+        "type": "object"
+      },
       "JobEvent": {
         "description": "One job-terminal event (a ``platform_notifications`` row, ADR-105 D-5).",
         "properties": {
@@ -874,6 +938,239 @@
           "offset"
         ],
         "title": "JobListResponse",
+        "type": "object"
+      },
+      "JobPlanRequest": {
+        "additionalProperties": false,
+        "description": "``POST /umrs/jobs/plan`` body.",
+        "properties": {
+          "job_type": {
+            "const": "hpc_script",
+            "default": "hpc_script",
+            "description": "The kind of job; only script jobs have plans",
+            "title": "Job Type",
+            "type": "string"
+          },
+          "max_attempts": {
+            "default": 1,
+            "description": "How often the script may run; all are quoted",
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "title": "Max Attempts",
+            "type": "integer"
+          },
+          "priority": {
+            "default": 0,
+            "maximum": 100.0,
+            "minimum": -100.0,
+            "title": "Priority",
+            "type": "integer"
+          },
+          "restart_policy": {
+            "default": "on_crash",
+            "enum": [
+              "on_crash",
+              "on_failure",
+              "never"
+            ],
+            "title": "Restart Policy",
+            "type": "string"
+          },
+          "spec": {
+            "$ref": "#/components/schemas/JobPlanSpec"
+          }
+        },
+        "required": [
+          "spec"
+        ],
+        "title": "JobPlanRequest",
+        "type": "object"
+      },
+      "JobPlanResponse": {
+        "description": "``POST /umrs/jobs/plan`` (operation ``job_plan``). Send ``signed`` and\n``digest`` back unchanged to ``/umrs/jobs/commit`` before ``expires_at``.\nThe plan covers the script's path and arguments, not its content.",
+        "properties": {
+          "account": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Slurm account the arguments name; null = the script or Slurm decides",
+            "title": "Account"
+          },
+          "attempt_seconds": {
+            "description": "Wall bound of one attempt (--time; 0 = not named)",
+            "title": "Attempt Seconds",
+            "type": "integer"
+          },
+          "auto_commit_allowed": {
+            "description": "estimate_complete, threshold set and max_gpu_hours <= threshold",
+            "title": "Auto Commit Allowed",
+            "type": "boolean"
+          },
+          "auto_commit_max_gpu_hours": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The project's auto-commit threshold (null = none)",
+            "title": "Auto Commit Max Gpu Hours"
+          },
+          "cpus": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "CPUs of one attempt: --cpus-per-task x --ntasks, at least one task per node; null = the arguments do not determine them",
+            "title": "Cpus"
+          },
+          "digest": {
+            "description": "Server HMAC-SHA256 over the canonical `signed`",
+            "title": "Digest",
+            "type": "string"
+          },
+          "estimate_complete": {
+            "description": "Whether the arguments bound the GPU hours: they name --time, a --partition the site has a profile of, one GPU request with its count (--gpus=0 for none) and, on a partition that allocates whole nodes, --nodes. False: max_gpu_hours may be too low and an `auto` commit is refused. UMRS never reads the script's own #SBATCH lines",
+            "title": "Estimate Complete",
+            "type": "boolean"
+          },
+          "expires_at": {
+            "description": "UTC ISO-8601; commit refuses after it",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "gpus": {
+            "description": "GPUs of one attempt; every GPU of its nodes where the partition allocates whole nodes",
+            "title": "Gpus",
+            "type": "integer"
+          },
+          "job_type": {
+            "title": "Job Type",
+            "type": "string"
+          },
+          "lane": {
+            "description": "'hpc_script'",
+            "title": "Lane",
+            "type": "string"
+          },
+          "max_attempts": {
+            "description": "How often the script may run",
+            "title": "Max Attempts",
+            "type": "integer"
+          },
+          "max_gpu_hours": {
+            "description": "max_wall_seconds x gpus / 3600; signed, re-checked on commit",
+            "title": "Max Gpu Hours",
+            "type": "number"
+          },
+          "max_wall_seconds": {
+            "description": "attempt_seconds x max_attempts",
+            "title": "Max Wall Seconds",
+            "type": "integer"
+          },
+          "partition": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Slurm partition the arguments name; null = the script or Slurm decides",
+            "title": "Partition"
+          },
+          "plan_id": {
+            "description": "'plan-' + digest[:24]; the job's idempotency key",
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "quota": {
+            "$ref": "#/components/schemas/WorkflowPlanQuota"
+          },
+          "require_plan": {
+            "description": "Whether the project refuses script jobs without a plan",
+            "title": "Require Plan",
+            "type": "boolean"
+          },
+          "signed": {
+            "additionalProperties": true,
+            "description": "The exact dict the digest covers",
+            "title": "Signed",
+            "type": "object"
+          },
+          "site": {
+            "description": "The site the script runs at",
+            "title": "Site",
+            "type": "string"
+          },
+          "spec": {
+            "$ref": "#/components/schemas/JobPlanSpec"
+          },
+          "status": {
+            "description": "'ok'",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "plan_id",
+          "digest",
+          "expires_at",
+          "signed",
+          "job_type",
+          "spec",
+          "site",
+          "lane",
+          "cpus",
+          "gpus",
+          "max_attempts",
+          "attempt_seconds",
+          "max_wall_seconds",
+          "max_gpu_hours",
+          "estimate_complete",
+          "quota",
+          "require_plan",
+          "auto_commit_allowed"
+        ],
+        "title": "JobPlanResponse",
+        "type": "object"
+      },
+      "JobPlanSpec": {
+        "additionalProperties": false,
+        "description": "The script a job runs. Unknown fields are refused, never dropped.",
+        "properties": {
+          "sbatch_args": {
+            "description": "Arguments given to sbatch",
+            "items": {
+              "type": "string"
+            },
+            "title": "Sbatch Args",
+            "type": "array"
+          },
+          "script_path": {
+            "description": "Path at the site",
+            "minLength": 1,
+            "title": "Script Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "script_path"
+        ],
+        "title": "JobPlanSpec",
         "type": "object"
       },
       "JobReceiptResponse": {
@@ -4133,6 +4430,49 @@
         ]
       }
     },
+    "/umrs/jobs/commit": {
+      "post": {
+        "description": "Start the job a plan describes (ADR-105 D-4): verify the plan,\nresolve and check again, then enqueue with the plan id as the\nidempotency key. A second commit answers the job already started.\n# auth: verified",
+        "operationId": "job_commit",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobCommitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobCommitResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start a planned script job",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
     "/umrs/jobs/events": {
       "get": {
         "description": "ADR-105 D-5: durable job.succeeded|failed|cancelled|lost events for the verified caller in the verified project, ascending by id. Pass the returned cursor as the next `after`; `tail=true` returns no events and the current newest id, so a new watcher starts at now.",
@@ -4233,6 +4573,49 @@
           }
         },
         "summary": "The caller's job-terminal events after a cursor",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
+    "/umrs/jobs/plan": {
+      "post": {
+        "description": "Resolve and sign what a script job would use (ADR-105 D-4).\nNothing is written. Commit before ``expires_at``.\n# auth: verified",
+        "operationId": "job_plan",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobPlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobPlanResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Plan a script job",
         "tags": [
           "jobs"
         ]
