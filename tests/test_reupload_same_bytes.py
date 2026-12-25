@@ -176,9 +176,7 @@ def test_a_repeat_never_breaks_the_upload(site: Site, monkeypatch: pytest.Monkey
 
 @needs_pg
 @pytest.mark.parametrize("status", ["queued", "running", "completed", "failed", "cancelled"])
-def test_the_real_job_store_queues_the_repeat(
-    monkeypatch: pytest.MonkeyPatch, status: str
-) -> None:
+def test_the_real_job_store_queues_the_repeat(monkeypatch: pytest.MonkeyPatch, status: str) -> None:
     from psycopg2.pool import SimpleConnectionPool
 
     pool = SimpleConnectionPool(1, 2, _db_url())
