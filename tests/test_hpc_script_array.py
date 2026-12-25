@@ -4,12 +4,14 @@ from all its tasks, not from the first line ``squeue`` or ``sacct`` prints."""
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from umrs.hpc_accounts import usage_ledger as ul
-from umrs.jobs.hpc_script import HpcScriptStatusChecker
+from umrs.jobs import hpc_ledger
+from umrs.jobs.hpc_script import HpcScriptStatusChecker, sbatch_account
 
 DAY = "2026-11-09T"
 
@@ -22,7 +24,10 @@ def _row(task: str, state: str, start: str = "01:00:00") -> str:
 
 
 class _Slurm:
-    """A login node: ``squeue`` lists *queue*, ``sacct`` lists *rows*."""
+    """A login node: ``squeue`` lists *queue* or fails with *error*, ``sacct``
+    lists *rows*."""
+
+    error = ""
 
     def __init__(self, queue: str, rows: list[str]) -> None:
         self.queue = [line.split() for line in queue.splitlines()]
@@ -31,7 +36,11 @@ class _Slurm:
 
     async def run_remote(self, command: str, **_kw: Any) -> Any:
         self.commands.append(command)
-        return SimpleNamespace(stdout="\n".join(self._lines(command)) + "\n")
+        if self.error and command.startswith("squeue"):
+            stdout = self.error if command.endswith("2>&1") else ""
+            return SimpleNamespace(stdout=stdout, returncode=1)
+        stdout = "\n".join(self._lines(command)) + "\n"
+        return SimpleNamespace(stdout=stdout, returncode=0)
 
     def _lines(self, command: str) -> list[str]:
         if command.startswith("squeue"):
@@ -47,8 +56,15 @@ class _Slurm:
         return f"{row[0]:>30} {state:>10} " if with_id else f"{state:>10} "
 
 
-def _check(rows: list[str], queue: str = "", args: tuple[str, ...] = ()) -> Any:
+def _check(
+    rows: list[str],
+    queue: str = "",
+    args: tuple[str, ...] = (),
+    metrics: dict[str, Any] | None = None,
+    error: str = "",
+) -> Any:
     slurm = _Slurm(queue, rows)
+    slurm.error = error
 
     async def factory() -> Any:
         return slurm
@@ -57,7 +73,7 @@ def _check(rows: list[str], queue: str = "", args: tuple[str, ...] = ()) -> Any:
     job = SimpleNamespace(job_id="j-1", user_id="alice", project_id="p", spec=spec)
     attempt = SimpleNamespace(
         attempt_id="a-1",
-        metrics={},
+        metrics=metrics or {},
         backend_ref="hpc_script|script=/work/run.sh|slurm=77",
     )
     checker = HpcScriptStatusChecker(ssh_factory=factory)
@@ -170,6 +186,79 @@ def test_a_named_task_that_sacct_does_not_list_yet_keeps_the_array_running():
     )
     # Slurm runs a task that is named twice once.
     assert _check(rows, args=("-a", "1,3,1-3:2")).status == "failed"
+
+
+# ── a named task that sacct never lists ──────────────────────────────────────
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(time, "time", lambda: clock.now)
+    return clock
+
+
+@pytest.mark.parametrize("error", ["", "slurm_load_jobs error: Invalid job id specified"])
+def test_a_named_task_that_never_gets_a_row_counts_as_cancelled(clock, ledger, error):
+    """Slurm writes no row for a task cancelled while others still waited."""
+    rows = [_row(f"77_{n}", "COMPLETED") for n in range(4)]
+    metrics: dict[str, Any] = {}
+    seen = []
+    for clock.now in (1000.0, 1599.0, 1600.0):
+        settled = ledger.current("")
+        result = _check(rows, args=("--array=0-4",), metrics=metrics, error=error)
+        metrics = result.metrics
+        seen.append(result.status)
+    assert (seen, settled) == (["running", "running", "cancelled"], [])
+    assert result.exit_reason == (
+        "slurm array 77: 1 of 5 tasks cancelled before they started or without"
+        " an accounting record (4)"
+    )
+    (row,) = ledger.current("")
+    assert row["elapsed_s"] == 4 * 1800
+
+
+def test_a_failed_task_decides_also_when_others_never_get_a_row(clock):
+    rows = [_row("77_0", "FAILED"), _row("77_1", "CANCELLED by 5")]
+    waited = {"array_tasks_missing_since": 0}
+    result = _check(rows, args=("--array=0-9",), metrics=waited)
+    assert result.status == "failed" and "1 of 10 tasks failed (0 FAILED)" in result.exit_reason
+    result = _check(rows[1:], args=("--array=0-9",), metrics=waited)
+    assert "1 of 10 tasks cancelled (1 CANCELLED); 9 of 10 tasks" in result.exit_reason
+    assert "(0, 2, 3, 4, 5, ...)" in result.exit_reason
+
+
+def test_a_failed_squeue_does_not_start_the_wait(clock):
+    error = "slurm_load_jobs error: Unable to contact slurm controller"
+    result = _check([_row("77_1", "COMPLETED")], args=("--array=1-2",), error=error)
+    assert (result.status, result.metrics) == ("running", {})
+
+
+# ── arguments that name more tasks than Slurm allows ─────────────────────────
+
+
+@pytest.mark.parametrize(
+    "array", ["0-4999999", "4000001", "999999999", "0-2999999,0-2999999", "0-9,x"]
+)
+def test_an_array_larger_than_slurm_allows_is_not_expanded(array):
+    assert not hpc_ledger.named_array([f"--array={array}"])
+    assert not hpc_ledger.array_numbers(array)
+
+
+def test_the_largest_array_costs_one_byte_per_task():
+    named = hpc_ledger.named_array(["--array=0-4000000%50"])
+    assert (type(named), len(named), named.count(1)) == (bytearray, 4_000_001, 4_000_001)
+    assert list(hpc_ledger.named_array(["-a", "1,3-5:2,3"])) == [0, 1, 0, 1, 0, 1]
+
+
+def test_the_value_of_another_option_is_not_read_as_an_option():
+    args = ["--array=0-1", "--gpus=8", "-A", "one", "--comment"]
+    rows = [_row("77_0", "COMPLETED"), _row("77_1", "COMPLETED")]
+    assert _check(rows, args=(*args, "-a0-9")).status == "succeeded"
+    assert hpc_ledger.script_estimate([*args, "--gpus=0"]).gpus == 8
+    assert sbatch_account([*args, "-Atwo"]) == "one"
+    # An option with an optional value does not take the next argument.
+    assert sbatch_account(["--exclusive", "-Atwo"]) == "two"
 
 
 # ── a task Slurm requeued: its latest row counts ─────────────────────────────

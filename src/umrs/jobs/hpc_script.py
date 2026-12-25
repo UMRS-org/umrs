@@ -22,7 +22,7 @@ import shlex
 from collections.abc import Mapping
 from typing import Any
 
-from .hpc_array import array_result, is_terminal
+from .hpc_array import MISSING_SINCE, array_result, is_terminal
 from .models import Job, JobAttempt, JobType
 from .monitor import AttemptCheckResult, BackendStatusChecker
 
@@ -79,13 +79,46 @@ def _flag_value(args: list[str], index: int, flags: tuple[str, ...]) -> str | No
     return None
 
 
+#: The ``sbatch`` options that take the next argument as their value. Those
+#: with an optional value (``--exclusive[=user]``) do not.
+_TAKES_VALUE = re.compile(
+    r"""
+    -[ABCDFGJLMNSabcdeimnopqtwx] | --(?:
+        account | acctg-freq | array | batch | bb | bbf | begin | chdir |
+        cluster-constraint | clusters | comment | constraint | container |
+        container-id | core-spec | cores-per-socket | cpu-freq | cpus-per-gpu |
+        cpus-per-task | deadline | delay-boot | dependency | distribution | error |
+        exclude | export | export-file | extra | extra-node-info | gid | gpu-bind |
+        gpu-freq | gpus | gpus-per-node | gpus-per-socket | gpus-per-task | gres |
+        gres-flags | hint | input | job-name | kill-on-invalid-dep | licenses |
+        mail-type | mail-user | mcs-label | mem | mem-bind | mem-per-cpu |
+        mem-per-gpu | mincpus | network | nodefile | nodelist | nodes | ntasks |
+        ntasks-per-core | ntasks-per-gpu | ntasks-per-node | ntasks-per-socket |
+        open-mode | output | partition | power | prefer | priority | profile | qos |
+        reservation | segment | signal | sockets-per-node | switches | thread-spec |
+        threads-per-core | time | time-min | tmp | tres-bind | tres-per-task | uid |
+        wait-all-nodes | wckey | wrap
+    )
+    """,
+    re.VERBOSE,
+)
+
+
+def option_value(args: list[str], flags: tuple[str, ...]) -> str | None:
+    """The last value *args* give one of *flags*. The value of another option
+    (``--comment -a0-9``) is not read as an option."""
+    found = None
+    index = 0
+    while index < len(args):
+        found = _flag_value(args, index, flags) or found
+        index += 2 if _TAKES_VALUE.fullmatch(args[index]) else 1
+    return found
+
+
 def sbatch_account(sbatch_args: list[str]) -> str | None:
     """The Slurm account the user's ``sbatch_args`` charge, or None (the
     login's default account, which the server does not know)."""
-    found = None
-    for index in range(len(sbatch_args)):
-        found = _flag_value(sbatch_args, index, ("--account", "-A")) or found
-    return found or None
+    return option_value(sbatch_args, ("--account", "-A"))
 
 
 def job_hpc_identity(job: Job) -> Any:
@@ -250,6 +283,18 @@ class HpcScriptStatusChecker(BackendStatusChecker):
         return _terminal_result(state, slurm_id)
 
 
+async def _left_the_queue(ssh: Any, slurm_id: str) -> bool:
+    """Whether ``squeue`` answered that no task is queued or runs. It fails
+    with "Invalid job id" once Slurm has forgotten an ended job; any other
+    failure says nothing."""
+    command = f"squeue -h -j {shlex.quote(slurm_id)} -o '%i %T' 2>&1"
+    q = await ssh.run_remote(command, timeout=30)
+    if q.returncode != 0:
+        return "invalid job id" in q.stdout.lower()
+    lines = filter(str.strip, q.stdout.splitlines())
+    return all(is_terminal(_id_and_state(line)[1]) for line in lines)
+
+
 async def _check_array(
     ssh: Any, slurm_id: str, attempt: JobAttempt, job: Job
 ) -> AttemptCheckResult:
@@ -258,7 +303,11 @@ async def _check_array(
 
     text = (await ssh.run_remote(sacct_command(slurm_id), timeout=30)).stdout
     args = [str(a) for a in (job.spec or {}).get("sbatch_args") or []]
-    result = array_result(slurm_id, text, args)
+    since = attempt.metrics.get(MISSING_SINCE)
+    result = array_result(slurm_id, text, args, since)
+    if since is None and MISSING_SINCE in result.metrics:
+        if not await _left_the_queue(ssh, slurm_id):
+            result.metrics = {}  # the wait for the missing tasks starts later
     if result.status != "running":
         await _settle_ledger(ssh, slurm_id, attempt, job, text)
     return result

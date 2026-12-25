@@ -25,6 +25,9 @@ _GRES_GPU = re.compile(r"gpu(?::(?!\d+$)[A-Za-z0-9_.-]+)?(?::(\d+))?")
 _GPUS = re.compile(r"(?:gpu:)?(?:[A-Za-z0-9_.-]+:)?(\d+)")
 #: One entry of ``--array``: ``n``, ``first-last`` or ``first-last:step``.
 _ARRAY_ENTRY = re.compile(r"(\d{1,9})(?:-(\d{1,9})(?::([1-9]\d{0,8}))?)?")
+#: The most tasks, and the highest task number, Slurm allows in an array
+#: (its largest ``MaxArraySize`` is 4000001).
+_MAX_ARRAY = 4_000_000
 SACCT_FIELDS = "JobID,State,Elapsed,AllocTRES,AllocCPUS,Start,End,Partition"
 _SACCT_KEYS = (
     "job_id",
@@ -39,12 +42,9 @@ _SACCT_KEYS = (
 
 
 def _value(args: list[str], flags: tuple[str, ...]) -> str | None:
-    from .hpc_script import _flag_value
+    from .hpc_script import option_value
 
-    found = None
-    for index in range(len(args)):
-        found = _flag_value(args, index, flags) or found
-    return found
+    return option_value(args, flags)
 
 
 def _number_parts(text: str) -> list[int] | None:
@@ -162,16 +162,28 @@ def _array_entries(value: str) -> list[range]:
     return [_entry_tasks(entry) for entry in re.sub(r"%\d+$", "", value).split(",")]
 
 
-def array_numbers(value: str) -> set[int] | None:
-    """The task numbers an ``--array`` value names, None when unreadable."""
+def _possible_entries(value: str) -> list[range]:
+    """The entries of an ``--array`` value; none when one is unreadable or
+    they name more than Slurm allows, so that they are safe to expand."""
     entries = _array_entries(value)
-    return set().union(*entries) if all(entries) else None
+    if not all(entries) or sum(map(len, entries)) > _MAX_ARRAY + 1:
+        return []
+    return entries if max(entry[-1] for entry in entries) <= _MAX_ARRAY else []
 
 
-def named_array(sbatch_args: list[str]) -> set[int]:
-    """The task numbers the arguments name; none without a readable ``--array``."""
-    value = _value(sbatch_args, ("--array", "-a"))
-    return array_numbers(value or "") or set()
+def array_numbers(value: str) -> set[int]:
+    """The task numbers an ``--array`` value names; none when unreadable."""
+    return set().union(*_possible_entries(value))
+
+
+def named_array(sbatch_args: list[str]) -> bytearray:
+    """One byte per task number, 1 for each the arguments name (4 MB at most);
+    empty without a readable ``--array``."""
+    entries = _possible_entries(_value(sbatch_args, ("--array", "-a")) or "")
+    named = bytearray(max((entry[-1] + 1 for entry in entries), default=0))
+    for entry in entries:
+        named[entry.start : entry.stop : entry.step] = b"\1" * len(entry)
+    return named
 
 
 def _array_tasks(args: list[str]) -> int | None:

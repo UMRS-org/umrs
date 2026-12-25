@@ -283,7 +283,10 @@ A retry repeats the whole array, also the tasks that succeeded, and also when
 UMRS retries by itself because `max_attempts` allows it. To repeat only the
 failed tasks, submit a new job with `--array=1,6`. Name the tasks with
 `--array` in `sbatch_args`: of an array in a `#SBATCH` line UMRS sees only the
-tasks Slurm's accounting lists. Give each task its own output file, with `%a`
+tasks Slurm's accounting lists. Slurm keeps no record of a task that was
+cancelled while it still waited in the array: when nothing of the array is
+queued any more, UMRS waits ten minutes for the missing records and then counts
+those tasks as cancelled. Give each task its own output file, with `%a`
 in the path; Slurm fills it in and UMRS does not read these files.
 
 `auto: true` says that no person approved the commit: it is refused when
