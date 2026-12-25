@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from umrs.api import job_receipt as receipt_api
 from umrs.api import jobs as jobs_api
 from umrs.api.jobs import CallerIdentity
 from umrs.jobs import knowledge_adapters as ka
@@ -198,6 +199,89 @@ def test_receipt_names_the_job_and_its_commit_attempt() -> None:
     assert body["commit_attempt"]["attempt_id"] == "att-2"
     assert _col(body["outputs"], "name") == ["results/t.csv", "scratch/x.bin"]
     assert _col(body["outputs"], "ingest") == [True, False]
+
+
+def test_batch_infer_receipt_contains_native_result_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workflow = _receipt(_Store()).json()
+    head = ("result_manifest", "execution_id", "workflow_name", "workflow_version")
+    assert [workflow[k] for k in head] == [None, "wf-1", "demo", "1.2.0"]
+    assert (_col(workflow["outputs"], "name"), _sections(workflow)) == (
+        ["results/t.csv", "scratch/x.bin"],
+        {
+            "artifacts": ["results/t.csv"],
+            "a2l_artifacts": ["a2l-1"],
+            "knowledge_jobs": ["job-ingest01", "job-underst1"],
+            "knowledge_artifact_ids": ["wfart-aaaa"],
+            "warnings": [],
+        },
+    )
+
+    key = f"jobs/{JOB_ID}/attempt_3/results.jsonl"
+    job = _job()
+    job.job_type = JobType.BATCH_INFER
+    job.spec = {"model": "e5-base"}
+    job.commit_attempt_id = "att-batch"
+    attempt = _attempt("att-batch", 3, {"s3_key": key, "size_bytes": 17})
+    attempt.backend = "batch_infer"
+    attempt.started_at = NOW
+
+    class _BatchStore(_Store):
+        def get_job(self, _job_id: str) -> Job:
+            return job
+
+        def get_attempts_for_job(self, _job_id: str) -> list[JobAttempt]:
+            return [attempt]
+
+    monkeypatch.setattr(
+        receipt_api, "get_s3_config", lambda: SimpleNamespace(bucket="native-results")
+    )
+    body = _receipt(_BatchStore()).json()
+    assert [body[k] for k in ("job_type", "status")] == ["batch_infer", "completed"]
+    assert (body["commit_attempt"]["attempt_id"], body["outputs"]) == ("att-batch", [])
+    assert body["result_manifest"] == {
+        "execution_id": JOB_ID,
+        "status": "completed",
+        "schema_version": 1,
+        "kind": "batch_infer",
+        "partial": False,
+        "project_id": "pa",
+        "job_id": JOB_ID,
+        "attempt_id": "att-batch",
+        "attempt_no": 3,
+        "started_at": NOW.isoformat(),
+        "finished_at": NOW.isoformat(),
+        "error": None,
+        "source": {"name": None, "version": None, "sha256": None},
+        "models": [{"id": "e5-base", "version": None}],
+        "steps": [],
+        "inputs": [],
+        "outputs": [
+            {
+                "bucket": "native-results",
+                "key": key,
+                "step": None,
+                "role": "final",
+                "partial": False,
+                "storage": "object_store",
+                "version": None,
+                "etag": None,
+                "size_bytes": 17,
+                "media_type": "application/x-ndjson",
+                "checksum": {
+                    "value": "",
+                    "state": "unknown",
+                    "algorithm": "sha256",
+                },
+            }
+        ],
+        "outputs_total": 1,
+        "next_cursor": None,
+        "truncated": [],
+        "warnings": [],
+    }
+    assert "verification" not in body["result_manifest"]["outputs"][0]
 
 
 def test_receipt_joins_every_record_of_the_job() -> None:
