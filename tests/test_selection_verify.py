@@ -33,8 +33,12 @@ from test_workflow_selection import (
 )
 from umrs.data_catalog import provenance
 from umrs.jobs import data_ingestion
-from umrs.jobs.models import TERMINAL_JOB_STATUSES, JobStatus, JobType
-from umrs.jobs.object_verify import ObjectVerifyBackend, ObjectVerifyStatusChecker
+from umrs.jobs.models import TERMINAL_JOB_STATUSES, JobStatus, JobType, VerifyJobs
+from umrs.jobs.object_verify import (
+    VERIFY_ROUNDS,
+    ObjectVerifyBackend,
+    ObjectVerifyStatusChecker,
+)
 from umrs.jobs.store import JobStore
 from umrs.migrations import apply_migrations
 from umrs.server import intent_proposal, selection_verify, step_staging
@@ -49,6 +53,20 @@ OLD = "cam_a/old.mp4"
 # ── through the routes, on a fake job store ────────────────────────────────
 
 
+REASON = "object_verify: no verdict: read broke off"
+
+
+def _history(jobs: list[Any]) -> VerifyJobs:
+    failed = [job.job_id for job in jobs if job.status is JobStatus.FAILED]
+    return VerifyJobs(
+        job_id=jobs[-1].job_id,
+        is_open=jobs[-1].status not in TERMINAL_JOB_STATUSES,
+        failures=len(failed),
+        failed_job_id=failed[-1] if failed else "",
+        failed_reason=REASON if failed else "",
+    )
+
+
 def _newest(store: Any):
     """``JobStore.newest_verify_jobs`` over the fake store's jobs."""
 
@@ -56,9 +74,9 @@ def _newest(store: Any):
         found = {}
         for bucket, key, etag in objects:
             spec = {"bucket": bucket, "key": key, "etag": etag}
-            for job in store.jobs.values():
-                if (job.user_id, job.spec) == (user, spec):
-                    found[(bucket, key)] = (job.job_id, job.status not in TERMINAL_JOB_STATUSES)
+            jobs = [job for job in store.jobs.values() if (job.user_id, job.spec) == (user, spec)]
+            if jobs:
+                found[(bucket, key)] = _history(jobs)
         return found
 
     return newest
@@ -143,7 +161,54 @@ def test_a_failed_verification_is_queued_anew(lane):
     _trigger(client, OLD)
     store.jobs["job-001"].status = JobStatus.FAILED
     r = _trigger(client, OLD)
-    assert [job["job_id"] for job in r.json()["detail"]["verify_jobs"]] == ["job-002"]
+    detail = r.json()["detail"]
+    (job,) = detail["verify_jobs"]
+    assert job["job_id"] == "job-002" and detail["retryable"]
+    assert job["last_failure"] == {"job_id": "job-001", "reason": REASON, "failures": 1}
+    assert f"job-001: {REASON}" in detail["message"]
+
+
+def _fail_every_round(client: Any, store: Any) -> None:
+    for _ in range(VERIFY_ROUNDS):
+        assert _code(_trigger(client, OLD)) == VERIFYING
+        list(store.jobs.values())[-1].status = JobStatus.FAILED
+
+
+def test_a_verification_that_always_fails_ends_in_a_final_refusal(lane):
+    client, store, world = lane  # noqa: F811
+    _fail_every_round(client, store)
+    world.replace("cam_a/other.mp4", "e8", 3)
+    r = _trigger(client, "cam_a/other.mp4", OLD)  # the other one is not queued either
+    detail = r.json()["detail"]
+    assert _code(r) == UNVERIFIED and len(store.jobs) == VERIFY_ROUNDS
+    assert detail["retryable"] is False and "Retry-After" not in r.headers
+    (failed,) = detail["failed_jobs"]
+    assert (failed["job_id"], failed["key"], failed["reason"]) == ("job-003", OLD, REASON)
+    assert f"job-003: {REASON}" in detail["message"]
+
+
+def test_a_new_version_of_a_failed_object_is_queued(lane):
+    client, store, world = lane  # noqa: F811
+    _fail_every_round(client, store)
+    world.replace(OLD, "e10", 9)
+    assert _code(_trigger(client, OLD)) == VERIFYING
+
+
+def test_a_project_that_requires_a_plan_gets_the_final_refusal_too(lane):
+    client, store, _world = lane
+    store.db_pool.policies["proj-a"] = (None, True)
+    _fail_every_round(client, store)
+    assert _code(_trigger(client, OLD)) == UNVERIFIED
+
+
+@pytest.mark.parametrize("state", ["pending", "mismatch"])
+def test_an_object_replaced_before_any_version_was_verified_is_queued(lane, state):
+    client, store, world = lane  # noqa: F811
+    world.put(OLD, "e1-multi", 9, SHA_A, state=state)
+    world.replace(OLD, "e9", 9)
+    assert _code(_trigger(client, OLD)) == VERIFYING
+    (job,) = store.jobs.values()
+    assert job.spec["etag"] == "e9"
 
 
 def test_a_plan_queues_nothing_and_says_what_to_do(lane):
@@ -278,7 +343,9 @@ def test_one_request_is_bounded_in_objects_and_bytes(world, monkeypatch, limits,
     monkeypatch.setattr(provenance, "provenance_pool", lambda: object())
     monkeypatch.setattr(
         "umrs.jobs.object_verify.queue_objects",
-        lambda _store, _project, _user, objects: [f"j{n}" for n in range(len(objects))],
+        lambda _store, _project, _user, objects: [
+            VerifyJobs(f"j{n}", True) for n in range(len(objects))
+        ],
     )
     found = selection_verify.queue_verification(refused, object(), owner="alice", project="proj-a")
     assert len(found.verification["verify_jobs"]) == queued
@@ -434,3 +501,52 @@ def test_two_requests_at_once_make_one_job(pg, monkeypatch):
     first = _job_of(_admit(pg))
     monkeypatch.setattr(pg.jobs, "newest_verify_jobs", lambda *_a: {})
     assert _job_of(_admit(pg)) == first
+
+
+def _fail(pg: Any, job_id: str, reason: str) -> None:
+    """The job's only try, failed as the monitor records it."""
+    _end(pg, job_id, "queued")
+    attempt = pg.jobs.create_attempt(job_id, "object_verify")
+    pg.jobs.mark_attempt_failed(attempt, reason)
+    _end(pg, job_id, "failed")
+
+
+def _fail_every_round_pg(pg: Any) -> None:
+    for n in range(VERIFY_ROUNDS):
+        _fail(pg, _job_of(_admit(pg)), f"read {n} broke off")
+
+
+@needs_pg
+def test_failed_rounds_end_in_a_refusal_with_the_last_reason(pg):
+    _fail_every_round_pg(pg)
+    refused = _admit(pg)
+    (failed,) = refused.verification["failed_jobs"]
+    assert refused.code == UNVERIFIED[1] and not refused.verification["retryable"]
+    assert failed["failures"] == VERIFY_ROUNDS and "read 2 broke off" in failed["reason"]
+    assert pg.jobs.count_jobs(job_type=JobType.OBJECT_VERIFY) == VERIFY_ROUNDS
+    assert _admit(pg, "bob").code == VERIFYING[1]  # another user's rounds are their own
+
+
+@needs_pg
+def test_a_verification_by_hand_still_settles_a_failed_object(pg):
+    _fail_every_round_pg(pg)
+    assert not _admit(pg).verification["retryable"]
+    by_hand = pg.jobs.create_job(
+        "proj-a", "alice", JobType.OBJECT_VERIFY, {"bucket": BUCKET, "key": OLD}
+    )
+    pg.jobs.enqueue_job(by_hand)
+    assert _job_of(_admit(pg)) == by_hand
+    assert _run(pg, by_hand) == "verified"
+    assert sel.manifest_of(_admit(pg))["items"]
+
+
+@needs_pg
+def test_a_failed_job_that_names_no_version_is_no_round(pg):
+    """It may have read an older version."""
+    spec = {"bucket": BUCKET, "key": OLD}
+    for n in range(VERIFY_ROUNDS):
+        job_id = pg.jobs.create_job(
+            "proj-a", "alice", JobType.OBJECT_VERIFY, spec, idempotency_key=f"hand-{n}"
+        )
+        _end(pg, job_id, "failed")
+    assert _admit(pg).code == VERIFYING[1]

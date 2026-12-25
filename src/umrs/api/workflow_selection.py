@@ -23,15 +23,15 @@ from .typed_errors import PlatformError, raise_typed
 
 
 def _raise_verifying(code: str, message: str, verification: dict[str, Any]) -> NoReturn:
-    """The refusal that names the queued jobs: they ride in the error's
-    ``details`` (``error_responses``), with ``Retry-After``."""
+    """The refusal that names the verification jobs: they ride in the error's
+    ``details`` (``error_responses``), with ``Retry-After`` when a retry helps."""
+    headers = {ERROR_CODE_HEADER: code}
+    if verification["retryable"]:
+        headers["Retry-After"] = str(verification["retry_after_seconds"])
     raise HTTPException(
         status_code=SELECTION_ERRORS[code],
         detail={"message": message, **verification},
-        headers={
-            ERROR_CODE_HEADER: code,
-            "Retry-After": str(verification["retry_after_seconds"]),
-        },
+        headers=headers,
     )
 
 
@@ -95,8 +95,8 @@ def _queued(refused: Any, resolved: Any, store: Any) -> Any:
 
 def verify_before_plan(workflow_json: Any, resolved: Any, store: Any) -> None:
     """For a trigger its project refuses ``plan_required``: raises
-    ``selection.input_verifying`` when the selection had objects to verify,
-    and returns otherwise. Such a project's plan needs verified objects and
+    ``selection.input_verifying`` when the selection had objects to verify
+    (``input_unverified`` when that failed too often), and returns otherwise. Such a project's plan needs verified objects and
     writes nothing, so without this nothing would queue them."""
     from ..server.step_executor import StepExecutionError
 

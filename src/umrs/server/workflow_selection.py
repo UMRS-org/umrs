@@ -512,7 +512,7 @@ def _attested(row: Any, newest: Any, ref: str, size: int) -> bool:
     state = _state(row)
     if state == _VERIFIED and row.sha256 and row.size == size:
         return True
-    if state == "legacy" and _state(newest) != "legacy":
+    if state == "legacy" and _state(newest) == _VERIFIED:
         raise SelectionRefused(
             "input_changed",
             f"{ref} was replaced after the server verified it; verify the "

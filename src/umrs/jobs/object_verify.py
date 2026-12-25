@@ -39,9 +39,10 @@ import contextlib
 import logging
 import re
 import weakref
+from dataclasses import replace
 from typing import Any
 
-from .models import Job, JobAttempt, JobType, compute_idempotency_key
+from .models import Job, JobAttempt, JobType, VerifyJobs, compute_idempotency_key
 from .monitor import AttemptCheckResult, BackendStatusChecker
 from .scheduler import OrchestratorBackend
 from .tries import VERIFY_WAITING_DETAIL
@@ -64,21 +65,53 @@ def validate_spec(spec: dict[str, Any]) -> None:
         raise ValueError("object_verify spec.sha256 must be 64 lowercase hex characters")
 
 
+#: How often a selection queues ``OBJECT_VERIFY`` for one object version that
+#: gets no verdict (the bound of the intake's completion).
+VERIFY_ROUNDS = 3
+
+
+class VerificationExhausted(RuntimeError):
+    """Every round of these objects ended without a verdict: *failed* holds
+    ``((bucket, key, etag), jobs)``."""
+
+    def __init__(self, failed: list[tuple[tuple[str, str, str], VerifyJobs]]) -> None:
+        super().__init__(f"{len(failed)} object(s) could not be verified")
+        self.failed = failed
+
+
 def queue_objects(
     store: Any, project_id: str, user_id: str, objects: list[tuple[str, str, str]]
-) -> list[str]:
-    """One job id per ``(bucket, key, etag)``, in order: the caller's queued
-    or running job for that object, else a new one. Two concurrent calls make
-    one job: the key names the newest finished job of the object."""
-    newest = store.newest_verify_jobs(project_id, user_id, objects)
-    job_ids = []
-    for bucket, key, etag in objects:
-        job_id, is_open = newest.get((bucket, key), ("", False))
-        if not is_open:
-            spec = {"bucket": bucket, "key": key, "etag": etag}
-            job_id = _create(store, project_id, user_id, spec, after=job_id)
-        job_ids.append(job_id)
-    return job_ids
+) -> list[VerifyJobs]:
+    """The jobs of each ``(bucket, key, etag)``, in order; ``job_id`` is the
+    caller's queued or running one, else a new one. Two concurrent calls make
+    one job: the key names the newest finished job of the object. Raises
+    :class:`VerificationExhausted`, and queues nothing, when an object without
+    an open job failed :data:`VERIFY_ROUNDS` times."""
+    known = store.newest_verify_jobs(project_id, user_id, objects)
+    jobs = [known.get((bucket, key), VerifyJobs()) for bucket, key, _etag in objects]
+    failed = [
+        (ref, past)
+        for ref, past in zip(objects, jobs, strict=True)
+        if not past.is_open and past.failures >= VERIFY_ROUNDS
+    ]
+    if failed:
+        raise VerificationExhausted(failed)
+    return [
+        past if past.is_open else _queue_next(store, project_id, user_id, ref, past)
+        for ref, past in zip(objects, jobs, strict=True)
+    ]
+
+
+def _queue_next(
+    store: Any,
+    project_id: str,
+    user_id: str,
+    ref: tuple[str, str, str],
+    past: VerifyJobs,
+) -> VerifyJobs:
+    spec = dict(zip(("bucket", "key", "etag"), ref, strict=True))
+    job_id = _create(store, project_id, user_id, spec, after=past.job_id)
+    return replace(past, job_id=job_id, is_open=True)
 
 
 def _create(

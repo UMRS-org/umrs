@@ -95,8 +95,13 @@ removals happen only at a major version (see `errors.py`).
   (`job_id`, `bucket`, `key`); send the same selection again when they ended.
   One request covers at most 100 objects and the bytes one run may stage.
   Before, this was `selection.input_unverified`, which now means: a plan or an
-  intent proposal (they queue nothing), a `mismatch`, or a server that could
-  not queue. In a project with `require_plan`, a trigger answers this code
+  intent proposal (they queue nothing), a `mismatch`, a server that could
+  not queue, or an object version whose verification failed three times. In
+  that last case nothing is queued, there is no `Retry-After`, and `details`
+  hold `retryable: false` and `failed_jobs` (`job_id`, `bucket`, `key`,
+  `reason`, `failures`); an `OBJECT_VERIFY` submitted by hand still settles it.
+  Before that, a `verify_jobs` entry carries `last_failure` (`job_id`,
+  `reason`, `failures`). In a project with `require_plan`, a trigger answers this code
   before `workflows.plan_required` while its objects are not verified. A
   selection that is too large is refused `selection.too_large` before any
   object is verified.

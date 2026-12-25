@@ -307,6 +307,20 @@ ACTIVE_ATTEMPT_STATUSES = frozenset(
 )
 
 
+@dataclass(frozen=True)
+class VerifyJobs:
+    """The caller's ``OBJECT_VERIFY`` jobs of one object version."""
+
+    #: The newest one, a queued or running one first; "" when there is none.
+    job_id: str = ""
+    is_open: bool = False
+    #: The jobs that named this version and ended without a verdict.
+    failures: int = 0
+    failed_job_id: str = ""
+    #: Why the last of them failed.
+    failed_reason: str = ""
+
+
 def default_idempotency_key(
     project_id: str,
     user_id: str,
