@@ -29,6 +29,12 @@ def project_key(value: Any) -> str:
     return str(value or "").strip()
 
 
+def is_global(server: Any) -> bool:
+    """True for a row of no project: only an administrator can write one
+    (in the ``mvp`` development mode, an anonymous caller too)."""
+    return not project_key(getattr(server, "project_id", None))
+
+
 def server_visible_to(server: Any, project_id: str) -> bool:
     """True when ``server`` is ``project_id``'s own row or a global row."""
     owner = project_key(getattr(server, "project_id", None))
