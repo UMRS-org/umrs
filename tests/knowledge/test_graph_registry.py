@@ -108,6 +108,158 @@ class TestRegistryStore:
         assert params == ("proj-a", "active", 200)
         assert len(graphs) == 1
 
+    def test_graph_content_includes_review_fields(self):
+        pool = FakePool(
+            script=[
+                _graph_row(),
+                [
+                    {
+                        "node_id": "n-proposed",
+                        "label": "Candidate",
+                        "node_type": "concept",
+                        "project_id": "proj-a",
+                        "graph_id": "g-abc",
+                        "created_at": None,
+                        "status": "proposed",
+                        "confidence": 0.25,
+                    },
+                    {
+                        "node_id": "n-established",
+                        "label": "Fact",
+                        "node_type": "concept",
+                        "project_id": "proj-a",
+                        "graph_id": "g-abc",
+                        "created_at": None,
+                        "status": "established",
+                        "confidence": 0.95,
+                    },
+                    {
+                        "node_id": "n-unreviewed",
+                        "label": "Legacy",
+                        "node_type": "concept",
+                        "project_id": "proj-a",
+                        "graph_id": "g-abc",
+                        "created_at": None,
+                        "status": None,
+                        "confidence": None,
+                    },
+                ],
+                [
+                    {
+                        "source_id": "n-proposed",
+                        "target_id": "n-established",
+                        "relation_type": "supports",
+                        "graph_id": "g-abc",
+                        "created_at": None,
+                        "status": "proposed",
+                        "confidence": 0.4,
+                    },
+                    {
+                        "source_id": "n-established",
+                        "target_id": "n-proposed",
+                        "relation_type": "related",
+                        "graph_id": "g-abc",
+                        "created_at": None,
+                        "status": "established",
+                        "confidence": 0.9,
+                    },
+                    {
+                        "source_id": "n-unreviewed",
+                        "target_id": "n-established",
+                        "relation_type": "related",
+                        "graph_id": "g-abc",
+                        "created_at": None,
+                        "status": None,
+                        "confidence": None,
+                    },
+                ],
+            ]
+        )
+
+        content = GraphRegistryStore(pool).graph_content("g-abc")
+
+        for sql, _params in pool.record[1:]:
+            assert "status" in sql
+            assert "confidence" in sql
+        assert content == {
+            "graph_id": "g-abc",
+            "name": "experiment-history",
+            "kind": "research",
+            "project_id": "proj-a",
+            "owner_id": "alice",
+            "nodes": [
+                {
+                    "id": "n-proposed",
+                    "node_id": "n-proposed",
+                    "name": "Candidate",
+                    "label": "Candidate",
+                    "type": "concept",
+                    "project_id": "proj-a",
+                    "graph_id": "g-abc",
+                    "created_at": None,
+                    "status": "proposed",
+                    "confidence": 0.25,
+                },
+                {
+                    "id": "n-established",
+                    "node_id": "n-established",
+                    "name": "Fact",
+                    "label": "Fact",
+                    "type": "concept",
+                    "project_id": "proj-a",
+                    "graph_id": "g-abc",
+                    "created_at": None,
+                    "status": "established",
+                    "confidence": 0.95,
+                },
+                {
+                    "id": "n-unreviewed",
+                    "node_id": "n-unreviewed",
+                    "name": "Legacy",
+                    "label": "Legacy",
+                    "type": "concept",
+                    "project_id": "proj-a",
+                    "graph_id": "g-abc",
+                    "created_at": None,
+                    "status": None,
+                    "confidence": None,
+                },
+            ],
+            "edges": [
+                {
+                    "from": "n-proposed",
+                    "to": "n-established",
+                    "label": "supports",
+                    "type": "supports",
+                    "graph_id": "g-abc",
+                    "created_at": None,
+                    "status": "proposed",
+                    "confidence": 0.4,
+                },
+                {
+                    "from": "n-established",
+                    "to": "n-proposed",
+                    "label": "related",
+                    "type": "related",
+                    "graph_id": "g-abc",
+                    "created_at": None,
+                    "status": "established",
+                    "confidence": 0.9,
+                },
+                {
+                    "from": "n-unreviewed",
+                    "to": "n-established",
+                    "label": "related",
+                    "type": "related",
+                    "graph_id": "g-abc",
+                    "created_at": None,
+                    "status": None,
+                    "confidence": None,
+                },
+            ],
+            "truncated": False,
+        }
+
     def test_search_graphs_matches_name_description_id(self):
         pool = FakePool(script=[[_graph_row()]])
         graphs = GraphRegistryStore(pool).search_graphs("experiment")
