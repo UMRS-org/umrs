@@ -57,6 +57,10 @@ def _filename(row: dict[str, Any], contributions: list[dict[str, Any]]) -> str:
     )
 
 
+#: The artifact's own columns a document row shows as text.
+_LABELS = ("kind", "status", "embedding_status", "tier", "scope_path")
+
+
 def _document(row: dict[str, Any], chunks: int) -> dict[str, Any]:
     """One readable artifact as a rag document row."""
     contributions = list(row.get("contributions") or [])
@@ -66,12 +70,8 @@ def _document(row: dict[str, Any], chunks: int) -> dict[str, Any]:
         "project_id": str(row.get("project_id") or ""),
         "chunks": chunks,
         "metadata": {
-            "kind": row.get("kind") or "",
+            **{name: row.get(name) or "" for name in _LABELS},
             "size_bytes": row.get("size_bytes") or 0,
-            "status": row.get("status") or "",
-            "embedding_status": row.get("embedding_status") or "",
-            "tier": row.get("tier") or "",
-            "scope_path": row.get("scope_path") or "",
             "added_at": str(row.get("last_added") or row.get("created_at") or ""),
             "contributors": _users(contributions, "user_id"),
             "graphs": _users(contributions, "graph_id"),
