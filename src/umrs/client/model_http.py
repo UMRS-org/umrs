@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import quote
 
 from umrs.client.errors import PASSING_FAILURES, UMRSError, checked, send
+from umrs.client.http_reply import data_reply
 from umrs.client.transport import GatewayTransport
 from umrs.shared.model_ids import id_form_refusal
 
@@ -50,6 +51,15 @@ def register(transport: GatewayTransport, entry: dict[str, Any]) -> dict[str, An
             command = f"umrs model delete {name} --scope {entry['scope']}"
             exc.add_hint(f"To replace it, first run `{command}`")
         raise
+
+
+def certify(
+    transport: GatewayTransport, model_id: str, evidence: dict[str, Any]
+) -> dict[str, Any]:
+    """Record externally obtained certification evidence exactly once."""
+    path = f"{_MODELS}/{quote(model_id, safe='')}/certifications"
+    result = transport.request("POST", path, json_body=evidence)
+    return data_reply(result, "cert_id")
 
 
 def _science_models(transport: GatewayTransport) -> list[dict[str, Any]]:
