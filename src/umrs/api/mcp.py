@@ -80,7 +80,7 @@ def _check_blocked_ip(hostname: str, global_server: bool) -> None:
 
 async def _refuse_blocked_resolution(url: str, global_server: bool = False) -> None:
     """Registration: a name that resolves to a non-public address is refused."""
-    hostname = urllib.parse.urlparse(url).hostname or ""
+    hostname = mcp_egress.connect_host(url)
     refusal = await mcp_egress.resolve_refusal(hostname, is_global=global_server)
     if refusal:
         raise_typed(
@@ -106,6 +106,7 @@ def _validate_mcp_url(url: str, global_server: bool = False) -> None:
     """
     try:
         parsed = urllib.parse.urlparse(url)
+        hostname = mcp_egress.connect_host(url)
     except Exception:  # noqa: BLE001 — proxy/route degradation is named in the response
         raise_typed(PlatformError.mcp("unprocessable", f"Invalid URL format: {url}"))
 
@@ -117,7 +118,6 @@ def _validate_mcp_url(url: str, global_server: bool = False) -> None:
             )
         )
 
-    hostname = parsed.hostname
     if not hostname:
         raise_typed(
             PlatformError.mcp("unprocessable", "MCP server URL must include a hostname")

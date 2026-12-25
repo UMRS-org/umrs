@@ -13,16 +13,19 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from _mcp_instance_fakes import server_row
-from aiohttp import web
+from aiohttp import ClientConnectorError, ClientTimeout, web
 from aiohttp.test_utils import TestServer
 from fastapi import FastAPI
 from umrs.api import mcp as mcp_api
 from umrs.jobs import mcp_server as mcp_job
+from umrs.mcp import egress
 
 from umrs_protocol.handshake_hmac import sign_claims
 
 KEY = "allowlist-scope-test-key"
 HOSTS = ["127.0.0.1", "localhost"]
+#: 127.0.0.1 with a first digit that aiohttp reads as "1" and urlparse does not.
+UNICODE_HOSTS = ["\U0001fbf127.0.0.1", "\u246027.0.0.1"]
 
 
 def _who(project: str, admin: bool = False) -> dict[str, str]:
@@ -115,7 +118,46 @@ async def test_only_a_global_server_registers_an_allowlisted_address(
     assert ("no project_id" in answer.text) == (status == 422)
 
 
-@pytest.mark.parametrize("host", HOSTS)
+@pytest.mark.parametrize("host", UNICODE_HOSTS)
+@pytest.mark.parametrize("who", [_who("proj-a"), _who("ops", admin=True)])
+async def test_an_address_in_unicode_digits_is_not_registered(
+    store, monkeypatch, host, who
+) -> None:
+    monkeypatch.setenv("MCP_URL_ALLOWLIST", "")
+    answer = await _post("/servers", {"name": "tools", "url": f"http://{host}:9101"}, who)
+    assert answer.status_code == 422, answer.text
+    assert "127.0.0.1 is not a public address" in answer.text
+    assert store.row is None
+
+
+@pytest.mark.parametrize("url", ["http://a\\@tools.example.org", "http://tools.example.org:99999"])
+async def test_a_url_aiohttp_does_not_take_is_refused(store, url) -> None:
+    answer = await _post("/servers", {"name": "tools", "url": url}, _who("proj-a"))
+    assert answer.status_code == 422, answer.text
+    assert await mcp_job._probe_server(url) == (False, "invalid URL")
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", *UNICODE_HOSTS])
+async def test_the_session_itself_refuses_an_address_in_the_url(store, host) -> None:
+    """aiohttp resolves no literal, so a caller without its own check got through."""
+    async with _service() as (port, hits):
+        async with egress.checked_session(ClientTimeout(total=5)) as session:
+            with pytest.raises(ClientConnectorError, match="egress refused"):
+                await session.get(f"http://{host}:{port}/")
+        assert hits == []
+        async with egress.checked_session(ClientTimeout(total=5), is_global=True) as session:
+            assert (await session.get(f"http://{host}:{port}/")).status == 200
+
+
+async def test_an_allowlisted_name_admits_the_addresses_it_resolves_to(store, monkeypatch) -> None:
+    monkeypatch.setenv("MCP_URL_ALLOWLIST", "localhost")
+    async with _service() as (port, hits):
+        store.put(f"http://localhost:{port}", None)
+        answer = await _post("/call", {"tool": "search"}, _who("proj-a"))
+    assert hits == ["/tools/call"], answer.text
+
+
+@pytest.mark.parametrize("host", [*HOSTS, *UNICODE_HOSTS])
 async def test_a_stored_project_row_is_not_called(store, host) -> None:
     async with _service() as (port, hits):
         store.put(f"http://{host}:{port}", "proj-a")
@@ -133,7 +175,7 @@ async def test_a_global_server_is_still_called_by_a_project(store, host) -> None
     assert answer.json()["content"] == [{"type": "text", "text": "hi"}]
 
 
-@pytest.mark.parametrize("host", HOSTS)
+@pytest.mark.parametrize("host", [*HOSTS, *UNICODE_HOSTS])
 @pytest.mark.parametrize(("project_id", "status"), [("proj-a", "failed"), (None, "running")])
 async def test_the_job_health_check_follows_the_same_rule(store, host, project_id, status) -> None:
     async with _service() as (port, hits):

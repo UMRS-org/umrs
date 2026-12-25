@@ -678,7 +678,8 @@ A project's own server is refused at a private address, whatever the list
 says and whoever registered it, because an entry covers every port. The rule
 holds at registration (422 `mcp.unprocessable`), at every tool call and at the
 health check of an `mcp_server` job, for an address and for a name that
-resolves to one. A redirect is never followed. A project that needs its own
+resolves to one. The address judged is the one UMRS connects to, however the
+URL spells it. A redirect is never followed. A project that needs its own
 server on the front end uses `placement: frontend` (below).
 
 Upgrading (2026-12-26): older versions applied the list to every server.

@@ -179,13 +179,14 @@ def _is_ip(host: str) -> bool:
 
 async def _probe_server(url: str, global_server: bool = False) -> tuple[bool, str]:
     """One HTTP probe of the server's health endpoint; (ok, named detail)."""
-    import urllib.parse
-
     # Same rule as a proxied call (mcp/egress.py): never probe a non-public
     # address a registered name or literal points at (2026-12-23). The checked
     # session repeats it on the addresses it connects to, so a name that
     # resolves differently the second time is refused too.
-    host = urllib.parse.urlparse(url).hostname or ""
+    try:
+        host = egress.connect_host(url)
+    except ValueError:
+        return False, "invalid URL"
     refusal = (
         egress.address_refusal(host, is_global=global_server)
         if _is_ip(host)
