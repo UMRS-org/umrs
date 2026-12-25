@@ -287,6 +287,8 @@ def _checked_manifest(bundle_path: Path) -> dict[str, Any]:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise BundleFormatError(f"unreadable manifest: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise BundleFormatError("manifest must be a JSON object")
     fmt = manifest.get("format")
     if fmt != _BUNDLE_FORMAT:
         raise BundleFormatError(f"unsupported bundle format: {fmt!r}")

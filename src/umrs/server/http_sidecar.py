@@ -1276,6 +1276,7 @@ def _create_app():
     from umrs.api.skills import router as skills_router
     from umrs.api.source_grants import router as source_grants_router
     from umrs.api.sources import router as data_sources_router
+    from umrs.api.step_images import router as step_images_router
     from umrs.api.traces import router as traces_router
     from umrs.api.usage import router as usage_router
     from umrs.api.user_sources import router as user_sources_router
@@ -1480,6 +1481,7 @@ def _create_app():
     app.include_router(user_sources_router)
     app.include_router(data_sources_router)
     app.include_router(source_grants_router)
+    app.include_router(step_images_router)
     # ADR-062 amendment 2 (S-D37-3): workstation leases for umrs-infer.
     from umrs.api.infer_leases import router as infer_leases_router
 

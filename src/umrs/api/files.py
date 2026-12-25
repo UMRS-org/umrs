@@ -77,6 +77,7 @@ from ._direct_download import (
     DownloadCapabilityResponse,
     issue_download_capability,
     require_direct,
+    unlogged_signing,
 )
 from ._ranged_download import DownloadAsk, stream_object
 from .typed_errors import PlatformError, raise_typed
@@ -1013,22 +1014,24 @@ async def _generate_presigned_url_impl(
         s3_client = config.get_client()
 
         if request.operation == PresignedOperation.UPLOAD:
-            url = await _presign_upload(
-                request,
-                s3_client,
-                bucket,
-                key,
-                ttl_sec,
-                endpoint_override=getattr(config, "presign_endpoint", None),
-            )
+            with unlogged_signing():
+                url = await _presign_upload(
+                    request,
+                    s3_client,
+                    bucket,
+                    key,
+                    ttl_sec,
+                    endpoint_override=getattr(config, "presign_endpoint", None),
+                )
             headers = {}
             if request.content_type:
                 headers["Content-Type"] = request.content_type
             method = "PUT"
         else:
-            url = generate_presigned_get(
-                s3_client, bucket, key, ttl=ttl_sec, use_external_endpoint=False
-            )
+            with unlogged_signing():
+                url = generate_presigned_get(
+                    s3_client, bucket, key, ttl=ttl_sec, use_external_endpoint=False
+                )
             headers = None
             method = "GET"
 

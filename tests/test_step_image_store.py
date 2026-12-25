@@ -147,6 +147,18 @@ def test_every_read_and_change_is_owner_scoped() -> None:
     ) == (["alice"], ["bob"])
 
 
+def test_delete_is_owner_scoped_and_removes_only_the_registry_row() -> None:
+    store = InMemoryStepImageStore()
+    _register(store)
+    _register(store, owner="bob", archive="c" * 64)
+
+    assert store.delete("bob", "demo", "missing") is False
+    assert store.delete("bob", "demo", "one") is True
+    assert store.get("alice", "demo", "one") is not None
+    assert store.get("bob", "demo", "one") is None
+    assert store.delete("bob", "demo", "one") is False
+
+
 def test_migration_has_the_registered_image_contract() -> None:
     versions = [version for version, _ in migrations.get_migration_files()]
     text = MIGRATION.read_text()
@@ -245,3 +257,66 @@ def test_postgres_registration_locks_before_checking_caps_and_rolls_back() -> No
     with pytest.raises(StepImageCapExceeded, match="per-image cap"):
         _register(store, size=DEFAULT_MAX_IMAGE_BYTES + 1)
     assert (pool.connection.commits, pool.connection.rollbacks, pool.returned) == (1, 1, 2)
+
+
+def test_postgres_delete_uses_owner_predicate_and_commits() -> None:
+    class _Cursor:
+        description = None
+
+        def __init__(self, connection):
+            self.connection = connection
+            self.answer = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def execute(self, sql, params):
+            self.connection.seen.append((sql, params))
+            self.description = True
+            self.answer = [("alice",)] if self.connection.deletes == 0 else []
+            self.connection.deletes += 1
+
+        def fetchall(self):
+            return self.answer
+
+    class _Connection:
+        def __init__(self):
+            self.seen = []
+            self.deletes = 0
+            self.commits = 0
+            self.rollbacks = 0
+
+        def cursor(self):
+            return _Cursor(self)
+
+        def commit(self):
+            self.commits += 1
+
+        def rollback(self):
+            self.rollbacks += 1
+
+    class _Pool:
+        def __init__(self):
+            self.connection = _Connection()
+            self.returned = 0
+
+        def getconn(self):
+            return self.connection
+
+        def putconn(self, connection):
+            assert connection is self.connection
+            self.returned += 1
+
+    pool = _Pool()
+    store = StepImageStore(pool)
+    assert store.delete("alice", "demo", "one") is True
+    assert store.delete("alice", "demo", "one") is False
+    assert [params for _, params in pool.connection.seen] == [
+        ("alice", "demo", "one"),
+        ("alice", "demo", "one"),
+    ]
+    assert all("DELETE FROM step_images" in sql for sql, _ in pool.connection.seen)
+    assert (pool.connection.commits, pool.connection.rollbacks, pool.returned) == (2, 0, 2)

@@ -32,6 +32,8 @@ STORE_CONSUMER_CENSUS = {
     # ADR-077/115 fail-closed followers, including the D17-b ingestion fix.
     "api/buckets.py": "follows_binding",
     "api/files.py": "follows_binding",
+    # ADR-110 I2c: registration reads through the file API's bucket resolver.
+    "api/step_images.py": "follows_binding",
     # Alpha M-3: one head_object per object through the file API's
     # ``bucket_store`` (the download route's resolver).
     "api/media.py": "follows_binding",
@@ -41,6 +43,8 @@ STORE_CONSUMER_CENSUS = {
     "server/model_registry_handler.py": "follows_binding",
     # The eight knowledge-plane modules remain server-default (D17-d not started).
     "api/bundle_restore.py": "server_default",
+    # Receipt manifests name the configured result bucket; they never read it.
+    "api/job_receipt.py": "server_default",
     "api/knowledge.py": "server_default",
     "api/knowledge_artifact_delete.py": "server_default",
     "api/knowledge_upload.py": "server_default",
@@ -91,6 +95,7 @@ STORE_CONSUMER_CENSUS = {
 BINDING_FOLLOWER_RESOLVERS = {
     "api/buckets.py": "resolve_bucket_store",
     "api/files.py": "resolve_bucket_store",
+    "api/step_images.py": "resolve_bucket_store",
     "api/media.py": "resolve_bucket_store",
     "api/model_workflow.py": "resolve_bucket_store",
     "jobs/data_ingestion.py": "resolve_bucket_store",
