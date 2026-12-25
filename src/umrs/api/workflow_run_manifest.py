@@ -39,7 +39,7 @@ from umrs_protocol import result_manifest as rm
 
 from ..data_catalog.provenance import ObjectProvenance, rows_of_execution_or_none
 from ..pipeline_sdk.staged_s3 import parse_stage_inputs, split_s3_ref
-from ..security_watch.redaction import redact_model_summary
+from ..security_watch.redaction import REDACTED, redact_model_summary
 from ..server.step_reaper import step_jobs
 from ..server.step_staging import physical_prefix
 from .jobs import CallerIdentity, get_caller_identity
@@ -60,6 +60,18 @@ SECTION_LIMIT = 1000
 #: A reference that is a URL or carries a signature: never an object key here.
 _SIGNED_RE = re.compile(
     r"://|[?&](?:x-amz-|x-goog-|awsaccesskeyid=|sig=|signature=|token=)", re.IGNORECASE
+)
+_PRESIGNED_RE = re.compile(
+    r"[?&](?:x-amz-|x-goog-|awsaccesskeyid=|sig=|signature=|token=)", re.IGNORECASE
+)
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_EXECUTION_SECRET_RE = re.compile(
+    r"(?:^|[_\-.])(?:(?:[a-z0-9]+[_-])?key|api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|"
+    r"private[_-]?key|client[_-]?secret|password|passwd|pwd|"
+    r"(?:access|refresh|id|auth|session|security)[_-]?token|tokens?|"
+    r"credentials?|secrets?|passphrase|jwt|bearer|authorization|"
+    r"(?:session|set)[_-]?cookie|cookie|signature|sig|headers)(?:$|[_\-.])",
+    re.IGNORECASE,
 )
 _URL_QUERY_RE = re.compile(
     r"(\b[a-z][a-z0-9+.-]*://[^\s?\"'<>]+)\?[^\s\"'<>]*", re.IGNORECASE
@@ -106,6 +118,20 @@ def _free_text(value: Any) -> str | None:
     """An error message, scrubbed and capped."""
     text = _identity(value)
     return redact_model_summary(text) if text else None
+
+
+def _execution_value(value: Any, key: str = "") -> Any:
+    """Copy an execution manifest value without credentials or signed URLs."""
+    normalized_key = _CAMEL_BOUNDARY_RE.sub("_", key)
+    if _EXECUTION_SECRET_RE.search(normalized_key):
+        return REDACTED
+    if isinstance(value, Mapping):
+        return {k: _execution_value(v, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_execution_value(item) for item in value]
+    if isinstance(value, str):
+        return REDACTED if _PRESIGNED_RE.search(value) else redact_model_summary(value)
+    return value
 
 
 def _iso(epoch: Any) -> str | None:
@@ -512,6 +538,9 @@ def build_manifest(
         started_at=_iso(execution.get("started_at")),
         finished_at=_iso(execution.get("finished_at")),
         error=_error(run),
+        execution_manifest=_execution_value(
+            (getattr(run.attempt, "metrics", None) or {}).get("manifest")
+        ),
         source=rm.SourceIdentity(
             name=execution.get("workflow_name"),
             version=execution.get("workflow_version"),

@@ -11,6 +11,7 @@
   "started_at": "2026-12-18T01:00:00+00:00",
   "finished_at": "2026-12-18T01:05:00+00:00",
   "error": "segment: run() raised: out of memory",
+  "execution_manifest": null,
   "source": {
     "name": "cell-segmentation",
     "version": "1.2.0",

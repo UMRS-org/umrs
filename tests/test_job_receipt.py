@@ -253,6 +253,7 @@ def test_batch_infer_receipt_contains_native_result_manifest(
         "started_at": NOW.isoformat(),
         "finished_at": NOW.isoformat(),
         "error": None,
+        "execution_manifest": None,
         "source": {"name": None, "version": None, "sha256": None},
         "models": [{"id": "e5-base", "version": None}],
         "steps": [],

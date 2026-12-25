@@ -62,6 +62,24 @@ CHECKSUM_STATES = frozenset({"pending", "verified", "mismatch"})
 
 _T = TypeVar("_T")
 
+# The durable attempt record is already a JSON object. Keep its known envelope
+# bounded at this client-facing boundary; nested records retain their own
+# compatibility rules.
+_EXECUTION_MANIFEST_KEYS = frozenset(
+    {
+        "pipeline_name",
+        "pipeline_version",
+        "trigger",
+        "tags",
+        "created_at",
+        "trace_ids",
+        "provenance",
+        "model_pins",
+        "environment",
+        "code_versions",
+    }
+)
+
 
 def _known(cls: type[_T], value: Mapping[str, Any]) -> _T:
     """``cls`` from the keys it knows; a newer server may send more."""
@@ -71,6 +89,13 @@ def _known(cls: type[_T], value: Mapping[str, Any]) -> _T:
 
 def _each(cls: type[_T], values: Any) -> list[_T]:
     return [_known(cls, value) for value in values or []]
+
+
+def _execution_manifest(value: Any) -> dict[str, Any] | None:
+    """The known durable execution-manifest record, or no record."""
+    if not isinstance(value, Mapping):
+        return None
+    return {key: item for key, item in value.items() if key in _EXECUTION_MANIFEST_KEYS}
 
 
 @dataclass(frozen=True)
@@ -185,6 +210,7 @@ class ResultManifest:
     started_at: str | None = None
     finished_at: str | None = None
     error: str | None = None
+    execution_manifest: dict[str, Any] | None = None
     source: SourceIdentity = field(default_factory=SourceIdentity)
     models: list[ModelIdentity] = field(default_factory=list)
     steps: list[StepOutcome] = field(default_factory=list)
@@ -194,6 +220,11 @@ class ResultManifest:
     next_cursor: str | None = None
     truncated: list[str] = field(default_factory=list)
     warnings: list[ManifestWarning] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "execution_manifest", _execution_manifest(self.execution_manifest)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSON-serializable wire form."""

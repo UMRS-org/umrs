@@ -193,6 +193,8 @@ SELECTION_ERRORS = {
     "selection.bucket_denied": 403,
     "selection.object_missing": 404,
     "selection.input_unverified": 409,
+    # Retryable: the objects' verification jobs are queued (D-7, 2026-12-25).
+    "selection.input_verifying": 409,
     "selection.input_changed": 409,
     "selection.digest_mismatch": 409,
     "selection.stem_collision": 409,
