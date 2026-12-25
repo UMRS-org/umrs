@@ -13,8 +13,8 @@ race). aiohttp asks no resolver for an address written in the URL, so the
 address is judged once more when the socket is made.
 
 ``MCP_URL_ALLOWLIST`` names networks and hosts, not ports, so it counts only
-for a global server (no project), which only an administrator can register.
-A project's own server gets a public address or is refused (2026-12-26).
+for a server that an administrator registered (``project_scope.allowlist_counts``).
+Any other server gets a public address or is refused (2026-12-26).
 """
 
 from __future__ import annotations
@@ -62,10 +62,10 @@ def _address_allowlisted(addr: IPAddress) -> bool:
     return False
 
 
-def address_refusal(text: str, *, is_global: bool = False) -> str | None:
+def address_refusal(text: str, *, use_allowlist: bool = False) -> str | None:
     """Why this address may not be called, or None when it may.
 
-    The allowlist is read for a global server only (``is_global``).
+    The allowlist is read only when ``use_allowlist`` says it counts.
 
     Only global unicast passes: loopback, RFC 1918, link-local and metadata,
     CGNAT, 0.0.0.0, multicast and reserved ranges are refused, and an
@@ -78,16 +78,16 @@ def address_refusal(text: str, *, is_global: bool = False) -> str | None:
     mapped = getattr(addr, "ipv4_mapped", None)
     if mapped is not None:
         addr = mapped
-    if is_global and _address_allowlisted(addr):
+    if use_allowlist and _address_allowlisted(addr):
         return None
     if addr.is_global and not addr.is_multicast:
         return None
     return f"{addr} is not a public address"
 
 
-async def resolve_refusal(hostname: str, *, is_global: bool = False) -> str | None:
+async def resolve_refusal(hostname: str, *, use_allowlist: bool = False) -> str | None:
     """Why this host name may not be called, or None (also when it does not resolve)."""
-    if is_global and host_allowlisted(hostname):
+    if use_allowlist and host_allowlisted(hostname):
         return None
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(
@@ -96,7 +96,7 @@ async def resolve_refusal(hostname: str, *, is_global: bool = False) -> str | No
     except OSError:
         return None  # an unknown name connects nowhere; the call reports it
     for info in infos:
-        refusal = address_refusal(str(info[4][0]), is_global=is_global)
+        refusal = address_refusal(str(info[4][0]), use_allowlist=use_allowlist)
         if refusal:
             return f"{hostname} resolves to a blocked address ({refusal})"
     return None
@@ -105,8 +105,8 @@ async def resolve_refusal(hostname: str, *, is_global: bool = False) -> str | No
 class CheckedResolver(AbstractResolver):
     """Resolve, then refuse any answer ``address_refusal`` refuses."""
 
-    def __init__(self, *, is_global: bool = False) -> None:
-        self._is_global = is_global
+    def __init__(self, *, use_allowlist: bool = False) -> None:
+        self._use_allowlist = use_allowlist
         self._named: set[str] = set()  # addresses of an allowlisted host name
         self._inner = aiohttp.ThreadedResolver()
 
@@ -114,13 +114,15 @@ class CheckedResolver(AbstractResolver):
         self, host: str, port: int = 0, family: socket.AddressFamily = socket.AF_INET
     ) -> list[Any]:
         infos = await self._inner.resolve(host, port, family)
-        if self._is_global and host_allowlisted(host):
+        if self._use_allowlist and host_allowlisted(host):
             self._named.update(str(info["host"]) for info in infos)
             return infos
         for info in infos:
-            refusal = address_refusal(str(info["host"]), is_global=self._is_global)
+            refusal = address_refusal(str(info["host"]), use_allowlist=self._use_allowlist)
             if refusal:
-                raise OSError(f"MCP egress refused: {host} ({refusal})")
+                raise OSError(
+                    errno.EACCES, f"MCP egress refused: {host} ({refusal})"
+                )
         return infos
 
     def open_socket(self, addr_info: aiohttp.AddrInfoType) -> socket.socket:
@@ -128,7 +130,7 @@ class CheckedResolver(AbstractResolver):
         family, kind, proto, _, address = addr_info
         host = str(address[0])
         if host not in self._named:
-            refusal = address_refusal(host, is_global=self._is_global)
+            refusal = address_refusal(host, use_allowlist=self._use_allowlist)
             if refusal:
                 raise OSError(errno.EACCES, f"MCP egress refused: {refusal}")
         return socket.socket(family=family, type=kind, proto=proto)
@@ -138,10 +140,10 @@ class CheckedResolver(AbstractResolver):
 
 
 def checked_session(
-    timeout: aiohttp.ClientTimeout, *, is_global: bool = False
+    timeout: aiohttp.ClientTimeout, *, use_allowlist: bool = False
 ) -> aiohttp.ClientSession:
     """A session whose every connection passes ``CheckedResolver``."""
-    resolver = CheckedResolver(is_global=is_global)
+    resolver = CheckedResolver(use_allowlist=use_allowlist)
     connector = aiohttp.TCPConnector(
         resolver=resolver, socket_factory=resolver.open_socket
     )

@@ -4,8 +4,8 @@ A server registered with ``placement: frontend`` is started here: slot,
 placement, launch, health check, removal. The container work is
 ``umrs.hosts.mcp_launch``; the job and its attempt stay the only record.
 
-Address rule: ``mcp/egress.py`` refuses loopback for every URL a project
-registered; only a global server's URL may be one ``MCP_URL_ALLOWLIST`` names.
+Address rule: ``mcp/egress.py`` refuses loopback for every registered URL,
+except one that ``MCP_URL_ALLOWLIST`` names and an administrator registered.
 Neither rule is used here. An instance this executor started is probed by
 address, not by URL: the address podman publishes for the container of this
 very attempt, and only while it equals the one recorded in the attempt's

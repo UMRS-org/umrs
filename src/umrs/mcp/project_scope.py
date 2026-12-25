@@ -29,10 +29,23 @@ def project_key(value: Any) -> str:
     return str(value or "").strip()
 
 
+#: ``registered_by`` of a row whose last registration an administrator made. The
+#: route writes it from the verified identity on every registration (``None`` for
+#: anybody else); no request field sets it.
+ADMINISTRATOR = "administrator"
+
+
 def is_global(server: Any) -> bool:
     """True for a row of no project: only an administrator can write one
     (in the ``mvp`` development mode, an anonymous caller too)."""
     return not project_key(getattr(server, "project_id", None))
+
+
+def allowlist_counts(server: Any) -> bool:
+    """True when ``MCP_URL_ALLOWLIST`` counts for this registry row: a global
+    row, or a project's row that an administrator registered."""
+    marked = getattr(server, "registered_by", None) == ADMINISTRATOR
+    return marked or is_global(server)
 
 
 def server_visible_to(server: Any, project_id: str) -> bool:

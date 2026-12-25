@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 from ..mcp import credential_seal as mcp_credentials
 from ..mcp import egress as mcp_egress
 from ..mcp import instances as mcp_instances
-from ..mcp.project_scope import is_global
+from ..mcp.project_scope import ADMINISTRATOR, allowlist_counts, is_global
 from ..mcp.store import (
     MCPServerNotFoundError,
     MCPServerOwnershipError,
@@ -51,14 +51,41 @@ _BLOCKED_HOSTNAMES = {
 }
 
 
-#: Ends every refusal of a non-public address.
+_PRIVATE_RULE = (
+    "UMRS calls a private address only when MCP_URL_ALLOWLIST names it and an "
+    "administrator registered the server."
+)
+#: Ends every refusal of a non-public address. r4 prints the first 400
+#: characters of a refusal; `r4 mcp hatch connect` gets this one.
 _PRIVATE_HELP = (
-    "a private address is called only for a server that an administrator "
-    "registered for all projects (no project_id) and that MCP_URL_ALLOWLIST names"
+    f"{_PRIVATE_RULE} Ask an administrator to register it (for a Hatch package "
+    "too), or ask the operator to set it up on the front end (placement: "
+    "frontend, with a URL that is not private)"
 )
 
 
-def _check_blocked_ip(hostname: str, global_server: bool) -> None:
+def _call_help(server: Any) -> str:
+    """Ends the refusal of a call. A project's row goes before a global server,
+    so the text says how to get past one that no administrator registered. It
+    names the id: for an administrator the name means the global row."""
+    if allowlist_counts(server):
+        return _PRIVATE_HELP
+    return (
+        "this server is a project's own and goes before a global one. Delete it "
+        f"(r4 mcp unregister {server.server_id}), or ask an administrator to "
+        f"register it again for the project. {_PRIVATE_RULE}"
+    )
+
+
+def _call_error_text(server: Any, error: Exception) -> str:
+    """The error of a call; a refused host name gets the same help."""
+    text = str(error)
+    return f"{text}; {_call_help(server)}" if "MCP egress refused" in text else text
+
+
+def _check_blocked_ip(
+    hostname: str, use_allowlist: bool, private_help: str = _PRIVATE_HELP
+) -> None:
     """Raise 422 when the hostname parses as an IP that is not a public address.
 
     A host name is judged where it resolves: at registration by
@@ -67,21 +94,21 @@ def _check_blocked_ip(hostname: str, global_server: bool) -> None:
         ipaddress.ip_address(hostname)
     except ValueError:
         return
-    refusal = mcp_egress.address_refusal(hostname, is_global=global_server)
+    refusal = mcp_egress.address_refusal(hostname, use_allowlist=use_allowlist)
     if refusal:
         raise_typed(
             PlatformError.mcp(
                 "unprocessable",
                 f"MCP server URL resolves to a blocked network: {refusal}; "
-                f"{_PRIVATE_HELP}",
+                f"{private_help}",
             )
         )
 
 
-async def _refuse_blocked_resolution(url: str, global_server: bool = False) -> None:
+async def _refuse_blocked_resolution(url: str, use_allowlist: bool = False) -> None:
     """Registration: a name that resolves to a non-public address is refused."""
     hostname = mcp_egress.connect_host(url)
-    refusal = await mcp_egress.resolve_refusal(hostname, is_global=global_server)
+    refusal = await mcp_egress.resolve_refusal(hostname, use_allowlist=use_allowlist)
     if refusal:
         raise_typed(
             PlatformError.mcp(
@@ -91,13 +118,15 @@ async def _refuse_blocked_resolution(url: str, global_server: bool = False) -> N
         )
 
 
-def _validate_mcp_url(url: str, global_server: bool = False) -> None:
+def _validate_mcp_url(
+    url: str, use_allowlist: bool = False, private_help: str = _PRIVATE_HELP
+) -> None:
     """
     Validate MCP server URL to prevent SSRF attacks.
 
     Blocks:
     - Private/internal IP ranges (RFC 1918, link-local, loopback), except what
-      MCP_URL_ALLOWLIST names for a global server
+      MCP_URL_ALLOWLIST names for a server an administrator registered
     - Cloud metadata endpoints (169.254.169.254, metadata.google.internal)
     - Non-HTTP(S) schemes
     - URLs without a hostname
@@ -131,7 +160,7 @@ def _validate_mcp_url(url: str, global_server: bool = False) -> None:
             )
         )
 
-    _check_blocked_ip(hostname, global_server)
+    _check_blocked_ip(hostname, use_allowlist, private_help)
 
 
 logger = logging.getLogger(__name__)
@@ -401,7 +430,12 @@ def _refuse_credential(name: str, exc: mcp_credentials.MCPCredentialError) -> No
     )
 
 
-def _store_register(store, req: ServerRegistrationRequest, owner_guard: bool):
+def _store_register(
+    store,
+    req: ServerRegistrationRequest,
+    owner_guard: bool,
+    registered_by: str | None = None,
+):
     """Write the registration; typed 400 / 403 / 503 for refused writes."""
     from umrs.shared.venue_placement import PlacementError
 
@@ -416,6 +450,7 @@ def _store_register(store, req: ServerRegistrationRequest, owner_guard: bool):
             auth_config=req.auth_config,
             metadata=req.metadata,
             tools=req.tools,
+            registered_by=registered_by,
             project_id=req.project_id,
             placement=req.placement,
             trust_class=req.trust_class,
@@ -508,17 +543,24 @@ async def register_server(
     project never writes another project's or the global server.
     """
     req = _enforce_registration_scope(request, req)
+    by_admin = _caller_scope(request).is_admin
 
     # SSRF protection: validate URL before storing
-    _validate_mcp_url(req.url, is_global(req))
-    await _refuse_blocked_resolution(req.url, is_global(req))
+    use_allowlist = by_admin or is_global(req)
+    _validate_mcp_url(req.url, use_allowlist)
+    await _refuse_blocked_resolution(req.url, use_allowlist)
 
     # Governance: quota check before registration
     from .governance import check_quota
 
     check_quota(req.project_id or "", "mcp_servers")
 
-    server = _store_register(_get_store(), req, _owner_guarded(request))
+    server = _store_register(
+        _get_store(),
+        req,
+        _owner_guarded(request),
+        registered_by=ADMINISTRATOR if by_admin else None,
+    )
     logger.info("Registered MCP server: %s (id=%s)", server.name, server.server_id)
     _record_registration_audit(server, req)
     _record_admission_shadow(request, server)
@@ -823,7 +865,9 @@ async def call_tool(
             metadata=request.metadata,
             auth_headers=_upstream_auth_headers(server),
             post=functools.partial(
-                _post_tool_call_once, global_server=is_global(server)
+                _post_tool_call_once,
+                use_allowlist=allowlist_counts(server),
+                private_help=_call_help(server),
             ),
         )
         return ToolCallResponse(
@@ -834,7 +878,7 @@ async def call_tool(
     except _MCPProxyError as e:
         logger.error("MCP proxy error: %s", e)
         return ToolCallResponse(
-            content=[{"type": "text", "text": str(e)}],
+            content=[{"type": "text", "text": _call_error_text(server, e)}],
             isError=True,
             server=server.name,
         )
@@ -1064,7 +1108,7 @@ class _MCPProxyError(Exception):
 
 
 async def _discover_server_tools(
-    url: str, global_server: bool = False
+    url: str, use_allowlist: bool = False
 ) -> list[dict[str, Any]]:
     """Try to discover tools from an HTTP MCP server."""
     if not url.startswith("http"):
@@ -1073,9 +1117,9 @@ async def _discover_server_tools(
     timeout = aiohttp.ClientTimeout(total=5)
     tools_url = f"{url.rstrip('/')}/tools"
     try:
-        _validate_mcp_url(url, global_server)
+        _validate_mcp_url(url, use_allowlist)
         async with mcp_egress.checked_session(
-            timeout, is_global=global_server
+            timeout, use_allowlist=use_allowlist
         ) as session:
             async with session.get(tools_url, allow_redirects=False) as response:
                 if response.status != 200:
@@ -1152,16 +1196,17 @@ async def _post_tool_call_once(
     tool_name: str,
     extra_headers: dict[str, str] | None = None,
     *,
-    global_server: bool = False,
+    use_allowlist: bool = False,
+    private_help: str = _PRIVATE_HELP,
 ) -> tuple[str, Any]:
     """One proxy attempt.
 
     Returns ("ok", result) when the tool call succeeded, ("retry", None) for
     a retryable HTTP error. Raises _MCPProxyError on hard failures.
     """
-    _validate_mcp_url(url, global_server)
+    _validate_mcp_url(url, use_allowlist, private_help)
     async with mcp_egress.checked_session(
-        session_timeout, is_global=global_server
+        session_timeout, use_allowlist=use_allowlist
     ) as session:
         return await _send_tool_call(session, url, payload, tool_name, extra_headers)
 
