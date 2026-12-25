@@ -106,7 +106,7 @@ def test_s3_secrets_are_written_for_the_owner_only(tmp_path, monkeypatch):
         "minio_check_create_user_list_policy",
         "minio_create_user_with_policy",
     ):
-        monkeypatch.setattr(minio_storage, name, lambda *args, **kwargs: "ok")
+        monkeypatch.setattr(minio_storage, name, lambda *_args, **_kwargs: "ok")
     target = tmp_path / "new" / "s3cfg_user1"
 
     minio_storage.minio_s3_create_user("user1", None, str(target), str(admin_cfg))

@@ -4,7 +4,6 @@ from datetime import timezone as _tz
 from types import SimpleNamespace
 
 import pytest
-
 from umrs.api import rag_service
 from umrs.orchestrator.endpoint_registry import EndpointStatus, RegisteredEndpoint
 
