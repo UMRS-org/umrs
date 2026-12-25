@@ -1572,12 +1572,13 @@ async def _detect_via_ssh(model) -> Any:
         return None
 
     # Read all three config files in a single SSH call. The path is a user's
-    # text and may hold shell syntax: quote it.
+    # text and may hold shell syntax: quote it. Octal escapes: a plain
+    # POSIX printf (dash) knows no \x.
     cmd = (
         "for f in config.json tokenizer_config.json generation_config.json; do "
-        'printf "\\x1e%s\\x1e\\n" "$f"; '
+        'printf "\\036%s\\036\\n" "$f"; '
         f'cat {shlex.quote(storage_path)}/"$f" 2>/dev/null; '
-        'printf "\\x1f"; done'
+        'printf "\\037"; done'
     )
 
     try:
