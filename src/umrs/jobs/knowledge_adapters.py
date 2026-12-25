@@ -4580,7 +4580,8 @@ def _chunk_content(
 # locked so that nobody establishes one while the job writes.
 _DOCUMENT_TIERS_SQL = (
     "SELECT n.node_type = 'file', n.status, n.content->>'origin_actor', "
-    "n.content->>'job_id', n.node_id, n.scope_path FROM knowledge_nodes n "
+    "n.content->>'job_id', n.node_id, n.scope_path, n.discard_event "
+    "FROM knowledge_nodes n "
     "WHERE n.node_id IN (SELECT unnest($1::text[]) "
     "UNION SELECT e.source_id FROM knowledge_edges e "
     "WHERE e.target_id = ANY($1::text[]) AND e.relation_type = 'part_of') "
@@ -4663,20 +4664,23 @@ def _stored_stamp(rows: list[Any]) -> dict[str, Any]:
 
 async def _chunk_scope(
     conn: Any, target: _ChunkTarget, job: Any, rows: list[Any]
-) -> str | None:
-    """ADR-108 D-4: the tag of the chunks this write adds. A document's chunks
-    share one: that of its stored proposed chunks, else of its file node (no
-    tag when that is established: everybody sees it); else the job's scope."""
+) -> tuple[str | None, str | None]:
+    """ADR-108 D-4: the tag of the chunks this write adds, and the event that
+    discarded their document (D-5). A document's chunks share both: those of
+    its stored proposed chunks, else of its file node (none when that is
+    established: everybody sees it); else the job's scope."""
     from umrs.knowledge.scope_tagging import document_scope
 
     # The file node (row[0] true) after the chunks.
     stored = sorted((r for r in rows if r[0] or r[1] == "proposed"), key=lambda r: bool(r[0]))
     if stored:
-        return stored[0][5] if stored[0][1] == "proposed" else None
+        first = stored[0]
+        return (first[5], first[6]) if first[1] == "proposed" else (None, None)
     scope = _job_scope(job, target.project_id)
     if scope is None:
-        return None
-    return await document_scope(conn, target.project_id, target.artifact_id, scope[1])
+        return None, None
+    tag = await document_scope(conn, target.project_id, target.artifact_id, scope[1])
+    return tag, None
 
 
 async def _new_chunk_rows(
@@ -4832,6 +4836,7 @@ async def _write_embedded_chunks(
     """
     from umrs.knowledge.chunking import resolve_scheme
     from umrs.knowledge.embedding_metadata import ChunkStamp
+    from umrs.knowledge.scope_tagging import discard_rows
 
     chunks, vectors = embedded.get("chunks") or [], embedded.get("vectors") or []
     if not chunks:
@@ -4857,13 +4862,14 @@ async def _write_embedded_chunks(
             logger.info("embed: %s keeps its established chunks", artifact_id)
             result.skipped += 1
             return
-        scope_tag = await _chunk_scope(conn, target, job, rows)
+        scope_tag, discarded = await _chunk_scope(conn, target, job, rows)
         new = await _new_chunk_rows(conn, target, len(pairs))
         md5s = [
             await _write_chunk(store, conn, target, i, chunk, vector, model_name, tier)
             for i, (chunk, vector) in enumerate(pairs)
         ]
         await _tag_new_rows(conn, project_id, new, scope_tag)
+        await discard_rows(conn, *new, discarded)
         removed = await _drop_chunks_from(conn, target, len(pairs), cap) if pairs else 0
         stale = await _drop_stale_vectors(conn, target, md5s, model_name)
     kept = md5s.count(None)

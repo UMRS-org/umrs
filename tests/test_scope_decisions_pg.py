@@ -34,6 +34,8 @@ from test_scope_visibility_documents import (  # noqa: F401 — world: a fixture
     _found,
     world,
 )
+from umrs.knowledge.contributions import stored_save_origins
+from umrs.knowledge.session_turns import VOUCHED_ORIGIN, SessionSave, vouch_refusal
 from umrs.scopes import tokens
 
 from umrs_protocol.handshake_hmac import sign_claims
@@ -344,6 +346,75 @@ def test_a_person_brings_a_discarded_row_back_by_establishing_it(
     assert _ok(decide("discard", OWN))["changed"] == NONE
 
 
+def _in_review(client: Any, w: Documents, art: str) -> bool:
+    return art in _get(client, f"knowledge/graphs/{w.graph}/proposed")
+
+
+def test_a_new_cut_of_a_discarded_document_stays_discarded(
+    http: Any,  # noqa: F811
+    world: Documents,  # noqa: F811
+    decide: Any,
+) -> None:
+    """A re-embed has no scope and may cut more chunks than are stored."""
+    art = _document(world, OWN, "doc")
+    event = _ok(decide("discard", OWN))["event_id"]
+    world.embed(None, art, "zeolite IL-6 one", "zeolite IL-6 two")
+    assert len(_rows(world, art)) == 8, "the second chunk and its edge were added"
+    assert not _in_review(http(None), world, art)
+    assert _found(http(OWN), art) == (False, 0)
+    for table in ("nodes", "edges"):
+        marks = f"SELECT DISTINCT discard_event FROM knowledge_{table} WHERE project_id = %s"
+        assert world.run(marks, world.project) == [(event,)]
+    assert world.ingest(None, "again", bytes_="doc") == art
+    assert _found(http(None), art) == (True, 1)
+
+
+def test_the_reindex_sweep_leaves_a_discarded_document(
+    world: Documents,  # noqa: F811
+    decide: Any,
+    sync_pool: Any,  # noqa: F811
+) -> None:
+    from umrs.knowledge.embedding_metadata import select_stale_artifacts
+
+    gone, kept = _document(world, OWN, "gone"), _document(world, SIBLING, "kept")
+    _ok(decide("discard", OWN))
+    conn = sync_pool.getconn()
+    try:
+        assert select_stale_artifacts(conn, "new-model", project_id=world.project) == [kept], gone
+    finally:
+        sync_pool.putconn(conn)
+
+
+@pytest.mark.parametrize("elsewhere", [False, True])
+def test_a_vouch_over_a_discarded_text_says_how_to_bring_it_back(
+    http: Any,  # noqa: F811
+    world: Documents,  # noqa: F811
+    decide: Any,
+    elsewhere: bool,
+) -> None:
+    """It named the review list, which does not show a discarded document."""
+
+    def refusal() -> str:
+        stored = stored_save_origins(_FetchPool(), world.project, "doc", world.graph)
+        origins = asyncio.run(stored)
+        return str(vouch_refusal(SessionSave({}, VOUCHED_ORIGIN, "alice", {}), origins))
+
+    art = _document(world, OWN, "doc")
+    world.run(
+        "UPDATE knowledge_artifact_contributions SET origin_actor = 'agent' WHERE artifact_id = %s",
+        art,
+    )
+    assert "already in the graph as proposed" in refusal()
+    if elsewhere:  # the artifact is shared; its rows in this graph are not
+        world.ingest(None, "other", graph="g-other", bytes_="doc")
+    _ok(decide("discard", OWN))
+    assert "without the vouch" in refusal()
+    assert not _in_review(http(None), world, art)
+    assert world.ingest(None, "again", bytes_="doc") == art  # the save without a vouch
+    assert _in_review(http(None), world, art)
+    assert "already in the graph as proposed" in refusal()
+
+
 @pytest.mark.parametrize("action", ["merge", "discard"])
 def test_a_tombstone_of_a_redaction_is_left_alone(
     world: Documents,  # noqa: F811
@@ -460,17 +531,19 @@ def test_0179_names_the_owner_of_a_level_that_worked_before(
 # ── while others write ──────────────────────────────────────────────────────
 
 
-def _job(w: Documents, path: str, user: str, status: str) -> None:
+def _job(w: Documents, path: str, user: str, status: str, age: int = 600, **spec: Any) -> None:
+    """A job of the level; ``age``: the seconds since it changed last."""
     job = f"{w.project}-{path}"
     w.run(
-        "INSERT INTO jobs (job_id, project_id, user_id, job_type, spec, idempotency_key, status) "
-        "VALUES (%s, %s, %s, 'knowledge_ingest', %s, %s, %s)",
+        "INSERT INTO jobs (job_id, project_id, user_id, job_type, spec, idempotency_key, status, "
+        "updated_at) VALUES (%s, %s, %s, 'workflow_run', %s, %s, %s, now() - %s * interval '1 s')",
         job,
         w.project,
         user,
-        json.dumps({"scope_path": path}),
+        json.dumps({"scope_path": path, **spec}),
         job,
         status,
+        age,
     )
 
 
@@ -484,6 +557,50 @@ def test_the_answer_says_how_many_jobs_may_still_write(
     assert _ok(decide("discard", OWN))["pending_jobs"] == 2
     late = _document(world, OWN, "late")
     assert _ok(decide("discard", OWN))["changed"] == ALL, late
+
+
+@pytest.mark.parametrize(
+    ("status", "age", "spec", "pending"),
+    [
+        ("completed", 5, {"ingest_results": True}, 1),
+        ("completed", 600, {"ingest_results": True}, 0),
+        ("completed", 5, {"ingest_results": False}, 0),
+        ("completed", 5, {}, 0),
+        ("failed", 5, {}, 1),
+    ],
+)
+def test_a_run_that_just_ended_may_still_write(
+    world: Documents,  # noqa: F811
+    decide: Any,
+    status: str,
+    age: int,
+    spec: dict[str, Any],
+    pending: int,
+) -> None:
+    """The ingest of its outputs is queued, and the record of its failure
+    written, only after the run's row says that it ended."""
+    _job(world, OWN, "alice", status, age, **spec)
+    assert _ok(decide("merge", OWN))["pending_jobs"] == pending
+
+
+def test_a_job_that_ends_during_a_decision_is_announced(
+    world: Documents,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What it wrote after the rows were changed is still under the scope."""
+    from umrs.knowledge import scope_decisions as sd
+
+    _job(world, OWN, "alice", "running")
+    change = sd._change
+
+    async def slow(*args: Any, **kw: Any) -> dict[str, int]:
+        changed = await change(*args, **kw)
+        world.run("UPDATE jobs SET status = 'completed' WHERE project_id = %s", world.project)
+        return changed
+
+    monkeypatch.setattr(sd, "_change", slow)
+    level = sd.Level(world.project, OWN, "alice")
+    assert asyncio.run(sd.merge_scope(_FetchPool(), level)).pending_jobs == 1
 
 
 @pytest.mark.parametrize("act", ["merge", "discard"])

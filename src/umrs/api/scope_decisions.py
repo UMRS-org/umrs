@@ -11,6 +11,10 @@ caller's user and project, and the caller must own the scope's root
 (``scope_owners``): any member can be issued a token for any path, and a
 member's token must not decide about a colleague's work. A revoked token is
 accepted: a level is revoked when it stops, which is before its owner decides.
+
+``pending_jobs``: the jobs of the scope and beneath that may still write,
+those that ended in the last two minutes with something left to record
+included. Call again until it is 0.
 """
 
 from __future__ import annotations
@@ -113,7 +117,7 @@ async def merge(
 
     They stay proposed. 409 ``scopes.conflict``, with the paths in ``beneath``, while
     scopes beneath it hold proposals and ``include_beneath`` is false; nothing
-    is changed then. Call again when ``pending_jobs`` is not 0.
+    is changed then.
     """
     level = await run_in_threadpool(_level, request, identity, body.token)
     pool = await knowledge_asyncpg_pool(request)
@@ -134,8 +138,7 @@ async def discard(
     """Archive the proposals of a scope and of every scope beneath it.
     # auth: verified
 
-    No answer and no review list shows them again; nothing is deleted. Call
-    again when ``pending_jobs`` is not 0.
+    No answer and no review list shows them again; nothing is deleted.
     """
     level = await run_in_threadpool(_level, request, identity, body.token)
     pool = await knowledge_asyncpg_pool(request)

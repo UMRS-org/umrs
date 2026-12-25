@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from umrs.scopes.visibility import NO_SCOPE, ReadScope
+from umrs.scopes.visibility import NO_SCOPE, ReadScope, current_sql
 
 from .graph_registry import default_graph_id
 
@@ -467,7 +467,16 @@ async def artifact_chunk_counts(
     return {str(r["artifact_id"]): int(r["chunks"]) for r in rows}
 
 
-_STORED_SAVE_ORIGINS_SQL = """SELECT DISTINCT c.origin_actor
+#: What :func:`stored_save_origins` answers for a text discarded with its scope.
+DISCARDED = "discarded"
+# The document's file node too: the artifact is one row for every graph.
+_STORED_SAVE_ORIGINS_SQL = f"""SELECT DISTINCT CASE
+         WHEN {current_sql("a", tier="tier")} AND NOT EXISTS (
+              SELECT 1 FROM knowledge_nodes f
+               WHERE f.project_id = $1 AND f.graph_id = ANY($4::text[])
+                 AND f.node_type = 'file' AND f.content->>'artifact_id' = a.artifact_id
+                 AND NOT {current_sql("f")})
+         THEN c.origin_actor ELSE '{DISCARDED}' END AS origin_actor
   FROM knowledge_artifacts a
   JOIN knowledge_artifact_contributions c ON c.artifact_id = a.artifact_id
  WHERE a.project_id = $1 AND a.content_hash = $2 AND a.status = 'active'
@@ -478,11 +487,18 @@ async def stored_save_origins(
     pool: Any, project_id: str, content_hash: str, graph_id: str
 ) -> set[str]:
     """The contribution origins already recorded in *graph_id* for the
-    project's active artifact with *content_hash* (empty: not stored there).
+    project's active artifact with *content_hash* (empty: not stored there;
+    :data:`DISCARDED`: discarded with its scope, S-W3c).
     The /save route reads it before a vouch (``session_turns.vouch_refusal``)."""
+    from .store import graph_members
+
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            _STORED_SAVE_ORIGINS_SQL, project_id, content_hash, graph_id
+            _STORED_SAVE_ORIGINS_SQL,
+            project_id,
+            content_hash,
+            graph_id,
+            graph_members(project_id, graph_id),
         )
     return {str(r["origin_actor"]) for r in rows}
 

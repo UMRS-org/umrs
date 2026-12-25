@@ -18,7 +18,9 @@ event that says who, when and why.
 
 A repeated call finds no row, changes nothing and records no event. It is
 also how to take what a job of the level wrote after the first call:
-``pending_jobs`` says how many may still write.
+``pending_jobs`` says how many may still write. A job that just ended counts
+too: only after a run's end are the ingest of its outputs queued and the
+record of its failure written.
 
 Lock order as everywhere: the artifacts, then nodes, then edges.
 No umrs.api or umrs.server imports (foundation boundary).
@@ -54,7 +56,9 @@ _EVENT_SQL = (
 _PENDING_SQL = (
     "SELECT count(*) FROM jobs WHERE project_id = $1 AND "
     + subtree_condition("spec->>'scope_path'", 2)
-    + " AND status <> ALL($4::text[])"
+    + " AND (status <> ALL($4::text[]) OR (updated_at > now() - interval '2 minutes' "
+    "AND (status = 'failed' "
+    "OR coalesce(spec->>'ingest_results', 'false') NOT IN ('false', ''))))"
 )
 
 
@@ -138,28 +142,35 @@ async def _change(
     return changed
 
 
+async def _begin(conn: Any, level: Level) -> int:
+    """Wait for this decision's turn; the jobs of the level that may still
+    write. Counted before the rows are changed: what a job that ends in
+    between wrote is then either changed too or announced."""
+    await conn.execute(_ONE_AT_A_TIME_SQL, level.project_id)
+    done = [status.value for status in TERMINAL_JOB_STATUSES]
+    beneath = subtree_like_pattern(level.path)
+    return int(
+        await conn.fetchval(_PENDING_SQL, level.project_id, level.path, beneath, done)
+    )
+
+
 async def _outcome(
     conn: Any,
     level: Level,
     event_id: str,
     kind: str,
     changed: dict[str, int],
+    pending: int,
     **details: Any,
 ) -> Outcome:
-    """Record the decision when it changed something, and count the jobs of
-    the level that are not done."""
+    """Record the decision when it changed something."""
     if any(changed.values()):
         details |= {"project_id": level.project_id, "scope": level.path}
         details |= {"actor": level.user, "changed": changed}
         await conn.execute(_EVENT_SQL, event_id, kind, json.dumps(details))
     else:
         event_id = ""
-    done = [status.value for status in TERMINAL_JOB_STATUSES]
-    beneath = subtree_like_pattern(level.path)
-    pending = await conn.fetchval(
-        _PENDING_SQL, level.project_id, level.path, beneath, done
-    )
-    return Outcome(changed, int(pending), event_id)
+    return Outcome(changed, pending, event_id)
 
 
 async def merge_scope(
@@ -169,7 +180,7 @@ async def merge_scope(
     lose their tag and wait, proposed, for the project."""
     parent = parent_scope(level.path)
     async with pool.acquire() as conn, conn.transaction():
-        await conn.execute(_ONE_AT_A_TIME_SQL, level.project_id)
+        pending = await _begin(conn, level)
         if not include_beneath:
             beneath = await conn.fetch(
                 _BENEATH_SQL, level.project_id, subtree_like_pattern(level.path)
@@ -180,7 +191,7 @@ async def merge_scope(
             conn, level, "scope_path", parent, subtree=include_beneath
         )
         return await _outcome(
-            conn, level, uuid.uuid4().hex, "scope_merged", changed, to=parent
+            conn, level, uuid.uuid4().hex, "scope_merged", changed, pending, to=parent
         )
 
 
@@ -188,10 +199,10 @@ async def discard_scope(pool: Any, level: Level, *, reason: str) -> Outcome:
     """Archive the proposals of the scope and of every scope beneath it."""
     event_id = uuid.uuid4().hex
     async with pool.acquire() as conn, conn.transaction():
-        await conn.execute(_ONE_AT_A_TIME_SQL, level.project_id)
+        pending = await _begin(conn, level)
         changed = await _change(conn, level, "discard_event", event_id, subtree=True)
         return await _outcome(
-            conn, level, event_id, "scope_discarded", changed, reason=reason
+            conn, level, event_id, "scope_discarded", changed, pending, reason=reason
         )
 
 

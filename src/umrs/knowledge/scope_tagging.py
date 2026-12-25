@@ -194,6 +194,25 @@ async def _take_back(
     return changed
 
 
+async def discard_rows(
+    db: Any, node_ids: Sequence[str], edge_ids: Sequence[str], event_id: str | None
+) -> None:
+    """Rows added to a discarded document are discarded with it, by the same
+    event: a re-embed may cut more chunks than before. Nothing without one."""
+    if not event_id:
+        return
+    for table, key, ids in (
+        ("knowledge_nodes", "node_id", node_ids),
+        ("knowledge_edges", "edge_id", edge_ids),
+    ):
+        await db.execute(
+            f"UPDATE {table} SET discard_event = $2 "
+            f"WHERE {key} = ANY($1::text[]) AND status = 'proposed'",
+            list(ids),
+            event_id,
+        )
+
+
 def updated_count(status: Any) -> int:
     """The row count of an asyncpg command status (``"UPDATE 3"`` gives 3).
 
@@ -247,6 +266,7 @@ __all__ = [
     "TAG_EDGES_SQL",
     "TAG_NODES_SQL",
     "common_scope",
+    "discard_rows",
     "document_scope",
     "lock_document",
     "missing_rows",
