@@ -27,7 +27,8 @@ only with a value that looks like a secret, and reads the whole text.)
 
 Only the ingest route builds a save. A raw ``knowledge_ingest`` or
 ``knowledge_understand`` spec submitted through ``POST /umrs/jobs`` or the
-ZMQ submit may not carry the tier fields or a ``session_turns`` source
+ZMQ submit may not carry the tier fields, a ``session_turns`` source or a
+``scanned_pdf`` source, which only the understand job queues
 (:func:`client_spec_refusal`), and the establisher of a vouched save is the
 job's owner, never a spec field.
 """
@@ -39,6 +40,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .actors import AGENT_ACTOR, normalize_actor
+from .ocr_stage import SOURCE_KIND as SCANNED_PDF_KIND
 
 SESSION_TURNS_KIND = "session_turns"
 #: An assistant answer the person kept without vouching (proposed).
@@ -327,7 +329,8 @@ def client_spec_refusal(spec: Any) -> str | None:
     the /save tier fields and ``session_turns`` sources come only from the
     ingest route, which scans the text and takes the vouch from the caller
     (review of K1 part B, 2026-10-24: a raw spec stored unscanned text as
-    "vouched by" any user it named)."""
+    "vouched by" any user it named); ``scanned_pdf`` sources come only from
+    the understand job."""
     if not isinstance(spec, dict):
         return None
     named = [f for f in SERVER_ONLY_SPEC_FIELDS if f in spec]
@@ -336,8 +339,14 @@ def client_spec_refusal(spec: Any) -> str | None:
     if SCOPE_SPEC_FIELD in spec:
         # ADR-108 D-4 (S-W3a): the tag comes only from a verified x-r4-scope.
         return "spec.scope_path is set only from a verified x-r4-scope token"
+    if "produced_by" in spec:
+        # It names the run in the graph: only that run's own ingest sets it.
+        return "spec.produced_by is set only by the ingest of a workflow run's outputs"
     if SESSION_TURNS_KIND in _source_kinds(spec.get("sources")):
         return "session_turns sources are saved through POST /umrs/k2/ingest (/save)"
+    if SCANNED_PDF_KIND in _source_kinds(spec.get("sources")):
+        # One source is minutes of model calls that the scheduler waits for.
+        return "scanned_pdf sources are queued by the understand job only: upload the PDF"
     return None
 
 

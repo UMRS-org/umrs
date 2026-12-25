@@ -22,10 +22,11 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
     from umrs.knowledge.artifact_storage import ArtifactStorage
@@ -36,6 +37,7 @@ import boto3
 from ..knowledge import canonical_identity
 from ..knowledge.bundle_export import KnowledgeExportResult
 from ..knowledge.text_embedder import TEXT_EMBEDDER_ENV, configured_text_embedder
+from . import knowledge_ocr_chain as ocr_chain
 from .models import Job, JobAttempt, JobType
 from .scheduler import OrchestratorBackend
 
@@ -104,6 +106,8 @@ class KnowledgeIngestResult:
     failed_items: list[dict[str, Any]] = field(default_factory=list)
     degraded: bool = False
     degraded_reason: str = ""
+    # S-W5b: what OCR did not read, each with its reason (knowledge_ocr_chain).
+    skipped_stages: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -130,6 +134,14 @@ class KnowledgeUnderstandResult:
     extract_notes: list[str] = field(default_factory=list)
     # ADR-116 D-7: proposed same_as edges written at the end of the run.
     same_as_proposed: int = 0
+    # ADR-118 D-7: established rows an agent's job left as they were. A
+    # document it left whole counts as one, and kept_documents says why.
+    established_kept: int = 0
+    kept_documents: list[dict[str, Any]] = field(default_factory=list)
+    # S-W5b: scanned PDFs, not read ({artifact_id, reason, ...}) or sent to an
+    # OCR job of their own ({artifact_id, job_id}); neither is a failed item.
+    skipped_stages: list[dict[str, Any]] = field(default_factory=list)
+    ocr_jobs: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -150,6 +162,8 @@ class KnowledgeEmbedResult:
     # Vectors of rewritten chunks that another model name held in the same
     # space, or that recorded the text the chunk had before (integrator).
     vectors_removed: int = 0
+    # ADR-118 D-7: established chunks the store kept, vector included.
+    established_kept: int = 0
     # Artifacts whose text was read only up to _embed_read_bytes (cycle-3 P1):
     # their last chunks may end at the cut, so they are not written.
     cut_texts: set[str] = field(default_factory=set)
@@ -592,7 +606,8 @@ def _read_bounded(
 
 
 _NO_EXTRACTABLE_TEXT = (
-    "document with no extractable text (a scanned PDF? no OCR in this lane)"
+    "document with no extractable text (a scanned PDF? its OCR text, when the "
+    "site serves OCR, is a document of its own)"
 )
 # A binary document past READ_CAP is extracted from a file on disk up to
 # this size (the knowledge upload cap is 512 MiB); past it, it fails by name.
@@ -811,6 +826,53 @@ def _content_missing(source_ref: str) -> str:
     return f"document content missing: the stored object {source_ref} is gone"
 
 
+# ── The graph a run names for its outputs (plan slice K5) ───────────────────
+
+#: Spec key of a job in the ingest chain of a run that names its graph: the
+#: job checks again, before it writes, that the run's owner may write it.
+_RUN_GRAPH_KEY = "run_graph"
+#: Spec key of the ingest job of such a run: the attempt, workflow and step
+#: that made the outputs, which the job records once it may write the graph.
+_PRODUCED_BY_KEY = "produced_by"
+
+
+def _graph_fields(job: Any) -> dict[str, Any]:
+    """The target graph a chained job inherits (0069; '' = the project's
+    default graph), and whether a run named it."""
+    spec = job.spec
+    named = {_RUN_GRAPH_KEY: True} if spec.get(_RUN_GRAPH_KEY) else {}
+    return {"graph_id": spec.get("graph_id", ""), **named}
+
+
+def _check_run_graph(job: Any) -> None:
+    """Raise when *job*'s owner may no longer write its ``spec.graph_id``.
+    The outputs then go to no graph: the default graph has other readers."""
+    from umrs.knowledge.run_graph import RunGraphRefused, writable_run_graph
+
+    from .service import get_job_service
+
+    graph_id = str(job.spec["graph_id"])
+    try:
+        writable_run_graph(
+            get_job_service().db_pool,
+            graph_id,
+            user_id=str(job.user_id),
+            project_id=job_project(job),
+        )
+    except RunGraphRefused as refused:
+        raise RunGraphRefused(
+            refused.code.split(".", 1)[1],
+            f"{refused.code}: {refused}; nothing more is added to it or to another "
+            "graph. The run keeps its outputs; an admin can retry this job",
+        ) from refused
+
+
+async def _require_run_graph(job: Any) -> None:
+    """:func:`_check_run_graph` for a job of a run that named its graph."""
+    if job.spec.get(_RUN_GRAPH_KEY):
+        await asyncio.to_thread(_check_run_graph, job)
+
+
 # ── Backend Protocol ─────────────────────────────────────────────────────────
 
 from .monitor import AttemptCheckResult, BackendStatusChecker
@@ -873,6 +935,7 @@ class KnowledgeIngestBackend(OrchestratorBackend):
             raise ValueError("knowledge_ingest requires spec.sources")
 
         project_id = job_project(job)
+        await _require_run_graph(job)
         allow_domains = job.spec.get("allow_domains")
         _sse_token = None
         try:  # SSE project attribution for every event in this attempt
@@ -925,7 +988,7 @@ class KnowledgeIngestBackend(OrchestratorBackend):
                 f"|artifacts=0|failed={len(source_refs)}"
             )
 
-        result_str, success_descs = _run_ingest_sync(
+        ingest_args = (
             job,
             attempt,
             self._s3_client,
@@ -934,6 +997,12 @@ class KnowledgeIngestBackend(OrchestratorBackend):
             project_id,
             allow_domains,
         )
+        if ocr_chain.has_scans(source_refs):  # minutes of model calls: off the loop
+            ingested = await asyncio.to_thread(_run_ingest_sync, *ingest_args)
+        else:
+            ingested = _run_ingest_sync(*ingest_args)
+        result_str, success_descs = ingested
+        await _record_producer(job, success_descs)
         # Where provenance reads a job's outputs (jobs/provenance.py); the
         # scheduler persists attempt.metrics after submit.
         attempt.metrics["artifacts"] = [
@@ -982,6 +1051,7 @@ class KnowledgeUnderstandBackend(OrchestratorBackend):
         # job under it (cycle-3 N7, 2026-10-22); never spec.project_id
         # (``job_project``).
         project_id = job_project(job)
+        await _require_run_graph(job)
         _sse_token = None
         try:  # SSE project attribution for every event in this attempt
             from umrs.knowledge import events_sse
@@ -1043,9 +1113,18 @@ class KnowledgeUnderstandBackend(OrchestratorBackend):
         # no site embedder is configured. An artifact this stage failed by
         # name has no file node to hang chunks on: it is not sent on, where it
         # would only fail its three embed attempts (ADR-093 D-11, wave F).
+        # Nor is a document this stage left whole (ADR-118 D-7).
         embed_sources = [
             src
-            for src in _not_failed(sources, result.failed_items)
+            for src in _not_failed(
+                sources,
+                [
+                    *result.failed_items,
+                    *result.kept_documents,
+                    *result.skipped_stages,
+                    *result.ocr_jobs,
+                ],
+            )
             if not names_no_object(str(src.get("source_ref") or ""))
         ]
         if embed_sources:
@@ -1062,7 +1141,7 @@ class KnowledgeUnderstandBackend(OrchestratorBackend):
             f"knowledge_understand|project={project_id}|"
             f"ir_ids={len(result.ir_ids)}|already={result.already_ir}|fail={len(result.failed_items)}"
             f"|no_object={result.no_object}|partial={len(result.partial_reads)}"
-            f"|same_as={result.same_as_proposed}"
+            f"|same_as={result.same_as_proposed}|kept={result.established_kept}"
         )
 
 
@@ -1109,6 +1188,7 @@ def _run_ingest_sync(
         )
         # ADR-108 D-6: where the file came from on the workstation.
         attach_provenance(success_descs[start:], src_spec)
+    _stamp_producer(success_descs, job)
     # ADR-108 D-3: the work level the ingest ran for.
     attach_scope_path(success_descs, (job.spec or {}).get("scope_path"))
 
@@ -1158,6 +1238,11 @@ def _ingest_source(
     if not uri:
         result.failed_items.append({"source": source_kind, "error": "no uri/path"})
         return
+    if source_kind == ocr_chain.SOURCE_KIND:
+        read = ocr_chain.text_source(job, (s3_client, bucket), src_spec, result)
+        if read is None:
+            return
+        src_spec = read
     # inline_text: content travels in the spec — fixes client-local files
     # for remote gateways (the job runs server-side; local paths fail).
     # session_turns (K1.6 /save): verbatim chat text, built by the route.
@@ -1287,20 +1372,21 @@ def _ingest_one_source(
 
 
 _INLINE_TEXT_MAX_BYTES = 2 * 1024 * 1024
-_INLINE_KINDS = frozenset({"inline_text", "session_turns"})
+_INLINE_KINDS = frozenset({"inline_text", "session_turns", ocr_chain.SOURCE_KIND})
 
 
 def _saved_metadata(src_spec: dict[str, Any]) -> dict[str, Any]:
     """Metadata safe to carry from a source into its artifact descriptor.
 
-    Session metadata is built by the ingest route. Connector inline text
+    Session metadata is built by the ingest route, an OCR text's by
+    ``knowledge_ocr_chain.text_source``. Connector inline text
     carries only its display name and connector identity; arbitrary inline
     metadata must not replace the canonical identity stamp.
     """
     meta = src_spec.get("metadata")
     if not isinstance(meta, dict):
         return {}
-    if src_spec.get("kind") == "session_turns":
+    if src_spec.get("kind") in ("session_turns", ocr_chain.SOURCE_KIND):
         return dict(meta)
     if src_spec.get("kind") != "inline_text":
         return {}
@@ -1699,19 +1785,24 @@ class _StoredArtifacts:
 
 def _ingest_contributor(job: Job, project_id: str) -> Any:
     """The contribution template an ingest job's artifacts record (K1.2):
-    its target graph (else the project default), its owner and its actor."""
+    its target graph (else the project default), its owner and its actor. The
+    outputs of a run are recorded as ``workflow``, titled by it."""
     from umrs.knowledge.contributions import Contribution, origin_for
     from umrs.knowledge.graph_registry import default_graph_id
     from umrs.knowledge.session_turns import recorded_origin
 
     user_id = str(getattr(job, "user_id", "") or "")
+    run = _producer(job)
     return Contribution(
         artifact_id="",
+        title=f"{run.workflow}/{run.step}" if run else "",
         graph_id=str(job.spec.get("graph_id") or "") or default_graph_id(project_id),
         project_id=project_id,
         user_id=user_id,
         # K1.6: a /save records whether the person kept or vouched for an answer.
-        origin_actor=recorded_origin(job.spec) or origin_for(job.spec.get("origin_actor"), user_id),
+        origin_actor="workflow"
+        if run
+        else recorded_origin(job.spec) or origin_for(job.spec.get("origin_actor"), user_id),
     )
 
 
@@ -1731,7 +1822,8 @@ async def _record_ingest_contribution(
             contributor,
             artifact_id=desc["artifact_id"],
             minted=desc["artifact_id"] == fresh,
-            title=title_for(desc.get("metadata"), str(desc.get("source_ref") or "")),
+            title=contributor.title
+            or title_for(desc.get("metadata"), str(desc.get("source_ref") or "")),
         ),
     )
 
@@ -2078,6 +2170,9 @@ async def _run_understand(
             ctx=ctx,
         )
 
+    await ocr_chain.after_understand(
+        job, project_id, artifacts_to_process, result, (s3_client, bucket)
+    )
     if not result.degraded:
         await _propose_skills(store, project_id, result)
     await _propose_same_as(store, job, project_id, target_graph_id, ctx, result)
@@ -2302,9 +2397,12 @@ _CURRENT_IR_SQL = (
 _NEXT_IR_VERSION_SQL = (
     "SELECT COALESCE(MAX(version), 0) + 1 FROM knowledge_ir WHERE artifact_id = $1"
 )
+_IR_STATUS_SQL = "SELECT status FROM knowledge_ir WHERE ir_id = $1"
 _RETIRE_OLDER_IRS_SQL = (
-    "UPDATE knowledge_ir SET status = 'superseded' "
-    "WHERE artifact_id = $1 AND ir_id <> $2 AND status = 'current'"
+    "UPDATE knowledge_ir "
+    "SET status = CASE WHEN ir_id = $2 THEN 'current' ELSE 'superseded' END "
+    "WHERE artifact_id = $1 AND ((ir_id <> $2 AND status = 'current') "
+    "OR (ir_id = $2 AND status = 'superseded'))"
 )
 
 
@@ -2336,8 +2434,8 @@ async def _next_ir_version(store: Any, artifact_id: str) -> int:
 
 
 async def _retire_older_irs(store: Any, artifact_id: str, ir_id: str) -> None:
-    """Mark the artifact's other current IRs superseded, so one IR (this
-    extractor's) is current. Best-effort, logged."""
+    """Make this IR the artifact's one current IR: the others are marked
+    superseded. Best-effort, logged."""
     try:
         await store._pool.execute(  # type: ignore[union-attr]
             _RETIRE_OLDER_IRS_SQL, artifact_id, ir_id
@@ -2423,6 +2521,61 @@ async def _already_understood(
 ) -> bool:
     """The IR was there already and so is its graph (else rebuild the nodes)."""
     return not inserted and await _graph_written(store, job, artifact_id, ir_id)
+
+
+# ADR-118 D-7: how an agent's IR ($3) of artifact $2 stands to what is there.
+# "Pending": an IR of this extractor ($5) without a file node, which a job
+# stores before it extracts. "Held": a current IR no proposed document alone
+# stands on.
+_AGENT_IR_SQL = """
+WITH files AS (
+    SELECT status, source_ir, graph_id FROM knowledge_nodes
+     WHERE project_id = $1 AND node_type = 'file' AND content->>'artifact_id' = $2),
+others AS (
+    SELECT i.content->>'extractor_version' = $5 AS this_extractor,
+           (SELECT bool_and(f.status = 'proposed') FROM files f
+             WHERE f.source_ir = i.ir_id) AS all_proposed
+      FROM knowledge_ir i
+     WHERE i.artifact_id = $2 AND i.ir_id <> $3 AND i.status = 'current')
+SELECT EXISTS (SELECT 1 FROM files WHERE status = 'established'
+                AND graph_id = ANY($4::text[]) AND source_ir IS DISTINCT FROM $3),
+       EXISTS (SELECT 1 FROM others WHERE this_extractor AND all_proposed IS NULL),
+       EXISTS (SELECT 1 FROM others WHERE all_proposed IS NOT TRUE)
+"""
+
+
+async def _agent_ir_plan(
+    store: Any, job: Job, artifact_id: str, ir_id: str
+) -> tuple[str, bool]:
+    """``(why the job leaves the document whole or "", whether its IR may
+    become the artifact's current one)`` (ADR-118 D-7). An agent never reads
+    an established document of the target graph another way (other bytes, or
+    another extractor), and never retires an IR that is not an agent's: the
+    bundle export and the dashboard read the current one."""
+    if not _caused_by_agent(job):
+        return "", True
+    project_id = job_project(job)
+    graphs = _graph_family(project_id, str(job.spec.get("graph_id") or ""))
+    args = (project_id, artifact_id, ir_id, graphs, _KNOWLEDGE_EXTRACTOR_VERSION)
+    established, pending, held = await store._pool.fetchrow(_AGENT_IR_SQL, *args)
+    if established:
+        return "the graph holds an established document read otherwise", False
+    if pending:
+        return "another job has read the document otherwise and not written it yet", False
+    return "", not held
+
+
+# Two understand jobs of one artifact decide on its IR one after the other.
+_ARTIFACT_IR_LOCK_SQL = (
+    "SELECT 1 FROM knowledge_artifacts WHERE artifact_id = $1 FOR NO KEY UPDATE"
+)
+
+
+@asynccontextmanager
+async def _artifact_ir_lock(store: Any, artifact_id: str) -> Any:
+    async with store._pool.acquire() as conn, conn.transaction():
+        await conn.execute(_ARTIFACT_IR_LOCK_SQL, artifact_id)
+        yield
 
 
 def _understand_bytes(
@@ -2547,11 +2700,17 @@ async def _understand_input(
 
 
 async def _store_ir(
-    store: Any, ir: Any, artifact_id: str, kind: str, result: KnowledgeUnderstandResult
+    store: Any,
+    ir: Any,
+    artifact_id: str,
+    kind: str,
+    result: KnowledgeUnderstandResult,
+    current: bool = True,
 ) -> bool | None:
     """Insert the IR write-once under the artifact's next row version and
-    retire the older ones. True = inserted, False = there already, None =
-    failed (recorded on *result*).
+    retire the older ones; with ``current`` False it is stored as superseded
+    and retires none. True = inserted, False = there already, None = failed
+    (recorded on *result*).
 
     A kind with no IR type is refused, not stored as a document: a run output
     is first sent here as "s3_uri", and that write-once IR would block the
@@ -2572,14 +2731,62 @@ async def _store_ir(
             content=ir.to_dict(),
             content_hash=ir.content_hash,
             version=version,
+            **({} if current else {"status": "superseded"}),
         )
     except Exception as exc:  # noqa: BLE001 — best-effort adapter path, reported not raised
         logger.error("IR insert failed: %s: %s", artifact_id, exc)
         result.failed_items.append({"artifact_id": artifact_id, "error": str(exc)})
         return None
-    if inserted:
+    if current and (inserted or await _is_superseded(store, ir.ir_id)):
         await _retire_older_irs(store, artifact_id, ir.ir_id)
     return bool(inserted)
+
+
+async def _is_superseded(store: Any, ir_id: str) -> bool:
+    return await store._pool.fetchval(_IR_STATUS_SQL, ir_id) == "superseded"
+
+
+async def _decide_ir(
+    store: Any,
+    job: Job,
+    ir: Any,
+    artifact_id: str,
+    kind: str,
+    result: KnowledgeUnderstandResult,
+) -> bool | None:
+    """:func:`_store_ir` as :func:`_agent_ir_plan` allows it, under the
+    artifact's lock. None also for a document the job leaves whole."""
+    async with _artifact_ir_lock(store, artifact_id):
+        kept, current = await _agent_ir_plan(store, job, artifact_id, ir.ir_id)
+        if kept:
+            result.kept_documents.append({"artifact_id": artifact_id, "reason": kept})
+            _note_kept(result, artifact_id, 1)
+            return None
+        return await _store_ir(store, ir, artifact_id, kind, result, current)
+
+
+async def _ir_to_graph(
+    store: Any,
+    job: Job,
+    ir: Any,
+    artifact_id: str,
+    kind: str,
+    result: KnowledgeUnderstandResult,
+) -> bool:
+    """Store the IR; whether its graph rows are still to be written. Every
+    other outcome is recorded on *result*."""
+    try:
+        inserted = await _decide_ir(store, job, ir, artifact_id, kind, result)
+    except Exception as exc:  # noqa: BLE001 — fails this artifact alone, by name
+        logger.error("IR of %s not stored: %s", artifact_id, exc)
+        result.failed_items.append({"artifact_id": artifact_id, "error": f"IR: {exc}"})
+        return False
+    if inserted is None:
+        return False
+    if await _already_understood(store, job, artifact_id, inserted, ir.ir_id):
+        result.already_ir += 1
+        return False
+    return True
 
 
 _DEGRADING_NOTE = "semantic extraction unavailable"
@@ -2613,21 +2820,35 @@ async def _write_rows(
     job (ADR-108 D-4) writes and tags them in one transaction."""
     try:
         if scope is not None:
-            await _write_scoped_rows(store, nodes, edges, scope, artifact_id)
+            kept = await _write_scoped_rows(store, nodes, edges, scope, artifact_id)
         else:
-            for node in nodes:
-                await store.upsert_node(node)
-            for edge in edges:
-                await store.upsert_edge(edge)
+            kept = await _upsert_rows(store, nodes, edges)
     except Exception as exc:  # noqa: BLE001 — best-effort adapter path, reported not raised
         logger.error("Node/edge upsert failed: %s: %s", artifact_id, exc)
         result.failed_items.append(
             {"artifact_id": artifact_id, "error": f"graph: {exc}"}
         )
         return False
-    result.nodes_created += len(nodes)
-    result.edges_created += len(edges)
+    result.nodes_created += len(nodes) - kept[0]
+    result.edges_created += len(edges) - kept[1]
+    _note_kept(result, artifact_id, sum(kept))
     return True
+
+
+def _note_kept(result: KnowledgeUnderstandResult, artifact_id: str, kept: int) -> None:
+    if kept:
+        result.established_kept += kept
+        logger.info("understand: %s: %d established rows kept", artifact_id, kept)
+
+
+async def _upsert_rows(
+    store: Any, nodes: list, edges: list, **conn: Any
+) -> tuple[int, int]:
+    """Upsert the rows; how many nodes and edges the store left as they were
+    (an agent's write over an established row, ADR-118 D-7)."""
+    kept_nodes = [await store.upsert_node(node, **conn) is False for node in nodes]
+    kept_edges = [await store.upsert_edge(edge, **conn) is False for edge in edges]
+    return sum(kept_nodes), sum(kept_edges)
 
 
 async def _write_scoped_rows(
@@ -2636,13 +2857,14 @@ async def _write_scoped_rows(
     edges: list,
     scope: tuple[str, str],
     artifact_id: str = "",
-) -> None:
+) -> tuple[int, int]:
     """ADR-108 D-4 (S-W3a): a scoped pass's upserts and their ``scope_path``
     tags on one connection in one transaction, so no proposed row is
     committed untagged (it would read as a root proposal). The rows are
     already proposed (``_tiered_rows``); only rows this pass adds are tagged.
     ``artifact_id``: the document they belong to, which another caller may
-    have ingested too since (``document_scope``)."""
+    have ingested too since (``document_scope``). Returns
+    :func:`_upsert_rows`' counts."""
     from umrs.knowledge.scope_tagging import document_scope, missing_rows
 
     project_id, path = scope
@@ -2651,11 +2873,9 @@ async def _write_scoped_rows(
         new = await missing_rows(
             conn, [n.node_id for n in nodes], [e.edge_id for e in edges]
         )
-        for node in nodes:
-            await store.upsert_node(node, conn=conn)
-        for edge in edges:
-            await store.upsert_edge(edge, conn=conn)
+        kept = await _upsert_rows(store, nodes, edges, conn=conn)
         await _tag_new_rows(conn, project_id, new, tag)
+    return kept
 
 
 async def _tag_new_rows(
@@ -2771,11 +2991,7 @@ async def _understand_one_artifact(
         extracted=parsed,
         extractor_version=_KNOWLEDGE_EXTRACTOR_VERSION,
     )
-    inserted = await _store_ir(store, ir, artifact_id, kind, result)
-    if inserted is None:
-        return
-    if await _already_understood(store, job, artifact_id, inserted, ir.ir_id):
-        result.already_ir += 1
+    if not await _ir_to_graph(store, job, ir, artifact_id, kind, result):
         return
 
     # Inserted now, or present from an attempt that died before its nodes.
@@ -2809,6 +3025,7 @@ async def _understand_one_artifact(
     # D-35: agent-authored content (and, K1.6, a kept assistant answer)
     # enters the two-tier graph as proposed — the establish seam (human) is
     # the only promotion; a vouched answer names its establisher.
+    origin_actor = await ocr_chain.row_actor(store, artifact_id, origin_actor)
     nodes, edges = _tiered_rows(nodes, edges, job, origin_actor)
     # Extraction can take minutes: a delete may have come in between.
     absent = await _artifact_row_absent(store, job, artifact_id)
@@ -3809,7 +4026,16 @@ def _nodes_edges_for_artifact(
 
 
 # Written into the attempt result only when set (truthy).
-_OPTIONAL_RESULT_KEYS = ("archive_key", "partial_reads", "extract_notes", "same_as_proposed")
+_OPTIONAL_RESULT_KEYS = (
+    "archive_key",
+    "partial_reads",
+    "extract_notes",
+    "same_as_proposed",
+    "established_kept",
+    "kept_documents",
+    "skipped_stages",
+    "ocr_jobs",
+)
 
 
 def _write_result(attempt: JobAttempt, result: Any) -> None:
@@ -3878,7 +4104,10 @@ class KnowledgeIngestStatusChecker(BackendStatusChecker):
                         f"ingest: all {failed} source(s) failed, 0 artifacts stored", attempt
                     )
                 )
-            return AttemptCheckResult.succeeded(metrics={"verified_after_submit": True})
+            return AttemptCheckResult.succeeded(
+                metrics={"verified_after_submit": True},
+                detail=ocr_chain.stage_detail(attempt),
+            )
         return AttemptCheckResult.failed("Unexpected backend reference")
 
 
@@ -3907,7 +4136,10 @@ class KnowledgeUnderstandStatusChecker(BackendStatusChecker):
                         f"understand: all {failed} artifact(s) failed, no IR produced", attempt
                     )
                 )
-            return AttemptCheckResult.succeeded(metrics={"verified_after_submit": True})
+            return AttemptCheckResult.succeeded(
+                metrics={"verified_after_submit": True},
+                detail=ocr_chain.stage_detail(attempt),
+            )
         return AttemptCheckResult.failed("Unexpected backend reference")
 
 
@@ -4257,6 +4489,8 @@ class _ChunkTarget:
     graph_id: str
     scope: str
     scheme: str
+    # S-W5b: set for an OCR text, whose chunks are written proposed.
+    ocr: ocr_chain.OcrChunks | None = None
 
     @property
     def file_node_id(self) -> str:
@@ -4296,6 +4530,7 @@ def _chunk_content(
         "excerpt": body.replace("\x00", "")[:500],
         "origin": "knowledge_embed",
         "chunk_scheme": target.scheme,
+        **(target.ocr.fields(chunk) if target.ocr else {}),
     }
     if nul:
         content["nul_in_body"] = True
@@ -4314,50 +4549,78 @@ def _chunk_content(
     return content, None if nul else search_text
 
 
-# ADR-118 D-7: the tier of the artifact's file node and of its stored chunks.
+# ADR-118 D-7: the tier of the artifact's file node and of its stored chunks,
+# locked so that nobody establishes one while the job writes.
 _DOCUMENT_TIERS_SQL = (
     "SELECT n.node_type = 'file', n.status, n.content->>'origin_actor', "
-    "n.content->>'job_id', n.scope_path FROM knowledge_nodes n "
+    "n.content->>'job_id', n.node_id, n.scope_path FROM knowledge_nodes n "
     "WHERE n.node_id IN (SELECT unnest($1::text[]) "
     "UNION SELECT e.source_id FROM knowledge_edges e "
     "WHERE e.target_id = ANY($1::text[]) AND e.relation_type = 'part_of') "
-    "AND (n.node_type = 'file' OR n.content->>'kind' = 'chunk')"
+    "AND (n.node_type = 'file' OR n.content->>'kind' = 'chunk') "
+    "FOR NO KEY UPDATE OF n"
 )
+
+
+class _ChunkTier(NamedTuple):
+    """The stamp of a write's proposed chunks (``{}``: all established), and
+    the stored chunks that are established and stay so."""
+
+    stamp: dict[str, Any]
+    established: frozenset[str] = frozenset()
 
 
 def _chunk_edge_id(target: _ChunkTarget, index: int) -> str:
     return f"edge-{target.chunk_id(index)}-part-of-{target.file_node_id}"
 
 
-def _agent_stamp(job: Any) -> dict[str, Any]:
-    """The stamp of an embed job an agent or a work level caused, else ``{}``.
-    It names the understand job, so one "establish run" takes the document
-    and its chunks."""
+def _caused_by_agent(job: Any) -> bool:
+    """Whether an agent or a work level caused the job: it only proposes."""
     from umrs.knowledge.actors import AGENT_ACTOR, normalize_actor
     from umrs.knowledge.scope_overlay import scoped_spec_path
 
     spec = getattr(job, "spec", None) or {}
     by_agent = normalize_actor(spec.get("origin_actor")) == AGENT_ACTOR
-    if not (by_agent or scoped_spec_path(spec)):
+    return by_agent or bool(scoped_spec_path(spec))
+
+
+def _agent_stamp(job: Any) -> dict[str, Any]:
+    """The stamp of an embed job an agent or a work level caused, else ``{}``.
+    It names the understand job, so one "establish run" takes the document
+    and its chunks."""
+    from umrs.knowledge.actors import AGENT_ACTOR
+
+    if not _caused_by_agent(job):
         return {}
     return {
         "origin_actor": AGENT_ACTOR,
-        "job_id": str(spec.get("parent_job_id") or job.job_id),
+        "job_id": str(job.spec.get("parent_job_id") or job.job_id),
     }
 
 
-async def _chunk_stamp(
-    conn: Any, target: _ChunkTarget, own: dict[str, Any]
-) -> dict[str, Any] | None:
-    """The stamp this write's chunks carry (``{}``: established), or None when
-    the write must not happen: an agent never rewrites chunks that are
-    established. Another job (a re-embed) keeps a proposed document proposed."""
-    ids = [target.file_node_id, target.chunk_id(0)]
-    rows = await conn.fetch(_DOCUMENT_TIERS_SQL, ids)
-    if own:
-        kept = any(not row[0] and row[1] == "established" for row in rows)
-        return None if kept else own
-    return _stored_stamp(rows)
+async def _document_rows(conn: Any, target: _ChunkTarget, bound: int) -> list[Any]:
+    """The file node and the stored chunks (``_DOCUMENT_TIERS_SQL``), locked.
+    ``bound``: the chunk ids the write can touch without a part_of edge."""
+    ids = [target.file_node_id, *(target.chunk_id(i) for i in range(bound))]
+    return await conn.fetch(_DOCUMENT_TIERS_SQL, ids)
+
+
+def _chunk_tier(
+    target: _ChunkTarget, own: dict[str, Any], rows: list[Any]
+) -> _ChunkTier | None:
+    """The tier this write's chunks take, or None when the write must not
+    happen: an agent never rewrites chunks that are established. Another job
+    (a re-embed) writes them all, and keeps a proposed document proposed.
+    New chunks of an OCR text are always proposed (S-W5b).
+    ``rows``: :func:`_document_rows`."""
+    established = frozenset(
+        str(row[4]) for row in rows if not row[0] and row[1] == "established"
+    )
+    if own and established:
+        return None
+    if target.ocr:
+        return _ChunkTier(target.ocr.stamp, established)
+    return _ChunkTier(own or _stored_stamp(rows), established)
 
 
 def _stored_stamp(rows: list[Any]) -> dict[str, Any]:
@@ -4371,19 +4634,19 @@ def _stored_stamp(rows: list[Any]) -> dict[str, Any]:
     return {key: value for key, value in stamp.items() if value}
 
 
-async def _chunk_scope(conn: Any, target: _ChunkTarget, job: Any) -> str | None:
+async def _chunk_scope(
+    conn: Any, target: _ChunkTarget, job: Any, rows: list[Any]
+) -> str | None:
     """ADR-108 D-4: the tag of the chunks this write adds. A document's chunks
     share one: that of its stored proposed chunks or, for a job without a
     scope (a re-embed), of its proposed file node; else the job's scope."""
     from umrs.knowledge.scope_tagging import document_scope
 
     scope = _job_scope(job, target.project_id)
-    ids = [target.file_node_id, target.chunk_id(0)]
-    rows = await conn.fetch(_DOCUMENT_TIERS_SQL, ids)
     # A chunk (row[0] false) before the file node.
     stored = sorted((r for r in rows if r[1] == "proposed"), key=lambda r: bool(r[0]))
     if stored and (scope is None or not stored[0][0]):
-        return stored[0][4]
+        return stored[0][5]
     if scope is None:
         return None
     return await document_scope(conn, target.project_id, target.artifact_id, scope[1])
@@ -4410,11 +4673,13 @@ async def _write_chunk(
     chunk: dict[str, Any],
     vector: Any,
     model_name: str,
-    stamp: dict[str, Any] | None = None,
-) -> str:
+    tier: _ChunkTier,
+) -> str | None:
     """One chunk node, its part_of edge and its vector, on ``conn`` (the
-    artifact's transaction); returns the chunk's md5 (the body's). With a
-    ``stamp`` the two rows land proposed and carry it."""
+    artifact's transaction); returns the chunk's md5 (the body's), or None
+    when the store kept an established chunk, whose vector then stays too.
+    With a stamp the rows land proposed and carry it, except a chunk that is
+    established already."""
     from umrs.knowledge.store import KnowledgeEdge, KnowledgeNode
 
     chunk_id = target.chunk_id(index)
@@ -4439,9 +4704,11 @@ async def _write_chunk(
         content={"kind": "part_of", "origin": "knowledge_embed"},
         graph_id=target.graph_id,
     )
-    if stamp:
-        (node,), (edge,) = _as_proposed_tier([node], [edge], stamp=stamp)
-    await store.upsert_node(node, conn=conn)
+    if tier.stamp:
+        (proposed,), (edge,) = _as_proposed_tier([node], [edge], stamp=tier.stamp)
+        node = node if chunk_id in tier.established else proposed
+    if await store.upsert_node(node, conn=conn) is False:
+        return None
     await store.upsert_edge(edge, conn=conn)
     await store.upsert_node_embedding(
         chunk_id, model_name, vector, content_hash=chunk_md5, conn=conn
@@ -4477,26 +4744,35 @@ async def _drop_chunks_from(
 
 
 async def _drop_stale_vectors(
-    conn: Any, target: _ChunkTarget, md5s: list[str], model_name: str
+    conn: Any, target: _ChunkTarget, md5s: list[str | None], model_name: str
 ) -> int:
     """Delete the written chunks' vectors under other model names that are
     stale: same space, or another text's md5, on ``conn`` (the artifact's
-    transaction). Returns the rows removed."""
+    transaction). A None md5 is a chunk that was not written. Returns the
+    rows removed."""
     from umrs.knowledge.retrieval.dense import same_space_pattern
     from umrs.knowledge.text_embedder import embedding_space
 
-    if not md5s:
+    written = {target.chunk_id(i): md5 for i, md5 in enumerate(md5s) if md5}
+    if not written:
         return 0
-    ids = [target.chunk_id(i) for i in range(len(md5s))]
     status = await conn.execute(
         _DELETE_STALE_VECTORS_SQL,
-        ids,
-        list(md5s),
+        list(written),
+        list(written.values()),
         model_name,
         embedding_space(model_name),
         same_space_pattern(model_name),
     )
     return _deleted_rows(status)
+
+
+async def _with_ocr(conn: Any, target: _ChunkTarget, is_ocr: bool) -> _ChunkTarget:
+    """The target, for an OCR text with what its chunks record (S-W5b)."""
+    if not is_ocr:
+        return target
+    ocr = await ocr_chain.ocr_chunks(conn, target.artifact_id, target.file_node_id)
+    return replace(target, ocr=ocr)
 
 
 async def _write_embedded_chunks(
@@ -4510,7 +4786,7 @@ async def _write_embedded_chunks(
 ) -> None:
     """Write chunk nodes + part_of edges + vectors for one artifact.
 
-    ``job`` gives the rows their tier (:func:`_chunk_stamp`, ADR-118 D-7).
+    ``job`` gives the rows their tier (:func:`_chunk_tier`, ADR-118 D-7).
 
     Honest writes (ADR-093 D-11): after writing n chunks, the artifact's
     chunks n.. from an earlier cut are deleted with their vectors, and so are
@@ -4546,14 +4822,15 @@ async def _write_embedded_chunks(
     pairs, total = _kept_chunks(chunks, vectors, cap, artifact_id in result.cut_texts)
     async with pool.acquire() as conn, conn.transaction():
         await _require_embedding_space(conn, model_name)
-        await _require_artifact_row(conn, wanted)
-        target = await _resolve_target(conn, wanted)
-        tier = await _chunk_stamp(conn, target, _agent_stamp(job))
+        is_ocr = await _require_artifact_row(conn, wanted)
+        target = await _with_ocr(conn, await _resolve_target(conn, wanted), is_ocr)
+        rows = await _document_rows(conn, target, cap)
+        tier = _chunk_tier(target, _agent_stamp(job), rows)
         if tier is None:
             logger.info("embed: %s keeps its established chunks", artifact_id)
             result.skipped += 1
             return
-        scope_tag = await _chunk_scope(conn, target, job)
+        scope_tag = await _chunk_scope(conn, target, job, rows)
         new = await _new_chunk_rows(conn, target, len(pairs))
         md5s = [
             await _write_chunk(store, conn, target, i, chunk, vector, model_name, tier)
@@ -4562,7 +4839,9 @@ async def _write_embedded_chunks(
         await _tag_new_rows(conn, project_id, new, scope_tag)
         removed = await _drop_chunks_from(conn, target, len(pairs), cap) if pairs else 0
         stale = await _drop_stale_vectors(conn, target, md5s, model_name)
-    result.nodes_embedded += len(pairs)
+    kept = md5s.count(None)
+    result.nodes_embedded += len(pairs) - kept
+    result.established_kept += kept
     if not pairs:
         return
     result.chunks_removed += removed
@@ -4606,8 +4885,10 @@ def _kept_chunks(
 
 # Wave F: the artifact's active row, locked against a delete for the length
 # of the write (FOR SHARE).
+# It answers 'ocr' for the text OCR read (S-W5b), else 'row'.
 _ARTIFACT_ROW_LOCK_SQL = (
-    "SELECT 1 FROM knowledge_artifacts WHERE artifact_id = $1 "
+    "SELECT CASE WHEN metadata ? 'ocr' THEN 'ocr' ELSE 'row' END "
+    "FROM knowledge_artifacts WHERE artifact_id = $1 "
     "AND project_id = $2 AND status = 'active' FOR SHARE"
 )
 
@@ -4616,13 +4897,15 @@ class _ArtifactRowAbsent(RuntimeError):
     """The artifact has no active row in the project: nothing is written."""
 
 
-async def _require_artifact_row(conn: Any, target: _ChunkTarget) -> None:
+async def _require_artifact_row(conn: Any, target: _ChunkTarget) -> bool:
     """Refuse by name an artifact without its active row in the project, or
     one removed from the target graph. The second is its own statement: it
-    must see what a delete the lock waited for has committed."""
-    if not await conn.fetchval(
+    must see what a delete the lock waited for has committed. True: the
+    artifact is an OCR text."""
+    row = await conn.fetchval(
         _ARTIFACT_ROW_LOCK_SQL, target.artifact_id, target.project_id
-    ):
+    )
+    if not row:
         raise _ArtifactRowAbsent(
             f"artifact row absent: {target.artifact_id} has no active row in "
             f"project {target.project_id}; no chunk written (re-ingest it)"
@@ -4631,6 +4914,7 @@ async def _require_artifact_row(conn: Any, target: _ChunkTarget) -> None:
     removed = await _contribution_removed(conn, target.artifact_id, graphs)
     if removed:
         raise _ArtifactRowAbsent(removed)
+    return row == "ocr"
 
 
 # The chunks of an artifact hang on its file node in the graph (part_of; the
@@ -4640,7 +4924,7 @@ async def _require_artifact_row(conn: Any, target: _ChunkTarget) -> None:
 # into graph '' under their source scope (ids ``node-file-g-<src>-<art>``),
 # and a re-embed must replace those chunks in place, not write a chunk 0
 # whose edge has no target (review chunk-data-6, 2026-10-10). The lock makes
-# two embed writers of one document wait for each other (``_chunk_stamp``).
+# two embed writers of one document wait for each other (``_chunk_tier``).
 _FILE_NODE_SQL = (
     "SELECT 1 FROM knowledge_nodes WHERE node_id = $1 AND project_id = $2 "
     "FOR NO KEY UPDATE"
@@ -4705,8 +4989,6 @@ async def _resolve_target(conn: Any, target: _ChunkTarget) -> _ChunkTarget:
     scope the artifact's file node in this graph carries. Refused by name
     when there is none (or several), or when it cannot be read — never a
     chunk without its edge."""
-    from dataclasses import replace
-
     scopes = await _file_node_scopes(conn, target)
     if target.scope in scopes:
         return target
@@ -4973,6 +5255,7 @@ class KnowledgeEmbedBackend(OrchestratorBackend):
         attempt: JobAttempt,
     ) -> str:
         project_id = job_project(job)
+        await _require_run_graph(job)
         _sse_token = None
         try:  # SSE project attribution for every attempt event
             from umrs.knowledge import events_sse
@@ -5040,7 +5323,7 @@ class KnowledgeEmbedBackend(OrchestratorBackend):
         return (
             f"knowledge_embed|project={project_id}|lane={chunk_embedder.lane}|"
             f"embedded={result.nodes_embedded}|skipped={result.skipped}|"
-            f"failed={len(result.failed_items)}"
+            f"failed={len(result.failed_items)}|kept={result.established_kept}"
         )
 
 
@@ -5072,7 +5355,7 @@ def _enqueue_embed_job(
                 "sources": sources,
                 "project_id": project_id,
                 "parent_job_id": job.job_id,
-                "graph_id": job.spec.get("graph_id", ""),
+                **_graph_fields(job),
                 **_run_origin_actor(job),
                 **_run_scope_path(job),
             },
@@ -5936,6 +6219,25 @@ def _run_origin_actor(job: Any) -> dict[str, str]:
     return {"origin_actor": str(actor)} if actor else {}
 
 
+def _named_graph_fields(job: Any, attempt: Any, workflow: str, step: str) -> dict[str, Any]:
+    """What the ingest job of a run that names its graph carries: the graph,
+    its check, and what :func:`_producer` reads back. Else nothing."""
+    graph = job.spec.get("graph_id")
+    if not graph:
+        return {}
+    job_type = getattr(job, "job_type", "unknown")
+    return {
+        "graph_id": graph,
+        _RUN_GRAPH_KEY: True,
+        _PRODUCED_BY_KEY: {
+            "job_type": getattr(job_type, "value", job_type),
+            "attempt_id": getattr(attempt, "attempt_id", ""),
+            "workflow": workflow,
+            "step": step,
+        },
+    }
+
+
 def _enqueue_ingest_job(
     deduped: list[dict[str, Any]],
     bucket: str,
@@ -5950,7 +6252,8 @@ def _enqueue_ingest_job(
     """Enqueue the KNOWLEDGE_INGEST job. Returns job ID or None.
 
     Its spec carries ``extract_mode`` (default: the auto mode), which the
-    understand job it chains inherits (ADR-116 D-2)."""
+    understand job it chains inherits (ADR-116 D-2). For a run that names its
+    graph the job itself records the artifact rows, after its check."""
     from .models import JobType
     from .service import JobSubmission, get_job_service
 
@@ -5968,7 +6271,9 @@ def _enqueue_ingest_job(
     if not ingest_sources:
         return None
 
-    _store_artifact_provenance(deduped, project_id, job, attempt, workflow, step)
+    named = _named_graph_fields(job, attempt, workflow, step)
+    if not named:
+        _store_artifact_provenance(deduped, project_id, job, attempt, workflow, step)
 
     job_id = get_job_service().submit_job(
         JobSubmission(
@@ -5983,6 +6288,7 @@ def _enqueue_ingest_job(
                 # its receipt finds this ingest (understand jobs carry it too).
                 "parent_job_id": job.job_id,
                 "extract_mode": extract_mode or auto_extract_mode(),
+                **named,
                 **_run_origin_actor(job),
                 **_run_scope_path(job),
             },
@@ -6072,9 +6378,7 @@ def _enqueue_understand_job(
                 "sources": sources,
                 "project_id": project_id,
                 "parent_job_id": job.job_id,
-                # Named-graph ingestion (0069): the parent ingest's target graph
-                # (absent ⇒ default project graph)
-                "graph_id": job.spec.get("graph_id", ""),
+                **_graph_fields(job),
                 # D-35 producer leg: agent-originated extractions land proposed.
                 "origin_actor": job.spec.get("origin_actor", ""),
                 # K1.6: a kept (proposed) or vouched (established) /save.
@@ -6108,9 +6412,8 @@ def _create_produced_by_edges(
 ) -> None:
     """Create PRODUCED_BY edges in the knowledge graph (best-effort).
 
-    ADR-108 D-4 (review of S-W3a): a scoped run's provenance rows land
-    proposed and tagged with its scope in one transaction, as its
-    extracted rows do; a root run's are written exactly as before."""
+    The rows inherit who caused the run (KN-1): an agent's or a scoped run's
+    land proposed, as its extracted rows do (``_write_run_rows``)."""
     from umrs.knowledge.store import KnowledgeStore
 
     if not (deduped and _resolve_knowledge_dsn()):
@@ -6126,7 +6429,6 @@ def _create_produced_by_edges(
             step=step,
             graph_id=str(job.spec.get("graph_id") or ""),
         )
-        scope = _job_scope(job, project_id)
 
         async def _create_edges():
             async with _open_pool() as pool:
@@ -6138,11 +6440,8 @@ def _create_produced_by_edges(
                         len(deduped),
                     )
                     return
-                store = KnowledgeStore(pool)
-                if scope is not None:
-                    await _write_scoped_provenance(store, deduped, where, scope)
-                    return
-                await _write_root_provenance(store, deduped, where)
+                rows = _provenance_rows(deduped, where)
+                await _write_run_rows(KnowledgeStore(pool), *rows, job)
 
         try:
             _fire_coroutine(_create_edges(), "produced_by_edges")
@@ -6172,11 +6471,81 @@ class _ProvenanceWhere:
 
     @property
     def prod_entity_id(self) -> str:
-        return f"prod-job-{self.job.job_id}"
+        """The run's node in this graph: its failed attempts have a node in
+        the default graph, and no edge may cross graphs."""
+        return self._scope + f"prod-job-{self.job.job_id}"
+
+    @property
+    def _scope(self) -> str:
+        return _node_id_scope(self.project_id, self.graph_id)
+
+    @property
+    def record(self) -> dict[str, str]:
+        """The run, as an artifact and its node name it."""
+        return {
+            "produced_by_job_id": self.job.job_id,
+            "produced_by_attempt_id": self.attempt_id,
+            "workflow": self.workflow,
+            "step": self.step,
+        }
 
     @property
     def attempt_id(self) -> str:
         return getattr(self.attempt, "attempt_id", "")
+
+    def artifact_node_id(self, artifact_id: str) -> str:
+        """The artifact's node in this graph: identical bytes have one
+        artifact id, and a run may only write the node of its own graph."""
+        return self._scope + artifact_id
+
+
+def _producer(job: Any) -> _ProvenanceWhere | None:
+    """The run whose outputs *job* ingests, when that run named its graph.
+    Its actor and scope are in *job*'s spec (:func:`_enqueue_ingest_job`)."""
+    made = job.spec.get(_PRODUCED_BY_KEY)
+    if not made:
+        return None
+    project_id, user_id = job_project(job), str(job.user_id)
+    run = SimpleNamespace(
+        job_id=job.spec["parent_job_id"], job_type=made["job_type"], spec=job.spec
+    )
+    return _ProvenanceWhere(
+        project_id=project_id,
+        user_id=user_id,
+        job=run,
+        attempt=SimpleNamespace(attempt_id=made["attempt_id"]),
+        workflow=made["workflow"],
+        step=made["step"],
+        graph_id=str(job.spec["graph_id"]),
+    )
+
+
+def _stamp_producer(descs: list[dict[str, Any]], job: Any) -> None:
+    """Name the run on each artifact it produced (:func:`_producer`)."""
+    run = _producer(job)
+    if run is not None:
+        for desc in descs:
+            desc["metadata"] = {**(desc.get("metadata") or {}), **run.record}
+
+
+async def _record_producer(job: Any, descs: list[dict[str, Any]]) -> None:
+    """The run's node and produced_by edges in the graph it names, under the
+    ids that hold the bytes. A failure fails the attempt: a retry of the
+    ingest writes them, and nothing later would."""
+    from umrs.knowledge.store import KnowledgeStore
+
+    run = _producer(job)
+    if run is None or not (descs and _resolve_knowledge_dsn()):
+        return
+    async with _open_pool() as pool:
+        if pool is None:
+            raise RuntimeError("knowledge pool unavailable")
+        store = KnowledgeStore(pool)
+        await _write_run_rows(store, *_provenance_rows(descs, run), run.job)
+        for desc in descs:
+            # The artifact's node may be another work level's proposal (S-W3b),
+            # which hides this run's edge from its own scope.
+            await _widen_stored(store, desc, run.project_id, run)
 
 
 def _prod_job_node(where: _ProvenanceWhere) -> Any:
@@ -6219,19 +6588,19 @@ def _artifact_node(art: dict[str, Any], where: _ProvenanceWhere) -> Any:
     from umrs.knowledge.store import KnowledgeNode
 
     aid = art.get("artifact_id", "")
+    node_id = where.artifact_node_id(aid)
     return KnowledgeNode(
-        node_id=aid,
+        node_id=node_id,
         project_id=where.project_id,
         label=f"artifact:{aid}",
         node_type="entity",
         content={
+            # A delete of the artifact finds the node by one or the other.
+            **({"artifact_id": aid} if node_id != aid else {}),
             "content_hash": art.get("content_hash", ""),
             "kind": art.get("kind", ""),
             "source_ref": art.get("source_ref", ""),
-            "produced_by_job_id": where.job.job_id,
-            "produced_by_attempt_id": where.attempt_id,
-            "workflow": where.workflow,
-            "step": where.step,
+            **where.record,
         },
         content_hash=_sha256_hex(f"artifact-node-{aid}".encode()),
         # NULL, not "" (knowledge_nodes_source_ir_fkey).
@@ -6247,7 +6616,7 @@ def _produced_edge(aid: str, where: _ProvenanceWhere) -> Any:
     return KnowledgeEdge(
         edge_id=f"edge-{aid}-produced_by-{where.job.job_id}",
         project_id=where.project_id,
-        source_id=aid,
+        source_id=where.artifact_node_id(aid),
         target_id=where.prod_entity_id,
         relation_type="produced_by",
         graph_id=where.graph_id,
@@ -6264,52 +6633,69 @@ def _artifact_ids(deduped: list[dict[str, Any]]) -> list[str]:
     return [aid for art in deduped if (aid := art.get("artifact_id", ""))]
 
 
-async def _write_root_provenance(
-    store: Any, deduped: list[dict[str, Any]], where: _ProvenanceWhere
-) -> None:
-    """The pre-0151 provenance writes: the job node, each artifact's node,
-    then each produced_by edge, one statement each; an edge that fails is
-    logged by name and the rest still go in."""
-    await store.upsert_node(_prod_job_node(where))
-    for art in deduped:
-        if art.get("artifact_id", ""):
-            await store.upsert_node(_artifact_node(art, where))
-    for aid in _artifact_ids(deduped):
+# KN-1: the upsert keeps a stored row's tier, so a person's record over an
+# agent's stayed proposed. The upsert replaced the content: a stamp here is
+# an agent's later write.
+_ESTABLISH_RECORDS_SQL = (
+    "UPDATE knowledge_nodes SET status = 'established' WHERE project_id = $1 "
+    "AND node_id = ANY($2::text[]) AND status = 'proposed' "
+    "AND content->>'origin_actor' IS NULL"
+)
+
+
+async def _write_run_rows(store: Any, nodes: list, edges: list, job: Any) -> None:
+    """Write a run's own records in the tier of who caused it (KN-1):
+    proposed and stamped with the run for an agent's or a scoped run,
+    established for a person's. A scoped run's rows go in and are tagged in
+    one transaction (ADR-108 D-4): a failure fails them all. A root run's
+    take one statement each; an edge that fails is logged by name and the
+    rest still go in. A person's record also establishes the proposed row it
+    replaced."""
+    from umrs.knowledge.actors import AGENT_ACTOR
+
+    by_agent = _caused_by_agent(job)
+    if by_agent:
+        stamp = {"origin_actor": AGENT_ACTOR, "job_id": job.job_id}
+        nodes, edges = _as_proposed_tier(nodes, edges, stamp=stamp)
+    scope = _job_scope(job, nodes[0].project_id)
+    if scope is not None:
+        kept = sum(await _write_scoped_rows(store, nodes, edges, scope))
+    else:
+        kept = await _write_root_rows(store, nodes, edges)
+    if not by_agent:
+        ids = [node.node_id for node in nodes]
+        await store._pool.execute(_ESTABLISH_RECORDS_SQL, nodes[0].project_id, ids)
+    if kept:
+        logger.info("run %s left %d established graph rows as they were", job.job_id, kept)
+
+
+async def _write_root_rows(store: Any, nodes: list, edges: list) -> int:
+    """The nodes, then each edge; how many established rows were kept."""
+    kept, _ = await _upsert_rows(store, nodes, [])
+    for edge in edges:
         try:
-            await store.upsert_edge(_produced_edge(aid, where))
-        except Exception as edge_exc:
+            kept += await store.upsert_edge(edge) is False
+        except Exception as exc:
             # Authorization constraint: never silently swallow a graph
             # write failure — context needed for audit.
             logger.warning(
-                "produced_by edge write failed "
-                "source_node=%s (artifact/entity) "
-                "target_node=%s (job/entity) "
-                "relation=produced_by error=%r",
-                aid,
-                where.prod_entity_id,
-                edge_exc,
+                "%s edge write failed source_node=%s target_node=%s error=%r",
+                edge.relation_type,
+                edge.source_id,
+                edge.target_id,
+                exc,
                 exc_info=True,
             )
+    return kept
 
 
-async def _write_scoped_provenance(
-    store: Any,
-    deduped: list[dict[str, Any]],
-    where: _ProvenanceWhere,
-    scope: tuple[str, str],
-) -> None:
-    """ADR-108 D-4: a scoped run's provenance rows, proposed and stamped
-    like an agent's, written and tagged in one transaction
-    (``_write_scoped_rows``). A failure fails them all (logged by the
-    caller's guard); none is committed untagged."""
-    from umrs.knowledge.actors import AGENT_ACTOR
-
+def _provenance_rows(
+    deduped: list[dict[str, Any]], where: _ProvenanceWhere
+) -> tuple[list, list]:
+    """The job node and each artifact's node, then each produced_by edge."""
     nodes = [_prod_job_node(where)]
     nodes += [_artifact_node(art, where) for art in deduped if art.get("artifact_id")]
-    edges = [_produced_edge(aid, where) for aid in _artifact_ids(deduped)]
-    stamp = {"origin_actor": AGENT_ACTOR, "job_id": where.job.job_id}
-    nodes, edges = _as_proposed_tier(nodes, edges, stamp=stamp)
-    await _write_scoped_rows(store, nodes, edges, scope)
+    return nodes, [_produced_edge(aid, where) for aid in _artifact_ids(deduped)]
 
 
 def enqueue_knowledge_ingest(
@@ -6344,6 +6730,14 @@ def enqueue_knowledge_ingest(
         logger.info("No artifacts found for auto-ingest: job=%s", job.job_id)
         return enqueued
 
+    from umrs.knowledge.llm_extract import normalize_mode
+
+    mode = normalize_mode(extract_mode, auto_extract_mode())
+    if job.spec.get("graph_id"):
+        return _enqueue_named_graph_ingest(
+            artifact_refs, project_id, user_id, job, attempt, workflow, step, mode
+        )
+
     # 2. Filter through content-hash dedup (artifact_storage)
     deduped, bucket = _dedup_artifacts(artifact_refs, project_id)
     if not deduped:
@@ -6353,12 +6747,42 @@ def enqueue_knowledge_ingest(
         )
         return enqueued
 
-    from umrs.knowledge.llm_extract import normalize_mode
-
-    mode = normalize_mode(extract_mode, auto_extract_mode())
     return _enqueue_ingest_chain(
         deduped, bucket, project_id, user_id, job, attempt, workflow, step, mode
     )
+
+
+def _enqueue_named_graph_ingest(
+    refs: list[dict[str, Any]],
+    project_id: str,
+    user_id: str,
+    job: Any,
+    attempt: Any,
+    workflow: str,
+    step: str,
+    mode: str,
+) -> list[str]:
+    """The ingest of a run that names its graph.
+
+    Bytes the project already holds are not left out: they may be in another
+    graph only. No row is written here. The ingest job checks the graph and
+    then records the run and queues the understand job, both under the stored
+    artifact ids; a refusal is on record there (a failed job on the run's
+    receipt), and a retry of it writes everything.
+    """
+    unique = {ref.get("content_hash") or ref.get("sha256") or "": ref for ref in refs}
+    ingest_job_id = _enqueue_ingest_job(
+        list(unique.values()),
+        _resolve_bucket(),
+        project_id,
+        user_id,
+        job,
+        attempt,
+        workflow,
+        step,
+        mode,
+    )
+    return [ingest_job_id] if ingest_job_id else []
 
 
 def _enqueue_ingest_chain(
@@ -6411,91 +6835,74 @@ def _enqueue_ingest_chain(
     return enqueued
 
 
-def enqueue_ingest_failure(
-    job_id: str,
-    attempt_no: int,
-    exit_reason: str,
-    user_id: str,
-    project_id: str,
-) -> None:
+def _failure_rows(job: Any, attempt_no: int, exit_reason: str) -> tuple[list, list]:
+    """A failed run's node, its failure node and the caused_by edge. The
+    run's node comes first so the edge's FK resolves (same invariant as
+    produced_by edges)."""
+    from umrs.knowledge.store import KnowledgeEdge, KnowledgeNode
+
+    job_id, project_id = job.job_id, job.project_id
+    fail_entity_id = f"fail-{job_id}-{attempt_no}"
+    run = KnowledgeNode(
+        node_id=f"prod-job-{job_id}",
+        project_id=project_id,
+        label=f"job:{job_id}",
+        node_type="entity",
+        content={"job_id": job_id, "user_id": job.user_id},
+        content_hash=_sha256_hex(f"provenance-{job_id}".encode()),
+        source_ir=None,
+    )
+    failure = KnowledgeNode(
+        node_id=fail_entity_id,
+        project_id=project_id,
+        label=f"job:{job_id} FAILED",
+        node_type="entity",
+        content={
+            "job_id": job_id,
+            "attempt_no": attempt_no,
+            "exit_reason": exit_reason,
+            "user_id": job.user_id,
+        },
+        content_hash=_sha256_hex(f"failure-{job_id}-{exit_reason}".encode()),
+        source_ir=None,
+    )
+    edge = KnowledgeEdge(
+        edge_id=f"edge-{job_id}-failure-{fail_entity_id}",
+        project_id=project_id,
+        source_id=run.node_id,
+        target_id=fail_entity_id,
+        relation_type="caused_by",
+        content={"reason": exit_reason},
+    )
+    return [run, failure], [edge]
+
+
+def enqueue_ingest_failure(job: Any, attempt_no: int, exit_reason: str) -> None:
     """Log that auto-ingest was skipped due to job failure.
 
-    Creates a FAILURE node in the knowledge graph for traceability.
+    Creates a FAILURE node in the project's default graph for traceability,
+    in the tier of who caused the run (KN-1). Not for the ingest chain of a
+    run that names its graph: the default graph has other readers, and the
+    job row keeps the reason.
     """
-    from umrs.knowledge.store import KnowledgeNode
-
     try:
-        if not _resolve_knowledge_dsn():
+        named = (getattr(job, "spec", None) or {}).get(_RUN_GRAPH_KEY)
+        if named or not _resolve_knowledge_dsn():
             return
 
-        from umrs.knowledge.store import KnowledgeEdge, KnowledgeStore
+        from umrs.knowledge.store import KnowledgeStore
 
         async def _log_failure() -> None:
             try:
-                fail_entity_id = f"fail-{job_id}-{attempt_no}"
                 async with _open_pool() as pool:
                     if pool is None:
                         return
-                    store = KnowledgeStore(pool)
-                    # The caused_by edge references the produced-by job node;
-                    # upsert it first so the FK resolves (same invariant as
-                    # produced_by edges).
-                    await store.upsert_node(
-                        KnowledgeNode(
-                            node_id=f"prod-job-{job_id}",
-                            project_id=project_id,
-                            label=f"job:{job_id}",
-                            node_type="entity",
-                            content={"job_id": job_id, "user_id": user_id},
-                            content_hash=_sha256_hex(f"provenance-{job_id}".encode()),
-                            source_ir=None,
-                        )
-                    )
-                    await store.upsert_node(
-                        KnowledgeNode(
-                            node_id=fail_entity_id,
-                            project_id=project_id,
-                            label=f"job:{job_id} FAILED",
-                            node_type="entity",
-                            content={
-                                "job_id": job_id,
-                                "attempt_no": attempt_no,
-                                "exit_reason": exit_reason,
-                                "user_id": user_id,
-                            },
-                            content_hash=_sha256_hex(
-                                f"failure-{job_id}-{exit_reason}".encode()
-                            ),
-                            source_ir=None,
-                        )
-                    )
-                    # Link the failed job to this failure node
-                    try:
-                        await store.upsert_edge(
-                            KnowledgeEdge(
-                                edge_id=f"edge-{job_id}-failure-{fail_entity_id}",
-                                project_id=project_id,
-                                source_id=f"prod-job-{job_id}",
-                                target_id=fail_entity_id,
-                                relation_type="caused_by",
-                                content={"reason": exit_reason},
-                            )
-                        )
-                    except Exception as edge_exc:
-                        logger.warning(
-                            "caused_by edge write failed "
-                            "source_node=%s (job/entity) "
-                            "target_node=%s (failure/entity) "
-                            "relation=caused_by error=%r",
-                            f"prod-job-{job_id}",
-                            fail_entity_id,
-                            edge_exc,
-                            exc_info=True,
-                        )
+                    rows = _failure_rows(job, attempt_no, exit_reason)
+                    await _write_run_rows(KnowledgeStore(pool), *rows, job)
             except Exception:
                 logger.warning(
                     "ingest failure graph write aborted job=%s attempt_no=%s",
-                    job_id,
+                    job.job_id,
                     attempt_no,
                     exc_info=True,
                 )
@@ -6504,7 +6911,7 @@ def enqueue_ingest_failure(
             _fire_coroutine(_log_failure(), "ingest_failure_log")
         except Exception:
             logger.warning(
-                "ingest failure log scheduling failed job=%s", job_id, exc_info=True
+                "ingest failure log scheduling failed job=%s", job.job_id, exc_info=True
             )
     except Exception:
         logger.warning("enqueue_ingest_failure aborted", exc_info=True)

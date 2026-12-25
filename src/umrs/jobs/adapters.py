@@ -1934,13 +1934,7 @@ def enqueue_auto_ingest_failure(job: Any, attempt_no: int, exit_reason: str) -> 
     try:
         from .knowledge_adapters import enqueue_ingest_failure
 
-        enqueue_ingest_failure(
-            job_id=job.job_id,
-            attempt_no=attempt_no,
-            exit_reason=exit_reason,
-            user_id=job.user_id,
-            project_id=job.project_id,
-        )
+        enqueue_ingest_failure(job, attempt_no=attempt_no, exit_reason=exit_reason)
         logger.info(
             "Auto-ingest skipped for failed job %s: %s",
             job.job_id,

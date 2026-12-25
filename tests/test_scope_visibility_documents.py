@@ -56,7 +56,7 @@ class Documents(World):
         assert stored.failed == []
         return str(descs[0]["artifact_id"])
 
-    def understand(self, path: str | None, art: str, *facts: str, actor: str = "agent") -> None:
+    def understand(self, path: str | None, art: str, *facts: str, actor: str = "agent") -> Any:
         content = {"artifact_id": art}
         nodes = [KnowledgeNode(f"node-file-{art}", self.project, art, "file", content=content)]
         edges = []
@@ -71,6 +71,7 @@ class Documents(World):
         scope = ka._job_scope(self.job(path), self.project)
         store = KnowledgeStore(_FetchPool())
         assert asyncio.run(ka._write_rows(store, nodes, edges, art, result, scope)), result
+        return result
 
     def embed(self, path: str | None, art: str, *texts: str, **spec: Any) -> None:
         chunks = [{"text": t, "start": 0, "end": len(t)} for t in texts]
@@ -288,6 +289,87 @@ def test_a_reembed_keeps_new_chunks_in_the_documents_scope(world: Documents) -> 
     world.embed(None, art, "zeolite IL-6", "one more chunk", reason="knowledge_reindex")
     assert world.every_tag() == {("proposed", SIBLING)}
     assert f"node-chunk-{art}-1" in world.tags("knowledge_nodes", "node_id")
+
+
+# ── rows a person established in a work level's document (ADR-118 D-7) ───────
+
+
+def _establish(node: str) -> None:
+    store = KnowledgeStore(_FetchPool())
+    assert asyncio.run(store.establish_node(node, established_by="alice"))
+
+
+@pytest.mark.parametrize(("path", "tag"), [(OWN, "s-1"), (None, None)])
+def test_a_second_agent_keeps_an_established_row_and_tags_only_what_it_adds(
+    world: Documents, path: str | None, tag: str | None
+) -> None:
+    art = world.ingest(SIBLING, "loop")
+    world.whole(SIBLING, art)
+    reviewed = f"node-sem-zeolite-{art}"
+    _establish(reviewed)
+    assert world.ingest(path, "again") == art
+    result = world.understand(path, art, "zeolite", "new")
+    assert (result.established_kept, result.nodes_created, result.edges_created) == (1, 2, 2)
+    nodes = world.tags("knowledge_nodes", "node_id")
+    assert nodes.pop(reviewed) == ("established", SIBLING)
+    assert f"node-sem-new-{art}" in nodes
+    assert set(nodes.values()) == {("proposed", tag)}
+
+
+def test_a_reindex_of_a_partly_reviewed_document_opens_no_new_chunk(world: Documents) -> None:
+    """Its file node and first chunk are established, the rest is the loop's."""
+    art = world.ingest(SIBLING, "loop")
+    world.understand(SIBLING, art)
+    world.embed(SIBLING, art, "one", "two", origin_actor="agent")
+    for node in (f"node-file-{art}", f"node-chunk-{art}-0"):
+        _establish(node)
+    world.embed(None, art, "one", "two", "three", reason="knowledge_reindex")
+    nodes = world.tags("knowledge_nodes", "node_id")
+    assert [nodes[f"node-chunk-{art}-{i}"] for i in range(3)] == [
+        ("established", SIBLING),
+        ("proposed", SIBLING),
+        ("proposed", SIBLING),
+    ]
+
+
+@pytest.mark.parametrize("act", ["establish", "share"])
+def test_a_person_acts_on_a_document_while_an_embed_job_writes_it(
+    world: Documents, monkeypatch: pytest.MonkeyPatch, act: str
+) -> None:
+    """Both sides lock the artifact, then its nodes: the person waits, no
+    deadlock, and nothing the job adds is missed."""
+    art = world.ingest(SIBLING, "loop")
+    world.whole(SIBLING, art)
+    acts = {
+        "establish": lambda: _establish(f"node-chunk-{art}-0"),
+        "share": lambda: world.ingest(None, "person"),
+    }
+    write, person = ka._write_chunk, []
+
+    async def with_a_person(*args: Any) -> Any:
+        if not person:
+            person.append(asyncio.create_task(asyncio.to_thread(acts[act])))
+            await asyncio.sleep(0.5)
+            assert not person[0].done()
+        return await write(*args)
+
+    async def both() -> None:
+        chunks = [{"text": t, "start": 0, "end": len(t)} for t in ("new one", "new two")]
+        embedded = {"chunks": chunks, "vectors": [_VECTOR] * 2}
+        job = world.job(SIBLING, origin_actor="agent")
+        store, result = KnowledgeStore(_FetchPool()), ka.KnowledgeEmbedResult()
+        await ka._write_embedded_chunks(store, art, world.project, "", embedded, result, job)
+        await person[0]
+
+    monkeypatch.setattr(ka, "_write_chunk", with_a_person)
+    asyncio.run(both())
+    if act == "share":
+        assert world.every_tag() == {("proposed", None)}
+        return
+    assert world.tags("knowledge_artifacts", "artifact_id")[art] == ("established", SIBLING)
+    chunks = world.tags("knowledge_nodes", "node_id")
+    assert chunks[f"node-chunk-{art}-0"] == ("established", SIBLING)
+    assert chunks[f"node-chunk-{art}-1"] == ("proposed", SIBLING)
 
 
 # ── the label of a hidden node ──────────────────────────────────────────────

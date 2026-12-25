@@ -9,6 +9,7 @@ Hermetic: fake chat, fake stores, fake ontology and entity-resolution modules.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sys
 from types import SimpleNamespace
@@ -695,6 +696,7 @@ def _run_job(monkeypatch, *, er_module: Any, spec: dict[str, Any] | None = None,
     monkeypatch.setattr(ka, "_next_ir_version", lambda *_a: asyncio.sleep(0, 1))
     monkeypatch.setattr(ka, "_retire_older_irs", no)
     monkeypatch.setattr(ka, "_already_understood", not_yet)
+    monkeypatch.setattr(ka, "_artifact_ir_lock", lambda *_a: contextlib.nullcontext())
     if llm != "real":
         monkeypatch.setattr(ka, "_llm_extract_document", llm or fake_llm)
     monkeypatch.setattr(ka, "_derive_a2l_link", lambda *_a, **_k: None)

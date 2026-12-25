@@ -166,16 +166,17 @@ def _member_projects(conn: Any, user_id: str) -> set[str]:
     return live_project_ids(conn, record, user_id)
 
 
-def is_live_member(user_id: str, project_id: str) -> bool:
+def is_live_member(user_id: str, project_id: str, *, pool: Any = None) -> bool:
     """Is *user_id* a live member (or owner) of *project_id* (ADR-097 D-1)?
-    A commons project has no members. Raises when that cannot be read."""
+    A commons project has no members. Raises when that cannot be read.
+    *pool*: the caller's own, else the process default."""
     if not user_id or not project_id or project_id in COMMONS_PROJECTS:
         return False
 
     def work(conn: Any) -> bool:
         return project_id in _member_projects(conn, user_id)
 
-    return bool(_borrowed(_default_pool(), work, absent=False))
+    return bool(_borrowed(pool or _default_pool(), work, absent=False))
 
 
 def _project_entries_for(conn: Any, user_id: str) -> list[str]:

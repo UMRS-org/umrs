@@ -128,7 +128,7 @@ class TestUpsertCarriesTier:
             status="proposed",
         )
         await KnowledgeStore(_Pool()).upsert_node(node)
-        update_clause = sql_seen["sql"].split("ON CONFLICT")[1]
+        update_clause = sql_seen["sql"].split("ON CONFLICT")[1].split("WHERE")[0]
         assert "status" not in update_clause  # promotion only via establish seam
 
 

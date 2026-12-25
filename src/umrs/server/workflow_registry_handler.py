@@ -29,12 +29,14 @@ from typing import TYPE_CHECKING, Any
 
 from umrs_protocol.endpoint_policy import is_gate_step
 
+from umrs.knowledge.run_graph import admitted_run_graph
 from umrs.server import workflow_batch
 from umrs.server.run_endpoint_listing import (
     check_trigger_overrides,
     run_starts_endpoints,
     trigger_endpoint_plan,
 )
+from umrs.server.selection_verify import queue_verification
 from umrs.server.workflow_catalog_versions import (
     CATALOG_LAYOUT,
     PENDING_KEY,
@@ -1510,6 +1512,37 @@ def _existing_durable_job(
     return _serialized_durable_job(store, job) if job is not None else None
 
 
+def _run_graph(
+    job_backend: DurableJobCommandBackend | None,
+    existing_job: dict[str, Any] | None,
+    graph_id: Any,
+    **identity: Any,
+) -> str | None:
+    """The graph a run names, checked. A repeated plan commit is answered from
+    the caller's own row of that plan (*identity*), whatever became of the
+    graph since: it starts nothing, and each job that writes checks again."""
+    if (
+        graph_id
+        and existing_job
+        and _job_matches_grant_replay(existing_job, allow_planned=True, **identity)
+        and existing_job["spec"].get("graph_id") == graph_id
+    ):
+        return graph_id
+    return admitted_run_graph(
+        getattr(job_backend, "store_pool", None),
+        graph_id,
+        user_id=identity["client_id"],
+        project_id=identity["verified_project"],
+    )
+
+
+def _stamp_graph(spec: dict[str, Any], graph_id: str | None) -> None:
+    """Record where the ingest of the outputs writes (plan slice K5); a run
+    that names no graph keeps the spec, and so the key, it had."""
+    if graph_id:
+        spec["graph_id"] = graph_id
+
+
 def _submit_durable_workflow_run(
     *,
     client_id: str,
@@ -1528,6 +1561,7 @@ def _submit_durable_workflow_run(
     scope: dict[str, str] | None = None,
     origin_actor: Any = None,
     existing_job: dict[str, Any] | None = None,
+    graph_id: str | None = None,
 ) -> str:
     spec: dict[str, Any] = {
         "workflow_name": workflow_name,
@@ -1554,6 +1588,7 @@ def _submit_durable_workflow_run(
 
     stamp_origin_session(spec, origin_session_id)
     _stamp_scope(spec, scope)
+    _stamp_graph(spec, graph_id)
     # ADR-118 D-7: the ingest of the run's outputs inherits who asked for it.
     stamp_origin_actor("workflow_run", spec, origin_actor)
     if existing_job is None:
@@ -2207,6 +2242,7 @@ def _durable_admission_answer(
         # No trust needed: the stamp only ever lowers the tier.
         origin_actor=payload.get("_origin_actor"),
         existing_job=existing_job,
+        graph_id=payload.get("graph_id"),
     )
     if refused and _response_field(answer, "status") != "ok":
         return None
@@ -2253,6 +2289,9 @@ def _run_refusal(exc: ValueError) -> str:
     code = getattr(exc, "code", None)
     if code:
         body["code"] = code
+    verification = getattr(exc, "verification", None)
+    if verification:
+        body["verification"] = verification
     return json.dumps(body)
 
 
@@ -2275,6 +2314,8 @@ def _handle_run_workflow(
       - version: str — optional, the version to run (ADR-113 D-3); without
         one, the caller's default version
       - params: dict — additional runtime parameters (e.g. bucket alias)
+      - graph_id: str — optional, the knowledge graph the outputs go to; only
+        with a verified project, so refused by name for a ZMQ client
 
     Resolution is owner-scoped (ADR-074 D-8): the caller's own workflow or a
     ``system`` one; another owner's only when ``caller_is_admin``.
@@ -2294,7 +2335,8 @@ def _handle_run_workflow(
     objects read and frozen here, for every caller (HTTP trigger, plan
     commit, run definition, ZMQ): the run's parameters then carry the input
     manifest the server built, and a selection it cannot attest is refused
-    by name (``selection.*``). ``ingest`` is set only by
+    by name (``selection.*``); never-hashed objects are queued for
+    verification then (``selection.input_verifying``). ``ingest`` is set only by
     :func:`run_ingest_workflow`, whose parameters the server composed: it
     freezes nothing.
     """
@@ -2335,9 +2377,29 @@ def _handle_run_workflow(
             project=caller_project,
             internal=ingest,
         )
+        existing_job = _existing_durable_job(job_backend, params, idempotency_key)
+        payload["graph_id"] = _run_graph(
+            job_backend,
+            existing_job,
+            payload.get("graph_id"),
+            client_id=client_id,
+            workflow_name=str(target.entry.get("name")),
+            params=params,
+            workflow_version=target.version,
+            source_sha256=target.digest,
+            verified_project=caller_project,
+            idempotency_key=idempotency_key,
+        )
     except ValueError as exc:
-        return _run_refusal(exc)
-    existing_job = _existing_durable_job(job_backend, params, idempotency_key)
+        return _run_refusal(
+            queue_verification(
+                exc,
+                getattr(job_backend, "job_store", None),
+                owner=client_id,
+                project=caller_project,
+                graph_id=payload.get("graph_id"),
+            )
+        )
     admission, refused = _hpc_admission(
         target,
         client_id,

@@ -24,6 +24,7 @@ from typing import Any
 
 from umrs.scopes.visibility import ReadScope
 
+from .actors import keep_established_sql, row_written
 from .graph_registry import default_graph_id
 from .term_registry import SnapshotCache
 from .typed_write import (
@@ -73,7 +74,8 @@ _UPSERT_NODE_SQL = f"""INSERT INTO knowledge_nodes
     source_ir, created_at, updated_at, graph_id, status, confidence)
    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
    ON CONFLICT (node_id) DO UPDATE
-   SET content = {_MERGED_CONTENT_SQL}, content_hash = $6, source_ir = $7, updated_at = $9"""
+   SET content = {_MERGED_CONTENT_SQL}, content_hash = $6, source_ir = $7, updated_at = $9
+   {keep_established_sql("knowledge_nodes")}"""
 
 # ADR-093 D-6 (0120): a chunk's search_text is the new text when one is
 # given; without one the stored text survives only while the content it was
@@ -93,7 +95,8 @@ _UPSERT_NODE_TEXT_SQL = f"""INSERT INTO knowledge_nodes
             AND knowledge_nodes.content->'header' IS NOT DISTINCT FROM EXCLUDED.content->'header'
             AND knowledge_nodes.content->'header_chars' IS NOT DISTINCT FROM EXCLUDED.content->'header_chars'
            THEN knowledge_nodes.search_text
-       END"""
+       END
+   {keep_established_sql("knowledge_nodes")}"""
 
 _SEARCH_TEXT_PROBE_SQL = (
     "SELECT EXISTS (SELECT 1 FROM pg_attribute "
@@ -650,6 +653,7 @@ class KnowledgeStore:
         content: dict[str, Any],
         content_hash: str,
         version: int = 1,
+        status: str = "current",
     ) -> bool:
         """Insert IR write-once (ON CONFLICT DO NOTHING for idempotency).
 
@@ -660,7 +664,7 @@ class KnowledgeStore:
                 result = await conn.execute(
                     """INSERT INTO knowledge_ir
                        (ir_id, artifact_id, version, ir_type, content, content_hash, status)
-                       VALUES ($1, $2, $3, $4, $5, $6, 'current')
+                       VALUES ($1, $2, $3, $4, $5, $6, $7)
                        ON CONFLICT (ir_id) DO NOTHING""",
                     ir_id,
                     artifact_id,
@@ -668,6 +672,7 @@ class KnowledgeStore:
                     ir_type,
                     content,
                     content_hash,
+                    status,
                 )
                 inserted = result != "INSERT 0 0"
                 return inserted
@@ -693,25 +698,24 @@ class KnowledgeStore:
 
     async def _typed_node_written(
         self, node: KnowledgeNode, conn: Any, writer: str
-    ) -> bool:
-        """ADR-081 W2a: write ``node`` typed when the registry allows it.
-        False = the caller writes the untyped fallback (no 0147, or no seed).
+    ) -> bool | None:
+        """ADR-081 W2a: write ``node`` typed when the registry allows it;
+        whether the row was written. None = the caller writes the untyped
+        fallback (no 0147, or no seed).
         Raises OntologyViolationError for an enforce-mode graph."""
         async with self._typed_tx(conn) as db:
             if not await _has_typed_columns(self._pool, db):
-                return False
-            prepared = await write_typed_node(db, self._snapshots, node, writer=writer)
-            return prepared is not None
+                return None
+            return await write_typed_node(db, self._snapshots, node, writer=writer)
 
     async def _typed_edge_written(
         self, edge: KnowledgeEdge, conn: Any, writer: str
-    ) -> bool:
+    ) -> bool | None:
         """The edge twin of :meth:`_typed_node_written`."""
         async with self._typed_tx(conn) as db:
             if not await _has_typed_columns(self._pool, db):
-                return False
-            prepared = await write_typed_edge(db, self._snapshots, edge, writer=writer)
-            return prepared is not None
+                return None
+            return await write_typed_edge(db, self._snapshots, edge, writer=writer)
 
     async def upsert_typed(
         self, batch: WriteBatch, *, conn: Any = None
@@ -758,8 +762,11 @@ class KnowledgeStore:
         *,
         conn: Any = None,
         writer: str = "store.upsert_node",
-    ) -> None:
+    ) -> bool:
         """Upsert a knowledge graph node (graph-scoped; first-write wins graph).
+
+        Returns False when nothing was written: an agent's proposed row never
+        changes an established one (``actors.keep_established_sql``).
 
         D-35 (0106): status/confidence ride the row — an agent/loop-written
         node upserted with ``status='proposed'`` stays proposed; the ON
@@ -783,12 +790,13 @@ class KnowledgeStore:
         nodes take exactly the pre-W2a statements.
         """
         if is_typed_node(node):
-            if await self._typed_node_written(node, conn, writer):
-                return
+            written = await self._typed_node_written(node, conn, writer)
+            if written is not None:
+                return written
             node = untyped_fallback(node)
-        await self._upsert_node_untyped(node, conn)
+        return await self._upsert_node_untyped(node, conn)
 
-    async def _upsert_node_untyped(self, node: KnowledgeNode, conn: Any = None) -> None:
+    async def _upsert_node_untyped(self, node: KnowledgeNode, conn: Any = None) -> bool:
         """The pre-W2a node upsert (see :meth:`upsert_node`)."""
         async with self._using(conn) as db:
             ts = _utcnow()
@@ -807,9 +815,12 @@ class KnowledgeStore:
                 node.confidence,
             ]
             if _carries_search_text(node) and await _has_search_text(self._pool, db):
-                await db.execute(_UPSERT_NODE_TEXT_SQL, *params, node.search_text)
+                status = await db.execute(
+                    _UPSERT_NODE_TEXT_SQL, *params, node.search_text
+                )
             else:
-                await db.execute(_UPSERT_NODE_SQL, *params)
+                status = await db.execute(_UPSERT_NODE_SQL, *params)
+            return row_written(status)
 
     async def upsert_edge(
         self,
@@ -817,9 +828,10 @@ class KnowledgeStore:
         *,
         conn: Any = None,
         writer: str = "store.upsert_edge",
-    ) -> None:
+    ) -> bool:
         """Upsert a knowledge graph edge (graph-scoped; D-35 tiers as nodes).
-        ``conn`` joins the caller's transaction.
+        ``conn`` joins the caller's transaction. Returns False when nothing
+        was written, as :meth:`upsert_node`.
 
         ADR-081 W2a (KN-S7): an edge with ``relation_class`` is a typed write
         (``prepare_edge``: an unknown relation becomes ``r4:relatedTo`` with
@@ -827,21 +839,23 @@ class KnowledgeStore:
         registry it is written untyped. ``relation_type`` keeps the writer's
         raw text either way."""
         if is_typed_edge(edge):
-            if await self._typed_edge_written(edge, conn, writer):
-                return
+            written = await self._typed_edge_written(edge, conn, writer)
+            if written is not None:
+                return written
             edge = replace(edge, relation_class=None)
-        await self._upsert_edge_untyped(edge, conn)
+        return await self._upsert_edge_untyped(edge, conn)
 
-    async def _upsert_edge_untyped(self, edge: KnowledgeEdge, conn: Any = None) -> None:
+    async def _upsert_edge_untyped(self, edge: KnowledgeEdge, conn: Any = None) -> bool:
         """The pre-W2a edge upsert (see :meth:`upsert_edge`)."""
         async with self._using(conn) as db:
-            await db.execute(
-                """INSERT INTO knowledge_edges
+            status = await db.execute(
+                f"""INSERT INTO knowledge_edges
                    (edge_id, project_id, source_id, target_id, relation_type, content,
                     graph_id, status, confidence)
                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                    ON CONFLICT (edge_id) DO UPDATE
-                   SET content = $6""",
+                   SET content = $6
+                   {keep_established_sql("knowledge_edges")}""",
                 edge.edge_id,
                 edge.project_id,
                 edge.source_id,
@@ -852,6 +866,7 @@ class KnowledgeStore:
                 edge.status,
                 edge.confidence,
             )
+            return row_written(status)
 
     async def establish_node(
         self,

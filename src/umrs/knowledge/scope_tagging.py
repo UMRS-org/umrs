@@ -53,9 +53,11 @@ _LOCK_DOCUMENT_SQL = (
     "SELECT 1 FROM knowledge_artifacts"
     " WHERE artifact_id = $1 AND project_id = $2 FOR NO KEY UPDATE"
 )
+# A run's record of the artifact has the artifact's id in the default graph.
 _DOCUMENT_NODES = (
     "SELECT d.node_id FROM knowledge_nodes d WHERE d.project_id = $2"
-    " AND d.content->>'artifact_id' = $1 AND d.graph_id = ANY($3::text[])"
+    " AND (d.content->>'artifact_id' = $1 OR d.node_id = $1)"
+    " AND d.graph_id = ANY($3::text[])"
 )
 #: Table -> (tier column, the rows of one document: $1 artifact, $2 project,
 #: $3 graphs). The artifact is one row for every graph.

@@ -461,7 +461,7 @@ def test_a_chunk_upsert_without_text_keeps_only_text_its_content_still_owns() ->
     _upsert(_AsyncPool(conn), _chunk_node(None))
     sql, params = conn.executed[-1]
     assert sql == store_mod._UPSERT_NODE_TEXT_SQL and params[12] is None
-    keep = sql[sql.index("search_text = CASE") :]
+    keep = sql[sql.index("search_text = CASE") : sql.rindex("WHERE")]
     for key in ("chunk_md5", "header", "header_chars"):
         assert (
             f"knowledge_nodes.content->'{key}' IS NOT DISTINCT FROM EXCLUDED.content->'{key}'"

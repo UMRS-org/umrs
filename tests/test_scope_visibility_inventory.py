@@ -72,6 +72,7 @@ EXCLUDED = {
     "api/rag_retrieve.py::_PROJECT_GRAPHS_SQL": "graph ids, read only to leave graphs out",
     "api/rag_spine.py::_SOURCE_REFS_SQL": _BY_ID,
     "jobs/knowledge_adapters.py": _WRITE,
+    "jobs/knowledge_ocr_chain.py": _WRITE,
     "jobs/reindex.py": _MAINTENANCE,
     "knowledge/access_scope.py::artifact_alive_predicate": "whether the row's artifact exists",
     "knowledge/artifact_delete.py": _WRITE,

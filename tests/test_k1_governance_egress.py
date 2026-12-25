@@ -20,6 +20,7 @@ fake resolver that maps test names to addresses.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -780,6 +781,7 @@ def _understand_rows(monkeypatch, origin: str) -> list[Any]:
 
     monkeypatch.setattr(ka, "_understand_input", _prepared)
     monkeypatch.setattr(ka, "_already_understood", _no)
+    monkeypatch.setattr(ka, "_artifact_ir_lock", lambda *_a: contextlib.nullcontext())
     monkeypatch.setattr(ka, "_nodes_edges_for_artifact", lambda *_a, **_k: ([node], [edge]))
     monkeypatch.setattr(
         ir_module,

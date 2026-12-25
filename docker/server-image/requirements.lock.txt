@@ -558,7 +558,9 @@ pyparsing==3.3.2 ; python_full_version >= '3.11.5'
 pypdf==7.4.2 ; python_full_version >= '3.11.5'
     # via umrs
 pypdfium2==5.15.2 ; python_full_version >= '3.11.5'
-    # via docling-slim
+    # via
+    #   docling-slim
+    #   umrs
 python-dateutil==2.9.0.post0 ; python_full_version >= '3.11.5'
     # via
     #   bentoml
