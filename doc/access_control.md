@@ -663,6 +663,38 @@ WHERE jsonb_typeof(auth_config) = 'object' AND auth_config <> '{}'
 Sealing does not reach database backups, so replace a credential that an old
 backup holds.
 
+## MCP Servers at a Private Address
+
+UMRS calls a registered MCP server at a public address. A private one
+(loopback, `10.0.0.0/8` and the like) needs both of these:
+
+- `MCP_URL_ALLOWLIST` names it: networks and host names, separated by commas,
+  for example `127.0.0.1/32,tools.example.org`. An entry covers every port of
+  that address.
+- The server is global: an administrator registered it without a `project_id`.
+  All projects can call it.
+
+A project's own server is refused at a private address, whatever the list
+says and whoever registered it, because an entry covers every port. The rule
+holds at registration (422 `mcp.unprocessable`), at every tool call and at the
+health check of an `mcp_server` job, for an address and for a name that
+resolves to one. A redirect is never followed. A project that needs its own
+server on the front end uses `placement: frontend` (below).
+
+Upgrading (2026-12-26): older versions applied the list to every server.
+`MCP_URL_ALLOWLIST` keeps its value, and global servers keep working. A
+project's server at a private address stops: calls and health checks are
+refused. This query lists the project servers to look at (a host name can
+resolve to a private address too):
+
+```sql
+SELECT project_id, name, url FROM mcp_servers
+WHERE COALESCE(TRIM(project_id), '') <> '' AND placement <> 'frontend';
+```
+
+To keep one, register it again as an administrator without a `project_id`, and
+delete the project's row, which otherwise goes before the global one.
+
 ## MCP Front-End Instances
 
 A server registered with `placement: frontend` runs as an instance that UMRS
@@ -701,6 +733,7 @@ Focused coverage lives in:
 - `tests/test_project_provider_gates.py`
 - `tests/test_sources_routes.py`
 - `tests/test_mcp_credentials_sealed.py`
+- `tests/test_mcp_egress_guard.py`
 - `tests/test_mcp_instances_api.py`
 - `tests/test_mcp_call_instance.py`
 - `tests/test_source_records.py`

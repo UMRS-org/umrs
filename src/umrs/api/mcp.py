@@ -32,6 +32,7 @@ from pydantic import BaseModel, Field
 from ..mcp import credential_seal as mcp_credentials
 from ..mcp import egress as mcp_egress
 from ..mcp import instances as mcp_instances
+from ..mcp.project_scope import is_global
 from ..mcp.store import (
     MCPServerNotFoundError,
     MCPServerOwnershipError,
@@ -50,7 +51,14 @@ _BLOCKED_HOSTNAMES = {
 }
 
 
-def _check_blocked_ip(hostname: str) -> None:
+#: Ends every refusal of a non-public address.
+_PRIVATE_HELP = (
+    "a private address is called only for a server that an administrator "
+    "registered for all projects (no project_id) and that MCP_URL_ALLOWLIST names"
+)
+
+
+def _check_blocked_ip(hostname: str, global_server: bool) -> None:
     """Raise 422 when the hostname parses as an IP that is not a public address.
 
     A host name is judged where it resolves: at registration by
@@ -59,32 +67,37 @@ def _check_blocked_ip(hostname: str) -> None:
         ipaddress.ip_address(hostname)
     except ValueError:
         return
-    refusal = mcp_egress.address_refusal(hostname)
+    refusal = mcp_egress.address_refusal(hostname, is_global=global_server)
     if refusal:
         raise_typed(
             PlatformError.mcp(
                 "unprocessable",
-                f"MCP server URL resolves to a blocked network: {refusal}",
+                f"MCP server URL resolves to a blocked network: {refusal}; "
+                f"{_PRIVATE_HELP}",
             )
         )
 
 
-async def _refuse_blocked_resolution(url: str) -> None:
+async def _refuse_blocked_resolution(url: str, global_server: bool = False) -> None:
     """Registration: a name that resolves to a non-public address is refused."""
     hostname = urllib.parse.urlparse(url).hostname or ""
-    refusal = await mcp_egress.resolve_refusal(hostname)
+    refusal = await mcp_egress.resolve_refusal(hostname, is_global=global_server)
     if refusal:
         raise_typed(
-            PlatformError.mcp("unprocessable", f"MCP server URL is blocked: {refusal}")
+            PlatformError.mcp(
+                "unprocessable",
+                f"MCP server URL is blocked: {refusal}; {_PRIVATE_HELP}",
+            )
         )
 
 
-def _validate_mcp_url(url: str) -> None:
+def _validate_mcp_url(url: str, global_server: bool = False) -> None:
     """
     Validate MCP server URL to prevent SSRF attacks.
 
     Blocks:
-    - Private/internal IP ranges (RFC 1918, link-local, loopback)
+    - Private/internal IP ranges (RFC 1918, link-local, loopback), except what
+      MCP_URL_ALLOWLIST names for a global server
     - Cloud metadata endpoints (169.254.169.254, metadata.google.internal)
     - Non-HTTP(S) schemes
     - URLs without a hostname
@@ -118,7 +131,7 @@ def _validate_mcp_url(url: str) -> None:
             )
         )
 
-    _check_blocked_ip(hostname)
+    _check_blocked_ip(hostname, global_server)
 
 
 logger = logging.getLogger(__name__)
@@ -497,8 +510,8 @@ async def register_server(
     req = _enforce_registration_scope(request, req)
 
     # SSRF protection: validate URL before storing
-    _validate_mcp_url(req.url)
-    await _refuse_blocked_resolution(req.url)
+    _validate_mcp_url(req.url, is_global(req))
+    await _refuse_blocked_resolution(req.url, is_global(req))
 
     # Governance: quota check before registration
     from .governance import check_quota
@@ -809,6 +822,9 @@ async def call_tool(
             request.arguments,
             metadata=request.metadata,
             auth_headers=_upstream_auth_headers(server),
+            post=functools.partial(
+                _post_tool_call_once, global_server=is_global(server)
+            ),
         )
         return ToolCallResponse(
             content=result.get("content", []),
@@ -1047,7 +1063,9 @@ class _MCPProxyError(Exception):
     """Error proxying request to MCP server."""
 
 
-async def _discover_server_tools(url: str) -> list[dict[str, Any]]:
+async def _discover_server_tools(
+    url: str, global_server: bool = False
+) -> list[dict[str, Any]]:
     """Try to discover tools from an HTTP MCP server."""
     if not url.startswith("http"):
         return []
@@ -1055,8 +1073,10 @@ async def _discover_server_tools(url: str) -> list[dict[str, Any]]:
     timeout = aiohttp.ClientTimeout(total=5)
     tools_url = f"{url.rstrip('/')}/tools"
     try:
-        _validate_mcp_url(url)
-        async with mcp_egress.checked_session(timeout) as session:
+        _validate_mcp_url(url, global_server)
+        async with mcp_egress.checked_session(
+            timeout, is_global=global_server
+        ) as session:
             async with session.get(tools_url, allow_redirects=False) as response:
                 if response.status != 200:
                     return []
@@ -1131,14 +1151,18 @@ async def _post_tool_call_once(
     payload: dict[str, Any],
     tool_name: str,
     extra_headers: dict[str, str] | None = None,
+    *,
+    global_server: bool = False,
 ) -> tuple[str, Any]:
     """One proxy attempt.
 
     Returns ("ok", result) when the tool call succeeded, ("retry", None) for
     a retryable HTTP error. Raises _MCPProxyError on hard failures.
     """
-    _validate_mcp_url(url)
-    async with mcp_egress.checked_session(session_timeout) as session:
+    _validate_mcp_url(url, global_server)
+    async with mcp_egress.checked_session(
+        session_timeout, is_global=global_server
+    ) as session:
         return await _send_tool_call(session, url, payload, tool_name, extra_headers)
 
 
