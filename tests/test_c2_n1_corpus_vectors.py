@@ -34,6 +34,7 @@ from fastapi.testclient import TestClient
 from umrs.api.files import get_project_id
 from umrs.api.knowledge_attrition import _report_for_project, router
 from umrs.knowledge.bundle_export import KnowledgeExportEngine
+from umrs.knowledge.store import KnowledgeNode
 
 _MIGRATIONS = Path(__file__).resolve().parents[1] / "src" / "umrs" / "migrations"
 
@@ -144,11 +145,14 @@ def _export_store(pool: _ExportPool) -> SimpleNamespace:
     async def _none(**_kw: Any) -> list[Any]:
         return []
 
+    async def _nodes(**_kw: Any) -> list[Any]:
+        return [KnowledgeNode(f"n{i}", "pa", f"N{i}", "chunk") for i in range(3)]
+
     return SimpleNamespace(
         _pool=pool,
         list_artifacts=_empty_page,
         list_irs=_none,
-        list_nodes=_none,
+        list_nodes=_nodes,
         list_edges=_none,
     )
 

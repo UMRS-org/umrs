@@ -26,7 +26,7 @@ ADR-031 Invariant 4 ("derived, never stored per-plane").
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -50,19 +50,22 @@ SELECT node_id, content->>'document_id', content->>'s3_object'
    AND content->>'kind' = 'chunk'
 """
 
-# The document and chunk nodes this reader does not see (ADR-108 D-4).
+# The nodes this reader does not see: another work level's proposal (ADR-108
+# D-4), or a row of a graph that is not among the ones it reads.
 _HIDDEN_SQL = """
 SELECT node_id
   FROM knowledge_nodes
  WHERE project_id = %s
-   AND content->>'kind' IN ('document', 'chunk')
-   AND {visible} IS NOT TRUE
+   AND ({visible} IS NOT TRUE OR graph_id <> ALL(coalesce(%s::text[], ARRAY[graph_id])))
 """
 
+# Not the vectors of another project's nodes: a caller must not count them.
 _VECTORS_SQL = """
-SELECT node_id, count(*)
-  FROM knowledge_node_embeddings
- GROUP BY node_id
+SELECT v.node_id, count(*)
+  FROM knowledge_node_embeddings v
+  LEFT JOIN knowledge_nodes n ON n.node_id = v.node_id
+ WHERE n.node_id IS NULL OR n.project_id = %s
+ GROUP BY v.node_id
 """
 
 _CATALOGUE_BY_FILENAME_SQL = """
@@ -198,10 +201,11 @@ def _collect_docs_and_chunks(
 
 
 def _merge_vectors(
-    pool: Any, assets: dict[str, Asset]
+    pool: Any, project_id: str, assets: dict[str, Asset]
 ) -> tuple[dict[str, int], list[str]]:
     vector_by_chunk = {
-        str(node_id): int(rows or 0) for node_id, rows in _rows(pool, _VECTORS_SQL, ())
+        str(node_id): int(rows or 0)
+        for node_id, rows in _rows(pool, _VECTORS_SQL, (project_id,))
     }
     chunk_ids: set[str] = set()
     for asset in assets.values():
@@ -246,10 +250,13 @@ def _finalize(assets: dict[str, Asset], catalogue_available: bool) -> None:
         classify(asset)
 
 
-def _hidden_nodes(pool: Any, project_id: str, reads: ReadScope) -> set[str]:
+def _hidden_nodes(
+    pool: Any, project_id: str, reads: ReadScope, graphs: Collection[str] | None
+) -> set[str]:
     visible, params = reads.rows()
     sql = _HIDDEN_SQL.format(visible=visible)
-    return {str(row[0]) for row in _rows(pool, sql, (project_id, *params))}
+    listed = None if graphs is None else list(graphs)
+    return {str(row[0]) for row in _rows(pool, sql, (project_id, *params, listed))}
 
 
 def _seen(asset: Asset, hidden: set[str]) -> bool:
@@ -257,12 +264,17 @@ def _seen(asset: Asset, hidden: set[str]) -> bool:
 
 
 def scan_project(
-    pool: Any, project_id: str, reads: ReadScope = NO_SCOPE
+    pool: Any,
+    project_id: str,
+    reads: ReadScope = NO_SCOPE,
+    graphs: Collection[str] | None = None,
 ) -> ReconcileReport:
     """Read the three planes for one project + classify every asset.
 
     The report names an asset only when ``reads`` sees a node of it: another
     work level's proposals and discarded ones are neither named nor counted.
+    ``graphs`` (with '' for the rows without a graph id) does the same for the
+    graphs: None is an operator's own scan, over all of them.
     The state of an asset that is named comes from all of its rows, so an
     established document whose chunks are still proposed is not broken.
 
@@ -273,16 +285,16 @@ def scan_project(
         raise RuntimeError("reconciliation requires the shared umrs_db pool")
 
     assets, orphaned_chunks = _collect_docs_and_chunks(pool, project_id)
-    _vector_map, orphaned_vectors = _merge_vectors(pool, assets)
+    _vector_map, orphaned_vectors = _merge_vectors(pool, project_id, assets)
     catalogue_available = _attach_catalogue(pool, project_id, assets)
     _finalize(assets, catalogue_available)
     # Read last: a row tagged after the lists above is not in them.
-    hidden = _hidden_nodes(pool, project_id, reads)
+    hidden = _hidden_nodes(pool, project_id, reads, graphs)
 
     return ReconcileReport(
         project_id=project_id,
         assets=[a for a in assets.values() if _seen(a, hidden)],
-        orphaned_vectors=orphaned_vectors,
+        orphaned_vectors=[v for v in orphaned_vectors if v not in hidden],
         orphaned_chunks=[c for c in orphaned_chunks if c not in hidden],
         catalogue_available=catalogue_available,
     )

@@ -454,13 +454,15 @@ async def test_label_vectors_never_become_the_bundle_embedding_pin(db):
     from pathlib import Path
 
     from umrs.knowledge.bundle_export import KnowledgeExportEngine
+    from umrs.knowledge.bundle_graphs import copied_graphs
 
-    store, _pool, project = db
+    store, pool, project = db
     nodes = [_sem(project, f"n{i}", "art-a", f"N{i}") for i in range(4)]
     for i, node in enumerate(nodes):
         await store.upsert_node(node)
         await store.upsert_node_embedding(node.node_id, "/m/e5#label", [1.0, float(i)])
     await store.upsert_node_embedding(nodes[0].node_id, "/m/e5", [1.0, 0.0, 0.0])
     engine = KnowledgeExportEngine(store, Path("/nonexistent"))
+    engine._copied = await copied_graphs(pool, project)
     pin = await engine._pin_from_node_embeddings(project)
     assert pin is not None and pin["model_path"] == "/m/e5"

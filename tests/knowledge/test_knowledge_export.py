@@ -86,6 +86,8 @@ def fake_pool() -> MagicMock:
         return None
 
     async def fake_fetch(query: str, *args) -> list:
+        if "catalog_objects" in query:
+            return []
         if "knowledge_artifacts" in query and "ORDER BY" in query:
             return [
                 MagicMock(
@@ -182,13 +184,14 @@ def fake_pool() -> MagicMock:
         async def execute(self, *args, **kwargs):
             return await fake_execute(*args, **kwargs)
 
-    async def fake_acquire():
-        return FakeAcquireContext()
+    async def no_rows(_query: str, *_args) -> list:
+        return []
 
     async def fake_wait_closed():
         pass
 
-    pool.acquire = fake_acquire
+    pool.acquire = FakeAcquireContext
+    pool.fetch = no_rows
     pool.wait_closed = fake_wait_closed
 
     return pool
@@ -239,6 +242,7 @@ def fake_store(fake_pool) -> MagicMock:
         m.node_id = "node-001"
         m.project_id = "test-project"
         m.label = "TestClass"
+        m.graph_id, m.status, m.confidence = "", "established", 0.0
         m.node_type = "class"
         m.content = {}
         m.content_hash = "sha256-node"
@@ -252,8 +256,9 @@ def fake_store(fake_pool) -> MagicMock:
         m.edge_id = "edge-001"
         m.project_id = "test-project"
         m.source_id = "node-001"
-        m.target_id = "node-002"
+        m.target_id = "node-001"
         m.relation_type = "defines"
+        m.graph_id, m.status, m.confidence = "", "established", 0.0
         m.content = {}
         m.created_at = None
         return m
@@ -818,6 +823,9 @@ class TestBundleFormat:
                         "content": {},
                         "content_hash": "",
                         "source_ir": "ir-1",
+                        "graph_id": "",
+                        "status": "established",
+                        "confidence": 0.0,
                         "created_at": None,
                         "updated_at": None,
                     }
@@ -886,6 +894,7 @@ class TestBundleFormat:
             mock_cat.return_value = [
                 {
                     "id": "1",
+                    "s3_key": "test-project/cat1",
                     "name": "Cat1",
                     "project_id": "test-project",
                     "metadata": {},

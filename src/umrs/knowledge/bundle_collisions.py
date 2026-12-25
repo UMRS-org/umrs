@@ -29,9 +29,11 @@ documents          ir_id                     artifact_id, ir_type, version,
 documents          artifact_id + version     ir_id (the table's second key)
 nodes              node_id                   content_hash; a row without one
                                              on either side: label,
-                                             node_type, content, source_ir
+                                             node_type, content (without its
+                                             review), source_ir
 edges              edge_id                   source_id, target_id,
-                                             relation_type, content
+                                             relation_type, content (without
+                                             its review)
 node_embeddings    node_id (+ destination    content_hash; without one on
                    model)                    either side: dimension and the
                                              vector at float32 precision
@@ -47,7 +49,9 @@ a2l_refs          artifact + a2l_hash       a2l_id, source
 ADR-032 decides abort for the identity planes (artifacts, nodes); it is
 silent on the others, which take the same rule here. Not compared, on
 purpose: deployment-local fields (``source_ref``, timestamps, ``status``,
-the catalog row's ``state``) and node vectors the destination's embedder
+the catalog row's ``state``), the review state (``tier``, ``confidence``,
+``content.review``: a stored row keeps its own, and a row that was reviewed
+after the last import is still the same row) and node vectors the destination's embedder
 does not trust (those are never imported). ``embeddings.jsonl`` (legacy) is
 never imported and raw objects are content-addressed, so neither can
 collide. A2L timestamps and status are deployment-local; their restored
@@ -240,7 +244,9 @@ class PlaneView:
 
 def float32(vector: list[Any]) -> list[float]:
     """A vector at the precision pgvector stores it."""
-    return list(struct.unpack(f"{len(vector)}f", struct.pack(f"{len(vector)}f", *vector)))
+    return list(
+        struct.unpack(f"{len(vector)}f", struct.pack(f"{len(vector)}f", *vector))
+    )
 
 
 def _vector_text(value: Any) -> list[float]:
@@ -248,6 +254,22 @@ def _vector_text(value: Any) -> list[float]:
         return float32(value)
     text = str(value or "").strip().strip("[]")
     return float32([float(part) for part in text.split(",") if part.strip()])
+
+
+#: What a review writes into ``content`` (``store.establish_node`` / ``_edge``).
+REVIEW_KEYS = ("review", "aliases_reviewed")
+
+
+def unreviewed(content: Any) -> Any:
+    """``content`` without what a review wrote into it."""
+    content = _decoded(content)
+    if not isinstance(content, dict):
+        return content
+    return {key: value for key, value in content.items() if key not in REVIEW_KEYS}
+
+
+def _decode_reviewed(identity: dict[str, Any]) -> dict[str, Any]:
+    return {**identity, "content": unreviewed(identity.get("content"))}
 
 
 def _decode_vector(identity: dict[str, Any]) -> dict[str, Any]:
@@ -345,7 +367,7 @@ def _node_view(n: Normalisers) -> PlaneView:
                 "content_hash": node.content_hash,
                 "label": node.label,
                 "node_type": node.node_type,
-                "content": node.content,
+                "content": unreviewed(node.content),
                 "source_ir": node.source_ir,
             },
             parents,
@@ -362,6 +384,7 @@ def _node_view(n: Normalisers) -> PlaneView:
         "WHERE node_id = ANY($1::text[])",
         incoming=incoming,
         hash_decides=True,
+        decode=_decode_reviewed,
     )
 
 
@@ -374,7 +397,7 @@ def _edge_view(n: Normalisers) -> PlaneView:
                 "source_id": edge.source_id,
                 "target_id": edge.target_id,
                 "relation_type": edge.relation_type,
-                "content": edge.content,
+                "content": unreviewed(edge.content),
             },
         )
 
@@ -388,6 +411,7 @@ def _edge_view(n: Normalisers) -> PlaneView:
         "relation_type, content FROM knowledge_edges "
         "WHERE edge_id = ANY($1::text[])",
         incoming=incoming,
+        decode=_decode_reviewed,
     )
 
 
@@ -607,7 +631,9 @@ def _field_text(name: str, diff: dict[str, Any]) -> str:
     if "existing" not in diff:
         return f"{name}: incoming {diff['incoming']!r}"
     keys = f" (differs in {diff['keys']})" if diff.get("keys") else ""
-    return f"{name}: existing {diff['existing']!r} / incoming {diff['incoming']!r}{keys}"
+    return (
+        f"{name}: existing {diff['existing']!r} / incoming {diff['incoming']!r}{keys}"
+    )
 
 
 def _collision_line(collision: dict[str, Any]) -> str:
@@ -688,7 +714,11 @@ class Decisions:
         for kind, ref in item.parents:
             self.parents.setdefault(kind, set()).add(ref)
         seen = self._seen.setdefault((view.name, view.key_name), {})
-        mine = (line, str(item.identity.get("content_hash") or ""), _digest(item.identity))
+        mine = (
+            line,
+            str(item.identity.get("content_hash") or ""),
+            _digest(item.identity),
+        )
         first = seen.setdefault(item.key, mine)
         if first is mine:
             return False

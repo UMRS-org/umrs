@@ -212,7 +212,7 @@ marker.
 Key files: `src/umrs/knowledge/redaction.py`,
 `src/umrs/api/knowledge_redaction.py`, migration `0178_knowledge_redaction.sql`.
 
-### Exports and Work Levels
+### Exports, Work Levels and Review State
 
 A proposal written under a work level is visible only inside that level, and a
 discarded one nowhere (`src/umrs/scopes/visibility.py`). A knowledge bundle
@@ -249,6 +249,47 @@ follows the reader without a level, whoever asks for the export:
   `/umrs/rag/documents`, `/umrs/rag/stats`) show the proposals of work levels
   only to a caller who may write the graph or the project. A reader through a
   circle, a shared corpus or a shared catalog does not see them.
+
+**Private graphs.** A bundle holds the graphs that every member of the project
+may read, because every member can download it. The rule is the one of the graph
+routes, asked for a member without a name (`src/umrs/knowledge/bundle_graphs.py`).
+
+- The rows of a personal graph stay out, for its owner too: a bundle carries no
+  graphs, so they would arrive in the default graph of the target. A graph of
+  another project stays out unless its access list names this project.
+- A document stays out when every graph known to hold it does, with its text,
+  vectors, links, stored file, catalog row and the name of an unreviewed skill
+  made from it. A document that a shared graph holds too stays in, without what
+  the member saved with it (title, tags, session).
+- Nothing in the bundle or the answer counts them.
+- `GET /umrs/knowledge/reconcile` names and counts only documents in graphs that
+  its caller may read, and no vectors of another project.
+- Archives from before this rule may hold such rows. Delete the ones under
+  `<project>/knowledge-exports/`.
+
+**Review state.** An artifact, node or edge row of a bundle carries its `tier`
+(`proposed` or `established`), a node or edge its `confidence`.
+
+| Import | The rows arrive |
+|---|---|
+| By a person who may write the project, no work level | In the tier the bundle states |
+| The same, from a bundle without tiers | Established, as before. `review_state.not_stated` in the answer counts them |
+| By an agent with an approved proposal, or under a work level | All proposed, whatever the bundle states |
+
+- An established row keeps `review.established_by` and the evidence. That name is
+  of the source, so `review.imported_by` adds who imported it here. A proposed
+  row has no `review`.
+- A row that the target has already is never changed: not its tier, not its
+  review, not its content. An import does not raise a stored proposal either.
+- A server from before this rule ignores the fields and stores every row as
+  established.
+
+**One moment.** An export reads the database in one read-only snapshot and the
+object store after it. Each export job writes in a directory of its own,
+`<UMRS_KB_EXPORT_DIR>/<project>/<id>/<project>`, and removes it after the archive
+is published. A directory that stays belongs to an export whose archive could not
+be published. Files directly in `<UMRS_KB_EXPORT_DIR>/<project>` are from before
+this rule. An operator may delete both.
 
 ## Compute Isolation
 

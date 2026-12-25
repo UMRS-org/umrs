@@ -17,11 +17,12 @@ import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -5792,6 +5793,34 @@ def _chunk_text_kwargs(
     }
 
 
+def _export_folder(project_id: str) -> Path:
+    """A working directory of one export's own, inside the folder of the
+    project: an erasure deletes that folder (``redaction.StoredBundles``)."""
+    root = os.getenv("UMRS_KB_EXPORT_DIR", str(Path(os.getcwd()) / ".kb_exports"))
+    return Path(root) / project_id / uuid.uuid4().hex
+
+
+async def _exported(engine: Any, project_id: str, folder: Path) -> Any:
+    """Run the export; a failed one leaves no half-written directory."""
+    try:
+        return await engine.export_project(project_id)
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def _drop_working_copy(result: KnowledgeExportResult) -> None:
+    """The published archive is the export; what is not published stays for
+    an operator."""
+    if not result.archive_key:
+        return
+    bundle = Path(result.bundle_path)
+    shutil.rmtree(bundle, ignore_errors=True)
+    with suppress(OSError):
+        bundle.parent.rmdir()
+    result.bundle_path = ""
+
+
 class _ExportIntegrityMixin:
     """Shared export+integrity flow for the export backend's submit path."""
 
@@ -5816,14 +5845,10 @@ class _ExportIntegrityMixin:
                 degraded_reason=degraded_reason,
             )
         secret_key = os.getenv("UMRS_SECRET_KEY", "")
+        folder = _export_folder(project_id)
         engine = engine_cls(
             store=store_cls(pool),
-            output_dir=Path(
-                os.getenv(
-                    "UMRS_KB_EXPORT_DIR",
-                    str(Path(os.getcwd()) / ".kb_exports"),
-                )
-            ),
+            output_dir=folder,
             secret_key=secret_key,
             allow_unsigned=allow_unsigned,
             artifact_reader=_lazy_artifact_reader(),
@@ -5832,7 +5857,7 @@ class _ExportIntegrityMixin:
             raw_acknowledgement=(raw or {}).get("acknowledgement"),
             **_chunk_text_kwargs(chunk_text_spec, submitter),
         )
-        result = await engine.export_project(project_id)
+        result = await _exported(engine, project_id, folder)
         if secret_key and not result.degraded and result.bundle_path:
             ok = verify_fn(Path(result.bundle_path), secret_key)
             if not ok:
@@ -5931,6 +5956,7 @@ class KnowledgeExportBackend(OrchestratorBackend, _ExportIntegrityMixin):
                 submitter=job.user_id,
             )
             self._publish_archive(result, job.job_id)
+            _drop_working_copy(result)
             _write_result(attempt, result)
 
             degraded_suffix = (

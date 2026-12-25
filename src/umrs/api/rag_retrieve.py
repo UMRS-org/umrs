@@ -281,6 +281,15 @@ def hidden_graphs(request: Request, db: Any, project_id: str) -> tuple[str, ...]
     return tuple(g for g in graph_ids if graph_hidden(request, db, g, project_id))
 
 
+def readable_graphs(request: Request, db: Any, project_id: str) -> tuple[str, ...]:
+    """The graphs of the project's nodes that this caller may read, with ''
+    (the rows without a graph id). An allowlist: a graph that is filled after
+    this read is not in it."""
+    rows = query_rows(db, _PROJECT_GRAPHS_SQL, (project_id,))
+    ids = sorted({str(row[0]) for row in rows if row and row[0]})
+    return ("", *(g for g in ids if not graph_hidden(request, db, g, project_id)))
+
+
 def resolve_graphs(
     request: Request,
     db: Any,
