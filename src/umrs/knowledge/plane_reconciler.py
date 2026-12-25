@@ -30,6 +30,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from umrs.scopes.visibility import EVERY_ROW, NO_SCOPE, ReadScope
+
 logger = logging.getLogger("umrs.knowledge.plane_reconciler")
 
 # ── SQL (read-only) ─────────────────────────────────────────────────────
@@ -46,6 +48,15 @@ SELECT node_id, content->>'document_id', content->>'s3_object'
   FROM knowledge_nodes
  WHERE project_id = %s
    AND content->>'kind' = 'chunk'
+"""
+
+# The document and chunk nodes this reader does not see (ADR-108 D-4).
+_HIDDEN_SQL = """
+SELECT node_id
+  FROM knowledge_nodes
+ WHERE project_id = %s
+   AND content->>'kind' IN ('document', 'chunk')
+   AND {visible} IS NOT TRUE
 """
 
 _VECTORS_SQL = """
@@ -235,8 +246,25 @@ def _finalize(assets: dict[str, Asset], catalogue_available: bool) -> None:
         classify(asset)
 
 
-def scan_project(pool: Any, project_id: str) -> ReconcileReport:
+def _hidden_nodes(pool: Any, project_id: str, reads: ReadScope) -> set[str]:
+    visible, params = reads.rows()
+    sql = _HIDDEN_SQL.format(visible=visible)
+    return {str(row[0]) for row in _rows(pool, sql, (project_id, *params))}
+
+
+def _seen(asset: Asset, hidden: set[str]) -> bool:
+    return not hidden.issuperset([*asset.doc_node_ids, *asset.chunk_node_ids])
+
+
+def scan_project(
+    pool: Any, project_id: str, reads: ReadScope = NO_SCOPE
+) -> ReconcileReport:
     """Read the three planes for one project + classify every asset.
+
+    The report names an asset only when ``reads`` sees a node of it: another
+    work level's proposals and discarded ones are neither named nor counted.
+    The state of an asset that is named comes from all of its rows, so an
+    established document whose chunks are still proposed is not broken.
 
     Fail-closed on pool absence: a checker without its primary store must
     not produce a misleading COMPLETE-everything snapshot.
@@ -248,12 +276,14 @@ def scan_project(pool: Any, project_id: str) -> ReconcileReport:
     _vector_map, orphaned_vectors = _merge_vectors(pool, assets)
     catalogue_available = _attach_catalogue(pool, project_id, assets)
     _finalize(assets, catalogue_available)
+    # Read last: a row tagged after the lists above is not in them.
+    hidden = _hidden_nodes(pool, project_id, reads)
 
     return ReconcileReport(
         project_id=project_id,
-        assets=list(assets.values()),
+        assets=[a for a in assets.values() if _seen(a, hidden)],
         orphaned_vectors=orphaned_vectors,
-        orphaned_chunks=orphaned_chunks,
+        orphaned_chunks=[c for c in orphaned_chunks if c not in hidden],
         catalogue_available=catalogue_available,
     )
 
@@ -278,7 +308,7 @@ def main(argv: list[str] | None = None) -> int:
         minconn=1, maxconn=2, dsn=args.dsn, **pg_connect_kwargs("plane-reconciler")
     )
     try:
-        report = scan_project(pool, args.project)
+        report = scan_project(pool, args.project, EVERY_ROW)
     finally:
         pool.closeall()
 

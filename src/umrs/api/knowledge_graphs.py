@@ -1024,7 +1024,9 @@ async def list_proposed_rows(
     "establish run" (ADR-084 D-2); ``run_id`` narrows to one run, so a
     run is reachable past the newest ``limit`` rows. A person sees the
     proposals of every work-level scope, each with its ``scope_path``; a
-    request under a scope only those its scope reads (ADR-108 D-4).
+    request under a scope only those its scope reads (ADR-108 D-4). A reader
+    who may not write the graph (a circle, a shared catalog) sees only the
+    proposals without a scope.
     ``?review=1`` on ``GET {graph_id}/nodes/{id}`` and
     ``GET /umrs/rag/passages/{id}`` opens a listed row before it is
     established.
@@ -1047,8 +1049,13 @@ async def list_proposed_rows(
         raise_typed(
             PlatformError.knowledgegraphs("not_found", f"Graph {graph_id} not found")
         )
+    reads = read_scope(request)
+    if graph_writable(
+        kind=graph.kind, project_id=graph.project_id, owner_id=graph.owner_id, caller=scope
+    ):
+        reads = reads.for_review()
     rows = _review_queue(request).proposed_rows(
-        graph, limit=limit, run_id=run_id, reads=read_scope(request).for_review()
+        graph, limit=limit, run_id=run_id, reads=reads
     )
     return {"graph_id": graph.graph_id, "project_id": graph.project_id, **rows}
 

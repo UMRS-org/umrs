@@ -212,6 +212,44 @@ marker.
 Key files: `src/umrs/knowledge/redaction.py`,
 `src/umrs/api/knowledge_redaction.py`, migration `0178_knowledge_redaction.sql`.
 
+### Exports and Work Levels
+
+A proposal written under a work level is visible only inside that level, and a
+discarded one nowhere (`src/umrs/scopes/visibility.py`). A knowledge bundle
+follows the reader without a level, whoever asks for the export:
+
+| Row | In the bundle |
+|---|---|
+| Established, or proposed without a level | Yes, but not an edge with an end that is left out. `edges_to_left_out_nodes` counts those edges, the reviewed ones too |
+| Proposed under a work level | No. The manifest and the job result count them by table in `work_level_proposals_left_out` |
+| Discarded with its level | No, and not counted |
+| What belongs to such a row: edges, vectors, extracted text, A2L links, the stored file, the catalog row of that file | No |
+| The name of a skill compiled from such a document | No, unless a person approved the skill |
+
+- A level is a name in one project of one installation, so a bundle cannot carry
+  it. To export the work of a level, merge the level or establish its proposals
+  first. A copy that keeps levels is a copy of the database.
+- An established fact travels when its document stays behind. Its row then names
+  the document in `left_out_documents`: the id, the content hash and the id of
+  the scan, without a name or text. A project that erased those bytes on request,
+  or holds them because they name an erased person, does not import the fact, its
+  edges or its vectors. A server from before this rule ignores the field. A
+  project that imported the fact and exports it again cannot name the document.
+- No skill is compiled from a document while it is a proposal of a work level.
+- A catalog row of a project file stays in the bundle when a level only read
+  that file: the row describes the file, not the proposal. It
+  then has the hash of the file, and a project that erased the file does not
+  import it.
+- Bundles exported before this rule may hold such rows without a mark. They
+  import as before. Delete stored archives under `<project>/knowledge-exports/`
+  and export again if that matters.
+- `GET /umrs/knowledge/reconcile` names and counts only the documents that its
+  caller sees.
+- The review lists (`GET /umrs/knowledge/graphs/{id}/proposed`,
+  `/umrs/rag/documents`, `/umrs/rag/stats`) show the proposals of work levels
+  only to a caller who may write the graph or the project. A reader through a
+  circle, a shared corpus or a shared catalog does not see them.
+
 ## Compute Isolation
 
 UMRS orchestrates Mini-RiVault jobs through the selected backend

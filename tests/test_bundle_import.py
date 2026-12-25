@@ -478,6 +478,7 @@ class TestCrossStoreRoundTrip:
             ]
         )
         store_a.list_edges = AsyncMock(return_value=[])
+        store_a._pool.fetch = AsyncMock(return_value=[])
 
         exporter = KnowledgeExportEngine(
             store=store_a, output_dir=tmp_path, secret_key=_SECRET, allow_unsigned=False
