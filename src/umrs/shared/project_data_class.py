@@ -253,7 +253,7 @@ class ProjectNotRegistered(DataClassUnreadable):
         text = (
             f"{DATA_CLASS_UNREADABLE}: project {project!r} is not registered, so it "
             "has no data class and nothing is sent outside the site for it. "
-            "Register the project (POST /umrs/projects) or ask the site's operator."
+            "Ask the site's operator to register it."
         )
         self.args = (text,)
 

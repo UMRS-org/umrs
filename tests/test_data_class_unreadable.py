@@ -50,7 +50,7 @@ def test_no_answer_is_an_error_not_a_class(pool):
 
 
 def test_an_unregistered_project_is_told_to_register_and_placed_as_before():
-    with pytest.raises(DataClassUnreadable, match="Register the project") as caught:
+    with pytest.raises(DataClassUnreadable, match="operator to register it") as caught:
         data_class_for_project(_FakePool({}), "default")
     assert "Try again" not in str(caught.value)
     assert sensitive_placement(_FakePool({}), "default") == (False, "")

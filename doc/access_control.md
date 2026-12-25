@@ -368,7 +368,9 @@ that cannot be read allows nothing.
 missing right, a project that is not registered), a request that would go to a
 public provider is refused with 503 and the name `data_class_unreadable`.
 After a failed read it can be tried again; a project that is not registered,
-which can include `default`, must be registered first (`POST /umrs/projects`).
+which can include `default`, must be registered first. The operator does this
+for a shared project (`POST /umrs/projects` makes its caller the owner) and
+sets its class: a new row is `sensitive` unless the site chose another default.
 Requests to the site's own models go on. After a failed read, a session or an
 MCP server is placed as one of a sensitive project, and a refusal names the
 failed read. A project that is not registered is placed as before. An

@@ -479,7 +479,7 @@ class TestSourceClassGate:
         ("pool", "cause", "advice", "retry"),
         [
             (_FakePool(fail=True), "database read failed", "Try again", "5"),
-            (_FakePool({}), "not registered", "Register the project", None),
+            (_FakePool({}), "not registered", "operator to register it", None),
             (None, "no database connection", "Try again", "5"),
         ],
     )
