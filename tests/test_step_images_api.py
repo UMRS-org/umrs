@@ -155,6 +155,19 @@ def test_register_route_rejects_tag_with_other_bytes(client_setup):
     assert conflict.headers["x-platform-error-code"] == "models.conflict"
 
 
+def test_register_route_distinguishes_null_versioned_objects_by_etag(client_setup):
+    client, _, s3 = client_setup
+    head = s3.objects[("alice.bucket", "images/demo.tar")]
+    head["VersionId"] = "null"
+    row = _create(client)
+    assert row["archive_sha256"] == "s3-etag:etag-1"
+
+    head["ETag"] = '"etag-2"'
+    conflict = client.post("/umrs/step-images", json=_body(), headers=_headers("alice"))
+    assert conflict.status_code == 409
+    assert conflict.headers["x-platform-error-code"] == "models.conflict"
+
+
 def test_list_route_returns_only_callers_images(client_setup):
     client, _, _ = client_setup
     _create(client)

@@ -133,6 +133,10 @@ FAMILY_LANES: dict[str, SurfaceLane] = {
     # Deviation (R-13): proposed internal; `r4 rag`/TUI read
     # /gw/components/{kind} to build pipelines — user-facing, so v1beta.
     "components": SurfaceLane.BETA,
+    # ADR-110 I2c: owner-scoped registration of uploaded step-image archives.
+    # User-facing and pending archive verification; registration grants no
+    # execution trust (D-8).
+    "step-images": SurfaceLane.BETA,
     # Deviation (R-13): proposed internal; `r4 usage` (r4/_cli/usage.py)
     # reads /umrs/usage/* and /me is per-user — user-facing, so v1beta.
     "usage": SurfaceLane.BETA,

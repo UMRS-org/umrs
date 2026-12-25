@@ -65,7 +65,7 @@ def _not_found() -> None:
 
 def _object_version(head: dict[str, Any]) -> str:
     version = str(head.get("VersionId") or "").strip()
-    if version:
+    if version and version != "null":
         return f"s3-version:{version}"
     etag = str(head.get("ETag") or "").strip().strip('"')
     if etag:
