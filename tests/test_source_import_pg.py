@@ -295,8 +295,8 @@ def test_a_cascade_ends_every_file_however_many(pg, monkeypatch):
         for child in children:
             jobs.mark_attempt_submitted(jobs.create_attempt(child, "source_import"), "ref")
     assert jobs.import_owners(["running"]) == {("alice", "proj-a")}
-    ended = cascade.cancel_owner_jobs(jobs, "alice", None, reason="gone", broadcast=False)
-    assert (ended, set(_states(pg, *ids))) == ((15, False), {"cancelled"})
+    ended, left = cascade.cancel_owner_jobs(jobs, "alice", None, reason="gone", broadcast=False)
+    assert (len(ended), left, set(_states(pg, *ids))) == (15, False, {"cancelled"})
     assert jobs.import_owners(["planned", "queued", "running"]) == set()
 
 

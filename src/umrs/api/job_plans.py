@@ -211,6 +211,11 @@ def _siblings(store: Any, job: Job) -> list[str]:
     return list(parent.fan_out_child_job_ids)
 
 
+def rerun_jobs(store: Any, job: Job) -> list[Job]:
+    """*job* and all that its retry can run."""
+    return [job, *_rerun_children(store, job)]
+
+
 def _rerun_children(store: Any, job: Job) -> list[Job]:
     """The fan-out children that a retry of *job* can run: a parent's, or
     those that wait for the child *job*. One that completed never runs again."""
@@ -227,12 +232,6 @@ def _rerun_children(store: Any, job: Job) -> list[Job]:
     done = (JobStatus.COMPLETED, JobStatus.ALL_COMPLETE)
     found = [children[i] for i in reached if i in children]
     return [child for child in found if child.status not in done]
-
-
-def refuse_unplanned_rerun(store: Any, job: Job) -> None:
-    """:func:`refuse_unplanned` for a job and all that its retry can run."""
-    targets = [job, *_rerun_children(store, job)]
-    refuse_unplanned(store, job.project_id, [(j.job_type, j.spec) for j in targets])
 
 
 def _refuse_auto(policy: Any, fields: dict[str, Any]) -> None:
@@ -549,6 +548,6 @@ def register(router: APIRouter) -> None:
 __all__ = [
     "JOB_PLAN_KEY_LABEL",
     "refuse_unplanned",
-    "refuse_unplanned_rerun",
+    "rerun_jobs",
     "register",
 ]

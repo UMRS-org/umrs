@@ -204,6 +204,11 @@ def test_endpoint_stop_stops_the_endpoint_and_says_how_it_went(status, body, is_
     assert result.structured_content["error" if is_error else "result"] == told
 
 
+def test_endpoint_stop_says_that_others_may_use_the_endpoint():
+    (tool,) = [t for t in _server().operations if t.name == "endpoint_stop"]
+    assert "another member of the project" in tool.description
+
+
 def test_every_tool_maps_to_a_mounted_umrs_route(monkeypatch):
     from umrs.server import http_sidecar
 

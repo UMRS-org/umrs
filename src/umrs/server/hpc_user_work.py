@@ -23,7 +23,11 @@ from umrs.orchestrator.hpc_identity import (
     HpcIdentity,
     refusal_message,
 )
-from umrs.shared.hpc_user_work_access import resolve_user_work
+from umrs.shared.hpc_user_work_access import (
+    is_user_work_job,
+    resolve_user_work,
+    user_work_refusal,
+)
 
 
 def requests_hpc_lane(worker: str | None) -> bool:
@@ -140,6 +144,40 @@ def workflow_user_work_refusal(
     return None
 
 
+def job_user_work_refusal(job: Any) -> HpcAccessRefused | None:
+    """The refusal of a durable *job* that is to run again, or None: its user
+    and project are checked as at its first start."""
+    if str(getattr(job.job_type, "value", job.job_type)) == "workflow_run":
+        return _workflow_job_refusal(job)
+    if not is_user_work_job(job.job_type, job.spec):
+        return None
+    return user_work_refusal(user_id=job.user_id, project_id=job.project_id)
+
+
+def _workflow_job_refusal(job: Any) -> HpcAccessRefused | None:
+    """:func:`workflow_user_work_refusal` for the workflow the job pinned. One
+    that does not load is left to the dispatch, which reports it."""
+    from umrs.server.workflow_registry_handler import _workflow_run_context
+    from umrs.shared.workflow_execution_access import durable_job_verified_project
+
+    spec = job.spec
+    project = durable_job_verified_project(job.project_id, spec)
+    source_path = str(spec.get("source_path") or "")
+    try:
+        source_path, workflow_json, _ = _workflow_run_context(
+            str(spec.get("workflow_name") or ""),
+            job.user_id,
+            source_path=source_path if os.path.isdir(source_path) else None,
+            caller_project=project,
+            version=spec.get("workflow_version") or None,
+        )
+    except ValueError:
+        return None
+    return workflow_user_work_refusal(
+        workflow_json, source_path, user_id=job.user_id, project_id=project
+    )
+
+
 def is_user_account(identity: HpcIdentity | None) -> bool:
     return identity is not None and identity.mode == USER_ACCOUNT
 
@@ -176,6 +214,7 @@ __all__ = [
     "hpc_lane_of",
     "intent_refusal_text",
     "is_user_account",
+    "job_user_work_refusal",
     "lane_has_gated_path",
     "requests_hpc_lane",
     "run_uses_hpc_lane",

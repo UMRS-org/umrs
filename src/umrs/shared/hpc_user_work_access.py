@@ -7,7 +7,7 @@ job backends in ``umrs.jobs`` (``hpc_script``, cluster loops) and the
 ``umrs.api`` / ``umrs.server`` admission checks share one binding.
 
 **One admin source.** Admission (HTTP job create, loop start, workflow
-trigger, ZMQ run, plan quote) and the later checks (durable submit, the
+trigger, ZMQ run, plan quote, job reproduce) and the later checks (durable submit, the
 workflow runner) all read the administrator bit from the user record's role
 (plan §3 A.3.2), never from a token claim alone. A caller admitted at the
 door is therefore not refused later for its admin status, and the reverse
@@ -15,7 +15,8 @@ holds too (review 2026-11-08).
 
 A hosted agent session is the exception: the calls it makes are admitted as
 an ordinary user's, whoever owns it (:func:`without_admin`). The later checks
-only see what that admission let through.
+read the owner's record, so every route that starts such work, a job's
+reproduce included, must be admitted at the door.
 
 Callers always pass the **verified** project. An unreadable site config is an
 undeclared site and an unreadable user record is a non-admin, so every

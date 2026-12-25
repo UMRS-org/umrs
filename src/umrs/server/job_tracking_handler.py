@@ -712,7 +712,8 @@ class DurableJobCommandBackend:
             return json.dumps({"status": "error", "message": str(exc)})
 
         logger.info("Durable job cancelled: %s by %s", job_id, client_id)
-        on_slurm = stop_scripts(self._job_store, cancelled)
+        # This runs in the server's one command loop: do not wait for a cluster.
+        on_slurm = stop_scripts(self._job_store, cancelled, wait=False)
         message = ". ".join(filter(None, [f"Job {job_id} cancelled", on_slurm]))
         return json.dumps({"status": "ok", "message": message})
 

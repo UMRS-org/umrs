@@ -12,8 +12,8 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
+from umrs.api.request_headers import refuse_agent
 from umrs.api.typed_errors import PlatformError, raise_typed
-from umrs.shared.compat_names import is_agent_request
 
 from umrs_r4.trust.chat_turn_approvals import (
     VALID_DECISIONS,
@@ -118,17 +118,6 @@ async def list_approvals(
         pool.putconn(conn)
 
 
-def _refuse_agent(request: Request) -> None:
-    """A person answers. Only the actor header counts here: a client passes
-    on its user's answer from inside a work level too."""
-    if is_agent_request(request.headers):
-        raise_typed(
-            PlatformError.companion(
-                "forbidden", "answering an approval is a person's decision, not an agent's"
-            )
-        )
-
-
 @router.post("/{session_id}/approvals/{approval_id}/decision", response_model=dict[str, Any])
 async def decide_approval(
     session_id: str, approval_id: str, body: ApprovalDecision, request: Request
@@ -137,7 +126,7 @@ async def decide_approval(
     An agent's request is refused (403).
     # auth: verified
     """
-    _refuse_agent(request)
+    refuse_agent(request, PlatformError.companion, "answering an approval")
     uid = _uid(request)
     pool = getattr(request.app.state, "umrs_db_pool", None)
     if pool is None:

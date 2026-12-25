@@ -31,6 +31,18 @@ def caller_actor(request: Request) -> str:
     return AGENT_ACTOR if marked else HUMAN_ACTOR
 
 
+def refuse_agent(
+    request: Request, error: Callable[[str, str], PlatformError], what: str
+) -> None:
+    """Refuse (``forbidden`` of *error*'s family) a request marked as an
+    agent's. A work level alone is let through: a client passes on its user's
+    own answer from inside one too."""
+    if is_agent_request(request.headers):
+        raise_typed(
+            error("forbidden", f"{what} is a person's decision, not an agent's")
+        )
+
+
 def require_person(
     request: Request, error: Callable[[str, str], PlatformError], what: str
 ) -> None:
@@ -42,4 +54,4 @@ def require_person(
         )
 
 
-__all__ = ["caller_actor", "require_person", "session_id_header"]
+__all__ = ["caller_actor", "refuse_agent", "require_person", "session_id_header"]

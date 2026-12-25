@@ -78,6 +78,8 @@ class CascadeResult:
     jobs_cancelled: int = 0
     # Some open jobs could not be listed or cancelled: they may still run.
     jobs_left: bool = False
+    # What became of the cancelled script jobs that ran on Slurm.
+    scripts_on_slurm: str = ""
     curve_sessions_revoked: int = 0
     # ADR-112 B1: this venue's transport keys destroyed, project links
     # to the person's own site allocation suspended.
@@ -335,6 +337,8 @@ def run_cascade(
     database error (it is the cascade's core); the other legs are
     best-effort and their counts say what happened; ``jobs_left`` makes the
     row's outcome ``error``."""
+    from umrs.jobs.hpc_script_cancel import stop_scripts
+
     result = CascadeResult(
         user=user,
         project=project or "",
@@ -347,15 +351,18 @@ def run_cascade(
     result.sessions_ended = len(
         {lease.session_id for lease in revoked if lease.session_id}
     )
-    result.jobs_cancelled, result.jobs_left = cancel_owner_jobs(
+    cancelled, result.jobs_left = cancel_owner_jobs(
         job_store, user, project, reason=f"{reason} ({actor})", broadcast=in_process
     )
+    result.jobs_cancelled = len(cancelled)
     if project is None and curve_provider is not None:
         result.curve_sessions_revoked = int(curve_provider.revoke_user(user) or 0)
     cancel_gated_jobs(result)  # before the keys that reach the gate go
     end_site_accounts(
         site_accounts or site_account_store(audit_pool, result.venue), result
     )
+    # Last: it may wait for the cluster, and the credentials are gone by now.
+    result.scripts_on_slurm = stop_scripts(job_store, cancelled, wait=not in_process)
     result.audited = write_cascade_audit(audit_pool, result, actor)
     logger.info("account cascade: %s", result.details())
     return result
@@ -419,27 +426,28 @@ def end_site_accounts(store: Any, result: CascadeResult) -> None:
 
 def cancel_owner_jobs(
     job_store: Any, user: str, project: str | None, *, reason: str, broadcast: bool
-) -> tuple[int, bool]:
+) -> tuple[list[Any], bool]:
     """Durable cancel of the user's open jobs on this site, session jobs
     excepted (they end through their lease). Fan-out parents go first: each
-    takes its children with it. Returns how many jobs were cancelled, and
-    whether some could not be listed or cancelled."""
+    takes its children with it. Returns the jobs that were cancelled (scripts
+    on Slurm are the caller's to stop), and whether some could not be listed
+    or cancelled."""
     if job_store is None:
-        return 0, True
+        return [], True
     try:
         jobs = _open_jobs(job_store, user, project)
     except Exception:
         logger.warning("cascade: jobs of %s not listed", user, exc_info=True)
-        return 0, True
-    cancelled: set[str] = set()
+        return [], True
+    cancelled: dict[str, Any] = {}
     failed: set[str] = set()
     for job in sorted(jobs, key=_is_no_parent):
         if job.job_id not in cancelled:
             ended = _cancel_job(job_store, job, reason, broadcast)
             if ended is None:
                 failed.add(job.job_id)
-            cancelled |= ended or set()
-    return len(cancelled), bool(failed - cancelled)
+            cancelled |= ended or {}
+    return list(cancelled.values()), bool(failed - cancelled.keys())
 
 
 def _is_no_parent(job: Any) -> bool:
@@ -483,36 +491,32 @@ def _open_jobs(job_store: Any, user: str, project: str | None) -> list[Any]:
 
 def _cancel_job(
     job_store: Any, job: Any, reason: str, broadcast: bool
-) -> set[str] | None:
-    """Cancel *job*; the ids of every job that was cancelled with it, None
-    when it could not be cancelled."""
+) -> dict[str, Any] | None:
+    """Cancel *job*; every job that was cancelled with it by id, None when it
+    could not be cancelled."""
     from umrs.jobs.store import InvalidTransitionError
 
     try:
         cancelled = job_store.cancel_job(job.job_id, reason=reason) or [job]
     except InvalidTransitionError:
-        return set()  # ended meanwhile
+        return {}  # ended meanwhile
     except Exception:
         logger.warning("cascade: job %s not cancelled", job.job_id, exc_info=True)
         return None
     if broadcast:
-        _notify_in_process(job_store, cancelled)
-    return {one.job_id for one in cancelled}
+        _notify_in_process(cancelled)
+    return {one.job_id: one for one in cancelled}
 
 
-def _notify_in_process(job_store: Any, jobs: list[Any]) -> None:
-    """Server process only: the cancel bus (downloads, fine-tunes, ...), the
-    in-process workflow registry, and the script jobs on Slurm."""
-    from umrs.jobs.hpc_script_cancel import stop_scripts
+def _notify_in_process(jobs: list[Any]) -> None:
+    """Server process only: the cancel bus (downloads, fine-tunes, ...) and
+    the in-process workflow registry."""
     from umrs.jobs.workflow_run import notify_cancelled
 
     try:
         notify_cancelled(jobs)
     except Exception:
         logger.info("cascade: a cancelled job's run goes on", exc_info=True)
-    on_slurm = stop_scripts(job_store, jobs)
-    if on_slurm:
-        logger.info("cascade: %s", on_slurm)
 
 
 def write_cascade_audit(pool: Any, result: CascadeResult, actor: str) -> bool:

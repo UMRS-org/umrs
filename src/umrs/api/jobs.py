@@ -58,7 +58,7 @@ from ..jobs.store import (
     JobStore,
     cross_site_venue_refusal,
 )
-from .job_plans import refuse_unplanned, refuse_unplanned_rerun
+from .job_plans import refuse_unplanned, rerun_jobs
 from .job_plans import register as _register_plan_routes
 from .read_cursor import decode_cursor, encode_cursor, scope_key
 from .read_fields import FieldsError, parse_fields, project
@@ -1072,6 +1072,40 @@ def _enforce_hpc_user_work(
         raise_typed(platform_error(refused))
 
 
+def _refuse_rerun(
+    request: Request, caller: CallerIdentity, store: JobStore, job: Job
+) -> None:
+    """The checks of a first start, for *job* and all that its retry can run."""
+    from ..orchestrator.hpc_identity import platform_error
+    from ..server.hpc_user_work import job_user_work_refusal
+
+    jobs = rerun_jobs(store, job)
+    refuse_unplanned(store, job.project_id, [(j.job_type, j.spec) for j in jobs])
+    for one in {_start_key(j): j for j in jobs}.values():  # a batch is many alike
+        _refuse_unscoped_rerun(request, caller, one)
+        refused = job_user_work_refusal(one)
+        if refused is not None:
+            raise_typed(platform_error(refused))
+
+
+def _start_key(job: Job) -> tuple[Any, ...]:
+    """What the checks of :func:`_refuse_rerun` read of *job*."""
+    names = ("workflow_name", "source_path", "workflow_version", "venue")
+    read = [str(job.spec.get(name) or "") for name in names]
+    verified = str(job.spec.get("verified_project_id") or "")
+    return (job.job_type, job.user_id, job.project_id, verified, *read)
+
+
+def _refuse_unscoped_rerun(request: Request, caller: CallerIdentity, job: Job) -> None:
+    """A work level's request needs its ``workflow:<name>`` grant, as trigger."""
+    from .scope_tokens import require_grant, scope_of
+
+    if job.job_type != JobType.WORKFLOW_RUN:
+        return
+    claims = scope_of(request, user=caller.user_id or "", project=job.project_id)
+    require_grant(claims, f"workflow:{job.spec.get('workflow_name')}")
+
+
 # Data releases a knowledge export carries only through POST /knowledge/export,
 # which gates them on the verified caller (owner, data class, licence) and
 # audits them; a raw spec here skipped both (review chunk-data-2, 2026-10-10).
@@ -1954,10 +1988,13 @@ async def presign_for_attempt(
 )
 async def reproduce_job(
     job_id: str,
+    request: Request,
     caller: CallerIdentity = Depends(get_caller_identity),
     store: JobStore = Depends(get_job_store),
 ) -> dict[str, Any]:
-    """Reproduce (replay) one job through the durable runtime (G-P7-2).
+    """Reproduce (replay) one job through the durable runtime (G-P7-2). It
+    starts work, so the checks of a first start apply again: the project's plan
+    policy, the work level's grant for a workflow, and HPC admission.
     # auth: verified
     """
     # auth: verified
@@ -1967,7 +2004,7 @@ async def reproduce_job(
         raise_typed(PlatformError.jobs("not_found", f"Job not found: {job_id}"))
     _enforce_job_access(caller, job, action="reproduce")
     _enforce_own_site_row(job, store)
-    refuse_unplanned_rerun(store, job)
+    _refuse_rerun(request, caller, store, job)
     drift = _drift_window(store, job_id)
     try:
         await asyncio.to_thread(store.retry_job, job_id)
