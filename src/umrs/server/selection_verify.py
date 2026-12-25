@@ -5,7 +5,8 @@
 :func:`queue_verification` turns that refusal into
 ``selection.input_verifying``: the caller's ``OBJECT_VERIFY`` jobs are queued,
 the answer names them, and no run is planned or started. A plan and an
-intent proposal never call it: they write nothing (ADR-105 D-4).
+intent proposal never call it: they write nothing (ADR-105 D-4). A request
+refused for the graph it names (plan slice K5) queues nothing either.
 
 One request covers the first :data:`MAX_OBJECTS` objects, up to the bytes one
 run may stage; jobs that still run count, so sending it again does not add
@@ -19,6 +20,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from umrs.knowledge.run_graph import RunGraphRefused, admitted_run_graph
 from umrs.server.workflow_selection import SelectionRefused
 
 if TYPE_CHECKING:
@@ -128,16 +130,38 @@ def _exhausted(total: int, exhausted: VerificationExhausted) -> SelectionRefused
     )
 
 
+def _graph_refusal(
+    store: Any, graph_id: Any, owner: str, project: str | None
+) -> RunGraphRefused | None:
+    """Why the run may not name *graph_id*; None when it may, or names none."""
+    pool = getattr(store, "db_pool", None)
+    try:
+        admitted_run_graph(pool, graph_id, user_id=owner, project_id=project)
+    except RunGraphRefused as refused:
+        return refused
+    return None
+
+
 def queue_verification(
-    refused: ValueError, store: Any, *, owner: str, project: str | None
+    refused: ValueError,
+    store: Any,
+    *,
+    owner: str,
+    project: str | None,
+    graph_id: Any = None,
 ) -> ValueError:
     """The refusal to answer for *refused*: ``selection.input_verifying``
     with the queued jobs, the final ``input_unverified`` when they failed too
-    often, or *refused* itself when a verification cannot settle it. *project* is the verified one the selection was read in: the
-    job reads the same store. When nothing can be queued it stays
+    often, or *refused* itself when a verification cannot settle it. The
+    refusal of the graph the run names (*graph_id*) comes before a job is
+    queued. *project* is the verified one the selection was read in: the job
+    reads the same store. When nothing can be queued it stays
     ``input_unverified`` and says so."""
     if not isinstance(refused, SelectionRefused) or not refused.unverified:
         return refused
+    graph_refused = _graph_refusal(store, graph_id, owner, project)
+    if graph_refused is not None:
+        return graph_refused
     from umrs.data_catalog.provenance import provenance_pool
     from umrs.jobs.object_verify import VerificationExhausted, queue_objects
 

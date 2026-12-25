@@ -317,12 +317,13 @@ class Scheduler:
         """Submit one attempt; record the outcome (split out of
         :meth:`_schedule_job` for its complexity budget)."""
         from umrs.hpc_accounts.usage_ledger import LedgerRefused
+        from umrs.knowledge.run_graph import RunGraphRefused
         from umrs.orchestrator.hpc_identity import HpcAccessRefused
 
         attempt_id, attempt = attempt_pair
         try:
             backend_ref = await backend.submit_job(job, attempt)
-        except (HpcAccessRefused, LedgerRefused) as e:
+        except (HpcAccessRefused, LedgerRefused, RunGraphRefused) as e:
             self._fail_refused_attempt(job_id, attempt_id, e)
             return
         except Exception as e:  # noqa: BLE001 — settle every ordinary submit failure
@@ -344,10 +345,10 @@ class Scheduler:
     def _fail_refused_attempt(
         self, job_id: str, attempt_id: str, refused: Exception
     ) -> None:
-        """A policy refusal (ADR-112): terminal, typed, never retried and never
-        counted as backend degradation. The exit reason starts with the
-        ``hpcaccess.*`` code, which the store treats as terminal."""
-        logger.warning(f"Job {job_id} refused by the site's hpc_access: {refused}")
+        """A policy refusal: never counted as backend degradation. The exit
+        reason starts with its code; the store treats ``hpcaccess.*`` (ADR-112)
+        as terminal and tries a run graph's refusal again after its delay."""
+        logger.warning(f"Job {job_id} refused: {refused}")
         self.job_store.mark_attempt_failed(attempt_id, exit_reason=str(refused))
         self._stats["jobs_failed"] += 1
         METRICS.scheduler_cycle("submission_refused")

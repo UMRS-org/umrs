@@ -16,6 +16,7 @@ from typing import Any, NoReturn
 from fastapi import HTTPException
 from umrs_protocol.errors import ERROR_CODE_HEADER, SELECTION_ERRORS
 
+from ..knowledge.run_graph import RunGraphRefused
 from ..server import workflow_batch
 from ..server import workflow_selection as selection
 from ..server.selection_verify import queue_verification
@@ -45,6 +46,12 @@ def raise_refusal(refused: selection.SelectionRefused) -> NoReturn:
         ),
         cause=refused,
     )
+
+
+def raise_graph_refusal(refused: RunGraphRefused) -> NoReturn:
+    """The refusal of the graph a run names as its typed HTTP error."""
+    name = refused.code.split(".", 1)[1]
+    raise_typed(PlatformError.workflows(name, str(refused)), cause=refused)
 
 
 def raise_handler_refusal(code: Any, data: dict[str, Any]) -> None:
@@ -88,9 +95,18 @@ def frozen_manifest(
 
 
 def _queued(refused: Any, resolved: Any, store: Any) -> Any:
-    return queue_verification(
-        refused, store, owner=resolved.user_id, project=resolved.verified_project
+    """The refusal once its objects are queued. Raises the refusal of the
+    graph the run names, which queues nothing."""
+    found = queue_verification(
+        refused,
+        store,
+        owner=resolved.user_id,
+        project=resolved.verified_project,
+        graph_id=resolved.graph_id,
     )
+    if isinstance(found, RunGraphRefused):
+        raise_graph_refusal(found)
+    return found
 
 
 def verify_before_plan(workflow_json: Any, resolved: Any, store: Any) -> None:
@@ -172,6 +188,7 @@ __all__ = [
     "frozen_manifest",
     "frozen_params",
     "pinned_params",
+    "raise_graph_refusal",
     "raise_handler_refusal",
     "raise_own_account_batch",
     "raise_refusal",

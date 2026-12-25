@@ -3848,6 +3848,20 @@
       "WorkflowPlanRequest": {
         "description": "``POST /umrs/workflows/{name}/plan`` body (ADR-105 D-4): the trigger's\ninputs; nothing runs and nothing is stored.",
         "properties": {
+          "graph_id": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The knowledge graph (id or name) the run's outputs are added to; the project's default graph when absent. You must be able to write it, now and when the run ends",
+            "title": "Graph Id"
+          },
           "input_files": {
             "anyOf": [
               {
@@ -4356,6 +4370,20 @@
       "WorkflowTriggerRequest": {
         "description": "Workflow trigger request body (UMRS + public Gateway contract).",
         "properties": {
+          "graph_id": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The knowledge graph (id or name) the run's outputs are added to; the project's default graph when absent. You must be able to write it, now and when the run ends",
+            "title": "Graph Id"
+          },
           "input_files": {
             "anyOf": [
               {

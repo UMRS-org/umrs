@@ -339,6 +339,9 @@ def client_spec_refusal(spec: Any) -> str | None:
     if SCOPE_SPEC_FIELD in spec:
         # ADR-108 D-4 (S-W3a): the tag comes only from a verified x-r4-scope.
         return "spec.scope_path is set only from a verified x-r4-scope token"
+    if "produced_by" in spec:
+        # It names the run in the graph: only that run's own ingest sets it.
+        return "spec.produced_by is set only by the ingest of a workflow run's outputs"
     if SESSION_TURNS_KIND in _source_kinds(spec.get("sources")):
         return "session_turns sources are saved through POST /umrs/k2/ingest (/save)"
     if SCANNED_PDF_KIND in _source_kinds(spec.get("sources")):

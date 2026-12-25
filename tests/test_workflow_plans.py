@@ -148,6 +148,10 @@ class _Store:
     def get_job(self, job_id):
         return self.jobs[job_id]
 
+    def get_job_by_idempotency_key(self, project_id, key):
+        found = (j for j in self.jobs.values() if (j.project_id, j.idempotency_key) == (project_id, key))
+        return next(found, None)
+
     def get_attempts_for_job(self, _job_id):
         return []
 
