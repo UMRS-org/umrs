@@ -1256,9 +1256,9 @@ def _create_app():
     from umrs.api.knowledge_graphs import router as knowledge_graphs_router
     from umrs.api.knowledge_lineage import router as knowledge_lineage_router
     from umrs.api.knowledge_ontologies import router as knowledge_ontologies_router
-    from umrs.api.knowledge_redaction import router as knowledge_redaction_router
     from umrs.api.knowledge_proposals import router as knowledge_proposals_router
     from umrs.api.knowledge_query import router as knowledge_query_router
+    from umrs.api.knowledge_redaction import router as knowledge_redaction_router
     from umrs.api.knowledge_upload import router as knowledge_upload_router
     from umrs.api.llm import router as llm_router
     from umrs.api.loop import router as loops_router

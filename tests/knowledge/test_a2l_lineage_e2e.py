@@ -111,7 +111,6 @@ class MockPool:
                 "a2l_hash": "sha256:abc123",
                 "synced_at": "2026-07-27T00:00:00Z",
                 "source": "e2e",
-                "node_id": "test-node",
             }
         ]
 
@@ -173,6 +172,7 @@ def _create_mock_store() -> MagicMock:
                 "a2l_hash": "sha256:abc123",
                 "synced_at": "2026-07-27T00:00:00Z",
                 "source": "e2e",
+                "node_id": "test-node",
             }
         ]
 

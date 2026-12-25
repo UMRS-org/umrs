@@ -79,23 +79,23 @@ class _Files:
     def __init__(self) -> None:
         self.held: dict[str, bytes] = {}
 
-    def head_object(self, Bucket: str, Key: str) -> dict:  # noqa: N803
+    def head_object(self, Key: str, **_where: Any) -> dict:  # noqa: N803
         return {"ContentLength": len(self.held[Key])}
 
     def delete(self, _bucket: str, key: str) -> None:
         self.held.pop(key, None)
 
-    def delete_object(self, Bucket: str, Key: str) -> None:  # noqa: N803
+    def delete_object(self, Key: str, **_where: Any) -> None:  # noqa: N803
         self.held.pop(Key, None)
 
-    def put_object(self, Bucket: str, Key: str, Body: Any, **_kw: Any) -> dict:  # noqa: N803
+    def put_object(self, Key: str, Body: Any, **_kw: Any) -> dict:  # noqa: N803
         self.held[Key] = Body if isinstance(Body, bytes) else Body.read()
         return {}
 
     def get_paginator(self, _name: str) -> _Files:
         return self
 
-    def paginate(self, Bucket: str, Prefix: str) -> list[dict]:  # noqa: N803
+    def paginate(self, Prefix: str, **_where: Any) -> list[dict]:  # noqa: N803
         return [{"Contents": [{"Key": k} for k in self.held if k.startswith(Prefix)]}]
 
 
