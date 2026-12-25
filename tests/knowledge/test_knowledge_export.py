@@ -184,14 +184,11 @@ def fake_pool() -> MagicMock:
         async def execute(self, *args, **kwargs):
             return await fake_execute(*args, **kwargs)
 
-    async def no_rows(_query: str, *_args) -> list:
-        return []
-
     async def fake_wait_closed():
         pass
 
     pool.acquire = FakeAcquireContext
-    pool.fetch = no_rows
+    pool.fetch = AsyncMock(return_value=[])  # one graph, no document stays behind
     pool.wait_closed = fake_wait_closed
 
     return pool
@@ -894,8 +891,8 @@ class TestBundleFormat:
             mock_cat.return_value = [
                 {
                     "id": "1",
-                    "s3_key": "test-project/cat1",
                     "name": "Cat1",
+                    "s3_key": "test-project/cat1.txt",
                     "project_id": "test-project",
                     "metadata": {},
                     "created_at": None,
