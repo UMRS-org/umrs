@@ -12,6 +12,8 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from umrs.shared.slurm_accounting import TERMINAL_STATES
+
 from .hpc_ledger import array_numbers, job_rows, named_array
 from .monitor import AttemptCheckResult
 
@@ -26,8 +28,6 @@ MISSING_SINCE = "array_tasks_missing_since"
 
 def is_terminal(state: str) -> bool:
     """Whether Slurm reports *state* only for a task that has ended."""
-    from umrs.server.slurm_step_executor import TERMINAL_STATES
-
     return state in TERMINAL_STATES
 
 

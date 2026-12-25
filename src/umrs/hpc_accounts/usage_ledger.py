@@ -1101,7 +1101,7 @@ def write_job_after(
 
 
 def _terminal(state: str) -> str:
-    from umrs.server.slurm_step_executor import TERMINAL_STATES
+    from umrs.shared.slurm_accounting import TERMINAL_STATES
 
     word = str(state or "").split(" ")[0].strip().upper().rstrip("+")
     return word if word in TERMINAL_STATES else ""
