@@ -21,7 +21,7 @@ import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
@@ -401,8 +401,225 @@ def _readable_graph(request: Request, identifier: str) -> Any:
     return graph
 
 
-def _schema_payload(ontology: Any) -> dict[str, Any]:
-    """Project the ontology vocabulary into the typed R4 schema document."""
+_SCHEMA_CAP_BYTES = 2048
+_SCHEMA_GROUP_LIMIT = 32
+
+
+def _schema_json_size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _schema_map(value: Any, *, truncated: list[bool] | None = None) -> dict[str, int]:
+    """Normalize one aggregate JSON object without letting it grow unbounded."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+    if not isinstance(value, Mapping):
+        return {}
+    items = list(value.items())
+    if len(items) > _SCHEMA_GROUP_LIMIT and truncated is not None:
+        truncated[0] = True
+    return {str(key): int(number) for key, number in items[:_SCHEMA_GROUP_LIMIT]}
+
+
+def _schema_nested_map(
+    value: Any, *, truncated: list[bool] | None = None
+) -> dict[str, dict[str, int]]:
+    """Normalize bounded per-class/per-relation tier aggregates."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+    if not isinstance(value, Mapping):
+        return {}
+    items = list(value.items())
+    if len(items) > _SCHEMA_GROUP_LIMIT and truncated is not None:
+        truncated[0] = True
+    return {
+        str(key): _schema_map(number, truncated=truncated)
+        for key, number in items[:_SCHEMA_GROUP_LIMIT]
+    }
+
+
+def _empty_schema_summary() -> dict[str, Any]:
+    return {
+        "node_count": 0,
+        "edge_count": 0,
+        "class_counts": {},
+        "relation_counts": {},
+        "class_tiers": {},
+        "relation_tiers": {},
+        "node_tiers": {},
+        "edge_tiers": {},
+        "attribute_counts": {},
+        "time_bases": {},
+        "missing_required": 0,
+        "gap_count": 0,
+        "mode": "warn",
+        "truncated": False,
+        "graph_version": 0,
+    }
+
+
+def _schema_summary(request: Request, graph: Any) -> dict[str, Any]:
+    """Read bounded aggregates; no graph rows or graph content leave the store."""
+    from psycopg2.extras import RealDictCursor
+
+    legacy = bool(graph.project_id and graph_id_is_default(graph.graph_id, graph.project_id))
+    scope = "(graph_id = %s OR (%s AND graph_id = '' AND project_id = %s))"
+    sql = f"""
+        WITH node_scope AS (
+            SELECT node_id, node_class, node_type, status, attrs,
+                   created_at, updated_at, invalidated_at
+            FROM knowledge_nodes
+            WHERE {scope} AND invalidated_at IS NULL
+        ), edge_scope AS (
+            SELECT relation_class, relation_type, status
+            FROM knowledge_edges
+            WHERE {scope} AND invalidated_at IS NULL
+        ), class_counts AS (
+            SELECT COALESCE(NULLIF(node_class, ''), node_type) AS name, COUNT(*)::int AS n
+            FROM node_scope GROUP BY 1 ORDER BY 1 LIMIT %s
+        ), relation_counts AS (
+            SELECT COALESCE(NULLIF(relation_class, ''), relation_type) AS name, COUNT(*)::int AS n
+            FROM edge_scope GROUP BY 1 ORDER BY 1 LIMIT %s
+        ), class_tier_groups AS (
+            SELECT COALESCE(NULLIF(node_class, ''), node_type) AS class_name,
+                   COALESCE(NULLIF(status, ''), 'unknown') AS tier, COUNT(*)::int AS n,
+                   COUNT(*) OVER () AS total_groups
+            FROM node_scope GROUP BY 1, 2
+        ), class_tiers AS (
+            SELECT class_name, tier, n FROM class_tier_groups ORDER BY 1, 2 LIMIT %s
+        ), relation_tier_groups AS (
+            SELECT COALESCE(NULLIF(relation_class, ''), relation_type) AS relation_name,
+                   COALESCE(NULLIF(status, ''), 'unknown') AS tier, COUNT(*)::int AS n,
+                   COUNT(*) OVER () AS total_groups
+            FROM edge_scope GROUP BY 1, 2
+        ), relation_tiers AS (
+            SELECT relation_name, tier, n FROM relation_tier_groups ORDER BY 1, 2 LIMIT %s
+        ), node_tiers AS (
+            SELECT COALESCE(NULLIF(status, ''), 'unknown') AS name, COUNT(*)::int AS n
+            FROM node_scope GROUP BY 1 ORDER BY 1 LIMIT %s
+        ), edge_tiers AS (
+            SELECT COALESCE(NULLIF(status, ''), 'unknown') AS name, COUNT(*)::int AS n
+            FROM edge_scope GROUP BY 1 ORDER BY 1 LIMIT %s
+        ), attribute_counts AS (
+            SELECT key AS name, COUNT(*)::int AS n
+            FROM node_scope AS n
+            CROSS JOIN LATERAL jsonb_object_keys(COALESCE(n.attrs, '{{}}'::jsonb)) AS key
+            GROUP BY key ORDER BY key LIMIT %s
+        ), time_bases AS (
+            SELECT name, n FROM (
+                SELECT 'created_at'::text AS name, COUNT(created_at)::int AS n FROM node_scope
+                UNION ALL SELECT 'updated_at', COUNT(updated_at)::int FROM node_scope
+                UNION ALL SELECT 'invalidated_at', COUNT(invalidated_at)::int FROM node_scope
+                UNION ALL
+                SELECT key, COUNT(*)::int
+                FROM node_scope AS n
+                CROSS JOIN LATERAL jsonb_object_keys(COALESCE(n.attrs, '{{}}'::jsonb)) AS key
+                JOIN knowledge_terms AS t ON t.term_id = key
+                WHERE t.kind = 'attribute' AND t.datatype IN ('date', 'datetime', 'interval')
+                GROUP BY key
+            ) AS all_time_bases ORDER BY name LIMIT %s
+        ), missing_required AS (
+            SELECT COALESCE(SUM(required.missing), 0)::int AS n
+            FROM node_scope AS n
+            CROSS JOIN LATERAL (
+                SELECT COUNT(*)::int AS missing
+                FROM knowledge_terms AS t
+                WHERE t.kind = 'attribute' AND t.status = 'active'
+                  AND (n.node_class = ANY(t.required_on)
+                       OR EXISTS (SELECT 1 FROM knowledge_term_closure AS c
+                                  WHERE c.descendant = n.node_class
+                                    AND c.ancestor = ANY(t.required_on)))
+                  AND NOT (COALESCE(n.attrs, '{{}}'::jsonb) ? t.term_id)
+            ) AS required
+        )
+        SELECT (SELECT COUNT(*)::int FROM node_scope) AS node_count,
+               (SELECT COUNT(*)::int FROM edge_scope) AS edge_count,
+               (SELECT COALESCE(jsonb_object_agg(name, n), '{{}}'::jsonb) FROM class_counts) AS class_counts,
+               (SELECT COALESCE(jsonb_object_agg(name, n), '{{}}'::jsonb) FROM relation_counts) AS relation_counts,
+               (SELECT COALESCE(jsonb_object_agg(class_name, tiers), '{{}}'::jsonb)
+                FROM (SELECT class_name, jsonb_object_agg(tier, n) AS tiers
+                      FROM class_tiers GROUP BY class_name) AS grouped) AS class_tiers,
+               (SELECT COALESCE(jsonb_object_agg(relation_name, tiers), '{{}}'::jsonb)
+                FROM (SELECT relation_name, jsonb_object_agg(tier, n) AS tiers
+                      FROM relation_tiers GROUP BY relation_name) AS grouped) AS relation_tiers,
+               (SELECT COALESCE(bool_or(total_groups > %s), false)
+                FROM class_tier_groups) AS class_tiers_truncated,
+               (SELECT COALESCE(bool_or(total_groups > %s), false)
+                FROM relation_tier_groups) AS relation_tiers_truncated,
+               (SELECT COALESCE(jsonb_object_agg(name, n), '{{}}'::jsonb) FROM node_tiers) AS node_tiers,
+               (SELECT COALESCE(jsonb_object_agg(name, n), '{{}}'::jsonb) FROM edge_tiers) AS edge_tiers,
+               (SELECT COALESCE(jsonb_object_agg(name, n), '{{}}'::jsonb) FROM attribute_counts) AS attribute_counts,
+               (SELECT COALESCE(jsonb_object_agg(name, n), '{{}}'::jsonb) FROM time_bases) AS time_bases,
+               (SELECT n FROM missing_required) AS missing_required,
+               (SELECT COUNT(*)::int FROM knowledge_vocab_gaps WHERE graph_id = %s) AS gap_count,
+               (SELECT ontology_mode FROM knowledge_graphs WHERE graph_id = %s) AS mode,
+               (SELECT graph_version FROM knowledge_graphs WHERE graph_id = %s) AS graph_version
+    """
+    params = (
+        graph.graph_id, legacy, graph.project_id,
+        graph.graph_id, legacy, graph.project_id,
+        *([_SCHEMA_GROUP_LIMIT + 1] * 8),
+        _SCHEMA_GROUP_LIMIT + 1, _SCHEMA_GROUP_LIMIT + 1,
+        graph.graph_id, graph.graph_id, graph.graph_id,
+    )
+    row = _pool_fetch(request, sql, params, many=False, cursor_factory=RealDictCursor)
+    if not row:
+        raise_typed(PlatformError.knowledgegraphs("unavailable", "Knowledge store unavailable"))
+    return _schema_summary_from_row(row)
+
+
+def _schema_summary_from_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    summary = _empty_schema_summary()
+    truncated = [False]
+    for key in ("node_count", "edge_count", "missing_required", "gap_count"):
+        summary[key] = int(row.get(key) or 0)
+    for key in ("class_counts", "relation_counts", "node_tiers", "edge_tiers", "attribute_counts", "time_bases"):
+        summary[key] = _schema_map(row.get(key), truncated=truncated)
+    for key in ("class_tiers", "relation_tiers"):
+        summary[key] = _schema_nested_map(row.get(key), truncated=truncated)
+    truncated[0] = truncated[0] or any(
+        bool(row.get(key)) for key in ("class_tiers_truncated", "relation_tiers_truncated")
+    )
+    summary["truncated"] = truncated[0]
+    summary["mode"] = str(row.get("mode") or "warn")
+    summary["graph_version"] = int(row.get("graph_version") or 0)
+    return summary
+
+
+def _trim_schema_map(result: dict[str, Any], key: str) -> None:
+    """Drop tail entries from one map until the whole document fits."""
+    while result[key] and _schema_json_size(result) > _SCHEMA_CAP_BYTES:
+        result[key].popitem()
+
+
+def _cap_schema_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Keep the schema within ADR-085's 2 KB budget, marking every cut."""
+    result = dict(payload)
+    result["truncated"] = False
+    if _schema_json_size(result) <= _SCHEMA_CAP_BYTES:
+        return result
+    result["truncated"] = True
+    for key in ("classes", "relations"):
+        result[key] = {name: {"name": name} for name in payload[key]}
+    for key in ("relations", "classes", "attributes", "time_bases", "relation_counts", "class_counts"):
+        result[key] = dict(result[key])
+        _trim_schema_map(result, key)
+    if _schema_json_size(result) > _SCHEMA_CAP_BYTES:
+        result["tiers"] = {"nodes": {}, "edges": {}}
+    if _schema_json_size(result) > _SCHEMA_CAP_BYTES:
+        for key in ("classes", "relations", "attributes", "time_bases", "class_counts", "relation_counts"):
+            result[key] = {}
+    return result
+
+
+def _schema_payload(ontology: Any, summary: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Project ontology vocabulary and bounded live planning aggregates."""
     descriptions = dict(ontology.descriptions)
     aliases = dict(ontology.aliases)
     buckets = dict(ontology.class_buckets)
@@ -430,11 +647,32 @@ def _schema_payload(ontology: Any) -> dict[str, Any]:
         }
         for name in sorted(ontology.relation_types)
     }
-    return {"classes": classes, "relations": relations}
+    live = dict(summary or _empty_schema_summary())
+    for name, item in classes.items():
+        item["count"] = live["class_counts"].get(name, 0)
+        item["tiers"] = live["class_tiers"].get(name, {})
+    for name, item in relations.items():
+        item["count"] = live["relation_counts"].get(name, 0)
+        item["tiers"] = live["relation_tiers"].get(name, {})
+    capped = _cap_schema_payload({
+        "classes": classes,
+        "relations": relations,
+        "mode": live["mode"],
+        "counts": {"nodes": live["node_count"], "edges": live["edge_count"]},
+        "class_counts": live["class_counts"],
+        "relation_counts": live["relation_counts"],
+        "tiers": {"nodes": live["node_tiers"], "edges": live["edge_tiers"]},
+        "attributes": live["attribute_counts"],
+        "time_bases": live["time_bases"],
+        "missing_required": live["missing_required"],
+        "gap_count": live["gap_count"],
+    })
+    capped["truncated"] = capped["truncated"] or live.get("truncated", False)
+    return capped
 
 
 @router.get("/{graph_id}/schema")
-async def get_graph_schema(graph_id: str, request: Request) -> dict[str, Any]:
+async def get_graph_schema(graph_id: str, request: Request, response: Response) -> dict[str, Any]:
     """Return the resolved ontology and its bounded class/relation metadata."""
     from umrs.knowledge.ontology import ontology_for_graph
 
@@ -456,10 +694,13 @@ async def get_graph_schema(graph_id: str, request: Request) -> dict[str, Any]:
     finally:
         if conn is not None:
             request.app.state.umrs_db_pool.putconn(conn)
+    summary = _schema_summary(request, graph)
+    response.headers["ETag"] = f'"{summary["graph_version"]}"'
     return {
         "graph_id": graph.graph_id,
+        "graph_version": summary["graph_version"],
         "ontology": ontology.to_dict(),
-        "schema": _schema_payload(ontology),
+        "schema": _schema_payload(ontology, summary),
     }
 
 
@@ -573,8 +814,9 @@ def _pool_fetch(
     pool = getattr(request.app.state, "umrs_db_pool", None)
     if pool is None or not hasattr(pool, "getconn"):
         return None
-    conn = pool.getconn()
+    conn = None
     try:
+        conn = pool.getconn()
         cur = (
             conn.cursor()
             if cursor_factory is None
@@ -586,7 +828,7 @@ def _pool_fetch(
         logger.debug("knowledge graph read failed", exc_info=True)
         return None
     finally:
-        if hasattr(pool, "putconn"):
+        if conn is not None and hasattr(pool, "putconn"):
             try:
                 pool.putconn(conn)
             except Exception:  # pool return must not mask the response

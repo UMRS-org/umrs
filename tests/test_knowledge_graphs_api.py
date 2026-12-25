@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 from fake_pg_pool import FakePool
@@ -10,6 +12,7 @@ from fastapi.testclient import TestClient
 from umrs.api.knowledge_graphs import router as graphs_router
 from umrs.api.knowledge_proposals import router as proposals_router
 from umrs.knowledge.graph_registry import default_graph_id
+from umrs.knowledge.ontology import DEFAULT_ONTOLOGY
 
 _IDENTITY = {"caller_user_id": "alice", "caller_project_id": "proj-a"}
 
@@ -61,6 +64,78 @@ def _client(script):
     pool = FakePool(script)
     app.state.umrs_db_pool = pool
     return TestClient(app), pool
+
+
+def _schema_get(client):
+    return client.get(
+        "/umrs/knowledge/graphs/g-abc/schema",
+        params=_IDENTITY,
+        headers={"X-Project-ID": "proj-a"},
+    )
+
+
+def _assert_schema_summary_response(response, summary):
+    payload = response.json()
+    schema = payload["schema"]
+    assert (response.status_code, response.headers["etag"]) == (200, '"17"'), response.text
+    assert payload["graph_version"] == 17
+    assert {
+        key: schema[key]
+        for key in (
+            "counts", "class_counts", "relation_counts", "tiers", "attributes",
+            "time_bases", "missing_required", "gap_count", "mode", "truncated",
+        )
+    } == {
+        "counts": {"nodes": 3, "edges": 2},
+        "class_counts": summary["class_counts"],
+        "relation_counts": summary["relation_counts"],
+        "tiers": {"nodes": summary["node_tiers"], "edges": summary["edge_tiers"]},
+        "attributes": summary["attribute_counts"],
+        "time_bases": summary["time_bases"],
+        "missing_required": 1,
+        "gap_count": 2,
+        "mode": "enforce",
+        "truncated": False,
+    }
+    assert schema["classes"]["concept"]["count"] == 2
+    assert schema["classes"]["concept"]["tiers"] == {"established": 2}
+    assert schema["relations"]["cites"]["count"] == 2
+    assert schema["relations"]["cites"]["tiers"] == {"established": 2}
+
+
+def _assert_schema_summary_sql(pool):
+    sql, params = next(
+        (sql, params) for sql, params in pool.record if "WITH node_scope" in sql
+    )
+    assert all(
+        term in sql
+        for term in (
+            "knowledge_nodes", "knowledge_edges", "knowledge_vocab_gaps",
+            "graph_id = %s OR (%s AND graph_id = '' AND project_id = %s)",
+            "LIMIT %s",
+        )
+    )
+    assert params[-1] == "g-abc"
+
+
+def _assert_capped_schema_response(response, oversized):
+    schema = response.json()["schema"]
+    encoded = json.dumps(schema, ensure_ascii=False, separators=(",", ":")).encode()
+    assert (response.status_code, response.headers["etag"]) == (200, '"4"'), response.text
+    assert len(encoded) <= 2048
+    assert schema["truncated"] is True
+    assert len(schema["classes"]) < len(oversized.entity_types)
+    assert (schema["missing_required"], schema["gap_count"]) == (0, 0)
+
+
+def _assert_foreign_schema_is_unknown():
+    foreign, _ = _client([_graph_row(project_id="proj-b", owner_id="bob")])
+    unknown, _ = _client([None])
+    foreign_response = _schema_get(foreign)
+    unknown_response = _schema_get(unknown)
+    assert foreign_response.status_code == unknown_response.status_code == 404
+    assert foreign_response.json() == unknown_response.json()
+    assert foreign_response.headers["x-platform-error-code"] == "knowledgegraphs.not_found"
 
 
 class TestGraphRegistryApi:
@@ -230,7 +305,7 @@ class TestGraphContentApi:
         ]
 
     def _assert_schema_route(self):
-        schema_client, _ = _client([None, _graph_row()])
+        schema_client, _ = _client([None, _graph_row(), {"graph_version": 0}])
         schema_resp = schema_client.get(
             "/umrs/knowledge/graphs/experiment-history/schema",
             params=_IDENTITY,
@@ -472,6 +547,75 @@ class TestGraphContentApi:
         self._assert_established_review_evidence()
         self._assert_durable_claims()
         self._assert_claim_access_denied()
+
+    def test_agent_schema_summary_and_etag(self):
+        summary = {
+            "node_count": 3,
+            "edge_count": 2,
+            "class_counts": {"concept": 2, "entity": 1},
+            "relation_counts": {"cites": 2},
+            "class_tiers": {"concept": {"established": 2}, "entity": {"proposed": 1}},
+            "relation_tiers": {"cites": {"established": 2}},
+            "node_tiers": {"established": 2, "proposed": 1},
+            "edge_tiers": {"established": 2},
+            "attribute_counts": {"r4:confidence": 3},
+            "time_bases": {"created_at": 3, "updated_at": 2},
+            "missing_required": 1,
+            "gap_count": 2,
+            "mode": "enforce",
+            "graph_version": 17,
+        }
+        client, pool = _client([_graph_row(), summary])
+        _assert_schema_summary_response(_schema_get(client), summary)
+        _assert_schema_summary_sql(pool)
+
+    def test_agent_schema_aggregate_truncation_is_explicit(self, monkeypatch):
+        ontology = replace(
+            DEFAULT_ONTOLOGY,
+            entity_types=frozenset({"concept"}),
+            relation_types=frozenset(),
+            descriptions=(),
+            aliases=(),
+            class_buckets=(),
+            relation_signatures=(),
+            abstract_types=frozenset(),
+        )
+        monkeypatch.setattr(
+            "umrs.knowledge.ontology.ontology_for_graph", lambda *_args, **_kwargs: ontology
+        )
+        summary = {
+            "graph_version": 3,
+            "class_counts": {f"class-{i}": 1 for i in range(33)},
+            "class_tiers": {"concept": {f"tier-{i}": 1 for i in range(33)}},
+        }
+        client, _ = _client([_graph_row(), summary])
+        schema = _schema_get(client).json()["schema"]
+        assert schema["truncated"] is True
+        assert len(schema["class_counts"]) == 32
+        assert len(schema["classes"]["concept"]["tiers"]) == 32
+
+    def test_agent_schema_read_failure_is_unavailable(self):
+        client, _ = _client([_graph_row(), None])
+        response = _schema_get(client)
+        assert response.status_code == 503
+        assert response.headers["x-platform-error-code"] == "knowledgegraphs.unavailable"
+        assert response.json() == {"detail": "Knowledge store unavailable"}
+        assert "etag" not in response.headers
+
+    def test_agent_schema_vocabulary_is_capped_and_foreign_graph_is_unknown(
+        self, monkeypatch
+    ):
+        oversized = replace(
+            DEFAULT_ONTOLOGY,
+            entity_types=frozenset(f"r4:Class{i:03d}" for i in range(100)),
+            relation_types=frozenset(f"r4:relation{i:03d}" for i in range(100)),
+        )
+        monkeypatch.setattr(
+            "umrs.knowledge.ontology.ontology_for_graph", lambda *_args, **_kwargs: oversized
+        )
+        client, _ = _client([_graph_row(), {"graph_version": 4}])
+        _assert_capped_schema_response(_schema_get(client), oversized)
+        _assert_foreign_schema_is_unknown()
 
     def test_content_default_graph_legacy_fallback(self):
         default_id = default_graph_id("proj-a")
