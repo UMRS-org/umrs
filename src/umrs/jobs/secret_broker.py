@@ -121,7 +121,7 @@ class AuditEntry:
 
     entry_id: str
     lease_id: str
-    operation: str  # issue | access | revoke | expire | renew
+    operation: str  # issue | access | revoke | expire | renew | bind | rekey
     timestamp: datetime = field(default_factory=_now)
     actor: str = ""
     detail: str = ""
@@ -469,6 +469,54 @@ class SecretBroker:
         self._persist_expiry(lease)
         self._audit_log(lease_id, "renew", actor, f"extended by {extend_seconds}s")
         return True
+
+    # ── Re-key (a token that never reached its holder) ──────────────────
+
+    def rekey_lease(
+        self, lease_id: str, actor: str = ""
+    ) -> tuple[SecretLease, str] | None:
+        """Give a valid lease a new token; the old one opens nothing more.
+
+        For a lease whose token was handed out in an answer that may not
+        have arrived (an agent host's claim, ADR-098): the lease, its id,
+        its binding and its times stay, only the token changes. Returns
+        ``(lease, plaintext)``, the plaintext this once; None when the lease
+        is unknown, expired or revoked."""
+        lease = self.get_lease(lease_id)
+        if lease is None or not lease.is_valid:
+            return None
+        secret_value = secrets.token_urlsafe(48)
+        old_hash, lease.secret_hash = (
+            lease.secret_hash,
+            hashlib.sha256(secret_value.encode()).hexdigest(),
+        )
+        if not self._persist_rekey(lease, old_hash):
+            return None
+        self._secret_index.pop(old_hash, None)
+        self._secret_index[lease.secret_hash] = lease.lease_id
+        self._leases[lease.lease_id] = lease
+        self._audit_log(lease_id, "rekey", actor, "token replaced")
+        logger.info("Secret lease re-keyed: %s by %s", lease_id, actor or "system")
+        return lease, secret_value
+
+    def _persist_rekey(self, lease: SecretLease, old_hash: str) -> bool:
+        """Compare-and-set on the old hash: of two re-keys at once one wins,
+        and a lease revoked meanwhile keeps no usable token."""
+        if self._pool is None:
+            return True
+        conn = self._pool_conn()
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    "UPDATE secret_leases SET token_hash = %s WHERE lease_id = %s"
+                    " AND token_hash = %s AND NOT is_revoked RETURNING lease_id",
+                    (lease.secret_hash, lease.lease_id, old_hash),
+                )
+                done = cur.fetchone() is not None
+            conn.commit()
+        finally:
+            self._pool_putconn(conn)
+        return done
 
     # ── Bind (provisioner, after the sidecar is up) ─────────────────────
 
