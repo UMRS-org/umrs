@@ -178,6 +178,12 @@ WORKFLOWS_ERRORS = {
     # Per-step endpoint policy (2026-12-05): a trigger's endpoint overrides.
     "workflows.serve_for_above_ceiling": 422,
     "workflows.endpoint_overrides_need_provision": 403,
+    # Knowledge-sharing plan K5 (2026-12-25): the graph a run names for its
+    # outputs (the statuses of the ``knowledge2`` ingest target).
+    "workflows.unknown_graph": 400,
+    "workflows.graph_not_active": 400,
+    "workflows.graph_not_supported": 409,
+    "workflows.graph_unavailable": 503,
 }
 
 SELECTION_ERRORS = {

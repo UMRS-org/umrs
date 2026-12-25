@@ -825,6 +825,50 @@ def _content_missing(source_ref: str) -> str:
     return f"document content missing: the stored object {source_ref} is gone"
 
 
+# ── The graph a run names for its outputs (plan slice K5) ───────────────────
+
+#: Spec key of a job in the ingest chain of a run that names its graph: the
+#: job checks again, before it writes, that the run's owner may write it.
+_RUN_GRAPH_KEY = "run_graph"
+
+
+def _graph_fields(job: Any) -> dict[str, Any]:
+    """The target graph a chained job inherits (0069; '' = the project's
+    default graph), and whether a run named it."""
+    spec = job.spec
+    named = {_RUN_GRAPH_KEY: True} if spec.get(_RUN_GRAPH_KEY) else {}
+    return {"graph_id": spec.get("graph_id", ""), **named}
+
+
+def _check_run_graph(job: Any) -> None:
+    """Raise when *job*'s owner may no longer write its ``spec.graph_id``.
+    The outputs then go to no graph: the default graph has other readers."""
+    from umrs.knowledge.run_graph import RunGraphRefused, writable_run_graph
+
+    from .service import get_job_service
+
+    graph_id = str(job.spec["graph_id"])
+    try:
+        writable_run_graph(
+            get_job_service().db_pool,
+            graph_id,
+            user_id=str(job.user_id),
+            project_id=job_project(job),
+        )
+    except RunGraphRefused as refused:
+        raise RunGraphRefused(
+            refused.code.split(".", 1)[1],
+            f"{refused.code}: {refused}; nothing more is added to it or to another "
+            "graph. The run keeps its outputs; an admin can retry this job",
+        ) from refused
+
+
+async def _require_run_graph(job: Any) -> None:
+    """:func:`_check_run_graph` for a job of a run that named its graph."""
+    if job.spec.get(_RUN_GRAPH_KEY):
+        await asyncio.to_thread(_check_run_graph, job)
+
+
 # ── Backend Protocol ─────────────────────────────────────────────────────────
 
 from .monitor import AttemptCheckResult, BackendStatusChecker
@@ -887,6 +931,7 @@ class KnowledgeIngestBackend(OrchestratorBackend):
             raise ValueError("knowledge_ingest requires spec.sources")
 
         project_id = job_project(job)
+        await _require_run_graph(job)
         allow_domains = job.spec.get("allow_domains")
         _sse_token = None
         try:  # SSE project attribution for every event in this attempt
@@ -1001,6 +1046,7 @@ class KnowledgeUnderstandBackend(OrchestratorBackend):
         # job under it (cycle-3 N7, 2026-10-22); never spec.project_id
         # (``job_project``).
         project_id = job_project(job)
+        await _require_run_graph(job)
         _sse_token = None
         try:  # SSE project attribution for every event in this attempt
             from umrs.knowledge import events_sse
@@ -5137,6 +5183,7 @@ class KnowledgeEmbedBackend(OrchestratorBackend):
         attempt: JobAttempt,
     ) -> str:
         project_id = job_project(job)
+        await _require_run_graph(job)
         _sse_token = None
         try:  # SSE project attribution for every attempt event
             from umrs.knowledge import events_sse
@@ -5236,7 +5283,7 @@ def _enqueue_embed_job(
                 "sources": sources,
                 "project_id": project_id,
                 "parent_job_id": job.job_id,
-                "graph_id": job.spec.get("graph_id", ""),
+                **_graph_fields(job),
                 **_run_origin_actor(job),
                 **_run_scope_path(job),
             },
@@ -5975,16 +6022,17 @@ async def _record_workflow_contribution(
     *,
     minted: bool = False,
 ) -> None:
-    """K1.2: a workflow output is the run owner's contribution to the
-    project default graph (origin ``workflow``)."""
+    """K1.2: a workflow output is the run owner's contribution to the graph
+    the run names, else the project default graph (origin ``workflow``)."""
     from umrs.knowledge.contributions import Contribution, record_with_pool
     from umrs.knowledge.graph_registry import default_graph_id
 
+    spec = getattr(job, "spec", None) or {}
     await record_with_pool(
         pool,
         Contribution(
             artifact_id=artifact_id,
-            graph_id=default_graph_id(project_id),
+            graph_id=str(spec.get("graph_id") or "") or default_graph_id(project_id),
             project_id=project_id,
             user_id=str(getattr(job, "user_id", "") or ""),
             origin_actor="workflow",
@@ -6110,11 +6158,14 @@ def _enqueue_ingest_job(
     workflow: str,
     step: str,
     extract_mode: str | None = None,
+    *,
+    provenance: bool = True,
 ) -> str | None:
     """Enqueue the KNOWLEDGE_INGEST job. Returns job ID or None.
 
     Its spec carries ``extract_mode`` (default: the auto mode), which the
-    understand job it chains inherits (ADR-116 D-2)."""
+    understand job it chains inherits (ADR-116 D-2), and the graph the run
+    names. Without *provenance* no artifact row is written here."""
     from .models import JobType
     from .service import JobSubmission, get_job_service
 
@@ -6132,7 +6183,9 @@ def _enqueue_ingest_job(
     if not ingest_sources:
         return None
 
-    _store_artifact_provenance(deduped, project_id, job, attempt, workflow, step)
+    if provenance:
+        _store_artifact_provenance(deduped, project_id, job, attempt, workflow, step)
+    graph = job.spec.get("graph_id")
 
     job_id = get_job_service().submit_job(
         JobSubmission(
@@ -6147,6 +6200,7 @@ def _enqueue_ingest_job(
                 # its receipt finds this ingest (understand jobs carry it too).
                 "parent_job_id": job.job_id,
                 "extract_mode": extract_mode or auto_extract_mode(),
+                **({"graph_id": graph, _RUN_GRAPH_KEY: True} if graph else {}),
                 **_run_origin_actor(job),
                 **_run_scope_path(job),
             },
@@ -6236,9 +6290,7 @@ def _enqueue_understand_job(
                 "sources": sources,
                 "project_id": project_id,
                 "parent_job_id": job.job_id,
-                # Named-graph ingestion (0069): the parent ingest's target graph
-                # (absent ⇒ default project graph)
-                "graph_id": job.spec.get("graph_id", ""),
+                **_graph_fields(job),
                 # D-35 producer leg: agent-originated extractions land proposed.
                 "origin_actor": job.spec.get("origin_actor", ""),
                 # K1.6: a kept (proposed) or vouched (established) /save.
@@ -6337,6 +6389,11 @@ class _ProvenanceWhere:
     def attempt_id(self) -> str:
         return getattr(self.attempt, "attempt_id", "")
 
+    def artifact_node_id(self, artifact_id: str) -> str:
+        """The artifact's node in this graph: identical bytes have one
+        artifact id, and a run may only write the node of its own graph."""
+        return _node_id_scope(self.project_id, self.graph_id) + artifact_id
+
 
 def _prod_job_node(where: _ProvenanceWhere) -> Any:
     """The run's provenance node. The semantic role stays in the label;
@@ -6378,12 +6435,15 @@ def _artifact_node(art: dict[str, Any], where: _ProvenanceWhere) -> Any:
     from umrs.knowledge.store import KnowledgeNode
 
     aid = art.get("artifact_id", "")
+    node_id = where.artifact_node_id(aid)
     return KnowledgeNode(
-        node_id=aid,
+        node_id=node_id,
         project_id=where.project_id,
         label=f"artifact:{aid}",
         node_type="entity",
         content={
+            # A delete of the artifact finds the node by one or the other.
+            **({"artifact_id": aid} if node_id != aid else {}),
             "content_hash": art.get("content_hash", ""),
             "kind": art.get("kind", ""),
             "source_ref": art.get("source_ref", ""),
@@ -6406,7 +6466,7 @@ def _produced_edge(aid: str, where: _ProvenanceWhere) -> Any:
     return KnowledgeEdge(
         edge_id=f"edge-{aid}-produced_by-{where.job.job_id}",
         project_id=where.project_id,
-        source_id=aid,
+        source_id=where.artifact_node_id(aid),
         target_id=where.prod_entity_id,
         relation_type="produced_by",
         graph_id=where.graph_id,
@@ -6520,6 +6580,14 @@ def enqueue_knowledge_ingest(
         logger.info("No artifacts found for auto-ingest: job=%s", job.job_id)
         return enqueued
 
+    from umrs.knowledge.llm_extract import normalize_mode
+
+    mode = normalize_mode(extract_mode, auto_extract_mode())
+    if job.spec.get("graph_id"):
+        return _enqueue_named_graph_ingest(
+            artifact_refs, project_id, user_id, job, attempt, workflow, step, mode
+        )
+
     # 2. Filter through content-hash dedup (artifact_storage)
     deduped, bucket = _dedup_artifacts(artifact_refs, project_id)
     if not deduped:
@@ -6529,12 +6597,44 @@ def enqueue_knowledge_ingest(
         )
         return enqueued
 
-    from umrs.knowledge.llm_extract import normalize_mode
-
-    mode = normalize_mode(extract_mode, auto_extract_mode())
     return _enqueue_ingest_chain(
         deduped, bucket, project_id, user_id, job, attempt, workflow, step, mode
     )
+
+
+def _enqueue_named_graph_ingest(
+    refs: list[dict[str, Any]],
+    project_id: str,
+    user_id: str,
+    job: Any,
+    attempt: Any,
+    workflow: str,
+    step: str,
+    mode: str,
+) -> list[str]:
+    """The ingest of a run that names its graph.
+
+    Bytes the project already holds are not left out: they may be in another
+    graph only. The ingest job queues the understand job itself, under the
+    stored artifact ids. When the graph is no longer writable no row is
+    written here and the job is queued all the same: it checks again, and it
+    is where the refusal is on record (a failed job on the run's receipt).
+    """
+    unique = {ref.get("content_hash") or ref.get("sha256") or "": ref for ref in refs}
+    try:
+        _check_run_graph(job)
+        writable = True
+    except ValueError as refused:
+        logger.warning("outputs of run %s not ingested: %s", job.job_id, refused)
+        writable = False
+    where = (project_id, user_id, job, attempt, workflow, step)
+    outputs = list(unique.values())
+    ingest_job_id = _enqueue_ingest_job(
+        outputs, _resolve_bucket(), *where, mode, provenance=writable
+    )
+    if writable:
+        _create_produced_by_edges(outputs, *where)
+    return [ingest_job_id] if ingest_job_id else []
 
 
 def _enqueue_ingest_chain(

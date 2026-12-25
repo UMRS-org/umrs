@@ -133,7 +133,7 @@ def _skipped(artifact_id: str, exc: ocr_stage.OcrSkipped) -> dict[str, Any]:
 def _enqueue(job: Any, project_id: str, src: dict[str, Any]) -> str:
     """One ingest job for one PDF, so that each retries on its own. A retry of
     the understand job finds the job its first attempt queued."""
-    from .knowledge_adapters import _job_extract_mode, _run_scope_path
+    from .knowledge_adapters import _graph_fields, _job_extract_mode, _run_scope_path
     from .models import JobType
     from .service import JobSubmission, get_job_service
     from .store import DuplicateJobError
@@ -149,7 +149,7 @@ def _enqueue(job: Any, project_id: str, src: dict[str, Any]) -> str:
             "sources": [{"kind": SOURCE_KIND, "uri": name, "artifact_id": artifact_id}],
             "project_id": project_id,
             "parent_job_id": job.job_id,
-            "graph_id": job.spec.get("graph_id", ""),
+            **_graph_fields(job),
             "origin_actor": AGENT_ACTOR,
             "extract_mode": _job_extract_mode(job),
             **_run_scope_path(job),

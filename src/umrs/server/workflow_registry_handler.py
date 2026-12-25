@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 
 from umrs_protocol.endpoint_policy import is_gate_step
 
+from umrs.knowledge.run_graph import admitted_run_graph
 from umrs.server import workflow_batch
 from umrs.server.run_endpoint_listing import (
     check_trigger_overrides,
@@ -1528,6 +1529,7 @@ def _submit_durable_workflow_run(
     scope: dict[str, str] | None = None,
     origin_actor: Any = None,
     existing_job: dict[str, Any] | None = None,
+    graph_id: str | None = None,
 ) -> str:
     spec: dict[str, Any] = {
         "workflow_name": workflow_name,
@@ -1547,6 +1549,8 @@ def _submit_durable_workflow_run(
     }
     if verified_project:
         spec[VERIFIED_PROJECT_SPEC_KEY] = verified_project
+    if graph_id:  # plan slice K5: where the ingest of the outputs writes
+        spec["graph_id"] = graph_id
     idempotency_key = _stamp_intent(spec, intent, idempotency_key)
     # ADR-105 D-5: the triggering session tags its own durable job.
     from umrs.jobs.job_events import stamp_origin_session
@@ -2207,6 +2211,7 @@ def _durable_admission_answer(
         # No trust needed: the stamp only ever lowers the tier.
         origin_actor=payload.get("_origin_actor"),
         existing_job=existing_job,
+        graph_id=payload.get("graph_id"),
     )
     if refused and _response_field(answer, "status") != "ok":
         return None
@@ -2275,6 +2280,8 @@ def _handle_run_workflow(
       - version: str — optional, the version to run (ADR-113 D-3); without
         one, the caller's default version
       - params: dict — additional runtime parameters (e.g. bucket alias)
+      - graph_id: str — optional, the knowledge graph the outputs go to; only
+        with a verified project, so refused by name for a ZMQ client
 
     Resolution is owner-scoped (ADR-074 D-8): the caller's own workflow or a
     ``system`` one; another owner's only when ``caller_is_admin``.
@@ -2322,6 +2329,12 @@ def _handle_run_workflow(
             is_admin=caller_is_admin,
             caller_project=caller_project,
             version=payload.get("version"),
+        )
+        payload["graph_id"] = admitted_run_graph(
+            getattr(job_backend, "store_pool", None),
+            payload.get("graph_id"),
+            user_id=client_id,
+            project_id=caller_project,
         )
         # Per-step endpoint policy: the trigger's overrides checked (shape,
         # origin; EndpointPlanRefused is a ValueError with a typed code)

@@ -1,0 +1,247 @@
+"""Knowledge-sharing plan K5: a workflow run names the graph of its outputs.
+
+The graph is checked when the run is accepted (trigger, plan, commit), is
+part of what a plan signs, and is checked again by the jobs that write.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from test_workflow_plans import _commit, _h, _Store, wf  # noqa: F401 (a fixture)
+from umrs.knowledge import run_graph
+from umrs.knowledge.graph_registry import KnowledgeGraphMeta
+from umrs.server.job_tracking_handler import DurableJobCommandBackend
+from umrs.server.workflow_registry_handler import handle_workflow_command
+
+CODE = "x-platform-error-code"
+_RELAX = "/umrs/workflows/relax"
+
+
+def _meta(graph_id: str, **fields: Any) -> KnowledgeGraphMeta:
+    return KnowledgeGraphMeta(graph_id, **{"name": graph_id, "project_id": "proj-a", **fields})
+
+
+@pytest.fixture
+def graphs(monkeypatch) -> dict[str, KnowledgeGraphMeta]:
+    """The registry, by graph id. A lookup takes an id or a name."""
+    rows = [
+        _meta("g-own", name="Results"),
+        _meta("g-old", status="archived"),
+        _meta("g-mine", project_id=None, kind="user", owner_id="alice"),
+        _meta("g-bobs", project_id=None, kind="user", owner_id="bob"),
+        _meta("g-other", name="Secret", project_id="proj-b"),
+        _meta("g-system", project_id=None, kind="system"),
+    ]
+    made = {row.graph_id: row for row in rows}
+
+    def candidates(_store: Any, ref: str) -> list[KnowledgeGraphMeta]:
+        return [g for g in made.values() if ref in (g.graph_id, g.name)]
+
+    monkeypatch.setattr(run_graph.GraphRegistryStore, "graph_candidates", candidates)
+    monkeypatch.setattr(
+        "umrs.shared.hpc_user_work_access.user_is_admin", lambda user: user == "root"
+    )
+    monkeypatch.delenv("UMRS_PROJECT_MEMBERSHIP", raising=False)
+    return made
+
+
+def _post(client: Any, route: str, graph_id: Any = None, **who: str) -> Any:
+    body = {"parameters": {"steps": 3}}
+    if graph_id is not None:
+        body["graph_id"] = graph_id
+    return client.post(f"{_RELAX}/{route}", json=body, headers=_h(**who))
+
+
+def _specs(store: _Store) -> list[dict[str, Any]]:
+    return [job.spec for job in store.jobs.values()]
+
+
+@pytest.mark.parametrize("named", ["g-own", "Results"])
+def test_a_trigger_records_the_id_of_the_graph_it_names(wf, graphs, named):  # noqa: F811
+    client, store, _ = wf
+    answer = _post(client, "trigger", named)
+    assert answer.status_code == 200, answer.text
+    assert [spec["graph_id"] for spec in _specs(store)] == ["g-own"]
+
+
+def test_a_run_that_names_no_graph_has_the_spec_of_before(wf, graphs):  # noqa: F811
+    client, store, _ = wf
+    assert _post(client, "trigger").status_code == 200
+    assert "graph_id" not in _specs(store)[0]
+
+
+def test_a_personal_graph_takes_its_owners_run(wf, graphs):  # noqa: F811
+    client, store, _ = wf
+    assert _post(client, "trigger", "g-mine").status_code == 200
+    assert _specs(store)[0]["graph_id"] == "g-mine"
+
+
+@pytest.mark.parametrize("route", ["trigger", "plan"])
+@pytest.mark.parametrize("user", ["alice", "root"])
+def test_a_foreign_graph_reads_as_one_that_does_not_exist(wf, graphs, route, user):  # noqa: F811
+    """An admin too: the outputs belong to the run's own project."""
+    client, store, tmp_path = wf
+    answers = []
+    for named in ("g-other", "g-absent"):
+        found = _as_owner(client, route, named, user, tmp_path)
+        answers.append((found.status_code, found.headers[CODE], found.text.replace(named, "X")))
+    assert answers[0] == answers[1]
+    assert answers[0][:2] == (400, "workflows.unknown_graph")
+    assert store.jobs == {}
+
+
+def _as_owner(client: Any, route: str, named: str, user: str, tmp_path: Any) -> Any:
+    from umrs.server.workflow_registry_handler import register_workflow
+
+    register_workflow(
+        workflow_name="relax",
+        version="1.0",
+        user_id=user,
+        source_path=str(tmp_path / "relax"),
+        workflow_json=json.loads((tmp_path / "relax" / "workflow.json").read_text()),
+        scope="user",
+    )
+    return _post(client, route, named, user=user)
+
+
+@pytest.mark.parametrize(
+    ("named", "code"),
+    [
+        ("g-bobs", "unknown_graph"),
+        ("g-system", "unknown_graph"),
+        ("Secret", "unknown_graph"),
+        ("g-old", "graph_not_active"),
+    ],
+)
+def test_a_graph_the_person_may_not_write_is_refused(wf, graphs, named, code):  # noqa: F811
+    client, store, _ = wf
+    answer = _post(client, "trigger", named)
+    assert (answer.status_code, answer.headers[CODE]) == (400, f"workflows.{code}")
+    assert store.jobs == {}
+
+
+def test_an_unreadable_registry_refuses_without_the_database_text(
+    wf,  # noqa: F811
+    graphs,
+    monkeypatch,
+):
+    def broken(*_a: Any) -> Any:
+        raise RuntimeError("password authentication failed")
+
+    monkeypatch.setattr(run_graph.GraphRegistryStore, "graph_candidates", broken)
+    answer = _post(wf[0], "trigger", "g-own")
+    assert (answer.status_code, answer.headers[CODE]) == (503, "workflows.graph_unavailable")
+    assert "password" not in answer.text
+
+
+def test_a_plan_signs_the_graph_and_the_commit_runs_with_it(wf, graphs):  # noqa: F811
+    client, store, _ = wf
+    plan = _post(client, "plan", "Results").json()
+    assert plan["signed"]["graph_id"] == "g-own"
+    other = {**plan, "signed": {**plan["signed"], "graph_id": "g-mine"}}
+    assert _commit(client, other).headers[CODE] == "workflows.plan_invalid"
+    assert _commit(client, plan).status_code == 200
+    assert _commit(client, plan).json()["existing_run"] is True
+    assert [spec["graph_id"] for spec in _specs(store)] == ["g-own"]
+
+
+def test_two_plans_for_two_graphs_are_two_runs(wf, graphs, monkeypatch):  # noqa: F811
+    """The plan id is the run's idempotency key."""
+    client, store, _ = wf
+    monkeypatch.setattr("umrs.workflow_plans.expires_at_iso", lambda _now: "2999-01-01T00:00:00Z")
+    plans = [_post(client, "plan", named).json() for named in ("g-own", "g-mine", None)]
+    assert len({plan["plan_id"] for plan in plans}) == 3
+    assert [_commit(client, plan).status_code for plan in plans] == [200] * 3
+    assert len(store.jobs) == 3
+
+
+def test_a_commit_checks_the_graph_again(wf, graphs):  # noqa: F811
+    client, store, _ = wf
+    plan = _post(client, "plan", "g-own").json()
+    graphs["g-own"] = _meta("g-own", project_id="proj-b")
+    assert _commit(client, plan).headers[CODE] == "workflows.unknown_graph"
+    assert store.jobs == {}
+
+
+def test_a_zmq_run_may_not_name_a_graph(wf, graphs):  # noqa: F811
+    _, store, _ = wf
+    payload = {
+        "workflow_name": "relax",
+        "params": {"project_id": "proj-a"},
+        "graph_id": "g-own",
+        "_identity_verified": True,
+    }
+    answer = handle_workflow_command(
+        "RUN_WORKFLOW", "alice", json.dumps(payload), job_backend=DurableJobCommandBackend(store)
+    )
+    assert json.loads(answer)["code"] == "workflows.graph_not_supported"
+    assert store.jobs == {}
+
+
+def test_a_run_without_a_job_store_may_not_name_a_graph():
+    with pytest.raises(run_graph.RunGraphRefused) as refused:
+        run_graph.admitted_run_graph(None, "g-own", user_id="alice", project_id="proj-a")
+    assert refused.value.code == "workflows.graph_not_supported"
+
+
+def test_a_run_definition_may_not_name_a_graph(wf):  # noqa: F811
+    body = {"name": "nightly", "workflow_name": "relax", "graph_id": "g-own"}
+    answer = wf[0].put("/umrs/workflows/run-definitions", json=body, headers=_h())
+    assert (answer.status_code, answer.headers[CODE]) == (409, "workflows.graph_not_supported")
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_enforced_membership_is_read_from_the_record(graphs, monkeypatch, live):
+    monkeypatch.setenv("UMRS_PROJECT_MEMBERSHIP", "enforce")
+    monkeypatch.setattr(
+        "umrs.shared.storage.user_buckets.is_live_member", lambda *_a, pool: live and pool == "pool"
+    )
+    if live:
+        assert _allowed("g-own") == "g-own"
+        return
+    for named in ("g-own", "g-mine"):
+        with pytest.raises(run_graph.RunGraphRefused):
+            _allowed(named)
+
+
+def _allowed(named: str) -> str:
+    return run_graph.writable_run_graph("pool", named, user_id="alice", project_id="proj-a")
+
+
+def test_every_chunk_of_a_batch_carries_the_graph(monkeypatch):
+    from umrs.server import workflow_batch
+
+    monkeypatch.setattr(workflow_batch.selection, "chunk_params", lambda _p: [{"n": 1}, {"n": 2}])
+    children = workflow_batch._chunk_jobs({"params": {}, "graph_id": "g-own"})
+    assert [child["spec"]["graph_id"] for child in children] == ["g-own"] * 2
+
+
+def test_the_ocr_job_of_a_document_keeps_the_graph_and_its_check(monkeypatch):
+    from umrs.jobs import knowledge_ocr_chain as ocr
+
+    sent: list[Any] = []
+    service = SimpleNamespace(submit_job=lambda job: sent.append(job) or "job-2")
+    monkeypatch.setattr("umrs.jobs.service.get_job_service", lambda: service)
+    spec = {"graph_id": "g-own", "run_graph": True}
+    job = SimpleNamespace(job_id="job-1", user_id="alice", priority=0, spec=spec)
+    ocr._enqueue(job, "proj-a", {"artifact_id": "a1"})
+    assert {k: sent[0].spec[k] for k in spec} == spec
+
+
+def test_a_refused_graph_does_not_count_as_a_broken_backend():
+    from umrs.jobs.scheduler import Scheduler
+
+    async def refuse(_job: Any, _attempt: Any) -> str:
+        raise run_graph.RunGraphRefused("unknown_graph", "workflows.unknown_graph: gone")
+
+    failed: list[Any] = []
+    store = SimpleNamespace(mark_attempt_failed=lambda *a, **kw: failed.append((a, kw)))
+    scheduler = Scheduler(store, lambda _type: None)
+    backend = SimpleNamespace(submit_job=refuse, backend_name="knowledge_ingest")
+    asyncio.run(scheduler._submit_attempt("job-1", None, ("att-1", None), backend))
+    assert failed == [(("att-1",), {"exit_reason": "workflows.unknown_graph: gone"})]

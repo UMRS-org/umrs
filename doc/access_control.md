@@ -102,6 +102,30 @@ A contribution that was removed stays removed. An understand or embed job still
 queued for that graph writes nothing there and names the artifact as failed
 (`contribution removed`), until somebody adds the artifact to the graph again.
 
+The outputs of a workflow run go to the project's default graph. A run can
+name another one: `graph_id` (an id or a name) in the body of
+`POST /umrs/workflows/{name}/trigger` or `/plan`; the plan signs it. The graph
+must exist, be active, and be one the caller may write: a graph of the run's own
+project, their own personal graph or, for an admin, a system graph. Any other
+answers `workflows.unknown_graph`, the same for a graph of another project as
+for one that does not exist. Nothing creates a graph on the way, and what an
+agent's run adds is proposed, as in the default graph.
+
+Each job that writes the outputs checks again. When the caller can no longer
+write the graph, the outputs go to no graph at all, because the default graph
+has other readers. The run stays successful and keeps its outputs; its receipt
+(`GET /umrs/jobs/{id}/receipt`) lists a failed `knowledge_ingest` job, and that
+job's `exit_reason` names the refusal. An admin can retry the job later. The
+check runs once at the start of each job: a change while a job writes takes
+effect at the next one.
+
+| Code | Status | Meaning |
+|---|---|---|
+| `workflows.unknown_graph` | 400 | No such graph, or one the caller may not write |
+| `workflows.graph_not_active` | 400 | The graph is archived |
+| `workflows.graph_not_supported` | 409 | A run definition, a ZMQ `RUN_WORKFLOW`, or a server without the durable job store: these cannot name a graph |
+| `workflows.graph_unavailable` | 503 | The graph registry cannot be read now |
+
 Each delete records one `deleted` row in `knowledge_events`, in the same
 transaction, and one audit record: `knowledge.artifact_deleted`, or
 `knowledge.contribution_removed` when the artifact stays. The event's
@@ -113,6 +137,7 @@ Key files:
 - `src/umrs/api/knowledge_artifact_delete.py`
 - `src/umrs/knowledge/artifact_delete.py`
 - `src/umrs/knowledge/contributions.py`
+- `src/umrs/knowledge/run_graph.py`
 
 ## Compute Isolation
 
