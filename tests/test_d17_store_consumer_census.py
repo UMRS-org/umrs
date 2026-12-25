@@ -34,6 +34,8 @@ STORE_CONSUMER_CENSUS = {
     "api/files.py": "follows_binding",
     # ADR-110 I2c: registration reads through the file API's bucket resolver.
     "api/step_images.py": "follows_binding",
+    # ADR-110 I2d: the check worker uses the same resolver for its object read.
+    "step_images/check_job.py": "follows_binding",
     # Alpha M-3: one head_object per object through the file API's
     # ``bucket_store`` (the download route's resolver).
     "api/media.py": "follows_binding",
@@ -98,6 +100,7 @@ BINDING_FOLLOWER_RESOLVERS = {
     "api/buckets.py": "resolve_bucket_store",
     "api/files.py": "resolve_bucket_store",
     "api/step_images.py": "resolve_bucket_store",
+    "step_images/check_job.py": "resolve_bucket_store",
     "api/media.py": "resolve_bucket_store",
     "api/model_workflow.py": "resolve_bucket_store",
     "jobs/data_ingestion.py": "resolve_bucket_store",
