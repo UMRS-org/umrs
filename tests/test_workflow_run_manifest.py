@@ -218,6 +218,7 @@ def test_a_finished_run(registry) -> None:
     _finished(registry)
     got = _manifest(_Pool())
     assert (got.schema_version, got.kind, got.status) == (1, "workflow_run", "succeeded")
+    assert got.execution_manifest is None
     assert (got.project_id, got.execution_id) == ("project-a", RUN)
     assert (got.partial, got.error) == (False, None)
     assert (got.source.name, got.source.version, got.source.sha256) == ("wf", "1.2.0", "b" * 64)
@@ -278,6 +279,46 @@ def test_job_and_attempt_ids_come_from_the_durable_job(registry, monkeypatch) ->
     assert (got.job_id, got.attempt_id, got.attempt_no) == ("job-1", "att-2", 2)
 
 
+def test_result_manifest_carries_durable_execution_manifest(registry, monkeypatch) -> None:
+    _finished(registry)
+    job = _job(JobStatus.COMPLETED)
+    job.commit_attempt_id = "att-2"
+    recorded = {
+        "pipeline_name": "wf",
+        "pipeline_version": "1.2.0",
+        "trigger": "api",
+        "tags": {"source": "test"},
+        "created_at": "2026-12-18T01:05:00+00:00",
+        "trace_ids": ["trace-committed"],
+        "provenance": {"job_id": "job-1", "execution_id": RUN},
+        "model_pins": [{"name": "sam3", "version": "1"}],
+        "environment": {"python_version": "3.11"},
+        "code_versions": [{"commit_sha": "abc123", "dirty": False}],
+    }
+    attempts = [
+        _attempt(1, AttemptStatus.FAILED),
+        _attempt(
+            2,
+            AttemptStatus.SUCCEEDED,
+            metrics={"manifest": recorded, "internal": "not part of the receipt"},
+        ),
+        _attempt(
+            3,
+            AttemptStatus.SUCCEEDED,
+            metrics={"manifest": {"pipeline_name": "newest, not committed"}},
+        ),
+    ]
+    monkeypatch.setattr(wf_api, "get_optional_job_store", lambda: _Store(job, *attempts))
+
+    response = _get(_Pool())
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["attempt_id"] == "att-2"
+    assert body["execution_manifest"] == recorded
+    assert "internal" not in body["execution_manifest"]
+    assert "not part of the receipt" not in response.text
+
+
 # ── failed and running runs ─────────────────────────────────────────────────
 
 
@@ -329,6 +370,7 @@ def test_a_run_known_only_as_a_job(registry, monkeypatch) -> None:
     assert got.steps == []
     assert [w.section for w in got.warnings] == ["outputs", "steps", "inputs"]
     assert [(o.step, o.partial) for o in got.outputs] == [("segment", None)]
+    assert _get(_Pool(_row("segment", "half.png"))).json()["execution_manifest"] is None
 
 
 # ── a run without a bucket ──────────────────────────────────────────────────
@@ -429,6 +471,76 @@ def test_no_credential_or_presigned_url(registry, secret: str) -> None:
     response = _get(_Pool())
     assert response.status_code == 200, response.text
     assert secret not in response.text
+
+
+def test_execution_manifest_redacts_nested_credentials(registry, monkeypatch) -> None:
+    _leaky(registry)
+    recorded = {
+        "pipeline_name": "wf",
+        "trigger": "api",
+        "provenance": {
+            "job_id": "job-1",
+            "spec": {
+                "params": {
+                    "api_key": TOKEN,
+                    "password": "nested-test-secret",
+                    "authToken": "nested-auth-token",
+                    "OPENAI_KEY": "nested-openai-key",
+                    "accessKeyId": "nested-access-key-id",
+                    "secretAccessKey": "nested-secret-access-key",
+                    "credentials": {"sessionToken": "nested-session-token"},
+                    "source": SIGNED,
+                }
+            },
+        },
+        "model_pins": [{"name": "sam3", "version": "1"}],
+        "environment": {"python_version": "3.11"},
+        "code_versions": [{"commit_sha": "abc123"}],
+    }
+    attempt = _attempt(1, AttemptStatus.FAILED, metrics={"manifest": recorded})
+    monkeypatch.setattr(
+        wf_api, "get_optional_job_store", lambda: _Store(_job(JobStatus.FAILED), attempt)
+    )
+
+    response = _get(_Pool())
+    assert response.status_code == 200, response.text
+    body = response.json()
+    params = body["execution_manifest"]["provenance"]["spec"]["params"]
+    assert params == {
+        "api_key": "<redacted>",
+        "password": "<redacted>",
+        "authToken": "<redacted>",
+        "OPENAI_KEY": "<redacted>",
+        "accessKeyId": "<redacted>",
+        "secretAccessKey": "<redacted>",
+        "credentials": "<redacted>",
+        "source": "<redacted>",
+    }
+    assert (
+        body["execution_manifest"]["provenance"]["job_id"],
+        body["execution_manifest"]["model_pins"],
+        body["execution_manifest"]["environment"],
+        body["execution_manifest"]["code_versions"],
+    ) == (
+        "job-1",
+        recorded["model_pins"],
+        recorded["environment"],
+        recorded["code_versions"],
+    )
+    assert recorded["provenance"]["spec"]["params"]["api_key"] == TOKEN
+    for secret in (
+        TOKEN,
+        "nested-test-secret",
+        "nested-auth-token",
+        "nested-openai-key",
+        "nested-access-key-id",
+        "nested-secret-access-key",
+        "nested-session-token",
+        "X-Amz",
+        ACCESS_KEY,
+        "feed",
+    ):
+        assert secret not in response.text
 
 
 def test_an_output_that_is_a_url_is_left_out_with_a_warning(registry) -> None:
