@@ -1,4 +1,4 @@
-"""The proposals a knowledge bundle leaves out (ADR-108 D-4 and D-5).
+"""What a knowledge bundle leaves out (ADR-108 D-4 and D-5).
 
 A proposal tagged with a work level is read only inside that level, and a
 discarded one nowhere (``umrs.scopes.visibility``). A level is a name in one
@@ -6,6 +6,10 @@ project of one installation, so neither goes into a bundle, whoever asks for
 it; the manifest counts the tagged ones. What a bundle holds is therefore what
 a reader without a scope sees. To carry a level's proposals, merge the level
 or establish them first.
+
+The rows of a graph that not every member may read stay out too, and are not
+counted: ``bundle_graphs`` names the graphs that are copied and the artifacts
+that stay with the others. The statements here take both lists.
 
 A catalog row describes a file, not a proposal. It stays out only when it is
 linked to a node that was left out, or when its file exists for a left-out
@@ -27,19 +31,27 @@ from .artifact_delete import RAG_ARTIFACT_PREFIX
 
 LEFT_OUT_DOCUMENTS = "left_out_documents"
 
+# $2: the graphs that are copied; $3: the artifacts that stay with the others.
 _TAGGED = "project_id = $1 AND scope_path IS NOT NULL"
+_COPIED = "graph_id = ANY($2::text[])"
 COUNT_SQL = f"""SELECT
   (SELECT count(*) FROM knowledge_artifacts WHERE {_TAGGED} AND status = 'active'
-      AND tier = 'proposed' AND {current_sql("", tier="tier")}) AS artifacts,
+      AND tier = 'proposed' AND {current_sql("", tier="tier")}
+      AND artifact_id <> ALL($3::text[])) AS artifacts,
   (SELECT count(*) FROM knowledge_nodes WHERE {_TAGGED} AND status = 'proposed'
-      AND {current_sql("")} AND invalid_reason IS DISTINCT FROM 'redacted') AS nodes,
+      AND {_COPIED} AND {current_sql("")}
+      AND invalid_reason IS DISTINCT FROM 'redacted') AS nodes,
   (SELECT count(*) FROM knowledge_edges WHERE {_TAGGED} AND status = 'proposed'
-      AND {current_sql("")}) AS edges,
+      AND {_COPIED} AND {current_sql("")}) AS edges,
   (SELECT count(*) FROM knowledge_edges e WHERE e.project_id = $1
-      AND {shared_sql("e")} AND EXISTS (
+      AND e.{_COPIED} AND {shared_sql("e")} AND EXISTS (
         SELECT 1 FROM knowledge_nodes n
          WHERE n.node_id IN (e.source_id, e.target_id) AND NOT {shared_sql("n")}
-           AND n.invalid_reason IS DISTINCT FROM 'redacted')) AS edges_to_left_out"""
+           AND n.invalid_reason IS DISTINCT FROM 'redacted')
+      AND NOT EXISTS (
+        SELECT 1 FROM knowledge_nodes n
+         WHERE n.node_id IN (e.source_id, e.target_id)
+           AND n.graph_id <> ALL($2::text[]))) AS edges_to_left_out"""
 
 # The documents that a row of the bundle may come from and that the bundle
 # does not tell: the document is not in it, or the row's text record is an
@@ -52,18 +64,21 @@ DOCUMENTS_SQL = f"""SELECT a.artifact_id, a.content_hash,
   FROM knowledge_artifacts a
  WHERE a.project_id = $1
    AND (a.status <> 'active' OR NOT {shared_sql("a", tier="tier")}
+        OR a.artifact_id = ANY($2::text[])
         OR EXISTS (SELECT 1 FROM knowledge_ir i
                     WHERE i.artifact_id = a.artifact_id
                       AND coalesce(i.status, 'current') <> 'current'))"""
 
 
-def compiled_skill_sql(alias: str) -> str:
+def compiled_skill_sql(alias: str, away: str) -> str:
     """The skill is not an unreviewed one compiled from a left-out document:
-    its name is text of the document."""
+    its name is text of the document. ``away`` is the placeholder of the
+    artifacts that stay with a graph that is not copied."""
     return (
         f"({alias}.review_state->>'status' IS NOT DISTINCT FROM 'approved' "
         "OR NOT EXISTS (SELECT 1 FROM knowledge_artifacts a "
-        f"WHERE a.project_id = {alias}.project_id AND NOT {shared_sql('a', tier='tier')} "
+        f"WHERE a.project_id = {alias}.project_id "
+        f"AND (NOT {shared_sql('a', tier='tier')} OR a.artifact_id = ANY({away}::text[])) "
         f"AND ({alias}.manifest->'source_artifact_ids' ? a.artifact_id "
         f"OR {alias}.review_state->'source_artifact_ids' ? a.artifact_id)))"
     )
@@ -77,11 +92,12 @@ CATALOG_SQL = f"""SELECT s3_key, project_id, state, summary,
  WHERE project_id = $1 AND visibility <> 'ambient'
    AND NOT EXISTS (
        SELECT 1 FROM knowledge_nodes n
-        WHERE n.node_id = c.node_id AND NOT {shared_sql("n")})
+        WHERE n.node_id = c.node_id
+          AND (NOT {shared_sql("n")} OR n.graph_id <> ALL($2::text[])))
    AND NOT EXISTS (
        SELECT 1 FROM knowledge_artifacts a
         WHERE a.project_id = $1 AND a.status = 'active'
-          AND NOT {shared_sql("a", tier="tier")}
+          AND (NOT {shared_sql("a", tier="tier")} OR a.artifact_id = ANY($3::text[]))
           AND (a.content_hash = ANY(string_to_array(c.s3_key, '/'))
                OR (c.s3_key LIKE 'knowledge-uploads/%'
                    AND right(a.metadata->>'staged_from', length(c.s3_key) + 1)

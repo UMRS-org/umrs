@@ -42,7 +42,16 @@ the bundle keeps the v1.2 shape: excerpts only, raw bytes only with
 
 Work levels (ADR-108): what the bundle leaves out is in ``bundle_left_out``;
 ``work_level_proposals_left_out`` and ``edges_to_left_out_nodes`` in the
-manifest count it.
+manifest count it. The rows of a graph that not every member may read stay
+out uncounted (``bundle_graphs``).
+
+Review state: an artifact, node or edge row carries its ``tier`` (``proposed``
+or ``established``), a node or edge its ``confidence``; who established it is
+in ``content.review``. The fields are additive: an older importer ignores
+them and stores every row as established.
+
+One moment: every table is read in one read-only snapshot. The object store is
+read after it, so a slow store does not hold the snapshot open.
 """
 
 from __future__ import annotations
@@ -63,8 +72,10 @@ from umrs.scopes.visibility import NO_SCOPE, shared_sql
 
 from . import (
     bundle_a2l,
+    bundle_graphs,
     bundle_left_out,
     bundle_raw,
+    bundle_transaction,
     canonical_identity,
     catalog_identity,
     catalog_origin,
@@ -230,14 +241,14 @@ _CHAIN_SQL = (
 # system skills (user skills are never mapped), own and global MCP servers
 # (0140 registry key: NULL, '' and padding mean global).
 _GRAPHS_SQL = (
-    "SELECT graph_id, name FROM knowledge_graphs"
+    "SELECT graph_id, name, kind, project_id, owner_id, access FROM knowledge_graphs"
     " WHERE graph_id = ANY($1::text[]) AND project_id = $2"
 )
 _SKILLS_SQL = (
     "SELECT skill_id, scope, name, version FROM skills s"
     " WHERE skill_id = ANY($1::text[])"
     " AND (scope = 'system' OR (scope = 'project' AND project_id = $2"
-    f" AND {bundle_left_out.compiled_skill_sql('s')}))"
+    f" AND {bundle_left_out.compiled_skill_sql('s', '$3')}))"
 )
 _MCPS_SQL = (
     "SELECT server_id, name, version FROM mcp_servers"
@@ -545,6 +556,23 @@ class KnowledgeExportResult:
     degraded_reason: str = ""
 
 
+@dataclass
+class _TablesRead:
+    """What an export read of the database, before it reads any object."""
+
+    artifacts: list[dict[str, Any]]
+    nodes: list[dict[str, Any]]
+    #: table -> (rows, file).
+    counts: dict[str, tuple[int, str]]
+    texts: _ChunkTexts | None = None
+    catalog: dict[str, Any] = field(default_factory=dict)
+    skills: list[dict[str, Any]] = field(default_factory=list)
+    mcp_configs: list[dict[str, Any]] = field(default_factory=list)
+    embedding_pin: dict[str, Any] = field(default_factory=dict)
+    plane_summary: dict[str, Any] | None = None
+    left_out: list[dict[str, Any]] = field(default_factory=list)
+
+
 # ── Export Engine ──────────────────────────────────────────────────────────────
 
 
@@ -581,6 +609,8 @@ class KnowledgeExportEngine:
         self._chunk_text_ack: dict[str, Any] = {}
         self._chunk_text_block: dict[str, Any] = {}
         self._artifact_rows: list[dict[str, Any]] = []
+        # The graphs and artifacts of the project under export.
+        self._copied = bundle_graphs.CopiedGraphs([""])
         # ADR-032 #1: reads one artifact's raw bytes by source_ref (None =
         # unreadable) so the export can map each row to its canonical identity.
         self._artifact_reader = artifact_reader
@@ -606,17 +636,7 @@ class KnowledgeExportEngine:
         Returns a result with counts and integrity hash/signature.
         """
         start = time.monotonic()
-        if not self._secret_key and not self._allow_unsigned:
-            raise BundleIntegrityError(
-                "bundle signing key is not configured (UMRS_SECRET_KEY); refusing "
-                "to produce an unsigned bundle — configure the key or pass "
-                "allow_unsigned=True"
-            )
-        if not self._secret_key:
-            logger.warning(
-                "PRODUCING UNSIGNED BUNDLE for project=%s (allow_unsigned opt-out)",
-                project_id,
-            )
+        self._require_key(project_id)
         await self._gate_chunk_text(project_id)
         logger.info("Starting knowledge export for project=%s", project_id)
 
@@ -625,40 +645,30 @@ class KnowledgeExportEngine:
         # of a document that is left out now would come from an earlier export.
         bundle_raw.clear(writer.path)
 
-        # ADR-032 #5: the checked snapshot is taken FIRST and gates what the
-        # canonical plane contributes; without one the export stays the
-        # documented ad-hoc read (reconciliation_snapshot: null).
-        snapshot = self._resolve_export_snapshot(project_id)
-        excluded = snapshot.excluded_node_ids if snapshot is not None else frozenset()
-        excluded |= await self._redacted_nodes(project_id)
-        table_counts = await self._dump_core_tables(project_id, writer, excluded)
-        table_counts["node_embeddings"] = (
-            await self._dump_node_embeddings(project_id, writer, excluded),
-            "node_embeddings.jsonl",
-        )
-        link_rows, ref_rows = await self._dump_a2l_tables(project_id, writer)
-        table_counts["a2l_links"] = (len(link_rows), "a2l_links.jsonl")
-        table_counts["a2l_refs"] = (len(ref_rows), "a2l_refs.jsonl")
-        catalog_record = await self._resolve_catalog_record(project_id)
+        stored = self._store
+        async with bundle_transaction.one_snapshot(stored) as snapshot:
+            self._store = snapshot
+            try:
+                read = await self._read_tables(project_id, writer)
+            finally:
+                self._store = stored
+        await self._write_with_objects(writer, read)
+        table_counts, catalog_record = read.counts, read.catalog
         raw_block = self._dump_raw(writer, catalog_record, table_counts)
 
         # 8. Build manifest (r4-kb v1.2 — ADR-032 amendment 2026-09)
-        skills, mcp_configs = await self._resolve_context_references(project_id)
-        embedding_pin = await self._resolve_embedding_pin(project_id)
-        reconciliation_snapshot = snapshot.summary if snapshot is not None else None
         self._manifest = self._build_manifest(
             project_id,
             table_counts,
-            embedding_pin,
-            skills,
-            mcp_configs,
-            reconciliation_snapshot,
+            read.embedding_pin,
+            read.skills,
+            read.mcp_configs,
+            read.plane_summary,
             catalog_record,
         )
         self._manifest["raw"] = raw_block
-        counts = await self._read_rows(bundle_left_out.COUNT_SQL, project_id)
-        left_out = bundle_left_out.counted(counts)
-        edges_to_left_out = bundle_left_out.edges_to_left_out(counts)
+        left_out = bundle_left_out.counted(read.left_out)
+        edges_to_left_out = bundle_left_out.edges_to_left_out(read.left_out)
         self._manifest["work_level_proposals_left_out"] = left_out
         self._manifest["edges_to_left_out_nodes"] = edges_to_left_out
         self._stamp_chunk_text(self._manifest)
@@ -711,6 +721,68 @@ class KnowledgeExportEngine:
             degraded=bool(self._embeddings_note),
             degraded_reason=self._embeddings_note,
         )
+
+    def _require_key(self, project_id: str) -> None:
+        """No key and no opt-out: nothing is exported."""
+        if self._secret_key:
+            return
+        if not self._allow_unsigned:
+            raise BundleIntegrityError(
+                "bundle signing key is not configured (UMRS_SECRET_KEY); refusing "
+                "to produce an unsigned bundle — configure the key or pass "
+                "allow_unsigned=True"
+            )
+        logger.warning(
+            "PRODUCING UNSIGNED BUNDLE for project=%s (allow_unsigned opt-out)",
+            project_id,
+        )
+
+    async def _read_tables(
+        self, project_id: str, writer: ExportBundleWriter
+    ) -> _TablesRead:
+        """Every read of the database. The tables that need no object are
+        written here too."""
+        self._copied = await bundle_graphs.copied_graphs(self._store._pool, project_id)
+        # ADR-032 #5: the checked plane scan is taken FIRST and gates what the
+        # canonical plane contributes; without one the export stays the
+        # documented ad-hoc read (reconciliation_snapshot: null).
+        plane = self._resolve_export_snapshot(project_id)
+        excluded = plane.excluded_node_ids if plane is not None else frozenset()
+        excluded |= await self._redacted_nodes(project_id)
+        read = await self._dump_core_tables(project_id, writer, excluded)
+        copied = frozenset(row["node_id"] for row in read.nodes)
+        read.counts["node_embeddings"] = (
+            await self._dump_node_embeddings(project_id, writer, copied),
+            "node_embeddings.jsonl",
+        )
+        link_rows, ref_rows = await self._dump_a2l_tables(project_id, writer)
+        read.counts["a2l_links"] = (len(link_rows), "a2l_links.jsonl")
+        read.counts["a2l_refs"] = (len(ref_rows), "a2l_refs.jsonl")
+        read.texts = await self._chunk_texts(project_id)
+        read.catalog = await self._resolve_catalog_record(project_id)
+        read.skills, read.mcp_configs = await self._resolve_context_references(
+            project_id
+        )
+        read.embedding_pin = await self._resolve_embedding_pin(project_id)
+        read.plane_summary = plane.summary if plane is not None else None
+        read.left_out = await self._read_rows(
+            bundle_left_out.COUNT_SQL,
+            project_id,
+            self._copied.graphs,
+            self._copied.away,
+        )
+        return read
+
+    async def _write_with_objects(
+        self, writer: ExportBundleWriter, read: _TablesRead
+    ) -> None:
+        """The tables whose rows may need the bytes of an artifact."""
+        for row in read.artifacts:
+            self._stamp_identity(row)
+        self._artifact_rows = _without_held(read.artifacts)
+        await writer.write_artifacts(read.artifacts)
+        self._attach_chunk_text(read.texts, read.nodes)
+        await writer.write_nodes(read.nodes)
 
     async def _redacted_nodes(self, project_id: str) -> frozenset[str]:
         """The tombstones of erased nodes (ADR-118 D-6): no bundle has them."""
@@ -810,6 +882,8 @@ class KnowledgeExportEngine:
             "content": node.content,
             "content_hash": node.content_hash,
             "source_ir": node.source_ir,
+            "tier": node.status,
+            "confidence": node.confidence,
         }
         if node.created_at:
             row["created_at"] = _iso(node.created_at)
@@ -825,6 +899,8 @@ class KnowledgeExportEngine:
             "target_id": edge.target_id,
             "relation_type": edge.relation_type,
             "content": edge.content,
+            "tier": edge.status,
+            "confidence": edge.confidence,
         }
         if edge.created_at:
             row["created_at"] = _iso(edge.created_at)
@@ -835,54 +911,28 @@ class KnowledgeExportEngine:
         project_id: str,
         writer: ExportBundleWriter,
         excluded_node_ids: frozenset[str] = frozenset(),
-    ) -> dict[str, tuple[int, str]]:
-        """Write artifacts/documents/nodes/edges/embeddings/catalog tables.
+    ) -> _TablesRead:
+        """Read the artifact and node rows; write the
+        documents/edges/embeddings/catalog tables.
 
-        ``excluded_node_ids`` (from the checked snapshot) drops ineligible
+        ``excluded_node_ids`` (from the checked plane scan) drops ineligible
         canonical nodes and every edge touching one.
         """
-        artifacts, artifact_total = await self._all_artifacts(project_id)
-        artifact_rows = [self._serialize_artifact(a) for a in artifacts]
-        for row in artifact_rows:
-            self._stamp_identity(row)
-        self._artifact_rows = _without_held(artifact_rows)
-        await writer.write_artifacts(artifact_rows)
-        logger.info(
-            "Exported %d/%d artifacts for project=%s",
-            len(artifact_rows),
-            artifact_total,
-            project_id,
-        )
-
-        # An erased document has an archived IR and is not listed here.
-        irs = await self._store.list_irs(project_id=project_id)
-        doc_rows = [self._serialize_ir(ir) for ir in irs]
+        artifact_rows = await self._artifact_table(project_id)
+        doc_rows = await self._ir_table(project_id)
         await writer.write_documents(doc_rows)
-        logger.info(
-            "Exported %d IR documents for project=%s", len(doc_rows), project_id
-        )
 
         left_out = bundle_left_out.Documents(
             await self._left_out_documents(project_id),
             {row["artifact_id"] for row in artifact_rows},
         )
         ir_ids = {row["ir_id"] for row in doc_rows}
-        node_count = await self._dump_nodes(
-            project_id,
-            writer,
-            excluded_node_ids,
-            lambda row: left_out.mark_node(row, ir_ids),
-        )
+        node_rows = await self._node_rows(project_id, excluded_node_ids)
+        for row in node_rows:
+            left_out.mark_node(row, ir_ids)
 
-        edges = await self._store.list_edges(project_id=project_id)
-        edge_rows = [
-            self._serialize_edge(e)
-            for e in edges
-            if e.source_id not in excluded_node_ids
-            and e.target_id not in excluded_node_ids
-        ]
+        edge_rows = await self._edge_table(project_id, node_rows)
         await writer.write_edges(edge_rows)
-        logger.info("Exported %d edges for project=%s", len(edge_rows), project_id)
 
         # v1.x layout: the file stays, empty; the vectors are node_embeddings.
         await writer.write_embeddings([])
@@ -890,24 +940,52 @@ class KnowledgeExportEngine:
         cat_rows = await self._list_catalog(project_id=project_id)
         left_out.mark_catalog(cat_rows)
         await writer.write_catalog(cat_rows)
-        logger.info(
-            "Exported %d catalog entries for project=%s", len(cat_rows), project_id
-        )
 
-        return {
-            "artifacts": (artifact_total, "artifacts.jsonl"),
+        counts = {
+            "artifacts": (len(artifact_rows), "artifacts.jsonl"),
             "documents": (len(doc_rows), "documents.jsonl"),
-            "nodes": (node_count, "nodes.jsonl"),
+            "nodes": (len(node_rows), "nodes.jsonl"),
             "edges": (len(edge_rows), "edges.jsonl"),
             "embeddings": (0, "embeddings.jsonl"),
             "catalog": (len(cat_rows), "catalog.jsonl"),
         }
+        logger.info("Exporting project=%s: %s", project_id, counts)
+        return _TablesRead(artifact_rows, node_rows, counts)
+
+    async def _artifact_table(self, project_id: str) -> list[dict[str, Any]]:
+        """The rows of the active artifacts that a copied graph holds."""
+        artifacts, _total = await self._all_artifacts(project_id)
+        away = frozenset(self._copied.away)
+        rows = [
+            self._serialize_artifact(a) for a in artifacts if a.artifact_id not in away
+        ]
+        for row in rows:
+            self._copied.stamp(row)
+        return rows
+
+    async def _ir_table(self, project_id: str) -> list[dict[str, Any]]:
+        """Their IRs. An erased document has an archived one, not listed here."""
+        irs = await self._store.list_irs(project_id=project_id)
+        away = frozenset(self._copied.away)
+        return [self._serialize_ir(ir) for ir in irs if ir.artifact_id not in away]
+
+    async def _edge_table(
+        self, project_id: str, node_rows: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """The edges of the copied graphs with both ends among ``node_rows``."""
+        ends = {row["node_id"] for row in node_rows}
+        edges = await self._store.list_edges(project_id=project_id)
+        return [
+            self._serialize_edge(e)
+            for e in edges
+            if self._copied.has(e) and ends.issuperset((e.source_id, e.target_id))
+        ]
 
     async def _left_out_documents(self, project_id: str) -> list[Any]:
         """A failed read stops the export: a row would travel without the
         document that an importer has to know."""
         return await self._store._pool.fetch(  # type: ignore[union-attr]
-            bundle_left_out.DOCUMENTS_SQL, project_id
+            bundle_left_out.DOCUMENTS_SQL, project_id, self._copied.away
         )
 
     async def _all_artifacts(self, project_id: str) -> tuple[list[Any], int]:
@@ -930,26 +1008,16 @@ class KnowledgeExportEngine:
                 return collected, max(total, len(collected))
             page += 1
 
-    async def _dump_nodes(
-        self,
-        project_id: str,
-        writer: ExportBundleWriter,
-        excluded_node_ids: frozenset[str],
-        mark: Callable[[dict[str, Any]], None],
-    ) -> int:
-        """Write nodes.jsonl (snapshot-excluded nodes dropped); chunk rows
-        carry their full text only with the chunk_text opt-in. ``mark`` names
-        the document that a node leaves behind."""
+    async def _node_rows(
+        self, project_id: str, excluded_node_ids: frozenset[str]
+    ) -> list[dict[str, Any]]:
+        """The node rows of the copied graphs, without the excluded nodes."""
         nodes = await self._store.list_nodes(project_id=project_id)
-        node_rows = [
-            self._serialize_node(n) for n in nodes if n.node_id not in excluded_node_ids
+        return [
+            self._serialize_node(n)
+            for n in nodes
+            if n.node_id not in excluded_node_ids and self._copied.has(n)
         ]
-        for row in node_rows:
-            mark(row)
-        await self._attach_chunk_text(project_id, node_rows)
-        await writer.write_nodes(node_rows)
-        logger.info("Exported %d nodes for project=%s", len(node_rows), project_id)
-        return len(node_rows)
 
     # ── Chunk text (ADR-093 D-12) ─────────────────────────────────────────────
 
@@ -976,24 +1044,29 @@ class KnowledgeExportEngine:
             return None
         return str(row["owner_id"] or ""), str(row["data_class"] or "")
 
-    async def _attach_chunk_text(
-        self, project_id: str, node_rows: list[dict[str, Any]]
-    ) -> None:
-        """Give every chunk row of an active artifact its md5-verified body."""
+    async def _chunk_texts(self, project_id: str) -> _ChunkTexts | None:
+        """What the chunk bodies are made of (None without the opt-in)."""
         if not self._chunk_text:
-            return
+            return None
         search_texts = await self._fetch_pairs(_CHUNK_SEARCH_TEXT_SQL, project_id)
         artifacts = {
             str(row[0]): (str(row[1] or ""), str(row[2] or ""))
             for row in await self._fetch_rows(_ARTIFACT_REFS_SQL, project_id)
         }
-        texts = _ChunkTexts(search_texts, artifacts, self._chunk_reader)
+        return _ChunkTexts(search_texts, artifacts, self._chunk_reader)
+
+    def _attach_chunk_text(
+        self, texts: _ChunkTexts | None, node_rows: list[dict[str, Any]]
+    ) -> None:
+        """Give every chunk row of an active artifact its md5-verified body."""
+        if texts is None:
+            return
         # Visit by artifact (rows change in place; nodes.jsonl keeps its
         # order) so each artifact is read at most once whatever the order.
         for row in sorted(node_rows, key=_artifact_of):
             texts.attach(row)
         self._chunk_text_block = texts.summary(self._chunk_text_ack)
-        logger.info("Chunk text for project=%s: %s", project_id, texts.counts)
+        logger.info("Chunk text: %s", texts.counts)
 
     async def _fetch_pairs(self, query: str, project_id: str) -> dict[str, str]:
         """``{first column: second column}`` of one read ({} when unreadable,
@@ -1023,11 +1096,11 @@ class KnowledgeExportEngine:
         self,
         project_id: str,
         writer: ExportBundleWriter,
-        excluded_node_ids: frozenset[str] = frozenset(),
+        node_ids: frozenset[str],
     ) -> int:
-        """Write the project's canonical node vectors (0075, KNOWLEDGE_EMBED).
+        """Write the canonical vectors (0075, KNOWLEDGE_EMBED) of the nodes
+        that are in the bundle.
 
-        Rows of snapshot-excluded nodes stay out, like the nodes themselves.
         An unreadable table writes an empty file (0 rows) and the export
         states "embeddings not included" (manifest + degraded result).
         """
@@ -1051,9 +1124,7 @@ class KnowledgeExportEngine:
         out = [
             _node_vector_row(r)
             for r in rows
-            if r.get("node_id")
-            and r.get("embedding")
-            and r["node_id"] not in excluded_node_ids
+            if r.get("node_id") and r.get("embedding") and r["node_id"] in node_ids
         ]
         await writer.write_node_embeddings(out)
         logger.info("Exported %d node embeddings for project=%s", len(out), project_id)
@@ -1093,7 +1164,9 @@ class KnowledgeExportEngine:
         """Fetch an optional A2L table; warn-and-empty on failure."""
         try:
             rows = await self._store._pool.fetch(query, project_id)  # type: ignore[union-attr]
-            out = [bundle_a2l.portable_row(r) for r in rows]
+            found = [bundle_a2l.portable_row(r) for r in rows]
+            away = frozenset(self._copied.away)
+            out = [row for row in found if row.get("artifact_ref") not in away]
             write_one = getattr(writer, f"write_{write}")
             await write_one(out)
             logger.info("Exported %d %s for project=%s", len(out), write, project_id)
@@ -1191,11 +1264,12 @@ class KnowledgeExportEngine:
 
             members = {k: _json_list(row.get(k)) for k in _MEMBER_KEYS}
             chain = await self._read_rows(_CHAIN_SQL, project_id, record["name"])
-            graphs = await self._read_rows(
+            named = await self._read_rows(
                 _GRAPHS_SQL, members["member_graph_ids"], project_id
             )
+            graphs = [g for g in named if bundle_graphs.member_reads(g, project_id)]
             skills = await self._read_rows(
-                _SKILLS_SQL, members["skill_ids"], project_id
+                _SKILLS_SQL, members["skill_ids"], project_id, self._copied.away
             )
             mcps = await self._read_rows(
                 _MCPS_SQL, members["mcp_server_ids"], project_id
@@ -1238,7 +1312,7 @@ class KnowledgeExportEngine:
         try:
             from .reconcile_snapshot import take_export_snapshot
 
-            return take_export_snapshot(project_id)
+            return take_export_snapshot(project_id, graphs=self._copied.graphs)
         except Exception as exc:  # noqa: BLE001 - snapshot is best-effort metadata
             logger.warning(
                 "reconciliation snapshot skipped for %s: %s", project_id, exc
@@ -1256,8 +1330,9 @@ class KnowledgeExportEngine:
         skill_rows = await self._fetch_refs(
             "SELECT name, version, scope FROM skills s "
             "WHERE scope = 'system' OR (scope = 'project' AND project_id = $1 "
-            f"AND {bundle_left_out.compiled_skill_sql('s')})",
+            f"AND {bundle_left_out.compiled_skill_sql('s', '$2')})",
             project_id,
+            self._copied.away,
         )
         mcp_rows = await self._fetch_refs(
             "SELECT server_id, name, version FROM mcp_servers "
@@ -1281,10 +1356,10 @@ class KnowledgeExportEngine:
         ]
         return skills, mcp_configs
 
-    async def _fetch_refs(self, query: str, project_id: str) -> list[dict[str, Any]]:
+    async def _fetch_refs(self, query: str, *args: Any) -> list[dict[str, Any]]:
         """Run one by-reference registry query; [] on any failure."""
         try:
-            rows = await self._store._pool.fetch(query, project_id)  # type: ignore[union-attr]
+            rows = await self._store._pool.fetch(query, *args)  # type: ignore[union-attr]
             return [dict(r) for r in rows]
         except Exception:  # noqa: BLE001 — best-effort manifest metadata
             return []
@@ -1311,11 +1386,12 @@ class KnowledgeExportEngine:
                 "FROM knowledge_node_embeddings kne "
                 "JOIN knowledge_nodes kn ON kn.node_id = kne.node_id "
                 f"WHERE kn.project_id = $1 AND {shared_sql('kn')} "
-                "AND kne.model_name NOT LIKE '%' || $2 "
+                "AND kne.model_name NOT LIKE '%' || $2 AND kn.graph_id = ANY($3::text[]) "
                 "GROUP BY kne.model_name, kne.dimension "
                 "ORDER BY n DESC LIMIT 1",
                 project_id,
                 LABEL_MODEL_SUFFIX,
+                self._copied.graphs,
             )
             if row is None:
                 return None
@@ -1341,7 +1417,12 @@ class KnowledgeExportEngine:
         """
         try:
             async with self._store._pool.acquire() as conn:
-                rows = await conn.fetch(bundle_left_out.CATALOG_SQL, project_id)
+                rows = await conn.fetch(
+                    bundle_left_out.CATALOG_SQL,
+                    project_id,
+                    self._copied.graphs,
+                    self._copied.away,
+                )
                 return [_catalog_export_row(r) for r in rows]
         except Exception as exc:
             logger.warning("Catalog fetch failed (degraded): %s", exc)

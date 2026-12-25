@@ -25,6 +25,10 @@ Chunk search text (ADR-093 D-12): a restored chunk node gets
 matches ``content.chunk_md5``, else from the md5-verified slice of a raw
 object the bundle carries (and the importer accepted), else it stays NULL
 and the result reports the chunks a backfill must fill.
+
+Review state (``bundle_review``): a row arrives in the tier the bundle states,
+and a stored row keeps its own, whatever the bundle says. The rows of an
+importer who may not establish all arrive proposed.
 """
 
 from __future__ import annotations
@@ -44,6 +48,7 @@ from . import (
     bundle_collisions,
     bundle_left_out,
     bundle_raw,
+    bundle_review,
     bundle_transaction,
     canonical_identity,
     catalog_origin,
@@ -178,6 +183,10 @@ class KnowledgeImportResult:
     plane_decisions: dict[str, dict[str, int]] = field(default_factory=dict)
     # A2L rows whose artifact has no row of its own in the target project.
     a2l_rows_unbound: int = 0
+    # The restored artifacts, nodes and edges by the review state they arrived
+    # in. ``not_stated``: the bundle is from before it carried one, and the
+    # rows arrived as established.
+    review_state: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -226,6 +235,7 @@ class KnowledgeImportResult:
             "rows_skipped_deduped": self.rows_skipped_deduped,
             "plane_decisions": {k: dict(v) for k, v in self.plane_decisions.items()},
             "a2l_rows_unbound": self.a2l_rows_unbound,
+            "review_state": dict(self.review_state),
         }
 
 
@@ -810,8 +820,11 @@ class KnowledgeImportEngine:
         catalog_store: Any = None,
         raw_writer: Any = None,
         imported_by: str = "",
+        may_establish: bool = True,
     ) -> None:
         self._store = store
+        self._may_establish = may_establish
+        self._review = bundle_review.Arrivals(may_establish, imported_by)
         # K1.2: the importer is the contributor of every artifact the bundle
         # writes (origin ``import``, the target's default graph).
         self._imported_by = imported_by
@@ -861,6 +874,7 @@ class KnowledgeImportEngine:
         bundle_path = Path(bundle_dir)
         result = KnowledgeImportResult()
         self._unwritten = _Unwritten()
+        self._review = bundle_review.Arrivals(self._may_establish, self._imported_by)
 
         manifest = _checked_manifest(bundle_path)
         result.upgraded_from = _upgrade_backfill(manifest)
@@ -894,6 +908,7 @@ class KnowledgeImportEngine:
             finally:
                 self._store = outer
         self._unwritten.report(result, target)
+        result.review_state = dict(self._review.counts)
         self._consume_context_references(manifest, target, result)
         self._register_catalog_row(manifest, target, result)
         if result.upgraded_from and write_upgrade:
@@ -923,7 +938,9 @@ class KnowledgeImportEngine:
             return _Erased()
         refused = await refused_documents(pool, target, documents + left_out)
         if left_out:
-            self._unwritten.refused = refused | await held_documents(pool, target, left_out)
+            self._unwritten.refused = refused | await held_documents(
+                pool, target, left_out
+            )
         return _Erased(_refused_rows(path, left_out, refused))
 
     async def _preflight(
@@ -1133,7 +1150,7 @@ class KnowledgeImportEngine:
         held_before = await self._stored_before(row_id)
         try:
             stored = await self._store.insert_artifact(
-                **_artifact_kwargs(row, project_id)
+                **_artifact_kwargs(row, project_id), **self._review.artifact(row)
             )
         except (KeyError, TypeError, ValueError, ArtifactWriteError) as exc:
             logger.warning("Skipping artifact row %s: %s", row_id, exc)
@@ -1145,6 +1162,7 @@ class KnowledgeImportEngine:
         if stored != row_id:
             self._unwritten.artifact(row_id, str(stored or ""))
             return False
+        self._review.count(row)
         return True
 
     async def _stored_before(self, row_id: str) -> bool:
@@ -1329,10 +1347,14 @@ class KnowledgeImportEngine:
         of the table."""
         text, source = texts.text_for(row)
         try:
-            await self._store.upsert_node(self._node_from_row(row, project_id, text))
+            node = self._node_from_row(row, project_id, text)
+            arrived = self._review.arrive(node, row)
+            if await self._store.upsert_node(arrived) is False:
+                return 0  # stored since the gate looked: that row stays
         except _ROW_ERRORS as exc:
             logger.warning("Skipping malformed node row: %s", exc)
             return 0
+        self._review.count(row)
         texts.count(source, row)
         return 1
 
@@ -1361,12 +1383,20 @@ class KnowledgeImportEngine:
         for row in _iter_rows(path):
             if self._unwritten.skips_edge(row) or self._edge_present(row):
                 continue
-            try:
-                await self._store.upsert_edge(self._edge_from_row(row, project_id))
-                count += 1
-            except _ROW_ERRORS as exc:
-                logger.warning("Skipping malformed edge row: %s", exc)
+            count += await self._restore_edge(row, project_id)
         return count
+
+    async def _restore_edge(self, row: dict[str, Any], project_id: str) -> int:
+        """One edge row (1), or 0 when it is malformed or stored already."""
+        try:
+            arrived = self._review.arrive(self._edge_from_row(row, project_id), row)
+            if await self._store.upsert_edge(arrived) is False:
+                return 0
+        except _ROW_ERRORS as exc:
+            logger.warning("Skipping malformed edge row: %s", exc)
+            return 0
+        self._review.count(row)
+        return 1
 
     def _edge_present(self, row: dict[str, Any]) -> bool:
         """The gate found this edge stored and identical: nothing to write

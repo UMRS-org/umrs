@@ -26,7 +26,7 @@ ADR-031 Invariant 4 ("derived, never stored per-plane").
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,33 +36,41 @@ logger = logging.getLogger("umrs.knowledge.plane_reconciler")
 
 # ── SQL (read-only) ─────────────────────────────────────────────────────
 
-_DOCS_SQL = """
+# The row is in one of the graphs that are read; NULL reads them all.
+_IN_GRAPHS = "{0}graph_id = ANY(coalesce(%s::text[], ARRAY[{0}graph_id]))"
+
+_DOCS_SQL = f"""
 SELECT node_id, content->>'document_id'
   FROM knowledge_nodes
  WHERE project_id = %s
    AND content->>'kind' = 'document'
+   AND {_IN_GRAPHS.format("")}
 """
 
-_CHUNKS_SQL = """
+_CHUNKS_SQL = f"""
 SELECT node_id, content->>'document_id', content->>'s3_object'
   FROM knowledge_nodes
  WHERE project_id = %s
    AND content->>'kind' = 'chunk'
+   AND {_IN_GRAPHS.format("")}
 """
 
-# The document and chunk nodes this reader does not see (ADR-108 D-4).
+# The nodes this reader does not see: another work level's proposal (ADR-108 D-4).
 _HIDDEN_SQL = """
 SELECT node_id
   FROM knowledge_nodes
  WHERE project_id = %s
-   AND content->>'kind' IN ('document', 'chunk')
    AND {visible} IS NOT TRUE
 """
 
-_VECTORS_SQL = """
-SELECT node_id, count(*)
-  FROM knowledge_node_embeddings
- GROUP BY node_id
+# Not the vectors of nodes in another project or graph: a caller must not count
+# them.
+_VECTORS_SQL = f"""
+SELECT v.node_id, count(*)
+  FROM knowledge_node_embeddings v
+  LEFT JOIN knowledge_nodes n ON n.node_id = v.node_id
+ WHERE n.node_id IS NULL OR (n.project_id = %s AND {_IN_GRAPHS.format("n.")})
+ GROUP BY v.node_id
 """
 
 _CATALOGUE_BY_FILENAME_SQL = """
@@ -177,16 +185,16 @@ def _rows(pool: Any, sql: str, params: tuple) -> Iterator[tuple]:
 
 
 def _collect_docs_and_chunks(
-    pool: Any, project_id: str
+    pool: Any, read: tuple[str, list[str] | None]
 ) -> tuple[dict[str, Asset], list[str]]:
     assets: dict[str, Asset] = {}
-    for node_id, doc_id in _rows(pool, _DOCS_SQL, (project_id,)):
+    for node_id, doc_id in _rows(pool, _DOCS_SQL, read):
         if not doc_id:
             continue
         asset = assets.setdefault(str(doc_id), Asset(document_id=str(doc_id)))
         asset.doc_node_ids.append(str(node_id))
     orphaned_chunks: list[str] = []
-    for node_id, doc_id, s3_object in _rows(pool, _CHUNKS_SQL, (project_id,)):
+    for node_id, doc_id, s3_object in _rows(pool, _CHUNKS_SQL, read):
         asset = assets.get(str(doc_id)) if doc_id else None
         if asset is None:
             orphaned_chunks.append(str(node_id))
@@ -198,10 +206,11 @@ def _collect_docs_and_chunks(
 
 
 def _merge_vectors(
-    pool: Any, assets: dict[str, Asset]
+    pool: Any, read: tuple[str, list[str] | None], assets: dict[str, Asset]
 ) -> tuple[dict[str, int], list[str]]:
     vector_by_chunk = {
-        str(node_id): int(rows or 0) for node_id, rows in _rows(pool, _VECTORS_SQL, ())
+        str(node_id): int(rows or 0)
+        for node_id, rows in _rows(pool, _VECTORS_SQL, read)
     }
     chunk_ids: set[str] = set()
     for asset in assets.values():
@@ -257,14 +266,20 @@ def _seen(asset: Asset, hidden: set[str]) -> bool:
 
 
 def scan_project(
-    pool: Any, project_id: str, reads: ReadScope = NO_SCOPE
+    pool: Any,
+    project_id: str,
+    reads: ReadScope = NO_SCOPE,
+    graphs: Collection[str] | None = None,
 ) -> ReconcileReport:
     """Read the three planes for one project + classify every asset.
 
     The report names an asset only when ``reads`` sees a node of it: another
     work level's proposals and discarded ones are neither named nor counted.
-    The state of an asset that is named comes from all of its rows, so an
-    established document whose chunks are still proposed is not broken.
+    The state of an asset that is named comes from the rows of every level, so
+    an established document whose chunks are still proposed is not broken.
+    ``graphs`` (with '' for the rows without a graph id) are the only ones whose
+    rows are read, for the state and the counts too: they are other copies of
+    a document. None is an operator's own scan, over all of them.
 
     Fail-closed on pool absence: a checker without its primary store must
     not produce a misleading COMPLETE-everything snapshot.
@@ -272,8 +287,9 @@ def scan_project(
     if pool is None:
         raise RuntimeError("reconciliation requires the shared umrs_db pool")
 
-    assets, orphaned_chunks = _collect_docs_and_chunks(pool, project_id)
-    _vector_map, orphaned_vectors = _merge_vectors(pool, assets)
+    read = (project_id, None if graphs is None else list(graphs))
+    assets, orphaned_chunks = _collect_docs_and_chunks(pool, read)
+    _vector_map, orphaned_vectors = _merge_vectors(pool, read, assets)
     catalogue_available = _attach_catalogue(pool, project_id, assets)
     _finalize(assets, catalogue_available)
     # Read last: a row tagged after the lists above is not in them.
@@ -282,7 +298,7 @@ def scan_project(
     return ReconcileReport(
         project_id=project_id,
         assets=[a for a in assets.values() if _seen(a, hidden)],
-        orphaned_vectors=orphaned_vectors,
+        orphaned_vectors=[v for v in orphaned_vectors if v not in hidden],
         orphaned_chunks=[c for c in orphaned_chunks if c not in hidden],
         catalogue_available=catalogue_available,
     )

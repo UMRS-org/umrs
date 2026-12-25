@@ -166,8 +166,8 @@ def _create_mock_store() -> MagicMock:
         }
 
     async def fake_fetch(query: str, *args) -> list[dict]:
-        if query == DOCUMENTS_SQL:
-            return []  # no document stays behind
+        if query == DOCUMENTS_SQL or "knowledge_artifact_contributions" in query:
+            return []  # one graph, and no document stays behind
         return [
             {
                 "artifact_id": "test-id",
@@ -206,6 +206,9 @@ def _create_mock_store() -> MagicMock:
                 content="test content",
                 content_hash="sha256:test",
                 source_ir="test-ir",
+                graph_id="",
+                status="established",
+                confidence=0.0,
                 created_at=datetime.now(),
                 updated_at=datetime.now(),
             )
@@ -216,9 +219,12 @@ def _create_mock_store() -> MagicMock:
             SimpleNamespace(
                 edge_id="test-edge",
                 project_id="test-project",
-                source_id="test-node-1",
-                target_id="test-node-2",
+                source_id="test-node",
+                target_id="test-node",
                 relation_type="related_to",
+                graph_id="",
+                status="established",
+                confidence=0.0,
                 content="test relation",
                 created_at=datetime.now(),
             )

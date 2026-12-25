@@ -242,7 +242,14 @@ class _SourcePool:
                 {"version": "0.2.0", "change_note": "added spectra"},
                 {"version": "0.3.0", "change_note": "later"},
             ],
-            "FROM knowledge_graphs": [{"graph_id": "g-src-spectra", "name": "spectra"}],
+            "FROM knowledge_graphs": [
+                {
+                    "graph_id": "g-src-spectra",
+                    "name": "spectra",
+                    "kind": "project",
+                    "project_id": "src-proj",
+                }
+            ],
             "FROM skills": [
                 {"skill_id": "sk-src-fit", "scope": "project", "name": "fit", "version": "1.0.0"}
             ],
@@ -340,6 +347,9 @@ def _ddl() -> list[str]:
     ddl.append(next(_MIGRATIONS.glob("*_catalog_access_confirmed.sql")).read_text())
     ddl += _statement(
         "0069_knowledge_graphs.sql", r"CREATE TABLE IF NOT EXISTS knowledge_graphs \(.*?\n\);"
+    )
+    ddl += _statement(
+        "0116_resource_access.sql", r"ALTER TABLE knowledge_graphs\s+ADD COLUMN[^;]*;"
     )
     ddl += _statement("0052_skills_registry.sql", r"CREATE TABLE IF NOT EXISTS skills \(.*?\n\);")
     ddl.append((_MIGRATIONS / "0112_skill_review_state.sql").read_text())
