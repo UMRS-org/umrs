@@ -80,6 +80,8 @@ class JobType(Enum):
     # ADR-115 D-5 (MB-S2c, 2026-11-27): re-read one object inside UMRS and
     # record its SHA-256 verdict (verified | mismatch) on object_provenance.
     OBJECT_VERIFY = "object_verify"
+    # ADR-110 I2d: inspect one registered step-image archive off the request path.
+    STEP_IMAGE_CHECK = "step_image_check"
     # ADR-131 D-4 (S-5, 2026-12-24): one file from an external data source,
     # fetched by the transfer worker into the intake.
     SOURCE_IMPORT = "source_import"
@@ -197,6 +199,11 @@ DEFAULT_BACKOFFS: dict[JobType, dict[str, Any]] = {
     JobType.OBJECT_VERIFY: {
         # A re-read that found no verdict (store hiccup, object changed while
         # read) retries; a verdict (verified or mismatch) completes the job.
+        "delays": [10, 30, 60],
+        "max_attempts": 3,
+    },
+    JobType.STEP_IMAGE_CHECK: {
+        # A temporary object-store outage retries; a verdict is terminal.
         "delays": [10, 30, 60],
         "max_attempts": 3,
     },

@@ -295,6 +295,7 @@ class TestJobTypes:
             "mcp_server",
             "object_verify",
             "source_import",
+            "step_image_check",
         ]
         actual = [t.value for t in JobType]
         assert set(expected) == set(actual)

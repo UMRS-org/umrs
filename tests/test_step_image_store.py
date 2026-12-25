@@ -174,6 +174,10 @@ def test_migration_has_the_registered_image_contract() -> None:
         "allowed_step_images" not in text,
     ) == (1, MIGRATION, True, True, True, True, True, True, True)
     assert all(column in text for column in STEP_IMAGE_COLUMNS)
+    upgrade = migrations.MIGRATIONS_DIR / "0180_step_image_object_version.sql"
+    upgrade_text = upgrade.read_text()
+    assert "ADD COLUMN IF NOT EXISTS object_version" in upgrade_text
+    assert "SET object_version = archive_sha256" in upgrade_text
 
 
 def test_postgres_registration_locks_before_checking_caps_and_rolls_back() -> None:
@@ -204,6 +208,7 @@ def test_postgres_registration_locks_before_checking_caps_and_rolls_back() -> No
                     None,
                     "created",
                     "updated",
+                    params[9],
                 )
             else:
                 self.answer = None
