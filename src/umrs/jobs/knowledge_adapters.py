@@ -2322,15 +2322,18 @@ async def _compile_skill_proposals(
     (``project_key``, migration 0123): keyed on (scope, owner_id, name), a
     proposal was dropped whenever another project already held one of the
     same title (H-10.1 follow-up, 2026-10-18). The IRs of the ``exclude``
-    artifacts (this run's prefix-only reads) are left out.
+    artifacts (this run's prefix-only reads) are left out, and so are those of
+    a work level's proposals (ADR-108): the whole project lists the skills.
     """
     from umrs.knowledge.compiled_skill import compile_skills_from_irs
+    from umrs.scopes.visibility import shared_sql
 
     rows = await store._pool.fetch(  # type: ignore[union-attr]
         "SELECT ir.ir_id, ir.artifact_id, ir.content, ir.content_hash, ir.ir_type,"
         " ka.project_id FROM knowledge_ir ir"
         " JOIN knowledge_artifacts ka ON ka.artifact_id = ir.artifact_id"
-        " WHERE ka.project_id = $1 AND ir.status = 'current'",
+        " WHERE ka.project_id = $1 AND ir.status = 'current'"
+        f" AND {shared_sql('ka', tier='tier')}",
         project_id,
     )
     if not rows:
@@ -4055,6 +4058,8 @@ def _nodes_edges_for_artifact(
 # Written into the attempt result only when set (truthy).
 _OPTIONAL_RESULT_KEYS = (
     "archive_key",
+    "work_level_proposals_left_out",
+    "edges_to_left_out_nodes",
     "partial_reads",
     "extract_notes",
     "same_as_proposed",
@@ -5935,6 +5940,7 @@ class KnowledgeExportBackend(OrchestratorBackend, _ExportIntegrityMixin):
                 f"knowledge_export|project={project_id}|"
                 f"artifacts={result.artifact_count}|"
                 f"embeds={result.embedding_count}|"
+                f"left_out={sum(result.work_level_proposals_left_out.values())}|"
                 f"hash={result.manifest_hash}"
                 f"{f'|archive={result.archive_key}' if result.archive_key else ''}"
                 f"{degraded_suffix}"

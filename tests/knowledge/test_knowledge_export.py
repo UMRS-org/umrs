@@ -189,6 +189,7 @@ def fake_pool() -> MagicMock:
         pass
 
     pool.acquire = fake_acquire
+    pool.fetch = AsyncMock(return_value=[])  # no document stays behind
     pool.wait_closed = fake_wait_closed
 
     return pool
@@ -887,6 +888,7 @@ class TestBundleFormat:
                 {
                     "id": "1",
                     "name": "Cat1",
+                    "s3_key": "test-project/cat1.txt",
                     "project_id": "test-project",
                     "metadata": {},
                     "created_at": None,

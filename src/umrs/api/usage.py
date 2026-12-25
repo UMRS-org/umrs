@@ -56,13 +56,22 @@ def _caller(request: Request) -> tuple[str, bool]:
         raise_typed(PlatformError.auth("missing_header", "Missing X-User-ID header"))
     admin_header = headers.get("x-verified-is-admin")
     if not _strict_mode_env():
-        return uid, (admin_header or "").strip().lower() == "true"
+        admin = (admin_header or "").strip().lower() == "true"
+        if admin:
+            from .admin_auth import require_venue_admin
+
+            require_venue_admin(uid, "http_usage")
+        return uid, admin
     caller = resolve_caller(
         uid,
         headers.get("x-verified-project-id"),
         admin_header,
         headers.get("x-verified-hmac"),
     )
+    if caller.is_admin:
+        from .admin_auth import require_venue_admin
+
+        require_venue_admin(caller.user_id, "http_usage")
     return caller.user_id, caller.is_admin
 
 

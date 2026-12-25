@@ -27,6 +27,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from umrs.knowledge.bundle_left_out import DOCUMENTS_SQL
 
 # H-1 item 5 (2026-10-18): derive and lineage now resolve the gateway-verified
 # caller (401 without one in strict mode) and act only inside the caller's
@@ -165,6 +166,8 @@ def _create_mock_store() -> MagicMock:
         }
 
     async def fake_fetch(query: str, *args) -> list[dict]:
+        if query == DOCUMENTS_SQL:
+            return []  # no document stays behind
         return [
             {
                 "artifact_id": "test-id",

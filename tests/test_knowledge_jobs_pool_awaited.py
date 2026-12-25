@@ -76,6 +76,7 @@ def test_the_export_closes_an_asyncpg_pool_without_wait_closed(monkeypatch):
             embedding_count=0,
             manifest_hash="h",
             archive_key="",
+            work_level_proposals_left_out={},
             degraded=False,
             degraded_reason="",
         )

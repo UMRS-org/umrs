@@ -180,6 +180,20 @@ def read_scope(request: Request) -> ReadScope:
     return NO_SCOPE if claims is None else ReadScope(claims.project, claims.path)
 
 
+def review_reads(request: Request, project_id: str) -> ReadScope:
+    """:func:`read_scope` on a list of ``project_id`` that a reviewer uses. A
+    caller who may not write the project (a circle, a shared catalog, a system
+    graph) reviews nothing there and sees no tagged proposal."""
+    from umrs.knowledge.access_scope import project_writable
+
+    from ._scope_identity import request_caller_scope
+
+    reads = read_scope(request)
+    if project_writable(project_id, request_caller_scope(request)):
+        return reads.for_review()
+    return reads
+
+
 def require_grant(claims: ScopeClaims | None, wanted: str) -> None:
     """Refuse a scoped request whose scope does not grant ``wanted``."""
     from umrs.scopes.tokens import allows

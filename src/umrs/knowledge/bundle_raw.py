@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -136,6 +137,12 @@ def _without_object(row: dict[str, Any]) -> str:
     return ""
 
 
+def clear(bundle_dir: Path) -> None:
+    """Remove the raw objects and their table from a used working copy."""
+    shutil.rmtree(bundle_dir / RAW_DIR, ignore_errors=True)
+    (bundle_dir / RAW_TABLE).unlink(missing_ok=True)
+
+
 def write_raw(
     bundle_dir: Path,
     candidates: list[dict[str, Any]],
@@ -245,6 +252,7 @@ __all__ = [
     "RAW_TABLE",
     "RawBundleError",
     "RawCaps",
+    "clear",
     "plan_raw",
     "raw_redaction",
     "read_object",

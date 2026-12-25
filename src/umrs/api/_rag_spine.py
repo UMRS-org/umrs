@@ -22,7 +22,7 @@ from typing import Any
 
 from fastapi import Request
 
-from .scope_tokens import read_scope
+from .scope_tokens import review_reads
 
 #: Most documents ``GET /rag/documents`` lists (newest contribution first).
 SPINE_DOCUMENTS_MAX = 500
@@ -95,7 +95,7 @@ async def spine_documents(
     from ._artifact_scope import readable_graphs_for
     from ._asyncpg_pool import knowledge_asyncpg_pool
 
-    reads = read_scope(request).for_review()
+    reads = review_reads(request, project_id)
     graphs = await readable_graphs_for(request, project_id)
     pool = await knowledge_asyncpg_pool(request)
     rows, _total = await list_readable_artifacts(
@@ -125,7 +125,7 @@ async def spine_document(
     from ._artifact_scope import readable_graphs_for
     from ._asyncpg_pool import knowledge_asyncpg_pool
 
-    reads = read_scope(request).for_review()
+    reads = review_reads(request, project_id)
     graphs = await readable_graphs_for(request, project_id)
     pool = await knowledge_asyncpg_pool(request)
     row = await readable_artifact(pool, project_id, graphs, document_id, viewer, reads)
@@ -142,7 +142,7 @@ async def spine_stats(request: Request, project_id: str) -> dict[str, Any]:
     from ._artifact_scope import readable_graphs_for
     from ._asyncpg_pool import knowledge_asyncpg_pool
 
-    reads = read_scope(request).for_review()
+    reads = review_reads(request, project_id)
     graphs = await readable_graphs_for(request, project_id)
     pool = await knowledge_asyncpg_pool(request)
     stats = await readable_corpus_stats(pool, project_id, graphs, reads)

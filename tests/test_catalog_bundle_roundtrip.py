@@ -342,6 +342,12 @@ def _ddl() -> list[str]:
         "0069_knowledge_graphs.sql", r"CREATE TABLE IF NOT EXISTS knowledge_graphs \(.*?\n\);"
     )
     ddl += _statement("0052_skills_registry.sql", r"CREATE TABLE IF NOT EXISTS skills \(.*?\n\);")
+    ddl.append((_MIGRATIONS / "0112_skill_review_state.sql").read_text())
+    # What decides whether a compiled skill is named: the state of its document.
+    ddl.append(
+        "CREATE TABLE knowledge_artifacts (artifact_id TEXT, project_id TEXT, tier TEXT,"
+        " scope_path TEXT, discard_event TEXT)"
+    )
     ddl += _statement("0001_mcp_registry.sql", r"CREATE TABLE IF NOT EXISTS mcp_servers \(.*?\n\);")
     ddl += _statement("0105_mcp_placement_trust.sql", r"ALTER TABLE mcp_servers[^;]*;")
     ddl.append((_MIGRATIONS / "0140_mcp_servers_project_name.sql").read_text())
