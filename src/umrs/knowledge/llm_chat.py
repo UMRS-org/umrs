@@ -15,9 +15,12 @@ from typing import Any
 
 def resolve_service_key() -> str | None:
     """The site LiteLLM service key: GATEWAY_LITELLM_SERVICE_KEY, else LITELLM_MASTER_KEY."""
-    return os.environ.get("GATEWAY_LITELLM_SERVICE_KEY") or os.environ.get(
+    key = os.environ.get("GATEWAY_LITELLM_SERVICE_KEY") or os.environ.get(
         "LITELLM_MASTER_KEY"
     )
+    # A line end in the key makes the HTTP client quote the whole header in
+    # its error, which callers store.
+    return (key or "").strip() or None
 
 
 def chat_completion(

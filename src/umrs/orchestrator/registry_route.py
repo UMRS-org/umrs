@@ -83,6 +83,18 @@ def served_name(endpoint: Any) -> str:
     return str(metadata.get("served_model_name") or endpoint.model)
 
 
+def uses_site_key(endpoint: Any) -> bool:
+    """True when the row's LiteLLM takes the site's service key: a site model,
+    not a public passthrough and not the vision service (it checks no key)."""
+    meta = getattr(endpoint, "metadata", None) or {}
+    vision = (
+        meta.get("serving_backend") == "bentoml"
+        or meta.get("service_kind") == "bentoml_vision"
+        or meta.get("model_type") == "vision"
+    )
+    return not vision and not is_public_row(endpoint)
+
+
 def is_chat_row(endpoint: Any) -> bool:
     """A row that serves general chat: ``llm``/``vlm``, no service kind naming a
     vision or embedding service (rerankers, OCR and embedders are not chat
@@ -342,5 +354,6 @@ __all__ = [
     "resolve_candidates",
     "resolve_registry_endpoint",
     "served_name",
+    "uses_site_key",
     "wanted_names",
 ]

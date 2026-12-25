@@ -39,6 +39,7 @@ from umrs.audit.step_events import (
     LANE_UNAVAILABLE,
     emit_step_refusal,
 )
+from umrs.knowledge.llm_chat import resolve_service_key
 from umrs.metrics import METRICS
 from umrs.pipeline_sdk.dag import DAGScheduler, DAGValidationError
 from umrs.pipeline_sdk.step import (
@@ -2517,7 +2518,9 @@ def _apply_routing_decision_to_config(
     config["_routing"] = _redacted_decision(decision)
     if decision.api_base:
         config.setdefault("api_base", decision.api_base)
-    if decision.api_key:
+    # A site endpoint takes the site's key, which the step reads itself; the
+    # OPENAI_API_KEY fallback stays for a server that has no site key.
+    if decision.api_key and not (decision.uses_site_key and resolve_service_key()):
         config.setdefault("api_key", decision.api_key)
     if decision.model:
         config.setdefault("model", decision.model)

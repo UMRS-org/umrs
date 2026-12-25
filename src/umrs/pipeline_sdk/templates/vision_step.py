@@ -14,8 +14,8 @@ Modes
 - ``embed``: image-embedding extraction (URI to ``embeddings_ref``).
 
 The step is *transport agnostic*: when ``mode in {caption, dense, detect, ocr}``
-it talks to the platform Gateway's VLM endpoint via
-``OPENAI_BASE_URL`` / ``OPENAI_API_KEY``.  When ``mode in {segment, embed}``
+it talks to the routed endpoint, else the platform Gateway's VLM endpoint
+via ``OPENAI_BASE_URL`` (key: ``umrs.pipeline_sdk.model_key``).  When ``mode in {segment, embed}``
 it delegates to the local Vision MCP server (which already wraps SAM3
 and the image-guard sandbox).
 
@@ -35,6 +35,7 @@ import os
 from typing import Any
 
 from umrs.pipeline_sdk.mock_policy import mock_fallback_allowed, no_mock_reason
+from umrs.pipeline_sdk.model_key import step_model_key
 from umrs.pipeline_sdk.staged_s3 import is_staged
 from umrs.pipeline_sdk.step import Step, StepContext, StepResult
 from umrs.schemas.vision import (
@@ -78,9 +79,7 @@ class VisionStep(Step):
             or os.environ.get("UMRS_PLATFORM_GATEWAY_URL")  # neutral (U3 S6c)
             or os.environ.get("R4_GATEWAY_URL")
         )
-        self.api_key: str | None = config.get("api_key") or os.environ.get(
-            "OPENAI_API_KEY"
-        )
+        self.api_key: str | None = step_model_key(config, self.api_base)
         self.timeout_sec: float = float(config.get("timeout_sec", 60.0))
         # Per-execution cache key (set by run() so retries are cheap).
         self._cache: dict[str, VisionPerception] = {}
