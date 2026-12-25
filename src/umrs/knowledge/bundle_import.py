@@ -647,8 +647,17 @@ def _scan_of(row: dict[str, Any]) -> str:
     return str(ocr.get("artifact_id") or "") if isinstance(ocr, dict) else ""
 
 
+def _rows_if_any(path: Path) -> Iterator[dict[str, Any]]:
+    """The rows of a table file; none when the bundle lacks the file."""
+    try:
+        yield from _iter_rows(path)
+    except FileNotFoundError:
+        return
+
+
 def _documents(path: Path) -> list[tuple[str, str, str]]:
     """``(id, content hash, scan id)`` of every artifact row of the bundle."""
+<<<<<<< HEAD
     try:
         return [
             (
@@ -660,14 +669,19 @@ def _documents(path: Path) -> list[tuple[str, str, str]]:
         ]
     except FileNotFoundError:  # a bundle may have no artifacts
         return []
+=======
+    return [
+        (str(r.get("artifact_id") or ""), str(r.get("content_hash") or ""), _scan_of(r))
+        for r in _rows_if_any(path)
+    ]
+>>>>>>> export-proposal-marks
 
 
 def _left_out_documents(bundle_path: Path) -> list[tuple[str, str, str]]:
     """The documents that rows of the bundle come from and that are not in it."""
     found: dict[tuple[str, str, str], None] = {}
     for table in ("nodes", "catalog"):
-        path = bundle_path / _TABLE_FILES[table]
-        for row in _iter_rows(path) if path.exists() else ():
+        for row in _rows_if_any(bundle_path / _TABLE_FILES[table]):
             found |= dict.fromkeys(bundle_left_out.documents_of(row))
     return list(found)
 
@@ -679,11 +693,16 @@ def _refused_rows(
     bundle, its id and hash."""
     if not refused:
         return []
+<<<<<<< HEAD
     rows = _iter_rows(path) if path.exists() else ()
     found = [r for r in rows if str(r.get("artifact_id") or "") in refused]
     away = [
         {"artifact_id": name, "content_hash": digest} for name, digest, _ in left_out
     ]
+=======
+    found = [r for r in _rows_if_any(path) if str(r.get("artifact_id") or "") in refused]
+    away = [{"artifact_id": name, "content_hash": digest} for name, digest, _ in left_out]
+>>>>>>> export-proposal-marks
     return found + [r for r in away if r["artifact_id"] in refused]
 
 
