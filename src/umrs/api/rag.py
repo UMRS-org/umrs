@@ -30,10 +30,12 @@ from umrs.orchestrator.endpoint_registry import (
     get_registry,
 )
 from umrs.rag.corpus_access import get_corpus_access_store, shared_corpus_readable
+from umrs.scopes.visibility import ReadScope
 
 from ._access import checked_access, resource_caller
 from ._rag_spine import spine_answers, spine_documents, spine_stats
 from .rag_retrieve import LEGACY_TOP_K
+from .scope_tokens import read_scope
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -573,7 +575,12 @@ def _spine_k_max(body: RAGQueryRequest) -> int | None:
 
 
 def _answer_in_scope(
-    request: Request, pool: Any, body: RAGQueryRequest, project: str, admin: bool
+    request: Request,
+    pool: Any,
+    body: RAGQueryRequest,
+    project: str,
+    admin: bool,
+    reads: ReadScope,
 ) -> Any:
     """The spine's answer over the project minus the graphs the caller may
     not read — the retrieve verb's whole-project scope (KG-05)."""
@@ -588,6 +595,7 @@ def _answer_in_scope(
         threshold=body.threshold,
         include_ambient=admin,
         exclude_graph_ids=hidden_graphs(request, pool, project),
+        reads=reads,
     )
 
 
@@ -603,9 +611,10 @@ async def _query_via_spine(
     if pool is None:
         return SpineAnswer(reason="knowledge database unavailable")
     admin = _verified_admin(request)
+    reads = read_scope(request)  # a refused scope token is never a fallback
     try:
         return await asyncio.to_thread(
-            _answer_in_scope, request, pool, body, target_project, admin
+            _answer_in_scope, request, pool, body, target_project, admin, reads
         )
     except Exception as exc:  # noqa: BLE001 — auto mode falls back to the endpoint corpus
         logger.warning("rag query: spine path failed: %s", exc)

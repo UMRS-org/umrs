@@ -203,6 +203,13 @@ class _Conn:
     def __init__(self) -> None:
         self.in_tx = False
         self.events: list[str] = []
+        self.stored: list[str] = []
+
+    async def fetch(self, _sql: str, ids: list[str]) -> list[tuple[str]]:
+        return [(i,) for i in ids if i in self.stored]
+
+    async def fetchrow(self, *_a: Any) -> None:
+        return None
 
     @contextlib.asynccontextmanager
     async def transaction(self) -> Any:
@@ -250,6 +257,20 @@ def test_a_scoped_pass_writes_and_tags_in_one_transaction(
     assert store.writes == [("n-1", store.conn), ("e-1", store.conn)]
     assert tagged == [("p", ["n-1"], ["e-1"], "s-1")]
     assert store.conn.events == ["commit"]
+
+
+def test_a_pass_tags_no_row_that_was_there_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    """S-W3b: tagging a stored untagged row took it out of everybody's answers."""
+    store, tagged = _GraphStore(), []
+
+    async def _tag(_db: Any, *args: Any) -> tuple[int, int]:
+        tagged.append(args)
+        return 1, 0
+
+    monkeypatch.setattr(tag, "tag_graph_rows", _tag)
+    store.conn.stored = ["n-1"]
+    assert _write(store, ("p", "s-1"))
+    assert tagged == [("p", [], ["e-1"], "s-1")]
 
 
 def test_a_root_pass_writes_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -488,6 +509,22 @@ def test_a_database_error_propagates() -> None:
 
     with pytest.raises(RuntimeError, match="down"):
         asyncio.run(tag.tag_graph_rows(_Down(), "p", ["n1"], [], "s-1"))
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "want"),
+    [
+        ("s-1/loop-a", "s-1/loop-b", "s-1"),
+        ("s-1/loop", "s-1/loop-b", "s-1"),
+        ("s-1/loop-a", "s-1/loop-a/step", "s-1/loop-a"),
+        ("s-1/loop-a", "s-1/loop-a", "s-1/loop-a"),
+        ("s-1/loop-a", "s-2/loop-a", None),
+        ("s-1", None, None),
+        (None, "s-1", None),
+    ],
+)
+def test_the_scope_two_writers_share(a: str | None, b: str | None, want: str | None) -> None:
+    assert tag.common_scope(a, b) == want
 
 
 # ── task s-w3a-03: scope_subtree ────────────────────────────────────────────

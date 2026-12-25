@@ -208,7 +208,9 @@ _NODES_DDL = """
 CREATE TABLE knowledge_nodes (
     node_id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL,
-    content JSONB NOT NULL DEFAULT '{}'::jsonb
+    content JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status TEXT NOT NULL DEFAULT 'established',
+    scope_path TEXT
 )
 """
 

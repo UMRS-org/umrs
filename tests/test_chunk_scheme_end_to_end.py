@@ -412,7 +412,7 @@ class _Cursor:
         return [
             (hydrate._PROBE_SQL, lambda _p: [(1,)]),
             (_HYDRATE_MARKER, self._hydrate_rows),
-            (expand._SCOPE_SQL, self._scope_rows),
+            (expand._SCOPE_SQL.split(" AND {visible}")[0], self._scope_rows),
             ("GROUP BY 1, 2", self._chunk_counts),
             (REGISTRY_MARKER, lambda _p: [_SPACE]),
             (ANN_MARKER, self._dense),

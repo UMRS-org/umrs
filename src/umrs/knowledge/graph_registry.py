@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from umrs.scopes.visibility import NO_SCOPE, ReadScope
+
 logger = logging.getLogger(__name__)
 
 GRAPH_STATUSES: frozenset[str] = frozenset({"active", "archived"})
@@ -309,12 +311,14 @@ class GraphRegistryStore(_SyncPoolStore):
         *,
         node_limit: int = 200,
         edge_limit: int = 400,
+        reads: ReadScope = NO_SCOPE,
     ) -> dict[str, Any]:
         """Bounded node+edge read for one registered graph (visualization).
 
         Legacy fallback: rows with ``graph_id = ''`` count as members of the
         owning project's default graph (same rule KnowledgeStore.list_nodes
         applies), so default graphs of pre-0069 projects still render.
+        ``reads``: the caller's work-level scope (ADR-108 D-4).
         """
         meta = self.resolve_graph(graph_id)
         if meta is None:
@@ -323,10 +327,10 @@ class GraphRegistryStore(_SyncPoolStore):
             meta.project_id and graph_id_is_default(meta.graph_id, meta.project_id)
         )
         node_rows = self._content_nodes(
-            graph_id, legacy_default, meta.project_id, node_limit
+            (graph_id, legacy_default, meta.project_id), node_limit, reads
         )
         edge_rows = self._content_edges(
-            graph_id, legacy_default, meta.project_id, edge_limit
+            (graph_id, legacy_default, meta.project_id), edge_limit, reads
         )
         return {
             "graph_id": meta.graph_id,
@@ -340,32 +344,34 @@ class GraphRegistryStore(_SyncPoolStore):
         }
 
     def _content_nodes(
-        self, graph_id: str, legacy_default: bool, project_id: str | None, limit: int
+        self, scope: tuple[str, bool, str | None], limit: int, reads: ReadScope
     ) -> list[Any]:
         """Graph-scope (+ legacy default-fallback) node rows for graph_content."""
+        visible, params = reads.rows()
         with self._cursor() as cur:
             cur.execute(
                 "SELECT node_id, project_id, label, node_type, created_at, graph_id, "
                 "status, confidence "
                 "FROM knowledge_nodes "
-                "WHERE graph_id = %s OR (%s AND graph_id = '' AND project_id = %s) "
-                "ORDER BY created_at DESC LIMIT %s",
-                (graph_id, legacy_default, project_id, limit),
+                "WHERE (graph_id = %s OR (%s AND graph_id = '' AND project_id = %s)) "
+                f"AND {visible} ORDER BY created_at DESC LIMIT %s",
+                (*scope, *params, limit),
             )
             return cur.fetchall()
 
     def _content_edges(
-        self, graph_id: str, legacy_default: bool, project_id: str | None, limit: int
+        self, scope: tuple[str, bool, str | None], limit: int, reads: ReadScope
     ) -> list[Any]:
         """Graph-scope (+ legacy default-fallback) edge rows for graph_content."""
+        visible, params = reads.edges()
         with self._cursor() as cur:
             cur.execute(
                 "SELECT edge_id, source_id, target_id, relation_type, created_at, graph_id, "
                 "status, confidence "
                 "FROM knowledge_edges "
-                "WHERE graph_id = %s OR (%s AND graph_id = '' AND project_id = %s) "
-                "ORDER BY created_at DESC LIMIT %s",
-                (graph_id, legacy_default, project_id, limit),
+                "WHERE (graph_id = %s OR (%s AND graph_id = '' AND project_id = %s)) "
+                f"AND {visible} ORDER BY created_at DESC LIMIT %s",
+                (*scope, *params, limit),
             )
             return cur.fetchall()
 

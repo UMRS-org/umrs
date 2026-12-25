@@ -78,13 +78,13 @@ def _knowledge_pool(
             node_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, label TEXT NOT NULL,
             node_type TEXT NOT NULL, content TEXT NOT NULL, content_hash TEXT NOT NULL,
             source_ir TEXT, created_at TEXT, updated_at TEXT, graph_id TEXT NOT NULL,
-            status TEXT NOT NULL, confidence REAL NOT NULL
+            status TEXT NOT NULL, confidence REAL NOT NULL, scope_path TEXT
         );
         CREATE TABLE knowledge_edges (
             edge_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source_id TEXT NOT NULL,
             target_id TEXT NOT NULL, relation_type TEXT NOT NULL, content TEXT NOT NULL,
             created_at TEXT, graph_id TEXT NOT NULL, status TEXT NOT NULL,
-            confidence REAL NOT NULL
+            confidence REAL NOT NULL, scope_path TEXT
         );
         """
     )
@@ -140,7 +140,9 @@ def _lineage_sql(sql: str, params: tuple[Any, ...]) -> tuple[str, list[Any]]:
             values = params[int(match.group(2)) - 1]
             ordered.extend(values)
             return f"{match.group(1)} IN ({', '.join('?' for _ in values)})"
-        ordered.append(params[int(match.group(3)) - 1])
+        value = params[int(match.group(3)) - 1]
+        # An array outside ANY() is only asked whether it is NULL.
+        ordered.append(len(value) if isinstance(value, list) else value)
         return "?"
 
     return _SQL_PARAMETER.sub(parameter, sql), ordered

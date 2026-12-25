@@ -26,6 +26,8 @@ import threading
 from pathlib import PurePosixPath
 from typing import Any
 
+from umrs.scopes.visibility import NO_SCOPE, ReadScope
+
 from .dense import as_content, query_rows
 from .types import Candidate, FetchBytes
 
@@ -39,12 +41,12 @@ _NODE_SQL = (
     "FROM knowledge_nodes n "
     "LEFT JOIN knowledge_artifacts a ON a.artifact_id = n.content->>'artifact_id' "
     "AND a.project_id = n.project_id "
-    "WHERE n.node_id = ANY(%s)"
+    "WHERE n.node_id = ANY(%s) AND {visible}"
 )
 _COUNT_SQL = (
     "SELECT n.graph_id, n.content->>'artifact_id', count(*) FROM knowledge_nodes n "
     "WHERE n.graph_id = ANY(%s) AND n.content->>'artifact_id' = ANY(%s) "
-    "AND n.content->>'kind' = 'chunk' GROUP BY 1, 2"
+    "AND n.content->>'kind' = 'chunk' AND {visible} GROUP BY 1, 2"
 )
 _PROBE_SQL = (
     "SELECT 1 FROM information_schema.columns "
@@ -179,19 +181,26 @@ def _basename(uri: str | None) -> str:
     return PurePosixPath(uri).name if uri else ""
 
 
-def _rows(pool: Any, node_ids: list[str]) -> dict[str, tuple]:
+def _rows(pool: Any, node_ids: list[str], reads: ReadScope) -> dict[str, tuple]:
     column = ", n.search_text" if has_search_text(pool) else ""
-    rows = query_rows(pool, _NODE_SQL.format(search_text=column), (node_ids,))
+    visible, params = reads.rows("n")
+    sql = _NODE_SQL.format(search_text=column, visible=visible)
+    rows = query_rows(pool, sql, (node_ids, *params))
     return {str(row[0]): row for row in rows}
 
 
-def _chunk_counts(pool: Any, keys: set[tuple[str, str]]) -> dict[tuple[str, str], int]:
+def _chunk_counts(
+    pool: Any, keys: set[tuple[str, str]], reads: ReadScope
+) -> dict[tuple[str, str], int]:
     """Chunks per (graph, artifact): one grouped read for every candidate."""
     if not keys:
         return {}
     graphs = sorted({g for g, _a in keys})
     artifacts = sorted({a for _g, a in keys})
-    rows = query_rows(pool, _COUNT_SQL, (graphs, artifacts))
+    visible, params = reads.rows("n")
+    rows = query_rows(
+        pool, _COUNT_SQL.format(visible=visible), (graphs, artifacts, *params)
+    )
     return {(str(g), str(a)): int(n) for g, a, n in rows}
 
 
@@ -242,8 +251,9 @@ def _fill_all(
     todo: list[Candidate],
     documents: dict[str, str | None],
     fetch_bytes: FetchBytes | None,
+    reads: ReadScope,
 ) -> dict[str, tuple]:
-    rows = _rows(pool, [c.node_id for c in todo])
+    rows = _rows(pool, [c.node_id for c in todo], reads)
     for candidate in todo:
         row = rows.get(candidate.node_id)
         if row is not None:
@@ -251,14 +261,16 @@ def _fill_all(
     return rows
 
 
-def _fill_counts(pool: Any, todo: list[Candidate], rows: dict[str, tuple]) -> None:
+def _fill_counts(
+    pool: Any, todo: list[Candidate], rows: dict[str, tuple], reads: ReadScope
+) -> None:
     graphs = {c.node_id: _graph_of(rows[c.node_id]) for c in todo if c.node_id in rows}
     keys = {
         (graphs[c.node_id], c.artifact_id)
         for c in todo
         if c.node_id in graphs and c.artifact_id
     }
-    counts = _chunk_counts(pool, keys)
+    counts = _chunk_counts(pool, keys, reads)
     for candidate in todo:
         key = (graphs.get(candidate.node_id, ""), candidate.artifact_id)
         candidate.chunk_count = counts.get(key, candidate.chunk_count)
@@ -270,17 +282,21 @@ def hydrate(
     fetch_bytes: FetchBytes | None,
     *,
     documents: dict[str, str | None] | None = None,
+    reads: ReadScope = NO_SCOPE,
 ) -> None:
     """Fill text, labels, span and chunk count in place.
 
     Candidates already hydrated (``text_source`` set) are skipped; a
     candidate whose node has no text keeps ``text == ""`` and the caller
     drops it. ``documents`` is the per-request artifact cache, shared with the
-    neighbour merge so an artifact is fetched at most once.
+    neighbour merge so an artifact is fetched at most once. ``reads`` is the
+    caller's work-level scope: a row it does not see is neither filled nor
+    counted. The artifact of a visible row names it whatever the artifact's
+    own tier is.
     """
     todo = [c for c in candidates if not c.text_source]
     if not todo:
         return
     cache = documents if documents is not None else {}
-    rows = _fill_all(pool, todo, cache, fetch_bytes)
-    _fill_counts(pool, todo, rows)
+    rows = _fill_all(pool, todo, cache, fetch_bytes, reads)
+    _fill_counts(pool, todo, rows, reads)

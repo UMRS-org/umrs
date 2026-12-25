@@ -62,7 +62,8 @@ class TestEstablish:
         rows = {("node", "n-1"): {"status": "established"}}
         store = _store(rows)
         assert await store.establish_node("n-1", established_by="alice") is True
-        assert not getattr(store._pool._conn, "last_sql", "").startswith("UPDATE")
+        # Only the document's artifact is looked after (S-W3b); the node is not written.
+        assert not store._pool._conn.last_sql.startswith("UPDATE knowledge_nodes")
 
     async def test_edge_promotes(self):
         rows = {("edge", "e-1"): {"status": "proposed"}}

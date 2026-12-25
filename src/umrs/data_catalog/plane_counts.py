@@ -24,11 +24,14 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from umrs.scopes.visibility import NO_SCOPE, ReadScope
+
 _DOCS_SQL = """
 SELECT COUNT(*)
   FROM knowledge_nodes
  WHERE project_id = %s
    AND content->>'kind' = 'document'
+   AND {visible}
 """
 
 _CHUNKS_SQL = """
@@ -36,6 +39,7 @@ SELECT COUNT(*)
   FROM knowledge_nodes
  WHERE project_id = %s
    AND content->>'kind' = 'chunk'
+   AND {visible}
 """
 
 from .links import count_vector_rows_for_project  # vector-token lives ONLY here
@@ -53,19 +57,23 @@ class PlaneCounts:
         return asdict(self)
 
 
-def _count(pool: Any, sql: str, project_id: str) -> int:
+def _count(pool: Any, sql: str, project_id: str, reads: ReadScope) -> int:
+    visible, scope_params = reads.rows()
     conn = pool.getconn()
     try:
         with conn.cursor() as cur:
-            cur.execute(sql, (project_id,))
+            cur.execute(sql.format(visible=visible), (project_id, *scope_params))
             row = cur.fetchone()
     finally:
         pool.putconn(conn)
     return int(row[0]) if row else 0
 
 
-def compute_plane_counts(pool: Any, project_id: str) -> PlaneCounts:
-    """Count canonical + vector plane rows for ``project_id``.
+def compute_plane_counts(
+    pool: Any, project_id: str, reads: ReadScope = NO_SCOPE
+) -> PlaneCounts:
+    """Count canonical + vector plane rows for ``project_id``, among those the
+    caller's work-level scope sees (``reads``, ADR-108 D-4).
 
     Read-only. Raises on pool/query failure — the route decides whether the
     stats projection renders these fields or omits them (omission is honest;
@@ -77,9 +85,9 @@ def compute_plane_counts(pool: Any, project_id: str) -> PlaneCounts:
     """
     if pool is None:
         raise RuntimeError("plane counts require the shared umrs_db pool")
-    vector_rows = count_vector_rows_for_project(pool, project_id)
+    vector_rows = count_vector_rows_for_project(pool, project_id, reads)
     return PlaneCounts(
-        canonical_documents=_count(pool, _DOCS_SQL, project_id),
-        chunk_nodes=_count(pool, _CHUNKS_SQL, project_id),
+        canonical_documents=_count(pool, _DOCS_SQL, project_id, reads),
+        chunk_nodes=_count(pool, _CHUNKS_SQL, project_id, reads),
         vector_rows=int(vector_rows or 0),
     )

@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from .agent_find import GraphScope, node_summary
+from .agent_find import GraphScope, node_summary, scope_sql
 from .agent_text import clean_text, fit_items, json_size
 
 __all__ = [
@@ -47,22 +47,20 @@ PROV_RELATIONS = frozenset(
 
 _ROOT_SQL = (
     "SELECT n.node_id, n.label, n.node_type, n.node_class, n.status "
-    "FROM knowledge_nodes n WHERE n.node_id = $4 "
-    "AND n.project_id = $1 AND (n.graph_id = $2 OR (n.graph_id = '' AND $3))"
+    "FROM knowledge_nodes n WHERE n.node_id = $6 "
+    f"AND {scope_sql('n')}"
 )
 _HOP_TEMPLATE = """SELECT e.edge_id, e.source_id, e.target_id,
        COALESCE(e.relation_class, e.relation_type) AS rel,
        n.node_id, n.label, n.node_type, n.node_class, n.status
 FROM knowledge_edges e
 JOIN knowledge_nodes n
-  ON n.node_id = e.{neighbor}_id AND n.project_id = $1
- AND (n.graph_id = $2 OR (n.graph_id = '' AND $3))
+  ON n.node_id = e.{neighbor}_id AND {n_rows}
 JOIN knowledge_nodes f
-  ON f.node_id = e.{frontier}_id AND f.project_id = $1
- AND (f.graph_id = $2 OR (f.graph_id = '' AND $3))
-WHERE e.project_id = $1 AND (e.graph_id = $2 OR (e.graph_id = '' AND $3))
-  AND e.{frontier}_id = ANY($4::text[])
-  AND COALESCE(e.relation_class, e.relation_type) = ANY($5::text[])
+  ON f.node_id = e.{frontier}_id AND {f_rows}
+WHERE {e_rows}
+  AND e.{frontier}_id = ANY($6::text[])
+  AND COALESCE(e.relation_class, e.relation_type) = ANY($7::text[])
   AND e.invalidated_at IS NULL AND e.status <> 'invalidated'
 ORDER BY e.{frontier}_id, rel, n.node_id, e.edge_id
 LIMIT {row_limit}"""
@@ -70,7 +68,12 @@ LIMIT {row_limit}"""
 
 def _hop_sql(frontier: str, neighbor: str) -> str:
     return _HOP_TEMPLATE.format(
-        frontier=frontier, neighbor=neighbor, row_limit=HOP_ROWS_MAX + 1
+        frontier=frontier,
+        neighbor=neighbor,
+        row_limit=HOP_ROWS_MAX + 1,
+        n_rows=scope_sql("n"),
+        f_rows=scope_sql("f"),
+        e_rows=scope_sql("e"),
     )
 
 

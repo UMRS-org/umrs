@@ -24,7 +24,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from .agent_find import GraphScope, node_summary
+from .agent_find import GraphScope, node_summary, scope_sql
 from .agent_text import clean_text, fit_items, json_size
 
 __all__ = [
@@ -48,28 +48,26 @@ HOP_ROWS_MAX = 4000
 _PREDS_MAX = PATHS_MAX
 
 _ENDPOINTS_SQL = (
-    "SELECT n.node_id FROM knowledge_nodes n WHERE n.node_id = ANY($4::text[]) "
-    "AND n.project_id = $1 AND (n.graph_id = $2 OR (n.graph_id = '' AND $3))"
+    "SELECT n.node_id FROM knowledge_nodes n WHERE n.node_id = ANY($6::text[]) "
+    f"AND {scope_sql('n')}"
 )
-_HOP_SQL = """SELECT e.edge_id, e.source_id, e.target_id, e.status,
+_HOP_SQL = f"""SELECT e.edge_id, e.source_id, e.target_id, e.status,
        COALESCE(e.relation_class, e.relation_type) AS rel
 FROM knowledge_edges e
 JOIN knowledge_nodes s
-  ON s.node_id = e.source_id AND s.project_id = $1
- AND (s.graph_id = $2 OR (s.graph_id = '' AND $3))
+  ON s.node_id = e.source_id AND {scope_sql("s")}
 JOIN knowledge_nodes t
-  ON t.node_id = e.target_id AND t.project_id = $1
- AND (t.graph_id = $2 OR (t.graph_id = '' AND $3))
-WHERE e.project_id = $1 AND (e.graph_id = $2 OR (e.graph_id = '' AND $3))
+  ON t.node_id = e.target_id AND {scope_sql("t")}
+WHERE {scope_sql("e")}
   AND e.invalidated_at IS NULL AND e.source_id <> e.target_id
-  AND (e.source_id = ANY($4::text[]) OR e.target_id = ANY($5::text[]))
-  AND ($6::text[] IS NULL OR e.relation_type = ANY($6::text[])
-       OR e.relation_class = ANY($6::text[]))
-ORDER BY e.edge_id LIMIT $7"""
+  AND (e.source_id = ANY($6::text[]) OR e.target_id = ANY($7::text[]))
+  AND ($8::text[] IS NULL OR e.relation_type = ANY($8::text[])
+       OR e.relation_class = ANY($8::text[]))
+ORDER BY e.edge_id LIMIT $9"""
 _SUMMARY_SQL = (
     "SELECT n.node_id, n.label, n.node_type, n.node_class, n.status "
-    "FROM knowledge_nodes n WHERE n.node_id = ANY($4::text[]) "
-    "AND n.project_id = $1 AND (n.graph_id = $2 OR (n.graph_id = '' AND $3))"
+    "FROM knowledge_nodes n WHERE n.node_id = ANY($6::text[]) "
+    f"AND {scope_sql('n')}"
 )
 
 #: One step of a path, read from ``a`` towards ``b``: (from, edge row, to).

@@ -117,7 +117,7 @@ def test_the_similarity_read_is_one_registered_space_on_its_index():
     assert "e.model_name IN ('/models/e5-base-v2', 'intfloat/e5-base-v2')" in sql
     assert "ORDER BY (e.embedding)::vector(2) <=> (%s::vector)::vector(2) LIMIT %s" in sql
     assert " LIKE " not in sql
-    assert params == ("[0.1,0.2]", "p1", "[0.1,0.2]", 100, 5)
+    assert params == ("[0.1,0.2]", "p1", "", [], "[0.1,0.2]", 100, 5)
 
 
 def test_similarity_hit_carries_the_matched_text():

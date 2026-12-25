@@ -24,6 +24,7 @@ from umrs.knowledge.access_scope import CallerScope, project_readable
 from umrs.shared.storage.s3_config import S3Config, get_s3_config
 
 from ._scope_identity import get_caller_scope
+from .scope_tokens import read_scope
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -149,6 +150,7 @@ async def catalog_search(
         prefix=prefix,
     )
     pool = getattr(request.app.state, "umrs_db_pool", None)
+    reads = read_scope(request)
     return CatalogSearchResponse(
         query=q,
         project_id=project_id,
@@ -166,7 +168,7 @@ async def catalog_search(
                 extracted_text_ref=hit.meta.extracted_text_ref,
                 relevance_score=hit.score,
                 links=hydrate_links(
-                    pool, project_id=project_id, s3_key=hit.meta.s3_key
+                    pool, project_id=project_id, s3_key=hit.meta.s3_key, reads=reads
                 ),
             )
             for hit in hits
@@ -231,7 +233,9 @@ async def catalog_read(
         )
 
     pool = getattr(request.app.state, "umrs_db_pool", None)
-    payload["links"] = hydrate_links(pool, project_id=project_id, s3_key=s3_key)
+    payload["links"] = hydrate_links(
+        pool, project_id=project_id, s3_key=s3_key, reads=read_scope(request)
+    )
     return CatalogReadResponse(**payload)
 
 
@@ -254,10 +258,11 @@ async def catalog_stats(
     meta_store = _require_catalog_meta_store()
     stats = meta_store.project_stats(project_id)
     plane_counts = None
+    reads = read_scope(request)
     pool = getattr(request.app.state, "umrs_db_pool", None)
     if pool is not None:
         try:
-            plane_counts = compute_plane_counts(pool, project_id)
+            plane_counts = compute_plane_counts(pool, project_id, reads)
         except Exception:
             logger.warning(
                 "plane counts unavailable for %s — omitting from stats",

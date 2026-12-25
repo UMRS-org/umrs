@@ -16,6 +16,7 @@ from umrs.api.knowledge_query import (
     _embeddings_backend_for,
     _EmbeddingsSearchBackend,
 )
+from umrs.scopes.visibility import NO_SCOPE
 
 
 class _Cur:
@@ -238,8 +239,8 @@ def test_a_graph_scope_owns_the_similarity_rows_by_graph():
     )
     sql, params = _vector_read(pool)
     assert _SCOPED in sql
-    assert "n.project_id = %s" not in sql
-    assert params == ("[1.0,2.0]", ["g-exp", "g-def"], ["spring8"], "[1.0,2.0]", 100, 5)
+    assert "n.project_id = %s" not in sql.replace(NO_SCOPE.rows("n")[0], "")
+    assert params == ("[1.0,2.0]", ["g-exp", "g-def"], ["spring8"], "", [], "[1.0,2.0]", 100, 5)
 
 
 def test_a_graph_scope_binds_the_table_reader_too():

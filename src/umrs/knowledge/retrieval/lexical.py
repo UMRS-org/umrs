@@ -156,6 +156,7 @@ def _scope_key(spec: RetrieveSpec) -> tuple[Any, ...]:
         graphs,
         tuple(sorted(spec.exclude_graph_ids)),
         spec.include_ambient,
+        spec.reads,
     )
 
 

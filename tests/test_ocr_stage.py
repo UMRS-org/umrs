@@ -168,7 +168,11 @@ def _understand(stage: Any, monkeypatch: Any, sources: list[dict[str, Any]]) -> 
     async def no_skills(*_args: Any, **_kw: Any) -> int:
         return 0
 
+    async def no_rows(*_args: Any, **_kw: Any) -> None:
+        return None
+
     monkeypatch.setattr(ka, "_understand_one_artifact", one)
+    monkeypatch.setattr("umrs.knowledge.store.KnowledgeStore.share_document", no_rows)
     monkeypatch.setattr(ka, "_compile_skill_proposals", no_skills)
     job = _job({"graph_id": "g", "extract_mode": "off", "sources": sources})
     return asyncio.run(ka._run_understand(job, None, "p", sources, object(), stage.s3, BUCKET))
@@ -595,6 +599,23 @@ def test_a_second_pass_calls_no_model_and_never_establishes_the_text(
 
 
 @needs_pg
+def test_a_second_caller_finds_the_ocr_text_a_loop_proposed(
+    stage, world, monkeypatch, ocr  # noqa: F811
+):
+    """ADR-108 D-4: the text is tagged like the loop's other rows; a person
+    who brings the same scan gets it, still proposed, without a second read."""
+    tags = "SELECT DISTINCT scope_path FROM knowledge_nodes WHERE project_id = $1"
+    for path in ("s-1/loop-a", None):
+        stage.jobs.clear()
+        _upload(stage, world, _scan())
+        stage.jobs[-1].spec.update({"scope_path": path} if path else {})
+        _run_chain(stage, world, monkeypatch)
+        assert _rows(tags, world.project) == [{"scope_path": path}]
+        assert _tiers("knowledge_nodes", world.project) == {"proposed"}
+    assert len(ocr.requests) == 1
+
+
+@needs_pg
 def test_another_projects_pdf_is_not_read(stage, world, ocr):  # noqa: F811
     scan = _upload(stage, world, _scan())
     result = ka.KnowledgeIngestResult()
@@ -602,16 +623,6 @@ def test_another_projects_pdf_is_not_read(stage, world, ocr):  # noqa: F811
     assert chain.text_source(_job({}, "other"), (stage.s3, BUCKET), spec, result) is None
     assert [skip["skipped"] for skip in result.skipped_stages] == ["document_gone"]
     assert ocr.requests == []
-
-
-class _TierRows:
-    """A connection whose document has these (is file, status) rows."""
-
-    def __init__(self, *rows: tuple[bool, str]) -> None:
-        self.rows = [(is_file, status, None, None, "node-1") for is_file, status in rows]
-
-    async def fetch(self, *_args: Any) -> list[Any]:
-        return self.rows
 
 
 @pytest.mark.parametrize(
@@ -627,5 +638,6 @@ def test_ocr_chunks_stay_proposed_and_an_agent_keeps_established_ones(
 ) -> None:
     ocr = chain.OcrChunks({"job_id": "job-ocr"}, [1], [0])
     target = ka._ChunkTarget("art-1", "p1", "", "", FIXED_V0, ocr)
-    tier = asyncio.run(ka._chunk_tier(_TierRows(*rows), target, own, 1))
+    stored = [(is_file, status, None, None, "node-1", None) for is_file, status in rows]
+    tier = ka._chunk_tier(target, own, stored)
     assert (tier and tier.stamp) == expected

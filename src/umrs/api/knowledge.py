@@ -19,9 +19,11 @@ from umrs.jobs.models import JobType
 from umrs.knowledge.project import ProjectPhase, ResearchProject
 from umrs.knowledge.readiness_approvals import ReadinessApprovalStore
 from umrs.knowledge.verification_store import VerificationStore
+from umrs.scopes.visibility import NO_SCOPE, ReadScope
 from umrs.shared.storage.s3_config import S3Config, get_s3_config
 
 from .jobs import CallerIdentity, get_caller_identity
+from .scope_tokens import read_scope
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -308,6 +310,7 @@ def _durable_edge_payload(edge: Any) -> dict[str, Any]:
 async def _durable_graph_rows(
     request: Request,
     project_id: str,
+    reads: ReadScope = NO_SCOPE,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Durable Postgres graph rows for the project; empty when unavailable.
 
@@ -324,7 +327,7 @@ async def _durable_graph_rows(
     pool = await knowledge_asyncpg_pool(request)
     if pool is None:
         return [], []
-    store = KnowledgeStore(pool)
+    store = KnowledgeStore(pool, reads=reads)
     nodes = (await store.list_nodes(project_id))[:4000]
     edges = (await store.list_edges(project_id))[:8000]
     return (
@@ -381,8 +384,11 @@ async def get_project_knowledge_graph(
         }
         for edge in graph.edges
     }
+    reads = read_scope(request)  # a refused scope token never degrades the view
     try:
-        durable_nodes, durable_edges = await _durable_graph_rows(request, project_id)
+        durable_nodes, durable_edges = await _durable_graph_rows(
+            request, project_id, reads
+        )
     except Exception as exc:  # noqa: BLE001 — read-only union; degrade to RC1 view
         logger.warning("durable graph union failed for %s: %s", project_id, exc)
         durable_nodes, durable_edges = [], []
@@ -439,7 +445,7 @@ async def get_project_graph_pg(
         # Materialize the default graph so legacy projects appear in the registry.
         GraphRegistryStore(sync_pool).ensure_default_graph(project_id)
     pool = await knowledge_asyncpg_pool(request)
-    store = KnowledgeStore(pool)
+    store = KnowledgeStore(pool, reads=read_scope(request))
     nodes = (await store.list_nodes(project_id))[:node_limit]
     edges = (await store.list_edges(project_id))[:node_limit]
     return {
@@ -519,9 +525,10 @@ async def get_research_readiness(
     effective = _readable_project(request, project_id, "knowledge/readiness")
     from umrs.knowledge.store import KnowledgeStore
 
+    reads = read_scope(request)
     try:
         pool = await knowledge_asyncpg_pool(request)
-        artifacts, _total = await KnowledgeStore(pool).list_artifacts(
+        artifacts, _total = await KnowledgeStore(pool, reads=reads).list_artifacts(
             project_id=effective
         )
         reports = await VerificationStore(pool).list_reports(
@@ -938,11 +945,12 @@ async def knowledge_status(
     """Get knowledge status: artifacts, graph stats, verification state."""
     # ?project_id= was never compared with the caller (2026-10-17).
     project_id = _readable_project(request, project_id, "knowledge/status")
+    reads = read_scope(request)
     try:
         from umrs.knowledge.store import KnowledgeStore
 
         pool = await knowledge_asyncpg_pool(request)
-        store = KnowledgeStore(pool)
+        store = KnowledgeStore(pool, reads=reads)
         artifact_rows, _total = await store.list_artifacts(project_id=project_id)
         artifacts = [dataclasses.asdict(a) for a in artifact_rows]
         active_count = sum(1 for a in artifacts if a.get("status") == "active")
@@ -1209,11 +1217,12 @@ async def knowledge_readiness(
     """
     # ?project_id= was never compared with the caller (2026-10-17).
     project_id = _readable_project(request, project_id, "knowledge/readiness/graph")
+    reads = read_scope(request)
     try:
         from umrs.knowledge.store import KnowledgeStore
 
         pool = await knowledge_asyncpg_pool(request)
-        store = KnowledgeStore(pool)
+        store = KnowledgeStore(pool, reads=reads)
         artifact_rows, _total = await store.list_artifacts(project_id=project_id)
         artifacts = [dataclasses.asdict(a) for a in artifact_rows]
         active_count = sum(1 for a in artifacts if a.get("status") == "active")

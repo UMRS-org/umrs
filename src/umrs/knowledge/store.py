@@ -22,6 +22,8 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
+from umrs.scopes.visibility import ReadScope
+
 from .actors import keep_established_sql, row_written
 from .graph_registry import default_graph_id
 from .term_registry import SnapshotCache
@@ -303,6 +305,23 @@ _EDGE_FOR_PROMOTION_SQL = (
 _NODE_FOR_PROMOTION_SQL = (
     "SELECT status FROM knowledge_nodes WHERE node_id = $1 FOR UPDATE"
 )
+# S-W3b: a document's artifact is promoted with its file node or a chunk, the
+# rows that carry its name and its text. An artifact that stayed proposed was
+# hidden from every reader outside the scope that ingested it, for good. The
+# scan an OCR text was read from has no rows of its own: it goes with the text.
+# Runs before the node is locked: the artifact is every writer's first lock,
+# two of them in id order.
+_PROMOTE_ARTIFACT_SQL = (
+    "UPDATE knowledge_artifacts SET tier = 'established' WHERE artifact_id IN ("
+    "SELECT a.artifact_id FROM knowledge_nodes n "
+    "JOIN knowledge_artifacts d ON d.artifact_id = n.content->>'artifact_id' "
+    "AND d.project_id = n.project_id "
+    "JOIN knowledge_artifacts a ON a.project_id = n.project_id "
+    "AND a.artifact_id IN (d.artifact_id, d.metadata->'ocr'->>'artifact_id') "
+    "WHERE n.node_id = $1 AND a.tier = 'proposed' "
+    "AND (n.node_type = 'file' OR n.content->>'kind' = 'chunk') "
+    "ORDER BY a.artifact_id FOR NO KEY UPDATE OF a)"
+)
 _REVIEWED_ARRAY = (
     "CASE WHEN jsonb_typeof(n.content->'aliases_reviewed') = 'array' "
     "THEN n.content->'aliases_reviewed' ELSE '[]'::jsonb END"
@@ -313,17 +332,39 @@ _REVIEWED_ARRAY = (
 # statement over both directions; a non-object content is left alone. Both
 # nodes must be in the edge's project ($3): an imported edge may name any
 # node id, and this must never write into, or read a label from, another
-# project.
-_COPY_REVIEWED_ALIASES_SQL = (
+# project. A tagged proposal gives no label away (S-W3b): it is hidden from
+# readers of the other node, who would read it there. Its own promotion
+# copies it then (_COPY_PROMOTED_ALIAS_SQL).
+_SET_REVIEWED_ALIAS = (
     "UPDATE knowledge_nodes n SET content = jsonb_set(n.content, '{aliases_reviewed}', "
     f"{_REVIEWED_ARRAY} || to_jsonb(p.label)), updated_at = now() "
-    "FROM (VALUES ($1::text, $2::text), ($2::text, $1::text)) AS pair(me, partner) "
-    "JOIN knowledge_nodes p ON p.node_id = pair.partner AND p.project_id = $3 "
-    "WHERE n.node_id = pair.me AND n.project_id = $3 "
+)
+_ALIAS_IS_NEW = (
     "AND jsonb_typeof(n.content) = 'object' "
     "AND p.label <> '' AND lower(p.label) <> lower(n.label) "
     f"AND NOT ({_REVIEWED_ARRAY} ? p.label) "
     f"AND jsonb_array_length({_REVIEWED_ARRAY}) < {ALIASES_REVIEWED_MAX}"
+)
+_COPY_REVIEWED_ALIASES_SQL = (
+    f"{_SET_REVIEWED_ALIAS}"
+    "FROM (VALUES ($1::text, $2::text), ($2::text, $1::text)) AS pair(me, partner) "
+    "JOIN knowledge_nodes p ON p.node_id = pair.partner AND p.project_id = $3 "
+    "WHERE n.node_id = pair.me AND n.project_id = $3 "
+    "AND (p.status = 'established' OR p.scope_path IS NULL) "
+    f"{_ALIAS_IS_NEW}"
+)
+# The label of a tagged node ($1) being promoted, into the nodes an established
+# same_as edge joins it to.
+_COPY_PROMOTED_ALIAS_SQL = (
+    f"{_SET_REVIEWED_ALIAS}"
+    "FROM knowledge_nodes p JOIN knowledge_edges e "
+    "ON (e.source_id = p.node_id OR e.target_id = p.node_id) "
+    "AND e.project_id = p.project_id AND e.relation_type = 'same_as' "
+    "AND e.status = 'established' "
+    "WHERE p.node_id = $1 AND p.scope_path IS NOT NULL "
+    "AND n.node_id IN (e.source_id, e.target_id) AND n.node_id <> p.node_id "
+    "AND n.project_id = p.project_id "
+    f"{_ALIAS_IS_NEW}"
 )
 
 
@@ -479,9 +520,16 @@ class KnowledgeStore:
         {"class", "function", "file", "module", "concept", "entity", "relationship"}
     )
 
-    def __init__(self, pool) -> None:  # type: ignore[misc]  # asyncpg Pool
-        """Initialize store with an asyncpg connection pool."""
+    def __init__(self, pool, *, reads: ReadScope | None = None) -> None:  # type: ignore[misc]  # asyncpg Pool
+        """Initialize store with an asyncpg connection pool.
+
+        ``reads`` (ADR-108 D-4): whose reads these are. The lists, the counts
+        and the graph walks then leave out the tagged proposals that reader
+        does not see. None is the server's own work (jobs, maintenance):
+        every row. A route that answers a caller always passes it.
+        """
         self._pool = pool
+        self._reads = reads or ReadScope(everything=True)
         # ADR-081 W2a: graph typing contexts, resolved once per TTL.
         self._snapshots = SnapshotCache()
 
@@ -573,6 +621,39 @@ class KnowledgeStore:
             )
         logger.debug("Artifact inserted: %s (hash=%s)", artifact_id, content_hash)
         return artifact_id
+
+    async def widen_document(
+        self,
+        artifact_id: str,
+        project_id: str,
+        graph_id: str = "",
+        scope_path: str | None = None,
+    ) -> None:
+        """A second caller ingested the bytes of a stored document into
+        ``graph_id`` (``""``: the project's default graph): a proposal another
+        work level made of it is shown to that caller too
+        (``scope_tagging.widen_document``)."""
+        from .scope_tagging import widen_document
+
+        graphs = graph_members(project_id, graph_id)
+        async with self._pool.acquire() as conn, conn.transaction():
+            await widen_document(conn, project_id, artifact_id, graphs, scope_path)
+
+    async def share_document(
+        self,
+        artifact_id: str,
+        project_id: str,
+        graph_id: str = "",
+        scope_path: str | None = None,
+    ) -> None:
+        """An understand pass of a caller the artifact is visible to left the
+        document's rows in ``graph_id``: they are shown to that caller, who may
+        have ingested the bytes first (``scope_tagging.share_document``)."""
+        from .scope_tagging import share_document
+
+        graphs = graph_members(project_id, graph_id)
+        async with self._pool.acquire() as conn, conn.transaction():
+            await share_document(conn, project_id, artifact_id, graphs, scope_path)
 
     async def _stored_after_race(
         self, artifact_id: str, content_hash: str, project_id: str
@@ -827,8 +908,14 @@ class KnowledgeStore:
         value keeps the extraction confidence, never invented). The row is
         locked from the read to the write (one transaction), so a concurrent
         re-ingest is not overwritten with the content read before it.
+
+        A document's file node or chunk takes its artifact with it (an OCR
+        text's also the scan it was read from), and a node written under a
+        work level then gives its label to the nodes an established
+        ``same_as`` edge joins it to (S-W3b).
         """
         async with self._pool.acquire() as conn, conn.transaction():
+            await conn.execute(_PROMOTE_ARTIFACT_SQL, node_id)
             row = await conn.fetchrow(_NODE_FOR_PROMOTION_SQL, node_id)
             if row is None:
                 return False
@@ -840,6 +927,7 @@ class KnowledgeStore:
             merged = _reviewed_content(content, established_by, evidence_refs)
             sets, params = _promotion_sets(merged, confidence)
             sets += ", updated_at=now()"
+            await conn.execute(_COPY_PROMOTED_ALIAS_SQL, node_id)
             await conn.execute(
                 f"UPDATE knowledge_nodes SET {sets} WHERE node_id=$1",
                 node_id,
@@ -862,7 +950,8 @@ class KnowledgeStore:
         promotion on Postgres with UndefinedColumn). Promoting a ``same_as``
         edge also appends each endpoint's label to the other node's
         ``content.aliases_reviewed`` in the same transaction (ADR-116 D-7),
-        which the graph retrieval lane matches beside ``content.aliases``.
+        which the graph retrieval lane matches beside ``content.aliases``; the
+        label of a tagged proposal waits for that node's own promotion.
         """
         async with self._pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(_EDGE_FOR_PROMOTION_SQL, edge_id)
@@ -1005,10 +1094,13 @@ class KnowledgeStore:
         readiness-coverage metric; table-family deterministic by design)."""
         if not project_id:
             return 0
+        visible, scope_params = self._reads.rows(first=2)
         async with self._pool.acquire() as conn:
             val = await conn.fetchval(
-                "SELECT count(*) FROM knowledge_nodes WHERE project_id = $1",
+                "SELECT count(*) FROM knowledge_nodes WHERE project_id = $1 "
+                f"AND {visible}",
                 project_id,
+                *scope_params,
             )
         return int(val or 0)
 
@@ -1109,6 +1201,11 @@ class KnowledgeStore:
                 params.append(kind)
                 param_idx += 1
 
+            visible, scope_params = self._reads.rows(first=param_idx, tier="tier")
+            conditions.append(visible)
+            params.extend(scope_params)
+            param_idx += len(scope_params)
+
             where = " AND ".join(conditions)
             offset = (page - 1) * page_size
 
@@ -1208,12 +1305,15 @@ class KnowledgeStore:
         if status is not None:
             params.append(status)
             clauses += f" AND COALESCE(status, 'current') = ${len(params)}"
+        visible, scope_params = self._reads.rows(first=len(params) + 1, tier="tier")
+        params.extend(scope_params)
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT ir_id, artifact_id, version, ir_type, "
                 "content, content_hash, status, created_at "
                 "FROM knowledge_ir WHERE artifact_id IN ("
-                "SELECT artifact_id FROM knowledge_artifacts WHERE project_id = $1)"
+                "SELECT artifact_id FROM knowledge_artifacts WHERE project_id = $1 "
+                f"AND {visible})"
                 f"{clauses} ORDER BY created_at",
                 *params,
             )
@@ -1240,6 +1340,8 @@ class KnowledgeStore:
             is_default = graph_id == default_graph_id(project_id)
             params.extend([graph_id, is_default])
             graph_clause = " AND (graph_id = $2 OR (graph_id = '' AND $3))"
+        visible, scope_params = self._reads.rows(first=len(params) + 1)
+        params.extend(scope_params)
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 f"""SELECT node_id, project_id, label, node_type,
@@ -1247,7 +1349,7 @@ class KnowledgeStore:
                           created_at, updated_at, graph_id,
                           status, confidence
                    FROM knowledge_nodes
-                   WHERE project_id = $1{graph_clause}
+                   WHERE project_id = $1{graph_clause} AND {visible}
                    ORDER BY created_at""",
                 *params,
             )
@@ -1278,7 +1380,10 @@ class KnowledgeStore:
             raise ValueError(f"direction must be outgoing|incoming, got {direction!r}")
         max_depth = max(1, min(int(max_depth), 512))
         is_default = graph_id == default_graph_id(project_id)
-        graph_clause = " AND (graph_id = $5 OR (graph_id = '' AND $6))"
+        visible, scope_params = self._reads.edges("e", first=7)
+        graph_clause = (
+            f" AND (e.graph_id = $5 OR (e.graph_id = '' AND $6)) AND {visible}"
+        )
         if direction == "outgoing":
             sql = f"""
                 WITH RECURSIVE walk AS (
@@ -1342,6 +1447,7 @@ class KnowledgeStore:
             relation_type,
             graph_id,
             is_default,
+            *scope_params,
         ]
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(sql, *params)
@@ -1371,20 +1477,22 @@ class KnowledgeStore:
             is_default = graph_id == default_graph_id(project_id)
             params.extend([graph_id, is_default])
             graph_clause = " AND (graph_id = $2 OR (graph_id = '' AND $3))"
+        visible, scope_params = self._reads.edges(first=len(params) + 1)
+        params.extend(scope_params)
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 f"""SELECT edge_id, project_id, source_id, target_id,
                           relation_type, content, created_at, graph_id,
                           status, confidence
                    FROM knowledge_edges
-                   WHERE project_id = $1{graph_clause}
+                   WHERE project_id = $1{graph_clause} AND {visible}
                    ORDER BY created_at""",
                 *params,
             )
             return [KnowledgeEdge(**dict(r)) for r in rows]
 
-    @staticmethod
     def _graph_neighbors_selection(
+        self,
         project_id: str,
         graph_id: str,
         node_id: str,
@@ -1408,6 +1516,9 @@ class KnowledgeStore:
         if node_type is not None:
             node_type_clause = " AND n.node_type = $7"
             params += (node_type,)
+        first = len(params) + 1
+        edge_visible, scope_params = self._reads.edges("e", first=first)
+        params += tuple(scope_params)
         return (
             f"""WITH incident AS (
                        SELECT e.edge_id, e.project_id, e.source_id, e.target_id,
@@ -1424,6 +1535,7 @@ class KnowledgeStore:
                              OR ($5 = 'both' AND (e.source_id = $4 OR e.target_id = $4))
                          )
                          AND ($6::text IS NULL OR e.relation_type = $6)
+                         AND {edge_visible}
                    )
                    SELECT {select_clause}
                    FROM incident i
@@ -1637,12 +1749,15 @@ class KnowledgeStore:
         Returns (entries, total_count).
         """
         async with self._pool.acquire() as conn:
+            visible, scope_params = self._reads.rows(first=2, tier="tier")
             where = "project_id = $1 AND kind = 'catalog' AND status = 'active'"
+            where += f" AND {visible}"
+            params = [project_id, *scope_params]
             offset = (page - 1) * page_size
 
             total_row = await conn.fetchrow(
                 f"SELECT COUNT(*) FROM knowledge_artifacts WHERE {where}",
-                project_id,
+                *params,
             )
             total = int(total_row["count"]) if total_row else 0
 
@@ -1653,8 +1768,8 @@ class KnowledgeStore:
                     FROM knowledge_artifacts
                     WHERE {where}
                     ORDER BY created_at DESC
-                    LIMIT ${2} OFFSET ${3}""",
-                project_id,
+                    LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}""",
+                *params,
                 page_size,
                 offset,
             )

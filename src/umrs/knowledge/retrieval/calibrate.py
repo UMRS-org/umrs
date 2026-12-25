@@ -142,7 +142,7 @@ def scope_key(
     cache key."""
     graphs = "*" if spec.graph_ids is None else ",".join(sorted(spec.graph_ids))
     excluded = ",".join(sorted(spec.exclude_graph_ids))
-    raw = f"{graphs}|-{excluded}|ambient={int(spec.include_ambient)}"
+    raw = f"{graphs}|-{excluded}|ambient={int(spec.include_ambient)}|{spec.reads}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
     return (spec.project_id, digest, embedding_space(model), int(vectors), stamp)
 

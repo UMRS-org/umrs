@@ -19,6 +19,8 @@ from umrs.jobs import knowledge_adapters as ka
 from umrs.jobs.models import JobType
 from umrs.knowledge.graph_registry import GraphRegistryStore, default_graph_id
 from umrs.knowledge.run_graph import RunGraphRefused
+from umrs.knowledge.store import KnowledgeStore
+from umrs.scopes.visibility import ReadScope
 
 _URL = os.environ.get("UMRS_TEST_DB_URL")
 pytestmark = pytest.mark.skipif(not _URL, reason="needs UMRS_TEST_DB_URL")
@@ -321,3 +323,86 @@ def test_deleting_the_artifact_leaves_only_the_runs_own_node(site, held):
     left = site.sql("SELECT label FROM knowledge_nodes WHERE project_id = %s", site.project)
     assert left == [(f"job:{run.job_id}",)]
     assert site.graphs_of("knowledge_edges") == set()
+
+
+# ── runs of two work levels in one graph (ADR-108 D-4, S-W3b) ────────────────
+
+_LOOP_A, _LOOP_B = ("s-1/loop-a", "s-1/loop-b")
+
+
+def _runs_seen(site: _Site, path: str | None) -> set[str]:
+    """The runs whose produced_by edge a caller under *path* sees."""
+
+    async def go() -> list[Any]:
+        async with ka._open_pool() as pool:
+            reads = ReadScope(site.project, path)
+            return await KnowledgeStore(pool, reads=reads).list_edges(site.project)
+
+    edges = asyncio.run(go())
+    return {e.edge_id.rsplit("-produced_by-", 1)[1] for e in edges if e.relation_type == "produced_by"}
+
+
+@pytest.mark.parametrize("graph", ["graph", "default"])
+@pytest.mark.parametrize("second", [{"scope_path": _LOOP_B}, {"origin_actor": "agent"}])
+def test_a_second_run_with_the_same_output_sees_its_own_record(site, graph, second):
+    """The artifact's node was the first loop's hidden proposal, and an edge
+    needs both of its ends."""
+    site.registry.ensure_default_graph(site.project)
+    first = site.finish_run(getattr(site, graph), scope_path=_LOOP_A)
+    site.drain()
+    other = site.finish_run(getattr(site, graph), **second)
+    site.drain()
+    assert other.job_id in _runs_seen(site, second.get("scope_path"))
+    assert first.job_id in _runs_seen(site, _LOOP_A)
+    assert first.job_id not in _runs_seen(site, second.get("scope_path"))
+
+
+@pytest.mark.parametrize("first", [{}, {"origin_actor": "agent"}, {"scope_path": _LOOP_A}])
+def test_a_loop_whose_jobs_run_first_does_not_keep_the_document(site, first):
+    """The first caller's understand job finds the document written and tagged
+    by the loop that ingested the same bytes after it."""
+    site.finish_run(site.graph, **first)
+    site.run_job(site.sent.pop(0))
+    waiting = site.sent.pop(0)
+    site.finish_run(site.graph, scope_path=_LOOP_B)
+    site.drain()
+    site.run_job(waiting)
+    rows = "SELECT DISTINCT scope_path FROM knowledge_nodes WHERE graph_id = %s AND node_type = 'file'"
+    assert site.sql(rows, site.graph) == [("s-1" if "scope_path" in first else None,)]
+
+
+def test_two_loops_that_record_the_same_output_at_once_both_see_theirs(site, monkeypatch):
+    record, runs = ka._record_producer, []
+
+    async def overtaken(job: Any, descs: list[Any]) -> None:
+        if not runs:
+            runs.append(site.new_run(site.graph, scope_path=_LOOP_B))
+            site.succeed(runs[0])
+            await asyncio.to_thread(site.run_job, site.sent.pop())
+        await record(job, descs)
+
+    monkeypatch.setattr(ka, "_record_producer", overtaken)
+    first = site.finish_run(site.graph, scope_path=_LOOP_A)
+    site.run_job(site.sent.pop(0))
+    assert _runs_seen(site, _LOOP_A) == {first.job_id}
+    assert _runs_seen(site, _LOOP_B) == {runs[0].job_id}
+
+
+def test_a_loops_copy_of_an_established_document_in_another_graph_is_its_own(site):
+    """The document's artifact is established: it lends the copy no scope."""
+    site.finish_run(None, scope_path=_LOOP_A)
+    site.drain()
+    (aid,) = site.artifact_ids()
+
+    async def establish() -> bool:
+        async with ka._open_pool() as pool:
+            store = KnowledgeStore(pool)
+            return await store.establish_node(f"node-file-{aid}", established_by="alice")
+
+    assert asyncio.run(establish())
+    site.finish_run(site.graph, scope_path=_LOOP_B)
+    site.drain()
+    tier = "SELECT tier FROM knowledge_artifacts WHERE project_id = %s"
+    assert site.sql(tier, site.project) == [("established",)]
+    rows = "SELECT DISTINCT status, scope_path FROM knowledge_nodes WHERE graph_id = %s"
+    assert site.sql(rows, site.graph) == [("proposed", _LOOP_B)]

@@ -39,6 +39,7 @@ from umrs.knowledge.graph_registry import (
     GraphRegistryStore,
     graph_id_is_default,
 )
+from umrs.scopes.visibility import EVERY_ROW, ReadScope
 
 from ._access import (
     catalog_graph_ids,
@@ -63,6 +64,7 @@ from ._share_gate import (
     raise_access_changed,
 )
 from .jobs import CallerIdentity, get_caller_identity
+from .scope_tokens import read_scope
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -470,17 +472,20 @@ def _schema_summary(request: Request, graph: Any) -> dict[str, Any]:
     from psycopg2.extras import RealDictCursor
 
     legacy = bool(graph.project_id and graph_id_is_default(graph.graph_id, graph.project_id))
+    reads = read_scope(request)
+    node_visible, node_params = reads.rows()
+    edge_visible, edge_params = reads.edges()
     scope = "(graph_id = %s OR (%s AND graph_id = '' AND project_id = %s))"
     sql = f"""
         WITH node_scope AS (
             SELECT node_id, node_class, node_type, status, attrs,
                    created_at, updated_at, invalidated_at
             FROM knowledge_nodes
-            WHERE {scope} AND invalidated_at IS NULL
+            WHERE {scope} AND {node_visible} AND invalidated_at IS NULL
         ), edge_scope AS (
             SELECT relation_class, relation_type, status
             FROM knowledge_edges
-            WHERE {scope} AND invalidated_at IS NULL
+            WHERE {scope} AND {edge_visible} AND invalidated_at IS NULL
         ), class_counts AS (
             SELECT COALESCE(NULLIF(node_class, ''), node_type) AS name, COUNT(*)::int AS n
             FROM node_scope GROUP BY 1 ORDER BY 1 LIMIT %s
@@ -563,8 +568,8 @@ def _schema_summary(request: Request, graph: Any) -> dict[str, Any]:
                (SELECT graph_version FROM knowledge_graphs WHERE graph_id = %s) AS graph_version
     """
     params = (
-        graph.graph_id, legacy, graph.project_id,
-        graph.graph_id, legacy, graph.project_id,
+        graph.graph_id, legacy, graph.project_id, *node_params,
+        graph.graph_id, legacy, graph.project_id, *edge_params,
         *([_SCHEMA_GROUP_LIMIT + 1] * 8),
         _SCHEMA_GROUP_LIMIT + 1, _SCHEMA_GROUP_LIMIT + 1,
         graph.graph_id, graph.graph_id, graph.graph_id,
@@ -836,8 +841,9 @@ def _pool_fetch(
                 logger.debug("knowledge graph pool return failed", exc_info=True)
 
 
-def _claim_kind_sql() -> str:
-    """Recover claim kinds, including CanonicalGraphView's entity-bucket rows."""
+def _claim_kind_sql(edge_visible: str = "TRUE") -> str:
+    """Recover claim kinds, including CanonicalGraphView's entity-bucket rows.
+    ``edge_visible``: which edges ``e`` may tell the kind (it is used twice)."""
     project_edge = (
         "EXISTS (SELECT 1 FROM knowledge_edges e "
         "WHERE e.project_id = knowledge_nodes.project_id "
@@ -845,6 +851,7 @@ def _claim_kind_sql() -> str:
         "AND e.content->>'project_id' = knowledge_nodes.project_id "
         "AND e.relation_type IN ('supports', 'contradicts', 'refutes') "
         "AND COALESCE(e.content->>'kind', '') <> 'evidence_ref' "
+        f"AND {edge_visible} "
         "AND e.{endpoint}_id = knowledge_nodes.node_id)"
     )
     return (
@@ -870,12 +877,23 @@ def _claim_rows(request: Request, graph: Any, *, subject: str | None, status: st
     legacy_default = bool(
         graph.project_id and graph_id_is_default(graph.graph_id, graph.project_id)
     )
-    kind_sql = _claim_kind_sql()
+    reads = read_scope(request)
+    visible, scope_params = reads.rows("knowledge_nodes")
+    edge_visible, edge_params = reads.edges("e")
+    kind_sql, kind_params = _claim_kind_sql(edge_visible), edge_params * 2
     clauses = [
         "(graph_id = %s OR (%s AND graph_id = '' AND project_id = %s))",
+        visible,
         f"(({kind_sql}) IN ('finding', 'hypothesis') OR content ? 'claim_id')",
     ]
-    params: list[Any] = [graph.graph_id, legacy_default, graph.project_id]
+    params: list[Any] = [
+        *kind_params,  # the SELECT's kind, then the WHERE clauses in order
+        graph.graph_id,
+        legacy_default,
+        graph.project_id,
+        *scope_params,
+        *kind_params,
+    ]
     if subject is not None:
         clauses.append(
             "(content->>'subject' = %s OR content->>'subject_id' = %s "
@@ -889,7 +907,7 @@ def _claim_rows(request: Request, graph: Any, *, subject: str | None, status: st
         params.append(status)
     if kind is not None:
         clauses.append(f"({kind_sql}) = %s")
-        params.append(kind)
+        params.extend([*kind_params, kind])
     if valid is not None:
         value = (
             "LOWER(COALESCE(content->>'valid', content->'validity'->>'valid', "
@@ -955,7 +973,10 @@ async def get_graph_content(
     registry = _registry(request)
     try:
         content = registry.graph_content(
-            graph_id, node_limit=node_limit, edge_limit=edge_limit
+            graph_id,
+            node_limit=node_limit,
+            edge_limit=edge_limit,
+            reads=read_scope(request),
         )
     except KeyError:
         raise_typed(
@@ -1001,7 +1022,12 @@ async def list_proposed_rows(
     graph detail route's visibility (404 when the graph is unknown or
     outside the caller's reach). Each row names its origin and run, for
     "establish run" (ADR-084 D-2); ``run_id`` narrows to one run, so a
-    run is reachable past the newest ``limit`` rows.
+    run is reachable past the newest ``limit`` rows. A person sees the
+    proposals of every work-level scope, each with its ``scope_path``; a
+    request under a scope only those its scope reads (ADR-108 D-4).
+    ``?review=1`` on ``GET {graph_id}/nodes/{id}`` and
+    ``GET /umrs/rag/passages/{id}`` opens a listed row before it is
+    established.
     """
     graph = _registry(request).resolve_graph(graph_id)
     scope = CallerScope(
@@ -1021,7 +1047,9 @@ async def list_proposed_rows(
         raise_typed(
             PlatformError.knowledgegraphs("not_found", f"Graph {graph_id} not found")
         )
-    rows = _review_queue(request).proposed_rows(graph, limit=limit, run_id=run_id)
+    rows = _review_queue(request).proposed_rows(
+        graph, limit=limit, run_id=run_id, reads=read_scope(request).for_review()
+    )
     return {"graph_id": graph.graph_id, "project_id": graph.project_id, **rows}
 
 
@@ -1256,10 +1284,12 @@ async def _knowledge_pool(request: Request) -> Any:
     return pool
 
 
-def _knowledge_store(pool: Any) -> KnowledgeStore:
+def _knowledge_store(pool: Any, reads: ReadScope) -> KnowledgeStore:
+    """``reads``: whose rows the store's lists hold; a write that must find
+    the row it changes passes ``EVERY_ROW``."""
     from umrs.knowledge.store import KnowledgeStore
 
-    return KnowledgeStore(pool)
+    return KnowledgeStore(pool, reads=reads)
 
 
 async def _row_placement(pool: Any, kind: str, row_id: str) -> Any:
@@ -1292,6 +1322,17 @@ def _graph_admits_write(
     return graph_writable(
         kind=meta.kind, project_id=meta.project_id, owner_id=meta.owner_id, caller=scope
     )
+
+
+def review_scope(request: Request, graph_id: str, row_project: str) -> ReadScope | None:
+    """Who opens one proposal by its id to review it (``review=1``): a person
+    who may establish it sees those of every work level, each labelled with
+    its ``scope_path``. An agent is refused by name; None when the caller may
+    not write the graph (the route's 404, as on establish)."""
+    _refuse_agent_promotion(request)
+    if not _graph_admits_write(request, graph_id, row_project, get_caller_scope(request)):
+        return None
+    return read_scope(request).for_review()
 
 
 async def _require_establishable(
@@ -1348,7 +1389,7 @@ async def establish_node(
     await _require_establishable(
         request, pool, graph_id=graph_id, kind="node", row_id=node_id, identity=identity
     )
-    store = _knowledge_store(pool)
+    store = _knowledge_store(pool, EVERY_ROW)
     established_by = (identity.user_id or "user").strip() or "user"
     refs = list(body.evidence_refs) if body else []
     confidence = body.confidence if body else None
@@ -1385,7 +1426,7 @@ async def establish_edge(
     await _require_establishable(
         request, pool, graph_id=graph_id, kind="edge", row_id=edge_id, identity=identity
     )
-    store = _knowledge_store(pool)
+    store = _knowledge_store(pool, EVERY_ROW)
     established_by = (identity.user_id or "user").strip() or "user"
     refs = list(body.evidence_refs) if body else []
     confidence = body.confidence if body else None

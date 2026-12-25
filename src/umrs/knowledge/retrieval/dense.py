@@ -97,6 +97,14 @@ def same_space_pattern(model: str) -> str:
 
 
 def gate_clause(spec: RetrieveSpec) -> tuple[str, list[Any]]:
+    """The rows of :func:`_owned_clause` that the caller's work-level scope
+    sees (ADR-108 D-4), over alias ``n``."""
+    gate, params = _owned_clause(spec)
+    visible, scope_params = spec.reads.rows("n")
+    return f"({gate} AND {visible})", [*params, *scope_params]
+
+
+def _owned_clause(spec: RetrieveSpec) -> tuple[str, list[Any]]:
     """The ownership + ADR-050 visibility half of the scope, and its params.
 
     With graphs selected, legacy ``graph_id = ''`` rows belong to their
@@ -178,8 +186,7 @@ def _candidate(node_id: str, content_text: Any, distance: Any) -> Candidate:
     )
 
 
-def _legacy_sql(spec: RetrieveSpec) -> str:
-    gate = visibility_predicate("n", include_ambient=spec.include_ambient)
+def _legacy_sql(gate: str) -> str:
     tail = _LEGACY_TAIL.format(gate=gate)
     return (
         "SELECT e.node_id, n.content::text, (e.embedding <=> %s::vector) AS distance "
@@ -198,15 +205,16 @@ def _legacy_mode(spec: RetrieveSpec) -> bool:
 def _legacy_rows(
     pool: Any, vector: Sequence[float], model: str, spec: RetrieveSpec, limit: int
 ) -> list[tuple]:
-    """The pre-ADR-093 K3 statement, unchanged (acceptance receipt 4)."""
+    """The pre-ADR-093 K3 statement (acceptance receipt 4) behind the gate."""
+    gate, gate_params = gate_clause(spec)
     params = [
         vector_literal(vector),
-        spec.project_id,
+        *gate_params,
         model,
         same_space_pattern(model),
         limit,
     ]
-    return query_rows(pool, _legacy_sql(spec), params)
+    return query_rows(pool, _legacy_sql(gate), params)
 
 
 #: The dense lane's ANN columns: ``(node_id, content, distance)`` rows.

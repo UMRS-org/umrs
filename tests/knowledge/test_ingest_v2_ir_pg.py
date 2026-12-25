@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 from umrs.jobs import knowledge_adapters as ka
 from umrs.knowledge.ir import build_knowledge_ir
+from umrs.knowledge.scope_tagging import lock_document, widen_document
 from umrs.knowledge.store import KnowledgeEdge, KnowledgeNode, KnowledgeStore
 
 
@@ -341,3 +342,41 @@ def test_understand_writes_the_ir_and_graph_of_a_cpp_or_cuda_file(monkeypatch, k
         "read_back": ["code"],
         "file_node": True,
     }
+
+
+async def _drop_beside_a_widening(pool: Any, aid: str) -> dict[str, Any]:
+    """Another caller shares the document while its stale rows are dropped: the
+    sharing has written the nodes and not yet the edges."""
+    store = KnowledgeStore(pool)
+    old = await _insert_old_ir(store, aid)
+    await _seed_old_extraction(store, aid, old.ir_id)
+    new = _ir(aid, ka._KNOWLEDGE_EXTRACTOR_VERSION)
+    await ka._store_ir(store, new, aid, "document", ka.KnowledgeUnderstandResult())
+    for table in ("knowledge_nodes", "knowledge_edges"):
+        await pool.execute(
+            f"UPDATE {table} SET scope_path = 's-1/loop' "
+            "WHERE content->>'artifact_id' = $1 AND status = 'proposed'",
+            aid,
+        )
+    async with pool.acquire() as conn, conn.transaction():
+        await lock_document(conn, PROJECT, aid)
+        await conn.execute(  # a widening writes the nodes, then the edges
+            "UPDATE knowledge_nodes SET scope_path = NULL WHERE content->>'artifact_id' = $1", aid
+        )
+        drop = asyncio.create_task(
+            ka._drop_superseded_rows(store, (PROJECT, "", aid, new.ir_id), [])
+        )
+        await asyncio.sleep(0.5)
+        await widen_document(conn, PROJECT, aid, [""], None)
+    await drop
+    left = await pool.fetch(
+        "SELECT scope_path FROM knowledge_nodes WHERE content->>'artifact_id' = $1 "
+        "AND node_id LIKE 'node-sem-%'",
+        aid,
+    )
+    return {"left": len(left), "tags": {row["scope_path"] for row in left}}
+
+
+def test_sharing_a_document_and_dropping_its_stale_rows_do_not_deadlock():
+    seen = asyncio.run(_with_artifact(_pg_url(), _drop_beside_a_widening))
+    assert seen == {"left": 2, "tags": {None}}  # the reviewed and the established one

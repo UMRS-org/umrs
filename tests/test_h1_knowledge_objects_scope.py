@@ -201,8 +201,9 @@ class _AsyncConn:
     async def fetchval(self, _sql, *_params):
         return {}
 
-    async def execute(self, _sql, *params):
-        self.updates.append(params[0])
+    async def execute(self, sql, *params):
+        if "SET status=" in sql:  # not what follows a promotion (S-W3b)
+            self.updates.append(params[0])
 
     def transaction(self):  # asyncpg's Connection.transaction(): an async context
         return self

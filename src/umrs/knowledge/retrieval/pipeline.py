@@ -274,7 +274,11 @@ class _Run:
             return
         started = time.perf_counter()
         self.lanes["hydrate"](
-            self.pool, candidates, self.fetch_bytes, documents=self.documents
+            self.pool,
+            candidates,
+            self.fetch_bytes,
+            documents=self.documents,
+            reads=self.spec.reads,
         )
         self.timing["hydrate"] = round(
             self.timing.get("hydrate", 0.0) + _ms(started), 2
@@ -373,6 +377,7 @@ class _Run:
             pack_tokens=max(1, self.spec.k_max) * PACK_TOKENS_PER_PASSAGE,
             fetch_bytes=self.fetch_bytes,
             documents=self.documents,
+            reads=self.spec.reads,
         )
         self.timing["merge"] = _ms(started)
         self.report["merge"] = {"status": "ok", "n": len(merged)}

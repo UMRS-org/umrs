@@ -43,7 +43,7 @@ def client(monkeypatch):
     seen: dict[str, list[str]] = {"artifacts": [], "reports": []}
 
     class _Store:
-        def __init__(self, _pool):
+        def __init__(self, _pool, *, reads):
             pass
 
         async def list_artifacts(self, *, project_id):
@@ -130,7 +130,7 @@ def test_project_query_routes_deny_another_project(client, monkeypatch, route):
     findings_calls: list[dict] = []
 
     class _Store:
-        def __init__(self, _pool):
+        def __init__(self, _pool, *, reads):
             pass
 
         async def list_artifacts(self, **_kw):
