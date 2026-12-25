@@ -558,8 +558,8 @@ def test_the_account_cascade_tells_every_job_once(store, heard):
         parent, ids = _graph(store, {"a": [], "b": ["a"]})
         _start(store, ids["a"])
         everything += [parent, *ids.values()]
-    ended = cancel_owner_jobs(store, "alice", None, reason="gone", broadcast=True)
-    assert ended == (len(everything), False)
+    ended, left = cancel_owner_jobs(store, "alice", None, reason="gone", broadcast=True)
+    assert (sorted(job.job_id for job in ended), left) == (sorted(everything), False)
     assert sorted(heard) == sorted(everything)
 
 

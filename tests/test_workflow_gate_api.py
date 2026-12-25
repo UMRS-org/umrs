@@ -147,6 +147,31 @@ class TestApproveRoute:
         assert decision["approved"] is True
         assert decision["approver"] == "alice"
 
+    @pytest.mark.parametrize("mark", ["x-umrs-actor", "x-r4-actor"])
+    def test_an_agent_cannot_answer_the_gate(self, client, tmp_path, mark):
+        _register(tmp_path, "gate-wf", _gate_workflow())
+        execution_id = _trigger(client, "gate-wf")
+        _wait_for_gate(client, execution_id)
+        url = f"/umrs/workflows/executions/{execution_id}/steps/review/approve"
+        refused = client.post(
+            url, json={"approved": True}, headers={**_headers(), mark: "agent"}
+        )
+        assert refused.status_code == 403, refused.text
+        assert refused.headers["x-platform-error-code"] == "workflows.forbidden"
+        _wait_for_gate(client, execution_id)  # it still waits for a person
+        assert client.post(url, json={"approved": True}, headers=_headers()).status_code == 200
+
+    def test_the_approver_is_the_verified_caller(self, client, tmp_path):
+        _register(tmp_path, "gate-wf", _gate_workflow())
+        execution_id = _trigger(client, "gate-wf")
+        _wait_for_gate(client, execution_id)
+        r = client.post(
+            f"/umrs/workflows/executions/{execution_id}/steps/review/approve",
+            json={"approved": True, "approver": "somebody-else"},
+            headers=_headers(),
+        )
+        assert r.json()["execution"]["gates"]["review"]["approver"] == "alice"
+
     def test_unknown_execution_returns_404(self, client):
         resp = client.post(
             "/umrs/workflows/executions/wf-nope/steps/review/approve",

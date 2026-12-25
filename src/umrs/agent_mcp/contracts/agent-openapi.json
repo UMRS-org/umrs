@@ -5268,7 +5268,7 @@
     },
     "/umrs/jobs/{job_id}/cancel": {
       "post": {
-        "description": "Cancel a job. Stops scheduling further attempts but does not kill running backend jobs.",
+        "description": "Cancel a job and stop scheduling further attempts. A script job that runs on Slurm is cancelled there too; the message says when it may still run. Work on other backends is asked to stop; an endpoint is stopped with its own stop call.",
         "operationId": "job_cancel",
         "parameters": [
           {
@@ -6186,7 +6186,7 @@
     },
     "/umrs/workflows/{workflow_name}/commit": {
       "post": {
-        "description": "Start the run a plan describes (ADR-105 D-4): verify the signature,\nexpiry and caller, re-resolve (a changed target is ``plan_stale``), check\n``auto`` against the project's threshold, then trigger with the plan id\nas the idempotency key: a second commit answers the run already started.\nThe project's ``require_plan`` does not apply here.\n# auth: verified",
+        "description": "Start the run a plan describes (ADR-105 D-4): verify the signature,\nexpiry, caller and work level (as trigger does), re-resolve (a changed\ntarget is ``plan_stale``), check ``auto`` against the project's threshold,\nthen trigger with the plan id as the idempotency key: a second commit\nanswers the run already started.\nThe project's ``require_plan`` does not apply here.\n# auth: verified",
         "operationId": "workflow_commit",
         "parameters": [
           {
@@ -6239,7 +6239,7 @@
     },
     "/umrs/workflows/{workflow_name}/plan": {
       "post": {
-        "description": "Resolve and sign a run plan (ADR-105 D-4). The same identity,\nauthorization, resolution and parameter validation as trigger; nothing\nis written (no job, no catalog change). Commit before ``expires_at``.\n# auth: verified",
+        "description": "Resolve and sign a run plan (ADR-105 D-4). The same identity,\nauthorization, resolution, parameter validation and scope check as\ntrigger; nothing is written (no job, no catalog change). Commit before\n``expires_at``.\n# auth: verified",
         "operationId": "workflow_plan",
         "parameters": [
           {

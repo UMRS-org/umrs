@@ -694,12 +694,15 @@ class DurableJobCommandBackend:
         except JobNotFoundError as exc:
             return json.dumps({"status": "error", "message": str(exc)})
 
+        from umrs.jobs.hpc_script_cancel import stop_scripts
         from umrs.jobs.workflow_run import cancel_job_and_run
 
         try:
             # A workflow_run's run is cancelled too, also when the durable job
             # had ended; never after another store error (peer review F2).
-            cancel_job_and_run(self._job_store, job, reason=f"cancelled by {client_id}")
+            cancelled = cancel_job_and_run(
+                self._job_store, job, reason=f"cancelled by {client_id}"
+            )
         except InvalidTransitionError as exc:
             if (
                 job.job_type == JobType.ENDPOINT_PROVISION
@@ -709,7 +712,10 @@ class DurableJobCommandBackend:
             return json.dumps({"status": "error", "message": str(exc)})
 
         logger.info("Durable job cancelled: %s by %s", job_id, client_id)
-        return json.dumps({"status": "ok", "message": f"Job {job_id} cancelled"})
+        # This runs in the server's one command loop: do not wait for a cluster.
+        on_slurm = stop_scripts(self._job_store, cancelled, wait=False)
+        message = ". ".join(filter(None, [f"Job {job_id} cancelled", on_slurm]))
+        return json.dumps({"status": "ok", "message": message})
 
     def list_jobs(
         self, client_id: str, payload_str: str, *, is_admin: bool = False

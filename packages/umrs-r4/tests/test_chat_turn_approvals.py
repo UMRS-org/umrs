@@ -147,6 +147,23 @@ class TestRouteOwnerScope:
         pend = client.get("/umrs/companion/sessions/s1/approvals", headers={"x-user-id": "alice"})
         assert pend.json()["count"] == 0
 
+    def test_an_agent_cannot_answer(self, _sqlite_store):
+        client = _client()
+        aid = _raise(client).json()["approval"]["approval_id"]
+        url = f"/umrs/companion/sessions/s1/approvals/{aid}/decision"
+        for mark in ("x-umrs-actor", "x-r4-actor"):
+            refused = client.post(
+                url, json={"decision": "once"}, headers={"x-user-id": "alice", mark: "agent"}
+            )
+            assert refused.status_code == 403
+            assert refused.headers["x-platform-error-code"] == "companion.forbidden"
+        assert _sqlite_store["shared"].get(aid)["status"] == "pending"
+        # A client passes on its user's answer from inside a work level too.
+        person = client.post(
+            url, json={"decision": "once"}, headers={"x-user-id": "alice", "x-r4-scope": "t"}
+        )
+        assert person.status_code == 200
+
     def test_invalid_decision_is_400(self, _sqlite_store):
         client = _client()
         r = _raise(client)

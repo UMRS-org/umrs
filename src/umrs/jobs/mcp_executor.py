@@ -4,12 +4,13 @@ A server registered with ``placement: frontend`` is started here: slot,
 placement, launch, health check, removal. The container work is
 ``umrs.hosts.mcp_launch``; the job and its attempt stay the only record.
 
-Address rule: ``mcp/egress.py`` refuses loopback for every registered URL and
-has no exception. An instance this executor started is probed by address, not
-by URL: the address podman publishes for the container of this very attempt,
-and only while it equals the one recorded in the attempt's ``backend_ref`` at
-launch. Nothing a project can write (registry row, job spec) is read for it,
-no name is resolved and no redirect is followed.
+Address rule: ``mcp/egress.py`` refuses loopback for every registered URL,
+except one that ``MCP_URL_ALLOWLIST`` names and an administrator registered.
+Neither rule is used here. An instance this executor started is probed by
+address, not by URL: the address podman publishes for the container of this
+very attempt, and only while it equals the one recorded in the attempt's
+``backend_ref`` at launch. Nothing a project can write (registry row, job
+spec) is read for it, no name is resolved and no redirect is followed.
 
 Credential rule: a site manifest may require keys of the server's sealed
 credential set (``credential:<key>``). The set is the registry row of the

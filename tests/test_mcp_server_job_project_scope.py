@@ -116,7 +116,7 @@ def test_spec_project_must_match_job_project():
 def test_checker_refuses_row_of_another_project(monkeypatch):
     from umrs.jobs import mcp_server as mod
 
-    async def healthy(url):
+    async def healthy(url, _global):
         return True, "http 200"
 
     monkeypatch.setattr(mod, "_probe_server", healthy)

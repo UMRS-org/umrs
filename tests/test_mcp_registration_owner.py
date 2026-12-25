@@ -428,6 +428,17 @@ def test_pg_projects_share_a_name_and_never_touch_each_others_row(pg_store):
 
 
 @pg
+def test_pg_every_registration_writes_who_made_it(pg_store):
+    """The mark that lets MCP_URL_ALLOWLIST count goes with a member's update."""
+    row = {"project_id": "proj-a", "tools": [{"name": "t"}]}
+    pg_store.register_server(_NAME, "http://a.example.org", registered_by="administrator", **row)
+    found = pg_store.get_server_for_tool("t", visible_project="proj-a")
+    assert found.registered_by == "administrator"
+    pg_store.register_server(_NAME, "http://b.example.org", owner_guard=True, **row)
+    assert pg_store.get_server(found.server_id).registered_by is None
+
+
+@pg
 def test_pg_unregister_by_name_deletes_only_the_callers_row(pg_store):
     _pg_register(pg_store, None)
     _pg_register(pg_store, "proj-b")

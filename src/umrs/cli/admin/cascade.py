@@ -218,6 +218,8 @@ def _print_result(result: CascadeResult) -> None:
         f"{result.sessions_ended} remote session(s) end at their next status "
         f"check; cancelled {result.jobs_cancelled} job(s)"
     )
+    if result.scripts_on_slurm:
+        print(f"cascade: {result.scripts_on_slurm}")
     if not result.project:
         print(
             "cascade: CURVE/ZMQ sessions end at the server's next keystore sweep (60 s)"

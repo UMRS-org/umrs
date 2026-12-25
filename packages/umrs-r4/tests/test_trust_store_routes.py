@@ -143,6 +143,17 @@ class TestTrustRouter:
         assert c.status_code == 200
         assert c.json()["allowed"] is True
 
+    @pytest.mark.parametrize("mark", ["x-umrs-actor", "x-r4-actor"])
+    def test_an_agent_cannot_grant(self, api: TestClient, mark: str):
+        row = {"tool_name": "shell_exec", "scope": "system"}
+        refused = api.put("/umrs/companion/trust", json=row, headers={mark: "agent"})
+        assert refused.status_code == 403
+        assert refused.headers["x-platform-error-code"] == "companion.forbidden"
+        assert api.get("/umrs/companion/trust").json()["count"] == 0
+        # A client passes on its user's answer from inside a work level too.
+        person = api.put("/umrs/companion/trust", json=row, headers={"x-r4-scope": "t"})
+        assert person.status_code == 201
+
     def test_check_falls_back_to_system_scope(self, api: TestClient):
         api.put("/umrs/companion/trust", json={"tool_name": "shell_exec"})
         c = api.get(

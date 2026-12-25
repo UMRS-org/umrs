@@ -12,9 +12,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from umrs.api.identity import strict_user_header
+from umrs.api.request_headers import refuse_agent
 from umrs.api.typed_errors import PlatformError, raise_typed
 from umrs.shared.scope_grammar import ScopeError, fallback_chain
 from umrs.shared.scope_grammar import parse as parse_scope
@@ -184,10 +185,13 @@ async def list_trust_rows(
 @router.put("/trust", status_code=status.HTTP_201_CREATED)
 async def grant_trust_row(
     body: TrustGrantRequest,
+    request: Request,
     caller: dict = Depends(_strict_caller),
 ) -> dict:
     """Grant/refresh a trust row for the caller (owner-pinned, TTL-capped,
-    scope-write authorized against the verified caller identity)."""
+    scope-write authorized against the verified caller identity). An agent's
+    request is refused (403)."""
+    refuse_agent(request, PlatformError.companion, "granting standing trust to a tool")
     store = _require_trust_store()
     scope = _validated_scope(body.scope)
     _authorize_scope_write(scope, caller["user_id"], caller["project_id"])

@@ -119,6 +119,7 @@ class _Store:
     def __init__(self) -> None:
         self.jobs: dict[str, Job] = {}
         self.db_pool = _Pool()
+        self.retried: list[str] = []
 
     def create_job(self, project_id, user_id, job_type, spec, **options):
         key = options.get("idempotency_key")
@@ -154,6 +155,17 @@ class _Store:
 
     def get_attempts_for_job(self, _job_id):
         return []
+
+    site_name = ""
+
+    def get_jobs_batch(self, job_ids):
+        return {i: self.jobs[i] for i in job_ids if i in self.jobs}
+
+    def get_latest_attempt_manifest(self, _job_id):
+        return None
+
+    def retry_job(self, job_id):
+        self.retried.append(job_id)
 
 
 # ── fixtures ──────────────────────────────────────────────────────────────
@@ -248,6 +260,98 @@ def _plan(client: TestClient, params: dict | None = None, **headers: str) -> dic
 def _commit(client: TestClient, plan: dict, *, auto: bool = False, **headers: str):
     body = {"signed": plan["signed"], "digest": plan["digest"], "auto": auto}
     return client.post("/umrs/workflows/relax/commit", json=body, headers=_h(**headers))
+
+
+def _level(*grants: str, root: str = "s-1") -> dict[str, str]:
+    """The scope header of alice's work level ``<root>/loop-7`` with *grants*."""
+    from umrs.scopes import tokens
+
+    token, _ = tokens.issue(
+        user="alice", project="proj-a", path=f"{root}/loop-7", grants=grants, secret=SECRET
+    )
+    return {"x-r4-scope": token}
+
+
+# ── a work level may plan and commit only what it may trigger ─────────────
+
+
+def test_a_level_needs_the_workflow_grant_to_plan_and_to_commit(wf):
+    client, store, _ = wf
+    narrow = _level("ingest", "workflow:other")
+    body = {"parameters": {"steps": 3}}
+    planned = client.post("/umrs/workflows/relax/plan", json=body, headers=_h(**narrow))
+    committed = _commit(client, _plan(client), **narrow)
+    for refused in (planned, committed):
+        assert refused.status_code == 403, refused.text
+        assert refused.headers[CODE] == "scopes.grant_missing"
+    assert store.jobs == {}
+
+
+def test_a_revoked_level_cannot_commit_the_plan_it_made(wf):
+    from umrs.scopes.store import store_for
+
+    client, store, _ = wf
+    level = _level("workflow:relax", root="s-revoked")
+    plan = _plan(client, **level)
+    store_for(client.app).revoke("alice", "proj-a", "s-revoked")
+    refused = _commit(client, plan, **level)
+    assert refused.status_code == 401, refused.text
+    assert refused.headers[CODE] == "scopes.revoked"
+    assert store.jobs == {}
+
+
+@pytest.fixture
+def job_routes(wf):
+    from umrs.api.jobs import get_job_store, router
+
+    client, store, _ = wf
+    client.app.include_router(router)
+    client.app.dependency_overrides[get_job_store] = lambda: store
+    return client, store
+
+
+def _reproduce(client: TestClient, job_id: str, **headers: str):
+    return client.post(f"/umrs/jobs/{job_id}/reproduce", headers=_h(**headers))
+
+
+def test_a_level_needs_the_workflow_grant_to_reproduce_a_run(job_routes):
+    from umrs.scopes.store import store_for
+
+    client, store = job_routes
+    level = _level("workflow:relax", root="s-again")
+    assert _commit(client, _plan(client, **level), **level).status_code == 200
+    (job_id,) = store.jobs
+    narrow = _reproduce(client, job_id, **_level("ingest"))
+    assert (narrow.status_code, narrow.headers.get(CODE)) == (403, "scopes.grant_missing")
+    assert _reproduce(client, job_id, **level).status_code == 200
+    store_for(client.app).revoke("alice", "proj-a", "s-again")
+    revoked = _reproduce(client, job_id, **level)
+    assert (revoked.status_code, revoked.headers.get(CODE)) == (401, "scopes.revoked")
+    assert store.retried == [job_id]
+
+
+def test_a_reproduce_of_a_run_on_the_hpc_lane_is_admitted_again(job_routes, monkeypatch):
+    from umrs.shared import hpc_user_work_access as access
+
+    client, store = job_routes
+    assert _commit(client, _plan(client)).status_code == 200
+    (job_id,) = store.jobs
+    monkeypatch.setenv("UMRS_STEP_EXECUTOR", "slurm")
+    monkeypatch.setattr(access, "current_site", lambda: None)  # admits nobody
+    monkeypatch.setattr(access, "user_is_admin", lambda _user: True)
+    with access.without_admin():
+        refused = _reproduce(client, job_id)
+    assert refused.status_code == 403, refused.text
+    assert refused.headers[CODE].startswith("hpcaccess.")
+    assert store.retried == []
+
+
+def test_a_commit_records_the_level_it_was_made_in(wf):
+    client, store, _ = wf
+    level = _level("workflow:relax")
+    assert _commit(client, _plan(client, **level), **level).status_code == 200
+    (job,) = store.jobs.values()
+    assert job.spec["scope"]["path"] == "s-1/loop-7"
 
 
 # ── signing (pure) ────────────────────────────────────────────────────────

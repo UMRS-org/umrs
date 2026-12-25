@@ -443,10 +443,10 @@ def test_a_removed_account_ends_every_running_chunk(pool, cancelled_runs):
     store = _server(pool)
     parent = _batch(store, "a")
     running = [store.get_job(j).spec["execution_id"] for j in _start(store)]
-    told = cancel_owner_jobs(store, "alice", None, reason="disabled", broadcast=True)
+    ended, left = cancel_owner_jobs(store, "alice", None, reason="disabled", broadcast=True)
     assert set(running) <= set(cancelled_runs) and len(running) == CAP
     assert _states(store, parent) == ["cancelled"] * 3
-    assert told == (4, False)
+    assert (len(ended), left) == (4, False)
 
 
 def test_a_batch_that_succeeded_cannot_be_cancelled(pool, cancelled_runs):

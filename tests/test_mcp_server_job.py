@@ -81,7 +81,7 @@ def test_backend_degrades_without_registry():
 def test_checker_running_on_healthy_probe(monkeypatch):
     from umrs.jobs import mcp_server as mod
 
-    async def healthy(url):
+    async def healthy(url, _global):
         return True, "http 200"
 
     monkeypatch.setattr(mod, "_probe_server", healthy)
@@ -96,7 +96,7 @@ def test_checker_running_on_healthy_probe(monkeypatch):
 def test_checker_failed_on_unhealthy_probe(monkeypatch):
     from umrs.jobs import mcp_server as mod
 
-    async def dead(url):
+    async def dead(url, _global):
         return False, "ConnectError"
 
     monkeypatch.setattr(mod, "_probe_server", dead)

@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
@@ -32,6 +33,7 @@ from umrs_protocol import result_manifest as rm
 
 from ..jobs.models import Job, JobAttempt
 from ..jobs.store import JobNotFoundError, JobStore
+from ..pipeline_sdk.staged_s3 import split_s3_ref
 from ..shared.storage.s3_config import get_s3_config
 from .typed_errors import PlatformError, raise_typed
 
@@ -307,6 +309,170 @@ def _batch_result_manifest(
     )
 
 
+def _pipeline_uri_ref(value: Any) -> tuple[str, str] | None:
+    """Parse a plain S3 URI, rejecting URLs and signed references."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
+    if parsed.scheme != "s3":
+        return None
+    if any((parsed.query, parsed.fragment, parsed.username, parsed.password)):
+        return None
+    try:
+        bucket, key = split_s3_ref(value, None)
+    except (TypeError, ValueError):
+        return None
+    if bucket is None:
+        return None
+    return bucket, key
+
+
+def _pipeline_explicit_ref(artifact: dict[str, Any]) -> tuple[str, str] | None:
+    """Use an explicitly recorded bucket/key pair, if one is present."""
+    bucket = artifact.get("bucket")
+    key = artifact.get("s3_key")
+    if key is None:
+        key = artifact.get("key")
+    if not isinstance(bucket, str) or not bucket:
+        return None
+    if not isinstance(key, str) or not key:
+        return None
+    return _pipeline_uri_ref(f"s3://{bucket}/{key}")
+
+
+def _pipeline_object_ref(artifact: dict[str, Any]) -> tuple[str, str] | None:
+    """Return an artifact's recorded S3 address, never a guessed one."""
+    uris = (artifact.get("source_ref"), artifact.get("uri"))
+    for value in uris:
+        ref = _pipeline_uri_ref(value)
+        if ref is not None:
+            return ref
+    if any(value not in (None, "") for value in uris):
+        return None
+    return _pipeline_explicit_ref(artifact)
+
+
+def _pipeline_checksum(artifact: dict[str, Any]) -> rm.Checksum | None:
+    """Describe a recorded digest without claiming a fresh verification."""
+    value = artifact.get("content_hash") or artifact.get("sha256") or artifact.get("checksum")
+    if not isinstance(value, str) or not value:
+        return None
+    algorithm = artifact.get("checksum_algorithm") or "sha256"
+    if not isinstance(algorithm, str) or not algorithm:
+        algorithm = "sha256"
+    return rm.Checksum(value=value, state="pending", algorithm=algorithm)
+
+
+def _pipeline_outputs(
+    artifacts: list[Any],
+) -> tuple[list[rm.OutputEntry], list[rm.ManifestWarning]]:
+    """Map only native object references; retain other records as warnings."""
+    outputs: list[rm.OutputEntry] = []
+    warnings: list[rm.ManifestWarning] = []
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            warnings.append(
+                rm.ManifestWarning("outputs", "a recorded artifact is not an object")
+            )
+            continue
+        ref = _pipeline_object_ref(artifact)
+        if ref is None:
+            warnings.append(
+                rm.ManifestWarning("outputs", "a recorded artifact is not an S3 object")
+            )
+            continue
+        outputs.append(_pipeline_output(artifact, ref))
+    return outputs, warnings
+
+
+def _pipeline_output(
+    artifact: dict[str, Any], ref: tuple[str, str]
+) -> rm.OutputEntry:
+    """Build one output using only fields recorded with the artifact."""
+    size = artifact.get("size_bytes")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        size = None
+    step = artifact.get("step")
+    role = artifact.get("role")
+    if role not in (rm.ROLE_FINAL, rm.ROLE_STEP_OUTPUT):
+        role = rm.ROLE_STEP_OUTPUT
+    return rm.OutputEntry(
+        bucket=ref[0],
+        key=ref[1],
+        step=step if isinstance(step, str) and step else None,
+        role=role,
+        partial=False,
+        storage=rm.STORAGE_OBJECT_STORE,
+        size_bytes=size,
+        checksum=_pipeline_checksum(artifact),
+    )
+
+
+def _pipeline_commit(job: Job, attempt: JobAttempt | None) -> bool:
+    return (
+        _status(job.job_type) == "pipeline_run"
+        and _status(job.status) == "completed"
+        and attempt is not None
+    )
+
+
+def _pipeline_artifacts(attempt: JobAttempt) -> list[Any] | None:
+    metrics = attempt.metrics
+    if not isinstance(metrics, dict):
+        return None
+    artifacts = metrics.get("artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
+        return None
+    return artifacts
+
+
+def _pipeline_source(job: Job) -> rm.SourceIdentity:
+    name = _spec_text(job, "pipeline_name") or _spec_text(job, "workflow_name")
+    version = _spec_text(job, "pipeline_version") or _spec_text(job, "workflow_version")
+    return rm.SourceIdentity(
+        name=name,
+        version=version,
+        sha256=_spec_text(job, "source_sha256"),
+    )
+
+
+def _pipeline_result_manifest(
+    job: Job, attempt: JobAttempt | None
+) -> rm.ResultManifest | None:
+    """The native results recorded by a completed pipeline commit attempt."""
+    if not _pipeline_commit(job, attempt):
+        return None
+    artifacts = _pipeline_artifacts(attempt)
+    if artifacts is None:
+        return None
+    outputs, warnings = _pipeline_outputs(artifacts)
+    return rm.ResultManifest(
+        execution_id=_spec_text(job, "execution_id") or job.job_id,
+        status=_status(job.status),
+        kind="pipeline_run",
+        partial=False,
+        project_id=job.project_id,
+        job_id=job.job_id,
+        attempt_id=attempt.attempt_id,
+        attempt_no=attempt.attempt_no,
+        started_at=attempt.started_at.isoformat() if attempt.started_at else None,
+        finished_at=attempt.ended_at.isoformat() if attempt.ended_at else None,
+        source=_pipeline_source(job),
+        outputs=outputs,
+        outputs_total=len(outputs),
+        warnings=warnings,
+    )
+
+
+def _result_manifest(job: Job, attempt: JobAttempt | None) -> rm.ResultManifest | None:
+    if _status(job.job_type) == "pipeline_run":
+        return _pipeline_result_manifest(job, attempt)
+    return _batch_result_manifest(job, attempt)
+
+
 def build_receipt(store: JobStore, job: Job) -> JobReceiptResponse:
     """The receipt of a job the caller may read."""
     attempt = _commit_attempt(store, job)
@@ -319,7 +485,7 @@ def build_receipt(store: JobStore, job: Job) -> JobReceiptResponse:
         workflow_name=_spec_text(job, "workflow_name"),
         workflow_version=_spec_text(job, "workflow_version"),
         commit_attempt=_attempt_view(attempt) if attempt else None,
-        result_manifest=_batch_result_manifest(job, attempt),
+        result_manifest=_result_manifest(job, attempt),
         outputs=_outputs(attempt),
         **_joined(store, job),
     )

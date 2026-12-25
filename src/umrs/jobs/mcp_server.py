@@ -27,6 +27,7 @@ from umrs.hosts.mcp_launch import EXECUTOR_UNAVAILABLE, McpLaunchError
 
 from ..mcp import egress
 from ..mcp.project_scope import (
+    allowlist_counts,
     find_server_for_project,
     project_key,
     resolve_server_for_project,
@@ -176,23 +177,25 @@ def _is_ip(host: str) -> bool:
     return True
 
 
-async def _probe_server(url: str) -> tuple[bool, str]:
+async def _probe_server(url: str, use_allowlist: bool = False) -> tuple[bool, str]:
     """One HTTP probe of the server's health endpoint; (ok, named detail)."""
-    import urllib.parse
-
     # Same rule as a proxied call (mcp/egress.py): never probe a non-public
     # address a registered name or literal points at (2026-12-23). The checked
     # session repeats it on the addresses it connects to, so a name that
     # resolves differently the second time is refused too.
-    host = urllib.parse.urlparse(url).hostname or ""
+    try:
+        host = egress.connect_host(url)
+    except ValueError:
+        return False, "invalid URL"
     refusal = (
-        egress.address_refusal(host)
+        egress.address_refusal(host, use_allowlist=use_allowlist)
         if _is_ip(host)
-        else await egress.resolve_refusal(host)
+        else await egress.resolve_refusal(host, use_allowlist=use_allowlist)
     )
     if refusal:
         return False, "blocked address"
-    async with egress.checked_session(aiohttp.ClientTimeout(total=10)) as session:
+    timeout = aiohttp.ClientTimeout(total=10)
+    async with egress.checked_session(timeout, use_allowlist=use_allowlist) as session:
         return await get_health(session, url)
 
 
@@ -213,16 +216,16 @@ class McpServerStatusChecker(BackendStatusChecker):
     def job_type(self) -> JobType:
         return JobType.MCP_SERVER
 
-    def _server_url(
+    def _registered(
         self, server_id: str, project_id: str
-    ) -> tuple[str, AttemptCheckResult | None]:
-        """The registered instance URL, or the result that ends the check.
+    ) -> tuple[Any, AttemptCheckResult | None]:
+        """The registry row, or the result that ends the check.
 
         The row must still be visible to the job's project (ADR-098 D-11).
         """
         registry = _registry_from(self._registry_factory)
         if registry is None:
-            return "", AttemptCheckResult.unknown()
+            return None, AttemptCheckResult.unknown()
         try:
             server = find_server_for_project(
                 registry, project_id=project_id, server_id=server_id
@@ -231,15 +234,16 @@ class McpServerStatusChecker(BackendStatusChecker):
             logger.warning(
                 "MCP server %r not looked up: %s", server_id, type(exc).__name__
             )
-            return "", AttemptCheckResult.unknown()
+            return None, AttemptCheckResult.unknown()
         if server is None:
-            return "", AttemptCheckResult.failed(
+            return None, AttemptCheckResult.failed(
                 f"MCP server {server_id!r} left the registry"
             )
-        url = str(getattr(server, "url", "") or "")
-        if not url:
-            return "", AttemptCheckResult.failed(f"MCP server {server_id!r} has no URL")
-        return url, None
+        if not getattr(server, "url", ""):
+            return None, AttemptCheckResult.failed(
+                f"MCP server {server_id!r} has no URL"
+            )
+        return server, None
 
     async def check_status(self, attempt: Any, job: Job) -> AttemptCheckResult:
         ref = attempt.backend_ref or ""
@@ -251,14 +255,14 @@ class McpServerStatusChecker(BackendStatusChecker):
             )
         fields = parse_backend_ref(ref)
         server_id = fields.get("id", "")
-        url, refusal = self._server_url(
+        server, refusal = self._registered(
             server_id, project_key(getattr(job, "project_id", None))
         )
         if "instance" in fields:
             return await self._check_instance(attempt, job, fields["instance"], refusal)
         if refusal is not None:
             return refusal
-        ok, detail = await _probe_server(url)
+        ok, detail = await _probe_server(str(server.url), allowlist_counts(server))
         if ok:
             result = AttemptCheckResult.running(detail=f"instance healthy ({detail})")
             result.metrics = {"mcp_server_id": server_id}

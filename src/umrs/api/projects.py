@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .jobs import CallerIdentity, get_caller_identity
 from .project_providers import PROVIDER_ACTIONS, change_provider_list, hosts_or_none
+from .request_headers import require_person
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -612,19 +613,6 @@ def _set_data_class_audited(
     return updated
 
 
-def _require_person(request: Request) -> None:
-    """Refuse an agent's request and one made inside a work-level scope."""
-    from umrs.shared.compat_names import is_agent_request, is_scoped_request
-
-    if is_agent_request(request.headers) or is_scoped_request(request.headers):
-        raise_typed(
-            PlatformError.projects(
-                "forbidden",
-                "the retention of declined proposals is set by a person, not by an agent",
-            )
-        )
-
-
 def _set_proposal_retention_audited(
     store: ProjectStore, row: dict[str, Any], body: ProjectPatchBody, identity: Any
 ) -> dict[str, Any]:
@@ -915,7 +903,11 @@ def patch_project(
         row = _set_data_class_audited(store, row, body, identity)
         return {"status": "ok", "project": _row_response(row)}
     if body.action == "set_proposal_retention":
-        _require_person(request)
+        require_person(
+            request,
+            PlatformError.projects,
+            "setting the retention of declined proposals",
+        )
         row = _set_proposal_retention_audited(store, row, body, identity)
         return {"status": "ok", "project": _row_response(row)}
     row = store.retire(project_id)
@@ -1004,14 +996,17 @@ def get_project_budget(
 def put_project_budget(
     project_id: str,
     body: BudgetBody,
+    request: Request,
     store: ProjectStore = Depends(_store_dep),
     identity: CallerIdentity = Depends(get_caller_identity),
 ) -> dict[str, Any]:
     """Set loop budget caps — owner-or-admin; 0 clears the cap — and the
     plan -> commit policy (ADR-105 D-4; see ``BudgetBody``). A caller who
     cannot read the project gets "not found", as on GET (H-1, 2026-10-18).
+    An agent's request is refused: a person sets the limits.
     # auth: verified
     """
+    require_person(request, PlatformError.projects, "setting a project's limits")
     row = _readable_project(store, project_id, identity)
     if not identity.is_admin and (identity.user_id or "") != row["owner_id"]:
         raise_typed(

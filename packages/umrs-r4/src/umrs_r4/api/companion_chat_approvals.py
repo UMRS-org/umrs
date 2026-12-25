@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
+from umrs.api.request_headers import refuse_agent
 from umrs.api.typed_errors import PlatformError, raise_typed
 
 from umrs_r4.trust.chat_turn_approvals import (
@@ -122,8 +123,10 @@ async def decide_approval(
     session_id: str, approval_id: str, body: ApprovalDecision, request: Request
 ) -> dict[str, Any]:
     """Answer an intent (`once|always|reject`); terminal transitions only.
+    An agent's request is refused (403).
     # auth: verified
     """
+    refuse_agent(request, PlatformError.companion, "answering an approval")
     uid = _uid(request)
     pool = getattr(request.app.state, "umrs_db_pool", None)
     if pool is None:

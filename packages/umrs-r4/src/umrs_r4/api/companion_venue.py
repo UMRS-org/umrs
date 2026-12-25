@@ -933,7 +933,11 @@ def _rail_family_scope(request: Request, principal: RailPrincipal, family: str, 
 async def _dispatch(
     request: Request, path: str, headers: dict[str, str], attest_session: str
 ) -> Any:
-    """The in-process re-dispatch; an attestation lives only for this call."""
+    """The in-process re-dispatch; an attestation lives only for this call.
+    The session has none of its owner's administrator rights (HPC admission
+    reads the owner's user record, not the minted header)."""
+    from umrs.shared.hpc_user_work_access import without_admin
+
     handle = attest(request.app.state, attest_session) if attest_session else ""
     if handle:
         headers[RAIL_ATTESTATION_HEADER] = handle
@@ -943,14 +947,15 @@ async def _dispatch(
         async with httpx.AsyncClient(
             transport=transport, base_url="http://rail.internal"
         ) as client:
-            return await client.request(
-                request.method,
-                f"/umrs/{path}",
-                params=request.query_params,
-                content=body,
-                headers=headers,
-                timeout=httpx.Timeout(120.0),
-            )
+            with without_admin():
+                return await client.request(
+                    request.method,
+                    f"/umrs/{path}",
+                    params=request.query_params,
+                    content=body,
+                    headers=headers,
+                    timeout=httpx.Timeout(120.0),
+                )
     finally:
         if handle:
             revoke_attestation(request.app.state, handle)

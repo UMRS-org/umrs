@@ -977,6 +977,37 @@ class TestRailGateway:
         )
         assert r.json()["actors"] == [["agent"], ["agent"]]
 
+    def test_an_administrators_session_is_admitted_as_a_users(self, gw, monkeypatch):
+        """HPC admission reads the owner's user record, not the minted header."""
+        from fastapi.routing import APIRoute
+        from umrs.shared import hpc_user_work_access as access
+
+        def admission() -> dict:  # a sync route runs in a worker thread
+            refused = access.user_work_refusal(user_id="alice", project_id="unlisted")
+            return {"reason": getattr(refused, "reason", None)}
+
+        account = SimpleNamespace(login="operator", personal=True, allowed_projects=["listed"])
+        hpc = SimpleNamespace(
+            modes_allowed=["service_account"],
+            default_mode="service_account",
+            service_account=account,
+        )
+        site = SimpleNamespace(
+            name="cluster-a",
+            extra={"ssh_user": "operator"},
+            scheduler=SimpleNamespace(hpc_access=hpc),
+        )
+        monkeypatch.setattr(access, "current_site", lambda: site)
+        monkeypatch.setattr(access, "user_is_admin", lambda user: user == "alice")
+        route = APIRoute("/umrs/jobs/admission", admission, methods=["GET"])
+        gw.client.app.router.routes.insert(0, route)
+        assert gw.client.get("/umrs/jobs/admission").json() == {"reason": None}
+        hosted = gw.client.get(
+            "/umrs/companion/sessions/sess-1/rail/gw/jobs/admission", headers=gw.rail_headers
+        )
+        assert hosted.json() == {"reason": "project_not_allowed"}
+        assert gw.client.get("/umrs/jobs/admission").json() == {"reason": None}
+
     def test_project_comes_from_the_lease(self, gw):
         lease = next(iter(gw.broker.list_leases(scope="inference")))
         lease.project = "proj-9"

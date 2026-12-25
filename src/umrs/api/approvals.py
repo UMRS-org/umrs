@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
 from .identity import strict_user_header
+from .request_headers import require_person
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -165,11 +166,12 @@ async def record_approval_decision(
 
     ``once``/``always`` unblock the parked loop; ``no`` makes its gate fail.
     ``always`` additionally flips the owning loop into ``mode=auto`` and
-    mints a ``session:<loop_id>`` trust row. 404 unknown or not the
-    caller's, 409 already decided.
+    mints a ``session:<loop_id>`` trust row. 403 for an agent's request,
+    404 unknown or not the caller's, 409 already decided.
     """
     from umrs.knowledge import tool_approvals
 
+    require_person(request, PlatformError.companion, "answering an approval")
     existing = tool_approvals.get(approval_id)
     if existing is None:
         raise_typed(

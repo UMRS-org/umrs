@@ -57,10 +57,10 @@ def test_public_addresses_pass() -> None:
 
 def test_the_allowlist_admits_a_named_network_and_host(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MCP_URL_ALLOWLIST", "127.0.0.1/32, tools.internal")
-    assert egress.address_refusal("127.0.0.1") is None
-    assert egress.address_refusal("127.0.0.2")
+    assert egress.address_refusal("127.0.0.1", use_allowlist=True) is None
+    assert egress.address_refusal("127.0.0.2", use_allowlist=True)
     assert egress.host_allowlisted("Tools.Internal")
-    mcp_api._validate_mcp_url("http://127.0.0.1:9000/")
+    mcp_api._validate_mcp_url("http://127.0.0.1:9000/", True)
 
 
 async def test_registration_refuses_a_name_that_resolves_inside() -> None:
@@ -122,7 +122,7 @@ async def test_a_redirect_is_not_followed(monkeypatch: pytest.MonkeyPatch) -> No
     runner, port = await _serve(handler)
     monkeypatch.setenv("MCP_URL_ALLOWLIST", "127.0.0.1/32")
     try:
-        assert await mcp_api._discover_server_tools(f"http://127.0.0.1:{port}") == []
+        assert await mcp_api._discover_server_tools(f"http://127.0.0.1:{port}", True) == []
         await asyncio.sleep(0)
     finally:
         await runner.cleanup()
