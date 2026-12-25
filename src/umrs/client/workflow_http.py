@@ -22,6 +22,7 @@ _REPLY_KEY = {
     "list": "workflows",
     "executions": "executions",
     "errors": "execution",
+    "logs": "execution",
 }
 
 _MAX_EXECUTIONS = 500
@@ -61,6 +62,13 @@ def errors(transport: GatewayTransport, execution_id: str, *, tail: int = 50) ->
     """Read the bounded workflow and failed-step errors of one run."""
     return transport.request(
         "GET", f"{_execution_path(execution_id)}/errors", params={"tail": tail}
+    )
+
+
+def logs(transport: GatewayTransport, execution_id: str, *, tail: int = 200) -> HTTPResult:
+    """Read the bounded lifecycle and step logs of one run."""
+    return transport.request(
+        "GET", f"{_execution_path(execution_id)}/logs", params={"tail": tail}
     )
 
 
