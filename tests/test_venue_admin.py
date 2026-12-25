@@ -14,13 +14,14 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 from umrs.admin import account_cascade, venue_admin
 from umrs.admin.user_store import UserStore
 from umrs.api import endpoints as endpoints_api
 from umrs.api import loop as loop_api
 from umrs.api import zmq_sessions
+from umrs.api.admin_auth import require_session_admin
 from umrs.api.venue_admin_gate import VenueAdminMiddleware
 from umrs.core.session_curve_provider import SessionCredentialsProvider
 
@@ -200,6 +201,67 @@ def test_outside_strict_mode_an_unsigned_admin_is_checked_too(users, monkeypatch
 def test_only_enforce_refuses(users, monkeypatch, mode):
     monkeypatch.setenv("UMRS_VENUE_ADMIN", mode)
     assert _gated_app().get("/x", headers=_signed("visitor")).status_code == 200
+
+
+def _http_admin_client() -> TestClient:
+    app = FastAPI()
+
+    @app.get("/admin")
+    def admin(user: str = Depends(require_session_admin)):
+        return {"user": user}
+
+    return TestClient(app)
+
+
+def test_http_admin_enforce_requires_enabled_venue_record(users):
+    client = _http_admin_client()
+    for user in ("visitor", "gone", "absent"):
+        credentials = (
+            {"Authorization": _bearer(user, roles=["admin"])},
+            _signed(user),
+        )
+        for headers in credentials:
+            refused = client.get("/admin", headers=headers)
+            assert refused.status_code == 403
+            assert refused.json()["detail"] == {
+                "error": "venue_admin_required",
+                "message": "not an admin at this venue",
+            }
+
+    users.set_role("visitor", "admin")
+    for headers in (
+        {"Authorization": _bearer("visitor", roles=["admin"])},
+        _signed("visitor"),
+    ):
+        accepted = client.get("/admin", headers=headers)
+        assert accepted.status_code == 200
+        assert accepted.json() == {"user": "visitor"}
+
+
+def test_http_admin_non_admin_credential_cannot_be_promoted(users):
+    client = _http_admin_client()
+    users.set_role("visitor", "admin")
+    assert client.get("/admin", headers=_signed("visitor", admin=False)).status_code == 403
+    assert client.get(
+        "/admin", headers={"Authorization": _bearer("visitor", roles=["user"])}
+    ).status_code == 403
+
+
+@pytest.mark.parametrize("mode", ["off", "report"])
+def test_http_admin_off_and_report_preserve_answers(users, monkeypatch, caplog, mode):
+    client = _http_admin_client()
+    users.set_role("visitor", "user")
+    monkeypatch.setenv("UMRS_VENUE_ADMIN", mode)
+    venue_admin._logged_at.clear()
+    with caplog.at_level(logging.WARNING, logger=venue_admin.__name__):
+        for headers in (
+            {"Authorization": _bearer("visitor", roles=["admin"])},
+            _signed("visitor"),
+        ):
+            assert client.get("/admin", headers=headers).status_code == 200
+    if mode == "report":
+        assert "surface=http_session" in caplog.text
+        assert "record=user" in caplog.text
 
 
 def test_only_the_gateways_standing_question_is_exempt(users):

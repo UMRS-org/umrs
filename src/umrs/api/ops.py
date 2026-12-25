@@ -193,6 +193,9 @@ def require_ops_admin(
                     "admin_required", "Ops endpoints require admin privileges"
                 )
             )
+        from .admin_auth import require_venue_admin
+
+        require_venue_admin(caller.user_id, "http_ops")
         return
 
     _require_gateway_identity_in_strict()
@@ -207,6 +210,9 @@ def require_ops_admin(
                 "admin_required", "Ops endpoints require admin privileges"
             )
         )
+    from .admin_auth import require_venue_admin
+
+    require_venue_admin(None, "http_ops")
 
 
 def require_authenticated(
