@@ -4716,7 +4716,7 @@ async def _drop_stale_vectors(
 
 
 async def _with_ocr(conn: Any, target: _ChunkTarget, is_ocr: bool) -> _ChunkTarget:
-    """*target* with what its chunks take from the OCR of their document."""
+    """The target, for an OCR text with what its chunks record (S-W5b)."""
     if not is_ocr:
         return target
     ocr = await ocr_chain.ocr_chunks(conn, target.artifact_id, target.file_node_id)

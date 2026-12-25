@@ -334,6 +334,14 @@ def test_an_object_the_server_never_hashed_is_refused(world):
         _freeze(world, [_ref("cam_a/legacy.mp4")])
 
 
+def test_a_legacy_object_that_object_verify_attested_can_be_selected(world):
+    """Its origin stays ``legacy``; its hash is the server's own."""
+    world.replace("cam_a/legacy.mp4", "e9", 9)
+    world.rows[(BUCKET, "cam_a/legacy.mp4", "e9")] = _Row(SHA_A, "verified", 9, legacy=True)
+    (item,) = _freeze(world, [_ref("cam_a/legacy.mp4")])["items"]
+    assert item["sha256"] == SHA_A
+
+
 def test_a_verified_row_without_a_hash_or_of_another_size_is_refused(world):
     world.rows[(BUCKET, "cam_a/v1.mp4", "e1")] = _Row(None, "verified", 10)
     with _Named("input_unverified"):

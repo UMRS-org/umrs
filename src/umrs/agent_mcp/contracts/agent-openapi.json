@@ -2409,6 +2409,18 @@
             "title": "Execution Id",
             "type": "string"
           },
+          "execution_manifest": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Manifest"
+          },
           "finished_at": {
             "anyOf": [
               {

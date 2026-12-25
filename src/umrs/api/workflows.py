@@ -2448,7 +2448,7 @@ def trigger_workflow(
     resolved = replace(resolved, scope=_scope_stamp(claims), actor=origin_actor)
     _refuse_hpc_user_work_trigger(workflow_name, resolved)
     if not resolved.signed[0]:
-        _refuse_unplanned_trigger(workflow_name, resolved.project_id)
+        _refuse_unplanned_trigger(workflow_name, resolved)
     return _dispatch_trigger(resolved, x_r4_session_id)
 
 
@@ -2794,10 +2794,16 @@ def _project_plan_policy(project_id: str) -> Any:
         _plan_refusal("policy_unavailable", 503, POLICY_UNAVAILABLE_MESSAGE)
 
 
-def _refuse_unplanned_trigger(workflow_name: str, project_id: str) -> None:
+def _refuse_unplanned_trigger(workflow_name: str, resolved: _ResolvedTrigger) -> None:
+    """``plan_required`` in a project that asks for a plan. Objects that must
+    be verified before they can be planned are queued first (ADR-115 D-7)."""
     from ..workflow_plans import plan_required_message
 
+    project_id = resolved.project_id
     if _project_plan_policy(project_id).require_plan:
+        selection_api.verify_before_plan(
+            _selection_workflow(resolved), resolved, get_optional_job_store()
+        )
         _plan_refusal(
             "plan_required", 403, plan_required_message(project_id, workflow_name)
         )
@@ -2949,8 +2955,7 @@ def _with_plan_graph(resolved: _ResolvedTrigger) -> _ResolvedTrigger:
             project_id=resolved.verified_project,
         )
     except RunGraphRefused as refused:
-        name = refused.code.split(".", 1)[1]
-        raise_typed(PlatformError.workflows(name, str(refused)), cause=refused)
+        selection_api.raise_graph_refusal(refused)
     return replace(resolved, graph_id=graph_id)
 
 
@@ -3141,7 +3146,9 @@ def commit_workflow(
     )
     _refuse_foreign_plan(signed, resolved)
     workflow_json = _selection_workflow(resolved)
-    manifest = selection_api.frozen_manifest(workflow_json, resolved)
+    manifest = selection_api.frozen_manifest(
+        workflow_json, resolved, queue_in=get_optional_job_store()
+    )
     quoted = _quote_resolved(workflow_name, resolved)
     quote = selection_api.batch_quote(quoted, manifest)
     _refuse_stale_plan(signed, _plan_fields(resolved, quote, manifest))

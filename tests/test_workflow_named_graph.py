@@ -12,7 +12,17 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from test_selection_verify import OLD, _kinds, _verified, lane  # noqa: F401 (a fixture)
 from test_workflow_plans import _commit, _h, _Store, wf  # noqa: F401 (a fixture)
+from test_workflow_selection import (
+    SHA_A,
+    _ref,
+    routes,  # noqa: F401 (a fixture)
+    world,  # noqa: F401 (a fixture)
+)
+from test_workflow_selection import _commit as _sel_commit
+from test_workflow_selection import _post as _sel_post
+from umrs.jobs.models import JobType
 from umrs.knowledge import run_graph
 from umrs.knowledge.graph_registry import KnowledgeGraphMeta
 from umrs.server.job_tracking_handler import DurableJobCommandBackend
@@ -288,3 +298,62 @@ def test_a_refused_graph_does_not_count_as_a_broken_backend():
     backend = SimpleNamespace(submit_job=refuse, backend_name="knowledge_ingest")
     asyncio.run(scheduler._submit_attempt("job-1", None, ("att-1", None), backend))
     assert failed == [(("att-1",), {"exit_reason": "workflows.unknown_graph: gone"})]
+
+
+# ── with a selection of objects that are not verified yet (ADR-115 D-7) ────
+
+
+def _selected(client: Any, action: str, key: str, graph_id: str) -> Any:
+    body = {"parameters": {"videos": [_ref(key)]}, "graph_id": graph_id}
+    return _sel_post(client, action, body)
+
+
+@pytest.mark.parametrize("require_plan", [False, True])
+@pytest.mark.parametrize("named", ["g-other", "g-old"])
+def test_a_refused_graph_queues_no_verification(lane, graphs, named, require_plan):  # noqa: F811
+    client, store, _world = lane
+    store.db_pool.policies["proj-a"] = (None, require_plan)
+    code = {"g-other": "unknown_graph", "g-old": "graph_not_active"}[named]
+    answer = _selected(client, "trigger", OLD, named)
+    assert (answer.status_code, answer.headers[CODE]) == (400, f"workflows.{code}")
+    assert store.jobs == {}
+
+
+def test_a_zmq_run_that_names_a_graph_queues_no_verification(lane, graphs):  # noqa: F811
+    _client, store, _world = lane
+    payload = {"workflow_name": "sel", "params": {"videos": [_ref(OLD)]}, "graph_id": "g-own"}
+    answer = handle_workflow_command(
+        "RUN_WORKFLOW", "alice", json.dumps(payload), job_backend=DurableJobCommandBackend(store)
+    )
+    assert json.loads(answer)["code"] == "workflows.graph_not_supported"
+    assert store.jobs == {}
+
+
+def test_a_commit_whose_graph_is_lost_queues_no_verification(lane, graphs):  # noqa: F811
+    client, store, world = lane  # noqa: F811
+    plan = _selected(client, "plan", "cam_a/v1.mp4", "g-own").json()
+    world.put("cam_a/v1.mp4", "e1", 10, SHA_A, state="pending")
+    graphs["g-own"] = _meta("g-own", status="archived")
+    assert _sel_commit(client, plan).headers[CODE] == "workflows.graph_not_active"
+    assert store.jobs == {}
+
+
+def test_a_writable_graph_is_kept_through_the_verification(lane, graphs):  # noqa: F811
+    client, store, world = lane  # noqa: F811
+    first = _selected(client, "trigger", OLD, "Results")
+    assert first.headers[CODE] == "selection.input_verifying"
+    _verified(store, world)
+    assert _selected(client, "trigger", OLD, "Results").status_code == 200
+    assert _kinds(store) == [JobType.OBJECT_VERIFY, JobType.WORKFLOW_RUN]
+    assert _specs(store)[1]["graph_id"] == "g-own"
+
+
+def test_a_repeated_commit_with_a_selection_answers_its_run(lane, graphs):  # noqa: F811
+    """The graph is gone since; the row is matched on the frozen inputs."""
+    client, store, _world = lane
+    plan = _selected(client, "plan", "cam_a/v1.mp4", "g-own").json()
+    assert _sel_commit(client, plan).status_code == 200
+    graphs["g-own"] = _meta("g-own", status="archived")
+    again = _sel_commit(client, plan)
+    assert (again.status_code, again.json().get("existing_run")) == (200, True), again.text
+    assert len(store.jobs) == 1

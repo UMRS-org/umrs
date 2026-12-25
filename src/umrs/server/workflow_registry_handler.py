@@ -36,6 +36,7 @@ from umrs.server.run_endpoint_listing import (
     run_starts_endpoints,
     trigger_endpoint_plan,
 )
+from umrs.server.selection_verify import queue_verification
 from umrs.server.workflow_catalog_versions import (
     CATALOG_LAYOUT,
     PENDING_KEY,
@@ -2288,6 +2289,9 @@ def _run_refusal(exc: ValueError) -> str:
     code = getattr(exc, "code", None)
     if code:
         body["code"] = code
+    verification = getattr(exc, "verification", None)
+    if verification:
+        body["verification"] = verification
     return json.dumps(body)
 
 
@@ -2331,7 +2335,8 @@ def _handle_run_workflow(
     objects read and frozen here, for every caller (HTTP trigger, plan
     commit, run definition, ZMQ): the run's parameters then carry the input
     manifest the server built, and a selection it cannot attest is refused
-    by name (``selection.*``). ``ingest`` is set only by
+    by name (``selection.*``); never-hashed objects are queued for
+    verification then (``selection.input_verifying``). ``ingest`` is set only by
     :func:`run_ingest_workflow`, whose parameters the server composed: it
     freezes nothing.
     """
@@ -2386,7 +2391,15 @@ def _handle_run_workflow(
             idempotency_key=idempotency_key,
         )
     except ValueError as exc:
-        return _run_refusal(exc)
+        return _run_refusal(
+            queue_verification(
+                exc,
+                getattr(job_backend, "job_store", None),
+                owner=client_id,
+                project=caller_project,
+                graph_id=payload.get("graph_id"),
+            )
+        )
     admission, refused = _hpc_admission(
         target,
         client_id,
