@@ -468,11 +468,13 @@ def test_a_reader_of_another_project_reviews_no_work_level(
         "UPDATE knowledge_graphs SET access = '[\"user:bob\"]' WHERE graph_id = %s", world.graph
     )
     client = http(None)
-    client.headers |= {
-        "X-User-ID": "bob",
-        "X-Verified-Project-ID": "site-b",
-        "X-Verified-HMAC": sign_claims(_SECRET, "bob", "site-b", False),
-    }
+    client.headers.update(
+        {
+            "X-User-ID": "bob",
+            "X-Verified-Project-ID": "site-b",
+            "X-Verified-HMAC": sign_claims(_SECRET, "bob", "site-b", False),
+        }
+    )
     if read == "stats":
         stats = _ok(client.get("/umrs/rag/stats", params={"project_id": world.project}))
         assert (stats["documents"], stats["chunks"]) == (len(SHARED), len(SHARED))
