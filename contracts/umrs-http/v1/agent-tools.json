@@ -53,6 +53,19 @@
       "tool": "job_cancel"
     },
     {
+      "method": "POST",
+      "operation_id": "job_commit",
+      "path": "/umrs/jobs/commit",
+      "request_schema": "JobCommitRequest",
+      "response_schema": "JobCommitResponse",
+      "risk": "elevated",
+      "scope": "companion-only",
+      "site": false,
+      "summary": "Start a planned script job",
+      "taint": "none",
+      "tool": "job_commit"
+    },
+    {
       "method": "GET",
       "operation_id": "job_events",
       "path": "/umrs/jobs/events",
@@ -77,6 +90,19 @@
       "summary": "List jobs",
       "taint": "none",
       "tool": "job_list"
+    },
+    {
+      "method": "POST",
+      "operation_id": "job_plan",
+      "path": "/umrs/jobs/plan",
+      "request_schema": "JobPlanRequest",
+      "response_schema": "JobPlanResponse",
+      "risk": "safe",
+      "scope": "mcp-eligible",
+      "site": false,
+      "summary": "Plan a script job",
+      "taint": "none",
+      "tool": "job_plan"
     },
     {
       "method": "GET",

@@ -19,6 +19,8 @@
     {"operation_id": "job_list", "tool": "job_list", "risk": "safe", "taint": "none", "scope": "mcp-eligible", "site": true},
     {"operation_id": "job_status", "tool": "job_status", "risk": "safe", "taint": "none", "scope": "mcp-eligible", "site": true},
     {"operation_id": "job_receipt", "tool": "job_receipt", "risk": "safe", "taint": "none", "scope": "mcp-eligible", "site": true},
+    {"operation_id": "job_plan", "tool": "job_plan", "risk": "safe", "taint": "none", "scope": "mcp-eligible", "site": false},
+    {"operation_id": "job_commit", "tool": "job_commit", "risk": "elevated", "taint": "none", "scope": "companion-only", "site": false},
     {"operation_id": "job_cancel", "tool": "job_cancel", "risk": "elevated", "taint": "none", "scope": "mcp-eligible", "site": true},
     {"operation_id": "job_events", "tool": "job_wait_any", "risk": "safe", "taint": "none", "scope": "mcp-eligible", "site": false},
     {"operation_id": "job_retry", "tool": "job_retry", "risk": "elevated", "taint": "none", "scope": "mcp-eligible", "site": true},
