@@ -25,8 +25,17 @@ _GRES_GPU = re.compile(r"gpu(?::(?!\d+$)[A-Za-z0-9_.-]+)?(?::(\d+))?")
 _GPUS = re.compile(r"(?:gpu:)?(?:[A-Za-z0-9_.-]+:)?(\d+)")
 #: One entry of ``--array``: ``n``, ``first-last`` or ``first-last:step``.
 _ARRAY_ENTRY = re.compile(r"(\d{1,9})(?:-(\d{1,9})(?::([1-9]\d{0,8}))?)?")
-SACCT_FIELDS = "JobID,State,Elapsed,AllocTRES,AllocCPUS,Start,End"
-_SACCT_KEYS = ("job_id", "state", "elapsed", "alloc_tres", "alloc_cpus", "start", "end")
+SACCT_FIELDS = "JobID,State,Elapsed,AllocTRES,AllocCPUS,Start,End,Partition"
+_SACCT_KEYS = (
+    "job_id",
+    "state",
+    "elapsed",
+    "alloc_tres",
+    "alloc_cpus",
+    "start",
+    "end",
+    "partition",
+)
 
 
 def _value(args: list[str], flags: tuple[str, ...]) -> str | None:
@@ -99,7 +108,7 @@ def _job_nodes(args: list[str]) -> int | None:
     nodes = _value(args, ("--nodes", "-N"))
     if nodes is None and _multiplicity(_value(args, ("--ntasks", "-n")) or "1") != 1:
         return None
-    return _multiplicity(nodes or "1")
+    return _node_bound(args)
 
 
 def _job_tasks(args: list[str]) -> int | None:
@@ -179,16 +188,40 @@ def _script_partitions(args: list[str]) -> list[Any]:
     if site is None:
         return [None]
     named = split_partitions(_value(args, ("--partition", "-p")))
-    names = named or [_configured_partition(site)]
+    return _partition_profiles(site, named or [_configured_partition(site)])
+
+
+def _partition_profiles(site: Any, names: list[str]) -> list[Any]:
     getter = getattr(site, "get_partition_profile", None)
     if not callable(getter):
         getter = (getattr(site, "partition_profiles", {}) or {}).get
     return [getter(name) for name in names]
 
 
+def shares_nodes(partition: str) -> bool:
+    """Whether every partition of ``sacct``'s *partition* is known to be shared.
+    One without a profile is not known."""
+    from umrs.hpc_accounts.usage_ledger import requested_partition
+    from umrs.orchestrator.partition_choice import split_partitions
+    from umrs.shared.hpc_user_work_access import current_site
+
+    site, names = current_site(), split_partitions(partition)
+    if site is None or not names:
+        return False
+    return all(
+        profile is not None
+        and not requested_partition(profile, cpus=1, gpus=1)["exclusive"]
+        for profile in _partition_profiles(site, names)
+    )
+
+
 def _node_bound(args: list[str]) -> int | None:
-    """The most nodes ``--nodes`` allows (1 when not named)."""
-    return _multiplicity(_value(args, ("--nodes", "-N")) or "1")
+    """The most nodes ``--nodes`` allows (1 when not named). ``sbatch`` lowers
+    it to ``--ntasks`` when both are named."""
+    nodes = _multiplicity(_value(args, ("--nodes", "-N")) or "1")
+    named = _value(args, ("--ntasks", "-n"))
+    tasks = _multiplicity(named) if named else None
+    return nodes and min(nodes, tasks or nodes)
 
 
 def _whole_nodes(price: dict[str, Any], nodes: int, gpus: int) -> dict[str, Any]:
@@ -330,6 +363,10 @@ def sacct_row(text: str) -> dict[str, str]:
     return dict(zip(_SACCT_KEYS, fields)) if len(fields) == len(_SACCT_KEYS) else {}
 
 
+def _started(tasks: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [task for task in tasks if task["start"][:1].isdigit()]
+
+
 def _array_row(tasks: list[dict[str, str]]) -> dict[str, str]:
     """The rows of an array's tasks as one: the time of all of them together
     on the largest task's resources. Not terminal while a task is not, and
@@ -343,7 +380,7 @@ def _array_row(tasks: list[dict[str, str]]) -> dict[str, str]:
         if usage is None:
             return {**task, "elapsed": ""}
         seconds += usage["elapsed_s"]
-    ran = [task["start"] for task in tasks if task["start"][:1].isdigit()]
+    ran = _started(tasks)
     return {
         **tasks[0],
         "elapsed": f"{seconds // 3600}:{seconds % 3600 // 60:02}:{seconds % 60:02}",
@@ -351,8 +388,9 @@ def _array_row(tasks: list[dict[str, str]]) -> dict[str, str]:
             (task["alloc_tres"] for task in tasks), key=parse_alloc_tres_gpus
         ),
         "alloc_cpus": str(max(_count(task["alloc_cpus"]) for task in tasks)),
-        "start": min(ran, default=""),
+        "start": min((task["start"] for task in ran), default=""),
         "end": max(task["end"] for task in tasks),
+        "partition": ",".join(sorted({task["partition"] for task in ran})),
     }
 
 
@@ -410,4 +448,5 @@ __all__ = [
     "script_tag",
     "settle_from_sacct",
     "settle_job_from_sacct",
+    "shares_nodes",
 ]

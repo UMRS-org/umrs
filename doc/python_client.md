@@ -268,6 +268,8 @@ nodes, the plan counts every GPU of every node, and a GPU job must also name
 `--nodes`. With several partitions the plan counts the most expensive one.
 `max_gpu_hours` counts `--gres` and `--gpus-per-node` on every node, and every
 task of an array the arguments name; its `%limit` does not lower the hours.
+Of a range such as `--nodes=1-4` it counts the most nodes, but no more than
+`--ntasks`; on a shared partition the finished job is charged what it got.
 For an array `attempt_seconds` is the time of all its tasks together.
 `cpus` is null when the arguments do not determine it.
 

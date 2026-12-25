@@ -398,6 +398,9 @@ def test_sweep_loads_taken_scheduler_ids_once_per_cycle() -> None:
         (["--gpus=a:1,b:3", "--time=60"], 4, 3600),
         (["--gpus-per-task=2", "-N4", "--time=60"], 8, 3600),
         (["--gpus-per-task=1", "-N2", "--ntasks-per-node=4", "--time=60"], 8, 3600),
+        (["--gres=gpu:2", "--nodes=4", "--ntasks=1", "--time=60"], 2, 3600),
+        (["--gpus-per-node=2", "-N2-8", "-n3", "--time=60"], 6, 3600),
+        (["--gres=gpu:2", "-N2", "-n8", "--time=60"], 4, 3600),
         (["--gpus=1", "--time=60", "--array=0-9"], 1, 36000),
         (["--gpus=1", "--time=60", "--array=0-9%2"], 1, 36000),
         (["--gpus=1", "--time=60", "-a", "1,3,5-9:2"], 1, 18000),
@@ -580,11 +583,11 @@ def test_research_loop_service_run_uses_whole_run_service_budget(monkeypatch) ->
 
 
 ARRAY_ROWS = """\
-77_3|COMPLETED|00:30:00|cpu=4,gres/gpu=2|4|2026-11-09T02:00:00|2026-11-09T02:30:00
-77_1|FAILED|1-00:00:00|cpu=4,gres/gpu=2|4|2026-11-09T01:00:00|2026-11-10T01:00:00
-77_[4-9%2]|CANCELLED by 5|00:00:00||0|None|2026-11-10T01:00:00
+77_3|COMPLETED|00:30:00|cpu=4,gres/gpu=2|4|2026-11-09T02:00:00|2026-11-09T02:30:00|gpu
+77_1|FAILED|1-00:00:00|cpu=4,gres/gpu=2|4|2026-11-09T01:00:00|2026-11-10T01:00:00|gpu
+77_[4-9%2]|CANCELLED by 5|00:00:00||0|None|2026-11-10T01:00:00|gpu,whole
 """
-RUNNING_TASK = "77_2|RUNNING|00:10:00|cpu=4,gres/gpu=2|4|2026-11-09T01:00:00|Unknown\n"
+RUNNING_TASK = "77_2|RUNNING|00:10:00|cpu=4,gres/gpu=2|4|2026-11-09T01:00:00|Unknown|gpu\n"
 
 
 def _submitted_array(monkeypatch):
@@ -621,6 +624,61 @@ def test_an_array_is_settled_with_the_time_of_all_its_tasks(monkeypatch, by_swee
     assert (row["source"], row["alloc_gpus"], row["alloc_cpus"]) == ("sacct", 2, 4)
     assert (row["gpu_hours"], row["elapsed_s"]) == (49.0, 88200)
     assert (row["started_at"].day, row["ended_at"].day) == (9, 10)
+
+
+# ── a node range: the most nodes are reserved, the ones it got are charged ───
+
+
+RANGE_ARGS = ["--partition=gpu", "--gres=gpu:2", "--nodes=1-4", "--time=60"]
+RANGE_ROW = (
+    "77|COMPLETED|01:00:00|cpu=4,node=1{gpus}|4"
+    "|2026-11-09T01:00:00|2026-11-09T02:00:00|{partition}\n"
+)
+
+
+def _range_site() -> Any:
+    profiles = {"gpu": _profile(exclusive=False), "whole": _profile(gpus=2)}
+    return SimpleNamespace(get_partition_profile=profiles.get)
+
+
+@pytest.mark.parametrize("by_sweep", [False, True])
+@pytest.mark.parametrize(
+    ("gpus", "partition", "charged"),
+    [
+        (",gres/gpu=2", "gpu", 2),
+        ("", "gpu", 8),  # accounting tracks no GPUs
+        (",gres/gpu=2", "whole", 8),  # whole nodes are charged
+        (",gres/gpu=2", "other", 8),  # no profile: it may be either
+        (",gres/gpu=16", "gpu", 16),
+    ],
+)
+def test_a_node_range_is_settled_at_the_nodes_it_got(
+    monkeypatch, gpus, partition, charged, by_sweep
+) -> None:
+    monkeypatch.setattr("umrs.shared.hpc_user_work_access.current_site", _range_site)
+    ledger = ul.InMemoryUsageLedger()
+    monkeypatch.setattr(ul, "_ledger", ledger)
+    unit = ul.LedgerUnit("v", "att-1", "alice", "hpc_script", "run.sh", project_id="p1")
+    ledger.pending(unit, hpc_ledger.script_estimate(RANGE_ARGS))
+    ledger.submitted(unit, "77", None)
+    assert ledger.current_totals("v")["reserved_gpu_hours"] == 8
+    text = RANGE_ROW.format(gpus=gpus, partition=partition)
+    row = _settle_array(ledger, unit, text, by_sweep)
+    assert (row["state"], row["alloc_gpus"], row["gpu_hours"]) == ("COMPLETED", charged, charged)
+    assert ledger.project_totals("p1")["gpu_seconds"] == charged * 3600
+
+
+@pytest.mark.parametrize(("second", "charged"), [("gpu", 2), ("whole", 8)])
+def test_an_array_shares_nodes_only_when_every_started_task_did(
+    monkeypatch, second, charged
+) -> None:
+    monkeypatch.setattr("umrs.shared.hpc_user_work_access.current_site", _range_site)
+    text = ARRAY_ROWS.replace("T01:00:00|gpu\n", f"T01:00:00|{second}\n")
+    row = hpc_ledger.sacct_rows(text)["77"]
+    usage = ul.usage_from_sacct(row)
+    assert usage is not None
+    settled = ul._settled_row(_unit("a"), {"alloc_gpus": 8}, usage, "sacct")
+    assert settled["alloc_gpus"] == charged
 
 
 def test_a_pending_array_is_found_by_its_name() -> None:

@@ -314,7 +314,7 @@ def test_hpc_script_writes_pending_then_submitted_then_settles_at_the_terminal_s
     checker_ssh = _Ssh(
         "",
         "COMPLETED\n",
-        "4242|COMPLETED|00:05:00|cpu=2,gres/gpu=1|2|2026-11-09T01:00:00|2026-11-09T01:05:00\n",
+        "4242|COMPLETED|00:05:00|cpu=2,gres/gpu=1|2|2026-11-09T01:00:00|2026-11-09T01:05:00|gpu\n",
     )
 
     async def checker_factory() -> Any:
