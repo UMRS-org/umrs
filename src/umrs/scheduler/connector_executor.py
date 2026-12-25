@@ -106,7 +106,19 @@ class ConnectorSyncExecutor:
         due = self._store.get_due(now)
         summary = TickSummary(due=len(due))
         for sched in due:
-            result = self._execute_one(sched, reg, ingest)
+            try:
+                result = self._execute_one(sched, reg, ingest)
+            except Exception as exc:
+                logger.exception(
+                    "Unexpected error executing connector schedule %s",
+                    sched.schedule_id,
+                )
+                result = ExecutorResult(
+                    schedule_id=sched.schedule_id,
+                    schedule_name=sched.name,
+                    status="error",
+                    reason=f"unexpected executor error: {exc}",
+                )
             summary.results.append(result)
             if result.status == "ok":
                 summary.syncs_ok += 1

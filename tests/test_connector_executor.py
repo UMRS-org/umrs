@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 
 import pytest
@@ -130,6 +131,31 @@ def test_tick_failure_isolated_per_schedule():
     assert summary.syncs_ok == 0
     assert summary.syncs_error == 2  # _FailRunner marks both error
     assert summary.any_error
+
+
+def test_tick_isolates_raising_runner(caplog):
+    first = _spec(name="first")
+    second = _spec(name="second")
+    store = _store_with(first, second)
+
+    class RaisingRunner(_RecordingRunner):
+        def run(self, connector, config, ingest=None):
+            if config.name == "first":
+                raise RuntimeError("runner defect")
+            return super().run(connector, config, ingest)
+
+    runner = RaisingRunner()
+    executor = ConnectorSyncExecutor(store, runner)
+    with caplog.at_level(logging.ERROR, logger="umrs.scheduler.connector_executor"):
+        summary = executor.tick(now=_NOW)
+
+    assert runner.calls == [("second", "filesystem")]
+    assert summary.due == 2
+    assert summary.syncs_ok == 1
+    assert summary.syncs_error == 1
+    assert summary.results[0].schedule_id == first.schedule_id
+    assert summary.results[0].status == "error"
+    assert first.schedule_id in caplog.text
 
 
 def test_max_runs_guards_tick():
