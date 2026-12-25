@@ -41,6 +41,8 @@ STORE_CONSUMER_CENSUS = {
     "server/model_registry_handler.py": "follows_binding",
     # The eight knowledge-plane modules remain server-default (D17-d not started).
     "api/bundle_restore.py": "server_default",
+    # Receipt manifests name the configured result bucket; they never read it.
+    "api/job_receipt.py": "server_default",
     "api/knowledge.py": "server_default",
     "api/knowledge_artifact_delete.py": "server_default",
     "api/knowledge_upload.py": "server_default",

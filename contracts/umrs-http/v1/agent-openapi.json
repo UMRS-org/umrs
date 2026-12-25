@@ -217,6 +217,30 @@
         "title": "BriefSection",
         "type": "object"
       },
+      "Checksum": {
+        "description": "A recorded hash and whether the stored object was checked against it.",
+        "properties": {
+          "algorithm": {
+            "default": "sha256",
+            "title": "Algorithm",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "value",
+          "state"
+        ],
+        "title": "Checksum",
+        "type": "object"
+      },
       "DocumentInfo": {
         "description": "Document information.",
         "properties": {
@@ -704,6 +728,97 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
+      "InputReference": {
+        "description": "An object, or a prefix of objects, that the run was given.",
+        "properties": {
+          "bucket": {
+            "title": "Bucket",
+            "type": "string"
+          },
+          "etag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Etag"
+          },
+          "key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key"
+          },
+          "parameter": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameter"
+          },
+          "prefix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefix"
+          },
+          "size_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size Bytes"
+          },
+          "step": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Step"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "required": [
+          "bucket"
+        ],
+        "title": "InputReference",
+        "type": "object"
+      },
       "JobActionResponse": {
         "description": "Response for job actions (cancel, retry).",
         "properties": {
@@ -947,6 +1062,16 @@
             "title": "Project Id",
             "type": "string"
           },
+          "result_manifest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResultManifest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "status": {
             "title": "Status",
             "type": "string"
@@ -1167,6 +1292,50 @@
           "last_state_change_at"
         ],
         "title": "JobResponse",
+        "type": "object"
+      },
+      "ManifestWarning": {
+        "description": "A part of the manifest that is incomplete, and why.",
+        "properties": {
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "section": {
+            "title": "Section",
+            "type": "string"
+          }
+        },
+        "required": [
+          "section",
+          "reason"
+        ],
+        "title": "ManifestWarning",
+        "type": "object"
+      },
+      "ModelIdentity": {
+        "description": "A model the run used.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "ModelIdentity",
         "type": "object"
       },
       "ModelListResponse": {
@@ -1397,6 +1566,117 @@
         ],
         "title": "ModelType",
         "type": "string"
+      },
+      "OutputEntry": {
+        "description": "One result object in its native place.",
+        "properties": {
+          "bucket": {
+            "title": "Bucket",
+            "type": "string"
+          },
+          "checksum": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Checksum"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "etag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Etag"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "media_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Media Type"
+          },
+          "partial": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Partial"
+          },
+          "role": {
+            "default": "step_output",
+            "title": "Role",
+            "type": "string"
+          },
+          "size_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size Bytes"
+          },
+          "step": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Step"
+          },
+          "storage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Storage"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "required": [
+          "bucket",
+          "key"
+        ],
+        "title": "OutputEntry",
+        "type": "object"
       },
       "RAGQueryRequest": {
         "description": "RAG query request.",
@@ -1792,6 +2072,178 @@
         "title": "ReceiptWarning",
         "type": "object"
       },
+      "ResultManifest": {
+        "description": "The results of one run.\n\n``outputs`` is one page: ``outputs_total`` counts them all, and\n``next_cursor`` (None on the last page) reads the next page. ``truncated``\nnames any other list that was cut.",
+        "properties": {
+          "attempt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempt Id"
+          },
+          "attempt_no": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempt No"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "execution_id": {
+            "title": "Execution Id",
+            "type": "string"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "inputs": {
+            "items": {
+              "$ref": "#/components/schemas/InputReference"
+            },
+            "title": "Inputs",
+            "type": "array"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "kind": {
+            "default": "workflow_run",
+            "title": "Kind",
+            "type": "string"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/ModelIdentity"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "outputs": {
+            "items": {
+              "$ref": "#/components/schemas/OutputEntry"
+            },
+            "title": "Outputs",
+            "type": "array"
+          },
+          "outputs_total": {
+            "default": 0,
+            "title": "Outputs Total",
+            "type": "integer"
+          },
+          "partial": {
+            "default": true,
+            "title": "Partial",
+            "type": "boolean"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "schema_version": {
+            "default": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SourceIdentity"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/StepOutcome"
+            },
+            "title": "Steps",
+            "type": "array"
+          },
+          "truncated": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Truncated",
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/ManifestWarning"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "execution_id",
+          "status"
+        ],
+        "title": "ResultManifest",
+        "type": "object"
+      },
       "ServingEndpoint": {
         "additionalProperties": true,
         "description": "One endpoint a run's steps use (slice 5a), as the run may see it.\n\n``hidden`` rows carry key, model, origin, visibility and steps only;\n``shared`` rows add status and remaining time; ``full`` rows add the\nendpoint id and the run's keep / release facts.",
@@ -2007,6 +2459,104 @@
           "key"
         ],
         "title": "ServingEndpoint",
+        "type": "object"
+      },
+      "SourceIdentity": {
+        "description": "The code that ran: the workflow's name, version and file digest.",
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sha256"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "title": "SourceIdentity",
+        "type": "object"
+      },
+      "StepOutcome": {
+        "description": "How one step ended, or where it is now.",
+        "properties": {
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "image": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "StepOutcome",
         "type": "object"
       },
       "StepServing": {
