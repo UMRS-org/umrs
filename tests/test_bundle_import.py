@@ -253,6 +253,34 @@ class TestManifestChecks:
             await engine.import_project(bundle)
 
 
+@pytest.mark.parametrize(
+    "manifest_json",
+    ['["r4-kb"]', '"r4-kb"', "42", "true", "null"],
+    ids=["list", "string", "number", "boolean", "null"],
+)
+@pytest.mark.asyncio
+async def test_import_rejects_non_object_manifest(tmp_path, manifest_json):
+    bundle = _write_bundle(tmp_path)
+    (bundle / "manifest.json").write_text(manifest_json, encoding="utf-8")
+    store = _FakeStore()
+    catalog_store = MagicMock()
+    raw_writer = AsyncMock()
+    engine = KnowledgeImportEngine(
+        store=store, catalog_store=catalog_store, raw_writer=raw_writer
+    )
+
+    with pytest.raises(BundleFormatError, match="manifest.*JSON object"):
+        await engine.import_project(bundle, allow_unsigned=True)
+
+    assert store.artifacts == []
+    assert store.irs == []
+    assert store.nodes == []
+    assert store.edges == []
+    assert store._pool.executed == []
+    catalog_store.register_from_bundle.assert_not_called()
+    raw_writer.assert_not_awaited()
+
+
 class TestRestoreFlow:
     async def test_restore_core_tables(self, tmp_path):
         bundle = _write_bundle(tmp_path)
