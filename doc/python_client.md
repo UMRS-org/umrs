@@ -273,6 +273,22 @@ Of a range such as `--nodes=1-4` it counts the most nodes, but no more than
 For an array `attempt_seconds` is the time of all its tasks together.
 `cpus` is null when the arguments do not determine it.
 
+A job array is one job with one status. It is `running` while any of its tasks
+is queued or runs. After the last one it is `succeeded` when every task
+succeeded, `failed` when one failed, and `cancelled` when tasks were cancelled
+in Slurm and none failed. The reason says how many tasks failed and names the
+first five, for example
+`slurm array 77: 2 of 9 tasks failed (1 FAILED, 6 TIMEOUT); a retry runs all tasks again`.
+A retry repeats the whole array, also the tasks that succeeded, and also when
+UMRS retries by itself because `max_attempts` allows it. To repeat only the
+failed tasks, submit a new job with `--array=1,6`. Name the tasks with
+`--array` in `sbatch_args`: of an array in a `#SBATCH` line UMRS sees only the
+tasks Slurm's accounting lists. Slurm keeps no record of a task that was
+cancelled while it still waited in the array: when nothing of the array is
+queued any more, UMRS waits ten minutes for the missing records and then counts
+those tasks as cancelled. Give each task its own output file, with `%a`
+in the path; Slurm fills it in and UMRS does not read these files.
+
 `auto: true` says that no person approved the commit: it is refused when
 `estimate_complete` is false, when the project has no
 `auto_commit_max_gpu_hours`, or above that threshold.

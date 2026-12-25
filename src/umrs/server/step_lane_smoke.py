@@ -494,8 +494,9 @@ def _left(what: str, items: Any) -> str:
 
 def _inspect(executor: Any, killed_job: str, killed_workdir: str) -> dict[str, Any]:
     """The inspector job's report ({"error": ...} when it could not run)."""
+    from umrs.shared.slurm_accounting import TERMINAL_STATES
+
     from .remote_slurm_step_executor import _job_identity
-    from .slurm_step_executor import TERMINAL_STATES
 
     job = _job_identity(f"smoke-{uuid.uuid4().hex[:12]}", "inspect", 1)
     try:

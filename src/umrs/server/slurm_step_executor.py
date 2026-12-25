@@ -44,6 +44,7 @@ from typing import Any
 
 from umrs.orchestrator import partition_choice as pc
 from umrs.pipeline_sdk.step import StepContext, StepResult
+from umrs.shared.slurm_accounting import TERMINAL_FAILURES
 
 from .step_executor import (
     _PAYLOAD_MAX_BYTES,
@@ -67,21 +68,6 @@ from .step_reply import (
 
 logger = logging.getLogger(__name__)
 
-#: States a job never leaves once Slurm reports them (build spec §8). The
-#: lane asks ``--no-requeue``, so NODE_FAIL / PREEMPTED do not come back.
-TERMINAL_FAILURES = frozenset(
-    {
-        "FAILED",
-        "CANCELLED",
-        "TIMEOUT",
-        "OUT_OF_MEMORY",
-        "NODE_FAIL",
-        "PREEMPTED",
-        "BOOT_FAIL",
-        "DEADLINE",
-    }
-)
-TERMINAL_STATES = TERMINAL_FAILURES | {"COMPLETED"}
 #: Waiting for a node; a job seen here again after RUNNING was requeued.
 QUEUED_STATES = frozenset(
     {"PENDING", "CONFIGURING", "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED"}

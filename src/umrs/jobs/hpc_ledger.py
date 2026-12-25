@@ -25,6 +25,9 @@ _GRES_GPU = re.compile(r"gpu(?::(?!\d+$)[A-Za-z0-9_.-]+)?(?::(\d+))?")
 _GPUS = re.compile(r"(?:gpu:)?(?:[A-Za-z0-9_.-]+:)?(\d+)")
 #: One entry of ``--array``: ``n``, ``first-last`` or ``first-last:step``.
 _ARRAY_ENTRY = re.compile(r"(\d{1,9})(?:-(\d{1,9})(?::([1-9]\d{0,8}))?)?")
+#: The most tasks, and the highest task number, Slurm allows in an array
+#: (its largest ``MaxArraySize`` is 4000001).
+_MAX_ARRAY = 4_000_000
 SACCT_FIELDS = "JobID,State,Elapsed,AllocTRES,AllocCPUS,Start,End,Partition"
 _SACCT_KEYS = (
     "job_id",
@@ -39,12 +42,9 @@ _SACCT_KEYS = (
 
 
 def _value(args: list[str], flags: tuple[str, ...]) -> str | None:
-    from .hpc_script import _flag_value
+    from .hpc_script import option_value
 
-    found = None
-    for index in range(len(args)):
-        found = _flag_value(args, index, flags) or found
-    return found
+    return option_value(args, flags)
 
 
 def _number_parts(text: str) -> list[int] | None:
@@ -148,13 +148,42 @@ def _gpu_resources(args: list[str]) -> tuple[int, bool]:
     return 0, True
 
 
-def _entry_tasks(entry: str) -> int:
-    """The tasks one entry of ``--array`` names; 0 when it is not valid."""
+def _entry_tasks(entry: str) -> range:
+    """The tasks one entry of ``--array`` names; none when it is not valid."""
     match = _ARRAY_ENTRY.fullmatch(entry.strip())
     if match is None:
-        return 0
+        return range(0)
     first, last, step = match.groups()
-    return max(0, (int(last or first) - int(first)) // int(step or 1) + 1)
+    return range(int(first), int(last or first) + 1, int(step or 1))
+
+
+def _array_entries(value: str) -> list[range]:
+    """The entries of an ``--array`` value, without its ``%limit``."""
+    return [_entry_tasks(entry) for entry in re.sub(r"%\d+$", "", value).split(",")]
+
+
+def _possible_entries(value: str) -> list[range]:
+    """The entries of an ``--array`` value; none when one is unreadable or
+    they name more than Slurm allows, so that they are safe to expand."""
+    entries = _array_entries(value)
+    if not all(entries) or sum(map(len, entries)) > _MAX_ARRAY + 1:
+        return []
+    return entries if max(entry[-1] for entry in entries) <= _MAX_ARRAY else []
+
+
+def array_numbers(value: str) -> set[int]:
+    """The task numbers an ``--array`` value names; none when unreadable."""
+    return set().union(*_possible_entries(value))
+
+
+def named_array(sbatch_args: list[str]) -> bytearray:
+    """One byte per task number, 1 for each the arguments name (4 MB at most);
+    empty without a readable ``--array``."""
+    entries = _possible_entries(_value(sbatch_args, ("--array", "-a")) or "")
+    named = bytearray(max((entry[-1] + 1 for entry in entries), default=0))
+    for entry in entries:
+        named[entry.start : entry.stop : entry.step] = b"\1" * len(entry)
+    return named
 
 
 def _array_tasks(args: list[str]) -> int | None:
@@ -163,7 +192,7 @@ def _array_tasks(args: list[str]) -> int | None:
     value = _value(args, ("--array", "-a"))
     if value is None:
         return 1
-    counts = [_entry_tasks(entry) for entry in re.sub(r"%\d+$", "", value).split(",")]
+    counts = [len(entry) for entry in _array_entries(value)]
     return sum(counts) if all(counts) else None
 
 
@@ -398,14 +427,19 @@ def _count(text: str) -> int:
     return int(text) if text.strip().isdigit() else 0
 
 
-def sacct_rows(text: str) -> dict[str, dict[str, str]]:
-    """``sacct -P`` output by job id; the tasks of an array as one row."""
+def job_rows(text: str) -> dict[str, list[dict[str, str]]]:
+    """``sacct -P`` output by job id: every row of a job, one per array task."""
     tasks: dict[str, list[dict[str, str]]] = {}
     for row in filter(None, map(sacct_row, text.splitlines())):
         tasks.setdefault(row["job_id"].split("_")[0], []).append(row)
+    return tasks
+
+
+def sacct_rows(text: str) -> dict[str, dict[str, str]]:
+    """``sacct -P`` output by job id; the tasks of an array as one row."""
     return {
         job: _array_row(rows) if "_" in rows[0]["job_id"] else rows[0]
-        for job, rows in tasks.items()
+        for job, rows in job_rows(text).items()
     }
 
 
@@ -436,8 +470,11 @@ def settle_job_from_sacct(unit: Any, slurm_id: str, text: str) -> None:
 
 __all__ = [
     "SACCT_FIELDS",
+    "array_numbers",
+    "job_rows",
     "job_unit",
     "may_take_whole_nodes",
+    "named_array",
     "partition_is_known",
     "recovery_tag",
     "sacct_command",
