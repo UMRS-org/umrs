@@ -57,8 +57,8 @@ def test_public_addresses_pass() -> None:
 
 def test_the_allowlist_admits_a_named_network_and_host(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MCP_URL_ALLOWLIST", "127.0.0.1/32, tools.internal")
-    assert egress.address_refusal("127.0.0.1", is_global=True) is None
-    assert egress.address_refusal("127.0.0.2", is_global=True)
+    assert egress.address_refusal("127.0.0.1", use_allowlist=True) is None
+    assert egress.address_refusal("127.0.0.2", use_allowlist=True)
     assert egress.host_allowlisted("Tools.Internal")
     mcp_api._validate_mcp_url("http://127.0.0.1:9000/", True)
 

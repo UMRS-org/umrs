@@ -27,8 +27,8 @@ from umrs.hosts.mcp_launch import EXECUTOR_UNAVAILABLE, McpLaunchError
 
 from ..mcp import egress
 from ..mcp.project_scope import (
+    allowlist_counts,
     find_server_for_project,
-    is_global,
     project_key,
     resolve_server_for_project,
 )
@@ -177,7 +177,7 @@ def _is_ip(host: str) -> bool:
     return True
 
 
-async def _probe_server(url: str, global_server: bool = False) -> tuple[bool, str]:
+async def _probe_server(url: str, use_allowlist: bool = False) -> tuple[bool, str]:
     """One HTTP probe of the server's health endpoint; (ok, named detail)."""
     # Same rule as a proxied call (mcp/egress.py): never probe a non-public
     # address a registered name or literal points at (2026-12-23). The checked
@@ -188,14 +188,14 @@ async def _probe_server(url: str, global_server: bool = False) -> tuple[bool, st
     except ValueError:
         return False, "invalid URL"
     refusal = (
-        egress.address_refusal(host, is_global=global_server)
+        egress.address_refusal(host, use_allowlist=use_allowlist)
         if _is_ip(host)
-        else await egress.resolve_refusal(host, is_global=global_server)
+        else await egress.resolve_refusal(host, use_allowlist=use_allowlist)
     )
     if refusal:
         return False, "blocked address"
     timeout = aiohttp.ClientTimeout(total=10)
-    async with egress.checked_session(timeout, is_global=global_server) as session:
+    async with egress.checked_session(timeout, use_allowlist=use_allowlist) as session:
         return await get_health(session, url)
 
 
@@ -262,7 +262,7 @@ class McpServerStatusChecker(BackendStatusChecker):
             return await self._check_instance(attempt, job, fields["instance"], refusal)
         if refusal is not None:
             return refusal
-        ok, detail = await _probe_server(str(server.url), is_global(server))
+        ok, detail = await _probe_server(str(server.url), allowlist_counts(server))
         if ok:
             result = AttemptCheckResult.running(detail=f"instance healthy ({detail})")
             result.metrics = {"mcp_server_id": server_id}
