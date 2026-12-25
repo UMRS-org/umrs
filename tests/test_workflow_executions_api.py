@@ -240,6 +240,137 @@ def _serving_record(endpoints):
     return record
 
 
+def _diagnostic_record():
+    record = get_execution_registry().create(
+        workflow_name="wf",
+        user_id="alice",
+        params={"project_id": "project-a"},
+        identity_provenance="gateway_verified",
+    )
+    record.submitted_at = 1_700_000_000.0
+    record.started_at = 1_700_000_001.0
+    record.finished_at = 1_700_000_005.0
+    record.status = "failed"
+    record.error = "workflow failed"
+    record.set_step(
+        "extract",
+        status="failed",
+        started_at=1_700_000_002.0,
+        finished_at=1_700_000_004.0,
+        error="extract failed",
+    )
+    record.set_step(
+        "publish",
+        status="succeeded",
+        started_at=1_700_000_003.0,
+        finished_at=1_700_000_006.0,
+    )
+    return record
+
+
+def test_execution_errors_route_returns_workflow_and_step_errors(client):
+    record = _diagnostic_record()
+
+    response = client.get(
+        f"/umrs/workflows/executions/{record.execution_id}/errors",
+        headers=_auth_headers(),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["execution"]["execution_id"] == record.execution_id
+    assert body["error_logs"] == [
+        {
+            "timestamp": "2023-11-14T22:13:25",
+            "level": "ERROR",
+            "source": "workflow",
+            "message": "workflow failed",
+        },
+        {
+            "timestamp": "2023-11-14T22:13:24",
+            "level": "ERROR",
+            "source": "step:extract",
+            "message": "extract failed",
+        },
+    ]
+    assert body["count"] == 2
+
+
+def test_execution_logs_route_returns_bounded_logs(client):
+    record = _diagnostic_record()
+    url = f"/umrs/workflows/executions/{record.execution_id}/logs"
+
+    response = client.get(url, params={"tail": 3}, headers=_auth_headers())
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["execution"]["execution_id"] == record.execution_id
+    assert body["logs"] == [
+        {
+            "timestamp": "2023-11-14T22:13:24",
+            "level": "ERROR",
+            "source": "step:extract",
+            "message": "Step 'extract' failed: extract failed",
+        },
+        {
+            "timestamp": "2023-11-14T22:13:25",
+            "level": "ERROR",
+            "source": "workflow",
+            "message": "Workflow finished with status 'failed'",
+        },
+        {
+            "timestamp": "2023-11-14T22:13:26",
+            "level": "INFO",
+            "source": "step:publish",
+            "message": "Step 'publish' succeeded",
+        },
+    ]
+    assert body["count"] == 3
+    assert client.get(url, params={"tail": 0}, headers=_auth_headers()).status_code == 422
+
+
+@pytest.mark.parametrize("diagnostic", ["errors", "logs"])
+def test_execution_diagnostics_preserve_status_authorization(client, diagnostic):
+    missing = client.get(
+        f"/umrs/workflows/executions/wf-missing/{diagnostic}", headers=_auth_headers()
+    )
+    assert missing.status_code == 404
+
+    record = _diagnostic_record()
+    url = f"/umrs/workflows/executions/{record.execution_id}/{diagnostic}"
+    foreign = client.get(url, headers=_auth_headers(user="bob", project="project-b"))
+    assert foreign.status_code == 403
+
+    shared = client.get(url, headers=_auth_headers(user="bob", project="project-a"))
+    status = client.get(
+        f"/umrs/workflows/executions/{record.execution_id}",
+        headers=_auth_headers(user="bob", project="project-a"),
+    )
+    assert shared.status_code == status.status_code == 403
+
+    member = client.get(url, headers=_auth_headers())
+    assert member.status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("diagnostic", "collection"), [("errors", "error_logs"), ("logs", "logs")]
+)
+def test_execution_diagnostics_job_only_return_empty_collections(
+    client, monkeypatch, diagnostic, collection
+):
+    monkeypatch.setattr(jobs_api, "_job_store", FakeJobStore(_workflow_job()))
+
+    response = client.get(
+        f"/umrs/workflows/executions/wf-durable/{diagnostic}", headers=_auth_headers()
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["execution"]["execution_id"] == "wf-durable"
+    assert body[collection] == []
+    assert body["count"] == 0
+
+
 def test_status_carries_serving(client, endpoints):
     record = _serving_record(endpoints)
 

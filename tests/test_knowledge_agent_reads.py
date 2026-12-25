@@ -192,6 +192,46 @@ def _assert_strict_unknown_graph(monkeypatch: Any) -> None:
     assert response.headers["x-platform-error-code"] == "knowledgegraphs.not_found"
 
 
+def test_neighbors_identifies_caller_before_graph_lookup(monkeypatch: Any) -> None:
+    header_sets = (
+        {},
+        {"X-Project-ID": _PROJECT},
+        {
+            "X-User-ID": "alice",
+            "X-Verified-Project-ID": _PROJECT,
+            "X-Verified-Is-Admin": "false",
+            "X-Verified-HMAC": "0" * 64,
+        },
+    )
+    for headers in header_sets:
+        client = _client([_graph_row(), None], monkeypatch)
+        monkeypatch.setenv("UMRS_AUTH_MODE", "strict")
+        bodies = []
+        for graph_id in (_GRAPH, "missing"):
+            response = client.get(
+                f"/umrs/knowledge/graphs/{graph_id}/neighbors",
+                params={"node_id": "n-center"},
+                headers=headers,
+            )
+            assert response.status_code == 401
+            assert response.headers["x-platform-error-code"] == "scopeidentity.unauthorized"
+            assert client.app.state.umrs_db_pool.record == []
+            bodies.append(response.json())
+        assert bodies[0] == bodies[1]
+
+
+def test_neighbors_hides_unknown_and_unreadable_graphs_identically(
+    monkeypatch: Any,
+) -> None:
+    missing = _client([None], monkeypatch)
+    foreign = _client([_graph_row(project_id="p-other", kind="research")], monkeypatch)
+    responses = [_get(client, graph=_GRAPH) for client in (missing, foreign)]
+    for response in responses:
+        assert response.status_code == 404
+        assert response.headers["x-platform-error-code"] == "knowledgegraphs.not_found"
+    assert responses[0].json() == responses[1].json()
+
+
 def _assert_maximum_limit_pages(monkeypatch: Any) -> None:
     nodes = [_node("n-center")]
     edges = []
