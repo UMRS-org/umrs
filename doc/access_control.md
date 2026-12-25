@@ -364,6 +364,15 @@ Every server check asks one function,
 removal applies to the next request, also on a lease issued earlier. A list
 that cannot be read allows nothing.
 
+*Added 2026-12-26.* When the class itself cannot be read (a database error, a
+missing right, a project that is not registered), a request that would go to a
+public provider is refused with 503 and the name `data_class_unreadable`. It
+can be tried again. Requests to the site's own models go on. A session or an
+MCP server of such a project is placed as one of a sensitive project. An
+inference proxy with its own database role needs to read `project_id` and
+`data_class` of `projects` and the provider list; migration 0180 grants this
+to `umrs_infer`.
+
 ## Sharing Knowledge Outside a Project
 
 *Added 2026-12-24 (platform ADR-118, D-3 and D-8).*

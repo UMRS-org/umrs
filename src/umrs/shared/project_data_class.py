@@ -7,8 +7,10 @@ Both enforcement points share this module so ONE definition of
 * the venue-start gate (``venues/frontend_service.py``),
 * the inference-proxy lease gate (``infer_proxy/app.py``).
 
-The lookup never blocks its caller: pool-less, absent row, or a lookup
-failure all answer ``""`` (no gate) — a class is never invented.
+A class is never invented: a lookup that finds no answer (no pool, no project
+row, a failed read) raises :class:`DataClassUnreadable`, and a caller about to
+send data to a public provider refuses. ``""`` means only "no project named"
+or "a row without a class".
 """
 
 from __future__ import annotations
@@ -224,15 +226,35 @@ def default_project_data_class() -> str:
     return raw
 
 
+#: The error name of a refusal because the class could not be read.
+DATA_CLASS_UNREADABLE = "data_class_unreadable"
+
+
+class DataClassUnreadable(RuntimeError):
+    """The project's class could not be read, so nobody knows whether its
+    data may leave. The request may be tried again."""
+
+    reason = DATA_CLASS_UNREADABLE
+
+    def __init__(self, project: str, cause: str) -> None:
+        super().__init__(
+            f"{DATA_CLASS_UNREADABLE}: the data class of project {project!r} could "
+            f"not be read ({cause}), so nothing is sent outside the site for it. "
+            "Try again; if this stays, tell the site's operator."
+        )
+
+
 def data_class_for_project(pool: Any, project: str) -> str:
     """The project row's ``data_class`` (migration 0107).
 
-    Returns ``""`` when *project* is empty, *pool* is None, the row is
-    absent, or the lookup fails — the caller's gate never blocks on a
-    lookup failure and never invents a class.
+    ``""`` when *project* is empty or its row holds no class. Raises
+    :class:`DataClassUnreadable` without a pool, without a row for *project*,
+    and when the read fails.
     """
-    if pool is None or not project:
+    if not project:
         return ""
+    if pool is None:
+        raise DataClassUnreadable(project, "no database connection")
     try:
         conn = pool.getconn()
         try:
@@ -242,9 +264,21 @@ def data_class_for_project(pool: Any, project: str) -> str:
                 (project,),
             )
             row = cur.fetchone()
-            return str(row[0]) if row and row[0] else ""
         finally:
             pool.putconn(conn)
-    except Exception:  # the gate never blocks on lookup failure
+    except Exception as exc:
         logger.warning("data_class lookup failed for %s", project, exc_info=True)
-        return ""
+        raise DataClassUnreadable(project, "the database read failed") from exc
+    if row is None:
+        raise DataClassUnreadable(project, "the project is not registered")
+    return str(row[0] or "")
+
+
+def needs_sensitive_placement(pool: Any, project: str) -> bool:
+    """Must this project's work run on a host with controlled egress? Yes for
+    a ``sensitive`` project and for one whose class cannot be read."""
+    try:
+        return data_class_for_project(pool, project) == "sensitive"
+    except DataClassUnreadable as exc:
+        logger.warning("placed as a sensitive project: %s", exc)
+        return True

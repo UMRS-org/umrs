@@ -29,13 +29,13 @@ def _registry(**inline) -> HostRegistry:
     return registry
 
 
-def _own_model_start(h):
+def _own_model_start(h, project="proj-s"):
     own = _meta("own-model", allow_host="https://models.example.org")
     own.provider_kind = "vllm"
     h.service._sealed = FakeSealed({("alice", "own-model"): own})
     h.pool.seed("alice", "sess-1")
     h.pool.projects = {"proj-s": "sensitive"}
-    return _start(h, source_refs=["own-model"], project="proj-s")
+    return _start(h, source_refs=["own-model"], project=project)
 
 
 def test_single_node_start_unchanged_and_names_its_host(harness):
@@ -61,6 +61,13 @@ def test_sensitive_project_refused_on_a_squid_only_front(harness):
     assert r.status_code == 503, r.text
     assert r.headers["x-platform-error-code"] == "companionvenue.no_host"
     assert "isolation" in r.json()["detail"]
+    assert not harness.jobs.created
+
+
+def test_an_unreadable_class_needs_the_isolation_floor_too(harness, caplog):
+    r = _own_model_start(harness, project="proj-ghost")
+    assert r.headers["x-platform-error-code"] == "companionvenue.no_host"
+    assert "data_class_unreadable" in caplog.text
     assert not harness.jobs.created
 
 

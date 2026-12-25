@@ -65,7 +65,7 @@ from umrs.mcp.credential_seal import (
 from umrs.mcp.project_scope import project_key
 from umrs.session_policy import mcp_max_instances, placement_labels
 from umrs.session_policy.store import PolicyRuleStore, effective_limits_for
-from umrs.shared.project_data_class import data_class_for_project
+from umrs.shared.project_data_class import needs_sensitive_placement
 
 from .models import AttemptStatus, Job, JobStatus, JobType
 from .monitor import AttemptCheckResult
@@ -283,7 +283,7 @@ class McpFrontExecutor:
             cpus=parse_cpus(cfg.cpus),
             memory_gb=parse_memory_gb(cfg.memory),
             labels=placement_labels(policy),
-            sensitive=data_class_for_project(pool, project) == "sensitive",
+            sensitive=needs_sensitive_placement(pool, project),
         )
         try:
             place(_site_hosts(pool, site), request)

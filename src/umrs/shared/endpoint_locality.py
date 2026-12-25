@@ -123,14 +123,21 @@ def _default_pool() -> Any:
         from umrs.shared.pg import resolve_satellite_pool
 
         return resolve_satellite_pool("auto", None, "endpoint locality")
-    except Exception:  # the lookup never blocks its caller
+    except Exception:  # the caller treats a missing pool as unreadable
         logger.warning("endpoint locality: no Postgres pool", exc_info=True)
         return None
 
 
 def project_data_class(project_id: str, pool: Any = None) -> str:
-    """The project's ``data_class`` (``""`` when unknown, as umrs-infer reads it)."""
-    return data_class_for_project(pool if pool is not None else _default_pool(), project_id)
+    """The project's ``data_class``; ``""`` on a front with no database
+    configured (it has no projects). Raises ``DataClassUnreadable`` when a
+    configured database gives no answer."""
+    from umrs.shared.pg import pg_configured_from_env
+
+    pool = pool if pool is not None else _default_pool()
+    if pool is None and not pg_configured_from_env():
+        return ""
+    return data_class_for_project(pool, project_id)
 
 
 __all__ = [

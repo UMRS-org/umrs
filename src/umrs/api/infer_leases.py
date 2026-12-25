@@ -41,6 +41,7 @@ from umrs.infer_proxy.leases import (
 from umrs.knowledge.access_scope import CallerScope, writable_project_for
 from umrs.shared.project_data_class import (
     PUBLIC_PROVIDER_KINDS,
+    DataClassUnreadable,
     data_class_for_project,
     is_institutional_url,
 )
@@ -152,12 +153,22 @@ def _needs_non_sensitive(meta: Any) -> bool:
     return not is_institutional_url(meta.allow_host)
 
 
+def _class_or_503(pool: Any, project: str) -> str:
+    try:
+        return data_class_for_project(pool, project)
+    except DataClassUnreadable as exc:
+        raise_typed(
+            PlatformError.usersources("unavailable", str(exc), reason=exc.reason),
+            cause=exc,
+        )
+
+
 def _refuse_class(pool: Any, project: str, metas: list[Any]) -> None:
     """ADR-062: a public provider only for a project that reads non_sensitive,
     or whose own provider list holds the source's exact host (read now; an
-    unreadable list allows nothing)."""
+    unreadable list allows nothing). A class that cannot be read is a 503."""
     public = [meta for meta in metas if _needs_non_sensitive(meta)]
-    if not public or data_class_for_project(pool, project) == "non_sensitive":
+    if not public or _class_or_503(pool, project) == "non_sensitive":
         return
     refused = [
         meta.name

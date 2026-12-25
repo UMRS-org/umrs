@@ -51,7 +51,7 @@ from umrs.orchestrator.endpoint_registry import (
     get_registry,
 )
 from umrs.orchestrator.provision_roster import is_role_alias, role_alias_models
-from umrs.orchestrator.registry_route import RegistryRouteRefused, gate_rows
+from umrs.orchestrator.registry_route import gate_rows, refusal
 from umrs.server.correlation import get_request_id
 
 if TYPE_CHECKING:
@@ -380,7 +380,7 @@ def _raise_unavailable(project_id: str, model: str, refused: object) -> NoReturn
     """No endpoint: named ``source_class_refused`` when the only matches were
     public rows the project's ADR-062 class refuses (DEC-063, 2026-11-24)."""
     if refused is not None:
-        exc = RegistryRouteRefused(project_id, model)
+        exc = refusal(project_id, model)
         raise_typed(PlatformError.llm("unavailable", str(exc)), cause=exc)
     raise_typed(
         PlatformError.llm(

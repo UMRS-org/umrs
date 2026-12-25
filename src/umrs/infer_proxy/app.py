@@ -12,7 +12,10 @@ Starlette ASGI service. Per request:
      amendment 2026-10-15), which a sensitive project may use, or on the
      project's own provider list (migration 0164; read on every request
      through ``umrs.shared.project_providers.project_allows_host``, the one
-     function every gate asks; an unreadable list refuses).
+     function every gate asks; an unreadable list refuses). A class that
+     cannot be read (database error, no project row) refuses a public
+     provider with 503 ``data_class_unreadable``; a source or row inside the
+     site is not affected.
   3. Path policy per provider kind; 403 path_denied with audit on miss.
   4. Unseal the provider key (private half lives only here).
   5. Re-resolve allow_host, reject non-global IPs; strip all inbound
@@ -68,6 +71,7 @@ from umrs.security.seal import SealedBlob, SealError, unseal_credential
 from umrs.security.sealed_sources import SealedSourceStore
 from umrs.shared.project_data_class import (
     PUBLIC_PROVIDER_KINDS,
+    DataClassUnreadable,
     data_class_for_project,
     is_institutional_url,
 )
@@ -238,6 +242,16 @@ _EDGE_HEADERS = frozenset(
 _CREDENTIAL_QUERY_KEYS = frozenset({"key", "api_key", "api-key", "access_token"})
 
 
+def _class_unreadable(request: Request, lease: Any, exc: DataClassUnreadable) -> Any:
+    """503, retryable: nobody knows whether the project's data may leave."""
+    _audit_broker(request, lease.lease_id, "deny", exc.reason)
+    return JSONResponse(
+        {"error": exc.reason, "message": str(exc)},
+        status_code=503,
+        headers={"retry-after": "5"},
+    )
+
+
 def _strip_edge_headers(headers: dict) -> dict:
     return {
         name: value
@@ -336,7 +350,10 @@ def _resolve_source(
     full = store.fetch_for_unseal(source_id) if store else None
     if full is None:
         return _Prepared(error=_denied(request, lease, 410, "source_tombstoned"))
-    refusal = _gate_refusal(pool, lease, full)
+    try:
+        refusal = _gate_refusal(pool, lease, full)
+    except DataClassUnreadable as exc:
+        return _Prepared(error=_class_unreadable(request, lease, exc))
     if refusal:
         return _Prepared(error=_denied(request, lease, 403, refusal))
     path = _request_path(request, is_workstation_lease(lease))
@@ -376,8 +393,8 @@ def _workstation_refusal(pool: Any, lease: Any, full: Any) -> str:
     The source must be the lease owner's own row (a lease minted through the
     generic broker API may name any source id). A public-kind source outside
     the site's institutional allowlist needs the project to read
-    ``non_sensitive``: an unknown class (no row, no pool, a failed lookup)
-    refuses, unlike the sandbox route, which never invents a class.
+    ``non_sensitive``: a row without a class refuses, unlike on the sandbox
+    route. A class that cannot be read raises ``DataClassUnreadable``.
     """
     if str(getattr(full, "owner", "") or "") != lease.owner_id:
         return "source_not_owned"
@@ -396,7 +413,7 @@ def _source_class_refused(pool: Any, lease: Any, full: Any) -> bool:
     """ADR-062 (D-51 lease seam): True when the lease's project is
     ``data_class=sensitive`` and the resolved source is a public-kind
     provider. No project claim on the lease → no gate (pre-gate
-    behavior); lookup failure/absent row → no gate (never invented)."""
+    behavior). A class that cannot be read raises ``DataClassUnreadable``."""
     if not getattr(lease, "project", ""):
         return False
     if full.provider_kind not in PUBLIC_PROVIDER_KINDS:
@@ -842,6 +859,8 @@ async def _proxy_site(request: Request) -> Any:
         return await _site_forward(request, pool, verdict.lease, path)
     except site_models.SiteSourceRefused as exc:
         return _denied(request, verdict.lease, exc.status, exc.reason)
+    except DataClassUnreadable as exc:
+        return _class_unreadable(request, verdict.lease, exc)
 
 
 def _site_registry(request: Request) -> Any:
@@ -876,7 +895,8 @@ async def _site_forward(request: Request, pool: Any, lease: Any, path: str) -> A
 
 def _check_site_data_class(pool: Any, project: str, endpoint: Any, path: str) -> None:
     """ADR-062: a sensitive project reaches a public row only when the host
-    the relay dials for it is on the project's own provider list."""
+    the relay dials for it is on the project's own provider list. A class
+    that cannot be read raises ``DataClassUnreadable``."""
     if not site_models.is_public_row(endpoint):
         return
     if data_class_for_project(pool, project) != "sensitive":

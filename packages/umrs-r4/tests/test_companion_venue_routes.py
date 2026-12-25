@@ -1185,7 +1185,7 @@ class TestDataClassGate:
         )
         assert r.status_code == 200, r.text  # no claim → pre-gate behavior
 
-    def test_unknown_project_no_gate(self, harness):
+    def test_unknown_project_refuses_public_sources_as_retryable(self, harness):
         harness.pool.seed("alice", "sess-1")
         harness.pool.projects = {}
         r = harness.client.post(
@@ -1193,7 +1193,23 @@ class TestDataClassGate:
             json={"web_policy": "public", "source_refs": ["openai-main"], "project": "proj-ghost"},
             headers=H,
         )
-        assert r.status_code == 200, r.text  # absent row → no gate (never invented)
+        assert r.status_code == 503, r.text
+        assert r.headers["x-platform-error-code"] == "companionvenue.unavailable"
+        assert "data_class_unreadable" in r.json()["detail"]
+        assert not harness.jobs.created
+
+    def test_unknown_project_starts_with_the_sites_own_model(self, harness):
+        own = _meta("own-model", allow_host="https://models.example.org")
+        own.provider_kind = "vllm"
+        harness.service._sealed = FakeSealed({("alice", "own-model"): own})
+        harness.service.host_registry = _sensitive_front()
+        harness.pool.seed("alice", "sess-1")
+        r = harness.client.post(
+            "/umrs/companion/sessions/sess-1/venue/start",
+            json={"web_policy": "public", "source_refs": ["own-model"], "project": "proj-ghost"},
+            headers=H,
+        )
+        assert r.status_code == 200, r.text
 
     def test_sensitive_project_admits_institutional_source(self, harness):
         """ADR-062 amendment (2026-10-15): an institutional host (the site's

@@ -99,10 +99,12 @@ def _route(
         ocr_stage.require_backend(project_id)
     except ocr_stage.OcrSkipped as exc:
         result.skipped_stages.extend(_skipped(src["artifact_id"], exc) for src in scans)
-    else:
-        for src in scans:
-            job_id = _enqueue(job, project_id, src)
-            result.ocr_jobs.append({"artifact_id": src["artifact_id"], "job_id": job_id})
+        return
+    except ocr_stage.OcrFailed as exc:
+        logger.warning("OCR model not chosen yet, the OCR job asks again: %s", exc)
+    for src in scans:
+        job_id = _enqueue(job, project_id, src)
+        result.ocr_jobs.append({"artifact_id": src["artifact_id"], "job_id": job_id})
 
 
 def _unlist_settled(result: Any) -> None:

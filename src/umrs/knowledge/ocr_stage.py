@@ -87,8 +87,10 @@ def role_names() -> str:
 
 def require_backend(project_id: str) -> Any:
     """The project's admitted OCR backend, or :class:`OcrSkipped` by name.
-    A sensitive project is never given a public one."""
+    A sensitive project is never given a public one; a project whose class
+    cannot be read raises :class:`OcrFailed`, so the job tries again."""
     from umrs.orchestrator.registry_route import RegistryRouteRefused
+    from umrs.shared.endpoint_locality import SOURCE_CLASS_REFUSED
 
     from .ocr import RoutedOCRBackend
 
@@ -96,6 +98,8 @@ def require_backend(project_id: str) -> Any:
         backend = RoutedOCRBackend(project_id).backend()
     except RegistryRouteRefused as exc:
         logger.warning("OCR refused: %s", exc)
+        if exc.reason != SOURCE_CLASS_REFUSED:
+            raise OcrFailed(f"scanned PDF not read: {exc}") from exc
         raise OcrSkipped(
             exc.reason,
             "scanned PDF not read: this project is sensitive and the only OCR "

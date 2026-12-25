@@ -34,6 +34,7 @@ from umrs.orchestrator.registry_route import (
     RegistryRouteRefused,
     resolve_registry_endpoint,
 )
+from umrs.shared.endpoint_locality import SOURCE_CLASS_REFUSED
 from umrs.shared.storage.s3_config import S3Config, get_s3_config
 from umrs.shared.storage.s3_presign import (
     generate_presigned_get,
@@ -195,6 +196,8 @@ def _resolve_endpoint(
     try:
         endpoint = resolve_registry_endpoint(project_id, role="any", rows=candidates)
     except RegistryRouteRefused as exc:
+        if exc.reason != SOURCE_CLASS_REFUSED:  # unreadable class: 503, try again
+            raise_typed(PlatformError.llm("unavailable", str(exc)), cause=exc)
         raise_typed(PlatformError.vision("not_found", str(exc)), cause=exc)
     if endpoint is None:
         separator = ": " if endpoint_id else " for "

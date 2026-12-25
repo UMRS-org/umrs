@@ -1108,9 +1108,9 @@ class StepRouter:
         refused row was the only match, else "none found"."""
         refused = self._refused_model(step, project_id)
         if refused:
-            from umrs.orchestrator.registry_route import RegistryRouteRefused
+            from umrs.orchestrator.registry_route import refusal
 
-            reason = str(RegistryRouteRefused(project_id or "", refused))
+            reason = str(refusal(project_id or "", refused))
             return StepRoutingError(f"Step '{step.name}': {reason}. {_START_ONE_HINT}")
         return StepRoutingError(
             f"Step '{step.name}' requires "

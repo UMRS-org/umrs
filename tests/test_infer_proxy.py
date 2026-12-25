@@ -392,8 +392,7 @@ class _FakeCur:
         self._project = params[0]
 
     def fetchone(self):
-        val = self._rows.get(self._project)
-        return (val,) if val else None
+        return (self._rows[self._project],) if self._project in self._rows else None
 
 
 class _FakeConn:
@@ -476,21 +475,38 @@ class TestSourceClassGate:
         )
         assert resp.status_code == 200
 
-    def test_lookup_failure_never_blocks(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("pool", "cause"),
+        [
+            (_FakePool(fail=True), "database read failed"),
+            (_FakePool({}), "not registered"),
+            (None, "no database connection"),
+        ],
+    )
+    def test_an_unreadable_class_refuses_a_public_source(self, monkeypatch, pool, cause):
+        """Nothing is sent, and the answer says to try again."""
+        resp, seen, broker = self._chat(monkeypatch, lease=_lease(project="proj-x"), pool=pool)
+        body = resp.json()
+        assert (resp.status_code, body["error"]) == (503, "data_class_unreadable")
+        assert cause in body["message"] and "Try again" in body["message"]
+        assert resp.headers["retry-after"] == "5"
+        assert not seen
+        assert ("deny", "data_class_unreadable") in broker.ops
+
+    def test_an_unreadable_class_does_not_stop_an_institutional_source(self, monkeypatch):
         resp, _seen, _broker = self._chat(
             monkeypatch,
             lease=_lease(project="proj-x"),
             pool=_FakePool(fail=True),
+            allow_host="https://api.rikyu.r-ccs.riken.jp",
         )
-        assert resp.status_code == 200
+        assert resp.status_code == 200, resp.text
 
-    def test_absent_row_no_gate(self, monkeypatch):
+    def test_a_row_without_a_class_keeps_its_meaning(self, monkeypatch):
         resp, _seen, _broker = self._chat(
-            monkeypatch,
-            lease=_lease(project="proj-unknown"),
-            pool=_FakePool({}),
+            monkeypatch, lease=_lease(project="proj-x"), pool=_FakePool({"proj-x": None})
         )
-        assert resp.status_code == 200
+        assert resp.status_code == 200, resp.text
 
     # ADR-062 amendment (2026-10-15) through the request path (F9 of the
     # wave-2 review: the admission was only unit-tested at the helper).
