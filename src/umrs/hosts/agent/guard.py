@@ -23,6 +23,7 @@ from collections.abc import Callable
 from dataclasses import MISSING, dataclass, field, fields
 from typing import Any
 
+from umrs.hosts.inline import worker_run_args
 from umrs.hosts.runtime import SandboxConfig, WorkerSpec
 
 ASSIGNMENT_ID = re.compile(r"asg-[0-9a-f]{32}")
@@ -44,10 +45,18 @@ _MEMORY = re.compile(r"[1-9][0-9]{0,5}[kmg]")
 _CPUS = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,3})?")
 _NAME = re.compile(r"[A-Za-z0-9@._:/+-]{0,128}")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
-#: What the runtime sets for the worker: the way out of the sandbox.
-RESERVED_ENV = frozenset(
-    {"OPENAI_BASE_URL", "ANTHROPIC_BASE_URL", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"}
-)
+
+
+def _runtime_env() -> frozenset[str]:
+    """The variables the launch code itself sets for a worker, read from the
+    arguments it builds: they are the way out of the sandbox."""
+    probe = SandboxConfig("probe", "", (), "", "", "")
+    argv = worker_run_args(probe, WorkerSpec(image="probe")).argv
+    pairs = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--env"]
+    return frozenset(pair.partition("=")[0].upper() for pair in pairs)
+
+
+RESERVED_ENV = _runtime_env()
 _ASSIGNMENT_KEYS = frozenset(
     {"assignment_id", "session_id", "role", "sandbox", "worker", "lease"}
 )

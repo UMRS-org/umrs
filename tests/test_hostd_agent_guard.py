@@ -164,6 +164,12 @@ def test_every_field_of_the_sandbox_config_has_a_rule(rig):
             read_sandbox({**document, name: object()}, IMAGES)
 
 
+def test_the_reserved_environment_is_what_the_launch_code_sets():
+    from umrs.hosts.agent.guard import RESERVED_ENV
+
+    assert {"HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"} < RESERVED_ENV and len(RESERVED_ENV) == 5
+
+
 def test_a_default_image_is_checked_like_a_sent_one():
     document = sandbox_document(sandbox())
     del document["nginx_image"]
