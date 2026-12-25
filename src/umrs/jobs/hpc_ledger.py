@@ -148,13 +148,30 @@ def _gpu_resources(args: list[str]) -> tuple[int, bool]:
     return 0, True
 
 
-def _entry_tasks(entry: str) -> int:
-    """The tasks one entry of ``--array`` names; 0 when it is not valid."""
+def _entry_tasks(entry: str) -> range:
+    """The tasks one entry of ``--array`` names; none when it is not valid."""
     match = _ARRAY_ENTRY.fullmatch(entry.strip())
     if match is None:
-        return 0
+        return range(0)
     first, last, step = match.groups()
-    return max(0, (int(last or first) - int(first)) // int(step or 1) + 1)
+    return range(int(first), int(last or first) + 1, int(step or 1))
+
+
+def _array_entries(value: str) -> list[range]:
+    """The entries of an ``--array`` value, without its ``%limit``."""
+    return [_entry_tasks(entry) for entry in re.sub(r"%\d+$", "", value).split(",")]
+
+
+def array_numbers(value: str) -> set[int] | None:
+    """The task numbers an ``--array`` value names, None when unreadable."""
+    entries = _array_entries(value)
+    return set().union(*entries) if all(entries) else None
+
+
+def named_array(sbatch_args: list[str]) -> set[int]:
+    """The task numbers the arguments name; none without a readable ``--array``."""
+    value = _value(sbatch_args, ("--array", "-a"))
+    return array_numbers(value or "") or set()
 
 
 def _array_tasks(args: list[str]) -> int | None:
@@ -163,7 +180,7 @@ def _array_tasks(args: list[str]) -> int | None:
     value = _value(args, ("--array", "-a"))
     if value is None:
         return 1
-    counts = [_entry_tasks(entry) for entry in re.sub(r"%\d+$", "", value).split(",")]
+    counts = [len(entry) for entry in _array_entries(value)]
     return sum(counts) if all(counts) else None
 
 
@@ -398,14 +415,19 @@ def _count(text: str) -> int:
     return int(text) if text.strip().isdigit() else 0
 
 
-def sacct_rows(text: str) -> dict[str, dict[str, str]]:
-    """``sacct -P`` output by job id; the tasks of an array as one row."""
+def job_rows(text: str) -> dict[str, list[dict[str, str]]]:
+    """``sacct -P`` output by job id: every row of a job, one per array task."""
     tasks: dict[str, list[dict[str, str]]] = {}
     for row in filter(None, map(sacct_row, text.splitlines())):
         tasks.setdefault(row["job_id"].split("_")[0], []).append(row)
+    return tasks
+
+
+def sacct_rows(text: str) -> dict[str, dict[str, str]]:
+    """``sacct -P`` output by job id; the tasks of an array as one row."""
     return {
         job: _array_row(rows) if "_" in rows[0]["job_id"] else rows[0]
-        for job, rows in tasks.items()
+        for job, rows in job_rows(text).items()
     }
 
 
@@ -436,8 +458,11 @@ def settle_job_from_sacct(unit: Any, slurm_id: str, text: str) -> None:
 
 __all__ = [
     "SACCT_FIELDS",
+    "array_numbers",
+    "job_rows",
     "job_unit",
     "may_take_whole_nodes",
+    "named_array",
     "partition_is_known",
     "recovery_tag",
     "sacct_command",
