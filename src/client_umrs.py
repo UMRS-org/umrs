@@ -3848,7 +3848,18 @@ def _is_caller_project_action(args) -> bool:
 _HTTPS_ACTIONS = {
     "workflow": (
         "workflow_action",
-        {"run", "status", "results", "manifest", "cancel", "list", "executions", "errors", "logs"},
+        {
+            "run",
+            "status",
+            "results",
+            "manifest",
+            "cancel",
+            "list",
+            "executions",
+            "errors",
+            "logs",
+            "visualize",
+        },
     ),
     "job": ("job_action", {"list", "status", "cancel"}),
     "endpoint": ("endpoint_action", {"list", "status"}),
@@ -4711,7 +4722,7 @@ def _print_https_error(parsed: dict) -> None:
             print(f"  {label}: {parsed[key]}")
 
 
-def _run_https_command(ctx, request, show) -> int:
+def _run_https_command(ctx, request, show, *, json_reply: bool = True) -> int:
     """One command over HTTPS: ``request(transport)`` gives the reply to print.
 
     A refusal or a network failure ends the command. It is not tried again
@@ -4722,15 +4733,17 @@ def _run_https_command(ctx, request, show) -> int:
         parsed = request(transport) if transport else _missing_token_reply(ctx)
     except ValueError as exc:
         parsed = {"status": "error", "message": str(exc)}
-    return _show_https_reply(ctx, parsed, show)
+    return _show_https_reply(ctx, parsed, show, json_reply=json_reply)
 
 
-def _show_https_reply(ctx, parsed: dict, show) -> int:
+def _show_https_reply(ctx, parsed: dict, show, *, json_reply: bool = True) -> int:
     ok = parsed.get("status") == "ok"
-    if ctx.args.output == "json":
+    if ctx.args.output == "json" and json_reply:
         print(_json.dumps(parsed, ensure_ascii=False))
     elif ok:
-        show(parsed)
+        result = show(parsed)
+        if isinstance(result, int):
+            return result
     else:
         _print_https_error(parsed)
     return 0 if ok else 1
@@ -4784,6 +4797,8 @@ def _action_workflow_https(ctx) -> int:
     from umrs.client import workflow_http
 
     action = ctx.args.workflow_action
+    if action == "visualize":
+        return _action_visualize_workflow_https(ctx)
     if action == "logs":
         return _action_workflow_logs_https(ctx)
     show = {
@@ -4802,6 +4817,20 @@ def _action_workflow_https(ctx) -> int:
             action, _workflow_https_result(transport, ctx)
         ),
         show,
+    )
+
+
+def _action_visualize_workflow_https(ctx) -> int:
+    """Read the selected definition over HTTPS, then use the DAG renderer."""
+    from umrs.client import workflow_http
+
+    return _run_https_command(
+        ctx,
+        lambda transport: workflow_http.cli_reply(
+            "list", workflow_http.list_workflows(transport, name=ctx.args.name)
+        ),
+        lambda parsed: _print_workflow_dag(ctx, parsed),
+        json_reply=False,
     )
 
 
@@ -5865,50 +5894,13 @@ def _action_visualize_workflow(ctx):
     args = ctx.args
     client_id = _resolve_control_client_id(ctx.user)
     api = UMRSControlAPI(ctx.control_mq, client_id)
-    wf_name = args.name
-    fmt = args.format
-    exit_code = 0
     try:
-        parsed = api.list_workflows(name=wf_name)
+        parsed = api.list_workflows(name=args.name)
         if parsed.get("status") != "ok":
             print(f"{_red('✗')} {parsed.get('message', 'unknown error')}")
             return 1
-        workflows = parsed.get("workflows", [])
-        if not workflows:
-            print(f"{_red('✗')} Workflow '{wf_name}' not found")
-            return 1
-        wf = workflows[0]
-        steps = wf.get("steps", [])
-        if not steps:
-            print(f"{_red('✗')} Workflow '{wf_name}' has no steps")
-            return 1
-
-        from umrs.pipeline_sdk.dag import DAGScheduler
-        from umrs.pipeline_sdk.workflow import StepSpec
-
-        step_specs: list[StepSpec] = []
-        for s in steps:
-            spec = StepSpec(
-                name=s.get("name", "?"),
-                entrypoint=s.get("entrypoint", ""),
-                config=s.get("config", {}),
-                depends_on=s.get("depends_on"),
-                requires=s.get("requires", []),
-                model=s.get("model"),
-                model_type=s.get("model_type", "llm"),
-            )
-            step_specs.append(spec)
-
-        scheduler = DAGScheduler(step_specs)
-        levels = scheduler.execution_levels()
-
-        if fmt == "dot":
-            _print_dag_dot(step_specs, scheduler, wf_name)
-        else:
-            _print_dag_ascii(step_specs, levels, wf_name)
-
+        return _print_workflow_dag(ctx, parsed)
     except Exception as e:
-        exit_code = 1
         print(
             api_json(
                 status="error",
@@ -5919,9 +5911,64 @@ def _action_visualize_workflow(ctx):
         )
         if args.verbose:
             traceback.print_exc()
+        return 1
     finally:
         ctx.control_mq.close()
-    return exit_code
+
+
+def _print_workflow_dag(ctx, parsed: dict) -> int:
+    """Render a workflow-list reply, reporting definition errors cleanly."""
+    try:
+        return _render_workflow_dag(ctx, parsed)
+    except Exception as e:  # noqa: BLE001 — preserve the CLI's clean visualization errors
+        print(
+            api_json(
+                status="error",
+                action="workflow visualize",
+                message=str(e),
+                output_format=ctx.args.output,
+            )
+        )
+        if getattr(ctx.args, "verbose", False):
+            traceback.print_exc()
+        return 1
+
+
+def _render_workflow_dag(ctx, parsed: dict) -> int:
+    """Render a workflow-list reply with the shared DAGScheduler helpers."""
+    from umrs.pipeline_sdk.dag import DAGScheduler
+    from umrs.pipeline_sdk.workflow import StepSpec
+
+    wf_name = ctx.args.name
+    workflows = parsed.get("workflows", [])
+    if not workflows:
+        print(f"{_red('✗')} Workflow '{wf_name}' not found")
+        return 1
+    steps = workflows[0].get("steps", [])
+    if not steps:
+        print(f"{_red('✗')} Workflow '{wf_name}' has no steps")
+        return 1
+
+    step_specs: list[StepSpec] = []
+    for step in steps:
+        spec = StepSpec(
+            name=step.get("name", "?"),
+            entrypoint=step.get("entrypoint", ""),
+            config=step.get("config", {}),
+            depends_on=step.get("depends_on"),
+            requires=step.get("requires", []),
+            model=step.get("model"),
+            model_type=step.get("model_type", "llm"),
+        )
+        step_specs.append(spec)
+
+    scheduler = DAGScheduler(step_specs)
+    levels = scheduler.execution_levels()
+    if ctx.args.format == "dot":
+        _print_dag_dot(step_specs, scheduler, wf_name)
+    else:
+        _print_dag_ascii(step_specs, levels, wf_name)
+    return 0
 
 
 def _print_dag_ascii(step_specs: list, levels: list[list[int]], wf_name: str) -> None:
