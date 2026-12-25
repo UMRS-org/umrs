@@ -172,6 +172,8 @@ async def find_graph_nodes(
 ) -> dict[str, Any]:
     """Typed rows of one graph (``kg_find``): a read, never a write."""
     scope = _readable_scope(request, graph_id)
+    if body.include_invalidated:
+        scope = _review(request, scope)
     pool = await _knowledge_pool(request)
     try:
         return await _find(pool, scope, body)

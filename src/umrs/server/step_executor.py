@@ -52,7 +52,7 @@ import traceback
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, ClassVar, Protocol
 
 from umrs.core.zmq_security import ZMQSecurityConfig
 from umrs.pipeline_sdk.step import Step, StepContext, StepResult
@@ -370,6 +370,8 @@ class InProcessExecutor:
     """
 
     name: str = "inproc"
+    #: Its steps can read the server's environment, so the site's key too.
+    reads_server_env: ClassVar[bool] = True
 
     def execute(
         self,
@@ -417,6 +419,8 @@ class SubprocessExecutor:
     """
 
     name: str = "subprocess"
+    #: Its steps can read the server's environment, so the site's key too.
+    reads_server_env: ClassVar[bool] = True
     timeout_seconds: float | None = None
     python_executable: str | None = None
 
