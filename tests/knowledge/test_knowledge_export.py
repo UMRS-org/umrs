@@ -1056,6 +1056,59 @@ class TestExportRedaction:
         assert manifest["catalog"]["licence"] == "CC-BY-4.0"
         assert manifest["redacted"] == ["provenance:drop"]
 
+    def test_hash_provenance_redacts_nested_values(self, tmp_path):
+        from umrs.knowledge.bundle_export import _apply_redaction_rules
+
+        def hashed(value: str) -> str:
+            digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+            return f"sha256:{digest[:12]}"
+
+        secrets = ("root-secret", "nested-secret", "list-secret", "deep-secret")
+        manifest = self._manifest(tmp_path)
+        manifest["catalog"]["provenance"] = {
+            "source": secrets[0],
+            "nested": {
+                "value": secrets[1],
+                "items": [
+                    {
+                        "value": secrets[2],
+                        "count": 3,
+                        "active": True,
+                        "missing": None,
+                    },
+                    [secrets[3], 4.5, False],
+                ],
+            },
+            "empty_object": {},
+            "empty_list": [],
+        }
+
+        _apply_redaction_rules(
+            manifest, [{"target": "provenance", "action": "hash"}]
+        )
+
+        assert manifest["catalog"]["provenance"] == {
+            "source": hashed("root-secret"),
+            "nested": {
+                "value": hashed("nested-secret"),
+                "items": [
+                    {
+                        "value": hashed("list-secret"),
+                        "count": 3,
+                        "active": True,
+                        "missing": None,
+                    },
+                    [hashed("deep-secret"), 4.5, False],
+                ],
+            },
+            "empty_object": {},
+            "empty_list": [],
+        }
+        redacted_manifest = json.dumps(manifest)
+        for secret in secrets:
+            assert secret not in redacted_manifest
+        assert manifest["redacted"].count("provenance:hash") == 1
+
     def test_no_rules_marks_empty_redacted_list(self, tmp_path):
         from umrs.knowledge.bundle_export import _apply_redaction_rules
 
