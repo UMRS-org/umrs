@@ -494,11 +494,13 @@ def test_the_plane_scan_does_not_name_a_personal_graph(
 
     seen = {}
     for user in ("alice", "bob"):
-        client.headers |= {
-            "X-User-ID": user,
-            "X-Verified-Project-ID": private.w.project,
-            "X-Verified-HMAC": sign_claims(_SECRET, user, private.w.project, False),
-        }
+        client.headers.update(
+            {
+                "X-User-ID": user,
+                "X-Verified-Project-ID": private.w.project,
+                "X-Verified-HMAC": sign_claims(_SECRET, user, private.w.project, False),
+            }
+        )
         report = _ok(client.get("/umrs/knowledge/reconcile"))
         seen[user] = (private.name in json.dumps(report), sum(report["counts"].values()))
     assert (seen["alice"][0], seen["bob"][0]) == (True, False)
