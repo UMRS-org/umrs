@@ -8,7 +8,6 @@ import stat
 from pathlib import Path
 
 import pytest
-
 from umrs.shared.storage import user_s3cfg
 
 
