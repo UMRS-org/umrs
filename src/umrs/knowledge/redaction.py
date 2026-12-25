@@ -244,10 +244,10 @@ _REPLACE_NODES_SQL = """WITH gone AS (
     DELETE FROM knowledge_nodes t
      WHERE t.node_id = ANY(@keys::text[]) AND t.project_id = @project RETURNING t.*)
 INSERT INTO knowledge_nodes
-    (node_id, project_id, label, node_type, content, content_hash, graph_id,
+    (node_id, project_id, label, node_type, node_class, content, content_hash, graph_id,
      visibility, status, confidence, created_at, updated_at, scope_path,
      invalidated_at, invalid_reason)
-SELECT knowledge_redacted_id(node_id), project_id, '[redacted]', node_type,
+SELECT knowledge_redacted_id(node_id), project_id, '[redacted]', node_type, node_class,
        jsonb_strip_nulls(jsonb_build_object(
            'redacted', true, 'artifact_id', content->'artifact_id')), '', graph_id,
        visibility, status, confidence, created_at, now(), scope_path, now(), 'redacted'
