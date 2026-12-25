@@ -22,7 +22,8 @@ The server side is off by default (`UMRS_HOST_AGENT_API_ENABLED`).
 One YAML file. It holds no secret.
 
 ```yaml
-server_url: https://umrs.example.org     # https; http only for a loopback address
+server_url: https://umrs.example.org     # the edge; with a path when the site has one: https://umrs.example.org/site-a
+api_prefix: /gw                          # default. /umrs: server_url is the UMRS server on this machine
 site: site-a                             # the site that enrolled the host
 host_id: hostd-1                         # the id the admin enrolled
 key_file: /home/umrs/.config/umrs-hostd/host.key
@@ -44,6 +45,29 @@ certificate checks off, and redirects are never followed.
 `allowed_images` names the worker image and the two sidecar images exactly as
 the site's server sends them. An assignment that names any other image is
 refused on the host.
+
+## What the edge serves
+
+The host makes three kinds of calls, all to `server_url`. The reverse proxy in
+front of UMRS has to map them:
+
+| Path at the edge | Goes to |
+|---|---|
+| `/gw/hosts/<call>` (`enroll`, `heartbeat`, `claim`, `report`, `ack-stop`) | UMRS server, `/umrs/hosts/<call>` |
+| `/gw/hosts/rail/<session>/…` | UMRS server, `/umrs/companion/sessions/<session>/rail/…` |
+| `/gw/hosts/infer/<session>/…` | the inference relay, `/s/<session>/…` |
+
+None of them carries a user login: UMRS checks the host token, and for the
+last two the worker's lease as well. The edge must refuse the last two when
+`x-umrs-host-token` is missing, so that the lease of a sandbox on the front
+cannot be used from outside, and must drop identity headers a caller sends.
+
+The last two are sent by the sidecar of each sandbox, over TLS with the
+certificate checked against `ca_file` (or the system's CA bundle, copied to
+`<session_dir>/<session>/host/ca.pem`). The addresses the server names in an
+assignment (`infer_host`, `rail_upstream`) are those of the front's own
+network and are not used. With `api_prefix: /umrs`, allowed only for a
+loopback `server_url`, they are used as sent.
 
 ## Enroll once
 
@@ -170,6 +194,5 @@ no token: its sidecar configuration and podman arguments are unchanged.
   sent. Podman steps time out after 30 s each.
 - A host starts one sandbox at a time: it is handed a second assignment only
   after it reported the first `started` (or `ended`).
-- The sandbox document's `infer_host` and `rail_upstream` are the addresses
-  the front's own sandboxes use. Whether an agent host reaches them is for
-  the deployment to settle; the agent does not check it.
+- The sidecar looks the edge's name up when it reads its configuration, so a
+  changed address is used after the next token renewal (100 s).

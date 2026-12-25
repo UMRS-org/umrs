@@ -116,7 +116,8 @@ class FakePodman:
 class Wire:
     """The agent's transport: the real routes, in process. ``down`` is a
     server that cannot be reached; ``forged`` replaces or rewrites the next
-    answer of a route, as a compromised server would."""
+    answer of a route, as a compromised server would. ``/gw/hosts/`` is
+    mapped to ``/umrs/hosts/`` as the edge does."""
 
     def __init__(self, site: WorkSite) -> None:
         self.site = site
@@ -130,10 +131,11 @@ class Wire:
 
     def request(self, method: str, path: str, headers: dict[str, str], body: bytes) -> Answer:
         route = path.rsplit("/", 1)[1]
+        assert path in (f"/gw/hosts/{route}", f"/umrs/hosts/{route}")
         self.sent.append((route, dict(headers), body))
         if self.down is True or (self.down and route in self.down):
             raise Unreachable("network:ConnectionRefusedError")
-        r = self.site.http.request(method, path, content=body, headers=headers)
+        r = self.site.http.request(method, f"/umrs/hosts/{route}", content=body, headers=headers)
         answer = Answer(
             r.status_code,
             r.headers.get("x-platform-error-code", ""),

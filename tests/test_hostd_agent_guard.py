@@ -29,12 +29,15 @@ from umrs.hosts.agent.client import (
 )
 from umrs.hosts.agent.config import (
     ConfigError,
+    ca_bundle,
+    check_api_prefix,
     check_server_url,
     create_private_key,
     load_config,
     load_private_key,
 )
 from umrs.hosts.agent.guard import OfferRefused, read_sandbox
+from umrs.hosts.inline import EdgeUplink
 from umrs.hosts.work import sandbox_document
 
 pytest.importorskip("cryptography")
@@ -211,6 +214,37 @@ def test_the_server_url_is_https_unless_loopback(url, code):
 )
 def test_https_and_loopback_urls_pass(url):
     assert check_server_url(url + "/") == url
+
+
+@pytest.mark.parametrize(
+    "url, prefix, code",
+    [
+        ("https://umrs.example", "/api", "api_prefix_invalid"),
+        ("https://umrs.example", "/umrs", "api_prefix_not_local"),
+        ("http://127.0.0.1:8000", "/gw", "server_url_not_https"),
+        ("https://umrs.example/a b", "/gw", "server_url_invalid"),
+        ("https://umrs.example/a;b", "/gw", "server_url_invalid"),
+        ("https://umrs.example/$host", "/gw", "server_url_invalid"),
+        ("https://[::1]:8443", "/gw", "server_url_invalid"),
+    ],
+)
+def test_an_edge_a_sidecar_cannot_use_is_refused(url, prefix, code):
+    with pytest.raises(ConfigError) as refused:
+        check_api_prefix(url, prefix)
+    assert refused.value.code == code
+
+
+def test_the_edge_of_a_site_below_a_path(tmp_path):
+    path = _config_file(tmp_path, tmp_path / "k")
+    path.write_text(path.read_text().replace("umrs.example", "umrs.example:8443/site-a/"))
+    config = load_config(path)
+    assert config.api_prefix == "/gw"
+    assert config.uplink == EdgeUplink("umrs.example:8443", "/site-a")
+
+
+def test_a_ca_file_that_cannot_be_read_is_refused(tmp_path):
+    with pytest.raises(ConfigError, match="ca_file_missing"):
+        ca_bundle(str(tmp_path / "absent.pem"))
 
 
 def test_tls_verification_is_always_on_and_has_no_switch(tmp_path):

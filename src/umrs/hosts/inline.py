@@ -24,6 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from umrs.hosts.runtime import (
     EGRESS_INFER_URL,
@@ -52,8 +53,46 @@ HOST_TOKEN_DIR = "host"
 HOST_TOKEN_FILE = "token.conf"
 HOST_TOKEN_MOUNT = "/etc/nginx/umrs-host"
 HOST_TOKEN_INCLUDE = f"{HOST_TOKEN_MOUNT}/{HOST_TOKEN_FILE}"
+#: The certificates the server is checked against, in the same directory.
+EDGE_CA_FILE = "ca.pem"
 #: Writes the token file into the directory it is given (created by it).
 HostTokenWriter = Callable[[Path], None]
+
+
+@dataclass(frozen=True)
+class EdgeUplink:
+    """The HTTPS edge an agent host's sidecar forwards to (ADR-098 D-3).
+
+    The addresses in a ``SandboxConfig`` are those of the front's own
+    network: another machine cannot reach them, and the worker's lease would
+    cross the network in the clear. An agent host sends both proxied
+    locations to its own configured server instead, always over TLS with the
+    certificate checked. The edge maps the two paths:
+
+        <prefix>/gw/hosts/infer/<session>/…   the inference relay
+        <prefix>/gw/hosts/rail/<session>/…    the worker rail
+    """
+
+    authority: str  # host or host:port
+    prefix: str = ""  # path of the site at that edge, "" or "/site"
+
+    @property
+    def host(self) -> str:
+        """The name the certificate must carry (no port)."""
+        return urlsplit(f"//{self.authority}").hostname or ""
+
+    def proxy_block(self, match: str, family: str, session_id: str) -> str:
+        """Rewrite, target and TLS checks of one proxied location. nginx
+        resolves the name when it reads its configuration, which it does
+        again at every renewal of the host token."""
+        return f"""
+      rewrite ^{match}(.*)$ {self.prefix}/gw/hosts/{family}/{session_id}/$1 break;
+      proxy_pass https://{self.authority};
+      proxy_ssl_verify on;
+      proxy_ssl_verify_depth 4;
+      proxy_ssl_trusted_certificate {HOST_TOKEN_MOUNT}/{EDGE_CA_FILE};
+      proxy_ssl_server_name on;
+      proxy_ssl_name {self.host};"""
 
 
 def _iso_or_none(value: Any) -> str | None:
@@ -105,14 +144,25 @@ def _include_line(path: str) -> str:
 
 
 def render_nginx_conf(
-    cfg: SandboxConfig, *, rail_path: str = "", host_token_include: str = ""
+    cfg: SandboxConfig,
+    *,
+    rail_path: str = "",
+    host_token_include: str = "",
+    uplink: EdgeUplink | None = None,
 ) -> str:
     """Inference-listener nginx.conf (design §3.4). No $http_authorization logged.
 
     ``rail_path``: the worker spec's rail location ("" = no rail listener).
     ``host_token_include``: a file, as the nginx container sees it, that sets
-    the host token header in both proxied locations ("" = none, and the
-    text is the inline mode's, byte for byte)."""
+    the host token header in both proxied locations.
+    ``uplink``: the edge an agent host forwards to instead of the front's
+    own addresses. With neither, the text is the inline mode's, byte for
+    byte."""
+    infer = (
+        uplink.proxy_block("/", "infer", cfg.session_id)
+        if uplink
+        else _infer_tls_block(cfg)
+    )
     return f"""worker_processes 1;
 error_log stderr warn;
 pid /tmp/nginx.pid;
@@ -127,10 +177,10 @@ http {{
     access_log /dev/stdout sess;
     client_max_body_size 512m;
     location / {{
-{_infer_tls_block(cfg)}
+{infer}
       proxy_http_version 1.1;
       proxy_set_header Connection "";
-      proxy_set_header Host {cfg.infer_host};
+      proxy_set_header Host {uplink.authority if uplink else cfg.infer_host};
       proxy_buffering off;
       proxy_request_buffering off;
       proxy_cache off;
@@ -143,12 +193,15 @@ http {{
     listen 8443;
     return 404;  # ingress listener placeholder — gateway-side routing lands with venue wiring
   }}
-{_rail_server_block(cfg, rail_path, host_token_include)}}}
+{_rail_server_block(cfg, rail_path, host_token_include, uplink)}}}
 """
 
 
 def _rail_server_block(
-    cfg: SandboxConfig, rail_path: str, host_token_include: str = ""
+    cfg: SandboxConfig,
+    rail_path: str,
+    host_token_include: str = "",
+    uplink: EdgeUplink | None = None,
 ) -> str:
     """Worker rail listener (design §1.1 worker principal; flow matrix row
     "sidecar → UMRS API (renew, journal)").
@@ -157,15 +210,19 @@ def _rail_server_block(
     header is cleared so the sandbox can never present one — the API
     authenticates the rail by the lease token alone.
     """
-    if not cfg.rail_upstream or not rail_path:
+    if not rail_path or not (uplink or cfg.rail_upstream):
         return ""
-    host = cfg.rail_upstream.split(":", 1)[0]
+    if uplink:
+        host = uplink.authority
+        target = uplink.proxy_block(rail_path, "rail", cfg.session_id)
+    else:
+        host = cfg.rail_upstream.split(":", 1)[0]
+        target = f"\n      proxy_pass http://{cfg.rail_upstream};"
     return f"""  server {{
     listen {cfg.rail_port};
     access_log /dev/stdout sess;
     client_max_body_size 64m;
-    location {rail_path} {{
-      proxy_pass http://{cfg.rail_upstream};
+    location {rail_path} {{{target}
       proxy_http_version 1.1;
       proxy_set_header Connection "";
       proxy_set_header Host {host};
@@ -390,7 +447,9 @@ class InlineHostRuntime:
 
     ``host_token`` is given by an agent host only (see
     :data:`HOST_TOKEN_DIR`): the sidecar then includes the token file it
-    writes. Without it nothing below differs from the inline mode."""
+    writes. So is ``uplink``, the edge that sidecar forwards to; it needs
+    the certificates ``host_token`` writes beside the token. Without them
+    nothing below differs from the inline mode."""
 
     def __init__(
         self,
@@ -399,12 +458,14 @@ class InlineHostRuntime:
         podman: PodmanRunner = default_podman_runner,
         session_root: Path = SESSION_DIR_ROOT,
         host_token: HostTokenWriter | None = None,
+        uplink: EdgeUplink | None = None,
     ) -> None:
         self._broker = broker
         self._worker_spec = worker_spec
         self._podman = podman
         self._root = Path(session_root)
         self._host_token = host_token
+        self._uplink = uplink
         self._controllers: frozenset[str] | None = None
         self._controllers_probed = False
 
@@ -504,7 +565,10 @@ class InlineHostRuntime:
         # Written before nginx starts: a missing include stops it.
         self._host_token(session_dir / HOST_TOKEN_DIR)
         return render_nginx_conf(
-            cfg, rail_path=rail_path, host_token_include=HOST_TOKEN_INCLUDE
+            cfg,
+            rail_path=rail_path,
+            host_token_include=HOST_TOKEN_INCLUDE,
+            uplink=self._uplink,
         )
 
     def _nginx_host_args(
