@@ -80,9 +80,6 @@ def _counts_gpus(named: dict[str, str]) -> bool:
     if len(gpu) != 1:
         return False
     multiplier = _GPU_OPTIONS[gpu[0]]
-    # The ledger counts --gres once, and Slurm gives it to every node.
-    if gpu[0] == "--gres":
-        return _multiplicity(named.get("--nodes", "0")) == 1
     return multiplier is None or multiplier in named
 
 

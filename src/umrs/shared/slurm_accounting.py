@@ -25,6 +25,22 @@ _GPU_TRES_RE = re.compile(
     r"\s*(?:gres[:/])?gpu(?::([A-Za-z0-9_.-]*[A-Za-z_.-][A-Za-z0-9_.-]*))?[=:](\d+)\s*"
 )
 
+#: States a job never leaves once Slurm reports them (build spec §8). The
+#: lane asks ``--no-requeue``, so NODE_FAIL / PREEMPTED do not come back.
+TERMINAL_FAILURES = frozenset(
+    {
+        "FAILED",
+        "CANCELLED",
+        "TIMEOUT",
+        "OUT_OF_MEMORY",
+        "NODE_FAIL",
+        "PREEMPTED",
+        "BOOT_FAIL",
+        "DEADLINE",
+    }
+)
+TERMINAL_STATES = TERMINAL_FAILURES | {"COMPLETED"}
+
 
 def parse_slurm_elapsed(text: str) -> float | None:
     """Parse a sacct Elapsed value to seconds; ``None`` when unparseable."""

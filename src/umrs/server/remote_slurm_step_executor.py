@@ -62,13 +62,12 @@ from typing import Any, BinaryIO, ClassVar
 from umrs.orchestrator import partition_choice as pc
 from umrs.orchestrator.ssh_control import SSHControlConfig, SSHControlManager
 from umrs.pipeline_sdk.step import StepContext, StepResult
+from umrs.shared.slurm_accounting import TERMINAL_FAILURES, TERMINAL_STATES
 
 from .slurm_step_executor import (
     ENDPOINT_CREDENTIAL_FILE,
     STAGED_GPU_DEVICES,
     STAGED_GPU_FLAGS,
-    TERMINAL_FAILURES,
-    TERMINAL_STATES,
     UNKNOWN,
     UNREACHABLE,
     UNREACHABLE_BUDGET_SEC,

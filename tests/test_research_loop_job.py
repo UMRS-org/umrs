@@ -333,7 +333,7 @@ class TestChecker:
         class _Ssh:
             async def run_remote(self, command, **_kw):
                 commands.append(command)
-                row = "777|COMPLETED|00:05:00|cpu=2,gres/gpu=1|2|2026-11-09T01:00:00|2026-11-09T01:05:00\n"
+                row = "777|COMPLETED|00:05:00|cpu=2,gres/gpu=1|2|2026-11-09T01:00:00|2026-11-09T01:05:00|gpu\n"
                 return SimpleNamespace(stdout=row)
 
         async def factory():

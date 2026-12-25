@@ -3,7 +3,8 @@
 The design: the client never talks to a scheduler. The companion's
 ``hpc_submit`` hands the script to UMRS as a durable job; the server
 submits it on the login node via the SSH ControlMaster and owns the
-lifecycle mapping (squeue/sacct → attempt states).
+lifecycle mapping (squeue/sacct → attempt states). A job array gets one
+status from all its tasks (:mod:`.hpc_array`).
 
 Ref grammar: ``hpc_script|script=<path>|slurm=<job-id>`` (slurm is the
 scheduler-side id; the durable job id remains the caller's handle).
@@ -21,22 +22,11 @@ import shlex
 from collections.abc import Mapping
 from typing import Any
 
+from .hpc_array import MISSING_SINCE, array_result, is_terminal
 from .models import Job, JobAttempt, JobType
 from .monitor import AttemptCheckResult, BackendStatusChecker
 
 _SLURM_SUBMIT_RE = re.compile(r"Submitted batch job (\d+)")
-
-# squeue states → running (anything not terminal). sacct states → terminal map.
-_SACCT_TERMINAL = {
-    "COMPLETED": "succeeded",
-    "FAILED": "failed",
-    "CANCELLED": "failed",
-    "CANCELLED+": "failed",
-    "TIMEOUT": "failed",
-    "NODE_FAIL": "failed",
-    "OUT_OF_MEMORY": "failed",
-    "PREEMPTED": "failed",
-}
 
 
 def _valid_sbatch_args(args: object) -> bool:
@@ -77,13 +67,46 @@ def _flag_value(args: list[str], index: int, flags: tuple[str, ...]) -> str | No
     return None
 
 
+#: The ``sbatch`` options that take the next argument as their value. Those
+#: with an optional value (``--exclusive[=user]``) do not.
+_TAKES_VALUE = re.compile(
+    r"""
+    -[ABCDFGJLMNSabcdeimnopqtwx] | --(?:
+        account | acctg-freq | array | batch | bb | bbf | begin | chdir |
+        cluster-constraint | clusters | comment | constraint | container |
+        container-id | core-spec | cores-per-socket | cpu-freq | cpus-per-gpu |
+        cpus-per-task | deadline | delay-boot | dependency | distribution | error |
+        exclude | export | export-file | extra | extra-node-info | gid | gpu-bind |
+        gpu-freq | gpus | gpus-per-node | gpus-per-socket | gpus-per-task | gres |
+        gres-flags | hint | input | job-name | kill-on-invalid-dep | licenses |
+        mail-type | mail-user | mcs-label | mem | mem-bind | mem-per-cpu |
+        mem-per-gpu | mincpus | network | nodefile | nodelist | nodes | ntasks |
+        ntasks-per-core | ntasks-per-gpu | ntasks-per-node | ntasks-per-socket |
+        open-mode | output | partition | power | prefer | priority | profile | qos |
+        reservation | segment | signal | sockets-per-node | switches | thread-spec |
+        threads-per-core | time | time-min | tmp | tres-bind | tres-per-task | uid |
+        wait-all-nodes | wckey | wrap
+    )
+    """,
+    re.VERBOSE,
+)
+
+
+def option_value(args: list[str], flags: tuple[str, ...]) -> str | None:
+    """The last value *args* give one of *flags*. The value of another option
+    (``--comment -a0-9``) is not read as an option."""
+    found = None
+    index = 0
+    while index < len(args):
+        found = _flag_value(args, index, flags) or found
+        index += 2 if _TAKES_VALUE.fullmatch(args[index]) else 1
+    return found
+
+
 def sbatch_account(sbatch_args: list[str]) -> str | None:
     """The Slurm account the user's ``sbatch_args`` charge, or None (the
     login's default account, which the server does not know)."""
-    found = None
-    for index in range(len(sbatch_args)):
-        found = _flag_value(sbatch_args, index, ("--account", "-A")) or found
-    return found or None
+    return option_value(sbatch_args, ("--account", "-A"))
 
 
 def job_hpc_identity(job: Job) -> Any:
@@ -187,19 +210,32 @@ def _parse_ref(ref: str) -> tuple[str, str]:
     return script, slurm
 
 
-async def _slurm_state(ssh, slurm_id: str) -> str:
-    """squeue → sacct state for one slurm job id; '' when unknown everywhere."""
-    q = await ssh.run_remote(
-        f"squeue -h -j {shlex.quote(slurm_id)} -o %T 2>/dev/null", timeout=30
-    )
-    state = q.stdout.strip().splitlines()[0].strip() if q.stdout.strip() else ""
-    if state:
-        return state
-    a = await ssh.run_remote(
-        f"sacct -n -j {shlex.quote(slurm_id)} -o State 2>/dev/null | head -1",
-        timeout=30,
-    )
-    return a.stdout.strip().splitlines()[0].strip() if a.stdout.strip() else ""
+def _id_and_state(line: str) -> tuple[bool, str]:
+    """Whether a ``<job id> <state>`` line is of an array (``77_3``), and its state.
+
+    ``sacct`` adds the person to a cancelled job: ``CANCELLED by 1000``."""
+    fields = line.split()
+    return len(fields) > 1 and "_" in fields[0], fields[min(1, len(fields) - 1)]
+
+
+async def _slurm_state(ssh, slurm_id: str) -> tuple[str, bool]:
+    """squeue → sacct state for one slurm job id; '' when unknown everywhere.
+
+    True with it: an array none of whose tasks is in the queue any more, so
+    this state of one task is not the array's."""
+    job = shlex.quote(slurm_id)
+    q = await ssh.run_remote(f"squeue -h -j {job} -o '%i %T' 2>/dev/null", timeout=30)
+    rows = [_id_and_state(line) for line in q.stdout.splitlines() if line.strip()]
+    for _, state in rows:
+        if not is_terminal(state):
+            return state, False
+    if not rows:
+        a = await ssh.run_remote(
+            f"sacct -n -j {job} -o JobID%30,State%30 2>/dev/null | head -1", timeout=30
+        )
+        rows = [_id_and_state(line) for line in a.stdout.splitlines() if line.strip()]
+    array, state = rows[0] if rows else (False, "")
+    return state, array
 
 
 class HpcScriptStatusChecker(BackendStatusChecker):
@@ -224,15 +260,47 @@ class HpcScriptStatusChecker(BackendStatusChecker):
         if not slurm_id:
             return AttemptCheckResult.failed("No slurm job id in the backend ref")
         ssh = await self._ssh_factory()
-        state = await _slurm_state(ssh, slurm_id)
+        state, ended_array = await _slurm_state(ssh, slurm_id)
+        if ended_array:
+            return await _check_array(ssh, slurm_id, attempt, job)
         if state in ("", "UNKNOWN"):
             return AttemptCheckResult.failed(
                 f"Slurm job {slurm_id} not found in squeue/sacct (state unknown)"
             )
-        if state not in _SACCT_TERMINAL:
+        if not is_terminal(state):
             return AttemptCheckResult.running(detail=f"slurm state {state}")
         await _settle_ledger(ssh, slurm_id, attempt, job)
         return _terminal_result(state, slurm_id)
+
+
+async def _left_the_queue(ssh: Any, slurm_id: str) -> bool:
+    """Whether ``squeue`` answered that no task is queued or runs. It fails
+    with "Invalid job id" once Slurm has forgotten an ended job; any other
+    failure says nothing."""
+    command = f"squeue -h -j {shlex.quote(slurm_id)} -o '%i %T' 2>&1"
+    q = await ssh.run_remote(command, timeout=30)
+    if q.returncode != 0:
+        return "invalid job id" in q.stdout.lower()
+    lines = filter(str.strip, q.stdout.splitlines())
+    return all(is_terminal(_id_and_state(line)[1]) for line in lines)
+
+
+async def _check_array(
+    ssh: Any, slurm_id: str, attempt: JobAttempt, job: Job
+) -> AttemptCheckResult:
+    """The status of an array from all its tasks; its end settles the ledger."""
+    from .hpc_ledger import sacct_command
+
+    text = (await ssh.run_remote(sacct_command(slurm_id), timeout=30)).stdout
+    args = [str(a) for a in (job.spec or {}).get("sbatch_args") or []]
+    since = attempt.metrics.get(MISSING_SINCE)
+    result = array_result(slurm_id, text, args, since)
+    if since is None and MISSING_SINCE in result.metrics:
+        if not await _left_the_queue(ssh, slurm_id):
+            result.metrics = {}  # the wait for the missing tasks starts later
+    if result.status != "running":
+        await _settle_ledger(ssh, slurm_id, attempt, job, text)
+    return result
 
 
 def _terminal_result(state: str, slurm_id: str) -> AttemptCheckResult:
@@ -246,10 +314,11 @@ def _terminal_result(state: str, slurm_id: str) -> AttemptCheckResult:
 
 
 async def _settle_ledger(
-    ssh: Any, slurm_id: str, attempt: JobAttempt, job: Job
+    ssh: Any, slurm_id: str, attempt: JobAttempt, job: Job, text: str | None = None
 ) -> None:
     """The terminal ``sacct`` row (Elapsed, AllocTRES, AllocCPUS) settles
-    the attempt's ledger row; best-effort (the sweep recovers a miss)."""
+    the attempt's ledger row; best-effort (the sweep recovers a miss).
+    *text* is that output when it was read already."""
     import logging
 
     from .hpc_ledger import job_unit, sacct_command, script_tag, settle_from_sacct
@@ -263,8 +332,9 @@ async def _settle_ledger(
             lane="hpc_script",
             tag=script_tag(dict(job.spec or {})),
         )
-        row = await ssh.run_remote(sacct_command(slurm_id), timeout=30)
-        settle_from_sacct(unit, row.stdout)
+        if text is None:
+            text = (await ssh.run_remote(sacct_command(slurm_id), timeout=30)).stdout
+        settle_from_sacct(unit, text)
     except Exception:
         logging.getLogger(__name__).warning(
             "hpc_script: ledger of %s not settled", slurm_id, exc_info=True

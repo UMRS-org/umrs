@@ -204,8 +204,8 @@ def test_monitor_applies_backend_cancellation_to_the_durable_job():
     store = MagicMock()
     store.get_job.return_value = job
 
-    def cancel_job(job_id, reason="user_cancelled"):
-        assert job_id == job.job_id
+    def cancel_job(job_id, reason="user_cancelled", *, attempt_id=None):
+        assert (job_id, attempt_id) == (job.job_id, attempt.attempt_id)
         job.status = JobStatus.CANCELLED
         job.active_attempt_id = None
         attempt.status = AttemptStatus.FAILED
@@ -224,7 +224,9 @@ def test_monitor_applies_backend_cancellation_to_the_durable_job():
     assert job.active_attempt_id is None
     assert attempt.status is AttemptStatus.FAILED
     assert attempt.exit_reason == "cancelled: stop requested"
-    store.cancel_job.assert_called_once_with(job.job_id, reason="stop requested")
+    store.cancel_job.assert_called_once_with(
+        job.job_id, reason="stop requested", attempt_id=attempt.attempt_id
+    )
     store.mark_attempt_failed.assert_not_called()
     assert _run(registry.get(ctx.attempt_id), registry) is None
 
