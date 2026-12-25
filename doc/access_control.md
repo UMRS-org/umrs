@@ -117,7 +117,17 @@ has other readers. The run stays successful and keeps its outputs; its receipt
 (`GET /umrs/jobs/{id}/receipt`) lists a failed `knowledge_ingest` job, and that
 job's `exit_reason` names the refusal. An admin can retry the job later. The
 check runs once at the start of each job: a change while a job writes takes
-effect at the next one.
+effect at the next one. The failed ingest job adds no failure record to the
+default graph. A run that itself fails is recorded there, as any other run.
+
+What the check can see depends on the site. An archived or moved graph is
+always noticed. A person who was removed from the project is noticed only with
+`UMRS_PROJECT_MEMBERSHIP=enforce`. Below that, which is the default, no
+membership record is read, and the outputs of their running workflow are still
+added to a project graph.
+
+A repeated commit of a plan answers the run already started, also when its
+graph was archived or lost in between.
 
 | Code | Status | Meaning |
 |---|---|---|

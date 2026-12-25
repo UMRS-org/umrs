@@ -1511,6 +1511,30 @@ def _existing_durable_job(
     return _serialized_durable_job(store, job) if job is not None else None
 
 
+def _run_graph(
+    job_backend: DurableJobCommandBackend | None,
+    existing_job: dict[str, Any] | None,
+    graph_id: Any,
+    **identity: Any,
+) -> str | None:
+    """The graph a run names, checked. A repeated plan commit is answered from
+    the caller's own row of that plan (*identity*), whatever became of the
+    graph since: it starts nothing, and each job that writes checks again."""
+    if (
+        graph_id
+        and existing_job
+        and _job_matches_grant_replay(existing_job, allow_planned=True, **identity)
+        and existing_job["spec"].get("graph_id") == graph_id
+    ):
+        return graph_id
+    return admitted_run_graph(
+        getattr(job_backend, "store_pool", None),
+        graph_id,
+        user_id=identity["client_id"],
+        project_id=identity["verified_project"],
+    )
+
+
 def _stamp_graph(spec: dict[str, Any], graph_id: str | None) -> None:
     """Record where the ingest of the outputs writes (plan slice K5); a run
     that names no graph keeps the spec, and so the key, it had."""
@@ -2336,12 +2360,6 @@ def _handle_run_workflow(
             caller_project=caller_project,
             version=payload.get("version"),
         )
-        payload["graph_id"] = admitted_run_graph(
-            getattr(job_backend, "store_pool", None),
-            payload.get("graph_id"),
-            user_id=client_id,
-            project_id=caller_project,
-        )
         # Per-step endpoint policy: the trigger's overrides checked (shape,
         # origin; EndpointPlanRefused is a ValueError with a typed code)
         # before anything is accepted.
@@ -2354,9 +2372,21 @@ def _handle_run_workflow(
             project=caller_project,
             internal=ingest,
         )
+        existing_job = _existing_durable_job(job_backend, params, idempotency_key)
+        payload["graph_id"] = _run_graph(
+            job_backend,
+            existing_job,
+            payload.get("graph_id"),
+            client_id=client_id,
+            workflow_name=str(target.entry.get("name")),
+            params=params,
+            workflow_version=target.version,
+            source_sha256=target.digest,
+            verified_project=caller_project,
+            idempotency_key=idempotency_key,
+        )
     except ValueError as exc:
         return _run_refusal(exc)
-    existing_job = _existing_durable_job(job_backend, params, idempotency_key)
     admission, refused = _hpc_admission(
         target,
         client_id,

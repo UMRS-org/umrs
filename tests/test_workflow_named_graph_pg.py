@@ -62,16 +62,21 @@ class _Site:
             cur.execute(statement, args)
             return cur.fetchall() if cur.description else []
 
-    def finish_run(self, graph_id: str | None, **spec: Any) -> Any:
-        """A successful run hands its one output to the ingest."""
+    def new_run(self, graph_id: str | None, **spec: Any) -> Any:
         spec |= {"graph_id": graph_id} if graph_id else {}
-        run = SimpleNamespace(
+        return SimpleNamespace(
             job_id=f"run-{uuid.uuid4().hex[:8]}",
             project_id=self.project,
             user_id="alice",
             priority=0,
             spec=spec,
         )
+
+    def finish_run(self, graph_id: str | None, **spec: Any) -> Any:
+        return self.succeed(self.new_run(graph_id, **spec))
+
+    def succeed(self, run: Any) -> Any:
+        """A successful run hands its one output to the ingest."""
         ka.enqueue_knowledge_ingest(run, SimpleNamespace(attempt_id="t"), "wf", "*")
         return run
 
@@ -87,6 +92,32 @@ class _Site:
         return asyncio.run(
             backend.submit_job(job, SimpleNamespace(attempt_id="t", metrics={}))
         )
+
+    def upload(self, artifact_id: str) -> None:
+        """The run's bytes, stored before it under another artifact id."""
+        self.sql(
+            "INSERT INTO knowledge_artifacts (artifact_id, content_hash, kind, project_id, "
+            "created_at, updated_at) VALUES (%s, %s, 'document', %s, now()::text, now()::text)",
+            artifact_id,
+            _HASH,
+            self.project,
+        )
+
+    def produced(self) -> list[tuple[str, str]]:
+        """The artifact each produced_by edge of the named graph comes from,
+        and the run it names; both ends have to be in that graph."""
+        return self.sql(
+            "SELECT a.content->>'artifact_id', r.content->>'job_id' FROM knowledge_edges e "
+            "JOIN knowledge_nodes a ON a.node_id = e.source_id AND a.graph_id = e.graph_id "
+            "JOIN knowledge_nodes r ON r.node_id = e.target_id AND r.graph_id = e.graph_id "
+            "WHERE e.relation_type = 'produced_by' AND e.graph_id = %s",
+            self.graph,
+        )
+
+    def artifact_ids(self) -> list[str]:
+        where = "WHERE project_id = %s"
+        rows = self.sql(f"SELECT artifact_id FROM knowledge_artifacts {where}", self.project)
+        return [row[0] for row in rows]
 
     def drain(self) -> None:
         """Run the queued ingest and understand jobs, and those they queue."""
@@ -182,6 +213,58 @@ def test_bytes_the_project_already_holds_still_reach_the_named_graph(site):
     assert artifacts[0][0] == 1
 
 
+def _assert_the_run_is_on_record(site: _Site, run: Any) -> None:
+    """The edge, the contribution and the artifact row all name the run."""
+    (aid,) = site.artifact_ids()
+    assert site.produced() == [(aid, run.job_id)]
+    rows = site.sql(
+        "SELECT c.origin_actor, c.title, a.metadata->>'produced_by_job_id', "
+        "a.metadata->>'workflow' FROM knowledge_artifact_contributions c "
+        "JOIN knowledge_artifacts a USING (artifact_id) WHERE c.graph_id = %s",
+        site.graph,
+    )
+    assert rows == [("workflow", "wf/*", run.job_id, "wf")]
+
+
+def test_a_registry_unreadable_when_the_run_ends_loses_no_provenance(site, monkeypatch):
+    def broken(*_a: Any) -> Any:
+        raise RuntimeError("no connection")
+
+    with monkeypatch.context() as down:
+        down.setattr(GraphRegistryStore, "graph_candidates", broken)
+        run = site.finish_run(site.graph)
+    site.drain()
+    _assert_the_run_is_on_record(site, run)
+
+
+def test_a_retried_ingest_records_the_run_once(site):
+    run = site.finish_run(site.graph)
+    site.run_job(site.sent[0])
+    site.drain()
+    _assert_the_run_is_on_record(site, run)
+
+
+def test_a_run_that_failed_before_has_no_edge_into_the_default_graph(site):
+    run = site.new_run(site.graph)
+    ka.enqueue_ingest_failure(run, attempt_no=1, exit_reason="boom")
+    site.succeed(run)
+    site.drain()
+    _assert_the_run_is_on_record(site, run)
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_a_refused_ingest_is_not_recorded_in_the_default_graph(site, named):
+    site.finish_run(site.graph if named else None)
+    ingest = site.sent[0]
+    site.sql("DELETE FROM knowledge_edges WHERE project_id = %s", site.project)
+    site.sql("DELETE FROM knowledge_nodes WHERE project_id = %s", site.project)
+    failed = SimpleNamespace(
+        job_id="ingest-1", project_id=site.project, user_id="alice", spec=ingest.spec
+    )
+    ka.enqueue_ingest_failure(failed, attempt_no=3, exit_reason=f"graph {site.graph!r} is archived")
+    assert site.graphs_of("knowledge_nodes") == (set() if named else {site.default})
+
+
 def _lose(site: _Site, how: str) -> None:
     change = {"moved": "project_id = 'elsewhere'", "archived": "status = 'archived'"}[how]
     site.sql(f"UPDATE knowledge_graphs SET {change} WHERE graph_id = %s", site.graph)
@@ -204,8 +287,10 @@ def test_a_graph_lost_during_the_run_gets_nothing_and_the_ingest_job_says_so(sit
         site.project,
         site.graph,
     )
-    site.drain()  # a retry of the failed job once the person may write again
+    site.run_job(site.sent.pop(0))  # a retry once the person may write again
+    site.drain()
     assert site.written() == {site.graph}
+    _assert_the_run_is_on_record(site, run)
     site.sql("DELETE FROM knowledge_graphs WHERE graph_id = %s", site.graph)
 
 
@@ -222,14 +307,17 @@ def test_each_later_job_checks_again(site, stage):
     assert after == before
 
 
-def test_deleting_the_artifact_takes_its_node_in_the_named_graph(site):
-    from umrs.knowledge import artifact_delete
+@pytest.mark.parametrize("held", [True, False])
+def test_deleting_the_artifact_leaves_only_the_runs_own_node(site, held):
+    from umrs.knowledge.artifact_delete import delete_artifact_sync
 
-    site.finish_run(site.graph)
-    aid = f"wfart-{site.project}"
-    rows = site.sql(
-        artifact_delete.NODES_SQL.replace("$1", f"'{aid}'")
-        .replace("$2", f"'{site.project}'")
-        .replace("%", "%%")
-    )
-    assert any(row[0].endswith(aid) and row[0] != aid for row in rows)
+    if held:
+        site.upload(f"art-up-{site.project}")
+    run = site.finish_run(site.graph)
+    site.drain()
+    (aid,) = site.artifact_ids()
+    assert site.produced() == [(aid, run.job_id)]
+    delete_artifact_sync(site.db_pool, aid, site.project, lambda: None)
+    left = site.sql("SELECT label FROM knowledge_nodes WHERE project_id = %s", site.project)
+    assert left == [(f"job:{run.job_id}",)]
+    assert site.graphs_of("knowledge_edges") == set()

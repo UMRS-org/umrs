@@ -1169,6 +1169,23 @@ class RunDefinitionRequest(BaseModel):
     )
 
 
+class RunDefinitionTriggerRequest(BaseModel):
+    graph_id: str | None = Field(
+        default=None,
+        description="Refused (workflows.graph_not_supported), as when it is saved",
+    )
+
+
+def _refuse_definition_graph(graph_id: str | None) -> None:
+    if graph_id:
+        raise_typed(
+            PlatformError.workflows(
+                "graph_not_supported",
+                "a run definition stores no graph: trigger the workflow with graph_id",
+            )
+        )
+
+
 def _resolve_definition_for_caller(
     name: str, caller: str, is_admin: bool
 ) -> dict[str, Any]:
@@ -1245,13 +1262,7 @@ async def save_run_definition(
     )
     from ..server.run_definition_registry import save_definition
 
-    if request.graph_id:
-        raise_typed(
-            PlatformError.workflows(
-                "graph_not_supported",
-                "a run definition stores no graph: trigger the workflow with graph_id",
-            )
-        )
+    _refuse_definition_graph(request.graph_id)
     caller = _header_str(x_user_id) or ""
     entry = _definition_target(
         request,
@@ -1414,6 +1425,7 @@ def _refuse_changed_definition(
 def trigger_run_definition(
     name: str,
     scope_request: Request,
+    request_body: RunDefinitionTriggerRequest | None = None,
     x_user_id: str | None = Header(None),
     x_verified_project_id: str | None = Header(None),
     x_verified_is_admin: str | None = Header(None),
@@ -1427,8 +1439,10 @@ def trigger_run_definition(
     saved before ADR-113 runs the default version).
 
     No param overrides are accepted on purpose: a run definition is the
-    reproducibility record; overriding would defeat it.
+    reproducibility record; overriding would defeat it. The body is not
+    read, except that a ``graph_id`` in it is refused by name.
     """
+    _refuse_definition_graph(request_body.graph_id if request_body else None)
     caller = _header_str(x_user_id) or ""
     is_admin = _header_str(x_verified_is_admin) == "true"
     record = _resolve_definition_for_caller(name, caller, is_admin)

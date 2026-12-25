@@ -168,6 +168,29 @@ def test_a_commit_checks_the_graph_again(wf, graphs):  # noqa: F811
     assert store.jobs == {}
 
 
+def test_a_repeated_commit_answers_its_run_whatever_became_of_the_graph(wf, graphs):  # noqa: F811
+    client, store, _ = wf
+    plan = _post(client, "plan", "g-own").json()
+    assert _commit(client, plan).status_code == 200
+    for lost in ({"status": "archived"}, {"project_id": "proj-b"}):
+        graphs["g-own"] = _meta("g-own", **lost)
+        again = _commit(client, plan)
+        assert (again.status_code, again.json().get("existing_run")) == (200, True), again.text
+    assert len(store.jobs) == 1
+
+
+@pytest.mark.parametrize("other", [{"user_id": "bob"}, {"graph": "g-mine"}])
+def test_another_run_behind_the_plan_id_does_not_skip_the_check(wf, graphs, other):  # noqa: F811
+    client, store, _ = wf
+    plan = _post(client, "plan", "g-own").json()
+    assert _commit(client, plan).status_code == 200
+    (job,) = store.jobs.values()
+    job.user_id = other.get("user_id", job.user_id)
+    job.spec["graph_id"] = other.get("graph", "g-own")
+    graphs["g-own"] = _meta("g-own", status="archived")
+    assert _commit(client, plan).headers[CODE] == "workflows.graph_not_active"
+
+
 def test_a_zmq_run_may_not_name_a_graph(wf, graphs):  # noqa: F811
     _, store, _ = wf
     payload = {
@@ -193,6 +216,26 @@ def test_a_run_definition_may_not_name_a_graph(wf):  # noqa: F811
     body = {"name": "nightly", "workflow_name": "relax", "graph_id": "g-own"}
     answer = wf[0].put("/umrs/workflows/run-definitions", json=body, headers=_h())
     assert (answer.status_code, answer.headers[CODE]) == (409, "workflows.graph_not_supported")
+
+
+def test_the_trigger_of_a_run_definition_may_not_name_one_either(wf, graphs):  # noqa: F811
+    client, store, _ = wf
+    body = {"name": "nightly", "workflow_name": "relax", "params": {"steps": 3}}
+    saved = client.put("/umrs/workflows/run-definitions", json=body, headers=_h())
+    assert saved.status_code == 200, saved.text
+    route = "/umrs/workflows/run-definitions/nightly/trigger"
+    answer = client.post(route, json={"graph_id": "g-own"}, headers=_h())
+    assert (answer.status_code, answer.headers[CODE]) == (409, "workflows.graph_not_supported")
+    assert store.jobs == {}
+    for empty in ({}, {"json": {}}):
+        assert client.post(route, headers=_h(), **empty).status_code == 200
+
+
+def test_a_client_may_not_say_which_run_made_an_ingest():
+    from umrs.knowledge.session_turns import client_spec_refusal
+
+    refusal = client_spec_refusal({"sources": [], "produced_by": {"workflow": "wf"}})
+    assert refusal and "produced_by" in refusal
 
 
 @pytest.mark.parametrize("live", [True, False])
