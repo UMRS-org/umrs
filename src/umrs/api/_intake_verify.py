@@ -31,7 +31,7 @@ compare-and-set that comes last; settle and release are keyed on the
 reservation, so a restart or a second process settles or releases once. The
 ingest runs before the move: a repeat finds the ``DATA_INGESTION`` job of
 this object version already there (its idempotency key), and
-``trigger_post_upload_ingestion`` then fires no trigger again.
+``trigger_post_upload_ingestion`` then ingests again but fires no trigger.
 """
 
 from __future__ import annotations

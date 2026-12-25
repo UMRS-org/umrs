@@ -192,7 +192,9 @@ class Ingest:
         self.jobs: list[dict] = []
         self.dispatched: list[dict] = []
 
-    def enqueue(self, **kw):
+    def enqueue(self, *, repeat=False, **kw):
+        if repeat:
+            return "ingest-again"
         if kw in self.jobs:
             raise DuplicateJobError("ingest-1")
         self.jobs.append(kw)
