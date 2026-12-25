@@ -494,11 +494,12 @@ class TestSourceClassGate:
         assert ("deny", "data_class_unreadable") in broker.ops
 
     def test_an_unreadable_class_does_not_stop_an_institutional_source(self, monkeypatch):
+        monkeypatch.setenv("UMRS_INSTITUTIONAL_PROVIDER_HOSTS", "llm.example.ac.jp")
         resp, _seen, _broker = self._chat(
             monkeypatch,
             lease=_lease(project="proj-x"),
             pool=_FakePool(fail=True),
-            allow_host="https://api.rikyu.r-ccs.riken.jp",
+            allow_host="https://llm.example.ac.jp",
         )
         assert resp.status_code == 200, resp.text
 
