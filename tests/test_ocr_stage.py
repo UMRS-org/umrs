@@ -608,7 +608,7 @@ class _TierRows:
     """A connection whose document has these (is file, status) rows."""
 
     def __init__(self, *rows: tuple[bool, str]) -> None:
-        self.rows = [(is_file, status, None, None) for is_file, status in rows]
+        self.rows = [(is_file, status, None, None, "node-1") for is_file, status in rows]
 
     async def fetch(self, *_args: Any) -> list[Any]:
         return self.rows
@@ -627,4 +627,5 @@ def test_ocr_chunks_stay_proposed_and_an_agent_keeps_established_ones(
 ) -> None:
     ocr = chain.OcrChunks({"job_id": "job-ocr"}, [1], [0])
     target = ka._ChunkTarget("art-1", "p1", "", "", FIXED_V0, ocr)
-    assert asyncio.run(ka._chunk_stamp(_TierRows(*rows), target, own)) == expected
+    tier = asyncio.run(ka._chunk_tier(_TierRows(*rows), target, own, 1))
+    assert (tier and tier.stamp) == expected

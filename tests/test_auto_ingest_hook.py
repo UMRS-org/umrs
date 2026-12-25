@@ -313,11 +313,9 @@ class TestAutoIngestIntegration:
 
         # Should never raise
         enqueue_ingest_failure(
-            job_id="job-xyz",
+            MockJob(job_id="job-xyz", user_id="bob", project_id="proj-99"),
             attempt_no=2,
             exit_reason="SIGKILL",
-            user_id="bob",
-            project_id="proj-99",
         )
 
 

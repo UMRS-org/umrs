@@ -114,11 +114,9 @@ def test_failure_node_is_entity_within_allowed_set(
     monkeypatch.setattr(ka, "_open_pool", lambda: _pool_ctx(object()))
 
     ka.enqueue_ingest_failure(
-        job_id="job-x",
+        SimpleNamespace(job_id="job-x", user_id="alice", project_id="default", spec={}),
         attempt_no=2,
         exit_reason="boom",
-        user_id="alice",
-        project_id="default",
     )
 
     failure_nodes = [n for n in CAPTURED if isinstance(n, KnowledgeNode) and "FAILED" in n.label]

@@ -96,6 +96,24 @@ class _Doc:
         )
         return [tuple(row) for row in found]
 
+    def establish(self, where: str = "true") -> None:
+        """A person establishes the chunk nodes that match *where*."""
+        self.sql(
+            "UPDATE knowledge_nodes SET status = 'established' WHERE project_id = $1 "
+            f"AND content->>'kind' = 'chunk' AND {where}",
+            self.project,
+        )
+
+    def vectors_match(self) -> bool:
+        """Whether each chunk has one vector, of the text it holds."""
+        found = self.sql(
+            "SELECT n.content_hash = e.content_hash AND md5(n.search_text) = n.content_hash "
+            "FROM knowledge_nodes n LEFT JOIN knowledge_node_embeddings e USING (node_id) "
+            "WHERE n.project_id = $1 AND n.content->>'kind' = 'chunk'",
+            self.project,
+        )
+        return bool(found) and all(row[0] for row in found)
+
     def texts(self) -> list[str]:
         found = self.sql(
             "SELECT search_text FROM knowledge_nodes WHERE project_id = $1 "
@@ -184,3 +202,52 @@ def test_an_agents_embed_waits_for_a_persons(doc):
             await agent.close()
 
     assert asyncio.run(go())
+
+
+@pytest.mark.parametrize("reviewed", ["true", "content->>'chunk_index' = '0'"])
+def test_a_reindex_updates_established_chunks_of_an_agents_document(doc, reviewed):
+    """Chunks written before they had a tier, or one a person established."""
+    doc.seed("proposed", job_id="job-1", **AGENT)
+    doc.embed("old1 old2", parent_job_id="job-1", **AGENT)
+    doc.establish(reviewed)
+    before = doc.rows()
+    ref = doc.embed("new1 new2 new3", reason="knowledge_reindex")
+    assert doc.texts() == ["new1", "new2", "new3"]
+    assert doc.vectors_match()
+    assert "|embedded=3|skipped=0|" in ref
+    kept = sum(row[0] == "established" for row in before)
+    agents = ("proposed", "agent", "job-1", None)
+    assert doc.rows() == [("established", None, None, None)] * kept + [agents] * (3 - kept)
+    assert doc.rows("knowledge_edges") == [agents] * 3
+
+
+def test_a_chunk_the_store_keeps_keeps_its_vector(doc, monkeypatch):
+    """The upsert has the last word, whatever tier the job read before."""
+    doc.seed("proposed", **AGENT)
+    doc.embed("old1 old2", parent_job_id="job-1", **AGENT)
+    doc.establish("content->>'chunk_index' = '0'")
+    as_read_before = ka._DOCUMENT_TIERS_SQL.replace("n.status", "'proposed'")
+    monkeypatch.setattr(ka, "_DOCUMENT_TIERS_SQL", as_read_before)
+    ref = doc.embed("new1 new2", parent_job_id="job-2", **AGENT)
+    assert doc.texts() == ["old1", "new2"]
+    assert doc.vectors_match()
+    assert "|embedded=1|" in ref and ref.endswith("|kept=1")
+
+
+def test_a_chunk_established_while_an_agents_job_writes(doc, monkeypatch):
+    """The person waits for the job, so the chunk and its vector agree."""
+    doc.seed("proposed", **AGENT)
+    doc.embed("old1 old2", parent_job_id="job-1", **AGENT)
+    write, person = ka._write_chunk, []
+
+    async def with_a_person(*args: Any) -> Any:
+        if not person:
+            person.append(asyncio.create_task(asyncio.to_thread(doc.establish)))
+            await asyncio.sleep(0.5)
+        return await write(*args)
+
+    monkeypatch.setattr(ka, "_write_chunk", with_a_person)
+    doc.embed("new1 new2", parent_job_id="job-2", **AGENT)
+    assert doc.texts() == ["new1", "new2"]
+    assert doc.vectors_match()
+    assert [row[0] for row in doc.rows()] == ["established"] * 2
