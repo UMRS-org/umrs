@@ -91,7 +91,7 @@ def _answer_of(slurm_ids: list[str]) -> _Answer:
     try:
         with ThreadPoolExecutor(1) as thread:
             return thread.submit(lambda: asyncio.run(bounded())).result()
-    except Exception as exc:  # noqa: BLE001 — reported in the answer
+    except Exception as exc:  # reported in the answer
         logger.warning("scancel %s not confirmed", slurm_ids, exc_info=True)
         return _Answer(f"the cluster did not answer ({type(exc).__name__})", None)
 
