@@ -149,6 +149,69 @@ Key files:
 - `src/umrs/knowledge/contributions.py`
 - `src/umrs/knowledge/run_graph.py`
 
+### Erasure Requests
+
+A delete removes a document, and anyone may add it again. An erasure request
+needs more: `POST /umrs/knowledge/redactions` (ADR-118 D-6) replaces content
+and identifiers with `[redacted]` and keeps ids, tombstones and events, so the
+document does not come back. Only an admin, in person: an agent (either actor
+header), a request with a work-level scope and a member get 403.
+
+1. Ask for the dry run. Nothing changes; the answer has the counts per kind,
+   the documents concerned and a `digest`.
+
+   ```json
+   {"project_id": "p-1", "target": {"kind": "artifact", "id": "art-1"}, "reason": "case 7"}
+   ```
+
+   `kind` is `artifact`, `node` or `person` (`id` is then the person's
+   identifier, matched exactly and as a whole word; `@name` and `name.pdf`
+   count). The reason is kept in the audit record and must not name the person.
+
+   For a person, read two more parts of the answer. `replaced_nodes` lists the
+   graph nodes that will be erased whole, with their labels. `similar` counts,
+   by table, the rows that keep another spelling, such as `Name`,
+   `name@site-a.org` or `name-notes`, and lists these spellings. They may be
+   somebody else, so they are not replaced: make a run for each one that is
+   this person.
+2. Send it again with `"dry_run": false` and `"confirm": "<digest>"`. 409 means
+   that the target changed since: nothing was erased, make a new dry run. 503
+   means that the object store does not answer: nothing was erased either.
+3. While the answer says `"done": false`, send the `digest` it returns. One
+   call changes about 50000 rows at most. `error` says where a run stopped;
+   when `digest` is empty, make a new dry run.
+
+| Target | What it means |
+|---|---|
+| `artifact` | The document, its stored file, everything derived from it, and other rows of the project with the same bytes. A scanned PDF and its OCR text go together |
+| `node` | One node and what names it. The document it came from still holds the text; the answer lists it |
+| `person` | The identifier, in every knowledge row of the project. A document whose text or file name names the person is held: nothing is derived from it again, but its stored file may still name them. An upload staged under a name with the identifier is deleted when the document has its own copy. The answer lists these documents, and those that only record the person; redact each as an `artifact` to erase the file |
+
+- Every stored export bundle of the project is deleted, because a signed bundle
+  cannot be edited. Export again afterwards.
+- Files are deleted from the server's store and from the project's own store
+  (a bound project has both), and counted only when they are gone.
+- A bundle import skips the files and catalog rows of documents that the
+  project erased.
+- Who adds an erased document again gets 409 from the upload route, or a failed
+  item `knowledge redacted` in the ingest job; nothing is stored. The record
+  keeps the SHA-256 of the bytes for this. A changed file is a new document.
+- Not reached: exports already downloaded, backups, object versions, logs, job
+  and run records, chats, the rag endpoint's own index, and an original file in
+  a user's bucket. The table in `src/umrs/knowledge/redaction.py` and its
+  `NOT_REACHED` list give the reasons.
+- An erased person who contributed a document is shown as `[redacted]`, and
+  loses the access that came from the replaced identifier in this project.
+  Their account and membership are not changed.
+
+Each run writes one `redacted` row in `knowledge_events` and one audit record
+(`knowledge.redaction_planned` or `knowledge.redacted`): who, the target, the
+reason and the counts, never the text. A person is named there only by the
+marker.
+
+Key files: `src/umrs/knowledge/redaction.py`,
+`src/umrs/api/knowledge_redaction.py`, migration `0178_knowledge_redaction.sql`.
+
 ## Compute Isolation
 
 UMRS orchestrates Mini-RiVault jobs through the selected backend

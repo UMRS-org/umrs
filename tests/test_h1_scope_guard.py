@@ -251,6 +251,10 @@ ALLOWLIST: dict[str, str] = {
         " venue (person = caller); no other person's rows and no project data are read (ADR-112"
         " wave D, 2026-11-09); the project report is GET /umrs/projects/{project_id}/hpc-usage"
     ),
+    "POST /umrs/knowledge/redactions": (
+        "ADMIN-ONLY: an erasure request names any project; is_admin from the HMAC-verified"
+        " request_caller_scope, and agents and work-level scopes are refused first (ADR-118 D-6)"
+    ),
     "POST /umrs/buckets": (
         "NOT-SCOPE: project is a free experiment label in the caller's own <user>.<project>.<alias> bucket name"
         " (ADR-079 D-2); owner is the verified caller, and access changes audit under the caller's verified"

@@ -455,6 +455,9 @@ class _Conn:
     async def __aexit__(self, *_a):
         return False
 
+    async def fetch(self, _sql, *_a):
+        return []  # no document of the bundle was erased here
+
     async def fetchval(self, _sql, *_a):
         return self._column
 

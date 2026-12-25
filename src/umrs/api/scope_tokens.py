@@ -98,6 +98,8 @@ def issue_scope(
             branch=body.branch,
             commit=body.commit,
         )
+        # The first user of a root decides about it later (scope_decisions).
+        store_for(request.app).owner(identity.user_id, identity.project_id, claims.path)
     except ScopeError as exc:
         _refuse(exc)
     return {"status": "ok", "token": token, "scope": claims.record()}

@@ -141,6 +141,34 @@ def _cleanup_staged_bytes(*, client: Any, bucket: str, staged_key: str) -> None:
         logger.warning("staged-bytes cleanup failed for refused upload: %s", staged_key)
 
 
+def _erased_here(pool: Any, project_id: str, content_hash: str) -> bool:
+    """Whether the project erased these bytes on request (ADR-118 D-6)."""
+    from umrs.knowledge.redaction import ERASED_BYTES_SQL
+
+    if pool is None:
+        return False
+    conn = pool.getconn()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(ERASED_BYTES_SQL, (project_id, content_hash))
+            return cur.fetchone() is not None
+    finally:
+        pool.putconn(conn)
+
+
+async def _refuse_erased(
+    request: Request, project_id: str, content_hash: str, *, client: Any, bucket: str, key: str
+) -> None:
+    """409 for an erased document, and its staged bytes go. The ingest would
+    refuse it too, but the uploader hears it at once."""
+    from umrs.knowledge.redaction import ERASED
+
+    pool = getattr(request.app.state, "umrs_db_pool", None)
+    if await asyncio.to_thread(_erased_here, pool, project_id, content_hash):
+        _cleanup_staged_bytes(client=client, bucket=bucket, staged_key=key)
+        raise_typed(PlatformError.knowledge_guard("conflict", ERASED))
+
+
 async def _submit_upload_ingest(
     *,
     bucket: str,
@@ -272,6 +300,14 @@ async def knowledge_upload(
         bucket=config.bucket,
         staged_key=staged_key,
         client=config.get_client(),
+    )
+    await _refuse_erased(
+        request,
+        project_id,
+        content_hash,
+        client=config.get_client(),
+        bucket=config.bucket,
+        key=staged_key,
     )
     # Disk budget: per-user, charged once per unique content hash, refusal
     # is typed quota.disk_bytes_exceeded. Staged bytes are cleaned up on

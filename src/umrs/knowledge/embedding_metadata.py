@@ -47,6 +47,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from umrs.scopes.visibility import current_sql
+
 TARGET_MODEL_KEY = "target_model"
 INDEX_NAME_KEY = "index_name"
 REINDEX_PAYLOAD_KEYS = frozenset({TARGET_MODEL_KEY, INDEX_NAME_KEY})
@@ -120,7 +122,12 @@ def _stale_where(
     clauses, scheme_params = _scheme_clauses(chunk_scheme, project_id)
     stale += clauses
     params += scheme_params
-    where = f"status = 'active' AND ({' OR '.join(stale)})"
+    # Not embedded again: a document held by a redaction (migration 0178), and
+    # one discarded with its scope (0179).
+    where = (
+        "status = 'active' AND NOT coalesce(metadata, '{}'::jsonb) ? 'redacted' "
+        f"AND {current_sql('', tier='tier')} AND ({' OR '.join(stale)})"
+    )
     if project_id:
         where += " AND project_id = %s"
         params.append(project_id)

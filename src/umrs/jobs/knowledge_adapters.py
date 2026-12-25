@@ -1171,6 +1171,7 @@ def _run_ingest_sync(
     success_descs: list[dict[str, Any]] = []
 
     from umrs.knowledge.client_provenance import attach_provenance, attach_scope_path
+    from umrs.knowledge.redaction import discard_refused
 
     for src_spec in source_refs:
         start = len(success_descs)
@@ -1199,6 +1200,7 @@ def _run_ingest_sync(
     stored = _store_artifacts_in_db_sync(
         project_id, success_descs, contributor=_ingest_contributor(job, project_id)
     )
+    discard_refused(s3_client, bucket, project_id, success_descs, stored.failed)
     _drop_rowless(stored, result, success_ids, success_descs)
 
     KnowledgeEvent(
@@ -2495,7 +2497,8 @@ async def _graph_written(
 
 _ARTIFACT_ROW_SQL = (
     "SELECT 1 FROM knowledge_artifacts WHERE artifact_id = $1 "
-    "AND project_id = $2 AND status = 'active'"
+    "AND project_id = $2 AND status = 'active' "
+    "AND NOT coalesce(metadata, '{}'::jsonb) ? 'redacted'"
 )
 
 
@@ -2517,6 +2520,8 @@ async def _artifact_row_absent(store: Any, job: Job, artifact_id: str) -> str:
     """Why the artifact's active row cannot be confirmed in the job's
     project, or why the job's graph takes no more rows of it, or ``""``. A
     probe error answers absent: fail closed, by name."""
+    from umrs.knowledge.redaction import derivation_refusal
+
     project_id = job_project(job)
     graphs = _graph_family(project_id, str(job.spec.get("graph_id") or ""))
     try:
@@ -2525,9 +2530,10 @@ async def _artifact_row_absent(store: Any, job: Job, artifact_id: str) -> str:
         )
         if found:
             return await _contribution_removed(store._pool, artifact_id, graphs)
+        redacted = await derivation_refusal(store._pool, artifact_id)
     except Exception as exc:  # noqa: BLE001 — fail closed, named
         return f"artifact row unreadable: {exc}"
-    return (
+    return redacted or (
         f"artifact row absent: {artifact_id} has no active row in project "
         f"{project_id} (re-ingest it)"
     )
@@ -4574,7 +4580,8 @@ def _chunk_content(
 # locked so that nobody establishes one while the job writes.
 _DOCUMENT_TIERS_SQL = (
     "SELECT n.node_type = 'file', n.status, n.content->>'origin_actor', "
-    "n.content->>'job_id', n.node_id, n.scope_path FROM knowledge_nodes n "
+    "n.content->>'job_id', n.node_id, n.scope_path, n.discard_event "
+    "FROM knowledge_nodes n "
     "WHERE n.node_id IN (SELECT unnest($1::text[]) "
     "UNION SELECT e.source_id FROM knowledge_edges e "
     "WHERE e.target_id = ANY($1::text[]) AND e.relation_type = 'part_of') "
@@ -4657,20 +4664,23 @@ def _stored_stamp(rows: list[Any]) -> dict[str, Any]:
 
 async def _chunk_scope(
     conn: Any, target: _ChunkTarget, job: Any, rows: list[Any]
-) -> str | None:
-    """ADR-108 D-4: the tag of the chunks this write adds. A document's chunks
-    share one: that of its stored proposed chunks, else of its file node (no
-    tag when that is established: everybody sees it); else the job's scope."""
+) -> tuple[str | None, str | None]:
+    """ADR-108 D-4: the tag of the chunks this write adds, and the event that
+    discarded their document (D-5). A document's chunks share both: those of
+    its stored proposed chunks, else of its file node (none when that is
+    established: everybody sees it); else the job's scope."""
     from umrs.knowledge.scope_tagging import document_scope
 
     # The file node (row[0] true) after the chunks.
     stored = sorted((r for r in rows if r[0] or r[1] == "proposed"), key=lambda r: bool(r[0]))
     if stored:
-        return stored[0][5] if stored[0][1] == "proposed" else None
+        first = stored[0]
+        return (first[5], first[6]) if first[1] == "proposed" else (None, None)
     scope = _job_scope(job, target.project_id)
     if scope is None:
-        return None
-    return await document_scope(conn, target.project_id, target.artifact_id, scope[1])
+        return None, None
+    tag = await document_scope(conn, target.project_id, target.artifact_id, scope[1])
+    return tag, None
 
 
 async def _new_chunk_rows(
@@ -4826,6 +4836,7 @@ async def _write_embedded_chunks(
     """
     from umrs.knowledge.chunking import resolve_scheme
     from umrs.knowledge.embedding_metadata import ChunkStamp
+    from umrs.knowledge.scope_tagging import discard_rows
 
     chunks, vectors = embedded.get("chunks") or [], embedded.get("vectors") or []
     if not chunks:
@@ -4851,13 +4862,14 @@ async def _write_embedded_chunks(
             logger.info("embed: %s keeps its established chunks", artifact_id)
             result.skipped += 1
             return
-        scope_tag = await _chunk_scope(conn, target, job, rows)
+        scope_tag, discarded = await _chunk_scope(conn, target, job, rows)
         new = await _new_chunk_rows(conn, target, len(pairs))
         md5s = [
             await _write_chunk(store, conn, target, i, chunk, vector, model_name, tier)
             for i, (chunk, vector) in enumerate(pairs)
         ]
         await _tag_new_rows(conn, project_id, new, scope_tag)
+        await discard_rows(conn, *new, discarded)
         removed = await _drop_chunks_from(conn, target, len(pairs), cap) if pairs else 0
         stale = await _drop_stale_vectors(conn, target, md5s, model_name)
     kept = md5s.count(None)
@@ -4910,7 +4922,8 @@ def _kept_chunks(
 _ARTIFACT_ROW_LOCK_SQL = (
     "SELECT CASE WHEN metadata ? 'ocr' THEN 'ocr' ELSE 'row' END "
     "FROM knowledge_artifacts WHERE artifact_id = $1 "
-    "AND project_id = $2 AND status = 'active' FOR SHARE"
+    "AND project_id = $2 AND status = 'active' "
+    "AND NOT coalesce(metadata, '{}'::jsonb) ? 'redacted' FOR SHARE"
 )
 
 
@@ -4927,8 +4940,11 @@ async def _require_artifact_row(conn: Any, target: _ChunkTarget) -> bool:
         _ARTIFACT_ROW_LOCK_SQL, target.artifact_id, target.project_id
     )
     if not row:
+        from umrs.knowledge.redaction import derivation_refusal
+
         raise _ArtifactRowAbsent(
-            f"artifact row absent: {target.artifact_id} has no active row in "
+            await derivation_refusal(conn, target.artifact_id)
+            or f"artifact row absent: {target.artifact_id} has no active row in "
             f"project {target.project_id}; no chunk written (re-ingest it)"
         )
     graphs = _graph_family(target.project_id, target.graph_id)

@@ -270,9 +270,20 @@ def vouch_refusal(
     contribution (kept, agent, ...) is refused by name: the bytes deduplicate
     to the stored artifact, its contribution keeps its first origin and its
     rows are not re-extracted, so the vouch would change nothing while the
-    receipt said "established" (review of K1 part B, 2026-10-24)."""
+    receipt said "established" (review of K1 part B, 2026-10-24). A discarded
+    text is not in the review list either: a save without a vouch brings it
+    back there, proposed (S-W3c)."""
+    from .contributions import DISCARDED
+
     if save.origin != VOUCHED_ORIGIN or not stored_origins - _ESTABLISHED_ORIGINS:
         return None
+    if DISCARDED in stored_origins:
+        return SessionSaveRefused(
+            "already_saved",
+            "this text was discarded with its work level; a vouch does not bring it "
+            "back. Save it again without the vouch, then establish its rows with "
+            "r4 knowledge review (establish --run <run> or <row-id>).",
+        )
     return SessionSaveRefused(
         "already_saved",
         "this text is already in the graph as proposed (kept or agent-written); "

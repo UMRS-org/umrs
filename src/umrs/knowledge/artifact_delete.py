@@ -75,10 +75,12 @@ STAGED_PREFIX = "knowledge-uploads/{project_id}/"
 #: The artifact id rag.upload mints for a rag document id.
 RAG_ARTIFACT_PREFIX = "artifact-rag-"
 
+#: An erased artifact is already gone; its row keeps the bytes from coming back
+#: (migration 0178).
 LOCK_SQL = (
     "/* artifact_delete:lock_artifact */ "
     "SELECT artifact_id, content_hash, source_ref, metadata FROM knowledge_artifacts "
-    "WHERE artifact_id = $1 AND project_id = $2 FOR UPDATE"
+    "WHERE artifact_id = $1 AND project_id = $2 AND status <> 'redacted' FOR UPDATE"
 )
 #: One arm per provenance, so each reads its own index (0122's
 #: ``(project_id, content->>'artifact_id')`` for the first).

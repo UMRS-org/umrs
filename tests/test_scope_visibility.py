@@ -41,6 +41,7 @@ ROWS: dict[str, tuple[str, str | None]] = {
     "sibling": ("proposed", "s-1/loop-b"),
     "prefix": ("proposed", "s-1/loop"),
     "foreign": ("proposed", OWN),
+    "discarded": ("proposed", OWN),  # and marked so (S-W3c): nobody sees it
 }
 SHARED = {"promoted", "untagged"}
 #: viewer -> (its scope, what it sees)
@@ -99,6 +100,12 @@ class World:
         self.node(self.hub, "hub", '{"kind": "entity"}', ("established", None), self.project)
         for name, tag in ROWS.items():
             self.document(name, tag)
+        for table in ("nodes", "edges", "artifacts"):
+            self.run(
+                f"UPDATE knowledge_{table} t SET discard_event = 'e' "
+                "WHERE status <> 'established' AND to_jsonb(t)::text LIKE %s",
+                f"%{self.project}-discarded%",
+            )
         # Both ends are visible to everybody; the edge itself is a sibling's.
         self.edge("tagged", self.chunk("untagged"), self.chunk("promoted"), ROWS["sibling"])
 
@@ -372,7 +379,7 @@ def test_a_person_finds_every_proposal_on_a_review_surface(
     """ADR-108 D-4: a person must still find and review a loop's proposals."""
     text = REVIEWS[read](http(None), world)
     # The inbox names the promoted row as the end of a sibling's proposed edge.
-    assert world.named(text) == set(ROWS) - {"foreign"}
+    assert world.named(text) == set(ROWS) - {"foreign", "discarded"}
     assert '"scope_path":"s-1/loop-b"' in text  # labelled with where it comes from
 
 

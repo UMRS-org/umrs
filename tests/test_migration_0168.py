@@ -16,11 +16,13 @@ import pytest
 from umrs import migrations
 from umrs.knowledge.events import _VALID_EVENT_TYPES
 
+#: The newest migration that sets the check: it repeats the whole list.
+LATEST = migrations.MIGRATIONS_DIR / "0179_scope_decisions.sql"
 MIGRATION = migrations.MIGRATIONS_DIR / "0168_knowledge_deleted_event.sql"
 
 
 def test_the_check_lists_the_types_the_code_knows() -> None:
-    listed = re.search(r"CHECK \(event_type IN \((.+?)\)\)", MIGRATION.read_text(), re.DOTALL)
+    listed = re.search(r"CHECK \(event_type IN \((.+?)\)\)", LATEST.read_text(), re.DOTALL)
     assert listed
     assert set(re.findall(r"'(\w+)'", listed.group(1))) == set(_VALID_EVENT_TYPES)
 

@@ -43,7 +43,6 @@ from umrs.knowledge.artifact_delete import (
     AsyncpgTx,
     DeleteCaller,
     NotContributor,
-    ObjectStore,
     delete_artifact,
     resolve_document,
 )
@@ -68,8 +67,20 @@ class S3ObjectStore:
     def delete(self, bucket: str, key: str) -> None:
         self._client.delete_object(Bucket=bucket, Key=key)
 
+    def holds(self, bucket: str, key: str) -> bool:
+        """Whether the object is there; raises when the store does not say."""
+        from botocore.exceptions import ClientError
 
-def object_store() -> ObjectStore | None:
+        try:
+            self._client.head_object(Bucket=bucket, Key=key)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] in ("404", "NoSuchKey", "NotFound"):
+                return False
+            raise
+        return True
+
+
+def object_store() -> S3ObjectStore | None:
     """Ingest's client and bucket (``_build_s3_client``); uploads stage in
     ``S3_BUCKET``. None when the store is unreachable."""
     from umrs.jobs.knowledge_adapters import _build_s3_client

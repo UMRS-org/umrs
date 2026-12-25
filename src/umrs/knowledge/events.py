@@ -39,8 +39,10 @@ logger = logging.getLogger(__name__)
 _UNSET: datetime = datetime(1970, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
 
 # Allowed event_type values — keep in sync with SSE/audit consumers and with
-# the CHECK of knowledge_events (migration 0168). A "deleted" row is written by
-# knowledge/artifact_delete.py inside its transaction and has no job id.
+# the CHECK of knowledge_events (migrations 0168, 0178 and 0179). A "deleted" row
+# is written by knowledge/artifact_delete.py, a "redacted" one by
+# knowledge/redaction.py and the "scope_*" ones by knowledge/scope_decisions.py,
+# inside their transactions and without a job id.
 _VALID_EVENT_TYPES: frozenset[str] = frozenset(
     {
         "parsed",
@@ -51,6 +53,9 @@ _VALID_EVENT_TYPES: frozenset[str] = frozenset(
         "failed",
         "resumed",
         "deleted",
+        "redacted",
+        "scope_merged",
+        "scope_discarded",
     }
 )
 

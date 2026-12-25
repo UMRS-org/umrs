@@ -322,12 +322,12 @@ _SHADOW_NODES = (
     " 'aliases_reviewed', jsonb_build_array('nickel iron hydroxide')) AS content,"
     " 'default'::text AS project_id, 'project'::text AS visibility,"
     " 'entity'::text AS node_type, ''::text AS graph_id,"
-    " 'established'::text AS status, NULL::text AS scope_path"
+    " 'established'::text AS status, NULL::text AS scope_path, NULL::text AS discard_event"
 )
 _NO_EDGES = (
     "SELECT ''::text AS source_id, ''::text AS target_id, ''::text AS relation_type,"
     " '{}'::jsonb AS content, ''::text AS project_id, ''::text AS status,"
-    " ''::text AS scope_path WHERE false"
+    " ''::text AS scope_path, NULL::text AS discard_event WHERE false"
 )
 
 
