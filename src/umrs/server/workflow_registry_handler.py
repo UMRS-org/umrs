@@ -1511,6 +1511,13 @@ def _existing_durable_job(
     return _serialized_durable_job(store, job) if job is not None else None
 
 
+def _stamp_graph(spec: dict[str, Any], graph_id: str | None) -> None:
+    """Record where the ingest of the outputs writes (plan slice K5); a run
+    that names no graph keeps the spec, and so the key, it had."""
+    if graph_id:
+        spec["graph_id"] = graph_id
+
+
 def _submit_durable_workflow_run(
     *,
     client_id: str,
@@ -1549,8 +1556,6 @@ def _submit_durable_workflow_run(
     }
     if verified_project:
         spec[VERIFIED_PROJECT_SPEC_KEY] = verified_project
-    if graph_id:  # plan slice K5: where the ingest of the outputs writes
-        spec["graph_id"] = graph_id
     idempotency_key = _stamp_intent(spec, intent, idempotency_key)
     # ADR-105 D-5: the triggering session tags its own durable job.
     from umrs.jobs.job_events import stamp_origin_session
@@ -1558,6 +1563,7 @@ def _submit_durable_workflow_run(
 
     stamp_origin_session(spec, origin_session_id)
     _stamp_scope(spec, scope)
+    _stamp_graph(spec, graph_id)
     # ADR-118 D-7: the ingest of the run's outputs inherits who asked for it.
     stamp_origin_actor("workflow_run", spec, origin_actor)
     if existing_job is None:
