@@ -162,7 +162,7 @@ def _check_site_name(name: str, site_file: str) -> None:
 
     try:
         found = load_site_config(site_file).name
-    except Exception as exc:  # noqa: BLE001 - any broken site file stops the start
+    except Exception as exc:  # any broken site file stops the start
         raise VenuesFileError(f"{name}.site_file is not usable: {exc}") from exc
     if found != name:
         raise VenuesFileError(f"{name}.site_file belongs to the site {found!r}")
