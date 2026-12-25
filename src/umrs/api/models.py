@@ -23,6 +23,7 @@ See DEVELOPMENT_OBJECTIVES.md Section 1.9.2 for design details.
 
 import logging
 import os
+import shlex
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -1570,11 +1571,12 @@ async def _detect_via_ssh(model) -> Any:
     if not storage_path:
         return None
 
-    # Read all three config files in a single SSH call
+    # Read all three config files in a single SSH call. The path is a user's
+    # text and may hold shell syntax: quote it.
     cmd = (
         "for f in config.json tokenizer_config.json generation_config.json; do "
         'printf "\\x1e%s\\x1e\\n" "$f"; '
-        f'cat "{storage_path}/$f" 2>/dev/null; '
+        f'cat {shlex.quote(storage_path)}/"$f" 2>/dev/null; '
         'printf "\\x1f"; done'
     )
 

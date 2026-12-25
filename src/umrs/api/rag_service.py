@@ -558,6 +558,7 @@ def _detect_ingestion_models_from_config(
 
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.IGNORECASE | re.DOTALL)
+_THINK_CLOSE_RE = re.compile(r"</think>\s*", re.IGNORECASE)
 
 
 def _strip_reasoning_blocks(text: str) -> str:
@@ -565,7 +566,10 @@ def _strip_reasoning_blocks(text: str) -> str:
     if not text:
         return ""
 
-    cleaned = _THINK_BLOCK_RE.sub("", text).strip()
+    # No block ends after the last closing tag. Searching there would take
+    # quadratic time on many opening tags without a closing one.
+    end = max((m.end() for m in _THINK_CLOSE_RE.finditer(text)), default=0)
+    cleaned = (_THINK_BLOCK_RE.sub("", text[:end]) + text[end:]).strip()
     if cleaned:
         return cleaned
 

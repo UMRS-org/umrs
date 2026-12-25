@@ -1,4 +1,5 @@
 import configparser
+import stat
 
 import pytest
 from umrs.shared.storage import minio as minio_storage
@@ -92,3 +93,24 @@ def test_minio_s3_create_user_rewrites_unsafe_existing_secret(tmp_path, monkeypa
     cfg = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
     cfg.read(user_cfg_path)
     assert cfg.get("default", "secret_key") == "safeSecret123"
+
+
+def test_s3_secrets_are_written_for_the_owner_only(tmp_path, monkeypatch):
+    """The user's s3cfg and its mirror hold a secret key: mode 0600."""
+    admin_cfg = tmp_path / "admin.s3cfg"
+    admin_cfg.write_text("[default]\nhost_base = h:9000\naccess_key = a\nsecret_key = s\n")
+    (tmp_path / "user_files").mkdir()
+    monkeypatch.setenv("UMRS_CONFIG", str(tmp_path))
+    for name in (
+        "minio_check_create_alias",
+        "minio_check_create_user_list_policy",
+        "minio_create_user_with_policy",
+    ):
+        monkeypatch.setattr(minio_storage, name, lambda *args, **kwargs: "ok")
+    target = tmp_path / "new" / "s3cfg_user1"
+
+    minio_storage.minio_s3_create_user("user1", None, str(target), str(admin_cfg))
+
+    mirror = tmp_path / "user_files" / "s3cfg_user1"
+    assert [stat.S_IMODE(p.stat().st_mode) for p in (target, mirror)] == [0o600, 0o600]
+    assert mirror.read_text() == target.read_text()
