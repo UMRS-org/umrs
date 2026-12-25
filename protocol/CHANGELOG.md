@@ -17,6 +17,14 @@ removals happen only at a major version (see `errors.py`).
 
 ### Added
 
+- `jobs.plan_invalid`, `jobs.plan_mismatch`, `jobs.auto_commit_refused`,
+  `jobs.plan_required` (403), `jobs.plan_expired`, `jobs.plan_stale` (409) and
+  `jobs.policy_unavailable` (503): the refusals of `POST /umrs/jobs/plan` and
+  `/umrs/jobs/commit`, which plan and start one `hpc_script` job as the
+  workflow routes do. In a project with `require_plan` set, `POST /umrs/jobs`
+  with an `hpc_script` (as the job or a fan-out child) and a reproduce
+  that can run one again are now refused with `jobs.plan_required`; other projects and job types
+  see no change.
 - `mcp.instance_not_running` (409): `POST /umrs/mcp/call` (and `/invoke`) to a
   server registered with `placement: frontend` now goes only to the running
   instance of the caller's project, at the address UMRS recorded when it

@@ -134,6 +134,15 @@ JOBS_ERRORS = {
     "jobs.unprocessable": 422,
     "jobs.unavailable": 503,
     "jobs.manifest_missing": 404,
+    # ADR-105 D-4 (D-66, 2026-12-25): plan → commit refusals of script jobs,
+    # with the names and statuses of the workflow family.
+    "jobs.plan_invalid": 403,
+    "jobs.plan_expired": 409,
+    "jobs.plan_mismatch": 403,
+    "jobs.plan_stale": 409,
+    "jobs.auto_commit_refused": 403,
+    "jobs.plan_required": 403,
+    "jobs.policy_unavailable": 503,
 }
 
 PIPELINES_ERRORS = {

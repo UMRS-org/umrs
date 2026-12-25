@@ -98,6 +98,16 @@ def _dependants(children: dict[str, Row]) -> dict[str, list[str]]:
     return waiting
 
 
+def retry_reach(children: dict[str, Row], job_id: str) -> list[str]:
+    """*job_id* and every child that waits for it, directly or through another:
+    all that its retry can ever run, whatever their status is now."""
+    waiting = _dependants(children)
+    reached = [job_id]
+    for dependency in reached:  # grows while it is read
+        reached += [c for c in waiting.get(dependency, []) if c not in reached]
+    return reached
+
+
 def _stopped_dependency(child: Row, statuses: dict[str, str]) -> str | None:
     """The first dependency of *child* that failed or was cancelled."""
     for dependency in _block(child).get("depends_on", []):
@@ -382,6 +392,7 @@ __all__ = [
     "ready_children",
     "replanned_children",
     "retry_family",
+    "retry_reach",
     "settle_parent",
     "settle_parent_of",
 ]
