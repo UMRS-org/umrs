@@ -15,6 +15,47 @@ from umrs.jobs.store import InvalidTransitionError
 from umrs.server.job_tracking_handler import DurableJobCommandBackend
 
 _GATEWAY = "https://gateway.example/site"
+_RECEIPT = {
+    "job_id": "job-1",
+    "job_type": "batch_infer",
+    "status": "completed",
+    "execution_id": None,
+    "workflow_version": None,
+    "commit_attempt": {"attempt_id": "attempt-1", "attempt_no": 1},
+    "outputs": [
+        {
+            "name": "predictions.jsonl",
+            "source_ref": "s3://results/jobs/job-1/predictions.jsonl",
+            "ingest": False,
+        }
+    ],
+    "artifacts": [],
+    "a2l_artifacts": [],
+    "knowledge_jobs": [],
+    "knowledge_artifact_ids": [],
+    "warnings": [{"section": "artifacts", "reason": "TimeoutError"}],
+    "result_manifest": {
+        "schema_version": "umrs.result_manifest.v1",
+        "execution_id": "job-1",
+        "status": "completed",
+        "kind": "batch_infer",
+        "partial": False,
+        "source": {"name": "demo", "version": "1", "sha256": "abc123"},
+        "outputs": [
+            {
+                "key": "predictions",
+                "uri": "s3://results/jobs/job-1/predictions.jsonl",
+                "role": "final",
+                "partial": False,
+                "storage": "object_store",
+            }
+        ],
+        "outputs_total": 1,
+        "next_cursor": None,
+        "truncated": [],
+        "warnings": [{"code": "checksum_unknown", "message": "not recorded"}],
+    },
+}
 
 
 class _Gateway:
@@ -53,13 +94,17 @@ def umrs(monkeypatch):
         lambda **_kwargs: connection,
     )
     monkeypatch.setattr(client_umrs, "_try_read_r4_token", lambda _name: "token")
-    monkeypatch.setattr(
-        client_umrs,
-        "_https_transport",
-        lambda ctx: transport_module.GatewayTransport(
+    monkeypatch.setattr(client_umrs, "_resolve_session_jwt", lambda _connection: "token")
+    real_https_transport = client_umrs._https_transport
+
+    def _transport(ctx):
+        if client_umrs._is_job_receipt(ctx.args):
+            return real_https_transport(ctx)
+        return transport_module.GatewayTransport(
             TransportConfig(ctx.connection.gateway_url, "token")
-        ),
-    )
+        )
+
+    monkeypatch.setattr(client_umrs, "_https_transport", _transport)
     for name in ("MessageQueue", "_bootstrap_curve_session_or_exit"):
         monkeypatch.setattr(
             client_umrs, name, lambda *_args, **_kwargs: pytest.fail("ZeroMQ was opened")
@@ -182,6 +227,55 @@ def test_a_refusal_does_not_retry_or_fall_back(umrs, gateway, monkeypatch, argv)
     assert len(gateway.sent) == 1
     for text in ("Not allowed.", "jobs.not_found", "403", "request-1"):
         assert text in out
+
+
+def test_job_receipt_reads_native_result_manifest_over_https(umrs, gateway):
+    gateway.answer = HTTPResult(200, _RECEIPT)
+
+    code, out = umrs.command("--output", "json", "job", "receipt", "job-1")
+
+    assert code == 0
+    request = gateway.sent[0]
+    assert request.get_method() == "GET"
+    assert request.full_url == f"{_GATEWAY}/umrs/jobs/job-1/receipt"
+    parsed = json.loads(out)
+    assert parsed["status"] == "ok"
+    assert parsed["receipt"]["result_manifest"] == _RECEIPT["result_manifest"]
+    assert parsed["receipt"]["outputs"] == _RECEIPT["outputs"]
+    assert parsed["receipt"]["warnings"] == _RECEIPT["warnings"]
+
+
+def test_job_receipt_text_names_the_job_and_stored_outputs(umrs, gateway):
+    gateway.answer = HTTPResult(200, _RECEIPT)
+
+    code, out = umrs.command("job", "receipt", "job-1")
+
+    assert code == 0
+    assert "Job Receipt" in out
+    assert "job-1" in out
+    assert "predictions.jsonl" in out
+    assert "s3://results/jobs/job-1/predictions.jsonl" in out
+    assert "batch_infer" in out
+    assert "artifacts: TimeoutError" in out
+    assert '"result_manifest"' not in out
+
+
+def test_job_receipt_without_https_returns_the_typed_refusal(
+    umrs, gateway, monkeypatch
+):
+    monkeypatch.setattr(client_umrs, "_get_gateway_url_from_ctx", lambda _ctx: None)
+
+    code, out = umrs.command("--output", "json", "job", "receipt", "job-1")
+
+    assert code == 1
+    assert json.loads(out) == {
+        "status": "error",
+        "message": (
+            "job receipt needs an https gateway address in the connection profile. "
+            "Run `umrs login <token>` to set one."
+        ),
+    }
+    assert gateway.sent == []
 
 
 def _action_args(action: str, subcommand: str, **changes):

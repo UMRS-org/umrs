@@ -32,6 +32,7 @@ from umrs.client.control_commands import (
     configure_hpc_parser,
     configure_job_cancel_parser,
     configure_job_list_parser,
+    configure_job_receipt_parser,
     configure_job_status_parser,
     configure_job_submit_parser,
     configure_model_download_parser,
@@ -3861,7 +3862,7 @@ _HTTPS_ACTIONS = {
             "visualize",
         },
     ),
-    "job": ("job_action", {"list", "status", "cancel"}),
+    "job": ("job_action", {"list", "status", "cancel", "receipt"}),
     "endpoint": ("endpoint_action", {"list", "status"}),
     "grant": ("grant_action", {"create", "list", "mine", "revoke"}),
     "bucket": ("bucket_action", {"status", "access"}),
@@ -3955,6 +3956,10 @@ def _is_https_only(args) -> bool:
     )
 
 
+def _is_job_receipt(args) -> bool:
+    return args.action == "job" and getattr(args, "job_action", None) == "receipt"
+
+
 def _is_lightweight_action(args) -> bool:
     if args.action in {"ping", "list_buckets"}:
         return True
@@ -3963,7 +3968,7 @@ def _is_lightweight_action(args) -> bool:
 
 def _action_can_skip_zmq(args, gateway_url: str | None) -> bool:
     """Whether this action already has a local or HTTP implementation."""
-    if _is_local_workflow_validation(args) or _is_https_only(args):
+    if _is_local_workflow_validation(args) or _is_https_only(args) or _is_job_receipt(args):
         return True
     if not gateway_url:
         return _is_named_gateway_only_action(args)
@@ -4408,6 +4413,28 @@ def _print_job_status(parsed: dict) -> None:
     print(_kv("project_id", job.get("project_id", "")))
 
 
+def _print_job_receipt(parsed: dict) -> None:
+    """Show receipt references and manifest metadata, never output contents."""
+    receipt = parsed.get("receipt") or {}
+    print(_section("Job Receipt"))
+    print(_kv("job_id", receipt.get("job_id", "?")))
+    print(_kv("status", receipt.get("status", "?")))
+    print(_kv("job_type", receipt.get("job_type", "?")))
+    attempt = receipt.get("commit_attempt") or {}
+    if attempt:
+        print(_kv("attempt", attempt.get("attempt_id", "?")))
+    outputs = receipt.get("outputs") or []
+    print(_kv("stored_outputs", len(outputs)))
+    for output in outputs:
+        print(f"  {output.get('name', '?')}: {output.get('source_ref', '?')}")
+    manifest = receipt.get("result_manifest")
+    if manifest:
+        print(_kv("result_manifest", manifest.get("schema_version", "present")))
+        print(_kv("manifest_outputs", manifest.get("outputs_total", "?")))
+    for warning in receipt.get("warnings") or []:
+        print(f"  warning: {warning.get('section', 'receipt')}: {warning.get('reason', warning)}")
+
+
 def _action_job(ctx):
     args = ctx.args
     client_id = _resolve_control_client_id(ctx.user)
@@ -4696,7 +4723,10 @@ def _https_transport(ctx):
     token = (_resolve_session_jwt(ctx.connection) or "").strip()
     if not token:
         return None
-    return GatewayTransport(TransportConfig(_get_gateway_url_from_ctx(ctx), token))
+    api_prefix = "/umrs" if _is_job_receipt(ctx.args) else "/gw"
+    return GatewayTransport(
+        TransportConfig(_get_gateway_url_from_ctx(ctx), token, api_prefix=api_prefix)
+    )
 
 
 def _missing_token_reply(ctx) -> dict:
@@ -4972,8 +5002,15 @@ def _action_model_entry(ctx) -> int:
     return handler(ctx)
 
 
+def _action_job_zmq_entry(ctx) -> int:
+    """Keep receipt reads off ZeroMQ without changing other job commands."""
+    if _is_job_receipt(ctx.args):
+        return _refuse_without_https(ctx, "job receipt")
+    return _action_job(ctx)
+
+
 def _action_job_https(ctx) -> int:
-    """``umrs job list | status | cancel`` over HTTPS."""
+    """``umrs job list | status | cancel | receipt`` over HTTPS."""
     from umrs.client import job_http
 
     args = ctx.args
@@ -4986,6 +5023,12 @@ def _action_job_https(ctx) -> int:
     if args.job_action == "status":
         return _run_https_command(
             ctx, lambda transport: job_http.get_job(transport, args.job_id), _print_job_status
+        )
+    if args.job_action == "receipt":
+        return _run_https_command(
+            ctx,
+            lambda transport: job_http.get_job_receipt(transport, args.job_id),
+            _print_job_receipt,
         )
     return _run_https_command(
         ctx,
@@ -5363,7 +5406,7 @@ def _action_https_entry(ctx) -> int:
         return 1
     over_https, over_zmq = {
         "workflow": (_action_workflow_https, _action_workflow),
-        "job": (_action_job_https, _action_job),
+        "job": (_action_job_https, _action_job_zmq_entry),
         "endpoint": (_action_endpoint_https, _action_endpoint),
         "bucket": (_action_bucket_https, _action_bucket),
         "quota": (_action_quota_https, _action_quota),
@@ -8890,7 +8933,7 @@ def main():
 
     # --- Job tracking commands ---
     job_p = subparsers.add_parser(
-        "job", help="Job commands (submit, status, list, cancel)"
+        "job", help="Job commands (submit, status, list, cancel, receipt)"
     )
     job_sub = job_p.add_subparsers(dest="job_action", required=True)
 
@@ -8905,6 +8948,10 @@ def main():
     # job status
     jst_p = job_sub.add_parser("status", help="Show a specific durable job")
     configure_job_status_parser(jst_p)
+
+    # job receipt
+    jr_p = job_sub.add_parser("receipt", help="Read a durable job receipt over HTTPS")
+    configure_job_receipt_parser(jr_p)
 
     # job list
     jl_p = job_sub.add_parser("list", help="List durable jobs with optional filters")
