@@ -13,7 +13,7 @@
 -- the rag mints, backfills), so the rules are triggers:
 --
 --   * the bytes, or the id, of an erased document are not stored again in the
---     project (SQLSTATE UR001);
+--     project, and no OCR text of it (SQLSTATE UR001);
 --   * no node, IR, vector or edge is written for an erased or held document or
 --     for an erased node; the write is skipped, and existing text is kept;
 --   * a tombstone is not deleted.
@@ -139,7 +139,7 @@ BEGIN
                 OR a.content_hash = nullif(NEW.content_hash, '')
                 OR knowledge_bytes_key(a.artifact_id, a.content_hash)
                    = knowledge_bytes_key(NEW.artifact_id, NEW.content_hash))
-    ) THEN
+    ) OR knowledge_artifact_held(NEW.metadata->'ocr'->>'artifact_id') THEN
         RAISE EXCEPTION USING ERRCODE = 'UR001', MESSAGE =
             'knowledge redacted: this document was erased from project '
             || NEW.project_id || ' on request and is not stored again';

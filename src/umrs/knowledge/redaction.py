@@ -15,7 +15,8 @@ copy                         what happens
 knowledge_artifacts          document: status ``redacted``, no title, content,
                              references or metadata; the content hash stays,
                              to recognise the same bytes. Rows with the same
-                             bytes go together. Person: replaced in the text
+                             bytes go together, and so do a scanned PDF and
+                             its OCR text. Person: replaced in the text
 stored file, staged upload   document: deleted from the object store
 knowledge_ir                 content replaced, no longer current
 knowledge_nodes              label, content, attributes and search text
@@ -431,7 +432,9 @@ ARTIFACT_ROW = Step(
     "t.artifact_id = ANY(@artifacts::text[]) AND t.project_id = @project "
     f"AND t.title IS DISTINCT FROM {_M}",
     f"title = {_M}, content = {_M}, source_uri = {_M}, source_ref = {_M}, "
-    f"metadata = {_ERASED}, status = 'redacted'",
+    "status = 'redacted', metadata = jsonb_strip_nulls(jsonb_build_object("
+    "'redacted', true, 'ocr', CASE WHEN t.metadata ? 'ocr' THEN jsonb_build_object("
+    "'artifact_id', t.metadata->'ocr'->'artifact_id') END))",
 )
 
 
@@ -689,13 +692,21 @@ def _slug(identifier: str) -> str:
 
 # ── the plan ─────────────────────────────────────────────────────────────────
 
-_ARTIFACTS_SQL = """SELECT a.artifact_id, a.content_hash, a.source_ref, a.metadata, a.title
-  FROM knowledge_artifacts a JOIN knowledge_artifacts w ON w.project_id = a.project_id
- WHERE w.artifact_id = $1 AND w.project_id = $2
-   AND (a.artifact_id = w.artifact_id OR a.content_hash = nullif(w.content_hash, '')
-        OR knowledge_bytes_key(a.artifact_id, a.content_hash)
-           = knowledge_bytes_key(w.artifact_id, w.content_hash))
- ORDER BY 1"""
+#: The document: every row with its bytes, and a scan with the text that OCR
+#: read from it (a row of its own that names the scan), from either side.
+_ARTIFACTS_SQL = """WITH RECURSIVE document AS (
+    SELECT a.artifact_id, a.content_hash, a.metadata->'ocr'->>'artifact_id' AS scan
+      FROM knowledge_artifacts a WHERE a.artifact_id = $1 AND a.project_id = $2
+    UNION
+    SELECT a.artifact_id, a.content_hash, a.metadata->'ocr'->>'artifact_id'
+      FROM document d JOIN knowledge_artifacts a ON a.project_id = $2
+       AND (a.content_hash = nullif(d.content_hash, '')
+            OR knowledge_bytes_key(a.artifact_id, a.content_hash)
+               = knowledge_bytes_key(d.artifact_id, d.content_hash)
+            OR a.artifact_id = d.scan
+            OR a.metadata->'ocr'->>'artifact_id' = d.artifact_id))
+SELECT a.artifact_id, a.content_hash, a.source_ref, a.metadata, a.title
+  FROM knowledge_artifacts a JOIN document USING (artifact_id) ORDER BY 1"""
 _IRS_SQL = "SELECT ir_id FROM knowledge_ir WHERE artifact_id = ANY($1::text[])"
 #: As ``artifact_delete.NODES_SQL``, for several documents.
 _NODES_SQL = """WITH own AS (
@@ -718,8 +729,10 @@ _NAMED_SQL = """SELECT node_id, label FROM knowledge_nodes
 _PERSON_NODES_SQL = """SELECT node_id FROM knowledge_nodes
  WHERE project_id = $1 AND knowledge_redacted_id(node_id) <> node_id
    AND strpos(lower('-' || node_id || '-'), $2) > 0"""
-#: Documents whose own text names the person.
-_NAMING_DOCUMENTS_SQL = f"""SELECT t.artifact_id FROM knowledge_ir t
+#: Documents whose own text names the person, and the scan such a text was
+#: read from.
+_NAMING_DOCUMENTS_SQL = f"""WITH naming AS (
+SELECT t.artifact_id FROM knowledge_ir t
   JOIN knowledge_artifacts a ON a.artifact_id = t.artifact_id
  WHERE a.project_id = @project AND a.status <> 'redacted' AND {_CONTENT_NAMES}
 UNION SELECT a.artifact_id FROM knowledge_nodes t
@@ -727,7 +740,11 @@ UNION SELECT a.artifact_id FROM knowledge_nodes t
    AND a.artifact_id = knowledge_node_artifact(t.content, t.source_ir)
  WHERE t.project_id = @project AND t.node_id NOT LIKE 'node-file-%'
    AND t.label <> 'artifact:' || a.artifact_id
-   AND ({_NODE_SAYS} OR t.node_id = ANY(@named_nodes::text[]))
+   AND ({_NODE_SAYS} OR t.node_id = ANY(@named_nodes::text[])))
+SELECT artifact_id FROM naming
+UNION SELECT scan.artifact_id FROM naming JOIN knowledge_artifacts a USING (artifact_id)
+  JOIN knowledge_artifacts scan ON scan.artifact_id = a.metadata->'ocr'->>'artifact_id'
+   AND scan.project_id = a.project_id AND scan.status <> 'redacted'
 ORDER BY 1"""
 _UNREAD_CHUNKS_SQL = """SELECT count(*) FROM knowledge_nodes WHERE project_id = $1
    AND content->>'kind' = 'chunk' AND search_text IS NULL

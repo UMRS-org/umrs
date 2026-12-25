@@ -703,6 +703,51 @@ def test_the_bytes_under_a_rag_document_id_are_refused_too(world) -> None:
         )
 
 
+@pytest.mark.parametrize("named", ["scan", "text"])
+def test_a_scan_and_its_ocr_text_go_together(world, named) -> None:
+    import asyncpg
+
+    w = world()
+    text = f"art-text-{w.tag}"
+    ocr = {
+        "artifact_id": text,
+        "project_id": w.project,
+        "content_hash": hashlib.sha256(text.encode()).hexdigest(),
+        "content": w.text,
+        "title": f"{w.secret}.ocr.md",
+        "status": "active",
+        "metadata": {"ocr": {"artifact_id": w.art, "model": "m"}},
+    }
+    _insert("knowledge_artifacts", **ocr)
+    target = Target("artifact", {"scan": w.art, "text": text}[named], w.project)
+    plan = asyncio.run(w.redactor().plan(target))
+    assert plan.documents == sorted([w.art, text])
+    asyncio.run(w.redactor().run(target, confirm=plan.digest, actor="dana", reason="case 7"))
+    assert _where(w.secret) == set()
+    # An OCR job that was running reads the scan again: other text, same scan.
+    late = {**ocr, "artifact_id": f"{text}-2", "content_hash": "f" * 64}
+    with pytest.raises(asyncpg.PostgresError, match="knowledge redacted"):
+        _insert("knowledge_artifacts", **late)
+
+
+def test_the_scan_of_a_text_that_names_a_person_is_listed(world) -> None:
+    w = world()
+    scan = f"art-scan-{w.tag}"
+    _insert(
+        "knowledge_artifacts",
+        artifact_id=scan,
+        project_id=w.project,
+        content_hash="e" * 64,
+        status="active",
+    )
+    sql(
+        "UPDATE knowledge_artifacts SET metadata = $2 WHERE artifact_id = $1",
+        w.art,
+        {"ocr": {"artifact_id": scan}},
+    )
+    assert w.redact("person").plan.documents == sorted([w.art, scan])
+
+
 def test_the_store_names_the_refusal(world) -> None:
     from umrs.knowledge.store import ArtifactRedacted, KnowledgeStore
 

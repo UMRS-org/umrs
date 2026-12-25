@@ -139,7 +139,7 @@ header), a request with a work-level scope and a member get 403.
 
 | Target | What it means |
 |---|---|
-| `artifact` | The document, its stored file, everything derived from it, and other rows of the project with the same bytes |
+| `artifact` | The document, its stored file, everything derived from it, and other rows of the project with the same bytes. A scanned PDF and its OCR text go together |
 | `node` | One node and what names it. The document it came from still holds the text; the answer lists it |
 | `person` | The identifier, in every knowledge row of the project. A document whose text names the person is held: nothing is derived from it again, but its stored file still names them. The answer lists these documents; redact each as an `artifact` to erase the file |
 
