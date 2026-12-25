@@ -13,6 +13,7 @@ mapping with ``dict(zip(COLUMNS, row, strict=True))`` before ``space_from_row``.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Sequence
 from typing import Any
 
@@ -45,6 +46,14 @@ _REPLACE_SQL = (
 def _as_space(row: Any) -> EmbeddingSpace:
     """One plain-cursor row as a validated space."""
     return space_from_row(dict(zip(COLUMNS, row, strict=True)))
+
+
+def _same_encoder_definition(stored: EmbeddingSpace, declared: EmbeddingSpace) -> bool:
+    """Compare encoder fields, ignoring lifecycle and provenance metadata."""
+    return (
+        dataclasses.replace(stored, status=declared.status, source=declared.source)
+        == declared
+    )
 
 
 def list_spaces(conn: Any, *, include_retired: bool = False) -> list[EmbeddingSpace]:
@@ -115,10 +124,13 @@ def seed_spaces(conn: Any, spaces: Sequence[EmbeddingSpace]) -> list[str]:
     """Insert each space that is absent; return the inserted ``space_id``s
     in input order.
 
-    Per space: ``validate_space``; one ``INSERT INTO <TABLE> (<COLUMNS>)
-    VALUES (%s, ...) ON CONFLICT DO NOTHING`` with ``space_to_row(space)``;
-    it counts as inserted when ``cursor.rowcount == 1``. Never updates an
-    existing row (a retired row stays retired).
+    An existing id with a different encoder definition raises
+    ``EmbeddingSpaceError(CODE_EXISTS, ...)`` before any write. Status and
+    source are metadata, not part of that definition. Per absent space:
+    ``validate_space``; one ``INSERT INTO <TABLE> (<COLUMNS>) VALUES (%s, ...)
+    ON CONFLICT DO NOTHING`` with ``space_to_row(space)``; it counts as
+    inserted when ``cursor.rowcount == 1``. Never updates an existing row (a
+    retired row stays retired).
 
     Before any write, every space is checked against every row (any status)
     with ``require_names_free``: a space reusing another row's name raises
@@ -126,9 +138,17 @@ def seed_spaces(conn: Any, spaces: Sequence[EmbeddingSpace]) -> list[str]:
     seed made that name ambiguous for every writer, or brought a retired
     space's model back under a new id)."""
     rows = list_spaces(conn, include_retired=True)
+    existing_by_id = {space.space_id: space for space in rows}
     for space in spaces:
         validate_space(space)
         require_names_free(space, rows)
+        existing = existing_by_id.get(space.space_id)
+        if existing is not None and not _same_encoder_definition(existing, space):
+            raise EmbeddingSpaceError(
+                CODE_EXISTS,
+                f"embedding space {space.space_id!r} already exists with a different "
+                "encoder definition",
+            )
     inserted: list[str] = []
     for space in spaces:
         cur = conn.cursor()
