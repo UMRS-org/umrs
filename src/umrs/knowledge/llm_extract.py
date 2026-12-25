@@ -44,6 +44,8 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from umrs.shared.think_blocks import drop_think_blocks
+
 WINDOW_CHARS_ENV = "UMRS_KNOWLEDGE_EXTRACT_WINDOW_CHARS"
 WINDOWS_MAX_ENV = "UMRS_KNOWLEDGE_EXTRACT_WINDOWS_MAX"
 CONCURRENCY_ENV = "UMRS_KNOWLEDGE_EXTRACT_CONCURRENCY"
@@ -262,14 +264,13 @@ def user_message(window: Window, total: int, hints: Sequence[dict[str, Any]]) ->
 
 # ── reply parsing ───────────────────────────────────────────────────────────
 
-_THINK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _FENCE = re.compile(r"```[a-zA-Z]*")
 _DECODER = json.JSONDecoder()
 _MAX_STARTS = 64
 
 
 def _strip_reply(reply: str) -> str:
-    text = _THINK.sub("", reply)
+    text = drop_think_blocks(reply)
     if "</think>" in text:  # a reply that dropped the opening tag
         text = text.rsplit("</think>", 1)[1]
     return _FENCE.sub("", text)

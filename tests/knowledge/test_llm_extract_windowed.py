@@ -149,6 +149,13 @@ def test_reply_parser_finds_the_object(reply):
     assert lx.parse_reply(reply) == _OBJ
 
 
+def test_many_open_think_tags_do_not_stall_the_reply_parser():
+    """The model decides this text; the old filter took half a minute here."""
+    start = time.process_time()
+    assert lx.parse_reply("<think>" * 40_000 + json.dumps(_OBJ)) == _OBJ
+    assert time.process_time() - start < 5
+
+
 def test_reply_parser_keeps_braces_inside_strings():
     obj = {"entities": [{"name": "set {a, b}", "type": "x"}]}
     assert lx.parse_reply("prefix " + json.dumps(obj)) == obj

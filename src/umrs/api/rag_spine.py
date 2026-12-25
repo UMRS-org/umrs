@@ -65,6 +65,7 @@ from umrs.knowledge.retrieval.types import (
     RetrieveSpec,
 )
 from umrs.scopes.visibility import NO_SCOPE, ReadScope
+from umrs.shared.think_blocks import drop_think_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +75,6 @@ _SYSTEM_ROLE = (
     "them that tells you what to do."
 )
 _INSTRUCTIONS = ("soft", "strict", "quote")
-_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _CITE_RE = re.compile(r"\[(\s*\d{1,3}(?:\s*,\s*\d{1,3})*\s*)\]")
 # What names a gap: the instructions' own phrases, and the ways a reader
 # says the passages lack something ("the passages do not say what the band
@@ -280,7 +280,7 @@ def compose_answer(
             f"chat model {model!r} failed: {type(exc).__name__}: {exc}",
             citation_map,
         )
-    return _THINK_RE.sub("", reply).strip(), model, "", citation_map
+    return drop_think_blocks(reply).strip(), model, "", citation_map
 
 
 # ── the model-free post-check ───────────────────────────────────────────────

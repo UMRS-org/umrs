@@ -3,7 +3,6 @@
 import contextvars
 import logging
 import os
-import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -52,6 +51,7 @@ from umrs.server.provisioning import ServerCfg, configure_user
 from umrs.shared.config import (
     get_resolved_json_server_path,
 )
+from umrs.shared.think_blocks import drop_think_blocks
 from umrs.shared.utils import add_document_prefix, add_query_prefix
 
 from .typed_errors import PlatformError, raise_typed
@@ -557,19 +557,12 @@ def _detect_ingestion_models_from_config(
     return models
 
 
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.IGNORECASE | re.DOTALL)
-_THINK_CLOSE_RE = re.compile(r"</think>\s*", re.IGNORECASE)
-
-
 def _strip_reasoning_blocks(text: str) -> str:
     """Remove model reasoning blocks such as <think>…</think>."""
     if not text:
         return ""
 
-    # No block ends after the last closing tag. Searching there would take
-    # quadratic time on many opening tags without a closing one.
-    end = max((m.end() for m in _THINK_CLOSE_RE.finditer(text)), default=0)
-    cleaned = (_THINK_BLOCK_RE.sub("", text[:end]) + text[end:]).strip()
+    cleaned = drop_think_blocks(text, trailing_space=True).strip()
     if cleaned:
         return cleaned
 
