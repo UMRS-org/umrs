@@ -255,7 +255,7 @@ def test_presign_answers_where_the_site_allows_direct(client, site, signed) -> N
 
 
 @pytest.fixture
-def really_signed(client, site, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+def really_signed(client, site, s3, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     """The legacy routes on a direct site, signing for real (no network)."""
     from umrs.api import files as files_mod
     from umrs.shared.storage import s3_presign
@@ -276,6 +276,10 @@ def really_signed(client, site, monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
     for name in ("generate_presigned_get", "generate_presigned_put"):
         monkeypatch.setattr(files_mod, name, with_signer(getattr(s3_presign, name)))
+    # The metadata branch uses the route's own client rather than a helper.
+    monkeypatch.setattr(
+        s3, "generate_presigned_url", signer.generate_presigned_url, raising=False
+    )
     site(BOTH)
     return client
 
@@ -337,6 +341,97 @@ def test_a_shorter_server_maximum_still_wins(really_signed, monkeypatch) -> None
         headers=_headers(),
     )
     assert _lifetime(resp.json()) == 120
+
+
+def _assert_no_signed_request_in_log(caplog, *answers) -> None:
+    """Check both formatted records and their original logging arguments."""
+    captured = [caplog.text]
+    captured.extend(repr(vars(record)) for record in caplog.records)
+    for answer in answers:
+        url = answer["url"]
+        signature = parse_qs(urlsplit(url).query)["X-Amz-Signature"][0]
+        for text in captured:
+            assert signature not in text
+            assert "CanonicalRequest" not in text
+            assert url not in text
+
+
+def test_presign_download_does_not_log_its_signed_request(really_signed, caplog) -> None:
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG), caplog.at_level(
+        logging.DEBUG, logger="botocore.auth"
+    ):
+        resp = really_signed.post(
+            "/umrs/files/presign",
+            json={"operation": "download", "key": "data/x.bin"},
+            headers=_headers(),
+        )
+    assert resp.status_code == 200, resp.text
+    assert "Generated presigned download URL" in caplog.text
+    _assert_no_signed_request_in_log(caplog, resp.json())
+
+
+def test_presign_upload_does_not_log_its_signed_request(really_signed, caplog) -> None:
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG), caplog.at_level(
+        logging.DEBUG, logger="botocore.auth"
+    ):
+        resp = really_signed.post(
+            "/umrs/files/presign",
+            json={"operation": "upload", "key": "data/new.bin"},
+            headers=_headers(),
+        )
+    assert resp.status_code == 200, resp.text
+    _assert_no_signed_request_in_log(caplog, resp.json())
+
+
+def test_presign_upload_with_metadata_does_not_log_its_signed_request(
+    really_signed, caplog
+) -> None:
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG), caplog.at_level(
+        logging.DEBUG, logger="botocore.auth"
+    ):
+        resp = really_signed.post(
+            "/umrs/files/presign",
+            json={
+                "operation": "upload",
+                "key": "data/new.bin",
+                "metadata": {"owner": "alice"},
+            },
+            headers=_headers(),
+        )
+    assert resp.status_code == 200, resp.text
+    _assert_no_signed_request_in_log(caplog, resp.json())
+
+
+def test_presign_batch_does_not_log_either_signed_request(really_signed, caplog) -> None:
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG), caplog.at_level(
+        logging.DEBUG, logger="botocore.auth"
+    ):
+        resp = really_signed.post(
+            "/umrs/files/presign/batch",
+            json={
+                "requests": [
+                    {"operation": "download", "key": "data/x.bin"},
+                    {"operation": "upload", "key": "data/new.bin"},
+                ]
+            },
+            headers=_headers(),
+        )
+    assert resp.status_code == 200, resp.text
+    answer = resp.json()
+    assert answer["errors"] == []
+    assert len(answer["results"]) == 2
+    _assert_no_signed_request_in_log(caplog, *answer["results"])
+
+
+def test_botocore_auth_debug_outside_signing_is_still_logged(really_signed, caplog) -> None:
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="botocore.auth"):
+        logging.getLogger("botocore.auth").debug("outside signing marker")
+    assert "outside signing marker" in caplog.text
 
 
 def test_no_client_address_means_no_capability(client, site, s3) -> None:
