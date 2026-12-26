@@ -345,6 +345,7 @@ def _lineage(
             "node_id": artifact_id,
             "label": f"finding:{artifact_id}",
             "node_type": "concept",
+            "node_class": "r4:Finding",
             "content": {
                 "statement": finding.get("statement", ""),
                 "hypothesis_id": finding.get("hypothesis_id", ""),
@@ -358,6 +359,7 @@ def _lineage(
             "node_id": loop_node,
             "label": loop_node,
             "node_type": "entity",
+            "node_class": "r4:Run",
             "content": {
                 "loop_id": loop.loop_id,
                 "project_id": loop.project_id,
@@ -374,6 +376,7 @@ def _lineage(
             "source_id": artifact_id,
             "target_id": loop_node,
             "relation_type": RELATION_PRODUCED_BY,
+            "relation_class": "r4:producedBy",
             "content": {"iteration": finding.get("iteration", 0), "source_loop": loop.loop_id},
         }
     ]
@@ -383,6 +386,7 @@ def _lineage(
                 "node_id": evidence_id,
                 "label": f"artifact:{evidence_id}",
                 "node_type": "entity",
+                "node_class": "r4:Entity",
                 "content": {"role": "evidence", "source_loop": loop.loop_id},
                 "content_hash": _sha256(f"artifact-node-{evidence_id}".encode()),
                 "source_ir": None,
@@ -394,6 +398,7 @@ def _lineage(
                 "source_id": artifact_id,
                 "target_id": evidence_id,
                 "relation_type": RELATION_DERIVED_FROM,
+                "relation_class": "r4:derivedFrom",
                 "content": {"source_loop": loop.loop_id},
             }
         )
