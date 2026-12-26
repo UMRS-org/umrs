@@ -588,7 +588,7 @@ async def test_a_table_added_after_signing_is_refused(
 @needs_db
 @pytest.mark.parametrize(
     ("version", "refusal"),
-    [("1.0", "outside the bundle"), ("1.2", "does not match the manifest digest")],
+    [("1.0", "no table sha256 pins"), ("1.2", "does not match the manifest digest")],
 )
 async def test_a_table_file_that_leads_out_of_the_bundle_is_refused(
     version: str, refusal: str, tmp_path: Path, pool: Any
