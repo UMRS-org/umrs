@@ -3872,7 +3872,7 @@ _HTTPS_ACTIONS = {
     "hpc": ("hpc_action", {"show", "link", "unlink"}),
     "vision": ("vision_action", {"submit", "status", "get", "cancel"}),
     "project": ("project_action", {"list", "info"}),
-    "source": ("source_action", {"list", "tree", "pull"}),
+    "source": ("source_action", {"list", "tree", "pull", "delete"}),
 }
 
 
@@ -5446,13 +5446,16 @@ def _action_project_https(ctx) -> int:
 
 
 def _source_https_request(transport, args) -> dict:
-    """Read a source or queue its import through the shared transport."""
+    """Read, disconnect, or import a source through the shared transport."""
     from umrs.client.http_reply import data_reply
 
     if args.source_action == "list":
         result = transport.request("GET", "/umrs/sources")
         return data_reply(result, "sources")
     source_id = quote(args.source_id, safe="")
+    if args.source_action == "delete":
+        result = transport.request("DELETE", f"/umrs/sources/{source_id}")
+        return data_reply(result, "tombstoned")
     if args.source_action == "pull":
         body = {
             "paths": args.paths,
@@ -5498,11 +5501,17 @@ def _print_source_pull(parsed: dict) -> None:
     print(f"  {_bold('Files')}: {parsed['files']}")
 
 
+def _print_source_delete(parsed: dict) -> None:
+    print(f"{_green('✓')} Source {_bold(parsed['id'])} disconnected.")
+    print(_kv("tombstoned", parsed["tombstoned"]))
+
+
 def _action_source_https(ctx) -> int:
     show = {
         "list": _print_source_list,
         "tree": _print_source_tree,
         "pull": _print_source_pull,
+        "delete": _print_source_delete,
     }[ctx.args.source_action]
     if ctx.args.source_action == "pull":
         try:
@@ -9355,7 +9364,9 @@ def main():
     )
 
     # --- External source catalogue (over HTTPS) ---
-    source_p = subparsers.add_parser("source", help="Read and import external data sources")
+    source_p = subparsers.add_parser(
+        "source", help="Read, import, and disconnect external data sources"
+    )
     source_sub = source_p.add_subparsers(dest="source_action", required=True)
     source_list_p = source_sub.add_parser("list", help="List visible sources")
     source_list_p.add_argument(
@@ -9396,6 +9407,16 @@ def main():
         const="json",
         default=argparse.SUPPRESS,
         help="Emit the queued import response as JSON",
+    )
+    source_delete_p = source_sub.add_parser("delete", help="Disconnect a source")
+    source_delete_p.add_argument("source_id", help="Source identifier")
+    source_delete_p.add_argument(
+        "--json",
+        dest="output",
+        action="store_const",
+        const="json",
+        default=argparse.SUPPRESS,
+        help="Emit the tombstone response as JSON",
     )
 
     # --- Monitor (TUI dashboard) ---
