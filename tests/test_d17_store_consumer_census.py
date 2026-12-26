@@ -42,8 +42,9 @@ STORE_CONSUMER_CENSUS = {
     "api/model_workflow.py": "follows_binding",
     "jobs/data_ingestion.py": "follows_binding",
     "jobs/workflow_run.py": "follows_binding",
+    "knowledge/retrieval/backfill.py": "follows_binding",
     "server/model_registry_handler.py": "follows_binding",
-    # The eight knowledge-plane modules remain server-default (D17-d not started).
+    # The remaining knowledge-plane modules stay server-default.
     "api/bundle_restore.py": "server_default",
     # Receipt manifests name the configured result bucket; they never read it.
     "api/job_receipt.py": "server_default",
@@ -55,7 +56,6 @@ STORE_CONSUMER_CENSUS = {
     "jobs/knowledge_adapters.py": "server_default",
     # ADR-118 D-6: an erased document's uploads and stored export bundles.
     "knowledge/redaction.py": "server_default",
-    "knowledge/retrieval/backfill.py": "server_default",
     # Other server-side readers and maintenance commands use the default store.
     "api/catalog.py": "server_default",
     "api/intake_uploads.py": "server_default",
@@ -105,6 +105,7 @@ BINDING_FOLLOWER_RESOLVERS = {
     "api/model_workflow.py": "resolve_bucket_store",
     "jobs/data_ingestion.py": "resolve_bucket_store",
     "jobs/workflow_run.py": "project_s3_config",
+    "knowledge/retrieval/backfill.py": "project_s3_config",
     "server/model_registry_handler.py": "resolve_bucket_store",
 }
 

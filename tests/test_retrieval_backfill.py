@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import os
 import re
@@ -230,10 +231,80 @@ def test_backfill_cli_prints_counts(
     pool = _Pool([_row("c0", 0, 17)])
     pool.closeall = lambda: None  # type: ignore[attr-defined]
     monkeypatch.setattr(backfill, "_build_pool", lambda: pool)
-    monkeypatch.setattr(backfill, "_s3_document_loader", lambda: _Loader())
+    monkeypatch.setattr(backfill, "_s3_document_loader", lambda *_args: _Loader())
     assert backfill.main(["--project", "p", "--dry-run"]) == 0
     printed = json.loads(capsys.readouterr().out)
     assert printed["from_artifact"] == 1 and printed["dry_run"] is True and printed["written"] == 0
+
+
+class _S3Client:
+    def __init__(self, text: str) -> None:
+        self.data = text.encode("utf-8")
+        self.calls: list[dict[str, Any]] = []
+
+    def get_object(self, **request: Any) -> dict[str, Any]:
+        self.calls.append(request)
+        return {"Body": io.BytesIO(self.data), "ContentLength": len(self.data)}
+
+
+def test_backfill_document_loader_uses_the_projects_bound_store(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from umrs.jobs import knowledge_adapters
+    from umrs.shared.storage import project_storage
+
+    row = list(_row("c0", 0, 17))
+    row[3] = "documents/source.txt"
+    pool = _Pool([tuple(row)])
+    pool.closeall = lambda: None  # type: ignore[attr-defined]
+    client = _S3Client(DOC)
+    resolved: list[tuple[str, Any]] = []
+
+    class _Bound:
+        bucket = "bound-bucket"
+
+        def get_client(self) -> _S3Client:
+            return client
+
+    def resolve(project_id: str, *, pool: Any) -> _Bound:
+        resolved.append((project_id, pool))
+        return _Bound()
+
+    def fail_default(_spec: dict[str, Any]) -> tuple[Any, str]:
+        raise AssertionError("the server-default store must not be used for a bound project")
+
+    monkeypatch.setattr(backfill, "_build_pool", lambda: pool)
+    monkeypatch.setattr(project_storage, "project_s3_config", resolve)
+    monkeypatch.setattr(knowledge_adapters, "_build_s3_client", fail_default)
+
+    assert backfill.main(["--project", "p", "--dry-run"]) == 0
+
+    assert resolved == [("p", pool)]
+    assert [(call["Bucket"], call["Key"]) for call in client.calls] == [
+        ("bound-bucket", "documents/source.txt")
+    ]
+    assert json.loads(capsys.readouterr().out)["from_artifact"] == 1
+
+
+def test_backfill_document_loader_falls_back_for_an_unbound_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from umrs.jobs import knowledge_adapters
+    from umrs.shared.storage import project_storage
+
+    pool = _Pool([])
+    client = _S3Client(DOC)
+    monkeypatch.setattr(project_storage, "project_s3_config", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        knowledge_adapters, "_build_s3_client", lambda _spec: (client, "default-bucket")
+    )
+
+    loader = backfill._s3_document_loader("p", pool)
+
+    assert loader({"artifact_id": "art-1", "source_ref": "documents/source.txt"}) == DOC
+    assert [(call["Bucket"], call["Key"]) for call in client.calls] == [
+        ("default-bucket", "documents/source.txt")
+    ]
 
 
 # ── headed chunks (sent-v1): header, newline, verified body ──────────────────
@@ -344,7 +415,7 @@ def test_backfill_cli_verify_flag(
     pool = _Pool([], filled=[_filled("c0", "perovskite humidity")])
     pool.closeall = lambda: None  # type: ignore[attr-defined]
     monkeypatch.setattr(backfill, "_build_pool", lambda: pool)
-    monkeypatch.setattr(backfill, "_s3_document_loader", lambda: _Loader())
+    monkeypatch.setattr(backfill, "_s3_document_loader", lambda *_args: _Loader())
     assert backfill.main(["--project", "p", "--verify"]) == 0
     printed = json.loads(capsys.readouterr().out)
     assert printed["stale"] == 1 and printed["repaired"] == 1 and len(pool.resets) == 1

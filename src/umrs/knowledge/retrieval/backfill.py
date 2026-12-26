@@ -392,7 +392,7 @@ def run_backfill(
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
 
-def _s3_document_loader() -> DocumentLoader:
+def _s3_document_loader(project_id: str, pool: Any) -> DocumentLoader:
     """The embed job's own text derivation (fetch, PDF/PPTX extraction, decode,
     strip), so spans index the same string the chunker saw."""
     from umrs.jobs.knowledge_adapters import (
@@ -400,8 +400,13 @@ def _s3_document_loader() -> DocumentLoader:
         _artifact_text,
         _build_s3_client,
     )
+    from umrs.shared.storage.project_storage import project_s3_config
 
-    client, bucket = _build_s3_client({})
+    bound = project_s3_config(project_id, pool=pool)
+    if bound is not None:
+        client, bucket = bound.get_client(), bound.bucket
+    else:
+        client, bucket = _build_s3_client({})
 
     def load(artifact: dict[str, Any]) -> str | None:
         return _artifact_text(artifact, client, bucket, KnowledgeEmbedResult())
@@ -454,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
         report = run_backfill(
             pool,
             args.project,
-            load_document=_s3_document_loader(),
+            load_document=_s3_document_loader(args.project, pool),
             graph=args.graph,
             dry_run=args.dry_run,
             batch_size=args.batch_size,
