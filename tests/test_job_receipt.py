@@ -31,6 +31,8 @@ from umrs.jobs.store import JobNotFoundError
 from umrs.server.workflow_runner import _stamp_ingest_selection
 from umrs.shared.step_ingest import ingest_selection
 
+from umrs_protocol import result_manifest as rm
+
 JOB_ID = "job-receipt000001"
 NOW = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
 ALICE = CallerIdentity(user_id="alice", project_id="pa")
@@ -283,6 +285,85 @@ def test_batch_infer_receipt_contains_native_result_manifest(
         "warnings": [],
     }
     assert "verification" not in body["result_manifest"]["outputs"][0]
+
+
+def _model_eval_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+    metrics: dict[str, Any],
+    status: JobStatus = JobStatus.COMPLETED,
+) -> dict[str, Any]:
+    monkeypatch.setattr(
+        receipt_api,
+        "get_s3_config",
+        lambda: SimpleNamespace(bucket="eval-results"),
+    )
+    job = _job()
+    job.job_type = JobType.MODEL_EVAL
+    job.status = status
+    job.spec = {"target_model": "eval-target"}
+    attempt = _attempt("att-eval", 2, metrics)
+    # Keep a commit on the non-completed case to exercise the status guard.
+    job.commit_attempt_id = attempt.attempt_id
+
+    class _ModelEvalStore(_Store):
+        def get_job(self, _job_id: str) -> Job:
+            return job
+
+        def get_attempts_for_job(self, _job_id: str) -> list[JobAttempt]:
+            return [attempt]
+
+    return _receipt(_ModelEvalStore()).json()
+
+
+def test_model_eval_receipt_contains_native_result_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = "jobs/job-receipt000001/attempt_2/eval_results.jsonl"
+    body = _model_eval_receipt(
+        monkeypatch,
+        {
+            "s3_key": key,
+            "rows_total": 3,
+            "rows_done": 3,
+            "rows_ok": 2,
+            "rows_failed": 1,
+            "pass_count": 2,
+            "fail_count": 1,
+        },
+    )
+
+    manifest = body["result_manifest"]
+    assert (manifest["kind"], manifest["schema_version"], manifest["status"]) == (
+        "model_eval",
+        rm.SCHEMA_VERSION,
+        "completed",
+    )
+    assert manifest["models"] == [{"id": "eval-target", "version": None}]
+    assert (manifest["outputs_total"], len(manifest["outputs"])) == (1, 1)
+    output = manifest["outputs"][0]
+    assert (
+        output["bucket"],
+        output["key"],
+        output["media_type"],
+        output["size_bytes"],
+    ) == ("eval-results", key, "application/x-ndjson", None)
+    assert "rows_total" not in output
+
+
+@pytest.mark.parametrize(
+    ("status", "metrics"),
+    [
+        (JobStatus.COMPLETED, {"rows_total": 3}),
+        (JobStatus.RUNNING, {"s3_key": "jobs/job/attempt_2/eval_results.jsonl"}),
+    ],
+)
+def test_model_eval_receipt_without_committed_result_has_no_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+    status: JobStatus,
+    metrics: dict[str, Any],
+) -> None:
+    body = _model_eval_receipt(monkeypatch, metrics, status=status)
+    assert body["result_manifest"] is None
 
 
 def _pipeline_receipt(

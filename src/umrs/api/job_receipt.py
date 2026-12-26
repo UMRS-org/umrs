@@ -309,6 +309,43 @@ def _batch_result_manifest(
     )
 
 
+def _model_eval_result_manifest(
+    job: Job, attempt: JobAttempt | None
+) -> rm.ResultManifest | None:
+    """The native result of a completed model-evaluation commit attempt."""
+    identity = (_status(job.job_type), _status(job.status))
+    if identity != ("model_eval", "completed") or attempt is None:
+        return None
+    metrics = attempt.metrics or {}
+    key = metrics.get("s3_key")
+    if not isinstance(key, str) or not key:
+        return None
+    output = rm.OutputEntry(
+        bucket=get_s3_config().bucket,
+        key=key,
+        role=rm.ROLE_FINAL,
+        partial=False,
+        storage=rm.STORAGE_OBJECT_STORE,
+        media_type="application/x-ndjson",
+        checksum=rm.Checksum(value="", state="unknown"),
+    )
+    return rm.ResultManifest(
+        execution_id=job.job_id,
+        status=_status(job.status),
+        kind="model_eval",
+        partial=False,
+        project_id=job.project_id,
+        job_id=job.job_id,
+        attempt_id=attempt.attempt_id,
+        attempt_no=attempt.attempt_no,
+        started_at=attempt.started_at.isoformat() if attempt.started_at else None,
+        finished_at=attempt.ended_at.isoformat() if attempt.ended_at else None,
+        models=[rm.ModelIdentity(job.spec["target_model"])],
+        outputs=[output],
+        outputs_total=1,
+    )
+
+
 def _pipeline_uri_ref(value: Any) -> tuple[str, str] | None:
     """Parse a plain S3 URI, rejecting URLs and signed references."""
     if not isinstance(value, str):
@@ -470,6 +507,8 @@ def _pipeline_result_manifest(
 def _result_manifest(job: Job, attempt: JobAttempt | None) -> rm.ResultManifest | None:
     if _status(job.job_type) == "pipeline_run":
         return _pipeline_result_manifest(job, attempt)
+    if _status(job.job_type) == "model_eval":
+        return _model_eval_result_manifest(job, attempt)
     return _batch_result_manifest(job, attempt)
 
 
