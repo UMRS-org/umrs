@@ -141,7 +141,8 @@ def _refuse_external_search(request: Request, project_id: str) -> None:
     five outside services at request time, outside the KNOWLEDGE_INGEST
     egress rule (ADR-015). It runs only when the site sets the flag, and only
     for a project whose ADR-062 ``data_class`` is ``non_sensitive``: a
-    sensitive, unset or unreadable class refuses (fail closed)."""
+    sensitive or unset class refuses (403), and one that cannot be read too
+    (503, try again)."""
     if not _external_search_enabled():
         raise HTTPException(
             status_code=403,
@@ -154,10 +155,18 @@ def _refuse_external_search(request: Request, project_id: str) -> None:
                 ),
             },
         )
-    from umrs.shared.project_data_class import data_class_for_project
+    from umrs.shared.project_data_class import (
+        DataClassUnreadable,
+        data_class_for_project,
+    )
 
     pool = getattr(request.app.state, "umrs_db_pool", None)
-    data_class = data_class_for_project(pool, project_id)
+    try:
+        data_class = data_class_for_project(pool, project_id)
+    except DataClassUnreadable as exc:
+        raise HTTPException(
+            status_code=503, detail={"error": exc.reason, "message": str(exc)}
+        ) from exc
     if data_class != "non_sensitive":
         raise HTTPException(
             status_code=403,

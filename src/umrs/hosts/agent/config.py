@@ -9,6 +9,8 @@ with a ``code``; none of them carries key material.
     site         the site the host belongs to
     host_id      the id the admin enrolled
     key_file     ed25519 private key, PEM; mode 0600, owned by this user
+    api_prefix   /gw (default): server_url is the HTTPS edge; /umrs: it is the
+                 UMRS server itself, on the same machine
     ca_file      optional CA bundle for the server certificate
     allowed_images   the only images this host starts (worker and sidecars)
     session_dir  where the sidecar configuration of a sandbox is written
@@ -20,6 +22,8 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
+import ssl
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,12 +31,14 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from umrs.hosts.identity import HOST_ID
+from umrs.hosts.inline import EdgeUplink
 from umrs.hosts.runtime import INLINE_HOST_ID, SESSION_DIR_ROOT
 
 DEFAULT_CAPACITY = {"cpus": 0, "memory_gb": 0, "max_sessions": 0}
 DEFAULT_ISOLATION = {"runtime": "crun", "egress": "squid-only"}
 _REQUIRED = ("server_url", "site", "host_id", "key_file")
 _OPTIONAL: dict[str, Any] = {
+    "api_prefix": "/gw",
     "ca_file": "",
     "allowed_images": (),
     "session_dir": str(SESSION_DIR_ROOT),
@@ -41,7 +47,26 @@ _OPTIONAL: dict[str, Any] = {
     "capacity": DEFAULT_CAPACITY,
     "isolation": DEFAULT_ISOLATION,
 }
-_TEXT = ("server_url", "site", "host_id", "key_file", "ca_file", "session_dir")
+_TEXT = (
+    "server_url",
+    "site",
+    "host_id",
+    "key_file",
+    "api_prefix",
+    "ca_file",
+    "session_dir",
+)
+EDGE_PREFIX = "/gw"
+DIRECT_PREFIX = "/umrs"
+# What may stand in the sidecar's nginx configuration as host[:port], path.
+_AUTHORITY = re.compile(r"[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?")
+_URL_PATH = re.compile(r"(/[A-Za-z0-9._-]{1,64}){0,8}")
+#: Where a system keeps its CA bundle, when Python does not name one.
+_CA_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+)
 _MAPS = ("labels", "capacity", "isolation")
 
 
@@ -59,6 +84,7 @@ class AgentConfig:
     site: str
     host_id: str
     key_file: Path
+    api_prefix: str = EDGE_PREFIX
     ca_file: str = ""
     allowed_images: frozenset[str] = frozenset()
     session_dir: Path = SESSION_DIR_ROOT
@@ -75,6 +101,15 @@ class AgentConfig:
             "capacity": dict(self.capacity),
             "isolation": dict(self.isolation),
         }
+
+    @property
+    def uplink(self) -> EdgeUplink | None:
+        """The edge the sidecars forward to; None for a direct server, whose
+        own addresses then have to be reachable from this machine."""
+        if self.api_prefix != EDGE_PREFIX:
+            return None
+        parts = urlsplit(self.server_url)
+        return EdgeUplink(parts.netloc, parts.path.rstrip("/"))
 
     @property
     def max_sessions(self) -> int:
@@ -117,6 +152,43 @@ def check_server_url(url: str) -> str:
             "server_url: http is allowed for a loopback address only",
         )
     return url.rstrip("/")
+
+
+def check_api_prefix(server_url: str, prefix: str) -> str:
+    """``prefix``, when a sidecar can use ``server_url`` with it.
+
+    Through the edge the worker's lease leaves this machine, so the edge is
+    https without exception, and only plain names go into the sidecar's
+    configuration."""
+    if prefix not in (EDGE_PREFIX, DIRECT_PREFIX):
+        raise ConfigError("api_prefix_invalid", "api_prefix: /gw or /umrs")
+    parts = urlsplit(server_url)
+    if prefix == DIRECT_PREFIX:
+        if not _is_loopback(parts.hostname or ""):
+            raise ConfigError(
+                "api_prefix_not_local",
+                "api_prefix: /umrs is for a server on this machine only",
+            )
+        return prefix
+    if parts.scheme != "https":
+        raise ConfigError(
+            "server_url_not_https", "server_url: the edge (api_prefix /gw) is https"
+        )
+    if not (_AUTHORITY.fullmatch(parts.netloc) and _URL_PATH.fullmatch(parts.path)):
+        raise ConfigError(
+            "server_url_invalid", "server_url: https://host[:port][/site]"
+        )
+    return prefix
+
+
+def ca_bundle(ca_file: str) -> Path:
+    """The certificates the sidecars check the edge against."""
+    default = ssl.get_default_verify_paths().cafile
+    names = (ca_file,) if ca_file else (default, *_CA_BUNDLES)
+    for name in filter(None, names):
+        if os.access(name, os.R_OK) and Path(name).is_file():
+            return Path(name)
+    raise ConfigError("ca_file_missing", "no readable CA bundle: set ca_file")
 
 
 # ── the key file ──────────────────────────────────────────────────────────
@@ -257,8 +329,10 @@ def load_config(path: str | Path) -> AgentConfig:
     _check_names(data)
     merged = {**_OPTIONAL, **data}
     _check_types(merged)
+    server_url = check_server_url(merged["server_url"])
     return AgentConfig(
-        server_url=check_server_url(merged["server_url"]),
+        server_url=server_url,
+        api_prefix=check_api_prefix(server_url, merged["api_prefix"]),
         site=merged["site"],
         host_id=_check_host(merged["host_id"]),
         key_file=Path(merged["key_file"]),
@@ -275,6 +349,8 @@ def load_config(path: str | Path) -> AgentConfig:
 __all__ = [
     "AgentConfig",
     "ConfigError",
+    "ca_bundle",
+    "check_api_prefix",
     "check_server_url",
     "create_private_key",
     "load_config",

@@ -84,3 +84,39 @@ def test_workstation_route_refuses_a_forged_host_token(monkeypatch):
     assert resp.status_code == 401
     assert resp.json()["error"].startswith("host_")
     assert harness.upstream == []
+
+
+def _shared_relay(monkeypatch, *, enrolled_at: tuple[str, ...]) -> tuple[_Harness, dict[str, Any]]:
+    """A relay without a site of its own, a ``site-a`` lease of ``hostd-1``,
+    and a host of that id enrolled at each named site."""
+    store = HostKeyStore(venue="")
+    keys = {site: _enrolled(store.for_venue(site), "hostd-1") for site in enrolled_at}
+    lease = _lease(host_id="hostd-1", egress_ip="10.0.0.5", owner_id="alice", venue="site-a")
+    return _harness(monkeypatch, lease, store), keys
+
+
+def test_a_relay_shared_by_sites_takes_the_host_of_the_leases_site(monkeypatch):
+    """Before: the relay checked every token against its own (empty) site
+    and refused it, so no session on an agent host could call a model."""
+    harness, keys = _shared_relay(monkeypatch, enrolled_at=("site-a", "site-b"))
+    resp = harness.call(SANDBOX_CHAT, headers=_host_headers(keys["site-a"], "hostd-1"))
+    assert resp.status_code == 200
+
+
+def test_the_same_host_id_at_another_site_does_not_open_the_lease(monkeypatch):
+    harness, keys = _shared_relay(monkeypatch, enrolled_at=("site-a", "site-b"))
+    for claimed in ("site-a", "site-b"):
+        token = _token(keys["site-b"], "hostd-1", venue=claimed)
+        resp = harness.call(SANDBOX_CHAT, headers={**TOKEN, HOST_TOKEN_HEADER: token})
+        assert (resp.status_code, resp.json()["error"]) == (401, "host_token_invalid")
+    assert harness.upstream == []
+
+
+def test_the_site_models_route_reads_the_leases_site_too(monkeypatch):
+    harness, keys = _shared_relay(monkeypatch, enrolled_at=("site-a", "site-b"))
+    path = "/s/sess-1/site/v1/chat/completions"
+    own = harness.call(path, headers=_host_headers(keys["site-a"], "hostd-1"))
+    other = harness.call(path, headers=_host_headers(keys["site-b"], "hostd-1"))
+    # The lease here has no site source: that refusal comes after the host's.
+    assert not own.json()["error"].startswith("host_")
+    assert (other.status_code, other.json()["error"]) == (401, "host_token_invalid")

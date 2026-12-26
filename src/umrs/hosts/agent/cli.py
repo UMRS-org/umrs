@@ -29,6 +29,7 @@ from umrs.hosts.agent.client import AgentError, HostApi, HttpTransport
 from umrs.hosts.agent.config import (
     AgentConfig,
     ConfigError,
+    ca_bundle,
     create_private_key,
     load_config,
     load_private_key,
@@ -70,6 +71,7 @@ def _api(config: AgentConfig, key: Any, transport: Any = None) -> HostApi:
         host_id=config.host_id,
         private_key=key,
         transport=transport or HttpTransport(config.server_url, ca_file=config.ca_file),
+        api_prefix=config.api_prefix,
     )
 
 
@@ -96,11 +98,15 @@ def build_agent(
 ) -> Agent:
     key = load_private_key(config.key_file)
     api = _api(config, key, transport)
+    uplink = config.uplink
     more = {"podman": podman} if podman is not None else {}
     sandboxes = Sandboxes(
         config.host_id,
         session_root=config.session_dir,
-        relay=RelayToken(api.relay_token),
+        relay=RelayToken(
+            api.relay_token, ca_bundle(config.ca_file) if uplink else None
+        ),
+        uplink=uplink,
         **more,
     )
     return Agent(config, api, sandboxes)

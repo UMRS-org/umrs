@@ -29,7 +29,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from umrs.hosts.agent.client import TOKEN_HEADER
-from umrs.hosts.inline import HOST_TOKEN_FILE
+from umrs.hosts.inline import EDGE_CA_FILE, HOST_TOKEN_FILE
 
 #: Three refreshes within one token's life: two may fail.
 REFRESH_SECONDS = 100.0
@@ -46,10 +46,13 @@ class RelayRefused(ValueError):
 
 class RelayToken:
     """Writes the sidecar's token file. ``sign`` returns a fresh host token
-    (no use, no body: the kind the rail and the relay take)."""
+    (no use, no body: the kind the rail and the relay take). ``ca_bundle``
+    is the file of certificates the sidecar checks the edge against; it is
+    copied beside the token when the sidecar forwards to an edge."""
 
-    def __init__(self, sign: Callable[[], str]) -> None:
+    def __init__(self, sign: Callable[[], str], ca_bundle: Path | None = None) -> None:
         self._sign = sign
+        self._ca_bundle = ca_bundle
 
     def __repr__(self) -> str:
         return "RelayToken()"
@@ -60,11 +63,19 @@ class RelayToken:
         if not isinstance(token, str) or not _TOKEN.fullmatch(token):
             raise RelayRefused
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fresh = directory / (HOST_TOKEN_FILE + ".new")
-        handle = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(handle, "w", encoding="ascii") as out:
-            out.write(f'proxy_set_header {TOKEN_HEADER} "{token}";\n')
-        os.replace(fresh, directory / HOST_TOKEN_FILE)
+        if self._ca_bundle is not None:
+            _replace(directory / EDGE_CA_FILE, self._ca_bundle.read_bytes())
+        line = f'proxy_set_header {TOKEN_HEADER} "{token}";\n'
+        _replace(directory / HOST_TOKEN_FILE, line.encode("ascii"))
+
+
+def _replace(target: Path, data: bytes) -> None:
+    """``target`` with new content, 0600, never seen half written."""
+    fresh = target.with_name(target.name + ".new")
+    handle = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(handle, "wb") as out:
+        out.write(data)
+    os.replace(fresh, target)
 
 
 __all__ = ["REFRESH_SECONDS", "RelayRefused", "RelayToken"]
