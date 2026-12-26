@@ -20,6 +20,8 @@ _REPLY_KEY = {
     "manifest": "manifest",
     "cancel": "execution",
     "list": "workflows",
+    "show": "workflow_name",
+    "versions": "versions",
     "executions": "executions",
     "errors": "execution",
     "logs": "execution",
@@ -35,6 +37,15 @@ _MAYBE_STARTED = (
 
 def _execution_path(execution_id: str) -> str:
     return f"{_EXECUTIONS}/{quote(execution_id, safe='')}"
+
+
+def describe(
+    transport: GatewayTransport, name: str, version: str | None = None
+) -> HTTPResult:
+    """Read one workflow version and the versions available for its name."""
+    path = f"{_WORKFLOWS}/{quote(name, safe='')}"
+    params = {"version": version} if version is not None else None
+    return transport.request("GET", path, params=params)
 
 
 def run(

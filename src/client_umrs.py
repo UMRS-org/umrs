@@ -3856,6 +3856,8 @@ _HTTPS_ACTIONS = {
             "manifest",
             "cancel",
             "list",
+            "show",
+            "versions",
             "executions",
             "errors",
             "logs",
@@ -3948,13 +3950,20 @@ def _is_bucket_status(args) -> bool:
     return getattr(args, "bucket_action", None) == "status"
 
 
+def _is_workflow_https_only_action(args) -> bool:
+    action = getattr(args, "workflow_action", None)
+    return action == "manifest" or (
+        action in {"show", "versions"} and not _names_zmq_server(args)
+    )
+
+
 def _is_https_only(args) -> bool:
     return (
         _is_run_with_files(args)
         or _is_results_with_download(args)
         or (
             args.action == "workflow"
-            and getattr(args, "workflow_action", None) == "manifest"
+            and _is_workflow_https_only_action(args)
         )
         or _is_bucket_status(args)
         or _is_model_https_only(args)
@@ -4835,6 +4844,8 @@ def _action_workflow_https(ctx) -> int:
     from umrs.client import workflow_http
 
     action = ctx.args.workflow_action
+    if action in {"show", "versions"}:
+        return _action_workflow_describe_https(ctx)
     if action == "visualize":
         return _action_visualize_workflow_https(ctx)
     if action == "logs":
@@ -4853,6 +4864,26 @@ def _action_workflow_https(ctx) -> int:
         ctx,
         lambda transport: workflow_http.cli_reply(
             action, _workflow_https_result(transport, ctx)
+        ),
+        show,
+    )
+
+
+def _action_workflow_describe_https(ctx) -> int:
+    """Read workflow metadata or its available versions through the gateway."""
+    from umrs.client import workflow_http
+
+    action = ctx.args.workflow_action
+    show = _print_workflow_show if action == "show" else _print_workflow_versions
+    return _run_https_command(
+        ctx,
+        lambda transport: workflow_http.cli_reply(
+            action,
+            workflow_http.describe(
+                transport,
+                ctx.args.workflow_name,
+                getattr(ctx.args, "version", None),
+            ),
         ),
         show,
     )
@@ -5524,6 +5555,8 @@ def _action_workflow(ctx):
         "visualize": _action_visualize_workflow,
         "export": _action_workflow_export,
         "manifest": _action_workflow_manifest_without_https,
+        "show": _action_workflow_describe_without_https,
+        "versions": _action_workflow_describe_without_https,
     }.get(wf_action)
     if own_handler is not None:
         return own_handler(ctx)
@@ -5707,6 +5740,33 @@ def _print_workflow_list(parsed: dict) -> None:
             f"{w.get('user_id', ''):12s}  {n_steps:5d}     "
             f"{_dim(w.get('description', ''))}"
         )
+
+
+def _action_workflow_describe_without_https(ctx) -> int:
+    return _refuse_without_https(ctx, f"workflow {ctx.args.workflow_action}")
+
+
+def _print_workflow_show(parsed: dict) -> None:
+    """Pretty-print the selected workflow and its available versions."""
+    print(_section("Workflow"))
+    fields = (
+        ("name", "workflow_name"),
+        ("version", "version"),
+        ("description", "description"),
+        ("scope", "scope"),
+        ("owner", "user_id"),
+        ("source hash", "source_sha256"),
+    )
+    for label, key in fields:
+        print(_kv(label, parsed.get(key) or ""))
+    versions = ", ".join(str(version) for version in parsed.get("versions") or [])
+    print(_kv("available versions", versions))
+
+
+def _print_workflow_versions(parsed: dict) -> None:
+    """Print versions in the order returned by the describe route."""
+    for version in parsed.get("versions") or []:
+        print(version)
 
 
 def _print_workflow_status(parsed: dict) -> None:
@@ -9137,6 +9197,15 @@ def main():
     # workflow list
     wl_p = wf_sub.add_parser("list", help="List registered workflows")
     configure_workflow_list_parser(wl_p)
+
+    # workflow show / versions
+    wshow_p = wf_sub.add_parser("show", help="Show a registered workflow over HTTPS")
+    wshow_p.add_argument("workflow_name", help="Registered workflow name")
+    wshow_p.add_argument("--version", default=None, help="Select an exact workflow version")
+    wversions_p = wf_sub.add_parser(
+        "versions", help="List a registered workflow's versions over HTTPS"
+    )
+    wversions_p.add_argument("workflow_name", help="Registered workflow name")
 
     # workflow run
     wr_p = wf_sub.add_parser(

@@ -14,6 +14,16 @@ from umrs.shared import connection_profiles
 
 _GATEWAY = "https://gateway.example/site"
 _EXECUTION = {"execution_id": "wf-1", "workflow_name": "wf", "status": "running", "progress": 0.5}
+_DESCRIBE = {
+    "status": "ok",
+    "workflow_name": "team/wf",
+    "version": "2.0.0",
+    "description": "Fit the model",
+    "scope": "project",
+    "user_id": "alice",
+    "source_sha256": "a" * 64,
+    "versions": ["2.0.0", "1.1.0", "1.0.0"],
+}
 
 
 class _Gateway:
@@ -92,6 +102,59 @@ def test_run_posts_the_parameters_with_the_token_and_no_actor(umrs, gateway, mon
     assert json.loads(request.data) == {"parameters": {"k": 1, "bucket": "me.xp.b"}}
     assert request.get_header("Authorization") == "Bearer file-token"
     assert request.get_header("X-r4-actor") is None
+
+
+def test_workflow_show_reads_https(umrs, gateway):
+    gateway.answer = HTTPResult(200, _DESCRIBE)
+
+    code, out = umrs.command("workflow", "show", "team/wf")
+
+    assert code == 0
+    _assert_describe_request(gateway.sent[-1])
+    for part in (
+        "team/wf",
+        "2.0.0",
+        "Fit the model",
+        "project",
+        "alice",
+        "a" * 64,
+        "available versions",
+        "2.0.0, 1.1.0, 1.0.0",
+    ):
+        assert part in out
+
+
+def _assert_describe_request(request, version=None):
+    url = f"{_GATEWAY}/gw/workflows/team%2Fwf"
+    if version is not None:
+        url += f"?version={version}"
+    assert (request.method, request.full_url, request.data) == ("GET", url, None)
+
+
+def _assert_describe_json(umrs, gateway, body, *argv):
+    gateway.answer = HTTPResult(200, body)
+    code, out = umrs.command("--output", "json", *argv)
+
+    assert code == 0
+    assert json.loads(out) == body
+
+
+def test_workflow_versions_reads_the_describe_versions(umrs, gateway):
+    selected = {**_DESCRIBE, "version": "1.0.0", "source_sha256": "b" * 64}
+    _assert_describe_json(
+        umrs, gateway, selected, "workflow", "show", "team/wf", "--version", "1.0.0"
+    )
+    _assert_describe_request(gateway.sent[-1], "1.0.0")
+
+    gateway.answer = HTTPResult(200, _DESCRIBE)
+    code, out = umrs.command("workflow", "versions", "team/wf")
+
+    assert code == 0
+    _assert_describe_request(gateway.sent[-1])
+    positions = [out.index(version) for version in _DESCRIBE["versions"]]
+    assert positions == sorted(positions)
+
+    _assert_describe_json(umrs, gateway, _DESCRIBE, "workflow", "versions", "team/wf")
 
 
 @pytest.mark.parametrize(
@@ -549,6 +612,8 @@ _NAMED_SERVERS = [
         ["workflow", "run", "wf"],
         ["workflow", "cancel", "wf-1"],
         ["workflow", "list"],
+        ["workflow", "show", "wf"],
+        ["workflow", "versions", "wf"],
         ["job", "list"],
         ["endpoint", "list"],
     ],
@@ -675,6 +740,18 @@ def test_bucket_status_needs_an_https_gateway(umrs, gateway, gateway_url):
     umrs.connection.gateway_url = gateway_url
 
     code, out = umrs.command("bucket", "status", "b")
+
+    assert code == 1
+    assert "needs an https gateway address" in out
+    assert gateway.sent == []
+
+
+@pytest.mark.parametrize("gateway_url", [None, "http://gateway.example"])
+@pytest.mark.parametrize("action", ["show", "versions"])
+def test_workflow_describe_needs_an_https_gateway(umrs, gateway, gateway_url, action):
+    umrs.connection.gateway_url = gateway_url
+
+    code, out = umrs.command("workflow", action, "wf")
 
     assert code == 1
     assert "needs an https gateway address" in out
