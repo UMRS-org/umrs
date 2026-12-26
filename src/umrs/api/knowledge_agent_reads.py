@@ -25,6 +25,7 @@ from ..knowledge.agent_find import (
 )
 from ..knowledge.agent_lineage import DEPTH_MAX, lineage_page, read_lineage
 from ..knowledge.agent_text import CURSOR_MAX, CursorError, decode_cursor
+from ..knowledge.bundle_transaction import _pin
 from ..knowledge.store import _GRAPH_NEIGHBORS_MAX_LIMIT
 from ._access import graph_read_allowed
 from ._scope_identity import get_caller_scope
@@ -54,6 +55,31 @@ def _row_dict(row: Any) -> dict[str, Any]:
         except (TypeError, ValueError):
             pass
     return payload
+
+
+def _neighbor_page(
+    graph_id: str,
+    node_id: str,
+    rows: list[tuple[Any, Any]],
+    offset: int,
+    limit: int,
+    total: int,
+) -> dict[str, Any]:
+    more = offset + len(rows) < total
+    return {
+        "graph_id": graph_id,
+        "node_id": node_id,
+        "neighbors": [
+            {"edge": _row_dict(edge), "neighbor": _row_dict(neighbor)}
+            for edge, neighbor in rows
+        ],
+        "offset": offset,
+        "limit": limit,
+        "total": total,
+        "shown": len(rows),
+        "more": more,
+        "next_cursor": str(offset + len(rows)) if more else None,
+    }
 
 
 @router.get("/{graph_id}/runs")
@@ -121,28 +147,37 @@ async def get_graph_neighbors(
             PlatformError.knowledgegraphs("not_found", f"Graph {graph_id} not found")
         )
 
-    store = _knowledge_store(await _knowledge_pool(request), read_scope(request))
-    rows = await store.list_graph_neighbors(
-        project_id=graph.project_id or scope.project_id or "",
-        graph_id=graph.graph_id,
-        node_id=node_id,
-        relation=rel,
-        node_type=node_type,
-        direction=direction,
-        limit=limit,
-        offset=offset,
-        collapse=collapse,
-    )
-    return {
-        "graph_id": graph.graph_id,
-        "node_id": node_id,
-        "neighbors": [
-            {"edge": _row_dict(edge), "neighbor": _row_dict(neighbor)}
-            for edge, neighbor in rows
-        ],
-        "offset": offset,
-        "limit": limit,
-    }
+    pool = await _knowledge_pool(request)
+    store = _knowledge_store(pool, read_scope(request))
+    try:
+        async with bounded_read(pool) as conn:
+            bound, pinned = _pin(store, conn)
+            try:
+                rows = await bound.list_graph_neighbors(
+                    project_id=graph.project_id or scope.project_id or "",
+                    graph_id=graph.graph_id,
+                    node_id=node_id,
+                    relation=rel,
+                    node_type=node_type,
+                    direction=direction,
+                    limit=limit,
+                    offset=offset,
+                    collapse=collapse,
+                )
+                total = await bound.count_graph_neighbors(
+                    project_id=graph.project_id or scope.project_id or "",
+                    graph_id=graph.graph_id,
+                    node_id=node_id,
+                    relation=rel,
+                    node_type=node_type,
+                    direction=direction,
+                    collapse=collapse,
+                )
+            finally:
+                pinned.release()
+    except QueryCanceledError as exc:
+        _timed_out(exc)
+    return _neighbor_page(graph.graph_id, node_id, rows, offset, limit, total)
 
 
 @router.get("/{graph_id}/nodes/{node_id}/lineage")

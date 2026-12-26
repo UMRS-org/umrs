@@ -50,6 +50,17 @@ def _graph_row(**overrides: Any) -> dict[str, Any]:
     return row
 
 
+class _BoundedAsyncConn(_FakeAsyncConn):
+    async def execute(self, sql: str, *params: Any) -> str:
+        self.queries.append((sql, params))
+        return "SELECT 1"
+
+    @asynccontextmanager
+    async def transaction(self, *, readonly: bool = False) -> Any:
+        del readonly
+        yield self
+
+
 def _knowledge_pool(
     nodes: list[dict[str, Any]] | None = None,
     edges: list[dict[str, Any]] | None = None,
@@ -95,7 +106,7 @@ def _knowledge_pool(
     )
     pool._insert_rows("knowledge_nodes", nodes)
     pool._insert_rows("knowledge_edges", edges)
-    pool.conn = _FakeAsyncConn(pool._db)
+    pool.conn = _BoundedAsyncConn(pool._db)
     return pool
 
 
@@ -128,6 +139,13 @@ def _get(client: TestClient, graph: str = _GRAPH, **params: Any) -> Any:
 def _edge_ids(response: Any) -> list[str]:
     assert response.status_code == 200, response.text
     return [row["edge"]["edge_id"] for row in response.json()["neighbors"]]
+
+
+def _assert_neighbor_page(
+    response: Any, edge_ids: list[str], metadata: dict[str, Any]
+) -> None:
+    assert _edge_ids(response) == edge_ids
+    assert {key: response.json()[key] for key in metadata} == metadata
 
 
 _SQL_PARAMETER = re.compile(
@@ -542,6 +560,57 @@ def test_graph_neighbors_route_collapses_neighbors_before_pagination(
     malformed = _get(client, collapse="not-a-collapse-mode")
     assert malformed.status_code == 400
     assert malformed.headers["x-platform-error-code"] == "knowledgegraphs.bad_request"
+
+
+def test_graph_neighbors_route_reports_total_and_next_cursor(
+    monkeypatch: Any,
+) -> None:
+    pool = _knowledge_pool(
+        edges=[
+            _edge("e-01", "n-center", "n-a"),
+            _edge("e-02", "n-b", "n-center", graph_id=""),
+            _edge("e-03", "n-center", "n-c", relation_type="depends"),
+            _edge("e-04", "n-center", "n-center"),
+            _edge("e-05", "n-d", "n-center"),
+            _edge("e-06", "n-center", "n-d"),
+        ]
+    )
+    client = _client([_graph_row()] * 3, monkeypatch, knowledge_pool=pool)
+    params = {
+        "rel": "supports",
+        "direction": "outgoing",
+        "node_type": "concept",
+        "collapse": "neighbor",
+        "limit": 2,
+    }
+
+    first = _get(client, **params)
+
+    _assert_neighbor_page(
+        first,
+        ["e-01", "e-04"],
+        {"total": 3, "shown": 2, "more": True, "next_cursor": "2"},
+    )
+
+    second = _get(client, **params, offset=2)
+
+    _assert_neighbor_page(
+        second,
+        ["e-06"],
+        {"total": 3, "shown": 1, "more": False, "next_cursor": None},
+    )
+
+    empty = _get(client, **dict(params, node_type="missing"))
+
+    _assert_neighbor_page(
+        empty,
+        [],
+        {"total": 0, "shown": 0, "more": False, "next_cursor": None},
+    )
+    assert pool.conn.queries[0] == (
+        "SELECT set_config('statement_timeout', $1, true)",
+        ("1500",),
+    )
 
 
 def test_neighbors_filters_node_type_before_pagination(monkeypatch: Any) -> None:
