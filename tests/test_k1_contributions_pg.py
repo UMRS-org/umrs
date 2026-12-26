@@ -276,7 +276,7 @@ def _delete_client(user: str, w: Any, sync_pool: Any, monkeypatch: Any) -> Any:
         return _LoopFreePool()
 
     monkeypatch.setattr(route, "knowledge_asyncpg_pool", _pool)
-    monkeypatch.setattr(route, "object_store", lambda: None)
+    monkeypatch.setattr(route, "object_store", lambda _project_id: None)
     client.app.include_router(route.router)
     return client
 
