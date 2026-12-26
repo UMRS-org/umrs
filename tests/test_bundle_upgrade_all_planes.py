@@ -159,9 +159,10 @@ def _write_rows(bundle: Path, file: str, rows: Rows) -> None:
 
 
 def _resign(bundle: Path, edit: Callable[[dict[str, Any]], None] | None = None) -> None:
-    """Re-pin every pinned table and sign again, as a key holder would."""
+    """Re-count and re-pin every table and sign again, as a key holder would."""
     manifest = json.loads((bundle / "manifest.json").read_text())
     for entry in manifest["tables"].values():
+        entry["count"] = len(_rows(bundle, entry["file"]))
         if "sha256" in entry:
             entry["sha256"] = hashlib.sha256((bundle / entry["file"]).read_bytes()).hexdigest()
     if edit is not None:

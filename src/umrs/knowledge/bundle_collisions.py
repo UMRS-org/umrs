@@ -7,8 +7,9 @@ runs in one transaction (``bundle_transaction``):
    content does not match the sha256 its manifest pins is refused, signed or
    not; under a verified signature every table file the importer reads must
    be named by the signed manifest and pinned (a file added, or left
-   unpinned, after signing is refused). A verified manifest with no table
-   pins at all is refused too: its signature covers no table bytes.
+   unpinned, after signing is refused), and each pinned table's nonblank
+   JSONL row count must equal its signed count. A verified manifest with no
+   table pins at all is refused too: its signature covers no table bytes.
 2. **Collision decisions** (:func:`preflight`): every row of every plane is
    compared with the row the destination already holds under the same key,
    and with the other rows of the bundle that carry the same key.
@@ -156,6 +157,23 @@ def mismatched_tables(bundle_path: Path, manifest: dict[str, Any]) -> list[str]:
     )
 
 
+def _mismatched_counts(bundle_path: Path, manifest: dict[str, Any]) -> list[str]:
+    """Pinned tables whose nonblank JSONL rows disagree with their count."""
+    mismatched = []
+    for name, entry in sorted(_entries(manifest).items()):
+        if not entry.get("sha256"):
+            continue
+        path = table_file(bundle_path, name)
+        with path.open(encoding="utf-8") as handle:
+            actual = sum(1 for line in handle if line.strip())
+        declared = entry.get("count")
+        if actual != declared:
+            mismatched.append(
+                f"{name or '(unnamed)'} (declared {declared!r}, found {actual})"
+            )
+    return mismatched
+
+
 def uncovered_tables(
     bundle_path: Path, manifest: dict[str, Any], files: list[str]
 ) -> list[str]:
@@ -200,6 +218,12 @@ def require_table_integrity(
         raise BundleFormatError(
             "bundle carries table file(s) its signed manifest does not cover "
             f"(refused before any write): {', '.join(uncovered)}"
+        )
+    counts = _mismatched_counts(bundle_path, manifest)
+    if counts:
+        raise BundleFormatError(
+            "bundle table row count does not match the manifest count "
+            "(refused before any write): " + ", ".join(counts)
         )
 
 
