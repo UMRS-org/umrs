@@ -537,7 +537,7 @@ class TestSlurmBackendMocked:
 
     @pytest.mark.asyncio
     async def test_slurm_submit_job_mocked(self, slurm_config):
-        """Test Slurm job submission (mocked)."""
+        """Direct Slurm Singularity submission is retired (ADR-061)."""
         # Import the actual backend
         try:
             from umrs.orchestrator.slurm_backend import SlurmBackend
@@ -547,15 +547,12 @@ class TestSlurmBackendMocked:
         backend = SlurmBackend(slurm_config)
 
         with patch("asyncio.create_subprocess_exec") as mock_exec:
-            # Mock sbatch --parsable output (returns "JOBID" or "JOBID;CLUSTER")
-            mock_process = AsyncMock()
-            mock_process.communicate.return_value = (b"12345\n", b"")
-            mock_process.returncode = 0
-            mock_exec.return_value = mock_process
-
-            job = await backend.submit_job()
-            assert job.job_id == "12345"
-            assert job.status == JobStatus.PENDING
+            with pytest.raises(
+                RuntimeError,
+                match=r"Direct Slurm Singularity submission is retired \(ADR-061\)",
+            ):
+                await backend.submit_job()
+            mock_exec.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_slurm_cleanup_mocked(self, slurm_config):

@@ -254,45 +254,22 @@ class RemoteSlurmBackend(SlurmBackend):
         ``requesting_user`` is attribution only (ADR-112 D-2): it never
         selects the SSH identity.
         """
-        # Wrapper jobs (loop jobs, vendor wrappers) carry their own runtime —
-        # a model requirement is only valid for the legacy direct-submit path.
+        # Wrapper jobs (loop jobs, vendor wrappers) carry their own runtime and
+        # may omit a model; the legacy direct-submit path is retired below.
         requesting_user = kwargs.pop("requesting_user", None)
         _peek_env = kwargs.get("env") or {}
         wrapper_script = self._get_wrapper_script(env=_peek_env)
 
-        model = model_path or self.config.model_path
-        if not model and not wrapper_script:
-            raise ValueError(
-                "model_path is required for direct-submit jobs (no wrapper declares one)"
-            )
-
         if wrapper_script:
+            model = model_path or self.config.model_path
             return await self._submit_wrapper_job(
                 model or "", wrapper_script, requesting_user=requesting_user, **kwargs
             )
 
-        # Legacy: generate Singularity-based sbatch script and pipe via stdin.
-        script_content = self._build_sbatch_script(model, **kwargs)
-
-        ssh = await self._get_ssh()
-        result = await ssh.run_remote_with_stdin(
-            "sbatch --parsable",
-            script_content.encode(),
-            timeout=60,
-        )
-
-        if not result.ok:
-            raise RuntimeError(f"Remote sbatch failed: {result.stderr}")
-
-        job_id = result.stdout.strip().split(";")[0]
-
-        return JobInfo(
-            job_id=job_id,
-            status=JobStatus.PENDING,
-            model_path=model,
-            created_at=datetime.now(),
-            backend=self.backend_name,
-            metadata=self._identity_metadata(None, None),
+        # ADR-061: never render or submit the retired Singularity script.
+        raise RuntimeError(
+            "Direct Slurm Singularity submission is retired (ADR-061): "
+            "use the supported wrapper-job or Slurm-Podman submission path."
         )
 
     @staticmethod
