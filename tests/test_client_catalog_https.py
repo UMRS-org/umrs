@@ -321,3 +321,57 @@ def test_catalog_version_and_pin_reads_use_https(umrs, gateway):
     _check_empty_results(umrs, gateway)
     _check_read_errors(umrs, gateway)
     _check_named_server_refusal(umrs, gateway)
+
+
+def _check_access_human_read(umrs, gateway, catalog_id):
+    code, out = umrs.command("catalog", "access", catalog_id)
+
+    assert code == 0, out
+    _assert_get(
+        gateway.sent[-1],
+        "/site/gw/scientific-catalogs/scat%2Fa%20%3F/access",
+        "",
+        {},
+    )
+    assert f"Scientific Catalog {catalog_id} Access" in out
+    assert "project:proj-a" in out
+    assert "user:dana" in out
+
+
+def _check_access_json_read(umrs, catalog_id, access):
+    code, out = umrs.command("catalog", "access", catalog_id, "--json")
+
+    assert code == 0, out
+    assert json.loads(out) == {
+        "status": "ok",
+        "catalog_id": catalog_id,
+        "access": access,
+        "request_id": "req-access",
+    }
+
+
+def _check_access_read_error(umrs, gateway, catalog_id):
+    gateway.answer = HTTPResult(403, {"detail": "catalog access denied"})
+    code, out = umrs.command("catalog", "access", catalog_id)
+
+    assert code == 1
+    assert "catalog access denied" in out
+    assert "Scientific Catalog" not in out
+    assert "user:dana" not in out
+
+
+def test_catalog_access_reads_https(umrs, gateway):
+    catalog_id = "scat/a ?"
+    access = ["project:proj-a", "user:dana"]
+    gateway.answer = HTTPResult(
+        200,
+        {
+            "catalog_id": catalog_id,
+            "access": access,
+            "request_id": "req-access",
+        },
+    )
+
+    _check_access_human_read(umrs, gateway, catalog_id)
+    _check_access_json_read(umrs, catalog_id, access)
+    _check_access_read_error(umrs, gateway, catalog_id)
