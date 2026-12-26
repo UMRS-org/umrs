@@ -27,6 +27,9 @@ import argparse
 import logging
 from typing import Any
 
+from umrs.knowledge.embedding_space_guard import require_writer_space_sync
+from umrs.knowledge.embedding_space_site import site_embedding_spaces
+
 logger = logging.getLogger("umrs.knowledge.node_embedding_backfill")
 
 _SELECT_NODES_SQL = """
@@ -127,12 +130,16 @@ def plan_backfill(
 def apply_backfill(
     pool: Any, plan: list[dict[str, Any]], *, batch_size: int = 500
 ) -> int:
-    """Write the planned upserts; returns row count."""
+    """Admit every planned model, then write the upserts; returns row count."""
     if not plan:
         return 0
     written = 0
     conn = pool.getconn()
     try:
+        for model_name in sorted({row["model_name"] for row in plan}):
+            require_writer_space_sync(
+                conn, model_name, site_spaces=site_embedding_spaces, modality="text"
+            )
         with conn.cursor() as cur:
             for row in plan:
                 cur.execute(_UPSERT_SQL, row)
