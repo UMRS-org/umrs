@@ -93,6 +93,67 @@ def _make_ir(
     )
 
 
+def test_base_edges_declare_core_relation_classes():
+    store = KnowledgeStore(_make_pool())
+    sink = PgGraphSink(store)
+    ir = _make_ir_row(
+        ir_id="ir-relations",
+        artifact_id="art-relations",
+        artifact_type="code",
+        content={
+            "artifact_id": "art-relations",
+            "artifact_type": "code",
+            "extracted": {
+                "dependencies": ["numpy"],
+                "citations": ["paper-ref"],
+                "algorithms": ["gradient_descent"],
+            },
+        },
+    )
+
+    async def _generate():
+        store.list_ir_by_ids = AsyncMock(return_value=[ir])
+        store.upsert_node = AsyncMock()  # type: ignore[assignment]
+        store.upsert_edge = AsyncMock()  # type: ignore[assignment]
+        await sink.generate(store, "proj-relations", [ir.ir_id])
+
+    asyncio.run(_generate())
+
+    edges = [call.args[0] for call in store.upsert_edge.await_args_list]
+    assert [
+        (
+            edge.edge_id,
+            edge.source_id,
+            edge.target_id,
+            edge.relation_type,
+            edge.relation_class,
+        )
+        for edge in edges
+    ] == [
+        (
+            "edge:ir-relations:depends_on:numpy",
+            "node:ir-relations",
+            "dep::numpy",
+            "depends_on",
+            "r4:dependsOn",
+        ),
+        (
+            "edge:ir-relations:cites:paper-ref",
+            "node:ir-relations",
+            "dep:paper:paper-ref",
+            "cites",
+            "r4:cites",
+        ),
+        (
+            "edge:ir-relations:implements:gradient_descent",
+            "node:ir-relations",
+            "algo:gradient_descent",
+            "implements",
+            "r4:implements",
+        ),
+    ]
+
+
 # -- Fixtures --
 
 
