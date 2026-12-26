@@ -33,6 +33,7 @@ from umrs.knowledge.access_scope import (
     graph_writable,
     project_writable,
 )
+from umrs.knowledge.agent_find import STATEMENT_TIMEOUT_MS
 from umrs.knowledge.graph_registry import (
     GRAPH_STATUSES,
     GraphAccessChanged,
@@ -815,6 +816,7 @@ def _pool_fetch(
     *,
     many: bool,
     cursor_factory: Any = None,
+    read_only: bool = False,
 ) -> Any:
     """Read through the request pool; callers decide how to fail closed."""
     pool = getattr(request.app.state, "umrs_db_pool", None)
@@ -828,17 +830,41 @@ def _pool_fetch(
             if cursor_factory is None
             else conn.cursor(cursor_factory=cursor_factory)
         )
+        if read_only:
+            _prepare_claim_read(cur)
         cur.execute(sql, params)
         return cur.fetchall() if many else cur.fetchone()
     except Exception:  # unreadable is answered by the caller (fail closed)
         logger.debug("knowledge graph read failed", exc_info=True)
         return None
     finally:
-        if conn is not None and hasattr(pool, "putconn"):
+        _release_pool_connection(pool, conn, rollback=read_only)
+
+
+def _prepare_claim_read(cur: Any) -> None:
+    """Bind the claims statement to a read-only, time-bounded transaction."""
+    cur.execute("SET TRANSACTION READ ONLY")
+    cur.execute("SET LOCAL statement_timeout = %s", (STATEMENT_TIMEOUT_MS,))
+
+
+def _release_pool_connection(pool: Any, conn: Any, *, rollback: bool) -> None:
+    """End a bounded read and return its connection without masking errors."""
+    if conn is None or not hasattr(pool, "putconn"):
+        return
+    if rollback and hasattr(conn, "rollback"):
+        try:
+            conn.rollback()
+        except Exception:
+            logger.debug("knowledge graph read rollback failed", exc_info=True)
             try:
-                pool.putconn(conn)
-            except Exception:  # pool return must not mask the response
-                logger.debug("knowledge graph pool return failed", exc_info=True)
+                pool.putconn(conn, close=True)
+            except Exception:
+                logger.debug("knowledge graph pool discard failed", exc_info=True)
+            return
+    try:
+        pool.putconn(conn)
+    except Exception:  # pool return must not mask the response
+        logger.debug("knowledge graph pool return failed", exc_info=True)
 
 
 def _claim_kind_sql(edge_visible: str = "TRUE") -> str:
@@ -923,7 +949,7 @@ def _claim_rows(request: Request, graph: Any, *, subject: str | None, status: st
         " ORDER BY created_at DESC, node_id DESC LIMIT %s"
     )
     return _pool_fetch(
-        request, sql, tuple(params), many=True, cursor_factory=RealDictCursor
+        request, sql, tuple(params), many=True, cursor_factory=RealDictCursor, read_only=True
     )
 
 

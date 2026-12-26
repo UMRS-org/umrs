@@ -62,6 +62,7 @@ def _client(script):
     app.include_router(graphs_router)
     app.include_router(proposals_router)
     pool = FakePool(script)
+    pool.conn.rollback = lambda: None
     app.state.umrs_db_pool = pool
     return TestClient(app), pool
 
@@ -320,7 +321,7 @@ class TestGraphContentApi:
         assert "cites" in schema["schema"]["relations"]
 
     def _assert_filtered_claims(self, rows):
-        claims_client, claims_pool = _client([_graph_row(), rows])
+        claims_client, claims_pool = _client([_graph_row(), None, None, rows])
         claims_resp = claims_client.get(
             "/umrs/knowledge/graphs/g-abc/claims",
             params={
@@ -379,7 +380,7 @@ class TestGraphContentApi:
         assert "content->>'validity'" in claim_sql
 
     def _assert_default_claims_and_bounds(self, rows):
-        default_client, default_pool = _client([_graph_row(), rows])
+        default_client, default_pool = _client([_graph_row(), None, None, rows])
         default_resp = default_client.get(
             "/umrs/knowledge/graphs/g-abc/claims", params=_IDENTITY
         )
@@ -420,7 +421,7 @@ class TestGraphContentApi:
         content = rows[0]["content"]
         content.pop("evidence")
         content["review"] = {"evidence_refs": ["artifact-review"]}
-        client, _ = _client([_graph_row(), rows])
+        client, _ = _client([_graph_row(), None, None, rows])
         resp = client.get(
             "/umrs/knowledge/graphs/g-abc/claims",
             params={**_IDENTITY, "subject": "subject-1"},
@@ -501,7 +502,13 @@ class TestGraphContentApi:
 
     def _assert_durable_claims(self):
         rows = self._durable_claim_rows()
-        client, pool = _client([_graph_row(), rows, _graph_row(), rows, _graph_row(), rows])
+        client, pool = _client(
+            [
+                _graph_row(), None, None, rows,
+                _graph_row(), None, None, rows,
+                _graph_row(), None, None, rows,
+            ]
+        )
         response = client.get("/umrs/knowledge/graphs/g-abc/claims", params=_IDENTITY)
         self._assert_durable_claim_payloads(response)
         self._assert_durable_claim_sql_and_filters(client, pool)
@@ -547,6 +554,24 @@ class TestGraphContentApi:
         self._assert_established_review_evidence()
         self._assert_durable_claims()
         self._assert_claim_access_denied()
+
+    def test_claim_reads_use_a_bounded_read_only_transaction(self, monkeypatch):
+        client, pool = _client([_graph_row(), None, None, self._governed_claim_rows()])
+        returned = []
+        rolled_back = []
+        monkeypatch.setattr(pool, "putconn", lambda conn: returned.append(conn))
+        monkeypatch.setattr(pool.conn, "rollback", lambda: rolled_back.append(True))
+
+        response = client.get("/umrs/knowledge/graphs/g-abc/claims", params=_IDENTITY)
+
+        assert response.status_code == 200, response.text
+        assert pool.record[1:3] == [
+            ("SET TRANSACTION READ ONLY", None),
+            ("SET LOCAL statement_timeout = %s", (1500,)),
+        ]
+        assert "FROM knowledge_nodes" in pool.record[3][0]
+        assert rolled_back == [True]
+        assert returned == [pool.conn, pool.conn]
 
     def test_agent_schema_summary_and_etag(self):
         summary = {
