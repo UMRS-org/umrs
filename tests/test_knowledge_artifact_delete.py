@@ -15,6 +15,7 @@ import copy
 import json
 import os
 import re
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -397,7 +398,7 @@ def client(monkeypatch, db, store, audit, unreadable, owner) -> TestClient:
 
     monkeypatch.setattr(_artifact_scope, "readable_artifact_ids", _readable)
     monkeypatch.setattr(route, "knowledge_asyncpg_pool", _pool)
-    monkeypatch.setattr(route, "object_store", lambda: store)
+    monkeypatch.setattr(route, "object_store", lambda _project_id: store)
     app = FastAPI()
     app.include_router(route.router)
     app.include_router(rag_api.router)
@@ -853,12 +854,107 @@ def test_a_failed_object_delete_is_named_and_the_db_delete_stands(client, db, st
 
 
 def test_an_unreachable_object_store_is_reported_not_attempted(client, db, monkeypatch):
-    monkeypatch.setattr(route, "object_store", lambda: None)
+    monkeypatch.setattr(route, "object_store", lambda _project_id: None)
 
     body = _delete(client, "art-a").json()
 
     assert {o["outcome"] for o in body["objects"]} == {"not_attempted"}
     assert "art-a" not in db.t["artifacts"]
+
+
+def _run_art_b_delete(db, monkeypatch):
+    """Run the route's delete core without the HTTP/auth fixtures."""
+
+    async def _pool(_request):
+        return FakePool(db)
+
+    async def _readable(_request, _project_id, _artifact_id):
+        return None
+
+    monkeypatch.setattr(route, "knowledge_asyncpg_pool", _pool)
+    monkeypatch.setattr(route, "require_readable", _readable)
+    monkeypatch.setattr(
+        route, "_delete_caller", lambda *_args: core.DeleteCaller("u1", whole=True)
+    )
+    return asyncio.run(route.run_delete(SimpleNamespace(), "art-b", P, "u1"))
+
+
+def test_delete_uses_the_projects_bound_object_store(db, monkeypatch):
+    from umrs.jobs import knowledge_adapters
+    from umrs.shared.storage import project_storage
+
+    bound_deleted = []
+    default_deleted = []
+    default_calls = []
+    binding_projects = []
+    bound_client = SimpleNamespace(delete_object=lambda **kw: bound_deleted.append(kw))
+    default_client = SimpleNamespace(delete_object=lambda **kw: default_deleted.append(kw))
+
+    def _binding(project_id):
+        binding_projects.append(project_id)
+        return SimpleNamespace(bucket="bound-bucket", get_client=lambda: bound_client)
+
+    def _default_factory(spec):
+        default_calls.append(spec)
+        return default_client, "default-ingest"
+
+    monkeypatch.setattr(project_storage, "project_s3_config", _binding)
+    monkeypatch.setattr(knowledge_adapters, "_build_s3_client", _default_factory)
+
+    report = _run_art_b_delete(db, monkeypatch)
+
+    assert report.deleted is True
+    assert binding_projects == [P]
+    assert bound_deleted == [
+        {"Bucket": "bound-bucket", "Key": "projects/p1/knowledge/artifacts/h-b"}
+    ]
+    assert default_deleted == []
+    assert default_calls == []
+
+
+def test_delete_uses_the_default_object_store_for_an_unbound_project(db, monkeypatch):
+    from umrs.jobs import knowledge_adapters
+    from umrs.shared.storage import project_storage
+
+    default_deleted = []
+    default_client = SimpleNamespace(delete_object=lambda **kw: default_deleted.append(kw))
+    monkeypatch.setattr(project_storage, "project_s3_config", lambda _project_id: None)
+    monkeypatch.setattr(
+        knowledge_adapters,
+        "_build_s3_client",
+        lambda _spec: (default_client, "default-ingest"),
+    )
+
+    report = _run_art_b_delete(db, monkeypatch)
+
+    assert report.deleted is True
+    assert default_deleted == [
+        {"Bucket": "default-ingest", "Key": "projects/p1/knowledge/artifacts/h-b"}
+    ]
+
+
+def test_an_unavailable_bound_store_is_reported_not_attempted(db, monkeypatch):
+    from umrs.jobs import knowledge_adapters
+    from umrs.shared.storage import project_storage
+
+    default_calls = []
+
+    def _unavailable(_project_id):
+        raise project_storage.ProjectStorageUnavailable("binding registry unavailable")
+
+    def _default_factory(spec):
+        default_calls.append(spec)
+        return None, "default-ingest"
+
+    monkeypatch.setattr(project_storage, "project_s3_config", _unavailable)
+    monkeypatch.setattr(knowledge_adapters, "_build_s3_client", _default_factory)
+
+    report = _run_art_b_delete(db, monkeypatch)
+
+    assert report.deleted is True
+    assert {o["outcome"] for o in report.objects} == {"not_attempted"}
+    assert default_calls == []
+    assert "art-b" not in db.t["artifacts"]
 
 
 def test_rag_minted_chunks_go_through_their_file_nodes_part_of(client, db, store):
