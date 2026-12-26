@@ -1585,6 +1585,7 @@ class KnowledgeStore:
         *,
         relation_type: str | None = None,
         node_type: str | None = None,
+        collapse: str = "edge",
     ) -> list[tuple[KnowledgeEdge, KnowledgeNode]]:
         """Return one bounded page of incident edges and their neighbor nodes.
 
@@ -1593,15 +1594,12 @@ class KnowledgeStore:
         include legacy empty-graph rows only for the project's default graph.
         Filtering and the neighbor join happen before the deterministic page.
         ``relation_type`` is accepted as an alias for the verb's field name.
+        ``collapse='neighbor'`` selects the lowest edge id per neighbor and
+        orders by neighbor id before paging; the default remains edge-per-row.
         """
-        selection, params = self._graph_neighbors_selection(
-            project_id,
-            graph_id,
-            node_id,
-            relation,
-            direction,
-            relation_type,
-            """i.edge_id, i.project_id, i.source_id, i.target_id,
+        if collapse not in {"edge", "neighbor"}:
+            raise ValueError("collapse must be edge|neighbor")
+        select_clause = """i.edge_id, i.project_id, i.source_id, i.target_id,
                           i.relation_type, i.content, i.created_at, i.graph_id,
                           i.status, i.confidence,
                           n.node_id AS neighbor_node_id,
@@ -1615,7 +1613,21 @@ class KnowledgeStore:
                           n.updated_at AS neighbor_updated_at,
                           n.graph_id AS neighbor_graph_id,
                           n.status AS neighbor_status,
-                          n.confidence AS neighbor_confidence""",
+                          n.confidence AS neighbor_confidence"""
+        if collapse == "neighbor":
+            select_clause = "i.neighbor_id AS neighbor_id,\n" + select_clause
+            select_clause += """,
+                          ROW_NUMBER() OVER (
+                              PARTITION BY i.neighbor_id ORDER BY i.edge_id
+                          ) AS neighbor_rank"""
+        selection, params = self._graph_neighbors_selection(
+            project_id,
+            graph_id,
+            node_id,
+            relation,
+            direction,
+            relation_type,
+            select_clause,
             node_type,
         )
         bounded_limit = max(0, min(int(limit), _GRAPH_NEIGHBORS_MAX_LIMIT))
@@ -1623,10 +1635,15 @@ class KnowledgeStore:
         limit_param = len(params) + 1
         offset_param = len(params) + 2
         params += (bounded_limit, bounded_offset)
+        order = "ORDER BY i.edge_id, n.node_id"
+        if collapse == "neighbor":
+            selection = f"""SELECT * FROM ({selection}) collapsed
+                   WHERE neighbor_rank = 1"""
+            order = "ORDER BY neighbor_id"
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 f"""{selection}
-                   ORDER BY i.edge_id, n.node_id
+                   {order}
                    LIMIT ${limit_param} OFFSET ${offset_param}""",
                 *params,
             )
@@ -1672,8 +1689,12 @@ class KnowledgeStore:
         *,
         relation_type: str | None = None,
         node_type: str | None = None,
+        collapse: str = "edge",
     ) -> int:
-        """Count every row in the filtered one-hop selection, without paging."""
+        """Count filtered rows, or distinct neighbors in neighbor mode."""
+        if collapse not in {"edge", "neighbor"}:
+            raise ValueError("collapse must be edge|neighbor")
+        count = "COUNT(DISTINCT i.neighbor_id)" if collapse == "neighbor" else "COUNT(*)"
         selection, params = self._graph_neighbors_selection(
             project_id,
             graph_id,
@@ -1681,7 +1702,7 @@ class KnowledgeStore:
             relation,
             direction,
             relation_type,
-            "COUNT(*)",
+            count,
             node_type,
         )
         async with self._pool.acquire() as conn:
