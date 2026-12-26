@@ -97,6 +97,80 @@ def test_real_finding_gets_graph_lineage_nodes_and_edges():
     }
 
 
+def test_lineage_declares_core_classes_and_relations(monkeypatch):
+    """The production sink preserves lineage while declaring its core types."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from umrs.jobs import knowledge_adapters as ka
+    from umrs.knowledge import store as store_mod
+
+    loop = _loop()
+    finding = _finding(evidence=("art-1", "art-2")).to_dict()
+    nodes, edges = finding_ingest._lineage(loop, "finding-1", finding, "content-hash")
+    written_nodes = []
+    written_edges = []
+
+    @asynccontextmanager
+    async def pool():
+        yield object()
+
+    class _Store:
+        def __init__(self, _pool):
+            pass
+
+        async def upsert_node(self, node):
+            written_nodes.append(node)
+
+        async def upsert_edge(self, edge):
+            written_edges.append(edge)
+
+    monkeypatch.setattr(ka, "_open_pool", pool)
+    monkeypatch.setattr(store_mod, "KnowledgeStore", _Store)
+    asyncio.run(finding_ingest.KnowledgeFindingSink()._link(loop.project_id, nodes, edges))
+
+    assert {
+        (node.node_id, node.node_type, node.node_class) for node in written_nodes
+    } == {
+        ("finding-1", "concept", "r4:Finding"),
+        ("loop:loop-f1", "entity", "r4:Run"),
+        ("art-1", "entity", "r4:Entity"),
+        ("art-2", "entity", "r4:Entity"),
+    }
+    assert {
+        (
+            edge.edge_id,
+            edge.source_id,
+            edge.relation_type,
+            edge.relation_class,
+            edge.target_id,
+        )
+        for edge in written_edges
+    } == {
+        (
+            "edge-27a3da91eee3aed980796209",
+            "finding-1",
+            "produced_by",
+            "r4:producedBy",
+            "loop:loop-f1",
+        ),
+        (
+            "edge-9ed5a78624346671b2be0991",
+            "finding-1",
+            "derived_from",
+            "r4:derivedFrom",
+            "art-1",
+        ),
+        (
+            "edge-aa39d4165ce128e8d04f367c",
+            "finding-1",
+            "derived_from",
+            "r4:derivedFrom",
+            "art-2",
+        ),
+    }
+
+
 def test_minting_records_artifact_ids_and_folds_outcome_into_loop_metadata():
     loop, _, iteration, _ = _minted()
     assert iteration.artifact_ids == ["finding-1"]
