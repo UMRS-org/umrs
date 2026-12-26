@@ -14,7 +14,7 @@ import asyncio
 import subprocess
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from umrs.orchestrator import partition_choice as pc
@@ -533,19 +533,20 @@ def test_the_recorded_login_is_the_one_the_connection_used():
 
 
 def test_direct_submit_records_the_platform_identity():
-    class _StdinSSH:
-        async def run_remote_with_stdin(self, _cmd, _data, **_kw):
-            return SimpleNamespace(ok=True, stdout="4242", stderr="")
-
-    backend = _backend(_StdinSSH())
+    ssh = SimpleNamespace(
+        run_remote_with_stdin=AsyncMock(
+            return_value=SimpleNamespace(ok=True, stdout="4242", stderr="")
+        )
+    )
+    backend = _backend(ssh)
     backend.config = SimpleNamespace(model_path="/m")
     backend._get_wrapper_script = lambda **_kw: None  # type: ignore[method-assign]
-    backend._build_sbatch_script = lambda _model, **_kw: "#!/bin/sh\n"  # type: ignore[method-assign]
-    with patch("umrs.orchestrator.site_config.load_site_config", return_value=_declared_site()):
-        job = asyncio.run(backend.submit_job("/m", requesting_user="alice"))
-    assert job.job_id == "4242"
-    assert job.metadata["hpc_identity"]["lane"] == "platform"
-    assert job.metadata["hpc_identity"]["site_login"] == "operator"
+    with pytest.raises(
+        RuntimeError,
+        match=r"Direct Slurm Singularity submission is retired \(ADR-061\)",
+    ):
+        asyncio.run(backend.submit_job("/m", requesting_user="alice"))
+    ssh.run_remote_with_stdin.assert_not_awaited()
 
 
 def test_probe_and_submit_stay_in_the_proxy_charset():

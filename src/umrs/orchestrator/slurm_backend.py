@@ -10,7 +10,6 @@ import asyncio
 import logging
 import os
 import re
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -79,37 +78,10 @@ class SlurmBackend(OrchestratorBackend):
         model_path: str | None = None,
         **kwargs: Any,
     ) -> JobInfo:
-        """Submit a Slurm job for Mini-RiVault."""
-        model = model_path or self.config.model_path
-        if not model:
-            raise ValueError(
-                "model_path is required (set VLLM_MODEL_PATH or pass explicitly)"
-            )
-
-        # Generate sbatch script
-        script_content = self._build_sbatch_script(model, **kwargs)
-
-        # Submit via sbatch
-        proc = await asyncio.create_subprocess_exec(
-            "sbatch",
-            "--parsable",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await proc.communicate(script_content.encode())
-
-        if proc.returncode != 0:
-            raise RuntimeError(f"sbatch failed: {stderr.decode()}")
-
-        job_id = stdout.decode().strip().split(";")[0]  # Handle "JOBID;CLUSTER" format
-
-        return JobInfo(
-            job_id=job_id,
-            status=JobStatus.PENDING,
-            model_path=model,
-            created_at=datetime.now(),
-            backend=self.backend_name,
+        """Refuse the retired direct Singularity submission path (ADR-061)."""
+        raise RuntimeError(
+            "Direct Slurm Singularity submission is retired (ADR-061): "
+            "use the supported wrapper-job or Slurm-Podman submission path."
         )
 
     async def get_job_status(self, job_id: str) -> JobInfo:
