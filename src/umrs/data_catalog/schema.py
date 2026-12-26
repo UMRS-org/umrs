@@ -110,5 +110,58 @@ class CatalogObjectMeta:
         )
 
 
+@dataclass
+class CatalogRegion:
+    """A data-only media, page, polygon or time anchor in a catalog object.
+
+    Regions are catalogue sub-objects, not knowledge-graph nodes.  The
+    optional ``node_id`` is only an anchor to an existing node; this record
+    does not create graph data or run a media probe.
+    """
+
+    region_id: str
+    node_id: str | None
+    content_sha256: str
+    region_kind: str
+    region_index: int
+    time_start_s: float | None = None
+    time_end_s: float | None = None
+    time_origin: str | None = None
+    time_basis: str | None = None
+    bbox: list[float] | None = None
+    page: int | None = None
+    polygon: list[list[float]] | None = None
+    confidence: float | None = None
+    extractor: str | None = None
+    extractor_version: str | None = None
+    derived_from_key: str | None = None
+    attrs: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CatalogRegion:
+        return cls(
+            region_id=data["region_id"],
+            node_id=data.get("node_id"),
+            content_sha256=data["content_sha256"],
+            region_kind=data["region_kind"],
+            region_index=data["region_index"],
+            time_start_s=data.get("time_start_s"),
+            time_end_s=data.get("time_end_s"),
+            time_origin=data.get("time_origin"),
+            time_basis=data.get("time_basis"),
+            bbox=data.get("bbox"),
+            page=data.get("page"),
+            polygon=data.get("polygon"),
+            confidence=data.get("confidence"),
+            extractor=data.get("extractor"),
+            extractor_version=data.get("extractor_version"),
+            derived_from_key=data.get("derived_from_key"),
+            attrs=dict(data.get("attrs") or {}),
+        )
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
