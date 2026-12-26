@@ -316,6 +316,7 @@ class PgGraphSink:
                 source_id=node_id,
                 target_id=_node_id_for_dep(dep_name, ""),
                 relation_type="depends_on",
+                relation_class="r4:dependsOn",
                 content={"dep_name": dep_name, "ir_id": ir.ir_id},
                 graph_id=graph_id,
             )
@@ -329,6 +330,7 @@ class PgGraphSink:
                 source_id=node_id,
                 target_id=_node_id_for_dep(citation, "paper"),
                 relation_type="cites",
+                relation_class="r4:cites",
                 content={"citation": citation, "ir_id": ir.ir_id},
                 graph_id=graph_id,
             )
@@ -342,6 +344,7 @@ class PgGraphSink:
                 source_id=node_id,
                 target_id=_algo_node_id(algo),
                 relation_type="implements",
+                relation_class="r4:implements",
                 content={"algorithm": algo, "ir_id": ir.ir_id},
                 graph_id=graph_id,
             )
