@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -69,6 +70,45 @@ class TestStore:
         # rejection path
         store.request("loop-1", 2, ACTION, approval_id="appr-2")
         assert store.decide("appr-2", "no", "alice")["status"] == "rejected"
+
+    def test_decision_records_deciding_session(self, tmp_path: Path):
+        path = tmp_path / "approvals.db"
+        store = ApprovalInboxStore(path=path)
+        store.request("loop-1", 1, ACTION, approval_id="appr-1", user_id="alice")
+        decided = store.decide("appr-1", "once", "alice", deciding_session_id="session-1")
+        assert decided["deciding_session_id"] == "session-1"
+
+        store.request("loop-1", 2, ACTION, approval_id="appr-2", user_id="alice")
+        without_session = store.decide("appr-2", "no", "alice")
+        assert without_session["deciding_session_id"] == ""
+
+        restarted = ApprovalInboxStore(path=path)
+        assert restarted.get("appr-1")["deciding_session_id"] == "session-1"
+        assert restarted.get("appr-2")["deciding_session_id"] == ""
+        with sqlite3.connect(path) as conn:
+            row = conn.execute(
+                "SELECT deciding_session_id FROM companion_approval_inbox "
+                "WHERE approval_id = 'appr-1'"
+            ).fetchone()
+        assert row == ("session-1",)
+
+    def test_existing_sqlite_rows_gain_an_empty_deciding_session(self, tmp_path: Path):
+        from umrs.companion_trust.schema import CREATE_APPROVAL_INBOX_TABLE, sqliteify
+
+        path = tmp_path / "approvals.db"
+        legacy_schema = sqliteify(CREATE_APPROVAL_INBOX_TABLE).replace(
+            ",\n    deciding_session_id TEXT NOT NULL DEFAULT ''", ""
+        )
+        with sqlite3.connect(path) as conn:
+            conn.executescript(legacy_schema)
+            conn.execute(
+                "INSERT INTO companion_approval_inbox (approval_id, loop_id) "
+                "VALUES ('legacy', 'loop-1')"
+            )
+
+        record = ApprovalInboxStore(path=path).get("legacy")
+        assert record is not None
+        assert record["deciding_session_id"] == ""
 
     def test_pending_is_owner_scoped_with_ownerless_visible(self):
         store = ApprovalInboxStore()
@@ -130,6 +170,12 @@ def test_migration_0081_shape():
         assert column in sql
 
 
+def test_migration_0181_adds_deciding_session():
+    sql = _migration("0181_approval_deciding_session.sql")
+    assert "ALTER TABLE companion_approval_inbox" in sql
+    assert "ADD COLUMN IF NOT EXISTS deciding_session_id TEXT NOT NULL DEFAULT ''" in sql
+
+
 def test_schema_module_mirrors_migration_and_bumps_version():
     from pathlib import Path
 
@@ -137,12 +183,16 @@ def test_schema_module_mirrors_migration_and_bumps_version():
     from umrs.companion_trust.schema import (
         COMPANION_TRUST_SCHEMA_VERSION,
         CREATE_APPROVAL_INBOX_TABLE,
+        UPGRADE_APPROVAL_INBOX_DECIDING_SESSION,
     )
 
-    # v4 (ADR-057 D-3): chat_turn_approvals is owned by migration 0098 alone
-    # since U3 S1; the version stays 4 so existing databases are unaffected.
-    assert COMPANION_TRUST_SCHEMA_VERSION == 4
+    # v5 (D-52): approval decisions record the answering companion session.
+    assert COMPANION_TRUST_SCHEMA_VERSION == 5
     assert "companion_approval_inbox" in CREATE_APPROVAL_INBOX_TABLE
+    assert "deciding_session_id TEXT NOT NULL DEFAULT ''" in CREATE_APPROVAL_INBOX_TABLE
+    assert "deciding_session_id TEXT NOT NULL DEFAULT ''" in (
+        UPGRADE_APPROVAL_INBOX_DECIDING_SESSION
+    )
     # umrs can be a namespace package (umrs.__file__ is None in CI), so the
     # path is anchored on a real module: companion_trust/schema.py.
     umrs_dir = Path(schema.__file__).parents[1]
@@ -199,6 +249,29 @@ class TestRoutes:
         assert first.json()["durability"] == "process"
         again = client.post("/umrs/companion/approvals/a-1/decision", json={"decision": "once"})
         assert again.status_code == 409
+
+    def test_decision_route_records_deciding_session_header(self, tmp_path: Path):
+        path = tmp_path / "approvals.db"
+        tool_approvals.configure(ApprovalInboxStore(path=path))
+        tool_approvals.request_approval("loop-1", 1, ACTION, approval_id="a-1", user_id="alice")
+        resp = _app("alice").post(
+            "/umrs/companion/approvals/a-1/decision",
+            json={"decision": "once"},
+            headers={"x-r4-session-id": "session-1"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["deciding_session_id"] == "session-1"
+        assert tool_approvals.get("a-1")["deciding_session_id"] == "session-1"
+
+        tool_approvals.request_approval("loop-1", 2, ACTION, approval_id="a-2", user_id="alice")
+        resp = _app("alice").post("/umrs/companion/approvals/a-2/decision", json={"decision": "no"})
+        assert resp.status_code == 200
+        assert resp.json()["deciding_session_id"] == ""
+        assert tool_approvals.get("a-2")["deciding_session_id"] == ""
+
+        restarted = ApprovalInboxStore(path=path)
+        assert restarted.get("a-1")["deciding_session_id"] == "session-1"
+        assert restarted.get("a-2")["deciding_session_id"] == ""
 
     @pytest.mark.parametrize(
         "mark", [{"x-umrs-actor": "agent"}, {"x-r4-actor": "agent"}, {"x-r4-scope": "t"}]
