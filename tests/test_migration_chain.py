@@ -16,6 +16,7 @@ by an *earlier* migration, and CONCURRENTLY files must be runnable by the
 from __future__ import annotations
 
 import re
+from collections import Counter
 from pathlib import Path
 
 MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "src" / "umrs" / "migrations"
@@ -67,6 +68,12 @@ def test_knowledge_artifacts_precedes_a2l_bridges():
     base = next(n for n in files if n.startswith("0016_knowledge_artifacts_base"))
     assert files.index(base) < files.index("0018_a2l_artifact_refs_bridge.sql")
     assert files.index(base) < files.index("0019_knowledge_a2l_links.sql")
+
+
+def test_migration_versions_are_unique():
+    counts = Counter(path.name.split("_", 1)[0] for path in _migration_files())
+    duplicates = sorted(version for version, count in counts.items() if count > 1)
+    assert not duplicates, f"duplicate migration versions: {duplicates}"
 
 
 def test_concurrently_files_are_runner_supported():

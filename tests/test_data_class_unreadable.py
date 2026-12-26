@@ -326,7 +326,7 @@ def role_conn():
     conn.close()
 
 
-def test_a_missing_right_is_unreadable_until_migration_0180(role_conn):
+def test_a_missing_right_is_unreadable_until_migration_0182(role_conn):
     from umrs.shared.project_providers import allowed_provider_hosts
 
     pool = _OneConnection(role_conn)
@@ -334,7 +334,7 @@ def test_a_missing_right_is_unreadable_until_migration_0180(role_conn):
         data_class_for_project(pool, "p")
     with role_conn, role_conn.cursor() as cur:
         cur.execute("RESET ROLE")
-        cur.execute((MIGRATIONS_DIR / "0180_infer_reads_data_class.sql").read_text())
+        cur.execute((MIGRATIONS_DIR / "0182_infer_reads_data_class.sql").read_text())
         cur.execute("SET ROLE umrs_infer")
     assert data_class_for_project(pool, "p") == "sensitive"
     assert allowed_provider_hosts(pool, "p") == frozenset()
