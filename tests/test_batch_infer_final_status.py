@@ -194,6 +194,52 @@ def test_task_cancellation_reports_cancelled_then_is_removed():
     assert _run(registry.get(ctx.attempt_id), registry) is None
 
 
+def test_submitted_job_cancellation_reaches_terminal_status():
+    registry = BatchTaskRegistry()
+    backend, checker = _backend_and_checker(registry)
+    store = _FakeObjectStore()
+    config = SimpleNamespace(bucket="results", get_client=lambda: store)
+    job = _job()
+    job.spec["prompts"] = ["first prompt", "second prompt"]
+    attempt = _attempt()
+
+    with (
+        patch("umrs.jobs.batch_infer.get_s3_config", return_value=config),
+        patch("umrs.jobs.batch_infer.get_registry") as get_registry,
+    ):
+        endpoint = MagicMock(model="test-model", host="endpoint", port=8000)
+        endpoint.metadata = {}
+        get_registry.return_value.list_all.return_value = [endpoint]
+
+        async def execute_cancel_and_check():
+            second_row_started = asyncio.Event()
+            never = asyncio.Event()
+
+            async def run_row(_client, _ctx, prompt_text):
+                if prompt_text == "second prompt":
+                    second_row_started.set()
+                    await never.wait()
+                return {"ok": True, "prompt": prompt_text, "output": "done"}
+
+            with patch("umrs.jobs.batch_infer._run_one_row", new=run_row):
+                attempt_id = await backend.submit_job(job, attempt)
+                task = backend._handles[attempt_id]
+                await second_row_started.wait()
+                assert backend.cancel_attempt(attempt_id) is True
+                await task
+            return await checker.check_status(attempt, job)
+
+        result = _run(execute_cancel_and_check(), registry)
+
+    assert result.status == "cancelled"
+    assert result.exit_reason == "cancelled: cancelled mid-loop"
+    assert result.metrics["rows_done"] == 1
+    assert result.metrics["s3_key"] == "jobs/job-final/attempt_1/results.jsonl"
+    result_body = store.objects[("results", result.metrics["s3_key"])]
+    assert result.metrics["size_bytes"] == len(result_body)
+    assert _run(registry.get(attempt.attempt_id), registry) is None
+
+
 def test_monitor_applies_backend_cancellation_to_the_durable_job():
     registry = BatchTaskRegistry()
     _backend, checker = _backend_and_checker(registry)
