@@ -414,6 +414,55 @@ def test_cancel_and_results(client):
     assert client.results(RUN)["results"]["steps"] == {"count": {"words": 3}}
 
 
+def test_native_result_manifest_and_job_receipt(client, gateway, monkeypatch):
+    manifest = {
+        "schema_version": 1,
+        "execution_id": "wf/1",
+        "status": "failed",
+        "partial": True,
+        "error": "segment: out of memory",
+        "steps": [{"name": "segment", "status": "failed", "error": "out of memory"}],
+        "outputs": [
+            {
+                "bucket": "results",
+                "key": "runs/wf-1/segment/mask.png",
+                "partial": True,
+                "size_bytes": None,
+            }
+        ],
+        "outputs_total": 1,
+        "warnings": [{"section": "outputs", "reason": "partial output"}],
+    }
+    receipt = {
+        "job_id": "job/1",
+        "status": "failed",
+        "error": "segment: out of memory",
+        "outputs": [{"name": "mask.png", "source_ref": "s3://results/mask.png"}],
+        "result_manifest": manifest,
+        "warnings": [{"section": "artifacts", "reason": "not stored"}],
+    }
+    requests = []
+
+    def answer(request):
+        requests.append(request)
+        body = manifest if "/manifest" in request.full_url else receipt
+        return HTTPResult(200, body)
+
+    monkeypatch.setattr(client._transport, "_open", answer)
+
+    assert client.manifest("wf/1", limit=2, cursor="next cursor") == manifest
+    assert client.job_receipt("job/1") == receipt
+    assert [(request.get_method(), request.full_url) for request in requests] == [
+        (
+            "GET",
+            f"{gateway.url}/gw/workflows/executions/wf%2F1/manifest"
+            "?limit=2&cursor=next+cursor",
+        ),
+        ("GET", f"{gateway.url}/gw/jobs/job%2F1/receipt"),
+    ]
+    assert all(request.data is None for request in requests)
+
+
 def test_a_refusal_carries_status_code_and_request_id(client, monkeypatch):
     refusal = HTTPResult(403, {"message": "needs a plan"}, "workflows.plan_required", "req-7")
     monkeypatch.setattr(session.workflow_http, "run", lambda *_args: refusal)
