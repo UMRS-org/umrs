@@ -159,6 +159,40 @@ def test_source_reads_do_not_fall_back_to_a_named_zmq_server(umrs, gateway):
     assert gateway.sent == []
 
 
+def test_source_delete_tombstones_through_https(umrs, gateway):
+    gateway.answer = HTTPResult(
+        200, {"status": "ok", "id": "src/1", "tombstoned": True}
+    )
+
+    out = _run_success(umrs, "source", "delete", "src/1")
+
+    method, url, request = gateway.sent[0]
+    assert method == "DELETE"
+    assert url == f"{_GATEWAY}/gw/sources/src%2F1"
+    assert request.data is None
+    assert "src/1" in out
+    assert "tombstoned" in out
+    assert "True" in out
+
+
+def test_source_delete_json_preserves_the_reply(umrs, gateway):
+    reply = {"status": "ok", "id": "src-1", "tombstoned": True}
+    gateway.answer = HTTPResult(200, reply)
+
+    out = _run_success(umrs, "source", "delete", "src-1", "--json")
+
+    assert json.loads(out) == reply
+
+
+def test_source_delete_reports_a_missing_source(umrs, gateway):
+    gateway.answer = HTTPResult(404, {"detail": "source src-1 not found"})
+
+    code, out = umrs.command("source", "delete", "src-1")
+
+    assert code == 1
+    assert "source src-1 not found" in out
+
+
 def test_source_pull_queues_import(umrs, gateway):
     gateway.answer = HTTPResult(200, {"status": "queued", "job_id": "job-parent", "files": 2})
 
