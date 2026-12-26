@@ -240,14 +240,16 @@ class _Store:
         if commit:
             job.commit_attempt_id = attempt_id
 
-    def mark_attempt_failed(self, attempt_id, exit_reason, retry=False, retry_delay=None):
+    def mark_attempt_failed(self, attempt_id, exit_reason, retry_delay=None):
         del retry_delay
         attempt = self.attempts[attempt_id]
         attempt.status = AttemptStatus.FAILED
         attempt.exit_reason = exit_reason
         job = self.jobs[attempt.job_id]
         job.active_attempt_id = None
-        job.status = JobStatus.QUEUED if retry else JobStatus.FAILED
+        requeued = job.can_retry(attempt.attempt_no)
+        job.status = JobStatus.QUEUED if requeued else JobStatus.FAILED
+        return requeued
 
     def mark_attempt_lost(self, attempt_id, ignore_reason="umrs_restart"):
         attempt = self.attempts[attempt_id]
@@ -500,3 +502,78 @@ def test_restart_cancel_and_venue_transitions_conform(monkeypatch):
         _venue_start_stop(restarted, store, backend)
     finally:
         restarted.shutdown()
+
+
+def _assert_terminal_failure(store, job, attempts, second_attempt):
+    assert [attempt.status for attempt in attempts] == [
+        AttemptStatus.FAILED,
+        AttemptStatus.FAILED,
+    ]
+    assert second_attempt.status == AttemptStatus.FAILED
+    assert job.status == JobStatus.FAILED
+    assert job.active_attempt_id is None
+    assert len(store.get_attempts_for_job(job.job_id)) == 2
+
+
+def _assert_no_orphans(store, backend, job_id, submissions):
+    assert len(store.get_attempts_for_job(job_id)) == 2
+    assert backend.submissions == submissions
+    assert store.get_active_attempts() == []
+    assert all(not info.is_active() for info in backend.jobs.values())
+    assert asyncio.run(backend.cleanup_orphans()) == 0
+
+
+def test_failed_attempt_exhausts_retries_without_orphans(monkeypatch):
+    async def no_loop(self, *args, **kwargs):
+        return None
+
+    monkeypatch.setattr("umrs.jobs.scheduler.Scheduler.start", no_loop)
+    monkeypatch.setattr("umrs.jobs.scheduler.Scheduler.stop", no_loop)
+    monkeypatch.setattr("umrs.jobs.monitor.AttemptMonitor.start", no_loop)
+    monkeypatch.setattr("umrs.jobs.monitor.AttemptMonitor.stop", no_loop)
+    monkeypatch.setattr("umrs.jobs.monitor._open_knowledge_conn", lambda: None)
+
+    store = _Store()
+    backend = _FakeBackend()
+    runtime = _runtime(store, backend, monkeypatch)
+    runtime.start()
+    try:
+        job_id = asyncio.run(
+            runtime.submit_job_sync(
+                job_type=JobType.ENDPOINT_PROVISION,
+                project_id="project",
+                user_id="user",
+                spec={"venue": "standalone", "model": "fake-model"},
+            )
+        )
+        job = store.jobs[job_id]
+        job.desired_max_attempts = 2
+        job.restart_policy = RestartPolicy.ON_FAILURE
+
+        _schedule(runtime)
+        first_attempt = store.get_attempts_for_job(job_id)[0]
+        first_ref = first_attempt.backend_ref
+        backend.jobs[first_ref].status = BackendJobStatus.FAILED
+        backend.jobs[first_ref].error_message = "backend exited"
+        asyncio.run(runtime._service.job_service._monitor._poll_cycle())
+
+        assert first_attempt.status == AttemptStatus.FAILED
+        assert job.status == JobStatus.QUEUED
+
+        _schedule(runtime)
+        attempts = store.get_attempts_for_job(job_id)
+        assert len(attempts) == 2
+        second_attempt = attempts[-1]
+        second_ref = second_attempt.backend_ref
+        assert second_ref != first_ref
+        backend.jobs[second_ref].status = BackendJobStatus.FAILED
+        backend.jobs[second_ref].error_message = "backend exited again"
+        asyncio.run(runtime._service.job_service._monitor._poll_cycle())
+
+        _assert_terminal_failure(store, job, attempts, second_attempt)
+
+        submissions = list(backend.submissions)
+        _pass(runtime)
+        _assert_no_orphans(store, backend, job_id, submissions)
+    finally:
+        runtime.shutdown()
