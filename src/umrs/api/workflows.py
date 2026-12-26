@@ -3210,6 +3210,7 @@ async def get_execution_status(
     if record is not None:
         linked_job = _get_job_for_record(store, record) if job is None else job
         execution = _execution_payload(record, linked_job)
+        execution = with_chunks(execution, store, linked_job)
         # Slice 5a: the run's serving status (the status routes only).
         # Registry and release-store reads: off the event loop.
         execution["serving"] = await asyncio.to_thread(safe_serving, record, linked_job)

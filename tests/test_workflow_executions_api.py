@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+from dataclasses import replace
 from datetime import datetime
 from datetime import timezone as _tz
 
@@ -34,14 +35,20 @@ def _registry():
 
 
 class FakeJobStore:
-    def __init__(self, job):
+    def __init__(self, job, children=()):
         self.job = job
+        self.children = {child.job_id: child for child in children}
         self.cancelled = False
 
     def get_job(self, job_id):
         if job_id != self.job.job_id:
             raise KeyError(job_id)
         return self.job
+
+    def get_jobs_batch(self, job_ids):
+        return {
+            job_id: self.children[job_id] for job_id in job_ids if job_id in self.children
+        }
 
     def list_jobs(self, project_id=None, status=None, job_type=None, limit=1000, offset=0):
         jobs = [self.job]
@@ -177,6 +184,69 @@ def test_status_falls_back_to_durable_workflow_job(client, monkeypatch):
     assert execution["execution_id"] == "wf-durable"
     assert execution["status"] == "submitted"
     assert execution["durable_job_id"] == "job-001"
+
+
+def test_recorded_chunked_parent_status_includes_chunks(client, monkeypatch):
+    parent = replace(
+        _workflow_job(JobStatus.RUNNING),
+        fan_out_child_job_ids=["job-chunk-0", "job-chunk-1"],
+    )
+    children = [
+        replace(
+            parent,
+            job_id=f"job-chunk-{index}",
+            status=status,
+            spec={
+                "execution_id": f"wf-chunk-{index}",
+                "batch": {"index": index},
+                "params": {
+                    "_input_manifest": {
+                        "items": list(range(index + 1)),
+                        "digest": f"digest-{index}",
+                    }
+                },
+            },
+            fan_out_child_job_ids=[],
+        )
+        for index, status in enumerate((JobStatus.COMPLETED, JobStatus.FAILED))
+    ]
+    monkeypatch.setattr(jobs_api, "_job_store", FakeJobStore(parent, children))
+    get_execution_registry().create(
+        "wf",
+        "alice",
+        execution_id="wf-durable",
+        durable_job_id=parent.job_id,
+        params={"project_id": "project-a"},
+        identity_provenance="gateway_verified",
+    )
+
+    response = client.get(
+        "/umrs/workflows/executions/wf-durable",
+        headers=_auth_headers(),
+    )
+
+    assert response.status_code == 200
+    execution = response.json()["execution"]
+    assert execution["chunks"] == [
+        {
+            "index": 0,
+            "execution_id": "wf-chunk-0",
+            "durable_job_id": "job-chunk-0",
+            "status": "succeeded",
+            "items": 1,
+            "input_manifest_digest": "digest-0",
+        },
+        {
+            "index": 1,
+            "execution_id": "wf-chunk-1",
+            "durable_job_id": "job-chunk-1",
+            "status": "failed",
+            "items": 2,
+            "input_manifest_digest": "digest-1",
+        },
+    ]
+    assert execution["progress"] == 0.5
+    assert execution["error"] == "1 of 2 chunks failed: wf-chunk-1"
 
 
 def test_cancel_falls_back_to_durable_workflow_job(client, monkeypatch):
