@@ -375,7 +375,7 @@ Requests to the site's own models go on. After a failed read, a session or an
 MCP server is placed as one of a sensitive project, and a refusal names the
 failed read. A project that is not registered is placed as before. An
 inference proxy with its own database role needs to read `project_id` and
-`data_class` of `projects` and the provider list; migration 0180 grants this
+`data_class` of `projects` and the provider list; migration 0182 grants this
 to `umrs_infer`.
 
 ## Sharing Knowledge Outside a Project

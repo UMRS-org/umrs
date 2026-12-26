@@ -1,4 +1,4 @@
--- 0180: the inference proxy's read of a project's data class.
+-- 0182: the inference proxy's read of a project's data class.
 --
 -- The proxy decides per request whether a project's data may go to a public
 -- provider (0107 data_class, 0164 the project's own provider list). 0086 gave
