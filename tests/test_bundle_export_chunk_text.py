@@ -352,7 +352,9 @@ async def _run_export_job(tmp_path, monkeypatch, user: str):
     pool = _ExportPool(search_texts, refs, ("alice", "sensitive"))
     artifacts = [_artifact("art-a", _REF_A, _DOC_A), _artifact("art-b", _REF_B, _DOC_B)]
     for reader in ("_lazy_artifact_reader", "_lazy_chunked_reader"):
-        monkeypatch.setattr(ka, reader, lambda: {_REF_A: _DOC_A.encode()}.get, raising=False)
+        monkeypatch.setattr(
+            ka, reader, lambda *_args, **_kwargs: {_REF_A: _DOC_A.encode()}.get, raising=False
+        )
     return await _submit_export_job(tmp_path, monkeypatch, user, pool, nodes, artifacts)
 
 
@@ -404,6 +406,7 @@ async def test_the_chunk_text_fallback_reads_only_what_the_embed_job_chunked(tmp
     doc = _DOC_A + " " + "Filler sentence about catalysis. " * (1 << 17)  # ~4 MiB
     s3 = _S3({("kb", _REF_A): doc.encode()})
     monkeypatch.setattr(ka, "_build_s3_client", lambda _spec: (s3, "kb"))
+    monkeypatch.setattr("umrs.shared.storage.project_storage.project_s3_config", lambda *_a, **_k: None)
     monkeypatch.setattr(ka, "_embed_read_bytes", lambda: 64 * 1024)
     monkeypatch.setattr(canonical_identity, "READ_CAP", 1 << 20)  # no identity read
     pool = _ExportPool({"n-a2": "stale text"}, {"art-a": _REF_A}, _OWNER)

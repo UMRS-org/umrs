@@ -5747,7 +5747,18 @@ class KnowledgeVerifyStatusChecker(BackendStatusChecker):
 # ── KnowledgeExportBackend ────────────────────────────────────────────────────
 
 
-def _lazy_artifact_reader() -> Any:
+def _export_store(project_id: str = "", pool: Any = None) -> tuple[Any, str]:
+    """Resolve an export's bound store, or the server default when unbound."""
+    if project_id:
+        from umrs.shared.storage.project_storage import project_s3_config
+
+        config = project_s3_config(project_id, pool=pool)
+        if config is not None:
+            return config.get_client(), config.bucket
+    return _build_s3_client({})
+
+
+def _lazy_artifact_reader(project_id: str = "", pool: Any = None) -> Any:
     """``source_ref -> bytes | None`` over the ingest bucket; the S3 client is
     built on first use (an empty project never probes S3). Unreadable = None:
     the export keeps that row's physical identity (ADR-032 #1)."""
@@ -5755,13 +5766,13 @@ def _lazy_artifact_reader() -> Any:
 
     def read(source_ref: str) -> bytes | None:
         if "client" not in state:
-            state["client"], state["bucket"] = _build_s3_client({})
+            state["client"], state["bucket"] = _export_store(project_id, pool)
         return _fetch_artifact_bytes(state["client"], state["bucket"], source_ref)
 
     return read
 
 
-def _lazy_chunked_reader() -> Any:
+def _lazy_chunked_reader(project_id: str = "", pool: Any = None) -> Any:
     """``source_ref -> bytes | None``: only the bytes the embed job chunked
     (:func:`read_chunked_bytes`), which every chunk-text slice lies in — the
     export's fallback for a chunk whose stored text does not match read the
@@ -5770,7 +5781,7 @@ def _lazy_chunked_reader() -> Any:
 
     def read(source_ref: str) -> bytes | None:
         if "client" not in state:
-            state["client"], state["bucket"] = _build_s3_client({})
+            state["client"], state["bucket"] = _export_store(project_id, pool)
         got = read_chunked_bytes(state["client"], state["bucket"], source_ref)
         return None if got is None else got.content
 
@@ -5884,8 +5895,8 @@ class _ExportIntegrityMixin:
             output_dir=folder,
             secret_key=secret_key,
             allow_unsigned=allow_unsigned,
-            artifact_reader=_lazy_artifact_reader(),
-            chunk_reader=_lazy_chunked_reader(),
+            artifact_reader=_lazy_artifact_reader(project_id, pool),
+            chunk_reader=_lazy_chunked_reader(project_id, pool),
             include_raw=bool((raw or {}).get("include")),
             raw_acknowledgement=(raw or {}).get("acknowledgement"),
             **_chunk_text_kwargs(chunk_text_spec, submitter),

@@ -164,6 +164,64 @@ def test_export_reader_builds_s3_only_on_first_read(monkeypatch):
     assert len(built) == 1
 
 
+def test_export_readers_use_project_bound_storage(monkeypatch):
+    pool = object()
+    client = object()
+    resolutions = []
+    client_calls = []
+    raw_calls = []
+    chunk_calls = []
+
+    class Config:
+        bucket = "bound-bucket"
+
+        def get_client(self):
+            client_calls.append("get_client")
+            return client
+
+    def resolve(project_id, *, pool=None):
+        resolutions.append((project_id, pool))
+        return Config()
+
+    def fetch(s3_client, bucket, source_ref):
+        raw_calls.append((s3_client, bucket, source_ref))
+        return b"raw"
+
+    def read_chunked(s3_client, bucket, source_ref):
+        chunk_calls.append((s3_client, bucket, source_ref))
+        return type("Chunk", (), {"content": b"chunk"})()
+
+    def no_default(_spec):
+        raise AssertionError("default store used")
+
+    monkeypatch.setattr("umrs.shared.storage.project_storage.project_s3_config", resolve)
+    monkeypatch.setattr(knowledge_adapters, "_build_s3_client", no_default)
+    monkeypatch.setattr(knowledge_adapters, "_fetch_artifact_bytes", fetch)
+    monkeypatch.setattr(knowledge_adapters, "read_chunked_bytes", read_chunked)
+
+    read_raw = knowledge_adapters._lazy_artifact_reader("project-a", pool)
+    read_chunk = knowledge_adapters._lazy_chunked_reader("project-a", pool)
+    assert resolutions == []
+
+    assert read_raw("raw-source") == b"raw"
+    assert read_raw("raw-source-2") == b"raw"
+    assert read_chunk("chunk-source") == b"chunk"
+    assert read_chunk("chunk-source-2") == b"chunk"
+
+    assert resolutions == [("project-a", pool), ("project-a", pool)]
+    assert client_calls == ["get_client", "get_client"]
+    assert (raw_calls, chunk_calls) == (
+        [
+            (client, "bound-bucket", "raw-source"),
+            (client, "bound-bucket", "raw-source-2"),
+        ],
+        [
+            (client, "bound-bucket", "chunk-source"),
+            (client, "bound-bucket", "chunk-source-2"),
+        ],
+    )
+
+
 # ── import carries the block and reports matches ──────────────────────────────
 
 
