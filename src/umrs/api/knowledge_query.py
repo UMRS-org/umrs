@@ -43,6 +43,7 @@ import httpx
 from fastapi import APIRouter, Depends, Query, Request
 
 from umrs.knowledge.access_scope import artifact_alive_predicate, visibility_predicate
+from umrs.knowledge.agent_find import STATEMENT_TIMEOUT_MS
 from umrs.knowledge.graph_registry import (
     GraphRegistryStore,
     KnowledgeGraphMeta,
@@ -284,6 +285,8 @@ class _GraphSearchBackend:
         try:
             with conn:
                 with conn.cursor() as cur:
+                    cur.execute("SET TRANSACTION READ ONLY")
+                    cur.execute("SET LOCAL statement_timeout = %s", (STATEMENT_TIMEOUT_MS,))
                     cur.execute(
                         _graph_lane_sql(f"{gate} AND {visible}", len(patterns)),
                         (

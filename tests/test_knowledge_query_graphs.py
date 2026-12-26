@@ -3,17 +3,49 @@
 from __future__ import annotations
 
 import pytest
-from fake_pg_pool import FakePool
+from fake_pg_pool import FakeConn, FakeCursor, FakePool
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from umrs.api.knowledge_query import router
-from umrs.knowledge.graph_registry import default_graph_id
+from umrs.api.knowledge_query import _GraphSearchBackend, router
+from umrs.knowledge.graph_registry import KnowledgeGraphMeta, default_graph_id
+from umrs.scopes.visibility import NO_SCOPE
 
 
 class _FakeMetaStore:
     def search(self, project_id: str, query: str, *, limit: int = 20, **_f):
         del project_id, query, limit  # metadata backend not exercised in these tests
         return []
+
+
+class _GraphCursor(FakeCursor):
+    """Keep transaction control statements out of the scripted row results."""
+
+    def execute(self, sql: str, params=None) -> None:
+        normalized = " ".join(str(sql).split())
+        if normalized.startswith("SET "):
+            if ";" in normalized:
+                raise AssertionError("transaction setup must use separate execute calls")
+            self._conn.record.append((normalized, params))
+            self._current = None
+            return
+        super().execute(sql, params)
+
+
+class _GraphConn(FakeConn):
+    def cursor(self, cursor_factory=None) -> _GraphCursor:
+        del cursor_factory
+        return _GraphCursor(self)
+
+
+class _GraphPool(FakePool):
+    """Preserve the legacy data-query record view for the existing fixtures."""
+
+    def __init__(self, script):
+        self.conn = _GraphConn(script)
+
+    @property
+    def record(self):
+        return [entry for entry in self.conn.record if not entry[0].startswith("SET ")]
 
 
 @pytest.fixture(autouse=True)
@@ -27,7 +59,7 @@ def _catalog(monkeypatch):
 def _client(script) -> tuple[TestClient, FakePool]:
     app = FastAPI()
     app.include_router(router)
-    pool = FakePool(script)
+    pool = _GraphPool(script)
     app.state.umrs_db_pool = pool
     return TestClient(app), pool
 
@@ -70,6 +102,85 @@ def _query(client: TestClient, **params) -> object:
         params=params,
         headers={"X-User-ID": "alice", "X-Verified-Project-ID": "proj-a"},
     )
+
+
+def test_graph_search_uses_read_only_bounded_transaction():
+    class RecordingPool(_GraphPool):
+        def __init__(self, script):
+            super().__init__(script)
+            self.returned = []
+
+        def putconn(self, conn):
+            self.returned.append(conn)
+
+    row = (
+        "node-1",
+        "proj-a",
+        "Bounded graph node",
+        "concept",
+        "alpha beta evidence",
+        "g-exp",
+        2,
+    )
+    pool = RecordingPool([[row]])
+    graph = KnowledgeGraphMeta(
+        graph_id="g-exp",
+        project_id="proj-a",
+        name="Experiment",
+        description="",
+        owner_id="tester",
+    )
+    backend = _GraphSearchBackend(pool, [graph], reads=NO_SCOPE)
+
+    hits = backend.search_knowledge_graph("alpha beta", project_id="proj-a", limit=7)
+
+    assert pool.conn.record[:2] == [
+        ("SET TRANSACTION READ ONLY", None),
+        ("SET LOCAL statement_timeout = %s", (1500,)),
+    ]
+    select_sql, select_params = pool.conn.record[2]
+    assert select_sql.startswith("WITH s AS MATERIALIZED (SELECT")
+    assert len(pool.conn.record) == 3
+    assert all(
+        fragment in select_sql
+        for fragment in (
+            "FROM knowledge_nodes WHERE",
+            "graph_id = ANY(%s)",
+            "graph_id = '' AND project_id = ANY(%s)",
+            "status = 'established'",
+            "LIMIT %s",
+        )
+    )
+    assert select_params == (
+        ["g-exp"],
+        [],
+        "",
+        [],
+        "%alpha%",
+        "%beta%",
+        "%alpha%",
+        "%beta%",
+        7,
+    )
+    assert hits == [
+        {
+            "title": "Bounded graph node",
+            "content": "alpha beta evidence",
+            "score": 1.0,
+            "source_id": "node-1",
+            "source_type": "knowledge_graph_node",
+            "metadata": {
+                "graph_id": "g-exp",
+                "graph_name": "Experiment",
+                "node_type": "concept",
+                "project_id": "proj-a",
+                "matched_tokens": 2,
+                "query_tokens": 2,
+                "clipped": False,
+            },
+        }
+    ]
+    assert pool.returned == [pool.conn]
 
 
 class TestGraphBackendWiring:
