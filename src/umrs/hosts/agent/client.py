@@ -223,7 +223,8 @@ def encode_body(body: dict[str, Any]) -> bytes:
 
 class HostApi:
     """The six calls of an agent host, and the token its sidecars present.
-    ``wall`` is the clock tokens are stamped with."""
+    ``wall`` is the clock tokens are stamped with; ``api_prefix`` is
+    ``/gw`` through the HTTPS edge, ``/umrs`` at the server itself."""
 
     def __init__(
         self,
@@ -233,7 +234,9 @@ class HostApi:
         private_key: Any,
         transport: Any,
         wall: Callable[[], float] = time.time,
+        api_prefix: str = "/umrs",
     ) -> None:
+        self._routes = f"{api_prefix}/hosts"
         self._site = site
         self._host_id = host_id
         self._key = private_key
@@ -298,7 +301,9 @@ class HostApi:
         headers = {"content-type": "application/json", "accept": "application/json"}
         if token:
             headers[TOKEN_HEADER] = token
-        answer = self._transport.request("POST", f"/umrs/hosts/{route}", headers, body)
+        answer = self._transport.request(
+            "POST", f"{self._routes}/{route}", headers, body
+        )
         logger.debug("POST %s -> %s %s", route, answer.status, answer.code or "ok")
         if answer.status == 200:
             return _document(answer.body)

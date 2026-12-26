@@ -18,6 +18,7 @@ import logging
 import stat
 import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ from umrs.hosts.identity import (
 )
 from umrs.hosts.inline import (
     HOST_TOKEN_INCLUDE,
+    EdgeUplink,
     InlineHostRuntime,
     render_nginx_conf,
     sidecar_name,
@@ -148,6 +150,45 @@ def test_with_a_host_token_only_the_sidecar_differs(tmp_path):
     assert after[:at] + after[at + 4 :] == before
 
 
+# ── the edge an agent host forwards to ──────────────────────────────────────
+
+
+def _through(edge: EdgeUplink) -> str:
+    return render_nginx_conf(
+        _with_rail(), rail_path=RAIL, host_token_include=HOST_TOKEN_INCLUDE, uplink=edge
+    )
+
+
+def test_both_locations_go_to_the_edge_over_checked_tls():
+    """Before: plain http to the front's own addresses, so the lease and the
+    host token would have crossed the network in the clear."""
+    text = _through(EdgeUplink("umrs.example:8443", "/site-a"))
+    assert "rewrite ^/(.*)$ /site-a/gw/hosts/infer/sess-1/$1 break;" in text
+    assert f"rewrite ^{RAIL}(.*)$ /site-a/gw/hosts/rail/sess-1/$1 break;" in text
+    for line in (
+        "proxy_pass https://umrs.example:8443;",
+        "proxy_ssl_verify on;",
+        "proxy_ssl_trusted_certificate /etc/nginx/umrs-host/ca.pem;",
+        "proxy_ssl_server_name on;",
+        "proxy_ssl_name umrs.example;",
+        "proxy_set_header Host umrs.example:8443;",
+        f"include {HOST_TOKEN_INCLUDE};",
+    ):
+        assert text.count(line) == 2, line
+    assert text.count("proxy_pass ") == 2
+
+
+def test_no_address_the_server_sent_is_left_in_the_sidecar():
+    cfg, text = _with_rail(), _through(EdgeUplink("umrs.example"))
+    assert cfg.rail_upstream not in text and cfg.infer_host not in text
+    assert "http://" not in text
+
+
+def test_the_rail_needs_no_address_of_the_front():
+    text = render_nginx_conf(_plain(), rail_path=RAIL, uplink=EdgeUplink("umrs.example"))
+    assert text.count("proxy_pass https://umrs.example;") == 2
+
+
 # ── the agent host ──────────────────────────────────────────────────────────
 
 
@@ -210,6 +251,26 @@ def test_umrs_hostd_gives_its_sandboxes_a_relay(rig):
     agent = cli.build_agent(rig.config, transport=rig.wire, podman=rig.podman)
     assert isinstance(agent._sandboxes._relay, RelayToken)
     assert "umrs-host.v1" not in repr(agent._sandboxes._relay)
+
+
+def test_umrs_hostd_sends_its_sidecars_to_the_configured_edge(rig, tmp_path):
+    ca = tmp_path / "site-ca.pem"
+    ca.write_text("certificates of site-a\n")
+    rig.config = replace(rig.config, ca_file=str(ca))
+    agent = cli.build_agent(rig.config, transport=rig.wire, podman=rig.podman)
+    boxes = agent._sandboxes
+    assert boxes._uplink == EdgeUplink("umrs.example", "")
+    boxes._relay.write(tmp_path / "host")
+    assert (tmp_path / "host" / "ca.pem").read_text() == ca.read_text()
+    assert _mode(tmp_path / "host" / "ca.pem") == 0o600
+    assert sorted(p.name for p in (tmp_path / "host").iterdir()) == ["ca.pem", "token.conf"]
+
+
+def test_a_direct_server_keeps_the_addresses_it_sent(rig):
+    rig.config = replace(rig.config, server_url="http://127.0.0.1:8000", api_prefix="/umrs")
+    agent = cli.build_agent(rig.config, transport=rig.wire, podman=rig.podman)
+    assert agent._sandboxes._uplink is None
+    assert agent._sandboxes._relay._ca_bundle is None
 
 
 def test_the_sidecar_is_given_a_token_of_this_host_in_one_private_file(rig):

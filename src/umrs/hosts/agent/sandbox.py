@@ -33,6 +33,7 @@ from umrs.hosts.agent.guard import ASSIGNMENT_ID, SESSION_ID, Offer
 from umrs.hosts.agent.relay import RelayRefused
 from umrs.hosts.inline import (
     HOST_TOKEN_DIR,
+    EdgeUplink,
     InlineHostRuntime,
     TeardownError,
     sidecar_name,
@@ -133,6 +134,7 @@ class Sandboxes:
         podman: PodmanRunner = default_podman_runner,
         session_root: Path = SESSION_DIR_ROOT,
         relay: Any = None,
+        uplink: EdgeUplink | None = None,
     ) -> None:
         self._host_id = host_id
         self._podman = podman
@@ -140,6 +142,9 @@ class Sandboxes:
         #: ``umrs.hosts.agent.relay.RelayToken``; None = no host token is
         #: given to a sidecar (its worker's lease is then refused).
         self._relay = relay
+        #: The edge a sidecar forwards to; None = the addresses the server
+        #: sent, which only a host on the front's own network reaches.
+        self._uplink = uplink
 
     def _runtime(
         self, broker: _HandedLease, spec: WorkerSpec, podman: PodmanRunner
@@ -150,6 +155,7 @@ class Sandboxes:
             podman=podman,
             session_root=self._root,
             host_token=self._relay.write if self._relay is not None else None,
+            uplink=self._uplink,
         )
 
     def start(self, offer: Offer) -> Started:

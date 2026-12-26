@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import hashlib
 import json
 import re
@@ -467,6 +468,12 @@ class HostKeyStore:
 
             self._venue = configured_site_name()
         return self._venue
+
+    def for_venue(self, venue: str) -> HostKeyStore:
+        """The keys of another site in the same database."""
+        other = copy.copy(self)
+        other._venue = venue
+        return other
 
     def add_enrollment(
         self,
