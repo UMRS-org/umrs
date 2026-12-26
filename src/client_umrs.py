@@ -3830,9 +3830,9 @@ def _is_named_gateway_only_action(args) -> bool:
 def _is_gateway_model_action(args) -> bool:
     if args.action != "model":
         return False
-    if _names_zmq_server(args) and args.model_action == "list":
+    if _names_zmq_server(args) and args.model_action in {"list", "info"}:
         return False
-    return getattr(args, "model_action", None) in {"list", "register", "delete"}
+    return getattr(args, "model_action", None) in {"list", "register", "delete", "info"}
 
 
 def _is_caller_project_action(args) -> bool:
@@ -3939,8 +3939,12 @@ def _is_model_certification(args) -> bool:
     return args.action == "model" and getattr(args, "model_action", None) == "certify"
 
 
+def _is_model_info(args) -> bool:
+    return args.action == "model" and getattr(args, "model_action", None) == "info"
+
+
 def _is_model_https_only(args) -> bool:
-    return _is_model_with_files(args) or _is_model_certification(args)
+    return _is_model_with_files(args) or _is_model_certification(args) or _is_model_info(args)
 
 
 def _is_bucket_status(args) -> bool:
@@ -5024,6 +5028,19 @@ def _print_model_certification(parsed: dict) -> None:
     print(_kv("smoke_test_passed", parsed.get("smoke_test_passed", False)))
 
 
+def _print_model_info(parsed: dict) -> None:
+    """Print the fields of the selected model, including its own status."""
+    print(_section("Model"))
+    for label, key in (
+        ("model_id", "model_id"),
+        ("name", "name"),
+        ("type", "model_type"),
+        ("scope", "scope"),
+        ("status", "model_status"),
+    ):
+        print(_kv(label, parsed.get(key) or ""))
+
+
 def _smoke_test_messages(raw: str | None) -> list[dict[str, Any]]:
     if not raw:
         return []
@@ -5078,6 +5095,22 @@ def _action_model_certification(ctx) -> int:
     )
 
 
+def _action_model_info(ctx) -> int:
+    """Read model details over HTTPS, never through a control socket."""
+    if _names_zmq_server(ctx.args) or not _is_https_gateway(
+        _get_gateway_url_from_ctx(ctx)
+    ):
+        return _refuse_without_https(ctx, "model info")
+
+    from umrs.client import model_http
+
+    return _run_https_command(
+        ctx,
+        lambda transport: model_http.info(transport, ctx.args.model_id),
+        _print_model_info,
+    )
+
+
 def _action_model_with_files(ctx) -> int:
     """``umrs model run``, and ``umrs model register --from FOLDER``."""
     from umrs.client import run_command
@@ -5102,6 +5135,8 @@ def _action_model_with_files(ctx) -> int:
 def _action_model_entry(ctx) -> int:
     if _is_model_certification(ctx.args):
         return _action_model_certification(ctx)
+    if _is_model_info(ctx.args):
+        return _action_model_info(ctx)
     handler = _action_model_with_files if _is_model_with_files(ctx.args) else _action_model
     return handler(ctx)
 
@@ -9033,6 +9068,10 @@ def main():
     # model list
     ml_p = model_sub.add_parser("list", help="List registered models")
     configure_model_list_parser(ml_p)
+
+    # model info
+    mi_p = model_sub.add_parser("info", help="Show details for one model")
+    mi_p.add_argument("model_id", help="Exact model id")
 
     # model download (default: client-side; --server-side sends to server as background task)
     md_p = model_sub.add_parser(

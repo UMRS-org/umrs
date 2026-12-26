@@ -97,6 +97,21 @@ def find(transport: GatewayTransport, name: str) -> str:
     return str(found[0]["model_id"])
 
 
+def info(transport: GatewayTransport, model_id: str) -> dict[str, Any]:
+    """Read one model by its exact id through the gateway."""
+    path = f"{_MODELS}/{quote(model_id, safe='')}"
+    result = transport.request("GET", path)
+    reply = data_reply(result, "model_id")
+    if not result.ok or "model_id" not in reply or reply.get("status") == "error":
+        return reply
+    # The model response has its own status; keep it distinct from the CLI's.
+    return {
+        "status": "ok",
+        **{key: value for key, value in reply.items() if key != "status"},
+        "model_status": reply["status"],
+    }
+
+
 def workflow_of(transport: GatewayTransport, name: str) -> str:
     """The workflow of the model *name* as ``<workflow>@<version>``.
 
