@@ -11,16 +11,19 @@ import hashlib
 import hmac
 import json
 
+import pytest
+from umrs.knowledge.bundle_collisions import BundleFormatError
 from umrs.knowledge.bundle_export import (
     stamp_table_digests,
     tables_pinned,
     verify_bundle_integrity,
 )
+from umrs.knowledge.bundle_import import KnowledgeImportEngine
 
 _KEY = "k"
 
 
-def _signed_bundle(tmp_path, *, pin=True, file_name="nodes.jsonl"):
+def _signed_bundle(tmp_path, *, pin=True, file_name="nodes.jsonl", count=1):
     bundle = tmp_path / "b"
     bundle.mkdir()
     (bundle / "nodes.jsonl").write_text('{"node_id": "n1", "label": "true"}\n')
@@ -28,7 +31,7 @@ def _signed_bundle(tmp_path, *, pin=True, file_name="nodes.jsonl"):
         "format": "r4-kb",
         "version": "1.2",
         "project_id": "p",
-        "tables": {"nodes": {"count": 1, "file": file_name}},
+        "tables": {"nodes": {"count": count, "file": file_name}},
     }
     if pin:
         stamp_table_digests(manifest, bundle)
@@ -78,3 +81,19 @@ def test_a_pinned_entry_naming_a_path_fails(tmp_path):
     (bundle / "manifest.json").write_text(json.dumps(manifest))
     (bundle / "signature.sig").write_text(manifest["signature"])
     assert verify_bundle_integrity(bundle, _KEY) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared", [0, 2], ids=["fewer", "more"])
+async def test_declared_table_count_mismatch_is_refused(tmp_path, declared):
+    bundle = _signed_bundle(tmp_path, count=declared)
+
+    class _Store:
+        _pool = None
+
+        def __getattr__(self, name):
+            raise AssertionError(f"import reached store.{name} before refusal")
+
+    engine = KnowledgeImportEngine(store=_Store(), secret_key=_KEY)
+    with pytest.raises(BundleFormatError, match=r"row count.*nodes\.jsonl"):
+        await engine.import_project(bundle)
