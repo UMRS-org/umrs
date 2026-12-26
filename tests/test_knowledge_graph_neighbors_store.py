@@ -164,7 +164,10 @@ def _edge(
     }
 
 
-def _fixture_pool(nodes: list[dict[str, Any]] | None = None) -> _FakeAsyncPool:
+def _fixture_pool(
+    nodes: list[dict[str, Any]] | None = None,
+    extra_edges: list[dict[str, Any]] | None = None,
+) -> _FakeAsyncPool:
     if nodes is None:
         nodes = [
             _node("n-center"),
@@ -188,6 +191,7 @@ def _fixture_pool(nodes: list[dict[str, Any]] | None = None) -> _FakeAsyncPool:
         _edge("e-x4", "n-a", "n-b"),
         _edge("e-20", "n-center", "n-other", graph_id=_OTHER_GRAPH),
     ]
+    edges.extend(extra_edges or [])
     return _FakeAsyncPool(nodes, edges)
 
 
@@ -376,3 +380,53 @@ async def _exercise_graph_neighbors_node_type_filter() -> None:
 
 def test_graph_neighbors_node_type_filters_before_pagination() -> None:
     asyncio.run(_exercise_graph_neighbors_node_type_filter())
+
+
+async def _exercise_graph_neighbors_collapses_before_pagination() -> None:
+    pool = _fixture_pool(
+        extra_edges=[
+            _edge("e-06", "n-a", "n-center", relation_type="depends"),
+            _edge("e-07", "n-center", "n-center", relation_type="depends"),
+        ]
+    )
+    store = KnowledgeStore(pool)
+    common = {
+        "project_id": _PROJECT,
+        "graph_id": _GRAPH,
+        "node_id": "n-center",
+    }
+
+    edge_rows = await store.list_graph_neighbors(**common, limit=100)
+    assert len(edge_rows) == 7
+
+    first = await store.list_graph_neighbors(
+        **common, collapse="neighbor", limit=2
+    )
+    second = await store.list_graph_neighbors(
+        **common, collapse="neighbor", limit=2, offset=2
+    )
+    third = await store.list_graph_neighbors(
+        **common, collapse="neighbor", limit=2, offset=4
+    )
+    collapsed = first + second + third
+    assert [(edge.edge_id, node.node_id) for edge, node in collapsed] == [
+        ("e-01", "n-a"),
+        ("e-02", "n-b"),
+        ("e-03", "n-c"),
+        ("e-04", "n-center"),
+        ("e-05", "n-d"),
+    ]
+    assert [edge.relation_type for edge, _node in collapsed] == [
+        "supports",
+        "supports",
+        "depends",
+        "supports",
+        "supports",
+    ]
+    assert (first[0][0].source_id, first[0][0].target_id) == ("n-center", "n-a")
+    assert await store.count_graph_neighbors(**common, collapse="neighbor") == 5
+    assert await store.count_graph_neighbors(**common) == 7
+
+
+def test_graph_neighbors_collapses_before_pagination() -> None:
+    asyncio.run(_exercise_graph_neighbors_collapses_before_pagination())

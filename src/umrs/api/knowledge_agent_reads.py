@@ -93,12 +93,15 @@ async def get_graph_neighbors(
     rel: str | None = Query(None),
     node_type: str | None = Query(None),
     direction: str = Query("both", pattern="^(outgoing|incoming|both)$"),
+    collapse: str = Query("edge"),
     offset: int = Query(0, ge=0),
     limit: int = Query(
         _GRAPH_NEIGHBORS_MAX_LIMIT, ge=0, le=_GRAPH_NEIGHBORS_MAX_LIMIT
     ),
 ) -> dict[str, Any]:
     """Return one bounded page of incident edges and their neighbor nodes."""
+    if collapse not in {"edge", "neighbor"}:
+        _bad_request("collapse must be 'edge' or 'neighbor'")
     scope = get_caller_scope(request)
     graph = _registry(request).resolve_graph(graph_id)
     if graph is None:
@@ -128,6 +131,7 @@ async def get_graph_neighbors(
         direction=direction,
         limit=limit,
         offset=offset,
+        collapse=collapse,
     )
     return {
         "graph_id": graph.graph_id,

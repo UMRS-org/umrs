@@ -507,6 +507,43 @@ def test_graph_neighbors_route_filters_and_bounds_one_hop(monkeypatch: Any) -> N
     _assert_strict_unknown_graph(monkeypatch)
 
 
+def test_graph_neighbors_route_collapses_neighbors_before_pagination(
+    monkeypatch: Any,
+) -> None:
+    pool = _knowledge_pool(
+        edges=[
+            _edge("e-00", "n-center", "n-a", relation_type="depends"),
+            _edge("e-01", "n-center", "n-a"),
+            _edge("e-02", "n-b", "n-center", graph_id=""),
+            _edge("e-03", "n-center", "n-c", relation_type="depends"),
+            _edge("e-04", "n-center", "n-center"),
+            _edge("e-05", "n-d", "n-center"),
+            _edge("e-06", "n-center", "n-center", relation_type="depends"),
+        ]
+    )
+    client = _client([_graph_row()] * 8, monkeypatch, knowledge_pool=pool)
+
+    default = _get(client, limit=10)
+    explicit_edge = _get(client, collapse="edge", limit=10)
+    assert default.status_code == explicit_edge.status_code == 200
+    assert default.json() == explicit_edge.json()
+    assert _edge_ids(default) == ["e-00", "e-01", "e-02", "e-03", "e-04", "e-05", "e-06"]
+
+    first = _get(client, collapse="neighbor", limit=2)
+    second = _get(client, collapse="neighbor", limit=2, offset=2)
+    third = _get(client, collapse="neighbor", limit=2, offset=4)
+    assert (_edge_ids(first), _edge_ids(second), _edge_ids(third)) == (
+        ["e-00", "e-02"],
+        ["e-03", "e-04"],
+        ["e-05"],
+    )
+    assert first.json()["neighbors"][0]["edge"]["relation_type"] == "depends"
+
+    malformed = _get(client, collapse="not-a-collapse-mode")
+    assert malformed.status_code == 400
+    assert malformed.headers["x-platform-error-code"] == "knowledgegraphs.bad_request"
+
+
 def test_neighbors_filters_node_type_before_pagination(monkeypatch: Any) -> None:
     pool = _knowledge_pool(
         nodes=[
