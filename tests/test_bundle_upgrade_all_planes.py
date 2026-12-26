@@ -289,11 +289,19 @@ def _trust(result: KnowledgeImportResult) -> tuple[bool, bool, str]:
 
 
 def _expected_trust(version: str) -> tuple[bool, bool, str]:
-    """Signed fixtures: the tables are under the signature from 1.2 on; an
-    older bundle is upgraded on read."""
+    """Modern signed fixtures verify their tables; legacy fixtures use the
+    explicit unsigned path and are upgraded on read."""
     if version in ("1.2", "1.3"):
         return True, True, ""
-    return True, False, version
+    return False, False, version
+
+
+def _fixture_import_options(version: str) -> dict[str, bool]:
+    """Legacy signed fixtures have no table pins, so only the explicit
+    unsigned path can exercise their round trip."""
+    if version in ("1.0", "1.1"):
+        return {"verify": False, "allow_unsigned": True}
+    return {}
 
 
 # ── The fixtures themselves ────────────────────────────────────────────────
@@ -322,7 +330,7 @@ async def test_each_version_round_trips_every_plane(
     version: str, tmp_path: Path, pool: Any
 ) -> None:
     bundle = _bundle(tmp_path, version)
-    result = await _import(pool, bundle)
+    result = await _import(pool, bundle, **_fixture_import_options(version))
     assert _trust(result) == _expected_trust(version)
     assert (result.skipped_count, result.a2l_rows_unbound) == (0, 0)
     assert result.legacy_embeddings_skipped == len(_rows(bundle, "embeddings.jsonl"))
@@ -340,9 +348,10 @@ async def test_an_identical_reimport_writes_nothing(
     version: str, tmp_path: Path, pool: Any
 ) -> None:
     bundle = _bundle(tmp_path, version)
-    await _import(pool, bundle)
+    options = _fixture_import_options(version)
+    await _import(pool, bundle, **options)
     before = await _snapshot(pool)
-    again = await _import(pool, bundle)
+    again = await _import(pool, bundle, **options)
     assert await _snapshot(pool) == before
     written = (again.artifact_count, again.node_count, again.edge_count)
     assert (*written, again.a2l_link_count, again.a2l_ref_count) == (0, 0, 0, 0, 0)
@@ -452,7 +461,8 @@ def _add_new_node(bundle: Path) -> None:
 async def test_a_differing_row_aborts_and_changes_nothing(
     version: str, plane: str, tmp_path: Path, pool: Any
 ) -> None:
-    await _import(pool, _bundle(tmp_path, version))
+    options = _fixture_import_options(version)
+    await _import(pool, _bundle(tmp_path, version), **options)
     before = await _snapshot(pool)
     file, mutate, key, _since = _COLLISIONS[plane]
     changed = _bundle(tmp_path, version, "changed")
@@ -460,7 +470,7 @@ async def test_a_differing_row_aborts_and_changes_nothing(
     _edited(changed, file, mutate)
 
     with pytest.raises(BundleCollisionError) as refusal:
-        await _import(pool, changed)
+        await _import(pool, changed, **options)
 
     (collision,) = refusal.value.collisions
     assert collision["plane"] == plane and key in collision["id"]
@@ -558,19 +568,19 @@ async def test_a_digest_mismatch_is_refused_even_with_the_unsigned_opt_out(
 
 @needs_db
 @pytest.mark.parametrize(
-    ("version", "file", "row"),
+    ("version", "file", "row", "refusal"),
     [
-        ("1.0", "a2l_links.jsonl", {"knowledge_artifact_id": "d41fx-art-1", "a2l_artifact_id": "d41fx-a2l-x"}),
-        ("1.0", "node_embeddings.jsonl", {"node_id": "d41fx-node-concept", "model_name": "d41fx-embedder", "dimension": 2, "embedding": [1.0, 0.0]}),
-        ("1.2", "raw_objects.jsonl", {"artifact_id": "d41fx-art-1", "content_hash": "0" * 64}),
+        ("1.0", "a2l_links.jsonl", {"knowledge_artifact_id": "d41fx-art-1", "a2l_artifact_id": "d41fx-a2l-x"}, "no table sha256 pins"),
+        ("1.0", "node_embeddings.jsonl", {"node_id": "d41fx-node-concept", "model_name": "d41fx-embedder", "dimension": 2, "embedding": [1.0, 0.0]}, "no table sha256 pins"),
+        ("1.2", "raw_objects.jsonl", {"artifact_id": "d41fx-art-1", "content_hash": "0" * 64}, "does not cover.*raw_objects.jsonl"),
     ],
 )
 async def test_a_table_added_after_signing_is_refused(
-    version: str, file: str, row: dict[str, Any], tmp_path: Path, pool: Any
+    version: str, file: str, row: dict[str, Any], refusal: str, tmp_path: Path, pool: Any
 ) -> None:
     bundle = _bundle(tmp_path, version)
     _write_rows(bundle, file, [row])
-    with pytest.raises(BundleFormatError, match=f"does not cover.*{file}"):
+    with pytest.raises(BundleFormatError, match=refusal):
         await _import(pool, bundle)
     assert not any((await _snapshot(pool)).values())
 
@@ -578,7 +588,7 @@ async def test_a_table_added_after_signing_is_refused(
 @needs_db
 @pytest.mark.parametrize(
     ("version", "refusal"),
-    [("1.0", "outside the bundle"), ("1.2", "does not match the manifest digest")],
+    [("1.0", "no table sha256 pins"), ("1.2", "does not match the manifest digest")],
 )
 async def test_a_table_file_that_leads_out_of_the_bundle_is_refused(
     version: str, refusal: str, tmp_path: Path, pool: Any
@@ -653,18 +663,18 @@ async def test_a_version_field_cannot_select_the_unpinned_path(
 
 
 @needs_db
-async def test_a_pre_digest_signed_bundle_is_never_reported_table_verified(
+async def test_a_pre_digest_signed_bundle_is_refused_before_any_write(
     tmp_path: Path, pool: Any
 ) -> None:
-    """The 1.0/1.1 contract (ADR-032 acceptance note): the signature covers
-    the manifest only, so a changed row still imports — and the result says
-    the tables were not verified."""
+    """A legacy signature covers no table bytes, so it cannot authorize an
+    import, even when the table was changed after signing."""
     bundle = _bundle(tmp_path, "1.0")
     rows = _rows(bundle, "nodes.jsonl")
     rows[2]["label"] = "changed after signing"
     _write_rows(bundle, "nodes.jsonl", rows)
-    result = await _import(pool, bundle)
-    assert (result.verified, result.tables_verified) == (True, False)
+    with pytest.raises(BundleFormatError, match=r"no table sha256 pins.*before any write"):
+        await _import(pool, bundle)
+    assert not any((await _snapshot(pool)).values())
 
 
 # ── A key repeated inside one bundle ───────────────────────────────────────

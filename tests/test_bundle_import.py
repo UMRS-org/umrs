@@ -114,6 +114,16 @@ class _FakeStore:
 # ── Bundle writer helper ──────────────────────────────────────────────────
 
 
+def _stamp_modern_table_digests(
+    bundle: Path, manifest: dict, *, with_signature: bool, version: str
+) -> None:
+    """Pin table contents before signing a modern synthetic bundle."""
+    if not with_signature or version not in ("1.2", "1.3"):
+        return
+    for entry in manifest["tables"].values():
+        entry["sha256"] = hashlib.sha256((bundle / entry["file"]).read_bytes()).hexdigest()
+
+
 def _write_bundle(
     root: Path,
     *,
@@ -214,6 +224,10 @@ def _write_bundle(
     }
     for name, rows in rows_map.items():
         (bundle / name).write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+
+    _stamp_modern_table_digests(
+        bundle, manifest, with_signature=with_signature, version=version
+    )
 
     manifest_bytes = json.dumps(manifest, sort_keys=True).encode("utf-8")
     manifest["hash"] = hashlib.sha256(manifest_bytes).hexdigest()

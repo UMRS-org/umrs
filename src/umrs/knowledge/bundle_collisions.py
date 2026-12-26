@@ -6,8 +6,9 @@ runs in one transaction (``bundle_transaction``):
 1. **Table coverage** (:func:`require_table_integrity`): a table file whose
    content does not match the sha256 its manifest pins is refused, signed or
    not; under a verified signature every table file the importer reads must
-   be named by the signed manifest, and pinned as soon as the manifest pins
-   any table (a file added, or left unpinned, after signing is refused).
+   be named by the signed manifest and pinned (a file added, or left
+   unpinned, after signing is refused). A verified manifest with no table
+   pins at all is refused too: its signature covers no table bytes.
 2. **Collision decisions** (:func:`preflight`): every row of every plane is
    compared with the row the destination already holds under the same key,
    and with the other rows of the bundle that carry the same key.
@@ -177,7 +178,9 @@ def require_table_integrity(
     bundle_path: Path, manifest: dict[str, Any], files: list[str], *, verified: bool
 ) -> None:
     """Refuse, before any write, a bundle whose table content is not what its
-    manifest states (always) or not covered by its signature (``verified``)."""
+    manifest states (always) or not covered by its signature (``verified``).
+    A verified signature without any table pins authenticates no table bytes.
+    """
     changed = mismatched_tables(bundle_path, manifest)
     if changed:
         raise BundleFormatError(
@@ -186,6 +189,12 @@ def require_table_integrity(
         )
     if not verified:
         return
+    entries = _entries(manifest)
+    if not any(entry.get("sha256") for entry in entries.values()):
+        raise BundleFormatError(
+            "verified bundle manifest has no table sha256 pins; table content "
+            "is not covered by the signature (refused before any write)"
+        )
     uncovered = uncovered_tables(bundle_path, manifest, files)
     if uncovered:
         raise BundleFormatError(
