@@ -80,12 +80,25 @@ class S3ObjectStore:
         return True
 
 
-def object_store() -> S3ObjectStore | None:
-    """Ingest's client and bucket (``_build_s3_client``); uploads stage in
-    ``S3_BUCKET``. None when the store is unreachable."""
+def object_store(project_id: str | None = None) -> S3ObjectStore | None:
+    """The project's ingest client and buckets, or the server default.
+
+    A bound project uses its ADR-077 configuration for both content and
+    staged uploads. An unreadable binding is allowed to raise so the delete
+    runner reports the objects as not attempted instead of using the default
+    store. With no binding, retain ingest's default-client fallback.
+    """
     from umrs.jobs.knowledge_adapters import _build_s3_client
+    from umrs.shared.storage.project_storage import project_s3_config
     from umrs.shared.storage.s3_config import get_s3_config
 
+    if project_id:
+        bound = project_s3_config(project_id)
+        if bound is not None:
+            client = bound.get_client()
+            if client is None:
+                return None
+            return S3ObjectStore(client, bound.bucket, bound.bucket)
     client, bucket = _build_s3_client({})
     if client is None:
         return None
@@ -142,7 +155,11 @@ async def run_delete(
     caller = await run_in_threadpool(_delete_caller, request, project_id, user_id)
     try:
         return await delete_artifact(
-            pool, artifact_id, project_id, object_store, caller
+            pool,
+            artifact_id,
+            project_id,
+            lambda: object_store(project_id),
+            caller,
         )
     except NotContributor as exc:
         raise_typed(
