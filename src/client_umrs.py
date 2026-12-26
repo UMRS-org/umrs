@@ -3885,7 +3885,7 @@ _HTTPS_ACTIONS = {
     "vision": ("vision_action", {"submit", "status", "get", "cancel"}),
     "project": ("project_action", {"list", "info"}),
     "source": ("source_action", {"list", "show", "tree", "pull", "delete"}),
-    "catalog": ("catalog_action", {"list", "show", "versions", "pins"}),
+    "catalog": ("catalog_action", {"list", "show", "access", "versions", "pins"}),
 }
 
 
@@ -5611,6 +5611,11 @@ def _catalog_https_request(transport, args) -> dict:
         )
         return data_reply(result, "pins")
     catalog_id = quote(args.catalog_id, safe="")
+    if args.catalog_action == "access":
+        result = transport.request(
+            "GET", f"/umrs/scientific-catalogs/{catalog_id}/access"
+        )
+        return data_reply(result, "access")
     result = transport.request("GET", f"/umrs/scientific-catalogs/{catalog_id}")
     return _catalog_show_reply(result)
 
@@ -5648,6 +5653,17 @@ def _print_catalog_show(parsed: dict) -> None:
             print(_kv(key, value))
 
 
+def _print_catalog_access(parsed: dict) -> None:
+    """Pretty-print one scientific catalog's access list."""
+    print(_section(f"Scientific Catalog {parsed.get('catalog_id', '?')} Access"))
+    access = parsed.get("access") or []
+    if not access:
+        print("(no access entries)")
+        return
+    for entry in access:
+        print(f"  {entry}")
+
+
 def _print_catalog_versions(parsed: dict) -> None:
     versions = parsed.get("versions") or []
     if not versions:
@@ -5677,6 +5693,7 @@ def _action_catalog_https(ctx) -> int:
     show = {
         "list": _print_catalog_list,
         "show": _print_catalog_show,
+        "access": _print_catalog_access,
         "versions": _print_catalog_versions,
         "pins": _print_catalog_pins,
     }[ctx.args.catalog_action]
@@ -9695,6 +9712,20 @@ def main():
         const="json",
         default=argparse.SUPPRESS,
         help="Emit the server catalog record as JSON",
+    )
+    catalog_access_p = catalog_sub.add_parser(
+        "access", help="Show one scientific catalog's access list"
+    )
+    catalog_access_p.add_argument(
+        "catalog_id", help="Scientific catalog identifier"
+    )
+    catalog_access_p.add_argument(
+        "--json",
+        dest="output",
+        action="store_const",
+        const="json",
+        default=argparse.SUPPRESS,
+        help="Emit the server access list as JSON",
     )
     catalog_versions_p = catalog_sub.add_parser(
         "versions", help="List one scientific catalog's immutable versions"
