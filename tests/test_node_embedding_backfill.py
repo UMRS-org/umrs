@@ -1,0 +1,134 @@
+"""Writer-space admission tests for the node-embedding maintenance backfill."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from umrs.knowledge import node_embedding_backfill as backfill
+from umrs.knowledge.embedding_space_site import site_embedding_spaces
+from umrs.knowledge.embedding_spaces import (
+    CODE_MODALITY,
+    EmbeddingSpaceError,
+    UnregisteredEmbeddingModel,
+)
+
+
+class _Cursor:
+    def __init__(self) -> None:
+        self.executions: list[tuple[str, dict[str, Any]]] = []
+
+    def __enter__(self) -> _Cursor:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        return None
+
+    def execute(self, sql: str, params: dict[str, Any]) -> None:
+        self.executions.append((sql, params))
+
+
+class _Connection:
+    def __init__(self) -> None:
+        self.cur = _Cursor()
+        self.commits = 0
+        self.rollbacks = 0
+
+    def cursor(self) -> _Cursor:
+        return self.cur
+
+    def commit(self) -> None:
+        self.commits += 1
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+
+
+class _Pool:
+    def __init__(self) -> None:
+        self.conn = _Connection()
+        self.returned: list[_Connection] = []
+
+    def getconn(self) -> _Connection:
+        return self.conn
+
+    def putconn(self, conn: _Connection) -> None:
+        self.returned.append(conn)
+
+
+def _row(node_id: str, model_name: str = "registered/model") -> dict[str, Any]:
+    return {
+        "node_id": node_id,
+        "model_name": model_name,
+        "dimension": 3,
+        "embedding": "[0.1,0.2,0.3]",
+        "md5": f"hash-{node_id}",
+    }
+
+
+def test_apply_backfill_refuses_unregistered_model_before_writing(monkeypatch) -> None:
+    pool = _Pool()
+    guard_calls: list[tuple[Any, str, Any, str]] = []
+
+    def require_space(conn: Any, model_name: str, *, site_spaces: Any, modality: str) -> None:
+        guard_calls.append((conn, model_name, site_spaces, modality))
+        if model_name == "unregistered/model":
+            raise UnregisteredEmbeddingModel(model_name)
+
+    monkeypatch.setattr(backfill, "require_writer_space_sync", require_space, raising=False)
+    plan = [
+        _row("node-1"),
+        _row("node-2", "unregistered/model"),
+        _row("node-3"),
+    ]
+
+    with pytest.raises(UnregisteredEmbeddingModel) as err:
+        backfill.apply_backfill(pool, plan)
+
+    assert err.value.model_name == "unregistered/model"
+    assert guard_calls == [
+        (pool.conn, "registered/model", site_embedding_spaces, "text"),
+        (pool.conn, "unregistered/model", site_embedding_spaces, "text"),
+    ]
+    assert pool.conn.cur.executions == []
+    assert pool.returned == [pool.conn]
+
+
+def test_apply_backfill_registered_model_keeps_planned_upserts(monkeypatch) -> None:
+    pool = _Pool()
+    guard_calls: list[str] = []
+
+    def require_space(conn: Any, model_name: str, *, site_spaces: Any, modality: str) -> None:
+        assert conn is pool.conn
+        assert site_spaces is site_embedding_spaces
+        assert modality == "text"
+        guard_calls.append(model_name)
+
+    monkeypatch.setattr(backfill, "require_writer_space_sync", require_space, raising=False)
+    plan = [_row("node-1"), _row("node-2")]
+
+    written = backfill.apply_backfill(pool, plan)
+
+    assert written == 2
+    assert guard_calls == ["registered/model"]
+    assert [params for _, params in pool.conn.cur.executions] == plan
+    assert all(
+        "ON CONFLICT (node_id, model_name) DO UPDATE" in sql for sql, _ in pool.conn.cur.executions
+    )
+    assert pool.returned == [pool.conn]
+
+
+def test_apply_backfill_refuses_modality_mismatch_before_writing(monkeypatch) -> None:
+    pool = _Pool()
+
+    def refuse_modality(conn: Any, model_name: str, *, site_spaces: Any, modality: str) -> None:
+        raise EmbeddingSpaceError(CODE_MODALITY, f"{model_name} does not accept {modality}")
+
+    monkeypatch.setattr(backfill, "require_writer_space_sync", refuse_modality, raising=False)
+
+    with pytest.raises(EmbeddingSpaceError) as err:
+        backfill.apply_backfill(pool, [_row("node-1")])
+
+    assert err.value.code == CODE_MODALITY
+    assert pool.conn.cur.executions == []
+    assert pool.returned == [pool.conn]
