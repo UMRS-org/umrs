@@ -3873,6 +3873,7 @@ _HTTPS_ACTIONS = {
     "vision": ("vision_action", {"submit", "status", "get", "cancel"}),
     "project": ("project_action", {"list", "info"}),
     "source": ("source_action", {"list", "show", "tree", "pull", "delete"}),
+    "catalog": ("catalog_action", {"list", "show"}),
 }
 
 
@@ -3971,7 +3972,7 @@ def _is_https_only(args) -> bool:
         )
         or _is_bucket_status(args)
         or _is_model_https_only(args)
-        or args.action in {"grant", "quota", "hpc", "vision", "source"}
+        or args.action in {"grant", "quota", "hpc", "vision", "source", "catalog"}
         or _is_caller_project_action(args)
         or getattr(args, "bucket_action", None) == "access"
     )
@@ -5546,6 +5547,62 @@ def _refuse_source_without_https(ctx) -> int:
     return _refuse_without_https(ctx, f"source {ctx.args.source_action}")
 
 
+def _catalog_https_request(transport, args) -> dict:
+    """Read scientific catalogs through the shared HTTPS transport."""
+    from umrs.client.http_reply import data_reply
+
+    if args.catalog_action == "list":
+        params = {"project_id": args.project_id} if args.project_id else None
+        result = transport.request(
+            "GET", "/umrs/scientific-catalogs", params=params
+        )
+        return data_reply(result, "catalogs")
+    catalog_id = quote(args.catalog_id, safe="")
+    result = transport.request("GET", f"/umrs/scientific-catalogs/{catalog_id}")
+    reply = data_reply(result, "catalog_id")
+    if not result.ok or "catalog_id" not in reply or reply.get("status") == "error":
+        return reply
+    # A catalog row has its own lifecycle status; keep it distinct from the CLI's.
+    return {
+        "status": "ok",
+        **{key: value for key, value in reply.items() if key != "status"},
+        "catalog_status": reply["status"],
+    }
+
+
+def _print_catalog_list(parsed: dict) -> None:
+    catalogs = parsed.get("catalogs") or []
+    if not catalogs:
+        print("(no catalogs)")
+        return
+    for catalog in catalogs:
+        print(
+            f"{catalog.get('catalog_id', '?')}  {catalog.get('name', '?')}  "
+            f"{catalog.get('version', '?')}"
+        )
+
+
+def _print_catalog_show(parsed: dict) -> None:
+    print(_section("Scientific Catalog"))
+    for key, value in parsed.items():
+        if key not in {"status", "request_id"}:
+            print(_kv(key, value))
+
+
+def _action_catalog_https(ctx) -> int:
+    show = {
+        "list": _print_catalog_list,
+        "show": _print_catalog_show,
+    }[ctx.args.catalog_action]
+    return _run_https_command(
+        ctx, lambda transport: _catalog_https_request(transport, ctx.args), show
+    )
+
+
+def _refuse_catalog_without_https(ctx) -> int:
+    return _refuse_without_https(ctx, f"catalog {ctx.args.catalog_action}")
+
+
 def _action_https_entry(ctx) -> int:
     """HTTPS when ``main`` opened no queue for it; else the ZeroMQ handler."""
     if _is_run_with_files(ctx.args):
@@ -5573,6 +5630,7 @@ def _action_https_entry(ctx) -> int:
         "vision": (_action_vision_https, _refuse_vision_without_https),
         "project": (_action_project_https, _action_project),
         "source": (_action_source_https, _refuse_source_without_https),
+        "catalog": (_action_catalog_https, _refuse_catalog_without_https),
     }[ctx.args.action]
     if ctx.control_mq is None and (
         _is_https_action(ctx.args, _get_gateway_url_from_ctx(ctx))
@@ -8199,6 +8257,7 @@ _ACTION_HANDLERS = {
     "data": _action_data,
     "project": _action_https_entry,
     "source": _action_https_entry,
+    "catalog": _action_https_entry,
     # Legacy flat commands (backward compat)
     "list_buckets": _action_list_buckets,
     "purge_remote_buckets": _action_purge_remote_buckets,
@@ -9438,6 +9497,43 @@ def main():
         const="json",
         default=argparse.SUPPRESS,
         help="Emit the tombstone response as JSON",
+    )
+
+    # --- Scientific catalog reads (over HTTPS) ---
+    catalog_p = subparsers.add_parser(
+        "catalog", help="Read scientific catalogs through the HTTPS gateway"
+    )
+    catalog_sub = catalog_p.add_subparsers(
+        dest="catalog_action", help="Scientific catalog read"
+    )
+    catalog_sub.required = True
+
+    catalog_list_p = catalog_sub.add_parser(
+        "list", help="List visible scientific catalogs"
+    )
+    catalog_list_p.add_argument(
+        "--project-id", default=None, help="Filter catalogs by project ID"
+    )
+    catalog_list_p.add_argument(
+        "--json",
+        dest="output",
+        action="store_const",
+        const="json",
+        default=argparse.SUPPRESS,
+        help="Emit the server catalog records as JSON",
+    )
+
+    catalog_show_p = catalog_sub.add_parser(
+        "show", help="Show one scientific catalog"
+    )
+    catalog_show_p.add_argument("catalog_id", help="Scientific catalog identifier")
+    catalog_show_p.add_argument(
+        "--json",
+        dest="output",
+        action="store_const",
+        const="json",
+        default=argparse.SUPPRESS,
+        help="Emit the server catalog record as JSON",
     )
 
     # --- Monitor (TUI dashboard) ---
