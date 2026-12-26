@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import replace
 from types import SimpleNamespace
 
-from fake_pg_pool import FakePool
+from fake_pg_pool import FakeCursor, FakePool
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from umrs.api import knowledge_graphs as graphs_api
 from umrs.api.knowledge_graphs import router as graphs_router
 from umrs.api.knowledge_proposals import router as proposals_router
 from umrs.knowledge.graph_registry import default_graph_id
@@ -57,14 +59,147 @@ def _proposal_row(**overrides):
     return row
 
 
-def _client(script):
+def _client(script, pool=None):
     app = FastAPI()
     app.include_router(graphs_router)
     app.include_router(proposals_router)
-    pool = FakePool(script)
+    pool = pool or FakePool(script)
     pool.conn.rollback = lambda: None
     app.state.umrs_db_pool = pool
     return TestClient(app), pool
+
+
+_FALSE_VALIDITY_STRINGS = {"false", "0", "no", "invalid", "expired"}
+
+
+def _json_text(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return json.dumps(value)
+
+
+def _legacy_sql_valid(content, valid):
+    """Model the pre-fix SQL text extraction, including its object blind spot."""
+    value = content.get("valid")
+    if value is not None:
+        text = _json_text(value)
+    else:
+        validity = content.get("validity")
+        nested = validity.get("valid") if isinstance(validity, dict) else validity
+        text = _json_text(nested)
+    return ((text or "true").strip().lower() not in _FALSE_VALIDITY_STRINGS) is valid
+
+
+def _jsonb_type(value):
+    if value is None:
+        return None
+    value = json.loads(value)
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, str):
+        return "string"
+    return "number"
+
+
+def _claim_validity_sql_result(content, valid):
+    """Execute the generated predicate with SQLite's JSON1 representation."""
+    connection = sqlite3.connect(":memory:")
+    connection.create_function("jsonb_typeof", 1, _jsonb_type)
+    connection.create_function(
+        "btrim", 1, lambda value: value.strip() if value is not None else None
+    )
+    value_sql = graphs_api._claim_valid_value_sql()
+    false_sql = graphs_api._claim_valid_false_sql()
+    predicate = "NOT " if valid else ""
+    statement = (
+        "SELECT CASE WHEN " + predicate + "(" + false_sql + ") THEN 1 ELSE 0 END "
+        "FROM (SELECT content, (" + value_sql + ") AS claim_validity "
+        "FROM (SELECT :content AS content))"
+    )
+    statement = statement.replace("::jsonb", "")
+    for index in range(5):
+        statement = statement.replace("%s", f":false_{index}", 1)
+    statement = statement.replace(
+        "content ? 'validity'", "json_type(content, '$.validity') IS NOT NULL"
+    )
+    statement = statement.replace(
+        "claim_validity ? 'valid'", "json_type(claim_validity, '$.valid') IS NOT NULL"
+    )
+    params = {"content": json.dumps(content)}
+    params.update({f"false_{index}": value for index, value in enumerate(
+        ("false", "0", "no", "invalid", "expired")
+    )})
+    try:
+        return bool(connection.execute(statement, params).fetchone()[0])
+    finally:
+        connection.close()
+
+
+def _legacy_sql_subject(content):
+    subject = content.get("subject")
+    if not isinstance(subject, dict) and _json_text(subject) == "subject-1":
+        return True
+    if _json_text(content.get("subject_id")) == "subject-1":
+        return True
+    if isinstance(subject, dict):
+        return any(_json_text(subject.get(key)) == "subject-1" for key in ("id", "subject_id"))
+    return _json_text(content.get("hypothesis_id")) == "subject-1"
+
+
+def _canonical_sql_subject(content):
+    subject = content.get("subject", content.get("subject_id", ""))
+    if isinstance(subject, dict):
+        value = subject.get("id") or subject.get("subject_id") or ""
+    else:
+        value = subject or content.get("hypothesis_id") or ""
+    return str(value) == "subject-1"
+
+
+def _claim_page_eligible(candidates, normalized, valid):
+    canonical = "content ? 'subject'" in normalized
+    subject_matches = _canonical_sql_subject if canonical else _legacy_sql_subject
+    eligible = [row for row in candidates if subject_matches(row["content"])]
+    if valid is None:
+        return eligible
+    corrected = "AS claim_validity" in normalized
+    validity = _claim_validity_sql_result if corrected else _legacy_sql_valid
+    return [row for row in eligible if validity(row["content"], valid)]
+
+
+class _ClaimPageCursor(FakeCursor):
+    """Model the SQL predicates and page position, not the route's Python filter."""
+
+    def __init__(self, conn, candidates, valid=None):
+        super().__init__(conn)
+        self._candidates = candidates
+        self._valid = valid
+
+    def execute(self, sql, params=None):
+        super().execute(sql, params)
+        normalized = " ".join(str(sql).split())
+        if "FROM knowledge_nodes" not in normalized:
+            return
+        eligible = _claim_page_eligible(self._candidates, normalized, self._valid)
+        limit, offset = params[-2:]
+        self._current = [
+            {**row, "total": len(eligible)} for row in eligible[offset : offset + limit]
+        ]
+
+
+class _ClaimPagePool(FakePool):
+    def __init__(self, candidates, valid=None):
+        super().__init__([_graph_row(), None, None])
+        self.conn.cursor = lambda **_: _ClaimPageCursor(self.conn, candidates, valid)
 
 
 def _schema_get(client):
@@ -372,7 +507,7 @@ class TestGraphContentApi:
         claim_sql, claim_params = self._claim_query(claims_pool)
         self._assert_claim_pyformat(claim_sql, claim_params)
         assert "LIMIT %s" in claim_sql
-        assert claim_params[-1] == 1
+        assert claim_params[-2:] == (1, 0)
         assert "subject-1" in claim_params
         assert "established" in claim_params
         assert "finding" in claim_params
@@ -388,7 +523,7 @@ class TestGraphContentApi:
         assert default_resp.json()["claims"][1]["valid"] is False
         assert default_resp.json()["claims"][2]["valid"] is False
         default_sql, default_params = self._claim_query(default_pool)
-        assert default_params[-1] == 100
+        assert default_params[-2:] == (100, 0)
         assert "LIMIT %s" in default_sql
         assert default_client.get(
             "/umrs/knowledge/graphs/g-abc/claims", params={**_IDENTITY, "limit": 0}
@@ -572,6 +707,126 @@ class TestGraphContentApi:
         assert "FROM knowledge_nodes" in pool.record[3][0]
         assert rolled_back == [True]
         assert returned == [pool.conn, pool.conn]
+
+    @staticmethod
+    def _claim_page_response(candidates, offset, valid=None):
+        client, pool = _client([], _ClaimPagePool(candidates, valid=valid))
+        response = client.get(
+            "/umrs/knowledge/graphs/g-abc/claims",
+            params={
+                **_IDENTITY,
+                "subject": "subject-1",
+                "limit": 2,
+                "offset": offset,
+                **({"valid": str(valid).lower()} if valid is not None else {}),
+            },
+        )
+        assert response.status_code == 200, response.text
+        claim_queries = [
+            (sql, params) for sql, params in pool.record if "FROM knowledge_nodes" in sql
+        ]
+        assert len(claim_queries) == 1
+        claim_sql, claim_params = claim_queries[0]
+        assert "project_id = %s" in claim_sql
+        assert "COUNT(*) OVER () AS total" in claim_sql
+        assert claim_params[-2:] == (2, offset)
+        return response.json(), claim_sql
+
+    @staticmethod
+    def _assert_claim_page(body, offset, shown, more, next_cursor, claim_ids):
+        assert body["graph_id"] == "g-abc"
+        assert body["offset"] == offset
+        assert body["limit"] == 2
+        assert body["shown"] == shown
+        assert body["more"] is more
+        assert body["next_cursor"] == next_cursor
+        assert [claim["claim_id"] for claim in body["claims"]] == claim_ids
+
+    def _assert_claim_pages(self, pages):
+        for body, offset, shown, more, next_cursor, claim_ids in pages:
+            self._assert_claim_page(body, offset, shown, more, next_cursor, claim_ids)
+
+    @staticmethod
+    def _assert_claim_page_sql(claim_sql):
+        filtered_end = claim_sql.index(") AS claims ORDER BY")
+        outer_from = claim_sql.index("FROM (SELECT")
+        assert "content ? 'subject'" in claim_sql
+        assert "content->'subject'->>'id'" in claim_sql
+        assert claim_sql.index(" WHERE ") < filtered_end
+        assert claim_sql.index("COUNT(*) OVER () AS total") < outer_from
+        assert outer_from < filtered_end
+        assert claim_sql.index("LIMIT %s OFFSET %s") > filtered_end
+
+    def test_claim_pages_report_offset_and_more(self):
+        rows = self._governed_claim_rows()
+        claims = [
+            {
+                **rows[0],
+                "node_id": f"n-{index}",
+                "content": {**rows[0]["content"], "claim_id": f"claim-{index}"},
+            }
+            for index in range(5)
+        ]
+        hidden = {
+            **claims[0],
+            "node_id": "n-hidden",
+            "content": {
+                **claims[0]["content"],
+                "claim_id": "hidden",
+                "subject": {"id": "other"},
+                "subject_id": "subject-1",
+            },
+        }
+        candidates = [claims[0], hidden, *claims[1:]]
+        visible = [row for row in candidates if row["content"]["subject"] == "subject-1"]
+        first, claim_sql = self._claim_page_response(candidates, 0)
+        middle, _ = self._claim_page_response(candidates, 2)
+        final, _ = self._claim_page_response(candidates, 4)
+        beyond, _ = self._claim_page_response(candidates, 5)
+        exact_full, _ = self._claim_page_response(visible[:2], 0)
+
+        self._assert_claim_pages(
+            (
+                (first, 0, 2, True, "2", ["claim-0", "claim-1"]),
+                (middle, 2, 2, True, "4", ["claim-2", "claim-3"]),
+                (final, 4, 1, False, None, ["claim-4"]),
+                (beyond, 5, 0, False, None, []),
+                (exact_full, 0, 2, False, None, ["claim-0", "claim-1"]),
+            )
+        )
+        self._assert_claim_page_sql(claim_sql)
+
+        invalid_client, _ = _client([])
+        invalid = invalid_client.get(
+            "/umrs/knowledge/graphs/g-abc/claims",
+            params={**_IDENTITY, "offset": -1},
+        )
+        assert invalid.status_code == 422
+
+    def test_claim_pages_filter_nested_validity_before_counting(self):
+        rows = self._governed_claim_rows()
+        hidden = {
+            **rows[0],
+            "node_id": "n-invalid",
+            "content": {
+                **rows[0]["content"],
+                "claim_id": "invalid",
+                "valid": {"valid": False},
+            },
+        }
+        visible = {
+            **rows[0],
+            "node_id": "n-valid",
+            "content": {**rows[0]["content"], "claim_id": "valid"},
+        }
+
+        body, claim_sql = self._claim_page_response([hidden, visible], 0, valid=True)
+
+        assert body["shown"] == 1
+        assert [claim["claim_id"] for claim in body["claims"]] == ["valid"]
+        assert body["more"] is False
+        assert body["next_cursor"] is None
+        assert "claim_validity->'valid'" in claim_sql
 
     def test_agent_schema_summary_and_etag(self):
         summary = {
