@@ -281,6 +281,56 @@ def test_a_site_declared_space_is_seeded_on_first_write():
     assert conn.inserted == [es.space_to_row(space)]
 
 
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+def test_writer_guard_enforces_declared_modality(monkeypatch, sync):
+    registry = [BUNDLED_SPACE, ME5B]
+    image_space = dataclasses.replace(
+        ME5B,
+        space_id="image_space",
+        model_name="/models/image-space",
+        legacy_names=(),
+        modalities=("image",),
+    )
+    if sync:
+        conn = Mock()
+        seed_spaces = Mock()
+        monkeypatch.setattr(guard.embedding_space_store, "list_spaces", Mock(return_value=registry))
+        monkeypatch.setattr(guard.embedding_space_store, "seed_spaces", seed_spaces)
+    else:
+        conn = _Conn(registry)
+        seed_spaces = None
+
+    def require(name, declared, modality=None):
+        kwargs = {} if modality is None else {"modality": modality}
+        if sync:
+            return guard.require_writer_space_sync(
+                conn, name, site_spaces=lambda: declared, **kwargs
+            )
+        return asyncio.run(
+            guard.require_writer_space(conn, name, site_spaces=lambda: declared, **kwargs)
+        )
+
+    # Omitting modality keeps the existing text-writer behavior.
+    assert require(BUNDLED_SPACE.model_name, []) == BUNDLED_SPACE
+
+    with pytest.raises(EmbeddingSpaceError) as caught:
+        require(ME5B.model_name, [], "image")
+    assert (caught.value.code, str(caught.value)) == (
+        es.CODE_MODALITY,
+        f"{es.CODE_MODALITY}: embedding space 'me5b' does not declare modality 'image'",
+    )
+    if sync:
+        seed_spaces.assert_not_called()
+    else:
+        assert conn.inserted == []
+
+    assert require(image_space.model_name, [image_space], "image") == image_space
+    if sync:
+        seed_spaces.assert_called_once_with(conn, [image_space])
+    else:
+        assert len(conn.inserted) == 1
+
+
 def test_a_site_declaration_never_resurrects_a_retired_row():
     conn = _Conn([BUNDLED_SPACE, dataclasses.replace(ME5B, status="retired")])
     with pytest.raises(UnregisteredEmbeddingModel):

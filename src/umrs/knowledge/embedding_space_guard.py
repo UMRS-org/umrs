@@ -17,6 +17,9 @@ inside the artifact's transaction, before any vector is written:
 
 The site-file reader is passed in (``site_spaces``) and called only on a
 miss, so a write under a registered model never reads the site file.
+The requested modality defaults to ``text``; a resolved space must declare
+it, or the guard raises ``EmbeddingSpaceError`` (``CODE_MODALITY``) before
+any site-declared row is inserted.
 """
 
 from __future__ import annotations
@@ -27,12 +30,14 @@ from typing import Any
 from umrs.knowledge import embedding_space_store
 from umrs.knowledge.embedding_spaces import (
     BUNDLED_SPACE,
+    CODE_MODALITY,
     COLUMNS,
     SOURCE_SITE,
     STATUS_ACTIVE,
     TABLE,
     EmbeddingRegistryUnavailable,
     EmbeddingSpace,
+    EmbeddingSpaceError,
     UnregisteredEmbeddingModel,
     require_names_free,
     resolve_space,
@@ -79,15 +84,29 @@ def _as_site_row(space: EmbeddingSpace) -> EmbeddingSpace:
     return replace(space, status=STATUS_ACTIVE, source=SOURCE_SITE)
 
 
+def _require_modality(space: EmbeddingSpace, modality: str) -> EmbeddingSpace:
+    """Return ``space`` only when it declares the requested modality."""
+    if modality not in space.modalities:
+        raise EmbeddingSpaceError(
+            CODE_MODALITY,
+            f"embedding space {space.space_id!r} does not declare modality {modality!r}",
+        )
+    return space
+
+
 async def require_writer_space(
-    conn: Any, model_name: str, *, site_spaces: SiteSpaces
+    conn: Any, model_name: str, *, site_spaces: SiteSpaces, modality: str = "text"
 ) -> EmbeddingSpace:
     """The active space ``model_name`` belongs to, seeding a site-declared
-    one on first use; else :class:`UnregisteredEmbeddingModel`."""
+    one on first use; else :class:`UnregisteredEmbeddingModel`.
+
+    ``modality`` defaults to text for existing knowledge writers. A space
+    must explicitly declare any other requested modality.
+    """
     registry = await read_spaces(conn)
     space = resolve_space(model_name, registry or [BUNDLED_SPACE])
     if space is not None:
-        return space
+        return _require_modality(space, modality)
     candidates = [_as_site_row(s) for s in _seedable(site_spaces(), registry)]
     space = resolve_space(model_name, candidates)
     if space is None:
@@ -96,12 +115,13 @@ async def require_writer_space(
     # refused, not seeded: the seed would make that name ambiguous for every
     # writer, or revive a retired space's model under a new id.
     require_names_free(space, registry or [BUNDLED_SPACE])
+    _require_modality(space, modality)
     await conn.execute(INSERT_IF_ABSENT_SQL, *space_to_row(space))
     return space
 
 
 def require_writer_space_sync(
-    conn: Any, model_name: str, *, site_spaces: SiteSpaces
+    conn: Any, model_name: str, *, site_spaces: SiteSpaces, modality: str = "text"
 ) -> EmbeddingSpace:
     """Synchronous psycopg2 counterpart of :func:`require_writer_space`.
 
@@ -112,7 +132,7 @@ def require_writer_space_sync(
     registry = embedding_space_store.list_spaces(conn, include_retired=True)
     space = resolve_space(model_name, registry or [BUNDLED_SPACE])
     if space is not None:
-        return space
+        return _require_modality(space, modality)
     candidates = [_as_site_row(s) for s in _seedable(site_spaces(), registry)]
     space = resolve_space(model_name, candidates)
     if space is None:
@@ -120,5 +140,6 @@ def require_writer_space_sync(
     # Keep the empty-registry bundled-space fallback when seeding through
     # the store, whose own conflict check sees only actual registry rows.
     require_names_free(space, registry or [BUNDLED_SPACE])
+    _require_modality(space, modality)
     embedding_space_store.seed_spaces(conn, [space])
     return space

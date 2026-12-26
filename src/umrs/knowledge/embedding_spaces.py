@@ -78,6 +78,7 @@ CODE_AMBIGUOUS = "knowledge.embedding_space_ambiguous"
 CODE_UNREGISTERED = "knowledge.embedding_space_unregistered"
 CODE_EXISTS = "knowledge.embedding_space_exists"
 CODE_NAME_TAKEN = "knowledge.embedding_space_name_taken"
+CODE_MODALITY = "knowledge.embedding_space_modality"
 CODE_REGISTRY_UNAVAILABLE = "knowledge.embedding_space_registry_unavailable"
 
 # Column order of every SELECT/INSERT on the registry (``space_to_row``
