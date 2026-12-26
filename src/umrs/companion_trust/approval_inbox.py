@@ -57,6 +57,7 @@ _COLUMNS = (
     "decided_by",
     "decided_at",
     "created_at",
+    "deciding_session_id",
 )
 _SELECT = "SELECT " + ", ".join(_COLUMNS) + " FROM companion_approval_inbox"
 
@@ -80,7 +81,13 @@ def _row_to_record(row: Any) -> dict[str, Any]:
     data = dict(zip(_COLUMNS, list(row)))  # sqlite3.Row / psycopg tuples: positional
     text = {
         k: (data[k] or "")
-        for k in ("user_id", "job_id", "attempt_id", "decision", "decided_by")
+        for k in (
+            "user_id",
+            "job_id",
+            "attempt_id",
+            "decision",
+            "decided_by",
+        )
     }
     return {
         "id": data["approval_id"],
@@ -90,6 +97,7 @@ def _row_to_record(row: Any) -> dict[str, Any]:
         "status": data["status"],
         "decided_at": _iso(data["decided_at"]),
         "created_at": _iso(data["created_at"]),
+        "deciding_session_id": data.get("deciding_session_id") or "",
         **text,
     }
 
@@ -119,10 +127,24 @@ class ApprovalInboxStore:
             self._conn = sqlite3.connect(":memory:", check_same_thread=False)
             self._sqlite = True
 
-        if self._sqlite and self._conn is not None:
-            self._conn.row_factory = sqlite3.Row
-            self._conn.executescript(_sqliteify(CREATE_APPROVAL_INBOX_TABLE))
+        self._init_sqlite_schema()
         self._calls = PgCalls(pool=self._pool, conn=self._conn, label="approval inbox")
+
+    def _init_sqlite_schema(self) -> None:
+        if not self._sqlite or self._conn is None:
+            return
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(_sqliteify(CREATE_APPROVAL_INBOX_TABLE))
+        columns = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(companion_approval_inbox)")
+        }
+        if "deciding_session_id" not in columns:
+            self._conn.execute(
+                "ALTER TABLE companion_approval_inbox "
+                "ADD COLUMN deciding_session_id TEXT NOT NULL DEFAULT ''"
+            )
+        self._conn.commit()
 
     @property
     def durability(self) -> str:
@@ -224,7 +246,11 @@ class ApprovalInboxStore:
         return self._run(_select)
 
     def decide(
-        self, approval_id: str, decision: str, decided_by: str
+        self,
+        approval_id: str,
+        decision: str,
+        decided_by: str,
+        deciding_session_id: str = "",
     ) -> dict[str, Any]:
         """Flip a pending intent to approved/rejected. Terminal transitions only."""
         if decision not in VALID_DECISIONS:
@@ -236,10 +262,10 @@ class ApprovalInboxStore:
             cur.execute(
                 self._q(
                     "UPDATE companion_approval_inbox SET status = %s, decision = %s, "
-                    "decided_by = %s, decided_at = %s "
+                    "decided_by = %s, deciding_session_id = %s, decided_at = %s "
                     "WHERE approval_id = %s AND status = 'pending'"
                 ),
-                (status, decision, decided_by, now, approval_id),
+                (status, decision, decided_by, deciding_session_id, now, approval_id),
             )
             changed = (cur.rowcount or 0) > 0
             return changed, self._fetch_one(cur, approval_id)

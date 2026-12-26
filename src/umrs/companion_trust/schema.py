@@ -5,7 +5,8 @@ Tables:
 - companion_trust_allowlist: (user_id, scope, tool_name) → expiry (v1)
 - companion_session_archives + companion_trust_revoke_log: lifecycle cascade (v2)
 - companion_approval_inbox: durable tool-grain approval intents + decisions
-  for server-hosted research loops (v3, migration 0081, WP-05)
+  for server-hosted research loops (v3, migration 0081, WP-05); v5 records
+  the companion session that answered the decision (migration 0181)
 
 Mirrors 0066/0071 one-line COMMENT style. Sqlite translation handled by the
 stores' ``_sqliteify``.
@@ -17,7 +18,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-COMPANION_TRUST_SCHEMA_VERSION = 4
+COMPANION_TRUST_SCHEMA_VERSION = 5
 
 CREATE_TRUST_TABLE = """
 CREATE TABLE IF NOT EXISTS companion_trust_allowlist (
@@ -76,7 +77,7 @@ COMMENT ON TABLE companion_trust_revoke_log IS
 # v3 (2026-09-07, WP-05): durable approval inbox — ADR-036 amendment (a).
 # Same component as the allowlist (the ADR's substrate), dedicated table: an
 # approval is a per-action intent with a payload and a terminal decision, not
-# a (user, scope, tool) allowlist row. Mirrors migration 0081 verbatim.
+# a (user, scope, tool) allowlist row. Mirrors migrations 0081 and 0181.
 CREATE_APPROVAL_INBOX_TABLE = """
 CREATE TABLE IF NOT EXISTS companion_approval_inbox (
     approval_id  TEXT        PRIMARY KEY,
@@ -91,7 +92,8 @@ CREATE TABLE IF NOT EXISTS companion_approval_inbox (
     decision     TEXT        NOT NULL DEFAULT '',
     decided_by   TEXT        NOT NULL DEFAULT '',
     decided_at   TIMESTAMPTZ,
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    deciding_session_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_companion_approval_inbox_pending
@@ -104,10 +106,15 @@ COMMENT ON TABLE companion_approval_inbox IS
     'Durable tool-grain approval intents + decisions for server-hosted research loops (ADR-036 (a)).';
 """
 
+UPGRADE_APPROVAL_INBOX_DECIDING_SESSION = """
+ALTER TABLE companion_approval_inbox
+    ADD COLUMN IF NOT EXISTS deciding_session_id TEXT NOT NULL DEFAULT '';
+"""
+
 
 # chat_turn_approvals is owned by core migration 0098 alone (U3 S1 dead
 # code): its byte-identical copy here was a no-op wherever migrations ran,
-# and drop_schema never dropped it. The schema version stays 4.
+# and drop_schema never dropped it.
 
 CREATE_SCHEMA_VERSION_TABLE = """
 CREATE TABLE IF NOT EXISTS schema_versions (
@@ -147,6 +154,7 @@ def ensure_schema(conn) -> bool:
         cur.execute(CREATE_SESSION_ARCHIVE_TABLE)
         cur.execute(CREATE_REVOKE_LOG_TABLE)
         cur.execute(CREATE_APPROVAL_INBOX_TABLE)
+        cur.execute(UPGRADE_APPROVAL_INBOX_DECIDING_SESSION)
         cur.execute(
             """
             INSERT INTO schema_versions (component, version)

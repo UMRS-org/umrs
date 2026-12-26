@@ -16,10 +16,11 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
 from .identity import strict_user_header
-from .request_headers import require_person
+from .request_headers import require_person, session_id_header
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
+
 
 class ApprovalDecisionRequest(BaseModel):
     decision: str  # once | always | no
@@ -179,7 +180,12 @@ async def record_approval_decision(
         )
     _enforce_approval_ownership(existing, x_user_id, request)
     try:
-        record = tool_approvals.decide(approval_id, body.decision, decided_by=x_user_id)
+        record = tool_approvals.get_store().decide(
+            approval_id,
+            body.decision,
+            decided_by=x_user_id,
+            deciding_session_id=session_id_header(request) or "",
+        )
     except KeyError as exc:
         raise_typed(PlatformError.companion("not_found", str(exc)), cause=exc)
     except ValueError as exc:
@@ -194,6 +200,7 @@ async def record_approval_decision(
         "decision": body.decision,
         "status": record["status"],
         "loop_id": record.get("loop_id", ""),
+        "deciding_session_id": record["deciding_session_id"],
         "durability": tool_approvals.durability(),
     }
 
