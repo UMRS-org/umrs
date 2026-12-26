@@ -54,6 +54,8 @@ class _Cursor:
                 raise RuntimeError("ledger down")
             column = "project" if "project_id = %s" in sql else "user"
             self._row = (self.pool.used.get(column, 0),)
+        elif "FROM projects" in sql:
+            self._row = ("non_sensitive",)
 
     def fetchone(self):
         return self._row

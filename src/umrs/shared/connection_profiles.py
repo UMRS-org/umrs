@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 from dataclasses import asdict, dataclass, field
@@ -16,6 +17,7 @@ from umrs.shared.config import (
 
 UMRS_PROFILE_ENV_VAR_NAME = "UMRS_PROFILE"
 DEFAULT_DATA_PORT = 5556
+STORE_PORT = 9000
 
 
 @dataclass(frozen=True)
@@ -112,11 +114,38 @@ def _default_service_url(host: str, port: int, tunnel_mode: bool) -> str:
     return f"http://{service_host}:{port}"
 
 
-def _coerce_minio_url(profile: ConnectionProfile) -> str:
+def is_this_machine(host: str) -> bool:
+    """``localhost`` or a loopback address."""
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return host.lower() == "localhost"
+
+
+def local_store_url(server_host: str, tunnel_mode: bool) -> str | None:
+    """The object store of a development server on this machine, else None:
+    a remote server's store address is never guessed. With a tunnel the server
+    is remote, whatever its address here."""
+    if tunnel_mode or not is_this_machine(server_host):
+        return None
+    return _default_service_url(server_host, STORE_PORT, False)
+
+
+def _unnamed_store_url(profile: ConnectionProfile) -> str | None:
+    """The store address of a profile that names none: the local end of an SSH
+    forward to the store port, else a server on this machine, else None."""
+    for forward in profile.local_forwards:
+        if forward["remote_port"] == STORE_PORT:
+            return _default_service_url("127.0.0.1", forward["local_port"], True)
+    return local_store_url(profile.server_host, profile.tunnel_mode)
+
+
+def _coerce_minio_url(profile: ConnectionProfile) -> str | None:
     """Resolve the object-store URL (profile key ``minio_url``, kept for the
     on-disk profile schema). Environment precedence: ``UMRS_S3_URL`` /
     ``UMRS_S3_HOST``+``UMRS_S3_PORT`` (ADR-055 names), then the MinIO-era
-    ``UMRS_MINIO_URL`` / ``UMRS_MINIO_HOST``+``UMRS_MINIO_PORT``."""
+    ``UMRS_MINIO_URL`` / ``UMRS_MINIO_HOST``+``UMRS_MINIO_PORT``.
+    None: no address is known, the server offers no direct access."""
     env_url = os.environ.get("UMRS_S3_URL") or os.environ.get("UMRS_MINIO_URL")
     if env_url:
         return env_url
@@ -124,14 +153,14 @@ def _coerce_minio_url(profile: ConnectionProfile) -> str:
     env_host = os.environ.get("UMRS_S3_HOST") or os.environ.get("UMRS_MINIO_HOST")
     env_port = os.environ.get("UMRS_S3_PORT") or os.environ.get("UMRS_MINIO_PORT")
     if env_host:
-        return _default_service_url(env_host, int(env_port or 9000), False)
+        return _default_service_url(env_host, int(env_port or STORE_PORT), False)
 
     if profile.s3_url:
         return profile.s3_url
     if profile.minio_url:
         return profile.minio_url
 
-    return _default_service_url(profile.server_host, 9000, profile.tunnel_mode)
+    return _unnamed_store_url(profile)
 
 
 def _coerce_rag_url(profile: ConnectionProfile) -> str:
@@ -273,7 +302,8 @@ class ResolvedConnection:
     data_port_range: DataPortRange
     tunnel_mode: bool
     health_check_timeout_ms: int
-    minio_url: str
+    # None when no store address is configured or advertised.
+    minio_url: str | None
     rag_url: str
     gateway_url: str | None = None
     ssh_host: str | None = None
@@ -394,11 +424,10 @@ def _profile_from_content(content: dict[str, Any], path: Path) -> ConnectionProf
 
 
 def _fill_default_service_urls(profile: ConnectionProfile) -> None:
-    """S3 and RAG URLs default to the server host when the profile names none."""
+    """What the profile does not name: the RAG URL defaults to the server host,
+    the store address only to a forward or to a server on this machine."""
     if not profile.s3_url and not profile.minio_url:
-        profile.s3_url = _default_service_url(
-            profile.server_host, 9000, profile.tunnel_mode
-        )
+        profile.s3_url = _unnamed_store_url(profile)
         profile.minio_url = profile.s3_url
     if not profile.rag_url:
         profile.rag_url = _default_service_url(

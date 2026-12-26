@@ -36,6 +36,7 @@ from umrs.jobs import adapters, mcp_executor
 from umrs.jobs import mcp_server as lane
 from umrs.jobs.mcp_executor import InstanceSlots, McpFrontExecutor
 from umrs.jobs.models import AttemptStatus, JobType
+from umrs.shared import project_data_class
 
 IMAGE = "registry.example.org/mcp-trusted@sha256:" + "a" * 64
 PROXY = "registry.example.org/squid@sha256:" + "b" * 64
@@ -630,13 +631,41 @@ def test_the_policy_cap_refuses_a_start(store, site, tmp_path) -> None:
 
 @_needs_pg
 def test_a_sensitive_project_needs_the_isolation_floor(store, site, tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(mcp_executor, "data_class_for_project", lambda *_: "sensitive")
+    monkeypatch.setattr(mcp_executor, "sensitive_placement", lambda *_: (True, ""))
     monkeypatch.setattr(janitor, "_site_extra", lambda: {})
     podman = FakePodman()
     executor = _executor(store, site(_manifest()), tmp_path, podman)
     with pytest.raises(McpLaunchError, match=r"^mcp\.no_host: .*isolation"):
         executor.start(*_new_attempt(store, _project()), "docs")
     assert podman.calls == []
+
+
+@_needs_pg
+def test_an_unreadable_class_needs_the_isolation_floor_too(
+    store, site, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(janitor, "_site_extra", lambda: {})
+    monkeypatch.setattr(project_data_class, "data_class_for_project", _no_class)
+    podman = FakePodman()
+    executor = _executor(store, site(_manifest()), tmp_path, podman)
+    with pytest.raises(McpLaunchError, match=r"^mcp\.no_host: .*isolation.*database read failed"):
+        executor.start(*_new_attempt(store, _project()), "docs")
+    assert podman.calls == []
+
+
+@_needs_pg
+def test_an_unregistered_project_starts_on_a_default_front(
+    store, site, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(janitor, "_site_extra", lambda: {})
+    podman = FakePodman()
+    executor = _executor(store, site(_manifest()), tmp_path, podman)
+    executor.start(*_new_attempt(store, _project()), "docs")
+    assert len(podman.containers) == 1
+
+
+def _no_class(_pool, project):
+    raise project_data_class.DataClassUnreadable(project, "the database read failed")
 
 
 @_needs_pg

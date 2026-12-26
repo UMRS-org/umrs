@@ -11,6 +11,9 @@ from test_hosts_placement import NFT
 from umrs.hosts import HostRegistry
 from umrs.hosts.registry import _Change
 from umrs.session_policy import PolicyRule
+from umrs.shared import project_data_class
+
+from umrs_r4.venues import frontend_service
 
 
 @pytest.fixture()
@@ -29,13 +32,13 @@ def _registry(**inline) -> HostRegistry:
     return registry
 
 
-def _own_model_start(h):
+def _own_model_start(h, project="proj-s"):
     own = _meta("own-model", allow_host="https://models.example.org")
     own.provider_kind = "vllm"
     h.service._sealed = FakeSealed({("alice", "own-model"): own})
     h.pool.seed("alice", "sess-1")
     h.pool.projects = {"proj-s": "sensitive"}
-    return _start(h, source_refs=["own-model"], project="proj-s")
+    return _start(h, source_refs=["own-model"], project=project)
 
 
 def test_single_node_start_unchanged_and_names_its_host(harness):
@@ -61,6 +64,24 @@ def test_sensitive_project_refused_on_a_squid_only_front(harness):
     assert r.status_code == 503, r.text
     assert r.headers["x-platform-error-code"] == "companionvenue.no_host"
     assert "isolation" in r.json()["detail"]
+    assert not harness.jobs.created
+
+
+@pytest.mark.parametrize("project", ["default", "proj-ghost"])
+def test_an_unregistered_project_starts_with_the_sites_own_model(harness, project):
+    r = _own_model_start(harness, project=project)
+    assert r.status_code == 200, r.text
+
+
+def test_a_failed_class_read_needs_the_isolation_floor_and_is_named(harness, monkeypatch):
+    def fail(_pool, project):
+        raise project_data_class.DataClassUnreadable(project, "the database read failed")
+
+    monkeypatch.setattr(project_data_class, "data_class_for_project", fail)
+    monkeypatch.setattr(frontend_service, "data_class_for_project", fail)
+    r = _own_model_start(harness, project="proj-s")
+    assert r.headers["x-platform-error-code"] == "companionvenue.no_host"
+    assert "the database read failed" in r.json()["detail"]
     assert not harness.jobs.created
 
 

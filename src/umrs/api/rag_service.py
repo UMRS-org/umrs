@@ -38,6 +38,7 @@ from umrs.orchestrator.registry_route import (
     gate_rows,
     gated_setting_url,
 )
+from umrs.orchestrator.registry_route import refusal as route_refusal
 from umrs.orchestrator.site_config import get_site_config
 from umrs.rag.search import (
     CrossEncoderReranker,
@@ -824,7 +825,9 @@ def _gated_llm_backends(
     rows = _llm_registry_rows()
     admitted = gate_rows(rows, project_id)
     if rows and not admitted:
-        refusal = refusal or RegistryRouteRefused(project_id, None)
+        refusal = refusal or route_refusal(
+            project_id, None, unreadable=admitted.unreadable
+        )
     return base_url, admitted, refusal
 
 

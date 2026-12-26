@@ -41,6 +41,7 @@ def login_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     config = tmp_path / "umrs"
     monkeypatch.setenv("UMRS_CONFIG", str(config))
     monkeypatch.setattr(client_umrs, "_ensure_user_config_after_login", lambda *_: 0)
+    monkeypatch.setattr("umrs.client.login._advertised_services", lambda *_: {})
     return config
 
 

@@ -53,8 +53,10 @@ from umrs.session_policy import (
 from umrs.session_policy.web_check import check_web_choice, limits_for, web_choice
 from umrs.shared.project_data_class import (
     PUBLIC_PROVIDER_KINDS,
+    DataClassUnreadable,
     data_class_for_project,
     is_institutional_url,
+    sensitive_placement,
 )
 from umrs.shared.site_source import SITE_SOURCE_ID, SITE_SOURCE_NAME
 from umrs.shared.venue_placement import declared_cpu_hosts
@@ -636,22 +638,21 @@ class FrontendVenueService:
         venue start (the project claim rides the start body; no claim →
         no gate, the pre-gate behavior). A source whose host is on the
         site's institutional-provider allowlist is admitted (amendment
-        2026-10-15); in a mixed set only the other sources are refused."""
+        2026-10-15); in a mixed set only the other sources are refused.
+        A class that cannot be read refuses the same sources as
+        ``unavailable`` (503, try again)."""
         if not project or not names:
             return
-        data_class = data_class_for_project(self.pool, project)
-        if data_class != "sensitive":
+        unreadable = ""
+        try:
+            data_class = data_class_for_project(self.pool, project)
+        except DataClassUnreadable as exc:
+            data_class, unreadable = "", str(exc)
+        if data_class != "sensitive" and not unreadable:
             return
-        sealed = self._sealed_store()
-        public = [
-            n
-            for n in names
-            # the site source is the site's own rows; the proxy gates a
-            # public-passthrough row per request (slice 8b)
-            if n != SITE_SOURCE_NAME
-            and (m := sealed.get_meta(owner, n))
-            and _gated_public_source(m)
-        ]
+        public = self._gated_public_names(owner, names)
+        if public and unreadable:
+            raise VenueError("unavailable", unreadable, project=project, refused=public)
         if public:
             raise VenueError(
                 "source_class_refused",
@@ -663,6 +664,19 @@ class FrontendVenueService:
                 data_class=data_class,
                 refused=public,
             )
+
+    def _gated_public_names(self, owner: str, names: tuple[str, ...]) -> list[str]:
+        """The sources of *names* that lead to a public provider."""
+        sealed = self._sealed_store()
+        return [
+            n
+            for n in names
+            # the site source is the site's own rows; the proxy gates a
+            # public-passthrough row per request (slice 8b)
+            if n != SITE_SOURCE_NAME
+            and (m := sealed.get_meta(owner, n))
+            and _gated_public_source(m)
+        ]
 
     # ── host placement (ADR-098 D-7, D-9; SH-H2) ──────────────────────
 
@@ -677,7 +691,7 @@ class FrontendVenueService:
         a pin is that host or a typed refusal (``host_unavailable``), never
         another; no eligible host is ``no_host``. An agent host is a
         candidate only where this service can hand it work."""
-        sensitive = bool(project) and (data_class_for_project(self.pool, project) == "sensitive")
+        sensitive, note = sensitive_placement(self.pool, project)
         modes = {"launch_modes": AGENT_LAUNCH_MODES} if self.agent is not None else {}
         request = PlacementRequest(
             role="session",
@@ -693,7 +707,7 @@ class FrontendVenueService:
         try:
             return place(self._registry().hosts(), request, load)
         except PlacementRefused as exc:
-            raise VenueError(exc.code, exc.message, **exc.detail) from exc
+            raise VenueError(exc.code, exc.message + note, **exc.detail) from exc
 
     def _reserve_subnet(self) -> str:
         try:

@@ -39,10 +39,12 @@ workflow step router and the RAG service's answer model.
 ``tests/test_d63_model_call_census.py`` lists every module that picks a
 model backend and fails when a new one appears unclassified.
 
-The gate fails open on purpose, as umrs-infer does: with no Postgres
-configured (no ``DB_HOST``/``DATABASE_URL``), no project row, or a failed
-lookup the class is ``""`` and every row is admitted. The stand-alone
-compose sets ``DB_HOST``, so this applies only to a front with no database.
+A class that cannot be read (a failed lookup, no project row) drops the
+public rows as a sensitive class does; the site's own rows stay. The rows
+:func:`gate_rows` returns carry that cause, and the refusal built from it says
+``data_class_unreadable``; the class is never read again to find the cause. Only a front with no
+Postgres configured (no ``DB_HOST``/``DATABASE_URL``) admits every row: it has
+no projects. The stand-alone compose sets ``DB_HOST``.
 """
 
 from __future__ import annotations
@@ -58,12 +60,16 @@ from umrs.shared.endpoint_locality import (
     is_public_row,
     row_admitted,
 )
+from umrs.shared.project_data_class import DataClassUnreadable
 
 logger = logging.getLogger(__name__)
 
 
 class RegistryRouteRefused(Exception):
-    """Rows matched the request, but the project's class admits none of them."""
+    """Rows matched the request, but the project's class admits none of them.
+
+    Build it with :func:`refusal`, which also tells a class that cannot be
+    read (``reason`` ``data_class_unreadable``) from a sensitive one."""
 
     def __init__(self, project_id: str, model: str | None, detail: str = "") -> None:
         self.reason = SOURCE_CLASS_REFUSED
@@ -76,6 +82,36 @@ class RegistryRouteRefused(Exception):
         super().__init__(
             f"{SOURCE_CLASS_REFUSED}: project {project_id!r} is sensitive and {detail}"
         )
+
+
+class RegistryClassUnreadable(RegistryRouteRefused):
+    """Refused because the project's class could not be read: try again."""
+
+    def __init__(self, project_id: str, model: str | None, cause: str) -> None:
+        super().__init__(project_id, model)
+        self.reason = DataClassUnreadable.reason
+        self.args = (cause,)
+
+
+class AdmittedRows(list[Any]):
+    """What :func:`gate_rows` admits. ``unreadable`` is why the public rows
+    were dropped when the class could not be read, else None."""
+
+    unreadable: DataClassUnreadable | None = None
+
+
+def refusal(
+    project_id: str,
+    model: str | None,
+    detail: str = "",
+    *,
+    unreadable: DataClassUnreadable | None,
+) -> RegistryRouteRefused:
+    """The refusal to raise after :func:`gate_rows` admitted nothing;
+    ``unreadable`` is the cause its result carries."""
+    if unreadable is not None:
+        return RegistryClassUnreadable(project_id, model, str(unreadable))
+    return RegistryRouteRefused(project_id, model, detail)
 
 
 def served_name(endpoint: Any) -> str:
@@ -123,15 +159,22 @@ _ROLES: dict[str, Callable[[Any], bool]] = {
 }
 
 
-def gate_rows(rows: Iterable[Any], project_id: str, *, pool: Any = None) -> list[Any]:
-    """``rows`` without the public rows the project's class refuses."""
-    rows = list(rows)
+def gate_rows(rows: Iterable[Any], project_id: str, *, pool: Any = None) -> AdmittedRows:
+    """``rows`` without the public rows the project's class refuses. A class
+    that cannot be read refuses every public row (``.unreadable`` says why)."""
+    rows = AdmittedRows(rows)
     if not any(is_public_row(row) for row in rows):
         return rows
-    data_class = endpoint_locality.project_data_class(project_id, pool)
-    return [
+    try:
+        data_class = endpoint_locality.project_data_class(project_id, pool)
+    except DataClassUnreadable as exc:
+        logger.warning("public rows refused: %s", exc)
+        admitted = AdmittedRows(row for row in rows if not is_public_row(row))
+        admitted.unreadable = exc
+        return admitted
+    return AdmittedRows(
         row for row in rows if row_admitted(row, data_class, project_id=project_id, pool=pool)
-    ]
+    )
 
 
 def endpoint_admitted(endpoint: Any, project_id: str, *, pool: Any = None) -> bool:
@@ -225,7 +268,7 @@ def resolve_candidates(
     matched = _serving(pool_rows, model, role)
     admitted = gate_rows(matched, project_id, pool=pool)
     if matched and not admitted:
-        raise RegistryRouteRefused(project_id, model)
+        raise refusal(project_id, model, unreadable=admitted.unreadable)
     return admitted
 
 
@@ -302,28 +345,32 @@ def gated_setting_url(
         return ""
     if deprecated:
         _warn_deprecated_once(setting)
-    if gate_rows([_SettingRow(setting, url)], project_id, pool=pool):
+    admitted = gate_rows([_SettingRow(setting, url)], project_id, pool=pool)
+    if admitted:
         return url
-    raise RegistryRouteRefused(
+    raise refusal(
         project_id,
         None,
         f"{setting} names a host outside the site (ADR-062). Register the model "
         "as an endpoint-registry row and unset the setting, or, when the host is "
         "the institution's own service, add it to UMRS_INSTITUTIONAL_PROVIDER_HOSTS",
+        unreadable=admitted.unreadable,
     )
 
 
 def gated_pinned_url(project_id: str, key: str, url: str, *, pool: Any = None) -> str:
     """``url`` (a workflow step's own ``key``) when the project's class admits
     its host; :class:`RegistryRouteRefused` otherwise."""
-    if gate_rows([_PinnedRow(key, url)], project_id, pool=pool):
+    admitted = gate_rows([_PinnedRow(key, url)], project_id, pool=pool)
+    if admitted:
         return url
-    raise RegistryRouteRefused(
+    raise refusal(
         project_id,
         None,
         f"step config {key} names a host outside the site (ADR-062). Drop {key} to "
         "use the platform's routing, or have a project admin add the host to the "
         "project's provider list",
+        unreadable=admitted.unreadable,
     )
 
 
@@ -342,6 +389,7 @@ def agent_url_exception(project_id: str, *, pool: Any = None) -> str:
 
 
 __all__ = [
+    "AdmittedRows",
     "RegistryRouteRefused",
     "agent_url_exception",
     "endpoint_admitted",
@@ -350,6 +398,7 @@ __all__ = [
     "gated_setting_url",
     "is_chat_row",
     "is_ocr_row",
+    "refusal",
     "registry_rows",
     "resolve_candidates",
     "resolve_registry_endpoint",
