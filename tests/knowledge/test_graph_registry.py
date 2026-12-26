@@ -260,6 +260,95 @@ class TestRegistryStore:
             "truncated": False,
         }
 
+    def test_graph_content_uses_read_only_bounded_transaction(self):
+        node = {
+            "node_id": "n-1",
+            "label": "Node",
+            "node_type": "concept",
+            "project_id": "proj-a",
+            "graph_id": "g-abc",
+            "created_at": None,
+            "status": "established",
+            "confidence": 0.9,
+        }
+        edge = {
+            "source_id": "n-1",
+            "target_id": "n-2",
+            "relation_type": "supports",
+            "graph_id": "g-abc",
+            "created_at": None,
+            "status": "proposed",
+            "confidence": 0.4,
+        }
+        pool = FakePool(script=[_graph_row(), [node], [edge]])
+        released = []
+        pool.putconn = released.append
+
+        content = GraphRegistryStore(pool).graph_content(
+            "g-abc", node_limit=1, edge_limit=1
+        )
+
+        assert len(pool.record) == 3
+        metadata_sql, metadata_params = pool.record[0]
+        assert metadata_sql.startswith(
+            "SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = 1500; SELECT"
+        )
+        node_sql, node_params = pool.record[1]
+        edge_sql, edge_params = pool.record[2]
+        assert (
+            metadata_params,
+            "FROM knowledge_nodes" in node_sql,
+            "FROM knowledge_edges" in edge_sql,
+        ) == (("g-abc",), True, True)
+        assert (
+            "LIMIT %s" in node_sql,
+            node_params[-1],
+            "LIMIT %s" in edge_sql,
+            edge_params[-1],
+        ) == (True, 1, True, 1)
+        assert content == {
+            "graph_id": "g-abc",
+            "name": "experiment-history",
+            "kind": "research",
+            "project_id": "proj-a",
+            "owner_id": "alice",
+            "nodes": [
+                {
+                    "id": "n-1",
+                    "node_id": "n-1",
+                    "name": "Node",
+                    "label": "Node",
+                    "type": "concept",
+                    "project_id": "proj-a",
+                    "graph_id": "g-abc",
+                    "created_at": None,
+                    "status": "established",
+                    "confidence": 0.9,
+                }
+            ],
+            "edges": [
+                {
+                    "from": "n-1",
+                    "to": "n-2",
+                    "label": "supports",
+                    "type": "supports",
+                    "graph_id": "g-abc",
+                    "created_at": None,
+                    "status": "proposed",
+                    "confidence": 0.4,
+                }
+            ],
+            "truncated": True,
+        }
+        assert released == [pool.conn]
+
+        error_pool = FakePool(script=[_graph_row(), [{}]])
+        error_released = []
+        error_pool.putconn = error_released.append
+        with pytest.raises(KeyError):
+            GraphRegistryStore(error_pool).graph_content("g-abc")
+        assert error_released == [error_pool.conn]
+
     def test_search_graphs_matches_name_description_id(self):
         pool = FakePool(script=[[_graph_row()]])
         graphs = GraphRegistryStore(pool).search_graphs("experiment")
