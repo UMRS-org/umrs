@@ -411,6 +411,64 @@ class TestRoutes:
 
 
 class TestVersionChainAndPins:
+    def test_restore_creates_a_new_version(self) -> None:
+        store = ScientificCatalogStore(_Conn())
+        created = store.create(
+            spec=_spec(
+                origin_catalog_id="scat-imported",
+                origin_fingerprint="inst-" + "a" * 32,
+                redaction_rules=[{"target": "members", "action": "hash"}],
+            ),
+            owner_id="alice",
+        )
+        store.add_pin(created["catalog_id"], kind="job", ref="job-1")
+        source = store.get(created["catalog_id"])
+
+        response = _client(store).post(
+            f"/umrs/scientific-catalogs/{source['catalog_id']}/restore",
+            json={"version": "0.2.0", "change_note": "restore v1"},
+            headers=_headers("bob"),
+        )
+        assert response.status_code == 201, response.text
+        restored = response.json()
+
+        assert restored["catalog_id"] != source["catalog_id"]
+        assert restored["version"] == "0.2.0"
+        assert restored["status"] == "active"
+        assert restored["change_note"] == "restore v1"
+        assert (
+            restored["project_id"],
+            restored["name"],
+            restored["description"],
+            restored["member_graph_ids"],
+            restored["skill_ids"],
+            restored["mcp_server_ids"],
+            restored["embedding_model_ids"],
+            restored["contributors"],
+            restored["licence"],
+            restored["redaction_rules"],
+            restored["origin_catalog_id"],
+            restored["origin_fingerprint"],
+        ) == (
+            source["project_id"],
+            source["name"],
+            source["description"],
+            source["member_graph_ids"],
+            source["skill_ids"],
+            source["mcp_server_ids"],
+            source["embedding_model_ids"],
+            source["contributors"],
+            source["licence"],
+            source["redaction_rules"],
+            source["origin_catalog_id"],
+            source["origin_fingerprint"],
+        )
+        assert (
+            restored["provenance"]["source"],
+            restored["provenance"]["restored_from"],
+        ) == ("lab-ingest", source["catalog_id"])
+        assert store.get(source["catalog_id"]) == source
+
     def test_versions_chain_oldest_first_with_change_notes(self) -> None:
         store = ScientificCatalogStore(_Conn())
         store.create(spec=_spec(change_note="first"), owner_id="alice")

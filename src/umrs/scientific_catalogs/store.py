@@ -60,6 +60,13 @@ class CatalogSpec(BaseModel):
     origin_fingerprint: str = Field(default="", max_length=64)
 
 
+class CatalogRestore(BaseModel):
+    """Restore shape: the new version and its optional change note."""
+
+    version: str = Field(..., min_length=1)
+    change_note: str = Field(default="")
+
+
 _COLUMNS = (
     "catalog_id, project_id, name, version, description, ontology,"
     " member_graph_ids, skill_ids, mcp_server_ids, embedding_model_ids,"
@@ -232,6 +239,44 @@ class ScientificCatalogStore:
                 f"catalog insert lost (project={spec.project_id} name={spec.name})"
             )
         return row
+
+    def restore(
+        self,
+        catalog_id: str,
+        *,
+        version: str,
+        change_note: str = "",
+        owner_id: str = "",
+    ) -> dict[str, Any]:
+        """Create a new active version from ``catalog_id``'s immutable row.
+
+        Pins refer to the source version and are deliberately not copied;
+        the source's import-origin fields and other metadata are retained.
+        """
+        source = self.get(catalog_id)
+        provenance = dict(source["provenance"])
+        provenance.pop("pins", None)
+        provenance["restored_from"] = catalog_id
+        spec = CatalogSpec(
+            project_id=source["project_id"],
+            name=source["name"],
+            version=version,
+            description=source["description"],
+            ontology=source["ontology"],
+            member_graph_ids=list(source["member_graph_ids"]),
+            skill_ids=list(source["skill_ids"]),
+            mcp_server_ids=list(source["mcp_server_ids"]),
+            mcp_trust_classes=dict(source["mcp_trust_classes"]),
+            embedding_model_ids=list(source["embedding_model_ids"]),
+            contributors=list(source["contributors"]),
+            licence=source["licence"],
+            provenance=provenance,
+            change_note=change_note,
+            redaction_rules=[dict(rule) for rule in source["redaction_rules"]],
+            origin_catalog_id=source["origin_catalog_id"],
+            origin_fingerprint=source["origin_fingerprint"],
+        )
+        return self.create(spec=spec, owner_id=owner_id)
 
     def get(self, catalog_id: str) -> dict[str, Any]:
         row = self._row(catalog_id)

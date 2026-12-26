@@ -28,6 +28,7 @@ from umrs.scientific_catalogs.store import (
     CatalogAccessChanged,
     CatalogNotFound,
     CatalogPatch,
+    CatalogRestore,
     CatalogSpec,
     ScientificCatalogStore,
 )
@@ -161,6 +162,34 @@ def create_catalog(
     body.origin_fingerprint = ""
     owner = (identity.user_id or "").strip() or "unknown"
     return store.create(spec=body, owner_id=owner)
+
+
+@router.post("/{catalog_id}/restore", status_code=status.HTTP_201_CREATED)
+def restore_catalog(
+    catalog_id: str,
+    body: CatalogRestore,
+    store: ScientificCatalogStore = Depends(_store_dep),
+    identity: CallerIdentity = Depends(get_caller_identity),
+) -> dict[str, Any]:
+    """Restore a catalog version as a new immutable version.
+    # auth: verified
+    """
+    try:
+        source = store.get(catalog_id)
+    except CatalogNotFound:
+        raise_typed(
+            PlatformError.scientificcatalogs(
+                "not_found", f"scientific catalog {catalog_id!r} not found"
+            )
+        )
+    _require_project_scope(source["project_id"], identity)
+    owner = (identity.user_id or "").strip() or "unknown"
+    return store.restore(
+        catalog_id,
+        version=body.version,
+        change_note=body.change_note,
+        owner_id=owner,
+    )
 
 
 @router.get("")
