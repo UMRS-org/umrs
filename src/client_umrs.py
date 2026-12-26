@@ -3873,7 +3873,7 @@ _HTTPS_ACTIONS = {
     "vision": ("vision_action", {"submit", "status", "get", "cancel"}),
     "project": ("project_action", {"list", "info"}),
     "source": ("source_action", {"list", "show", "tree", "pull", "delete"}),
-    "catalog": ("catalog_action", {"list", "show"}),
+    "catalog": ("catalog_action", {"list", "show", "versions", "pins"}),
 }
 
 
@@ -5584,8 +5584,28 @@ def _catalog_https_request(transport, args) -> dict:
             "GET", "/umrs/scientific-catalogs", params=params
         )
         return data_reply(result, "catalogs")
+    if args.catalog_action == "versions":
+        result = transport.request(
+            "GET",
+            "/umrs/scientific-catalogs/versions/list",
+            params={"project_id": args.project_id, "name": args.name},
+        )
+        return data_reply(result, "versions")
+    if args.catalog_action == "pins":
+        ref = quote(args.ref, safe="")
+        params = {"project_id": args.project_id} if args.project_id else None
+        result = transport.request(
+            "GET", f"/umrs/scientific-catalogs/pins/by-ref/{ref}", params=params
+        )
+        return data_reply(result, "pins")
     catalog_id = quote(args.catalog_id, safe="")
     result = transport.request("GET", f"/umrs/scientific-catalogs/{catalog_id}")
+    return _catalog_show_reply(result)
+
+
+def _catalog_show_reply(result) -> dict:
+    from umrs.client.http_reply import data_reply
+
     reply = data_reply(result, "catalog_id")
     if not result.ok or "catalog_id" not in reply or reply.get("status") == "error":
         return reply
@@ -5616,10 +5636,37 @@ def _print_catalog_show(parsed: dict) -> None:
             print(_kv(key, value))
 
 
+def _print_catalog_versions(parsed: dict) -> None:
+    versions = parsed.get("versions") or []
+    if not versions:
+        print("(no versions)")
+        return
+    for version in versions:
+        print(
+            f"{version.get('catalog_id', '?')}  {version.get('name', '?')}  "
+            f"{version.get('version', '?')}"
+        )
+
+
+def _print_catalog_pins(parsed: dict) -> None:
+    pins = parsed.get("pins") or []
+    if not pins:
+        print("(no pins)")
+        return
+    for pin in pins:
+        print(
+            f"{pin.get('catalog_id', '?')}  {pin.get('project_id', '?')}  "
+            f"{pin.get('kind', '?')}  {pin.get('ref', parsed.get('ref', '?'))}  "
+            f"{pin.get('note', '')}"
+        )
+
+
 def _action_catalog_https(ctx) -> int:
     show = {
         "list": _print_catalog_list,
         "show": _print_catalog_show,
+        "versions": _print_catalog_versions,
+        "pins": _print_catalog_pins,
     }[ctx.args.catalog_action]
     return _run_https_command(
         ctx, lambda transport: _catalog_https_request(transport, ctx.args), show
@@ -9561,6 +9608,38 @@ def main():
         const="json",
         default=argparse.SUPPRESS,
         help="Emit the server catalog record as JSON",
+    )
+    catalog_versions_p = catalog_sub.add_parser(
+        "versions", help="List one scientific catalog's immutable versions"
+    )
+    catalog_versions_p.add_argument(
+        "--project-id", required=True, help="Project that owns the catalog"
+    )
+    catalog_versions_p.add_argument(
+        "--name", required=True, help="Scientific catalog name"
+    )
+    catalog_versions_p.add_argument(
+        "--json",
+        dest="output",
+        action="store_const",
+        const="json",
+        default=argparse.SUPPRESS,
+        help="Emit the server version records as JSON",
+    )
+    catalog_pins_p = catalog_sub.add_parser(
+        "pins", help="List catalog versions that pin an external reference"
+    )
+    catalog_pins_p.add_argument("ref", help="External reference to look up")
+    catalog_pins_p.add_argument(
+        "--project-id", default=None, help="Filter pins by project ID"
+    )
+    catalog_pins_p.add_argument(
+        "--json",
+        dest="output",
+        action="store_const",
+        const="json",
+        default=argparse.SUPPRESS,
+        help="Emit the server pin records as JSON",
     )
 
     # --- Monitor (TUI dashboard) ---
