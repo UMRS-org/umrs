@@ -4156,8 +4156,6 @@ def _download_name(args) -> str:
 
 
 def _action_model(ctx):
-    from umrs.shared.model_catalog import entry_location
-
     args = ctx.args
     client_id = _resolve_control_client_id(ctx.user)
     api = UMRSControlAPI(ctx.control_mq, client_id, admin_token=ctx.admin_token)
@@ -4167,7 +4165,7 @@ def _action_model(ctx):
         if model_action == "register":
             parsed = _register_model(ctx, api)
         elif model_action == "list":
-            if ctx.control_mq is None:
+            if ctx.control_mq is None and not _names_zmq_server(args):
                 # ZMQ not available (gateway-only mode) — use HTTP fallback
                 gateway_url = _get_gateway_url_from_ctx(ctx)
                 if not gateway_url:
@@ -4180,10 +4178,8 @@ def _action_model(ctx):
                         )
                     )
                     return 1
-                api_key = _resolve_session_jwt(ctx.connection)
-                parsed = _http_model_list(gateway_url, api_key, scope=args.scope)
-            else:
-                parsed = api.list_models(scope=args.scope)
+                return _action_model_list(ctx)
+            parsed = api.list_models(scope=args.scope)
         elif model_action == "download":
             target_name = _download_name(args)
             if args.server_side:
@@ -4326,36 +4322,7 @@ def _action_model(ctx):
         else:
             if parsed.get("status") == "ok":
                 if model_action == "list":
-                    models = parsed.get("models", [])
-                    if not models:
-                        print(f"  {_dim('No models registered.')}")
-                    else:
-                        print(_section("Models"))
-                        print(
-                            "  "
-                            + "  ".join(
-                                [
-                                    _fmt_cell("Name", 30, style=_bold),
-                                    _fmt_cell("Type", 10, style=_bold),
-                                    _fmt_cell("Scope", 8, style=_bold),
-                                    _bold("Storage"),
-                                ]
-                            )
-                        )
-                        print(f"  {_dim('-' * 80)}")
-                        for m in models:
-                            scope_str = m.get("scope", "")
-                            print(
-                                "  "
-                                + "  ".join(
-                                    [
-                                        _fmt_cell(m["name"], 30),
-                                        _fmt_cell(m.get("model_type", ""), 10),
-                                        _fmt_cell(scope_str, 8),
-                                        _dim(entry_location(m)),
-                                    ]
-                                )
-                            )
+                    _print_model_list(parsed)
                 else:
                     print(f"{_green('✓')} {parsed.get('message', 'OK')}")
             else:
@@ -5042,6 +5009,41 @@ def _print_model_info(parsed: dict) -> None:
         print(_kv(label, parsed.get(key) or ""))
 
 
+def _print_model_list(parsed: dict) -> None:
+    """Pretty-print the model collection returned by either transport."""
+    from umrs.shared.model_catalog import entry_location
+
+    models = parsed.get("models", [])
+    if not models:
+        print(f"  {_dim('No models registered.')}")
+        return
+    print(_section("Models"))
+    print(
+        "  "
+        + "  ".join(
+            [
+                _fmt_cell("Name", 30, style=_bold),
+                _fmt_cell("Type", 10, style=_bold),
+                _fmt_cell("Scope", 8, style=_bold),
+                _bold("Storage"),
+            ]
+        )
+    )
+    print(f"  {_dim('-' * 80)}")
+    for model in models:
+        print(
+            "  "
+            + "  ".join(
+                [
+                    _fmt_cell(model["name"], 30),
+                    _fmt_cell(model.get("model_type", ""), 10),
+                    _fmt_cell(model.get("scope", ""), 8),
+                    _dim(entry_location(model)),
+                ]
+            )
+        )
+
+
 def _smoke_test_messages(raw: str | None) -> list[dict[str, Any]]:
     if not raw:
         return []
@@ -5112,6 +5114,24 @@ def _action_model_info(ctx) -> int:
     )
 
 
+def _action_model_list(ctx) -> int:
+    """Read the model collection through the profile's authenticated gateway."""
+    from umrs.client.http_reply import data_reply
+
+    def reply(result):
+        if result.ok and isinstance(result.body, dict) and "models" in result.body:
+            return {"status": "ok", "models": result.body["models"]}
+        return data_reply(result, "models")
+
+    return _run_https_command(
+        ctx,
+        lambda transport: reply(
+            transport.request("GET", "/umrs/models", params={"scope": ctx.args.scope})
+        ),
+        _print_model_list,
+    )
+
+
 def _action_model_with_files(ctx) -> int:
     """``umrs model run``, and ``umrs model register --from FOLDER``."""
     from umrs.client import run_command
@@ -5138,6 +5158,13 @@ def _action_model_entry(ctx) -> int:
         return _action_model_certification(ctx)
     if _is_model_info(ctx.args):
         return _action_model_info(ctx)
+    if (
+        ctx.args.model_action == "list"
+        and ctx.control_mq is None
+        and not _names_zmq_server(ctx.args)
+        and _get_gateway_url_from_ctx(ctx)
+    ):
+        return _action_model_list(ctx)
     handler = _action_model_with_files if _is_model_with_files(ctx.args) else _action_model
     return handler(ctx)
 
