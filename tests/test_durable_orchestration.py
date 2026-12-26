@@ -85,6 +85,90 @@ def _hermetic_provision(entry):
         yield
 
 
+def _submit_with_missing_certification(monkeypatch, mode):
+    """Submit one registered endpoint with certification lookup returning None."""
+    from umrs.jobs import (
+        AttemptStatus,
+        Job,
+        JobAttempt,
+        JobStatus,
+        JobType,
+        adapters,
+        compute_idempotency_key,
+    )
+    from umrs.jobs.adapters import EndpointProvisionBackend
+
+    monkeypatch.setattr(adapters, "_CERTIFICATION_MODE", mode)
+    spec = {"model": "uncertified-model", "model_path": "/models/uncertified"}
+    job = Job(
+        job_id="job-certification-guidance",
+        project_id="proj-1",
+        user_id="user-1",
+        job_type=JobType.ENDPOINT_PROVISION,
+        status=JobStatus.RUNNING,
+        spec=spec,
+        idempotency_key=compute_idempotency_key(
+            project_id="proj-1",
+            user_id="user-1",
+            job_type=JobType.ENDPOINT_PROVISION,
+            spec=spec,
+        ),
+        created_at=datetime.utcnow(),
+        updated_at=datetime.utcnow(),
+    )
+    attempt = JobAttempt(
+        attempt_id="att-certification-guidance",
+        job_id=job.job_id,
+        attempt_no=1,
+        backend="slurm",
+        backend_ref="",
+        status=AttemptStatus.SUBMITTED,
+        created_at=datetime.utcnow(),
+    )
+    mock_orchestrator = AsyncMock()
+    mock_orchestrator.backend_type = "slurm"
+    mock_orchestrator.submit_job.return_value = MagicMock(job_id="slurm-certification-guidance")
+    backend = EndpointProvisionBackend(
+        orchestrator=mock_orchestrator,
+        registry=MagicMock(),
+        port_manager=MagicMock(),
+    )
+    with (
+        _hermetic_provision(_registry_entry("uncertified-model", "/models/uncertified")),
+        patch("umrs.jobs.adapters._check_active_certification", return_value=None),
+    ):
+        result = asyncio.run(backend.submit_job(job, attempt))
+    return result, mock_orchestrator
+
+
+def test_missing_certification_error_names_model_certify_command(monkeypatch):
+    with pytest.raises(RuntimeError) as exc_info:
+        _submit_with_missing_certification(monkeypatch, "hard")
+
+    message = str(exc_info.value)
+    assert "Model 'uncertified-model'" in message
+    assert "umrs model certify" in message
+    assert "no certify verb exists" not in message
+    assert "model_certifications directly" not in message
+
+
+def test_missing_certification_warning_names_model_certify_command(monkeypatch, caplog):
+    caplog.set_level("WARNING", logger="umrs.jobs.adapters")
+
+    result, mock_orchestrator = _submit_with_missing_certification(monkeypatch, "warn")
+
+    assert result == "slurm-certification-guidance"
+    assert mock_orchestrator.submit_job.await_count == 1
+    warning = next(
+        record.getMessage()
+        for record in caplog.records
+        if "no active certification" in record.getMessage()
+    )
+    assert "umrs model certify" in warning
+    assert "no certify verb exists" not in warning
+    assert "writer pending" not in warning
+
+
 class MockConnection:
     """Mock Postgres connection for testing."""
 
