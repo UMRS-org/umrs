@@ -29,6 +29,7 @@ from umrs_protocol.workflows import WORKFLOW_TERMINAL_STATUSES
 
 from umrs.client import (
     files_http,
+    job_http,
     model_folder,
     model_http,
     run_inputs,
@@ -338,6 +339,42 @@ class Session:
             passing=PASSING_FAILURES,
         )
         return checked(result, "results", f"Could not read the results of {run_id}")
+
+    def manifest(
+        self,
+        run_id: str,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """The native result manifest of a run, without downloading its files."""
+        result = send(
+            lambda: workflow_http.manifest(
+                self._transport, run_id, limit=limit, cursor=cursor
+            ),
+            passing=PASSING_FAILURES,
+        )
+        reply = workflow_http.cli_reply("manifest", result)
+        if reply["status"] != "ok":
+            raise UMRSError(
+                f"Could not read the manifest of {run_id}: {reply['message']}",
+                code=reply.get("code"),
+                http_status=reply.get("http_status"),
+                request_id=reply.get("request_id"),
+            )
+        return dict(reply["manifest"])
+
+    def job_receipt(self, job_id: str) -> dict[str, Any]:
+        """The stored receipt of a job, including its native result manifest."""
+        reply = job_http.get_job_receipt(self._transport, job_id)
+        if reply["status"] != "ok":
+            raise UMRSError(
+                f"Could not read the receipt of {job_id}: {reply['message']}",
+                code=reply.get("code"),
+                http_status=reply.get("http_status"),
+                request_id=reply.get("request_id"),
+            )
+        return dict(reply["receipt"])
 
     def run(
         self,
