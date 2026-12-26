@@ -167,3 +167,157 @@ def test_catalog_reads_do_not_fall_back_to_a_named_zmq_server(umrs, gateway):
         assert code == 1
         assert "not a ZeroMQ server" in out
     assert gateway.sent == []
+
+
+def _assert_get(request, path, query, params):
+    assert request.get_method() == "GET"
+    parsed_url = urlsplit(request.full_url)
+    assert parsed_url.path == path
+    assert parsed_url.query == query
+    assert parse_qs(parsed_url.query) == params
+
+
+def _check_version_reads(umrs, gateway):
+    versions = [
+        _CATALOG,
+        {**_CATALOG, "catalog_id": "scat-2", "version": "0.2.0"},
+    ]
+    gateway.answer = HTTPResult(200, {"versions": versions, "request_id": "req-versions"})
+    project_id = "proj/a ?"
+    name = "mof defects & more"
+
+    code, out = umrs.command("catalog", "versions", "--project-id", project_id, "--name", name)
+
+    assert code == 0, out
+    _assert_get(
+        gateway.sent[-1],
+        "/site/gw/scientific-catalogs/versions/list",
+        "project_id=proj%2Fa+%3F&name=mof+defects+%26+more",
+        {"project_id": [project_id], "name": [name]},
+    )
+    for expected in ("scat-1", "0.1.0", "scat-2", "0.2.0"):
+        assert expected in out
+
+    code, out = umrs.command(
+        "catalog",
+        "versions",
+        "--project-id",
+        project_id,
+        "--name",
+        name,
+        "--json",
+    )
+
+    assert code == 0
+    payload = json.loads(out)
+    assert payload == {
+        "status": "ok",
+        "versions": versions,
+        "request_id": "req-versions",
+    }
+
+
+def _check_pin_reads(umrs, gateway):
+    project_id = "proj/a ?"
+    ref = "doi:10.1/example /?"
+    pins = [
+        {
+            "catalog_id": "scat-1",
+            "project_id": "proj-a",
+            "kind": "paper",
+            "note": "supporting result",
+        }
+    ]
+    gateway.answer = HTTPResult(200, {"ref": ref, "pins": pins, "request_id": "req-pins"})
+
+    code, out = umrs.command("catalog", "pins", ref, "--project-id", project_id)
+
+    assert code == 0
+    _assert_get(
+        gateway.sent[-1],
+        "/site/gw/scientific-catalogs/pins/by-ref/doi%3A10.1%2Fexample%20%2F%3F",
+        "project_id=proj%2Fa+%3F",
+        {"project_id": [project_id]},
+    )
+    for expected in ("scat-1", "proj-a", "paper", ref, "supporting result"):
+        assert expected in out
+
+    code, out = umrs.command("catalog", "pins", ref, "--json")
+
+    assert code == 0
+    _assert_get(
+        gateway.sent[-1],
+        "/site/gw/scientific-catalogs/pins/by-ref/doi%3A10.1%2Fexample%20%2F%3F",
+        "",
+        {},
+    )
+    assert json.loads(out) == {
+        "status": "ok",
+        "ref": ref,
+        "pins": pins,
+        "request_id": "req-pins",
+    }
+
+
+def _check_empty_results(umrs, gateway):
+    ref = "doi:10.1/example /?"
+    gateway.answer = HTTPResult(200, {"versions": []})
+    code, out = umrs.command(
+        "catalog", "versions", "--project-id", "proj-a", "--name", "mof-defects"
+    )
+    assert code == 0
+    assert "(no versions)" in out
+
+    gateway.answer = HTTPResult(200, {"ref": ref, "pins": []})
+    code, out = umrs.command("catalog", "pins", ref)
+    assert code == 0
+    assert "(no pins)" in out
+
+
+def _check_read_errors(umrs, gateway):
+    ref = "doi:10.1/example /?"
+    commands = (
+        (
+            (
+                "catalog",
+                "versions",
+                "--project-id",
+                "proj-a",
+                "--name",
+                "mof-defects",
+            ),
+            "(no versions)",
+        ),
+        (("catalog", "pins", ref), "(no pins)"),
+    )
+    for command, empty_text in commands:
+        gateway.answer = HTTPResult(503, {"detail": "catalog service unavailable"})
+        code, out = umrs.command(*command)
+
+        assert code == 1
+        assert "catalog service unavailable" in out
+        assert empty_text not in out
+        assert "scat-1" not in out
+        assert "0.1.0" not in out
+
+
+def _check_named_server_refusal(umrs, gateway):
+    commands = (
+        ("catalog", "versions", "--project-id", "proj-a", "--name", "mof-defects"),
+        ("catalog", "pins", "doi:10.1/example"),
+    )
+    gateway.sent.clear()
+    for command in commands:
+        code, out = umrs.command("--server-ip", "127.0.0.2", *command)
+
+        assert code == 1
+        assert "not a ZeroMQ server" in out
+    assert gateway.sent == []
+
+
+def test_catalog_version_and_pin_reads_use_https(umrs, gateway):
+    _check_version_reads(umrs, gateway)
+    _check_pin_reads(umrs, gateway)
+    _check_empty_results(umrs, gateway)
+    _check_read_errors(umrs, gateway)
+    _check_named_server_refusal(umrs, gateway)
