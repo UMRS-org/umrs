@@ -895,9 +895,66 @@ def _claim_kind_sql(edge_visible: str = "TRUE") -> str:
     )
 
 
-def _claim_rows(request: Request, graph: Any, *, subject: str | None, status: str | None,
-                kind: str | None, valid: bool | None, limit: int) -> Any:
-    """Read only the requested graph's candidate claims, with a hard SQL bound."""
+def _claim_subject_sql() -> str:
+    """SQL equivalent of the subject precedence used by ``_claim_subject``."""
+    return (
+        "CASE WHEN content ? 'subject' THEN "
+        "CASE WHEN jsonb_typeof(content->'subject') = 'object' THEN "
+        "COALESCE(NULLIF(content->'subject'->>'id', ''), "
+        "NULLIF(content->'subject'->>'subject_id', ''), '') "
+        "ELSE COALESCE(NULLIF(content->>'subject', ''), "
+        "NULLIF(content->>'hypothesis_id', ''), '') END "
+        "WHEN content ? 'subject_id' THEN "
+        "COALESCE(NULLIF(content->>'subject_id', ''), "
+        "NULLIF(content->>'hypothesis_id', ''), '') "
+        "ELSE COALESCE(content->>'hypothesis_id', '') END"
+    )
+
+
+def _claim_valid_value_sql() -> str:
+    """Select the JSON value whose Python truthiness determines claim validity."""
+    return (
+        "CASE WHEN content->'valid' IS NOT NULL "
+        "AND content->'valid' <> 'null'::jsonb THEN content->'valid' "
+        "WHEN content ? 'validity' THEN content->'validity' "
+        "ELSE 'true'::jsonb END"
+    )
+
+
+def _claim_valid_false_sql() -> str:
+    """Match the false cases of ``_claim_valid`` for a JSONB value."""
+    text = (
+        "LOWER(BTRIM(COALESCE(content->>'valid', content->'validity'->>'valid', "
+        "content->>'validity', 'true')))"
+    )
+    return (
+        "(claim_validity IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, '[]'::jsonb) "
+        f"OR CASE WHEN jsonb_typeof(claim_validity) = 'string' THEN {text} "
+        "IN (%s, %s, %s, %s, %s) ELSE FALSE END "
+        "OR CASE WHEN jsonb_typeof(claim_validity) = 'object' "
+        "AND claim_validity ? 'valid' THEN "
+        "claim_validity->'valid' IN "
+        "('null'::jsonb, 'false'::jsonb, '0'::jsonb, '[]'::jsonb, '{}'::jsonb) "
+        "OR CASE WHEN jsonb_typeof(claim_validity->'valid') = 'string' "
+        "THEN LOWER(BTRIM(claim_validity->>'valid')) "
+        "IN ('false', '0', 'no', 'invalid', 'expired') ELSE FALSE END "
+        "ELSE FALSE END"
+        ")"
+    )
+
+
+def _claim_rows(
+    request: Request,
+    graph: Any,
+    *,
+    subject: str | None,
+    status: str | None,
+    kind: str | None,
+    valid: bool | None,
+    limit: int,
+    offset: int,
+) -> Any:
+    """Read one bounded page after applying the graph's claim filters in SQL."""
     from psycopg2.extras import RealDictCursor
 
     legacy_default = bool(
@@ -910,7 +967,8 @@ def _claim_rows(request: Request, graph: Any, *, subject: str | None, status: st
     clauses = [
         "(graph_id = %s OR (%s AND graph_id = '' AND project_id = %s))",
         visible,
-        f"(({kind_sql}) IN ('finding', 'hypothesis') OR content ? 'claim_id')",
+        "COALESCE(project_id, '') = COALESCE(%s, '')",
+        f"({kind_sql}) IN ('finding', 'hypothesis')",
     ]
     params: list[Any] = [
         *kind_params,  # the SELECT's kind, then the WHERE clauses in order
@@ -918,39 +976,58 @@ def _claim_rows(request: Request, graph: Any, *, subject: str | None, status: st
         legacy_default,
         graph.project_id,
         *scope_params,
+        graph.project_id,
         *kind_params,
     ]
     if subject is not None:
-        clauses.append(
-            "(content->>'subject' = %s OR content->>'subject_id' = %s "
-            "OR content->'subject'->>'id' = %s "
-            "OR content->'subject'->>'subject_id' = %s "
-            "OR content->>'hypothesis_id' = %s)"
-        )
-        params.extend([subject, subject, subject, subject, subject])
+        clauses.append(f"({_claim_subject_sql()}) = %s")
+        params.append(subject)
     if status is not None:
-        clauses.append("COALESCE(content->>'status', status, 'proposed') = %s")
+        clauses.append(
+            "COALESCE(NULLIF(content->>'status', ''), NULLIF(status, ''), 'proposed') = %s"
+        )
         params.append(status)
     if kind is not None:
         clauses.append(f"({kind_sql}) = %s")
         params.extend([*kind_params, kind])
+    validity_select = ""
+    validity_clause = ""
     if valid is not None:
-        value = (
-            "LOWER(COALESCE(content->>'valid', content->'validity'->>'valid', "
-            "content->>'validity', 'true'))"
-        )
+        validity_select = ", " + _claim_valid_value_sql() + " AS claim_validity"
         values = ("false", "0", "no", "invalid", "expired")
-        clauses.append(f"{value} {'NOT IN' if valid else 'IN'} (%s, %s, %s, %s, %s)")
+        validity_clause = (
+            "WHERE " + ("NOT " if valid else "") + "(" + _claim_valid_false_sql() + ") "
+        )
         params.extend(values)
-    params.append(limit)
+    params.extend([limit, offset])
     sql = (
         "SELECT node_id, project_id, label, node_type, content, status, graph_id, created_at, "
-        + kind_sql + " AS claim_kind FROM knowledge_nodes WHERE " + " AND ".join(clauses) +
-        " ORDER BY created_at DESC, node_id DESC LIMIT %s"
+        "claim_kind, COUNT(*) OVER () AS total FROM ("
+        "SELECT node_id, project_id, label, node_type, content, status, graph_id, created_at, "
+        + kind_sql + " AS claim_kind" + validity_select + " "
+        "FROM knowledge_nodes WHERE " + " AND ".join(clauses) +
+        ") AS claims " + validity_clause +
+        "ORDER BY created_at DESC, node_id DESC LIMIT %s OFFSET %s"
     )
     return _pool_fetch(
         request, sql, tuple(params), many=True, cursor_factory=RealDictCursor, read_only=True
     )
+
+
+def _claim_visible(
+    claim: Mapping[str, Any] | None,
+    graph: Any,
+    *,
+    subject: str | None,
+    status: str | None,
+    kind: str | None,
+    valid: bool | None,
+) -> bool:
+    if claim is None:
+        return False
+    if str(claim.get("project_id") or "") != str(graph.project_id or ""):
+        return False
+    return _claim_matches(claim, subject=subject, status=status, kind=kind, valid=valid)
 
 
 @router.get("/{graph_id}/claims")
@@ -962,25 +1039,41 @@ async def get_graph_claims(
     kind: str | None = Query(None, max_length=80),
     valid: bool | None = Query(None),
     limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
 ) -> dict[str, Any]:
     """Return governed finding/hypothesis claims for one readable graph."""
     graph = _readable_graph(request, graph_id)
     rows = _claim_rows(
-        request, graph, subject=subject, status=status, kind=kind, valid=valid, limit=limit
+        request,
+        graph,
+        subject=subject,
+        status=status,
+        kind=kind,
+        valid=valid,
+        limit=limit,
+        offset=offset,
     )
     if rows is None:
         raise_typed(PlatformError.knowledgegraphs("unavailable", "Knowledge store unavailable"))
     claims = []
     for row in rows:
         claim = _claim_from_row(row)
-        same_project = claim is not None and str(claim.get("project_id") or "") == str(
-            graph.project_id or ""
-        )
-        if same_project and _claim_matches(
-            claim, subject=subject, status=status, kind=kind, valid=valid
+        if _claim_visible(
+            claim, graph, subject=subject, status=status, kind=kind, valid=valid
         ):
             claims.append(claim)
-    return {"graph_id": graph.graph_id, "claims": claims[:limit]}
+    page = claims[:limit]
+    total = int(rows[0].get("total", offset + len(claims))) if rows else 0
+    more = offset + len(page) < total
+    return {
+        "graph_id": graph.graph_id,
+        "claims": page,
+        "offset": offset,
+        "limit": limit,
+        "shown": len(page),
+        "more": more,
+        "next_cursor": str(offset + len(page)) if more else None,
+    }
 
 
 @router.get("/{graph_id}/content")
