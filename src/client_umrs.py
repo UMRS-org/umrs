@@ -3872,7 +3872,7 @@ _HTTPS_ACTIONS = {
     "hpc": ("hpc_action", {"show", "link", "unlink"}),
     "vision": ("vision_action", {"submit", "status", "get", "cancel"}),
     "project": ("project_action", {"list", "info"}),
-    "source": ("source_action", {"list", "tree", "pull", "delete"}),
+    "source": ("source_action", {"list", "show", "tree", "pull", "delete"}),
 }
 
 
@@ -5453,6 +5453,9 @@ def _source_https_request(transport, args) -> dict:
         result = transport.request("GET", "/umrs/sources")
         return data_reply(result, "sources")
     source_id = quote(args.source_id, safe="")
+    if args.source_action == "show":
+        result = transport.request("GET", f"/umrs/sources/{source_id}")
+        return data_reply(result, "source")
     if args.source_action == "delete":
         result = transport.request("DELETE", f"/umrs/sources/{source_id}")
         return data_reply(result, "tombstoned")
@@ -5485,6 +5488,13 @@ def _print_source_list(parsed: dict) -> None:
         )
 
 
+def _print_source_show(parsed: dict) -> None:
+    source = parsed["source"]
+    print(_section("Source"))
+    for key, value in source.items():
+        print(_kv(key, value))
+
+
 def _print_source_tree(parsed: dict) -> None:
     entries = parsed.get("entries") or []
     if not entries:
@@ -5509,6 +5519,7 @@ def _print_source_delete(parsed: dict) -> None:
 def _action_source_https(ctx) -> int:
     show = {
         "list": _print_source_list,
+        "show": _print_source_show,
         "tree": _print_source_tree,
         "pull": _print_source_pull,
         "delete": _print_source_delete,
@@ -9376,6 +9387,16 @@ def main():
         const="json",
         default=argparse.SUPPRESS,
         help="Emit the server source records as JSON",
+    )
+    source_show_p = source_sub.add_parser("show", help="Show one visible source")
+    source_show_p.add_argument("source_id", help="Source identifier")
+    source_show_p.add_argument(
+        "--json",
+        dest="output",
+        action="store_const",
+        const="json",
+        default=argparse.SUPPRESS,
+        help="Emit the server source record as JSON",
     )
     source_tree_p = source_sub.add_parser("tree", help="List one source directory")
     source_tree_p.add_argument("source_id", help="Source identifier")

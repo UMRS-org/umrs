@@ -151,6 +151,42 @@ def test_source_text_output_labels_entries_and_empty_results(umrs, gateway):
     assert "no entries" in out
 
 
+def test_source_show_reads_one_source(umrs, gateway):
+    source = {**_SOURCE, "id": "src/1"}
+    gateway.answer = HTTPResult(200, {"status": "ok", "source": source})
+
+    out = _run_success(umrs, "source", "show", "src/1")
+
+    assert len(gateway.sent) == 1
+    method, url, request = gateway.sent[0]
+    assert method == "GET"
+    assert url == f"{_GATEWAY}/gw/sources/src%2F1"
+    assert request.data is None
+    for key in ("id", "lane", "scope", "root_path", "has_credential"):
+        assert key in out
+        assert str(source[key]) in out
+
+
+def test_source_show_json_preserves_the_reply(umrs, gateway):
+    reply = {"status": "ok", "source": _SOURCE, "request_id": "req-source-1"}
+    gateway.answer = HTTPResult(200, reply)
+
+    out = _run_success(umrs, "source", "show", "src-1", "--json")
+
+    assert json.loads(out) == reply
+    assert len(gateway.sent) == 1
+
+
+def test_source_show_reports_an_api_error(umrs, gateway):
+    gateway.answer = HTTPResult(404, {"detail": "source src-1 not found"})
+
+    code, out = umrs.command("source", "show", "src-1")
+
+    assert code == 1
+    assert "source src-1 not found" in out
+    assert len(gateway.sent) == 1
+
+
 def test_source_reads_do_not_fall_back_to_a_named_zmq_server(umrs, gateway):
     code, out = umrs.command("--server-ip", "127.0.0.2", "source", "list")
 
