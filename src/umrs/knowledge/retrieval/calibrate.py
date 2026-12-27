@@ -50,9 +50,16 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from umrs.knowledge.embedding_spaces import (
+    EmbeddingSpace,
+    UnregisteredEmbeddingModel,
+    space_filter_sql,
+    vector_cast_sql,
+)
 from umrs.knowledge.text_embedder import embedding_space
 
-from .dense import query_rows, scope_clause, vector_literal
+from . import ann
+from .dense import chunk_scope_clause, query_rows, vector_literal
 from .types import BatchEncoder, RetrieveSpec
 
 PROBES_VERSION = "null-v1"
@@ -104,15 +111,11 @@ SAME_ENCODING_COSINE = 0.9999
 #: re-ran the join and the text->vector cast per row (1.1 s for 2 probes on
 #: 8.4k vectors, 2026-10-10; this shape: 0.73 s for all 30).
 _PROBE_SQL = (
-    "WITH scope AS MATERIALIZED (SELECT e.embedding FROM knowledge_node_embeddings e "
+    "WITH scope AS MATERIALIZED (SELECT {embedding} AS embedding FROM knowledge_node_embeddings e "
     "JOIN knowledge_nodes n ON n.node_id = e.node_id WHERE {where}), "
-    "probes AS MATERIALIZED (SELECT t.i, t.v::vector AS v "
+    "probes AS MATERIALIZED (SELECT t.i, {probe} AS v "
     "FROM unnest(%s::int[], %s::text[]) AS t(i, v)) "
     "SELECT p.i, (SELECT min(s.embedding <=> p.v) FROM scope s) FROM probes p ORDER BY p.i"
-)
-_COUNT_SQL = (
-    "SELECT count(*), max(e.updated_at) FROM knowledge_node_embeddings e "
-    "JOIN knowledge_nodes n ON n.node_id = e.node_id WHERE {where}"
 )
 
 
@@ -136,31 +139,47 @@ _CACHE_LOCK = threading.Lock()
 
 
 def scope_key(
-    spec: RetrieveSpec, model: str, vectors: int, stamp: str | None = None
+    spec: RetrieveSpec,
+    model: str,
+    vectors: int,
+    stamp: str | None = None,
+    space: EmbeddingSpace | None = None,
 ) -> tuple:
     """(project, graph-set hash, space, vector count, last re-embed) — the
-    cache key."""
+    cache key. A resolved registry id distinguishes spaces with one basename."""
     graphs = "*" if spec.graph_ids is None else ",".join(sorted(spec.graph_ids))
     excluded = ",".join(sorted(spec.exclude_graph_ids))
     raw = f"{graphs}|-{excluded}|ambient={int(spec.include_ambient)}|{spec.reads}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-    return (spec.project_id, digest, embedding_space(model), int(vectors), stamp)
+    space_key = space.space_id if space is not None else embedding_space(model)
+    return (spec.project_id, digest, space_key, int(vectors), stamp)
 
 
 def scope_signature(
-    pool: Any, spec: RetrieveSpec, model: str
+    pool: Any,
+    spec: RetrieveSpec,
+    model: str,
+    space: EmbeddingSpace | None = None,
 ) -> tuple[int, str | None]:
     """``(vectors in scope, their latest updated_at)`` in one statement."""
-    where, params = scope_clause(spec, model)
-    rows = query_rows(pool, _COUNT_SQL.format(where=where), params)
+    if space is None:
+        space = ann.query_space(pool, model)
+    where, params = chunk_scope_clause(spec)
+    sql, args = ann.count_query(space, where=where, where_params=params)
+    rows = query_rows(pool, sql, args)
     if not rows:
         return 0, None
     stamp = rows[0][1] if len(rows[0]) > 1 else None
     return int(rows[0][0]), None if stamp is None else str(stamp)
 
 
-def vector_count(pool: Any, spec: RetrieveSpec, model: str) -> int:
-    return scope_signature(pool, spec, model)[0]
+def vector_count(
+    pool: Any,
+    spec: RetrieveSpec,
+    model: str,
+    space: EmbeddingSpace | None = None,
+) -> int:
+    return scope_signature(pool, spec, model, space=space)[0]
 
 
 def _cached(key: tuple) -> tuple[NullStats, tuple[float, ...]] | None:
@@ -235,24 +254,46 @@ def clear_cache() -> None:
 
 
 def probe_cosines(
-    pool: Any, spec: RetrieveSpec, model: str, vectors: Sequence[Sequence[float]]
+    pool: Any,
+    spec: RetrieveSpec,
+    model: str,
+    vectors: Sequence[Sequence[float]],
+    space: EmbeddingSpace | None = None,
 ) -> list[float]:
-    """Each probe's exact top-1 cosine in the scope, in ONE statement."""
-    where, params = scope_clause(spec, model)
-    sql = _PROBE_SQL.format(where=where)
+    """Each probe's exact top-1 cosine in the resolved space, in ONE statement."""
+    if space is None:
+        space = ann.query_space(pool, model)
+    where, params = chunk_scope_clause(spec)
+    sql = _PROBE_SQL.format(
+        embedding=vector_cast_sql(space, "e.embedding"),
+        where=f"{space_filter_sql(space)} AND {where}",
+        probe=vector_cast_sql(space, "t.v::vector"),
+    )
     literals = [vector_literal(v) for v in vectors]
     rows = query_rows(pool, sql, [*params, list(range(len(literals))), literals])
     return [1.0 - float(distance) for _i, distance in rows if distance is not None]
 
 
 def _compute(
-    pool: Any, spec: RetrieveSpec, encode: BatchEncoder, model: str
+    pool: Any,
+    spec: RetrieveSpec,
+    encode: BatchEncoder,
+    model: str,
+    space: EmbeddingSpace | None = None,
 ) -> tuple[NullStats, tuple[float, ...]] | None:
     """The null and the vector its encoder gave :data:`ENCODING_PROBE`."""
+    space = space or ann.query_space(pool, model)
     probe_model, vectors, _reason = encode(list(NULL_PROBES_V1))
-    if not vectors or embedding_space(probe_model) != embedding_space(model):
+    if not vectors:
         return None
-    cosines = probe_cosines(pool, spec, model, vectors)
+    if probe_model != model:
+        try:
+            probe_space = ann.query_space(pool, probe_model)
+        except UnregisteredEmbeddingModel:
+            return None
+        if probe_space.space_id != space.space_id:
+            return None
+    cosines = probe_cosines(pool, spec, model, vectors, space=space)
     if len(cosines) < 2:
         return None
     stats = NullStats(
@@ -281,16 +322,17 @@ def null_for(
     cached null is served only while the encoder encodes
     :data:`ENCODING_PROBE` as it did when the null was computed.
     """
+    space = ann.query_space(pool, model)
     if vectors is None:
-        vectors, stamp = scope_signature(pool, spec, model)
+        vectors, stamp = scope_signature(pool, spec, model, space=space)
     count = int(vectors)
     if count < MIN_VECTORS:
         return None
-    key = scope_key(spec, model, count, stamp)
+    key = scope_key(spec, model, count, stamp, space=space)
     hit = _cached(key)
     if hit is not None and same_encoding(hit[1], encoding_probe(encode)):
         return hit[0]
-    computed = _compute(pool, spec, encode, model)
+    computed = _compute(pool, spec, encode, model, space=space)
     if computed is None:
         return None
     _store(key, computed)

@@ -13,19 +13,22 @@ import statistics
 import zlib
 
 import pytest
+from umrs.knowledge.embedding_spaces import BUNDLED_SPACE, EmbeddingSpace, space_to_row
 from umrs.knowledge.retrieval import calibrate
 from umrs.knowledge.retrieval.calibrate import NULL_PROBES_V1, NullStats, null_for
 from umrs.knowledge.retrieval.nonsense_eval import NONSENSE_EVAL_V1
 from umrs.knowledge.retrieval.types import RetrieveSpec
 
 _COSINES = [0.66 + 0.002 * i for i in range(30)]
+_DUMMY_SPACE = EmbeddingSpace(space_id="test_dummy", model_name="m", dimension=2)
 
 
 class _Pool:
     """Answers the count and the probe statement; records every call."""
 
-    def __init__(self, count=500, cosines=_COSINES):
+    def __init__(self, count=500, cosines=_COSINES, spaces=None):
         self.count, self.cosines, self.calls = count, cosines, []
+        self.spaces = list(spaces) if spaces is not None else [BUNDLED_SPACE, _DUMMY_SPACE]
 
     def getconn(self):
         return self
@@ -44,7 +47,9 @@ class _Pool:
 
     def execute(self, sql, params=None):
         self.calls.append((sql, tuple(params or ())))
-        if "unnest(" in sql:
+        if "FROM knowledge_embedding_spaces" in sql:
+            self.rows = [space_to_row(space) for space in self.spaces]
+        elif "unnest(" in sql:
             self.rows = [(i, 1.0 - c) for i, c in enumerate(self.cosines)]
         else:
             self.rows = [(self.count,)]
@@ -112,7 +117,7 @@ def test_mu_and_sigma_are_the_probes_top_one_cosines():
         model="e5-base-v2",
         probes_version="null-v1",
     )
-    [(sql, params)] = pool.calls
+    [(sql, params)] = [call for call in pool.calls if "unnest(" in call[0]]
     assert "unnest(%s::int[], %s::text[])" in sql and "n.content->>'kind' = 'chunk'" in sql
     assert params[-2] == list(range(30)) and len(params[-1]) == 30
 
@@ -164,10 +169,69 @@ def test_probes_from_another_space_are_refused():
     )
 
 
+def test_probes_from_a_different_registered_space_with_the_same_basename_are_refused():
+    query = EmbeddingSpace(space_id="query_space", model_name="/models/query/shared", dimension=2)
+    probe = EmbeddingSpace(space_id="probe_space", model_name="/models/probe/shared", dimension=2)
+    pool = _Pool(spaces=[query, probe])
+
+    assert null_for(pool, _spec(), _Encoder(model=probe.model_name), query.model_name, vectors=500) is None
+    assert not any("unnest(" in sql for sql, _params in pool.calls)
+
+
 def test_the_count_is_read_when_the_caller_has_none():
     pool = _Pool(count=42)
     assert null_for(pool, _spec(), _Encoder(), "/models/e5-base-v2") is not None
-    assert pool.calls[0][0].startswith("SELECT count(*)")
+    assert any(sql.startswith("SELECT count(*)") for sql, _params in pool.calls)
+
+
+def _registered_space_calls(pool):
+    registry = [call for call in pool.calls if "FROM knowledge_embedding_spaces" in call[0]]
+    count = next(call for call in pool.calls if call[0].startswith("SELECT count(*)"))
+    probe = next(call for call in pool.calls if "unnest(" in call[0])
+    return registry, count, probe
+
+
+def test_null_reads_use_registered_space_predicate():
+    space = EmbeddingSpace(
+        space_id="bge_m3",
+        model_name="/models/bge-m3",
+        dimension=3,
+        legacy_names=("bge-legacy",),
+    )
+    pool = _Pool(spaces=[space])
+    stats = null_for(pool, _spec(), _Encoder(model=space.model_name), space.model_name)
+
+    assert stats is not None
+    registry, count, probe = _registered_space_calls(pool)
+    assert len(registry) == 1
+    predicate = "e.model_name IN ('/models/bge-m3', 'bge-legacy')"
+    assert (predicate in count[0], predicate in probe[0]) == (True, True)
+    assert "e.model_name = %s" not in count[0] + probe[0]
+    assert "(e.embedding)::vector(3)" in probe[0]
+    assert "(t.v::vector)::vector(3)" in probe[0]
+    assert count[1] == probe[1][:-2]
+    assert (probe[1][-2], len(probe[1][-1])) == (list(range(30)), 30)
+
+
+def test_the_cache_separates_resolved_spaces_with_the_same_model_basename():
+    first_space = EmbeddingSpace(space_id="space_a", model_name="/models/a/shared", dimension=2)
+    second_space = EmbeddingSpace(space_id="space_b", model_name="/models/b/shared", dimension=2)
+    first_pool = _Pool(spaces=[first_space])
+    second_pool = _Pool(spaces=[second_space], cosines=[value + 0.01 for value in _COSINES])
+
+    first = null_for(
+        first_pool, _spec(), _Encoder(model=first_space.model_name), first_space.model_name, vectors=500
+    )
+    second = null_for(
+        second_pool,
+        _spec(),
+        _Encoder(model=second_space.model_name),
+        second_space.model_name,
+        vectors=500,
+    )
+
+    assert first is not None and second is not None and second.mu > first.mu
+    assert any("unnest(" in sql for sql, _params in second_pool.calls)
 
 
 def test_the_lru_holds_at_most_its_size(monkeypatch):
@@ -208,7 +272,7 @@ class _StampedPool(_Pool):
 
     def execute(self, sql, params=None):
         super().execute(sql, params)
-        if "unnest(" not in sql:
+        if sql.startswith("SELECT count(*)"):
             self.rows = [(self.count, self.stamps.pop(0))]
 
 
@@ -218,7 +282,7 @@ def test_a_same_count_re_embed_recomputes_the_null():
     null_for(pool, _spec(), encode, "/models/e5-base-v2")
     null_for(pool, _spec(), encode, "/models/e5-base-v2")
     assert encode.calls == 2
-    count_sql = pool.calls[0][0]
+    count_sql = next(sql for sql, _params in pool.calls if sql.startswith("SELECT count(*)"))
     assert count_sql.startswith("SELECT count(*), max(e.updated_at) FROM")
 
 
