@@ -358,24 +358,58 @@ class CatalogMetaStore:
             conn.commit()
 
     def list_regions(
-        self, project_id: str, s3_key: str, limit: int = 100
+        self,
+        project_id: str,
+        s3_key: str,
+        limit: int = 100,
+        *,
+        time_start_s: float | None = None,
+        time_end_s: float | None = None,
+        bbox: list[float] | None = None,
     ) -> list[CatalogRegion]:
-        """List one project object's regions in deterministic order."""
+        """List regions, optionally restricted to overlapping time or bbox anchors."""
         bounded_limit = max(0, min(int(limit), _MAX_REGION_LIST_LIMIT))
+        clauses = ["project_id = %s", "derived_from_key = %s"]
+        params: list[Any] = [project_id, s3_key]
+        if time_start_s is not None or time_end_s is not None:
+            if time_start_s is None or time_end_s is None:
+                raise ValueError(
+                    "time_start_s and time_end_s must be supplied together"
+                )
+            clauses.append(
+                """time_start_s IS NOT NULL AND time_end_s IS NOT NULL
+                AND time_start_s <= %s AND time_end_s >= %s"""
+            )
+            params.extend((time_end_s, time_start_s))
+        if bbox is not None:
+            if len(bbox) != 4:
+                raise ValueError("bbox must contain four coordinates")
+            clauses.append(
+                """bbox IS NOT NULL
+                AND jsonb_typeof(bbox) = 'array' AND jsonb_array_length(bbox) = 4
+                AND bbox ->> 0 IS NOT NULL AND bbox ->> 1 IS NOT NULL
+                AND bbox ->> 2 IS NOT NULL AND bbox ->> 3 IS NOT NULL
+                AND (bbox ->> 0)::double precision <= %s
+                AND (bbox ->> 1)::double precision <= %s
+                AND (bbox ->> 2)::double precision >= %s
+                AND (bbox ->> 3)::double precision >= %s"""
+            )
+            params.extend((bbox[2], bbox[3], bbox[0], bbox[1]))
+        params.append(bounded_limit)
         with self._get_conn() as conn, _dict_cursor(conn) as cur:
             cur.execute(
-                """
+                f"""
                 SELECT region_id, project_id, node_id, content_sha256,
                        region_kind, region_index, time_start_s, time_end_s,
                        time_origin, time_basis, bbox, page, polygon,
                        confidence, extractor, extractor_version,
                        derived_from_key, attrs
                 FROM catalog_regions
-                WHERE project_id = %s AND derived_from_key = %s
+                WHERE {" AND ".join(clauses)}
                 ORDER BY region_index, region_id
                 LIMIT %s
                 """,
-                (project_id, s3_key, bounded_limit),
+                tuple(params),
             )
             rows = cur.fetchall()
         return [_row_to_region(row) for row in rows]
