@@ -569,8 +569,15 @@ def configure_workflow_manifest_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--limit", type=int, default=None, help="Maximum number of output references"
     )
-    parser.add_argument(
+    page = parser.add_mutually_exclusive_group()
+    page.add_argument(
         "--cursor", default=None, help="Cursor returned by the previous manifest page"
+    )
+    page.add_argument(
+        "--all",
+        action="store_true",
+        dest="all_pages",
+        help="Read every output page (cannot be used with --cursor)",
     )
 
 

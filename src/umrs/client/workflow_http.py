@@ -105,13 +105,42 @@ def manifest(
     *,
     limit: int | None = None,
     cursor: str | None = None,
+    all_pages: bool = False,
 ) -> HTTPResult:
-    """One page of native result references, without reading their content."""
-    return transport.request(
+    """Read one manifest page, or every output page when requested."""
+    result = transport.request(
         "GET",
         f"{_execution_path(execution_id)}/manifest",
         params={"limit": limit, "cursor": cursor},
     )
+    if not all_pages or not result.ok:
+        return result
+    return _remaining_manifest_pages(transport, execution_id, limit, result)
+
+
+def _remaining_manifest_pages(
+    transport: GatewayTransport,
+    execution_id: str,
+    limit: int | None,
+    first: HTTPResult,
+) -> HTTPResult:
+    """Append later output pages to the first page's manifest metadata."""
+    if not isinstance(first.body, dict):
+        return first
+    manifest = dict(first.body)
+    outputs = list(manifest.get("outputs") or [])
+    cursor = manifest.get("next_cursor")
+    while cursor is not None:
+        page = transport.request(
+            "GET",
+            f"{_execution_path(execution_id)}/manifest",
+            params={"limit": limit, "cursor": cursor},
+        )
+        if not page.ok or not isinstance(page.body, dict):
+            return page
+        outputs.extend(page.body.get("outputs") or [])
+        cursor = page.body.get("next_cursor")
+    return replace(first, body={**manifest, "outputs": outputs, "next_cursor": None})
 
 
 def cancel(transport: GatewayTransport, execution_id: str) -> HTTPResult:

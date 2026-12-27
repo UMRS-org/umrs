@@ -4826,7 +4826,11 @@ def _workflow_https_result(transport, ctx):
         )
     if action == "manifest":
         return workflow_http.manifest(
-            transport, args.execution_id, limit=args.limit, cursor=args.cursor
+            transport,
+            args.execution_id,
+            limit=args.limit,
+            cursor=args.cursor,
+            all_pages=getattr(args, "all_pages", False),
         )
     if action == "errors":
         return workflow_http.errors(transport, args.execution_id, tail=args.tail)

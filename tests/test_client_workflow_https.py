@@ -385,6 +385,90 @@ def test_manifest_reads_the_native_result_manifest(umrs, gateway):
     assert reply["manifest"] == manifest
 
 
+def test_manifest_reads_every_page(umrs, gateway, monkeypatch):
+    first = {
+        "schema_version": 1,
+        "execution_id": "wf/1",
+        "status": "succeeded",
+        "steps": [{"step": "prepare", "status": "succeeded"}],
+        "outputs": [{"bucket": "out", "key": "runs/wf-1/first.txt"}],
+        "outputs_total": 2,
+        "next_cursor": "page 2",
+    }
+    second = {
+        **first,
+        "outputs": [{"bucket": "out", "key": "runs/wf-1/second.txt"}],
+        "next_cursor": None,
+    }
+    pages = iter((HTTPResult(200, first), HTTPResult(200, second)))
+
+    def answer(_transport, request):
+        gateway.sent.append(request)
+        return next(pages)
+
+    monkeypatch.setattr(gateway, "open", answer)
+
+    code, out = umrs.command(
+        "--output", "json", "workflow", "manifest", "wf/1", "--all", "--limit", "1"
+    )
+
+    assert code == 0
+    assert [request.full_url for request in gateway.sent] == [
+        f"{_GATEWAY}/gw/workflows/executions/wf%2F1/manifest?limit=1",
+        f"{_GATEWAY}/gw/workflows/executions/wf%2F1/manifest?limit=1&cursor=page+2",
+    ]
+    reply = json.loads(out)
+    assert reply["manifest"] == {
+        **first,
+        "outputs": first["outputs"] + second["outputs"],
+        "next_cursor": None,
+    }
+
+
+def test_manifest_all_rejects_a_starting_cursor(umrs, gateway, monkeypatch, capsys):
+    monkeypatch.setattr(
+        client_umrs.sys,
+        "argv",
+        ["umrs", "workflow", "manifest", "wf/1", "--all", "--cursor", "page 2"],
+    )
+
+    with pytest.raises(SystemExit) as stopped:
+        client_umrs.main()
+
+    captured = capsys.readouterr()
+    assert stopped.value.code == 2
+    assert "not allowed with argument" in captured.err
+    assert "--all" in captured.err
+    assert "--cursor" in captured.err
+    assert gateway.sent == []
+
+
+def test_manifest_all_returns_a_later_page_error(umrs, gateway, monkeypatch):
+    first = {
+        "execution_id": "wf/1",
+        "outputs": [{"bucket": "out", "key": "runs/wf-1/first.txt"}],
+        "next_cursor": "page 2",
+    }
+    pages = iter(
+        (
+            HTTPResult(200, first),
+            HTTPResult(503, {"detail": "later page unavailable"}),
+        )
+    )
+
+    def answer(_transport, request):
+        gateway.sent.append(request)
+        return next(pages)
+
+    monkeypatch.setattr(gateway, "open", answer)
+
+    code, out = umrs.command("workflow", "manifest", "wf/1", "--all")
+
+    assert code == 1
+    assert len(gateway.sent) == 2
+    assert "later page unavailable" in out
+
+
 def _assert_workflow_outputs_read(umrs, gateway, outputs):
     gateway.answer = HTTPResult(200, outputs)
 
