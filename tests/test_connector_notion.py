@@ -1,0 +1,143 @@
+"""Tests for incremental Notion connector synchronization."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+import pytest
+from umrs.connectors import ConnectorConfig, ConnectorType, SyncCheckpoint
+from umrs.connectors.notion import NotionConnector
+
+_CUTOFF = datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+_NEW_EDIT = "2024-01-03T04:05:06.000Z"
+_NEW_EDIT_PARSED = datetime(2024, 1, 3, 4, 5, 6, tzinfo=timezone.utc)
+_OLD_EDIT = "2024-01-01T00:00:00.000Z"
+
+
+def _config(
+    database_id: str | None = None,
+    operator_filter: dict[str, Any] | None = None,
+) -> ConnectorConfig:
+    settings: dict[str, Any] = {}
+    if database_id is not None:
+        settings["database_id"] = database_id
+    if operator_filter is not None:
+        settings["filter"] = operator_filter
+    return ConnectorConfig(
+        name="notion-test",
+        connector_type=ConnectorType.NOTION,
+        credentials={"api_token": "test-token"},
+        settings=settings,
+    )
+
+
+def _page(page_id: str, last_edited_time: str) -> dict[str, Any]:
+    return {
+        "id": page_id,
+        "created_time": "2023-12-01T00:00:00.000Z",
+        "last_edited_time": last_edited_time,
+        "properties": {},
+    }
+
+
+def _responses(
+    cursor: str,
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "results": [_page("new-page", _NEW_EDIT)],
+            "next_cursor": cursor,
+            "has_more": True,
+        },
+        {
+            "results": [_page("old-page", _OLD_EDIT)],
+            "next_cursor": None,
+            "has_more": False,
+        },
+    ]
+
+
+def _install_fake_api(
+    monkeypatch: pytest.MonkeyPatch,
+    connector: NotionConnector,
+    responses: list[dict[str, Any]],
+) -> list[tuple[str, dict[str, Any]]]:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    response_iter = iter(responses)
+
+    def fake_api_post(url: str, token: str, body: dict[str, Any]) -> dict[str, Any]:
+        calls.append((url, body.copy()))
+        return next(response_iter)
+
+    monkeypatch.setattr(connector, "_api_post", fake_api_post)
+    return calls
+
+
+def _assert_search_incremental(
+    connector: NotionConnector,
+    checkpoint: SyncCheckpoint,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    search_calls = _install_fake_api(
+        monkeypatch,
+        connector,
+        _responses("transient-search-cursor"),
+    )
+    search_docs = list(connector.fetch(_config(), checkpoint))
+
+    assert [(doc.source_id, doc.last_modified) for doc in search_docs] == [
+        ("notion:new-page", _NEW_EDIT_PARSED)
+    ]
+    assert "start_cursor" not in search_calls[0][1]
+    assert search_calls[1][1]["start_cursor"] == "transient-search-cursor"
+    assert search_calls[0][1]["filter"] == {"property": "object", "value": "page"}
+    assert search_calls[0][1]["sort"] == {
+        "direction": "descending",
+        "timestamp": "last_edited_time",
+    }
+    assert all(url.endswith("/search") for url, _ in search_calls)
+
+
+def _assert_database_incremental(
+    connector: NotionConnector,
+    checkpoint: SyncCheckpoint,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    operator_filter = {"property": "Status", "select": {"equals": "Ready"}}
+    database_calls = _install_fake_api(
+        monkeypatch,
+        connector,
+        _responses("transient-database-cursor"),
+    )
+    database_docs = list(connector.fetch(_config("database-id", operator_filter), checkpoint))
+
+    assert [(doc.source_id, doc.last_modified) for doc in database_docs] == [
+        ("notion:new-page", _NEW_EDIT_PARSED)
+    ]
+    assert "start_cursor" not in database_calls[0][1]
+    assert database_calls[1][1]["start_cursor"] == "transient-database-cursor"
+    assert database_calls[0][1]["filter"] == {
+        "and": [
+            operator_filter,
+            {
+                "timestamp": "last_edited_time",
+                "last_edited_time": {"after": _CUTOFF.isoformat()},
+            },
+        ]
+    }
+    assert all(url.endswith("/databases/database-id/query") for url, _ in database_calls)
+
+
+def test_incremental_sync_uses_edit_times_not_durable_page_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    checkpoint = SyncCheckpoint(
+        connector_name="notion-test",
+        last_sync=_CUTOFF,
+        cursor="stale-durable-cursor",
+    )
+
+    _assert_search_incremental(connector, checkpoint, monkeypatch)
+    _assert_database_incremental(connector, checkpoint, monkeypatch)
