@@ -385,6 +385,122 @@ def test_manifest_reads_the_native_result_manifest(umrs, gateway):
     assert reply["manifest"] == manifest
 
 
+def _assert_workflow_outputs_read(umrs, gateway, outputs):
+    gateway.answer = HTTPResult(200, outputs)
+
+    code, out = umrs.command("workflow", "outputs", "run/1")
+
+    assert code == 0
+    assert len(gateway.sent) == 1
+    request = gateway.sent[0]
+    assert (request.method, request.full_url, request.data) == (
+        "GET",
+        f"{_GATEWAY}/gw/workflows/executions/run%2F1/outputs",
+        None,
+    )
+    for part in ("run/1", "fit", "s3://results/runs/run/1/model.bin"):
+        assert part in out
+
+    gateway.sent.clear()
+    code, out = umrs.command("--output", "json", "workflow", "outputs", "run/1")
+
+    assert code == 0
+    assert len(gateway.sent) == 1
+    assert json.loads(out) == outputs
+
+
+def _assert_workflow_triggers_read(umrs, gateway, triggers):
+    gateway.answer = HTTPResult(200, triggers)
+    gateway.sent.clear()
+
+    code, out = umrs.command("workflow", "triggers", "team/wf", "--version", "1.2.3")
+
+    assert (code, len(gateway.sent)) == (0, 1)
+    request = gateway.sent[0]
+    assert (request.method, request.full_url, request.data) == (
+        "GET",
+        f"{_GATEWAY}/gw/workflows/team%2Fwf/triggers?version=1.2.3",
+        None,
+    )
+    for part in ("team/wf", "1.2.3", "ingest", "object_created", "uploads", "nightly"):
+        assert part in out
+
+    unversioned = {**triggers, "version": None}
+    gateway.answer = HTTPResult(200, unversioned)
+    gateway.sent.clear()
+    code, out = umrs.command("--output", "json", "workflow", "triggers", "team/wf")
+
+    assert (code, len(gateway.sent)) == (0, 1)
+    assert gateway.sent[0].full_url == f"{_GATEWAY}/gw/workflows/team%2Fwf/triggers"
+    assert json.loads(out) == unversioned
+
+
+def _assert_workflow_read_failures(umrs, gateway):
+    for argv in (
+        ("workflow", "outputs", "run/1"),
+        ("workflow", "triggers", "team/wf"),
+    ):
+        gateway.answer = HTTPResult(503, {"detail": "temporarily unavailable"})
+        gateway.sent.clear()
+        code, out = umrs.command(*argv)
+
+        assert code == 1
+        assert len(gateway.sent) == 1
+        assert "temporarily unavailable" in out
+        assert "Workflow Outputs" not in out
+        assert "Workflow Triggers" not in out
+
+
+def _assert_workflow_reads_need_gateway(umrs, gateway):
+    umrs.connection.gateway_url = None
+    gateway.sent.clear()
+    for argv in (
+        ("workflow", "outputs", "run/1"),
+        ("workflow", "triggers", "team/wf"),
+    ):
+        code, out = umrs.command(*argv)
+
+        assert code == 1
+        assert "needs an https gateway address" in out
+        assert gateway.sent == []
+
+
+def test_workflow_outputs_and_triggers_over_https(umrs, gateway):
+    outputs = {
+        "status": "ok",
+        "execution_id": "run/1",
+        "execution_status": "succeeded",
+        "outputs_source": "run_record",
+        "outputs": [
+            {
+                "step": "fit",
+                "bucket": "results",
+                "key": "runs/run/1/model.bin",
+                "provenance": {"producer": "fit"},
+                "playback_candidates": [{"bucket": "results", "key": "model.mp4"}],
+            }
+        ],
+        "count": 1,
+    }
+    _assert_workflow_outputs_read(umrs, gateway, outputs)
+
+    triggers = {
+        "status": "ok",
+        "workflow_name": "team/wf",
+        "version": "1.2.3",
+        "trigger_version": None,
+        "triggers_disabled": False,
+        "adopted_as": None,
+        "triggers": [
+            {"on": "ingest", "bucket": "uploads", "prefix": "images/"},
+            {"event": "object_created", "name": "nightly"},
+        ],
+    }
+    _assert_workflow_triggers_read(umrs, gateway, triggers)
+    _assert_workflow_read_failures(umrs, gateway)
+    _assert_workflow_reads_need_gateway(umrs, gateway)
+
+
 def test_cancel_names_the_cancelled_run(umrs, gateway):
     gateway.answer = HTTPResult(200, {"status": "ok", "execution": _EXECUTION})
 
