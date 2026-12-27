@@ -90,7 +90,7 @@ def test_the_calibrated_null_and_the_graph_hop_share_the_dense_scope():
 
     assert "chunk_scope_clause(spec)" in inspect.getsource(calibrate.scope_signature)
     assert "chunk_scope_clause(spec)" in inspect.getsource(calibrate.probe_cosines)
-    assert "scope_clause(spec, model)" in inspect.getsource(graph_lane)
+    assert "chunk_scope_clause(spec)" in inspect.getsource(graph_lane)
 
 
 def test_dense_legacy_mode_keeps_its_old_statement():

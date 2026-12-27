@@ -194,7 +194,7 @@ def test_every_vector_read_carries_a_model_filter():
 
 def test_the_ann_reads_carry_exactly_the_space_index_predicate():
     ann_reads = [sql for sql in _every_vector_read() if "AS ann_vec" in sql]
-    assert len(ann_reads) == 2  # the dense lane and the K3 similarity lane
+    assert len(ann_reads) == 3  # dense, graph hop and the K3 similarity lane
     for sql in ann_reads:
         assert es.space_filter_sql(SPACE) in sql
         assert "ORDER BY (e.embedding)::vector(2) <=> (%s::vector)::vector(2)" in sql
@@ -206,7 +206,6 @@ FENCED = {
     "knowledge/retrieval/ann.py",
     "knowledge/retrieval/calibrate.py",
     "knowledge/retrieval/dense.py",
-    "knowledge/retrieval/graph_lane.py",
 }
 # api/knowledge_query.py builds its vector read through ann.ann_query (no
 # ``<=>`` of its own); the recording-pool fence above runs it.

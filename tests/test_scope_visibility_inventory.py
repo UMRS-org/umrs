@@ -47,7 +47,6 @@ GATED = {
             "knowledge/retrieval/calibrate.py::_PROBE_SQL",
             "knowledge/retrieval/graph_lane.py::_SCOPE_SQL",
             "knowledge/retrieval/graph_lane.py::_LINK_SQL",
-            "knowledge/retrieval/graph_lane.py::_HOP_SQL",
             "knowledge/retrieval/lexical.py::_scope_rows",
             "knowledge/retrieval/lexical.py::_frequencies",
             "knowledge/retrieval/lexical.py::_search_sql",
