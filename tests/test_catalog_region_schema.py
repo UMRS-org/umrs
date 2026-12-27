@@ -8,7 +8,7 @@ from pathlib import Path
 from umrs.data_catalog.schema import CatalogRegion
 
 MIGRATION = (
-    Path(__file__).resolve().parents[1] / "src" / "umrs" / "migrations" / "0182_catalog_regions.sql"
+    Path(__file__).resolve().parents[1] / "src" / "umrs" / "migrations" / "0183_catalog_regions.sql"
 )
 
 
