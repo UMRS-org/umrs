@@ -3884,7 +3884,10 @@ _HTTPS_ACTIONS = {
     "hpc": ("hpc_action", {"show", "link", "unlink"}),
     "vision": ("vision_action", {"submit", "status", "get", "cancel"}),
     "project": ("project_action", {"list", "info"}),
-    "source": ("source_action", {"list", "show", "tree", "pull", "import", "delete"}),
+    "source": (
+        "source_action",
+        {"create", "list", "show", "tree", "pull", "import", "delete"},
+    ),
     "catalog": ("catalog_action", {"list", "show", "access", "versions", "pins"}),
 }
 
@@ -5493,9 +5496,11 @@ def _action_project_https(ctx) -> int:
 
 
 def _source_https_request(transport, args) -> dict:
-    """Read, disconnect, or import a source through the shared transport."""
+    """Create, read, disconnect, or import a source through the shared transport."""
     from umrs.client.http_reply import data_reply
 
+    if args.source_action == "create":
+        return _source_create_https_request(transport, args)
     if args.source_action == "list":
         result = transport.request("GET", "/umrs/sources")
         return data_reply(result, "sources")
@@ -5531,6 +5536,23 @@ def _source_https_request(transport, args) -> dict:
         "GET", f"/umrs/sources/{source_id}/tree", params={"path": args.path}
     )
     return data_reply(result, "entries")
+
+
+def _source_create_https_request(transport, args) -> dict:
+    """Register a source without accepting or sending its credential."""
+    from umrs.client.http_reply import data_reply
+
+    body = {
+        "name": args.name,
+        "kind": args.kind,
+        "scope": args.scope,
+        "base_url": args.base_url,
+        "root_path": args.root_path,
+    }
+    if args.lane is not None:
+        body["lane"] = args.lane
+    result = transport.request("POST", "/umrs/sources", json_body=body)
+    return data_reply(result, "source")
 
 
 def _print_source_list(parsed: dict) -> None:
@@ -5581,6 +5603,7 @@ def _print_source_delete(parsed: dict) -> None:
 
 def _action_source_https(ctx) -> int:
     show = {
+        "create": _print_source_show,
         "list": _print_source_list,
         "show": _print_source_show,
         "tree": _print_source_tree,
@@ -9639,9 +9662,39 @@ def main():
 
     # --- External source catalogue (over HTTPS) ---
     source_p = subparsers.add_parser(
-        "source", help="Read, import, and disconnect external data sources"
+        "source", help="Create, read, import, and disconnect external data sources"
     )
     source_sub = source_p.add_subparsers(dest="source_action", required=True)
+    source_create_p = source_sub.add_parser(
+        "create", help="Register a source without sending a credential"
+    )
+    source_create_p.add_argument("name", help="Source name")
+    source_create_p.add_argument("--kind", required=True, help="Source kind, such as webdav")
+    source_create_p.add_argument(
+        "--base-url", required=True, help="Base URL of the source"
+    )
+    source_create_p.add_argument(
+        "--root-path", default="/", help="Root path within the source (default: /)"
+    )
+    source_create_p.add_argument(
+        "--scope",
+        choices=["user", "project"],
+        default="user",
+        help="Source visibility scope (default: user)",
+    )
+    source_create_p.add_argument(
+        "--lane",
+        choices=["server", "client"],
+        help="Transfer lane (default: selected by the server)",
+    )
+    source_create_p.add_argument(
+        "--json",
+        dest="output",
+        action="store_const",
+        const="json",
+        default=argparse.SUPPRESS,
+        help="Emit the created source record as JSON",
+    )
     source_list_p = source_sub.add_parser("list", help="List visible sources")
     source_list_p.add_argument(
         "--json",

@@ -1,4 +1,4 @@
-"""Source catalogue reads use the canonical client's HTTPS transport."""
+"""Source catalogue commands use the canonical client's HTTPS transport."""
 
 from __future__ import annotations
 
@@ -96,6 +96,94 @@ def _run_success(umrs, *command):
     code, out = umrs.command(*command)
     assert code == 0
     return out
+
+
+def test_source_create_uses_https_and_never_sends_a_credential(umrs, gateway):
+    created = {
+        **_SOURCE,
+        "name": "research-files",
+        "scope": "project",
+        "project_id": "project-1",
+        "has_credential": False,
+    }
+    reply = {"status": "ok", "source": created}
+    gateway.answer = HTTPResult(201, reply)
+    arguments = (
+        "source",
+        "create",
+        "research-files",
+        "--kind",
+        "webdav",
+        "--base-url",
+        created["base_url"],
+        "--root-path",
+        created["root_path"],
+        "--scope",
+        "project",
+        "--lane",
+        "server",
+    )
+    expected_body = {
+        "name": "research-files",
+        "kind": "webdav",
+        "base_url": created["base_url"],
+        "root_path": created["root_path"],
+        "scope": "project",
+        "lane": "server",
+    }
+
+    out = _run_success(umrs, *arguments)
+
+    [(method, url, request)] = gateway.sent
+    assert (method, url) == ("POST", f"{_GATEWAY}/gw/sources")
+    body = json.loads(request.data)
+    assert body == expected_body
+    assert not {"credential", "username", "password", "token"}.intersection(body)
+    assert "research-files" in out
+    assert "src-1" in out
+
+    gateway.sent.clear()
+    out = _run_success(umrs, *arguments, "--json")
+
+    assert json.loads(out) == reply
+    [(method, url, request)] = gateway.sent
+    assert (method, url, json.loads(request.data)) == (
+        "POST",
+        f"{_GATEWAY}/gw/sources",
+        expected_body,
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        (HTTPResult(200, {"status": "ok"}), "not with UMRS data"),
+        (HTTPResult(400, {"detail": "source refused"}), "source refused"),
+    ],
+)
+def test_source_create_uses_the_existing_error_path(umrs, gateway, answer, message):
+    gateway.answer = answer
+
+    code, out = umrs.command(
+        "source",
+        "create",
+        "research-files",
+        "--kind",
+        "webdav",
+        "--base-url",
+        _SOURCE["base_url"],
+    )
+
+    assert code == 1
+    assert message in out
+    [(_method, _url, request)] = gateway.sent
+    assert json.loads(request.data) == {
+        "name": "research-files",
+        "kind": "webdav",
+        "base_url": _SOURCE["base_url"],
+        "root_path": "/",
+        "scope": "user",
+    }
 
 
 def test_source_list_and_tree_commands_use_the_https_api(umrs, gateway):
