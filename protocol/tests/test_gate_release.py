@@ -20,6 +20,9 @@ GATE_JSON = json.loads((Path(__file__).parent / "golden" / "gate.json").read_tex
 KNOWN_GATE_RELEASES: dict[str, set[str]] = {GATE_JSON["gate_version"]: {GATE_JSON["sha256"]}}
 #: gate_version -> the git blob ids of those releases.
 KNOWN_GATE_BLOBS: dict[str, set[str]] = {GATE_JSON["gate_version"]: {GATE_JSON["blob"]}}
+# GNU/BSD and Bash 3.2 portability retain the v5 enrollment contract.
+KNOWN_GATE_RELEASES["5"].add("4ec3238874bb781058916d3c70187a4014282093f6b1b397e4bb40866aef567f")
+KNOWN_GATE_BLOBS["5"].add("c682cb9bb697ff7e13b1b40da8625ef4cd49d4ad")
 CHECKOUT_GATE = Path(__file__).resolve().parents[1] / "src" / "umrs_protocol" / "hpc_gate.py"
 
 

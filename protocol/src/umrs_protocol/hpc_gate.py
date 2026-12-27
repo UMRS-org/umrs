@@ -3356,11 +3356,14 @@ def _safe_path_function() -> list[str]:
     Nobody else can then rename or replace anything on that path (B2.0
     section 6, fixer amendment 2026-11-08)."""
     return [
+        "_gate_stat() {",
+        '    stat -c \'%u %a\' -- "$1" 2>/dev/null || stat -f \'%u %Lp\' -- "$1"',
+        "}",
         "_gate_safe_path() {",
         '    local p="$1" s m',
         "    while :; do",
         '        [[ -d "${p}" && ! -L "${p}" ]] || return 1',
-        '        s="$(stat -c \'%u %a\' -- "${p}")" || return 1',
+        '        s="$(_gate_stat "${p}")" || return 1',
         "        m=$((8#${s##* }))",
         '        [[ "${s%% *}" == 0 || "${s%% *}" == "${_gate_uid}" ]] || return 1',
         "        if (( m & 8#022 )); then",
@@ -3393,7 +3396,7 @@ def _venue_owner_lines(job: _Job) -> list[str]:
         '        mkdir -p -m 0700 -- "$1" || return 1',
         "    fi",
         '    [[ -d "$1" && ! -L "$1" ]] || return 1',
-        '    [[ "$(stat -c \'%u %a\' -- "$1")" == "${_gate_uid} 700" ]] || return 1',
+        '    [[ "$(_gate_stat "$1")" == "${_gate_uid} 700" ]] || return 1',
         '    _gate_safe_path "$(dirname -- "$1")"',
         "}",
         _fatal(
@@ -3498,15 +3501,22 @@ def _image_function_lines(job: _Job) -> list[str]:
     label = "'{{ index .Config.Labels \"%s\" }}'"
     return [
         f"_gate_archive_dir={_q(job.profile['image_archive_dir'])}",
+        "_gate_sha256() {",
+        '    if command -v sha256sum >/dev/null 2>&1; then',
+        '        sha256sum -- "$1"',
+        "    else",
+        '        shasum -a 256 -- "$1"',
+        "    fi",
+        "}",
         "_gate_ensure_image() {",
         '    local want_id="$1" want_sha="$2" have copy contract payload',
         f'    have="$({inspect} \'{{{{.Id}}}}\' "${{want_id}}" 2>/dev/null || true)"',
         '    if [[ "${have}" != "${want_id}" ]]; then',
         '        copy="$(mktemp -p "${RIVAULT_VENUE_ROOT}" umrs-image.XXXXXXXXXX)" || _step_fatal 78 "no private image copy"',
         '        _gate_copies+=("${copy}")',
-        '        chmod 0600 -- "${copy}"',
-        '        cp -- "${_gate_archive_dir}/${want_sha}.tar" "${copy}" || _step_fatal 78 "image archive ${want_sha}.tar could not be copied"',
-        '        [[ "$(sha256sum -- "${copy}" | cut -d" " -f1)" == "${want_sha}" ]] || _step_fatal 78 "image archive ${want_sha}.tar does not hash to its name"',
+        '        chmod 0600 -- "${copy}" 2>/dev/null || chmod 0600 "${copy}"',
+        '        cp -- "${_gate_archive_dir}/${want_sha}.tar" "${copy}" 2>/dev/null || cp "${_gate_archive_dir}/${want_sha}.tar" "${copy}" || _step_fatal 78 "image archive ${want_sha}.tar could not be copied"',
+        '        [[ "$(_gate_sha256 "${copy}" | cut -d" " -f1)" == "${want_sha}" ]] || _step_fatal 78 "image archive ${want_sha}.tar does not hash to its name"',
         '        podman load -i "${copy}" >&2 || _step_fatal 78 "podman load of ${want_sha}.tar failed"',
         '        rm -f -- "${copy}"',
         f'        have="$({inspect} \'{{{{.Id}}}}\' "${{want_id}}" 2>/dev/null || true)"',
@@ -3563,7 +3573,10 @@ def _podman_run(job: _Job) -> list[str]:
 
 def _pod_posture(job: _Job, name: str, seccomp: bool = True) -> list[str]:
     podman = job.profile["podman"]
-    posture = ['"${_step_init[@]}"' if flag == "--init" else flag for flag in POD_POSTURE]
+    posture = [
+        '"${_step_init[@]+"${_step_init[@]}"}"' if flag == "--init" else flag
+        for flag in POD_POSTURE
+    ]
     parts = [*posture[:2], f"--name {name}", *posture[2:]]
     parts += [f"-e {assignment}" for assignment in POD_BASE_ENV]
     if seccomp:
