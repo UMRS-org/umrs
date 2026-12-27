@@ -85,8 +85,10 @@ def _hermetic_provision(entry):
         yield
 
 
-def _submit_with_missing_certification(monkeypatch, mode):
-    """Submit one registered endpoint with certification lookup returning None."""
+def _submit_with_certification(
+    monkeypatch, mode, certification=None, mock_orchestrator=None
+):
+    """Submit one registered endpoint with the supplied certification evidence."""
     from umrs.jobs import (
         AttemptStatus,
         Job,
@@ -125,7 +127,8 @@ def _submit_with_missing_certification(monkeypatch, mode):
         status=AttemptStatus.SUBMITTED,
         created_at=datetime.utcnow(),
     )
-    mock_orchestrator = AsyncMock()
+    if mock_orchestrator is None:
+        mock_orchestrator = AsyncMock()
     mock_orchestrator.backend_type = "slurm"
     mock_orchestrator.submit_job.return_value = MagicMock(job_id="slurm-certification-guidance")
     backend = EndpointProvisionBackend(
@@ -135,7 +138,10 @@ def _submit_with_missing_certification(monkeypatch, mode):
     )
     with (
         _hermetic_provision(_registry_entry("uncertified-model", "/models/uncertified")),
-        patch("umrs.jobs.adapters._check_active_certification", return_value=None),
+        patch(
+            "umrs.jobs.adapters._check_active_certification",
+            return_value=certification,
+        ),
     ):
         result = asyncio.run(backend.submit_job(job, attempt))
     return result, mock_orchestrator
@@ -143,7 +149,7 @@ def _submit_with_missing_certification(monkeypatch, mode):
 
 def test_missing_certification_error_names_model_certify_command(monkeypatch):
     with pytest.raises(RuntimeError) as exc_info:
-        _submit_with_missing_certification(monkeypatch, "hard")
+        _submit_with_certification(monkeypatch, "hard")
 
     message = str(exc_info.value)
     assert "Model 'uncertified-model'" in message
@@ -155,7 +161,7 @@ def test_missing_certification_error_names_model_certify_command(monkeypatch):
 def test_missing_certification_warning_names_model_certify_command(monkeypatch, caplog):
     caplog.set_level("WARNING", logger="umrs.jobs.adapters")
 
-    result, mock_orchestrator = _submit_with_missing_certification(monkeypatch, "warn")
+    result, mock_orchestrator = _submit_with_certification(monkeypatch, "warn")
 
     assert result == "slurm-certification-guidance"
     assert mock_orchestrator.submit_job.await_count == 1
@@ -167,6 +173,60 @@ def test_missing_certification_warning_names_model_certify_command(monkeypatch, 
     assert "umrs model certify" in warning
     assert "no certify verb exists" not in warning
     assert "writer pending" not in warning
+
+
+@pytest.mark.parametrize(
+    "certification",
+    [
+        pytest.param(
+            {"cert_id": "cert-failed-smoke", "smoke_test_passed": False},
+            id="failed",
+        ),
+        pytest.param({"cert_id": "cert-missing-smoke"}, id="missing"),
+        pytest.param(
+            {"cert_id": "cert-malformed-smoke", "smoke_test_passed": "true"},
+            id="malformed",
+        ),
+    ],
+)
+def test_failed_smoke_certification_blocks_hard_mode(monkeypatch, certification):
+    mock_orchestrator = AsyncMock()
+
+    with pytest.raises(RuntimeError) as exc_info:
+        _submit_with_certification(
+            monkeypatch,
+            "hard",
+            certification=certification,
+            mock_orchestrator=mock_orchestrator,
+        )
+
+    message = str(exc_info.value)
+    assert "Model 'uncertified-model' has no active certification." in message
+    assert "umrs model certify" in message
+    mock_orchestrator.submit_job.assert_not_awaited()
+
+
+def test_failed_smoke_certification_warn_mode_still_provisions(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="umrs.jobs.adapters")
+
+    result, mock_orchestrator = _submit_with_certification(
+        monkeypatch,
+        "warn",
+        certification={"cert_id": "cert-failed-smoke", "smoke_test_passed": False},
+    )
+
+    assert result == "slurm-certification-guidance"
+    assert mock_orchestrator.submit_job.await_count == 1
+    warning = next(
+        record.getMessage()
+        for record in caplog.records
+        if "no active certification" in record.getMessage()
+    )
+    assert "umrs model certify" in warning
+    assert not any(
+        "Certification found for uncertified-model" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 class MockConnection:

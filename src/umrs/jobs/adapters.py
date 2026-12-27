@@ -301,6 +301,11 @@ def _check_active_certification(
         return None
 
 
+def _certification_smoke_passed(certification: dict[str, Any] | None) -> bool:
+    """Return whether certification evidence contains a passing smoke result."""
+    return certification is not None and certification.get("smoke_test_passed") is True
+
+
 def _resolve_roster_defaults(model_name: str) -> dict[str, Any] | None:
     """Load roster defaults for ``model_name`` from the configured pool rosters.
 
@@ -608,7 +613,7 @@ class EndpointProvisionBackend(OrchestratorBackend):
             model_entry,
             launcher_fingerprint=spec.get("launcher_fingerprint", ""),
         )
-        if certification is None:
+        if not _certification_smoke_passed(certification):
             if _CERTIFICATION_MODE == "hard":
                 raise RuntimeError(
                     f"Model '{model_name}' has no active certification. "
