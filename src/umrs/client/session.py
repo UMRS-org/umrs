@@ -30,6 +30,7 @@ from umrs_protocol.workflows import WORKFLOW_TERMINAL_STATUSES
 from umrs.client import (
     files_http,
     job_http,
+    manifest_download,
     model_folder,
     model_http,
     run_inputs,
@@ -346,11 +347,16 @@ class Session:
         *,
         limit: int | None = None,
         cursor: str | None = None,
+        all_pages: bool = False,
     ) -> dict[str, Any]:
         """The native result manifest of a run, without downloading its files."""
         result = send(
             lambda: workflow_http.manifest(
-                self._transport, run_id, limit=limit, cursor=cursor
+                self._transport,
+                run_id,
+                limit=limit,
+                cursor=cursor,
+                all_pages=all_pages,
             ),
             passing=PASSING_FAILURES,
         )
@@ -363,6 +369,17 @@ class Session:
                 request_id=reply.get("request_id"),
             )
         return dict(reply["manifest"])
+
+    def download_manifest(self, run_id: str, dest: PathLike) -> list[Path]:
+        """Download the object-store outputs declared by every manifest page.
+
+        Only declared object keys are fetched; the run prefix is not listed.
+        The returned paths are the local files written below *dest*.
+        """
+        manifest = self.manifest(run_id, all_pages=True)
+        return manifest_download.download_manifest_outputs(
+            self._transport, manifest, dest
+        )
 
     def job_receipt(self, job_id: str) -> dict[str, Any]:
         """The stored receipt of a job, including its native result manifest."""

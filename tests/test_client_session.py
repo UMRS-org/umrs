@@ -507,6 +507,77 @@ def test_native_result_manifest_and_job_receipt(client, gateway, monkeypatch):
     assert all(request.data is None for request in requests)
 
 
+def _assert_manifest_rejections(client, pages, tmp_path, first_key):
+    for name, manifest in (
+        ("empty", {"outputs": []}),
+        (
+            "unsupported",
+            {"outputs": [{"bucket": BUCKET, "key": first_key, "storage": "run_record"}]},
+        ),
+    ):
+        pages[None] = manifest
+        rejected = tmp_path / name
+        with pytest.raises(UMRSError, match="no downloadable object-store outputs") as refused:
+            client.download_manifest(RUN, rejected)
+        assert refused.value.code == "no_downloadable_outputs"
+        assert not rejected.exists()
+
+
+def test_download_manifest_uses_declared_output_files(monkeypatch, tmp_path):
+    first_key = f"runs/{RUN}/first.txt"
+    second_key = f"runs/{RUN}/nested/second.txt"
+    unrelated_key = f"runs/{RUN}/unrelated.txt"
+    pages = {
+        None: {
+            "execution_id": RUN,
+            "outputs": [{"bucket": BUCKET, "key": first_key, "storage": "object_store"}],
+            "outputs_total": 2,
+            "next_cursor": "page-2",
+        },
+        "page-2": {
+            "execution_id": RUN,
+            "outputs": [{"bucket": BUCKET, "key": second_key, "storage": "object_store"}],
+            "outputs_total": 2,
+            "next_cursor": None,
+        },
+    }
+    manifest_requests = []
+
+    def manifest_routes(app):
+        @app.get("/umrs/workflows/executions/{run_id}/manifest")
+        def native_manifest(run_id: str, limit: int = 100, cursor: str | None = None):
+            assert run_id == RUN
+            manifest_requests.append((limit, cursor))
+            return pages[cursor]
+
+    with running_gateway(monkeypatch, manifest_routes) as gateway:
+        client = umrs.client.connect(gateway_url=gateway.url, token=TOKEN)
+        assert client.create_bucket("count-words", "demo") == BUCKET
+        gateway.store.objects.update(
+            {
+                (BUCKET, first_key): b"first",
+                (BUCKET, second_key): b"second",
+                (BUCKET, unrelated_key): b"unrelated",
+            }
+        )
+        dest = tmp_path / "manifest"
+
+        written = client.download_manifest(RUN, dest)
+
+        assert written == [dest / first_key, dest / second_key]
+        assert [path.read_bytes() for path in written] == [b"first", b"second"]
+        assert not (dest / unrelated_key).exists()
+        assert manifest_requests == [(100, None), (100, "page-2")]
+        assert gateway.requests[-4:] == [
+            ("GET", f"/gw/workflows/executions/{RUN}/manifest"),
+            ("GET", f"/gw/workflows/executions/{RUN}/manifest"),
+            ("GET", f"/gw/files/download/{first_key}"),
+            ("GET", f"/gw/files/download/{second_key}"),
+        ]
+
+        _assert_manifest_rejections(client, pages, tmp_path, first_key)
+
+
 def test_a_refusal_carries_status_code_and_request_id(client, monkeypatch):
     refusal = HTTPResult(403, {"message": "needs a plan"}, "workflows.plan_required", "req-7")
     monkeypatch.setattr(session.workflow_http, "run", lambda *_args: refusal)
