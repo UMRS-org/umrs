@@ -334,3 +334,31 @@ class TestStatusChecker:
         result = asyncio.run(register_and_check())
 
         assert result.status == "running"
+
+
+def test_failed_status_preserves_progress_metrics():
+    registry = ModelEvalTaskRegistry()
+    ctx = _ctx()
+    ctx.progress = {
+        "status": "failed",
+        "error": "evaluation failed after partial results",
+        "rows_total": 3,
+        "rows_ok": 2,
+        "rows_failed": 1,
+        "pass_count": 1,
+        "fail_count": 1,
+        "s3_key": "jobs/job-e1/attempt_1/partial-eval-results.jsonl",
+    }
+
+    async def register_and_check():
+        await registry.register(ctx)
+        with patch("umrs.jobs.model_eval.get_eval_registry", return_value=registry):
+            result = await ModelEvalStatusChecker().check_status(_attempt(), _job({}))
+        assert await registry.get(ctx.attempt_id) is None
+        return result
+
+    result = asyncio.run(register_and_check())
+
+    assert result.status == "failed"
+    assert result.exit_reason == "evaluation failed after partial results"
+    assert result.metrics == ctx.progress

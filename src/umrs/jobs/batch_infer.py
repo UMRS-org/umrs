@@ -489,8 +489,11 @@ class BatchInferStatusChecker(BackendStatusChecker):
                 status="cancelled", exit_reason=f"cancelled: {reason}", metrics=metrics
             )
         if state == "failed":
+            metrics = dict(progress)
             await registry.remove(attempt.attempt_id)
-            return AttemptCheckResult.failed(progress.get("error") or "")
+            return AttemptCheckResult(
+                status="failed", exit_reason=progress.get("error") or "", metrics=metrics
+            )
         if state in (None, "running", ""):
             # In-flight or not yet told its first progress row.
             return AttemptCheckResult.running()
