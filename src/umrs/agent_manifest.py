@@ -272,6 +272,13 @@ def build(
         )
     schemas = spec.get("components", {}).get("schemas", {})
     projected_schemas, projection_problems = _project_components(schemas, paths)
+    # Newer FastAPI may add ``format`` to binary uploads. Keep the field's
+    # existing omission in the generic agent contract across library versions.
+    upload_file = (
+        projected_schemas.get("Body_rag_upload", {}).get("properties", {}).get("file")
+    )
+    if isinstance(upload_file, dict):
+        upload_file.pop("format", None)
     subset = {
         "openapi": spec.get("openapi"),
         "info": {
