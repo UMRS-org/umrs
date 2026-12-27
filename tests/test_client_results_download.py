@@ -1,4 +1,4 @@
-"""``umrs workflow results ID --download DIR``, through ``main()``."""
+"""Workflow result and manifest downloads, through ``main()``."""
 
 from __future__ import annotations
 
@@ -142,3 +142,152 @@ def test_json_download_reports_the_downloaded_files(umrs, gateway, tmp_path):
     assert reply["execution_id"] == RUN
     assert reply["bucket"] is None
     assert len(reply["files"]) == 2
+
+
+def _manifest_output(key, *, storage="object_store"):
+    return {
+        "bucket": f"{BUCKET}-output",
+        "key": key,
+        "storage": storage,
+        "role": "final",
+        "step": "count",
+        "partial": False,
+    }
+
+
+def _manifest_page(outputs, *, next_cursor=None, status="succeeded", partial=False):
+    return {
+        "schema_version": 1,
+        "kind": "workflow_run",
+        "execution_id": RUN,
+        "status": status,
+        "partial": partial,
+        "outputs": outputs,
+        "outputs_total": len(outputs),
+        "next_cursor": next_cursor,
+    }
+
+
+def _manifest_pages(gateway, pages):
+    """Serve native manifest pages through the same authenticated gateway."""
+    seen = []
+
+    @gateway.app.get("/umrs/workflows/executions/{execution_id}/manifest")
+    def read_manifest(execution_id: str, limit: int = 100, cursor: str | None = None):
+        assert execution_id == RUN
+        seen.append((limit, cursor))
+        return pages[cursor]
+
+    return seen
+
+
+def test_workflow_manifest_download_saves_declared_outputs(umrs, gateway, tmp_path):
+    _finished_run(gateway)
+    pages = _manifest_pages(
+        gateway,
+        {
+            None: _manifest_page(
+                [_manifest_output("runs/wf-1/counts.csv")], next_cursor="page 2"
+            ),
+            "page 2": _manifest_page([_manifest_output("runs/wf-1/plots/hist.txt")]),
+        },
+    )
+    gateway.requests.clear()
+    destination = tmp_path / "manifest-out"
+
+    code, out, _err = umrs.command(
+        "workflow", "manifest", RUN, "--download", str(destination), "--limit", "1"
+    )
+
+    assert code == 0
+    assert pages == [(1, None), (1, "page 2")]
+    assert (destination / "runs/wf-1/counts.csv").read_bytes() == b"a,1\n"
+    assert (destination / "runs/wf-1/plots/hist.txt").read_bytes() == b"###"
+    assert "Downloaded 2 manifest output(s)" in out
+    assert gateway.count("GET", "/manifest") == 2
+    assert gateway.count("GET", "/files/download/") == 2
+    assert gateway.count("GET", "/files/list") == 0
+
+
+def test_workflow_manifest_download_json_lists_saved_paths(umrs, gateway, tmp_path):
+    _finished_run(gateway)
+    _manifest_pages(
+        gateway,
+        {None: _manifest_page([_manifest_output("runs/wf-1/counts.csv")])},
+    )
+    destination = tmp_path / "json-manifest"
+
+    code, out, _err = umrs.command(
+        "--output", "json", "workflow", "manifest", RUN, "--download", str(destination)
+    )
+
+    reply = json.loads(out)
+    assert code == 0, out
+    saved = destination / "runs" / "wf-1" / "counts.csv"
+    assert reply["files"] == [str(saved)]
+    assert saved.read_bytes() == b"a,1\n"
+
+
+def test_workflow_manifest_download_refusal_has_no_zeromq_fallback(umrs, gateway, tmp_path):
+    _finished_run(gateway)
+    gateway.refusals.append(("GET", f"/executions/{RUN}/manifest", 403))
+    destination = tmp_path / "refused"
+
+    code, out, _err = umrs.command(
+        "workflow", "manifest", RUN, "--download", str(destination)
+    )
+
+    assert code == 1
+    assert "403" in out
+    assert gateway.count("GET", "/manifest") == 1
+    assert gateway.count("GET", "/files/download/") == 0
+    assert not destination.exists()
+
+
+def _rejected_manifest(case):
+    if case == "unfinished":
+        return _manifest_page(
+            [_manifest_output("runs/wf-1/counts.csv")], status="running", partial=True
+        )
+    if case == "unsupported":
+        return _manifest_page(
+            [
+                _manifest_output("runs/wf-1/counts.csv"),
+                _manifest_output("runs/wf-1/record.txt", storage="run_record"),
+            ]
+        )
+    if case == "unsafe":
+        return _manifest_page(
+            [_manifest_output("runs/wf-1/counts.csv"), _manifest_output("../escape.txt")]
+        )
+    return _manifest_page([_manifest_output("same.txt"), _manifest_output("./same.txt")])
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_code"),
+    [
+        ("unfinished", "manifest_unfinished"),
+        ("unsupported", "unsupported_storage"),
+        ("unsafe", "unsafe_path"),
+        ("collision", "unsafe_path"),
+    ],
+)
+def test_workflow_manifest_download_rejects_before_writing(
+    umrs, gateway, tmp_path, case, expected_code
+):
+    _finished_run(gateway)
+    _manifest_pages(gateway, {None: _rejected_manifest(case)})
+    gateway.requests.clear()
+    destination = tmp_path / "rejected"
+
+    code, out, _err = umrs.command(
+        "--output", "json", "workflow", "manifest", RUN, "--download", str(destination)
+    )
+
+    reply = json.loads(out)
+    assert code == 1
+    assert reply["status"] == "error"
+    assert reply["code"] == expected_code
+    assert gateway.count("GET", "/files/download/") == 0
+    assert not destination.exists()
+    assert not (tmp_path / "escape.txt").exists()

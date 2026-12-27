@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from umrs.client.errors import UMRSError
 from umrs.client.http_reply import data_reply
+from umrs.client.manifest_download import download_manifest_outputs
 from umrs.client.transport import GatewayTransport, HTTPResult
 
 _WORKFLOWS = "/umrs/workflows"
@@ -141,6 +144,63 @@ def _remaining_manifest_pages(
         outputs.extend(page.body.get("outputs") or [])
         cursor = page.body.get("next_cursor")
     return replace(first, body={**manifest, "outputs": outputs, "next_cursor": None})
+
+
+def download_manifest(
+    transport: GatewayTransport,
+    execution_id: str,
+    dest: str | Path,
+    *,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """Read every manifest page and download its native object-store outputs."""
+    reply = cli_reply(
+        "manifest",
+        manifest(transport, execution_id, limit=limit, all_pages=True),
+    )
+    if reply["status"] != "ok":
+        return reply
+    native = reply["manifest"]
+    try:
+        _require_finished_object_manifest(native)
+        files = download_manifest_outputs(transport, native, dest)
+    except UMRSError as exc:
+        return {
+            "status": "error",
+            "message": exc.message,
+            "code": exc.code,
+            "http_status": exc.http_status,
+            "request_id": exc.request_id,
+            "execution_id": execution_id,
+        }
+    return {
+        "status": "ok",
+        "execution_id": execution_id,
+        "manifest": native,
+        "download_dir": str(Path(dest).expanduser()),
+        "files": [str(path) for path in files],
+    }
+
+
+def _require_finished_object_manifest(native: Any) -> None:
+    """Fail before the downloader plans or writes an incomplete native result."""
+    if not isinstance(native, dict):
+        raise UMRSError("The result manifest is not an object", code="unexpected_reply")
+    if native.get("partial") or native.get("status") != "succeeded":
+        raise UMRSError(
+            "The workflow manifest is unfinished; nothing was downloaded",
+            code="manifest_unfinished",
+        )
+    outputs = native.get("outputs") or []
+    if not isinstance(outputs, list) or any(
+        not isinstance(output, dict) or output.get("storage") != "object_store"
+        for output in outputs
+    ):
+        raise UMRSError(
+            "The workflow manifest contains unsupported storage entries; "
+            "nothing was downloaded",
+            code="unsupported_storage",
+        )
 
 
 def cancel(transport: GatewayTransport, execution_id: str) -> HTTPResult:
