@@ -189,14 +189,14 @@ def _mismatched_counts(bundle_path: Path, manifest: dict[str, Any]) -> list[str]
 def uncovered_tables(
     bundle_path: Path, manifest: dict[str, Any], files: list[str]
 ) -> list[str]:
-    """Non-empty table files a signed manifest does not cover: not named in
-    ``tables`` at all, or unpinned while the manifest pins another table."""
+    """Table files a signed manifest does not cover: not named in ``tables``
+    at all, or unpinned while the manifest pins another table."""
     entries = _entries(manifest)
     pins = any(entry.get("sha256") for entry in entries.values())
     out = []
     for name in sorted(set(files)):
         path = table_file(bundle_path, name)
-        if not path.is_file() or path.stat().st_size == 0:
+        if not path.is_file():
             continue
         entry = entries.get(name)
         if entry is None or (pins and not entry.get("sha256")):
