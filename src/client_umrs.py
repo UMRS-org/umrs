@@ -4860,6 +4860,17 @@ def _action_workflow_https(ctx) -> int:
         return _action_visualize_workflow_https(ctx)
     if action == "logs":
         return _action_workflow_logs_https(ctx)
+    if action == "manifest" and getattr(ctx.args, "download", None) is not None:
+        return _run_https_command(
+            ctx,
+            lambda transport: workflow_http.download_manifest(
+                transport,
+                ctx.args.execution_id,
+                ctx.args.download,
+                limit=ctx.args.limit,
+            ),
+            _print_workflow_manifest_download,
+        )
     show = {
         "run": _print_workflow_run,
         "status": _print_workflow_status,
@@ -6265,6 +6276,13 @@ def _print_workflow_triggers(parsed: dict) -> None:
 def _print_workflow_manifest(parsed: dict) -> None:
     """Print all native references; reading the manifest downloads no files."""
     print(_json.dumps(parsed["manifest"], indent=2, default=str))
+
+
+def _print_workflow_manifest_download(parsed: dict) -> None:
+    files = parsed.get("files") or []
+    print(f"{_green('✓')} Downloaded {len(files)} manifest output(s)")
+    for path in files:
+        print(f"  {path}")
 
 
 def _print_workflow_errors(parsed: dict) -> None:

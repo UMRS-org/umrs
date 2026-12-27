@@ -591,6 +591,12 @@ def configure_workflow_manifest_parser(parser: argparse.ArgumentParser) -> None:
         dest="all_pages",
         help="Read every output page (cannot be used with --cursor)",
     )
+    parser.add_argument(
+        "--download",
+        default=None,
+        metavar="DIR",
+        help="Download every object-store output in the finished manifest into DIR",
+    )
 
 
 def configure_workflow_executions_parser(parser: argparse.ArgumentParser) -> None:
