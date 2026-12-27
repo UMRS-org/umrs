@@ -134,13 +134,23 @@ def cron_matches(expr: str, dt: datetime) -> bool:
     parts = expr.strip().split()
     if len(parts) != 5:
         return False
+    if validate_cron(expr):
+        return False
     minute, hour, dom, month, dow = parts
+    dom_matches = _cron_field_matches(dom, dt.day)
+    dow_matches = _cron_field_matches(dow, (dt.weekday() + 1) % 7)  # Cron: Sun=0
+    if dom == "*":
+        day_matches = dow_matches
+    elif dow == "*":
+        day_matches = dom_matches
+    else:
+        # Standard cron uses OR when both day fields are restricted.
+        day_matches = dom_matches or dow_matches
     return (
         _cron_field_matches(minute, dt.minute)
         and _cron_field_matches(hour, dt.hour)
-        and _cron_field_matches(dom, dt.day)
         and _cron_field_matches(month, dt.month)
-        and _cron_field_matches(dow, dt.weekday())  # Python: Mon=0
+        and day_matches
     )
 
 
