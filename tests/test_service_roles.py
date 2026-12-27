@@ -5,9 +5,18 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from test_infer_proxy import _FakePool
 from umrs.jobs import knowledge_adapters as ka
 from umrs.knowledge import ocr as ocr_module
 from umrs.knowledge import service_roles
+from umrs.shared import endpoint_locality
+
+
+@pytest.fixture(autouse=True)
+def registered_project(monkeypatch):
+    """The default project in these route tests is registered and non-sensitive."""
+    pool = _FakePool({"p": "non_sensitive"})
+    monkeypatch.setattr(endpoint_locality, "_default_pool", lambda: pool)
 
 
 def _site(monkeypatch: pytest.MonkeyPatch, mapping: dict | None) -> None:

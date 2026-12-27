@@ -331,6 +331,12 @@ class World:
                 summary=self.text, deterministic_summary=self.text, tags=[self.phrase],
                 filename_signals=[self.phrase], facets={"by": self.person}, node_id=node,
             )  # fmt: skip
+        _insert(
+            "catalog_regions", region_id=f"region-{t}", project_id=project,
+            derived_from_key=self.key, region_kind="page", region_index=0, page=1,
+            content_sha256=self.hash, node_id=self.sem, extractor=self.person,
+            extractor_version="1", attrs={"text": self.text},
+        )
 
     def _people(self) -> None:
         """Rows that name the person and not the document."""

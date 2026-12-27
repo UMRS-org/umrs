@@ -520,6 +520,8 @@ def test_each_run_gets_the_tighter_of_the_project_and_loop_caps():
 def _real_service(tmp_path: Path, store: PolicyRuleStore, jobs: Any = None) -> FrontendVenueService:
     """A real venue service over the route-test fakes (no podman, no DB)."""
     broker = SecretBroker()
+    pool = _Pool()
+    pool.projects = {"proj-x": "non_sensitive"}
     return FrontendVenueService(
         config=FrontendVenueConfig.from_env(READY_ENV),
         broker=broker,
@@ -529,7 +531,7 @@ def _real_service(tmp_path: Path, store: PolicyRuleStore, jobs: Any = None) -> F
             podman=TokenPodman(),
             session_root=tmp_path / "plan-loop",
         ),
-        pool=_Pool(),
+        pool=pool,
         sealed_store=FakeSealed({("alice", "openai-main"): _meta("openai-main")}),
         job_store=jobs if jobs is not None else VenueJobStore(),
         site_name="rccs",

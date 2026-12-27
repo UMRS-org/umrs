@@ -301,6 +301,13 @@ _ALIASES = "(t.content->'aliases_reviewed')"
 
 #: A document or a node: what is linked to it, before the node itself.
 LINKED_STEPS: tuple[Step, ...] = (
+    # A region is derived data: remove it with its node or source bytes.
+    Step(
+        "regions", "catalog_regions", "t.region_id",
+        f"{_OWN_PROJECT} AND (t.node_id = ANY(@nodes::text[]) "
+        "OR t.derived_from_key = ANY(@object_keys::text[]) "
+        "OR t.content_sha256 = ANY(@hashes::text[]))",
+    ),
     _erase(
         "proposals", "knowledge_graph_proposals", "t.proposal_id",
         f"t.target_graph_id IN {_MY_GRAPHS} AND "
@@ -687,6 +694,10 @@ PERSON_STEPS: tuple[Step, ...] = (
     _person("catalog_objects", "t.s3_key",
             ("owner", "summary", "deterministic_summary", "perception_summary", "error_note"),
             ("tags", "filename_signals", "facets"), name="catalog"),
+    # The source key and node id stay intact for their foreign keys; attrs is
+    # free-form region metadata and can carry a person's identifier.
+    _person("catalog_regions", "t.region_id", ("extractor", "extractor_version"),
+            ("attrs",), scope=_OWN_PROJECT),
     _person("object_provenance", "t.bucket || '|' || t.key || '|' || t.etag",
             ("uploader",), ("source_ref",)),
     # The cache names no project; an entry is computed again when it is needed.
@@ -1376,6 +1387,11 @@ def _as_dict(value: Any) -> dict[str, Any]:
 _SHA256 = re.compile("[0-9a-f]{64}")
 
 
+def _content_hashes(rows: list[Any]) -> list[str]:
+    """The non-empty artifact hashes used by catalog region provenance."""
+    return sorted({str(row[1]) for row in rows if str(row[1] or "")})
+
+
 def _files(rows: list[Any], project_id: str) -> list[ObjectTarget]:
     """The files the documents name, and the content key of their bytes: an
     erased row names no file, but an old import may have stored it again."""
@@ -1410,6 +1426,7 @@ async def _resolve_artifact(conn: Any, target: Target) -> Plan:
         "irs": irs,
         "mentions": [_mention(i) for i in documents],
         "object_keys": [f.key for f in files],
+        "hashes": _content_hashes(rows),
         "kept_files": [],
         **await _node_values(conn, nodes),
     }
@@ -1425,6 +1442,8 @@ async def _resolve_node(conn: Any, target: Target) -> Plan:
         "project": target.project_id,
         "mentions": [_mention(target.id)],
         "shown_id": await conn.fetchval("SELECT knowledge_redacted_id($1)", target.id),
+        "object_keys": [],
+        "hashes": [],
         **await _node_values(conn, [str(r[0]) for r in rows]),
     }
     documents = sorted({str(r[1]) for r in rows if r[1]})
