@@ -5249,6 +5249,48 @@ def _action_job_zmq_entry(ctx) -> int:
     return _action_job(ctx)
 
 
+def _job_receipt_download(transport, args) -> dict:
+    """Read a receipt and download only its native object-store outputs."""
+    from umrs.client import job_http
+    from umrs.client.errors import UMRSError
+    from umrs.client.manifest_download import download_manifest_outputs
+
+    reply = job_http.get_job_receipt(transport, args.job_id)
+    if reply.get("status") != "ok":
+        return reply
+    receipt = reply.get("receipt")
+    manifest = receipt.get("result_manifest") if isinstance(receipt, dict) else None
+    if not isinstance(manifest, dict):
+        return {
+            "status": "error",
+            "message": f"Job {args.job_id} has no result manifest to download.",
+            "code": "result_manifest_missing",
+        }
+    try:
+        files = download_manifest_outputs(transport, manifest, args.download)
+    except UMRSError as exc:
+        return {
+            "status": "error",
+            "message": exc.message,
+            "code": exc.code,
+            "http_status": exc.http_status,
+            "request_id": exc.request_id,
+        }
+    return {
+        "status": "ok",
+        "job_id": args.job_id,
+        "download_dir": str(Path(args.download).expanduser()),
+        "files": [str(path) for path in files],
+    }
+
+
+def _print_job_receipt_download(parsed: dict) -> None:
+    files = parsed.get("files") or []
+    print(f"{_green('✓')} Downloaded {len(files)} manifest output(s)")
+    for path in files:
+        print(f"  {path}")
+
+
 def _action_job_https(ctx) -> int:
     """``umrs job list | status | cancel | receipt`` over HTTPS."""
     from umrs.client import job_http
@@ -5265,6 +5307,12 @@ def _action_job_https(ctx) -> int:
             ctx, lambda transport: job_http.get_job(transport, args.job_id), _print_job_status
         )
     if args.job_action == "receipt":
+        if getattr(args, "download", None) is not None:
+            return _run_https_command(
+                ctx,
+                lambda transport: _job_receipt_download(transport, args),
+                _print_job_receipt_download,
+            )
         if getattr(args, "manifest", False):
             return _run_https_command(
                 ctx,
