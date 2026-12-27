@@ -45,7 +45,6 @@ GATED = {
             "knowledge/retrieval/dense.py::_FROM",
             "knowledge/retrieval/dense.py::_LEGACY_TAIL",
             "knowledge/retrieval/calibrate.py::_PROBE_SQL",
-            "knowledge/retrieval/calibrate.py::_COUNT_SQL",
             "knowledge/retrieval/graph_lane.py::_SCOPE_SQL",
             "knowledge/retrieval/graph_lane.py::_LINK_SQL",
             "knowledge/retrieval/graph_lane.py::_HOP_SQL",

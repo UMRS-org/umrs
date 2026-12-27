@@ -372,8 +372,8 @@ class FakeDB:
                 rows.append((node.node_id, min(1.0 - float(vector @ q) for q in queries)))
         return rows
 
-    def _probes(self, _sql: str, params: list[Any]) -> list[tuple]:
-        scope = self.corpus.embedded(_space(params), chunks_only=True)
+    def _probes(self, sql: str, params: list[Any]) -> list[tuple]:
+        scope = self.corpus.embedded(_space(params, sql), chunks_only=True)
         rows = []
         for index, literal in zip(params[-2], params[-1], strict=True):
             probe = _literal(literal)
