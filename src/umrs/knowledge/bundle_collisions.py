@@ -179,7 +179,7 @@ def _mismatched_counts(bundle_path: Path, manifest: dict[str, Any]) -> list[str]
         with path.open(encoding="utf-8") as handle:
             actual = sum(1 for line in handle if line.strip())
         declared = entry.get("count")
-        if actual != declared:
+        if type(declared) is not int or declared < 0 or actual != declared:
             mismatched.append(
                 f"{name or '(unnamed)'} (declared {declared!r}, found {actual})"
             )
