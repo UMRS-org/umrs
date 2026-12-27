@@ -707,6 +707,7 @@ PERSON_STEPS: tuple[Step, ...] = (
         ("subject", "property", "qualifier", "statement", "source_section", "method", "created_by"),
         ("value", "source_span", "evidence_refs"),
         name="claims",
+        scope=f"{_OWN_PROJECT} AND NOT ({_CLAIM_NAMED_TARGET})",
         instead={"unit": "NULL", "lifecycle": "'retracted'", "updated_at": "now()"},
     ),
     _person("knowledge_ir", "t.ir_id", (), ("content",), name="ir",
