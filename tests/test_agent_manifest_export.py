@@ -55,6 +55,51 @@ def test_real_response_provenance_survives_generic_request_filtering():
     )
 
 
+def test_upload_field_keeps_its_omitted_format_across_library_versions():
+    """New FastAPI adds file.format; the generic contract omits it."""
+    spec = {
+        "openapi": "3.1.0",
+        "info": {},
+        "paths": {
+            "/umrs/rag/upload": {
+                "post": {
+                    "operationId": "rag_upload",
+                    "requestBody": {
+                        "content": {
+                            "multipart/form-data": {
+                                "schema": {"$ref": "#/components/schemas/Body_rag_upload"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/UploadReceipt"}
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "Body_rag_upload": {
+                    "properties": {"file": {"type": "string", "format": "binary"}}
+                },
+                "UploadReceipt": {"properties": {"status": {"type": "string"}}},
+            }
+        },
+    }
+    _, document, problems = manifest.build(
+        spec, {"version": 1, "operations": [{"operation_id": "rag_upload"}]}
+    )
+    assert problems == []
+    upload = document["components"]["schemas"]["Body_rag_upload"]
+    assert upload["properties"]["file"] == {"type": "string"}
+
+
 def test_cross_version_comparison_is_not_a_shape_check(monkeypatch):
     committed = json.dumps(
         {
