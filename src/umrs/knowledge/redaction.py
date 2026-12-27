@@ -38,6 +38,8 @@ skills, compiled_skills      compiled from the document: replaced, disabled
 vocabulary gaps              a gap whose sample is an erased node is deleted
 write batches                the list of violations that names the target
 knowledge_events             details and source; ids, actor and times stay
+knowledge_claims             statement, subject, source, method and evidence
+                             are erased; the claim row and history ids stay
 catalog_objects,             rows of a deleted file go; a catalog row linked
 object_provenance            to the document loses its summaries and tags
 catalog_regions              rows derived from the document or node go; person
@@ -269,10 +271,10 @@ def _erase(
 
 
 #: Moves a node to a hashed id; its edges and vectors go with the old row.
-_REPLACE_NODES_SQL = """WITH gone AS (
-    DELETE FROM knowledge_nodes t
-     WHERE t.node_id = ANY(@keys::text[]) AND t.project_id = @project RETURNING t.*)
-INSERT INTO knowledge_nodes
+# The claim FK is RESTRICT, so replacement, claim remapping and deletion are
+# separate transactional steps: the replacement must exist before claims move,
+# and every claim must move before the old node can be deleted.
+_INSERT_NODES_SQL = """INSERT INTO knowledge_nodes
     (node_id, project_id, label, node_type, node_class, content, content_hash, graph_id,
      visibility, status, confidence, created_at, updated_at, scope_path,
      discard_event, invalidated_at, invalid_reason)
@@ -282,8 +284,12 @@ SELECT knowledge_redacted_id(node_id), project_id, '[redacted]', node_type, node
            'document_id', content->'document_id')), '', graph_id,
        visibility, status, confidence, created_at, now(), scope_path,
        discard_event, now(), 'redacted'
-  FROM gone
+  FROM knowledge_nodes t
+ WHERE t.node_id = ANY(@keys::text[]) AND t.project_id = @project
 ON CONFLICT (node_id) DO NOTHING"""
+
+_DELETE_NODES_SQL = """DELETE FROM knowledge_nodes t
+ WHERE t.node_id = ANY(@keys::text[]) AND t.project_id = @project"""
 
 _ERASE_NODE = f"""label = {_M}, attrs = '{{}}'::jsonb, search_text = NULL,
     natural_key = NULL, content_hash = '', updated_at = now(),
@@ -299,10 +305,66 @@ _RELATIONS = "('part_of', 'mentions', 'contains', 'defines', 'produced_by', 'cau
 _ERASE_EDGE = f"""content = {_ERASED}, relation_type = CASE
     WHEN t.relation_type IN {_RELATIONS} THEN t.relation_type ELSE 'redacted' END"""
 
+_CLAIM_REDACTED = f"""(
+    t.lifecycle = 'retracted' AND t.subject = {_M} AND t.property = {_M}
+    AND t.qualifier = '' AND t.value = {_ERASED} AND t.unit IS NULL
+    AND t.statement = {_M} AND t.source_section IS NULL AND t.source_span IS NULL
+    AND t.method = '' AND t.evidence_refs = '[]'::jsonb AND t.created_by = ''
+)"""
+_CLAIM_PENDING = f"""(NOT {_CLAIM_REDACTED} OR (
+    t.node_id = ANY(@named_nodes::text[])
+    AND knowledge_redacted_id(t.node_id) <> t.node_id))"""
+_CLAIM_NODE_ID = """CASE WHEN t.node_id = ANY(@named_nodes::text[])
+    THEN knowledge_redacted_id(t.node_id) ELSE t.node_id END"""
+_CLAIM_SETS = {
+    "subject": _M,
+    "property": _M,
+    "qualifier": "''",
+    "value": _ERASED,
+    "unit": "NULL",
+    "statement": _M,
+    "source_section": "NULL",
+    "source_span": "NULL",
+    "method": "''",
+    "lifecycle": "'retracted'",
+    "evidence_refs": "'[]'::jsonb",
+    "created_by": "''",
+    # A fully erased row with an old node FK is selected once for the remap.
+    "updated_at": f"CASE WHEN {_CLAIM_PENDING} THEN now() ELSE t.updated_at END",
+}
+_CLAIM_REPLACE_SETS = {"node_id": _CLAIM_NODE_ID, **_CLAIM_SETS}
+_CLAIM_TEXT = "concat_ws(' ', t.subject, t.property, t.qualifier, t.statement, t.source_section, t.method, t.created_by, t.value::text, t.source_span::text, t.evidence_refs::text)"
+_CLAIM_LABELS = f"""EXISTS (
+    SELECT 1 FROM unnest(@claim_labels::text[]) AS claim_label(label)
+     WHERE strpos({_CLAIM_TEXT}, claim_label.label) > 0)"""
+_CLAIM_NODE_TEXT = f"""EXISTS (
+    SELECT 1 FROM unnest(@nodes::text[]) AS claim_node(id)
+     WHERE strpos({_CLAIM_TEXT}, claim_node.id) > 0)"""
+_CLAIM_NAMED_TEXT = f"""EXISTS (
+    SELECT 1 FROM unnest(@named_nodes::text[]) AS claim_node(id)
+     WHERE strpos({_CLAIM_TEXT}, claim_node.id) > 0)"""
+_CLAIM_TARGET = f"""{_OWN_PROJECT} AND (
+    t.node_id = ANY(@nodes::text[]) OR t.subject = ANY(@nodes::text[])
+    OR t.evidence_refs ?| @nodes::text[] OR t.evidence_refs ?| @artifacts::text[]
+    OR {_naming('subject', 'property', 'qualifier', 'statement', 'source_section', 'method', 'created_by', 'value', 'source_span', 'evidence_refs')}
+    OR {_CLAIM_NODE_TEXT} OR {_CLAIM_LABELS})"""
+_CLAIM_NAMED_TARGET = f"""{_OWN_PROJECT} AND (
+    t.node_id = ANY(@named_nodes::text[]) OR t.subject = ANY(@named_nodes::text[])
+    OR t.evidence_refs ?| @named_nodes::text[] OR t.evidence_refs ?| @documents::text[]
+    OR {_CLAIM_NAMED_TEXT} OR {_CLAIM_LABELS})"""
+
+
+def _claim_step(where: str, name: str = "claims", *, replace: bool = False) -> Step:
+    """Erase a claim, optionally after its replacement node exists."""
+    sets = _CLAIM_REPLACE_SETS if replace else _CLAIM_SETS
+    return _erase(name, "knowledge_claims", "t.claim_id", where, sets)
+
+
 _ALIASES = "(t.content->'aliases_reviewed')"
 
 #: A document or a node: what is linked to it, before the node itself.
 LINKED_STEPS: tuple[Step, ...] = (
+    _claim_step(_CLAIM_TARGET),
     _erase(
         "proposals", "knowledge_graph_proposals", "t.proposal_id",
         f"t.target_graph_id IN {_MY_GRAPHS} AND "
@@ -392,7 +454,13 @@ NODE_STEPS: tuple[Step, ...] = (
     Step(
         "nodes_replaced", "knowledge_nodes", "t.node_id",
         f"{_OWN_PROJECT} AND t.node_id = ANY(@named_nodes::text[])",
-        sql=_REPLACE_NODES_SQL,
+        sql=_INSERT_NODES_SQL,
+    ),
+    _claim_step(_CLAIM_NAMED_TARGET, name="claims_replaced", replace=True),
+    Step(
+        "nodes_deleted", "knowledge_nodes", "t.node_id",
+        f"{_OWN_PROJECT} AND t.node_id = ANY(@named_nodes::text[])",
+        sql=_DELETE_NODES_SQL,
     ),
     Step(
         "nodes", "knowledge_nodes", "t.node_id",
@@ -610,7 +678,13 @@ PERSON_STEPS: tuple[Step, ...] = (
     Step(
         "nodes_replaced", "knowledge_nodes", "t.node_id",
         f"{_OWN_PROJECT} AND t.node_id = ANY(@named_nodes::text[])",
-        sql=_REPLACE_NODES_SQL,
+        sql=_INSERT_NODES_SQL,
+    ),
+    _claim_step(_CLAIM_NAMED_TARGET, name="claims_replaced", replace=True),
+    Step(
+        "nodes_deleted", "knowledge_nodes", "t.node_id",
+        f"{_OWN_PROJECT} AND t.node_id = ANY(@named_nodes::text[])",
+        sql=_DELETE_NODES_SQL,
     ),
     Step(
         "nodes", "knowledge_nodes", "t.node_id",
@@ -628,6 +702,13 @@ PERSON_STEPS: tuple[Step, ...] = (
     ),
     _person("knowledge_edges", "t.edge_id", ("relation_type",), ("content",), name="edges",
             scope=f"{_OWN_PROJECT} AND NOT {_TOUCHES.format('named_nodes')}"),
+    _person(
+        "knowledge_claims", "t.claim_id",
+        ("subject", "property", "qualifier", "statement", "source_section", "method", "created_by"),
+        ("value", "source_span", "evidence_refs"),
+        name="claims",
+        instead={"unit": "NULL", "lifecycle": "'retracted'", "updated_at": "now()"},
+    ),
     _person("knowledge_ir", "t.ir_id", (), ("content",), name="ir",
             scope=f"t.artifact_id IN {_PROJECT_ARTIFACTS}"),
     Step(
@@ -1376,10 +1457,14 @@ def _mention(target_id: str) -> str:
 
 async def _node_values(conn: Any, nodes: list[str]) -> dict[str, Any]:
     rows = await conn.fetch(_NAMED_SQL, nodes)
+    labels = await conn.fetch(
+        "SELECT label FROM knowledge_nodes WHERE node_id = ANY($1::text[])", nodes
+    )
     return {
         "nodes": nodes,
         "named_nodes": [str(r[0]) for r in rows],
         "labels": sorted({str(r[1]) for r in rows if str(r[1] or "").strip()}),
+        "claim_labels": sorted({str(r[0]) for r in labels if str(r[0] or "").strip()}),
     }
 
 
@@ -1422,6 +1507,7 @@ async def _resolve_artifact(conn: Any, target: Target) -> Plan:
     values = {
         "project": target.project_id,
         "artifacts": ids,
+        "documents": ids,
         "irs": irs,
         "mentions": [_mention(i) for i in documents],
         "object_keys": [f.key for f in files],
@@ -1438,11 +1524,13 @@ async def _resolve_node(conn: Any, target: Target) -> Plan:
         raise TargetNotFound(f"no node {target.id!r} in project {target.project_id!r}")
     values = {
         "project": target.project_id,
+        "artifacts": [],
         "mentions": [_mention(target.id)],
         "shown_id": await conn.fetchval("SELECT knowledge_redacted_id($1)", target.id),
         **await _node_values(conn, [str(r[0]) for r in rows]),
     }
     documents = sorted({str(r[1]) for r in rows if r[1]})
+    values["documents"] = documents
     return Plan(target, (*LINKED_STEPS, *NODE_STEPS), values, documents=documents)
 
 
@@ -1500,6 +1588,8 @@ async def _resolve_person(conn: Any, target: Target) -> Plan:
     }
     named = await _read(conn, _PERSON_NODES_SQL, values)
     values["named_nodes"] = [str(r[0]) for r in named]
+    values["labels"] = sorted({str(r[1]) for r in named if str(r[1] or "").strip()})
+    values["claim_labels"] = values["labels"]
     held = {str(r[0]) for r in await _read(conn, _NAMING_DOCUMENTS_SQL, values)}
     recording = {str(r[0]) for r in await _read(conn, _RECORDING_DOCUMENTS_SQL, values)}
     values["held"] = sorted(held)

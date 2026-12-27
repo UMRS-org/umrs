@@ -246,6 +246,17 @@ class World:
     def _records(self) -> None:
         t, project = self.tag, self.project
         _insert(
+            "knowledge_claims", claim_id=f"claim-{t}", project_id=project,
+            graph_id=self.graph, node_id=self.sem, kind="hypothesis",
+            subject=self.sem, property="r4:states", qualifier="",
+            value={"text": self.text}, unit=None, polarity="positive",
+            statement=self.text, stated_at=_later(),
+            source_section=self.phrase, source_span={"text": self.text},
+            method=self.person, lifecycle="current", superseded_by=None,
+            revision_of=None, evidence_refs=[self.sem, self.art],
+            created_by=self.person,
+        )  # fmt: skip
+        _insert(
             "knowledge_graph_proposals", proposal_id=f"prop-{t}", target_graph_id=self.graph,
             reason=f"add {self.phrase}", source_artifacts=[self.art],
             proposed_operations=[{"node_id": self.sem, "label": self.phrase}],
@@ -528,7 +539,11 @@ def _clean(made: list[World]) -> None:
     async def go() -> None:
         async with _Acquired() as conn, conn.transaction():
             await conn.execute("SELECT set_config('umrs.redacting', 'on', true)")
-            for table in sorted(REACHED, key=_LAST.__contains__):
+            # Claims retain their node linkage until the dependent rows are
+            # removed; the remaining tables keep the established ordering.
+            for table in sorted(
+                REACHED, key=lambda table: (table != "knowledge_claims", _LAST.__contains__(table))
+            ):
                 await conn.execute(
                     f"DELETE FROM {table} t WHERE t::text ~ $1",  # noqa: S608
                     tags,
@@ -856,6 +871,9 @@ def test_a_tombstone_is_not_deleted(world) -> None:
 
     w = world()
     w.redact("artifact")
+    # The durable claim fixture references its replacement node; remove that
+    # dependent fixture row before testing the node tombstone itself.
+    sql("DELETE FROM knowledge_claims WHERE project_id = $1", w.project)
     sql("DELETE FROM knowledge_nodes WHERE project_id = $1", w.project)
     assert w.value("SELECT count(*) FROM knowledge_nodes WHERE content->>'artifact_id' = $1") == 3
     with pytest.raises(asyncpg.PostgresError, match="knowledge redacted"):
@@ -1215,6 +1233,7 @@ def rag(world, sync_pool) -> Any:
     sql("UPDATE knowledge_nodes SET search_text = 'zed99 said so' WHERE node_id = $1", chunk)
     yield SimpleNamespace(world=w, artifact=f"artifact-rag-{document}", chunk=chunk)
     sql_redacting("DELETE FROM knowledge_edges WHERE source_id = $1", chunk)
+    sql_redacting("DELETE FROM knowledge_claims WHERE project_id = $1", w.project)
     sql_redacting("DELETE FROM knowledge_nodes WHERE project_id = $1", w.project)
 
 

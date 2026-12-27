@@ -210,6 +210,8 @@ def _assert_claim_columns(table_sql: str) -> None:
         for state in ("candidate", "current", "superseded", "retracted")
     )
     assert re.search(r"\bnode_id\s+TEXT\s+NOT\s+NULL\s+UNIQUE\b", table_sql, re.IGNORECASE)
+    # Claim-subclass vocabulary belongs to the ontology, including hypothesis.
+    assert not re.search(r"\bkind\s+TEXT\s+NOT\s+NULL\s+CHECK\b", table_sql, re.IGNORECASE)
 
 
 def _assert_claim_indexes(sql: str) -> None:

@@ -18,11 +18,9 @@ CREATE TABLE IF NOT EXISTS knowledge_claims (
     project_id      TEXT NOT NULL,
     graph_id        TEXT NOT NULL,
     node_id         TEXT NOT NULL UNIQUE,
-    kind            TEXT NOT NULL
-                    CHECK (kind IN (
-                        'finding', 'decision', 'negative_result',
-                        'parameter_effect', 'measurement', 'retraction',
-                        'assumption', 'open_question')),
+    -- The ontology owns Claim-subclass validation; do not duplicate its
+    -- evolving vocabulary (which includes hypothesis) in a second SQL enum.
+    kind            TEXT NOT NULL,
     subject         TEXT NOT NULL,
     property        TEXT NOT NULL,
     qualifier       TEXT NOT NULL DEFAULT '',
