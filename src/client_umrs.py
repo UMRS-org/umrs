@@ -4441,6 +4441,11 @@ def _print_job_receipt(parsed: dict) -> None:
         print(f"  warning: {warning.get('section', 'receipt')}: {warning.get('reason', warning)}")
 
 
+def _print_job_result_manifest(parsed: dict) -> None:
+    """Print native result references without downloading output contents."""
+    print(_json.dumps(parsed["result_manifest"], indent=2, default=str))
+
+
 def _action_job(ctx):
     args = ctx.args
     client_id = _resolve_control_client_id(ctx.user)
@@ -5229,6 +5234,12 @@ def _action_job_https(ctx) -> int:
             ctx, lambda transport: job_http.get_job(transport, args.job_id), _print_job_status
         )
     if args.job_action == "receipt":
+        if getattr(args, "manifest", False):
+            return _run_https_command(
+                ctx,
+                lambda transport: job_http.get_job_result_manifest(transport, args.job_id),
+                _print_job_result_manifest,
+            )
         return _run_https_command(
             ctx,
             lambda transport: job_http.get_job_receipt(transport, args.job_id),
