@@ -83,13 +83,13 @@ def test_the_dense_and_lexical_scopes_read_only_live_chunks(spec):
 
 
 def test_the_calibrated_null_and_the_graph_hop_share_the_dense_scope():
-    """calibrate and graph_lane build their WHERE from dense.scope_clause."""
+    """calibrate and graph_lane use the same chunk scope as the dense lane."""
     import inspect
 
     from umrs.knowledge.retrieval import graph_lane
 
-    assert "scope_clause(spec, model)" in inspect.getsource(calibrate.scope_signature)
-    assert "scope_clause(spec, model)" in inspect.getsource(calibrate.probe_cosines)
+    assert "chunk_scope_clause(spec)" in inspect.getsource(calibrate.scope_signature)
+    assert "chunk_scope_clause(spec)" in inspect.getsource(calibrate.probe_cosines)
     assert "scope_clause(spec, model)" in inspect.getsource(graph_lane)
 
 
