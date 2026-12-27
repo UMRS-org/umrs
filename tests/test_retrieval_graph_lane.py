@@ -23,6 +23,7 @@ import os
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from space_registry_fake import REGISTRY_MARKER, registry_row
 from umrs.api import rag as rag_api
 from umrs.api import rag_retrieve, rag_spine
 from umrs.jobs import knowledge_adapters as ka
@@ -109,7 +110,18 @@ class FakePool:
     """psycopg2's pool shape; answers each statement by its marker and
     records every call (sql, params)."""
 
-    def __init__(self, *, exists=True, link=LIVE_ROWS, hop=(), fail=None, scope=None):
+    def __init__(
+        self, *, exists=True, link=LIVE_ROWS, hop=(), fail=None, scope=None, registry=None
+    ):
+        self.registry = (
+            [
+                registry_row(
+                    "e5_base_v2", "/models/e5-base-v2", 2, legacy_names=("e5-base-v2",)
+                )
+            ]
+            if registry is None
+            else list(registry)
+        )
         self.answers = {
             "graph:scope": [scope or (False, 59 if exists else 0)],
             "graph:link": list(link),
@@ -126,12 +138,23 @@ class FakePool:
 
     def answer(self, sql, params):
         self.calls.append((sql, list(params or ())))
+        if REGISTRY_MARKER in sql:
+            return list(self.registry)
         if self.fail and self.fail in sql:
             raise RuntimeError("statement timeout on host db.internal for user umrs")
+        if "graph:hop" in sql:
+            return _hop_rows(self.answers["graph:hop"], params[-4])
         return next((rows for marker, rows in self.answers.items() if marker in sql), [])
 
     def statements(self, marker):
         return [(sql, params) for sql, params in self.calls if marker in sql]
+
+
+def _hop_rows(rows, document):
+    return sorted(
+        (row for row in rows if json.loads(row[1]).get("artifact_id") == document),
+        key=lambda row: row[2],
+    )[:1]
 
 
 class _Conn:
@@ -402,12 +425,12 @@ def test_a_nested_pair_is_no_bridge_but_an_apart_pair_bridges_its_difference():
 # ── the lane over its statements ────────────────────────────────────────────
 
 
-def _lane(pool, spec=None, kept=(LDH,), vector=(1.0, 0.0)):
+def _lane(pool, spec=None, kept=(LDH,), vector=(1.0, 0.0), model="/models/e5-base-v2"):
     return graph_lane.bridge_lane(
         pool,
         spec or _spec(),
         vector=list(vector) if vector else None,
-        model="/models/e5-base-v2",
+        model=model,
         kept=_kept(*kept),
     )
 
@@ -423,8 +446,31 @@ def test_the_lane_adds_at_most_two_bridges_closest_first():
     assert lane.status == "ok" and lane.info["fired"] is True
     assert [c.artifact_id for c in lane.candidates] == [ZEOLITES[1], ZEOLITES[0]]
     assert [c.lane_ranks for c in lane.candidates] == [{"graph": 1}, {"graph": 2}]
-    [(_sql, params)] = pool.statements("graph:hop")
-    assert params[-1] == sorted(ZEOLITES)  # never a kept passage's document
+    _assert_one_hop_per_document(pool)
+
+
+def _assert_one_hop_per_document(pool):
+    hops = pool.statements("graph:hop")
+    assert len(hops) == len(ZEOLITES)
+    assert {params[-4] for _sql, params in hops} == set(ZEOLITES)
+    assert all(params[-1] == 1 for _sql, params in hops)
+    assert LDH not in {params[-4] for _sql, params in hops}
+
+
+def test_hop_keeps_the_closest_chunk_of_each_document():
+    pool = FakePool(
+        hop=[
+            _hop_row(ZEOLITES[0], 0.20, index=0),
+            _hop_row(ZEOLITES[0], 0.10, index=1),
+            _hop_row(ZEOLITES[1], 0.30, index=0),
+        ]
+    )
+    lane = _lane(pool)
+    assert lane.status == "ok"
+    assert [c.node_id for c in lane.candidates] == [
+        f"node-chunk-{ZEOLITES[0]}-1",
+        f"node-chunk-{ZEOLITES[1]}-0",
+    ]
 
 
 def test_the_lane_reports_each_bridges_entity_and_its_counts():
@@ -434,6 +480,64 @@ def test_the_lane_reports_each_bridges_entity_and_its_counts():
         "bridge_entity": "CO2 uptake",
     }
     assert (lane.info["linked"], lane.info["documents"]) == (4, 4)
+
+
+def test_hop_uses_registered_space_predicate_and_dimension():
+    registry = [registry_row("custom_space", "/models/custom", 3)]
+    pool = FakePool(
+        registry=registry,
+        hop=[_hop_row(ZEOLITES[0], 0.2)],
+    )
+    lane = _lane(pool, model="/models/custom", vector=(1.0, 0.0, 0.0))
+    assert lane.status == "ok"
+    hops = pool.statements("graph:hop")
+    assert hops
+    for sql, params in hops:
+        _assert_registered_ann_shape(sql, params)
+
+    missing = FakePool(registry=registry)
+    unavailable = _lane(missing, model="/models/unregistered")
+    assert unavailable.status == "unavailable"
+    assert not missing.statements("graph:hop")
+
+    mismatched = FakePool(registry=registry)
+    unavailable = _lane(mismatched, model="/models/custom")
+    assert unavailable.status == "unavailable"
+    assert not mismatched.statements("graph:hop")
+
+
+def test_registry_read_does_not_close_the_lane_cursor():
+    class ClosingCursor:
+        def __init__(self):
+            self.closed = False
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.closed = True
+
+        def execute(self, sql, _params=()):
+            if self.closed:
+                raise RuntimeError("cursor is closed")
+            self.calls.append(sql)
+
+        def fetchall(self):
+            return []
+
+    cur = ClosingCursor()
+    graph_lane.ann.fetch(graph_lane._CursorPool(cur), "SELECT registry", ())
+    cur.execute("SELECT hop")
+    assert cur.calls == ["SELECT registry", "SELECT hop"]
+
+
+def _assert_registered_ann_shape(sql, params):
+    assert "e.model_name IN ('/models/custom')" in sql
+    assert "vector(3)" in sql
+    assert "AS ann_vec" in sql
+    assert "ORDER BY distance ASC" in sql
+    assert params[-2:] == [100, 1]
 
 
 def test_no_hop_statement_when_the_route_does_not_fire():
@@ -613,9 +717,13 @@ def test_every_statement_reads_the_dense_lanes_kg05_scope():
         [(sql, params)] = pool.statements(marker)
         assert gate in sql and "n.graph_id <> ALL(%s)" in sql and "n.visibility != 'ambient'" in sql
         assert params == params_expected and gate_params[0] == [NOTES]
-    [(sql, params)] = pool.statements("graph:hop")
-    scope, scope_params = dense.scope_clause(spec, "/models/e5-base-v2")
-    assert scope in sql and params[1:-1] == scope_params
+    scope, scope_params = dense.chunk_scope_clause(spec)
+    _assert_hop_scope(pool, scope, scope_params)
+
+
+def _assert_hop_scope(pool, scope, scope_params):
+    for sql, params in pool.statements("graph:hop"):
+        assert scope in sql and params[1:-4] == scope_params
 
 
 # ── in the pipeline: appended, never displacing ─────────────────────────────
