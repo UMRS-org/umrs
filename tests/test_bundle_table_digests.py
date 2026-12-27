@@ -134,3 +134,26 @@ async def test_signed_manifest_rejects_ambiguous_table_schema(tmp_path, matching
         "bundle manifest has ambiguous table schema (refused before any write): "
         "table file(s) named by multiple logical tables: nodes.jsonl"
     )
+
+
+@pytest.mark.asyncio
+async def test_verified_import_rejects_unpinned_empty_table_file(tmp_path):
+    bundle = _signed_bundle(tmp_path)
+    (bundle / "edges.jsonl").write_bytes(b"")
+    assert verify_bundle_integrity(bundle, _KEY) is True
+
+    class _Store:
+        @property
+        def _pool(self):
+            raise AssertionError("import reached store before empty-table refusal")
+
+        def __getattr__(self, name):
+            raise AssertionError(f"import reached store.{name} before refusal")
+
+    engine = KnowledgeImportEngine(store=_Store(), secret_key=_KEY)
+    with pytest.raises(BundleFormatError) as raised:
+        await engine.import_project(bundle)
+    assert str(raised.value) == (
+        "bundle carries table file(s) its signed manifest does not cover "
+        "(refused before any write): edges.jsonl"
+    )
