@@ -137,6 +137,17 @@ class _DummyConnector:
         return iter([])
 
 
+class _CursorConnector(_DummyConnector):
+    def document_checkpoint_cursor(self, document):
+        return document.metadata.get("cursor")
+
+
+def _cursor_doc(source_id, content, cursor):
+    doc = _doc(source_id, content)
+    doc.metadata["cursor"] = cursor
+    return doc
+
+
 def _runner(store):
     return ConnectorSyncRunner(store)
 
@@ -157,6 +168,85 @@ def test_runner_full_sync_persists_cursor_and_stats(store):
     assert state.docs_synced == 2
     assert state.last_status == "ok"
     assert state.last_sync_at
+
+
+def test_runner_persists_document_checkpoint_cursor(store):
+    cfg = _config()
+    runner = _runner(store)
+    report = runner.run(
+        _CursorConnector(),
+        cfg,
+        docs_iter=iter(
+            [
+                _cursor_doc("a", "alpha", "1700000001.000001"),
+                _cursor_doc("b", "beta", "1700000003.000003"),
+                _cursor_doc("c", "gamma", "1700000002.000002"),
+            ]
+        ),
+    )
+
+    assert report.status == "ok"
+    assert report.new_cursor == "1700000003.000003"
+    assert store.get("demo").cursor == "1700000003.000003"
+
+    # A duplicate still contributes its cursor, even though it is not ingested.
+    duplicate = _cursor_doc("a", "alpha", "1700000004.000004")
+    second = runner.run(_CursorConnector(), cfg, docs_iter=iter([duplicate]))
+    assert second.docs_skipped_dup == 1
+    assert second.docs_synced == 0
+    assert store.get("demo").cursor == "1700000004.000004"
+
+
+def test_runner_without_document_cursor_keeps_checkpoint_fallback(store):
+    store.put(SyncStateRecord(name="demo", connector_type="custom", cursor="p:9"))
+    report = _runner(store).run(
+        _DummyConnector(), _config(), docs_iter=iter([_doc("a", "alpha")])
+    )
+    assert report.status == "ok"
+    assert report.new_cursor is None
+    assert store.get("demo").cursor == "p:9"
+
+
+def test_runner_does_not_persist_cursor_after_ingest_failure(store):
+    store.put(SyncStateRecord(name="demo", connector_type="custom", cursor="p:9"))
+
+    def _fail_second(doc):
+        if doc.source_id == "b":
+            raise ValueError("bad payload")
+
+    report = _runner(store).run(
+        _CursorConnector(),
+        _config(),
+        ingest=_fail_second,
+        docs_iter=iter(
+            [
+                _cursor_doc("a", "alpha", "1700000001.000001"),
+                _cursor_doc("b", "beta", "1700000003.000003"),
+            ]
+        ),
+    )
+
+    assert report.status == "ok"  # document failures use the existing DLQ path
+    assert report.docs_failed == 1
+    assert report.new_cursor == "1700000003.000003"
+    assert store.get("demo").cursor == "p:9"
+    assert [entry["source_id"] for entry in store.get("demo").dlq] == ["b"]
+
+
+def test_runner_does_not_persist_cursor_after_stream_failure(store):
+    store.put(SyncStateRecord(name="demo", connector_type="custom", cursor="p:9"))
+
+    def _documents():
+        yield _cursor_doc("a", "alpha", "1700000001.000001")
+        raise RuntimeError("source offline")
+
+    report = _runner(store).run(
+        _CursorConnector(), _config(), docs_iter=_documents()
+    )
+
+    assert report.status == "error"
+    assert report.new_cursor == "1700000001.000001"
+    assert store.get("demo").cursor == "p:9"
 
 
 def test_runner_dedup_skips_seen_documents(store):

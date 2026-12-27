@@ -22,6 +22,7 @@ import logging
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from . import Connector, ConnectorConfig, Document, SyncCheckpoint
@@ -135,7 +136,7 @@ class ConnectorSyncRunner:
                 if docs_iter is not None
                 else connector.fetch(config, checkpoint)
             )
-            self._consume(source, name, ingest_fn, report)
+            self._consume(connector, source, name, ingest_fn, report)
         except Exception as exc:  # noqa: BLE001 — isolation: mark, don't raise
             logger.warning("connector %s sync failed: %s", name, exc)
             report.status = "error"
@@ -150,9 +151,23 @@ class ConnectorSyncRunner:
 
     # ── internals ─────────────────────────────────────────────────────────
 
-    def _consume(self, source, name: str, ingest_fn, report: SyncRunReport) -> None:
+    def _consume(
+        self,
+        connector: Connector,
+        source,
+        name: str,
+        ingest_fn,
+        report: SyncRunReport,
+    ) -> None:
         """Stream documents; gate first (I2), then dedup, ingest, collect DLQ."""
+        cursor = None
+        cursor_hook = getattr(connector, "document_checkpoint_cursor", None)
         for doc in source:
+            if cursor_hook is not None:
+                candidate = cursor_hook(doc)
+                if candidate and _cursor_is_newer(candidate, cursor):
+                    cursor = candidate
+                    report.new_cursor = candidate
             report.docs_seen += 1
             decision = self._gate.inspect(doc, doc_index=report.docs_seen - 1)
             if decision.action != "allow":
@@ -205,9 +220,7 @@ class ConnectorSyncRunner:
             SyncStateRecord(
                 name=name,
                 connector_type=config.connector_type.value,
-                cursor=report.new_cursor
-                or checkpoint.cursor
-                or (prior.cursor if prior else None),
+                cursor=_cursor_for_persistence(checkpoint, prior, report),
                 last_sync_at=datetime.now(timezone.utc).isoformat(),
                 last_status=report.status,
                 docs_synced=(prior.docs_synced if prior else 0) + report.docs_synced,
@@ -236,12 +249,53 @@ def _checkpoint_from(prior: SyncStateRecord | None, name: str) -> SyncCheckpoint
     )
 
 
+def _cursor_for_persistence(
+    checkpoint: SyncCheckpoint,
+    prior: SyncStateRecord | None,
+    report: SyncRunReport,
+) -> str | None:
+    """Select a derived cursor only after a completely successful ingest."""
+    cursor = checkpoint.cursor or (prior.cursor if prior else None)
+    # DLQ'd ingest failures retain their historical ``ok`` report status,
+    # but must not commit a cursor past documents that were not ingested.
+    if (
+        report.status == "ok"
+        and not report.docs_failed
+        and report.new_cursor
+        and _cursor_is_newer(report.new_cursor, cursor)
+    ):
+        return report.new_cursor
+    return cursor
+
+
 def _parse_dt(value: str | None) -> datetime | None:
     if not value:
         return None
     try:
         return datetime.fromisoformat(value)
     except ValueError:
+        return None
+
+
+def _cursor_is_newer(candidate: str, current: str | None) -> bool:
+    """Compare numeric source cursors without losing timestamp precision."""
+    if current is None:
+        return True
+    candidate_number = _decimal_cursor(candidate)
+    current_number = _decimal_cursor(current)
+    if candidate_number is not None and current_number is not None:
+        return candidate_number > current_number
+    if candidate_number is not None:
+        return True
+    if current_number is not None:
+        return False
+    return candidate > current
+
+
+def _decimal_cursor(value: str) -> Decimal | None:
+    try:
+        return Decimal(value)
+    except (InvalidOperation, ValueError):
         return None
 
 
