@@ -163,6 +163,7 @@ class World:
     def _document(self) -> None:
         self.files.held[self.key] = self.text.encode()
         self.files.held[f"{self.project}/knowledge-exports/j.kb.tar.gz"] = self.text.encode()
+        _insert("projects", project_id=self.project, owner_id="redaction-test-owner")
         _insert(
             "knowledge_graphs", graph_id=self.graph, name=f"notes of {self.person}",
             owner_id=self.person, project_id=self.project, kind="project",
@@ -554,6 +555,7 @@ def _clean(made: list[World]) -> None:
             await conn.execute(
                 "DELETE FROM knowledge_events WHERE details->>'project_id' = ANY($1)", projects
             )
+            await conn.execute("DELETE FROM projects WHERE project_id = ANY($1)", projects)
 
     asyncio.run(go())
 
