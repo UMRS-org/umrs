@@ -154,6 +154,123 @@ def test_every_runtime_named_create_table_is_a_reviewed_entry() -> None:
     assert not stale, f"DYNAMIC_DDL entries with no run-time CREATE TABLE left: {stale}"
 
 
+def _claim_migration_sql() -> tuple[str, str]:
+    path = MIGRATIONS_DIR / "0184_knowledge_claims.sql"
+    sql = "\n".join(
+        line for line in path.read_text().splitlines() if not line.lstrip().startswith("--")
+    )
+    table = re.search(
+        r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+knowledge_claims\s*"
+        r"\((?P<body>.*?)^\);",
+        sql,
+        re.IGNORECASE | re.DOTALL | re.MULTILINE,
+    )
+    assert table is not None
+    return sql, table.group("body")
+
+
+def _assert_claim_columns(table_sql: str) -> None:
+    required_columns = (
+        "claim_id",
+        "node_id",
+        "project_id",
+        "graph_id",
+        "kind",
+        "subject",
+        "property",
+        "qualifier",
+        "value",
+        "unit",
+        "polarity",
+        "statement",
+        "stated_at",
+        "source_section",
+        "source_span",
+        "method",
+        "lifecycle",
+        "superseded_by",
+        "revision_of",
+        "evidence_refs",
+        "created_by",
+        "created_at",
+        "updated_at",
+    )
+    assert all(
+        re.search(rf"^\s*{column}\s+", table_sql, re.IGNORECASE | re.MULTILINE)
+        for column in required_columns
+    )
+    normalized = " ".join(table_sql.split())
+    assert re.search(
+        r"lifecycle\s+TEXT\s+NOT\s+NULL.*?CHECK\s*\(\s*lifecycle\s+IN",
+        normalized,
+        re.IGNORECASE,
+    )
+    assert all(
+        f"'{state}'" in normalized
+        for state in ("candidate", "current", "superseded", "retracted")
+    )
+    assert re.search(r"\bnode_id\s+TEXT\s+NOT\s+NULL\s+UNIQUE\b", table_sql, re.IGNORECASE)
+
+
+def _assert_claim_indexes(sql: str) -> None:
+    normalized = " ".join(sql.split())
+    assert re.search(
+        r"CREATE\s+UNIQUE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+uq_knowledge_claims_current\s+"
+        r"ON\s+knowledge_claims\s*\(\s*graph_id\s*,\s*subject\s*,\s*property\s*,\s*qualifier\s*\)"
+        r"\s+WHERE\s+lifecycle\s*=\s*'current'",
+        normalized,
+        re.IGNORECASE,
+    )
+    assert (
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_claims_current "
+        "ON knowledge_claims (graph_id, subject, property, qualifier, stated_at DESC) "
+        "WHERE lifecycle = 'current';"
+    ) in normalized
+    assert (
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_claims_project_graph "
+        "ON knowledge_claims (project_id, graph_id);"
+    ) in normalized
+    assert re.search(
+        r"CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+idx_knowledge_claims_evidence_refs\s+"
+        r"ON\s+knowledge_claims\s+USING\s+GIN\s*\(\s*evidence_refs\s*\)",
+        normalized,
+        re.IGNORECASE,
+    )
+    assert all(
+        re.search(
+            rf"CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+{index}\s+"
+            rf"ON\s+knowledge_claims\s*\(\s*{column}\s*\)\s+WHERE\s+{column}\s+IS\s+NOT\s+NULL",
+            normalized,
+            re.IGNORECASE,
+        )
+        for index, column in (
+            ("idx_knowledge_claims_superseded_by", "superseded_by"),
+            ("idx_knowledge_claims_revision_of", "revision_of"),
+        )
+    )
+
+
+def _assert_claim_foreign_keys(table_sql: str) -> None:
+    normalized = " ".join(table_sql.split())
+    foreign_keys = (
+        "FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT",
+        "FOREIGN KEY (graph_id) REFERENCES knowledge_graphs(graph_id) ON DELETE RESTRICT",
+        "FOREIGN KEY (node_id) REFERENCES knowledge_nodes(node_id) ON DELETE RESTRICT",
+        "FOREIGN KEY (superseded_by) REFERENCES knowledge_claims(claim_id) ON DELETE RESTRICT",
+        "FOREIGN KEY (revision_of) REFERENCES knowledge_claims(claim_id) ON DELETE RESTRICT",
+    )
+    assert all(key in normalized for key in foreign_keys)
+    assert not re.search(r"ON\s+DELETE\s+CASCADE", normalized, re.IGNORECASE)
+
+
+def test_claim_schema_has_currency_and_evidence_indexes() -> None:
+    """ADR-081 D-7 claims retain history and expose their read indexes."""
+    sql, table_sql = _claim_migration_sql()
+    _assert_claim_columns(table_sql)
+    _assert_claim_indexes(sql)
+    _assert_claim_foreign_keys(table_sql)
+
+
 def test_no_index_name_is_created_on_two_tables() -> None:
     shared = {index: tables for index, tables in _index_tables().items() if len(tables) > 1}
     assert not shared, (
