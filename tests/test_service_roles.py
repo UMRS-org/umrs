@@ -5,9 +5,11 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from test_infer_proxy import _FakePool
 from umrs.jobs import knowledge_adapters as ka
 from umrs.knowledge import ocr as ocr_module
 from umrs.knowledge import service_roles
+from umrs.shared import endpoint_locality
 
 
 def _site(monkeypatch: pytest.MonkeyPatch, mapping: dict | None) -> None:
@@ -118,6 +120,8 @@ def test_an_absent_mapped_role_is_a_skip_not_an_unrelated_fallback(monkeypatch, 
 
 def test_ocr_explicit_backend_override_still_wins_over_the_map(monkeypatch):
     _site(monkeypatch, {"knowledge_ocr": ["svc-ocr"]})
+    pool = _FakePool({"p": "non_sensitive"})
+    monkeypatch.setattr(endpoint_locality, "_default_pool", lambda: pool)
     monkeypatch.setenv("KNOWLEDGE_OCR_BASE_URL", "http://override.test/v1")
     monkeypatch.setenv("KNOWLEDGE_OCR_MODEL", "explicit-ocr")
     monkeypatch.setenv("KNOWLEDGE_OCR_API_KEY", "test-key")
