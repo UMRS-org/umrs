@@ -3884,7 +3884,7 @@ _HTTPS_ACTIONS = {
     "hpc": ("hpc_action", {"show", "link", "unlink"}),
     "vision": ("vision_action", {"submit", "status", "get", "cancel"}),
     "project": ("project_action", {"list", "info"}),
-    "source": ("source_action", {"list", "show", "tree", "pull", "delete"}),
+    "source": ("source_action", {"list", "show", "tree", "pull", "import", "delete"}),
     "catalog": ("catalog_action", {"list", "show", "access", "versions", "pins"}),
 }
 
@@ -4767,8 +4767,15 @@ def _run_https_command(ctx, request, show, *, json_reply: bool = True) -> int:
     return _show_https_reply(ctx, parsed, show, json_reply=json_reply)
 
 
-def _show_https_reply(ctx, parsed: dict, show, *, json_reply: bool = True) -> int:
-    ok = parsed.get("status") == "ok"
+def _show_https_reply(
+    ctx,
+    parsed: dict,
+    show,
+    *,
+    json_reply: bool = True,
+    success_statuses: tuple[str, ...] = ("ok",),
+) -> int:
+    ok = parsed.get("status") in success_statuses
     if ctx.args.output == "json" and json_reply:
         print(_json.dumps(parsed, ensure_ascii=False))
     elif ok:
@@ -5499,6 +5506,16 @@ def _source_https_request(transport, args) -> dict:
     if args.source_action == "delete":
         result = transport.request("DELETE", f"/umrs/sources/{source_id}")
         return data_reply(result, "tombstoned")
+    if args.source_action == "import":
+        body = {"paths": args.paths, "bucket": args.bucket}
+        if args.prefix is not None:
+            body["prefix"] = args.prefix
+        if args.batch_id is not None:
+            body["batch_id"] = args.batch_id
+        result = transport.request(
+            "POST", f"/umrs/sources/{source_id}/import", json_body=body
+        )
+        return data_reply(result, "job_id")
     if args.source_action == "pull":
         body = {
             "paths": args.paths,
@@ -5551,6 +5568,12 @@ def _print_source_pull(parsed: dict) -> None:
     print(f"  {_bold('Files')}: {parsed['files']}")
 
 
+def _print_source_import(parsed: dict) -> None:
+    print(f"{_green('✓')} Source import queued")
+    print(_kv("job_id", parsed["job_id"]))
+    print(_kv("status", parsed["status"]))
+
+
 def _print_source_delete(parsed: dict) -> None:
     print(f"{_green('✓')} Source {_bold(parsed['id'])} disconnected.")
     print(_kv("tombstoned", parsed["tombstoned"]))
@@ -5562,9 +5585,10 @@ def _action_source_https(ctx) -> int:
         "show": _print_source_show,
         "tree": _print_source_tree,
         "pull": _print_source_pull,
+        "import": _print_source_import,
         "delete": _print_source_delete,
     }[ctx.args.source_action]
-    if ctx.args.source_action == "pull":
+    if ctx.args.source_action in {"pull", "import"}:
         try:
             transport = _https_transport(ctx)
             parsed = (
@@ -5574,9 +5598,11 @@ def _action_source_https(ctx) -> int:
             )
         except ValueError as exc:
             parsed = {"status": "error", "message": str(exc)}
-        if parsed.get("status") == "queued":
+        if ctx.args.source_action == "pull" and parsed.get("status") == "queued":
             parsed["status"] = "ok"
-        return _show_https_reply(ctx, parsed, show)
+        return _show_https_reply(
+            ctx, parsed, show, success_statuses=("ok", "queued")
+        )
     return _run_https_command(
         ctx, lambda transport: _source_https_request(transport, ctx.args), show
     )
@@ -9659,6 +9685,34 @@ def main():
     )
     source_pull_p.add_argument("--batch-id", help="Optional import batch identifier")
     source_pull_p.add_argument(
+        "--json",
+        dest="output",
+        action="store_const",
+        const="json",
+        default=argparse.SUPPRESS,
+        help="Emit the queued import response as JSON",
+    )
+    source_import_p = source_sub.add_parser(
+        "import", help="Queue remote source paths for a durable import"
+    )
+    source_import_p.add_argument("source_id", help="Source identifier")
+    source_import_p.add_argument(
+        "--path",
+        dest="paths",
+        action="append",
+        required=True,
+        help="Remote file path relative to the source root (repeatable)",
+    )
+    source_import_p.add_argument(
+        "--bucket", required=True, help="Destination bucket"
+    )
+    source_import_p.add_argument(
+        "--prefix", default=None, help="Optional destination key prefix"
+    )
+    source_import_p.add_argument(
+        "--batch-id", default=None, help="Optional import batch identifier"
+    )
+    source_import_p.add_argument(
         "--json",
         dest="output",
         action="store_const",

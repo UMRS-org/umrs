@@ -8,10 +8,12 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+import client_umrs
 import pytest
 import umrs.client
 from tests.client_gateway_support import BUCKET, RUN, TOKEN, running_gateway
 from umrs.client import errors, run_inputs, session
+from umrs.client import transport as transport_module
 from umrs.client.errors import UMRSError
 from umrs.client.run_inputs import Declared
 from umrs.client.transport import HTTPResult
@@ -54,6 +56,48 @@ def client(gateway, monkeypatch):
     opened = umrs.client.connect(gateway_url=gateway.url, token=TOKEN)
     monkeypatch.setattr(opened, "_token_project", lambda: "demo")
     return opened
+
+
+@pytest.fixture
+def source_import_cli(monkeypatch, capsys):
+    """Run the source-import command against a recording HTTPS transport."""
+    gateway = SimpleNamespace(sent=[], answer=None)
+
+    def open_request(_transport, request, **_kwargs):
+        gateway.sent.append(request)
+        return gateway.answer
+
+    monkeypatch.setattr(transport_module.GatewayTransport, "_open", open_request)
+    connection = SimpleNamespace(
+        gateway_url="https://gateway.example/site",
+        profile_name="test",
+        profile_path=None,
+        server_host=None,
+        control_port=None,
+    )
+    config_state = SimpleNamespace(
+        user=SimpleNamespace(path=None, valid=False),
+        s3=SimpleNamespace(path=None, valid=False, source=None),
+    )
+    monkeypatch.setattr(client_umrs, "resolve_connection", lambda **_kwargs: connection)
+    monkeypatch.setattr(client_umrs, "resolve_loaded_config", lambda **_kwargs: config_state)
+    monkeypatch.setattr(client_umrs, "_try_read_r4_token", lambda _name: None)
+    monkeypatch.setenv("UMRS_JWT_TOKEN", TOKEN)
+
+    def no_zmq(*_args, **_kwargs):
+        raise AssertionError("source import must not open a ZeroMQ queue")
+
+    monkeypatch.setattr(client_umrs, "_open_control_queue", no_zmq)
+    monkeypatch.setattr(client_umrs, "MessageQueue", no_zmq)
+
+    def command(*arguments):
+        monkeypatch.setattr(client_umrs.sys, "argv", ["umrs", *arguments])
+        with pytest.raises(SystemExit) as exited:
+            client_umrs.main()
+        captured = capsys.readouterr()
+        return exited.value.code, captured.out, captured.err
+
+    return command, gateway
 
 
 @pytest.fixture
@@ -520,6 +564,79 @@ def test_a_parameter_and_data_for_it_conflict():
 
     with pytest.raises(UMRSError, match="use one"):
         run_inputs.refuse_param_conflicts(groups, {"p": ["k"]})
+
+
+def _assert_source_import_text(command, gateway):
+    gateway.answer = HTTPResult(
+        202, {"status": "queued", "job_id": "job-import", "files": 2}
+    )
+    code, out, err = command(
+        "source",
+        "import",
+        "src/a ?",
+        "--path",
+        "images/a.txt",
+        "--path",
+        "images/b.txt",
+        "--bucket",
+        "alice-data",
+        "--prefix",
+        "incoming",
+        "--batch-id",
+        "batch-7",
+    )
+
+    assert code == 0, err
+    request = gateway.sent[-1]
+    assert request.get_method() == "POST"
+    assert request.full_url == (
+        "https://gateway.example/site/gw/sources/src%2Fa%20%3F/import"
+    )
+    assert json.loads(request.data) == {
+        "paths": ["images/a.txt", "images/b.txt"],
+        "bucket": "alice-data",
+        "prefix": "incoming",
+        "batch_id": "batch-7",
+    }
+    assert "job-import" in out
+    assert "queued" in out
+    assert "completed" not in out.lower()
+
+
+def _assert_source_import_json(command, gateway):
+    code, out, err = command(
+        "source",
+        "import",
+        "src/a ?",
+        "--path",
+        "images/a.txt",
+        "--bucket",
+        "alice-data",
+        "--json",
+    )
+
+    assert code == 0, err
+    assert json.loads(out) == {
+        "status": "queued",
+        "job_id": "job-import",
+        "files": 2,
+    }
+    assert json.loads(gateway.sent[-1].data) == {
+        "paths": ["images/a.txt"],
+        "bucket": "alice-data",
+    }
+
+
+def test_source_import_command_queues_server_lane_job(source_import_cli):
+    command, gateway = source_import_cli
+
+    code, _out, _err = command("source", "import", "src/a ?", "--bucket", "alice-data")
+
+    assert code == 2
+    assert gateway.sent == []
+
+    _assert_source_import_text(command, gateway)
+    _assert_source_import_json(command, gateway)
 
 
 # -- the public surface ------------------------------------------------------
