@@ -100,6 +100,24 @@ async def test_declared_table_count_mismatch_is_refused(tmp_path, declared):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("declared", [True, False], ids=["true", "false"])
+async def test_signed_manifest_rejects_boolean_table_count(tmp_path, declared):
+    bundle = _signed_bundle(tmp_path, count=declared)
+
+    class _Store:
+        @property
+        def _pool(self):
+            raise AssertionError("import reached store before boolean-count refusal")
+
+        def __getattr__(self, name):
+            raise AssertionError(f"import reached store.{name} before refusal")
+
+    engine = KnowledgeImportEngine(store=_Store(), secret_key=_KEY)
+    with pytest.raises(BundleFormatError, match=r"row count.*nodes\.jsonl"):
+        await engine.import_project(bundle)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("matching_last", [False, True], ids=["matching-first", "matching-last"])
 async def test_signed_manifest_rejects_ambiguous_table_schema(tmp_path, matching_last):
     bundle = _signed_bundle(tmp_path)
