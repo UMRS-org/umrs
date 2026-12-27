@@ -3954,7 +3954,10 @@ def _is_model_with_files(args) -> bool:
 
 
 def _is_model_certification(args) -> bool:
-    return args.action == "model" and getattr(args, "model_action", None) == "certify"
+    return args.action == "model" and getattr(args, "model_action", None) in {
+        "certify",
+        "certification",
+    }
 
 
 def _is_model_info(args) -> bool:
@@ -5029,13 +5032,18 @@ def _print_model_from_folder(parsed: dict) -> None:
     print(_kv("files", f"s3://{folder['bucket']}/{folder['key']}"))
 
 
-def _print_model_certification(parsed: dict) -> None:
+def _print_model_certification(
+    parsed: dict, *, include_invalidation: bool = False
+) -> None:
     """Identify the record without echoing prompts, messages or notes."""
     print(f"{_green('✓')} Certification evidence recorded")
     print(_kv("model_id", parsed.get("model_id", "?")))
     print(_kv("cert_id", parsed.get("cert_id", "?")))
     print(_kv("certified_at", parsed.get("certified_at", "?")))
     print(_kv("smoke_test_passed", parsed.get("smoke_test_passed", False)))
+    if include_invalidation:
+        print(_kv("invalidated_at", parsed.get("invalidated_at")))
+        print(_kv("invalidated_reason", parsed.get("invalidated_reason")))
 
 
 def _print_model_info(parsed: dict) -> None:
@@ -5121,22 +5129,45 @@ def _model_certification_evidence(args) -> dict[str, Any]:
     }
 
 
+def _model_certification_request(args):
+    """The one HTTPS request for a certification command."""
+    from umrs.client import model_http
+
+    if args.model_action == "certify":
+        return lambda transport: model_http.certify(
+            transport, args.model_id, _model_certification_evidence(args)
+        )
+    if args.certification_action == "show":
+        return lambda transport: model_http.get_certification(
+            transport, args.model_id, args.cert_id
+        )
+    return lambda transport: model_http.invalidate_certification(
+        transport, args.model_id, args.cert_id, args.reason
+    )
+
+
 def _action_model_certification(ctx) -> int:
-    """Record external smoke-test evidence; never run a smoke test here."""
+    """Read or change certification evidence; never run a smoke test here."""
+    args = ctx.args
+    command = (
+        "model certify"
+        if args.model_action == "certify"
+        else f"model certification {args.certification_action}"
+    )
     if _names_zmq_server(ctx.args) or not _is_https_gateway(
         _get_gateway_url_from_ctx(ctx)
     ):
-        return _refuse_without_https(ctx, "model certify")
+        return _refuse_without_https(ctx, command)
 
-    from umrs.client import model_http
-
-    args = ctx.args
+    show = (
+        _print_model_certification
+        if args.model_action == "certify"
+        else functools.partial(_print_model_certification, include_invalidation=True)
+    )
     return _run_https_command(
         ctx,
-        lambda transport: model_http.certify(
-            transport, args.model_id, _model_certification_evidence(args)
-        ),
-        _print_model_certification,
+        _model_certification_request(args),
+        show,
     )
 
 
@@ -9431,6 +9462,23 @@ def main():
     )
     mc_p.add_argument("--tester", default="", help="Person who ran the external test")
     mc_p.add_argument("--notes", default="", help="Notes about the certification evidence")
+
+    # model certification show | invalidate (HTTPS only)
+    mcert_p = model_sub.add_parser(
+        "certification", help="Read or invalidate model certification evidence"
+    )
+    mcert_sub = mcert_p.add_subparsers(dest="certification_action", required=True)
+    mcs_p = mcert_sub.add_parser("show", help="Show one model certification")
+    mcs_p.add_argument("model_id", help="Model identifier")
+    mcs_p.add_argument("cert_id", help="Certification identifier")
+    mci_p = mcert_sub.add_parser(
+        "invalidate", help="Invalidate one model certification (administrator)"
+    )
+    mci_p.add_argument("model_id", help="Model identifier")
+    mci_p.add_argument("cert_id", help="Certification identifier")
+    mci_p.add_argument(
+        "--reason", required=True, metavar="TEXT", help="Reason for invalidation"
+    )
 
     # model list
     ml_p = model_sub.add_parser("list", help="List registered models")

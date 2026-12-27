@@ -62,6 +62,38 @@ def certify(
     return data_reply(result, "cert_id")
 
 
+def get_certification(
+    transport: GatewayTransport, model_id: str, cert_id: str
+) -> dict[str, Any]:
+    """Read one certification belonging to a model visible to the caller."""
+    path = (
+        f"{_MODELS}/{quote(model_id, safe='')}/certifications/"
+        f"{quote(cert_id, safe='')}"
+    )
+    result = transport.request("GET", path)
+    return data_reply(result, "cert_id")
+
+
+def invalidate_certification(
+    transport: GatewayTransport, model_id: str, cert_id: str, reason: str
+) -> dict[str, Any]:
+    """Invalidate one certification once, after checking the required reason."""
+    if not reason.strip():
+        return {
+            "status": "error",
+            "message": "The invalidation reason must not be empty or whitespace-only.",
+            "code": "invalidation_reason_required",
+            "http_status": None,
+            "request_id": None,
+        }
+    path = (
+        f"{_MODELS}/{quote(model_id, safe='')}/certifications/"
+        f"{quote(cert_id, safe='')}/invalidate"
+    )
+    result = transport.request("POST", path, json_body={"reason": reason})
+    return data_reply(result, "cert_id")
+
+
 def _science_models(transport: GatewayTransport) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     while True:
