@@ -12,10 +12,12 @@ from typing import Any
 
 from umrs.knowledge.access_scope import VISIBILITY_SYSTEM, visibility_predicate
 
-from .schema import CatalogObjectMeta, CatalogState
+from .schema import CatalogObjectMeta, CatalogRegion, CatalogState
 from .scoring import CatalogHit, allowed, score_meta, token_matches, tokenize
 
 logger = logging.getLogger(__name__)
+
+_MAX_REGION_LIST_LIMIT = 1000
 
 
 def _dict_cursor(conn):
@@ -150,6 +152,15 @@ def _row_to_meta(row: dict[str, Any]) -> CatalogObjectMeta:
     )
 
 
+def _row_to_region(row: dict[str, Any]) -> CatalogRegion:
+    """Map a catalog_regions row, including psycopg2 JSONB string results."""
+    values = dict(row)
+    for column in ("bbox", "polygon", "attrs"):
+        if isinstance(values.get(column), str):
+            values[column] = json.loads(values[column])
+    return CatalogRegion.from_dict(values)
+
+
 def _normalized_prefix(project_id: str, prefix: str | None) -> str:
     normalized = prefix or f"{project_id}/"
     return normalized if normalized.endswith("/") else f"{normalized}/"
@@ -252,6 +263,42 @@ class CatalogMetaStore:
         + ", ".join(f"{column} = EXCLUDED.{column}" for column in _COLUMNS[2:])
     )
 
+    _REGION_COLUMNS = (
+        "region_id",
+        "project_id",
+        "node_id",
+        "content_sha256",
+        "region_kind",
+        "region_index",
+        "time_start_s",
+        "time_end_s",
+        "time_origin",
+        "time_basis",
+        "bbox",
+        "page",
+        "polygon",
+        "confidence",
+        "extractor",
+        "extractor_version",
+        "derived_from_key",
+        "attrs",
+    )
+    _REGION_INSERT = (
+        f"INSERT INTO catalog_regions ({', '.join(_REGION_COLUMNS)}) VALUES ("
+        + ", ".join(
+            "%s::jsonb" if column in {"bbox", "polygon", "attrs"} else "%s"
+            for column in _REGION_COLUMNS
+        )
+        + ") ON CONFLICT (region_id) DO UPDATE SET "
+        + ", ".join(
+            f"{column} = EXCLUDED.{column}"
+            for column in _REGION_COLUMNS[1:]
+            if column != "project_id"
+        )
+        + " WHERE catalog_regions.project_id = EXCLUDED.project_id"
+        + " AND catalog_regions.derived_from_key = EXCLUDED.derived_from_key"
+    )
+
     def __init__(self, db_pool: Any) -> None:
         self.db_pool = db_pool
 
@@ -284,6 +331,54 @@ class CatalogMetaStore:
                 self._INSERT, (*[values[column] for column in self._COLUMNS], now)
             )
             conn.commit()
+
+    def upsert_region(self, region: CatalogRegion, project_id: str) -> None:
+        """Insert or update one region belonging to a project object.
+
+        Migration 0183 stores time bounds as scalar columns, so no range
+        conversion is needed.  The conflict predicate prevents a region id
+        from another project from being overwritten.
+        """
+        canonical_project = (project_id or "").strip()
+        if not canonical_project:
+            raise ValueError("project_id is required for catalog region upsert")
+        if not region.derived_from_key:
+            raise ValueError("derived_from_key is required for catalog region upsert")
+
+        values = region.to_dict()
+        values["project_id"] = canonical_project
+        for column in ("bbox", "polygon", "attrs"):
+            if values[column] is not None:
+                values[column] = json.dumps(values[column])
+        with self._get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                self._REGION_INSERT,
+                tuple(values[column] for column in self._REGION_COLUMNS),
+            )
+            conn.commit()
+
+    def list_regions(
+        self, project_id: str, s3_key: str, limit: int = 100
+    ) -> list[CatalogRegion]:
+        """List one project object's regions in deterministic order."""
+        bounded_limit = max(0, min(int(limit), _MAX_REGION_LIST_LIMIT))
+        with self._get_conn() as conn, _dict_cursor(conn) as cur:
+            cur.execute(
+                """
+                SELECT region_id, project_id, node_id, content_sha256,
+                       region_kind, region_index, time_start_s, time_end_s,
+                       time_origin, time_basis, bbox, page, polygon,
+                       confidence, extractor, extractor_version,
+                       derived_from_key, attrs
+                FROM catalog_regions
+                WHERE project_id = %s AND derived_from_key = %s
+                ORDER BY region_index, region_id
+                LIMIT %s
+                """,
+                (project_id, s3_key, bounded_limit),
+            )
+            rows = cur.fetchall()
+        return [_row_to_region(row) for row in rows]
 
     def get(self, project_id: str, s3_key: str) -> CatalogObjectMeta | None:
         """Return metadata for one object after ACL check."""
