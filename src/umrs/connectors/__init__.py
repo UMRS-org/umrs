@@ -157,6 +157,14 @@ class Connector(ABC):
         ``None``, perform a full sync.
         """
 
+    def document_checkpoint_cursor(self, document: Document) -> str | None:
+        """Return the incremental cursor represented by an emitted document.
+
+        Connectors without document-level cursors keep the runner's existing
+        checkpoint fallback by returning ``None``.
+        """
+        return None
+
     def health_check(self, config: ConnectorConfig) -> bool:
         """Test connectivity to the source. Default: always True."""
         return True

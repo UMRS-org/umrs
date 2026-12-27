@@ -72,6 +72,11 @@ class SlackConnector(Connector):
                 token, channel_id, include_threads, max_messages, checkpoint
             )
 
+    def document_checkpoint_cursor(self, document: Document) -> str | None:
+        """Use Slack message/reply timestamps as incremental cursors."""
+        timestamp = document.metadata.get("ts")
+        return str(timestamp) if timestamp else None
+
     def _list_channels(self, token: str) -> list[str]:
         """List channels the bot is a member of."""
         data = self._api_get(
