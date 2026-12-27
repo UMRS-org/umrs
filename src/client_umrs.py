@@ -3865,10 +3865,12 @@ _HTTPS_ACTIONS = {
             "run",
             "status",
             "results",
+            "outputs",
             "manifest",
             "cancel",
             "list",
             "show",
+            "triggers",
             "versions",
             "executions",
             "errors",
@@ -3969,7 +3971,7 @@ def _is_bucket_status(args) -> bool:
 
 def _is_workflow_https_only_action(args) -> bool:
     action = getattr(args, "workflow_action", None)
-    return action == "manifest" or (
+    return action in {"manifest", "outputs", "triggers"} or (
         action in {"show", "versions"} and not _names_zmq_server(args)
     )
 
@@ -4827,6 +4829,8 @@ def _workflow_https_result(transport, ctx):
         return workflow_http.errors(transport, args.execution_id, tail=args.tail)
     if action == "logs":
         return workflow_http.logs(transport, args.execution_id, tail=args.tail)
+    if action == "triggers":
+        return workflow_http.triggers(transport, args.workflow_name, args.version)
     return getattr(workflow_http, action)(transport, args.execution_id)
 
 
@@ -4845,9 +4849,11 @@ def _action_workflow_https(ctx) -> int:
         "run": _print_workflow_run,
         "status": _print_workflow_status,
         "results": _print_workflow_results,
+        "outputs": _print_workflow_outputs,
         "manifest": _print_workflow_manifest,
         "cancel": _print_workflow_cancel,
         "list": _print_workflow_list,
+        "triggers": _print_workflow_triggers,
         "executions": _print_workflow_executions,
         "errors": _print_workflow_errors,
     }[action]
@@ -4944,6 +4950,11 @@ def _follow_workflow_logs_https(ctx) -> int:
 def _action_workflow_manifest_without_https(ctx) -> int:
     """The native manifest route has no ZeroMQ equivalent."""
     return _refuse_without_https(ctx, "workflow manifest")
+
+
+def _action_workflow_read_without_https(ctx) -> int:
+    """These structured workflow reads have no ZeroMQ equivalent."""
+    return _refuse_without_https(ctx, f"workflow {ctx.args.workflow_action}")
 
 
 def _print_run_with_files(parsed: dict) -> None:
@@ -5797,6 +5808,8 @@ def _action_workflow(ctx):
         "visualize": _action_visualize_workflow,
         "export": _action_workflow_export,
         "manifest": _action_workflow_manifest_without_https,
+        "outputs": _action_workflow_read_without_https,
+        "triggers": _action_workflow_read_without_https,
         "show": _action_workflow_describe_without_https,
         "versions": _action_workflow_describe_without_https,
     }.get(wf_action)
@@ -6097,6 +6110,39 @@ def _print_workflow_results(parsed: dict) -> None:
         print(f"\n{_bold('Artifacts')}:")
         for a in artifacts:
             print(f"  • {a.get('key', a) if isinstance(a, dict) else a}")
+
+
+def _print_workflow_outputs(parsed: dict) -> None:
+    """Pretty-print the objects declared by one workflow run."""
+    print(_section("Workflow Outputs"))
+    print(_kv("execution", parsed.get("execution_id", "?")))
+    print(_kv("status", parsed.get("execution_status", "?")))
+    outputs = parsed.get("outputs") or []
+    if not outputs:
+        print("  No outputs declared.")
+        return
+    for output in outputs:
+        step = output.get("step") or output.get("step_name") or "?"
+        print(f"  • {step}: s3://{output.get('bucket', '?')}/{output.get('key', '?')}")
+
+
+def _print_workflow_triggers(parsed: dict) -> None:
+    """Pretty-print the event subscriptions of one workflow version."""
+    print(_section("Workflow Triggers"))
+    print(_kv("workflow", parsed.get("workflow_name", "?")))
+    print(_kv("version", parsed.get("version", "?")))
+    triggers = parsed.get("triggers") or []
+    if not triggers:
+        print("  No trigger events.")
+        return
+    for trigger in triggers:
+        event = trigger.get("on") or trigger.get("event") or "?"
+        details = ", ".join(
+            f"{key}={trigger[key]}"
+            for key in ("name", "bucket", "prefix")
+            if trigger.get(key)
+        )
+        print(f"  • {event}" + (f" ({details})" if details else ""))
 
 
 def _print_workflow_manifest(parsed: dict) -> None:
@@ -9524,6 +9570,13 @@ def main():
     wshow_p = wf_sub.add_parser("show", help="Show a registered workflow over HTTPS")
     wshow_p.add_argument("workflow_name", help="Registered workflow name")
     wshow_p.add_argument("--version", default=None, help="Select an exact workflow version")
+    wtrig_p = wf_sub.add_parser(
+        "triggers", help="List the event subscriptions of a workflow"
+    )
+    wtrig_p.add_argument("workflow_name", help="Registered workflow name")
+    wtrig_p.add_argument(
+        "--version", default=None, help="Read the triggers of one workflow version"
+    )
     wversions_p = wf_sub.add_parser(
         "versions", help="List a registered workflow's versions over HTTPS"
     )
@@ -9560,6 +9613,12 @@ def main():
         metavar="DIR",
         help="Copy the output files of the finished run into DIR",
     )
+
+    # workflow outputs
+    wout_p = wf_sub.add_parser(
+        "outputs", help="List the objects declared by a workflow run"
+    )
+    wout_p.add_argument("execution_id", help="Execution ID whose outputs to list")
 
     # workflow cancel
     wcan_p = wf_sub.add_parser("cancel", help="Cancel a running workflow execution")
