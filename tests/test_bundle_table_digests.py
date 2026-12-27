@@ -97,3 +97,40 @@ async def test_declared_table_count_mismatch_is_refused(tmp_path, declared):
     engine = KnowledgeImportEngine(store=_Store(), secret_key=_KEY)
     with pytest.raises(BundleFormatError, match=r"row count.*nodes\.jsonl"):
         await engine.import_project(bundle)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("matching_last", [False, True], ids=["matching-first", "matching-last"])
+async def test_signed_manifest_rejects_ambiguous_table_schema(tmp_path, matching_last):
+    bundle = _signed_bundle(tmp_path)
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    matching = manifest["tables"]["nodes"]
+    mismatched_count = {**matching, "count": 2}
+    entries = [("edges", mismatched_count), ("nodes", matching)]
+    if not matching_last:
+        entries.reverse()
+    manifest["tables"] = dict(entries)
+    manifest.pop("hash")
+    manifest.pop("signature")
+    body = json.dumps(manifest, sort_keys=True).encode()
+    manifest["hash"] = hashlib.sha256(body).hexdigest()
+    manifest["signature"] = hmac.new(_KEY.encode(), body, hashlib.sha256).hexdigest()
+    (bundle / "manifest.json").write_text(json.dumps(manifest))
+    (bundle / "signature.sig").write_text(manifest["signature"])
+    assert verify_bundle_integrity(bundle, _KEY) is True
+
+    class _Store:
+        @property
+        def _pool(self):
+            raise AssertionError("import reached store before schema refusal")
+
+        def __getattr__(self, name):
+            raise AssertionError(f"import reached store.{name} before schema refusal")
+
+    engine = KnowledgeImportEngine(store=_Store(), secret_key=_KEY)
+    with pytest.raises(BundleFormatError) as raised:
+        await engine.import_project(bundle)
+    assert str(raised.value) == (
+        "bundle manifest has ambiguous table schema (refused before any write): "
+        "table file(s) named by multiple logical tables: nodes.jsonl"
+    )

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import client_umrs
 import pytest
 from umrs.client import transport as transport_module
+from umrs.client.control_commands import build_control_command_parser
 from umrs.client.transport import HTTPResult, TransportConfig
 from umrs.jobs.models import Job, JobStatus, JobType, RestartPolicy
 from umrs.jobs.store import InvalidTransitionError
@@ -48,6 +49,11 @@ _RECEIPT = {
                 "role": "final",
                 "partial": False,
                 "storage": "object_store",
+                "checksum": {
+                    "value": "a" * 64,
+                    "state": "verified",
+                    "algorithm": "sha256",
+                },
             }
         ],
         "outputs_total": 1,
@@ -243,6 +249,56 @@ def test_job_receipt_reads_native_result_manifest_over_https(umrs, gateway):
     assert parsed["receipt"]["result_manifest"] == _RECEIPT["result_manifest"]
     assert parsed["receipt"]["outputs"] == _RECEIPT["outputs"]
     assert parsed["receipt"]["warnings"] == _RECEIPT["warnings"]
+
+
+def test_job_receipt_manifest_prints_native_result(umrs, gateway):
+    gateway.answer = HTTPResult(200, _RECEIPT)
+
+    code, out = umrs.command("job", "receipt", "job-1", "--manifest")
+
+    assert code == 0
+    assert len(gateway.sent) == 1
+    assert gateway.sent[0].full_url == f"{_GATEWAY}/umrs/jobs/job-1/receipt"
+    manifest = json.loads(out)
+    assert manifest == _RECEIPT["result_manifest"]
+    assert (
+        manifest["outputs"][0]["uri"],
+        manifest["outputs"][0]["checksum"],
+        manifest["warnings"],
+        manifest["status"],
+        manifest["partial"],
+    ) == (
+        "s3://results/jobs/job-1/predictions.jsonl",
+        {"value": "a" * 64, "state": "verified", "algorithm": "sha256"},
+        [{"code": "checksum_unknown", "message": "not recorded"}],
+        "completed",
+        False,
+    )
+    assert "Job Receipt" not in out
+    assert "stored_outputs" not in out
+
+
+def test_shared_job_receipt_parser_accepts_manifest_option():
+    args = build_control_command_parser().parse_args(
+        ["job", "receipt", "job-1", "--manifest"]
+    )
+
+    assert args.manifest is True
+
+
+def test_job_receipt_manifest_reports_an_absent_result(umrs, gateway):
+    gateway.answer = HTTPResult(200, {**_RECEIPT, "result_manifest": None})
+
+    code, out = umrs.command(
+        "--output", "json", "job", "receipt", "job-1", "--manifest"
+    )
+
+    assert code == 1
+    reply = json.loads(out)
+    assert reply["status"] == "error"
+    assert reply["code"] == "result_manifest_missing"
+    assert reply["message"] == "Job job-1 has no result manifest."
+    assert "result_manifest" not in reply
 
 
 def test_job_receipt_text_names_the_job_and_stored_outputs(umrs, gateway):

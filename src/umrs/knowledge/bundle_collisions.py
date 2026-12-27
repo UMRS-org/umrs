@@ -104,15 +104,27 @@ def _sha256(path: Path) -> str:
 
 
 def _entries(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """The manifest's ``tables`` entries by the file each names."""
+    """The manifest's ``tables`` entries by file, refusing ambiguous names."""
     tables = manifest.get("tables")
     if not isinstance(tables, dict):
         return {}
-    return {
-        str(entry.get("file") or ""): entry
-        for entry in tables.values()
-        if isinstance(entry, dict)
-    }
+    entries: dict[str, dict[str, Any]] = {}
+    ambiguous: set[str] = set()
+    for entry in tables.values():
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("file") or "")
+        if name in entries:
+            ambiguous.add(name)
+        else:
+            entries[name] = entry
+    if ambiguous:
+        raise BundleFormatError(
+            "bundle manifest has ambiguous table schema (refused before any write): "
+            "table file(s) named by multiple logical tables: "
+            + ", ".join(sorted(ambiguous))
+        )
+    return entries
 
 
 def _contained(bundle_path: Path, name: str) -> Path | None:

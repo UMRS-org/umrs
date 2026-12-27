@@ -69,6 +69,21 @@ def get_job_receipt(transport: GatewayTransport, job_id: str) -> dict[str, Any]:
     return {"status": "ok", "receipt": result.body} if "job_id" in reply else reply
 
 
+def get_job_result_manifest(transport: GatewayTransport, job_id: str) -> dict[str, Any]:
+    """Read the native result manifest already carried by the job receipt."""
+    reply = get_job_receipt(transport, job_id)
+    if reply.get("status") != "ok":
+        return reply
+    manifest = reply["receipt"].get("result_manifest")
+    if manifest is None:
+        return {
+            "status": "error",
+            "code": "result_manifest_missing",
+            "message": f"Job {job_id} has no result manifest.",
+        }
+    return {"status": "ok", "result_manifest": manifest}
+
+
 def cancel_job(transport: GatewayTransport, job_id: str) -> dict[str, Any]:
     """Cancel one owned job, without repeating an uncertain request."""
     result = transport.request(

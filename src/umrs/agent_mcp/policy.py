@@ -2,6 +2,9 @@
 
 Server-side authorization remains authoritative. This optional mirror of the
 companion policy lets an operator confine a particular agent installation.
+
+The ``read_only`` switch owner is the UMRS agent-MCP maintainer (D-66). End
+date: 2027-06-30, when the switch must be renewed or removed.
 """
 
 from __future__ import annotations
@@ -48,6 +51,12 @@ def _merge_operations(target: dict[str, Any], override: object) -> None:
     for name, value in override.items():
         if name in WORKFLOW_OPERATIONS:
             target[name] = bool(value)
+
+
+def read_only_enabled() -> bool:
+    """Return the global mutation veto, failing closed on an unreadable policy."""
+    raw = _read_raw_policy()
+    return raw is None or raw.get("read_only", False) is True
 
 
 def load_policy(

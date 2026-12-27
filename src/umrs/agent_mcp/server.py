@@ -16,7 +16,7 @@ from .config import MCPConfig
 from .http import GatewayTransport, HTTPResult, multipart_archive
 from .manual_operations import manual_operations
 from .operations import Operation, argument_problem, build_operations, load_contract
-from .policy import load_policy
+from .policy import load_policy, read_only_enabled
 from .skills import (
     SKILL_CACHE_SCOPE,
     SKILL_CACHE_TTL_MS,
@@ -187,6 +187,16 @@ class UMRSAgentMCPServer:
             is_error=True,
         )
 
+    def _read_only_denied(self, operation: Operation) -> ToolResult | None:
+        if operation.risk != "elevated" or not read_only_enabled():
+            return None
+        message = f"read-only policy denies {operation.name}; no request reached UMRS."
+        return ToolResult(
+            message,
+            True,
+            {"error": {"code": "policy_denied", "message": message}},
+        )
+
     def _request(
         self,
         operation: Operation,
@@ -228,6 +238,9 @@ class UMRSAgentMCPServer:
         if not isinstance(arguments, dict):
             return ToolResult("Tool arguments must be a JSON object", True)
         try:
+            denied = self._read_only_denied(operation)
+            if denied:
+                return denied
             custom = self._custom_call(name, arguments)
             if custom is not None:
                 return custom

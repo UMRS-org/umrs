@@ -68,19 +68,14 @@ import logging
 import os
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
 from umrs_protocol.models import model_size_class
 
-from .dense import (
-    _exclude_clause,
-    as_content,
-    gate_clause,
-    scope_clause,
-    vector_literal,
-)
+from . import ann
+from .dense import _exclude_clause, as_content, chunk_scope_clause, gate_clause
 from .types import Candidate, LaneResult, RetrieveSpec
 
 logger = logging.getLogger(__name__)
@@ -190,13 +185,7 @@ _LINK_SQL = (
     f" ORDER BY {_MATCHED}::float8 / greatest(cardinality(d.label_lex), 1) DESC,"
     f" {_MATCHED} DESC, cardinality(d.label_lex), d.label_lex LIMIT %s"
 )
-_HOP_SQL = (
-    "/* graph:hop */ SELECT DISTINCT ON (n.content->>'artifact_id') e.node_id,"
-    " n.content::text, (e.embedding <=> %s::vector) AS distance"
-    " FROM knowledge_node_embeddings e JOIN knowledge_nodes n ON n.node_id = e.node_id"
-    " WHERE {where} AND n.content->>'artifact_id' = ANY(%s)"
-    " ORDER BY n.content->>'artifact_id', distance ASC, e.node_id"
-)
+_HOP_COLUMNS = (("e.node_id", "node_id"), ("n.content::text", "content"))
 _warned_modes: set[str] = set()
 
 
@@ -476,11 +465,44 @@ def _hop(
     model: str,
     documents: list[str],
 ) -> list[tuple]:
-    where, params = scope_clause(spec, model)
-    cur.execute(
-        _HOP_SQL.format(where=where), [vector_literal(vector), *params, documents]
-    )
-    return list(cur.fetchall())
+    space = ann.query_space(_CursorPool(cur), model)
+    where, params = chunk_scope_clause(spec)
+    rows = []
+    for document in documents:
+        sql, query_params = ann.ann_query(
+            space,
+            columns=_HOP_COLUMNS,
+            where=f"{where} AND n.content->>'artifact_id' = %s",
+            where_params=[*params, document],
+            vector=vector,
+            k=1,
+        )
+        cur.execute("/* graph:hop */ " + sql, tuple(query_params))
+        rows.extend(cur.fetchall())
+    return rows
+
+
+class _CursorPool:
+    """Let the shared registry reader use the lane's existing transaction."""
+
+    def __init__(self, cur: Any):
+        self.cur = cur
+
+    def getconn(self) -> Any:
+        return self
+
+    def putconn(self, _conn: Any) -> None:
+        pass
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, *_exc: object) -> bool:
+        return False
+
+    def cursor(self) -> Any:
+        # ann.fetch owns its cursor context; the lane owns the underlying cursor.
+        return nullcontext(self.cur)
 
 
 # ── the lane ────────────────────────────────────────────────────────────────

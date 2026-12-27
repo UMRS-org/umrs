@@ -545,6 +545,66 @@ def test_invalid_workflow_policy_fails_mutation_closed(tmp_path, monkeypatch):
     assert len(transport.calls) == 1
 
 
+def _read_only_mutation_arguments(archive):
+    return {
+        "job_cancel": {"job_id": "job-1"},
+        "job_retry": {"job_id": "job-1"},
+        "workflow_cancel": {"execution_id": "run-1"},
+        "workflow_run": {"workflow_name": "wf"},
+        "endpoint_provision": {"model": "model-1"},
+        "endpoint_stop": {"job_id": "ep-1"},
+        "mcp_invoke": {"tool": "registered-tool"},
+        "knowledge_propose": {"graph_id": "graph-1", "reason": "missing fact"},
+        "knowledge_ingest": {"sources": [], "proposal_id": "proposal-1"},
+        "workflow_trigger": {"workflow_name": "wf"},
+        "workflow_upload": {"workflow_name": "wf", "archive_path": str(archive)},
+    }
+
+
+def _assert_mutations_allowed(server, transport, arguments):
+    for name, call_arguments in arguments.items():
+        result = server.call_tool(name, call_arguments)
+        assert result.is_error is False, (name, result.text)
+    assert len(transport.calls) == len(arguments)
+
+
+def _assert_mutations_denied(server, transport, arguments):
+    for name, call_arguments in arguments.items():
+        denied = server.call_tool(name, call_arguments)
+        assert denied.is_error is True, name
+        assert denied.structured_content["error"]["code"] == "policy_denied", name
+        assert "read-only" in denied.structured_content["error"]["message"], name
+        assert "no request reached UMRS" in denied.text, name
+    assert transport.calls == []
+
+
+def test_read_only_policy_denies_manual_mutations(tmp_path, monkeypatch):
+    allowed, archive = _workflow_archive(tmp_path)
+    monkeypatch.setenv("UMRS_MCP_UPLOAD_ROOTS", str(allowed))
+    arguments = _read_only_mutation_arguments(archive)
+    transport = FakeTransport()
+    server = _server(transport)
+    mutations = {operation.name for operation in server.operations if operation.risk == "elevated"}
+    assert mutations == set(arguments)
+    _assert_mutations_allowed(server, transport, arguments)
+
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"read_only": True}), encoding="utf-8")
+    monkeypatch.setenv("UMRS_WORKFLOW_POLICY_FILE", str(policy))
+    transport = FakeTransport(body={"execution": {"status": "succeeded"}})
+    server = _server(transport)
+    _assert_mutations_denied(server, transport, arguments)
+
+    for name, call_arguments in (
+        ("workflow_list", {}),
+        ("workflow_wait", {"execution_id": "run-1"}),
+        ("job_plan", {"spec": {"script_path": "run.sh"}}),
+    ):
+        allowed_result = server.call_tool(name, call_arguments)
+        assert allowed_result.is_error is False, (name, allowed_result.text)
+    assert len(transport.calls) == 3
+
+
 def test_mcp_initialize_tools_and_packaged_skill_resources():
     server = _server()
     initialized = server.handle_message(
