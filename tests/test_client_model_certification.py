@@ -294,3 +294,145 @@ def test_model_certify_without_https_returns_the_typed_refusal(
     assert reply["status"] == "error"
     assert "https gateway address" in reply["message"]
     assert gateway.sent == []
+
+
+def _assert_show_request(umrs, gateway, cert_id, path):
+    code, out, err = umrs.command(
+        "--output", "json", "model", "certification", "show", _MODEL_ID, cert_id
+    )
+
+    assert (code, err) == (0, "")
+    assert len(gateway.sent) == 1
+    request = gateway.sent[-1]
+    assert request.method == "GET"
+    assert request.full_url == path
+    assert request.data is None
+    return out
+
+
+def _assert_show_text(umrs, gateway, cert_id, record):
+    code, out, err = umrs.command(
+        "model", "certification", "show", _MODEL_ID, cert_id
+    )
+
+    assert (code, err) == (0, "")
+    assert cert_id in out
+    assert _MODEL_ID in out
+    assert record["certified_at"] in out
+    assert record["launcher_fingerprint"] not in out
+    assert record["smoke_test_prompt"] not in out
+    assert record["notes"] not in out
+    assert len(gateway.sent) == 2
+
+
+def _assert_invalidate_request(umrs, gateway, cert_id, path, reason):
+    code, out, err = umrs.command(
+        "--output",
+        "json",
+        "model",
+        "certification",
+        "invalidate",
+        _MODEL_ID,
+        cert_id,
+        "--reason",
+        reason,
+    )
+
+    assert (code, err) == (0, "")
+    assert len(gateway.sent) == 3
+    request = gateway.sent[-1]
+    assert request.method == "POST"
+    assert request.full_url == f"{path}/invalidate"
+    assert json.loads(request.data) == {"reason": reason}
+    return out
+
+
+def _assert_invalidate_output(out, record, cert_id, reason, invalidated_at):
+    reply = json.loads(out)
+    assert reply["cert_id"] == cert_id
+    assert reply["invalidated_at"] == invalidated_at
+    assert reply["invalidated_reason"] == reason
+    assert reply["smoke_test_prompt"] == record["smoke_test_prompt"]
+
+
+def _assert_invalidate_text(umrs, gateway, cert_id, reason):
+    code, out, err = umrs.command(
+        "model", "certification", "invalidate", _MODEL_ID, cert_id, "--reason", reason
+    )
+
+    assert (code, err) == (0, "")
+    assert reason in out
+    assert len(gateway.sent) == 4
+
+
+def _assert_empty_reasons(umrs, gateway, cert_id):
+    for empty_reason in ("", " \t\n"):
+        code, out, _err = umrs.command(
+            "--output",
+            "json",
+            "model",
+            "certification",
+            "invalidate",
+            _MODEL_ID,
+            cert_id,
+            "--reason",
+            empty_reason,
+        )
+        reply = json.loads(out)
+        assert code == 1
+        assert reply["status"] == "error"
+        assert reply["code"] == "invalidation_reason_required"
+        assert "reason" in reply["message"]
+        assert len(gateway.sent) == 4
+
+
+def _assert_http_error(umrs, gateway, monkeypatch, cert_id):
+    gateway.answer = HTTPResult(
+        403,
+        {"detail": {"error": "forbidden", "message": "Administrator required"}},
+        "forbidden",
+        "req-certification",
+    )
+    monkeypatch.setattr(
+        client_umrs,
+        "_action_model",
+        lambda _ctx: pytest.fail("an HTTPS failure must not fall back to ZeroMQ"),
+    )
+    code, out, _err = umrs.command(
+        "--output", "json", "model", "certification", "show", _MODEL_ID, cert_id
+    )
+
+    reply = json.loads(out)
+    assert code == 1
+    assert reply["status"] == "error"
+    assert reply["code"] == "forbidden"
+    assert reply["http_status"] == 403
+    assert reply["request_id"] == "req-certification"
+    assert len(gateway.sent) == 5
+
+
+def test_model_certification_show_and_invalidate_over_https(umrs, gateway, monkeypatch):
+    cert_id = "cert/a b"
+    record = {**_CERTIFICATION, "cert_id": cert_id}
+    path = f"{_GATEWAY}/gw/models/mdl-a%2Fb%20c/certifications/cert%2Fa%20b"
+    gateway.answer = HTTPResult(200, record)
+
+    out = _assert_show_request(umrs, gateway, cert_id, path)
+    assert json.loads(out) == {"status": "ok", **record}
+    _assert_show_text(umrs, gateway, cert_id, record)
+
+    reason = "Superseded by newer evidence"
+    invalidated_at = "2026-12-31T12:00:00+00:00"
+    gateway.answer = HTTPResult(
+        200,
+        {
+            **record,
+            "invalidated_at": invalidated_at,
+            "invalidated_reason": reason,
+        },
+    )
+    out = _assert_invalidate_request(umrs, gateway, cert_id, path, reason)
+    _assert_invalidate_output(out, record, cert_id, reason, invalidated_at)
+    _assert_invalidate_text(umrs, gateway, cert_id, reason)
+    _assert_empty_reasons(umrs, gateway, cert_id)
+    _assert_http_error(umrs, gateway, monkeypatch, cert_id)
