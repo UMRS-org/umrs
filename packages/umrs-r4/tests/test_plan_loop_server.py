@@ -560,6 +560,7 @@ class TestTheWebChoice:
         store = PolicyRuleStore()
         jobs = VenueJobStore()
         service = _real_service(tmp_path, store, jobs)
+        service.pool.projects = {"proj-x": "non_sensitive"}
         app = FastAPI()
         app.include_router(loop_api.router)
         app.state.companion_venue_service = service

@@ -331,6 +331,33 @@ class World:
                 summary=self.text, deterministic_summary=self.text, tags=[self.phrase],
                 filename_signals=[self.phrase], facets={"by": self.person}, node_id=node,
             )  # fmt: skip
+            _insert(
+                "catalog_regions",
+                region_id=f"region-{t}-{node or 'file'}",
+                project_id=project,
+                node_id=node or None,
+                content_sha256=self.hash,
+                region_kind=f"media {self.phrase}",
+                region_index=0,
+                time_origin=self.person,
+                extractor="test",
+                derived_from_key=key,
+                attrs={"text": self.text, "speaker": self.person},
+            )
+            if node:
+                _insert(
+                    "catalog_regions",
+                    region_id=f"region-{t}-linked",
+                    project_id=project,
+                    node_id=None,
+                    content_sha256=self.hash,
+                    region_kind=f"media {self.phrase}",
+                    region_index=1,
+                    time_origin=self.person,
+                    extractor="test",
+                    derived_from_key=key,
+                    attrs={"text": self.text, "speaker": self.person},
+                )
 
     def _people(self) -> None:
         """Rows that name the person and not the document."""
@@ -923,6 +950,15 @@ def test_a_node_is_erased_and_its_document_named(world) -> None:
     assert w.value("SELECT status FROM knowledge_artifacts WHERE artifact_id = $1") == "active"
 
 
+def test_regions_derived_from_an_erased_node_are_deleted(world) -> None:
+    w = world()
+    outcome = w.redact("node", w.file)
+    assert outcome.error == "" and outcome.remaining is None
+    assert (
+        sql("SELECT 1 FROM catalog_regions WHERE derived_from_key = $1", f"data/{w.tag}.csv") == []
+    )
+
+
 def test_an_unknown_target_is_not_found(world) -> None:
     from umrs.knowledge.redaction import TargetNotFound
 
@@ -1129,6 +1165,9 @@ def test_other_spellings_are_counted_and_left(world) -> None:
 def test_a_column_that_is_not_replaced_is_reported(world) -> None:
     """The object key of a data file, for example."""
     w = world()
+    # This focused check renames the parent key; the region fixture's
+    # cross-row erasure behaviour is covered by the document/node/person scans.
+    sql("DELETE FROM catalog_regions WHERE project_id = $1", w.project)
     sql(
         "UPDATE catalog_objects SET s3_key = $2 WHERE s3_key = $1",
         f"data/{w.tag}.csv",

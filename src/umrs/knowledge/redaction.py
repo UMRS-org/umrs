@@ -40,6 +40,8 @@ write batches                the list of violations that names the target
 knowledge_events             details and source; ids, actor and times stay
 catalog_objects,             rows of a deleted file go; a catalog row linked
 object_provenance            to the document loses its summaries and tags
+catalog_regions              rows derived from the document or node go; person
+                             identifiers in region metadata are replaced
 tool_output_cache            entries that name the target are deleted
 export bundles               stored archives and the working copy are deleted:
                              a bundle is signed and cannot be edited
@@ -358,6 +360,12 @@ LINKED_STEPS: tuple[Step, ...] = (
         "violations = '[]'::jsonb",
     ),
     Step(
+        "catalog_regions", "catalog_regions", "t.region_id",
+        f"{_OWN_PROJECT} AND (t.node_id = ANY(@nodes::text[]) "
+        "OR t.derived_from_key IN (SELECT c.s3_key FROM catalog_objects c "
+        "WHERE c.project_id = @project AND c.node_id = ANY(@nodes::text[])))",
+    ),
+    Step(
         "tool_cache", "tool_output_cache", "t.entry_id",
         _naming("inputs_summary", "output", "output_ref"),
     ),
@@ -440,6 +448,10 @@ ARTIFACT_STEPS: tuple[Step, ...] = (
         "'redacted', true, 'artifact_id', t.details->'artifact_id', "
         "'project_id', t.details->'project_id', 'scope', t.details->'scope', "
         "'graph_ids', t.details->'graph_ids', 'actor', t.details->'actor'))",
+    ),
+    Step(
+        "catalog_region_files", "catalog_regions", "t.region_id",
+        f"{_OWN_PROJECT} AND t.derived_from_key = ANY(@object_keys::text[])",
     ),
     Step(
         "object_provenance", "object_provenance",
@@ -687,6 +699,9 @@ PERSON_STEPS: tuple[Step, ...] = (
     _person("catalog_objects", "t.s3_key",
             ("owner", "summary", "deterministic_summary", "perception_summary", "error_note"),
             ("tags", "filename_signals", "facets"), name="catalog"),
+    _person("catalog_regions", "t.region_id",
+            ("region_kind", "time_origin", "time_basis", "extractor", "extractor_version"),
+            ("bbox", "polygon", "attrs"), name="catalog_region_metadata"),
     _person("object_provenance", "t.bucket || '|' || t.key || '|' || t.etag",
             ("uploader",), ("source_ref",)),
     # The cache names no project; an entry is computed again when it is needed.

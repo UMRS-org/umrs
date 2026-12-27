@@ -146,6 +146,7 @@ def inbox():
 @pytest.fixture
 def h(tmp_path):
     pool = _Pool()
+    pool.projects = {"proj-x": "non_sensitive"}
     broker = SecretBroker()
     podman = TokenPodman()
     provisioner = FrontendPodmanProvisioner(
