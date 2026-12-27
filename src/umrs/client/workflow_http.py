@@ -17,10 +17,12 @@ _REPLY_KEY = {
     "run": "execution_id",
     "status": "execution",
     "results": "execution_status",
+    "outputs": "outputs",
     "manifest": "manifest",
     "cancel": "execution",
     "list": "workflows",
     "show": "workflow_name",
+    "triggers": "triggers",
     "versions": "versions",
     "executions": "executions",
     "errors": "execution",
@@ -48,6 +50,15 @@ def describe(
     return transport.request("GET", path, params=params)
 
 
+def triggers(
+    transport: GatewayTransport, name: str, version: str | None = None
+) -> HTTPResult:
+    """Read the trigger subscriptions of one workflow version."""
+    path = f"{_WORKFLOWS}/{quote(name, safe='')}/triggers"
+    params = {"version": version} if version is not None else None
+    return transport.request("GET", path, params=params)
+
+
 def run(
     transport: GatewayTransport, name: str, params: dict[str, Any] | None = None
 ) -> HTTPResult:
@@ -67,6 +78,11 @@ def status(transport: GatewayTransport, execution_id: str) -> HTTPResult:
 def results(transport: GatewayTransport, execution_id: str) -> HTTPResult:
     """Read the results and the artifact list of one run."""
     return transport.request("GET", f"{_execution_path(execution_id)}/results")
+
+
+def outputs(transport: GatewayTransport, execution_id: str) -> HTTPResult:
+    """Read the bounded declared outputs of one run."""
+    return transport.request("GET", f"{_execution_path(execution_id)}/outputs")
 
 
 def errors(transport: GatewayTransport, execution_id: str, *, tail: int = 50) -> HTTPResult:
