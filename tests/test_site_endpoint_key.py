@@ -14,6 +14,7 @@ import pickle
 
 import httpx
 import pytest
+from test_infer_proxy import _FakePool
 from umrs.jobs import batch_infer, model_eval
 from umrs.jobs.models import AttemptStatus, Job, JobAttempt, JobStatus, JobType, RestartPolicy
 from umrs.knowledge.llm_chat import resolve_service_key
@@ -29,6 +30,7 @@ from umrs.server.step_executor import (
     InProcessExecutor,
 )
 from umrs.server.workflow_execution_registry import ExecutionRecord
+from umrs.shared import endpoint_locality
 
 SITE_KEY = "sk-site-a-0001"
 OTHER_KEY = "sk-other-0002"
@@ -54,6 +56,8 @@ def site(monkeypatch):
     for name in _ENV:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("LITELLM_MASTER_KEY", SITE_KEY)
+    pool = _FakePool({"p-1": "non_sensitive"})
+    monkeypatch.setattr(endpoint_locality, "_default_pool", lambda: pool)
     registry = EndpointRegistry()
     monkeypatch.setattr("umrs.orchestrator.endpoint_registry.get_registry", lambda: registry)
     monkeypatch.setattr(batch_infer, "get_registry", lambda: registry)
