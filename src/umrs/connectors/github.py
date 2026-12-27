@@ -12,8 +12,10 @@ from __future__ import annotations
 import json
 import logging
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
+from datetime import datetime
 from typing import Any
 
 from . import (
@@ -82,8 +84,7 @@ class GitHubConnector(Connector):
     ) -> Any:
         url = f"{_GITHUB_API}{path}"
         if params:
-            qs = "&".join(f"{k}={v}" for k, v in params.items())
-            url = f"{url}?{qs}"
+            url = f"{url}?{urllib.parse.urlencode(params)}"
         req = urllib.request.Request(
             url,
             headers={
@@ -188,9 +189,9 @@ class GitHubConnector(Connector):
         token: str,
         checkpoint: SyncCheckpoint | None = None,
     ) -> Iterator[Document]:
-        """Fetch open issues as documents."""
+        """Fetch open and closed issues as documents."""
         params: dict[str, str] = {
-            "state": "open",
+            "state": "all",
             "per_page": "100",
             "sort": "updated",
         }
@@ -209,6 +210,12 @@ class GitHubConnector(Connector):
             body = issue.get("body") or ""
             title = issue.get("title", "")
             number = issue.get("number", 0)
+            updated_at = issue.get("updated_at")
+            last_modified = (
+                datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+                if updated_at
+                else None
+            )
             yield Document(
                 source_type=ConnectorType.GITHUB,
                 source_id=f"{repo}/issues/{number}",
@@ -222,6 +229,7 @@ class GitHubConnector(Connector):
                     "state": issue.get("state", "open"),
                 },
                 url=issue.get("html_url", ""),
+                last_modified=last_modified,
             )
 
     def health_check(self, config: ConnectorConfig) -> bool:
