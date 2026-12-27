@@ -9,6 +9,7 @@ import json
 import logging
 import urllib.request
 from collections.abc import Iterator
+from datetime import datetime
 from typing import Any
 
 from . import (
@@ -25,6 +26,36 @@ logger = logging.getLogger(__name__)
 
 _NOTION_API = "https://api.notion.com/v1"
 _NOTION_VERSION = "2022-06-28"
+
+
+def _parse_last_edited(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _is_stale(last_modified: datetime | None, last_sync: datetime | None) -> bool:
+    return last_sync is not None and (
+        last_modified is None or last_modified <= last_sync
+    )
+
+
+def _database_filter(
+    operator_filter: dict[str, Any] | None,
+    last_sync: datetime | None,
+) -> dict[str, Any] | None:
+    if last_sync is None:
+        return operator_filter
+    edit_filter = {
+        "timestamp": "last_edited_time",
+        "last_edited_time": {"after": last_sync.isoformat()},
+    }
+    if operator_filter:
+        return {"and": [operator_filter, edit_filter]}
+    return edit_filter
 
 
 class NotionConnector(Connector):
@@ -72,17 +103,20 @@ class NotionConnector(Connector):
         checkpoint: SyncCheckpoint | None,
     ) -> Iterator[Document]:
         """Search all pages accessible to the integration."""
-        cursor = checkpoint.cursor if checkpoint else None
+        last_sync = checkpoint.last_sync if checkpoint else None
         body: dict[str, Any] = {"filter": {"value": "page", "property": "object"}}
-        if cursor:
-            body["start_cursor"] = cursor
+        if last_sync:
+            body["sort"] = {
+                "direction": "descending",
+                "timestamp": "last_edited_time",
+            }
 
         while True:
             data = self._api_post(f"{_NOTION_API}/search", token, body)
             results = data.get("results", [])
             for page in results:
                 doc = self._page_to_doc(page)
-                if doc:
+                if doc and not _is_stale(doc.last_modified, last_sync):
                     yield doc
 
             if not data.get("has_more"):
@@ -99,12 +133,10 @@ class NotionConnector(Connector):
         checkpoint: SyncCheckpoint | None,
     ) -> Iterator[Document]:
         """Query a specific Notion database for pages."""
-        cursor = checkpoint.cursor if checkpoint else None
         body: dict[str, Any] = {}
-        if cursor:
-            body["start_cursor"] = cursor
+        last_sync = checkpoint.last_sync if checkpoint else None
 
-        filter_obj = config.settings.get("filter")
+        filter_obj = _database_filter(config.settings.get("filter"), last_sync)
         if filter_obj:
             body["filter"] = filter_obj
 
@@ -114,7 +146,7 @@ class NotionConnector(Connector):
             results = data.get("results", [])
             for page in results:
                 doc = self._page_to_doc(page)
-                if doc:
+                if doc and not _is_stale(doc.last_modified, last_sync):
                     yield doc
 
             if not data.get("has_more"):
@@ -152,6 +184,7 @@ class NotionConnector(Connector):
                 "last_edited_time": page.get("last_edited_time", ""),
             },
             url=url,
+            last_modified=_parse_last_edited(page.get("last_edited_time")),
             status=DocumentStatus.FETCHED,
         )
 
