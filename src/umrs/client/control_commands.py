@@ -272,6 +272,12 @@ def configure_job_status_parser(parser: argparse.ArgumentParser) -> None:
 
 def configure_job_receipt_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("job_id", help="Job ID whose stored receipt to inspect")
+    parser.add_argument(
+        "--manifest",
+        action="store_true",
+        default=False,
+        help="Print the complete native result manifest as JSON",
+    )
 
 
 def configure_job_list_parser(parser: argparse.ArgumentParser) -> None:
