@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import client_umrs
 import pytest
@@ -68,9 +70,19 @@ class _Gateway:
     def __init__(self):
         self.sent = []
         self.answer = HTTPResult(200, {})
+        self.downloads = {}
 
-    def open(self, _transport, request):
+    def open(self, _transport, request, sink=None):
         self.sent.append(request)
+        route = urlsplit(request.full_url)
+        if "/umrs/files/download/" in route.path:
+            query = parse_qs(route.query)
+            object_key = unquote(route.path.split("/umrs/files/download/", 1)[1])
+            key = (query["bucket"][0], object_key)
+            body = self.downloads.get(key, b"")
+            if sink is not None:
+                sink.write(body)
+            return HTTPResult(200, {"size": len(body)})
         return self.answer
 
 
@@ -80,7 +92,7 @@ def gateway(monkeypatch):
     monkeypatch.setattr(
         transport_module.GatewayTransport,
         "_open",
-        lambda self, req: fake.open(self, req),
+        lambda self, req, _timeout=None, sink=None: fake.open(self, req, sink=sink),
     )
     return fake
 
@@ -314,6 +326,148 @@ def test_job_receipt_text_names_the_job_and_stored_outputs(umrs, gateway):
     assert "batch_infer" in out
     assert "artifacts: TimeoutError" in out
     assert '"result_manifest"' not in out
+
+
+def _receipt_with_manifest_outputs(outputs):
+    receipt = copy.deepcopy(_RECEIPT)
+    receipt["result_manifest"]["outputs"] = outputs
+    return receipt
+
+
+def _object_output(key, *, bucket="results"):
+    return {"bucket": bucket, "key": key, "storage": "object_store"}
+
+
+def test_job_receipt_download_saves_manifest_outputs(umrs, gateway, tmp_path):
+    gateway.answer = HTTPResult(
+        200,
+        _receipt_with_manifest_outputs(
+            [
+                _object_output("jobs/job-1/predictions.jsonl"),
+                {
+                    "bucket": "run-record",
+                    "key": "not-an-object",
+                    "storage": "run_record",
+                },
+                {"bucket": None, "key": None, "storage": None},
+                _object_output("nested/summary.txt"),
+            ]
+        ),
+    )
+    gateway.downloads = {
+        ("results", "jobs/job-1/predictions.jsonl"): b"prediction\n",
+        ("results", "nested/summary.txt"): b"summary\n",
+    }
+    destination = tmp_path / "receipt-files"
+
+    code, out = umrs.command(
+        "job", "receipt", "job-1", "--download", str(destination)
+    )
+
+    assert code == 0, out
+    assert "Downloaded 2 manifest output(s)" in out
+    assert (destination / "jobs/job-1/predictions.jsonl").read_bytes() == b"prediction\n"
+    assert (destination / "nested/summary.txt").read_bytes() == b"summary\n"
+    assert [urlsplit(request.full_url).path for request in gateway.sent] == [
+        "/site/umrs/jobs/job-1/receipt",
+        "/site/umrs/files/download/jobs/job-1/predictions.jsonl",
+        "/site/umrs/files/download/nested/summary.txt",
+    ]
+
+
+def test_job_receipt_download_with_no_object_outputs_is_an_error(umrs, gateway, tmp_path):
+    gateway.answer = HTTPResult(
+        200,
+        _receipt_with_manifest_outputs(
+            [{"bucket": "run-record", "key": "result", "storage": "run_record"}]
+        ),
+    )
+    destination = tmp_path / "empty"
+
+    code, out = umrs.command(
+        "--output", "json", "job", "receipt", "job-1", "--download", str(destination)
+    )
+
+    assert code == 1
+    reply = json.loads(out)
+    assert reply["code"] == "no_downloadable_outputs"
+    assert len(gateway.sent) == 1
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    "outputs",
+    [
+        [_object_output("good.txt"), _object_output("../escape.txt")],
+        [_object_output("same.txt"), _object_output("same.txt", bucket="other")],
+    ],
+)
+def test_job_receipt_download_preflights_unsafe_and_colliding_paths(
+    umrs, gateway, tmp_path, outputs
+):
+    gateway.answer = HTTPResult(200, _receipt_with_manifest_outputs(outputs))
+    destination = tmp_path / "preflight"
+
+    code, out = umrs.command(
+        "--output", "json", "job", "receipt", "job-1", "--download", str(destination)
+    )
+
+    assert code == 1
+    reply = json.loads(out)
+    assert reply["code"] == "unsafe_path"
+    assert len(gateway.sent) == 1
+    assert not destination.exists()
+    assert not (tmp_path / "escape.txt").exists()
+
+
+def test_job_receipt_download_preflights_parent_child_collision(umrs, gateway, tmp_path):
+    gateway.answer = HTTPResult(
+        200,
+        _receipt_with_manifest_outputs(
+            [_object_output("a"), _object_output("a/b")]
+        ),
+    )
+    destination = tmp_path / "parent-child"
+
+    code, out = umrs.command(
+        "job", "receipt", "job-1", "--download", str(destination)
+    )
+
+    assert code == 1
+    assert "collide" in out
+    assert len(gateway.sent) == 1
+    assert not destination.exists()
+
+
+def test_job_receipt_download_refuses_object_without_location(umrs, gateway, tmp_path):
+    gateway.answer = HTTPResult(
+        200,
+        _receipt_with_manifest_outputs(
+            [_object_output("valid.txt"), {"storage": "object_store", "key": "missing-bucket"}]
+        ),
+    )
+    destination = tmp_path / "missing-location"
+
+    code, out = umrs.command(
+        "job", "receipt", "job-1", "--download", str(destination)
+    )
+
+    assert code == 1
+    assert "no bucket/key location" in out
+    assert len(gateway.sent) == 1
+    assert not destination.exists()
+
+
+def test_job_receipt_download_gateway_refusal_is_reported_once(umrs, gateway, tmp_path):
+    gateway.answer = HTTPResult(403, {"error": "forbidden", "message": "receipt refused"})
+
+    code, out = umrs.command(
+        "job", "receipt", "job-1", "--download", str(tmp_path / "refused")
+    )
+
+    assert code == 1
+    assert out.count("receipt refused") == 1
+    assert len(gateway.sent) == 1
 
 
 def test_job_receipt_without_https_returns_the_typed_refusal(

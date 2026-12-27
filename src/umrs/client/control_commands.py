@@ -278,6 +278,12 @@ def configure_job_receipt_parser(parser: argparse.ArgumentParser) -> None:
         default=False,
         help="Print the complete native result manifest as JSON",
     )
+    parser.add_argument(
+        "--download",
+        metavar="DIR",
+        default=None,
+        help="Download object-store outputs from the receipt manifest into DIR",
+    )
 
 
 def configure_job_list_parser(parser: argparse.ArgumentParser) -> None:
