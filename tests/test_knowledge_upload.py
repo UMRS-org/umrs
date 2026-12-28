@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -26,6 +27,16 @@ class _FakeS3Client:
         # Staging streams since cycle-3 N4; recorded in put_object's shape.
         body = b"".join(iter(lambda: fileobj.read(65536), b""))
         self.put_object(Bucket=bucket, Key=key, Body=body, **(ExtraArgs or {}))
+
+
+class _ProvenanceS3Client(_FakeS3Client):
+    def head_object(self, *, Bucket, Key):
+        del Bucket
+        body = next(put["Body"] for put in self.puts if put["Key"] == Key)
+        return {
+            "ETag": hashlib.md5(body, usedforsecurity=False).hexdigest(),
+            "ContentLength": len(body),
+        }
 
 
 _RUNTIME_CALLS: list[dict] = []
@@ -91,6 +102,83 @@ def test_ingest_spec_carries_s3_uri_and_graph(monkeypatch):
     assert body["s3_key"].startswith("knowledge-uploads/proj-9/")
     assert body["graph_id"] == "graph-default"
     assert body["dwell_contract"].startswith("central")
+
+
+def test_central_upload_records_verified_provenance(monkeypatch):
+    from umrs.api import files as files_api
+    from umrs.api import knowledge_upload as knowledge_upload_api
+
+    body = b"hello-provenance"
+    s3 = _ProvenanceS3Client()
+    app = _app(monkeypatch, s3=s3)
+    pool = MagicMock()
+    pool.getconn.return_value = MagicMock()
+    app.state.umrs_db_pool = pool
+
+    async def no_erased_bytes(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(knowledge_upload_api, "_refuse_erased", no_erased_bytes)
+    monkeypatch.setattr("umrs.api.disk_ledger.DiskLedger.charge", lambda *_args, **_kwargs: {})
+
+    recorded = []
+    real_record_best_effort = files_api.record_best_effort
+
+    def capture_row(pool, row):
+        recorded.append(row)
+        return real_record_best_effort(pool, row)
+
+    monkeypatch.setattr(files_api, "record_best_effort", capture_row)
+    _RUNTIME_CALLS.clear()
+    resp = _post(app, monkeypatch, data=body)
+
+    assert resp.status_code == 202, resp.text
+    assert len(recorded) == 1
+    row = recorded[0]
+    staged = s3.puts[0]
+    assert (
+        row.source_kind,
+        row.bucket,
+        row.key,
+        row.sha256,
+        row.sha256_state,
+        row.uploader,
+        row.project_id,
+    ) == (
+        "local_upload",
+        staged["Bucket"],
+        staged["Key"],
+        hashlib.sha256(body).hexdigest(),
+        "verified",
+        "u-1",
+        "proj-9",
+    )
+    assert staged["Bucket"] == "umrs-files"
+    assert len(_RUNTIME_CALLS) == 1
+    assert _RUNTIME_CALLS[0]["spec"]["sources"][0]["uri"] == (f"s3://{row.bucket}/{row.key}")
+
+
+def test_provenance_client_failure_still_queues_ingest(monkeypatch):
+    from umrs.api import knowledge_upload as knowledge_upload_api
+
+    s3 = _FakeS3Client()
+    app = _app(monkeypatch, s3=s3)
+    client_calls = 0
+
+    def get_client():
+        nonlocal client_calls
+        client_calls += 1
+        if client_calls == 3:
+            raise RuntimeError("provenance client unavailable")
+        return s3
+
+    config = SimpleNamespace(bucket="umrs-files", get_client=get_client)
+    monkeypatch.setattr(knowledge_upload_api, "get_s3_config", lambda: config)
+    _RUNTIME_CALLS.clear()
+    resp = _post(app, monkeypatch)
+
+    assert resp.status_code == 202, resp.text
+    assert len(_RUNTIME_CALLS) == 1
 
 
 def test_ingest_job_is_owned_by_the_uploader(monkeypatch):
