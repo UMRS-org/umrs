@@ -44,6 +44,7 @@ from typing import Any
 
 from umrs.orchestrator import partition_choice as pc
 from umrs.pipeline_sdk.step import StepContext, StepResult
+from umrs.pipeline_sdk.topology import StepTopology
 from umrs.shared.slurm_accounting import TERMINAL_FAILURES
 
 from .step_executor import (
@@ -403,6 +404,25 @@ class EndpointForward:
 
 
 @dataclass(frozen=True)
+class RankPolicy:
+    """What a partition's profile lets a typed step ask for (ADR-139 D-8).
+    The default lets no step span nodes or start a second rank: a site says
+    each leave by name, and a request beyond it is refused, never cut."""
+
+    #: Nodes one step attempt may span.
+    max_nodes: int = 1
+    #: The ``launcher`` and ``parallelism`` values the partition offers.
+    launchers: tuple[str, ...] = ()
+    parallelism: tuple[str, ...] = ()
+    #: How the ranks of one allocation reach each other: "none" (they
+    #: cannot, so a step has one rank) or "host" (each rank's container is
+    #: on its node's network). "host" is the site's statement that the
+    #: reach of its compute nodes is the reach it gives a step: UMRS adds
+    #: no filter to it. Never implied by anything else.
+    network: str = "none"
+
+
+@dataclass(frozen=True)
 class StagedJob:
     """Everything the staged job script is rendered from."""
 
@@ -463,6 +483,12 @@ class StagedJob:
     #: ADR-109 D-5: the step's routed endpoint, reached through a forwarder
     #: and a socket; None: no forwarder, no socket, no env name.
     endpoint: EndpointForward | None = None
+    #: The step's typed topology (ADR-139 D-3); None: the untyped request,
+    #: rendered as before. With one, ``cpus`` and ``gres_gpus`` are not read:
+    #: the topology names both.
+    topology: StepTopology | None = None
+    #: What the partition's profile allows a typed step.
+    rank_policy: RankPolicy = RankPolicy()
 
 
 #: The step container's posture (ADR-074 D-4, build spec §7). ``--user``
@@ -940,11 +966,12 @@ json.dump(profile, sys.stdout)
 """
 
 
-def _staged_seccomp_lines(job: StagedJob) -> list[str]:
+def _staged_seccomp_lines(job: StagedJob, target: str = "") -> list[str]:
     """``${_step_seccomp}``: the node's default profile plus the fallocate
     rule, written by the platform step image's Python (``${_step_trusted}``,
     ADR-110 D-6) next to the job script (the workdir itself is never
-    mounted). No profile file, no step."""
+    mounted). No profile file, no step. *target*: another path for it, as a
+    shell word (a rank writes its own)."""
     info = "podman info --format '{{.Host.Security.SECCOMPProfilePath}}'"
     transform = " ".join(
         [
@@ -968,7 +995,7 @@ def _staged_seccomp_lines(job: StagedJob) -> list[str]:
             _EX_CONFIG,
             "no default seccomp profile on $(hostname) (${_step_seccomp_base:0:200})",
         ),
-        f"_step_seccomp={shlex.quote(job.workdir + '/seccomp.json')}",
+        f"_step_seccomp={target or shlex.quote(job.workdir + '/seccomp.json')}",
         _or_fatal(
             f'{transform} > "${{_step_seccomp}}"',
             _EX_CONFIG,
@@ -1095,19 +1122,22 @@ _WATCH_STATS_AWK = (
 )
 
 
-def _staged_watch_lines(job: StagedJob) -> list[str]:
+def _staged_watch_lines(
+    job: StagedJob, kill_lines: list[str] | None = None
+) -> list[str]:
     """A watchdog stops the step once the filesystem drops below its floor
     (checked first on every tick: a tree the step shaped cannot delay it),
     once ``out/`` and ``reply/`` pass their caps (the shared filesystem has
     no quota, and the collect caps apply only after the job), or once the
     step hides a directory there from it (the watchdog has no DAC override:
     ``find`` cannot see into a 0300 directory the step may still fill). The
-    pod's output reaches the Slurm log capped."""
+    pod's output reaches the Slurm log capped. *kill_lines*: how a job of
+    several ranks defines ``_step_watch_kill`` (it has no one pod to kill)."""
     out, reply = (shlex.quote(f"{job.workdir}/{d}") for d in ("out", "reply"))
     hidden = r"-type d \( ! -readable -o ! -executable \) -print -quit"
     cap = int(job.max_out_entries)
     return [
-        *_watch_kill_lines(job),
+        *(_watch_kill_lines(job) if kill_lines is None else kill_lines),
         "_step_watch() {",
         "    set +eo pipefail",
         "    local stats used entries hidden avail",
@@ -1178,7 +1208,12 @@ def render_staged_job_script(job: StagedJob) -> str:
     is echoed and every value from Python is quoted or validated. The pod's
     stdout and stderr go capped to ``log/slurm.err`` (the tail the server
     reads); the job's exit code is the pod's (``pipefail``), never 0 once
-    the watchdog stopped the step."""
+    the watchdog stopped the step. A step with a typed topology is rendered
+    by :mod:`umrs.server.staged_rank_script`."""
+    if job.topology is not None:
+        from .staged_rank_script import render_typed_job_script
+
+        return render_typed_job_script(job)
     lines = _staged_directives(job) + _staged_prologue(job)
     lines += _staged_venue_lines(job.venue_script)
     lines += _staged_image_lines(job.image, job.image_archive_dir)
