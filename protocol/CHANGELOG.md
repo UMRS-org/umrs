@@ -17,6 +17,11 @@ removals happen only at a major version (see `errors.py`).
 
 ### Added
 
+- `resources` is a known step key (`KNOWN_STEP_KEYS`): a step's typed
+  resource topology (ADR-139 D-3: `node_count`, `gpus_per_node`,
+  `ranks_per_node`, `cpus_per_task`, `launcher`, `parallelism`). The server
+  validates it (`umrs.pipeline_sdk.topology`); the upload check no longer
+  warns about the key. No code is added.
 - `POST /umrs/knowledge/redactions` (admin only) shows, or with
   `dry_run: false` and `confirm` makes, the redaction of one artifact, node or
   person's identifier in a project. It answers existing codes:

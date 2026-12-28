@@ -630,6 +630,56 @@ Create `workflow.json` in your scripts directory:
 }
 ```
 
+#### Typed resources: a step across several nodes
+
+*(Added 2026-12-29, ADR-139 D-3. The document contract only: no step lane
+runs a typed request yet, so a run or a plan of one is refused with the
+step's name. It is never run on one node instead.)*
+
+`resources` takes six typed fields, at the top level as the default of every
+step and in a step's own `resources` object as that step's request:
+
+```json
+{
+    "resources": {"node_count": 2, "gpus_per_node": 4, "ranks_per_node": 4},
+    "steps": [
+        {"name": "fit", "entrypoint": "train:Fit"},
+        {
+            "name": "report",
+            "entrypoint": "train:Report",
+            "depends_on": ["fit"],
+            "resources": {"node_count": 1, "gpus_per_node": 0}
+        }
+    ]
+}
+```
+
+| Field | Value | Default |
+|---|---|---|
+| `node_count` | whole number, 1 or more | required |
+| `gpus_per_node` | whole number, 0 or more | required |
+| `ranks_per_node` | whole number, 1 or more | 1 |
+| `cpus_per_task` | whole number, 1 or more | 1 |
+| `launcher` | `srun` or `mpirun` | `srun` |
+| `parallelism` | `mpi` or `tasks` (`mpirun` takes `mpi` only) | `mpi` |
+
+- One step attempt is one allocation of `node_count` nodes. UMRS calculates
+  the totals (`node_count × gpus_per_node` GPUs, `node_count ×
+  ranks_per_node` ranks); a document that supplies `total_gpus` or
+  `world_size` is refused.
+- A step's own block replaces the default whole: fields of the two levels
+  are never mixed. A gate step takes no default and carries no block.
+- `gpu_count` keeps its meaning for a request without typed fields. Beside
+  typed fields it may only repeat `gpus_per_node` on one node; with
+  `node_count` above 1 it is refused, and so is `routing_hints.gpu_count` on
+  a step with typed resources.
+- Other spellings of nodes or ranks (`nodes`, `num_nodes`, `ntasks`,
+  `ntasks_per_node`, `ranks`) in `resources`, `resources.extra` or
+  `routing_hints` are refused. The platform never read them.
+- There is no field for scheduler or launcher text. A typed `resources`
+  object takes no key besides the fields above (a step's block) or those and
+  the untyped ones (the top level, with `extra` empty).
+
 ### 8.3 Register in UMRS
 
 Add to your model configuration (the same JSON where you define SAM3, HMAE, etc.):

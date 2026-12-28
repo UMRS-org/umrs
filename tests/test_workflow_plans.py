@@ -1165,3 +1165,93 @@ def test_quote_lists_endpoints(monkeypatch, tmp_path):
         "at_trigger",
     )
     assert quote_workflow(_WORKFLOW, str(tmp_path)).endpoints == ()
+
+
+# ── typed step topology in the quote (ADR-139 D-3) ────────────────────────
+
+_TWO_NODES = {"node_count": 2, "gpus_per_node": 4, "ranks_per_node": 4}
+
+
+def _topology_lanes(monkeypatch, *lanes: str) -> None:
+    monkeypatch.setattr("umrs.server.step_trust.TOPOLOGY_LANES", frozenset(lanes))
+
+
+def test_an_untyped_quote_row_keeps_its_shape(monkeypatch, tmp_path):
+    _step_env_clean(monkeypatch)
+    workflow = {**_WORKFLOW, "resources": {"gpu_count": 2}}
+    quote = quote_workflow(workflow, str(tmp_path))
+    assert all("topology" not in step.to_dict() for step in quote.steps)
+    # The workflow-wide limit is not a per-step request: counts as before.
+    assert [step.gpus for step in quote.steps] == [1, 0]
+
+
+def test_quote_charges_the_total_gpus_of_a_typed_step(monkeypatch, tmp_path):
+    _step_env_clean(monkeypatch)
+    _topology_lanes(monkeypatch, "inproc")
+    cpu_step = {**_WORKFLOW["steps"][1], "resources": {"node_count": 1, "gpus_per_node": 0}}
+    workflow = {
+        **_WORKFLOW,
+        "resources": _TWO_NODES,
+        "steps": [_WORKFLOW["steps"][0], cpu_step],
+    }
+    quote = quote_workflow(workflow, str(tmp_path))
+    assert quote.refusal == ""
+    fit, prep = quote.steps
+    assert (fit.gpu, fit.gpus, fit.gpu_seconds) == (True, 8, 8 * 1800)
+    assert fit.to_dict()["topology"] == {
+        "node_count": 2,
+        "gpus_per_node": 4,
+        "ranks_per_node": 4,
+        "cpus_per_task": 1,
+        "launcher": "srun",
+        "parallelism": "mpi",
+        "total_gpus": 8,
+        "world_size": 8,
+    }
+    # The step's own block replaces the default whole: no GPU, one node.
+    assert (prep.gpu, prep.gpus, prep.topology["world_size"]) == (False, 0, 1)
+    assert quote.max_gpu_hours == 4.0
+
+
+def test_quote_refuses_a_typed_step_on_a_lane_that_would_run_one_node(monkeypatch, tmp_path):
+    _step_env_clean(monkeypatch)
+    workflow = {**_WORKFLOW, "resources": _TWO_NODES, "steps": [_WORKFLOW["steps"][0]]}
+    quote = quote_workflow(workflow, str(tmp_path))
+    assert (quote.lane, quote.steps) == (None, ())
+    assert "Step 's1'" in quote.refusal
+    assert "'inproc' step lane" in quote.refusal
+
+
+@pytest.mark.parametrize(
+    ("resources", "hints", "message"),
+    [
+        ({**_TWO_NODES, "gpu_count": 8}, {"gpu": True}, "ambiguous"),
+        (_TWO_NODES, {"gpu": True, "gpu_count": 8}, "routing_hints.gpu_count"),
+        ({"gpu_count": 4, "nodes": 2}, {"gpu": True}, "resources carries nodes"),
+        ({**_TWO_NODES, "total_gpus": 8}, {"gpu": True}, "total_gpus"),
+        ({**_TWO_NODES, "launcher": "srun -N9"}, {"gpu": True}, "resources.launcher"),
+    ],
+)
+def test_quote_refuses_resources_with_two_meanings(
+    monkeypatch, tmp_path, resources, hints, message
+):
+    _step_env_clean(monkeypatch)
+    _topology_lanes(monkeypatch, "inproc")
+    step = {**_WORKFLOW["steps"][0], "routing_hints": hints}
+    quote = quote_workflow({**_WORKFLOW, "resources": resources, "steps": [step]}, str(tmp_path))
+    assert (quote.lane, quote.steps) == (None, ())
+    assert quote.refusal.startswith("invalid resources: ")
+    assert message in quote.refusal
+
+
+def test_a_gate_is_quoted_without_the_workflow_default(monkeypatch, tmp_path):
+    _step_env_clean(monkeypatch)
+    _topology_lanes(monkeypatch, "inproc")
+    workflow = {
+        **_WORKFLOW,
+        "resources": _TWO_NODES,
+        "steps": [{"name": "approve", "gate": True}, _WORKFLOW["steps"][0]],
+    }
+    gate, fit = quote_workflow(workflow, str(tmp_path)).steps
+    assert (gate.gate, gate.gpus, gate.topology) == (True, 0, None)
+    assert fit.gpus == 8

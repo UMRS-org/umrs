@@ -53,6 +53,14 @@ from umrs.pipeline_sdk.base import (
 )
 from umrs.pipeline_sdk.staged_s3 import parse_stage_inputs
 from umrs.pipeline_sdk.step import Step, StepPolicy
+from umrs.pipeline_sdk.topology import (
+    StepTopology,
+    TopologyError,
+    check_routing_hints,
+    resolve_step_topology,
+    resolve_workflow_topologies,
+    step_label,
+)
 
 if TYPE_CHECKING:
     # Type only: the step image ships umrs without umrs_protocol
@@ -130,7 +138,13 @@ class SourceSpec:
 
 @dataclass
 class ResourceSpec:
-    """Compute resource limits for the whole workflow."""
+    """Compute resource limits for the whole workflow.
+
+    ``topology`` is the typed default every step runs with (ADR-139 D-3):
+    nodes, GPUs per node, ranks, launcher. None is the untyped single-node
+    request, where ``gpu_count`` keeps its meaning. In the document the
+    topology's fields sit beside the others, not under a key of their own.
+    """
 
     gpu_count: int = 0
     cpu_limit: str = "1"
@@ -140,9 +154,15 @@ class ResourceSpec:
     # Slurm-specific overrides (auto-detected when execution_mode=slurm)
     slurm_partition: str = ""
     slurm_reservation: str = ""
+    topology: StepTopology | None = None
+
+    def validate(self) -> None:
+        """A spec built in code obeys the document's rules: ``gpu_count``
+        and ``extra`` may not say the topology a second time."""
+        StepTopology.from_resources(self.to_dict())
 
     def to_dict(self) -> dict[str, Any]:
-        d = {
+        d: dict[str, Any] = {
             "gpu_count": self.gpu_count,
             "cpu_limit": self.cpu_limit,
             "memory_limit": self.memory_limit,
@@ -154,6 +174,8 @@ class ResourceSpec:
             d["slurm_partition"] = self.slurm_partition
         if self.slurm_reservation:
             d["slurm_reservation"] = self.slurm_reservation
+        if self.topology is not None:
+            d.update(self.topology.to_dict())
         return d
 
     @classmethod
@@ -166,6 +188,7 @@ class ResourceSpec:
             extra=data.get("extra", {}),
             slurm_partition=data.get("slurm_partition", ""),
             slurm_reservation=data.get("slurm_reservation", ""),
+            topology=StepTopology.from_resources(data),
         )
 
 
@@ -219,6 +242,9 @@ class StepSpec:
     # How the run serves the endpoint this step routes to (umrs_protocol.
     # endpoint_policy): serve / start / lead / keep / variant. None = no block.
     endpoint: EndpointPolicy | None = None
+    # The step's own typed topology (ADR-139 D-3), the document's
+    # ``resources`` object: it replaces the workflow default whole.
+    topology: StepTopology | None = None
 
     def validate(self) -> None:
         if not self.name:
@@ -236,6 +262,17 @@ class StepSpec:
         self._validate_model_type()
         self._validate_stage_inputs()
         self._validate_endpoint()
+        self._validate_topology()
+
+    def _validate_topology(self) -> None:
+        """A gate runs nothing, and ``routing_hints`` may not say nodes,
+        ranks or GPUs a second time."""
+        try:
+            if self.gate and self.topology is not None:
+                raise TopologyError("a gate step carries no resources block")
+            check_routing_hints(self.routing_hints, self.topology)
+        except TopologyError as exc:
+            raise ValueError(f"Step '{self.name}': {exc}") from exc
 
     def _validate_endpoint(self) -> None:
         """A gate runs no model: an ``endpoint`` block there is an error
@@ -325,6 +362,8 @@ class StepSpec:
         if self.stage_inputs:
             d["stage_inputs"] = parse_stage_inputs(self.stage_inputs)
         d.update(self._endpoint_dict())
+        if self.topology is not None:
+            d["resources"] = self.topology.to_dict()
         return d
 
     def _endpoint_dict(self) -> dict[str, Any]:
@@ -356,7 +395,18 @@ class StepSpec:
             routing_hints=dict(data.get("routing_hints") or {}),
             stage_inputs=_step_stage_inputs(data),
             endpoint=_step_endpoint_policy(data),
+            topology=_step_topology(data),
         )
+
+
+def _step_topology(data: dict[str, Any]) -> StepTopology | None:
+    """The step's own ``resources``, parsed at load so that an upload with a
+    malformed or ambiguous block is refused by name. The workflow default is
+    not known here: :meth:`WorkflowDefinition.from_dict` resolves it."""
+    try:
+        return resolve_step_topology(None, data)
+    except TopologyError as exc:
+        raise TopologyError(f"{step_label(data)}: {exc}") from exc
 
 
 def _step_stage_inputs(data: dict[str, Any]) -> dict[str, Any]:
@@ -514,6 +564,18 @@ class WorkflowDefinition:
         self.source.validate()
         seen_names = self._validate_unique_steps()
         self._validate_dependencies(seen_names)
+        self._validate_topologies()
+
+    def _validate_topologies(self) -> None:
+        """The typed default against every step that takes it."""
+        self.resources.validate()
+        for step in self.steps:
+            if step.gate or step.topology is not None:
+                continue
+            try:
+                check_routing_hints(step.routing_hints, self.resources.topology)
+            except TopologyError as exc:
+                raise ValueError(f"Step '{step.name}': {exc}") from exc
 
     def _validate_unique_steps(self) -> set[str]:
         """Per-step validation + duplicate-name detection."""
@@ -573,6 +635,9 @@ class WorkflowDefinition:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WorkflowDefinition:
+        # Every step against the workflow default, before anything is built:
+        # a load (an upload) refuses what validate() would.
+        resolve_workflow_topologies(data)
         mode_str = data.get("execution_mode", "in_process")
         steps_data = _normalize_execution_parallel_steps(
             data["steps"],

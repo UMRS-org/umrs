@@ -49,6 +49,7 @@ from umrs.pipeline_sdk.step import (
     StepResult,
     call_with_deadline,
 )
+from umrs.pipeline_sdk.topology import TopologyError, resolve_workflow_topologies
 from umrs.pipeline_sdk.workflow import StepSpec
 from umrs.server.run_endpoint_lease import release_run_endpoints, resolve_leased
 from umrs.server.run_endpoint_plan import (
@@ -88,6 +89,7 @@ from umrs.server.step_trust import (
     STAGED_LANES,
     is_uploaded_step,
     step_image_refusal,
+    topology_lane_refusal,
     uploaded_code_lane,
     workflow_has_uploaded_code,
 )
@@ -1697,6 +1699,7 @@ def _settle_before_run(
         injected=executor is not None,
         run_identity=(record.user_id, verified_project, _is_gated(record)),
     )
+    refusal = refusal or _topology_refusal(workflow_json, worker)
     if refusal:
         emit_step_refusal(
             reason=LANE_UNAVAILABLE if refusal == _NO_HPC_LANE else refusal,
@@ -1714,6 +1717,19 @@ def _settle_before_run(
         _reap_step_jobs(record, for_retry=False)
         return True, None
     return False, worker
+
+
+def _topology_refusal(workflow_json: dict[str, Any], lane: str | None) -> str:
+    """Why the run's typed step resources (ADR-139 D-3) cannot run, or "":
+    a malformed or ambiguous block, or a lane whose executor does not run a
+    topology. Such a step is never run on one node instead."""
+    try:
+        topologies = resolve_workflow_topologies(workflow_json)
+    except TopologyError as exc:
+        return f"invalid workflow resources: {exc}"
+    typed = (name for name, topology in topologies.items() if topology is not None)
+    refusals = (topology_lane_refusal(name, lane or "") for name in typed)
+    return next((refusal for refusal in refusals if refusal), "")
 
 
 def _reap_step_jobs(record: ExecutionRecord, for_retry: bool | None = None) -> None:

@@ -160,6 +160,20 @@ class UserWorkflow:
 # =========================================================================
 
 
+def _refuse_topology(workflow: UserWorkflow) -> None:
+    """This runner submits one single-node job per step from ``gpu_count``:
+    a workflow with typed resources (ADR-139 D-3) is refused, never run on
+    one node."""
+    typed = workflow.resources.topology is not None or any(
+        step.topology is not None for step in workflow.steps
+    )
+    if typed:
+        raise ValueError(
+            f"workflow '{workflow.name}': typed resources (node_count, "
+            "gpus_per_node) are not run by this runner"
+        )
+
+
 class UserWorkflowRunner:
     """Execute a :class:`UserWorkflow` using the configured backend.
 
@@ -169,6 +183,7 @@ class UserWorkflowRunner:
     """
 
     def __init__(self, workflow: UserWorkflow, s3: Any | None = None) -> None:
+        _refuse_topology(workflow)
         self.workflow = workflow
         self._s3 = s3
         self._step_instances: list[Step] | None = None
