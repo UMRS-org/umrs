@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
 from umrs.data_catalog.pg_store import CatalogMetaStore
 from umrs.data_catalog.schema import CatalogRegion
 
@@ -30,6 +31,7 @@ _COLUMNS = (
     "extractor_version",
     "derived_from_key",
     "attrs",
+    "fragment",
 )
 _JSONB_COLUMNS = {"bbox", "polygon", "attrs"}
 
@@ -286,6 +288,47 @@ def test_region_round_trip_preserves_addressing_fields() -> None:
 
     _assert_bounded_ordering(store, updated)
     _assert_region_sql(pool)
+
+
+def test_legacy_null_fragment_is_read_from_complete_coordinates() -> None:
+    pool = _RegionPool()
+    store = CatalogMetaStore(pool)
+    original = _region(fragment="#t=1.25,4.5&xywh=0.1,0.2,0.6,0.6")
+    store.upsert_region(original, _PROJECT)
+    row = pool.rows[original.region_id]
+    assert row["fragment"] == original.fragment
+
+    row["fragment"] = None
+
+    assert store.list_regions(_PROJECT, _OBJECT_KEY) == [original]
+
+
+def test_upsert_region_rechecks_fragment_after_mutation() -> None:
+    pool = _RegionPool()
+    store = CatalogMetaStore(pool)
+    region = _region()
+    region.time_end_s = 9.0
+
+    with pytest.raises(ValueError, match="fragment.*canonical"):
+        store.upsert_region(region, _PROJECT)
+    assert pool.rows == {}
+
+    region = _region()
+    region.fragment = "#t=1.25,9"
+    with pytest.raises(ValueError, match="fragment.*canonical"):
+        store.upsert_region(region, _PROJECT)
+    assert pool.rows == {}
+
+
+def test_legacy_non_finite_time_anchor_remains_readable() -> None:
+    pool = _RegionPool()
+    store = CatalogMetaStore(pool)
+    original = _region(time_start_s=float("nan"), time_end_s=float("inf"))
+    store.upsert_region(original, _PROJECT)
+    row = pool.rows[original.region_id]
+    assert row["fragment"] is None
+
+    assert store.list_regions(_PROJECT, _OBJECT_KEY) == [original]
 
 
 def test_list_regions_applies_time_and_bbox_overlap_filters() -> None:

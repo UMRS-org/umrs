@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from decimal import MAX_EMAX, MIN_EMIN, ROUND_HALF_EVEN, Context, Decimal, localcontext
 from enum import Enum
 from typing import Any
 
@@ -136,6 +137,37 @@ class CatalogRegion:
     extractor_version: str | None = None
     derived_from_key: str | None = None
     attrs: dict[str, Any] = field(default_factory=dict)
+    fragment: str | None = None
+
+    def __post_init__(self) -> None:
+        try:
+            canonical = self._canonical_fragment()
+        except (ArithmeticError, TypeError, ValueError):
+            # Legacy DOUBLE PRECISION rows may contain non-finite coordinates.
+            if self.fragment is not None:
+                raise ValueError("fragment must match the canonical region coordinates") from None
+            return
+        if self.fragment is not None and self.fragment != canonical:
+            raise ValueError("fragment must match the canonical region coordinates")
+        self.fragment = canonical
+
+    def _canonical_fragment(self) -> str | None:
+        """Build the W3C address without inventing incomplete anchors."""
+        parts: list[str] = []
+        # Use a fresh context: arithmetic and normalize() must not inherit ambient
+        # precision, rounding, exponent limits, or traps from the caller.
+        context = Context(prec=100, rounding=ROUND_HALF_EVEN, Emin=MIN_EMIN, Emax=MAX_EMAX)
+        with localcontext(context):
+            if self.time_start_s is not None and self.time_end_s is not None:
+                start = _fragment_decimal(self.time_start_s)
+                end = _fragment_decimal(self.time_end_s)
+                parts.append(f"t={_fragment_number(start)},{_fragment_number(end)}")
+            if self.bbox is not None and len(self.bbox) == 4:
+                x1, y1, x2, y2 = (_fragment_decimal(value) for value in self.bbox)
+                # Catalog bbox coordinates are opposite corners; W3C uses width/height.
+                coordinates = (x1, y1, x2 - x1, y2 - y1)
+                parts.append("xywh=" + ",".join(_fragment_number(v) for v in coordinates))
+        return "#" + "&".join(parts) if parts else None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -160,7 +192,21 @@ class CatalogRegion:
             extractor_version=data.get("extractor_version"),
             derived_from_key=data.get("derived_from_key"),
             attrs=dict(data.get("attrs") or {}),
+            fragment=data.get("fragment"),
         )
+
+
+def _fragment_decimal(value: float) -> Decimal:
+    number = Decimal(str(value))
+    if not number.is_finite():
+        raise ValueError("region fragment coordinates must be finite")
+    return number
+
+
+def _fragment_number(value: Decimal) -> str:
+    if value == 0:
+        return "0"
+    return format(value.normalize(), "f")
 
 
 def _utc_now() -> str:
