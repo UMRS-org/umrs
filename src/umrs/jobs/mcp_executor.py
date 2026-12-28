@@ -32,6 +32,7 @@ import json
 import logging
 import os
 import threading
+import time
 from collections.abc import Callable, Collection
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -58,6 +59,7 @@ from umrs.hosts.placement import (
 )
 from umrs.hosts.registry import HostRecord, HostRegistry
 from umrs.hosts.runtime import INLINE_HOST_ID, SESSION_DIR_ROOT
+from umrs.mcp import instances
 from umrs.mcp.credential_seal import (
     InstanceCredentials,
     MCPCredentialError,
@@ -74,6 +76,9 @@ from .monitor import AttemptCheckResult
 logger = logging.getLogger(__name__)
 
 INSTANCES_EXCEEDED = "mcp.max_instances_exceeded"
+#: A restart refuses rather than launching while teardown is still unfinished.
+RESTART_TEARDOWN_TIMEOUT = 30.0
+RESTART_POLL_INTERVAL = 0.05
 #: How long a running container may fail its health check after the start.
 START_GRACE = timedelta(seconds=120)
 _PROBE_TIMEOUT = aiohttp.ClientTimeout(total=10)
@@ -89,6 +94,14 @@ _LIVE_SQL = (
     "a.status = ANY(%s) AND j.status = %s AND j.active_attempt_id = a.attempt_id"
 )
 _LIVE_ARGS = (list(_LIVE), JobStatus.RUNNING.value)
+
+
+class McpRestartError(instances.InstanceRestartPending):
+    """A running instance could not be safely restarted."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
 
 
 async def get_health(session: aiohttp.ClientSession, url: str) -> tuple[bool, str]:
@@ -315,6 +328,61 @@ class McpFrontExecutor:
         gone = await asyncio.to_thread(self._remove, job_id, attempt.attempt_id)
         return result if gone else AttemptCheckResult.unknown()
 
+    async def restart(self, project_id: Any, instance_id: str) -> instances.Instance:
+        """Cancel a running instance and requeue it after its old teardown."""
+        job = await asyncio.to_thread(
+            instances.project_instance, self._store, project_id, instance_id
+        )
+        if job.status != JobStatus.RUNNING:
+            if job.status in (JobStatus.FAILED, JobStatus.CANCELLED):
+                await self._await_terminal_teardown(job.job_id)
+            return await asyncio.to_thread(
+                instances.restart_instance, self._store, project_id, instance_id
+            )
+        attempt_id = job.active_attempt_id
+        if not attempt_id:
+            raise McpRestartError("attempt_unavailable")
+        try:
+            await asyncio.to_thread(
+                self._store.cancel_job,
+                job.job_id,
+                reason="mcp_instance_restarting",
+                attempt_id=attempt_id,
+            )
+        except Exception as exc:
+            raise McpRestartError("cancel_failed") from exc
+        await self._await_old_attempt_gone(job.job_id, attempt_id)
+        return await asyncio.to_thread(
+            instances.restart_instance, self._store, project_id, instance_id
+        )
+
+    async def _await_terminal_teardown(self, job_id: str) -> None:
+        """A cancelled job has no active pointer; its attempts still identify
+        containers that a concurrent restart must wait for."""
+        try:
+            attempts = await asyncio.to_thread(self._store.get_attempts_for_job, job_id)
+        except Exception as exc:
+            raise McpRestartError("teardown_failed") from exc
+        for attempt in attempts:
+            await self._await_old_attempt_gone(job_id, attempt.attempt_id)
+
+    async def _await_old_attempt_gone(self, job_id: str, attempt_id: str) -> None:
+        """Use the existing reaper until this attempt, not a successor, is gone."""
+        deadline = time.monotonic() + RESTART_TEARDOWN_TIMEOUT
+        while True:
+            try:
+                left = await asyncio.to_thread(self.reap)
+                present = await asyncio.to_thread(self._runtime.mcp_attempts)
+            except Exception as exc:
+                raise McpRestartError("teardown_failed") from exc
+            if attempt_id in left:
+                raise McpRestartError("teardown_failed")
+            if attempt_id not in present:
+                return
+            if time.monotonic() >= deadline:
+                raise McpRestartError("teardown_timeout")
+            await asyncio.sleep(RESTART_POLL_INTERVAL)
+
     async def _judge(
         self, job_id: str, attempt: Any, recorded: str
     ) -> AttemptCheckResult:
@@ -441,6 +509,7 @@ __all__ = [
     "InstanceReaper",
     "InstanceSlots",
     "McpFrontExecutor",
+    "McpRestartError",
     "end_instance",
     "front_executor",
     "get_health",
