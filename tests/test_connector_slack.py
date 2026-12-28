@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from umrs.connectors import ConnectorConfig, ConnectorType, Document
+from umrs.connectors import ConnectorConfig, ConnectorType, Document, SyncCheckpoint
 from umrs.connectors.slack import SlackConnector
 from umrs.connectors.sync_runner import ConnectorSyncRunner
 from umrs.connectors.sync_state import InMemorySyncStateStore
@@ -95,3 +95,108 @@ def test_slack_document_cursor_uses_message_and_reply_timestamps():
         == "12.000001"
     )
     assert connector.document_checkpoint_cursor(Document(metadata={})) is None
+
+
+_PARENT_TS = "1700000001.000001"
+_CHECKPOINT_TS = "1700000002.000002"
+
+
+def _thread_api_get(url, params, calls):
+    endpoint = url.rsplit("/", 1)[-1]
+    cursor = params.get("cursor")
+    calls.append((endpoint, cursor, dict(params)))
+    responses = {
+        ("conversations.history", None): {
+            "messages": [
+                {
+                    "ts": _PARENT_TS,
+                    "thread_ts": _PARENT_TS,
+                    "reply_count": 2,
+                    "user": "u1",
+                    "text": "root",
+                }
+            ]
+        },
+        ("conversations.replies", None): {
+            "messages": [
+                {"ts": _PARENT_TS, "user": "u1", "text": "root"},
+                {"ts": "1699999999.000009", "user": "u0", "text": "before checkpoint"},
+                {"ts": "1700000003.000003", "user": "u3", "text": "first page"},
+            ],
+            "response_metadata": {"next_cursor": "next-replies"},
+        },
+        ("conversations.replies", "next-replies"): {
+            "messages": [
+                {"ts": "1700000004.000004", "user": "u4", "text": "second page"},
+            ],
+            "response_metadata": {"next_cursor": ""},
+        },
+    }
+    return responses[(endpoint, cursor)]
+
+
+def test_slack_thread_replies_use_checkpoint_and_paginate(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings["channels"] = ["C1"]
+    calls = []
+    monkeypatch.setattr(
+        connector,
+        "_api_get",
+        lambda url, _token, params: _thread_api_get(url, params, calls),
+    )
+    checkpoint = SyncCheckpoint(connector_name=config.name, cursor=_CHECKPOINT_TS)
+
+    documents = list(connector.fetch(config, checkpoint))
+
+    assert calls[1:] == [
+        (
+            "conversations.replies",
+            None,
+            {"channel": "C1", "ts": _PARENT_TS, "limit": "100", "oldest": _CHECKPOINT_TS},
+        ),
+        (
+            "conversations.replies",
+            "next-replies",
+            {
+                "channel": "C1",
+                "ts": _PARENT_TS,
+                "limit": "100",
+                "oldest": _CHECKPOINT_TS,
+                "cursor": "next-replies",
+            },
+        ),
+    ]
+    assert [(doc.source_id, doc.content) for doc in documents] == [
+        (f"slack:C1:{_PARENT_TS}", "root"),
+        ("slack:C1:1700000003.000003", "first page"),
+        ("slack:C1:1700000004.000004", "second page"),
+    ]
+    assert documents[1].metadata == {
+        "channel_id": "C1",
+        "ts": "1700000003.000003",
+        "user": "u3",
+        "thread_ts": _PARENT_TS,
+    }
+
+    calls.clear()
+    full_sync_documents = list(connector.fetch(config))
+
+    assert calls[1:] == [
+        (
+            "conversations.replies",
+            None,
+            {"channel": "C1", "ts": _PARENT_TS, "limit": "100"},
+        ),
+        (
+            "conversations.replies",
+            "next-replies",
+            {"channel": "C1", "ts": _PARENT_TS, "limit": "100", "cursor": "next-replies"},
+        ),
+    ]
+    assert [doc.content for doc in full_sync_documents] == [
+        "root",
+        "before checkpoint",
+        "first page",
+        "second page",
+    ]

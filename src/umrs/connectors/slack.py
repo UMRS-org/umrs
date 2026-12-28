@@ -10,6 +10,7 @@ import logging
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
+from decimal import Decimal
 from typing import Any
 
 from . import (
@@ -137,7 +138,8 @@ class SlackConnector(Connector):
                 # Fetch thread replies
                 thread_ts = msg.get("thread_ts")
                 if include_threads and thread_ts and msg.get("reply_count", 0) > 0:
-                    yield from self._fetch_thread(token, channel_id, thread_ts)
+                    oldest = getattr(checkpoint, "cursor", None)
+                    yield from self._fetch_thread(token, channel_id, thread_ts, oldest)
 
             if not data.get("has_more"):
                 break
@@ -151,32 +153,45 @@ class SlackConnector(Connector):
         token: str,
         channel_id: str,
         thread_ts: str,
+        oldest: str | None = None,
     ) -> Iterator[Document]:
         """Fetch replies in a message thread."""
-        data = self._api_get(
-            f"{_SLACK_API}/conversations.replies",
-            token,
-            {"channel": channel_id, "ts": thread_ts, "limit": "100"},
-        )
-        # Skip the first message (parent, already yielded)
-        for msg in data.get("messages", [])[1:]:
-            user = msg.get("user", "unknown")
-            text = msg.get("text", "")
-            ts = msg.get("ts", "")
-            yield Document(
-                source_type=ConnectorType.SLACK,
-                source_id=f"slack:{channel_id}:{ts}",
-                title=f"Slack reply by {user}",
-                content=text,
-                content_type="text/plain",
-                metadata={
-                    "channel_id": channel_id,
-                    "user": user,
-                    "ts": ts,
-                    "thread_ts": thread_ts,
-                },
-                status=DocumentStatus.FETCHED,
+        params = {"channel": channel_id, "ts": thread_ts, "limit": "100"}
+        if oldest:
+            params["oldest"] = oldest
+
+        while True:
+            data = self._api_get(
+                f"{_SLACK_API}/conversations.replies",
+                token,
+                params,
             )
+            for msg in data.get("messages", []):
+                ts = msg.get("ts", "")
+                # The parent was already yielded; later pages need not repeat it.
+                if ts == thread_ts or (oldest and ts and Decimal(ts) < Decimal(oldest)):
+                    continue
+                user = msg.get("user", "unknown")
+                text = msg.get("text", "")
+                yield Document(
+                    source_type=ConnectorType.SLACK,
+                    source_id=f"slack:{channel_id}:{ts}",
+                    title=f"Slack reply by {user}",
+                    content=text,
+                    content_type="text/plain",
+                    metadata={
+                        "channel_id": channel_id,
+                        "user": user,
+                        "ts": ts,
+                        "thread_ts": thread_ts,
+                    },
+                    status=DocumentStatus.FETCHED,
+                )
+
+            cursor = data.get("response_metadata", {}).get("next_cursor", "")
+            if not cursor:
+                break
+            params["cursor"] = cursor
 
     def health_check(self, config: ConnectorConfig) -> bool:
         token = config.credentials.get("bot_token", "")
