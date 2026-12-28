@@ -222,6 +222,42 @@ class TestExecuteLoop:
         assert "cancelled" in ctx.progress["cancel_reason"]
 
 
+def test_failed_eval_uploads_rows_completed_before_error():
+    ctx = _ctx()
+    ctx.bench = [
+        {"prompt": "capital", "expected": "Paris"},
+        {"prompt": "second", "expected": "unused"},
+    ]
+    config = MagicMock()
+    config.bucket = "test-results"
+    client = config.get_client.return_value
+
+    with (
+        patch("umrs.jobs.model_eval.get_s3_config", return_value=config),
+        patch(
+            "umrs.jobs.model_eval._run_one_row",
+            new=AsyncMock(
+                side_effect=[
+                    {"ok": True, "output": "Paris", "usage": {}},
+                    RuntimeError("second eval row exploded"),
+                ]
+            ),
+        ),
+    ):
+        asyncio.run(ModelEvalBackend()._execute(ctx))
+
+    assert ctx.progress["status"] == "failed"
+    assert ctx.progress["error"] == "second eval row exploded"
+    assert ctx.progress["rows_done"] == 1
+    expected_key = "jobs/job-e1/attempt_1/eval_results.jsonl"
+    assert ctx.progress["s3_key"] == expected_key
+    client.put_object.assert_called_once()
+    upload = client.put_object.call_args.kwargs
+    assert upload["Key"] == expected_key
+    assert upload["Body"].count(b"\n") == 1
+    assert ctx.progress["size_bytes"] == len(upload["Body"])
+
+
 class TestStatusChecker:
     def test_unknown_stays_running(self):
         asyncio.run(get_eval_registry().remove("att-e1"))

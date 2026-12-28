@@ -267,6 +267,19 @@ async def _upload_partial_eval_results(
         return None
 
 
+def _record_partial_eval_results(
+    ctx: EvalTaskContext, rows: list[dict[str, Any]], s3_key: str | None
+) -> None:
+    """Record metadata for rows retained by the best-effort upload helper."""
+    if s3_key is None:
+        return
+    payload = "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + (
+        "\n" if rows else ""
+    )
+    size_bytes = len(payload.encode("utf-8"))
+    ctx.progress = {**ctx.progress, "s3_key": s3_key, "size_bytes": size_bytes}
+
+
 class ModelEvalBackend:
     """Executor for model_eval jobs (ADR-047 EXEC-2)."""
 
@@ -377,6 +390,10 @@ class ModelEvalBackend:
             s3_key = await _upload_partial_eval_results(ctx, rows)
             if s3_key is not None:
                 ctx.progress = {**ctx.progress, "s3_key": s3_key}
+            raise
+        except Exception:
+            s3_key = await _upload_partial_eval_results(ctx, rows)
+            _record_partial_eval_results(ctx, rows, s3_key)
             raise
         return rows, s3_key
 

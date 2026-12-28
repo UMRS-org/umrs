@@ -320,6 +320,19 @@ async def _upload_partial_results(
         return None
 
 
+def _record_partial_results(
+    ctx: BatchTaskContext, rows: list[dict[str, Any]], s3_key: str | None
+) -> None:
+    """Record metadata for rows retained by the best-effort upload helper."""
+    if s3_key is None:
+        return
+    payload = "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + (
+        "\n" if rows else ""
+    )
+    size_bytes = len(payload.encode("utf-8"))
+    ctx.progress = {**ctx.progress, "s3_key": s3_key, "size_bytes": size_bytes}
+
+
 class BatchInferBackend:
     """Extract-later executor for batch inference (WP-09 EXEC-1)."""
 
@@ -396,12 +409,11 @@ class BatchInferBackend:
             s3_key = await _upload_results(ctx, rows)
         except (DownloadCancelledError, asyncio.CancelledError):
             s3_key = await _upload_partial_results(ctx, rows)
-            if s3_key is not None:
-                payload = "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + (
-                    "\n" if rows else ""
-                )
-                size_bytes = len(payload.encode("utf-8"))
-                ctx.progress = {**ctx.progress, "s3_key": s3_key, "size_bytes": size_bytes}
+            _record_partial_results(ctx, rows, s3_key)
+            raise
+        except Exception:
+            s3_key = await _upload_partial_results(ctx, rows)
+            _record_partial_results(ctx, rows, s3_key)
             raise
         return rows, s3_key
 
