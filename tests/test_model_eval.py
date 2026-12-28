@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -256,6 +257,64 @@ def test_failed_eval_uploads_rows_completed_before_error():
     assert upload["Key"] == expected_key
     assert upload["Body"].count(b"\n") == 1
     assert ctx.progress["size_bytes"] == len(upload["Body"])
+
+
+def test_bench_file_preserves_expected_rows():
+    ctx = _ctx(bench_file="s3://eval-bench/suite.jsonl")
+    config = MagicMock(bucket="test-results")
+    client = config.get_client.return_value
+    body = MagicMock()
+    body.read.return_value = (
+        b'{"prompt":"Capital of France?","expected":"Paris","metric":"exact_trim"}\n'
+    )
+    client.get_object.return_value = {"Body": body}
+    run_one_row = AsyncMock(return_value={"ok": True, "output": " Paris ", "usage": {}})
+
+    with (
+        patch("umrs.jobs.model_eval.get_s3_config", return_value=config),
+        patch("umrs.jobs.model_eval._run_one_row", new=run_one_row),
+    ):
+        asyncio.run(ModelEvalBackend()._execute(ctx))
+
+    client.get_object.assert_called_once_with(Bucket="eval-bench", Key="suite.jsonl")
+    run_one_row.assert_awaited_once()
+    assert run_one_row.await_args.args[2] == "Capital of France?"
+    assert ctx.progress["status"] == "completed"
+    assert ctx.progress["pass_count"] == 1
+    assert ctx.progress["fail_count"] == 0
+    result_body = client.put_object.call_args.kwargs["Body"].decode("utf-8")
+    assert [json.loads(line) for line in result_body.splitlines()] == [
+        {
+            "ok": True,
+            "error": "",
+            "prompt": "Capital of France?",
+            "expected": "Paris",
+            "output": " Paris ",
+            "metric": "exact_trim",
+            "score": 1.0,
+        }
+    ]
+
+
+def test_malformed_bench_file_row_fails_explicitly():
+    ctx = _ctx(bench_file="s3://eval-bench/suite.jsonl")
+    config = MagicMock(bucket="test-results")
+    client = config.get_client.return_value
+    body = MagicMock()
+    body.read.return_value = b'{"prompt":"missing expected"}\n'
+    client.get_object.return_value = {"Body": body}
+    run_one_row = AsyncMock()
+
+    with (
+        patch("umrs.jobs.model_eval.get_s3_config", return_value=config),
+        patch("umrs.jobs.model_eval._run_one_row", new=run_one_row),
+    ):
+        asyncio.run(ModelEvalBackend()._execute(ctx))
+
+    assert ctx.progress["status"] == "failed"
+    assert "requires non-empty `prompt` and `expected`" in ctx.progress["error"]
+    run_one_row.assert_not_awaited()
+    client.put_object.assert_not_called()
 
 
 class TestStatusChecker:
