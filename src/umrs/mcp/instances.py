@@ -2,8 +2,9 @@
 
 An instance is one ``MCP_SERVER`` job of a project at this site: the job id is
 the instance id, the active attempt is its life (``jobs/mcp_executor.py``).
-This module only reads: the listing behind ``GET /umrs/mcp/instances`` and the
-target of a tool call to a server placed on ``frontend``.
+This module reads the listing behind ``GET /umrs/mcp/instances`` and the target
+of a tool call to a server placed on ``frontend``; it also requeues a terminal
+instance through the job store.
 
 Address rule. A tool call to such a server goes to the address the executor
 recorded in the ``backend_ref`` of the instance's live attempt, never to the
@@ -34,7 +35,11 @@ from umrs.hosts.mcp_launch import PUBLISH_HOST, InlineMcpRuntime
 from umrs.hosts.runtime import SESSION_DIR_ROOT
 from umrs.jobs.backend_refs import parse_backend_ref
 from umrs.jobs.models import AttemptStatus, JobStatus, JobType
-from umrs.jobs.store import AttemptNotFoundError, JobNotFoundError
+from umrs.jobs.store import (
+    AttemptNotFoundError,
+    InvalidTransitionError,
+    JobNotFoundError,
+)
 from umrs.mcp.project_scope import project_key
 
 #: Jobs read per state for one project; ``mcp.max_instances`` is far below.
@@ -44,6 +49,7 @@ _ADDRESS = re.compile(rf"{re.escape(PUBLISH_HOST)}:[1-9][0-9]{{0,4}}")
 _ANY_ADDRESS = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?")
 _WAITING = (JobStatus.PLANNED, JobStatus.QUEUED)
 _LAUNCHED = (AttemptStatus.SUBMITTED, AttemptStatus.RUNNING)
+_RESTARTABLE = (JobStatus.FAILED, JobStatus.CANCELLED)
 
 
 class InstanceNotRunning(RuntimeError):
@@ -52,6 +58,10 @@ class InstanceNotRunning(RuntimeError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+class InstanceRestartPending(RuntimeError):
+    """The instance is active or otherwise not terminal-retryable."""
 
 
 class InstanceNotFound(LookupError):
@@ -212,6 +222,23 @@ def project_instance(store: Any, project_id: Any, instance_id: str) -> Any:
     return job
 
 
+def restart_instance(store: Any, project_id: Any, instance_id: str) -> Instance:
+    """Requeue one failed or cancelled instance of the caller's project.
+
+    The job store owns retry and attempt accounting. Active instances are not
+    cancelled here: their cancellation and container teardown are separate.
+    """
+    job = project_instance(store, project_id, instance_id)
+    if job.status not in _RESTARTABLE:
+        raise InstanceRestartPending(job.status.value)
+    try:
+        store.retry_job(job.job_id)
+    except InvalidTransitionError as exc:
+        raise InstanceRestartPending("restart_pending") from exc
+    requeued = project_instance(store, project_id, instance_id)
+    return _instance(requeued, _active_attempt(store, requeued))
+
+
 def live_instance(store: Any, project_id: Any, server_id: str) -> Instance:
     """The project's running instance of ``server_id`` with a recorded address.
 
@@ -265,11 +292,13 @@ __all__ = [
     "Instance",
     "InstanceNotFound",
     "InstanceNotRunning",
+    "InstanceRestartPending",
     "confirm",
     "instance_runtime",
     "live_instance",
     "project_instance",
     "project_instances",
+    "restart_instance",
     "scrub",
     "still_live",
 ]
