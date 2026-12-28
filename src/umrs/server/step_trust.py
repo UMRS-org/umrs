@@ -207,6 +207,24 @@ def allowed_step_images() -> frozenset[str]:
     return frozenset(images)
 
 
+#: The lanes whose executor runs a typed step topology (ADR-139 D-8): the
+#: nodes, GPUs per node, ranks and launcher of ``resources``. Empty until an
+#: executor renders them: a lane outside this set would run the step on one
+#: node with the site's default GPU count, so the step is refused instead.
+TOPOLOGY_LANES: frozenset[str] = frozenset()
+
+
+def topology_lane_refusal(step: str, lane: str) -> str:
+    """Why a step with typed ``resources`` may not run on *lane*, or ""."""
+    if lane in TOPOLOGY_LANES:
+        return ""
+    return (
+        f"Step '{step}': typed resources (node_count, gpus_per_node, ranks, "
+        f"launcher) cannot run on the {lane or 'default'!r} step lane of this "
+        "site; it would run on one node, so it is refused (ADR-139 D-8)"
+    )
+
+
 def step_image_refusal(image: Any, lane: str) -> str | None:
     """Why a step's ``routing_hints.image`` may not run here, or None.
 

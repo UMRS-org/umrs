@@ -285,3 +285,70 @@ def test_runner_injects_routing_into_step_config(tmp_path, monkeypatch):
     assert seen["model"] == "Qwen/Qwen2.5-VL"
     assert seen["routing"]["resolved_via"] == "registry_capability"
     assert seen["routing"]["endpoint_id"] == "ep-sys-1"
+
+
+# ── typed step topology (ADR-139 D-3, D-8) ────────────────────────────────
+
+
+def _typed_run(workflow_json, tmp_path):
+    record = get_execution_registry().create(
+        workflow_name=workflow_json["name"], user_id="alice", params={}
+    )
+    run_workflow_record(record, source_path=str(tmp_path), workflow_json=workflow_json)
+    return record
+
+
+def test_runner_refuses_a_multi_node_step_instead_of_running_one_node(tmp_path):
+    workflow = _figure_workflow_json()
+    workflow["steps"][0]["resources"] = {"node_count": 2, "gpus_per_node": 4}
+
+    record = _typed_run(workflow, tmp_path)
+
+    assert record.status == "failed"
+    assert "Step 'vision_dense': typed resources" in record.error
+    assert "ADR-139" in record.error
+    # Refused before any step: nothing ran on one node.
+    assert all(step.status != "succeeded" for step in record.steps.values())
+    assert not record.artifacts
+
+
+def test_runner_refuses_a_workflow_wide_typed_default(tmp_path):
+    workflow = _figure_workflow_json()
+    workflow["resources"] = {"node_count": 2, "gpus_per_node": 4, "ranks_per_node": 4}
+
+    record = _typed_run(workflow, tmp_path)
+
+    assert record.status == "failed"
+    assert "typed resources" in record.error
+
+
+def test_runner_refuses_ambiguous_resources_by_name(tmp_path):
+    workflow = _figure_workflow_json()
+    workflow["resources"] = {"gpu_count": 8, "nodes": 2}
+
+    record = _typed_run(workflow, tmp_path)
+
+    assert record.status == "failed"
+    assert record.error.startswith("invalid workflow resources: ")
+    assert "resources carries nodes" in record.error
+
+
+def test_runner_runs_a_typed_step_on_a_lane_that_declares_topology(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "umrs.server.workflow_runner.topology_lane_refusal", lambda *_: ""
+    )
+    workflow = _figure_workflow_json()
+    workflow["steps"][0]["resources"] = {"node_count": 1, "gpus_per_node": 0}
+
+    record = _typed_run(workflow, tmp_path)
+
+    assert record.status == "succeeded", record.error
+
+
+def test_untyped_single_node_resources_run_as_before(tmp_path):
+    workflow = _figure_workflow_json()
+    workflow["resources"] = {"gpu_count": 1, "cpu_limit": "2"}
+
+    record = _typed_run(workflow, tmp_path)
+
+    assert record.status == "succeeded", record.error
