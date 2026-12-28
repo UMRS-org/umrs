@@ -24,6 +24,8 @@ from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
 from typing import Any
 
+from umrs.scopes.visibility import EVERY_ROW
+
 
 class ClaimLifecycle(str, enum.Enum):
     """The four values admitted by migration 0184."""
@@ -155,7 +157,7 @@ _LINKAGE_SQL = """SELECT n.node_id
     FROM knowledge_nodes AS n
     JOIN knowledge_graphs AS g ON g.graph_id = n.graph_id
     WHERE n.project_id = $1 AND n.graph_id = $2 AND n.node_id = $3
-      AND g.project_id = $1"""
+    AND g.project_id = $1 AND {visible}"""
 _SUPERSEDE_PREDECESSOR_SQL = """UPDATE knowledge_claims
     SET lifecycle = 'superseded', superseded_by = $3, updated_at = $4
     WHERE project_id = $1 AND claim_id = $2
@@ -276,8 +278,18 @@ async def _assert_linkage(conn: Any, claim: Claim) -> None:
     this relationship.  The check runs in the caller's transaction, including
     for a replacement inserted during supersession.
     """
+    # This is a write-time integrity check, not a caller-facing knowledge
+    # read: a claim may link to a proposed node in its own project.  Keep the
+    # explicit scope predicate required for every tiered-table read; the
+    # project and graph predicates above still prevent cross-project linkage.
+    reads = EVERY_ROW
+    visible, scope_params = reads.rows("n", first=4)
     row = await conn.fetchrow(
-        _LINKAGE_SQL, claim.project_id, claim.graph_id, claim.node_id
+        _LINKAGE_SQL.format(visible=visible),
+        claim.project_id,
+        claim.graph_id,
+        claim.node_id,
+        *scope_params,
     )
     if row is None:
         raise ClaimError("claim node and graph must belong to the claim project")
