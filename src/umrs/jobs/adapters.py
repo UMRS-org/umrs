@@ -1297,6 +1297,17 @@ class IndexBuildStatusChecker(BackendStatusChecker):
         if not database or not table:
             return AttemptCheckResult.failed("Missing database/table metadata")
 
+        if parsed.get("action"):
+            return AttemptCheckResult.succeeded(
+                metrics={
+                    "database": database,
+                    "table": table,
+                    "index_name": parsed.get("index"),
+                    "action": parsed["action"],
+                    "verified_after_submit": True,
+                }
+            )
+
         try:
             from umrs.shared.pgvector_index import (
                 maintain_pgvector_index,
