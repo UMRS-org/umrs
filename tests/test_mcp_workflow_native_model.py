@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 from umrs.api.workflows import WorkflowTriggerRequest, _validate_params_against_schema
 from umrs.pipeline_sdk.dag import DAGScheduler
+from umrs.pipeline_sdk.step import StepContext
 from umrs.pipeline_sdk.workflow import ExecutionMode, WorkflowDefinition
 from umrs.server.workflow_runner import _assemble_step_config
 
@@ -99,10 +100,27 @@ def test_the_run_schema_is_valid_json_schema() -> None:
 
 
 def test_the_result_cannot_run_yet() -> None:
-    """F-31-I1 items 3 and 4 are open. Item 3 changes this test: it adds the
-    adapter. Item 4 must bind the mode: unset reads as ``in_process``."""
-    module = MCP_STEP_ENTRYPOINT.partition(":")[0]
-    assert importlib.util.find_spec(module) is None
+    """Item 3 supplies the adapter; item 4 still has no trusted broker rail."""
+    module_name, _, class_name = MCP_STEP_ENTRYPOINT.partition(":")
+    assert importlib.util.find_spec(module_name) is not None
+    module = importlib.import_module(module_name)
+    adapter = getattr(module, class_name)()
+    result = _convert()
+    step = next(step for step in result.umrs_definition["steps"] if step["name"] == "extract")
+    config = _assemble_step_config(
+        step, {"language": "en", "source_files": ["a/b.pdf"]}
+    )
+    adapter.setup(config)
+    ctx = StepContext(
+        s3=None,
+        input_bucket="input",
+        input_keys=[],
+        output_bucket="output",
+        config=config,
+    )
+    with pytest.raises(module.MCPBrokerUnavailable) as caught:
+        adapter.run(ctx)
+    assert caught.value.code == "trusted_broker_unavailable"
     result = _convert()
     assert "execution_mode" not in result.umrs_definition
     workflow = WorkflowDefinition.from_dict(result.umrs_definition)
