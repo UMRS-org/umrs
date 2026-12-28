@@ -38,10 +38,7 @@ from typing import Any
 from ..orchestrator.endpoint_registry import EndpointStatus, get_registry
 from ..orchestrator.registry_route import uses_site_key
 from ..shared.storage.s3_config import get_s3_config
-from .batch_infer import (
-    _read_prompts_from_s3,
-    _run_one_row,
-)
+from .batch_infer import _run_one_row
 from .download_safety import DownloadCancelledError, register_cancel_listener
 from .models import Job, JobAttempt, JobType
 from .monitor import AttemptCheckResult, BackendStatusChecker
@@ -136,14 +133,14 @@ def _validate_input(
     return bench_file, _validate_inline_bench(bench)
 
 
-def _load_bench_inline(ctx: EvalTaskContext) -> list[dict[str, str]]:
-    """Context bench rows — inline rows OR rows from the s3 bench file."""
-    if ctx.bench:
-        return list(ctx.bench)
-    client = get_s3_config().get_client()
-    lines = _read_prompts_from_s3(ctx.bench_file, client)
+def _load_bench_file(bench_file: str, client: Any) -> list[dict[str, str]]:
+    """Read complete model-eval rows instead of BatchInfer's prompt-only rows."""
+    if not bench_file.startswith("s3://"):
+        raise ValueError("bench_file must be an s3:// URI")
+    bucket, _, key = bench_file[len("s3://") :].partition("/")
+    body = client.get_object(Bucket=bucket, Key=key)["Body"].read().decode("utf-8")
     rows: list[dict[str, str]] = []
-    for line in lines:
+    for line in body.splitlines():
         line = line.strip()
         if not line:
             continue
@@ -153,6 +150,13 @@ def _load_bench_inline(ctx: EvalTaskContext) -> list[dict[str, str]]:
             raise ValueError(f"bench file row not json: {exc}") from exc
         rows.append(_validate_bench_row(parsed))
     return rows
+
+
+def _load_bench_inline(ctx: EvalTaskContext) -> list[dict[str, str]]:
+    """Context bench rows — inline rows OR rows from the s3 bench file."""
+    if ctx.bench:
+        return list(ctx.bench)
+    return _load_bench_file(ctx.bench_file, get_s3_config().get_client())
 
 
 def _resolve_ready_endpoint(project_id: str, target_model: str) -> Any:
