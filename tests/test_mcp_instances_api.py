@@ -158,6 +158,135 @@ def test_an_admin_may_stop_an_instance_of_any_project(client, store) -> None:
     assert job.status == JobStatus.CANCELLED
 
 
+# ── restart ────────────────────────────────────────────────────────────────
+
+
+def test_restart_requeues_the_same_project_instance(client, store) -> None:
+    job = store.add("proj-a")
+    old_attempt = job.active_attempt_id
+
+    answer = client.post(f"/umrs/mcp/instances/{job.job_id}/restart", headers=ALICE)
+
+    assert answer.status_code == 200
+    assert answer.json() == {"status": "restarting", "instance_id": job.job_id}
+    assert store.restarted == [job.job_id]
+    assert (store.cancelled, store.retried) == ([], [])
+    assert job.status == JobStatus.QUEUED
+    assert job.active_attempt_id is None
+    assert store.get_attempt(old_attempt).exit_reason == "cancelled: mcp_restart"
+    assert set(answer.json()) == {"status", "instance_id"}
+
+
+@pytest.mark.parametrize(
+    ("job_status", "attempt_status"),
+    [
+        (JobStatus.RUNNING, AttemptStatus.RUNNING),
+        (JobStatus.PLANNED, AttemptStatus.CREATED),
+        (JobStatus.QUEUED, AttemptStatus.CREATED),
+        (JobStatus.COMPLETED, AttemptStatus.SUCCEEDED),
+        (JobStatus.FAILED, AttemptStatus.FAILED),
+        (JobStatus.CANCELLED, AttemptStatus.FAILED),
+    ],
+)
+def test_restart_accepts_active_starting_and_terminal_instances(
+    client, store, job_status, attempt_status
+) -> None:
+    job = store.add("proj-a", job_status=job_status, attempt_status=attempt_status)
+
+    answer = client.post(f"/umrs/mcp/instances/{job.job_id}/restart", headers=ALICE)
+
+    assert answer.status_code == 200
+    assert answer.json()["status"] == "restarting"
+    assert store.restarted == [job.job_id]
+
+
+def test_repeated_restart_uses_the_store_contract_without_a_duplicate_attempt(
+    client, store
+) -> None:
+    job = store.add("proj-a")
+    path = f"/umrs/mcp/instances/{job.job_id}/restart"
+
+    first = client.post(path, headers=ALICE)
+    second = client.post(path, headers=ALICE)
+
+    assert first.status_code == second.status_code == 200
+    assert store.restarted == [job.job_id, job.job_id]
+    assert len(store.attempts) == 1
+    assert store.cancelled == []
+    assert store.retried == []
+
+
+def test_restart_hides_unknown_foreign_site_and_non_mcp_ids(client, store) -> None:
+    other_project = store.add("proj-b")
+    other_site = store.add("proj-a", venue="site-b", port=None)
+    non_mcp = store.add("proj-a", job_type=JobType.SOURCE_IMPORT, port=None)
+
+    for instance_id in (
+        str(uuid.uuid4()),
+        other_project.job_id,
+        other_site.job_id,
+        non_mcp.job_id,
+    ):
+        answer = client.post(f"/umrs/mcp/instances/{instance_id}/restart", headers=ALICE)
+        assert code(answer) == (404, "mcp.not_found")
+    assert store.restarted == []
+    assert store.cancelled == []
+    assert store.retried == []
+
+
+def test_restart_requires_verified_identity_and_ignores_a_forged_admin_flag(
+    client, store
+) -> None:
+    job = store.add("proj-a")
+    path = f"/umrs/mcp/instances/{job.job_id}/restart"
+
+    assert client.post(path).status_code == 401
+    forged = {**ALICE, "X-Verified-Is-Admin": "true"}
+    assert client.post(path, headers=forged).status_code == 401
+    assert store.restarted == []
+    assert job.status == JobStatus.RUNNING
+
+
+def test_restart_without_a_job_store_is_typed_unavailable(client, monkeypatch) -> None:
+    monkeypatch.setattr(jobs_api, "_job_store", None)
+    answer = client.post("/umrs/mcp/instances/job-unknown/restart", headers=ALICE)
+    assert code(answer) == (503, "mcp.unavailable")
+
+
+def test_an_admin_restarts_an_instance_of_any_project_at_this_site(client, store) -> None:
+    job = store.add("proj-b")
+    root = headers("root", "proj-c", admin=True)
+
+    answer = client.post(f"/umrs/mcp/instances/{job.job_id}/restart", headers=root)
+
+    assert answer.status_code == 200
+    assert store.restarted == [job.job_id]
+
+
+def test_admin_restart_audit_names_the_target_project(client, store, monkeypatch) -> None:
+    events = []
+    monkeypatch.setattr(
+        "umrs.api.audit_events.emit_audit",
+        lambda event, **kwargs: events.append((event, kwargs)),
+    )
+    job = store.add("proj-b")
+    root = headers("root", "proj-c", admin=True)
+
+    answer = client.post(f"/umrs/mcp/instances/{job.job_id}/restart", headers=root)
+
+    assert answer.status_code == 200
+    assert events == [
+        (
+            "mcp.instance_restarted",
+            {
+                "actor": "root",
+                "project_id": "proj-b",
+                "details": {"instance_id": job.job_id},
+            },
+        )
+    ]
+
+
 # ── the same reads over the real job store (CI's Postgres) ─────────────────
 
 
