@@ -77,6 +77,11 @@ def methods(monkeypatch):
             cur.execute("SELECT 1")
         return ["m"]
 
+    def list_certifications(self, model_id, limit=100, offset=0):
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT 1")
+        return [(model_id, limit, offset)]
+
     def update_model(self, *_args, **_kwargs):
         with self.conn.cursor() as cur:
             cur.execute("UPDATE model_catalog_entries SET x = 1")
@@ -84,6 +89,7 @@ def methods(monkeypatch):
         return "updated"
 
     monkeypatch.setattr(ModelStore, "list_models", list_models)
+    monkeypatch.setattr(ModelStore, "list_certifications", list_certifications)
     monkeypatch.setattr(ModelStore, "update_model", update_model)
 
 
@@ -107,6 +113,14 @@ def test_a_read_on_a_reaped_session_is_retried_once_on_a_fresh_one(methods):
     pool = _Pool(dead, fresh)
     assert PooledModelStore(pool).list_models(None) == ["m"]
     assert pool.returned == [(dead, True), (fresh, False)]  # the dead one is discarded
+
+
+def test_certification_listing_delegates_as_a_retriable_read(methods):
+    dead, fresh = _Conn(die=True), _Conn()
+    pool = _Pool(dead, fresh)
+    assert PooledModelStore(pool).list_certifications("m", limit=2, offset=1) == [("m", 2, 1)]
+    assert fresh.in_transaction is False
+    assert pool.returned == [(dead, True), (fresh, False)]
 
 
 def test_a_write_on_a_reaped_session_is_not_retried(methods):
