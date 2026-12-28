@@ -1,0 +1,107 @@
+"""Regression tests for filesystem connector checkpoint boundaries."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from datetime import datetime, timezone
+
+import pytest
+from umrs.connectors import ConnectorConfig, ConnectorType, SyncCheckpoint
+from umrs.connectors.filesystem import FilesystemConnector
+from umrs.connectors.sync_runner import ConnectorSyncRunner
+from umrs.connectors.sync_state import InMemorySyncStateStore, SyncStateRecord
+
+
+def _config(root) -> ConnectorConfig:
+    return ConnectorConfig(
+        connector_type=ConnectorType.FILESYSTEM,
+        name="filesystem-test",
+        settings={"root_path": str(root)},
+    )
+
+
+def _set_mtime(path, timestamp: float) -> None:
+    os.utime(path, (timestamp, timestamp))
+
+
+def _content_hash(source_id: str, content: str) -> str:
+    return hashlib.sha256(f"{source_id}:{content}".encode()).hexdigest()
+
+
+def test_first_sync_without_checkpoint_yields_supported_files(tmp_path):
+    path = tmp_path / "notes.txt"
+    path.write_text("first sync", encoding="utf-8")
+    (tmp_path / "ignored.log").write_text("ignored", encoding="utf-8")
+
+    documents = list(FilesystemConnector().fetch(_config(tmp_path)))
+
+    assert [document.source_id for document in documents] == ["notes.txt"]
+    assert documents[0].content == "first sync"
+    assert documents[0].last_modified == datetime.fromtimestamp(
+        path.stat().st_mtime, tz=timezone.utc
+    )
+
+
+@pytest.mark.parametrize("aware", [True, False], ids=["aware", "naive"])
+def test_checkpoint_boundary_file_is_not_lost(tmp_path, aware):
+    timestamp = 1_700_000_000
+    checkpoint_time = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+    if not aware:
+        checkpoint_time = checkpoint_time.replace(tzinfo=None)
+
+    older = tmp_path / "a-older.txt"
+    boundary = tmp_path / "b-boundary.txt"
+    newer = tmp_path / "c-newer.txt"
+    for path in (older, boundary, newer):
+        path.write_text(path.name, encoding="utf-8")
+    _set_mtime(older, timestamp - 1)
+    _set_mtime(boundary, timestamp)
+    _set_mtime(newer, timestamp + 1)
+
+    checkpoint = SyncCheckpoint(
+        connector_name="filesystem-test", last_sync=checkpoint_time
+    )
+    documents = list(
+        FilesystemConnector().fetch(_config(tmp_path), checkpoint=checkpoint)
+    )
+
+    assert {document.source_id for document in documents} == {
+        "b-boundary.txt",
+        "c-newer.txt",
+    }
+
+
+def test_boundary_content_is_deduplicated_by_the_existing_runner(tmp_path):
+    timestamp = 1_700_000_000
+    checkpoint_time = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+    changed = tmp_path / "changed.txt"
+    unchanged = tmp_path / "unchanged.txt"
+    changed.write_text("new content", encoding="utf-8")
+    unchanged.write_text("same content", encoding="utf-8")
+    _set_mtime(changed, timestamp)
+    _set_mtime(unchanged, timestamp)
+
+    config = _config(tmp_path)
+    store = InMemorySyncStateStore()
+    store.put(
+        SyncStateRecord(
+            name=config.name,
+            connector_type=config.connector_type.value,
+            last_sync_at=checkpoint_time.isoformat(),
+        )
+    )
+    store.mark_seen(config.name, _content_hash("changed.txt", "old content"))
+    store.mark_seen(config.name, _content_hash("unchanged.txt", "same content"))
+    ingested = []
+
+    report = ConnectorSyncRunner(store).run(
+        FilesystemConnector(), config, ingest=ingested.append
+    )
+
+    assert report.status == "ok"
+    assert report.docs_seen == 2
+    assert report.docs_synced == 1
+    assert report.docs_skipped_dup == 1
+    assert [document.source_id for document in ingested] == ["changed.txt"]
+    assert ingested[0].content == "new content"

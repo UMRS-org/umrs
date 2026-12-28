@@ -65,6 +65,15 @@ _DEFAULT_EXTENSIONS = {
 _MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB default
 
 
+def _is_before_checkpoint(mtime: datetime, checkpoint: SyncCheckpoint | None) -> bool:
+    last_sync = checkpoint.last_sync if checkpoint else None
+    if last_sync is None:
+        return False
+    if last_sync.tzinfo is None:
+        last_sync = last_sync.replace(tzinfo=timezone.utc)
+    return mtime < last_sync
+
+
 class FilesystemConnector(Connector):
     """Walk a local directory and yield documents."""
 
@@ -93,7 +102,6 @@ class FilesystemConnector(Connector):
         root = Path(config.settings["root_path"])
         extensions = set(config.settings.get("extensions", _DEFAULT_EXTENSIONS))
         max_size = config.settings.get("max_file_size", _MAX_FILE_SIZE)
-        last_sync = checkpoint.last_sync if checkpoint else None
 
         for dirpath, _dirs, filenames in os.walk(root):
             for fname in filenames:
@@ -109,7 +117,10 @@ class FilesystemConnector(Connector):
                     continue
 
                 mtime = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
-                if last_sync and mtime <= last_sync:
+                # Include the checkpoint boundary: the runner deduplicates
+                # unchanged content, while changes at this instant must not
+                # be hidden by the next checkpoint's fresh timestamp.
+                if _is_before_checkpoint(mtime, checkpoint):
                     continue
 
                 try:
