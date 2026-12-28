@@ -162,12 +162,14 @@ def test_inventory_covers_umrs_agent_capabilities_without_companion_only_tools()
         "model_list",
         "rag_query",
         "knowledge_query",
+        "kg_node",
+        "kg_neighbors",
         "knowledge_propose",
         "knowledge_ingest",
         "mcp_invoke",
         "skill_get",
     } <= names
-    assert len(names) == 44
+    assert len(names) == 46
     assert not {"workflow_commit", "job_commit"} & names
     assert "rag_upload" not in names
     assert "knowledge_proposal_decide" not in names
@@ -276,6 +278,119 @@ def test_invalid_arguments_fail_before_http():
 
     assert result.is_error is True
     assert "unexpected argument" in result.text
+    assert transport.calls == []
+
+
+def _kg_read_contract(server: UMRSAgentMCPServer) -> dict[str, tuple[Any, ...]]:
+    operations = {operation.name: operation for operation in server.operations}
+    return {
+        name: (
+            operations[name].risk,
+            operations[name].has_body,
+            operations[name].input_schema["additionalProperties"],
+            operations[name].input_schema["required"],
+            operations[name].locations,
+        )
+        for name in ("kg_node", "kg_neighbors")
+    }
+
+
+def test_kg_node_and_neighbors_forward_bounded_safe_reads(tmp_path, monkeypatch):
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"read_only": True}), encoding="utf-8")
+    monkeypatch.setenv("UMRS_WORKFLOW_POLICY_FILE", str(policy))
+    transport = FakeTransport()
+    server = _server(transport, max_risk="safe")
+
+    assert _kg_read_contract(server) == {
+        "kg_node": (
+            "safe",
+            False,
+            False,
+            ["graph_id", "node_id"],
+            {"graph_id": "path", "node_id": "path", "rels": "query", "review": "query"},
+        ),
+        "kg_neighbors": (
+            "safe",
+            False,
+            False,
+            ["graph_id", "node_id"],
+            {
+                "graph_id": "path",
+                "node_id": "query",
+                "rel": "query",
+                "node_type": "query",
+                "direction": "query",
+                "collapse": "query",
+                "offset": "query",
+                "limit": "query",
+            },
+        ),
+    }
+    node = server.call_tool(
+        "kg_node",
+        {"graph_id": "graph 1", "node_id": "node/1", "rels": "cites,supports", "review": True},
+    )
+    neighbors = server.call_tool(
+        "kg_neighbors",
+        {
+            "graph_id": "graph 1",
+            "node_id": "node/1",
+            "rel": "cites",
+            "node_type": "paper",
+            "direction": "outgoing",
+            "collapse": "neighbor",
+            "offset": 20,
+            "limit": 10,
+        },
+    )
+
+    assert node.is_error is False
+    assert neighbors.is_error is False
+    assert transport.calls == [
+        (
+            "GET",
+            "/umrs/knowledge/graphs/graph%201/nodes/node%2F1",
+            {"params": {"rels": "cites,supports", "review": True}, "json_body": None},
+        ),
+        (
+            "GET",
+            "/umrs/knowledge/graphs/graph%201/neighbors",
+            {
+                "params": {
+                    "node_id": "node/1",
+                    "rel": "cites",
+                    "node_type": "paper",
+                    "direction": "outgoing",
+                    "collapse": "neighbor",
+                    "offset": 20,
+                    "limit": 10,
+                },
+                "json_body": None,
+            },
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("kg_neighbors", {"direction": "sideways"}),
+        ("kg_neighbors", {"collapse": "graph"}),
+        ("kg_neighbors", {"offset": -1}),
+        ("kg_neighbors", {"limit": 101}),
+        ("kg_neighbors", {"cursor": "20"}),
+        ("kg_node", {"unknown": True}),
+    ],
+)
+def test_kg_reads_reject_invalid_arguments_before_transport(name, arguments):
+    transport = FakeTransport()
+    request = {"graph_id": "graph-1", "node_id": "node-1", **arguments}
+
+    result = _server(transport).call_tool(name, request)
+
+    assert result.is_error is True
+    assert "Invalid arguments" in result.text
     assert transport.calls == []
 
 
@@ -897,7 +1012,7 @@ def test_real_stdio_round_trip_has_only_json_on_stdout(tmp_path):
     assert len(lines) == 3
     messages = [json.loads(line) for line in lines]
     assert [message["id"] for message in messages] == [1, 2, 3]
-    assert len(messages[1]["result"]["tools"]) == 33
+    assert len(messages[1]["result"]["tools"]) == 35
     assert "endpoint_provision" in messages[2]["result"]["contents"][0]["text"]
 
 
@@ -923,7 +1038,7 @@ def test_safe_default_and_explicit_elevated_inventory():
         mutations.isdisjoint(safe_names),
         mutations <= elevated_names,
         {"job_events", "job_receipt", "model_get", "workflow_executions"} <= safe_names,
-    ) == (33, 44, True, True, True)
+    ) == (35, 46, True, True, True)
 
 
 def test_nested_schema_validation_sends_no_http_request():
