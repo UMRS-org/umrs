@@ -73,6 +73,7 @@ KNOWN_STEP_KEYS = frozenset(
         "gate_timeout_seconds",
         "description",
         "requires",
+        "resources",
         "model",
         "lora",
         "model_type",

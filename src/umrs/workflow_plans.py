@@ -50,6 +50,12 @@ from typing import Any
 
 from umrs_protocol.endpoint_policy import is_gate_step
 
+from umrs.pipeline_sdk.topology import (
+    StepTopology,
+    TopologyError,
+    resolve_workflow_topologies,
+)
+
 from .knowledge.actors import HUMAN_ACTOR
 
 logger = logging.getLogger(__name__)
@@ -319,6 +325,9 @@ class StepQuote:
     gpus: int
     attempt_seconds: int
     attempts: int
+    #: The step's typed topology with the totals UMRS calculated (ADR-139
+    #: D-3); None for the untyped single-node request.
+    topology: dict[str, Any] | None = None
 
     @property
     def max_wall_seconds(self) -> int:
@@ -330,6 +339,8 @@ class StepQuote:
 
     def to_dict(self) -> dict[str, Any]:
         row = asdict(self)
+        if self.topology is None:  # an untyped step keeps its row's shape
+            del row["topology"]
         row["max_wall_seconds"] = self.max_wall_seconds
         return row
 
@@ -473,23 +484,61 @@ def _step_needs_gpu(spec: dict[str, Any], lane: str) -> bool:
     return site_gpu if hint is None else _truthy_hint(hint)
 
 
-def _step_quote(spec: dict[str, Any], lane: str) -> StepQuote:
+def _gpu_request(
+    spec: dict[str, Any], lane: str, topology: StepTopology | None
+) -> tuple[bool, int]:
+    """(needs a GPU, GPUs of one attempt). A typed step asks for its own
+    total across its nodes; an untyped one for the site's default count."""
+    if topology is not None:
+        return topology.total_gpus > 0, topology.total_gpus
+    gpu = _step_needs_gpu(spec, lane)
+    return gpu, max(1, _env_int("UMRS_SLURM_GPUS", 1)) if gpu else 0
+
+
+def _step_quote(
+    spec: dict[str, Any], lane: str, topology: StepTopology | None = None
+) -> StepQuote:
     from umrs.pipeline_sdk.step import StepPolicy
 
     name = str(spec.get("name") or "")
     if is_gate_step(spec):  # either spelling (manual_gate was a compute step here)
         return StepQuote(name, lane, True, False, 0, 0, 1)
     policy = StepPolicy.from_mapping(spec)
-    gpu = _step_needs_gpu(spec, lane)
+    gpu, gpus = _gpu_request(spec, lane, topology)
     return StepQuote(
         name=name,
         lane=lane,
         gate=False,
         gpu=gpu,
-        gpus=max(1, _env_int("UMRS_SLURM_GPUS", 1)) if gpu else 0,
+        gpus=gpus,
         attempt_seconds=_attempt_seconds(policy.timeout_seconds, lane),
         attempts=1 + policy.max_retries,
+        topology=None if topology is None else topology.resolved(),
     )
+
+
+def _step_quotes(
+    specs: list[dict[str, Any]],
+    topologies: dict[str, StepTopology | None],
+    lanes: tuple[str, str, str],
+) -> tuple[StepQuote, ...]:
+    """Each step on its lane (*lanes*: source path, uploaded-code lane,
+    template lane) with its resolved topology."""
+    return tuple(
+        _step_quote(
+            spec, _step_lane(spec, *lanes), topologies.get(str(spec.get("name") or ""))
+        )
+        for spec in specs
+    )
+
+
+def _topology_refusal(steps: tuple[StepQuote, ...]) -> str:
+    """The first typed step whose lane does not run a topology, or ""."""
+    from umrs.server.step_trust import topology_lane_refusal
+
+    typed = (step for step in steps if step.topology is not None)
+    refusals = (topology_lane_refusal(step.name, step.lane) for step in typed)
+    return next((refusal for refusal in refusals if refusal), "")
 
 
 def _step_lane(
@@ -521,13 +570,17 @@ def quote_workflow(workflow_json: dict[str, Any], source_path: str) -> WorkflowQ
 
     load_site_env()
     specs = [s for s in workflow_json.get("steps") or [] if isinstance(s, dict)]
+    try:
+        topologies = resolve_workflow_topologies(workflow_json)
+    except TopologyError as exc:
+        return WorkflowQuote(None, None, None, (), f"invalid resources: {exc}")
     uploaded, template, refusal = _run_lanes(workflow_json, specs, source_path)
     if refusal or uploaded is None:
         return WorkflowQuote(None, None, None, (), refusal or "no lane")
-    steps = tuple(
-        _step_quote(spec, _step_lane(spec, source_path, uploaded, template))
-        for spec in specs
-    )
+    steps = _step_quotes(specs, topologies, (source_path, uploaded, template))
+    refusal = _topology_refusal(steps)
+    if refusal:
+        return WorkflowQuote(None, None, None, (), refusal)
     partition, account = _scheduler_target(steps)
     return WorkflowQuote(
         uploaded, partition, account, steps, endpoints=_endpoint_listing(specs)
