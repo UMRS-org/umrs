@@ -20,12 +20,55 @@ See DEVELOPMENT_OBJECTIVES.md Section 8.1 for design details.
 from __future__ import annotations
 
 import logging
+import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+
+
+def _validated_sha256(value: Any, field_name: str) -> str:
+    """Return an already-lowercase SHA-256 digest, never a normalized one."""
+    if not isinstance(value, str) or _SHA256_PATTERN.fullmatch(value) is None:
+        raise ValueError(
+            f"{field_name} must be a lowercase 64-character SHA-256 digest"
+        )
+    return value
+
+
+def _validated_output_path(value: Any) -> str:
+    """Validate an unambiguous, relative POSIX path without touching the filesystem."""
+    if not isinstance(value, str) or not value or "\\" in value:
+        raise ValueError("output path must be a nonempty relative POSIX path")
+
+    posix_path = PurePosixPath(value)
+    windows_path = PureWindowsPath(value)
+    if posix_path.is_absolute() or windows_path.is_absolute() or windows_path.drive:
+        raise ValueError("output path must be relative")
+    if any(part in {"", ".", ".."} for part in value.split("/")):
+        raise ValueError(
+            "output path must not contain empty, current, or parent segments"
+        )
+    return value
+
+
+def _validated_output(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy the executor-supplied identity of one output into manifest form."""
+    path = _validated_output_path(entry.get("path"))
+    size_bytes = entry.get("size_bytes")
+    if type(size_bytes) is not int or size_bytes < 0:
+        raise ValueError("output size_bytes must be a nonnegative integer")
+    return {
+        "path": path,
+        "sha256": _validated_sha256(entry.get("sha256"), "output sha256"),
+        "size_bytes": size_bytes,
+    }
 
 
 class ConversionType(Enum):
@@ -303,6 +346,46 @@ class ConversionPipeline:
         base = base_times.get(conversion_type, 30)
         # Scale roughly with model size
         return int(base * (source_size_gb / 10.0))
+
+    @staticmethod
+    def build_result_manifest(
+        config: ConversionConfig,
+        source_sha256: str,
+        outputs: Iterable[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """Build the deterministic acceptance record for an offline conversion.
+
+        The eventual executor measures and supplies all digests and sizes. This
+        builder only validates those values; it does not execute a conversion or
+        read either the source model or any output file.
+        """
+        try:
+            entries = list(outputs)
+        except TypeError as exc:
+            raise ValueError("outputs must be an iterable of mappings") from exc
+        if not entries:
+            raise ValueError("conversion result manifest requires at least one output")
+
+        validated_outputs = []
+        seen_paths = set()
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                raise ValueError(  # noqa: TRY004 - one public validation error type
+                    "each conversion output must be a mapping"
+                )
+            output = _validated_output(entry)
+            if output["path"] in seen_paths:
+                raise ValueError(f"duplicate conversion output path: {output['path']}")
+            seen_paths.add(output["path"])
+            validated_outputs.append(output)
+
+        validated_outputs.sort(key=lambda output: output["path"])
+        return {
+            "schema_version": 1,
+            "config": config.to_dict(),
+            "source_sha256": _validated_sha256(source_sha256, "source_sha256"),
+            "outputs": validated_outputs,
+        }
 
     @classmethod
     def generate_container_command(cls, config: ConversionConfig) -> list[str]:
