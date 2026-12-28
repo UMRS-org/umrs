@@ -271,6 +271,8 @@ def sign_plan(
     signed = {name: fields.get(name) for name in SIGNED_FIELDS[:-1]}
     signed["origin_actor"] = fields.get("origin_actor", HUMAN_ACTOR)
     signed["origin_session_id"] = fields.get("origin_session_id")
+    if fields.get("scope") is not None:
+        signed["scope"] = fields["scope"]
     signed["expires_at"] = expires_at_iso(issued)
     digest = plan_digest(signed)
     return signed, digest, plan_id_for(digest)

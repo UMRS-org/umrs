@@ -49,7 +49,7 @@ from ..core.TaskCmdStatus import TaskCmd
 from ..core.zmq_correlation import dumps_with_correlation_id
 from ..jobs.models import JobStatus
 from ..jobs.store import JobNotFoundError, JobStore
-from ..knowledge.actors import HUMAN_ACTOR
+from ..knowledge.actors import AGENT_ACTOR, HUMAN_ACTOR
 from ..knowledge.run_graph import (
     REFUSAL_CODES,
     RunGraphRefused,
@@ -95,6 +95,7 @@ from ..shared.access_scopes import share_project
 from . import workflow_selection as selection_api
 from ._access import checked_access, resource_caller
 from ._verified_headers import get_verified_memberships
+from .job_plans import PlanApproval, verify_plan_approval
 from .jobs import CallerIdentity, get_caller_identity, get_optional_job_store
 from .read_shaping_models import WorkflowExecutionListResponse
 from .request_headers import caller_actor, require_person, session_id_header
@@ -309,6 +310,19 @@ class WorkflowCommitRequest(BaseModel):
             "threshold is set and the re-resolved max_gpu_hours is within it"
         ),
     )
+    approval: PlanApproval | None = Field(
+        default=None,
+        description="Human approval of this exact digest, expiry and scope (agent plans)",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_body_approver(cls, value: Any) -> Any:
+        if isinstance(value, dict) and any(
+            key in value for key in ("approved_by", "approver")
+        ):
+            raise ValueError("approver identity comes from verified headers")
+        return value
 
 
 class WorkflowUploadResponse(BaseModel):
@@ -2380,6 +2394,7 @@ def _run_workflow_payload(
     scope: dict[str, str] | None = None,
     actor: str = HUMAN_ACTOR,
     graph_id: str | None = None,
+    approved_by: str | None = None,
 ) -> dict[str, Any]:
     """The RUN_WORKFLOW payload; a well-formed ``x-r4-session-id`` rides as
     ``_origin_session_id`` so the durable job carries ``spec.origin.session_id``
@@ -2409,6 +2424,8 @@ def _run_workflow_payload(
         payload["_scope"] = dict(scope)
     if graph_id:
         payload["graph_id"] = graph_id
+    if approved_by:
+        payload["_approved_by"] = approved_by
     return payload
 
 
@@ -2582,6 +2599,37 @@ def _scope_stamp(claims: Any) -> dict[str, str] | None:
     return {key: value for key, value in stamp.items() if value} or None
 
 
+def _approved_plan_scope(
+    http_request: Request, signed: dict[str, Any], resolved: _ResolvedTrigger
+) -> dict[str, Any] | None:
+    """Use the plan's signed scope for a human-approved agent commit.
+
+    The approver must not present the agent's work-level token: that token
+    would make the request an agent request.  The plan signature binds the
+    scope, while the existing revocation store still fails closed.
+    """
+    scope = signed.get("scope")
+    if scope is None:
+        return None
+    path = scope.get("path") if isinstance(scope, dict) else None
+    if not isinstance(path, str) or not path:
+        _plan_refusal("plan_mismatch", 403, "the plan scope is invalid")
+    from umrs.scopes.store import store_for
+    from umrs.scopes.tokens import ScopeError
+
+    try:
+        revoked = store_for(http_request.app).is_revoked(
+            resolved.user_id, resolved.project_id, path
+        )
+    except ScopeError as exc:
+        raise_typed(PlatformError.scopes(exc.code, str(exc)), cause=exc)
+    if revoked:
+        _plan_refusal(
+            "plan_stale", 403, f"the plan's scope {path} was revoked; plan again"
+        )
+    return scope
+
+
 # ---------------------------------------------------------------------------
 # Plan -> commit (ADR-105 D-4): a plan is signed, never stored
 # ---------------------------------------------------------------------------
@@ -2647,6 +2695,8 @@ class _ResolvedTrigger:
     graph_id: str | None = None
     #: ADR-126 D-06: the request's validated companion session, if any.
     origin_session_id: str | None = None
+    #: Verified person who approved an agent-originated plan, if one did.
+    approved_by: str | None = None
 
     @property
     def name(self) -> str:
@@ -2749,6 +2799,7 @@ def _dispatch_trigger(
             resolved.scope,
             resolved.actor,
             resolved.graph_id,
+            resolved.approved_by,
         )
     )
     # Wave-6 F1: the durable trust bridge reflects the verified flag, never
@@ -3015,20 +3066,24 @@ def plan_workflow(
     resolved = _resolve_trigger(
         workflow_name, request.as_trigger(), caller, memberships
     )
-    _refuse_unscoped_trigger(scope_request, resolved.name, resolved)
+    claims = _refuse_unscoped_trigger(scope_request, resolved.name, resolved)
     from ..jobs.job_events import valid_session_id
 
     resolved = replace(
         resolved,
         actor=origin_actor,
         origin_session_id=valid_session_id(x_r4_session_id),
+        scope=_scope_stamp(claims),
     )
     resolved = _with_plan_graph(resolved)
     manifest = selection_api.frozen_manifest(_selection_workflow(resolved), resolved)
     quoted = _quote_resolved(workflow_name, resolved)
     quote = selection_api.batch_quote(quoted, manifest)
     policy = _project_plan_policy(resolved.project_id)
-    signed, digest, plan_id = sign_plan(_plan_fields(resolved, quote, manifest))
+    plan_fields = _plan_fields(resolved, quote, manifest)
+    if resolved.scope is not None:
+        plan_fields["scope"] = resolved.scope
+    signed, digest, plan_id = sign_plan(plan_fields)
     return {
         "status": "ok",
         "plan_id": plan_id,
@@ -3201,7 +3256,27 @@ def commit_workflow(
     )
     _refuse_foreign_plan(signed, resolved)
     claims = _refuse_unscoped_trigger(scope_request, resolved.name, resolved)
-    _verify_plan_attribution(signed, origin_actor, origin_session_id)
+    if signed.get("origin_actor") != AGENT_ACTOR or request.approval is None:
+        _verify_plan_attribution(signed, origin_actor, origin_session_id)
+    approved_by = verify_plan_approval(
+        signed,
+        request.digest,
+        request.approval,
+        auto=request.auto,
+        http_request=scope_request,
+        approver=x_user_id or "",
+        family="workflows",
+    )
+    scope = _scope_stamp(claims)
+    if approved_by is not None:
+        scope = _approved_plan_scope(scope_request, signed, resolved)
+        origin_actor = str(signed["origin_actor"])
+        origin_session_id = signed.get("origin_session_id")
+        resolved = replace(
+            resolved, actor=origin_actor, origin_session_id=origin_session_id
+        )
+    if signed.get("scope") != scope:
+        _plan_refusal("plan_mismatch", 403, "the plan was made for another scope")
     workflow_json = _selection_workflow(resolved)
     manifest = selection_api.frozen_manifest(
         workflow_json, resolved, queue_in=get_optional_job_store()
@@ -3213,9 +3288,10 @@ def commit_workflow(
     resolved = replace(
         resolved,
         params=selection_api.pinned_params(workflow_json, resolved, signed),
-        scope=_scope_stamp(claims),
+        scope=scope,
         actor=origin_actor,
         origin_session_id=origin_session_id,
+        approved_by=approved_by,
     )
     if request.auto:
         _refuse_auto_commit(resolved.project_id, quote.max_gpu_hours)
