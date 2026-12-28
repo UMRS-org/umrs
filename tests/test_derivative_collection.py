@@ -191,6 +191,26 @@ def test_a_verified_copy_records_derivative_of_the_source_sha() -> None:
     assert ref["derivative_manifest"].endswith("playback/videos/clip.manifest.json")
 
 
+def test_byte_counts_must_match_stored_objects() -> None:
+    declared = _manifest(original_bytes=len(SOURCE), derivative_bytes=len(COPY))
+    row = _copy_row(declared, [_source_row()])
+    assert row["derivative_of"] == SOURCE_SHA
+
+    wrong_source = _manifest(original_bytes=len(SOURCE) + 1, derivative_bytes=len(COPY))
+    _refused(_copy_row(wrong_source, [_source_row()]), "original_bytes_differs")
+
+    wrong_derivative = _manifest(original_bytes=len(SOURCE), derivative_bytes=len(COPY) + 1)
+    _refused(_copy_row(wrong_derivative, [_source_row()]), "derivative_bytes_differs")
+
+
+def test_a_declared_source_size_requires_a_recorded_source_size() -> None:
+    manifest = _manifest(original_bytes=len(SOURCE))
+    _refused(
+        _copy_row(manifest, [_source_row(size=None)]),
+        "original_bytes_unavailable",
+    )
+
+
 def test_a_source_in_the_output_bucket_counts_too() -> None:
     row = _copy_row(_manifest(), [_source_row(bucket=OUT, source_kind="step_output")])
     assert row["derivative_of"] == SOURCE_SHA
