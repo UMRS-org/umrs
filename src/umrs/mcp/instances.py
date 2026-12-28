@@ -239,6 +239,22 @@ def restart_instance(store: Any, project_id: Any, instance_id: str) -> Instance:
     return _instance(requeued, _active_attempt(store, requeued))
 
 
+def restart_mcp_instance(store: Any, project_id: Any, instance_id: str) -> Instance:
+    """Atomically requeue one authorized MCP instance, whatever its state.
+
+    Resolution happens before the store operation so a foreign, non-MCP or
+    other-site job is indistinguishable from an unknown instance. The store
+    owns the state transition, including the idempotent already-queued case.
+    """
+    job = project_instance(store, project_id, instance_id)
+    try:
+        store.restart_mcp_job(job.job_id)
+    except JobNotFoundError as exc:
+        raise InstanceNotFound(instance_id) from exc
+    requeued = project_instance(store, project_id, instance_id)
+    return _instance(requeued, _active_attempt(store, requeued))
+
+
 def live_instance(store: Any, project_id: Any, server_id: str) -> Instance:
     """The project's running instance of ``server_id`` with a recorded address.
 
@@ -299,6 +315,7 @@ __all__ = [
     "project_instance",
     "project_instances",
     "restart_instance",
+    "restart_mcp_instance",
     "scrub",
     "still_live",
 ]

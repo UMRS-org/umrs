@@ -12,6 +12,7 @@ Provides:
 - GET  /umrs/mcp/health        - MCP subsystem health
 - GET  /umrs/mcp/instances     - The caller's project's front-end instances
 - DELETE /umrs/mcp/instances/{id} - Stop one of them (cancels its job)
+- POST /umrs/mcp/instances/{id}/restart - Restart one of them atomically
 """
 
 from __future__ import annotations
@@ -993,6 +994,38 @@ async def stop_instance(request: Request, instance_id: str) -> dict[str, str]:
         details={"instance_id": instance_id},
     )
     return {"status": "stopped", "instance_id": instance_id}
+
+
+@router.post("/instances/{instance_id}/restart")
+async def restart_instance(request: Request, instance_id: str) -> dict[str, str]:
+    """Restart an instance through the job store's atomic MCP operation.
+
+    # auth: verified
+    """
+    scope = _caller_scope(request)
+    store = _instance_job_store()
+    project = None if scope.is_admin else scope.project_id
+    try:
+        job = await asyncio.to_thread(
+            mcp_instances.project_instance, store, project, instance_id
+        )
+        await asyncio.to_thread(
+            mcp_instances.restart_mcp_instance, store, project, instance_id
+        )
+    except mcp_instances.InstanceNotFound:
+        raise_typed(
+            PlatformError.mcp("not_found", f"Instance not found: {instance_id}")
+        )
+
+    from .audit_events import emit_audit
+
+    emit_audit(
+        "mcp.instance_restarted",
+        actor=scope.user_id or "",
+        project_id=str(job.project_id or ""),
+        details={"instance_id": instance_id},
+    )
+    return {"status": "restarting", "instance_id": instance_id}
 
 
 def _refuse_not_running(
