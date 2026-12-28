@@ -81,6 +81,14 @@ def test_select_stale_targets_model_drift_or_uncurrent():
     assert params == ("bge-m3", 500)
 
 
+def test_null_embedding_model_is_stale():
+    conn = _FakeConn(_FakeCursor())
+    select_stale_artifacts(conn, "bge-m3")
+    query, params = conn.cursor().statements[0]
+    assert "(embedding_model IS NULL OR embedding_model <> %s)" in query
+    assert params == ("bge-m3", 500)
+
+
 def test_select_rejects_empty_model():
     with pytest.raises(EmbeddingMetadataError):
         select_stale_artifacts(_FakeConn(_FakeCursor()), "  ")
