@@ -376,6 +376,22 @@ SPEC = {
 }
 
 
+def test_reindex_spec_rejects_boolean_embedding_dim():
+    for embedding_dim in (True, False):
+        with pytest.raises(EmbeddingMetadataError, match="embedding_dim must be a positive int"):
+            reindex.validate_knowledge_reindex_spec({**SPEC, "embedding_dim": embedding_dim})
+
+    validated = reindex.validate_knowledge_reindex_spec({**SPEC, "embedding_dim": 768})
+    assert validated["embedding_dim"] == 768
+    assert type(validated["embedding_dim"]) is int
+
+
+@pytest.mark.parametrize("embedding_dim", [0, -1, 1.5, "768"])
+def test_reindex_spec_rejects_invalid_embedding_dim(embedding_dim):
+    with pytest.raises(EmbeddingMetadataError, match="embedding_dim must be a positive int"):
+        reindex.validate_knowledge_reindex_spec({**SPEC, "embedding_dim": embedding_dim})
+
+
 def _submit(monkeypatch, cur, spec):
     @contextlib.contextmanager
     def scope():
