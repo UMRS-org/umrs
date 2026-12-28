@@ -1,0 +1,127 @@
+"""Tests for incremental Confluence connector synchronization."""
+
+from __future__ import annotations
+
+import urllib.parse
+from datetime import datetime, timezone
+from typing import Any
+
+import pytest
+from umrs.connectors import ConnectorConfig, ConnectorType, SyncCheckpoint
+from umrs.connectors.confluence import ConfluenceConnector
+
+_CUTOFF = datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+_OLD_MODIFIED = "2024-01-01T00:00:00.000Z"
+_AT_CUTOFF_MODIFIED = "2024-01-02T03:04:05.000Z"
+_NEW_MODIFIED = "2024-01-03T04:05:06.000Z"
+
+
+def _config() -> ConnectorConfig:
+    return ConnectorConfig(
+        name="confluence-test",
+        connector_type=ConnectorType.CONFLUENCE,
+        credentials={"email": "test-email", "api_token": "test-token"},
+        settings={"base_url": "https://confluence.example.test/wiki", "space_key": "ENG"},
+    )
+
+
+def _page(page_id: str, modified: str) -> dict[str, Any]:
+    return {
+        "id": page_id,
+        "title": f"Page {page_id}",
+        "body": {"storage": {"value": f"<p>{page_id}</p>"}},
+        "space": {"key": "ENG"},
+        "version": {"number": 1, "when": modified},
+        "_links": {"webui": f"/spaces/ENG/pages/{page_id}"},
+    }
+
+
+def _mock_pages(
+    monkeypatch: pytest.MonkeyPatch,
+    connector: ConfluenceConnector,
+) -> list[str]:
+    cql_queries: list[str] = []
+
+    def api_get(url: str, email: str, api_token: str) -> dict[str, Any]:
+        assert (email, api_token) == ("test-email", "test-token")
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        cql_queries.append(query["cql"][0])
+        return {
+            "results": [
+                _page("old", _OLD_MODIFIED),
+                _page("at-cutoff", _AT_CUTOFF_MODIFIED),
+                _page("new", _NEW_MODIFIED),
+            ],
+            "_links": {},
+        }
+
+    monkeypatch.setattr(connector, "_api_get", api_get)
+    return cql_queries
+
+
+def test_confluence_sync_uses_lastmodified_and_checkpoint_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = ConfluenceConnector()
+    cql_queries = _mock_pages(monkeypatch, connector)
+    checkpoint = SyncCheckpoint(connector_name="confluence-test", last_sync=_CUTOFF)
+
+    documents = list(connector.fetch(_config(), checkpoint))
+
+    assert cql_queries == [
+        'type=page AND space=ENG AND lastmodified >= "2024-01-02T03:04:05+00:00"'
+    ]
+    assert [document.source_id for document in documents] == [
+        "confluence:at-cutoff",
+        "confluence:new",
+    ]
+    assert [document.last_modified for document in documents] == [
+        _CUTOFF,
+        datetime(2024, 1, 3, 4, 5, 6, tzinfo=timezone.utc),
+    ]
+    assert [connector.document_checkpoint_cursor(document) for document in documents] == [
+        "2024-01-02T03:04:05+00:00",
+        "2024-01-03T04:05:06+00:00",
+    ]
+
+
+@pytest.mark.parametrize(
+    "checkpoint",
+    [None, SyncCheckpoint(connector_name="confluence-test", last_sync=None)],
+)
+def test_confluence_full_sync_keeps_request_and_documents(
+    monkeypatch: pytest.MonkeyPatch,
+    checkpoint: SyncCheckpoint | None,
+) -> None:
+    connector = ConfluenceConnector()
+    requested_urls = []
+
+    def api_get(url: str, email: str, api_token: str) -> dict[str, Any]:
+        requested_urls.append(url)
+        return {
+            "results": [
+                _page("old", _OLD_MODIFIED),
+                _page("at-cutoff", _AT_CUTOFF_MODIFIED),
+                _page("new", _NEW_MODIFIED),
+            ],
+            "size": 3,
+        }
+
+    monkeypatch.setattr(connector, "_api_get", api_get)
+
+    documents = list(connector.fetch(_config(), checkpoint))
+
+    assert requested_urls == [
+        "https://confluence.example.test/wiki/rest/api/content?start=0&limit=25"
+        "&expand=body.storage,version,space&spaceKey=ENG"
+    ]
+    assert [document.source_id for document in documents] == [
+        "confluence:old",
+        "confluence:at-cutoff",
+        "confluence:new",
+    ]
+    assert [document.content for document in documents] == [
+        "<p>old</p>",
+        "<p>at-cutoff</p>",
+        "<p>new</p>",
+    ]
