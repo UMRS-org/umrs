@@ -111,6 +111,31 @@ def test_admin_can_record_and_read_a_certification():
         assert read.json() == body
 
 
+def test_certification_response_includes_smoke_test_messages():
+    store = _FakeModelStore()
+    with _client(store) as client:
+        for messages in ([{"role": "assistant", "content": "4"}], None):
+            payload = _certification_payload()
+            if messages is None:
+                payload.pop("smoke_test_messages")
+            else:
+                payload["smoke_test_messages"] = messages
+            expected_messages = [] if messages is None else messages
+            recorded = client.post(
+                "/umrs/models/mdl-alice/certifications",
+                params={"user_id": "admin", "is_admin": "true"},
+                json=payload,
+            )
+            assert recorded.status_code == 201, recorded.text
+
+            read = client.get(
+                f"/umrs/models/mdl-alice/certifications/{recorded.json()['cert_id']}",
+                params={"user_id": "alice"},
+            )
+            assert read.status_code == 200, read.text
+            assert read.json()["smoke_test_messages"] == expected_messages
+
+
 def test_non_admin_cannot_record_and_inaccessible_model_is_not_a_certification_oracle():
     store = _FakeModelStore()
     store.certifications[("mdl-alice", "cert-existing")] = CertificationResult(
