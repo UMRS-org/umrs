@@ -125,3 +125,26 @@ def test_confluence_full_sync_keeps_request_and_documents(
         "<p>at-cutoff</p>",
         "<p>new</p>",
     ]
+
+
+@pytest.mark.parametrize("failing_request", [0, 1])
+def test_confluence_api_failure_is_not_a_successful_empty_sync(
+    monkeypatch, failing_request
+):
+    connector = ConfluenceConnector()
+    requested_urls = []
+    failure = RuntimeError("Confluence page list failed")
+
+    def api_get(url: str, email: str, api_token: str) -> dict[str, Any]:
+        requested_urls.append(url)
+        if len(requested_urls) == failing_request + 1:
+            raise failure
+        return {"results": [_page("first", _NEW_MODIFIED)], "size": 25}
+
+    monkeypatch.setattr(connector, "_api_get", api_get)
+
+    with pytest.raises(RuntimeError) as caught:
+        list(connector.fetch(_config(), None))
+
+    assert caught.value is failure
+    assert len(requested_urls) == failing_request + 1
