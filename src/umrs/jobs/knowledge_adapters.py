@@ -444,11 +444,21 @@ def _resolve_s3_credentials() -> tuple[str, str]:
 
 
 def _build_s3_client(job_spec: dict[str, Any]) -> tuple[Any, str]:
-    """Build an S3 client from env (same config as the ingest backend).
+    """Build the job's S3 client, honoring an ADR-077 project binding.
 
     Returns ``(client_or_None, bucket)`` — None client means S3 unavailable
     and callers must fail the item explicitly (never fall back silently).
     """
+    project_id = str((job_spec or {}).get("project_id") or "").strip()
+    if project_id:
+        from umrs.shared.storage.project_storage import project_s3_config
+
+        # Do not catch ProjectStorageUnavailable here: a project whose
+        # binding cannot be read must never fall through to the default store.
+        bound = project_s3_config(project_id)
+        if bound is not None:
+            return bound.get_client(), bound.bucket
+
     from botocore.config import Config as BotoConfig
 
     bucket = _resolve_bucket(job_spec)
@@ -893,49 +903,20 @@ class KnowledgeIngestBackend(OrchestratorBackend):
         return "knowledge_ingest"
 
     def _init_s3(self, job_spec: dict[str, Any]) -> None:
-        """Lazily initialize S3 client from env/admin-s3cfg (see _resolve_s3_credentials)."""
-        if self._s3_client is not None:
-            return
-        from botocore.config import Config as BotoConfig
-
-        # Shared resolution: spec > UMRS_DATA_S3_BUCKET > S3_BUCKET > default.
-        # (The old hardcoded "umrs-data" default wrote to a bucket that does
-        # not exist on live deployments — every put_object failed NoSuchBucket.)
-        self._bucket = _resolve_bucket(job_spec)
-        endpoint = os.getenv("S3_ENDPOINT_URL", "http://localhost:9000")
-        key, secret = _resolve_s3_credentials()
-        use_ssl = os.getenv("S3_USE_SSL", "false").lower() == "true"
-
-        try:
-            self._s3_client = boto3.client(
-                "s3",
-                endpoint_url=endpoint,
-                aws_access_key_id=key,
-                aws_secret_access_key=secret,
-                region_name=os.getenv("S3_REGION", "us-east-1"),
-                config=BotoConfig(
-                    signature_version="s3v4",
-                    s3={"addressing_style": "path"},
-                ),
-                use_ssl=use_ssl,
-            )
-            self._s3_client.list_buckets()
-        except Exception as exc:  # noqa: BLE001 — best-effort adapter path, reported not raised
-            logger.warning("S3 unavailable — degraded mode: %s", exc)
-            self._s3_client = None
+        """Resolve the store for every job so binding changes fail closed."""
+        self._s3_client, self._bucket = _build_s3_client(job_spec)
 
     async def submit_job(
         self,
         job: Job,
         attempt: JobAttempt,
     ) -> str:
-        self._init_s3(job.spec)
-
         source_refs: list[dict[str, Any]] = job.spec.get("sources", [])
         if not source_refs:
             raise ValueError("knowledge_ingest requires spec.sources")
 
         project_id = job_project(job)
+        self._init_s3({**job.spec, "project_id": project_id})
         await _require_run_graph(job)
         allow_domains = job.spec.get("allow_domains")
         _sse_token = None
@@ -1083,7 +1064,7 @@ class KnowledgeUnderstandBackend(OrchestratorBackend):
             details=f"project={project_id}",
         ).emit()
 
-        s3_client, s3_bucket = _build_s3_client(job.spec)
+        s3_client, s3_bucket = _build_s3_client({**job.spec, "project_id": project_id})
         degraded = False
         degraded_reason = ""
 
@@ -5334,7 +5315,7 @@ class KnowledgeEmbedBackend(OrchestratorBackend):
                 f"knowledge_embed|mode=degraded|reason=no_embedder|project={project_id}"
             )
 
-        s3_client, s3_bucket = _build_s3_client(job.spec)
+        s3_client, s3_bucket = _build_s3_client({**job.spec, "project_id": project_id})
 
         from umrs.knowledge.store import KnowledgeStore
 
