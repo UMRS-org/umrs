@@ -565,8 +565,9 @@ def test_plan_reports_the_project_policy(wf):
 
 def test_commit_starts_the_run_with_the_plan_id_as_key(wf):
     client, store, _ = wf
-    plan = _plan(client)
-    r = _commit(client, plan, **{"x-r4-session-id": "sess-9"})
+    session = {"x-r4-session-id": "sess-9"}
+    plan = _plan(client, **session)
+    r = _commit(client, plan, **session)
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["plan_id"] == plan["plan_id"] and "existing_run" not in body
@@ -824,7 +825,7 @@ def test_require_plan_refuses_a_run_definition_trigger(wf):
 def _started(client: TestClient, how: str, headers: dict[str, str]) -> None:
     """Start relax the *how* way; every one of them queues a durable run."""
     if how == "commit":
-        r = _commit(client, _plan(client), **headers)
+        r = _commit(client, _plan(client, **headers), **headers)
     elif how == "trigger":
         r = client.post(
             "/umrs/workflows/relax/trigger", json={"parameters": {}}, headers=_h(**headers)

@@ -50,6 +50,8 @@ from typing import Any
 
 from umrs_protocol.endpoint_policy import is_gate_step
 
+from .knowledge.actors import HUMAN_ACTOR
+
 logger = logging.getLogger(__name__)
 
 PLAN_TTL_SECONDS = 900
@@ -67,6 +69,10 @@ POLICY_UNAVAILABLE_MESSAGE = "the project's plan policy is unavailable; try agai
 SIGNED_FIELDS: tuple[str, ...] = (
     "project_id",
     "user_id",
+    # ADR-126 D-06: the verified request attribution, not a client-supplied
+    # principal.  A null session is the canonical absent value.
+    "origin_actor",
+    "origin_session_id",
     "workflow_name",
     "version",
     "source_sha256",
@@ -255,9 +261,16 @@ def expires_at_iso(now: float, ttl: int = PLAN_TTL_SECONDS) -> str:
 def sign_plan(
     fields: dict[str, Any], *, now: float | None = None
 ) -> tuple[dict[str, Any], str, str]:
-    """``(signed, digest, plan_id)`` for *fields* plus a fresh ``expires_at``."""
+    """``(signed, digest, plan_id)`` for *fields* plus a fresh ``expires_at``.
+
+    Attribution is always present in the canonical payload.  Older callers
+    of this pure helper that do not provide it describe a human request with
+    no session; the HTTP plan route supplies its verified values explicitly.
+    """
     issued = time.time() if now is None else now
     signed = {name: fields.get(name) for name in SIGNED_FIELDS[:-1]}
+    signed["origin_actor"] = fields.get("origin_actor", HUMAN_ACTOR)
+    signed["origin_session_id"] = fields.get("origin_session_id")
     signed["expires_at"] = expires_at_iso(issued)
     digest = plan_digest(signed)
     return signed, digest, plan_id_for(digest)

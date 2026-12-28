@@ -2645,6 +2645,8 @@ class _ResolvedTrigger:
     #: Plan slice K5: the graph the outputs go to, as the request (an id or a
     #: name) or the plan (the id) gives it; None: the project's default.
     graph_id: str | None = None
+    #: ADR-126 D-06: the request's validated companion session, if any.
+    origin_session_id: str | None = None
 
     @property
     def name(self) -> str:
@@ -2930,6 +2932,8 @@ def _plan_fields(
     return {
         "project_id": resolved.project_id,
         "user_id": resolved.user_id,
+        "origin_actor": resolved.actor,
+        "origin_session_id": resolved.origin_session_id,
         "workflow_name": resolved.name,
         "version": resolved.entry.get("version"),
         "source_sha256": resolved.entry.get("source_sha256"),
@@ -2991,6 +2995,8 @@ def plan_workflow(
     x_verified_is_admin: str | None = Header(None),
     x_verified_hmac: str | None = Header(None),
     memberships: frozenset[str] = Depends(get_verified_memberships),
+    x_r4_session_id: str | None = Depends(session_id_header),  # either name (U3 S6b)
+    origin_actor: str = Depends(caller_actor),
 ):
     """Resolve and sign a run plan (ADR-105 D-4). The same identity,
     authorization, resolution, parameter validation and scope check as
@@ -3010,6 +3016,13 @@ def plan_workflow(
         workflow_name, request.as_trigger(), caller, memberships
     )
     _refuse_unscoped_trigger(scope_request, resolved.name, resolved)
+    from ..jobs.job_events import valid_session_id
+
+    resolved = replace(
+        resolved,
+        actor=origin_actor,
+        origin_session_id=valid_session_id(x_r4_session_id),
+    )
     resolved = _with_plan_graph(resolved)
     manifest = selection_api.frozen_manifest(_selection_workflow(resolved), resolved)
     quoted = _quote_resolved(workflow_name, resolved)
@@ -3062,6 +3075,33 @@ def _verified_plan(workflow_name: str, body: WorkflowCommitRequest) -> dict[str,
     if signed.get("workflow_name") != split_version_ref(workflow_name)[0]:
         _plan_refusal("plan_mismatch", 403, "the plan was made for another workflow")
     return signed
+
+
+def _verify_plan_attribution(
+    signed: dict[str, Any], origin_actor: str, origin_session_id: str | None
+) -> None:
+    """Compare request attribution after the caller and scope are re-resolved.
+
+    A pre-attribution envelope remains usable only by a human with no session.
+    It must never become an agent-authority or session-bearing plan merely
+    because the commit request carries those headers.
+    """
+    if "origin_actor" not in signed and "origin_session_id" not in signed:
+        if origin_actor != HUMAN_ACTOR or origin_session_id is not None:
+            _plan_refusal(
+                "plan_mismatch",
+                403,
+                "an unsigned-attribution plan requires a human without a session",
+            )
+        return
+    elif (
+        ("origin_actor" in signed) != ("origin_session_id" in signed)
+        or signed.get("origin_actor") != origin_actor
+        or signed.get("origin_session_id") != origin_session_id
+    ):
+        _plan_refusal(
+            "plan_mismatch", 403, "the plan was made for another actor or session"
+        )
 
 
 def _trigger_from_plan(signed: dict[str, Any]) -> WorkflowTriggerRequest:
@@ -3149,12 +3189,19 @@ def commit_workflow(
     caller = _WorkflowHeaders(
         x_user_id, x_verified_project_id, x_verified_is_admin, x_verified_hmac
     )
+    from ..jobs.job_events import valid_session_id
+
+    origin_session_id = valid_session_id(x_r4_session_id)
     signed = _verified_plan(workflow_name, request)
     resolved = _resolve_trigger(
         workflow_name, _trigger_from_plan(signed), caller, memberships
     )
+    resolved = replace(
+        resolved, actor=origin_actor, origin_session_id=origin_session_id
+    )
     _refuse_foreign_plan(signed, resolved)
     claims = _refuse_unscoped_trigger(scope_request, resolved.name, resolved)
+    _verify_plan_attribution(signed, origin_actor, origin_session_id)
     workflow_json = _selection_workflow(resolved)
     manifest = selection_api.frozen_manifest(
         workflow_json, resolved, queue_in=get_optional_job_store()
@@ -3168,6 +3215,7 @@ def commit_workflow(
         params=selection_api.pinned_params(workflow_json, resolved, signed),
         scope=_scope_stamp(claims),
         actor=origin_actor,
+        origin_session_id=origin_session_id,
     )
     if request.auto:
         _refuse_auto_commit(resolved.project_id, quote.max_gpu_hours)
@@ -3178,7 +3226,7 @@ def commit_workflow(
     from ..workflow_plans import plan_id_for
 
     plan_id = plan_id_for(request.digest)
-    payload = _dispatch_trigger(resolved, x_r4_session_id, idempotency_key=plan_id)
+    payload = _dispatch_trigger(resolved, origin_session_id, idempotency_key=plan_id)
     payload["plan_id"] = plan_id
     return payload
 
