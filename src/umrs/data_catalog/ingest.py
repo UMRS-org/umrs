@@ -9,6 +9,7 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
+from . import provenance
 from .extract import extract_content
 from .modality import detect_modality, filename_signals, is_document_filename
 from .paths import logical_path_for_object
@@ -33,6 +34,30 @@ def _resolve_meta_store(meta_store: CatalogMetaStore | None) -> CatalogMetaStore
     from umrs.api.catalog_store import get_catalog_meta_store
 
     return get_catalog_meta_store()
+
+
+def _verified_content_sha256(bucket: str, s3_key: str, object_etag: str) -> str | None:
+    """The server-verified digest for this exact object version, if recorded."""
+    if not object_etag:
+        return None
+    found = provenance.lookup_many_best_effort(
+        provenance.provenance_pool(),
+        [(bucket, s3_key, object_etag)],
+    )
+    row = found.get((bucket, s3_key))
+    if (
+        row is None
+        or (row.bucket, row.key, row.etag) != (bucket, s3_key, object_etag)
+        or row.sha256_state != "verified"
+    ):
+        return None
+    return _valid_sha256(row.sha256)
+
+
+def _valid_sha256(value: Any) -> str | None:
+    if not isinstance(value, str) or len(value) != 64:
+        return None
+    return value if all(char in "0123456789abcdefABCDEF" for char in value) else None
 
 
 def write_pending_stub(
@@ -167,6 +192,7 @@ def ingest_object(
     if truncated_sample and modality != "document":
         tags.append("catalog_sample_truncated")
 
+    content_sha256 = _verified_content_sha256(bucket, s3_key, object_etag)
     meta = CatalogObjectMeta(
         s3_key=s3_key,
         object_etag=object_etag,
@@ -182,6 +208,7 @@ def ingest_object(
         filename_signals=signals,
         detected_modality=modality,
         extracted_text_ref=extracted_ref,
+        content_sha256=content_sha256,
     )
     store.upsert(meta, project_id)
 
