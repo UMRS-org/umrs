@@ -117,7 +117,10 @@ def _stale_where(
     model: str, chunk_scheme: str | None, project_id: str | None
 ) -> tuple[str, list[Any]]:
     """The sweep's WHERE clause and its parameters (placeholders only)."""
-    stale = ["embedding_status <> 'current'", "embedding_model <> %s"]
+    stale = [
+        "embedding_status <> 'current'",
+        "(embedding_model IS NULL OR embedding_model <> %s)",
+    ]
     params: list[Any] = [model]
     clauses, scheme_params = _scheme_clauses(chunk_scheme, project_id)
     stale += clauses
