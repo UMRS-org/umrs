@@ -442,6 +442,9 @@ class ModelEvalBackend:
 class ModelEvalStatusChecker(BackendStatusChecker):
     """Read the eval registry into terminal-or-running verdicts."""
 
+    def __init__(self, eval_registry: ModelEvalTaskRegistry | None = None) -> None:
+        self.eval_registry = eval_registry
+
     @property
     def job_type(self) -> JobType:
         return JobType.MODEL_EVAL
@@ -451,7 +454,9 @@ class ModelEvalStatusChecker(BackendStatusChecker):
         attempt: JobAttempt,
         job: Job,
     ) -> AttemptCheckResult:
-        registry = get_eval_registry()
+        registry = (
+            self.eval_registry if self.eval_registry is not None else get_eval_registry()
+        )
         ctx = await registry.get(attempt.attempt_id)
         progress = (ctx.progress or {}) if ctx else {}
         state = progress.get("status")
