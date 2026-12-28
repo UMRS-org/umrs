@@ -216,12 +216,15 @@ class ConnectorSyncRunner:
                 "blocked": report.docs_blocked,
                 "patterns": dict(report.scan_patterns),
             }
+        last_sync_at = prior.last_sync_at if prior else None
+        if report.status == "ok" and not report.docs_failed:
+            last_sync_at = datetime.now(timezone.utc).isoformat()
         self._store.put(
             SyncStateRecord(
                 name=name,
                 connector_type=config.connector_type.value,
                 cursor=_cursor_for_persistence(checkpoint, prior, report),
-                last_sync_at=datetime.now(timezone.utc).isoformat(),
+                last_sync_at=last_sync_at,
                 last_status=report.status,
                 docs_synced=(prior.docs_synced if prior else 0) + report.docs_synced,
                 errors_count=(prior.errors_count if prior else 0) + report.docs_failed,
