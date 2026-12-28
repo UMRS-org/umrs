@@ -428,6 +428,73 @@ class TestJobModels:
 # ============================================================================
 
 
+def test_index_build_terminal_status_does_not_rebuild():
+    """Terminal polling should reuse the maintenance result recorded at submit."""
+    from umrs.jobs import (
+        AttemptStatus,
+        Job,
+        JobAttempt,
+        JobStatus,
+        JobType,
+        compute_idempotency_key,
+    )
+    from umrs.jobs.adapters import IndexBuildBackend, IndexBuildStatusChecker
+
+    spec = {
+        "database": "xp_demo",
+        "table": "text_embeddings",
+        "rebuild": True,
+    }
+    job = Job(
+        job_id="job-index-terminal",
+        project_id="proj-1",
+        user_id="user-1",
+        job_type=JobType.INDEX_BUILD,
+        spec=spec,
+        idempotency_key=compute_idempotency_key(
+            project_id="proj-1",
+            user_id="user-1",
+            job_type=JobType.INDEX_BUILD,
+            spec=spec,
+        ),
+        status=JobStatus.RUNNING,
+    )
+    attempt = JobAttempt(
+        attempt_id="att-index-terminal",
+        job_id=job.job_id,
+        attempt_no=1,
+        backend="index_build",
+        status=AttemptStatus.RUNNING,
+        created_at=datetime.utcnow(),
+    )
+    metrics = {
+        "database": "xp_demo",
+        "table": "text_embeddings",
+        "index_name": "idx_text_embeddings_embedding_hnsw",
+        "action": "reindexed",
+    }
+
+    with patch("umrs.shared.pgvector_index.maintain_pgvector_index") as mock_maintain:
+        mock_maintain.return_value = metrics
+        attempt.backend_ref = asyncio.run(IndexBuildBackend().submit_job(job, attempt))
+        result = asyncio.run(IndexBuildStatusChecker().check_status(attempt, job))
+
+    mock_maintain.assert_called_once_with(
+        "xp_demo",
+        "text_embeddings",
+        rebuild=True,
+        index_name=None,
+    )
+    assert result.status == "succeeded"
+    assert result.metrics == {
+        "database": "xp_demo",
+        "table": "text_embeddings",
+        "index_name": metrics["index_name"],
+        "action": "reindexed",
+        "verified_after_submit": True,
+    }
+
+
 class TestAdapters:
     """Tests for backend adapters."""
 
