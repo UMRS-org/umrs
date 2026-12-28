@@ -114,7 +114,10 @@ def _scheme_clauses(
 
 
 def _stale_where(
-    model: str, chunk_scheme: str | None, project_id: str | None
+    model: str,
+    chunk_scheme: str | None,
+    project_id: str | None,
+    embedding_dim: int | None = None,
 ) -> tuple[str, list[Any]]:
     """The sweep's WHERE clause and its parameters (placeholders only)."""
     stale = [
@@ -122,6 +125,9 @@ def _stale_where(
         "(embedding_model IS NULL OR embedding_model <> %s)",
     ]
     params: list[Any] = [model]
+    if embedding_dim is not None:
+        stale.append("(embedding_dim IS NULL OR embedding_dim <> %s)")
+        params.append(embedding_dim)
     clauses, scheme_params = _scheme_clauses(chunk_scheme, project_id)
     stale += clauses
     params += scheme_params
@@ -184,6 +190,7 @@ def select_stale_artifacts(
     limit: int = 500,
     chunk_scheme: str | None = None,
     project_id: str | None = None,
+    embedding_dim: int | None = None,
     after: str | None = None,
     held_by: HeldBy | None = None,
     skip_failed: bool = False,
@@ -193,7 +200,8 @@ def select_stale_artifacts(
     With ``chunk_scheme``, an artifact cut by another scheme is stale too
     (same-model re-chunk, ADR-093 D-11) — by its stamp or by any of its
     chunk rows; with ``project_id``, only that project's artifacts are
-    swept.
+    swept. With ``embedding_dim``, a missing or different stored dimension
+    is stale too; an omitted dimension adds no dimension filter.
 
     Keyset pages (wave F): ids come in ``artifact_id`` order, and ``after``
     starts the page past the previous page's last id, so one pass visits
@@ -205,7 +213,7 @@ def select_stale_artifacts(
     model = str(target_model or "").strip()
     if not model:
         raise EmbeddingMetadataError("target_model must be non-empty")
-    where, params = _stale_where(model, chunk_scheme, project_id)
+    where, params = _stale_where(model, chunk_scheme, project_id, embedding_dim)
     if after is not None:
         where += " AND artifact_id > %s"
         params.append(after)

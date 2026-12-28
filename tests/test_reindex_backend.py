@@ -63,6 +63,44 @@ def test_spec_defaults_applied():
     assert out["embedding_dim"] is None
 
 
+def test_reindex_sweep_selects_same_model_dimension_mismatch():
+    cur = _Cur(rows=[("art-other-dim",)])
+    spec = validate_knowledge_reindex_spec({**SPEC, "embedding_dim": 768})
+
+    assert reindex._sweep(_Conn(cur), spec, None) == ["art-other-dim"]
+
+    ((sql, params),) = cur.statements
+    assert "OR (embedding_dim IS NULL OR embedding_dim <> %s)" in sql
+    assert params == (
+        "bge-m3",
+        768,
+        ["knowledge_embed", "knowledge_understand"],
+        ["queued", "running"],
+        "bge-m3",
+        "fixed-v0",
+        250,
+    )
+
+
+def test_reindex_sweep_without_dimension_keeps_model_sweep():
+    spec = dict(SPEC)
+    spec.pop("embedding_dim")
+    cur = _Cur()
+
+    reindex._sweep(_Conn(cur), validate_knowledge_reindex_spec(spec), None)
+
+    ((sql, params),) = cur.statements
+    assert "embedding_dim" not in sql
+    assert params == (
+        "bge-m3",
+        ["knowledge_embed", "knowledge_understand"],
+        ["queued", "running"],
+        "bge-m3",
+        "fixed-v0",
+        250,
+    )
+
+
 # ── backend execution ─────────────────────────────────────────────────────
 
 

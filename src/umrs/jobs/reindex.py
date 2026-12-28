@@ -471,6 +471,7 @@ def _sweep(conn, spec: dict, after: str | None) -> list[str]:
         limit=int(spec.get("batch_limit", 500)),
         chunk_scheme=spec.get("chunk_scheme"),
         project_id=spec.get("project_id"),
+        embedding_dim=spec.get("embedding_dim"),
         after=after,
         held_by=HELD_BY,
         skip_failed=not spec.get("retry_failed"),
