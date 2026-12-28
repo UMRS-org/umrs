@@ -104,16 +104,12 @@ class GitHubConnector(Connector):
         branch: str = "main",
     ) -> list[dict[str, Any]]:
         """Fetch the full file tree for a repo."""
-        try:
-            data = self._request(
-                f"/repos/{repo}/git/trees/{branch}",
-                token,
-                {"recursive": "1"},
-            )
-            return data.get("tree", [])
-        except Exception as exc:
-            logger.warning("Failed to fetch tree for %s: %s", repo, exc)
-            return []
+        data = self._request(
+            f"/repos/{repo}/git/trees/{branch}",
+            token,
+            {"recursive": "1"},
+        )
+        return data.get("tree", [])
 
     def _fetch_file_content(self, repo: str, path: str, token: str) -> str | None:
         """Fetch raw file content."""
