@@ -10,6 +10,7 @@ import logging
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
+from datetime import datetime
 from typing import Any
 
 from . import (
@@ -23,6 +24,82 @@ from . import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_last_modified(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _start_offset(checkpoint: SyncCheckpoint | None) -> int:
+    cursor = checkpoint.cursor if checkpoint else None
+    if not cursor:
+        return 0
+    try:
+        return int(cursor)
+    except (ValueError, TypeError):
+        return 0
+
+
+def _request_url(
+    base_url: str,
+    space_key: str,
+    last_sync: datetime | None,
+    start: int,
+    limit: int,
+) -> str:
+    if last_sync is None:
+        url = f"{base_url}/rest/api/content?start={start}&limit={limit}"
+        url += "&expand=body.storage,version,space"
+        if space_key:
+            url += f"&spaceKey={urllib.parse.quote(space_key)}"
+        return url
+
+    cql_parts = ["type=page"]
+    if space_key:
+        cql_parts.append(f"space={space_key}")
+    cql_parts.append(f'lastmodified >= "{last_sync.isoformat()}"')
+    params = {
+        "cql": " AND ".join(cql_parts),
+        "start": str(start),
+        "limit": str(limit),
+        "expand": "body.storage,version,space",
+    }
+    return f"{base_url}/rest/api/content/search?{urllib.parse.urlencode(params)}"
+
+
+def _page_document(
+    page: dict[str, Any],
+    base_url: str,
+    last_sync: datetime | None,
+) -> Document | None:
+    page_id = page.get("id", "")
+    last_modified = _parse_last_modified(page.get("version", {}).get("when"))
+    if last_sync is not None and (last_modified is None or last_modified < last_sync):
+        return None
+
+    title = page.get("title", "")
+    body = page.get("body", {}).get("storage", {}).get("value", "")
+    space = page.get("space", {}).get("key", "")
+    return Document(
+        source_type=ConnectorType.CONFLUENCE,
+        source_id=f"confluence:{page_id}",
+        title=title,
+        content=body,
+        content_type="text/html",
+        metadata={
+            "space": space,
+            "page_id": page_id,
+            "version": page.get("version", {}).get("number", 0),
+        },
+        url=f"{base_url}/pages/{page_id}",
+        last_modified=last_modified,
+        status=DocumentStatus.FETCHED,
+    )
 
 
 class ConfluenceConnector(Connector):
@@ -65,20 +142,12 @@ class ConfluenceConnector(Connector):
         email = config.credentials["email"]
         api_token = config.credentials["api_token"]
 
-        start = 0
+        last_sync = checkpoint.last_sync if checkpoint else None
+        start = _start_offset(checkpoint)
         limit = 25
-        cursor = checkpoint.cursor if checkpoint else None
-        if cursor:
-            try:
-                start = int(cursor)
-            except (ValueError, TypeError):
-                start = 0
 
         while True:
-            url = f"{base_url}/rest/api/content?start={start}&limit={limit}"
-            url += "&expand=body.storage,version,space"
-            if space_key:
-                url += f"&spaceKey={urllib.parse.quote(space_key)}"
+            url = _request_url(base_url, space_key, last_sync, start, limit)
 
             try:
                 data = self._api_get(url, email, api_token)
@@ -91,32 +160,20 @@ class ConfluenceConnector(Connector):
                 break
 
             for page in results:
-                page_id = page.get("id", "")
-                title = page.get("title", "")
-                body = page.get("body", {}).get("storage", {}).get("value", "")
-                space = page.get("space", {}).get("key", "")
-
-                doc = Document(
-                    source_type=ConnectorType.CONFLUENCE,
-                    source_id=f"confluence:{page_id}",
-                    title=title,
-                    content=body,
-                    content_type="text/html",
-                    metadata={
-                        "space": space,
-                        "page_id": page_id,
-                        "version": page.get("version", {}).get("number", 0),
-                    },
-                    url=f"{base_url}/pages/{page_id}",
-                    status=DocumentStatus.FETCHED,
-                )
-                yield doc
+                doc = _page_document(page, base_url, last_sync)
+                if doc is not None:
+                    yield doc
 
             # Pagination
             size = data.get("size", 0)
             if size < limit:
                 break
             start += limit
+
+    def document_checkpoint_cursor(self, document: Document) -> str | None:
+        if document.last_modified is None:
+            return None
+        return document.last_modified.isoformat()
 
     def health_check(self, config: ConnectorConfig) -> bool:
         base_url = config.settings.get("base_url", "").rstrip("/")
