@@ -6,6 +6,7 @@ import io
 import json
 from datetime import datetime, timezone
 
+import pytest
 from umrs.connectors import SyncCheckpoint
 from umrs.connectors.github import GitHubConnector
 
@@ -81,3 +82,23 @@ def test_issues_without_checkpoint_keep_pagination_and_omit_since(monkeypatch):
     assert requests[0].full_url == (
         "https://api.github.com/repos/owner/repo/issues?state=all&per_page=100&sort=updated"
     )
+
+
+def test_github_tree_failure_is_not_a_successful_empty_sync(monkeypatch):
+    connector = GitHubConnector()
+    requests = []
+    failure = RuntimeError("GitHub tree request failed")
+
+    def request(path, token, params=None):
+        requests.append((path, token, params))
+        raise failure
+
+    monkeypatch.setattr(connector, "_request", request)
+
+    with pytest.raises(RuntimeError) as caught:
+        connector._fetch_tree("owner/repo", "token", "main")
+
+    assert caught.value is failure
+    assert requests == [
+        ("/repos/owner/repo/git/trees/main", "token", {"recursive": "1"})
+    ]

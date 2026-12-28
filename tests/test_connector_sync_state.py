@@ -6,6 +6,7 @@ behavior: cursor durability, content-hash dedup, DLQ isolation.
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -247,6 +248,90 @@ def test_runner_does_not_persist_cursor_after_stream_failure(store):
     assert report.status == "error"
     assert report.new_cursor == "1700000001.000001"
     assert store.get("demo").cursor == "p:9"
+
+
+def test_runner_preserves_last_sync_after_document_failure():
+    previous = "2026-08-01T00:00:00+00:00"
+    store = InMemorySyncStateStore()
+    store.put(
+        SyncStateRecord(
+            name="demo",
+            connector_type="custom",
+            cursor="p:9",
+            last_sync_at=previous,
+        )
+    )
+
+    def _fail_second(doc):
+        if doc.source_id == "b":
+            raise ValueError("bad payload")
+
+    report = _runner(store).run(
+        _CursorConnector(),
+        _config(),
+        ingest=_fail_second,
+        docs_iter=iter(
+            [
+                _cursor_doc("a", "alpha", "1700000001.000001"),
+                _cursor_doc("b", "beta", "1700000003.000003"),
+            ]
+        ),
+    )
+
+    state = store.get("demo")
+    assert report.status == "ok"
+    assert report.docs_failed == 1
+    assert state.last_sync_at == previous
+    assert state.cursor == "p:9"
+    assert state.errors_count == 1
+    assert [entry["source_id"] for entry in state.dlq] == ["b"]
+
+
+@pytest.mark.parametrize("previous", ["2026-08-01T00:00:00+00:00", None])
+def test_runner_preserves_last_sync_after_stream_failure(previous):
+    store = InMemorySyncStateStore()
+    if previous is not None:
+        store.put(
+            SyncStateRecord(
+                name="demo",
+                connector_type="custom",
+                last_sync_at=previous,
+            )
+        )
+
+    def _documents():
+        yield _doc("a", "alpha")
+        raise RuntimeError("source offline")
+
+    report = _runner(store).run(_DummyConnector(), _config(), docs_iter=_documents())
+
+    assert report.status == "error"
+    assert store.get("demo").last_sync_at == previous
+
+
+def test_runner_advances_last_sync_after_successful_run():
+    previous = "2000-01-01T00:00:00+00:00"
+    store = InMemorySyncStateStore()
+    store.put(
+        SyncStateRecord(
+            name="demo",
+            connector_type="custom",
+            cursor="1",
+            last_sync_at=previous,
+        )
+    )
+
+    report = _runner(store).run(
+        _CursorConnector(),
+        _config(),
+        docs_iter=iter([_cursor_doc("a", "alpha", "2")]),
+    )
+
+    state = store.get("demo")
+    assert report.status == "ok"
+    assert report.docs_failed == 0
+    assert datetime.fromisoformat(state.last_sync_at) > datetime.fromisoformat(previous)
+    assert state.cursor == "2"
 
 
 def test_runner_dedup_skips_seen_documents(store):
