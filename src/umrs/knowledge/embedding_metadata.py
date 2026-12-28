@@ -60,6 +60,15 @@ class EmbeddingMetadataError(ValueError):
     """Invalid payload, identifier set, or status."""
 
 
+def validate_embedding_dim(value: Any, *, name: str = "embedding_dim") -> int | None:
+    """Return an optional embedding dimension, rejecting lossy coercions."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise EmbeddingMetadataError(f"{name} must be a positive int")
+    return value
+
+
 def validate_reindex_payload(spec: dict) -> dict:
     """Enforce the registered KNOWLEDGE_REINDEX payload contract."""
     if not isinstance(spec, dict):
@@ -210,6 +219,7 @@ def select_stale_artifacts(
     unfinished job of those types already holds are skipped, and with
     ``skip_failed``, artifacts this model and scheme failed permanently.
     """
+    embedding_dim = validate_embedding_dim(embedding_dim)
     model = str(target_model or "").strip()
     if not model:
         raise EmbeddingMetadataError("target_model must be non-empty")
@@ -269,15 +279,13 @@ def stamp_embeddings_current(
     ``dim`` may be None (unknown/not recorded); when given it must be
     positive (the column stores NULL otherwise — never a silent 0).
     """
+    dim_value = validate_embedding_dim(dim, name="dim")
     ids = [str(a).strip() for a in artifact_ids if str(a).strip()]
     if not ids:
         return 0
     model = str(model or "").strip()
     if not model:
         raise EmbeddingMetadataError("model must be non-empty")
-    if dim is not None and int(dim) <= 0:
-        raise EmbeddingMetadataError("dim must be positive when given")
-    dim_value = None if dim is None else int(dim)
     ts = embedded_at or datetime.now(timezone.utc).isoformat()
     cur = conn.cursor()
     cur.execute(
