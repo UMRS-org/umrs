@@ -282,6 +282,7 @@ class CatalogMetaStore:
         "extractor_version",
         "derived_from_key",
         "attrs",
+        "fragment",
     )
     _REGION_INSERT = (
         f"INSERT INTO catalog_regions ({', '.join(_REGION_COLUMNS)}) VALUES ("
@@ -345,6 +346,8 @@ class CatalogMetaStore:
         if not region.derived_from_key:
             raise ValueError("derived_from_key is required for catalog region upsert")
 
+        # CatalogRegion is mutable; revalidate its cached fragment at the write boundary.
+        region = CatalogRegion.from_dict(region.to_dict())
         values = region.to_dict()
         values["project_id"] = canonical_project
         for column in ("bbox", "polygon", "attrs"):
@@ -403,7 +406,7 @@ class CatalogMetaStore:
                        region_kind, region_index, time_start_s, time_end_s,
                        time_origin, time_basis, bbox, page, polygon,
                        confidence, extractor, extractor_version,
-                       derived_from_key, attrs
+                       derived_from_key, attrs, fragment
                 FROM catalog_regions
                 WHERE {" AND ".join(clauses)}
                 ORDER BY region_index, region_id

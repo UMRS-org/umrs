@@ -20,10 +20,11 @@ from typing import Any, Literal, NamedTuple, NoReturn
 from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..jobs.job_events import stamp_origin_session
+from ..jobs.job_events import stamp_origin_session, valid_session_id
 from ..jobs.models import Job, JobStatus, JobType, RestartPolicy
 from ..jobs.store import DuplicateJobError, JobStore, JobStoreError
-from .request_headers import session_id_header
+from ..knowledge.actors import AGENT_ACTOR, HUMAN_ACTOR
+from .request_headers import caller_actor, session_id_header
 from .typed_errors import PlatformError, raise_typed
 from .workflow_models import WorkflowPlanQuota
 
@@ -160,10 +161,12 @@ class JobCommitResponse(BaseModel):
 
 
 class PlanCaller(NamedTuple):
-    """The verified project and user of a plan or commit."""
+    """The verified project, user and request attribution of a plan or commit."""
 
     project_id: str
     user_id: str
+    origin_actor: str = HUMAN_ACTOR
+    origin_session_id: str | None = None
 
 
 def _refuse(name: str, message: str) -> NoReturn:
@@ -298,6 +301,8 @@ def _resolve(request: JobPlanRequest, caller: PlanCaller) -> dict[str, Any]:
     return {
         "project_id": caller.project_id,
         "user_id": caller.user_id,
+        "origin_actor": caller.origin_actor,
+        "origin_session_id": caller.origin_session_id,
         "job_type": request.job_type,
         "spec": spec,
         "max_attempts": request.max_attempts,
@@ -339,7 +344,8 @@ def _refuse_over_budget(fields: dict[str, Any]) -> None:
 
 def _verified(body: JobCommitRequest, caller: PlanCaller) -> JobPlanRequest:
     """The request a plan was made from, once its digest, expiry, user and
-    project hold."""
+    project hold. A plan from before attribution was signed remains valid only
+    for its original session-less human caller."""
     from ..workflow_plans import plan_expired, verify_plan
 
     signed = body.signed
@@ -349,15 +355,31 @@ def _verified(body: JobCommitRequest, caller: PlanCaller) -> JobPlanRequest:
         _refuse(
             "plan_expired", f"plan expired at {signed.get('expires_at')}; plan again"
         )
-    for name, theirs in caller._asdict().items():
-        if signed.get(name) != theirs:
-            kind = name.removesuffix("_id")
-            _refuse("plan_mismatch", f"the plan was made for another {kind}")
+    _refuse_attribution_mismatch(signed, caller)
     return JobPlanRequest(**{k: signed[k] for k in JobPlanRequest.model_fields})
 
 
+def _refuse_attribution_mismatch(signed: dict[str, Any], caller: PlanCaller) -> None:
+    legacy_human = (
+        caller.origin_actor == HUMAN_ACTOR
+        and caller.origin_session_id is None
+        and "origin_actor" not in signed
+        and "origin_session_id" not in signed
+    )
+    for name, theirs in caller._asdict().items():
+        if legacy_human and name in ("origin_actor", "origin_session_id"):
+            continue
+        if signed.get(name) != theirs:
+            kind = name.removesuffix("_id")
+            _refuse("plan_mismatch", f"the plan was made for another {kind}")
+
+
 def _refuse_stale(signed: dict[str, Any], fresh: dict[str, Any]) -> None:
-    changed = [name for name, value in fresh.items() if signed.get(name) != value]
+    changed = [
+        name
+        for name, value in fresh.items()
+        if signed.get(name, HUMAN_ACTOR if name == "origin_actor" else None) != value
+    ]
     if changed:
         _refuse(
             "plan_stale",
@@ -416,16 +438,18 @@ def _answer_existing(
     return _answer(store, job.job_id, plan_id, existing=True)
 
 
-def _start(
-    store: JobStore, fields: dict[str, Any], plan_id: str, session_id: str | None
-) -> dict[str, Any]:
+def _start(store: JobStore, fields: dict[str, Any], plan_id: str) -> dict[str, Any]:
     """Create and enqueue the job; a commit that lost the race answers the
     winner's job."""
     from .jobs import _autopin_catalog
 
     project_id = fields["project_id"]
     spec = dict(fields["spec"])
-    stamp_origin_session(spec, session_id)
+    # Direct script jobs keep their actor-independent idempotency key. A plan
+    # already has its own signed key, so its verified actor can be retained.
+    if fields["origin_actor"] == AGENT_ACTOR:
+        spec["origin_actor"] = AGENT_ACTOR
+    stamp_origin_session(spec, fields["origin_session_id"])
     try:
         job_id = store.create_job(
             project_id=project_id,
@@ -453,6 +477,8 @@ def _plan_caller(
     x_verified_project_id: str | None = Header(None),
     x_verified_is_admin: str | None = Header(None),
     x_verified_hmac: str | None = Header(None),
+    origin_actor: str = Depends(caller_actor),
+    origin_session_id: str | None = Depends(session_id_header),
 ) -> PlanCaller:
     """The gateway-verified caller; a body never names one."""
     from .jobs import _resolve_job_create_identity_primitive
@@ -465,7 +491,12 @@ def _plan_caller(
         x_verified_is_admin,
         x_verified_hmac,
     )
-    return PlanCaller(project_id, user_id)
+    return PlanCaller(
+        project_id,
+        user_id,
+        origin_actor,
+        valid_session_id(origin_session_id),
+    )
 
 
 def register(router: APIRouter) -> None:
@@ -518,7 +549,6 @@ def register(router: APIRouter) -> None:
     def commit_job(
         request: JobCommitRequest,
         caller: PlanCaller = Depends(_plan_caller),
-        x_r4_session_id: str | None = Depends(session_id_header),
         store: JobStore = Depends(get_job_store),
     ) -> dict[str, Any]:
         """Start the job a plan describes (ADR-105 D-4): verify the plan,
@@ -542,7 +572,7 @@ def register(router: APIRouter) -> None:
         if job is not None:
             return _answer_existing(store, job, fields, plan_id)
         _refuse_over_budget(fields)
-        return _start(store, fields, plan_id, x_r4_session_id)
+        return _start(store, fields, plan_id)
 
 
 __all__ = [
