@@ -19,13 +19,14 @@ See DEVELOPMENT_OBJECTIVES.md Section 8.1 for design details.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,17 @@ def _validated_output(entry: Mapping[str, Any]) -> dict[str, Any]:
         "sha256": _validated_sha256(entry.get("sha256"), "output sha256"),
         "size_bytes": size_bytes,
     }
+
+
+def _file_sha256_and_size(path: Path) -> tuple[str, int]:
+    """Hash an output while streaming it, and count the bytes that were read."""
+    digest = hashlib.sha256()
+    size_bytes = 0
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+            size_bytes += len(chunk)
+    return digest.hexdigest(), size_bytes
 
 
 class ConversionType(Enum):
@@ -386,6 +398,42 @@ class ConversionPipeline:
             "source_sha256": _validated_sha256(source_sha256, "source_sha256"),
             "outputs": validated_outputs,
         }
+
+    @classmethod
+    def verify_result_manifest(
+        cls,
+        manifest: Mapping[str, Any],
+        output_root: str | Path,
+    ) -> None:
+        """Verify every manifest output against bytes below ``output_root``."""
+        root = Path(output_root).resolve()
+        outputs = manifest.get("outputs")
+        if isinstance(outputs, (str, bytes)) or not isinstance(outputs, Iterable):
+            raise TypeError("manifest outputs must be an iterable of mappings")
+        for entry in outputs:
+            if not isinstance(entry, Mapping):
+                raise TypeError("each manifest output must be a mapping")
+            output = _validated_output(entry)
+            relative_path = output["path"]
+            path = (root / relative_path).resolve()
+            if not path.is_relative_to(root):
+                raise ValueError(
+                    f"output {relative_path!r} is outside the output root"
+                )
+            try:
+                actual_sha256, actual_size = _file_sha256_and_size(path)
+            except FileNotFoundError as exc:
+                raise ValueError(f"output {relative_path!r} is missing") from exc
+            if actual_sha256 != output["sha256"]:
+                raise ValueError(
+                    f"output {relative_path!r} sha256 digest mismatch: expected "
+                    f"{output['sha256']}, got {actual_sha256}"
+                )
+            if actual_size != output["size_bytes"]:
+                raise ValueError(
+                    f"output {relative_path!r} size mismatch: expected "
+                    f"{output['size_bytes']}, got {actual_size}"
+                )
 
     @classmethod
     def generate_container_command(cls, config: ConversionConfig) -> list[str]:

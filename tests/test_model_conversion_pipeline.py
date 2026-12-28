@@ -1,5 +1,6 @@
 """Focused tests for digest-verified model conversion result manifests."""
 
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -218,3 +219,65 @@ def test_manifest_builder_does_not_open_source_or_output_files(tmp_path, monkeyp
     assert output.exists()
     assert manifest["source_sha256"] == SOURCE_SHA256
     assert manifest["outputs"][0]["path"] == output.name
+
+
+def _manifest_for_bytes(path: str, content: bytes) -> dict[str, object]:
+    return _build(
+        outputs=[
+            {
+                "path": path,
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "size_bytes": len(content),
+            }
+        ]
+    )
+
+
+def test_result_manifest_verifier_rejects_a_tampered_output(tmp_path):
+    output_root = tmp_path / "outputs"
+    output_path = output_root / "weights" / "model.bin"
+    output_path.parent.mkdir(parents=True)
+    original = b"original weights"
+    output_path.write_bytes(original)
+    manifest = _manifest_for_bytes("weights/model.bin", original)
+
+    ConversionPipeline.verify_result_manifest(manifest, output_root)
+
+    output_path.write_bytes(b"tampered")
+    with pytest.raises(
+        ValueError, match=r"weights/model\.bin.*sha256 digest mismatch"
+    ):
+        ConversionPipeline.verify_result_manifest(manifest, output_root)
+
+
+def test_result_manifest_verifier_rejects_a_missing_output(tmp_path):
+    output_root = tmp_path / "outputs"
+    output_root.mkdir()
+    manifest = _manifest_for_bytes("weights/model.bin", b"missing")
+
+    with pytest.raises(ValueError, match=r"weights/model\.bin.*missing"):
+        ConversionPipeline.verify_result_manifest(manifest, output_root)
+
+
+def test_result_manifest_verifier_rejects_a_size_mismatch(tmp_path):
+    output_root = tmp_path / "outputs"
+    output_root.mkdir()
+    content = b"weights"
+    (output_root / "model.bin").write_bytes(content)
+    manifest = _manifest_for_bytes("model.bin", content)
+    manifest["outputs"][0]["size_bytes"] = len(content) + 1
+
+    with pytest.raises(ValueError, match=r"model\.bin.*size mismatch"):
+        ConversionPipeline.verify_result_manifest(manifest, output_root)
+
+
+def test_result_manifest_verifier_rejects_a_path_escaping_the_output_root(tmp_path):
+    output_root = tmp_path / "outputs"
+    output_root.mkdir()
+    content = b"outside"
+    (tmp_path / "outside.bin").write_bytes(content)
+    manifest = _manifest_for_bytes("model.bin", content)
+    manifest["outputs"][0]["path"] = "../outside.bin"
+
+    with pytest.raises(ValueError, match="parent segments"):
+        ConversionPipeline.verify_result_manifest(manifest, output_root)
