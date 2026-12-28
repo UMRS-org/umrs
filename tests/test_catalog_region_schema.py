@@ -81,6 +81,7 @@ def test_catalog_region_record_and_migration() -> None:
         "extractor_version": "1.2.0",
         "derived_from_key": "project/media.mp4",
         "attrs": {"label": "speaker", "nested": {"source": "frame"}},
+        "fragment": "#t=1.25,4.5&xywh=0.1,0.2,0.6,0.6",
     }
 
     region = CatalogRegion.from_dict(payload)
