@@ -1906,18 +1906,21 @@ class KnowledgeStore:
         embedding: list[float],
         *,
         content_hash: str = "",
+        modality: str = "text",
         conn: Any = None,
     ) -> None:
         """Insert or refresh the node-keyed vector row for one model. ``conn``
-        joins the caller's transaction."""
+        joins the caller's transaction. ``modality`` identifies the embedding
+        space and defaults to text for existing callers."""
         sql = """
             INSERT INTO knowledge_node_embeddings
-                (node_id, model_name, dimension, embedding, content_hash)
-            VALUES ($1, $2, $3, $4::vector, $5)
+                (node_id, model_name, dimension, embedding, content_hash, modality)
+            VALUES ($1, $2, $3, $4::vector, $5, $6)
             ON CONFLICT (node_id, model_name) DO UPDATE SET
                 dimension    = EXCLUDED.dimension,
                 embedding    = EXCLUDED.embedding,
                 content_hash = EXCLUDED.content_hash,
+                modality     = EXCLUDED.modality,
                 updated_at   = now()
             """
         async with self._using(conn) as db:
@@ -1928,6 +1931,7 @@ class KnowledgeStore:
                 len(embedding),
                 self._vector_literal(embedding),
                 content_hash,
+                modality,
             )
 
     async def nearest_node_ids(
