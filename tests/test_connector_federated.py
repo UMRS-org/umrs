@@ -13,10 +13,12 @@ class _FakeSource(FederatedSource):
         name: str,
         scores: list[float],
         error: Exception | None = None,
+        ignore_limit: bool = False,
     ) -> None:
         self._name = name
         self._scores = scores
         self._error = error
+        self._ignore_limit = ignore_limit
         self.limits: list[int] = []
         self.received_filters: list[dict[str, Any] | None] = []
 
@@ -36,6 +38,7 @@ class _FakeSource(FederatedSource):
         self.received_filters.append(filters)
         if self._error is not None:
             raise self._error
+        scores = self._scores if self._ignore_limit else self._scores[:limit]
         return [
             FederatedResult(
                 source_name=self.name,
@@ -43,7 +46,7 @@ class _FakeSource(FederatedSource):
                 snippet="local fake result",
                 score=score,
             )
-            for index, score in enumerate(self._scores[:limit])
+            for index, score in enumerate(scores)
         ]
 
 
@@ -74,6 +77,20 @@ def test_federated_search_enforces_global_max_results() -> None:
     assert [result.score for result in results] == [6, 5, 4, 3]
     assert first.limits == [3]
     assert second.limits == [3]
+
+
+def test_federated_search_caps_each_source_result_count() -> None:
+    searcher = FederatedSearcher()
+    first = _FakeSource("first", [4, 3, 100], ignore_limit=True)
+    second = _FakeSource("second", [2, 1])
+    searcher.register(first)
+    searcher.register(second)
+
+    results = searcher.search("query", {}, limit=2, total_max_results=3)
+
+    assert [result.title for result in results] == ["first-0", "first-1", "second-0"]
+    assert first.limits == [2]
+    assert second.limits == [2]
 
 
 def test_federated_search_without_global_max_results_returns_all() -> None:

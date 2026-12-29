@@ -98,7 +98,7 @@ class FederatedSearcher:
             creds = credentials.get(src_name, {})
             try:
                 results = source.search(query, creds, limit=limit, filters=filters)
-                all_results.extend(results)
+                all_results.extend(results[:limit])
             except Exception as exc:
                 logger.warning("Federated search failed for %s: %s", src_name, exc)
 
