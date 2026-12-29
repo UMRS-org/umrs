@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import os
 from datetime import datetime, timezone
@@ -239,10 +240,13 @@ class AttemptMonitor:
             # Update based on result
             if result.status == "succeeded":
                 self._apply_success(attempt, result)
+                await self._post_commit_terminal_result(attempt, job, result)
             elif result.status == "failed":
                 self._apply_failure(attempt, result)
+                await self._post_commit_terminal_result(attempt, job, result)
             elif result.status == "cancelled":
                 self._apply_cancelled(attempt, result)
+                await self._post_commit_terminal_result(attempt, job, result)
             elif result.status == "running":
                 self._apply_running(attempt, result)
             # unknown status - no action, wait for next cycle
@@ -260,6 +264,27 @@ class AttemptMonitor:
             )
         except Exception:
             logger.exception(f"Error checking attempt {attempt.attempt_id}")
+
+    async def _post_commit_terminal_result(
+        self,
+        attempt: JobAttempt,
+        job: Job,
+        result: AttemptCheckResult,
+    ) -> None:
+        """Hand a committed terminal result back to its checker.
+
+        Checkers with in-memory terminal state can release it here. Static
+        lookup keeps mock checkers from manufacturing this optional hook when
+        asked for an unknown attribute.
+        """
+        if (
+            inspect.getattr_static(
+                self.status_checker, "_post_commit_terminal_result", None
+            )
+            is not None
+        ):
+            handoff = self.status_checker._post_commit_terminal_result
+            await handoff(attempt, job, result)
 
     async def _fetch_status(self, attempt: JobAttempt, job) -> Any:
         """Call the backend status checker with a timeout guard."""
@@ -574,3 +599,18 @@ class CompositeStatusChecker:
             # No specific checker - return unknown
             logger.warning(f"No checker registered for job type {job.job_type}")
             return AttemptCheckResult.unknown()
+
+    async def _post_commit_terminal_result(
+        self,
+        attempt: JobAttempt,
+        job: Job,
+        result: AttemptCheckResult,
+    ) -> None:
+        """Forward the private terminal handoff to the job-type checker."""
+        checker = self._checkers.get(job.job_type)
+        if (
+            inspect.getattr_static(checker, "_post_commit_terminal_result", None)
+            is not None
+        ):
+            handoff = checker._post_commit_terminal_result
+            await handoff(attempt, job, result)
