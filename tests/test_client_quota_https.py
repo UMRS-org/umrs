@@ -101,6 +101,21 @@ def test_quota_show_prints_the_callers_units_over_https(umrs, gateway):
         assert units in out
 
 
+def test_quota_show_prints_estimated_daily_usd(umrs, gateway):
+    gateway.answer = HTTPResult(
+        200,
+        {**_UNITS, "estimated_usd_today": {"current": 12.5, "limit": 20}},
+    )
+
+    code, out = umrs.command("quota", "show")
+
+    assert code == 0
+    assert any(
+        "estimated_usd_today" in line and "current=12.5 limit=20 USD" in line
+        for line in out.splitlines()
+    )
+
+
 def test_quota_show_reads_a_server_without_the_reserved_field(umrs, gateway):
     older = {k: v for k, v in _UNITS.items() if k != "disk_reserved_bytes"}
     gateway.answer = HTTPResult(200, older)

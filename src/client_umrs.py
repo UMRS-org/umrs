@@ -5436,13 +5436,39 @@ def _action_bucket_https(ctx) -> int:
     )
 
 
+def _format_quota_usd(value) -> str:
+    """Keep fractional precision while rendering integral floats compactly."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
 def _print_quota_units(parsed: dict) -> None:
     """Pretty-print the caller's quota poles from ``/umrs/quota/units``."""
     print(_section(f"Quota {parsed.get('user_id', '?')}"))
-    for name in ("cpu_process", "disk_bytes", "sessions", "tokens_today"):
+    for name in (
+        "cpu_process",
+        "disk_bytes",
+        "sessions",
+        "tokens_today",
+        "estimated_usd_today",
+    ):
         pole = parsed.get(name)
         if pole is None:
             print(_kv(name, _dim("not known")))
+        elif name == "estimated_usd_today":
+            current = pole.get("current")
+            limit = pole.get("limit")
+            if current is None:
+                print(_kv(name, _dim("not known")))
+            else:
+                limit_text = "None" if limit is None else _format_quota_usd(limit)
+                print(
+                    _kv(
+                        name,
+                        f"current={_format_quota_usd(current)} limit={limit_text} USD",
+                    )
+                )
         else:
             print(_kv(name, f"current={pole['current']} limit={pole['limit']}"))
     if "disk_reserved_bytes" in parsed:  # an older server does not send it

@@ -186,6 +186,13 @@ def _cap(limit: Any, zero_uncapped: bool) -> str:
     return str(limit)
 
 
+def _usd(value: Any) -> str:
+    """Keep fractional precision while rendering integral floats compactly."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
 def _hours(value: Any) -> str:
     return f"{float(value):g}" if value else "uncapped"
 
@@ -343,6 +350,10 @@ def quota_rows(ctx: BriefContext) -> list[str]:
     ):
         if pole is not None:
             rows.append(f"{label}: {pole.current}/{_cap(pole.limit, False)}")
+    usd = getattr(units, "estimated_usd_today", None)
+    if usd is not None and usd.current is not None:
+        limit = "no limit" if usd.limit is None else _usd(usd.limit)
+        rows.append(f"estimated daily USD: {_usd(usd.current)}/{limit} USD")
     return rows
 
 
