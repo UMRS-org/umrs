@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
     from umrs.knowledge.artifact_storage import ArtifactStorage
+    from umrs.knowledge.embedding_spaces import EmbeddingSpace
 
 import boto3
 
@@ -4710,10 +4711,12 @@ async def _write_chunk(
     vector: Any,
     model_name: str,
     tier: _ChunkTier,
+    modality: str = "text",
 ) -> str | None:
     """One chunk node, its part_of edge and its vector, on ``conn`` (the
     artifact's transaction); returns the chunk's md5 (the body's), or None
     when the store kept an established chunk, whose vector then stays too.
+    ``modality`` is the modality admitted by the writer's resolved space.
     With a stamp the rows land proposed and carry it, except a chunk that is
     established already."""
     from umrs.knowledge.store import KnowledgeEdge, KnowledgeNode
@@ -4747,7 +4750,12 @@ async def _write_chunk(
         return None
     await store.upsert_edge(edge, conn=conn)
     await store.upsert_node_embedding(
-        chunk_id, model_name, vector, content_hash=chunk_md5, conn=conn
+        chunk_id,
+        model_name,
+        vector,
+        content_hash=chunk_md5,
+        modality=modality,
+        conn=conn,
     )
     return chunk_md5
 
@@ -4811,6 +4819,11 @@ async def _with_ocr(conn: Any, target: _ChunkTarget, is_ocr: bool) -> _ChunkTarg
     return replace(target, ocr=ocr)
 
 
+def _admitted_modality(space: EmbeddingSpace) -> str:
+    """The text lane's modality, or the resolved space's non-text modality."""
+    return "text" if "text" in space.modalities else space.modalities[0]
+
+
 async def _write_embedded_chunks(
     store: Any,
     artifact_id: str,
@@ -4858,7 +4871,8 @@ async def _write_embedded_chunks(
     cap = int(os.environ.get(_NODE_EMBED_MAX_CHUNKS_ENV, "128"))
     pairs, total = _kept_chunks(chunks, vectors, cap, artifact_id in result.cut_texts)
     async with pool.acquire() as conn, conn.transaction():
-        await _require_embedding_space(conn, model_name)
+        space = await _require_embedding_space(conn, model_name)
+        admitted_modality = _admitted_modality(space)
         is_ocr = await _require_artifact_row(conn, wanted)
         target = await _with_ocr(conn, await _resolve_target(conn, wanted), is_ocr)
         rows = await _document_rows(conn, target, cap)
@@ -4870,7 +4884,17 @@ async def _write_embedded_chunks(
         scope_tag, discarded = await _chunk_scope(conn, target, job, rows)
         new = await _new_chunk_rows(conn, target, len(pairs))
         md5s = [
-            await _write_chunk(store, conn, target, i, chunk, vector, model_name, tier)
+            await _write_chunk(
+                store,
+                conn,
+                target,
+                i,
+                chunk,
+                vector,
+                model_name,
+                tier,
+                admitted_modality,
+            )
             for i, (chunk, vector) in enumerate(pairs)
         ]
         await _tag_new_rows(conn, project_id, new, scope_tag)
@@ -4889,15 +4913,16 @@ async def _write_embedded_chunks(
     await _stamp_embedded(store, artifact_id, model_name, len(vectors[0]), stamp)
 
 
-async def _require_embedding_space(conn: Any, model_name: str) -> None:
+async def _require_embedding_space(conn: Any, model_name: str) -> EmbeddingSpace:
     """ADR-083 D-1 (slice KN-S5): refuse vectors of a model no active
     embedding space owns, before anything is written (inside the artifact's
     transaction, so a refusal writes nothing). The refusal is not permanent:
-    registering the space and re-running the embed repairs it."""
+    registering the space and re-running the embed repairs it. Return the
+    resolved space so the vector write records its admitted modality."""
     from umrs.knowledge.embedding_space_guard import require_writer_space
     from umrs.knowledge.embedding_space_site import site_embedding_spaces
 
-    await require_writer_space(conn, model_name, site_spaces=site_embedding_spaces)
+    return await require_writer_space(conn, model_name, site_spaces=site_embedding_spaces)
 
 
 def _kept_chunks(

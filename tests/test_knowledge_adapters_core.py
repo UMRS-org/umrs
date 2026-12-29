@@ -309,3 +309,85 @@ def test_run_verifier_repair_is_live():
 
     out = _run(_run_verifier(_Boom(), None, "p1", _job({}), _attempt()))
     assert out == []  # one verifier failure degrades, never kills the run
+
+
+class _ModalityContext:
+    def __init__(self, value=None):
+        self.value = value
+
+    async def __aenter__(self):
+        return self.value
+
+    async def __aexit__(self, *_args):
+        return False
+
+
+class _ModalityConn:
+    def transaction(self):
+        return _ModalityContext()
+
+    async def fetchrow(self, *_args):
+        return "row"
+
+    async def fetchval(self, *_args):
+        return True
+
+    async def fetch(self, *_args):
+        return []
+
+    async def execute(self, *_args):
+        return "DELETE 0"
+
+
+class _ModalityPool:
+    def __init__(self):
+        self.conn = _ModalityConn()
+
+    def acquire(self):
+        return _ModalityContext(self.conn)
+
+
+class _ModalityStore:
+    def __init__(self):
+        self._pool = _ModalityPool()
+        self.vector_modalities = []
+
+    async def upsert_node(self, _node, **_kwargs):
+        return True
+
+    async def upsert_edge(self, _edge, **_kwargs):
+        return None
+
+    async def upsert_node_embedding(
+        self, _node_id, _model_name, _vector, *, modality="text", **_kwargs
+    ):
+        self.vector_modalities.append(modality)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("space_modalities", "expected_modality"),
+    [(("text",), "text"), (("image", "text"), "text"), (("image",), "image")],
+)
+async def test_write_chunks_stamps_resolved_modality(
+    monkeypatch, space_modalities, expected_modality
+):
+    """The writer records the modality admitted by its resolved space."""
+
+    async def resolve_space(*_args, **_kwargs):
+        return SimpleNamespace(modalities=space_modalities)
+
+    monkeypatch.setattr("umrs.knowledge.embedding_space_guard.require_writer_space", resolve_space)
+    write_chunk = ka._write_chunk
+
+    async def forward_chunk(*args):
+        return await write_chunk(*args)
+
+    # Concurrency tests wrap this writer with positional-only forwarding.
+    monkeypatch.setattr(ka, "_write_chunk", forward_chunk)
+    store = _ModalityStore()
+    embedded = {"chunks": [{"text": "body", "start": 0, "end": 4}], "vectors": [[0.1]]}
+
+    await ka._write_embedded_chunks(store, "art-1", "p1", "", embedded, ka.KnowledgeEmbedResult())
+
+    assert store.vector_modalities == [expected_modality]
