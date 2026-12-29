@@ -146,6 +146,7 @@ def test_understand_and_verify_use_project_bound_storage(
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
+    files = _load_api_module("umrs.api.files", "files.py")
     knowledge = _load_api_module("umrs.api.knowledge", "knowledge.py")
     from umrs.shared.storage import project_storage
     from umrs.shared.storage.project_storage import ProjectStorageUnavailable
@@ -182,7 +183,7 @@ def test_understand_and_verify_use_project_bound_storage(
     monkeypatch.setattr(project_storage, "project_s3_config", _resolve)
     app = FastAPI()
     app.include_router(knowledge.router)
-    app.dependency_overrides[knowledge.get_s3_config] = lambda: default_config
+    app.dependency_overrides[files.get_s3_config] = lambda: default_config
     client = TestClient(app)
     requests = (
         ("/umrs/knowledge/understand", {}),
@@ -211,4 +212,79 @@ def test_understand_and_verify_use_project_bound_storage(
         )
         assert response.status_code == 503, response.text
         assert response.headers["x-platform-error-code"] == "projects.unavailable"
+    assert builds == []
+
+
+def _graph_storage_client(monkeypatch: pytest.MonkeyPatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    files = _load_api_module("umrs.api.files", "files.py")
+    knowledge = _load_api_module("umrs.api.knowledge", "knowledge.py")
+    from umrs.shared.storage import project_storage
+    from umrs.shared.storage.project_storage import ProjectStorageUnavailable
+
+    default_client = object()
+    bound_client = object()
+    default_config = SimpleNamespace(
+        bucket="default-bucket", get_client=lambda: default_client
+    )
+    bound_config = SimpleNamespace(
+        bucket="bound-bucket", get_client=lambda: bound_client
+    )
+    builds = []
+
+    def _resolve(project_id: str, **_kwargs: object):
+        if project_id == "broken-project":
+            raise ProjectStorageUnavailable("registry unreadable")
+        return bound_config if project_id == "bound-project" else None
+
+    def _build(project_id, config):
+        builds.append((project_id, config.get_client(), config.bucket))
+        return SimpleNamespace(
+            phase=SimpleNamespace(value="planning"),
+            knowledge_graph=SimpleNamespace(nodes={}, edges=[]),
+        )
+
+    monkeypatch.setattr(knowledge, "build_research_project", _build)
+    monkeypatch.setattr(project_storage, "project_s3_config", _resolve)
+    app = FastAPI()
+    app.include_router(knowledge.router)
+    app.dependency_overrides[files.get_s3_config] = lambda: default_config
+    return TestClient(app), builds, default_client, bound_client
+
+
+def test_graph_uses_project_bound_storage(monkeypatch: pytest.MonkeyPatch):
+    client, builds, _default_client, bound_client = _graph_storage_client(monkeypatch)
+
+    response = client.get(
+        "/umrs/knowledge/graph", headers={"X-Project-ID": "bound-project"}
+    )
+
+    assert response.status_code == 200, response.text
+    assert builds == [("bound-project", bound_client, "bound-bucket")]
+
+
+def test_graph_uses_default_storage_for_unbound_project(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    client, builds, default_client, _bound_client = _graph_storage_client(monkeypatch)
+
+    response = client.get(
+        "/umrs/knowledge/graph", headers={"X-Project-ID": "unbound-project"}
+    )
+
+    assert response.status_code == 200, response.text
+    assert builds == [("unbound-project", default_client, "default-bucket")]
+
+
+def test_graph_rejects_unavailable_project_storage(monkeypatch: pytest.MonkeyPatch):
+    client, builds, _default_client, _bound_client = _graph_storage_client(monkeypatch)
+
+    response = client.get(
+        "/umrs/knowledge/graph", headers={"X-Project-ID": "broken-project"}
+    )
+
+    assert response.status_code == 503, response.text
+    assert response.headers["x-platform-error-code"] == "projects.unavailable"
     assert builds == []
