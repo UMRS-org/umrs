@@ -464,6 +464,124 @@ def test_notion_block_content_error_propagates(
         list(connector.fetch(_config()))
 
 
+def test_notion_search_respects_max_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    search_calls = _install_fake_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [
+                    _page("first-page", _NEW_EDIT),
+                    _page("also-first-page", _NEW_EDIT),
+                ],
+                "next_cursor": "second-search-page",
+                "has_more": True,
+            },
+            {
+                "results": [_page("second-page", _NEW_EDIT)],
+                "next_cursor": None,
+                "has_more": False,
+            },
+        ],
+    )
+    _install_fake_block_api(monkeypatch, connector)
+
+    documents = list(connector.fetch(_config(max_pages=1)))
+
+    assert [document.source_id for document in documents] == [
+        "notion:first-page",
+        "notion:also-first-page",
+    ]
+    assert len(search_calls) == 1
+    assert "start_cursor" not in search_calls[0][1]
+
+
+def test_notion_database_query_respects_max_pages_with_empty_result_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    database_calls = _install_fake_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [],
+                "next_cursor": "second-database-page",
+                "has_more": True,
+            },
+            {
+                "results": [_page("second-page", _NEW_EDIT)],
+                "next_cursor": None,
+                "has_more": False,
+            },
+        ],
+    )
+    _install_fake_block_api(monkeypatch, connector)
+
+    documents = list(connector.fetch(_config("database-id", max_pages=1)))
+
+    assert documents == []
+    assert len(database_calls) == 1
+    assert "start_cursor" not in database_calls[0][1]
+
+
+def test_notion_block_children_respect_max_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    _install_fake_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [_page("new-page", _NEW_EDIT)],
+                "next_cursor": None,
+                "has_more": False,
+            }
+        ],
+    )
+    block_calls = _install_fake_block_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [
+                    {
+                        "type": "paragraph",
+                        "paragraph": {
+                            "rich_text": [{"plain_text": "First block"}],
+                        },
+                    }
+                ],
+                "next_cursor": "second-block-page",
+                "has_more": True,
+            },
+            {
+                "results": [
+                    {
+                        "type": "paragraph",
+                        "paragraph": {
+                            "rich_text": [{"plain_text": "Second block"}],
+                        },
+                    }
+                ],
+                "next_cursor": None,
+                "has_more": False,
+            },
+        ],
+    )
+
+    documents = list(connector.fetch(_config(max_pages=1)))
+
+    assert len(documents) == 1
+    assert documents[0].content == "First block"
+    assert len(block_calls) == 1
+    assert "start_cursor" not in block_calls[0][1]
+
+
 @pytest.mark.parametrize("database_id", [None, "database-id"])
 def test_notion_max_pages_counts_pages_not_result_batches(
     monkeypatch: pytest.MonkeyPatch,
@@ -485,6 +603,11 @@ def test_notion_max_pages_counts_pages_not_result_batches(
             },
             {
                 "results": [_page("page-4", _NEW_EDIT)],
+                "next_cursor": "third-result-batch",
+                "has_more": True,
+            },
+            {
+                "results": [_page("page-5", _NEW_EDIT)],
                 "next_cursor": None,
                 "has_more": False,
             },
@@ -494,9 +617,16 @@ def test_notion_max_pages_counts_pages_not_result_batches(
 
     docs = list(connector.fetch(_config(database_id=database_id, max_pages=2)))
 
-    assert [doc.source_id for doc in docs] == ["notion:page-1", "notion:page-2"]
-    assert len(api_calls) == 1
+    assert [doc.source_id for doc in docs] == [
+        "notion:page-1",
+        "notion:page-2",
+        "notion:page-3",
+        "notion:page-4",
+    ]
+    assert len(api_calls) == 2
     assert [url for url, _ in block_calls] == [
         "https://api.notion.com/v1/blocks/page-1/children",
         "https://api.notion.com/v1/blocks/page-2/children",
+        "https://api.notion.com/v1/blocks/page-3/children",
+        "https://api.notion.com/v1/blocks/page-4/children",
     ]

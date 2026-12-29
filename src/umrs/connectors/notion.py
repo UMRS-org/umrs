@@ -11,7 +11,6 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from datetime import datetime
-from itertools import islice
 from typing import Any
 
 from . import (
@@ -71,6 +70,10 @@ def _next_cursor(data: dict[str, Any], seen_cursors: set[str]) -> str | None:
     return next_cursor
 
 
+def _within_page_limit(max_pages: int | None, fetched_pages: int) -> bool:
+    return max_pages is None or fetched_pages < max_pages
+
+
 class NotionConnector(Connector):
     """Fetches pages from a Notion workspace.
 
@@ -80,7 +83,7 @@ class NotionConnector(Connector):
     Optional settings:
       - ``database_id``: Restrict sync to a specific database
       - ``filter``: JSON filter object for database queries
-      - ``max_pages``: Maximum number of pages to yield
+      - ``max_pages``: Maximum number of API requests per paginated operation
     """
 
     @property
@@ -104,18 +107,22 @@ class NotionConnector(Connector):
     ) -> Iterator[Document]:
         token = config.credentials["api_token"]
         database_id = config.settings.get("database_id")
+        max_pages = config.settings.get("max_pages")
 
         if database_id:
-            pages = self._fetch_database(token, database_id, config, checkpoint)
+            pages = self._fetch_database(
+                token, database_id, config, checkpoint, max_pages
+            )
         else:
-            pages = self._search_pages(token, config, checkpoint)
-        yield from islice(pages, config.settings.get("max_pages"))
+            pages = self._search_pages(token, config, checkpoint, max_pages)
+        yield from pages
 
     def _search_pages(
         self,
         token: str,
         config: ConnectorConfig,
         checkpoint: SyncCheckpoint | None,
+        max_pages: int | None = None,
     ) -> Iterator[Document]:
         """Search all pages accessible to the integration."""
         last_sync = checkpoint.last_sync if checkpoint else None
@@ -126,15 +133,17 @@ class NotionConnector(Connector):
                 "timestamp": "last_edited_time",
             }
         seen_cursors = set()
+        fetched_pages = 0
 
-        while True:
+        while _within_page_limit(max_pages, fetched_pages):
             data = self._api_post(f"{_NOTION_API}/search", token, body)
+            fetched_pages += 1
             results = data.get("results", [])
             for page in results:
                 last_edited = _parse_last_edited(page.get("last_edited_time"))
                 if _is_stale(last_edited, last_sync):
                     continue
-                doc = self._page_to_doc(page, token)
+                doc = self._page_to_doc(page, token, max_pages)
                 if doc:
                     yield doc
 
@@ -151,6 +160,7 @@ class NotionConnector(Connector):
         database_id: str,
         config: ConnectorConfig,
         checkpoint: SyncCheckpoint | None,
+        max_pages: int | None = None,
     ) -> Iterator[Document]:
         """Query a specific Notion database for pages."""
         body: dict[str, Any] = {}
@@ -160,16 +170,18 @@ class NotionConnector(Connector):
         if filter_obj:
             body["filter"] = filter_obj
         seen_cursors = set()
+        fetched_pages = 0
 
-        while True:
+        while _within_page_limit(max_pages, fetched_pages):
             url = f"{_NOTION_API}/databases/{database_id}/query"
             data = self._api_post(url, token, body)
+            fetched_pages += 1
             results = data.get("results", [])
             for page in results:
                 last_edited = _parse_last_edited(page.get("last_edited_time"))
                 if _is_stale(last_edited, last_sync):
                     continue
-                doc = self._page_to_doc(page, token)
+                doc = self._page_to_doc(page, token, max_pages)
                 if doc:
                     yield doc
 
@@ -180,7 +192,12 @@ class NotionConnector(Connector):
                 break
             body["start_cursor"] = next_cursor
 
-    def _page_to_doc(self, page: dict[str, Any], token: str) -> Document | None:
+    def _page_to_doc(
+        self,
+        page: dict[str, Any],
+        token: str,
+        max_pages: int | None = None,
+    ) -> Document | None:
         """Convert a Notion page object to a Document."""
         page_id = page.get("id", "")
         url = page.get("url", "")
@@ -201,7 +218,7 @@ class NotionConnector(Connector):
             source_type=ConnectorType.NOTION,
             source_id=f"notion:{page_id}",
             title=title,
-            content=self._fetch_page_content(page_id, token),
+            content=self._fetch_page_content(page_id, token, max_pages),
             content_type="text/plain",
             metadata={
                 "page_id": page_id,
@@ -213,18 +230,25 @@ class NotionConnector(Connector):
             status=DocumentStatus.FETCHED,
         )
 
-    def _fetch_page_content(self, page_id: str, token: str) -> str:
+    def _fetch_page_content(
+        self,
+        page_id: str,
+        token: str,
+        max_pages: int | None = None,
+    ) -> str:
         """Fetch and concatenate a page's textual block children."""
         text_parts: list[str] = []
         params: dict[str, Any] = {}
         seen_cursors = set()
+        fetched_pages = 0
 
-        while True:
+        while _within_page_limit(max_pages, fetched_pages):
             data = self._api_get(
                 f"{_NOTION_API}/blocks/{page_id}/children",
                 token,
                 params,
             )
+            fetched_pages += 1
             for block in data.get("results", []):
                 block_data = block.get(block.get("type", ""), {})
                 rich_text = block_data.get("rich_text", [])
