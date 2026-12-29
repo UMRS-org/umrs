@@ -30,9 +30,17 @@ from test_infer_proxy import (
     _stream_response,
 )
 from test_infer_proxy_site import _registry
+from umrs.billing.cost_model import ModelPricing, TokenRates
 from umrs.infer_proxy.app import create_app
 from umrs.quotas.enforcer import QuotaEnforcer
 from umrs.security.seal import generate_recipient_keypair
+from umrs.session_policy import (
+    PolicyError,
+    PolicyRule,
+    effective_limits,
+    site_defaults,
+    validate_rule_doc,
+)
 from umrs.shared.site_source import SITE_SOURCE_ID
 
 NOW = datetime(2026, 10, 23, 9, 0, tzinfo=timezone.utc).timestamp()
@@ -60,6 +68,11 @@ class _Cursor:
     def fetchone(self):
         return self._row
 
+    def fetchall(self):
+        if "GROUP BY model" in self.pool.sql[-1][0]:
+            return list(self.pool.cost_rows)
+        return []
+
     def __enter__(self):
         return self
 
@@ -84,10 +97,11 @@ class _Conn:
 class _Pool:
     """Records every statement; answers the quota SUM with ``used``."""
 
-    def __init__(self, used=None, sum_error=False):
+    def __init__(self, used=None, sum_error=False, cost_rows=None):
         self.sql: list = []
         self.used = used or {}
         self.sum_error = sum_error
+        self.cost_rows = list(cost_rows or [])
 
     def getconn(self):
         return _Conn(self)
@@ -324,6 +338,101 @@ class TestFailClosed:
         res = _post(app)
         assert res.status_code == 503 and res.json()["error"] == "quota.unavailable"
         assert calls == []
+
+
+def _cost_app(monkeypatch, pricing, cost_rows):
+    monkeypatch.setattr("umrs.quotas.enforcer.load_pricing", lambda: pricing)
+    pool = _Pool(cost_rows=cost_rows)
+    return _app(monkeypatch, limits_fn=_limits(usd_per_day_user=4.0), pool=pool)
+
+
+def _assert_cost_denied(res, broker, calls):
+    assert res.status_code == 429
+    assert res.headers["x-platform-error-code"] == "quota.usd_per_day_exceeded"
+    assert res.headers["retry-after"] == str(15 * 3600)
+    assert res.json() == {
+        "error": "quota.usd_per_day_exceeded",
+        "message": "daily estimated cost limit reached for user alice at rccs: "
+        "$4.000000 of $4.000000 USD; resets 2026-10-24T00:00:00Z",
+        "scope": "user",
+        "subject": "alice",
+        "limit": 4.0,
+        "used": 4.0,
+        "window": "day",
+        "resets_at": "2026-10-24T00:00:00Z",
+    }
+    assert calls == []
+    assert ("deny", "quota.usd_per_day_exceeded") in broker.ops
+
+
+def _assert_cost_query(pool):
+    sql, params = next((s, p) for s, p in pool.sql if "GROUP BY model" in s)
+    assert "origin = 'infer_proxy'" in sql and "venue = %s" in sql
+    assert "user_id = %s" in sql and "event_time >= %s" in sql
+    assert params[:2] == ("rccs", "alice")
+
+
+def _assert_cost_unavailable(res, broker, calls):
+    assert res.status_code == 503 and res.json()["error"] == "quota.unavailable"
+    assert calls == [] and ("deny", "quota.unavailable") in broker.ops
+
+
+class TestDailyCost:
+    def test_cap_reached_is_typed_429(self, monkeypatch):
+        rates = TokenRates(prompt=2.0, completion=4.0)
+        pricing = ModelPricing(defaults=rates, overrides={"qwen3-8b": rates})
+        app, pool, broker, calls = _cost_app(
+            monkeypatch, pricing, [("qwen3-8b", 1_000_000, 500_000, 0, 0, 0, 0)]
+        )
+        _assert_cost_denied(_post(app), broker, calls)
+        _assert_cost_query(pool)
+
+        app, _pool, _broker, calls = _cost_app(
+            monkeypatch, pricing, [("qwen3-8b", 100, 100, 0, 0, 0, 0)]
+        )
+        assert _post(app).status_code == 200 and len(calls) == 1
+
+        for bad_pricing in (
+            ModelPricing(defaults=rates),
+            ModelPricing(defaults=rates, overrides={"qwen3-8b": TokenRates(prompt=-1.0)}),
+        ):
+            app, _pool, broker, calls = _cost_app(
+                monkeypatch, bad_pricing, [("qwen3-8b", 100, 100, 0, 0, 0, 0)]
+            )
+            _assert_cost_unavailable(_post(app), broker, calls)
+
+    def test_malformed_runtime_limit_fails_closed(self, monkeypatch):
+        app, _pool, broker, calls = _app(monkeypatch, limits_fn=_limits(usd_per_day_user="4.0"))
+        _assert_cost_unavailable(_post(app), broker, calls)
+
+    @pytest.mark.parametrize(
+        "value",
+        [0, -1, True, False, "4.0", float("nan"), float("inf"), float("-inf"), 10**1000],
+    )
+    def test_invalid_usd_limit_is_refused(self, value):
+        with pytest.raises(PolicyError) as err:
+            validate_rule_doc({"budget": {"usd_per_day_user": value}}, scope="user", layer="admin")
+        assert err.value.code == "invalid"
+        assert err.value.detail["field"] == "budget.usd_per_day_user"
+
+    def test_usd_limit_uses_narrower_wins_layering(self):
+        doc = {"budget": {"usd_per_day_user": 4.25}}
+        assert validate_rule_doc(doc, scope="user", layer="admin") == doc
+        assert validate_rule_doc(
+            {"budget": {"usd_per_day_user": None}}, scope="user", layer="admin"
+        ) == {"budget": {"usd_per_day_user": None}}
+        limits = effective_limits(
+            [
+                PolicyRule("rccs", "project", "opossum", "admin", doc),
+                PolicyRule("rccs", "user", "alice", "admin", {"budget": {"usd_per_day_user": 6.0}}),
+            ],
+            venue="rccs",
+            user_id="alice",
+            project_id="opossum",
+            defaults=site_defaults({}),
+        )
+        assert limits["budget"]["usd_per_day_user"] == 4.25
+        assert limits["origin"]["budget.usd_per_day_user"] == "project:admin"
 
 
 class TestSiteSource:

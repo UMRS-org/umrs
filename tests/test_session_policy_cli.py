@@ -51,6 +51,7 @@ def test_set_merges_key_value_pairs_into_the_stored_rule(tmp_path, calls, jwt, c
         "--subject",
         "alice",
         "budget.tokens_per_day_user=2000000",
+        "budget.usd_per_day_user=4.25",
         "web.allow=none,allowlist",
         "budget.rpm_user=",
         "--note",
@@ -65,7 +66,11 @@ def test_set_merges_key_value_pairs_into_the_stored_rule(tmp_path, calls, jwt, c
     assert json.loads(put.data) == {
         "doc": {
             "sessions": {"concurrent_user": 20},
-            "budget": {"tokens_per_day_user": 2000000, "rpm_user": None},
+            "budget": {
+                "tokens_per_day_user": 2000000,
+                "usd_per_day_user": 4.25,
+                "rpm_user": None,
+            },
             "web": {"allow": ["none", "allowlist"]},
         },
         "note": "pilot",
