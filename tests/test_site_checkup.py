@@ -321,16 +321,22 @@ def test_the_order_the_cluster_lists_things_in_changes_nothing() -> None:
     )
 
 
+def _column(rows: list, key: str) -> list:
+    return [row[key] for row in rows]
+
+
 def test_every_list_is_in_its_own_fixed_order() -> None:
     clean = checked_survey(_reversed(_wide_survey()))
-    assert [p["name"] for p in clean["partitions"]] == ["cpu", "gpu"]
     groups = clean["partitions"][0]["node_groups"]
-    assert [g["nodes"] for g in groups] == [2, 4]
-    assert groups[0]["gres"] == ["gpu:a100:2", "gpu:a100:4"]
-    assert groups[0]["features"] == ["avx2", "ib"]
+    assert _column(clean["partitions"], "name") == ["cpu", "gpu"]
+    assert _column(groups, "nodes") == [2, 4]
+    assert (groups[0]["gres"], groups[0]["features"]) == (
+        ["gpu:a100:2", "gpu:a100:4"],
+        ["avx2", "ib"],
+    )
     assert clean["modules"]["names"] == ["cuda/12.1", "gcc/12.2.0", "openmpi/4.1.5"]
-    assert [t["name"] for t in clean["tools"]] == ["cmake", "gcc", "mpicc"]
-    assert [f["role"] for f in clean["filesystems"]] == ["image_archive_dir", "workdir_root"]
+    assert _column(clean["tools"], "name") == ["cmake", "gcc", "mpicc"]
+    assert _column(clean["filesystems"], "role") == ["image_archive_dir", "workdir_root"]
     assert clean["errors"] == ["modules", "tools"]
 
 

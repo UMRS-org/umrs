@@ -219,9 +219,9 @@ def test_every_statement_of_the_postgres_store_names_its_venue() -> None:
         _record()["digest"],
         "2026-12-29T01:02:03Z",
     )
-    assert "WHERE venue = %s" in get_sql and get_params == ("front-a",)
-    assert pool.leased == 0 and pool.conn.commits == 2
-    assert pool.conn.rollbacks == 0
+    assert "WHERE venue = %s" in get_sql
+    counts = (pool.leased, pool.conn.commits, pool.conn.rollbacks)
+    assert (get_params, counts) == (("front-a",), (0, 2, 0))
 
 
 @pytest.mark.parametrize("call", ["get", "put"])

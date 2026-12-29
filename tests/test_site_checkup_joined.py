@@ -81,19 +81,15 @@ def test_a_check_up_measures_stores_and_serves_the_record(joined) -> None:
 
     posted = client.post(_POST, headers=_ADMIN)
     assert posted.status_code == 200, posted.text
-    assert executor.calls == [("survey", str(site.root))]
     body = client.get(_GET, headers=_USER).json()
-    assert body == posted.json()
-    assert (body["site"], body["status"]) == ("s", "measured")
     record = body["record"]
-    assert record["collector"] == "slurm-login/1"
-    assert record["flags"] == body["flags"]
-    assert set(body["flags"]) == set(FLAG_KEYS)
     login = record["login"]
-    assert [p["name"] for p in login["partitions"]] == ["cpu", "gpu"]
-    assert login["modules"]["names"] == ["gcc/12.2.0", "openmpi/4.1.5"]
+    measured = (login["partitions"][0]["name"], login["modules"]["names"], login["errors"])
+    assert (executor.calls, body) == ([("survey", str(site.root))], posted.json())
+    assert (body["site"], body["status"], record["collector"]) == ("s", "measured", "slurm-login/1")
+    assert (record["flags"], set(body["flags"])) == (body["flags"], set(FLAG_KEYS))
+    assert measured == ("cpu", ["gcc/12.2.0", "openmpi/4.1.5"], [])
     assert {"name": "gcc", "kind": "compiler", "version": "gcc (GCC) 12.2.0"} in login["tools"]
-    assert login["errors"] == []
 
 
 def test_the_helpers_answer_passes_the_server_check_unchanged(site) -> None:

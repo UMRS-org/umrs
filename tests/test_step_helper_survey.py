@@ -195,6 +195,25 @@ def _text_without_filesystems(answer: dict) -> str:
     return json.dumps({key: value for key, value in answer.items() if key != "filesystems"})
 
 
+def _column(rows: list, key: str) -> list:
+    return [row[key] for row in rows]
+
+
+def _all_match(pattern: str, values: list) -> bool:
+    return all(re.fullmatch(pattern, value) for value in values)
+
+
+def _found(needles: list, text: str) -> list:
+    """The needles that occur in *text*."""
+    return [needle for needle in needles if needle in text]
+
+
+def _hostnames() -> list:
+    """This machine's host name, when it is long enough to search for."""
+    host = socket.gethostname()
+    return [host] if len(host) >= 4 else []
+
+
 @pytest.fixture
 def site(tmp_path: Path) -> Site:
     return Site(tmp_path)
@@ -290,31 +309,30 @@ def test_the_answer_does_not_depend_on_the_order_of_the_rows(site):
     ]
     for name in ("mpirun", "gcc", "g++", "cmake"):
         site.tool(name, f"{name} 1.0\n")
-    site.sinfo("".join(f"{row}\n" for row in rows))
+    site.sinfo("\n".join(rows) + "\n")
     first, _text = site.survey()
-    site.sinfo("".join(f"{row}\n" for row in reversed(rows)))
+    site.sinfo("\n".join(reversed(rows)) + "\n")
     second, _text = site.survey()
+    cpu, gpu = _column(first["partitions"], "node_groups")
     assert _text_without_filesystems(first) == _text_without_filesystems(second)
-    assert [p["name"] for p in first["partitions"]] == ["cpu", "gpu"]
-    gpu = first["partitions"][1]["node_groups"]
-    assert [g["gres"] for g in gpu] == [["gpu:a100:4"], ["gpu:a100:4", "gpu:h100:8"]]
+    assert _column(first["partitions"], "name") == ["cpu", "gpu"]
+    assert _column(gpu, "gres") == [["gpu:a100:4"], ["gpu:a100:4", "gpu:h100:8"]]
     assert gpu[1]["features"] == ["ib", "nvme"]
-    assert [g["cpus"] for g in first["partitions"][0]["node_groups"]] == [48, 96]
-    assert [tool["name"] for tool in first["tools"]] == ["cmake", "g++", "gcc", "mpirun"]
+    assert _column(cpu, "cpus") == [48, 96]
+    assert _column(first["tools"], "name") == ["cmake", "g++", "gcc", "mpirun"]
 
 
 def test_a_normal_answer_passes_the_checks_of_the_server(site):
     for name, _kind in helper.SURVEY_TOOLS:
         site.tool(name, f"{name} 1.0\n")
     answer, text = site.survey()
-    assert re.fullmatch(r"[A-Za-z0-9_.-]{1,48}/[0-9]{1,6}", answer["collector"])
-    assert re.fullmatch(r"[a-z0-9_-]{1,32}", answer["scheduler"]["kind"])
-    assert [tool["name"] for tool in answer["tools"]] == sorted(n for n, _k in helper.SURVEY_TOOLS)
-    for tool in answer["tools"]:
-        assert re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", tool["name"])
-    assert 1 <= len(answer["filesystems"]) <= 16
-    for entry in answer["filesystems"]:
-        assert re.fullmatch(r"[a-z0-9_]{1,32}", entry["role"])
+    names = _column(answer["tools"], "name")
+    assert _all_match(r"[A-Za-z0-9_.-]{1,48}/[0-9]{1,6}", [answer["collector"]])
+    assert _all_match(r"[a-z0-9_-]{1,32}", [answer["scheduler"]["kind"]])
+    assert names == sorted(dict(helper.SURVEY_TOOLS))
+    assert _all_match(r"[A-Za-z0-9_.+-]{1,64}", names)
+    assert len(answer["filesystems"]) in range(1, 17)
+    assert _all_match(r"[a-z0-9_]{1,32}", _column(answer["filesystems"], "role"))
     assert len(text.encode()) < 4 * 1024 * 1024
 
 
@@ -565,9 +583,11 @@ def test_a_sinfo_that_prints_without_end_fails_its_parts_only(site):
 
 def test_a_timeout_ends_the_children_of_the_command_too(site):
     site.script("gcc", SLEEPER)
-    answer, seconds, _held = site.survey_with_short_tools(1.0)
+    # Four seconds leave a loaded machine the time to start the shell that
+    # writes the two pid files before the limit ends it.
+    answer, seconds, _held = site.survey_with_short_tools(4.0)
     assert answer["tools"] == [{"name": "gcc", "kind": "compiler", "version": ""}]
-    assert 1.0 <= seconds < 30.0
+    assert 4.0 <= seconds < 30.0
     assert _is_gone(site.pid("parent"))
     assert _is_gone(site.pid("child"))
 
@@ -614,13 +634,11 @@ def test_the_answer_carries_no_path_no_hostname_and_no_environment_value(site, t
     for name in ("gcc", "mpicc", "podman", "make"):
         site.tool(name, f"{name} 1.0\n")
     _answer, text = site.survey()
-    assert SECRET not in text
-    for path in (site.home, site.root, site.bin, tmp_path, Path(os.path.realpath(tmp_path))):
-        assert str(path) not in text
-    assert "svc-account" not in text and "/" not in text.replace("/1", "").replace("/4", "")
-    host = socket.gethostname()
-    assert len(host) < 4 or host not in text
-    assert "%N" not in helper.SINFO_FORMAT and "%n" not in helper.SINFO_FORMAT
+    paths = (site.home, site.root, site.bin, tmp_path, Path(os.path.realpath(tmp_path)))
+    private = [SECRET, "svc-account", *map(str, paths), *_hostnames()]
+    assert _found(private, text) == []
+    assert "/" not in text.replace("/1", "").replace("/4", "")
+    assert _found(["%N", "%n"], helper.SINFO_FORMAT) == []
 
 
 # ── the command line ─────────────────────────────────────────────────────────

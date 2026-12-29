@@ -347,16 +347,12 @@ def test_a_survey_with_other_parts_in_errors_is_stored(world) -> None:
 def test_post_stores_the_record_and_get_returns_it(world) -> None:
     world.store.record = _old_record()
     response = world.client.post(_POST, headers=_ADMIN)
-    assert response.status_code == 200
     body = response.json()
-    assert set(body) == {"site", "status", "flags", "record"}
-    assert body["status"] == "measured"
-    assert body["record"]["digest"] == "sha256:new"
-    assert body["record"]["site"] == "front-a"
-    assert body["record"]["flags"] == _FLAGS
-    assert "format" not in body["record"]["login"]
-    assert world.surveyed == ["executor"]
-    assert world.store.record == body["record"]
+    record = body["record"]
+    assert (response.status_code, set(body), body["status"]) == (200, _KEYS, "measured")
+    assert (record["digest"], record["site"], record["flags"]) == ("sha256:new", "front-a", _FLAGS)
+    assert "format" not in record["login"]
+    assert (world.surveyed, world.store.record) == (["executor"], record)
     assert world.client.get(_GET, headers=_USER).json() == body
     assert "secret" not in response.text
 
