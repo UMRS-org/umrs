@@ -394,6 +394,7 @@ class ModelEvalBackend:
             s3_key = await _upload_partial_eval_results(ctx, rows)
             if s3_key is not None:
                 ctx.progress = {**ctx.progress, "s3_key": s3_key}
+                _record_partial_eval_results(ctx, rows, s3_key)
             raise
         except Exception:
             s3_key = await _upload_partial_eval_results(ctx, rows)
@@ -404,8 +405,9 @@ class ModelEvalBackend:
     async def _execute(self, ctx: EvalTaskContext) -> None:
         """Run the bench rows; never fabrication a score from a broken row."""
         try:
-            _, s3_key = await self._drive_rows(ctx)
+            rows, s3_key = await self._drive_rows(ctx)
             ctx.progress = {**ctx.progress, "status": "completed", "s3_key": s3_key}
+            _record_partial_eval_results(ctx, rows, s3_key)
         except asyncio.CancelledError:
             ctx.progress = {
                 **ctx.progress,
