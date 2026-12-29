@@ -436,3 +436,76 @@ def test_model_certification_show_and_invalidate_over_https(umrs, gateway, monke
     _assert_invalidate_text(umrs, gateway, cert_id, reason)
     _assert_empty_reasons(umrs, gateway, cert_id)
     _assert_http_error(umrs, gateway, monkeypatch, cert_id)
+
+
+def _certification_list_records():
+    return [
+        _CERTIFICATION,
+        {
+            **_CERTIFICATION,
+            "cert_id": "cert-old",
+            "expires_at": "2026-12-31T12:00:00+00:00",
+            "invalidated_at": "2026-12-30T13:00:00+00:00",
+            "invalidated_reason": "Superseded by newer evidence",
+        },
+    ]
+
+
+def _assert_certification_list_json(umrs, gateway, records, path):
+    code, out, err = umrs.command(
+        "--output",
+        "json",
+        "model",
+        "certification",
+        "list",
+        _MODEL_ID,
+        "--limit",
+        "2",
+        "--offset",
+        "1",
+    )
+    assert (code, err) == (0, "")
+    assert len(gateway.sent) == 1
+    request = gateway.sent[-1]
+    assert request.method == "GET"
+    assert request.full_url == f"{path}?limit=2&offset=1"
+    assert request.data is None
+    assert json.loads(out) == {"status": "ok", "certifications": records}
+
+
+def _assert_certification_list_text(umrs, gateway, path):
+    code, out, err = umrs.command("model", "certification", "list", _MODEL_ID)
+    assert (code, err) == (0, "")
+    assert gateway.sent[-1].full_url == f"{path}?limit=100&offset=0"
+    for value in (
+        "cert-1",
+        "cert-old",
+        "2026-12-31T12:00:00+00:00",
+        "Superseded by newer evidence",
+    ):
+        assert value in out
+
+
+def _assert_empty_certification_list(umrs, gateway):
+    gateway.answer = HTTPResult(200, [])
+    code, out, err = umrs.command("model", "certification", "list", _MODEL_ID)
+    assert (code, err) == (0, "")
+    assert "No model certification evidence found." in out
+    code, out, err = umrs.command(
+        "--output", "json", "model", "certification", "list", _MODEL_ID
+    )
+    assert (code, err) == (0, "")
+    assert json.loads(out) == {
+        "status": "ok",
+        "certifications": [],
+    }
+
+
+def test_model_certification_list_over_https(umrs, gateway):
+    records = _certification_list_records()
+    path = f"{_GATEWAY}/gw/models/mdl-a%2Fb%20c/certifications"
+    gateway.answer = HTTPResult(200, records)
+
+    _assert_certification_list_json(umrs, gateway, records, path)
+    _assert_certification_list_text(umrs, gateway, path)
+    _assert_empty_certification_list(umrs, gateway)
