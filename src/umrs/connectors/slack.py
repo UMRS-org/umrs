@@ -213,6 +213,7 @@ class SlackConnector(Connector):
         if oldest:
             params["oldest"] = oldest
 
+        seen_cursors = set()
         while remaining is None or remaining > 0:
             data = self._api_get(
                 f"{_SLACK_API}/conversations.replies",
@@ -244,8 +245,9 @@ class SlackConnector(Connector):
             if remaining == 0:
                 return
             cursor = data.get("response_metadata", {}).get("next_cursor", "")
-            if not cursor:
+            if not cursor or cursor in seen_cursors:
                 break
+            seen_cursors.add(cursor)
             params["cursor"] = cursor
 
     def health_check(self, config: ConnectorConfig) -> bool:

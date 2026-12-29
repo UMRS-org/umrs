@@ -541,3 +541,71 @@ def test_slack_thread_replies_use_checkpoint_and_paginate(monkeypatch):
         "first page",
         "second page",
     ]
+
+
+def test_slack_thread_replies_stop_on_repeated_cursor(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], max_messages=0)
+    calls = []
+    reply_requests = 0
+
+    def _api_get(url, _token, params):
+        nonlocal reply_requests
+        endpoint = url.rsplit("/", 1)[-1]
+        calls.append((endpoint, dict(params)))
+        if endpoint == "conversations.history":
+            return {
+                "messages": [
+                    {
+                        "ts": _PARENT_TS,
+                        "thread_ts": _PARENT_TS,
+                        "reply_count": 2,
+                        "user": "u1",
+                        "text": "root",
+                    }
+                ]
+            }
+
+        assert endpoint == "conversations.replies"
+        reply_requests += 1
+        if reply_requests > 2:
+            raise AssertionError("repeated reply cursor was requested again")
+        if reply_requests == 1:
+            return {
+                "messages": [
+                    {"ts": _PARENT_TS, "user": "u1", "text": "root"},
+                    {"ts": "1700000003.000003", "user": "u3", "text": "first page"},
+                ],
+                "has_more": True,
+                "response_metadata": {"next_cursor": "repeated-replies"},
+            }
+        return {
+            "messages": [
+                {"ts": "1700000004.000004", "user": "u4", "text": "second page"}
+            ],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "repeated-replies"},
+        }
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+
+    documents = list(connector.fetch(config))
+
+    assert [doc.content for doc in documents] == ["root", "first page", "second page"]
+    assert calls == [
+        ("conversations.history", {"channel": "C1", "limit": "100"}),
+        (
+            "conversations.replies",
+            {"channel": "C1", "ts": _PARENT_TS, "limit": "100"},
+        ),
+        (
+            "conversations.replies",
+            {
+                "channel": "C1",
+                "ts": _PARENT_TS,
+                "limit": "100",
+                "cursor": "repeated-replies",
+            },
+        ),
+    ]
