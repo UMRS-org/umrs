@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from umrs.model_registry.conversion import ConversionPipeline
 
 torch = pytest.importorskip("torch")
 st = pytest.importorskip("safetensors.torch")
@@ -67,6 +68,23 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _output_manifest_entries(out: Path) -> list[dict[str, object]]:
+    output_paths = [
+        path
+        for path in sorted(out.rglob("*"))
+        if path.is_file() and path != out / "READY.json"
+    ]
+    return [
+        {
+            "path": path.relative_to(out).as_posix(),
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "size_bytes": len(content),
+        }
+        for path in output_paths
+        for content in [path.read_bytes()]
+    ]
+
+
 @pytest.fixture
 def merged_run(tmp_path):
     base, adapter, weights, lora = _checkpoint(tmp_path)
@@ -108,6 +126,27 @@ def test_rerun_verifies_instead_of_rewriting(merged_run):
     again = _run(base, adapter, out, sha)
     assert again.returncode == 0
     assert "verified existing merge" in again.stdout
+
+
+def test_merge_receipt_is_verified_conversion_manifest(merged_run):
+    base, adapter, out, sha, _, _ = merged_run
+    ready = json.loads((out / "READY.json").read_text())
+    manifest = ready["conversion_manifest"]
+
+    assert (
+        manifest["schema_version"],
+        manifest["config"]["conversion_type"],
+        manifest["source_sha256"],
+        manifest["outputs"],
+    ) == (1, "merge_lora", sha, _output_manifest_entries(out))
+    ConversionPipeline.verify_result_manifest(manifest, out, sha)
+
+    (out / "config.json").write_text('{"tampered": true}\n')
+    again = _run(base, adapter, out, sha)
+    assert again.returncode != 0
+    assert "verified existing merge" not in again.stdout
+    assert "merged 2 weights" not in again.stdout
+    assert "config.json" in again.stderr and "sha256 digest mismatch" in again.stderr
 
 
 def test_pinned_adapter_hash_is_enforced(tmp_path):
