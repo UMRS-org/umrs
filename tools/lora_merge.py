@@ -52,15 +52,15 @@ def sha256(path: Path) -> str:
 def lora_pairs(adapter_tensors: dict) -> dict[str, tuple]:
     """Return base weight name -> (A, B) from PEFT adapter tensor names."""
     pairs: dict[str, tuple] = {}
-    for name in adapter_tensors:
+    for name, a_tensor in adapter_tensors.items():
         if not name.endswith(".lora_A.weight"):
             continue
         stem = name[: -len(".lora_A.weight")]
         b_name = stem + ".lora_B.weight"
         if b_name not in adapter_tensors:
             raise SystemExit(f"adapter has {name} without {b_name}")
-        base = (stem[len(PREFIX) :] if stem.startswith(PREFIX) else stem) + ".weight"
-        pairs[base] = (adapter_tensors[name], adapter_tensors[b_name])
+        base = stem.removeprefix(PREFIX) + ".weight"
+        pairs[base] = (a_tensor, adapter_tensors[b_name])
     return pairs
 
 
