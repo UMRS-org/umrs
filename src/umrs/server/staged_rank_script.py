@@ -73,10 +73,12 @@ def _checked_topology(job: staged.StagedJob) -> StepTopology:
     return topology
 
 
-def _check_policy(job: staged.StagedJob, topology: StepTopology) -> None:
-    """Several ranks only as far as the partition's profile says."""
-    policy = job.rank_policy
-    where = f"partition {job.partition}"
+def rank_policy_refusal(
+    partition: str, policy: staged.RankPolicy, topology: StepTopology
+) -> str:
+    """Why *partition*'s profile does not give a step of several ranks what
+    *topology* asks for, or ""."""
+    where = f"partition {partition}"
     checks = (
         (
             policy.network not in RANK_NETWORKS,
@@ -105,7 +107,12 @@ def _check_policy(job: staged.StagedJob, topology: StepTopology) -> None:
             ),
         ),
     )
-    refusal = next((message for failed, message in checks if failed), None)
+    return next((message for failed, message in checks if failed), "")
+
+
+def _check_policy(job: staged.StagedJob, topology: StepTopology) -> None:
+    """Several ranks only as far as the partition's profile says."""
+    refusal = rank_policy_refusal(job.partition, job.rank_policy, topology)
     if refusal:
         raise _refuse(refusal)
 
@@ -230,7 +237,10 @@ def _rank_prologue() -> list[str]:
         "    trap '' TERM INT",
         '    podman kill "${_step_ctr}" >/dev/null 2>&1 || true',
         '    podman rm -f "${_step_ctr}" >/dev/null 2>&1 || true',
-        '    if [[ -n "${_step_lock}" ]]; then',
+        # Only the rank's own shell gives the lock back: a child forked for
+        # a substitution that is signalled before it resets its traps would
+        # run this too, and free a lock the rank still holds.
+        '    if [[ -n "${_step_lock}" && "${BASHPID}" == "$$" ]]; then',
         '        rmdir "${_step_lock}" 2>/dev/null || true',
         "    fi",
         "}",

@@ -207,22 +207,33 @@ def allowed_step_images() -> frozenset[str]:
     return frozenset(images)
 
 
-#: The lanes whose executor runs a typed step topology (ADR-139 D-8): the
-#: nodes, GPUs per node, ranks and launcher of ``resources``. Empty until an
-#: executor renders them: a lane outside this set would run the step on one
-#: node with the site's default GPU count, so the step is refused instead.
-TOPOLOGY_LANES: frozenset[str] = frozenset()
+#: The step lanes whose executor renders a typed topology (ADR-139 D-3): the
+#: nodes, GPUs per node, ranks and launcher of ``resources``. A lane outside
+#: this set would run the step on one node with the site's default GPU
+#: count, so the step is refused instead. The connected-HPC lane renders it
+#: as one allocation (:mod:`~umrs.server.staged_rank_script`).
+TOPOLOGY_LANES: frozenset[str] = frozenset({"slurm-remote"})
 
 
-def topology_lane_refusal(step: str, lane: str) -> str:
-    """Why a step with typed ``resources`` may not run on *lane*, or ""."""
-    if lane in TOPOLOGY_LANES:
-        return ""
+def _renders_topology(lane: str) -> bool:
+    # ``slurm`` on a front-end site is the same executor as ``slurm-remote``.
+    if lane == "slurm" and os.environ.get("UMRS_SLURM_STEP_SUBMIT") == "remote":
+        lane = "slurm-remote"
+    return lane in TOPOLOGY_LANES
+
+
+def topology_lane_text(step: str, lane: str) -> str:
+    """The refusal of a step with typed ``resources`` on *lane*."""
     return (
         f"Step '{step}': typed resources (node_count, gpus_per_node, ranks, "
         f"launcher) cannot run on the {lane or 'default'!r} step lane of this "
         "site; it would run on one node, so it is refused (ADR-139 D-8)"
     )
+
+
+def topology_lane_refusal(step: str, lane: str) -> str:
+    """Why a step with typed ``resources`` may not run on *lane*, or ""."""
+    return "" if _renders_topology(lane) else topology_lane_text(step, lane)
 
 
 def step_image_refusal(image: Any, lane: str) -> str | None:
