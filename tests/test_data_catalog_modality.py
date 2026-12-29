@@ -41,6 +41,30 @@ def test_riff_magic_preserves_webp_avi_and_unknown_form_fallback():
     assert detect_modality("unknown", b"RIFF$\x00\x00\x00XXXXdata") == "video"
 
 
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00", "video"),
+        (b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00", "video"),
+        (b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00", "audio"),
+        (b"\x00\x00\x00\x18ftypM4P \x00\x00\x00\x00", "audio"),
+        (b"\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00", "video"),
+        (b"RIFF$\x00\x00\x00WAVEfmt ", "audio"),
+        (b"ID3\x04\x00\x00\x00\x00\x00\x00", "audio"),
+        (b"\xff\xfb\x90\x64\x00\x00\x00\x00", "audio"),
+        (b"fLaC\x00\x00\x00\x22", "audio"),
+        (b"OggS\x00\x02\x00\x00", "audio"),
+        (b"\x00\x00\x00\x18ftyp", "text"),
+        (b"\xff\xfb", "binary"),
+        (b"\xff\xfb\x9f\x64", "binary"),
+        (b"\xff\xfb\x9c\x64", "binary"),
+        (b"Ogg", "text"),
+    ],
+)
+def test_mp4_and_audio_magic_bytes_without_suffix(content, expected):
+    assert detect_modality("payload", content) == expected
+
+
 def test_filename_signals():
     signals = filename_signals("proj/run_01_results.csv")
     assert "run_01_results.csv" in signals
