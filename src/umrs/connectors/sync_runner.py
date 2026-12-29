@@ -174,7 +174,8 @@ class ConnectorSyncRunner:
                 report.docs_blocked += 1
                 pat = decision.pattern or "gate:block"
                 report.scan_patterns[pat] = report.scan_patterns.get(pat, 0) + 1
-                report.dead_letters.append(
+                _append_dead_letter(
+                    report,
                     {
                         "source_id": doc.source_id,
                         "blocked_by": pat,
@@ -192,7 +193,8 @@ class ConnectorSyncRunner:
                 report.docs_synced += 1
             except Exception as exc:  # noqa: BLE001 — dead-letter and continue
                 report.docs_failed += 1
-                report.dead_letters.append(
+                _append_dead_letter(
+                    report,
                     {
                         "source_id": doc.source_id,
                         "error": f"{exc.__class__.__name__}: {exc}",
@@ -236,6 +238,12 @@ class ConnectorSyncRunner:
 
 
 _DLQ_CAP_DROP = -_DEAD_LETTER_CAP
+
+
+def _append_dead_letter(report: SyncRunReport, entry: dict[str, str]) -> None:
+    """Retain the newest report entries without limiting failure processing."""
+    report.dead_letters.append(entry)
+    del report.dead_letters[:_DLQ_CAP_DROP]
 
 
 def _checkpoint_from(prior: SyncStateRecord | None, name: str) -> SyncCheckpoint:

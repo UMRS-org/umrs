@@ -365,6 +365,43 @@ def test_runner_dead_letters_replayable(store):
     assert state.last_status == "ok"  # doc-level failures ≠ run failure
 
 
+def test_runner_bounds_dead_letters_without_losing_failure_counts(store):
+    total = 505
+    documents = [_doc(f"doc-{index}", "content") for index in range(total)]
+    attempted = []
+
+    def _fail_ingest(doc):
+        attempted.append(doc.source_id)
+        raise ValueError("bad payload")
+
+    report = _runner(store).run(
+        _DummyConnector(),
+        _config(),
+        ingest=_fail_ingest,
+        docs_iter=iter(documents),
+    )
+
+    expected_dead_letters = [
+        {"source_id": doc.source_id, "error": "ValueError: bad payload"}
+        for doc in documents[-500:]
+    ]
+    assert attempted == [doc.source_id for doc in documents]
+    assert (
+        report.docs_seen,
+        report.docs_failed,
+        len(report.dead_letters),
+        report.dead_letters,
+    ) == (total, total, 500, expected_dead_letters)
+
+    state = store.get("demo")
+    assert (state.last_status, state.errors_count, len(state.dlq), state.dlq) == (
+        "ok",
+        total,
+        500,
+        expected_dead_letters,
+    )
+
+
 def test_runner_connector_crash_isolated_and_reported(store):
     class _Crash(_DummyConnector):
         def fetch(self, config, checkpoint=None):
