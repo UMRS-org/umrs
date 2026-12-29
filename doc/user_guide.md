@@ -397,7 +397,7 @@ hold nodes that differ from the measured one.
 | Reason | Meaning | Earlier facts |
 |---|---|---|
 | `queue` | the job was still waiting after 15 minutes and was cancelled | kept |
-| `timeout` | the job ran longer than 2 minutes plus a grace of 5 and was cancelled | kept |
+| `timeout` | the scheduler ended the job at its 2-minute limit, or the job ran past that limit plus a grace of 5 minutes and was cancelled | kept |
 | `unreachable` | the server could not reach the cluster or read the job's state for 10 minutes | kept |
 | `interrupted` | the server stopped or the round ended before the job did | kept |
 | `unavailable` | the login survey does not list the partition, or lists it as not available | kept |

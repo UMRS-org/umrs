@@ -412,11 +412,14 @@ def _ended_unseen(ctx: _Round, name: str, found: Any) -> bool:
     return found.state in TERMINAL_STATES
 
 
-def _end_reason(ctx: _Round, name: str) -> str:
-    """What a job that ended without a reply reads: ``failed``, or the soft
+def _end_reason(ctx: _Round, name: str, state: str = "") -> str:
+    """What a job that ended without a reply reads: ``failed``; the soft
+    ``timeout`` for a job Slurm ended at its own time limit; the soft
     ``interrupted`` for a job nobody recorded as submitted (the driver may
     have cancelled it itself)."""
-    return "interrupted" if name in ctx.unseen else "failed"
+    if name in ctx.unseen:
+        return "interrupted"
+    return "timeout" if state == "TIMEOUT" else "failed"
 
 
 def _submitted(ctx: _Round, name: str, job_id: str, at: float) -> None:
@@ -557,7 +560,7 @@ def _log_tail(ctx: _Round, name: str, state: str) -> None:
 
 def _failed(ctx: _Round, name: str, state: str) -> None:
     _log_tail(ctx, name, state)
-    _write(ctx, name, reason=_end_reason(ctx, name), phase="done")
+    _write(ctx, name, reason=_end_reason(ctx, name, state), phase="done")
     ctx.executor._rmwd(ctx.parts[name]["workdir"])
 
 

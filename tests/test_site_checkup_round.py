@@ -605,7 +605,16 @@ def test_a_job_that_runs_too_long_is_cancelled() -> None:
     assert executor.calls[-3:] == [("cancel", "4201"), ("status", "4201"), ("rmwd", WD_GPU)]
 
 
-@pytest.mark.parametrize("state", ["FAILED", "CANCELLED", "DEADLINE", "TIMEOUT", "NODE_FAIL"])
+def test_a_job_slurm_ends_at_its_time_limit_is_a_timeout_that_keeps_earlier_facts() -> None:
+    executor = _Executor()
+    executor.states["4201"] = ["RUNNING", "TIMEOUT"]
+    store, _ = _run(executor)
+    assert _outcome(store) == ("not_measured", "timeout")
+    assert executor.calls[-2:] == [("tail-log", (ROOT, WD_GPU, 4096)), ("rmwd", WD_GPU)]
+    assert "cancel" not in executor.verbs()
+
+
+@pytest.mark.parametrize("state", ["FAILED", "CANCELLED", "DEADLINE", "NODE_FAIL"])
 def test_a_job_that_ends_badly_has_failed(state: str) -> None:
     executor = _Executor()
     executor.states["4201"] = ["RUNNING", state]
