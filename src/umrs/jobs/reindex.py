@@ -173,7 +173,7 @@ def _require_nonempty(value: str, message: str) -> None:
 def _require_positive_int(value, name: str, *, allow_none: bool = False) -> None:
     if allow_none and value is None:
         return
-    if not isinstance(value, int) or value <= 0:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise EmbeddingMetadataError(f"{name} must be a positive int")
 
 
