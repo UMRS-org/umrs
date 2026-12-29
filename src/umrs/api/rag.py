@@ -29,6 +29,7 @@ from umrs.orchestrator.endpoint_registry import (
     EndpointStatus,
     get_registry,
 )
+from umrs.orchestrator.registry_route import RegistryRouteRefused, resolve_candidates
 from umrs.rag.corpus_access import get_corpus_access_store, shared_corpus_readable
 from umrs.scopes.visibility import ReadScope
 
@@ -509,7 +510,11 @@ def _discover_rag_endpoint(
             )
         )
 
-    ep = endpoints[0]
+    try:
+        admitted = resolve_candidates(project_id, role="any", rows=endpoints)
+    except RegistryRouteRefused as exc:
+        raise_typed(PlatformError.rag("unavailable", str(exc)), cause=exc)
+    ep = admitted[0]
     return f"http://{ep.host}:{_RAG_PORT}"
 
 
