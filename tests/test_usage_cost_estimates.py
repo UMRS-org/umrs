@@ -1,6 +1,7 @@
 """Rate-based cost estimates on usage summary and record rows."""
 
 import asyncio
+from datetime import date
 from types import SimpleNamespace
 
 from umrs.api import usage
@@ -68,6 +69,15 @@ def _assert_costed_row(row: dict, original_aggregates: dict, rates: TokenRates) 
     assert {
         key: value for key, value in row.items() if key.startswith("total_")
     } == original_aggregates
+
+
+def _assert_billing_costed_row(row: dict, original: dict, rates: TokenRates) -> None:
+    expected = compute_cost(**_tokens(original), rates=rates)
+    assert row == {
+        **original,
+        "estimated_cost_usd": expected["total_cost"],
+        "cost_breakdown": expected,
+    }
 
 
 def test_summary_rows_include_rate_based_cost_estimates(monkeypatch):
@@ -246,3 +256,83 @@ def test_record_export_includes_rate_based_cost_estimates(monkeypatch):
         _assert_record_costed_row(record, original, rates)
     assert result["records"][2]["estimated_cost_usd"] == 0
     assert all(value == 0 for value in result["records"][2]["cost_breakdown"].values())
+
+
+def test_billing_rows_include_rate_based_cost_estimates(monkeypatch):
+    defaults, override = _pricing()
+    monkeypatch.setattr(
+        cost_model,
+        "load_pricing",
+        lambda: ModelPricing(defaults=defaults, overrides={"priced-model": override}),
+    )
+    rows = [
+        {
+            "user_id": "user-a",
+            "model": "priced-model",
+            "request_count": 3,
+            "total_prompt_tokens": 1_000_000,
+            "total_completion_tokens": 500_000,
+            "total_tokens": 1_500_000,
+            "total_cached_read_tokens": 200_000,
+            "total_cached_write_tokens": 100_000,
+            "total_reasoning_tokens": 50_000,
+            "total_audio_tokens": 10_000,
+            "total_accepted_prediction_tokens": 7,
+            "total_rejected_prediction_tokens": 3,
+            "avg_duration_ms": 123.0,
+        },
+        {
+            "user_id": "user-a",
+            "model": "default-model",
+            "request_count": 2,
+            "total_prompt_tokens": 2_000_000,
+            "total_completion_tokens": 1_000_000,
+            "total_tokens": 3_000_000,
+            "total_cached_read_tokens": 500_000,
+            "total_cached_write_tokens": 0,
+            "total_reasoning_tokens": 100_000,
+            "total_audio_tokens": 0,
+            "total_accepted_prediction_tokens": 11,
+            "total_rejected_prediction_tokens": 5,
+            "avg_duration_ms": 456.0,
+        },
+    ]
+    originals = [row.copy() for row in rows]
+    request = SimpleNamespace()
+    pool = object()
+    query_calls = []
+
+    def query_billing(*args, **kwargs):
+        query_calls.append((args, kwargs))
+        return rows
+
+    monkeypatch.setattr(usage, "_get_pool", lambda _request: pool)
+    monkeypatch.setattr(usage, "_caller", lambda _request: ("user-a", True))
+    monkeypatch.setattr(usage, "_query_billing", query_billing)
+
+    result = asyncio.run(
+        usage.usage_billing(
+            request,
+            project_id="project-a",
+            model=None,
+            since=date(2026, 1, 1),
+            until=date(2026, 2, 1),
+        )
+    )
+
+    assert query_calls == [
+        (
+            (pool,),
+            {
+                "project_id": "project-a",
+                "model": None,
+                "since": date(2026, 1, 1),
+                "until": date(2026, 2, 1),
+                "group_by": "user_model",
+            },
+        )
+    ]
+    assert result["group_by"] == "user"
+    for row, original, rates in zip(result["rows"], originals, (override, defaults), strict=True):
+        _assert_billing_costed_row(row, original, rates)
+    assert result["rows"][0]["cost_breakdown"]["prompt_cost"] == 0.8

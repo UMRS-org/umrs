@@ -244,9 +244,9 @@ async def usage_billing(
     since: date | None = Query(None, description="Start date (inclusive)"),
     until: date | None = Query(None, description="End date (exclusive)"),
 ):
-    """Return per-user billing aggregation.
+    """Return per-user, per-model billing aggregation.
 
-    Groups by ``user_id`` and returns token consumption broken down by:
+    Groups by ``user_id`` and ``model`` and returns token consumption broken down by:
     - ``prompt_tokens`` — input tokens
     - ``completion_tokens`` — output tokens (includes reasoning)
     - ``reasoning_tokens`` — thinking-model reasoning tokens (subset of completion)
@@ -257,10 +257,37 @@ async def usage_billing(
     """
     _require_admin(request)
     pool = _get_pool(request)
+    rows = _query_billing(
+        pool,
+        project_id=project_id,
+        model=model,
+        since=since,
+        until=until,
+        group_by="user_model",
+    )
+    rows = _decorate_summary_rows(rows)
+    return {"group_by": "user", "rows": rows}
+
+
+# ------------------------------------------------------------------
+# Query helpers (sync, run in pool.getconn/putconn)
+# ------------------------------------------------------------------
+
+
+def _query_billing(
+    pool,
+    *,
+    project_id: str | None = None,
+    model: str | None = None,
+    since: date | None = None,
+    until: date | None = None,
+    group_by: str = "user_model",
+) -> list[dict]:
+    group_col = _GROUP_COLUMNS.get(group_by, "user_id, model")
     where_clause, params = _billing_where(project_id, model, since, until)
 
     sql = f"""
-        SELECT user_id,
+        SELECT {group_col},
                count(*)            AS request_count,
                sum(prompt_tokens)  AS total_prompt_tokens,
                sum(completion_tokens) AS total_completion_tokens,
@@ -274,7 +301,7 @@ async def usage_billing(
                avg(duration_ms)    AS avg_duration_ms
         FROM llm_usage_log
         {where_clause}
-        GROUP BY user_id
+        GROUP BY {group_col}
         ORDER BY total_tokens DESC
     """
 
@@ -283,15 +310,9 @@ async def usage_billing(
         with conn.cursor() as cur:
             cur.execute(sql, params)
             cols = [desc[0] for desc in cur.description]
-            rows = [dict(zip(cols, row)) for row in cur.fetchall()]
-        return {"group_by": "user", "rows": rows}
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
     finally:
         pool.putconn(conn)
-
-
-# ------------------------------------------------------------------
-# Query helpers (sync, run in pool.getconn/putconn)
-# ------------------------------------------------------------------
 
 
 def _billing_where(
