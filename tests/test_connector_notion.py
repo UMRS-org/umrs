@@ -171,6 +171,39 @@ def test_incremental_sync_uses_edit_times_not_durable_page_cursor(
 
 
 @pytest.mark.parametrize("database_id", [None, "database-id"])
+def test_incremental_search_skips_block_downloads_for_stale_pages(
+    monkeypatch: pytest.MonkeyPatch,
+    database_id: str | None,
+) -> None:
+    connector = NotionConnector()
+    _install_fake_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [
+                    _page("old-page", _OLD_EDIT),
+                    _page("cutoff-page", "2024-01-02T03:04:05.000Z"),
+                    _page("new-page", _NEW_EDIT),
+                ],
+                "next_cursor": None,
+                "has_more": False,
+            }
+        ],
+    )
+    block_calls = _install_fake_block_api(monkeypatch, connector)
+    checkpoint = SyncCheckpoint(
+        connector_name="notion-test",
+        last_sync=_CUTOFF,
+    )
+
+    documents = list(connector.fetch(_config(database_id), checkpoint))
+
+    assert [document.source_id for document in documents] == ["notion:new-page"]
+    assert block_calls == [("https://api.notion.com/v1/blocks/new-page/children", {})]
+
+
+@pytest.mark.parametrize("database_id", [None, "database-id"])
 def test_incremental_sync_keeps_undated_pages(
     monkeypatch: pytest.MonkeyPatch,
     database_id: str | None,
