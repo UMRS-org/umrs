@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 from typing import Any
 
 import pytest
 from umrs.orchestrator.site_config import (
+    HpcAccessConfig,
     PartitionProfile,
     SchedulerConfig,
     SiteConfig,
@@ -26,6 +28,7 @@ from umrs.server.site_checkup import (
     execution_flags,
     is_stale,
     run_login_survey,
+    survey_is_usable,
 )
 from umrs.server.step_executor import StepExecutionError
 
@@ -261,12 +264,74 @@ def test_a_part_of_the_wrong_type_is_empty_and_counted(path: list[Any], bad: Any
     assert clean["format"] == 1 and set(clean) == set(_survey())
 
 
-def test_a_second_row_of_a_partition_name_is_dropped_and_counted() -> None:
+@pytest.mark.parametrize("second_first", [False, True])
+def test_a_second_row_of_a_partition_name_is_dropped_and_counted(second_first: bool) -> None:
     raw = _survey()
-    raw["partitions"].append({**copy.deepcopy(raw["partitions"][0]), "available": False})
+    other = {**copy.deepcopy(raw["partitions"][0]), "available": False}
+    raw["partitions"].insert(0 if second_first else 1, other)
     clean = checked_survey(raw)
-    assert clean["partitions"] == _survey()["partitions"]
+    # The row kept does not depend on the order: "available": false sorts first.
+    assert clean["partitions"] == [other]
     assert clean["dropped_rows"] == 1
+
+
+# ── checked_survey: order ─────────────────────────────────────────────────
+
+
+def _wide_survey() -> dict[str, Any]:
+    """The contract's example with at least two items in every list."""
+    survey = _survey()
+    gpu = survey["partitions"][0]
+    gpu["node_groups"].append(
+        {"nodes": 2, "cpus": 64, "memory_mb": 256000, "gres": ["gpu:a100:4", "gpu:a100:2"]}
+    )
+    gpu["node_groups"][1]["features"] = ["ib", "avx2"]
+    survey["partitions"].append({**copy.deepcopy(gpu), "name": "cpu", "available": False})
+    survey["modules"]["names"] += ["openmpi/4.1.5", "cuda/12.1"]
+    survey["tools"] += [
+        {"name": "mpicc", "kind": "mpi", "version": "Open MPI 4.1.5"},
+        {"name": "cmake", "kind": "build", "version": "3.26.5"},
+    ]
+    survey["filesystems"].append(
+        {"role": "image_archive_dir", "type": "nfs", "total_bytes": 9, "free_bytes": 3}
+    )
+    survey["errors"] = ["tools", "modules"]
+    return survey
+
+
+def _reversed(value: Any) -> Any:
+    """*value* with every list in it, at every depth, in reverse order."""
+    if isinstance(value, list):
+        return [_reversed(item) for item in reversed(value)]
+    if isinstance(value, dict):
+        return {key: _reversed(item) for key, item in value.items()}
+    return value
+
+
+def test_the_order_the_cluster_lists_things_in_changes_nothing() -> None:
+    forwards = checked_survey(_wide_survey())
+    backwards = checked_survey(_reversed(_wide_survey()))
+    assert _reversed(_wide_survey()) != _wide_survey()
+    assert backwards == forwards
+    assert forwards["dropped_rows"] == 0
+    flags = dict.fromkeys(sc.FLAG_KEYS, False)
+    assert (
+        build_record("s", backwards, flags, measured_at="2026-12-29T01:02:03Z")["digest"]
+        == build_record("s", forwards, flags, measured_at="2026-12-29T01:02:03Z")["digest"]
+    )
+
+
+def test_every_list_is_in_its_own_fixed_order() -> None:
+    clean = checked_survey(_reversed(_wide_survey()))
+    assert [p["name"] for p in clean["partitions"]] == ["cpu", "gpu"]
+    groups = clean["partitions"][0]["node_groups"]
+    assert [g["nodes"] for g in groups] == [2, 4]
+    assert groups[0]["gres"] == ["gpu:a100:2", "gpu:a100:4"]
+    assert groups[0]["features"] == ["avx2", "ib"]
+    assert clean["modules"]["names"] == ["cuda/12.1", "gcc/12.2.0", "openmpi/4.1.5"]
+    assert [t["name"] for t in clean["tools"]] == ["cmake", "gcc", "mpicc"]
+    assert [f["role"] for f in clean["filesystems"]] == ["image_archive_dir", "workdir_root"]
+    assert clean["errors"] == ["modules", "tools"]
 
 
 # ── checked_survey: caps ──────────────────────────────────────────────────
@@ -276,7 +341,7 @@ def test_partitions_beyond_the_cap_are_dropped_and_counted() -> None:
     row = _survey()["partitions"][0]
     rows = [{**row, "name": f"p{i}"} for i in range(sc.MAX_PARTITIONS + 5)]
     clean = checked_survey(_with(["partitions"], rows))
-    assert [p["name"] for p in clean["partitions"]] == [f"p{i}" for i in range(256)]
+    assert [p["name"] for p in clean["partitions"]] == sorted(f"p{i}" for i in range(256))
     assert clean["dropped_rows"] == 5
 
 
@@ -310,7 +375,7 @@ def test_module_names_beyond_the_cap_go_to_the_modules_own_count() -> None:
     raw = _with(["modules", "names"], names)
     raw["modules"]["dropped"] = 2
     clean = checked_survey(raw)
-    assert clean["modules"]["names"] == names[:4000]
+    assert clean["modules"]["names"] == sorted(names)[:4000]
     assert (clean["modules"]["dropped"], clean["dropped_rows"]) == (9, 0)
 
 
@@ -333,6 +398,12 @@ def test_an_answer_of_another_format_is_refused(version: Any) -> None:
         del raw["format"]
     with pytest.raises(CheckupError, match="format"):
         checked_survey(raw)
+
+
+def test_the_refusal_of_another_format_does_not_quote_the_answer() -> None:
+    with pytest.raises(CheckupError) as caught:
+        checked_survey(_with(["format"], 4242424242))
+    assert "4242424242" not in str(caught.value)
 
 
 def test_an_answer_beyond_the_size_limit_is_refused_before_it_is_parsed() -> None:
@@ -359,6 +430,7 @@ def _lane(**over: Any) -> StepExecutorConfig:
         "helper_path": "/opt/umrs/helper.py",
         "venue_script": "/opt/umrs/venue.sh",
         "image_archive_dir": "/work/images",
+        "image": "localhost/umrs-step:0123456789ab",
     }
     return StepExecutorConfig(**{**values, **over})
 
@@ -373,8 +445,19 @@ def _wide(**over: Any) -> PartitionProfile:
     return PartitionProfile(**{**values, **over})
 
 
+def _access(*modes: str) -> SchedulerConfig:
+    return SchedulerConfig(hpc_access=HpcAccessConfig(modes_allowed=list(modes)))
+
+
 def _site(step: StepExecutorConfig | None = None, **profiles: PartitionProfile) -> SiteConfig:
-    return SiteConfig(name="s", step_executor=step or _lane(), partition_profiles=dict(profiles))
+    """A site with the whole lane, a login node and service-account runs."""
+    return SiteConfig(
+        name="s",
+        scheduler=_access("service_account"),
+        step_executor=step or _lane(),
+        partition_profiles=dict(profiles),
+        extra={"ssh_target": "svc@login1"},
+    )
 
 
 def test_the_flags_have_exactly_the_seven_keys() -> None:
@@ -398,6 +481,18 @@ def test_no_site_and_a_default_site_have_every_flag_false() -> None:
     "over",
     [
         {"remote_enabled": False},
+        {"remote_enabled": "yes"},
+        {"remote_enabled": 1},
+        {"image": ""},
+        {"image": "registry.example/umrs-step@sha256:" + "a" * 64},
+        {"gpu_form": "vulkan"},
+        {"gpu_form": ""},
+        {"gpu_flag": "gpu"},
+        {"gpu_flag": ["gres"]},
+        {"cgroups": "off"},
+        {"cgroups": "disabled"},
+        {"cgroups": "disabled", "pids_limit": 1},
+        {"pids_limit": "512"},
         {"kind": "slurm"},
         {"kind": "inproc"},
         {"kind": "podman"},
@@ -411,6 +506,36 @@ def test_a_lane_that_is_off_or_incomplete_has_every_flag_false(over: dict[str, A
     assert execution_flags(_site(_lane(**over), wide=_wide())) == _ALL_FALSE
 
 
+@pytest.mark.parametrize(
+    "extra", [{}, {"ssh_target": ""}, {"ssh_target": "  "}, {"ssh_user": "svc"}]
+)
+def test_a_site_without_its_login_node_has_every_flag_false(extra: dict[str, Any]) -> None:
+    site = _site(wide=_wide())
+    site.extra = extra
+    assert execution_flags(site) == _ALL_FALSE
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"cgroups": "disabled", "pids_limit": 0},
+        {"gpu_form": "rocm", "gpu_flag": "gpus"},
+        {"gpu_form": "nvidia-devices"},
+    ],
+)
+def test_a_posture_the_executor_accepts_keeps_the_lane(over: dict[str, Any]) -> None:
+    assert execution_flags(_site(_lane(**over)))["single_node"] is True
+
+
+def test_the_lane_takes_its_posture_values_from_the_executor() -> None:
+    from umrs.server import slurm_step_executor as sse
+
+    for form in sse.STAGED_GPU_DEVICES:
+        for flag in sse.STAGED_GPU_FLAGS:
+            lane = _lane(gpu_form=form, gpu_flag=flag)
+            assert execution_flags(_site(lane))["single_node"] is True
+
+
 def test_a_lane_on_one_node_gives_single_node_and_cancel_verification() -> None:
     expected = {**_ALL_FALSE, "single_node": True, "cancel_verification": True}
     assert execution_flags(_site()) == expected
@@ -419,7 +544,7 @@ def test_a_lane_on_one_node_gives_single_node_and_cancel_verification() -> None:
 
 def test_a_front_end_site_whose_slurm_steps_go_over_ssh_has_the_lane() -> None:
     site = _site(_lane(kind="slurm"))
-    site.scheduler = SchedulerConfig(kind="slurm-remote")
+    site.scheduler.kind = "slurm-remote"
     assert execution_flags(site)["single_node"] is True
 
 
@@ -431,6 +556,31 @@ def test_a_lane_partition_that_offers_several_nodes_gives_multi_node() -> None:
         "multi_node": True,
         "cancel_verification": True,
     }
+
+
+@pytest.mark.parametrize(
+    ("modes", "multi_node"),
+    [
+        (["service_account"], True),
+        (["user_account", "service_account"], True),
+        (["user_account"], False),
+        ([], False),
+        (None, False),
+    ],
+)
+def test_multi_node_and_mpi_need_service_account_runs(
+    monkeypatch: pytest.MonkeyPatch, modes: list[str] | None, multi_node: bool
+) -> None:
+    from umrs.server import staged_rank_script
+
+    pairs = frozenset({("srun", "tasks"), ("srun", "mpi")})
+    monkeypatch.setattr(staged_rank_script, "RANK_LAUNCH_MODES", pairs)
+    site = _site(wide=_wide(step_parallelism=["tasks", "mpi"]))
+    # None: the site declares no hpc_access at all.
+    site.scheduler = SchedulerConfig() if modes is None else _access(*modes)
+    flags = execution_flags(site)
+    assert (flags["multi_node"], flags["mpi"]) == (multi_node, multi_node)
+    assert (flags["single_node"], flags["cancel_verification"]) == (True, True)
 
 
 @pytest.mark.parametrize(
@@ -567,16 +717,44 @@ def test_the_survey_is_one_fixed_helper_call_and_its_answer_is_checked() -> None
     assert executor.calls == [(("survey", "/work/steps"), {"timeout": 180})]
 
 
-def test_a_helper_failure_is_a_checkup_error_with_its_message() -> None:
-    failure = StepExecutionError("setup", "helper survey failed (rc=2): no such verb")
+def test_a_helper_failure_is_a_fixed_text_and_its_message_goes_to_the_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    argv = "ssh -i /home/x/.ssh/key svc@login1 helper survey: timed out after 180s"
+    failure = StepExecutionError("worker", argv)
+    caplog.set_level(logging.WARNING, logger=sc.__name__)
     with pytest.raises(CheckupError) as caught:
         run_login_survey(_Executor(failure))
-    assert str(caught.value) == "helper survey failed (rc=2): no such verb"
+    assert str(caught.value) == "the login node did not answer the survey"
+    for part in ("-i", "/home/x/.ssh/key", "svc", "login1", "ssh ", "180"):
+        assert part not in str(caught.value)
+    assert caught.value.__cause__ is failure
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+    assert "/home/x/.ssh/key svc@login1" in caplog.text
 
 
 def test_an_answer_that_is_not_a_survey_is_a_checkup_error() -> None:
-    with pytest.raises(CheckupError):
+    with pytest.raises(CheckupError) as caught:
         run_login_survey(_Executor(b"Welcome to login1\n"))
+    assert "login1" not in str(caught.value) and "Welcome" not in str(caught.value)
+
+
+# ── survey_is_usable ──────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("errors", "usable"),
+    [
+        ([], True),
+        (["modules", "tools", "filesystems", "scheduler"], True),
+        (["partitions"], False),
+        (["scheduler", "partitions", "modules"], False),
+    ],
+)
+def test_a_survey_that_could_not_measure_the_partitions_is_not_usable(
+    errors: list[str], usable: bool
+) -> None:
+    assert survey_is_usable(checked_survey(_with(["errors"], errors))) is usable
 
 
 # ── is_stale ──────────────────────────────────────────────────────────────

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import copy
 import json
-import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -103,11 +102,10 @@ class InMemorySiteCapabilityStore:
 
 # ── factory ───────────────────────────────────────────────────────────────
 
-#: ``venue -> store``; None builds a Postgres store over a lazily created
-#: pool. Tests install an ``InMemorySiteCapabilityStore`` factory.
+#: ``venue -> store``; None builds a Postgres store over the process's
+#: shared ``umrs_db`` pool. Tests install an ``InMemorySiteCapabilityStore``
+#: factory.
 _store_factory: Callable[[str], Any] | None = None
-_pool_lock = threading.Lock()
-_pool: Any = None
 
 
 def set_site_capability_store_factory(factory: Callable[[str], Any] | None) -> None:
@@ -122,33 +120,31 @@ def _venue() -> str:
     return site_venue()
 
 
-def _database_configured() -> bool:
-    """Whether the process environment names a database at all (the rule of
-    the knowledge pool: no variable means no database, not localhost)."""
-    from umrs.api._asyncpg_pool import _resolve_knowledge_dsn
-
-    return bool(_resolve_knowledge_dsn()[0])
-
-
 def _shared_pool() -> Any:
-    global _pool
-    with _pool_lock:
-        if _pool is None:
-            from umrs.shared.pg import build_durable_job_db_pool_from_env
+    """The pool the site account store uses
+    (``umrs.shared.hpc_user_work_access``): one pool per process, so the
+    capability record is kept in the database that holds the site accounts,
+    whatever environment variables name it."""
+    from umrs.shared import hpc_user_work_access
 
-            _pool = build_durable_job_db_pool_from_env()
-        return _pool
+    return hpc_user_work_access._shared_pool()
 
 
 def get_site_capability_store() -> (
     SiteCapabilityStore | InMemorySiteCapabilityStore | None
 ):
     """This site's capability store. None when the site has no name (records
-    are kept per venue) or no database is configured."""
+    are kept per venue).
+
+    The database is the one of the site account store, decided the same
+    way: nothing is read from the environment here to say whether one is
+    configured. A database that cannot be reached raises on the first call
+    (the driver's own error); the API turns that into a typed refusal.
+    """
     venue = _venue()
     if _store_factory is not None:
         return _store_factory(venue)
-    if not venue or not _database_configured():
+    if not venue:
         return None
     return SiteCapabilityStore(_shared_pool(), venue)
 

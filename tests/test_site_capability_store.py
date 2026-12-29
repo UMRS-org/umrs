@@ -162,6 +162,8 @@ class _Cursor:
         return None
 
     def execute(self, sql: str, params: tuple[Any, ...]) -> None:
+        if self._conn.fails:
+            raise RuntimeError("the statement failed")
         self._conn.statements.append((sql, params))
         self.description = ("record",) if sql.startswith("SELECT") else None
 
@@ -176,6 +178,8 @@ class _Conn:
         self.rows = rows
         self.statements: list[tuple[str, tuple[Any, ...]]] = []
         self.commits = 0
+        self.rollbacks = 0
+        self.fails = False
 
     def cursor(self) -> _Cursor:
         return _Cursor(self)
@@ -184,13 +188,14 @@ class _Conn:
         self.commits += 1
 
     def rollback(self) -> None:
-        raise AssertionError("no statement failed")
+        self.rollbacks += 1
 
 
 class _Pool:
     def __init__(self, rows: list[tuple[Any, ...]] | None = None) -> None:
         self.conn = _Conn(rows or [])
         self.leased = 0
+        self.returned = 0
 
     def getconn(self) -> _Conn:
         self.leased += 1
@@ -198,6 +203,7 @@ class _Pool:
 
     def putconn(self, _conn: _Conn) -> None:
         self.leased -= 1
+        self.returned += 1
 
 
 def test_every_statement_of_the_postgres_store_names_its_venue() -> None:
@@ -215,6 +221,18 @@ def test_every_statement_of_the_postgres_store_names_its_venue() -> None:
     )
     assert "WHERE venue = %s" in get_sql and get_params == ("front-a",)
     assert pool.leased == 0 and pool.conn.commits == 2
+    assert pool.conn.rollbacks == 0
+
+
+@pytest.mark.parametrize("call", ["get", "put"])
+def test_a_failed_statement_is_rolled_back_and_the_connection_returned(call: str) -> None:
+    pool = _Pool()
+    pool.conn.fails = True
+    store = SiteCapabilityStore(pool, "front-a")
+    with pytest.raises(RuntimeError, match="the statement failed"):
+        store.get() if call == "get" else store.put(_record())
+    assert (pool.conn.rollbacks, pool.conn.commits) == (1, 0)
+    assert (pool.returned, pool.leased) == (1, 0)
 
 
 @pytest.mark.parametrize("as_text", [False, True])
@@ -234,20 +252,80 @@ def test_the_factory_gives_the_installed_store_this_sites_venue(
     assert isinstance(store, InMemorySiteCapabilityStore) and store.venue == "front-a"
 
 
-@pytest.mark.parametrize(
-    ("venue", "database", "expected"),
-    [("front-a", False, None), ("", True, None), ("front-a", True, "front-a")],
-)
-def test_the_factory_gives_no_store_without_a_database_or_a_venue(
-    monkeypatch: pytest.MonkeyPatch,
-    no_factory: None,
-    venue: str,
-    database: bool,
-    expected: str | None,
+def test_the_factory_gives_no_store_to_a_site_without_a_name(
+    monkeypatch: pytest.MonkeyPatch, no_factory: None
 ) -> None:
-    monkeypatch.setattr(scs, "_venue", lambda: venue)
-    monkeypatch.setattr(scs, "_database_configured", lambda: database)
-    monkeypatch.setattr(scs, "_shared_pool", lambda: _Pool())
+    monkeypatch.setattr(scs, "_venue", lambda: "")
+    monkeypatch.setattr(scs, "_shared_pool", lambda: pytest.fail("no pool is needed"))
+    assert get_site_capability_store() is None
+
+
+_DB_ENV = (
+    "UMRS_DATA_CATALOG_DB",
+    "DATABASE_URL",
+    "DB_HOST",
+    "DB_PORT",
+    "UMRS_JOBS_DB",
+    "POSTGRES_PORT",
+    "POSTGRES_DB",
+    "DB_SUPERUSER",
+    "DB_SUPERUSER_PASSWORD",
+    "POSTGRES_USER",
+    "POSTGRES_PASSWORD",
+)
+
+
+@pytest.fixture()
+def built(monkeypatch: pytest.MonkeyPatch, no_factory: None) -> list[Any]:
+    """No database variable, this site named ``front-a``, and a pool builder
+    that connects nowhere: the list holds each pool it builds."""
+    from umrs.shared import hpc_user_work_access as access
+    from umrs.shared import pg
+
+    pools: list[Any] = []
+
+    def build() -> Any:
+        pools.append(_Pool())
+        return pools[-1]
+
+    for name in _DB_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(pg, "build_durable_job_db_pool_from_env", build)
+    monkeypatch.setattr(access, "_pool", None)
+    monkeypatch.setattr(access, "_store_factory", None)
+    monkeypatch.setattr(scs, "_venue", lambda: "front-a")
+    return pools
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {},
+        {"DATABASE_URL": "postgresql://u:p@db.example:5432/other"},
+        {"UMRS_DATA_CATALOG_DB": "postgresql://u:p@db.example:5432/catalog"},
+        {"DB_HOST": "db.example", "POSTGRES_PASSWORD": "p"},
+    ],
+)
+def test_the_store_is_in_the_database_of_the_site_account_store(
+    monkeypatch: pytest.MonkeyPatch, built: list[Any], env: dict[str, str]
+) -> None:
+    from umrs.shared.hpc_user_work_access import site_account_store
+
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
     store = get_site_capability_store()
-    assert getattr(store, "venue", None) == expected
-    assert (store is None) == (expected is None)
+    assert isinstance(store, SiteCapabilityStore) and store.venue == "front-a"
+    # One pool for both stores, built once by the one builder both use.
+    assert store._pool is site_account_store("front-a")._pool is built[0]
+    assert get_site_capability_store()._pool is built[0] and len(built) == 1
+
+
+def test_an_unreachable_database_raises(monkeypatch: pytest.MonkeyPatch, built: list[Any]) -> None:
+    from umrs.shared import pg
+
+    def refuse() -> Any:
+        raise ConnectionError("connection refused")
+
+    monkeypatch.setattr(pg, "build_durable_job_db_pool_from_env", refuse)
+    with pytest.raises(ConnectionError, match="connection refused"):
+        get_site_capability_store()

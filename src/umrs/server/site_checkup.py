@@ -4,7 +4,9 @@ The login-node survey is one fixed helper verb. Its answer comes from the
 cluster, so the server trusts none of it: :func:`checked_survey` rebuilds the
 answer field by field from the charsets and caps below, and what does not fit
 is dropped and counted. Nothing in the result is text the cluster chose
-freely: names, versions and counts only.
+freely: names, versions and counts only. Every list is put in a fixed order,
+so the order the cluster printed its rows in changes neither the result nor
+the record's digest.
 
 :func:`execution_flags` are the server's own statement of what the step lane
 does at this site. They come from the site's declaration and the code, never
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -24,6 +27,8 @@ from itertools import product
 from typing import Any
 
 from umrs.workflow_plans import canonical_json
+
+logger = logging.getLogger(__name__)
 
 SURVEY_FORMAT = 1
 RECORD_FORMAT = 1
@@ -71,6 +76,12 @@ _FS_TYPE = re.compile(r"[a-z0-9_.-]{1,32}")
 #: cluster (``RemoteSlurmStepExecutor._check_lane``).
 _LANE_PATHS = ("workdir_root", "helper_path", "venue_script", "image_archive_dir")
 _REMOTE_LANE = "slurm-remote"
+#: ``step_executor.cgroups`` values the lane runs with
+#: (``RemoteSlurmStepExecutor._check_posture``).
+_CGROUPS = ("enabled", "disabled")
+#: The access mode whose runs the lane renders typed resources for.
+_SERVICE_ACCOUNT = "service_account"
+_NO_ANSWER = "the login node did not answer the survey"
 _SURVEY_TIMEOUT = 180
 
 
@@ -161,7 +172,14 @@ def _rows(
 
 
 def _tokens(value: Any, pattern: re.Pattern[str], cap: int, tally: _Tally) -> list[str]:
-    return _rows(value, cap, lambda item, _tally: _text(item, pattern), tally)
+    """The tokens of a capped list that fit *pattern*, in lexical order."""
+    return sorted(_rows(value, cap, lambda item, _tally: _text(item, pattern), tally))
+
+
+def _ordered(rows: list[dict[str, Any]], *keys: str) -> list[dict[str, Any]]:
+    """*rows* ordered by the values of *keys*: an order that does not depend
+    on the order the cluster listed them in."""
+    return sorted(rows, key=lambda row: tuple(row[key] for key in keys))
 
 
 # ── the parts of a survey ─────────────────────────────────────────────────
@@ -186,6 +204,11 @@ def _time(value: Any) -> str | None:
     if isinstance(value, str) and value in ("", "infinite"):
         return value
     return _text(value, _TIME)
+
+
+_NODE_GROUP_ORDER = ("nodes", "cpus", "memory_mb", "gres", "features")
+_TOOL_ORDER = ("name", "kind", "version")
+_FILESYSTEM_ORDER = ("role", "type", "total_bytes", "free_bytes")
 
 
 def _node_group(raw: Any, tally: _Tally) -> dict[str, Any] | None:
@@ -216,16 +239,20 @@ def _partition(raw: Any, tally: _Tally) -> dict[str, Any] | None:
         "available": available,
         "max_time": max_time,
         "default_time": default_time,
-        "node_groups": _rows(
-            raw.get("node_groups"), MAX_NODE_GROUPS, _node_group, tally
+        "node_groups": _ordered(
+            _rows(raw.get("node_groups"), MAX_NODE_GROUPS, _node_group, tally),
+            *_NODE_GROUP_ORDER,
         ),
     }
 
 
 def _partitions(value: Any, tally: _Tally) -> list[dict[str, Any]]:
-    """The partitions, one row per name: a second row of a name is dropped."""
+    """The partitions by name, one row per name. Of several rows of one name
+    the one whose canonical JSON sorts first is kept and the others are
+    dropped, whatever order they came in."""
+    rows = _rows(value, MAX_PARTITIONS, _partition, tally)
     by_name: dict[str, dict[str, Any]] = {}
-    for row in _rows(value, MAX_PARTITIONS, _partition, tally):
+    for row in sorted(rows, key=lambda row: (row["name"], canonical_json(row))):
         if row["name"] in by_name:
             tally.drop()
         else:
@@ -243,9 +270,9 @@ def _module_system(raw: dict[str, Any], tally: _Tally) -> str:
 
 
 def _modules(value: Any, tally: _Tally) -> dict[str, Any]:
-    """Names beyond the cap are counted in the part's own ``dropped`` (the
-    cluster counts its cut there too); a name that does not fit the charset
-    is counted with the dropped rows."""
+    """The module names in lexical order. Names beyond the cap are counted in
+    the part's own ``dropped`` (the cluster counts its cut there too); a name
+    that does not fit the charset is counted with the dropped rows."""
     if not isinstance(value, dict):
         if value is not None:
             tally.drop()
@@ -255,7 +282,7 @@ def _modules(value: Any, tally: _Tally) -> dict[str, Any]:
         if raw_names is not None:
             tally.drop()
         raw_names = []
-    names = [name for name in raw_names if _text(name, _MODULE_NAME) is not None]
+    names = sorted(name for name in raw_names if _text(name, _MODULE_NAME) is not None)
     tally.drop(len(raw_names) - len(names))
     cut = max(0, len(names) - MAX_MODULE_NAMES)
     return {
@@ -318,7 +345,7 @@ def _survey_object(raw: Any) -> dict[str, Any]:
         raise CheckupError("the survey answer names no format")
     if version != SURVEY_FORMAT:
         raise CheckupError(
-            f"survey format {version} is not the format this server reads "
+            "the survey answer is not of the format this server reads "
             f"({SURVEY_FORMAT})"
         )
     return data
@@ -329,8 +356,12 @@ def checked_survey(raw: bytes | str | dict) -> dict:
 
     Unknown keys are left out. A value of the wrong type, outside its
     charset or beyond its cap is dropped and added to ``dropped_rows``
-    (module names beyond their cap go to ``modules.dropped``). Raises
-    :class:`CheckupError` when *raw* is not a JSON object of format 1.
+    (module names beyond their cap go to ``modules.dropped``). Every list is
+    ordered by its own values: partitions by name, node groups by their
+    numbers, gres and features, tools by name and kind, file systems by role,
+    tokens and module names lexically. Raises :class:`CheckupError` when
+    *raw* is not a JSON object of format 1; its text is fixed and quotes
+    nothing of *raw*.
     """
     data = _survey_object(raw)
     tally = _Tally()
@@ -340,9 +371,12 @@ def checked_survey(raw: bytes | str | dict) -> dict:
         "scheduler": _scheduler(data.get("scheduler"), tally),
         "partitions": _partitions(data.get("partitions"), tally),
         "modules": _modules(data.get("modules"), tally),
-        "tools": _rows(data.get("tools"), MAX_TOOLS, _tool, tally),
-        "filesystems": _rows(
-            data.get("filesystems"), MAX_FILESYSTEMS, _filesystem, tally
+        "tools": _ordered(
+            _rows(data.get("tools"), MAX_TOOLS, _tool, tally), *_TOOL_ORDER
+        ),
+        "filesystems": _ordered(
+            _rows(data.get("filesystems"), MAX_FILESYSTEMS, _filesystem, tally),
+            *_FILESYSTEM_ORDER,
         ),
         "dropped_rows": _reported(data, "dropped_rows", tally),
         "errors": _errors(data.get("errors"), tally),
@@ -358,21 +392,87 @@ def _absolute(value: Any) -> bool:
     return isinstance(value, str) and value.startswith("/")
 
 
+def _named(value: Any, allowed: Any) -> bool:
+    return isinstance(value, str) and value in allowed
+
+
+def _lane_kind(site: Any, step: Any) -> bool:
+    """The SSH-submitting executor: ``step_executor.kind: slurm-remote``, or
+    ``slurm`` on a site whose ``scheduler.kind`` is ``slurm-remote`` (the
+    choice of ``build_step_executor``)."""
+    kind = str(getattr(step, "kind", "") or "").strip().lower()
+    scheduler = str(getattr(getattr(site, "scheduler", None), "kind", "") or "")
+    return kind == _REMOTE_LANE or (kind == "slurm" and scheduler == _REMOTE_LANE)
+
+
+def _lane_image(step: Any) -> bool:
+    """A platform step image with an archive name a node loads it from
+    (``RemoteSlurmStepExecutor._lane_image`` refuses every step without)."""
+    from .slurm_step_executor import image_archive_stem
+    from .step_executor import StepExecutionError
+
+    image = getattr(step, "image", "")
+    if not isinstance(image, str) or not image:
+        return False
+    try:
+        image_archive_stem(image)
+    except StepExecutionError:
+        return False
+    return True
+
+
+def _lane_login(site: Any) -> bool:
+    """The login node the lane connects to (``extra.ssh_target``; the
+    executor is not built without it)."""
+    extra = getattr(site, "extra", None)
+    target = extra.get("ssh_target") if isinstance(extra, dict) else None
+    return isinstance(target, str) and bool(target.strip())
+
+
+def _lane_posture(step: Any) -> bool:
+    """The container posture the executor accepts
+    (``RemoteSlurmStepExecutor._check_posture``): a GPU form and a GPU flag
+    the job script renders, a known cgroups mode, and no pids limit on a
+    container without a cgroup of its own."""
+    from .slurm_step_executor import STAGED_GPU_DEVICES, STAGED_GPU_FLAGS
+
+    cgroups = getattr(step, "cgroups", None)
+    pids_limit = getattr(step, "pids_limit", None)
+    if isinstance(pids_limit, bool) or not isinstance(pids_limit, int):
+        return False
+    return (
+        _named(getattr(step, "gpu_form", None), STAGED_GPU_DEVICES)
+        and _named(getattr(step, "gpu_flag", None), STAGED_GPU_FLAGS)
+        and _named(cgroups, _CGROUPS)
+        and not (cgroups == "disabled" and pids_limit > 0)
+    )
+
+
 def _remote_lane(site: Any) -> bool:
-    """Whether the site declares the connected-HPC step lane completely:
-    ``step_executor.remote_enabled``, the SSH-submitting executor
-    (``step_executor.kind: slurm-remote``, or ``slurm`` on a site whose
-    ``scheduler.kind`` is ``slurm-remote``; the choice of
-    ``build_step_executor``), and the four cluster paths the lane refuses to
-    run without. A lane chosen only by a process environment variable is not
-    a site declaration and does not count."""
+    """Whether the site declares everything the connected-HPC step lane
+    refuses to run a step without: ``step_executor.remote_enabled`` (the
+    value True itself), the SSH-submitting executor, the four cluster paths,
+    a platform step image, the login node and a posture the executor
+    accepts. A lane chosen only by a process environment variable is not a
+    site declaration and does not count."""
     step = getattr(site, "step_executor", None)
     if step is None or getattr(step, "remote_enabled", False) is not True:
         return False
-    kind = str(getattr(step, "kind", "") or "").strip().lower()
-    scheduler = str(getattr(getattr(site, "scheduler", None), "kind", "") or "")
-    remote = kind == _REMOTE_LANE or (kind == "slurm" and scheduler == _REMOTE_LANE)
-    return remote and all(_absolute(getattr(step, key, "")) for key in _LANE_PATHS)
+    return (
+        _lane_kind(site, step)
+        and all(_absolute(getattr(step, key, "")) for key in _LANE_PATHS)
+        and _lane_image(step)
+        and _lane_login(site)
+        and _lane_posture(step)
+    )
+
+
+def _service_account_runs(site: Any) -> bool:
+    """Whether the site allows runs under its service account
+    (``scheduler.hpc_access.modes_allowed``). A site that declares no access
+    mode allows none."""
+    hpc = getattr(getattr(site, "scheduler", None), "hpc_access", None)
+    return _SERVICE_ACCOUNT in list(getattr(hpc, "modes_allowed", None) or [])
 
 
 def _rank_modes(site: Any) -> set[tuple[str, str]]:
@@ -402,8 +502,12 @@ def execution_flags(site: Any) -> dict[str, bool]:
     from .step_trust import TOPOLOGY_LANES
 
     lane = site is not None and _remote_lane(site)
-    # Typed resources run only on a lane that renders them as one allocation.
-    modes = _rank_modes(site) if lane and _REMOTE_LANE in TOPOLOGY_LANES else set()
+    # Typed resources run only on a lane that renders them as one allocation,
+    # and only under the service account: a step that goes through a person's
+    # own account is refused when it has typed resources
+    # (step_topology_lane.refuse_gated).
+    typed = lane and _REMOTE_LANE in TOPOLOGY_LANES and _service_account_runs(site)
+    modes = _rank_modes(site) if typed else set()
     return {
         # RemoteSlurmStepExecutor runs a step as one Slurm job on one node;
         # the site declares the lane (_remote_lane).
@@ -412,9 +516,14 @@ def execution_flags(site: Any) -> dict[str, bool]:
         "arrays": False,
         # staged_rank_script renders one allocation over several nodes; a
         # lane partition's profile declares the nodes, a launcher and
-        # parallelism the script starts, and the "host" rank network.
+        # parallelism the script starts, and the "host" rank network. The
+        # flag covers service-account runs only: it is False at a site whose
+        # hpc_access does not allow "service_account", and at a site that
+        # allows both modes a run under a person's own account is still one
+        # node.
         "multi_node": bool(modes),
-        # An MPI world: a startable pair whose parallelism is "mpi". The rank
+        # An MPI world: a startable pair whose parallelism is "mpi", under
+        # the service account as for multi_node. The rank
         # script starts ("srun", "tasks") only, so this is False until
         # RANK_LAUNCH_MODES names an MPI pair and a profile offers it.
         "mpi": any(parallelism == "mpi" for _launcher, parallelism in modes),
@@ -461,7 +570,12 @@ def build_record(
 
 def run_login_survey(executor: Any) -> dict:
     """Run the helper's ``survey`` verb on the login node through *executor*
-    (a ``RemoteSlurmStepExecutor``) and return the checked answer."""
+    (a ``RemoteSlurmStepExecutor``) and return the checked answer.
+
+    A failure of the call raises :class:`CheckupError` with one fixed text.
+    The executor's own message can name the SSH command line (key path,
+    login, host), so it goes to this server's log and never into the error.
+    """
     from .step_executor import StepExecutionError
 
     try:
@@ -469,8 +583,16 @@ def run_login_survey(executor: Any) -> dict:
             "survey", executor.workdir_root, timeout=_SURVEY_TIMEOUT
         )
     except StepExecutionError as exc:
-        raise CheckupError(exc.message) from exc
+        logger.warning("the login survey failed: %s", exc.message)
+        raise CheckupError(_NO_ANSWER) from exc
     return checked_survey(answer)
+
+
+def survey_is_usable(survey: dict) -> bool:
+    """Whether a checked survey may become the site's record. One that could
+    not measure the partitions cannot say which partitions exist, so it does
+    not replace an earlier record."""
+    return "partitions" not in survey["errors"]
 
 
 def _measured_epoch(record: dict) -> float | None:
@@ -511,4 +633,5 @@ __all__ = [
     "execution_flags",
     "is_stale",
     "run_login_survey",
+    "survey_is_usable",
 ]
