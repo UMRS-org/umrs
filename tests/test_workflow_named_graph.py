@@ -163,7 +163,9 @@ def test_a_plan_signs_the_graph_and_the_commit_runs_with_it(wf, graphs):  # noqa
 def test_two_plans_for_two_graphs_are_two_runs(wf, graphs, monkeypatch):  # noqa: F811
     """The plan id is the run's idempotency key."""
     client, store, _ = wf
-    monkeypatch.setattr("umrs.workflow_plans.expires_at_iso", lambda _now: "2999-01-01T00:00:00Z")
+    monkeypatch.setattr(
+        "umrs.workflow_plans.expires_at_iso", lambda _now, **_more: "2999-01-01T00:00:00Z"
+    )
     plans = [_post(client, "plan", named).json() for named in ("g-own", "g-mine", None)]
     assert len({plan["plan_id"] for plan in plans}) == 3
     assert [_commit(client, plan).status_code for plan in plans] == [200] * 3

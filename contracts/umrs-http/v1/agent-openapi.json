@@ -851,6 +851,17 @@
       "JobCommitRequest": {
         "description": "``POST /umrs/jobs/commit`` body: a plan's ``signed`` and ``digest``.",
         "properties": {
+          "approval": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PlanApproval"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Human approval of this exact digest, expiry and scope (agent plans)"
+          },
           "auto": {
             "default": false,
             "description": "True when no person approved this commit: the project's threshold decides",
@@ -1975,6 +1986,40 @@
         "title": "OutputEntry",
         "type": "object"
       },
+      "PlanApproval": {
+        "additionalProperties": false,
+        "description": "Evidence that a person approved one exact agent-originated plan.\n\nThe approver is the verified request identity, never a body field.  No\napproval id or durable approval record is involved.",
+        "properties": {
+          "digest": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Digest",
+            "type": "string"
+          },
+          "expires_at": {
+            "minLength": 1,
+            "title": "Expires At",
+            "type": "string"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope"
+          }
+        },
+        "required": [
+          "digest",
+          "expires_at"
+        ],
+        "title": "PlanApproval",
+        "type": "object"
+      },
       "RAGQueryRequest": {
         "description": "RAG query request.",
         "properties": {
@@ -3057,6 +3102,17 @@
       "WorkflowCommitRequest": {
         "description": "``POST /umrs/workflows/{name}/commit`` body: a plan's ``signed`` dict\nand ``digest`` exactly as ``.../plan`` returned them.",
         "properties": {
+          "approval": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PlanApproval"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Human approval of this exact digest, expiry and scope (agent plans)"
+          },
           "auto": {
             "default": false,
             "description": "An unattended commit: refused unless the project's auto-commit threshold is set and the re-resolved max_gpu_hours is within it",
