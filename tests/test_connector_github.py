@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import urllib.error
+import urllib.parse
 from datetime import datetime, timezone
 
 import pytest
@@ -301,6 +302,44 @@ def test_file_content_request_percent_encodes_path(monkeypatch):
         f"https://api.github.com/repos/owner/repo/contents/{encoded_path}"
         for _, encoded_path in paths
     ]
+
+
+def test_file_content_request_uses_configured_branch(monkeypatch):
+    connector = GitHubConnector()
+    monkeypatch.setattr(
+        connector,
+        "_request",
+        lambda _path, _token, _params=None: {
+            "tree": [{"type": "blob", "path": "README.md", "size": 7, "sha": "abc123"}]
+        },
+    )
+    contents_requests = []
+
+    def urlopen(request, timeout):
+        assert timeout == 30
+        contents_requests.append(request)
+        return io.BytesIO(b"content")
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    config = _tree_config()
+    config.settings["branch"] = "feature/docs"
+
+    documents = list(connector.fetch(config))
+
+    assert len(contents_requests) == 1
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(contents_requests[0].full_url).query)
+    assert query == {"ref": ["feature/docs"]}
+    assert len(documents) == 1
+    document = documents[0]
+    assert document.source_id == "owner/repo/README.md"
+    assert document.title == "README.md"
+    assert document.content == "content"
+    assert document.metadata == {
+        "repo": "owner/repo",
+        "path": "README.md",
+        "branch": "feature/docs",
+        "sha": "abc123",
+    }
 
 
 def test_github_file_content_failure_aborts_sync(monkeypatch):
