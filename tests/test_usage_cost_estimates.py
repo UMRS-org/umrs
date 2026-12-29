@@ -1,4 +1,4 @@
-"""Rate-based cost estimates on usage summary rows."""
+"""Rate-based cost estimates on usage summary and record rows."""
 
 import asyncio
 from types import SimpleNamespace
@@ -8,27 +8,7 @@ from umrs.billing import cost_model
 from umrs.billing.cost_model import ModelPricing, TokenRates, compute_cost
 
 
-def _tokens(row: dict) -> dict:
-    return {
-        "prompt_tokens": int(row.get("total_prompt_tokens") or 0),
-        "completion_tokens": int(row.get("total_completion_tokens") or 0),
-        "cached_read_tokens": int(row.get("total_cached_read_tokens") or 0),
-        "cached_write_tokens": int(row.get("total_cached_write_tokens") or 0),
-        "reasoning_tokens": int(row.get("total_reasoning_tokens") or 0),
-        "audio_tokens": int(row.get("total_audio_tokens") or 0),
-    }
-
-
-def _assert_costed_row(row: dict, original_aggregates: dict, rates: TokenRates) -> None:
-    expected = compute_cost(**_tokens(row), rates=rates)
-    assert row["estimated_cost_usd"] == expected["total_cost"]
-    assert row["cost_breakdown"] == expected
-    assert {
-        key: value for key, value in row.items() if key.startswith("total_")
-    } == original_aggregates
-
-
-def test_summary_rows_include_rate_based_cost_estimates(monkeypatch):
+def _pricing() -> tuple[TokenRates, TokenRates]:
     defaults = TokenRates(
         prompt=2.0,
         completion=4.0,
@@ -45,6 +25,53 @@ def test_summary_rows_include_rate_based_cost_estimates(monkeypatch):
         reasoning=3.5,
         audio=2.0,
     )
+    return defaults, override
+
+
+def _tokens(row: dict) -> dict:
+    return {
+        "prompt_tokens": int(row.get("total_prompt_tokens") or 0),
+        "completion_tokens": int(row.get("total_completion_tokens") or 0),
+        "cached_read_tokens": int(row.get("total_cached_read_tokens") or 0),
+        "cached_write_tokens": int(row.get("total_cached_write_tokens") or 0),
+        "reasoning_tokens": int(row.get("total_reasoning_tokens") or 0),
+        "audio_tokens": int(row.get("total_audio_tokens") or 0),
+    }
+
+
+def _record_tokens(row: dict) -> dict:
+    return {
+        "prompt_tokens": int(row.get("prompt_tokens") or 0),
+        "completion_tokens": int(row.get("completion_tokens") or 0),
+        "cached_read_tokens": int(row.get("cached_read_tokens") or 0),
+        "cached_write_tokens": int(row.get("cached_write_tokens") or 0),
+        "reasoning_tokens": int(row.get("reasoning_tokens") or 0),
+        "audio_tokens": int(row.get("audio_tokens") or 0),
+    }
+
+
+def _assert_record_costed_row(record: dict, original: dict, rates: TokenRates) -> None:
+    expected = compute_cost(**_record_tokens(original), rates=rates)
+    assert record["estimated_cost_usd"] == expected["total_cost"]
+    assert record["cost_breakdown"] == expected
+    assert {
+        key: value
+        for key, value in record.items()
+        if key not in {"estimated_cost_usd", "cost_breakdown"}
+    } == original
+
+
+def _assert_costed_row(row: dict, original_aggregates: dict, rates: TokenRates) -> None:
+    expected = compute_cost(**_tokens(row), rates=rates)
+    assert row["estimated_cost_usd"] == expected["total_cost"]
+    assert row["cost_breakdown"] == expected
+    assert {
+        key: value for key, value in row.items() if key.startswith("total_")
+    } == original_aggregates
+
+
+def test_summary_rows_include_rate_based_cost_estimates(monkeypatch):
+    defaults, override = _pricing()
     monkeypatch.setattr(
         cost_model,
         "load_pricing",
@@ -123,3 +150,99 @@ def test_both_summary_routes_decorate_rows(monkeypatch):
 
     assert own["rows"] == [{"estimated_cost_usd": 0.0}]
     assert admin["rows"] == [{"estimated_cost_usd": 0.0}]
+
+
+def test_record_export_includes_rate_based_cost_estimates(monkeypatch):
+    defaults, override = _pricing()
+    monkeypatch.setattr(
+        cost_model,
+        "load_pricing",
+        lambda: ModelPricing(defaults=defaults, overrides={"priced-model": override}),
+    )
+    rows = [
+        {
+            "id": 11,
+            "event_time": "2026-01-02T03:04:05+00:00",
+            "user_id": "user-a",
+            "project_id": "project-a",
+            "model": "priced-model",
+            "prompt_tokens": 1_000_000,
+            "completion_tokens": 500_000,
+            "total_tokens": 1_500_000,
+            "cached_read_tokens": 200_000,
+            "cached_write_tokens": 100_000,
+            "reasoning_tokens": 50_000,
+            "audio_tokens": 10_000,
+            "accepted_prediction_tokens": 7,
+            "rejected_prediction_tokens": 3,
+            "is_streaming": True,
+            "duration_ms": 123,
+            "status_code": 200,
+        },
+        {
+            "id": 12,
+            "model": "unknown-model",
+            "prompt_tokens": 2_000_000,
+            "completion_tokens": 1_000_000,
+            "cached_read_tokens": 500_000,
+            "cached_write_tokens": 0,
+            "reasoning_tokens": 100_000,
+            "audio_tokens": 0,
+        },
+        {
+            "id": 13,
+            "model": None,
+            "prompt_tokens": 0,
+            "completion_tokens": None,
+            "cached_read_tokens": None,
+        },
+    ]
+    originals = [row.copy() for row in rows]
+    request = SimpleNamespace()
+    pool = object()
+    query_calls = []
+
+    def query_records(*args, **kwargs):
+        query_calls.append((args, kwargs))
+        assert all("estimated_cost_usd" not in row for row in rows)
+        return rows
+
+    monkeypatch.setattr(usage, "_get_pool", lambda _request: pool)
+    monkeypatch.setattr(usage, "_caller", lambda _request: ("user-a", True))
+    monkeypatch.setattr(usage, "_query_records", query_records)
+
+    result = asyncio.run(
+        usage.usage_records(
+            request,
+            user_id="user-a",
+            project_id="project-a",
+            model=None,
+            since=None,
+            until=None,
+            limit=25,
+            offset=50,
+        )
+    )
+
+    assert query_calls == [
+        (
+            (pool,),
+            {
+                "user_id": "user-a",
+                "project_id": "project-a",
+                "model": None,
+                "since": None,
+                "until": None,
+                "limit": 25,
+                "offset": 50,
+            },
+        )
+    ]
+    assert result["limit"] == 25
+    assert result["offset"] == 50
+    for record, original, rates in zip(
+        result["records"], originals, (override, defaults, defaults), strict=True
+    ):
+        _assert_record_costed_row(record, original, rates)
+    assert result["records"][2]["estimated_cost_usd"] == 0
+    assert all(value == 0 for value in result["records"][2]["cost_breakdown"].values())

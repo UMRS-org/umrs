@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath
 
-_IMAGE_MAGIC = {
+_MAGIC = {
     b"\xff\xd8\xff": "image",
     b"\x89PNG\r\n\x1a\n": "image",
     b"GIF87a": "image",
@@ -13,7 +13,13 @@ _IMAGE_MAGIC = {
     b"II*\x00": "image",
     b"MM\x00*": "image",
     b"RIFF": "video",  # may be audio/webp; refined below
+    b"fLaC": "audio",
+    b"OggS": "audio",
+    b"ID3": "audio",
 }
+_RIFF_MODALITIES = {b"WEBP": "image", b"WAVE": "audio"}
+_ISO_BMFF_AUDIO_BRANDS = {b"M4A ", b"M4B ", b"M4P "}
+_MP3_FRAME_SYNC_BYTES = {0xE2, 0xE3, 0xF2, 0xF3, 0xFA, 0xFB}
 _TEXT_EXTENSIONS = {".txt", ".md", ".log", ".csv", ".tsv", ".json", ".yaml", ".yml"}
 _STRUCTURED_EXTENSIONS = {".json", ".csv", ".tsv", ".yaml", ".yml"}
 _DOC_EXTENSIONS = {".pdf", ".pptx", ".ppt"}
@@ -21,6 +27,12 @@ _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", "
 _VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 _AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a"}
 _NOTEBOOK_EXTENSIONS = {".ipynb"}
+_DIRECT_SUFFIX_MODALITIES = {
+    **dict.fromkeys(_DOC_EXTENSIONS, "document"),
+    **dict.fromkeys(_IMAGE_EXTENSIONS, "image"),
+    **dict.fromkeys(_VIDEO_EXTENSIONS, "video"),
+    **dict.fromkeys(_AUDIO_EXTENSIONS, "audio"),
+}
 _CODE_EXTENSIONS = {
     ".py",
     ".pyw",
@@ -58,6 +70,30 @@ _CODE_EXTENSIONS = {
 }
 
 
+def _is_mp3_frame(head: bytes) -> bool:
+    """Recognize a complete MPEG 1/2/2.5 Layer III frame header."""
+    if len(head) < 4 or head[0] != 0xFF or head[1] not in _MP3_FRAME_SYNC_BYTES:
+        return False
+    return (head[2] & 0xF0) != 0xF0 and (head[2] & 0x0C) != 0x0C
+
+
+def _magic_modality(head: bytes) -> str | None:
+    for magic, label in _MAGIC.items():
+        if head.startswith(magic):
+            if magic == b"RIFF":
+                return _RIFF_MODALITIES.get(head[8:12], "video")
+            return label
+    if head.startswith((b"%PDF", b"PK\x03\x04")):
+        return "document"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        if head[8:12] in _ISO_BMFF_AUDIO_BRANDS:
+            return "audio"
+        return "video"
+    if _is_mp3_frame(head):
+        return "audio"
+    return None
+
+
 def detect_modality(filename: str, content: bytes) -> str:
     """Return a coarse modality label for catalog metadata."""
     suffix = PurePosixPath(filename).suffix.lower()
@@ -69,27 +105,13 @@ def detect_modality(filename: str, content: bytes) -> str:
         return "text"
     if suffix in _STRUCTURED_EXTENSIONS:
         return "structured"
-    if suffix in _DOC_EXTENSIONS:
-        return "document"
-    if suffix in _IMAGE_EXTENSIONS:
-        return "image"
-    if suffix in _VIDEO_EXTENSIONS:
-        return "video"
-    if suffix in _AUDIO_EXTENSIONS:
-        return "audio"
+    direct_modality = _DIRECT_SUFFIX_MODALITIES.get(suffix)
+    if direct_modality is not None:
+        return direct_modality
 
-    head = content[:16]
-    for magic, label in _IMAGE_MAGIC.items():
-        if head.startswith(magic):
-            if label == "video" and head[8:12] == b"WEBP":
-                return "image"
-            if label == "video" and head[8:12] == b"WAVE":
-                return "audio"
-            return label
-    if head.startswith(b"%PDF"):
-        return "document"
-    if head.startswith(b"PK\x03\x04"):
-        return "document"
+    magic_modality = _magic_modality(content[:16])
+    if magic_modality is not None:
+        return magic_modality
     try:
         content[:4096].decode("utf-8")
         return "text"

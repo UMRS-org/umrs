@@ -81,11 +81,11 @@ class FederatedSearcher:
         Args:
             query: The search query.
             credentials: Mapping of source_name → credentials dict.
-            sources: Subset of sources to search. None = all.
+            sources: Subset of sources to search. None = all; [] = none.
             limit: Max results per source.
             total_max_results: Max combined results. None = unbounded.
         """
-        target_sources = sources or list(self._sources.keys())
+        target_sources = sources if sources is not None else list(self._sources.keys())
         all_results: list[FederatedResult] = []
 
         for src_name in target_sources:

@@ -26,6 +26,107 @@ def _json_response(payload):
     return io.BytesIO(json.dumps(payload).encode())
 
 
+def test_list_channels_follows_response_metadata_next_cursor(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings["channels"] = []
+    calls = []
+
+    def _api_get(url, _token, params):
+        endpoint = url.rsplit("/", 1)[-1]
+        calls.append((endpoint, dict(params)))
+        if endpoint == "conversations.list":
+            if "cursor" not in params:
+                return {
+                    "channels": [
+                        {"id": "C1", "is_member": True},
+                        {"id": "C0", "is_member": False},
+                    ],
+                    "response_metadata": {"next_cursor": "next-channels"},
+                }
+            assert params["cursor"] == "next-channels"
+            return {"channels": [{"id": "C2", "is_member": True}]}
+
+        channel_id = params["channel"]
+        return {
+            "messages": [
+                {
+                    "ts": f"170000000{channel_id[-1]}.000001",
+                    "user": "u1",
+                    "text": f"{channel_id} message",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+
+    documents = list(connector.fetch(config))
+
+    assert [doc.content for doc in documents] == ["C1 message", "C2 message"]
+    assert calls == [
+        (
+            "conversations.list",
+            {"types": "public_channel,private_channel", "limit": "200"},
+        ),
+        (
+            "conversations.list",
+            {
+                "types": "public_channel,private_channel",
+                "limit": "200",
+                "cursor": "next-channels",
+            },
+        ),
+        ("conversations.history", {"channel": "C1", "limit": "100"}),
+        ("conversations.history", {"channel": "C2", "limit": "100"}),
+    ]
+
+
+@pytest.mark.parametrize("next_cursor", ["", "next-channels"])
+def test_list_channels_stops_on_empty_or_repeated_cursor(monkeypatch, next_cursor):
+    connector = SlackConnector()
+    calls = []
+
+    def _api_get(_url, _token, params):
+        calls.append(dict(params))
+        if len(calls) == 1:
+            return {
+                "channels": [{"id": "C1", "is_member": True}],
+                "response_metadata": {"next_cursor": "next-channels"},
+            }
+        return {
+            "channels": [{"id": "C2", "is_member": True}],
+            "response_metadata": {"next_cursor": next_cursor},
+        }
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+
+    assert connector._list_channels("") == ["C1", "C2"]
+    assert len(calls) == 2
+
+
+def test_slack_channel_page_api_error_is_not_an_empty_sync(monkeypatch):
+    def urlopen(request, timeout):
+        assert request.full_url.startswith("https://slack.com/api/conversations.list?")
+        if "cursor=next-channels" in request.full_url:
+            return _json_response({"ok": False, "error": "ratelimited"})
+        return _json_response(
+            {
+                "ok": True,
+                "channels": [{"id": "C1", "is_member": True}],
+                "response_metadata": {"next_cursor": "next-channels"},
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    config = _config()
+    config.settings["channels"] = []
+
+    with pytest.raises(RuntimeError, match="ratelimited") as exc_info:
+        list(SlackConnector().fetch(config))
+
+    assert str(exc_info.value) == "Slack API error: ratelimited"
+
+
 def test_slack_api_error_is_not_an_empty_sync(monkeypatch):
     def urlopen(request, timeout):
         assert request.full_url.startswith("https://slack.com/api/conversations.history?")
