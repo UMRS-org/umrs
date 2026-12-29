@@ -355,6 +355,7 @@ class CanonicalGraphView:
                         project_id=self._project_id,
                         label=title or node_id,
                         node_type=_canonical_node_type(node_type),
+                        node_class=node_type,
                         content=dict(metadata or {}),
                         graph_id=self._graph_id,
                     )
@@ -428,6 +429,7 @@ class CanonicalGraphView:
                     source_id=src_id,
                     target_id=dst_id,
                     relation_type=canonical_rel,
+                    relation_class=canonical_rel,
                     content=content,
                     graph_id=self._graph_id,
                 )
