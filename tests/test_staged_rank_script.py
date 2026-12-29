@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 from dataclasses import replace
@@ -480,6 +481,53 @@ def test_one_rank_of_a_node_loads_the_image_and_the_lock_is_given_back(cluster):
     assert len([line for line in log if line.startswith("load ")]) == 2
     assert "CONCURRENT LOAD" not in log
     assert not list((cluster["wd"] / "log").glob("node.*.lock"))
+
+
+def test_a_term_during_lock_release_does_not_remove_the_next_ranks_lock(cluster):
+    # Model the next rank acquiring the lock immediately after this rank's
+    # rmdir, then deliver TERM before the old shell can finish releasing it.
+    bin_dir = cluster["wd"].parent / "bin"
+    real_rmdir = shutil.which("rmdir")
+    assert real_rmdir is not None
+    (bin_dir / "rmdir").write_text(
+        f"""#!/bin/bash
+"{real_rmdir}" "$@"
+rc=$?
+if [[ "$1" == *node.0.lock && ! -e "$FAKE_STATE/rmdir-injected" ]]; then
+  : > "$FAKE_STATE/rmdir-injected"
+  mkdir "$1"
+  kill -TERM "$PPID"
+fi
+exit "$rc"
+"""
+    )
+    (bin_dir / "rmdir").chmod(0o755)
+    topology = StepTopology(2, 0, ranks_per_node=2, parallelism="tasks")
+    job = _ranked(
+        topology,
+        workdir=str(cluster["wd"]),
+        image_archive_dir=str(cluster["wd"].parent / "images"),
+        venue_script=str(cluster["wd"].parent / "venue.sh"),
+    )
+    script = cluster["wd"] / "log" / "rank.sh"
+    script.write_text(render_rank_script(job, topology))
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "FAKE_STATE": str(cluster["state"]),
+        "FAKE_PYTHON": sys.executable,
+        "SLURM_JOB_ID": "4242",
+        "SLURM_PROCID": "0",
+        "SLURM_NODEID": "0",
+        "SLURM_LOCALID": "0",
+        "UMRS_STEP_RANK0_HOST": "rank0",
+        "WD": str(cluster["wd"]),
+    }
+    proc = subprocess.run(
+        ["bash", str(script)], env=env, capture_output=True, text=True, timeout=30
+    )
+    assert proc.returncode == 143, proc.stderr
+    assert (cluster["wd"] / "log" / "node.0.lock").is_dir()
 
 
 def test_rank_zero_alone_gets_the_reply_directory(cluster):
