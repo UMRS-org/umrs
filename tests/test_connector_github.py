@@ -265,3 +265,27 @@ def test_github_tree_failure_is_not_a_successful_empty_sync(monkeypatch):
     assert requests == [
         ("/repos/owner/repo/git/trees/main", "token", {"recursive": "1"})
     ]
+
+
+def test_file_content_request_percent_encodes_path(monkeypatch):
+    requests = []
+
+    def urlopen(request, timeout):
+        requests.append(request)
+        return io.BytesIO(b"content")
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    connector = GitHubConnector()
+    paths = [
+        ("docs/a b/#c?d%é.py", "docs/a%20b/%23c%3Fd%25%C3%A9.py"),
+        ("README.md", "README.md"),
+        ("src/main.py", "src/main.py"),
+    ]
+
+    for path, _ in paths:
+        assert connector._fetch_file_content("owner/repo", path, "token") == "content"
+
+    assert [request.full_url for request in requests] == [
+        f"https://api.github.com/repos/owner/repo/contents/{encoded_path}"
+        for _, encoded_path in paths
+    ]
