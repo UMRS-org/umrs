@@ -378,6 +378,13 @@ async def test_write_chunks_stamps_resolved_modality(
         return SimpleNamespace(modalities=space_modalities)
 
     monkeypatch.setattr("umrs.knowledge.embedding_space_guard.require_writer_space", resolve_space)
+    write_chunk = ka._write_chunk
+
+    async def forward_chunk(*args):
+        return await write_chunk(*args)
+
+    # Concurrency tests wrap this writer with positional-only forwarding.
+    monkeypatch.setattr(ka, "_write_chunk", forward_chunk)
     store = _ModalityStore()
     embedded = {"chunks": [{"text": "body", "start": 0, "end": 4}], "vectors": [[0.1]]}
 

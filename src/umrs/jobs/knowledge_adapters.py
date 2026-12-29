@@ -4711,7 +4711,6 @@ async def _write_chunk(
     vector: Any,
     model_name: str,
     tier: _ChunkTier,
-    *,
     modality: str = "text",
 ) -> str | None:
     """One chunk node, its part_of edge and its vector, on ``conn`` (the
@@ -4894,7 +4893,7 @@ async def _write_embedded_chunks(
                 vector,
                 model_name,
                 tier,
-                modality=admitted_modality,
+                admitted_modality,
             )
             for i, (chunk, vector) in enumerate(pairs)
         ]
