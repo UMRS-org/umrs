@@ -17,14 +17,14 @@ import logging
 import time
 from typing import Any, Literal, NamedTuple, NoReturn
 
-from fastapi import APIRouter, Depends, Header
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, Depends, Header, Request
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..jobs.job_events import stamp_origin_session, valid_session_id
 from ..jobs.models import Job, JobStatus, JobType, RestartPolicy
 from ..jobs.store import DuplicateJobError, JobStore, JobStoreError
 from ..knowledge.actors import AGENT_ACTOR, HUMAN_ACTOR
-from .request_headers import caller_actor, session_id_header
+from .request_headers import caller_actor, require_person, session_id_header
 from .typed_errors import PlatformError, raise_typed
 from .workflow_models import WorkflowPlanQuota
 
@@ -57,6 +57,20 @@ class JobPlanRequest(BaseModel):
     )
     priority: int = Field(0, ge=-100, le=100)
     restart_policy: Literal["on_crash", "on_failure", "never"] = "on_crash"
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class PlanApproval(BaseModel):
+    """Evidence that a person approved one exact agent-originated plan.
+
+    The approver is the verified request identity, never a body field.  No
+    approval id or durable approval record is involved.
+    """
+
+    digest: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    expires_at: str = Field(..., min_length=1)
+    scope: dict[str, Any] | None = None
 
     model_config = ConfigDict(extra="forbid")
 
@@ -146,6 +160,19 @@ class JobCommitRequest(BaseModel):
         False,
         description="True when no person approved this commit: the project's threshold decides",
     )
+    approval: PlanApproval | None = Field(
+        default=None,
+        description="Human approval of this exact digest, expiry and scope (agent plans)",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_body_approver(cls, value: Any) -> Any:
+        if isinstance(value, dict) and any(
+            key in value for key in ("approved_by", "approver")
+        ):
+            raise ValueError("approver identity comes from verified headers")
+        return value
 
 
 class JobCommitResponse(BaseModel):
@@ -355,7 +382,14 @@ def _verified(body: JobCommitRequest, caller: PlanCaller) -> JobPlanRequest:
         _refuse(
             "plan_expired", f"plan expired at {signed.get('expires_at')}; plan again"
         )
-    _refuse_attribution_mismatch(signed, caller)
+    if body.approval is None or signed.get("origin_actor") != AGENT_ACTOR:
+        _refuse_attribution_mismatch(signed, caller)
+    else:
+        # Approval changes who decides, never who owns or originates the job.
+        if signed.get("user_id") != caller.user_id:
+            _refuse("plan_mismatch", "the plan was made for another user")
+        if signed.get("project_id") != caller.project_id:
+            _refuse("plan_mismatch", "the plan was made for another project")
     return JobPlanRequest(**{k: signed[k] for k in JobPlanRequest.model_fields})
 
 
@@ -372,6 +406,58 @@ def _refuse_attribution_mismatch(signed: dict[str, Any], caller: PlanCaller) -> 
         if signed.get(name) != theirs:
             kind = name.removesuffix("_id")
             _refuse("plan_mismatch", f"the plan was made for another {kind}")
+
+
+def _approval_scope(signed: dict[str, Any]) -> dict[str, Any] | None:
+    scope = signed.get("scope")
+    return scope if isinstance(scope, dict) and scope else None
+
+
+def _approval_refuse(family: str, name: str, message: str) -> NoReturn:
+    error_family = PlatformError.jobs if family == "jobs" else PlatformError.workflows
+    raise_typed(error_family(name, message))
+
+
+def _verify_approval_binding(
+    signed: dict[str, Any], digest: str, approval: PlanApproval, family: str
+) -> None:
+    """The approval names this plan, not merely some plan by the same caller."""
+    if approval.digest != digest:
+        _approval_refuse(family, "plan_mismatch", "approval is for another plan digest")
+    if approval.expires_at != signed.get("expires_at"):
+        _approval_refuse(family, "plan_mismatch", "approval is for another plan expiry")
+    if approval.scope != _approval_scope(signed):
+        _approval_refuse(family, "plan_mismatch", "approval is for another plan scope")
+
+
+def verify_plan_approval(
+    signed: dict[str, Any],
+    digest: str,
+    approval: PlanApproval | None,
+    *,
+    auto: bool,
+    http_request: Any,
+    approver: str,
+    family: str,
+) -> str | None:
+    """Verify the one human decision an agent plan needs, without storing it."""
+    if signed.get("origin_actor") != AGENT_ACTOR:
+        return None
+    if auto:
+        _approval_refuse(family, "auto_commit_refused", "an agent plan needs human approval")
+    if approval is None:
+        _approval_refuse(family, "plan_required", "an agent plan needs human approval")
+    # Neither an explicit agent actor nor a work-level scope is a person.
+    error_family = PlatformError.jobs if family == "jobs" else PlatformError.workflows
+    require_person(http_request, error_family, "approving an agent plan")
+    _verify_approval_binding(signed, digest, approval, family)
+    from ..workflow_plans import plan_expired
+
+    if plan_expired({"expires_at": approval.expires_at}):
+        _approval_refuse(family, "plan_expired", "the human approval has expired")
+    if not approver.strip():
+        _approval_refuse(family, "forbidden", "a verified human approver is required")
+    return approver.strip()
 
 
 def _refuse_stale(signed: dict[str, Any], fresh: dict[str, Any]) -> None:
@@ -438,7 +524,12 @@ def _answer_existing(
     return _answer(store, job.job_id, plan_id, existing=True)
 
 
-def _start(store: JobStore, fields: dict[str, Any], plan_id: str) -> dict[str, Any]:
+def _start(
+    store: JobStore,
+    fields: dict[str, Any],
+    plan_id: str,
+    approved_by: str | None = None,
+) -> dict[str, Any]:
     """Create and enqueue the job; a commit that lost the race answers the
     winner's job."""
     from .jobs import _autopin_catalog
@@ -450,6 +541,8 @@ def _start(store: JobStore, fields: dict[str, Any], plan_id: str) -> dict[str, A
     if fields["origin_actor"] == AGENT_ACTOR:
         spec["origin_actor"] = AGENT_ACTOR
     stamp_origin_session(spec, fields["origin_session_id"])
+    if approved_by is not None:
+        spec["approved_by"] = approved_by
     try:
         job_id = store.create_job(
             project_id=project_id,
@@ -548,6 +641,7 @@ def register(router: APIRouter) -> None:
     )
     def commit_job(
         request: JobCommitRequest,
+        http_request: Request,
         caller: PlanCaller = Depends(_plan_caller),
         store: JobStore = Depends(get_job_store),
     ) -> dict[str, Any]:
@@ -559,20 +653,35 @@ def register(router: APIRouter) -> None:
         from ..workflow_plans import plan_id_for
 
         planned = _verified(request, caller)
+        approved_by = verify_plan_approval(
+            request.signed,
+            request.digest,
+            request.approval,
+            auto=request.auto,
+            http_request=http_request,
+            approver=caller.user_id,
+            family="jobs",
+        )
         plan_id = plan_id_for(request.digest)
         job = store.get_job_by_idempotency_key(caller.project_id, plan_id)
         # Before the checks: a caller told to plan again would run it twice.
         # A job that was never queued has not run and passes them first.
         if job is not None and job.status != JobStatus.PLANNED:
             return _answer_existing(store, job, request.signed, plan_id)
-        fields = _resolve(planned, caller)
+        resolution_caller = caller
+        if approved_by is not None:
+            resolution_caller = caller._replace(
+                origin_actor=str(request.signed["origin_actor"]),
+                origin_session_id=request.signed.get("origin_session_id"),
+            )
+        fields = _resolve(planned, resolution_caller)
         _refuse_stale(request.signed, fields)
         if request.auto:
             _refuse_auto(_plan_policy(store, caller.project_id), fields)
         if job is not None:
             return _answer_existing(store, job, fields, plan_id)
         _refuse_over_budget(fields)
-        return _start(store, fields, plan_id)
+        return _start(store, fields, plan_id, approved_by)
 
 
 __all__ = [

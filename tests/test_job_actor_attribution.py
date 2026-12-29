@@ -49,7 +49,19 @@ def _check_changed_attribution(server, plan: dict, agent_headers: dict) -> None:
 
 
 def _check_durable_attribution(server, plan: dict, agent_headers: dict) -> None:
-    made = _commit(server, plan, headers=agent_headers)
+    made = server.client.post(
+        "/umrs/jobs/commit",
+        json={
+            "signed": plan["signed"],
+            "digest": plan["digest"],
+            "approval": {
+                "digest": plan["digest"],
+                "expires_at": plan["signed"]["expires_at"],
+                "scope": plan["signed"].get("scope"),
+            },
+        },
+        headers=_h(),
+    )
     assert made.status_code == 200, made.text
     job = server.store.get_job(made.json()["job_id"])
     assert job.spec["origin_actor"] == "agent"

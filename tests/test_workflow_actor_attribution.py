@@ -44,7 +44,22 @@ def test_plan_and_commit_use_the_verified_attribution(
     assert plan["signed"]["origin_actor"] == actor
     assert plan["signed"]["origin_session_id"] == session
 
-    committed = _commit(client, plan, **headers)
+    if actor == "agent":
+        committed = client.post(
+            "/umrs/workflows/relax/commit",
+            json={
+                "signed": plan["signed"],
+                "digest": plan["digest"],
+                "approval": {
+                    "digest": plan["digest"],
+                    "expires_at": plan["signed"]["expires_at"],
+                    "scope": plan["signed"].get("scope"),
+                },
+            },
+            headers=_h(),
+        )
+    else:
+        committed = _commit(client, plan, **headers)
     assert committed.status_code == 200, committed.text
     (job,) = store.jobs.values()
     assert job.spec.get("origin_actor") == ("agent" if actor == "agent" else None)
