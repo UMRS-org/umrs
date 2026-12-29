@@ -72,6 +72,68 @@ def _request_url(
     return f"{base_url}/rest/api/content/search?{urllib.parse.urlencode(params)}"
 
 
+def _ports_match(
+    base: urllib.parse.SplitResult,
+    candidate: urllib.parse.SplitResult,
+) -> bool:
+    try:
+        default_port = 443 if candidate.scheme == "https" else 80
+        candidate_port = candidate.port if candidate.port is not None else default_port
+        base_port = base.port if base.port is not None else default_port
+    except ValueError:
+        return False
+    return candidate_port == base_port
+
+
+def _next_page_url(base_url: str, next_link: Any) -> str | None:
+    if not isinstance(next_link, str) or not next_link:
+        return None
+
+    url = urllib.parse.urljoin(f"{base_url}/", next_link)
+    base = urllib.parse.urlsplit(base_url)
+    candidate = urllib.parse.urlsplit(url)
+    if candidate.scheme not in {"http", "https"} or candidate.scheme != base.scheme:
+        return None
+    if candidate.hostname != base.hostname:
+        return None
+    if not _ports_match(base, candidate):
+        return None
+    return url
+
+
+def _page_start(url: str, fallback: int) -> int:
+    values = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("start")
+    if not values:
+        return fallback
+    try:
+        return int(values[0])
+    except ValueError:
+        return fallback
+
+
+def _next_request(
+    data: dict[str, Any],
+    results: list[dict[str, Any]],
+    base_url: str,
+    space_key: str,
+    last_sync: datetime | None,
+    start: int,
+    limit: int,
+) -> tuple[str, int] | None:
+    next_link = (data.get("_links") or {}).get("next")
+    if next_link:
+        next_url = _next_page_url(base_url, next_link)
+        if next_url is None:
+            return None
+        return next_url, _page_start(next_url, start + limit)
+
+    size = data.get("size", 0)
+    if not results or size < limit:
+        return None
+    start += limit
+    return _request_url(base_url, space_key, last_sync, start, limit), start
+
+
 def _page_document(
     page: dict[str, Any],
     base_url: str,
@@ -148,24 +210,25 @@ class ConfluenceConnector(Connector):
         start = _start_offset(checkpoint)
         limit = 25
 
-        while True:
-            url = _request_url(base_url, space_key, last_sync, start, limit)
+        url = _request_url(base_url, space_key, last_sync, start, limit)
+        requested_urls: set[str] = set()
+        while url not in requested_urls:
+            requested_urls.add(url)
             data = self._api_get(url, email, api_token)
 
             results = data.get("results", [])
-            if not results:
-                break
-
             for page in results:
                 doc = _page_document(page, base_url, last_sync)
                 if doc is not None:
                     yield doc
 
             # Pagination
-            size = data.get("size", 0)
-            if size < limit:
+            next_request = _next_request(
+                data, results, base_url, space_key, last_sync, start, limit
+            )
+            if next_request is None:
                 break
-            start += limit
+            url, start = next_request
 
     def document_checkpoint_cursor(self, document: Document) -> str | None:
         if document.last_modified is None:
