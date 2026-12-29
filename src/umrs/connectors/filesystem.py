@@ -102,7 +102,7 @@ class FilesystemConnector(Connector):
         root = Path(config.settings["root_path"])
         resolved_root = root.resolve()
         extensions = {
-            extension.lower()
+            f".{extension.lower().removeprefix('.')}"
             for extension in config.settings.get("extensions", _DEFAULT_EXTENSIONS)
         }
         max_size = config.settings.get("max_file_size", _MAX_FILE_SIZE)
