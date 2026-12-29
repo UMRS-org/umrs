@@ -82,7 +82,7 @@ def _normalize_metric(name: Any, default: str) -> str:
 def _score(metric: str, expected: str, output: str) -> float:
     """Deterministic row-score. Never a fuzzy score beyond [0,1] boundary mark."""
     if metric == "exact_trim":
-        return 1.0 if expected.strip() == output.strip() else 0.0
+        return 1.0 if expected.strip().casefold() == output.strip().casefold() else 0.0
     if metric == "contains":
         return 1.0 if expected.strip() in output else 0.0
     if metric == "regex":
