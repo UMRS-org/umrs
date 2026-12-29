@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 from umrs.connectors import ConnectorConfig, ConnectorType, SyncCheckpoint
@@ -79,6 +80,31 @@ def test_filesystem_normalizes_configured_extensions(tmp_path):
         "lower.md": "lower.md",
         "UPPER.MD": "UPPER.MD",
     }
+
+
+def test_filesystem_honors_max_files(tmp_path, monkeypatch):
+    filenames = {"first.txt", "second.txt", "third.txt"}
+    for filename in filenames:
+        (tmp_path / filename).write_text(filename, encoding="utf-8")
+    config = _config(tmp_path)
+    config.settings["max_files"] = 2
+    read_filenames = []
+    original_read_text = Path.read_text
+
+    def tracked_read_text(path, *args, **kwargs):
+        read_filenames.append(path.name)
+        if len(read_filenames) > 2:
+            raise AssertionError("max_files did not prevent the third file read")
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", tracked_read_text)
+
+    documents = list(FilesystemConnector().fetch(config))
+
+    assert len(documents) == 2
+    assert len(read_filenames) == 2
+    assert {document.source_id for document in documents} == set(read_filenames)
+    assert set(read_filenames) < filenames
 
 
 def test_filesystem_skips_symlink_outside_root(tmp_path):
