@@ -10,8 +10,15 @@ from umrs_protocol.workflows import WORKFLOW_TOOL_HELP
 from .operations import Operation
 
 
-def _string(description: str = "") -> dict[str, Any]:
-    return {"type": "string", "description": description}
+def _string(
+    description: str = "", *, min_length: int | None = None, max_length: int | None = None
+) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "string", "description": description}
+    if min_length is not None:
+        schema["minLength"] = min_length
+    if max_length is not None:
+        schema["maxLength"] = max_length
+    return schema
 
 
 def _integer(
@@ -158,10 +165,112 @@ def _compute_operations() -> list[Operation]:
     ]
 
 
+def _knowledge_search_operation(name: str, *, legacy: bool = False) -> Operation:
+    q = _string("Free-text query (1–512 characters).")
+    limit = _integer("Maximum hits (1–100).", 1)
+    if not legacy:
+        q = _string(
+            "Free-text query (1–512 characters).", min_length=1, max_length=512
+        )
+        limit = _integer("Maximum hits (1–100).", 1, 100)
+    return _operation(
+        name,
+        "GET",
+        "/umrs/knowledge/query",
+        "Search project catalog, graph, embedding, and RAG knowledge lanes.",
+        {
+            "q": q,
+            "project_id": _string(),
+            "scope": {
+                "type": "string",
+                "enum": ["catalog", "knowledge_graph", "embeddings", "rag", "all"],
+            },
+            "graphs": _string("Comma-separated graph IDs/names to include."),
+            "exclude_graphs": _string("Comma-separated graph IDs/names to exclude."),
+            "limit": limit,
+        },
+        required=("q",),
+    )
+
+
 def _knowledge_read_operations() -> list[Operation]:
     graph_id = _string("Knowledge graph identifier.")
     node_id = _string("Node identifier within the graph.")
     return [
+        _body_operation(
+            "kg_find",
+            "/umrs/knowledge/graphs/{graph_id}/find",
+            "Find typed nodes in one readable graph with bounded filters and an opaque cursor.",
+            {
+                "graph_id": graph_id,
+                "class": _string("Node class name.", min_length=1, max_length=200),
+                "node_type": _string(
+                    "Optional node-type filter.", min_length=1, max_length=40
+                ),
+                "q": _string("Optional free-text filter.", min_length=1, max_length=200),
+                "where": {
+                    "type": "array",
+                    "description": "Attribute comparisons (at most 20 terms).",
+                    "maxItems": 20,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "attribute": _string(
+                                "Attribute name.", min_length=1, max_length=200
+                            ),
+                            "op": {
+                                "type": "string",
+                                "enum": [
+                                    "eq",
+                                    "ne",
+                                    "lt",
+                                    "le",
+                                    "gt",
+                                    "ge",
+                                    "in",
+                                    "exists",
+                                    "prefix",
+                                ],
+                            },
+                            "value": {},
+                        },
+                        "required": ["attribute"],
+                        "additionalProperties": False,
+                    },
+                },
+                "related": {
+                    "type": "object",
+                    "description": "Require a relation to one node in the same graph.",
+                    "properties": {
+                        "node": _string("Related node ID.", min_length=1, max_length=256),
+                        "rel": _string("Relation type.", min_length=1, max_length=200),
+                        "direction": {
+                            "type": "string",
+                            "enum": ["outgoing", "incoming", "both"],
+                        },
+                    },
+                    "required": ["node"],
+                    "additionalProperties": False,
+                },
+                "cols": {
+                    "type": "array",
+                    "description": "Attributes to return (at most 8).",
+                    "items": {"type": "string"},
+                    "maxItems": 8,
+                },
+                "sort": _string("Optional typed sort expression.", min_length=1, max_length=201),
+                "limit": _integer("Maximum rows (1–50).", 1, 50),
+                "cursor": _string(
+                    "Opaque next_cursor returned by the server.", max_length=200
+                ),
+                "include_invalidated": _boolean(
+                    "Include invalidated versions when the caller has review access."
+                ),
+            },
+            ("graph_id",),
+            path_fields=("graph_id",),
+        ),
+        _knowledge_search_operation("kg_search"),
         _operation(
             "kg_node",
             "GET",
@@ -314,26 +423,7 @@ def _knowledge_operations() -> list[Operation]:
                 "edge_limit": "query",
             },
         ),
-        _operation(
-            "knowledge_query",
-            "GET",
-            "/umrs/knowledge/query",
-            "Search project catalog, graph, embedding, and RAG knowledge lanes.",
-            {
-                "q": _string("Free-text query (1–512 characters)."),
-                "project_id": _string(),
-                "scope": {
-                    "type": "string",
-                    "enum": ["catalog", "knowledge_graph", "embeddings", "rag", "all"],
-                },
-                "graphs": _string("Comma-separated graph IDs/names to include."),
-                "exclude_graphs": _string(
-                    "Comma-separated graph IDs/names to exclude."
-                ),
-                "limit": _integer("Maximum hits (1–100).", 1),
-            },
-            required=("q",),
-        ),
+        _knowledge_search_operation("knowledge_query", legacy=True),
         _body_operation(
             "knowledge_propose",
             "/umrs/knowledge/graphs/{graph_id}/proposals",

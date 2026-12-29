@@ -72,8 +72,9 @@ def test_agent_mcp_builds_and_smokes_native_wheels_outside_the_checkout(agent_jo
         "unset PYTHONPATH",
         "uv pip check --python",
         "skills export exported-skills",
-        "len(safe.operations) == 35",
-        "len(elevated.operations) == 46",
+        "len(safe.operations) == 37",
+        "len(elevated.operations) == 48",
+        '"kg_find", "kg_search", "knowledge_query"',
         "workflow_commit",
         "workflows/references/workflow-bundle.md",
     ):

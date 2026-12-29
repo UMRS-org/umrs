@@ -162,6 +162,8 @@ def test_inventory_covers_umrs_agent_capabilities_without_companion_only_tools()
         "model_list",
         "rag_query",
         "knowledge_query",
+        "kg_find",
+        "kg_search",
         "kg_node",
         "kg_neighbors",
         "knowledge_propose",
@@ -169,7 +171,7 @@ def test_inventory_covers_umrs_agent_capabilities_without_companion_only_tools()
         "mcp_invoke",
         "skill_get",
     } <= names
-    assert len(names) == 46
+    assert len(names) == 48
     assert not {"workflow_commit", "job_commit"} & names
     assert "rag_upload" not in names
     assert "knowledge_proposal_decide" not in names
@@ -372,6 +374,169 @@ def test_kg_node_and_neighbors_forward_bounded_safe_reads(tmp_path, monkeypatch)
     ]
 
 
+def test_kg_find_and_search_forward_typed_and_legacy_queries(tmp_path, monkeypatch):
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"read_only": True}), encoding="utf-8")
+    monkeypatch.setenv("UMRS_WORKFLOW_POLICY_FILE", str(policy))
+    transport = FakeTransport()
+    server = _server(transport, max_risk="safe")
+    find_body = {
+        "class": "Claim",
+        "node_type": "claim",
+        "q": "kinase",
+        "where": [{"attribute": "confidence", "op": "ge", "value": 0.8}],
+        "related": {"node": "node-1", "rel": "supports", "direction": "outgoing"},
+        "cols": ["name", "confidence"],
+        "sort": "-confidence",
+        "limit": 25,
+        "cursor": "opaque-server-cursor",
+        "include_invalidated": True,
+    }
+    search_query = {
+        "q": "kinase inhibitor",
+        "project_id": "project-1",
+        "scope": "knowledge_graph",
+        "graphs": "graph-1,graph-2",
+        "exclude_graphs": "graph-3",
+        "limit": 7,
+    }
+
+    found = server.call_tool("kg_find", {"graph_id": "graph 1", **find_body})
+    searched = server.call_tool("kg_search", search_query)
+    legacy = server.call_tool("knowledge_query", search_query)
+
+    assert found.is_error is False
+    assert searched.is_error is False
+    assert legacy.is_error is False
+    assert searched.to_mcp() == legacy.to_mcp()
+    assert transport.calls == [
+        (
+            "POST",
+            "/umrs/knowledge/graphs/graph%201/find",
+            {"params": None, "json_body": find_body},
+        ),
+        (
+            "GET",
+            "/umrs/knowledge/query",
+            {"params": search_query, "json_body": None},
+        ),
+        (
+            "GET",
+            "/umrs/knowledge/query",
+            {"params": search_query, "json_body": None},
+        ),
+    ]
+
+
+def test_kg_find_and_search_schemas_mirror_current_routes():
+    operations = {operation.name: operation for operation in _server().operations}
+    find = operations["kg_find"]
+    search = operations["kg_search"]
+    legacy = operations["knowledge_query"]
+
+    assert (find.method, find.path, find.risk, find.has_body) == (
+        "POST",
+        "/umrs/knowledge/graphs/{graph_id}/find",
+        "safe",
+        True,
+    )
+    assert set(find.input_schema["properties"]) == {
+        "graph_id",
+        "class",
+        "node_type",
+        "q",
+        "where",
+        "related",
+        "cols",
+        "sort",
+        "limit",
+        "cursor",
+        "include_invalidated",
+    }
+    assert (
+        find.input_schema["properties"]["limit"],
+        find.input_schema["properties"]["cursor"]["maxLength"],
+    ) == (
+        {
+            "type": "integer",
+            "description": "Maximum rows (1–50).",
+            "minimum": 1,
+            "maximum": 50,
+        },
+        200,
+    )
+    assert (set(search.input_schema["properties"]), search.locations) == (
+        set(legacy.input_schema["properties"]),
+        legacy.locations,
+    )
+    assert (search.method, search.path, search.risk, search.has_body) == (
+        "GET",
+        "/umrs/knowledge/query",
+        "safe",
+        False,
+    )
+    assert set(search.input_schema["properties"]) == {
+        "q",
+        "project_id",
+        "scope",
+        "graphs",
+        "exclude_graphs",
+        "limit",
+    }
+    assert (
+        search.input_schema["properties"]["q"],
+        search.input_schema["properties"]["limit"],
+    ) == (
+        {
+            "type": "string",
+            "description": "Free-text query (1–512 characters).",
+            "minLength": 1,
+            "maxLength": 512,
+        },
+        {
+            "type": "integer",
+            "description": "Maximum hits (1–100).",
+            "minimum": 1,
+            "maximum": 100,
+        },
+    )
+
+
+def test_knowledge_query_retains_legacy_validation_and_forwards_to_server():
+    operations = {operation.name: operation for operation in _server().operations}
+    legacy = operations["knowledge_query"]
+    search = operations["kg_search"]
+    assert legacy.input_schema["properties"]["q"] == {
+        "type": "string",
+        "description": "Free-text query (1–512 characters).",
+    }
+    assert legacy.input_schema["properties"]["limit"] == {
+        "type": "integer",
+        "description": "Maximum hits (1–100).",
+        "minimum": 1,
+    }
+    assert (
+        search.input_schema["required"],
+        search.input_schema["additionalProperties"],
+    ) == (legacy.input_schema["required"], legacy.input_schema["additionalProperties"])
+
+    transport = FakeTransport()
+    server = _server(transport)
+    queries = (
+        {"q": ""},
+        {"q": "x" * 513},
+        {"q": "kinase", "limit": 101},
+    )
+    for query in queries:
+        result = server.call_tool("knowledge_query", query)
+        assert result.is_error is False
+
+    assert transport.calls == [
+        ("GET", "/umrs/knowledge/query", {"params": query, "json_body": None})
+        for query in queries
+    ]
+
+
 @pytest.mark.parametrize(
     ("name", "arguments"),
     [
@@ -388,6 +553,59 @@ def test_kg_reads_reject_invalid_arguments_before_transport(name, arguments):
     request = {"graph_id": "graph-1", "node_id": "node-1", **arguments}
 
     result = _server(transport).call_tool(name, request)
+
+    assert result.is_error is True
+    assert "Invalid arguments" in result.text
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("kg_find", {"graph_id": "graph-1", "where": {"attribute": "name"}}),
+        (
+            "kg_find",
+            {"graph_id": "graph-1", "where": [{"op": "eq", "value": "x"}]},
+        ),
+        (
+            "kg_find",
+            {
+                "graph_id": "graph-1",
+                "where": [
+                    {"attribute": "name", "op": "eq", "value": "x", "unknown": True}
+                ],
+            },
+        ),
+        ("kg_find", {"graph_id": "graph-1", "related": []}),
+        ("kg_find", {"graph_id": "graph-1", "related": {"rel": "cites"}}),
+        (
+            "kg_find",
+            {
+                "graph_id": "graph-1",
+                "related": {"node": "node-1", "rel": "cites", "direction": "sideways"},
+            },
+        ),
+        ("kg_find", {"graph_id": "graph-1", "limit": 0}),
+        ("kg_find", {"graph_id": "graph-1", "limit": 51}),
+        ("kg_find", {"graph_id": "graph-1", "cursor": 20}),
+        ("kg_find", {"graph_id": "graph-1", "cursor": "x" * 201}),
+        ("kg_find", {"graph_id": "graph-1", "offset": 0}),
+        ("kg_find", {"graph_id": "graph-1", "mode": "all"}),
+        ("kg_find", {"graph_id": "graph-1", "graph_ids": ["graph-1"]}),
+        ("kg_search", {"q": ""}),
+        ("kg_search", {"q": "x" * 513}),
+        ("kg_search", {"q": "kinase", "limit": 0}),
+        ("kg_search", {"q": "kinase", "limit": 101}),
+        ("kg_search", {"q": "kinase", "offset": 0}),
+        ("kg_search", {"q": "kinase", "mode": "all"}),
+        ("kg_search", {"q": "kinase", "graph_ids": ["graph-1"]}),
+        ("knowledge_query", {"q": "kinase", "unknown": True}),
+    ],
+)
+def test_kg_find_and_search_reject_invalid_arguments_before_transport(name, arguments):
+    transport = FakeTransport()
+
+    result = _server(transport).call_tool(name, arguments)
 
     assert result.is_error is True
     assert "Invalid arguments" in result.text
@@ -1012,7 +1230,10 @@ def test_real_stdio_round_trip_has_only_json_on_stdout(tmp_path):
     assert len(lines) == 3
     messages = [json.loads(line) for line in lines]
     assert [message["id"] for message in messages] == [1, 2, 3]
-    assert len(messages[1]["result"]["tools"]) == 35
+    assert len(messages[1]["result"]["tools"]) == 37
+    assert {"kg_find", "kg_search", "knowledge_query"} <= {
+        tool["name"] for tool in messages[1]["result"]["tools"]
+    }
     assert "endpoint_provision" in messages[2]["result"]["contents"][0]["text"]
 
 
@@ -1038,7 +1259,7 @@ def test_safe_default_and_explicit_elevated_inventory():
         mutations.isdisjoint(safe_names),
         mutations <= elevated_names,
         {"job_events", "job_receipt", "model_get", "workflow_executions"} <= safe_names,
-    ) == (35, 46, True, True, True)
+    ) == (37, 48, True, True, True)
 
 
 def test_nested_schema_validation_sends_no_http_request():
