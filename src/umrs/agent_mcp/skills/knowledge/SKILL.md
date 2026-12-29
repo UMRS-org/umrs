@@ -9,8 +9,14 @@ description: Query UMRS knowledge and prepare governed knowledge/RAG ingestion.
 
 - `knowledge_graph_list` discovers relevant graphs; inspect one with
   `knowledge_graph_get` or bounded `knowledge_graph_content`.
-- `knowledge_query` searches the project knowledge lanes. Honor graph include
-  and exclude filters literally and report graph provenance.
+- `kg_node` reads one node by graph and node ID, with optional relation and
+  review projections. `kg_neighbors` reads only a filtered, bounded one-hop
+  page: choose `direction` and `collapse`, then pass the returned
+  `next_cursor` back as `offset`; `limit` is 0–100. Neither read traverses or
+  substitutes the whole graph.
+- `knowledge_query` remains the compatibility search across project knowledge
+  lanes. Honor graph include and exclude filters literally and report graph
+  provenance.
 - `rag_list_documents` and `rag_get_document` inspect the RAG corpus;
   `rag_query` answers with an adaptive retrieval policy chosen by UMRS.
 - `skill_list` and `skill_get` read reviewed server-registered procedures.

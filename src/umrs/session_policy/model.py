@@ -10,15 +10,16 @@ Rule document (every key optional; ``null`` = no limit at this layer)::
     {"web": {"allow": [...], "domains": [...], "suggested_domains": [...]},
      "lifetime": {"idle_s": int, "wall_clock_s": int},
      "budget": {"tokens_per_day_user": int, "tokens_per_day_project": int,
-                "rpm_user": int, "usd_per_day_user": float},
+                "rpm_user": int, "usd_per_day_user": float,
+                "usd_per_day_project": float},
      "sessions": {"concurrent_user": int, "concurrent_project": int},
      "placement": {"labels": ["key", "key=value", ...]},
      "mcp": {"max_instances": int}}
 
 Counts and token budgets are integers >= 1 or ``null`` (no limit): ``0`` is
 refused (``sessionpolicy.invalid``) rather than read as either "no limit" or
-"block", and every enforcer reads a value through :func:`limit_value`. The
-USD budget is a positive finite number or ``null``.
+"block", and every enforcer reads a value through :func:`limit_value`. USD
+budgets are positive finite numbers or ``null``.
 
 ``web.domains`` is a domain CAP (squid ``dstdomain`` entries); an empty
 list is the same as no cap. ``web.suggested_domains`` is a hint for the
@@ -62,6 +63,7 @@ RULE_FIELDS: dict[str, dict[str, str]] = {
         "tokens_per_day_project": "count",
         "rpm_user": "count",
         "usd_per_day_user": "usd",
+        "usd_per_day_project": "usd",
     },
     "sessions": {"concurrent_user": "count", "concurrent_project": "count"},
     "placement": {"labels": "labels"},

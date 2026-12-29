@@ -35,6 +35,13 @@ _DEFAULT_MAX_PAGES = 100
 _DEFAULT_MAX_DEPTH = 2
 
 
+class _NotModified:
+    """Internal marker distinguishing HTTP 304 from other skipped pages."""
+
+
+_NOT_MODIFIED = _NotModified()
+
+
 def _strip_html(html: str) -> str:
     """Rudimentary HTML → text."""
     text = re.sub(
@@ -81,7 +88,7 @@ def _enqueue_links(
             queue.append((link, depth + 1))
 
 
-def _download_page(url: str, last_sync: datetime | None) -> str | None:
+def _download_page(url: str, last_sync: datetime | None) -> str | None | _NotModified:
     headers = {"User-Agent": "umrs-connector/1.0"}
     if last_sync is not None:
         headers["If-Modified-Since"] = email.utils.format_datetime(
@@ -90,6 +97,8 @@ def _download_page(url: str, last_sync: datetime | None) -> str | None:
     try:
         req = urllib.request.Request(url, headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status == 304:
+                return _NOT_MODIFIED
             if resp.status != 200:
                 return None
             ctype = resp.headers.get("Content-Type", "")
@@ -98,11 +107,28 @@ def _download_page(url: str, last_sync: datetime | None) -> str | None:
             return resp.read(_MAX_PAGE_SIZE).decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         if exc.code == 304:
-            return None
+            return _NOT_MODIFIED
         logger.debug("Crawl skip %s: %s", url, exc)
     except Exception as exc:
         logger.debug("Crawl skip %s: %s", url, exc)
     return None
+
+
+def _download_for_fetch(
+    url: str,
+    last_sync: datetime | None,
+    depth: int,
+    max_depth: int,
+    has_page_capacity: bool,
+) -> tuple[str | None, bool]:
+    """Return HTML and whether it may only be used to recover links."""
+    raw = _download_page(url, last_sync)
+    if raw is not _NOT_MODIFIED:
+        return (raw if isinstance(raw, str) else None), False
+    if last_sync is None or depth >= max_depth or not has_page_capacity:
+        return None, False
+    raw = _download_page(url, None)
+    return (raw if isinstance(raw, str) else None), True
 
 
 class WebCrawlConnector(Connector):
@@ -149,8 +175,18 @@ class WebCrawlConnector(Connector):
             if parsed.netloc != allowed_domain:
                 continue
 
-            raw = _download_page(url, checkpoint.last_sync if checkpoint else None)
+            raw, links_only = _download_for_fetch(
+                url,
+                checkpoint.last_sync if checkpoint else None,
+                depth,
+                max_depth,
+                len(visited) < max_pages,
+            )
             if raw is None:
+                continue
+
+            if links_only:
+                _enqueue_links(queue, raw, url, depth, max_depth, visited)
                 continue
 
             text = _strip_html(raw)

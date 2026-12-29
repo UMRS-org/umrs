@@ -14,10 +14,14 @@ def _string(description: str = "") -> dict[str, Any]:
     return {"type": "string", "description": description}
 
 
-def _integer(description: str = "", minimum: int | None = None) -> dict[str, Any]:
+def _integer(
+    description: str = "", minimum: int | None = None, maximum: int | None = None
+) -> dict[str, Any]:
     schema: dict[str, Any] = {"type": "integer", "description": description}
     if minimum is not None:
         schema["minimum"] = minimum
+    if maximum is not None:
+        schema["maximum"] = maximum
     return schema
 
 
@@ -150,6 +154,73 @@ def _compute_operations() -> list[Operation]:
                 "limit": _integer("Maximum keys (1–1000).", 1),
             },
             required=("bucket",),
+        ),
+    ]
+
+
+def _knowledge_read_operations() -> list[Operation]:
+    graph_id = _string("Knowledge graph identifier.")
+    node_id = _string("Node identifier within the graph.")
+    return [
+        _operation(
+            "kg_node",
+            "GET",
+            "/umrs/knowledge/graphs/{graph_id}/nodes/{node_id}",
+            "Read one knowledge-graph node and its bounded incident-edge groups.",
+            {
+                "graph_id": graph_id,
+                "node_id": node_id,
+                "rels": _string("Optional comma-separated relation filters."),
+                "review": _boolean("Include the bounded review projection."),
+            },
+            required=("graph_id", "node_id"),
+            locations={
+                "graph_id": "path",
+                "node_id": "path",
+                "rels": "query",
+                "review": "query",
+            },
+        ),
+        _operation(
+            "kg_neighbors",
+            "GET",
+            "/umrs/knowledge/graphs/{graph_id}/neighbors",
+            "Read one bounded page of one-hop knowledge-graph neighbors.",
+            {
+                "graph_id": graph_id,
+                "node_id": node_id,
+                "rel": _string("Optional relation filter."),
+                "node_type": _string("Optional neighbor node-type filter."),
+                "direction": {
+                    "type": "string",
+                    "enum": ["outgoing", "incoming", "both"],
+                    "default": "both",
+                    "description": "Direction of incident edges to read.",
+                },
+                "collapse": {
+                    "type": "string",
+                    "enum": ["edge", "neighbor"],
+                    "default": "edge",
+                    "description": "Return one row per edge or collapse rows by neighbor.",
+                },
+                "offset": _integer(
+                    "Zero-based row offset; pass the previous next_cursor.", 0
+                ),
+                "limit": _integer(
+                    "Maximum rows to return, from 0 through 100.", 0, 100
+                ),
+            },
+            required=("graph_id", "node_id"),
+            locations={
+                "graph_id": "path",
+                "node_id": "query",
+                "rel": "query",
+                "node_type": "query",
+                "direction": "query",
+                "collapse": "query",
+                "offset": "query",
+                "limit": "query",
+            },
         ),
     ]
 
@@ -340,6 +411,7 @@ def _knowledge_operations() -> list[Operation]:
 def manual_operations(generated: list[Operation]) -> list[Operation]:
     operations = _platform_operations() + _compute_operations()
     operations += _extension_operations() + _knowledge_operations()
+    operations += _knowledge_read_operations()
     run = next(
         (operation for operation in generated if operation.name == "workflow_run"), None
     )

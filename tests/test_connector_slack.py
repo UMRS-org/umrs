@@ -71,6 +71,67 @@ def test_slack_thread_reply_api_error_is_not_an_empty_sync(monkeypatch):
     assert str(exc_info.value) == "Slack API error: ratelimited"
 
 
+def test_slack_max_messages_stops_history_pagination(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings["channels"] = ["C1"]
+    config.settings["max_messages"] = 1
+    calls = []
+
+    def _api_get(url, _token, params):
+        assert url.endswith("/conversations.history")
+        calls.append(dict(params))
+        if params.get("cursor"):
+            return {"messages": [], "has_more": False}
+        channel_id = params["channel"]
+        return {
+            "messages": [
+                {
+                    "ts": "1700000003.000003",
+                    "user": "u1",
+                    "text": f"{channel_id} first",
+                },
+                {
+                    "ts": "1700000002.000002",
+                    "user": "u2",
+                    "text": f"{channel_id} second",
+                },
+                {
+                    "ts": "1700000001.000001",
+                    "user": "u3",
+                    "text": f"{channel_id} third",
+                },
+            ],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "next-history"},
+        }
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+
+    documents = list(connector.fetch(config))
+
+    assert [doc.content for doc in documents] == ["C1 first"]
+    assert calls == [{"channel": "C1", "limit": "100"}]
+
+    config.settings["max_messages"] = 0
+    calls.clear()
+
+    assert list(connector.fetch(config)) == []
+    assert calls == []
+
+    config.settings["channels"] = ["C1", "C2"]
+    config.settings["max_messages"] = 1
+    calls.clear()
+
+    documents = list(connector.fetch(config))
+
+    assert [doc.content for doc in documents] == ["C1 first", "C2 first"]
+    assert calls == [
+        {"channel": "C1", "limit": "100"},
+        {"channel": "C2", "limit": "100"},
+    ]
+
+
 def test_slack_sync_persists_greatest_timestamp_and_reuses_it(monkeypatch):
     connector, calls, store, runner = _run_first_slack_sync(monkeypatch)
     _assert_first_sync(store, calls)

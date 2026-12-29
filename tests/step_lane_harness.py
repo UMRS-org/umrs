@@ -135,7 +135,11 @@ def sbatch(args):
                                     "comment": comment.group(1) if comment else "",
                                     "partition": partition_of(script),
                                     "account": account_of(script),
-                                    "request": request_lines(script)}
+                                    "request": request_lines(script),
+                                    "directives": [x for x in script.splitlines()
+                                                   if x.startswith("#SBATCH ")],
+                                    "srun": [x.strip() for x in script.splitlines()
+                                             if x.strip().startswith("srun ")]}
     if beh.get("sbatch_rc", 0):
         sys.stderr.write(beh.get("sbatch_err", "sbatch: error: Socket timed out on send/recv"))
         sys.exit(beh["sbatch_rc"])

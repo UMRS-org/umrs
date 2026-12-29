@@ -125,3 +125,49 @@ def test_incremental_sync_sends_if_modified_since_and_skips_not_modified(
         "Tue, 02 Jan 2024 03:04:05 GMT"
     ] * 3
     assert [document.url for document in documents] == [_START_URL, _LATER_URL]
+
+
+def test_incremental_crawl_traverses_links_when_start_page_is_not_modified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests = []
+    pages = {
+        _START_URL: (
+            '<html><title>Home</title><a href="/unchanged">Unchanged</a>'
+            '<a href="/later">Later</a></html>'
+        ),
+        _LATER_URL: "<html><title>Later</title><p>Changed page</p></html>",
+    }
+
+    def urlopen(request: urllib.request.Request, timeout: int) -> _Response:
+        assert timeout == 15
+        requests.append(request)
+        if request.full_url in {_START_URL, _UNCHANGED_URL} and _header(
+            request, "If-Modified-Since"
+        ):
+            raise urllib.error.HTTPError(request.full_url, 304, "Not Modified", hdrs=None, fp=None)
+        return _Response(pages[request.full_url])
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    checkpoint = SyncCheckpoint(
+        connector_name="web-crawl-test",
+        last_sync=datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+    )
+    config = _config()
+    config.settings["max_pages"] = 3
+
+    documents = list(WebCrawlConnector().fetch(config, checkpoint))
+
+    assert [request.full_url for request in requests] == [
+        _START_URL,
+        _START_URL,
+        _UNCHANGED_URL,
+        _LATER_URL,
+    ]
+    assert [_header(request, "If-Modified-Since") for request in requests] == [
+        "Tue, 02 Jan 2024 03:04:05 GMT",
+        None,
+        "Tue, 02 Jan 2024 03:04:05 GMT",
+        "Tue, 02 Jan 2024 03:04:05 GMT",
+    ]
+    assert [document.url for document in documents] == [_LATER_URL]
