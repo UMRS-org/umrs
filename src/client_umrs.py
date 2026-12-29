@@ -5065,6 +5065,21 @@ def _print_model_certification(
         print(_kv("invalidated_reason", parsed.get("invalidated_reason")))
 
 
+def _print_model_certification_list(parsed: dict) -> None:
+    """Identify every evidence row, including expiry and invalidation."""
+    certifications = parsed.get("certifications", [])
+    print(_section(f"Model certifications ({len(certifications)})"))
+    if not certifications:
+        print("  No model certification evidence found.")
+        return
+    for record in certifications:
+        print(_kv("cert_id", record.get("cert_id", "?")))
+        print(_kv("certified_at", record.get("certified_at", "?")))
+        print(_kv("expires_at", record.get("expires_at")))
+        print(_kv("invalidated_at", record.get("invalidated_at")))
+        print(_kv("invalidated_reason", record.get("invalidated_reason")))
+
+
 def _print_model_info(parsed: dict) -> None:
     """Print the fields of the selected model, including its own status."""
     print(_section("Model"))
@@ -5156,6 +5171,10 @@ def _model_certification_request(args):
         return lambda transport: model_http.certify(
             transport, args.model_id, _model_certification_evidence(args)
         )
+    if args.certification_action == "list":
+        return lambda transport: model_http.list_certifications(
+            transport, args.model_id, limit=args.limit, offset=args.offset
+        )
     if args.certification_action == "show":
         return lambda transport: model_http.get_certification(
             transport, args.model_id, args.cert_id
@@ -5178,11 +5197,12 @@ def _action_model_certification(ctx) -> int:
     ):
         return _refuse_without_https(ctx, command)
 
-    show = (
-        _print_model_certification
-        if args.model_action == "certify"
-        else functools.partial(_print_model_certification, include_invalidation=True)
-    )
+    if args.model_action == "certify":
+        show = _print_model_certification
+    elif args.certification_action == "list":
+        show = _print_model_certification_list
+    else:
+        show = functools.partial(_print_model_certification, include_invalidation=True)
     return _run_https_command(
         ctx,
         _model_certification_request(args),
@@ -9567,11 +9587,19 @@ def main():
     mc_p.add_argument("--tester", default="", help="Person who ran the external test")
     mc_p.add_argument("--notes", default="", help="Notes about the certification evidence")
 
-    # model certification show | invalidate (HTTPS only)
+    # model certification list | show | invalidate (HTTPS only)
     mcert_p = model_sub.add_parser(
-        "certification", help="Read or invalidate model certification evidence"
+        "certification", help="List, read or invalidate model certification evidence"
     )
     mcert_sub = mcert_p.add_subparsers(dest="certification_action", required=True)
+    mcl_p = mcert_sub.add_parser("list", help="List model certification evidence")
+    mcl_p.add_argument("model_id", help="Model identifier")
+    mcl_p.add_argument(
+        "--limit", type=int, default=100, metavar="N", help="Maximum rows (1-1000)"
+    )
+    mcl_p.add_argument(
+        "--offset", type=int, default=0, metavar="N", help="Pagination offset"
+    )
     mcs_p = mcert_sub.add_parser("show", help="Show one model certification")
     mcs_p.add_argument("model_id", help="Model identifier")
     mcs_p.add_argument("cert_id", help="Certification identifier")

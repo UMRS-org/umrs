@@ -74,6 +74,23 @@ def get_certification(
     return data_reply(result, "cert_id")
 
 
+def list_certifications(
+    transport: GatewayTransport,
+    model_id: str,
+    *,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Read one page of certification history without filtering its evidence."""
+    path = f"{_MODELS}/{quote(model_id, safe='')}/certifications"
+    result = transport.request(
+        "GET", path, params={"limit": limit, "offset": offset}
+    )
+    if result.ok and isinstance(result.body, list):
+        return {"status": "ok", "certifications": result.body}
+    return data_reply(result, "certifications")
+
+
 def invalidate_certification(
     transport: GatewayTransport, model_id: str, cert_id: str, reason: str
 ) -> dict[str, Any]:
