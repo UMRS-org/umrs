@@ -244,6 +244,49 @@ def test_slack_max_messages_zero_is_unlimited(monkeypatch):
     ]
 
 
+def test_slack_history_stops_on_repeated_cursor(monkeypatch):
+    config = _config()
+    config.settings.update(
+        channels=["C1"],
+        include_threads=False,
+        max_messages=0,
+    )
+    checkpoint = SyncCheckpoint(
+        connector_name=config.name,
+        metadata={"history_cursor": "repeated-history"},
+    )
+    history_requests = 0
+    history_urls = []
+
+    def urlopen(request, timeout):
+        nonlocal history_requests
+        assert request.full_url.startswith("https://slack.com/api/conversations.history?")
+        history_urls.append(request.full_url)
+        history_requests += 1
+        if history_requests > 1:
+            raise AssertionError("unexpected second history request")
+        return _json_response(
+            {
+                "ok": True,
+                "messages": _history_messages("C1"),
+                "has_more": True,
+                "response_metadata": {"next_cursor": "repeated-history"},
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    documents = list(SlackConnector().fetch(config, checkpoint))
+
+    assert [doc.content for doc in documents] == [
+        "C1 first",
+        "C1 second",
+        "C1 third",
+    ]
+    assert history_requests == 1
+    assert "cursor=repeated-history" in history_urls[0]
+
+
 def test_slack_max_messages_includes_thread_replies(monkeypatch):
     connector = SlackConnector()
     config = _config()
