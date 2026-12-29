@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
 from umrs.data_catalog.schema import CatalogRegion
 
 MIGRATION = (
@@ -88,3 +89,50 @@ def test_catalog_region_record_and_migration() -> None:
     assert region.to_dict() == payload
     assert CatalogRegion.from_dict(region.to_dict()) == region
     _assert_migration_contract()
+
+
+def test_rejects_non_finite_or_inverted_anchors() -> None:
+    payload = {
+        "region_id": "region-0001",
+        "node_id": "node-media",
+        "content_sha256": "a" * 64,
+        "region_kind": "media",
+        "region_index": 2,
+    }
+    non_finite = (float("nan"), float("inf"), float("-inf"))
+    invalid_anchors = [
+        *(({"time_start_s": value}, "time_start_s") for value in non_finite),
+        *(({"time_end_s": value}, "time_end_s") for value in non_finite),
+        ({"bbox": [float("nan"), 0.0, 1.0, 1.0]}, "bbox"),
+        ({"bbox": [0.0, float("inf"), 1.0, 1.0]}, "bbox"),
+        ({"bbox": [0.0, 0.0, float("-inf"), 1.0]}, "bbox"),
+        ({"polygon": [[float("nan"), 0.0]]}, "polygon"),
+        ({"polygon": [[0.0, float("inf")]]}, "polygon"),
+        ({"polygon": [[0.0, float("-inf")]]}, "polygon"),
+        *(({"confidence": value}, "confidence") for value in non_finite),
+        ({"time_start_s": 5.0, "time_end_s": 1.0}, "time_start_s"),
+        ({"bbox": [2.0, 3.0, 1.0, 4.0]}, "bbox"),
+        ({"bbox": [1.0, 4.0, 2.0, 3.0]}, "bbox"),
+    ]
+
+    for anchor, field_name in invalid_anchors:
+        with pytest.raises(ValueError, match=field_name):
+            CatalogRegion.from_dict(payload | anchor)
+
+
+def test_zero_length_and_negative_anchors_remain_valid() -> None:
+    payload = {
+        "region_id": "region-0001",
+        "node_id": "node-media",
+        "content_sha256": "a" * 64,
+        "region_kind": "media",
+        "region_index": 2,
+    }
+    valid_anchors = [
+        {"time_start_s": -2.0, "time_end_s": -2.0, "bbox": [-3.0, -4.0, -3.0, -2.0]},
+        {"time_start_s": -2.0, "time_end_s": -1.0, "bbox": [-4.0, -3.0, -2.0, -3.0]},
+    ]
+
+    for anchor in valid_anchors:
+        region = CatalogRegion.from_dict(payload | anchor)
+        assert CatalogRegion.from_dict(region.to_dict()) == region
