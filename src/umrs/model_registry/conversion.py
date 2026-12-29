@@ -416,8 +416,18 @@ class ConversionPipeline:
         cls,
         manifest: Mapping[str, Any],
         output_root: str | Path,
+        expected_source_sha256: str,
     ) -> None:
-        """Verify every manifest output against bytes below ``output_root``."""
+        """Verify the source identity and every output below ``output_root``."""
+        expected_source_sha256 = _validated_sha256(
+            expected_source_sha256,
+            "expected_source_sha256",
+        )
+        if manifest.get("source_sha256") != expected_source_sha256:
+            raise ValueError(
+                "manifest source_sha256 does not match the expected source"
+            )
+
         root = Path(output_root).resolve()
         outputs = manifest.get("outputs")
         if isinstance(outputs, (str, bytes)) or not isinstance(outputs, Iterable):
