@@ -770,6 +770,18 @@ def _start_step_lane_reaper(booted_at: float, durable_job_runtime) -> None:
         print(f"Warning: step lane reaper not started: {exc}")
 
 
+def _resume_site_checkup() -> None:
+    """ADR-141 site check-up: a round left running by a server that stopped is
+    followed to its end (``umrs.api.site_capabilities.resume_round_at_boot``).
+    A hook that does not load or that raises is logged: the boot goes on."""
+    try:
+        from umrs.api.site_capabilities import resume_round_at_boot
+
+        resume_round_at_boot()
+    except Exception:  # boot must survive the check-up round
+        logger.warning("site check-up round not resumed", exc_info=True)
+
+
 def _publish_pipeline_to_http(
     task_manager, server_cfg, device, embedding_backend, configure_file
 ) -> None:
@@ -950,6 +962,7 @@ def main():
     booted_at = time.time()
     durable_job_runtime = start_durable_job_runtime_from_env()
     _start_step_lane_reaper(booted_at, durable_job_runtime)
+    _resume_site_checkup()
     if durable_job_runtime is not None:
         job_command_backend = durable_job_runtime.command_backend
         print("Job commands using durable PostgreSQL backend with active scheduler.")
