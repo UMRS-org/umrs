@@ -74,6 +74,41 @@ def _is_before_checkpoint(mtime: datetime, checkpoint: SyncCheckpoint | None) ->
     return mtime < last_sync
 
 
+def _read_file(
+    fpath: Path,
+    resolved_root: Path,
+    max_size: int,
+    checkpoint: SyncCheckpoint | None,
+) -> tuple[os.stat_result, datetime, str] | None:
+    """Return file data when the path is eligible, current, and readable."""
+    try:
+        fpath.resolve().relative_to(resolved_root)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+    try:
+        stat = fpath.stat()
+    except OSError:
+        return None
+
+    if stat.st_size > max_size:
+        return None
+
+    mtime = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
+    # Include the checkpoint boundary: the runner deduplicates
+    # unchanged content, while changes at this instant must not
+    # be hidden by the next checkpoint's fresh timestamp.
+    if _is_before_checkpoint(mtime, checkpoint):
+        return None
+
+    try:
+        content = fpath.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        logger.warning("Cannot read %s: %s", fpath, exc)
+        return None
+    return stat, mtime, content
+
+
 class FilesystemConnector(Connector):
     """Walk a local directory and yield documents."""
 
@@ -106,39 +141,24 @@ class FilesystemConnector(Connector):
             for extension in config.settings.get("extensions", _DEFAULT_EXTENSIONS)
         }
         max_size = config.settings.get("max_file_size", _MAX_FILE_SIZE)
+        max_files = config.settings.get("max_files")
+        emitted = 0
 
         for dirpath, _dirs, filenames in os.walk(root):
             for fname in filenames:
+                if max_files is not None and emitted >= max_files:
+                    return
                 fpath = Path(dirpath) / fname
                 if fpath.suffix.lower() not in extensions:
                     continue
-                try:
-                    fpath.resolve().relative_to(resolved_root)
-                except (OSError, RuntimeError, ValueError):
+                file_info = _read_file(fpath, resolved_root, max_size, checkpoint)
+                if file_info is None:
                     continue
-                try:
-                    stat = fpath.stat()
-                except OSError:
-                    continue
-
-                if stat.st_size > max_size:
-                    continue
-
-                mtime = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
-                # Include the checkpoint boundary: the runner deduplicates
-                # unchanged content, while changes at this instant must not
-                # be hidden by the next checkpoint's fresh timestamp.
-                if _is_before_checkpoint(mtime, checkpoint):
-                    continue
-
-                try:
-                    content = fpath.read_text(encoding="utf-8", errors="replace")
-                except OSError as exc:
-                    logger.warning("Cannot read %s: %s", fpath, exc)
-                    continue
+                stat, mtime, content = file_info
 
                 mime = mimetypes.guess_type(str(fpath))[0] or "text/plain"
                 rel = fpath.relative_to(root)
+                emitted += 1
                 yield Document(
                     source_type=ConnectorType.FILESYSTEM,
                     source_id=str(rel),
