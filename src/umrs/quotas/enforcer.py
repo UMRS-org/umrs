@@ -13,8 +13,10 @@ the call's lease. The lease owner's effective limits (ADR-099 D-3; cached
   the bound is per proxy process, as for the per-session limiter).
 - ``budget.usd_per_day_user`` set and the user's estimated ``infer_proxy``
   cost today at this venue >= it: ``quota.usd_per_day_exceeded``.
+- ``budget.usd_per_day_project`` set and the project's >= it: the same code,
+  scope project.
 
-All four answer 429 with ``x-platform-error-code`` and ``Retry-After``.
+All five answer 429 with ``x-platform-error-code`` and ``Retry-After``.
 "Today" is the calendar day in ``UMRS_QUOTA_DAY_TZ`` (default UTC). With no
 limit set (the default) nothing is queried. A limit that is set but whose
 usage cannot be read refuses as ``quota.unavailable`` (503): fail closed.
@@ -225,14 +227,21 @@ def _row_cost(row: Any, pricing: Any) -> float:
 
 
 def sum_cost(
-    pool: Any, pricing: Any, *, venue: str, user_id: str, since: datetime
+    pool: Any,
+    pricing: Any,
+    *,
+    venue: str,
+    scope: str = "user",
+    subject: str,
+    since: datetime,
 ) -> float:
-    """Estimate one user's venue/day cost from the existing usage rows.
+    """Estimate one user's or project's venue/day cost from usage rows.
 
     Only an explicit model price is enforceable: the informational pricing
     fallback must not turn an unknown model into a zero-cost request. Invalid
     rates and token totals likewise fail closed.
     """
+    column = _SUBJECT_COLUMNS[scope]
     conn = pool.getconn()
     try:
         with conn.cursor() as cur:
@@ -243,9 +252,9 @@ def sum_cost(
                 " COALESCE(SUM(cached_write_tokens), 0),"
                 " COALESCE(SUM(reasoning_tokens), 0),"
                 " COALESCE(SUM(audio_tokens), 0) FROM llm_usage_log"
-                " WHERE origin = 'infer_proxy' AND venue = %s AND user_id = %s"
+                f" WHERE origin = 'infer_proxy' AND venue = %s AND {column} = %s"
                 " AND event_time >= %s GROUP BY model",
-                (venue, user_id, since),
+                (venue, subject, since),
             )
             rows = list(cur.fetchall())
         conn.commit()
@@ -301,6 +310,10 @@ class QuotaEnforcer:
         if denial is None:
             denial = self._cost_denial(caller, budget.get("usd_per_day_user"))
         if denial is None:
+            denial = self._cost_denial(
+                caller, budget.get("usd_per_day_project"), scope="project"
+            )
+        if denial is None:
             denial = self._rpm_denial(caller, _limit(budget.get("rpm_user")))
         return denial
 
@@ -330,9 +343,12 @@ class QuotaEnforcer:
             self._pool, venue=venue, scope=scope, subject=subject, since=start
         )
 
-    def _cost_denial(self, caller: _Caller, raw_limit: Any) -> QuotaDenial | None:
+    def _cost_denial(
+        self, caller: _Caller, raw_limit: Any, *, scope: str = "user"
+    ) -> QuotaDenial | None:
         if raw_limit is None:
             return None
+        subject = caller.project if scope == "project" else caller.user
         start, end = day_window(self._clock(), self._zone)
         try:
             limit = _usd_limit(raw_limit)
@@ -340,11 +356,12 @@ class QuotaEnforcer:
                 self._pool,
                 load_pricing(),
                 venue=caller.venue,
-                user_id=caller.user,
+                scope=scope,
+                subject=subject,
                 since=start,
             )
         except Exception as exc:  # noqa: BLE001 — usage or pricing: fail closed
-            logger.warning("quota cost check failed for %s: %s", caller.user, exc)
+            logger.warning("quota cost check failed for %s: %s", subject, exc)
             return self._unavailable(caller, "daily usage or model pricing unavailable")
         if used < limit:
             return None
@@ -352,15 +369,15 @@ class QuotaEnforcer:
         return QuotaDenial(
             code=COST_EXCEEDED,
             status=429,
-            scope="user",
-            subject=caller.user,
+            scope=scope,
+            subject=subject,
             limit=limit,
             used=used,
             window="day",
             resets_at=resets_at,
             retry_after_s=max(1, math.ceil(end.timestamp() - self._clock())),
             message=(
-                f"daily estimated cost limit reached for user {caller.user} at "
+                f"daily estimated cost limit reached for {scope} {subject} at "
                 f"{caller.where}: ${used:.6f} of ${limit:.6f} USD; resets {resets_at}"
             ),
         )
