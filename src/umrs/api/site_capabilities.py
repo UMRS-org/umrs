@@ -12,7 +12,10 @@ Two routes beside ``GET /umrs/sites/me``:
   remote step lane, stores the record in place of the earlier one and answers
   with the same body. It is an admin's own act: a request marked as an agent
   or made inside a work level is refused (D-4: never on an agent's request
-  alone).
+  alone). The store is read once before the survey starts, so a server whose
+  database does not answer refuses at once instead of after a survey of up to
+  three minutes. A survey that could not read the scheduler's partitions is
+  refused and the earlier record is kept.
 
 The body holds only what the capability record and the flags hold. Nothing of
 ``site.yaml`` is copied into it: measured facts and flags never carry a key
@@ -20,9 +23,14 @@ path, a login or a host name.
 
 Refusals reuse registered codes: ``scopeidentity.unauthorized`` (no verified
 caller), ``auth.admin_required``, ``hpcaccess.person_required``,
-``projects.unavailable`` (no store, as the site account store answers),
-``workflows.lane_unavailable`` (no remote step lane) and
-``workflows.bad_gateway`` (the cluster's survey failed or was unreadable).
+``projects.unavailable`` (no store, or a store that does not answer, as the
+site account store answers), ``workflows.lane_unavailable`` (no remote step
+lane) and ``workflows.bad_gateway`` (the cluster's survey failed, was
+unreadable or lacks the partitions).
+
+Every refusal detail is a fixed sentence. The text of an exception goes to the
+server log only: through the executor it can hold the whole ssh command line
+(key path, service login, login host, helper path).
 """
 
 from __future__ import annotations
@@ -45,7 +53,6 @@ router = APIRouter(prefix="/umrs/sites", tags=["sites"])
 
 MAX_AGE_ENV = "UMRS_SITE_CHECKUP_MAX_AGE_DAYS"
 STEP_LANE = "slurm-remote"
-_REASON_CAP = 300
 
 
 class SiteCapabilitiesResponse(BaseModel):
@@ -99,6 +106,13 @@ def _survey(executor: Any) -> dict[str, Any]:
     from umrs.server.site_checkup import run_login_survey
 
     return run_login_survey(executor)
+
+
+def _usable(survey: dict[str, Any]) -> bool:
+    """Whether the survey holds enough to stand in place of the earlier record."""
+    from umrs.server.site_checkup import survey_is_usable
+
+    return survey_is_usable(survey)
 
 
 def _checkup_error() -> type[Exception]:
@@ -182,16 +196,58 @@ def _require_admin_person(request: Request, caller: Any) -> None:
         )
 
 
-def _required_store() -> Any:
-    store = _store()
+def _refuse_no_store(detail: str, cause: Exception | None = None) -> None:
+    raise_typed(PlatformError.projects("unavailable", detail), cause=cause)
+
+
+def _served_record() -> dict[str, Any] | None:
+    """The stored record for a read; None when the store has none or fails.
+
+    The flags need no database, so a read still answers them with status
+    ``never`` while the store is down. The cause goes to the log.
+    """
+    try:
+        store = _store()
+        return store.get() if store is not None else None
+    except Exception:  # any store failure reads as "no record"
+        logger.warning("site capabilities: the store did not answer", exc_info=True)
+        return None
+
+
+def _ready_store() -> Any:
+    """The store, proven to answer a read, before the survey runs.
+
+    The survey takes up to three minutes; a store that is missing, unreachable
+    or without its table refuses the check-up before that time is spent.
+    """
+    try:
+        store = _store()
+        if store is not None:
+            store.get()
+    except Exception as exc:  # unreachable database, missing table
+        logger.warning("site check-up: the store did not answer", exc_info=True)
+        _refuse_no_store(
+            "site capability store unavailable: the database did not answer; "
+            "no check-up was run",
+            exc,
+        )
     if store is None:
-        raise_typed(
-            PlatformError.projects(
-                "unavailable",
-                "site capability store unavailable: this server has no database",
-            )
+        _refuse_no_store(
+            "site capability store unavailable: this server has no database"
         )
     return store
+
+
+def _put(store: Any, record: dict[str, Any]) -> None:
+    """Store the record; a failed write is the typed "no store" refusal."""
+    try:
+        store.put(record)
+    except Exception as exc:  # the database went away after the probe
+        logger.warning("site check-up: the record was not stored", exc_info=True)
+        _refuse_no_store(
+            "site capability store unavailable: the measured record was not stored",
+            exc,
+        )
 
 
 def _lane_executor() -> Any:
@@ -217,17 +273,30 @@ def _lane_executor() -> Any:
 
 
 def _measured(executor: Any) -> dict[str, Any]:
-    """The checked survey answer; a failed survey is a typed refusal."""
+    """The checked, usable survey answer; anything else is a typed refusal."""
     try:
-        return _survey(executor)
+        survey = _survey(executor)
     except _checkup_error() as exc:
-        reason = " ".join(str(exc).split())[:_REASON_CAP]
+        logger.warning("site check-up: the survey failed", exc_info=True)
         raise_typed(
             PlatformError.workflows(
-                "bad_gateway", f"the site check-up failed: {reason or 'no answer'}"
+                "bad_gateway", "the site check-up failed; nothing was stored"
             ),
             cause=exc,
         )
+    if not _usable(survey):
+        logger.warning(
+            "site check-up: the survey lacks the partitions; errors=%s",
+            survey.get("errors"),
+        )
+        raise_typed(
+            PlatformError.workflows(
+                "bad_gateway",
+                "the survey could not read the scheduler's partitions; "
+                "the earlier record is kept",
+            )
+        )
+    return survey
 
 
 # ── routes ───────────────────────────────────────────────────────────────
@@ -248,9 +317,7 @@ def site_capabilities(request: Request) -> SiteCapabilitiesResponse:
             )
         )
     site = _load_site()
-    store = _store()
-    record = store.get() if store is not None else None
-    return _body(site, _flags(site), record)
+    return _body(site, _flags(site), _served_record())
 
 
 @router.post("/me/checkup", response_model=SiteCapabilitiesResponse)
@@ -268,12 +335,12 @@ def site_checkup(request: Request) -> SiteCapabilitiesResponse:
             )
         )
     _require_admin_person(request, caller)
-    store = _required_store()
+    store = _ready_store()
     survey = _measured(_lane_executor())
     site = _load_site()
     flags = _flags(site)
     record = _record(_site_name(site) or "", survey, flags)
-    store.put(record)
+    _put(store, record)
     logger.info(
         "site check-up stored: site=%s by=%s digest=%s",
         record.get("site"),

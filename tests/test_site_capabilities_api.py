@@ -35,6 +35,9 @@ _SURVEY = {
     "partitions": [],
     "errors": [],
 }
+_DB_SECRET = "postgresql://umrs:hunter2@db.internal/umrs"
+_SSH_LINE = "ssh -i /home/umrs/.ssh/secret_key svc-login@login1.cluster.example"
+_KEYS = {"site", "status", "flags", "record"}
 _GET = "/umrs/sites/me/capabilities"
 _POST = "/umrs/sites/me/checkup"
 
@@ -44,13 +47,22 @@ class CheckupError(ValueError):
 
 
 class _Store:
+    """A one-record store; ``fail`` names the methods that raise."""
+
     def __init__(self, record: dict[str, Any] | None = None) -> None:
         self.record = record
+        self.fail: set[str] = set()
+
+    def _check(self, method: str) -> None:
+        if method in self.fail:
+            raise RuntimeError(f"{_DB_SECRET}: relation does not exist")
 
     def get(self) -> dict[str, Any] | None:
+        self._check("get")
         return self.record
 
     def put(self, record: dict[str, Any]) -> None:
+        self._check("put")
         self.record = record
 
 
@@ -88,13 +100,15 @@ def _secret_site() -> SimpleNamespace:
 @pytest.fixture
 def world(monkeypatch) -> SimpleNamespace:
     """The seams of the router, each a fake the test can change."""
-    state = SimpleNamespace(store=_Store(), lane=True, surveyed=[], survey_error=None, stale=False)
+    state = SimpleNamespace(
+        store=_Store(), lane=True, surveyed=[], survey_error=None, stale=False, errors=[]
+    )
 
     def survey(executor: Any) -> dict[str, Any]:
         state.surveyed.append(executor)
         if state.survey_error is not None:
             raise state.survey_error
-        return dict(_SURVEY)
+        return {**_SURVEY, "errors": list(state.errors)}
 
     monkeypatch.setenv("UMRS_AUTH_MODE", "mvp")
     monkeypatch.delenv(api.MAX_AGE_ENV, raising=False)
@@ -106,6 +120,7 @@ def world(monkeypatch) -> SimpleNamespace:
     monkeypatch.setattr(api, "_executor", lambda: "executor")
     monkeypatch.setattr(api, "_survey", survey)
     monkeypatch.setattr(api, "_checkup_error", lambda: CheckupError)
+    monkeypatch.setattr(api, "_usable", lambda survey: "partitions" not in survey["errors"])
     monkeypatch.setattr(api, "_record", _build_record)
     monkeypatch.setattr(api, "_is_stale", lambda _record, _days: state.stale)
     app = FastAPI()
@@ -116,6 +131,16 @@ def world(monkeypatch) -> SimpleNamespace:
 
 def _code(response: Any) -> str:
     return response.headers.get("x-platform-error-code", "")
+
+
+def _broken_store() -> Any:
+    raise RuntimeError(f"{_DB_SECRET}: connection refused")
+
+
+def _assert_no_store_refusal(response: Any) -> None:
+    assert response.status_code == 503
+    assert _code(response) == "projects.unavailable"
+    assert "hunter2" not in response.text and "db.internal" not in response.text
 
 
 # ── GET ──────────────────────────────────────────────────────────────────
@@ -135,6 +160,28 @@ def test_get_without_a_record_says_never(world) -> None:
 def test_get_without_a_store_says_never(world) -> None:
     world.store = None
     body = world.client.get(_GET, headers=_USER).json()
+    assert (body["status"], body["record"], body["flags"]) == ("never", None, _FLAGS)
+
+
+def test_get_with_a_store_that_raises_says_never_with_the_flags(world) -> None:
+    world.store.record = _old_record()
+    world.store.fail = {"get"}
+    response = world.client.get(_GET, headers=_USER)
+    assert response.status_code == 200
+    assert response.json() == {
+        "site": "front-a",
+        "status": "never",
+        "flags": _FLAGS,
+        "record": None,
+    }
+
+
+def test_get_with_a_store_that_does_not_build_says_never(world, monkeypatch) -> None:
+    monkeypatch.setattr(api, "_store", _broken_store)
+    response = world.client.get(_GET, headers=_USER)
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == _KEYS
     assert (body["status"], body["record"], body["flags"]) == ("never", None, _FLAGS)
 
 
@@ -231,20 +278,70 @@ def test_post_without_a_store_is_refused_before_the_survey(world) -> None:
     assert world.surveyed == []
 
 
+def test_post_with_a_store_that_raises_on_read_runs_no_survey(world) -> None:
+    world.store.fail = {"get"}
+    response = world.client.post(_POST, headers=_ADMIN)
+    _assert_no_store_refusal(response)
+    assert world.surveyed == []
+
+
+def test_post_with_a_store_that_does_not_build_runs_no_survey(world, monkeypatch) -> None:
+    monkeypatch.setattr(api, "_store", _broken_store)
+    response = world.client.post(_POST, headers=_ADMIN)
+    _assert_no_store_refusal(response)
+    assert world.surveyed == []
+
+
+def test_post_with_a_store_that_raises_on_write_is_refused(world) -> None:
+    world.store.record = _old_record()
+    world.store.fail = {"put"}
+    response = world.client.post(_POST, headers=_ADMIN)
+    _assert_no_store_refusal(response)
+    assert world.surveyed == ["executor"]
+    assert world.store.record == _old_record()
+
+
 def test_a_failed_survey_is_refused_and_keeps_the_earlier_record(world) -> None:
     world.store.record = _old_record()
     world.survey_error = CheckupError("the helper answered no JSON object")
     response = world.client.post(_POST, headers=_ADMIN)
     assert response.status_code == 502
     assert _code(response) == "workflows.bad_gateway"
-    assert "no JSON object" in response.text
+    assert "the site check-up failed; nothing was stored" in response.text
     assert world.store.record == _old_record()
 
 
-def test_a_long_survey_error_is_capped(world) -> None:
-    world.survey_error = CheckupError("x" * 5000)
+def test_a_failed_survey_never_echoes_the_exception_text(world) -> None:
+    world.survey_error = CheckupError(f"command failed: {_SSH_LINE} python3 /opt/helper.py")
     response = world.client.post(_POST, headers=_ADMIN)
-    assert len(response.text) < 500
+    assert response.status_code == 502
+    assert _code(response) == "workflows.bad_gateway"
+    for word in ("ssh", "secret_key", "svc-login", "login1"):
+        assert word not in response.text
+    assert world.store.record is None
+
+
+def test_a_survey_without_partitions_keeps_the_earlier_record(world) -> None:
+    world.store.record = _old_record()
+    world.errors = ["partitions"]
+    response = world.client.post(_POST, headers=_ADMIN)
+    assert response.status_code == 502
+    assert _code(response) == "workflows.bad_gateway"
+    assert "the earlier record is kept" in response.text
+    assert world.store.record == _old_record()
+    served = world.client.get(_GET, headers=_USER).json()
+    assert served["record"] == _old_record()
+
+
+def test_a_survey_with_other_parts_in_errors_is_stored(world) -> None:
+    world.store.record = _old_record()
+    world.errors = ["modules"]
+    response = world.client.post(_POST, headers=_ADMIN)
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == _KEYS
+    assert body["record"]["login"]["errors"] == ["modules"]
+    assert world.store.record == body["record"]
 
 
 def test_post_stores_the_record_and_get_returns_it(world) -> None:
