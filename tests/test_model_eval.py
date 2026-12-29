@@ -334,6 +334,38 @@ def test_eval_results_record_sha256():
     assert ctx.progress["content_hash"] == hashlib.sha256(expected_payload).hexdigest()
 
 
+def test_eval_results_preserve_token_usage():
+    ctx = _ctx()
+    ctx.bench = [{"prompt": "capital", "expected": "Paris"}]
+    client = MagicMock()
+    config = MagicMock(bucket="eval-results")
+    config.get_client.return_value = client
+    usage = {"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14}
+
+    with (
+        patch("umrs.jobs.model_eval.get_s3_config", return_value=config),
+        patch(
+            "umrs.jobs.model_eval._run_one_row",
+            new=AsyncMock(return_value={"ok": True, "output": " Paris ", "usage": usage}),
+        ),
+    ):
+        asyncio.run(ModelEvalBackend(eval_registry=ModelEvalTaskRegistry())._execute(ctx))
+
+    result_body = client.put_object.call_args.kwargs["Body"].decode("utf-8")
+    assert [json.loads(line) for line in result_body.splitlines()] == [
+        {
+            "ok": True,
+            "error": "",
+            "prompt": "capital",
+            "expected": "Paris",
+            "output": " Paris ",
+            "metric": "exact_trim",
+            "score": 1.0,
+            "usage": usage,
+        }
+    ]
+
+
 def test_bench_file_preserves_expected_rows():
     ctx = _ctx(bench_file="s3://eval-bench/suite.jsonl")
     config = MagicMock(bucket="test-results")
