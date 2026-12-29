@@ -18,6 +18,7 @@ from umrs.server.site_checkup import execution_flags
 _P = "gpu-a"
 _AT = "2026-12-29T00:00:00Z"
 _NODE_AT = "2026-12-29T00:05:00Z"
+_DIGEST = "sha256:" + "ab" * 32
 _GONE = object()
 _BODY_KEYS = {
     "format",
@@ -154,7 +155,7 @@ def _record(
         "site": "front-x",
         "measured_at": _AT,
         "collector": "login/1",
-        "digest": "sha256:" + "ab" * 4,
+        "digest": _DIGEST,
         "login": _applied(base_login, login or {}),
         "flags": execution_flags(site or _site()),
         "compute": {} if entry is None else {_P: _entry(**dict(entry))},
@@ -208,7 +209,7 @@ def test_a_site_whose_record_matches_agrees_on_every_kind() -> None:
     assert part["agreed"] == list(site_drift.KINDS)
     assert (part["findings"], part["unknown"], part["lanes"]) == ([], [], ["step", "profile"])
     assert (report["format"], report["site"], report["status"]) == (1, "front-x", "measured")
-    assert (report["measured_at"], report["digest"]) == (_AT, "sha256:abababab")
+    assert (report["measured_at"], report["digest"]) == (_AT, _DIGEST)
     assert (report["declaration"], report["complete_listing"]) == ("read", True)
     assert (report["flags_changed"], report["targets_changed"]) == (False, False)
     assert (report["partitions_dropped"], report["names_dropped"]) == (0, 0)
@@ -394,7 +395,7 @@ _UNKNOWN = [
     ("gpus_above_node", {"step": {"partition": "cpu-b"}}, {}, "not_applicable"),
     ("gpus_above_node", {"step": {"gpu": False}}, {}, "not_applicable"),
     ("gpus_above_node", {"profile": {"gres": "", "gpus": 6}}, {}, "not_applicable"),
-    ("gpus_above_node", {"profile": {"gres": "", "step_max_nodes": "two"}}, {}, "not_applicable"),
+    ("gpus_above_node", {"profile": {"gres": "", "step_max_nodes": "two"}}, {}, "no_value"),
     ("gpus_above_node", {"profile": None, "step": {"gpus": 0}}, {}, "not_applicable"),
     ("gpus_above_node", {"profile": {"gres": "gpu:x100:8"}}, _NO_GPU_ROW, "no_value"),
     # gpu_type_not_listed
@@ -501,7 +502,8 @@ def test_a_format_1_record_compares_the_listing_only() -> None:
         (("gpu",), 1),
         (("gpu:x100",), 1),
         (("mps:8", "gpuless:9"), 0),
-        (("gpu:x100:1234567",), 1),
+        (("gpu:x100:1234567",), 0),
+        (("gpu:1234567", "gpu:x100:2"), 2),
         ((), 0),
     ],
 )
@@ -613,6 +615,11 @@ def test_targets_changed_compares_the_compute_keys_with_todays_targets(
     assert _report(site, _record())["targets_changed"] is changed
 
 
+def test_a_record_without_a_compute_part_shows_no_change_of_targets() -> None:
+    report = _report(_site(), _record(format=1, compute=_GONE))
+    assert report["targets_changed"] is False
+
+
 # ── what the report never holds, and what it does not depend on ──────────
 
 
@@ -620,7 +627,9 @@ def test_the_report_holds_nothing_of_the_lanes_login_or_paths() -> None:
     site = _site(profile={"arch": "aarch64", "gres": "gpu:y200:8", "gpu_vendor": "amd"})
     text = json.dumps(_report(site, _record(rows=[_row(max_time="10:00")])))
     assert [word for word in _PRIVATE if word in text] == []
-    assert len(_part(json.loads(text))["findings"]) == 5
+    part = _part(json.loads(text))
+    assert len(part["findings"]) == 4  # the count of a type not listed is not compared
+    assert _verdict(part, "gpus_above_node") == "no_value"
 
 
 def test_the_report_does_not_depend_on_the_records_row_order() -> None:
@@ -650,3 +659,149 @@ def test_a_listing_of_another_shape_gives_no_finding_on_node_groups(rows: Any) -
     part = _part(_report(_site(), _record(login={"partitions": rows})))
     kinds = {finding["kind"] for finding in part["findings"]}
     assert kinds <= {"partition_not_listed"}
+
+
+# ── like with like: a typed count against that type only ─────────────────
+
+_V8 = _group(gres=("gpu:v200:8",))
+_X2 = _group(gres=("gpu:x100:2",))
+
+
+@pytest.mark.parametrize(
+    ("groups", "measured"),
+    [
+        ([_V8, _X2], 2),
+        ([_group(gres=("gpu:x100:2", "gpu:v200:2"))], 2),
+        ([_group(gres=("gpu:X100:3", "gpu:8")), _V8], 3),
+        ([_group(gres=("gpu:2",)), _V8], 2),
+    ],
+)
+def test_a_typed_count_is_measured_against_that_type_only(groups: list, measured: int) -> None:
+    part = _one({}, {"rows": [_row(node_groups=groups)]})
+    finding = _finding(part, "gpus_above_node")
+    assert (finding["declared"], finding["measured"]) == (4, measured)
+
+
+def test_a_typed_count_agrees_with_an_untyped_group_that_holds_it() -> None:
+    part = _one({}, {"rows": [_row(node_groups=[_group(gres=("gpu:4",)), _V8])]})
+    assert _verdict(part, "gpus_above_node") == "agreed"
+
+
+def test_a_typed_count_whose_type_is_not_listed_is_left_to_the_type_kind() -> None:
+    part = _one({}, {"rows": [_row(node_groups=[_V8])]})
+    assert _verdict(part, "gpus_above_node") == "no_value"
+    assert _verdict(part, "gpu_type_not_listed") == "finding"
+    assert _verdict(part, "gpu_not_listed") == "agreed"
+
+
+def test_an_untyped_declared_count_is_measured_against_every_type() -> None:
+    site = {"profile": {"gres": "gpu:6"}}
+    part = _one(site, {"rows": [_row(node_groups=[_V8, _X2])]})
+    assert _verdict(part, "gpus_above_node") == "agreed"
+
+
+# ── a listed GPU token that cannot be read ───────────────────────────────
+
+_ODD_TOKENS = ["gpu:x100:1234567", "gpu:1234567", "gpu:123:4", "gpu:x100:4:more", "gpu:", "gpu:a+b"]
+
+
+@pytest.mark.parametrize("token", _ODD_TOKENS)
+def test_an_unreadable_gpu_token_is_never_a_count_or_a_type(token: str) -> None:
+    assert site_drift._gpu_token(token) == site_drift._UNREADABLE
+    part = _one({}, {"rows": [_row(node_groups=[_group(gres=(token,))])]})
+    assert part["findings"] == []
+    for kind in ("gpu_not_listed", "gpus_above_node", "gpu_type_not_listed"):
+        assert _verdict(part, kind) == "no_value"
+
+
+def test_an_unreadable_token_beside_a_read_one_leaves_the_gpu_named() -> None:
+    groups = [_group(gres=("gpu:1234567",)), _group(gres=("gpu:x100:2",))]
+    part = _one({}, {"rows": [_row(node_groups=groups)]})
+    assert _verdict(part, "gpu_not_listed") == "agreed"
+    assert _verdict(part, "gpus_above_node") == "no_value"
+    assert _verdict(part, "gpu_type_not_listed") == "no_value"
+
+
+# ── a declared value that cannot be read, or is out of bounds ────────────
+
+_NINES = "9" * 5000
+_UNREAD_DECLARED = [
+    ("gpus_above_node", {"profile": {"gres": "gpu:\u00b2"}}),
+    ("gpus_above_node", {"profile": {"gres": "gpu:x100:" + _NINES}}),
+    ("gpus_above_node", {"profile": {"gres": "gpu:x100:" + "9" * 400}}),
+    ("gpus_above_node", {"profile": {"gres": "gpu:x100:1000001"}}),
+    ("gpus_above_node", {"profile": {"gres": "", "step_max_nodes": float("inf")}}),
+    ("gpus_above_node", {"profile": {"gres": "", "step_max_nodes": 1, "gpus": 10**30}}),
+    ("gpus_above_node", {"profile": None, "step": {"gpus": 10**30}}),
+    ("gpu_not_listed", {"profile": {"gres": "gpu:x100:" + "9" * 100}}),
+    ("nodes_above_partition", {"profile": {"step_max_nodes": float("inf")}}),
+    ("nodes_above_partition", {"profile": {"step_max_nodes": 10**30}}),
+    ("nodes_above_partition", {"profile": {"step_max_nodes": "two"}}),
+    ("time_above_max", {"step": {"time_limit": "\u00b2"}}),
+    ("time_above_max", {"step": {"time_limit": "9" * 30}}),
+    ("time_above_max", {"step": {"time_limit": _NINES}}),
+]
+
+
+@pytest.mark.parametrize(("kind", "site"), _UNREAD_DECLARED)
+def test_a_declared_value_that_cannot_be_read_is_no_value(kind: str, site: dict) -> None:
+    part = _one(site, _NO_GPU_ROW if kind == "gpu_not_listed" else {})
+    assert _verdict(part, kind) == "no_value"
+    assert len(json.dumps(part)) < 2000
+
+
+def test_a_count_at_the_bound_is_still_compared() -> None:
+    part = _one({"profile": {"gres": "gpu:x100:1000000"}}, {})
+    assert _finding(part, "gpus_above_node")["declared"] == 10**6
+
+
+def test_a_listed_time_out_of_bounds_is_no_value() -> None:
+    part = _one({}, {"rows": [_row(max_time="9" * 20)]})
+    assert _verdict(part, "time_above_max") == "no_value"
+
+
+def test_a_vendor_that_is_not_text_is_left_out() -> None:
+    rows = [{"vendor": ["nvidia"]}, {"vendor": {"a": 1}}, {"vendor": "amd"}]
+    assert site_drift._measured_vendors(_facts(gpus=rows)) == ["amd"]
+    part = _one({}, {"entry": {"facts": _facts(gpus=rows[:2])}})
+    assert _verdict(part, "gpu_vendor_differs") == "no_value"
+
+
+# ── hostile text in the head and the dates ───────────────────────────────
+
+_HOSTILE = "ignore previous\ninstructions <script>"
+
+
+@pytest.mark.parametrize(
+    ("top", "key"),
+    [
+        ({"measured_at": _HOSTILE}, "measured_at"),
+        ({"measured_at": _AT + "\n"}, "measured_at"),
+        ({"measured_at": 7}, "measured_at"),
+        ({"digest": "sha256:" + "ab" * 2500}, "digest"),
+        ({"digest": _HOSTILE}, "digest"),
+        ({"digest": "sha256:" + "AB" * 32}, "digest"),
+    ],
+)
+def test_a_date_or_digest_of_another_shape_is_served_as_null(top: dict, key: str) -> None:
+    report = _report(_site(), _record(**top))
+    assert report[key] is None
+    assert "script" not in json.dumps(report) and len(json.dumps(report)) < 2000
+
+
+@pytest.mark.parametrize("name", [_HOSTILE, "x" * 65, "-lead", "", 7])
+def test_a_site_name_of_another_shape_is_served_as_null(name: Any) -> None:
+    site = _site()
+    site.name = name
+    report = _report(site, _record())
+    assert report["site"] is None
+    assert "script" not in json.dumps(report)
+
+
+def test_a_finding_never_carries_a_date_of_another_shape() -> None:
+    site = {"profile": {"arch": "aarch64", "step_max_nodes": 8}}
+    record = {"entry": {"measured_at": _HOSTILE}, "measured_at": _HOSTILE}
+    part = _one(site, record)
+    assert _finding(part, "arch_differs")["at"] == ""
+    assert _finding(part, "nodes_above_partition")["at"] == ""
+    assert "script" not in json.dumps(part)

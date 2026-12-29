@@ -685,28 +685,37 @@ def test_drift_without_a_record_says_never_and_compares_nothing(world, monkeypat
     assert "id_ed25519" not in response.text and "svc-secret" not in response.text
 
 
+_DRIFT_DIGEST = "sha256:" + "0f" * 32
+
+
+def _drift_record(site: str, survey: dict) -> dict:
+    """A stored record whose digest has the shape a real one has: the drift
+    report serves no digest of another shape."""
+    return {**_build_record(site, survey, dict(_FLAGS), {}), "digest": _DRIFT_DIGEST}
+
+
 @pytest.mark.parametrize(("stale", "status"), [(False, "measured"), (True, "stale")])
 def test_drift_answers_an_admin_with_the_records_status(world, monkeypatch, stale, status) -> None:
     monkeypatch.setattr(api, "_load_site", _declaring_site)
     monkeypatch.setenv(api.MAX_AGE_ENV, "30")
     world.stale = stale
     survey = {**_SURVEY, "dropped_rows": 0}
-    world.store.record = _build_record("front-a", survey, dict(_FLAGS), {})
+    world.store.record = _drift_record("front-a", survey)
     body = world.client.get(_DRIFT, headers=_ADMIN).json()
     part = body["partitions"][0]
     assert (body["format"], body["site"], body["status"]) == (1, "front-a", status)
-    assert (body["measured_at"], body["digest"]) == ("2026-12-29T00:00:00Z", "sha256:new")
+    assert (body["measured_at"], body["digest"]) == ("2026-12-29T00:00:00Z", _DRIFT_DIGEST)
     assert (body["complete_listing"], body["flags_changed"]) == (True, True)
     assert [finding["kind"] for finding in part["findings"]] == ["partition_not_listed"]
-    assert world.store.record["digest"] == "sha256:new" and world.store.started == []
+    assert world.store.record["digest"] == _DRIFT_DIGEST and world.store.started == []
 
 
 def test_drift_with_an_unreadable_declaration_says_so(world, monkeypatch) -> None:
     monkeypatch.setattr(api, "_load_site", lambda: None)
-    world.store.record = _build_record("front-a", _SURVEY, dict(_FLAGS), {})
+    world.store.record = _drift_record("front-a", _SURVEY)
     body = world.client.get(_DRIFT, headers=_ADMIN).json()
     assert (body["declaration"], body["partitions"], body["site"]) == ("unreadable", [], None)
-    assert (body["status"], body["digest"]) == ("measured", "sha256:new")
+    assert (body["status"], body["digest"]) == ("measured", _DRIFT_DIGEST)
 
 
 def test_the_drift_seam_calls_the_drift_module(monkeypatch) -> None:

@@ -19,6 +19,13 @@ measured value itself.
 
 The body holds whole numbers, closed-set words and charset-checked names:
 no path, login, host, account or sentence. The reader writes its own text.
+A whole number above ``_MAX_COUNT`` (``_MAX_SECONDS`` for a time), on either
+side, is a value that cannot be read: the kind is unknown with ``no_value``.
+
+A profile key names a partition of the surveyed cluster by the report's
+rule. A site whose profiles describe another cluster's partitions (those of
+its serving cluster, say) gets a ``partition_not_listed`` finding for each:
+true of the listing, and not a fault of the site.
 
 Not compared in this slice: CPUs and memory per node (the listing gives a
 minimum: ``sinfo`` runs without ``-e``), GPU memory, a refused survey job
@@ -70,8 +77,17 @@ _RECORD_FORMATS = (1, 2)
 _REMOTE_SCHEDULER = "slurm-remote"
 _GPU_TYPE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _ARCH = re.compile(r"[a-z0-9_]{1,16}")
-#: A gres count longer than this is not read as a count.
+_SITE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_WHEN = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", re.ASCII)
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+#: A count above this, declared or listed, is not read as a count.
+_MAX_COUNT = 10**6
+#: A listed gres count longer than this is not read as a count.
 _MAX_COUNT_DIGITS = 6
+#: A time above this many seconds (about 31 years) is not read as a time.
+_MAX_SECONDS = 10**9
+#: A GPU gres token of the listing whose shape or count cannot be read.
+_UNREADABLE = ("", -1)
 
 _Outcome = tuple[str, Any]
 _AGREED: _Outcome = ("agreed", None)
@@ -115,22 +131,61 @@ def _word(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _fits(value: Any, pattern: re.Pattern[str]) -> str:
+    """*value* when it is text the whole of which fits *pattern*, else ""."""
+    return value if isinstance(value, str) and pattern.fullmatch(value) else ""
+
+
+def _digits(text: str) -> bool:
+    """Whether *text* is ASCII digits only (``str.isdigit`` takes more)."""
+    return text.isascii() and text.isdigit()
+
+
+def _bounded(count: int) -> int:
+    """*count*, or -1 (a value that cannot be read) above ``_MAX_COUNT``."""
+    return count if count <= _MAX_COUNT else -1
+
+
 def _seconds(text: Any) -> int:
     """A Slurm duration in whole seconds; 0 when it cannot be read."""
     from .slurm_step_executor import slurm_duration_seconds
 
-    value = slurm_duration_seconds(_word(text))
-    return int(value) if value else 0
+    try:
+        seconds = int(slurm_duration_seconds(_word(text)) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return seconds if 0 < seconds <= _MAX_SECONDS else 0
 
 
 def _max_nodes(profile: Any) -> int:
-    """The nodes one step may span there; 0 when the value cannot be read."""
+    """The nodes one step may span there; below 0 when the value cannot be
+    read."""
     from .step_topology_lane import rank_policy
 
     try:
-        return rank_policy(profile).max_nodes
+        return _bounded(rank_policy(profile).max_nodes)
+    except (TypeError, ValueError, OverflowError):
+        return -1
+
+
+def _gres_gpus(gres: Any) -> int:
+    """The GPUs a declared gres string asks, as the gate counts them; 0 for
+    no GPU gres, -1 when the count cannot be read."""
+    from umrs.orchestrator import partition_choice as pc
+
+    try:
+        return _bounded(pc.gres_gpu_count(_word(gres)))
     except (TypeError, ValueError):
-        return 0
+        return -1
+
+
+def _gres_type(gres: Any) -> str:
+    """The case-folded type of a declared ``gpu:TYPE[:N]`` gres; "" when it
+    names none (``gpu:4`` names a count)."""
+    parts = _word(gres).strip().split(":")
+    if len(parts) < 2 or parts[0] != "gpu" or parts[1].isdigit():
+        return ""
+    return parts[1].casefold()
 
 
 def _listing_finding(ctx: _Ctx, declared: Any, measured: Any, source: str) -> _Outcome:
@@ -164,25 +219,53 @@ def _listing_why(ctx: _Ctx, *, groups: bool = False) -> str:
 # ── the listing's GPUs ───────────────────────────────────────────────────
 
 
+def _token_count(tail: list[str]) -> int:
+    """The count a GPU token ends with, taken off *tail*: 1 without one, -1
+    for digits that are not a count this module reads."""
+    if not tail or not _digits(tail[-1]):
+        return 1
+    digits = tail.pop()
+    return int(digits) if len(digits) <= _MAX_COUNT_DIGITS else -1
+
+
 def _gpu_token(token: Any) -> tuple[str, int] | None:
     """``(type, count)`` of a GPU gres token, None for another gres.
 
     ``gpu`` and ``gpu:4`` have no type (""); ``gpu:x100:4`` and ``gpu:x100``
-    name one. A token without a count is 1. The type is case-folded.
+    name one. A token without a count is 1. The type is case-folded. A token
+    of another shape, a count of too many digits or a type of digits only is
+    ``_UNREADABLE``: digits are never read as a type.
     """
     parts = _word(token).split(":")
     if parts[0] != "gpu":
         return None
-    tail = parts[-1]
-    counted = len(parts) > 1 and tail.isdigit() and len(tail) <= _MAX_COUNT_DIGITS
-    typed = len(parts) > (2 if counted else 1)
-    return (parts[1].casefold() if typed else ""), (int(tail) if counted else 1)
+    tail = parts[1:]
+    count = _token_count(tail)
+    if count < 0 or len(tail) > 1:
+        return _UNREADABLE
+    if not tail:
+        return "", count
+    kind = tail[0]
+    if _digits(kind) or not _GPU_TYPE.fullmatch(kind):
+        return _UNREADABLE
+    return kind.casefold(), count
 
 
-def _group_tokens(group: dict[str, Any]) -> list[tuple[str, int]]:
+def _raw_tokens(group: dict[str, Any]) -> list[tuple[str, int]]:
     gres = group.get("gres")
     tokens = gres if isinstance(gres, list) else []
     return [found for found in map(_gpu_token, tokens) if found is not None]
+
+
+def _group_tokens(group: dict[str, Any]) -> list[tuple[str, int]]:
+    """The GPU tokens of one node group that were read."""
+    return [found for found in _raw_tokens(group) if found != _UNREADABLE]
+
+
+def _unreadable_gpus(groups: tuple[dict[str, Any], ...]) -> bool:
+    """Whether a node group lists a GPU token that cannot be read: then no
+    count and no type of the partition's GPUs is compared."""
+    return any(_UNREADABLE in _raw_tokens(group) for group in groups)
 
 
 def _group_gpus(group: dict[str, Any]) -> int:
@@ -194,7 +277,20 @@ def _group_gpus(group: dict[str, Any]) -> int:
     return max(untyped, sum(count for kind, count in read if kind))
 
 
-def _largest_gpus(groups: tuple[dict[str, Any], ...]) -> int:
+def _group_typed(group: dict[str, Any], wanted: str) -> int:
+    """GPUs of type *wanted* per node of one node group. A group that names
+    no type at all may hold them: its untyped count is taken."""
+    read = _group_tokens(group)
+    if not any(kind for kind, _count in read):
+        return max((count for _kind, count in read), default=0)
+    return sum(count for kind, count in read if kind == wanted)
+
+
+def _largest_gpus(groups: tuple[dict[str, Any], ...], wanted: str = "") -> int:
+    """The largest GPU count one node lists; of type *wanted* (case-folded)
+    only when one is given, so like is compared with like."""
+    if wanted:
+        return max((_group_typed(group, wanted) for group in groups), default=0)
     return max(map(_group_gpus, groups), default=0)
 
 
@@ -207,9 +303,8 @@ def _gpu_types(groups: tuple[dict[str, Any], ...]) -> set[str]:
 
 def _asked_gpus(ctx: _Ctx) -> int:
     """GPUs the step lane asks on the partition for a step that needs one
-    (the survey job's own rule); 0 when it asks none there."""
-    from umrs.orchestrator import partition_choice as pc
-
+    (the survey job's own rule); 0 when it asks none there, -1 when it asks
+    a count that cannot be read."""
     from .site_checkup import _gpu_ask
 
     if "step" not in ctx.lanes:
@@ -218,30 +313,32 @@ def _asked_gpus(ctx: _Ctx) -> int:
     if ask is None:
         return 0
     gres, gpus = ask
-    return _whole(gpus) or pc.gres_gpu_count(gres)
+    return _bounded(_whole(gpus)) or _gres_gpus(gres)
 
 
 def _ask_source(profile: Any) -> str:
     return "profile" if _word(getattr(profile, "gpu_request", "")) == "gres" else "site"
 
 
-def _declared_job_gpus(ctx: _Ctx) -> tuple[int, str]:
-    """``(count, source)`` of the GPUs declared for one job, as the gate
-    reads them, when the count is per node: it comes from the profile's gres
-    string, or a step there spans one node. ``(0, "")`` otherwise."""
-    from umrs.orchestrator import partition_choice as pc
-
+def _declared_job_gpus(ctx: _Ctx) -> tuple[int, str, str]:
+    """``(count, source, type)`` of the GPUs declared for one job, as the
+    gate reads them, when the count is per node: it comes from the profile's
+    gres string (*type* is the type that string names, "" for none), or a
+    step there spans one node. A count of 0 is none declared per node; one
+    below 0 is a declared value that cannot be read."""
     if "step" not in ctx.lanes or not getattr(ctx.step, "gpu", False):
-        return 0, ""
-    per_node = pc.gres_gpu_count(_word(getattr(ctx.profile, "gres", "")))
+        return 0, "", ""
+    gres = getattr(ctx.profile, "gres", "")
+    per_node = _gres_gpus(gres)
     if per_node:
-        return per_node, "profile"
-    if _max_nodes(ctx.profile) != 1:
-        return 0, ""
-    own = _whole(getattr(ctx.profile, "gpus", 0))
+        return per_node, "profile", _gres_type(gres)
+    nodes = _max_nodes(ctx.profile)
+    if nodes != 1:
+        return min(nodes, 0), "", ""
+    own = _bounded(_whole(getattr(ctx.profile, "gpus", 0)))
     if own:
-        return own, "profile"
-    return _whole(getattr(ctx.step, "gpus", 0)), "site"
+        return own, "profile", ""
+    return _bounded(_whole(getattr(ctx.step, "gpus", 0))), "site", ""
 
 
 def _declared_gpu_type(profile: Any) -> str:
@@ -299,8 +396,12 @@ def _gpu_not_listed(ctx: _Ctx) -> _Outcome:
     asked = _asked_gpus(ctx)
     if not asked:
         return _unknown("not_applicable")
+    if asked < 0:
+        return _unknown("no_value")
     if _largest_gpus(ctx.groups) > 0:
         return _AGREED
+    if _unreadable_gpus(ctx.groups):  # a GPU token is there, its count unread
+        return _unknown("no_value")
     return _listing_finding(ctx, asked, 0, _ask_source(ctx.profile))
 
 
@@ -308,11 +409,15 @@ def _gpus_above_node(ctx: _Ctx) -> _Outcome:
     why = _listing_why(ctx, groups=True)
     if why:
         return _unknown(why)
-    declared, source = _declared_job_gpus(ctx)
+    declared, source, wanted = _declared_job_gpus(ctx)
     if not declared:
         return _unknown("not_applicable")
-    measured = _largest_gpus(ctx.groups)
-    if measured < 1:  # a listing without a GPU is gpu_not_listed's
+    if declared < 0 or _unreadable_gpus(ctx.groups):
+        return _unknown("no_value")
+    # A typed count is measured against that type only. A listing without a
+    # GPU is gpu_not_listed's, one without the type gpu_type_not_listed's.
+    measured = _largest_gpus(ctx.groups, wanted)
+    if measured < 1:
         return _unknown("no_value")
     return _above(ctx, declared, measured, source)
 
@@ -324,7 +429,7 @@ def _gpu_type_not_listed(ctx: _Ctx) -> _Outcome:
     wanted = _declared_gpu_type(ctx.profile)
     if not wanted:
         return _unknown("not_applicable")
-    if _largest_gpus(ctx.groups) < 1:
+    if _unreadable_gpus(ctx.groups) or _largest_gpus(ctx.groups) < 1:
         return _unknown("no_value")
     types = _gpu_types(ctx.groups)
     if wanted.casefold() in types:
@@ -337,6 +442,8 @@ def _nodes_above_partition(ctx: _Ctx) -> _Outcome:
     if why:
         return _unknown(why)
     declared = _max_nodes(ctx.profile)
+    if declared < 0:
+        return _unknown("no_value")
     if declared <= 1:
         return _unknown("not_applicable")
     measured = sum(_whole(group.get("nodes")) for group in ctx.groups)
@@ -381,7 +488,7 @@ def _node_finding(
             "declared": declared,
             "measured": measured,
             "source": source,
-            "at": _word(entry.get("measured_at")),
+            "at": _fits(entry.get("measured_at"), _WHEN),
             "node_groups": _whole(entry.get("node_groups")),
         },
     )
@@ -399,7 +506,8 @@ def _measured_vendors(facts: dict[str, Any]) -> list[str]:
 
     rows = facts.get("gpus")
     rows = rows if isinstance(rows, list) else []
-    seen = {row.get("vendor") for row in rows if isinstance(row, dict)}
+    named = [row.get("vendor") for row in rows if isinstance(row, dict)]
+    seen = {vendor for vendor in named if isinstance(vendor, str)}
     return sorted(vendor for vendor in seen if vendor in GPU_VENDORS)
 
 
@@ -543,7 +651,7 @@ def _measured(record: dict[str, Any]) -> _Measured:
     return _Measured(
         complete=_complete(login),
         rows=_rows(login),
-        at=_word(record.get("measured_at")),
+        at=_fits(record.get("measured_at"), _WHEN),
         compute=_compute_part(record),
     )
 
@@ -608,9 +716,12 @@ def _flags_changed(site: Any, record: dict[str, Any]) -> bool:
 
 def _targets_changed(site: Any, record: dict[str, Any], measured: _Measured) -> bool:
     """Whether the partitions the record's compute part holds differ from the
-    ones a check-up would measure today."""
+    ones a check-up would measure today. A record without a compute part
+    compared nothing: it shows no change (``no_compute_part`` says why)."""
     from .site_checkup import compute_targets
 
+    if measured.compute is None:
+        return False
     listed = [
         {"name": name, "available": row.get("available")}
         for name, row in measured.rows.items()
@@ -618,7 +729,7 @@ def _targets_changed(site: Any, record: dict[str, Any], measured: _Measured) -> 
     today = {
         target.partition for target in compute_targets(site, {"partitions": listed})
     }
-    return set(measured.compute or {}) != today
+    return set(measured.compute) != today
 
 
 def _changes(
@@ -637,7 +748,7 @@ def _record_head(usable: dict[str, Any] | None, measured: _Measured | None) -> d
         return {"measured_at": None, "digest": None, "complete_listing": False}
     return {
         "measured_at": measured.at or None,
-        "digest": _word(usable.get("digest")) or None,
+        "digest": _fits(usable.get("digest"), _DIGEST) or None,
         "complete_listing": measured.complete,
     }
 
@@ -660,7 +771,7 @@ def drift_report(site: Any, record: Any, *, status: str) -> dict[str, Any]:
     kept = list(names.items())[:MAX_PARTITIONS]
     return {
         "format": FORMAT,
-        "site": _word(getattr(site, "name", "")) or None,
+        "site": _fits(getattr(site, "name", ""), _SITE_NAME) or None,
         "status": status,
         **_record_head(usable, measured),
         "declaration": "read" if site is not None else "unreadable",
