@@ -7,6 +7,8 @@ typed 503 when the pool is absent. Nothing in the summary may be fabricated.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from umrs.api.quota_status import router
@@ -141,3 +143,69 @@ class TestQuotaUnitsRoute:
         # remote-session reads (RS-1): every getconn is balanced by a putconn.
         assert pool.taken >= 2
         assert pool.returned == pool.taken
+
+
+class TestQuotaUnits:
+    def test_estimated_usd_today_pole(self, monkeypatch):
+        from umrs.billing import cost_model
+        from umrs.quotas import enforcer
+
+        monkeypatch.setattr("umrs.jobs.store.configured_site_name", lambda: "rccs")
+        monkeypatch.setattr("umrs.api.quota_status.time.time", lambda: 0.0)
+        limits = {
+            "budget": {"tokens_per_day_user": 2000, "usd_per_day_user": 4.25},
+            "sessions": {"concurrent_user": 2},
+        }
+        monkeypatch.setattr(enforcer, "policy_limits", lambda *_a, **_k: limits)
+        pricing = object()
+        monkeypatch.setattr(cost_model, "load_pricing", lambda: pricing)
+        calls = []
+
+        def measured_cost(_pool, actual_pricing, **kwargs):
+            assert actual_pricing is pricing
+            calls.append(kwargs)
+            return 1.234567
+
+        monkeypatch.setattr(enforcer, "sum_cost", measured_cost)
+        pool = _Pool(disk_bytes=1234)
+        response = _client(pool).get("/umrs/quota/units", headers=_VERIFIED)
+        body = response.json()
+
+        assert body["estimated_usd_today"] == {"current": 1.234567, "limit": 4.25}
+        assert calls == [
+            {
+                "venue": "rccs",
+                "scope": "user",
+                "subject": "alice",
+                "since": datetime(1970, 1, 1, tzinfo=timezone.utc),
+            }
+        ]
+        assert (body["cpu_process"]["current"], body["disk_bytes"]["current"]) == (
+            2,
+            1234,
+        )
+
+        limits["budget"]["usd_per_day_user"] = None
+        body = _client(pool).get("/umrs/quota/units", headers=_VERIFIED).json()
+        assert body["estimated_usd_today"] == {"current": 1.234567, "limit": None}
+
+        def usage_unavailable(*_a, **_k):
+            raise RuntimeError("usage unavailable")
+
+        monkeypatch.setattr(enforcer, "sum_cost", usage_unavailable)
+        body = _client(pool).get("/umrs/quota/units", headers=_VERIFIED).json()
+        assert body["estimated_usd_today"] is None
+        assert (body["cpu_process"]["current"], body["disk_bytes"]["current"]) == (
+            2,
+            1234,
+        )
+
+        monkeypatch.setattr(enforcer, "sum_cost", measured_cost)
+
+        def pricing_unavailable():
+            raise RuntimeError("pricing unavailable")
+
+        monkeypatch.setattr(cost_model, "load_pricing", pricing_unavailable)
+        body = _client(pool).get("/umrs/quota/units", headers=_VERIFIED).json()
+        assert body["estimated_usd_today"] is None
+        assert body["tokens_today"] == {"current": 0, "limit": 2000}
