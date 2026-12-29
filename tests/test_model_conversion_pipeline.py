@@ -233,6 +233,35 @@ def _manifest_for_bytes(path: str, content: bytes) -> dict[str, object]:
     )
 
 
+def test_result_manifest_verifier_requires_nonempty_unique_outputs(tmp_path):
+    output_root = tmp_path / "outputs"
+    output_root.mkdir()
+    content = b"weights"
+    (output_root / "model.bin").write_bytes(content)
+    manifest = _manifest_for_bytes("model.bin", content)
+    output = manifest["outputs"][0]
+
+    manifest["outputs"] = []
+    with pytest.raises(ValueError, match="at least one output"):
+        ConversionPipeline.verify_result_manifest(manifest, output_root)
+
+    manifest["outputs"] = [output, dict(output)]
+    with pytest.raises(ValueError, match=r"duplicate conversion output path: model\.bin"):
+        ConversionPipeline.verify_result_manifest(manifest, output_root)
+
+    other_content = b"configuration"
+    (output_root / "config.json").write_bytes(other_content)
+    manifest["outputs"] = [
+        output,
+        {
+            "path": "config.json",
+            "sha256": hashlib.sha256(other_content).hexdigest(),
+            "size_bytes": len(other_content),
+        },
+    ]
+    ConversionPipeline.verify_result_manifest(manifest, output_root)
+
+
 def test_result_manifest_verifier_rejects_a_tampered_output(tmp_path):
     output_root = tmp_path / "outputs"
     output_path = output_root / "weights" / "model.bin"
