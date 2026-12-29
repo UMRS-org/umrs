@@ -933,8 +933,10 @@ def _server_name(project_id: str, found: mcp_instances.Instance) -> str:
 
 
 @router.get("/instances", response_model=list[InstanceResponse])
-async def list_instances(request: Request) -> list[InstanceResponse]:
-    """The front-end instances of the caller's project that have not ended.
+async def list_instances(
+    request: Request, include_terminal: bool = False
+) -> list[InstanceResponse]:
+    """The caller's live front-end instances, optionally including terminal ones.
 
     The instance id is the id of its ``mcp_server`` job. Another project's
     instances are never listed, for an admin either.
@@ -943,7 +945,10 @@ async def list_instances(request: Request) -> list[InstanceResponse]:
     scope = _caller_scope(request)
     store = _instance_job_store()
     found = await asyncio.to_thread(
-        mcp_instances.project_instances, store, scope.project_id
+        mcp_instances.project_instances,
+        store,
+        scope.project_id,
+        include_terminal=include_terminal,
     )
     return [
         InstanceResponse(
