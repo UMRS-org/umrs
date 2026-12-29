@@ -331,6 +331,59 @@ def _knowledge_read_operations() -> list[Operation]:
                 "limit": "query",
             },
         ),
+        _operation(
+            "kg_path",
+            "GET",
+            "/umrs/knowledge/graphs/{graph_id}/path",
+            "Read the server's bounded shortest paths between two graph nodes.",
+            {
+                "graph_id": _string("Graph ID or name."),
+                "a": _string("Start node ID.", min_length=1, max_length=200),
+                "b": _string("End node ID.", min_length=1, max_length=200),
+                "max_depth": _integer("Maximum path depth (0-4).", 0, 4),
+                "direction": {
+                    "type": "string",
+                    "enum": ["outgoing", "incoming", "both"],
+                    "description": "Edge direction for the server-side traversal.",
+                },
+                "rels": _string(
+                    "Optional comma-separated relation filter, interpreted by the server.",
+                    max_length=1000,
+                ),
+            },
+            required=("graph_id", "a", "b"),
+            locations={
+                "graph_id": "path",
+                "a": "query",
+                "b": "query",
+                "max_depth": "query",
+                "direction": "query",
+                "rels": "query",
+            },
+        ),
+        _operation(
+            "kg_lineage",
+            "GET",
+            "/umrs/knowledge/graphs/{graph_id}/nodes/{node_id}/lineage",
+            "Read the server's bounded graph-local PROV lineage for one node.",
+            {
+                "graph_id": _string("Graph ID or name."),
+                "node_id": _string("Lineage root node ID.", min_length=1, max_length=200),
+                "max_depth": _integer("Maximum lineage depth (0-4).", 0, 4),
+                "direction": {
+                    "type": "string",
+                    "enum": ["ancestors", "descendants", "both"],
+                    "description": "Lineage direction for the server-side traversal.",
+                },
+            },
+            required=("graph_id", "node_id"),
+            locations={
+                "graph_id": "path",
+                "node_id": "path",
+                "max_depth": "query",
+                "direction": "query",
+            },
+        ),
     ]
 
 
