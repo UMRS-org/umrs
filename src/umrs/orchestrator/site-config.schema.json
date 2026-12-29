@@ -566,6 +566,25 @@
           "description": "The partition allocates whole nodes (OverSubscribe=EXCLUSIVE); jobs there ask --exclusive"
         },
         "needs_netavark_switch": { "type": "boolean" },
+        "step_max_nodes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "ADR-139 D-8: nodes one workflow step attempt may span on this partition (default 1)"
+        },
+        "step_launchers": {
+          "type": "array",
+          "items": { "enum": ["srun", "mpirun"] },
+          "description": "ADR-139 D-8: the resources.launcher values a step of several ranks may name here (default none)"
+        },
+        "step_parallelism": {
+          "type": "array",
+          "items": { "enum": ["mpi", "tasks"] },
+          "description": "ADR-139 D-8: the resources.parallelism values a step of several ranks may name here (default none)"
+        },
+        "step_rank_network": {
+          "enum": ["none", "host"],
+          "description": "ADR-139 D-8: how the ranks of one step reach each other. host puts each rank's container on its node's network, with the reach of the compute node and no UMRS filter; none (default) means a step has one rank"
+        },
         "gpu_mem_util_max": {
           "type": "number",
           "minimum": 0,

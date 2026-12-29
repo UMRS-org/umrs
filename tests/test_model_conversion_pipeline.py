@@ -243,11 +243,11 @@ def test_result_manifest_verifier_requires_nonempty_unique_outputs(tmp_path):
 
     manifest["outputs"] = []
     with pytest.raises(ValueError, match="at least one output"):
-        ConversionPipeline.verify_result_manifest(manifest, output_root)
+        ConversionPipeline.verify_result_manifest(manifest, output_root, SOURCE_SHA256)
 
     manifest["outputs"] = [output, dict(output)]
     with pytest.raises(ValueError, match=r"duplicate conversion output path: model\.bin"):
-        ConversionPipeline.verify_result_manifest(manifest, output_root)
+        ConversionPipeline.verify_result_manifest(manifest, output_root, SOURCE_SHA256)
 
     other_content = b"configuration"
     (output_root / "config.json").write_bytes(other_content)
@@ -259,7 +259,7 @@ def test_result_manifest_verifier_requires_nonempty_unique_outputs(tmp_path):
             "size_bytes": len(other_content),
         },
     ]
-    ConversionPipeline.verify_result_manifest(manifest, output_root)
+    ConversionPipeline.verify_result_manifest(manifest, output_root, SOURCE_SHA256)
 
 
 def test_result_manifest_verifier_rejects_a_tampered_output(tmp_path):
@@ -270,13 +270,13 @@ def test_result_manifest_verifier_rejects_a_tampered_output(tmp_path):
     output_path.write_bytes(original)
     manifest = _manifest_for_bytes("weights/model.bin", original)
 
-    ConversionPipeline.verify_result_manifest(manifest, output_root)
+    ConversionPipeline.verify_result_manifest(manifest, output_root, SOURCE_SHA256)
 
     output_path.write_bytes(b"tampered")
     with pytest.raises(
         ValueError, match=r"weights/model\.bin.*sha256 digest mismatch"
     ):
-        ConversionPipeline.verify_result_manifest(manifest, output_root)
+        ConversionPipeline.verify_result_manifest(manifest, output_root, SOURCE_SHA256)
 
 
 def test_result_manifest_verifier_rejects_a_missing_output(tmp_path):
@@ -285,7 +285,7 @@ def test_result_manifest_verifier_rejects_a_missing_output(tmp_path):
     manifest = _manifest_for_bytes("weights/model.bin", b"missing")
 
     with pytest.raises(ValueError, match=r"weights/model\.bin.*missing"):
-        ConversionPipeline.verify_result_manifest(manifest, output_root)
+        ConversionPipeline.verify_result_manifest(manifest, output_root, SOURCE_SHA256)
 
 
 def test_result_manifest_verifier_rejects_a_size_mismatch(tmp_path):
@@ -297,7 +297,7 @@ def test_result_manifest_verifier_rejects_a_size_mismatch(tmp_path):
     manifest["outputs"][0]["size_bytes"] = len(content) + 1
 
     with pytest.raises(ValueError, match=r"model\.bin.*size mismatch"):
-        ConversionPipeline.verify_result_manifest(manifest, output_root)
+        ConversionPipeline.verify_result_manifest(manifest, output_root, SOURCE_SHA256)
 
 
 def test_result_manifest_verifier_rejects_a_path_escaping_the_output_root(tmp_path):
@@ -309,4 +309,15 @@ def test_result_manifest_verifier_rejects_a_path_escaping_the_output_root(tmp_pa
     manifest["outputs"][0]["path"] = "../outside.bin"
 
     with pytest.raises(ValueError, match="parent segments"):
-        ConversionPipeline.verify_result_manifest(manifest, output_root)
+        ConversionPipeline.verify_result_manifest(manifest, output_root, SOURCE_SHA256)
+
+
+def test_result_manifest_verifier_rejects_a_source_digest_mismatch(tmp_path):
+    output_root = tmp_path / "outputs"
+    output_root.mkdir()
+    content = b"weights"
+    (output_root / "model.bin").write_bytes(content)
+    manifest = _manifest_for_bytes("model.bin", content)
+
+    with pytest.raises(ValueError, match="source_sha256"):
+        ConversionPipeline.verify_result_manifest(manifest, output_root, OTHER_SHA256)

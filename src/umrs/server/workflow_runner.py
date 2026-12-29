@@ -49,7 +49,11 @@ from umrs.pipeline_sdk.step import (
     StepResult,
     call_with_deadline,
 )
-from umrs.pipeline_sdk.topology import TopologyError, resolve_workflow_topologies
+from umrs.pipeline_sdk.topology import (
+    TopologyError,
+    resolve_step_topology,
+    resolve_workflow_topologies,
+)
 from umrs.pipeline_sdk.workflow import StepSpec
 from umrs.server.run_endpoint_lease import release_run_endpoints, resolve_leased
 from umrs.server.run_endpoint_plan import (
@@ -67,6 +71,7 @@ from umrs.server.step_executor import (
     EXECUTOR_PAYLOAD_S3_METADATA_KEY,
     EXECUTOR_ROUTED_KEYS_METADATA_KEY,
     EXECUTOR_SOURCE_DIR_METADATA_KEY,
+    EXECUTOR_TOPOLOGY_METADATA_KEY,
     EXECUTOR_UPSTREAM_METADATA_KEY,
     StepExecutionError,
     StepExecutor,
@@ -90,6 +95,7 @@ from umrs.server.step_trust import (
     is_uploaded_step,
     step_image_refusal,
     topology_lane_refusal,
+    topology_lane_text,
     uploaded_code_lane,
     workflow_has_uploaded_code,
 )
@@ -1131,6 +1137,58 @@ def _executor_metadata(
     return metadata
 
 
+#: Runner-private key of a step spec: its resolved typed topology (ADR-139
+#: D-3, the workflow default applied), stamped by :func:`_typed_steps`.
+_TOPOLOGY_SPEC_KEY = "__topology__"
+
+
+def _typed_steps(
+    workflow_json: dict[str, Any], steps_spec: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """*steps_spec* with each typed step's resolved topology on a copy of
+    its spec (the workflow document itself is not written to). The blocks
+    were validated by :func:`_topology_refusal` before any step ran."""
+    default = workflow_json.get("resources")
+    stamped: list[dict[str, Any]] = []
+    for spec in steps_spec:
+        topology = (
+            resolve_step_topology(default, spec) if isinstance(spec, dict) else None
+        )
+        if topology is not None:
+            spec = {**spec, _TOPOLOGY_SPEC_KEY: topology.to_dict()}
+        stamped.append(spec)
+    return stamped
+
+
+def _topology_metadata(spec: dict[str, Any]) -> dict[str, Any]:
+    """The executor hints of a typed step: its topology, and the GPU switch
+    its ``gpus_per_node`` implies (a contradicting ``routing_hints.gpu`` was
+    refused with the document)."""
+    topology = spec.get(_TOPOLOGY_SPEC_KEY)
+    if topology is None:
+        return {}
+    return {
+        EXECUTOR_TOPOLOGY_METADATA_KEY: dict(topology),
+        EXECUTOR_GPU_METADATA_KEY: int(topology.get("gpus_per_node") or 0) > 0,
+    }
+
+
+def _step_refusal(
+    image_hint: Any, executor: StepExecutor, spec: dict[str, Any]
+) -> tuple[str, str] | None:
+    """``(audit code, error)`` when the lane that actually runs this step
+    must not: an image it may not run, or typed resources on an executor
+    that would start one node (a split run's template lane, ADR-139 D-8)."""
+    lane = str(getattr(executor, "name", ""))
+    image_err = step_image_refusal(image_hint, lane)
+    if image_err is not None:
+        return IMAGE_NOT_ALLOWED, image_err
+    typed = spec.get(_TOPOLOGY_SPEC_KEY) is not None
+    if typed and not getattr(executor, "runs_topology", False):
+        return LANE_UNAVAILABLE, topology_lane_text(spec["name"], lane)
+    return None
+
+
 def _bind_step_lane(
     executor: StepExecutor,
     spec: dict[str, Any],
@@ -1405,10 +1463,11 @@ def _execute_step(
     with state_lock:
         routing_log[step_name] = decision_dict
 
-    image_err = step_image_refusal(image_hint, str(getattr(executor, "name", "")))
-    if image_err is not None:
+    refused = _step_refusal(image_hint, executor, spec)
+    if refused is not None:
+        refusal_code, image_err = refused
         emit_step_refusal(
-            reason=IMAGE_NOT_ALLOWED,
+            reason=refusal_code,
             stage="run",
             actor=record.user_id,
             project_id=verified_project,
@@ -1427,6 +1486,7 @@ def _execute_step(
     metadata = _executor_metadata(
         image_hint, gpu_hint, source_path, routed_keys, _gpu_count_hint(spec)
     )
+    metadata.update(_topology_metadata(spec))
     _bind_step_lane(executor, spec, metadata, record, verified_project)
     _bind_step_endpoint(executor, metadata, decision)
     payload_s3_enabled, payload_bucket, payload_s3_prefix = _payload_s3_hint(metadata)
@@ -1699,7 +1759,7 @@ def _settle_before_run(
         injected=executor is not None,
         run_identity=(record.user_id, verified_project, _is_gated(record)),
     )
-    refusal = refusal or _topology_refusal(workflow_json, worker)
+    refusal = refusal or _topology_refusal(workflow_json, worker, source_path, executor)
     if refusal:
         emit_step_refusal(
             reason=LANE_UNAVAILABLE if refusal == _NO_HPC_LANE else refusal,
@@ -1719,17 +1779,52 @@ def _settle_before_run(
     return False, worker
 
 
-def _topology_refusal(workflow_json: dict[str, Any], lane: str | None) -> str:
+def _topology_refusal(
+    workflow_json: dict[str, Any],
+    lane: str | None,
+    source_path: str | None = None,
+    injected: Any = None,
+) -> str:
     """Why the run's typed step resources (ADR-139 D-3) cannot run, or "":
-    a malformed or ambiguous block, or a lane whose executor does not run a
-    topology. Such a step is never run on one node instead."""
+    a malformed or ambiguous block, or a step whose own lane has no executor
+    that runs a topology. Such a step is never run on one node instead. An
+    *injected* executor that says ``runs_topology`` stands as given."""
     try:
         topologies = resolve_workflow_topologies(workflow_json)
     except TopologyError as exc:
         return f"invalid workflow resources: {exc}"
-    typed = (name for name, topology in topologies.items() if topology is not None)
-    refusals = (topology_lane_refusal(name, lane or "") for name in typed)
+    if getattr(injected, "runs_topology", False):
+        return ""
+    lanes = _step_lane_names(workflow_json, lane or "", source_path)
+    refusals = (
+        topology_lane_refusal(name, lanes.get(name, lane or ""))
+        for name, topology in topologies.items()
+        if topology is not None
+    )
     return next((refusal for refusal in refusals if refusal), "")
+
+
+def _step_lane_names(
+    workflow_json: dict[str, Any], lane: str, source_path: str | None
+) -> dict[str, str]:
+    """The lane of each step that does not run on *lane*: the
+    platform-template steps of a run split by :func:`_split_step_lanes`
+    keep the lane the workflow asked for."""
+    template = _executor_name_from_execution_mode(workflow_json.get("execution_mode"))
+    if lane not in STAGED_LANES or template == lane:
+        return {}
+    names = _template_step_names(workflow_json.get("steps"), source_path)
+    return dict.fromkeys(names, template or "")
+
+
+def _template_step_names(steps: Any, source_path: str | None) -> list[str]:
+    """The names of the steps that are not uploaded code."""
+    names: list[str] = []
+    for step in steps or []:
+        entrypoint = str(step.get("entrypoint") or "") if isinstance(step, dict) else ""
+        if isinstance(step, dict) and not is_uploaded_step(entrypoint, source_path):
+            names.append(str(step.get("name") or ""))
+    return names
 
 
 def _reap_step_jobs(record: ExecutionRecord, for_retry: bool | None = None) -> None:
@@ -2381,6 +2476,7 @@ def _run_workflow_record(
     if lanes is None:
         return
     router, executor = lanes
+    steps_spec = _typed_steps(workflow_json, steps_spec)
 
     state_lock = threading.Lock()
     prepared = _prepare_run(
@@ -2530,7 +2626,9 @@ def _step_reads_site_key(decision: RoutingDecision, reads_server_env: bool) -> b
     """True when the step reads the site's key for its site endpoint itself; a
     worker elsewhere cannot, and has only the key in its config."""
     return (
-        reads_server_env and decision.uses_site_key and resolve_service_key() is not None
+        reads_server_env
+        and decision.uses_site_key
+        and resolve_service_key() is not None
     )
 
 

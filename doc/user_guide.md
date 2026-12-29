@@ -680,8 +680,36 @@ step and in a step's own `resources` object as that step's request:
   object takes no key besides the fields above (a step's block) or those and
   the untyped ones (the top level, with `extra` empty).
 
-**How a step of several ranks runs** *(2026-12-29: the job script is in the
-code; no site profile offers it yet, so such a step is still refused.)*
+**Where typed resources run** *(2026-12-29)*: on the connected-HPC step lane
+only. On any other lane, a platform-template step of a mixed workflow
+included, the step is refused before it runs; it is never run on one node. A
+run through your own gate (a signed intent) is refused too: the intent
+carries no topology yet.
+
+- A partition runs a step only as far as its site profile says
+  (`partition_profiles.<name>`: `step_max_nodes`, `step_launchers`,
+  `step_parallelism`, `step_rank_network`). Without these keys a partition
+  gives a step one node and one rank. A request beyond the profile is refused
+  by name with nothing submitted; it is never cut down.
+- Of the lane's candidate partitions, only those that give the topology are
+  asked. `gpus_per_node` of 2 or more needs a partition that gives that many
+  GPUs to a job; a partition with a fixed GPU count per node runs only that
+  count.
+- A retry is a new attempt with its own job. A job of an earlier attempt is
+  taken over only when it ran the same inputs and the same topology; any
+  other live job of the step is cancelled first, so a step never holds two
+  allocations.
+- Cancelling the run cancels the one job, and with it every rank.
+
+**In a plan** *(2026-12-29)*: the plan signs each typed step's resolved
+topology (`signed.step_topology`, by step name, with the calculated totals;
+`null` when no step is typed), and each step row shows it. A commit resolves
+it again: any other shape, the same total GPUs on other nodes included, is
+refused as stale (`workflows.plan_stale`, `step_topology changed`), and you
+plan again.
+
+**How a step of several ranks runs** *(the site's profile must offer it; see
+above)*
 
 - One attempt is one Slurm job: `--nodes`, `--ntasks-per-node`,
   `--cpus-per-task` and the GPUs of a node. One `srun` in it starts every

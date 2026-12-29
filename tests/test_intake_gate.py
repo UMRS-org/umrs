@@ -84,6 +84,28 @@ class TestIntakeGateRules:
         dec = gate.inspect(_doc("visual.png", "data", content_type="image/png"))
         assert dec.action == "block" and dec.pattern == "unsupported_format"
 
+    def test_url_and_mime_parameters_do_not_hide_blocked_extensions(self):
+        gate = IntakeGate()
+        documents = (
+            _doc("https://example.invalid/file.pdf?download=1", "data"),
+            _doc("https://example.invalid/movie.mp4#t=10", "data"),
+            _doc("file", "data", content_type="application/pdf; charset=binary"),
+            _doc("movie", "data", content_type="video/mp4; codecs=avc1"),
+        )
+        for document in documents:
+            decision = gate.inspect(document)
+            assert decision.action == "block"
+            assert decision.pattern == "unsupported_format"
+
+    def test_url_and_mime_parameters_preserve_text_admission(self):
+        gate = IntakeGate()
+        documents = (
+            _doc("https://example.invalid/notes.md?download=1", "knowledge"),
+            _doc("notes", "knowledge", content_type="text/plain; charset=utf-8"),
+        )
+        for document in documents:
+            assert gate.inspect(document).action == "allow"
+
 
 class TestRunnerGateIntegration:
     def _runner(self):

@@ -174,7 +174,8 @@ class ConnectorSyncRunner:
                 report.docs_blocked += 1
                 pat = decision.pattern or "gate:block"
                 report.scan_patterns[pat] = report.scan_patterns.get(pat, 0) + 1
-                report.dead_letters.append(
+                _append_dead_letter(
+                    report,
                     {
                         "source_id": doc.source_id,
                         "blocked_by": pat,
@@ -192,7 +193,8 @@ class ConnectorSyncRunner:
                 report.docs_synced += 1
             except Exception as exc:  # noqa: BLE001 — dead-letter and continue
                 report.docs_failed += 1
-                report.dead_letters.append(
+                _append_dead_letter(
+                    report,
                     {
                         "source_id": doc.source_id,
                         "error": f"{exc.__class__.__name__}: {exc}",
@@ -238,6 +240,12 @@ class ConnectorSyncRunner:
 _DLQ_CAP_DROP = -_DEAD_LETTER_CAP
 
 
+def _append_dead_letter(report: SyncRunReport, entry: dict[str, str]) -> None:
+    """Retain the newest report entries without limiting failure processing."""
+    report.dead_letters.append(entry)
+    del report.dead_letters[:_DLQ_CAP_DROP]
+
+
 def _checkpoint_from(prior: SyncStateRecord | None, name: str) -> SyncCheckpoint:
     """Reconstruct the SyncCheckpoint a connector expects."""
     if prior is None:
@@ -280,8 +288,16 @@ def _parse_dt(value: str | None) -> datetime | None:
         return None
 
 
+def _cursor_dt(value: str) -> datetime | None:
+    """Parse an ISO cursor, interpreting a naive value as UTC."""
+    parsed = _parse_dt(value)
+    if parsed is not None and parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 def _cursor_is_newer(candidate: str, current: str | None) -> bool:
-    """Compare numeric source cursors without losing timestamp precision."""
+    """Compare numeric and ISO source cursors without losing precision."""
     if current is None:
         return True
     candidate_number = _decimal_cursor(candidate)
@@ -292,6 +308,10 @@ def _cursor_is_newer(candidate: str, current: str | None) -> bool:
         return True
     if current_number is not None:
         return False
+    candidate_dt = _cursor_dt(candidate)
+    current_dt = _cursor_dt(current)
+    if candidate_dt is not None and current_dt is not None:
+        return candidate_dt > current_dt
     return candidate > current
 
 

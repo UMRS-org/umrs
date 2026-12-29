@@ -440,7 +440,7 @@ class ModelEvalBackend:
 
 
 class ModelEvalStatusChecker(BackendStatusChecker):
-    """Read the eval registry into terminal-or-running verdicts."""
+    """Read progress now; release terminal state after the monitor commits it."""
 
     def __init__(self, eval_registry: ModelEvalTaskRegistry | None = None) -> None:
         self.eval_registry = eval_registry
@@ -462,24 +462,33 @@ class ModelEvalStatusChecker(BackendStatusChecker):
         state = progress.get("status")
         if state == "completed":
             metrics = dict(progress)
-            await registry.remove(attempt.attempt_id)
             return AttemptCheckResult.succeeded(metrics=metrics)
         if state == "cancelled":
             metrics = dict(progress)
-            await registry.remove(attempt.attempt_id)
             reason = progress.get("cancel_reason", "")
             return AttemptCheckResult(
                 status="cancelled", exit_reason=f"cancelled: {reason}", metrics=metrics
             )
         if state == "failed":
             metrics = dict(progress)
-            await registry.remove(attempt.attempt_id)
             return AttemptCheckResult(
                 status="failed", exit_reason=progress.get("error") or "", metrics=metrics
             )
         if state in (None, "running", ""):
             return AttemptCheckResult.running()
         return AttemptCheckResult.failed(str(state))
+
+    async def _post_commit_terminal_result(
+        self,
+        attempt: JobAttempt,
+        _job: Job,
+        _result: AttemptCheckResult,
+    ) -> None:
+        """Consume the context only after its terminal store update succeeds."""
+        registry = (
+            self.eval_registry if self.eval_registry is not None else get_eval_registry()
+        )
+        await registry.remove(attempt.attempt_id)
 
 
 def create_model_eval_backend() -> ModelEvalBackend:

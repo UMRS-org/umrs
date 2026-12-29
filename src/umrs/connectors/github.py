@@ -191,38 +191,46 @@ class GitHubConnector(Connector):
             "per_page": "100",
             "sort": "updated",
         }
-        if checkpoint and checkpoint.cursor:
-            params["since"] = checkpoint.cursor
+        cursor = getattr(checkpoint, "cursor", None)
+        if cursor:
+            params["since"] = cursor
 
-        issues = self._request(f"/repos/{repo}/issues", token, params)
+        page = 1
+        while True:
+            page_params = {**params, "page": str(page)}
+            issues = self._request(f"/repos/{repo}/issues", token, page_params)
 
-        for issue in issues:
-            if issue.get("pull_request"):
-                continue  # Skip PRs in issue list
-            body = issue.get("body") or ""
-            title = issue.get("title", "")
-            number = issue.get("number", 0)
-            updated_at = issue.get("updated_at")
-            last_modified = (
-                datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
-                if updated_at
-                else None
-            )
-            yield Document(
-                source_type=ConnectorType.GITHUB,
-                source_id=f"{repo}/issues/{number}",
-                title=f"Issue #{number}: {title}",
-                content=f"# {title}\n\n{body}",
-                content_type="text/markdown",
-                metadata={
-                    "repo": repo,
-                    "issue_number": number,
-                    "labels": [l.get("name", "") for l in issue.get("labels", [])],
-                    "state": issue.get("state", "open"),
-                },
-                url=issue.get("html_url", ""),
-                last_modified=last_modified,
-            )
+            for issue in issues:
+                if issue.get("pull_request"):
+                    continue  # Skip PRs in issue list
+                body = issue.get("body") or ""
+                title = issue.get("title", "")
+                number = issue.get("number", 0)
+                updated_at = issue.get("updated_at")
+                last_modified = (
+                    datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+                    if updated_at
+                    else None
+                )
+                yield Document(
+                    source_type=ConnectorType.GITHUB,
+                    source_id=f"{repo}/issues/{number}",
+                    title=f"Issue #{number}: {title}",
+                    content=f"# {title}\n\n{body}",
+                    content_type="text/markdown",
+                    metadata={
+                        "repo": repo,
+                        "issue_number": number,
+                        "labels": [l.get("name", "") for l in issue.get("labels", [])],
+                        "state": issue.get("state", "open"),
+                    },
+                    url=issue.get("html_url", ""),
+                    last_modified=last_modified,
+                )
+
+            if len(issues) < 100:
+                break
+            page += 1
 
     def document_checkpoint_cursor(self, document: Document) -> str | None:
         """Use GitHub issue update timestamps as incremental cursors."""

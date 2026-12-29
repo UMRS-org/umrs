@@ -43,6 +43,26 @@ def test_first_sync_without_checkpoint_yields_supported_files(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    ("configured_extension", "filename"),
+    [(".TXT", "notes.TXT"), (".TXT", "notes.txt"), (".txt", "notes.TXT")],
+)
+def test_configured_extensions_are_case_insensitive(
+    tmp_path, configured_extension, filename
+):
+    path = tmp_path / filename
+    path.write_text("configured extension", encoding="utf-8")
+    (tmp_path / "ignored.md").write_text("ignored", encoding="utf-8")
+    config = _config(tmp_path)
+    config.settings["extensions"] = [configured_extension]
+
+    documents = list(FilesystemConnector().fetch(config))
+
+    assert [(document.source_id, document.content) for document in documents] == [
+        (filename, "configured extension")
+    ]
+
+
 def test_filesystem_skips_symlink_outside_root(tmp_path):
     root = tmp_path / "root"
     root.mkdir()

@@ -9,8 +9,17 @@ output.
 
 from __future__ import annotations
 
+import json
+
 import pytest
+from umrs.server import workflow_runner as runner
+from umrs.server.step_executor import (
+    EXECUTOR_GPU_METADATA_KEY,
+    EXECUTOR_TOPOLOGY_METADATA_KEY,
+    InProcessExecutor,
+)
 from umrs.server.step_router import reset_feedback_store
+from umrs.server.step_trust import topology_lane_refusal
 from umrs.server.workflow_execution_registry import (
     get_execution_registry,
     reset_execution_registry_for_tests,
@@ -333,16 +342,144 @@ def test_runner_refuses_ambiguous_resources_by_name(tmp_path):
     assert "resources carries nodes" in record.error
 
 
-def test_runner_runs_a_typed_step_on_a_lane_that_declares_topology(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        "umrs.server.workflow_runner.topology_lane_refusal", lambda *_: ""
-    )
-    workflow = _figure_workflow_json()
-    workflow["steps"][0]["resources"] = {"node_count": 1, "gpus_per_node": 0}
+class _TopologyExecutor(InProcessExecutor):
+    """An executor that says it renders a topology; records what it got."""
 
-    record = _typed_run(workflow, tmp_path)
+    runs_topology = True
+
+    def __init__(self):
+        super().__init__()
+        self.seen = {}
+
+    def execute(self, *, entrypoint, config, ctx):
+        self.seen[entrypoint.rpartition(":")[2]] = dict(ctx.metadata)
+        return super().execute(entrypoint=entrypoint, config=config, ctx=ctx)
+
+
+def _typed_run_on(executor, workflow_json, tmp_path):
+    record = get_execution_registry().create(
+        workflow_name=workflow_json["name"], user_id="alice", params={}
+    )
+    run_workflow_record(
+        record,
+        source_path=str(tmp_path),
+        workflow_json=workflow_json,
+        executor=executor,
+    )
+    return record
+
+
+def test_runner_hands_a_typed_step_its_resolved_topology(tmp_path):
+    executor = _TopologyExecutor()
+    workflow = _figure_workflow_json()
+    workflow["resources"] = {"node_count": 2, "gpus_per_node": 4, "ranks_per_node": 4}
+    workflow["steps"][1]["resources"] = {"node_count": 1, "gpus_per_node": 0}
+    before = json.loads(json.dumps(workflow))
+
+    record = _typed_run_on(executor, workflow, tmp_path)
 
     assert record.status == "succeeded", record.error
+    # The workflow default, whole; UMRS states the GPU switch it implies.
+    dense = executor.seen["VisionStep"]
+    assert dense[EXECUTOR_TOPOLOGY_METADATA_KEY] == {
+        "node_count": 2,
+        "gpus_per_node": 4,
+        "ranks_per_node": 4,
+        "cpus_per_task": 1,
+        "launcher": "srun",
+        "parallelism": "mpi",
+    }
+    assert dense[EXECUTOR_GPU_METADATA_KEY] is True
+    # A step's own block replaces the default.
+    ocr = executor.seen["OCRStep"]
+    assert ocr[EXECUTOR_TOPOLOGY_METADATA_KEY]["node_count"] == 1
+    assert ocr[EXECUTOR_GPU_METADATA_KEY] is False
+    # The document is not written to.
+    assert workflow == before
+
+
+def test_an_untyped_step_gets_no_topology(tmp_path):
+    executor = _TopologyExecutor()
+    workflow = _figure_workflow_json()
+    workflow["resources"] = {"gpu_count": 1}
+
+    record = _typed_run_on(executor, workflow, tmp_path)
+
+    assert record.status == "succeeded", record.error
+    assert all(EXECUTOR_TOPOLOGY_METADATA_KEY not in seen for seen in executor.seen.values())
+
+
+def test_an_injected_executor_without_topology_is_refused_before_any_step(tmp_path):
+    workflow = _figure_workflow_json()
+    workflow["steps"][0]["resources"] = {"node_count": 2, "gpus_per_node": 4}
+
+    record = _typed_run_on(InProcessExecutor(), workflow, tmp_path)
+
+    assert record.status == "failed"
+    assert "typed resources" in record.error
+    assert all(step.status != "succeeded" for step in record.steps.values())
+
+
+def _split_workflow():
+    """Uploaded code beside a platform template: on a site that sends
+    uploaded code to the HPC lane, the template step keeps its own lane."""
+    return {
+        "name": "split",
+        "steps": [
+            {"name": "fit", "entrypoint": "steps.fit:Fit"},
+            {
+                "name": "describe",
+                "entrypoint": "umrs.pipeline_sdk.templates.llm_step:LLMStep",
+            },
+        ],
+    }
+
+
+def _uploaded_tree(tmp_path):
+    (tmp_path / "steps").mkdir()
+    (tmp_path / "steps" / "fit.py").write_text("class Fit: ...\n")
+    return str(tmp_path)
+
+
+def test_a_typed_step_is_refused_by_its_own_lane_in_a_split_run(tmp_path):
+    source = _uploaded_tree(tmp_path)
+    typed = {"node_count": 2, "gpus_per_node": 1}
+    uploaded, template = _split_workflow(), _split_workflow()
+    uploaded["steps"][0]["resources"] = typed
+    template["steps"][1]["resources"] = typed
+
+    # The uploaded step goes to the lane that renders a topology.
+    assert runner._topology_refusal(uploaded, "slurm-remote", source) == ""
+    # The template step stays in process: one node, so it is refused.
+    refusal = runner._topology_refusal(template, "slurm-remote", source)
+    assert refusal.startswith("Step 'describe': typed resources")
+    assert "'default' step lane" in refusal
+
+
+def test_the_lane_that_runs_a_step_refuses_a_topology_it_cannot_render():
+    spec = {"name": "fit", runner._TOPOLOGY_SPEC_KEY: {"node_count": 2}}
+
+    code, error = runner._step_refusal(None, InProcessExecutor(), spec)
+    assert code == "lane_unavailable"
+    assert error.startswith("Step 'fit': typed resources")
+    assert runner._step_refusal(None, _TopologyExecutor(), spec) is None
+    assert runner._step_refusal(None, InProcessExecutor(), {"name": "fit"}) is None
+
+
+@pytest.mark.parametrize(
+    ("lane", "submit", "refused"),
+    [
+        ("slurm-remote", "", False),
+        ("slurm", "remote", False),
+        ("slurm", "", True),
+        ("podman-staged", "remote", True),
+        ("inproc", "remote", True),
+    ],
+)
+def test_only_the_connected_hpc_lane_renders_a_topology(monkeypatch, lane, submit, refused):
+    monkeypatch.setenv("UMRS_SLURM_STEP_SUBMIT", submit)
+
+    assert bool(topology_lane_refusal("fit", lane)) is refused
 
 
 def test_untyped_single_node_resources_run_as_before(tmp_path):

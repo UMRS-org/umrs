@@ -81,6 +81,7 @@ from umrs.knowledge.embedding_metadata import (
     count_failed_artifacts,
     select_stale_artifacts,
     validate_embedding_dim,
+    validate_reindex_modality,
     validate_reindex_payload,
 )
 
@@ -142,8 +143,13 @@ def validate_knowledge_reindex_spec(spec: dict) -> dict:
 
 
 def _scope_fields(spec: dict) -> dict:
-    """The optional sweep scope: ``project_id`` and a ``chunk_scheme`` name
-    (checked against the site at submit, see ``resolve_site_chunk_scheme``)."""
+    """The optional sweep scope: project, chunk scheme, and modality.
+
+    ``chunk_scheme`` is checked against the site at submit (see
+    ``resolve_site_chunk_scheme``).  Modality is validated here, before the
+    backend opens its artifact connection; legacy rows without metadata use
+    the selector's documented kind fallback.
+    """
     from umrs.knowledge.chunking import resolve_scheme
 
     project = str(spec.get("project_id") or "").strip()
@@ -152,7 +158,11 @@ def _scope_fields(spec: dict) -> dict:
         scheme = resolve_scheme(scheme) if scheme else None
     except ValueError as exc:
         raise EmbeddingMetadataError(str(exc)) from exc
-    return {"project_id": project or None, "chunk_scheme": scheme}
+    fields = {"project_id": project or None, "chunk_scheme": scheme}
+    modality = validate_reindex_modality(spec.get("modality"))
+    if modality is not None:
+        fields["modality"] = modality
+    return fields
 
 
 def _require_nonempty(value: str, message: str) -> None:
@@ -244,12 +254,13 @@ def _failed_skipped(conn, spec: dict) -> int:
     ``retry_failed``, which sweeps them)."""
     if spec.get("retry_failed"):
         return 0
-    return count_failed_artifacts(
-        conn,
-        spec["target_model"],
-        chunk_scheme=spec.get("chunk_scheme"),
-        project_id=spec.get("project_id"),
-    )
+    kwargs = {
+        "chunk_scheme": spec.get("chunk_scheme"),
+        "project_id": spec.get("project_id"),
+    }
+    if spec.get("modality") is not None:
+        kwargs["modality"] = spec["modality"]
+    return count_failed_artifacts(conn, spec["target_model"], **kwargs)
 
 
 # Vector tables whose column has no dimension (0075): no ANN index can exist
@@ -465,17 +476,20 @@ def _submit_batch(
 
 def _sweep(conn, spec: dict, after: str | None) -> list[str]:
     """One page of the pass: stale, unheld artifacts after ``after``."""
-    return select_stale_artifacts(
-        conn,
-        spec["target_model"],
-        limit=int(spec.get("batch_limit", 500)),
-        chunk_scheme=spec.get("chunk_scheme"),
-        project_id=spec.get("project_id"),
-        embedding_dim=spec.get("embedding_dim"),
-        after=after,
-        held_by=HELD_BY,
-        skip_failed=not spec.get("retry_failed"),
-    )
+    kwargs = {
+        "limit": int(spec.get("batch_limit", 500)),
+        "chunk_scheme": spec.get("chunk_scheme"),
+        "project_id": spec.get("project_id"),
+        "embedding_dim": spec.get("embedding_dim"),
+        "after": after,
+        "held_by": HELD_BY,
+        "skip_failed": not spec.get("retry_failed"),
+    }
+    # Keep the old call (and its fakes) byte-for-byte compatible when the
+    # optional scope is absent; a validated modality is used on every page.
+    if spec.get("modality") is not None:
+        kwargs["modality"] = spec["modality"]
+    return select_stale_artifacts(conn, spec["target_model"], **kwargs)
 
 
 def _artifact_conn():
