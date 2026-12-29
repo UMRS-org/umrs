@@ -198,6 +198,43 @@ def test_runner_persists_document_checkpoint_cursor(store):
     assert store.get("demo").cursor == "1700000004.000004"
 
 
+def test_runner_compares_iso_cursors_by_instant():
+    previous = "2024-01-02T04:04:05+01:00"
+    candidate = "2024-01-02T03:30:00+00:00"
+    store = InMemorySyncStateStore()
+    store.put(
+        SyncStateRecord(name="demo", connector_type="custom", cursor=previous)
+    )
+
+    report = _runner(store).run(
+        _CursorConnector(),
+        _config(),
+        docs_iter=iter([_cursor_doc("a", "alpha", candidate)]),
+    )
+
+    assert report.status == "ok"
+    assert report.new_cursor == candidate
+    assert store.get("demo").cursor == candidate
+
+
+def test_runner_does_not_advance_equal_iso_cursor():
+    previous = "2024-01-02T03:04:05+00:00"
+    equivalent = "2024-01-02T04:04:05+01:00"
+    store = InMemorySyncStateStore()
+    store.put(
+        SyncStateRecord(name="demo", connector_type="custom", cursor=previous)
+    )
+
+    report = _runner(store).run(
+        _CursorConnector(),
+        _config(),
+        docs_iter=iter([_cursor_doc("a", "alpha", equivalent)]),
+    )
+
+    assert report.status == "ok"
+    assert store.get("demo").cursor == previous
+
+
 def test_runner_without_document_cursor_keeps_checkpoint_fallback(store):
     store.put(SyncStateRecord(name="demo", connector_type="custom", cursor="p:9"))
     report = _runner(store).run(
