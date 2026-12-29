@@ -409,7 +409,6 @@ def _job_status_counts(scope: CallerScope) -> tuple[int, int, int, int]:
 # Kept as a constant so the dashboard and CLI render the same list.
 _CONNECTOR_TYPES = [
     "confluence",
-    "federated",
     "filesystem",
     "gdrive",
     "github",
