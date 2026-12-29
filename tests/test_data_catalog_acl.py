@@ -196,10 +196,16 @@ def _catalog_api_deps():
     def _catalog_test_app(
         s3_client: _AclS3Client,
         store: FakeCatalogMetaStore,
+        project_s3_config=None,
     ) -> FastAPI:
         app = FastAPI()
         app.include_router(catalog_router)
-        app.dependency_overrides[get_s3_config] = lambda: _StubS3Config(s3_client)
+        default_config = _StubS3Config(s3_client)
+        app.dependency_overrides[get_s3_config] = lambda: default_config
+        if project_s3_config is not None:
+            app.dependency_overrides[files_module.get_project_s3_config] = (
+                lambda: project_s3_config
+            )
         set_catalog_meta_store(store)
         return app
 
@@ -262,6 +268,144 @@ def test_api_catalog_read_returns_200_for_own_project_key():
 
     assert response.status_code == 200
     assert response.json()["text"] == "ok-data"
+
+
+def test_api_catalog_read_uses_project_bound_storage(monkeypatch):
+    _, TestClient, _catalog_test_app = _catalog_api_deps()
+
+    import boto3
+    import umrs.api.catalog as catalog_module
+    from umrs.shared.storage.project_storage import ProjectS3Config, parse_s3_url
+
+    bound_config = ProjectS3Config(
+        parse_s3_url(
+            "http://bound-access:bound-secret@bound-store.test:9000/bound-bucket"
+        )
+    )
+    bound_client = _AclS3Client(
+        object_bodies={"proj-1/uploads/ok.csv": b"bound-data"}
+    )
+    store = _store_with(_meta("proj-1/uploads/ok.csv", acl_scope="proj-1"))
+    app = _catalog_test_app(
+        _AclS3Client(object_bodies={}), store, project_s3_config=bound_config
+    )
+    client_calls = []
+    read_calls = []
+    real_read = catalog_module.read_catalog_object
+
+    def fake_boto3_client(service_name, **kwargs):
+        client_calls.append((service_name, kwargs))
+        return bound_client
+
+    def recording_read(*args, **kwargs):
+        read_calls.append((args, kwargs))
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(boto3, "client", fake_boto3_client)
+    monkeypatch.setattr(catalog_module, "read_catalog_object", recording_read)
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/umrs/catalog/read",
+            params={"s3_key": "proj-1/uploads/ok.csv"},
+            headers={"X-Project-ID": "proj-1"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["text"] == "bound-data"
+    assert len(client_calls) == 1
+    service_name, client_kwargs = client_calls[0]
+    assert service_name == "s3"
+    assert client_kwargs["endpoint_url"] == "http://bound-store.test:9000"
+    assert client_kwargs["aws_access_key_id"] == "bound-access"
+    assert client_kwargs["aws_secret_access_key"] == "bound-secret"
+    assert read_calls[0][0][:2] == (bound_client, "bound-bucket")
+
+
+def test_api_catalog_read_uses_default_storage_for_unbound_project(monkeypatch):
+    _, TestClient, _catalog_test_app = _catalog_api_deps()
+
+    import umrs.api.catalog as catalog_module
+    from umrs.shared.storage import project_storage
+
+    default_client = _AclS3Client(
+        object_bodies={"proj-1/uploads/ok.csv": b"default-data"}
+    )
+    store = _store_with(_meta("proj-1/uploads/ok.csv", acl_scope="proj-1"))
+    app = _catalog_test_app(default_client, store)
+    resolve_calls = []
+    read_calls = []
+    real_read = catalog_module.read_catalog_object
+
+    def resolve_unbound(bucket, project_id, *, default):
+        resolve_calls.append((bucket, project_id, default))
+        return None
+
+    def recording_read(*args, **kwargs):
+        read_calls.append((args, kwargs))
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(project_storage, "resolve_bucket_store", resolve_unbound)
+    monkeypatch.setattr(catalog_module, "read_catalog_object", recording_read)
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/umrs/catalog/read",
+            params={"s3_key": "proj-1/uploads/ok.csv"},
+            headers={"X-Project-ID": "proj-1"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["text"] == "default-data"
+    assert len(resolve_calls) == 1
+    assert resolve_calls[0][:2] == (None, "proj-1")
+    assert read_calls[0][0][:2] == (default_client, "test-bucket")
+
+
+def test_api_catalog_read_refuses_unreadable_project_storage(monkeypatch):
+    _, TestClient, _catalog_test_app = _catalog_api_deps()
+
+    import umrs.api.catalog as catalog_module
+    from umrs.shared.storage import project_storage
+    from umrs.shared.storage.project_storage import ProjectStorageUnavailable
+    from umrs.shared.storage.s3_config import get_s3_config
+
+    default_client = _AclS3Client(
+        object_bodies={"proj-1/uploads/ok.csv": b"default-data"}
+    )
+    store = _store_with(_meta("proj-1/uploads/ok.csv", acl_scope="proj-1"))
+    app = _catalog_test_app(default_client, store)
+    default_config = app.dependency_overrides[get_s3_config]()
+    default_client_calls = []
+    read_calls = []
+
+    def resolve_unreadable(bucket, project_id, *, default):
+        raise ProjectStorageUnavailable("registry unreadable")
+
+    def recording_default_client():
+        default_client_calls.append(default_config)
+        return default_client
+
+    def unexpected_read(*args, **kwargs):
+        read_calls.append((args, kwargs))
+        raise AssertionError("catalog read must not use the default store")
+
+    monkeypatch.setattr(project_storage, "resolve_bucket_store", resolve_unreadable)
+    monkeypatch.setattr(default_config, "get_client", recording_default_client)
+    monkeypatch.setattr(catalog_module, "read_catalog_object", unexpected_read)
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/umrs/catalog/read",
+            params={"s3_key": "proj-1/uploads/ok.csv"},
+            headers={"X-Project-ID": "proj-1"},
+        )
+
+    assert response.status_code == 503
+    assert response.headers["x-platform-error-code"] == "projects.unavailable"
+    assert "registry unreadable" in response.json()["detail"]
+    assert default_client_calls == []
+    assert read_calls == []
 
 
 def test_api_catalog_stats_returns_counts_by_state_and_modality():
