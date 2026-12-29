@@ -118,11 +118,16 @@ def _client(pool, monkeypatch):
     return TestClient(app)
 
 
-def _limits(user_cap=None, project_cap=None, sessions=12):
+def _limits(user_cap=None, project_cap=None, sessions=12, usd_user=None, usd_project=None):
     def fn(_pool, *, venue, user_id, project_id=""):
         assert venue == "rccs"
         return {
-            "budget": {"tokens_per_day_user": user_cap, "tokens_per_day_project": project_cap},
+            "budget": {
+                "tokens_per_day_user": user_cap,
+                "tokens_per_day_project": project_cap,
+                "usd_per_day_user": usd_user,
+                "usd_per_day_project": usd_project,
+            },
             "sessions": {"concurrent_user": sessions},
         }
 
@@ -134,6 +139,46 @@ ROWS = [("alice", "2026-10-23", 100, 50, 150, 3), ("bob", "2026-10-23", 10, 5, 1
 
 @pytest.mark.usefixtures("audit")
 class TestAdminUsageRoute:
+    def test_rows_include_usd_limits(self, monkeypatch):
+        monkeypatch.setattr(
+            "umrs.quotas.enforcer.policy_limits",
+            _limits(user_cap=2000000, project_cap=3000000, usd_user=4.25, usd_project=12.5),
+        )
+        pool = _Pool(rows=ROWS)
+        client = _client(pool, monkeypatch)
+        user_rows = client.get("/umrs/admin/usage", headers=_bearer(["admin"])).json()["rows"]
+        assert (
+            user_rows[0]["limit"],
+            user_rows[0]["usd_per_day_user"],
+            user_rows[0]["usd_per_day_project"],
+        ) == (2000000, 4.25, 12.5)
+
+        project_rows = client.get(
+            "/umrs/admin/usage?project=proj-a", headers=_bearer(["admin"])
+        ).json()["rows"]
+        assert (
+            project_rows[0]["limit"],
+            project_rows[0]["usd_per_day_user"],
+            project_rows[0]["usd_per_day_project"],
+        ) == (3000000, 4.25, 12.5)
+
+        monkeypatch.setattr("umrs.quotas.enforcer.policy_limits", _limits())
+        absent = client.get("/umrs/admin/usage", headers=_bearer(["admin"])).json()["rows"]
+        assert [
+            (row["usd_per_day_user"], row["usd_per_day_project"]) for row in absent
+        ] == [(None, None), (None, None)]
+
+        def broken(*_a, **_k):
+            raise RuntimeError("no rules")
+
+        monkeypatch.setattr("umrs.quotas.enforcer.policy_limits", broken)
+        unavailable = client.get("/umrs/admin/usage", headers=_bearer(["admin"])).json()
+        assert (unavailable["limits"], len(unavailable["rows"])) == ("unavailable", 2)
+        assert [
+            (row["usd_per_day_user"], row["usd_per_day_project"])
+            for row in unavailable["rows"]
+        ] == [(None, None), (None, None)]
+
     def test_rows_per_user_and_day_with_limits(self, monkeypatch):
         monkeypatch.setattr("umrs.quotas.enforcer.policy_limits", _limits(user_cap=2000000))
         pool = _Pool(rows=ROWS)
@@ -150,6 +195,8 @@ class TestAdminUsageRoute:
             "total_tokens": 150,
             "requests": 3,
             "limit": 2000000,
+            "usd_per_day_user": None,
+            "usd_per_day_project": None,
         }
         sql, params = next((s, p) for s, p in pool.sql if "GROUP BY" in s)
         assert "origin = 'infer_proxy'" in sql and params[:2] == ("UTC", "rccs")
