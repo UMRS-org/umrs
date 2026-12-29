@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from ..data_catalog.provenance import HashedObject, provenance_row, record_best_effort
 
 if TYPE_CHECKING:
     from botocore.client import BaseClient
@@ -36,10 +38,20 @@ class ArtifactStorage:
         self,
         s3_client: BaseClient,  # boto3 client (sync)
         bucket: str,
+        *,
+        provenance_pool: Any = None,
+        origin: dict[str, Any] | None = None,
     ) -> None:
-        """Initialize storage with an S3 client and bucket name."""
+        """Initialize storage with an S3 client and bucket name.
+
+        When supplied, *provenance_pool* receives best-effort provenance for
+        objects uploaded by this instance. *origin* is the small JSON
+        ``source_ref`` description recorded with that provenance.
+        """
         self._s3 = s3_client
         self._bucket = bucket
+        self._provenance_pool = provenance_pool
+        self._origin = dict(origin or {})
 
     @staticmethod
     def key(project_id: str, content_hash: str) -> str:
@@ -86,6 +98,7 @@ class ArtifactStorage:
             **extra_args,
         )
         logger.info("Artifact uploaded: %s (size=%d)", content_hash, len(content))
+        self._record_provenance(project_id, key, content, content_hash, mime_type)
 
         # Generate presigned URL if requested
         presigned_url: str | None = None
@@ -93,6 +106,38 @@ class ArtifactStorage:
             presigned_url = self._generate_presigned_url(key, ttl_seconds)
 
         return content_hash, len(content), presigned_url
+
+    def _record_provenance(
+        self,
+        project_id: str,
+        key: str,
+        content: bytes,
+        content_hash: str,
+        mime_type: str,
+    ) -> None:
+        """Record this upload without making provenance a storage requirement."""
+        if self._provenance_pool is None:
+            return
+        try:
+            obj = HashedObject(
+                bucket=self._bucket,
+                key=key,
+                size=len(content),
+                sha256=content_hash,
+                content_type=mime_type,
+                md5=hashlib.md5(content, usedforsecurity=False).hexdigest(),
+            )
+            row = provenance_row(
+                self._s3,
+                obj,
+                "local_upload",
+                source_ref=self._origin,
+                project_id=project_id,
+            )
+            if row is not None:
+                record_best_effort(self._provenance_pool, row)
+        except Exception:  # provenance must not fail a successful put
+            logger.warning("Artifact provenance not recorded: %s", key, exc_info=True)
 
     def copy_artifact(
         self,
