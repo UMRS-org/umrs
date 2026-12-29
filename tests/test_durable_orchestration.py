@@ -254,6 +254,113 @@ def test_enforce_rejects_certification_without_launcher_fingerprint(monkeypatch)
     mock_orchestrator.submit_job.assert_not_awaited()
 
 
+def test_enforce_rejects_expired_certification(monkeypatch):
+    """Expired rows are absent, while current and non-expiring rows still serve."""
+    import json
+    import sqlite3
+
+    from umrs.jobs import adapters
+
+    db = sqlite3.connect(":memory:")
+    db.execute(
+        """
+        CREATE TABLE model_certifications (
+            cert_id TEXT PRIMARY KEY,
+            model_id TEXT NOT NULL,
+            model_name TEXT NOT NULL,
+            launcher_fingerprint TEXT NOT NULL,
+            sif_version TEXT,
+            sif_sha256 TEXT,
+            certified_config TEXT,
+            smoke_test_result TEXT,
+            certified_at TEXT,
+            tester TEXT,
+            notes TEXT,
+            invalidated_at TEXT,
+            invalidated_reason TEXT,
+            expires_at TEXT
+        )
+        """
+    )
+    rows = [
+        ("cert-expired", "model-expired", "2000-01-01 00:00:00"),
+        ("cert-unexpired", "model-unexpired", "2999-01-01 00:00:00"),
+        ("cert-null-expiry", "model-null-expiry", None),
+    ]
+    db.executemany(
+        """
+        INSERT INTO model_certifications (
+            cert_id, model_id, model_name, launcher_fingerprint,
+            certified_config, smoke_test_result, certified_at, expires_at
+        ) VALUES (?, ?, 'uncertified-model', 'launcher-fingerprint',
+                  '{}', '{"passed": true}', '2026-01-01 00:00:00', ?)
+        """,
+        rows,
+    )
+
+    result_cursor = None
+    cursor = MagicMock()
+
+    def execute(query, params):
+        nonlocal result_cursor
+        result_cursor = db.execute(query.replace("%s", "?"), params)
+
+    def fetchone():
+        row = result_cursor.fetchone()
+        if row is None:
+            return None
+        values = list(row)
+        values[6] = json.loads(values[6]) if values[6] else {}
+        values[7] = json.loads(values[7]) if values[7] else {}
+        return tuple(values)
+
+    cursor.execute.side_effect = execute
+    cursor.fetchone.side_effect = fetchone
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    pool = MagicMock()
+    pool.getconn.return_value = connection
+    monkeypatch.setattr(
+        "umrs.shared.pg.build_durable_job_db_pool_from_env", lambda: pool
+    )
+    check_active_certification = adapters._check_active_certification
+
+    def active(model_id, launcher_fingerprint=""):
+        entry = SimpleNamespace(model_id=model_id, name="uncertified-model")
+        return check_active_certification(
+            entry, launcher_fingerprint=launcher_fingerprint
+        )
+
+    # Exercise both the launcher-bound and fallback queries against real SQL.
+    for fingerprint in ("", "launcher-fingerprint"):
+        assert active("model-expired", fingerprint) is None
+
+    expired_orchestrator = MagicMock()
+    expired_orchestrator.submit_job = AsyncMock()
+    with pytest.raises(RuntimeError) as exc_info:
+        _submit_with_certification(
+            monkeypatch,
+            "hard",
+            certification=active("model-expired"),
+            mock_orchestrator=expired_orchestrator,
+        )
+    message = str(exc_info.value)
+    assert "Model 'uncertified-model' has no active certification." in message
+    assert "umrs model certify" in message
+    expired_orchestrator.submit_job.assert_not_awaited()
+
+    for model_id in ("model-unexpired", "model-null-expiry"):
+        certification = active(model_id)
+        assert certification is not None
+        result, mock_orchestrator = _submit_with_certification(
+            monkeypatch, "hard", certification=certification
+        )
+        assert result == "slurm-certification-guidance"
+        mock_orchestrator.submit_job.assert_awaited_once()
+
+    db.close()
+
+
 class MockConnection:
     """Mock Postgres connection for testing."""
 
