@@ -11,6 +11,20 @@ from umrs.connectors import SyncCheckpoint
 from umrs.connectors.github import GitHubConnector
 
 
+def _issue(number, *, pull_request=False):
+    issue = {
+        "number": number,
+        "title": f"Issue {number}",
+        "body": f"Body {number}",
+        "state": "closed" if number % 2 == 0 else "open",
+        "updated_at": "2024-01-02T03:05:00Z",
+        "labels": [],
+    }
+    if pull_request:
+        issue["pull_request"] = {"url": "pull-request"}
+    return issue
+
+
 def test_incremental_issues_include_closed_and_encode_since(monkeypatch):
     checkpoint_cursor = "2024-01-02T03:04:05+00:00"
     issues = [
@@ -57,7 +71,7 @@ def test_incremental_issues_include_closed_and_encode_since(monkeypatch):
     assert len(requests) == 1
     assert requests[0].full_url == (
         "https://api.github.com/repos/owner/repo/issues?state=all&per_page=100"
-        "&sort=updated&since=2024-01-02T03%3A04%3A05%2B00%3A00"
+        "&sort=updated&since=2024-01-02T03%3A04%3A05%2B00%3A00&page=1"
     )
     assert [document.metadata["state"] for document in documents] == ["open", "closed"]
     assert [document.last_modified for document in documents] == [
@@ -80,8 +94,64 @@ def test_issues_without_checkpoint_keep_pagination_and_omit_since(monkeypatch):
 
     assert len(requests) == 1
     assert requests[0].full_url == (
-        "https://api.github.com/repos/owner/repo/issues?state=all&per_page=100&sort=updated"
+        "https://api.github.com/repos/owner/repo/issues?state=all&per_page=100&sort=updated&page=1"
     )
+
+
+def test_incremental_issues_follow_all_pages(monkeypatch):
+    connector = GitHubConnector()
+    checkpoint = SyncCheckpoint(
+        connector_name="github",
+        cursor="2024-01-02T03:04:05+00:00",
+    )
+    pages = {
+        1: [_issue(number) for number in range(1, 100)] + [_issue(100, pull_request=True)],
+        2: [_issue(101), _issue(102, pull_request=True)],
+    }
+    requests = []
+
+    def request(path, token, params=None):
+        requests.append((path, token, params))
+        return pages[int(params["page"])]
+
+    monkeypatch.setattr(connector, "_request", request)
+
+    documents = list(connector._fetch_issues("owner/repo", "token", checkpoint))
+
+    assert [document.metadata["issue_number"] for document in documents] == [
+        *range(1, 100),
+        101,
+    ]
+    common_params = {
+        "state": "all",
+        "per_page": "100",
+        "sort": "updated",
+        "since": "2024-01-02T03:04:05+00:00",
+    }
+    assert requests == [
+        ("/repos/owner/repo/issues", "token", {**common_params, "page": "1"}),
+        ("/repos/owner/repo/issues", "token", {**common_params, "page": "2"}),
+    ]
+
+
+def test_incremental_issue_page_failure_propagates(monkeypatch):
+    connector = GitHubConnector()
+    failure = RuntimeError("GitHub issue page request failed")
+    requests = []
+
+    def request(path, token, params=None):
+        requests.append(params)
+        if params["page"] == "1":
+            return [_issue(number) for number in range(1, 101)]
+        raise failure
+
+    monkeypatch.setattr(connector, "_request", request)
+
+    with pytest.raises(RuntimeError) as caught:
+        list(connector._fetch_issues("owner/repo", "token"))
+
+    assert caught.value is failure
+    assert [params["page"] for params in requests] == ["1", "2"]
 
 
 def test_github_issue_sync_uses_checkpoint_cursor(monkeypatch):
@@ -128,6 +198,7 @@ def test_github_issue_sync_uses_checkpoint_cursor(monkeypatch):
                 "per_page": "100",
                 "sort": "updated",
                 "since": "2024-01-02T03:04:05Z",
+                "page": "1",
             },
         )
     ]
@@ -156,7 +227,7 @@ def test_github_issue_checkpoint_without_cursor_keeps_full_sync(monkeypatch):
         (
             "/repos/owner/repo/issues",
             "token",
-            {"state": "all", "per_page": "100", "sort": "updated"},
+            {"state": "all", "per_page": "100", "sort": "updated", "page": "1"},
         )
     ]
 
