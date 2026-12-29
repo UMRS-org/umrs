@@ -141,7 +141,11 @@ def _page_document(
 ) -> Document | None:
     page_id = page.get("id", "")
     last_modified = _parse_last_modified(page.get("version", {}).get("when"))
-    if last_sync is not None and (last_modified is None or last_modified < last_sync):
+    if (
+        last_modified is not None
+        and last_sync is not None
+        and last_modified < last_sync
+    ):
         return None
 
     title = page.get("title", "")
