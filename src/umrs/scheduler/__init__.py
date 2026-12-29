@@ -210,12 +210,18 @@ class ScheduleStore:
         """Return schedules that are due to run at the given time."""
         if now is None:
             now = datetime.now(timezone.utc)
+        current_minute = now.replace(second=0, microsecond=0)
         due: list[ScheduleSpec] = []
         for s in self._schedules.values():
             if s.status != ScheduleStatus.ACTIVE:
                 continue
             if s.max_runs is not None and s.run_count >= s.max_runs:
                 s.status = ScheduleStatus.COMPLETED
+                continue
+            if (
+                s.last_run is not None
+                and s.last_run.replace(second=0, microsecond=0) == current_minute
+            ):
                 continue
             if cron_matches(s.cron_expr, now):
                 due.append(s)
