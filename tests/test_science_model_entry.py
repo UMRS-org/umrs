@@ -78,9 +78,10 @@ def test_migration_11_runs_once_from_version_10():
     statements: list[str] = []
     cur = SimpleNamespace(execute=statements.append)
     schema._migrate_schema(cur, 10, schema.MODEL_REGISTRY_SCHEMA_VERSION)
-    assert len(statements) == 4
+    assert len(statements) == 5
     schema._migrate_schema(cur, 11, schema.MODEL_REGISTRY_SCHEMA_VERSION)
-    assert len(statements) == 4
+    assert len(statements) == 6
+    assert "ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ" in statements[-1]
 
 
 # -- API and store -----------------------------------------------------------

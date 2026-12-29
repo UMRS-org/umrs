@@ -2444,6 +2444,7 @@ class CertificationRecordRequest(BaseModel):
     smoke_test_output_hash: str = ""
     smoke_test_prompt: str = ""
     smoke_test_messages: list[dict[str, Any]] = Field(default_factory=list)
+    expires_at: datetime | None = None
     tester: str = ""
     notes: str = ""
 
@@ -2504,6 +2505,7 @@ async def record_model_certification(
         smoke_test_prompt=request.smoke_test_prompt,
         smoke_test_messages=request.smoke_test_messages,
         certified_at=datetime.now(timezone.utc).isoformat(),
+        expires_at=request.expires_at.isoformat() if request.expires_at else None,
         tester=request.tester or ctx.user_id,
         notes=request.notes,
     )

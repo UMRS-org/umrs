@@ -905,8 +905,9 @@ class ModelStore:
                 INSERT INTO model_certifications (
                     cert_id, model_id, model_name, launcher_fingerprint,
                     sif_version, sif_sha256, certified_config, smoke_test_result,
-                    certified_at, tester, notes, invalidated_at, invalidated_reason
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    certified_at, expires_at, tester, notes,
+                    invalidated_at, invalidated_reason
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING certified_at
                 """,
                 (
@@ -919,6 +920,7 @@ class ModelStore:
                     json.dumps(result.certified_config),
                     json.dumps(smoke_result),
                     result.certified_at,
+                    result.expires_at,
                     result.tester,
                     result.notes,
                     result.invalidated_at,
@@ -943,7 +945,8 @@ class ModelStore:
                 """
                 SELECT cert_id, model_id, model_name, launcher_fingerprint,
                        sif_version, sif_sha256, certified_config, smoke_test_result,
-                       certified_at, tester, notes, invalidated_at, invalidated_reason
+                       certified_at, expires_at, tester, notes,
+                       invalidated_at, invalidated_reason
                 FROM model_certifications
                 WHERE model_id = %s AND cert_id = %s
                 """,
@@ -961,7 +964,8 @@ class ModelStore:
                 """
                 SELECT cert_id, model_id, model_name, launcher_fingerprint,
                        sif_version, sif_sha256, certified_config, smoke_test_result,
-                       certified_at, tester, notes, invalidated_at, invalidated_reason
+                       certified_at, expires_at, tester, notes,
+                       invalidated_at, invalidated_reason
                 FROM model_certifications
                 WHERE model_id = %s
                 ORDER BY certified_at DESC, cert_id DESC
@@ -991,7 +995,8 @@ class ModelStore:
                 WHERE model_id = %s AND cert_id = %s
                 RETURNING cert_id, model_id, model_name, launcher_fingerprint,
                           sif_version, sif_sha256, certified_config, smoke_test_result,
-                          certified_at, tester, notes, invalidated_at, invalidated_reason
+                          certified_at, expires_at, tester, notes,
+                          invalidated_at, invalidated_reason
                 """,
                 (reason, model_id, cert_id),
             )

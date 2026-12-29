@@ -16,7 +16,7 @@ from umrs.shared.schema_ledger import current_ledger_version, schema_ddl_lock
 logger = logging.getLogger(__name__)
 
 # Schema version - increment when schema changes
-MODEL_REGISTRY_SCHEMA_VERSION = 11
+MODEL_REGISTRY_SCHEMA_VERSION = 12
 
 # SQL for creating the model_catalog_entries table (U-801)
 CREATE_MODEL_CATALOG_TABLE = """
@@ -286,6 +286,7 @@ CREATE TABLE IF NOT EXISTS model_certifications (
 
     -- Metadata
     certified_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ,
     tester VARCHAR(128),
     notes TEXT,
 
@@ -678,6 +679,13 @@ def _migrate_from_v8(cur: psycopg2.extensions.cursor, from_version: int) -> None
         _migrate_to_v10(cur)
     if from_version < 11:
         _migrate_to_v11(cur)
+    if from_version < 12:
+        logger.info("Running migration to version 12")
+        cur.execute("""
+            ALTER TABLE model_certifications
+            ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ
+        """)
+        logger.info("Migration to version 12 complete")
 
 
 def _migrate_to_v11(cur: psycopg2.extensions.cursor) -> None:

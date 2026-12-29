@@ -8,10 +8,11 @@ Tests:
 - ModelStore CRUD operations
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 import pytest
+from umrs.model_registry.certification import CertificationResult
 from umrs.model_registry.models import (
     ExecutionAuthority,
     ModelEntry,
@@ -448,6 +449,14 @@ def _assert_invalidation_results(first, second, invalidated_at):
     assert second.invalidated_reason == first.invalidated_reason
 
 
+def _assert_certification_expiry_reads(fetched, listed, invalidated, expires_at):
+    assert fetched is not None
+    assert fetched.expires_at == str(expires_at)
+    assert listed[0].expires_at == str(expires_at)
+    assert invalidated is not None
+    assert invalidated.expires_at == str(expires_at)
+
+
 class TestModelStore:
     """Tests for ModelStore with mocked database."""
 
@@ -555,6 +564,7 @@ class TestModelStore:
             {},
             {"passed": True},
             datetime.now(),
+            None,
             "tester",
             "notes",
             None,
@@ -574,7 +584,66 @@ class TestModelStore:
         assert self.mock_cursor.execute.call_count == 2
         _assert_invalidation_sql(self.mock_cursor.execute.call_args, "replacement reason")
         assert self.mock_conn.commit.call_count == 2
-        assert active_row[11] is None
+        assert active_row[12] is None
+
+    def test_certification_expiry_round_trips(self):
+        """Certification expiry survives every certification CRUD read/write."""
+        certified_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        expires_at = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        invalidated_at = datetime(2026, 2, 1, tzinfo=timezone.utc)
+        result = CertificationResult(
+            cert_id="cert-1",
+            model_id="mdl-1",
+            model_name="model",
+            launcher_fingerprint="launcher-fingerprint",
+            sif_version="sif-v1",
+            sif_sha256="sif-sha256",
+            smoke_test_passed=True,
+            certified_at=certified_at.isoformat(),
+            expires_at=expires_at.isoformat(),
+            tester="tester",
+            notes="notes",
+        )
+        row = (
+            "cert-1",
+            "mdl-1",
+            "model",
+            "launcher-fingerprint",
+            "sif-v1",
+            "sif-sha256",
+            {},
+            {"passed": True},
+            certified_at,
+            expires_at,
+            "tester",
+            "notes",
+            None,
+            "",
+        )
+        invalidated_row = row[:-2] + (invalidated_at, "expired evidence")
+        self.mock_cursor.fetchone.side_effect = [
+            (certified_at,),
+            row,
+            invalidated_row,
+        ]
+        self.mock_cursor.fetchall.return_value = [row]
+
+        recorded = self.store.record_certification(result)
+        fetched = self.store.get_certification("mdl-1", "cert-1")
+        listed = self.store.list_certifications("mdl-1")
+        invalidated = self.store.invalidate_certification(
+            "mdl-1", "cert-1", "expired evidence"
+        )
+
+        assert recorded.expires_at == expires_at.isoformat()
+        _assert_certification_expiry_reads(fetched, listed, invalidated, expires_at)
+        assert CertificationResult.from_dict(fetched.to_dict()).expires_at == str(
+            expires_at
+        )
+        calls = self.mock_cursor.execute.call_args_list
+        assert len(calls) == 4
+        assert all("expires_at" in call.args[0] for call in calls)
+        assert calls[0].args[1][9] == expires_at.isoformat()
 
     def test_list_models_filters_by_visibility(self):
         """Test list_models returns only visible models."""
