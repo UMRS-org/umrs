@@ -10,7 +10,7 @@ from email.message import Message
 
 import pytest
 import umrs.connectors.web_crawl as web_crawl
-from umrs.connectors import ConnectorConfig, ConnectorType, SyncCheckpoint
+from umrs.connectors import ConnectorConfig, ConnectorType, Document, SyncCheckpoint
 from umrs.connectors.web_crawl import WebCrawlConnector
 
 _START_URL = "https://example.test/"
@@ -90,6 +90,36 @@ def _config() -> ConnectorConfig:
         connector_type=ConnectorType.WEB_CRAWL,
         settings={"start_url": _START_URL, "max_depth": 1},
     )
+
+
+def test_document_defaults_to_utf8_content_size() -> None:
+    unicode_content = "café 世界"
+
+    assert Document(content=unicode_content).size_bytes == len(
+        unicode_content.encode("utf-8")
+    )
+    assert Document(content="ASCII").size_bytes == 5
+    assert Document(content="").size_bytes == 0
+    assert Document(content=unicode_content, size_bytes=123).size_bytes == 123
+
+
+def test_web_crawl_document_size_counts_utf8_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    html = "<html><body><h1>Café</h1><p>世界</p></body></html>"
+
+    def urlopen(request: urllib.request.Request, timeout: int) -> _Response:
+        assert request.full_url == _START_URL
+        assert timeout == 15
+        return _Response(html)
+
+    _install_transport(monkeypatch, urlopen)
+
+    [document] = list(WebCrawlConnector().fetch(_config()))
+
+    assert document.content == "Café 世界"
+    assert document.size_bytes == len(html.encode("utf-8"))
+    assert document.size_bytes != len(document.content)
 
 
 def _header(request: urllib.request.Request, name: str) -> str | None:

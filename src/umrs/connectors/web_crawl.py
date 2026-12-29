@@ -246,7 +246,7 @@ class WebCrawlConnector(Connector):
                 content_type="text/plain",
                 metadata={"url": url, "depth": depth},
                 url=url,
-                size_bytes=len(text),
+                size_bytes=len(raw.encode("utf-8")),
             )
 
             _enqueue_links(queue, raw, url, depth, max_depth, visited)
