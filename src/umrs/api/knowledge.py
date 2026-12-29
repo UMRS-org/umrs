@@ -20,7 +20,7 @@ from umrs.knowledge.project import ProjectPhase, ResearchProject
 from umrs.knowledge.readiness_approvals import ReadinessApprovalStore
 from umrs.knowledge.verification_store import VerificationStore
 from umrs.scopes.visibility import NO_SCOPE, ReadScope
-from umrs.shared.storage.s3_config import S3Config, get_s3_config
+from umrs.shared.storage.s3_config import S3Config
 
 from .jobs import CallerIdentity, get_caller_identity
 from .scope_tokens import read_scope
@@ -349,7 +349,7 @@ async def _durable_graph_rows(
 async def get_project_knowledge_graph(
     request: Request,
     project_id: str = Depends(get_project_id),
-    config: S3Config = Depends(get_s3_config),
+    config: S3Config = Depends(get_project_s3_config),
     durable_only: bool = Query(
         False,
         description=(

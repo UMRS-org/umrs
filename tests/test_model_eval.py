@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -257,7 +258,75 @@ def test_failed_eval_uploads_rows_completed_before_error():
     upload = client.put_object.call_args.kwargs
     assert upload["Key"] == expected_key
     assert upload["Body"].count(b"\n") == 1
-    assert ctx.progress["size_bytes"] == len(upload["Body"])
+    expected_row = {
+        "ok": True,
+        "error": "",
+        "prompt": "capital",
+        "expected": "Paris",
+        "output": "Paris",
+        "metric": "exact_trim",
+        "score": 1.0,
+    }
+    expected_payload = (json.dumps(expected_row, ensure_ascii=False) + "\n").encode("utf-8")
+    assert upload["Body"] == expected_payload
+    assert (ctx.progress["size_bytes"], ctx.progress["content_hash"]) == (
+        len(upload["Body"]),
+        hashlib.sha256(expected_payload).hexdigest(),
+    )
+
+
+def test_eval_results_record_sha256():
+    ctx = _ctx()
+    ctx.bench = [
+        {"prompt": "capital", "expected": "Paris"},
+        {"prompt": "greeting", "expected": "こんにちは"},
+    ]
+    client = MagicMock()
+    config = MagicMock(bucket="eval-results")
+    config.get_client.return_value = client
+
+    with (
+        patch("umrs.jobs.model_eval.get_s3_config", return_value=config),
+        patch(
+            "umrs.jobs.model_eval._run_one_row",
+            new=AsyncMock(
+                side_effect=[
+                    {"ok": True, "output": " Paris ", "usage": {}},
+                    {"ok": True, "output": "こんにちは", "usage": {}},
+                ]
+            ),
+        ),
+    ):
+        asyncio.run(ModelEvalBackend(eval_registry=ModelEvalTaskRegistry())._execute(ctx))
+
+    expected_rows = [
+        {
+            "ok": True,
+            "error": "",
+            "prompt": "capital",
+            "expected": "Paris",
+            "output": " Paris ",
+            "metric": "exact_trim",
+            "score": 1.0,
+        },
+        {
+            "ok": True,
+            "error": "",
+            "prompt": "greeting",
+            "expected": "こんにちは",
+            "output": "こんにちは",
+            "metric": "exact_trim",
+            "score": 1.0,
+        },
+    ]
+    expected_payload = (
+        "\n".join(json.dumps(row, ensure_ascii=False) for row in expected_rows) + "\n"
+    ).encode("utf-8")
+    upload = client.put_object.call_args.kwargs
+    assert ctx.progress["status"] == "completed"
+    assert upload["Body"] == expected_payload
+    assert ctx.progress["size_bytes"] == len(expected_payload)
+    assert ctx.progress["content_hash"] == hashlib.sha256(expected_payload).hexdigest()
 
 
 def test_bench_file_preserves_expected_rows():

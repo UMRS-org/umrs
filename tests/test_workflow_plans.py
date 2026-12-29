@@ -264,6 +264,14 @@ def _commit(client: TestClient, plan: dict, *, auto: bool = False, **headers: st
     return client.post("/umrs/workflows/relax/commit", json=body, headers=_h(**headers))
 
 
+def _approval(plan: dict) -> dict:
+    return {
+        "digest": plan["digest"],
+        "expires_at": plan["signed"]["expires_at"],
+        "scope": plan["signed"].get("scope"),
+    }
+
+
 def _level(*grants: str, root: str = "s-1") -> dict[str, str]:
     """The scope header of alice's work level ``<root>/loop-7`` with *grants*."""
     from umrs.scopes import tokens
@@ -321,7 +329,12 @@ def test_a_level_needs_the_workflow_grant_to_reproduce_a_run(job_routes):
 
     client, store = job_routes
     level = _level("workflow:relax", root="s-again")
-    assert _commit(client, _plan(client, **level), **level).status_code == 200
+    plan = _plan(client, **level)
+    assert client.post(
+        "/umrs/workflows/relax/commit",
+        json={"signed": plan["signed"], "digest": plan["digest"], "approval": _approval(plan)},
+        headers=_h(),
+    ).status_code == 200
     (job_id,) = store.jobs
     narrow = _reproduce(client, job_id, **_level("ingest"))
     assert (narrow.status_code, narrow.headers.get(CODE)) == (403, "scopes.grant_missing")
@@ -351,7 +364,12 @@ def test_a_reproduce_of_a_run_on_the_hpc_lane_is_admitted_again(job_routes, monk
 def test_a_commit_records_the_level_it_was_made_in(wf):
     client, store, _ = wf
     level = _level("workflow:relax")
-    assert _commit(client, _plan(client, **level), **level).status_code == 200
+    plan = _plan(client, **level)
+    assert client.post(
+        "/umrs/workflows/relax/commit",
+        json={"signed": plan["signed"], "digest": plan["digest"], "approval": _approval(plan)},
+        headers=_h(),
+    ).status_code == 200
     (job,) = store.jobs.values()
     assert job.spec["scope"]["path"] == "s-1/loop-7"
 
@@ -827,7 +845,16 @@ def test_require_plan_refuses_a_run_definition_trigger(wf):
 def _started(client: TestClient, how: str, headers: dict[str, str]) -> None:
     """Start relax the *how* way; every one of them queues a durable run."""
     if how == "commit":
-        r = _commit(client, _plan(client, **headers), **headers)
+        plan = _plan(client, **headers)
+        r = client.post(
+            "/umrs/workflows/relax/commit",
+            json={
+                "signed": plan["signed"],
+                "digest": plan["digest"],
+                "approval": _approval(plan),
+            },
+            headers=_h(),
+        )
     elif how == "trigger":
         r = client.post(
             "/umrs/workflows/relax/trigger", json={"parameters": {}}, headers=_h(**headers)
