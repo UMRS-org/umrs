@@ -324,6 +324,70 @@ class TestUsageCli:
         out = capsys.readouterr().out
         assert "alice" in out and "1,500" in out and "2,000,000" in out
 
+    def test_show_prints_daily_usd_limits(self, tmp_path: Path, monkeypatch, capsys):
+        payload = {
+            "rows": [
+                {
+                    "scope": "user",
+                    "subject": "alice",
+                    "day": "2026-10-23",
+                    "prompt_tokens": 1500,
+                    "completion_tokens": 500,
+                    "total_tokens": 2000,
+                    "requests": 7,
+                    "limit": 2000000,
+                    "usd_per_day_user": 12.5,
+                    "usd_per_day_project": 40.0,
+                },
+                {
+                    "scope": "project",
+                    "subject": "opossum",
+                    "day": "2026-10-23",
+                    "prompt_tokens": 3000,
+                    "completion_tokens": 1000,
+                    "total_tokens": 4000,
+                    "requests": 9,
+                    "limit": 3000000,
+                    "usd_per_day_user": 12.5,
+                    "usd_per_day_project": 3.25,
+                },
+                {
+                    "scope": "user",
+                    "subject": "bob",
+                    "day": "2026-10-23",
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "total_tokens": 15,
+                    "requests": 2,
+                    "limit": 1000,
+                    "usd_per_day_user": None,
+                    "usd_per_day_project": None,
+                },
+            ]
+        }
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            lambda *_a, **_k: _Resp(json.dumps(payload).encode()),
+        )
+        monkeypatch.setenv("UMRS_ADMIN_JWT", "aaaa.bbbb.cccc")
+        monkeypatch.setenv("UMRS_BASE_URL", "http://umrs.test:8000")
+
+        rc = admin_main(["--user-files-dir", str(tmp_path), "usage", "show"])
+
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "USER USD/DAY" in out
+        assert "PROJECT USD/DAY" in out
+        alice, opossum, bob = map(str.split, out.splitlines()[2:])
+        assert " ".join(alice) == (
+            "user alice 2026-10-23 1,500 500 2,000 7 2,000,000 12.50 40.00"
+        )
+        assert " ".join(opossum) == (
+            "project opossum 2026-10-23 3,000 1,000 4,000 9 3,000,000 12.50 3.25"
+        )
+        assert " ".join(bob) == "user bob 2026-10-23 10 5 15 2 1,000 - -"
+
     def test_show_refuses_without_a_credential(self, tmp_path: Path, monkeypatch):
         monkeypatch.delenv("UMRS_ADMIN_JWT", raising=False)
         monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: pytest.fail("sent"))
