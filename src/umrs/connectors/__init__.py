@@ -86,6 +86,10 @@ class Document:
     size_bytes: int = 0
     status: DocumentStatus = DocumentStatus.PENDING
 
+    def __post_init__(self) -> None:
+        if self.size_bytes == 0:
+            self.size_bytes = len(self.content.encode("utf-8"))
+
     @property
     def is_binary(self) -> bool:
         return not self.content_type.startswith("text/")
