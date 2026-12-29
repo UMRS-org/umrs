@@ -74,6 +74,12 @@ def test_regex_metric_requires_full_match():
     assert _score("regex", r"tell me more", "tell me more") == 1.0
 
 
+def test_exact_trim_ignores_case():
+    assert _score("exact_trim", " Straße ", "STRASSE") == 1.0
+    assert _score("exact_trim", " tell ", "TELL") == 1.0
+    assert _score("exact_trim", " tell ", "tell me more") == 0.0
+
+
 class TestBuildContext:
     def test_requires_target_model(self):
         with pytest.raises(ValueError, match="requires spec.target_model"):
