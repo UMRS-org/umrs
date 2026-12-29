@@ -25,10 +25,16 @@ class _S3:
         self.etag = _MD5 if etag == "matching" else etag
         self.objects: dict[str, bytes] = {}
         self.puts: list[dict[str, Any]] = []
+        self.copies: list[dict[str, Any]] = []
 
     def put_object(self, **kwargs: Any) -> None:
         self.puts.append(kwargs)
         self.objects[kwargs["Key"]] = kwargs["Body"]
+
+    def copy_object(self, **kwargs: Any) -> None:
+        self.copies.append(kwargs)
+        source = kwargs["CopySource"]
+        self.objects[kwargs["Key"]] = self.objects[source["Key"]]
 
     def head_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
         del Bucket
@@ -87,6 +93,56 @@ def test_put_artifact_records_verified_provenance(monkeypatch: Any) -> None:
     assert (row.source_kind, row.source_ref, row.project_id) == (
         "local_upload",
         origin,
+        _PROJECT,
+    )
+
+
+def test_copy_records_source_object_provenance(monkeypatch: Any) -> None:
+    rows = _capture_rows(monkeypatch)
+    s3 = _S3()
+    source_bucket = "staged-test"
+    source_key = "knowledge-uploads/project-d18/artifact"
+    s3.objects[source_key] = _BODY
+    origin = {"source": "d18-test", "upload": "staged"}
+    storage = ArtifactStorage(
+        s3,
+        _BUCKET,
+        provenance_pool=object(),
+        origin=origin,
+    )
+
+    result = storage.copy_artifact(
+        _PROJECT,
+        _SHA256,
+        source_bucket=source_bucket,
+        source_key=source_key,
+        size=len(_BODY),
+        etag=_MD5,
+        md5=_MD5,
+    )
+
+    assert result == (_SHA256, len(_BODY))
+    assert s3.copies == [
+        {
+            "Bucket": _BUCKET,
+            "Key": _KEY,
+            "CopySource": {"Bucket": source_bucket, "Key": source_key},
+            "CopySourceIfMatch": _MD5,
+        }
+    ]
+    (row,) = rows
+    assert (
+        row.bucket,
+        row.key,
+        row.etag,
+        row.sha256,
+        row.sha256_state,
+        row.size,
+        row.content_type,
+    ) == (_BUCKET, _KEY, _MD5, _SHA256, "verified", len(_BODY), "")
+    assert (row.source_kind, row.source_ref, row.project_id) == (
+        "local_upload",
+        {**origin, "source_bucket": source_bucket, "source_key": source_key},
         _PROJECT,
     )
 

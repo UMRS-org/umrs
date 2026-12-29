@@ -169,7 +169,15 @@ class ArtifactStorage:
             **condition,
         )
         logger.info("Artifact copied: %s (size=%d)", content_hash, size)
-        self._record_copy_provenance(project_id, key, content_hash, size, md5)
+        self._record_copy_provenance(
+            project_id,
+            key,
+            content_hash,
+            size,
+            md5,
+            source_bucket,
+            source_key,
+        )
         return content_hash, size
 
     def _record_copy_provenance(
@@ -179,6 +187,8 @@ class ArtifactStorage:
         content_hash: str,
         size: int,
         md5: str,
+        source_bucket: str,
+        source_key: str,
     ) -> None:
         """Record a streamed copy without making provenance a storage requirement."""
         if self._provenance_pool is None:
@@ -196,7 +206,11 @@ class ArtifactStorage:
                 self._s3,
                 obj,
                 "local_upload",
-                source_ref=self._origin,
+                source_ref={
+                    **self._origin,
+                    "source_bucket": source_bucket,
+                    "source_key": source_key,
+                },
                 project_id=project_id,
             )
             if row is not None:

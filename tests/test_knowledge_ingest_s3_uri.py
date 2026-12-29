@@ -185,5 +185,7 @@ def test_s3_uri_ingest_records_provenance(monkeypatch):
         "staged_uri": _URI,
         "job_id": "job-1",
         "attempt_id": "att-1",
+        "source_bucket": "r4-data",
+        "source_key": "knowledge-uploads/proj-1/0b1c/graphene-note.md",
     }
     assert row.project_id == "proj-1"
