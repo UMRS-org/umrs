@@ -135,6 +135,7 @@ class GoogleDriveConnector(Connector):
 
         # A page token is valid only for this listing, never across sync runs.
         page_token = None
+        seen_page_tokens = set()
 
         while True:
             params: dict[str, str] = {
@@ -155,8 +156,9 @@ class GoogleDriveConnector(Connector):
             yield from files
 
             page_token = data.get("nextPageToken")
-            if not page_token:
+            if not page_token or page_token in seen_page_tokens:
                 break
+            seen_page_tokens.add(page_token)
 
     def document_checkpoint_cursor(self, document: Document) -> str | None:
         modified_time = document.metadata.get("modified_time")
