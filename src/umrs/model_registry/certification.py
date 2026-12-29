@@ -28,6 +28,19 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+def _row_value(row: tuple, index: int, default: Any = "") -> Any:
+    return row[index] if len(row) > index else default
+
+
+def _row_dict(row: tuple, index: int) -> dict[str, Any]:
+    value = _row_value(row, index, {})
+    return value if isinstance(value, dict) else {}
+
+
+def _optional_timestamp(value: Any) -> str | None:
+    return str(value) if value else None
+
+
 @dataclass
 class CertificationResult:
     """Evidence that a model was tested and works on a specific LauncherStack."""
@@ -65,6 +78,7 @@ class CertificationResult:
 
     # Metadata
     certified_at: str = ""  # ISO timestamp
+    expires_at: str | None = None  # ISO timestamp; None = non-expiring
     tester: str = ""  # Who ran the certification
     notes: str = ""
 
@@ -76,6 +90,12 @@ class CertificationResult:
         """Check if this certification passed and is valid for a LauncherStack."""
         if self.invalidated_at or not self.smoke_test_passed:
             return False
+        if self.expires_at:
+            expires_at = datetime.fromisoformat(self.expires_at)
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if expires_at <= datetime.now(timezone.utc):
+                return False
         return self.launcher_fingerprint == launcher_fingerprint
 
     def invalidate(self, reason: str) -> None:
@@ -102,6 +122,7 @@ class CertificationResult:
             "smoke_test_prompt": self.smoke_test_prompt,
             "smoke_test_messages": self.smoke_test_messages,
             "certified_at": self.certified_at,
+            "expires_at": self.expires_at,
             "tester": self.tester,
             "notes": self.notes,
             "invalidated_at": self.invalidated_at,
@@ -124,6 +145,7 @@ class CertificationResult:
             smoke_test_prompt=data.get("smoke_test_prompt", ""),
             smoke_test_messages=data.get("smoke_test_messages", []),
             certified_at=data.get("certified_at", ""),
+            expires_at=data.get("expires_at"),
             tester=data.get("tester", ""),
             notes=data.get("notes", ""),
             invalidated_at=data.get("invalidated_at"),
@@ -133,38 +155,27 @@ class CertificationResult:
     @classmethod
     def from_row(cls, row: tuple) -> CertificationResult:
         """Create from database row."""
-        certified_config = row[6] if len(row) > 6 else {}
-        smoke_result = row[7] if len(row) > 7 else {}
+        certified_config = _row_dict(row, 6)
+        smoke_result = _row_dict(row, 7)
         return cls(
             cert_id=row[0],
             model_id=row[1],
-            model_name=row[2] if len(row) > 2 else "",
-            launcher_fingerprint=row[3] if len(row) > 3 else "",
-            sif_version=row[4] if len(row) > 4 else "",
-            sif_sha256=row[5] if len(row) > 5 else "",
-            certified_config=certified_config
-            if isinstance(certified_config, dict)
-            else {},
-            smoke_test_passed=smoke_result.get("passed", False)
-            if isinstance(smoke_result, dict)
-            else False,
-            smoke_test_duration_ms=smoke_result.get("duration_ms", 0.0)
-            if isinstance(smoke_result, dict)
-            else 0.0,
-            smoke_test_output_hash=smoke_result.get("output_hash", "")
-            if isinstance(smoke_result, dict)
-            else "",
-            smoke_test_prompt=smoke_result.get("prompt", "")
-            if isinstance(smoke_result, dict)
-            else "",
-            smoke_test_messages=smoke_result.get("messages", [])
-            if isinstance(smoke_result, dict)
-            else [],
-            certified_at=str(row[8] or "") if len(row) > 8 else "",
-            tester=row[9] if len(row) > 9 else "",
-            notes=row[10] if len(row) > 10 else "",
-            invalidated_at=str(row[11]) if len(row) > 11 and row[11] else None,
-            invalidated_reason=row[12] if len(row) > 12 else "",
+            model_name=_row_value(row, 2),
+            launcher_fingerprint=_row_value(row, 3),
+            sif_version=_row_value(row, 4),
+            sif_sha256=_row_value(row, 5),
+            certified_config=certified_config,
+            smoke_test_passed=smoke_result.get("passed", False),
+            smoke_test_duration_ms=smoke_result.get("duration_ms", 0.0),
+            smoke_test_output_hash=smoke_result.get("output_hash", ""),
+            smoke_test_prompt=smoke_result.get("prompt", ""),
+            smoke_test_messages=smoke_result.get("messages", []),
+            certified_at=str(_row_value(row, 8) or ""),
+            expires_at=_optional_timestamp(_row_value(row, 9, None)),
+            tester=_row_value(row, 10),
+            notes=_row_value(row, 11),
+            invalidated_at=_optional_timestamp(_row_value(row, 12, None)),
+            invalidated_reason=_row_value(row, 13),
         )
 
 

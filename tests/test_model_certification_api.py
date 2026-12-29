@@ -1,6 +1,6 @@
 """Route tests for recording and reading model certification evidence."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -112,6 +112,31 @@ def test_failed_smoke_test_is_not_valid_for_launcher():
     assert not passed.is_valid_for("launcher-sha256")
 
 
+def test_expired_certification_is_not_valid_for_launcher():
+    now = datetime.now(timezone.utc)
+    expired = CertificationResult(
+        launcher_fingerprint="launcher-sha256",
+        smoke_test_passed=True,
+        expires_at=(now - timedelta(seconds=1)).isoformat(),
+    )
+    assert not expired.is_valid_for("launcher-sha256")
+
+    non_expiring = CertificationResult(
+        launcher_fingerprint="launcher-sha256",
+        smoke_test_passed=True,
+    )
+    assert non_expiring.is_valid_for("launcher-sha256")
+
+    future = CertificationResult(
+        launcher_fingerprint="launcher-sha256",
+        smoke_test_passed=True,
+        expires_at=(now + timedelta(hours=1)).isoformat(),
+    )
+    assert future.is_valid_for("launcher-sha256")
+    future.invalidated_at = now.isoformat()
+    assert not future.is_valid_for("launcher-sha256")
+
+
 def test_admin_can_record_and_read_a_certification():
     store = _FakeModelStore()
     with _client(store) as client:
@@ -134,6 +159,7 @@ def test_admin_can_record_and_read_a_certification():
         assert body == expected.to_dict()
         assert body["cert_id"].startswith("cert-")
         assert body["certified_at"]
+        assert body["expires_at"] is None
 
         read = client.get(
             f"/umrs/models/mdl-alice/certifications/{body['cert_id']}",
@@ -141,6 +167,30 @@ def test_admin_can_record_and_read_a_certification():
         )
         assert read.status_code == 200, read.text
         assert read.json() == body
+
+
+def test_admin_can_record_and_read_certification_expiry():
+    store = _FakeModelStore()
+    payload = _certification_payload()
+    payload["expires_at"] = "2030-01-02T03:04:05+05:30"
+    with _client(store) as client:
+        recorded = client.post(
+            "/umrs/models/mdl-alice/certifications",
+            params={"user_id": "admin", "is_admin": "true"},
+            json=payload,
+        )
+        assert recorded.status_code == 201, recorded.text
+        body = recorded.json()
+        assert body["expires_at"] == payload["expires_at"]
+        stored = store.certifications[("mdl-alice", body["cert_id"])]
+        assert stored.expires_at == payload["expires_at"]
+
+        read = client.get(
+            f"/umrs/models/mdl-alice/certifications/{body['cert_id']}",
+            params={"user_id": "alice"},
+        )
+        assert read.status_code == 200, read.text
+        assert read.json()["expires_at"] == payload["expires_at"]
 
 
 def test_certification_response_includes_smoke_test_messages():
