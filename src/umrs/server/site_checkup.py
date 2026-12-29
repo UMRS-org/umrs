@@ -415,8 +415,16 @@ def _errors(
     return [part for part in parts if part in known]
 
 
+def _byte_size(raw: bytes | str) -> int:
+    """The size of *raw* as the bytes the cluster sent: a text counts as
+    its UTF-8 encoding, not as characters."""
+    if isinstance(raw, bytes):
+        return len(raw)
+    return len(raw.encode("utf-8", "surrogatepass"))
+
+
 def _decoded(raw: bytes | str, what: str, cap: int) -> Any:
-    if len(raw) > cap:
+    if _byte_size(raw) > cap:
         raise CheckupError(f"{what} exceeds {cap} bytes")
     try:
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
@@ -428,7 +436,9 @@ def _decoded(raw: bytes | str, what: str, cap: int) -> Any:
 def _answer_object(raw: Any, what: str, cap: int, fmt: int) -> dict[str, Any]:
     """*raw* as the JSON object of format *fmt*. Every refusal is a fixed
     text made of *what* (the server's own name for the answer) and the
-    server's own numbers: nothing of *raw* is quoted."""
+    server's own numbers: nothing of *raw* is quoted. The size cap *cap*
+    applies to bytes and text; a dict is an answer its caller has already
+    read and bounded, and the row caps bound what is kept of it."""
     data = _decoded(raw, what, cap) if isinstance(raw, (bytes, str)) else raw
     if not isinstance(data, dict):
         raise CheckupError(f"{what} is not a JSON object")
@@ -585,7 +595,8 @@ def checked_compute_survey(raw: bytes | str | dict) -> dict:
     cap is dropped or blanked and added to ``dropped_rows``. GPU rows and
     interconnect rows are ordered by their own values. Raises
     :class:`CheckupError` when *raw* is not a JSON object of format 1 or is
-    larger than ``MAX_COMPUTE_BYTES``, and :class:`NoUsablePython`, before
+    larger than ``MAX_COMPUTE_BYTES`` (bytes, or a text's UTF-8 bytes; a
+    dict is taken as bounded by its caller), and :class:`NoUsablePython`, before
     any part is read, when the answer's errors name ``python``. Each text is
     fixed and quotes nothing of *raw*.
     """
@@ -812,27 +823,32 @@ def _declared_partitions(step: Any) -> list[str]:
     return names[:MAX_COMPUTE_TARGETS]
 
 
+def _lane_gpu_count(step: Any) -> int:
+    """``step_executor.gpus``, the count the lane passes to its renderer;
+    0 when it is not a whole number above 0."""
+    gpus = getattr(step, "gpus", 0)
+    if isinstance(gpus, bool) or not isinstance(gpus, int):
+        return 0
+    return max(gpus, 0)
+
+
 def _site_wide_gpu(step: Any) -> tuple[str, int]:
     """The lane's site-wide GPU request with its count at 1: a line only
-    where the site turns GPUs on (``step_executor.gpu``, the lane's
-    ``UMRS_STEP_GPU``) and ``step_executor.gpus`` is above 0, in the
-    ``gpu_flag`` form."""
-    gpus = getattr(step, "gpus", 0)
-    counted = isinstance(gpus, int) and not isinstance(gpus, bool) and gpus > 0
-    if not counted or not getattr(step, "gpu", False):
+    where ``step_executor.gpus`` is above 0, in the ``gpu_flag`` form."""
+    if _lane_gpu_count(step) == 0:
         return "", 0
     return ("", 1) if getattr(step, "gpu_flag", "") == "gpus" else ("gpu:1", 0)
 
 
-def _profile_gres(profile: Any) -> tuple[str, int] | None:
+def _profile_gres(step: Any, profile: Any) -> tuple[str, int] | None:
     """The request of a ``gpu_request: gres`` profile: its gres as it is
-    (the only request that partition takes), else one GPU where the
-    partition has any. None when the gres cannot be a helper argument."""
-    from umrs.orchestrator import partition_choice as pc
-
+    (the only request that partition takes), else one GPU where the lane's
+    own count (``step_executor.gpus``, not the profile's ``gpus``) is above
+    0, as the lane renders ``gpu:<count>`` there. None when the gres cannot
+    be a helper argument."""
     gres = str(getattr(profile, "gres", "") or "").strip()
     if not gres:
-        return ("gpu:1", 0) if pc.partition_gpus(profile) > 0 else ("", 0)
+        return ("gpu:1", 0) if _lane_gpu_count(step) > 0 else ("", 0)
     return (gres, 0) if _TARGET_GRES.fullmatch(gres) else None
 
 
@@ -840,7 +856,11 @@ def _gpu_ask(step: Any, profile: Any) -> tuple[str, int] | None:
     """``(gres, gpus)`` the survey job asks on a partition: what the lane
     renders there for a step that needs a GPU (``_staged_gpu_request``),
     with the count at 1 where the lane's count is free. ("", 0) is no GPU
-    line; None is a profile the lane itself refuses."""
+    line; None is a profile the lane itself refuses.
+
+    The lane gives a step a GPU only where the site turns GPUs on
+    (``step_executor.gpu``, the lane's ``UMRS_STEP_GPU``), in every request
+    style: with the switch off the survey job asks for none either."""
     from umrs.orchestrator import partition_choice as pc
 
     try:
@@ -849,8 +869,10 @@ def _gpu_ask(step: Any, profile: Any) -> tuple[str, int] | None:
         return None
     if style == pc.GPU_REQUEST_NONE or getattr(profile, "gpu_vendor", "") == "none":
         return "", 0
+    if not getattr(step, "gpu", False):
+        return "", 0
     if style == pc.GPU_REQUEST_GRES:
-        return _profile_gres(profile)
+        return _profile_gres(step, profile)
     return _site_wide_gpu(step)
 
 
@@ -879,7 +901,8 @@ def compute_targets(site: Any, survey: dict) -> list[ComputeTarget]:
     when the checked login *survey* does not list the partition as
     available, and with ``refused`` when its profile gives a GPU request
     the lane itself refuses. Otherwise the job asks for the lane's own GPU
-    request on that partition, one GPU where the count is free."""
+    request on that partition, one GPU where the count is free, and for no
+    GPU where the site's GPU switch (``step_executor.gpu``) is off."""
     step = getattr(site, "step_executor", None)
     profiles = getattr(site, "partition_profiles", None) or {}
     allowed = site is not None and _remote_lane(site) and _service_account_runs(site)

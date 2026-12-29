@@ -334,6 +334,20 @@ def test_a_reply_beyond_the_size_limit_is_refused_before_it_is_parsed(encode: An
     assert _refused(encode(padded)) == "the compute survey answer exceeds 65536 bytes"
 
 
+def test_the_size_limit_of_a_text_reply_counts_its_utf8_bytes() -> None:
+    # 40000 two-byte characters: under the limit as characters, over it as
+    # the bytes the node wrote.
+    padded = json.dumps({**_reply(), "pad": "\u00e9" * 40000}, ensure_ascii=False)
+    sizes = (len(padded) < sc.MAX_COMPUTE_BYTES, len(padded.encode()) > sc.MAX_COMPUTE_BYTES)
+    assert sizes == (True, True)
+    assert _refused(padded) == "the compute survey answer exceeds 65536 bytes"
+
+
+def test_a_text_reply_with_a_lone_surrogate_is_sized_without_an_encoding_error() -> None:
+    reply = json.dumps(_reply())[:-1] + ', "pad": "\udc80"}'
+    assert checked_compute_survey(reply) == _reply()
+
+
 def test_a_reply_of_the_size_limit_is_read() -> None:
     reply = json.dumps(_reply())
     padded = reply + " " * (sc.MAX_COMPUTE_BYTES - len(reply))
@@ -491,13 +505,14 @@ _STYLES = [
         PartitionProfile(gpu_request="gres", gres="gpu:PRO6000-96GB:2"),
         ("gpu:PRO6000-96GB:2", 0, False, ""),
     ),
-    (
-        {"gpu": False, "gpus": 0},
-        PartitionProfile(gpu_request="gres", gres="gpu:2"),
-        ("gpu:2", 0, False, ""),
-    ),
+    ({"gpus": 0}, PartitionProfile(gpu_request="gres", gres="gpu:2"), ("gpu:2", 0, False, "")),
+    ({"gpu": False}, PartitionProfile(gpu_request="gres", gres="gpu:2"), ("", 0, False, "")),
+    ({"gpu": False}, PartitionProfile(gpu_request="gres", gpus=4), ("", 0, False, "")),
+    ({"gpu": False}, PartitionProfile(gpu_request="gres", gres=":gpu"), ("", 0, False, "")),
     ({"gpus": 4}, PartitionProfile(gpu_request="gres", gpus=4), ("gpu:1", 0, False, "")),
-    ({}, PartitionProfile(gpu_request="gres", gpus=0), ("", 0, False, "")),
+    ({"gpus": 4}, PartitionProfile(gpu_request="gres", gpus=0), ("gpu:1", 0, False, "")),
+    ({"gpus": 0}, PartitionProfile(gpu_request="gres", gpus=4), ("", 0, False, "")),
+    ({"gpus": True}, PartitionProfile(gpu_request="gres"), ("", 0, False, "")),
     ({"gpus": 4}, PartitionProfile(), ("gpu:1", 0, False, "")),
     ({"gpus": 4}, None, ("gpu:1", 0, False, "")),
     ({"gpus": 4, "gpu_flag": "gpus"}, PartitionProfile(), ("", 1, False, "")),
@@ -573,6 +588,20 @@ def _survey_lines(step: dict[str, Any], profile: PartitionProfile | None) -> lis
         ({"gpus": 0, "gpu_flag": "gpus"}, None),
         ({"gpus": 1}, PartitionProfile(exclusive=True)),
         ({"gpus": 1}, PartitionProfile(gpu_request="none", exclusive=True)),
+        # The profile's own count and the lane's disagree about zero: the
+        # lane's count decides.
+        ({"gpus": 1}, PartitionProfile(gpu_request="gres", gpus=0)),
+        ({"gpus": 0}, PartitionProfile(gpu_request="gres", gpus=1)),
+        ({"gpus": 0}, PartitionProfile(gpu_request="gres", gres="gpu:2")),
+        ({"gpus": 0, "gpu_flag": "gpus"}, PartitionProfile(gpu_request="gres", gpus=2)),
+        # The site's GPU switch is off: the lane writes no GPU line in any
+        # style, and neither does the survey job.
+        ({"gpus": 1, "gpu": False}, PartitionProfile(gpu_request="gres", gres="gpu:a100:2")),
+        ({"gpus": 1, "gpu": False}, PartitionProfile(gpu_request="gres")),
+        ({"gpus": 1, "gpu": False}, PartitionProfile(gpu_request="gres", exclusive=True)),
+        ({"gpus": 1, "gpu": False}, PartitionProfile(gpu_request="gres", gres=":gpu")),
+        ({"gpus": 1, "gpu": False, "gpu_flag": "gpus"}, None),
+        ({"gpus": 1, "gpu": False}, PartitionProfile(gpu_request="none")),
     ],
 )
 def test_the_survey_job_asks_what_the_lane_renders_for_a_gpu_step(
