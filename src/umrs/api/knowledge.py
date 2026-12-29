@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from umrs.api._asyncpg_pool import knowledge_asyncpg_pool
-from umrs.api.files import get_project_id
+from umrs.api.files import get_project_id, get_project_s3_config
 from umrs.data_catalog.artifacts import CatalogObjectMissing
 from umrs.jobs.models import JobType
 from umrs.knowledge.project import ProjectPhase, ResearchProject
@@ -677,7 +677,7 @@ async def understand_project(
     request: Request,
     body: UnderstandRequest | None = None,
     project_id: str = Depends(get_project_id),
-    config: S3Config = Depends(get_s3_config),
+    config: S3Config = Depends(get_project_s3_config),
 ) -> UnderstandResponse:
     """Extract structured knowledge and build the project knowledge graph.
 
@@ -743,7 +743,7 @@ async def understand_project(
 async def verify_project_knowledge(
     body: VerifyRequest,
     project_id: str = Depends(get_project_id),
-    config: S3Config = Depends(get_s3_config),
+    config: S3Config = Depends(get_project_s3_config),
 ) -> dict[str, Any]:
     """Answer a knowledge verification question with evidence."""
     project = build_research_project(project_id, config)
