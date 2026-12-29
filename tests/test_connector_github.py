@@ -111,6 +111,37 @@ def test_issues_without_checkpoint_keep_pagination_and_omit_since(monkeypatch):
     )
 
 
+def test_repeated_issue_page_stops_pagination(monkeypatch):
+    first_page = [_issue(number) for number in range(1, 101)]
+    changed_page = [dict(issue) for issue in first_page]
+    changed_page[0]["title"] = "Changed issue 1"
+    requested_pages = []
+
+    def request(_path, _token, params):
+        page = int(params["page"])
+        requested_pages.append(page)
+        if page == 1:
+            return first_page
+        if page == 2:
+            return changed_page
+        if page == 3:
+            return first_page
+        raise AssertionError("pagination continued after a repeated issue page")
+
+    connector = GitHubConnector()
+    monkeypatch.setattr(connector, "_request", request)
+
+    documents = list(connector._fetch_issues("owner/repo", "token"))
+
+    assert requested_pages == [1, 2, 3]
+    assert [document.metadata["issue_number"] for document in documents] == [
+        *range(1, 101),
+        *range(1, 101),
+    ]
+    assert documents[0].title == "Issue #1: Issue 1"
+    assert documents[100].title == "Issue #1: Changed issue 1"
+
+
 def test_incremental_issues_follow_all_pages(monkeypatch):
     connector = GitHubConnector()
     checkpoint = SyncCheckpoint(

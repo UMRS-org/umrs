@@ -191,9 +191,12 @@ class GitHubConnector(Connector):
             params["since"] = cursor
 
         page = 1
-        while True:
-            page_params = {**params, "page": str(page)}
-            issues = self._request(f"/repos/{repo}/issues", token, page_params)
+        seen_issue_pages: set[str] = set()
+        page_params = {**params, "page": str(page)}
+        issues = self._request(f"/repos/{repo}/issues", token, page_params)
+        issue_page = json.dumps(issues, sort_keys=True)
+        while issue_page not in seen_issue_pages:
+            seen_issue_pages.add(issue_page)
 
             for issue in issues:
                 if issue.get("pull_request"):
@@ -226,6 +229,9 @@ class GitHubConnector(Connector):
             if len(issues) < 100:
                 break
             page += 1
+            page_params = {**params, "page": str(page)}
+            issues = self._request(f"/repos/{repo}/issues", token, page_params)
+            issue_page = json.dumps(issues, sort_keys=True)
 
     def document_checkpoint_cursor(self, document: Document) -> str | None:
         """Use GitHub issue update timestamps as incremental cursors."""
