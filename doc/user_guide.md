@@ -354,7 +354,7 @@ only.
 | Route | Who | What |
 |---|---|---|
 | `GET /umrs/sites/me/capabilities` | any verified caller | the execution flags, the stored record and its status: `never`, `measured` or `stale` |
-| `POST /umrs/sites/me/checkup` | an admin, in person | runs the survey and stores the record in place of the earlier one |
+| `POST /umrs/sites/me/checkup` | an admin, in person | runs the survey, stores the record in place of the earlier one and starts the compute-node round |
 
 A check-up is refused when the request comes from an assistant or from
 inside a work level: an admin starts it. A survey that cannot read the
@@ -366,7 +366,61 @@ The flags say what the step lane runs at this site today (one node, several
 nodes, MPI, arrays and so on). They come from the site's configuration and
 the server's code, not from the survey: a measured fact never grants
 anything. The check-up needs the remote step lane and the database
-(migration `0186_site_capabilities.sql`).
+(migrations `0186_site_capabilities.sql` and `0187_site_checkup_round.sql`).
+
+#### The compute part
+
+The login node says what the scheduler lists. The compute part says what a
+node of each partition has when a job runs on it. After the login survey the
+server submits one short job to each partition the operator declared for the
+step lane (`step_executor.partition`), under the site's service account, with
+the GPU request the step lane itself would make there. The job runs one
+fixed, read-only collector: CPU model, sockets, cores, threads and
+instruction sets; memory; GPU models, their memory and driver version;
+interconnect kind, driver and rate; the size and type of `/tmp`. It reports
+names, versions and sizes only: no host name, path, address or serial.
+
+The request does not wait for the jobs. It answers at once with the record,
+whose `compute` part holds one entry per partition; read
+`GET /umrs/sites/me/capabilities` again to see the entries fill in.
+
+| `state` | Meaning |
+|---|---|
+| `pending` | the job of this check-up has not ended yet; facts of an earlier check-up stay visible with their own date |
+| `measured` | `facts` holds what the node reported, `measured_at` says when |
+| `not_measured` | nothing is known; `reason` says why |
+
+An entry describes one node of the partition: the node the scheduler gave
+the job. A partition with several node groups (`node_groups` counts them) can
+hold nodes that differ from the measured one.
+
+| Reason | Meaning | Earlier facts |
+|---|---|---|
+| `queue` | the job was still waiting after 15 minutes and was cancelled | kept |
+| `timeout` | the job ran longer than 2 minutes plus a grace of 5 and was cancelled | kept |
+| `unreachable` | the server could not reach the cluster or read the job's state for 10 minutes | kept |
+| `interrupted` | the server stopped or the round ended before the job did | kept |
+| `unavailable` | the login survey does not list the partition, or lists it as not available | kept |
+| `refused` | the cluster refused the job script or the submission | cleared |
+| `failed` | the job ended without an answer; this includes a compute node that cannot write the shared work directory | cleared |
+| `unreadable` | the answer did not pass the server's checks | cleared |
+| `no_python` | the node has no Python 3.6 or later | cleared |
+| `identity` | the site does not allow service-account runs, or does not declare the step lane; nothing was submitted | cleared |
+
+When a reason keeps the earlier facts, the entry stays `measured` with its
+earlier date and `last_attempt` names the reason and the time of the attempt
+that did not succeed. When there are no earlier facts, or the reason clears
+them, the entry reads `not_measured`.
+
+Limits: one round at a time, and a new check-up is refused for 10 minutes
+after one started (`workflows.conflict`); at most 16 partitions per round;
+each job asks for 2 minutes. A round left running by a server
+restart is picked up at the next start: its jobs are followed to their end,
+none is submitted again, and a round older than 40 minutes is closed as
+`interrupted`.
+
+Like the login part, the compute part never grants anything: the flags and
+the step lane do not read it.
 
 ## 11. Adding a Custom Processing Pipeline
 
