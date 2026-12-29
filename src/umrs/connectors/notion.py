@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from datetime import datetime
@@ -115,7 +116,7 @@ class NotionConnector(Connector):
             data = self._api_post(f"{_NOTION_API}/search", token, body)
             results = data.get("results", [])
             for page in results:
-                doc = self._page_to_doc(page)
+                doc = self._page_to_doc(page, token)
                 if doc and not _is_stale(doc.last_modified, last_sync):
                     yield doc
 
@@ -145,7 +146,7 @@ class NotionConnector(Connector):
             data = self._api_post(url, token, body)
             results = data.get("results", [])
             for page in results:
-                doc = self._page_to_doc(page)
+                doc = self._page_to_doc(page, token)
                 if doc and not _is_stale(doc.last_modified, last_sync):
                     yield doc
 
@@ -155,7 +156,7 @@ class NotionConnector(Connector):
             if not body["start_cursor"]:
                 break
 
-    def _page_to_doc(self, page: dict[str, Any]) -> Document | None:
+    def _page_to_doc(self, page: dict[str, Any], token: str) -> Document | None:
         """Convert a Notion page object to a Document."""
         page_id = page.get("id", "")
         url = page.get("url", "")
@@ -176,7 +177,7 @@ class NotionConnector(Connector):
             source_type=ConnectorType.NOTION,
             source_id=f"notion:{page_id}",
             title=title,
-            content="",  # Full content requires block-level fetch
+            content=self._fetch_page_content(page_id, token),
             content_type="text/plain",
             metadata={
                 "page_id": page_id,
@@ -187,6 +188,32 @@ class NotionConnector(Connector):
             last_modified=_parse_last_edited(page.get("last_edited_time")),
             status=DocumentStatus.FETCHED,
         )
+
+    def _fetch_page_content(self, page_id: str, token: str) -> str:
+        """Fetch and concatenate a page's textual block children."""
+        text_parts: list[str] = []
+        params: dict[str, Any] = {}
+
+        while True:
+            data = self._api_get(
+                f"{_NOTION_API}/blocks/{page_id}/children",
+                token,
+                params,
+            )
+            for block in data.get("results", []):
+                block_data = block.get(block.get("type", ""), {})
+                rich_text = block_data.get("rich_text", [])
+                text = "".join(part.get("plain_text", "") for part in rich_text)
+                if text:
+                    text_parts.append(text)
+
+            if not data.get("has_more"):
+                break
+            params["start_cursor"] = data.get("next_cursor", "")
+            if not params["start_cursor"]:
+                break
+
+        return "\n".join(text_parts)
 
     def health_check(self, config: ConnectorConfig) -> bool:
         token = config.credentials.get("api_token", "")
@@ -201,6 +228,26 @@ class NotionConnector(Connector):
             return True
         except Exception:
             return False
+
+    @staticmethod
+    def _api_get(
+        url: str,
+        token: str,
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Make an authenticated GET request to Notion API."""
+        if params:
+            url = f"{url}?{urllib.parse.urlencode(params)}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Notion-Version": _NOTION_VERSION,
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode())
 
     @staticmethod
     def _api_post(

@@ -74,6 +74,28 @@ def _install_fake_api(
     return calls
 
 
+def _install_fake_block_api(
+    monkeypatch: pytest.MonkeyPatch,
+    connector: NotionConnector,
+    responses: list[dict[str, Any]] | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    response_iter = iter(responses or [])
+
+    def fake_api_get(
+        url: str,
+        token: str,
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        calls.append((url, params.copy()))
+        if responses is None:
+            return {"results": [], "next_cursor": None, "has_more": False}
+        return next(response_iter)
+
+    monkeypatch.setattr(connector, "_api_get", fake_api_get)
+    return calls
+
+
 def _assert_search_incremental(
     connector: NotionConnector,
     checkpoint: SyncCheckpoint,
@@ -84,6 +106,7 @@ def _assert_search_incremental(
         connector,
         _responses("transient-search-cursor"),
     )
+    _install_fake_block_api(monkeypatch, connector)
     search_docs = list(connector.fetch(_config(), checkpoint))
 
     assert [(doc.source_id, doc.last_modified) for doc in search_docs] == [
@@ -110,6 +133,7 @@ def _assert_database_incremental(
         connector,
         _responses("transient-database-cursor"),
     )
+    _install_fake_block_api(monkeypatch, connector)
     database_docs = list(connector.fetch(_config("database-id", operator_filter), checkpoint))
 
     assert [(doc.source_id, doc.last_modified) for doc in database_docs] == [
@@ -141,3 +165,86 @@ def test_incremental_sync_uses_edit_times_not_durable_page_cursor(
 
     _assert_search_incremental(connector, checkpoint, monkeypatch)
     _assert_database_incremental(connector, checkpoint, monkeypatch)
+
+
+def test_notion_page_content_paginates_block_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    page = _page("new-page", _NEW_EDIT)
+    page["url"] = "https://www.notion.so/new-page"
+    _install_fake_api(
+        monkeypatch,
+        connector,
+        [{"results": [page], "next_cursor": None, "has_more": False}],
+    )
+    block_calls = _install_fake_block_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [
+                    {
+                        "type": "paragraph",
+                        "paragraph": {
+                            "rich_text": [
+                                {"plain_text": "First "},
+                                {"plain_text": "block"},
+                            ]
+                        },
+                    }
+                ],
+                "next_cursor": "block-cursor",
+                "has_more": True,
+            },
+            {
+                "results": [
+                    {
+                        "type": "paragraph",
+                        "paragraph": {"rich_text": [{"plain_text": "Second block"}]},
+                    }
+                ],
+                "next_cursor": None,
+                "has_more": False,
+            },
+        ],
+    )
+
+    docs = list(connector.fetch(_config()))
+
+    assert len(docs) == 1
+    assert docs[0].content == "First block\nSecond block"
+    assert docs[0].source_id == "notion:new-page"
+    assert docs[0].metadata == {
+        "page_id": "new-page",
+        "created_time": "2023-12-01T00:00:00.000Z",
+        "last_edited_time": _NEW_EDIT,
+    }
+    assert "start_cursor" not in block_calls[0][1]
+    assert block_calls[1][1]["start_cursor"] == "block-cursor"
+    assert all(url.endswith("/blocks/new-page/children") for url, _ in block_calls)
+
+
+def test_notion_block_content_error_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    _install_fake_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [_page("new-page", _NEW_EDIT)],
+                "next_cursor": None,
+                "has_more": False,
+            }
+        ],
+    )
+
+    def fail_block_fetch(url: str, token: str, params: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("block fetch failed")
+
+    monkeypatch.setattr(connector, "_api_get", fail_block_fetch)
+
+    with pytest.raises(RuntimeError, match="block fetch failed"):
+        list(connector.fetch(_config()))

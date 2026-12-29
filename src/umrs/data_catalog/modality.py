@@ -80,7 +80,7 @@ def detect_modality(filename: str, content: bytes) -> str:
         if head.startswith(magic):
             if label == "video" and head[8:12] == b"WEBP":
                 return "image"
-            if label == "video" and suffix in _AUDIO_EXTENSIONS:
+            if label == "video" and head[8:12] == b"WAVE":
                 return "audio"
             return label
     if head.startswith(b"%PDF"):
