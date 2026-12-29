@@ -94,6 +94,68 @@ def test_only_the_callers_project_and_this_site_are_listed(client, store) -> Non
     assert admin.json() == []
 
 
+def test_list_instances_can_include_terminal_jobs(client, store) -> None:
+    live = store.add("proj-a", port=41231)
+    failed = store.add(
+        "proj-a",
+        port=41232,
+        job_status=JobStatus.FAILED,
+        attempt_status=AttemptStatus.FAILED,
+    )
+    cancelled = store.add(
+        "proj-a",
+        port=None,
+        job_status=JobStatus.CANCELLED,
+    )
+    foreign = store.add(
+        "proj-b",
+        port=41234,
+        job_status=JobStatus.FAILED,
+        attempt_status=AttemptStatus.FAILED,
+    )
+    non_mcp = store.add(
+        "proj-a",
+        port=41235,
+        job_type=JobType.SOURCE_IMPORT,
+        job_status=JobStatus.CANCELLED,
+        attempt_status=AttemptStatus.FAILED,
+    )
+    other_site = store.add(
+        "proj-a",
+        venue="site-b",
+        port=41236,
+        job_status=JobStatus.FAILED,
+        attempt_status=AttemptStatus.FAILED,
+    )
+
+    default = client.get("/umrs/mcp/instances", headers=ALICE)
+    assert (
+        default.status_code,
+        [row["instance_id"] for row in default.json()],
+    ) == (200, [live.job_id])
+
+    answer = client.get("/umrs/mcp/instances?include_terminal=true", headers=ALICE)
+    rows = {row["instance_id"]: row for row in answer.json()}
+    assert (
+        answer.status_code,
+        set(rows),
+        rows[failed.job_id]["state"],
+        rows[cancelled.job_id]["state"],
+        {foreign.job_id, non_mcp.job_id, other_site.job_id}.intersection(rows),
+    ) == (
+        200,
+        {live.job_id, failed.job_id, cancelled.job_id},
+        "failed",
+        "cancelled",
+        set(),
+    )
+    assert all(
+        row.keys().isdisjoint(("address", "attempt_id", "backend_ref"))
+        for row in rows.values()
+    )
+    assert "127.0.0.1" not in answer.text
+
+
 def test_a_check_detail_that_names_an_address_is_scrubbed(client, store) -> None:
     job = store.add("proj-a")
     store.attempts[job.active_attempt_id].status_detail = "refused by 127.0.0.1:41231"

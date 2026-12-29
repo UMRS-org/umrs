@@ -165,7 +165,7 @@ def _waiting(job: Any) -> Instance:
         instance_id=job.job_id,
         server_id=_text(spec.get("server_id")),
         server=_text(spec.get("server_name")),
-        state="starting",
+        state=job.status.value if job.status in _RESTARTABLE else "starting",
     )
 
 
@@ -178,7 +178,7 @@ def _instance(job: Any, attempt: Any | None) -> Instance:
     return replace(
         waiting,
         server_id=fields.get("id") or waiting.server_id,
-        state="running" if running else "starting",
+        state="running" if running else waiting.state,
         attempt=attempt.attempt_no,
         started_at=attempt.started_at,
         last_check=scrub(_text(attempt.status_detail)),
@@ -199,12 +199,21 @@ def _jobs(store: Any, project: str, statuses: tuple[JobStatus, ...]) -> list[Any
     return [job for job in found if _own(store, job, project)]
 
 
-def project_instances(store: Any, project_id: Any) -> list[Instance]:
-    """The project's instances that have not ended, oldest first."""
+def project_instances(
+    store: Any, project_id: Any, *, include_terminal: bool = False
+) -> list[Instance]:
+    """The project's instances at this site, oldest first.
+
+    By default only live instances are returned. ``include_terminal`` adds
+    failed and cancelled instances so an authorized caller can restart them.
+    """
     project = project_key(project_id)
     if not project:
         return []
-    jobs = _jobs(store, project, (*_WAITING, JobStatus.RUNNING))
+    statuses = (*_WAITING, JobStatus.RUNNING)
+    if include_terminal:
+        statuses += _RESTARTABLE
+    jobs = _jobs(store, project, statuses)
     jobs.sort(key=lambda job: (job.created_at, job.job_id))
     return [_instance(job, _active_attempt(store, job)) for job in jobs]
 
