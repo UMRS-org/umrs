@@ -73,7 +73,11 @@ def _hermetic_provision(entry):
         patch("umrs.jobs.adapters._resolve_model_entry", return_value=entry),
         patch(
             "umrs.jobs.adapters._check_active_certification",
-            return_value={"cert_id": "cert-test", "smoke_test_passed": True},
+            return_value={
+                "cert_id": "cert-test",
+                "launcher_fingerprint": "launcher-test",
+                "smoke_test_passed": True,
+            },
         ),
         patch("umrs.jobs.adapters._resolve_roster_defaults", return_value=None),
         patch(
@@ -227,6 +231,27 @@ def test_failed_smoke_certification_warn_mode_still_provisions(monkeypatch, capl
         "Certification found for uncertified-model" in record.getMessage()
         for record in caplog.records
     )
+
+
+def test_enforce_rejects_certification_without_launcher_fingerprint(monkeypatch):
+    mock_orchestrator = AsyncMock()
+
+    with pytest.raises(RuntimeError) as exc_info:
+        _submit_with_certification(
+            monkeypatch,
+            "hard",
+            certification={
+                "cert_id": "cert-missing-launcher-fingerprint",
+                "launcher_fingerprint": "",
+                "smoke_test_passed": True,
+            },
+            mock_orchestrator=mock_orchestrator,
+        )
+
+    message = str(exc_info.value)
+    assert "missing launcher fingerprint evidence" in message
+    assert "no active certification" not in message
+    mock_orchestrator.submit_job.assert_not_awaited()
 
 
 class MockConnection:
@@ -1094,7 +1119,11 @@ class TestAdapters:
             patch("umrs.jobs.adapters._resolve_model_entry", return_value=MagicMock()),
             patch(
                 "umrs.jobs.adapters._check_active_certification",
-                return_value={"cert_id": "cert-1", "smoke_test_passed": True},
+                return_value={
+                    "cert_id": "cert-1",
+                    "launcher_fingerprint": "launcher-test",
+                    "smoke_test_passed": True,
+                },
             ),
             patch(
                 "umrs.orchestrator.site_config.load_site_config",

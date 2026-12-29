@@ -24,6 +24,15 @@ description: Query UMRS knowledge and prepare governed knowledge/RAG ingestion.
   page: choose `direction` and `collapse`, then pass the returned
   `next_cursor` back as `offset`; `limit` is 0–100. Neither read traverses or
   substitutes the whole graph.
+- `kg_path` reads the server's bounded shortest paths between required `a`
+  and `b` node IDs in one graph. `max_depth` is 0–4, `direction` is
+  `outgoing`, `incoming` or `both`, and optional `rels` is one comma-separated
+  string (at most 1000 characters); the server interprets the relation list
+  and enforces its path and response bounds.
+- `kg_lineage` reads one node's graph-local PROV lineage with `max_depth`
+  0–4 and `direction` `ancestors`, `descendants` or `both`. Both operations
+  are safe GET reads: traversal, graph access, not-found behavior and response
+  caps stay on the server; neither is a whole-graph traversal.
 - `knowledge_query` remains the compatibility alias for `kg_search`, with the
   same query fields, route, response and safe policy; existing callers retain
   its historical validation behavior. Honor graph include and exclude filters
