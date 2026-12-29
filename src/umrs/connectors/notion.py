@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from datetime import datetime
+from itertools import islice
 from typing import Any
 
 from . import (
@@ -39,8 +40,10 @@ def _parse_last_edited(value: Any) -> datetime | None:
 
 
 def _is_stale(last_modified: datetime | None, last_sync: datetime | None) -> bool:
-    return last_sync is not None and (
-        last_modified is None or last_modified <= last_sync
+    return (
+        last_modified is not None
+        and last_sync is not None
+        and last_modified <= last_sync
     )
 
 
@@ -68,6 +71,7 @@ class NotionConnector(Connector):
     Optional settings:
       - ``database_id``: Restrict sync to a specific database
       - ``filter``: JSON filter object for database queries
+      - ``max_pages``: Maximum number of pages to yield
     """
 
     @property
@@ -93,9 +97,10 @@ class NotionConnector(Connector):
         database_id = config.settings.get("database_id")
 
         if database_id:
-            yield from self._fetch_database(token, database_id, config, checkpoint)
+            pages = self._fetch_database(token, database_id, config, checkpoint)
         else:
-            yield from self._search_pages(token, config, checkpoint)
+            pages = self._search_pages(token, config, checkpoint)
+        yield from islice(pages, config.settings.get("max_pages"))
 
     def _search_pages(
         self,

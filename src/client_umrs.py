@@ -3977,9 +3977,17 @@ def _is_bucket_status(args) -> bool:
 
 def _is_workflow_https_only_action(args) -> bool:
     action = getattr(args, "workflow_action", None)
-    return action in {"manifest", "outputs", "triggers"} or (
-        action in {"show", "versions"} and not _names_zmq_server(args)
-    )
+    return action in {
+        "list",
+        "show",
+        "versions",
+        "executions",
+        "errors",
+        "logs",
+        "manifest",
+        "outputs",
+        "triggers",
+    }
 
 
 def _is_https_only(args) -> bool:
@@ -5935,6 +5943,10 @@ def _action_workflow(ctx):
         "validate-sandbox": _action_validate_sandbox,
         "visualize": _action_visualize_workflow,
         "export": _action_workflow_export,
+        "list": _action_workflow_read_without_https,
+        "executions": _action_workflow_read_without_https,
+        "errors": _action_workflow_read_without_https,
+        "logs": _action_workflow_read_without_https,
         "manifest": _action_workflow_manifest_without_https,
         "outputs": _action_workflow_read_without_https,
         "triggers": _action_workflow_read_without_https,

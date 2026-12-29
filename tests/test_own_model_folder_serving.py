@@ -37,7 +37,11 @@ from umrs_protocol.handshake_hmac import sign_claims
 SECRET = "own-model-folder-secret"
 PROJECT = "proj-a"
 MODEL = "own-model"
-CERTIFIED = {"cert_id": "cert-1", "smoke_test_passed": True}
+CERTIFIED = {
+    "cert_id": "cert-1",
+    "launcher_fingerprint": "launcher-test",
+    "smoke_test_passed": True,
+}
 ROOTS_KEY = "RIVAULT_CALLER_ROOTS_JSON"
 SLURM = Path(__file__).resolve().parents[1] / "src/umrs/mini-rivault-llm/serve-model.slurm"
 

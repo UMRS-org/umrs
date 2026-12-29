@@ -842,7 +842,11 @@ def test_a_provision_submit_records_the_backend_identity_on_the_attempt():
         patch("umrs.jobs.adapters._resolve_model_entry", return_value=catalog_entry),
         patch(
             "umrs.jobs.adapters._check_active_certification",
-            return_value={"cert_id": "cert-1", "smoke_test_passed": True},
+            return_value={
+                "cert_id": "cert-1",
+                "launcher_fingerprint": "launcher-test",
+                "smoke_test_passed": True,
+            },
         ),
         patch("umrs.orchestrator.site_config.load_site_config", return_value=site),
         patch.object(DeploymentSpec, "from_registry", return_value=_durable_spec()),

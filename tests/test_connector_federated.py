@@ -1,0 +1,102 @@
+"""Tests for federated search result limits and source isolation."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from umrs.connectors.federated import FederatedResult, FederatedSearcher, FederatedSource
+
+
+class _FakeSource(FederatedSource):
+    def __init__(
+        self,
+        name: str,
+        scores: list[float],
+        error: Exception | None = None,
+    ) -> None:
+        self._name = name
+        self._scores = scores
+        self._error = error
+        self.limits: list[int] = []
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def search(
+        self,
+        query: str,
+        credentials: dict[str, str],
+        limit: int = 10,
+        filters: dict[str, Any] | None = None,
+    ) -> list[FederatedResult]:
+        del query, credentials, filters
+        self.limits.append(limit)
+        if self._error is not None:
+            raise self._error
+        return [
+            FederatedResult(
+                source_name=self.name,
+                title=f"{self.name}-{index}",
+                snippet="local fake result",
+                score=score,
+            )
+            for index, score in enumerate(self._scores[:limit])
+        ]
+
+
+def test_federated_search_honors_empty_source_selection() -> None:
+    searcher = FederatedSearcher()
+    first = _FakeSource("first", [6, 4, 2])
+    second = _FakeSource("second", [5, 3, 1])
+    searcher.register(first)
+    searcher.register(second)
+
+    results = searcher.search("query", {}, sources=[])
+
+    assert results == []
+    assert first.limits == []
+    assert second.limits == []
+
+
+def test_federated_search_enforces_global_max_results() -> None:
+    searcher = FederatedSearcher()
+    first = _FakeSource("first", [6, 4, 2])
+    second = _FakeSource("second", [5, 3, 1])
+    searcher.register(first)
+    searcher.register(second)
+
+    results = searcher.search("query", {}, limit=3, total_max_results=4)
+
+    assert len(results) == 4
+    assert [result.score for result in results] == [6, 5, 4, 3]
+    assert first.limits == [3]
+    assert second.limits == [3]
+
+
+def test_federated_search_without_global_max_results_returns_all() -> None:
+    searcher = FederatedSearcher()
+    searcher.register(_FakeSource("first", [6, 4, 2]))
+    searcher.register(_FakeSource("second", [5, 3, 1]))
+
+    results = searcher.search("query", {}, limit=3)
+
+    assert len(results) == 6
+    assert [result.score for result in results] == [6, 5, 4, 3, 2, 1]
+
+
+def test_federated_search_global_max_results_isolates_source_failure() -> None:
+    searcher = FederatedSearcher()
+    searcher.register(_FakeSource("broken", [3, 2, 1], error=RuntimeError("offline")))
+    first = _FakeSource("first", [6, 4, 2])
+    second = _FakeSource("second", [5, 3, 1])
+    searcher.register(first)
+    searcher.register(second)
+
+    results = searcher.search("query", {}, limit=3, total_max_results=4)
+
+    assert len(results) == 4
+    assert [result.score for result in results] == [6, 5, 4, 3]
+    assert {result.source_name for result in results} == {"first", "second"}
+    assert first.limits == [3]
+    assert second.limits == [3]

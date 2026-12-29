@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import uuid
 from types import SimpleNamespace
+from unittest.mock import MagicMock, call
 
 import pytest
 import umrs.jobs.adapters as adapters
+from botocore.exceptions import ClientError
 from psycopg2.extras import Json
 from umrs.artifact_registry.store import ArtifactStore
 from umrs.jobs import knowledge_adapters as ka
@@ -329,3 +331,71 @@ def test_combined_persist_registry_and_auto_ingest(
         s.job_type is JobType.KNOWLEDGE_INGEST
         for s in submissions  # type: ignore[attr-defined]
     )
+
+
+def test_dedup_artifacts_uses_the_project_bound_object_store(monkeypatch) -> None:
+    client = MagicMock()
+    client.exceptions.ClientError = ClientError
+    bound = SimpleNamespace(
+        bucket="project-bound", get_client=MagicMock(return_value=client)
+    )
+    resolve = MagicMock(return_value=bound)
+    default_client = MagicMock()
+    monkeypatch.setattr(
+        "umrs.shared.storage.project_storage.project_s3_config", resolve
+    )
+    monkeypatch.setattr(ka.boto3, "client", default_client)
+
+    def head_object(*, Bucket: str, Key: str) -> dict:
+        if Key.endswith("/already-stored"):
+            return {"ContentLength": 12}
+        raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+
+    client.head_object.side_effect = head_object
+    refs = [{"content_hash": "already-stored"}, {"content_hash": "new-content"}]
+
+    deduped, bucket = ka._dedup_artifacts(refs, "project-17")
+
+    assert bucket == "project-bound"
+    assert deduped == [refs[1]]
+    resolve.assert_called_once_with("project-17")
+    bound.get_client.assert_called_once_with()
+    default_client.assert_not_called()
+    assert client.head_object.call_args_list == [
+        call(
+            Bucket="project-bound",
+            Key="projects/project-17/knowledge/artifacts/already-stored",
+        ),
+        call(
+            Bucket="project-bound",
+            Key="projects/project-17/knowledge/artifacts/new-content",
+        ),
+    ]
+
+
+def test_dedup_artifacts_keeps_unbound_default_store_fallback(monkeypatch) -> None:
+    refs = [{"content_hash": "new-content"}]
+    monkeypatch.setattr(
+        "umrs.shared.storage.project_storage.project_s3_config", lambda _pid: None
+    )
+    monkeypatch.setattr(ka, "_resolve_bucket", lambda: "server-default")
+    monkeypatch.setattr(
+        ka.boto3, "client", MagicMock(side_effect=RuntimeError("S3 unavailable"))
+    )
+
+    assert ka._dedup_artifacts(refs, "project-17") == (refs, "server-default")
+
+
+def test_dedup_artifacts_does_not_degrade_binding_resolution_failure(monkeypatch) -> None:
+    from umrs.shared.storage.project_storage import ProjectStorageUnavailable
+
+    resolve = MagicMock(side_effect=ProjectStorageUnavailable("registry unreadable"))
+    default_client = MagicMock()
+    monkeypatch.setattr(
+        "umrs.shared.storage.project_storage.project_s3_config", resolve
+    )
+    monkeypatch.setattr(ka.boto3, "client", default_client)
+
+    with pytest.raises(ProjectStorageUnavailable, match="registry unreadable"):
+        ka._dedup_artifacts([{"content_hash": "new-content"}], "project-17")
+    default_client.assert_not_called()

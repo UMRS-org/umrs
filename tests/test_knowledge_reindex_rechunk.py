@@ -376,6 +376,12 @@ SPEC = {
 }
 
 
+def test_reindex_spec_rejects_boolean_batch_limit():
+    for batch_limit in (True, False):
+        with pytest.raises(EmbeddingMetadataError, match="batch_limit must be a positive int"):
+            reindex.validate_knowledge_reindex_spec({**SPEC, "batch_limit": batch_limit})
+
+
 def test_reindex_spec_rejects_boolean_embedding_dim():
     for embedding_dim in (True, False):
         with pytest.raises(EmbeddingMetadataError, match="embedding_dim must be a positive int"):

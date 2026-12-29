@@ -84,6 +84,28 @@ class TestIntakeGateRules:
         dec = gate.inspect(_doc("visual.png", "data", content_type="image/png"))
         assert dec.action == "block" and dec.pattern == "unsupported_format"
 
+    def test_normalizes_configured_blocked_extensions(self):
+        configured = ("PDF", "mp4")
+        policy = IntakePolicy(blocked_extensions=configured)
+        assert configured == ("PDF", "mp4")
+        assert policy.blocked_extensions == (".pdf", ".mp4")
+
+        for extensions in (configured, (".pdf", ".mp4"), (".PdF", ".MP4")):
+            gate = IntakeGate(IntakePolicy(blocked_extensions=extensions))
+            for source_id in ("report.PDF", "movie.mp4"):
+                decision = gate.inspect(_doc(source_id, "data"))
+                assert decision.action == "block"
+                assert decision.pattern == "unsupported_format"
+            assert gate.inspect(_doc("notes.txt", "knowledge")).action == "allow"
+
+        disabled = IntakeGate(
+            IntakePolicy(
+                blocked_extensions=("PDF",),
+                block_unparseable_formats=False,
+            )
+        )
+        assert disabled.inspect(_doc("report.PDF", "data")).action == "allow"
+
     def test_url_and_mime_parameters_do_not_hide_blocked_extensions(self):
         gate = IntakeGate()
         documents = (

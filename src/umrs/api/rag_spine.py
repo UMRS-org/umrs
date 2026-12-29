@@ -35,6 +35,7 @@ thread.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import re
@@ -456,7 +457,7 @@ def answer_from_spine(
         spec,
         encode=encode or batch_encoder(),
         rerank=rerank or site_reranker(),
-        fetch_bytes=fetch_bytes or _artifact_fetcher(),
+        fetch_bytes=fetch_bytes or _artifact_fetcher_for_project(project_id),
     )
     return answer_from_result(
         result,
@@ -507,7 +508,7 @@ def _answer_limit(profile_name: str) -> int | None:
 # ── helpers ─────────────────────────────────────────────────────────────────
 
 
-def _artifact_fetcher() -> FetchBytes:
+def _artifact_fetcher(project_id: str = "") -> FetchBytes:
     """Fetch artifact bytes with the server's storage client, built on first use.
 
     Only the bytes the embed job chunked (``read_chunked_bytes``): every chunk
@@ -520,11 +521,26 @@ def _artifact_fetcher() -> FetchBytes:
         from umrs.jobs.knowledge_adapters import _build_s3_client, read_chunked_bytes
 
         if "client" not in state:
-            state["client"], state["bucket"] = _build_s3_client({})
+            job_spec = {"project_id": project_id} if project_id else {}
+            state["client"], state["bucket"] = _build_s3_client(job_spec)
         read = read_chunked_bytes(state["client"], state["bucket"], source_ref)
         return None if read is None else read.content
 
     return fetch
+
+
+def _artifact_fetcher_for_project(project_id: str) -> FetchBytes:
+    """Pass the project to the default factory, including legacy zero-argument overrides.
+
+    This adapts only the factory call signature; storage and fetch errors still
+    propagate from the project-aware fetcher.
+    """
+    factory = _artifact_fetcher
+    try:
+        inspect.signature(factory).bind(project_id)
+    except TypeError:
+        return factory()
+    return factory(project_id)
 
 
 # ── The research loop's evidence store ───────────────────────────────────────
@@ -659,7 +675,7 @@ class SpineKnowledgeStore:
             spec,
             encode=self._encode or batch_encoder(),
             rerank=site_reranker(),
-            fetch_bytes=_artifact_fetcher(),
+            fetch_bytes=_artifact_fetcher_for_project(self._project_id),
         )
         status = result.sufficiency.status
         if status == "insufficient" or not result.passages:

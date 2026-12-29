@@ -306,6 +306,25 @@ def _certification_smoke_passed(certification: dict[str, Any] | None) -> bool:
     return certification is not None and certification.get("smoke_test_passed") is True
 
 
+def _validate_certification_launcher_fingerprint(
+    model_name: str, certification: dict[str, Any] | None
+) -> None:
+    """Reject passing evidence that is not bound to a launcher in enforce mode."""
+    if not _certification_smoke_passed(certification):
+        return
+    if certification.get("launcher_fingerprint"):
+        return
+
+    message = (
+        f"Model '{model_name}' has certification with missing launcher fingerprint evidence. "
+        "Record a certification for the launcher with 'umrs model certify'."
+    )
+    if _CERTIFICATION_MODE == "hard":
+        raise RuntimeError(message)
+    if _CERTIFICATION_MODE == "warn":
+        logger.warning(message)
+
+
 def _resolve_roster_defaults(model_name: str) -> dict[str, Any] | None:
     """Load roster defaults for ``model_name`` from the configured pool rosters.
 
@@ -613,6 +632,7 @@ class EndpointProvisionBackend(OrchestratorBackend):
             model_entry,
             launcher_fingerprint=spec.get("launcher_fingerprint", ""),
         )
+        _validate_certification_launcher_fingerprint(model_name, certification)
         if not _certification_smoke_passed(certification):
             if _CERTIFICATION_MODE == "hard":
                 raise RuntimeError(
