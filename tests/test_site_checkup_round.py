@@ -788,12 +788,75 @@ def test_a_round_past_its_expiry_removes_the_workdir_of_a_job_that_ended() -> No
     assert _outcome(store) == ("not_measured", "interrupted")
 
 
-def test_a_progress_that_cannot_be_read_ends_the_driver_without_a_call() -> None:
+class _UnreadStore(_CountingStore):
+    """The next ``lost`` reads of the progress raise (the database is gone);
+    ``raised`` counts them."""
+
+    lost = 0
+    raised = 0
+
+    def progress(self) -> Any:
+        if self.raised < self.lost:
+            self.raised += 1
+            raise ConnectionError("the database is gone")
+        return super().progress()
+
+
+def _unread(lost: int, **parts: dict[str, Any]) -> _UnreadStore:
+    store = _stored([GPU], **parts)
+    store.__class__ = _UnreadStore
+    store.lost = lost  # type: ignore[attr-defined]
+    return store  # type: ignore[return-value]
+
+
+def test_a_progress_that_cannot_be_read_at_first_is_read_again() -> None:
     executor = _Executor()
-    store = SimpleNamespace(progress=lambda: _raise_or(ConnectionError("the database is gone")))
-    scr.run_round(executor, store, [GPU], ROUND)
-    scr.resume_round(executor, store)
-    assert executor.calls == []
+    executor.states["4201"] = ["COMPLETED"]
+    store = _unread(scr.READ_TRIES - 1)
+    clock = _Clock()
+    scr.run_round(executor, store, [GPU], ROUND, now=clock.now, sleep=clock.sleep)
+    assert (store.raised, clock.sleeps) == (scr.READ_TRIES - 1, [15.0] * (scr.READ_TRIES - 1))
+    assert (_outcome(store), _phases(store)) == (("measured", ""), ("done", ["done"]))
+
+
+def test_a_progress_that_cannot_be_read_closes_the_round_without_a_call() -> None:
+    executor = _Executor()
+    store = _unread(scr.READ_TRIES)
+    clock = _Clock()
+    scr.run_round(executor, store, [GPU], ROUND, now=clock.now, sleep=clock.sleep)
+    assert (executor.calls, clock.sleeps) == ([], [15.0] * (scr.READ_TRIES - 1))
+    assert (store.raised, store.amends) == (scr.READ_TRIES, 1)
+    assert (_outcome(store), _phases(store)) == (
+        ("not_measured", "interrupted"),
+        ("done", ["done"]),
+    )
+
+
+def test_resume_closes_a_round_whose_progress_cannot_be_read() -> None:
+    """After a restart no round id is known: the close asks the store for
+    the running round, here on its second try."""
+    executor = _Executor()
+    store = _unread(scr.READ_TRIES + 1, gpu=_SUBMITTED)
+    clock = _resume(executor, store)
+    assert (executor.calls, store.raised) == ([], scr.READ_TRIES + 1)
+    assert clock.sleeps == [15.0] * scr.READ_TRIES
+    assert (_outcome(store), _phases(store)) == (
+        ("not_measured", "interrupted"),
+        ("done", ["done"]),
+    )
+
+
+def test_a_round_nobody_can_read_or_close_is_given_up_without_raising() -> None:
+    executor = _Executor()
+    store = _unread(99)
+    store.fault = lambda _n: _GONE
+    clock = _Clock()
+    scr.run_round(executor, store, [GPU], ROUND, now=clock.now, sleep=clock.sleep)
+    _resume(executor, store, clock)
+    # The resumed driver knows no round id: each of its close tries reads too.
+    tries = scr.READ_TRIES + scr.CLOSE_TRIES
+    assert (executor.calls, store.amends) == ([], scr.CLOSE_TRIES)
+    assert (store.raised, len(clock.sleeps)) == (tries + scr.READ_TRIES, 2 * (tries - 2))
 
 
 def test_without_an_executor_the_round_is_closed_unreachable() -> None:
@@ -865,6 +928,67 @@ def test_resume_removes_a_staged_workdir_that_has_no_job() -> None:
     _resume(executor, store)
     assert _outcome(store) == ("not_measured", "interrupted")
     assert executor.calls == [("find-jobs", f"umrs-checkup-{ROUND}-0"), ("rmwd", WD_GPU)]
+
+
+_MEASURED = {"measured_at": "at-earlier", "collector": "slurm-node/1", "facts": FACTS}
+
+
+def _staged_with_facts() -> _CountingStore:
+    """A staged workdir whose pending entry carries the earlier check-up's
+    facts: what a driver leaves whose ``submitted`` write and close failed."""
+    store = _stored([GPU], gpu={"phase": "staged", "workdir": WD_GPU})
+    store.records["v"]["compute"]["gpu"] = _entry(**_MEASURED)
+    return store
+
+
+def _kept(store: Any) -> tuple[str, Any, str]:
+    entry = store.get()["compute"]["gpu"]
+    return entry["state"], entry["facts"], entry["last_attempt"]["reason"]
+
+
+@pytest.mark.parametrize("state", ["CANCELLED", "FAILED", "DEADLINE"])
+def test_resume_interrupts_a_staged_job_found_already_ended(state: str) -> None:
+    """The driver cancels a job whose ``submitted`` write fails: its ending
+    is no verdict on the node, and the earlier facts stay."""
+    executor = _Executor()
+    executor.found = [_FoundJob("4300", state, WD_GPU)]
+    store = _staged_with_facts()
+    _resume(executor, store)
+    assert executor.calls == [("find-jobs", f"umrs-checkup-{ROUND}-0"), ("rmwd", WD_GPU)]
+    assert (_kept(store), _phases(store)) == (
+        ("measured", FACTS, "interrupted"),
+        ("done", ["done"]),
+    )
+
+
+@pytest.mark.parametrize(
+    ("states", "reply"),
+    [
+        (["COMPLETING", "CANCELLED"], None),
+        (["COMPLETED"], _proc(returncode=scr._HELPER_ABSENT)),
+    ],
+)
+def test_resume_interrupts_an_adopted_staged_job_that_ends_without_a_reply(
+    states: list[str], reply: Any
+) -> None:
+    executor = _Executor(**({"read-reply": reply} if reply else {}))
+    executor.found = [_FoundJob("4300", states[0], WD_GPU)]
+    executor.states["4300"] = states
+    store = _staged_with_facts()
+    _resume(executor, store)
+    assert (_kept(store), executor.calls[-1]) == (
+        ("measured", FACTS, "interrupted"),
+        ("rmwd", WD_GPU),
+    )
+
+
+def test_a_submitted_job_that_ends_badly_after_a_restart_has_still_failed() -> None:
+    executor = _Executor()
+    executor.states["4201"] = ["CANCELLED"]
+    store = _stored([GPU], gpu=_SUBMITTED)
+    store.records["v"]["compute"]["gpu"] = _entry(**_MEASURED)
+    _resume(executor, store)
+    assert _outcome(store) == ("not_measured", "failed")
 
 
 def test_resume_interrupts_a_planned_target_and_submits_nothing() -> None:
