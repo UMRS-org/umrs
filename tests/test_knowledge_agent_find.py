@@ -843,7 +843,7 @@ async def _seed_near_regions(conn: Any, seed: Seeded) -> None:
             len(name),
             start,
             end,
-            json.dumps(bbox) if bbox is not None else None,
+            bbox,
             source,
         )
 
