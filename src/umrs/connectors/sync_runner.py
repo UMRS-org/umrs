@@ -288,8 +288,16 @@ def _parse_dt(value: str | None) -> datetime | None:
         return None
 
 
+def _cursor_dt(value: str) -> datetime | None:
+    """Parse an ISO cursor, interpreting a naive value as UTC."""
+    parsed = _parse_dt(value)
+    if parsed is not None and parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 def _cursor_is_newer(candidate: str, current: str | None) -> bool:
-    """Compare numeric source cursors without losing timestamp precision."""
+    """Compare numeric and ISO source cursors without losing precision."""
     if current is None:
         return True
     candidate_number = _decimal_cursor(candidate)
@@ -300,6 +308,10 @@ def _cursor_is_newer(candidate: str, current: str | None) -> bool:
         return True
     if current_number is not None:
         return False
+    candidate_dt = _cursor_dt(candidate)
+    current_dt = _cursor_dt(current)
+    if candidate_dt is not None and current_dt is not None:
+        return candidate_dt > current_dt
     return candidate > current
 
 
