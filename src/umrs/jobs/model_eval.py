@@ -38,10 +38,7 @@ from typing import Any
 from ..orchestrator.endpoint_registry import EndpointStatus, get_registry
 from ..orchestrator.registry_route import uses_site_key
 from ..shared.storage.s3_config import get_s3_config
-from .batch_infer import (
-    _read_prompts_from_s3,
-    _run_one_row,
-)
+from .batch_infer import _run_one_row
 from .download_safety import DownloadCancelledError, register_cancel_listener
 from .models import Job, JobAttempt, JobType
 from .monitor import AttemptCheckResult, BackendStatusChecker
@@ -136,14 +133,14 @@ def _validate_input(
     return bench_file, _validate_inline_bench(bench)
 
 
-def _load_bench_inline(ctx: EvalTaskContext) -> list[dict[str, str]]:
-    """Context bench rows — inline rows OR rows from the s3 bench file."""
-    if ctx.bench:
-        return list(ctx.bench)
-    client = get_s3_config().get_client()
-    lines = _read_prompts_from_s3(ctx.bench_file, client)
+def _load_bench_file(bench_file: str, client: Any) -> list[dict[str, str]]:
+    """Read complete model-eval rows instead of BatchInfer's prompt-only rows."""
+    if not bench_file.startswith("s3://"):
+        raise ValueError("bench_file must be an s3:// URI")
+    bucket, _, key = bench_file[len("s3://") :].partition("/")
+    body = client.get_object(Bucket=bucket, Key=key)["Body"].read().decode("utf-8")
     rows: list[dict[str, str]] = []
-    for line in lines:
+    for line in body.splitlines():
         line = line.strip()
         if not line:
             continue
@@ -153,6 +150,13 @@ def _load_bench_inline(ctx: EvalTaskContext) -> list[dict[str, str]]:
             raise ValueError(f"bench file row not json: {exc}") from exc
         rows.append(_validate_bench_row(parsed))
     return rows
+
+
+def _load_bench_inline(ctx: EvalTaskContext) -> list[dict[str, str]]:
+    """Context bench rows — inline rows OR rows from the s3 bench file."""
+    if ctx.bench:
+        return list(ctx.bench)
+    return _load_bench_file(ctx.bench_file, get_s3_config().get_client())
 
 
 def _resolve_ready_endpoint(project_id: str, target_model: str) -> Any:
@@ -267,6 +271,19 @@ async def _upload_partial_eval_results(
         return None
 
 
+def _record_partial_eval_results(
+    ctx: EvalTaskContext, rows: list[dict[str, Any]], s3_key: str | None
+) -> None:
+    """Record metadata for rows retained by the best-effort upload helper."""
+    if s3_key is None:
+        return
+    payload = "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + (
+        "\n" if rows else ""
+    )
+    size_bytes = len(payload.encode("utf-8"))
+    ctx.progress = {**ctx.progress, "s3_key": s3_key, "size_bytes": size_bytes}
+
+
 class ModelEvalBackend:
     """Executor for model_eval jobs (ADR-047 EXEC-2)."""
 
@@ -378,6 +395,10 @@ class ModelEvalBackend:
             if s3_key is not None:
                 ctx.progress = {**ctx.progress, "s3_key": s3_key}
             raise
+        except Exception:
+            s3_key = await _upload_partial_eval_results(ctx, rows)
+            _record_partial_eval_results(ctx, rows, s3_key)
+            raise
         return rows, s3_key
 
     async def _execute(self, ctx: EvalTaskContext) -> None:
@@ -421,6 +442,9 @@ class ModelEvalBackend:
 class ModelEvalStatusChecker(BackendStatusChecker):
     """Read the eval registry into terminal-or-running verdicts."""
 
+    def __init__(self, eval_registry: ModelEvalTaskRegistry | None = None) -> None:
+        self.eval_registry = eval_registry
+
     @property
     def job_type(self) -> JobType:
         return JobType.MODEL_EVAL
@@ -430,7 +454,9 @@ class ModelEvalStatusChecker(BackendStatusChecker):
         attempt: JobAttempt,
         job: Job,
     ) -> AttemptCheckResult:
-        registry = get_eval_registry()
+        registry = (
+            self.eval_registry if self.eval_registry is not None else get_eval_registry()
+        )
         ctx = await registry.get(attempt.attempt_id)
         progress = (ctx.progress or {}) if ctx else {}
         state = progress.get("status")

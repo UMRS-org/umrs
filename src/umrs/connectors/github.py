@@ -191,14 +191,10 @@ class GitHubConnector(Connector):
             "per_page": "100",
             "sort": "updated",
         }
-        if checkpoint and checkpoint.last_sync:
-            params["since"] = checkpoint.last_sync.isoformat()
+        if checkpoint and checkpoint.cursor:
+            params["since"] = checkpoint.cursor
 
-        try:
-            issues = self._request(f"/repos/{repo}/issues", token, params)
-        except Exception as exc:
-            logger.warning("Failed to fetch issues for %s: %s", repo, exc)
-            return
+        issues = self._request(f"/repos/{repo}/issues", token, params)
 
         for issue in issues:
             if issue.get("pull_request"):
@@ -227,6 +223,10 @@ class GitHubConnector(Connector):
                 url=issue.get("html_url", ""),
                 last_modified=last_modified,
             )
+
+    def document_checkpoint_cursor(self, document: Document) -> str | None:
+        """Use GitHub issue update timestamps as incremental cursors."""
+        return document.last_modified.isoformat() if document.last_modified else None
 
     def health_check(self, config: ConnectorConfig) -> bool:
         token = config.credentials.get("token", "")

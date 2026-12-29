@@ -549,6 +549,21 @@ def _assert_workflow_reads_need_gateway(umrs, gateway):
         assert gateway.sent == []
 
 
+@pytest.mark.parametrize("gateway_url", [None, "http://gateway.example"])
+@pytest.mark.parametrize(
+    ("action", "target"),
+    [("outputs", "run/1"), ("triggers", "team/wf"), ("manifest", "wf/1")],
+)
+def test_workflow_only_reads_require_https_gateway(umrs, gateway, action, target, gateway_url):
+    umrs.connection.gateway_url = gateway_url
+
+    code, out = umrs.command("workflow", action, target)
+
+    assert code == 1
+    assert "needs an https gateway address" in out
+    assert gateway.sent == []
+
+
 def test_workflow_outputs_and_triggers_over_https(umrs, gateway):
     outputs = {
         "status": "ok",

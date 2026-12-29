@@ -592,6 +592,72 @@ def _bound_resolver() -> _FakeResolver:
     return _FakeResolver({"opossum": StorageBinding("opossum", s3=parse_s3_url(S3_URL))})
 
 
+def test_knowledge_ingest_uses_bound_project_store(monkeypatch) -> None:
+    from umrs.jobs import knowledge_adapters as ka
+
+    monkeypatch.setenv("S3_BUCKET", "r4-data")
+    binding = StorageBinding("opossum", s3=parse_s3_url(S3_URL + "/opossum-data"))
+    ps.set_project_storage_resolver(_FakeResolver({"opossum": binding}))
+    backend = ka.KnowledgeIngestBackend()
+
+    backend._init_s3({"project_id": "opossum"})
+
+    assert backend._s3_client.meta.endpoint_url == "http://10.129.0.31:28900"
+    assert backend._bucket == "opossum-data"
+
+
+def test_knowledge_unbound_project_uses_default_store(monkeypatch) -> None:
+    from umrs.jobs import knowledge_adapters as ka
+
+    monkeypatch.setenv("S3_ENDPOINT_URL", "http://default.example:9000")
+    monkeypatch.setenv("S3_BUCKET", "default-bucket")
+    monkeypatch.setenv("S3_ACCESS_KEY", "test-access")
+    monkeypatch.setenv("S3_SECRET_KEY", "test-secret")
+    ps.set_project_storage_resolver(_FakeResolver())
+    client = MagicMock()
+    client.meta.endpoint_url = "http://default.example:9000"
+    client.list_buckets.return_value = {"Buckets": []}
+    monkeypatch.setattr(ka.boto3, "client", lambda *_args, **_kwargs: client)
+
+    backend = ka.KnowledgeIngestBackend()
+    backend._init_s3({"project_id": "opossum"})
+
+    assert backend._s3_client is client
+    assert backend._bucket == "default-bucket"
+
+
+def test_knowledge_unreadable_binding_fails_closed(monkeypatch) -> None:
+    from umrs.jobs import knowledge_adapters as ka
+
+    ps.set_project_storage_resolver(_FakeResolver(fail=True))
+    monkeypatch.setattr(
+        ka.boto3,
+        "client",
+        lambda *_args, **_kwargs: pytest.fail("default store must not be used"),
+    )
+
+    backend = ka.KnowledgeIngestBackend()
+    with pytest.raises(ProjectStorageUnavailable):
+        backend._init_s3({"project_id": "opossum"})
+
+
+def test_knowledge_ingest_rechecks_binding_after_cached_default(monkeypatch) -> None:
+    from umrs.jobs import knowledge_adapters as ka
+
+    ps.set_project_storage_resolver(_FakeResolver())
+    client = MagicMock()
+    client.list_buckets.return_value = {"Buckets": []}
+    monkeypatch.setattr(ka.boto3, "client", lambda *_args, **_kwargs: client)
+    backend = ka.KnowledgeIngestBackend()
+    spec = {"project_id": "opossum"}
+    backend._init_s3(spec)
+    assert backend._s3_client is client
+
+    ps.set_project_storage_resolver(_FakeResolver(fail=True))
+    with pytest.raises(ProjectStorageUnavailable):
+        backend._init_s3(spec)
+
+
 class TestFilesDependency:
     def test_bound_project_gets_its_store(self) -> None:
         from umrs.api.files import get_project_s3_config

@@ -575,6 +575,8 @@ def _caller_is_admin(
         # Non-admin callers only need base identity, which callers resolve
         # via _resolve_authenticated_project_id.
         return False
+    from umrs.admin.venue_admin import venue_admin_allowed
+
     from ._verified_headers import handshake_secret, verify_admin_flag
 
     verified = verify_admin_flag(
@@ -585,7 +587,11 @@ def _caller_is_admin(
         project_id=_header_str(x_verified_project_id),
         presented_is_admin=True,
     )
-    return verified and not _admin_disabled(_header_str(x_user_id))
+    return (
+        verified
+        and not _admin_disabled(_header_str(x_user_id))
+        and venue_admin_allowed(x_user_id, "endpoint_header")
+    )
 
 
 def _admin_disabled(user: object) -> bool:

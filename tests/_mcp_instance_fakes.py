@@ -10,7 +10,14 @@ import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-from umrs.jobs.models import AttemptStatus, Job, JobAttempt, JobStatus, JobType
+from umrs.jobs.models import (
+    ACTIVE_ATTEMPT_STATUSES,
+    AttemptStatus,
+    Job,
+    JobAttempt,
+    JobStatus,
+    JobType,
+)
 from umrs.jobs.store import (
     AttemptNotFoundError,
     InvalidTransitionError,
@@ -46,6 +53,8 @@ class FakeJobStore:
         self.jobs: dict[str, Job] = {}
         self.attempts: dict[str, JobAttempt] = {}
         self.cancelled: list[tuple[str, str]] = []
+        self.retried: list[str] = []
+        self.restarted: list[str] = []
 
     def list_jobs(self, project_id=None, status=None, job_type=None, limit=100, **_kw):
         found = [
@@ -74,6 +83,63 @@ class FakeJobStore:
         job.status = JobStatus.CANCELLED
         self.cancelled.append((job_id, reason))
         return [job]
+
+    def retry_job(self, job_id: str) -> None:
+        job = self.get_job(job_id)
+        if job.status not in (JobStatus.FAILED, JobStatus.CANCELLED):
+            raise InvalidTransitionError(job_id)
+        job.status = JobStatus.QUEUED
+        job.active_attempt_id = None
+        for old_attempt in self.attempts.values():
+            if old_attempt.job_id == job_id:
+                old_attempt.metrics = {
+                    **old_attempt.metrics,
+                    "not_counted": "retried",
+                }
+        self.retried.append(job_id)
+
+    def restart_mcp_job(self, job_id: str) -> None:
+        """The store's atomic restart: supersede attempts and requeue once."""
+        job = self.get_job(job_id)
+        if job.job_type != JobType.MCP_SERVER:
+            raise InvalidTransitionError(job_id)
+        self.restarted.append(job_id)
+        now = datetime.now(timezone.utc)
+        for attempt in self.attempts.values():
+            if attempt.job_id != job_id:
+                continue
+            attempt.metrics = {
+                **(attempt.metrics or {}),
+                "not_counted": "retried",
+            }
+            if attempt.status in ACTIVE_ATTEMPT_STATUSES:
+                attempt.status = AttemptStatus.FAILED
+                attempt.ended_at = now
+                attempt.exit_reason = "cancelled: mcp_restart"
+        job.status = JobStatus.QUEUED
+        job.active_attempt_id = None
+        job.next_run_at = now
+        job.last_state_change_at = now
+
+    def create_attempt(self, job_id: str, backend: str) -> str:
+        """The scheduler's next attempt, after the retry has requeued the job."""
+        job = self.get_job(job_id)
+        if job.status != JobStatus.QUEUED:
+            raise InvalidTransitionError(job_id)
+        attempt_no = 1 + max(
+            (a.attempt_no for a in self.attempts.values() if a.job_id == job_id),
+            default=0,
+        )
+        new_attempt = self.attempt(
+            job,
+            41231,
+            job.spec["server_id"],
+            AttemptStatus.CREATED,
+            attempt_no,
+        )
+        new_attempt.backend = backend
+        job.status = JobStatus.RUNNING
+        return new_attempt.attempt_id
 
     # ── building rows ─────────────────────────────────────────────────
 

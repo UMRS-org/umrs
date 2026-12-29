@@ -60,6 +60,15 @@ class EmbeddingMetadataError(ValueError):
     """Invalid payload, identifier set, or status."""
 
 
+def validate_embedding_dim(value: Any, *, name: str = "embedding_dim") -> int | None:
+    """Return an optional embedding dimension, rejecting lossy coercions."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise EmbeddingMetadataError(f"{name} must be a positive int")
+    return value
+
+
 def validate_reindex_payload(spec: dict) -> dict:
     """Enforce the registered KNOWLEDGE_REINDEX payload contract."""
     if not isinstance(spec, dict):
@@ -114,11 +123,20 @@ def _scheme_clauses(
 
 
 def _stale_where(
-    model: str, chunk_scheme: str | None, project_id: str | None
+    model: str,
+    chunk_scheme: str | None,
+    project_id: str | None,
+    embedding_dim: int | None = None,
 ) -> tuple[str, list[Any]]:
     """The sweep's WHERE clause and its parameters (placeholders only)."""
-    stale = ["embedding_status <> 'current'", "embedding_model <> %s"]
+    stale = [
+        "embedding_status <> 'current'",
+        "(embedding_model IS NULL OR embedding_model <> %s)",
+    ]
     params: list[Any] = [model]
+    if embedding_dim is not None:
+        stale.append("(embedding_dim IS NULL OR embedding_dim <> %s)")
+        params.append(embedding_dim)
     clauses, scheme_params = _scheme_clauses(chunk_scheme, project_id)
     stale += clauses
     params += scheme_params
@@ -181,6 +199,7 @@ def select_stale_artifacts(
     limit: int = 500,
     chunk_scheme: str | None = None,
     project_id: str | None = None,
+    embedding_dim: int | None = None,
     after: str | None = None,
     held_by: HeldBy | None = None,
     skip_failed: bool = False,
@@ -190,7 +209,8 @@ def select_stale_artifacts(
     With ``chunk_scheme``, an artifact cut by another scheme is stale too
     (same-model re-chunk, ADR-093 D-11) — by its stamp or by any of its
     chunk rows; with ``project_id``, only that project's artifacts are
-    swept.
+    swept. With ``embedding_dim``, a missing or different stored dimension
+    is stale too; an omitted dimension adds no dimension filter.
 
     Keyset pages (wave F): ids come in ``artifact_id`` order, and ``after``
     starts the page past the previous page's last id, so one pass visits
@@ -199,10 +219,11 @@ def select_stale_artifacts(
     unfinished job of those types already holds are skipped, and with
     ``skip_failed``, artifacts this model and scheme failed permanently.
     """
+    embedding_dim = validate_embedding_dim(embedding_dim)
     model = str(target_model or "").strip()
     if not model:
         raise EmbeddingMetadataError("target_model must be non-empty")
-    where, params = _stale_where(model, chunk_scheme, project_id)
+    where, params = _stale_where(model, chunk_scheme, project_id, embedding_dim)
     if after is not None:
         where += " AND artifact_id > %s"
         params.append(after)
@@ -258,15 +279,13 @@ def stamp_embeddings_current(
     ``dim`` may be None (unknown/not recorded); when given it must be
     positive (the column stores NULL otherwise — never a silent 0).
     """
+    dim_value = validate_embedding_dim(dim, name="dim")
     ids = [str(a).strip() for a in artifact_ids if str(a).strip()]
     if not ids:
         return 0
     model = str(model or "").strip()
     if not model:
         raise EmbeddingMetadataError("model must be non-empty")
-    if dim is not None and int(dim) <= 0:
-        raise EmbeddingMetadataError("dim must be positive when given")
-    dim_value = None if dim is None else int(dim)
     ts = embedded_at or datetime.now(timezone.utc).isoformat()
     cur = conn.cursor()
     cur.execute(

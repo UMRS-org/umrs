@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import io
+import json
+import urllib.request
+
+import pytest
 from umrs.connectors import ConnectorConfig, ConnectorType, Document, SyncCheckpoint
 from umrs.connectors.slack import SlackConnector
 from umrs.connectors.sync_runner import ConnectorSyncRunner
@@ -15,6 +20,55 @@ def _config() -> ConnectorConfig:
         credentials={"bot_token": ""},
         settings={"channels": ["C1", "C2"], "include_threads": True},
     )
+
+
+def _json_response(payload):
+    return io.BytesIO(json.dumps(payload).encode())
+
+
+def test_slack_api_error_is_not_an_empty_sync(monkeypatch):
+    def urlopen(request, timeout):
+        assert request.full_url.startswith("https://slack.com/api/conversations.history?")
+        return _json_response(
+            {"ok": False, "error": "ratelimited", "detail": "private response detail"}
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    with pytest.raises(RuntimeError, match="ratelimited") as exc_info:
+        list(SlackConnector().fetch(_config()))
+
+    assert str(exc_info.value) == "Slack API error: ratelimited"
+
+
+def test_slack_thread_reply_api_error_is_not_an_empty_sync(monkeypatch):
+    def urlopen(request, timeout):
+        if request.full_url.startswith("https://slack.com/api/conversations.history?"):
+            return _json_response(
+                {
+                    "ok": True,
+                    "messages": [
+                        {
+                            "ts": _PARENT_TS,
+                            "thread_ts": _PARENT_TS,
+                            "reply_count": 1,
+                            "text": "root",
+                        }
+                    ],
+                    "has_more": False,
+                }
+            )
+        assert request.full_url.startswith("https://slack.com/api/conversations.replies?")
+        return _json_response(
+            {"ok": False, "error": "ratelimited", "detail": "private response detail"}
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    with pytest.raises(RuntimeError, match="ratelimited") as exc_info:
+        list(SlackConnector().fetch(_config()))
+
+    assert str(exc_info.value) == "Slack API error: ratelimited"
 
 
 def test_slack_sync_persists_greatest_timestamp_and_reuses_it(monkeypatch):

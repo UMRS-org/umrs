@@ -35,11 +35,13 @@ from fastapi import (
 )
 from fastapi import status as http_status
 
+from umrs.data_catalog.provenance import HashedObject, hashed
+
 from ..shared.storage.s3_config import get_s3_config
 from ._knowledge_mutation_guard import (
     enforce_graph_mutation_authorization,
 )
-from .files import get_project_id
+from .files import _record_upload, get_project_id
 from .governance import guard_ingest
 from .knowledge_v2 import _resolve_ingest_target
 from .typed_errors import PlatformError, raise_typed
@@ -83,6 +85,7 @@ class _StagingReader:
     def __init__(self, raw: Any) -> None:
         self._raw = raw
         self.sha256 = hashlib.sha256()
+        self.md5 = hashlib.md5(usedforsecurity=False)
         self.size = 0
 
     def read(self, size: int = -1) -> bytes:
@@ -91,20 +94,20 @@ class _StagingReader:
         if self.size > _KNOWLEDGE_UPLOAD_MAX_BYTES:
             raise _UploadTooLarge
         self.sha256.update(chunk)
+        self.md5.update(chunk)
         return chunk
 
 
-async def _stage_upload_bytes(
+async def _stage_hashed_upload(
     file: UploadFile, *, bucket: str, staged_key: str, client: Any
-) -> tuple[str, int]:
-    """Size-check + stream the part to the object store (venue faults are
-    honest 503s, oversize 413s).
+) -> HashedObject:
+    """Size-check and stream the part, returning its server-computed hashes.
 
-    Returns ``(content_sha256, byte_size)`` of the staged payload so the
-    per-user disk ledger (ADR-051 D-3) can charge the uploader once per
-    unique object. The part is streamed, never read whole: ``await
-    file.read()`` held the upload in memory (cycle-3 N4: a 400 MiB
-    /umrs/rag/upload, +412 MiB peak RSS).
+    Venue faults are honest 503s and oversize uploads are 413s. The returned
+    object carries the SHA-256 and byte size for the per-user disk ledger
+    (ADR-051 D-3), plus the MD5 used to verify a single-part ETag. The part is
+    streamed, never read whole: ``await file.read()`` held the upload in
+    memory (cycle-3 N4: a 400 MiB /umrs/rag/upload, +412 MiB peak RSS).
     """
     # The part's size first: refusing only after read() held the whole
     # oversize body in memory (2026-10-21: a 700 MiB upload, +683 MiB RSS).
@@ -126,7 +129,19 @@ async def _stage_upload_bytes(
             PlatformError.knowledge2("unavailable", f"S3 staging unavailable: {exc}"),
             cause=exc,
         )
-    return reader.sha256.hexdigest(), reader.size
+    return hashed(
+        bucket, staged_key, reader, file.content_type or "application/octet-stream"
+    )
+
+
+async def _stage_upload_bytes(
+    file: UploadFile, *, bucket: str, staged_key: str, client: Any
+) -> tuple[str, int]:
+    """Compatibility wrapper for callers that need only SHA-256 and size."""
+    stored = await _stage_hashed_upload(
+        file, bucket=bucket, staged_key=staged_key, client=client
+    )
+    return stored.sha256, stored.size
 
 
 def _cleanup_staged_bytes(*, client: Any, bucket: str, staged_key: str) -> None:
@@ -295,12 +310,13 @@ async def knowledge_upload(
     config = get_s3_config()
     basename = _safe_basename(file.filename)
     staged_key = f"{_BUCKET_PREFIX}/{project_id}/{uuid4()}/{basename}"
-    content_hash, byte_size = await _stage_upload_bytes(
+    stored = await _stage_hashed_upload(
         file,
         bucket=config.bucket,
         staged_key=staged_key,
         client=config.get_client(),
     )
+    content_hash, byte_size = stored.sha256, stored.size
     await _refuse_erased(
         request,
         project_id,
@@ -330,6 +346,16 @@ async def knowledge_upload(
                 raise
             finally:
                 pool.putconn(conn)
+    try:
+        _record_upload(
+            request,
+            config.get_client(),
+            stored,
+            project_id,
+            user_id,
+        )
+    except Exception:  # provenance is best-effort, never an upload refusal
+        logger.warning("knowledge upload provenance failed for %s", staged_key, exc_info=True)
     return await _submit_upload_ingest(
         bucket=config.bucket,
         staged_key=staged_key,

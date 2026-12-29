@@ -198,6 +198,59 @@ def get_provenance_lineage(
     return graph.to_dict()
 
 
+def _parse_job_type(value: str | None) -> JobType | None:
+    if not value:
+        return None
+    try:
+        return JobType(value)
+    except ValueError:
+        raise_typed(PlatformError.provenance("bad_request", f"Invalid job_type: {value}"))
+
+
+def _parse_job_status(value: str | None) -> JobStatus | None:
+    if not value:
+        return None
+    try:
+        return JobStatus(value)
+    except ValueError:
+        raise_typed(PlatformError.provenance("bad_request", f"Invalid status: {value}"))
+
+
+def _list_job_filters(
+    project_id: str | None,
+    job_type: str | None,
+    status_filter: str | None,
+    caller: CallerIdentity,
+) -> dict[str, Any]:
+    """Build the identical durable filters for a provenance page and total."""
+    jt = _parse_job_type(job_type)
+    js = _parse_job_status(status_filter)
+
+    # Non-admin callers MUST NOT query another project's jobs.
+    if project_id and project_id != caller.project_id and not caller.is_admin:
+        raise_typed(
+            PlatformError.auth(
+                "admin_required",
+                "Cross-project provenance listing requires admin privileges",
+            )
+        )
+
+    return {
+        "project_id": project_id or caller.project_id,
+        "status": js,
+        "job_type": jt,
+        "user_id": None if caller.is_admin else caller.user_id,
+    }
+
+
+def _matching_job_total(
+    store: JobStore, filters: dict[str, Any], records: list[dict[str, Any]]
+) -> int:
+    """Count all visible matches, retaining the old total for legacy doubles."""
+    count_jobs = getattr(store, "count_jobs", None)
+    return count_jobs(**filters) if callable(count_jobs) else len(records)
+
+
 @router.get(
     "",
     response_model=ProvenanceListResponse,
@@ -213,44 +266,8 @@ def list_provenance(
     caller: CallerIdentity = Depends(get_caller_identity),
 ) -> dict[str, Any]:
     """List provenance records for jobs matching the given filters."""
-    jt = None
-    if job_type:
-        try:
-            jt = JobType(job_type)
-        except ValueError:
-            raise_typed(
-                PlatformError.provenance("bad_request", f"Invalid job_type: {job_type}")
-            )
-
-    js = None
-    if status_filter:
-        try:
-            js = JobStatus(status_filter)
-        except ValueError:
-            raise_typed(
-                PlatformError.provenance(
-                    "bad_request", f"Invalid status: {status_filter}"
-                )
-            )
-
-    effective_project = project_id or caller.project_id
-
-    # Non-admin callers MUST NOT query another project's jobs.
-    if project_id and project_id != caller.project_id and not caller.is_admin:
-        raise_typed(
-            PlatformError.auth(
-                "admin_required",
-                "Cross-project provenance listing requires admin privileges",
-            )
-        )
-
-    jobs = store.list_jobs(
-        project_id=effective_project,
-        status=js,
-        job_type=jt,
-        limit=limit,
-        offset=offset,
-    )
+    filters = _list_job_filters(project_id, job_type, status_filter, caller)
+    jobs = store.list_jobs(**filters, limit=limit, offset=offset)
 
     records = []
     for job in jobs:
@@ -262,7 +279,7 @@ def list_provenance(
 
     return {
         "records": records,
-        "total": len(records),
+        "total": _matching_job_total(store, filters, records),
         "limit": limit,
         "offset": offset,
     }

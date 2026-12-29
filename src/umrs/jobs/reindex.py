@@ -80,6 +80,7 @@ from umrs.knowledge.embedding_metadata import (
     HeldBy,
     count_failed_artifacts,
     select_stale_artifacts,
+    validate_embedding_dim,
     validate_reindex_payload,
 )
 
@@ -123,9 +124,8 @@ def validate_knowledge_reindex_spec(spec: dict) -> dict:
     table = str(spec.get("table") or "").strip() if isinstance(spec, dict) else ""
     _require_nonempty(database, "knowledge_reindex requires spec.database")
     _require_nonempty(table, "knowledge_reindex requires spec.table")
-    dim = spec.get("embedding_dim")
+    dim = validate_embedding_dim(spec.get("embedding_dim"))
     limit = spec.get("batch_limit", 500)
-    _require_positive_int(dim, "embedding_dim", allow_none=True)
     _require_positive_int(limit, "batch_limit")
     retry_failed = spec.get("retry_failed", False)
     if not isinstance(retry_failed, bool):
@@ -471,6 +471,7 @@ def _sweep(conn, spec: dict, after: str | None) -> list[str]:
         limit=int(spec.get("batch_limit", 500)),
         chunk_scheme=spec.get("chunk_scheme"),
         project_id=spec.get("project_id"),
+        embedding_dim=spec.get("embedding_dim"),
         after=after,
         held_by=HELD_BY,
         skip_failed=not spec.get("retry_failed"),

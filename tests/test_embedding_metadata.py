@@ -77,8 +77,25 @@ def test_select_stale_targets_model_drift_or_uncurrent():
     query, params = conn.cursor().statements[0]
     assert "embedding_status <> 'current'" in query
     assert "embedding_model <> %s" in query
+    assert "embedding_dim" not in query
     assert "status = 'active'" in query
     assert params == ("bge-m3", 500)
+
+
+def test_null_embedding_model_is_stale():
+    conn = _FakeConn(_FakeCursor())
+    select_stale_artifacts(conn, "bge-m3")
+    query, params = conn.cursor().statements[0]
+    assert "(embedding_model IS NULL OR embedding_model <> %s)" in query
+    assert params == ("bge-m3", 500)
+
+
+@pytest.mark.parametrize("dim", [True, False, 0, -1, 1.5, "8"])
+def test_select_stale_rejects_invalid_embedding_dim_before_sql(dim):
+    cur = _FakeCursor()
+    with pytest.raises(EmbeddingMetadataError, match="embedding_dim must be a positive int"):
+        select_stale_artifacts(_FakeConn(cur), "bge-m3", embedding_dim=dim)
+    assert cur.statements == []
 
 
 def test_select_rejects_empty_model():
@@ -113,6 +130,14 @@ def test_stamp_noop_on_empty_and_validates():
         stamp_embeddings_current(_FakeConn(_FakeCursor()), ["a"], model="m", dim=0)
     with pytest.raises(EmbeddingMetadataError, match="model"):
         stamp_embeddings_current(_FakeConn(_FakeCursor()), ["a"], model=" ", dim=8)
+
+
+@pytest.mark.parametrize("dim", [True, False, 0, -1, 1.5, "8"])
+def test_stamp_rejects_invalid_embedding_dim_before_sql(dim):
+    cur = _FakeCursor()
+    with pytest.raises(EmbeddingMetadataError, match="dim must be a positive int"):
+        stamp_embeddings_current(_FakeConn(cur), ["a"], model="m", dim=dim)
+    assert cur.statements == []
 
 
 # ── stale marking after model change ───────────────────────────────────────

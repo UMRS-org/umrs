@@ -28,6 +28,7 @@ class _FakeModelStore:
         }
         self.certifications: dict[tuple[str, str], CertificationResult] = {}
         self.certification_reads = 0
+        self.certification_list_reads = 0
 
     def get_model(self, model_id, ctx):
         model = self.models.get(model_id)
@@ -46,6 +47,19 @@ class _FakeModelStore:
     def get_certification(self, model_id, cert_id):
         self.certification_reads += 1
         return self.certifications.get((model_id, cert_id))
+
+    def list_certifications(self, model_id, limit=100, offset=0):
+        self.certification_list_reads += 1
+        records = sorted(
+            (
+                result
+                for (record_model_id, _), result in self.certifications.items()
+                if record_model_id == model_id
+            ),
+            key=lambda result: (result.certified_at, result.cert_id),
+            reverse=True,
+        )
+        return records[offset : offset + limit]
 
     def invalidate_certification(self, model_id, cert_id, reason):
         result = self.certifications.get((model_id, cert_id))
@@ -109,6 +123,120 @@ def test_admin_can_record_and_read_a_certification():
         )
         assert read.status_code == 200, read.text
         assert read.json() == body
+
+
+def test_certification_response_includes_smoke_test_messages():
+    store = _FakeModelStore()
+    with _client(store) as client:
+        for messages in ([{"role": "assistant", "content": "4"}], None):
+            payload = _certification_payload()
+            if messages is None:
+                payload.pop("smoke_test_messages")
+            else:
+                payload["smoke_test_messages"] = messages
+            expected_messages = [] if messages is None else messages
+            recorded = client.post(
+                "/umrs/models/mdl-alice/certifications",
+                params={"user_id": "admin", "is_admin": "true"},
+                json=payload,
+            )
+            assert recorded.status_code == 201, recorded.text
+
+            read = client.get(
+                f"/umrs/models/mdl-alice/certifications/{recorded.json()['cert_id']}",
+                params={"user_id": "alice"},
+            )
+            assert read.status_code == 200, read.text
+            assert read.json()["smoke_test_messages"] == expected_messages
+
+
+def _seed_certification_history(store):
+    records = [
+        CertificationResult(
+            cert_id="cert-oldest",
+            model_id="mdl-alice",
+            model_name="alice-model",
+            launcher_fingerprint="launcher-v1",
+            certified_at="2026-01-01T00:00:00+00:00",
+        ),
+        CertificationResult(
+            cert_id="cert-newest",
+            model_id="mdl-alice",
+            model_name="alice-model",
+            launcher_fingerprint="launcher-v3",
+            certified_at="2026-03-01T00:00:00+00:00",
+        ),
+        CertificationResult(
+            cert_id="cert-invalidated",
+            model_id="mdl-alice",
+            model_name="alice-model",
+            launcher_fingerprint="launcher-v2",
+            certified_at="2026-02-01T00:00:00+00:00",
+            invalidated_at="2026-02-02T00:00:00+00:00",
+            invalidated_reason="launcher stack changed",
+        ),
+        CertificationResult(
+            cert_id="cert-other-model",
+            model_id="mdl-bob",
+            model_name="bob-model",
+            launcher_fingerprint="launcher-v4",
+            certified_at="2026-04-01T00:00:00+00:00",
+        ),
+    ]
+    for result in records:
+        store.certifications[(result.model_id, result.cert_id)] = result
+
+
+def _assert_certification_page(response):
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [result["cert_id"] for result in body] == [
+        "cert-newest",
+        "cert-invalidated",
+        "cert-oldest",
+    ]
+    assert body[1]["invalidated_at"] == "2026-02-02T00:00:00+00:00"
+    assert body[1]["invalidated_reason"] == "launcher stack changed"
+    assert all(result["model_id"] == "mdl-alice" for result in body)
+
+
+def _assert_certification_pagination_and_isolation(client):
+    page = client.get(
+        "/umrs/models/mdl-alice/certifications",
+        params={"user_id": "alice", "limit": 1, "offset": 1},
+    )
+    assert page.status_code == 200, page.text
+    assert [result["cert_id"] for result in page.json()] == ["cert-invalidated"]
+
+    other_model = client.get("/umrs/models/mdl-bob/certifications", params={"user_id": "bob"})
+    assert other_model.status_code == 200, other_model.text
+    assert [result["cert_id"] for result in other_model.json()] == ["cert-other-model"]
+
+
+def _assert_certification_list_validation_and_acl(client, store):
+    for params in ({"limit": 0}, {"limit": 1001}, {"offset": -1}):
+        invalid = client.get(
+            "/umrs/models/mdl-alice/certifications",
+            params={"user_id": "alice", **params},
+        )
+        assert invalid.status_code == 422
+
+    reads_before_denied_requests = store.certification_list_reads
+    hidden = client.get("/umrs/models/mdl-alice/certifications", params={"user_id": "bob"})
+    _assert_error(hidden, 404, "Model not found: mdl-alice")
+    missing = client.get("/umrs/models/mdl-missing/certifications", params={"user_id": "alice"})
+    _assert_error(missing, 404, "Model not found: mdl-missing")
+    assert store.certification_list_reads == reads_before_denied_requests
+
+
+def test_list_model_certifications():
+    store = _FakeModelStore()
+    _seed_certification_history(store)
+    with _client(store) as client:
+        response = client.get("/umrs/models/mdl-alice/certifications", params={"user_id": "alice"})
+        _assert_certification_page(response)
+        _assert_certification_pagination_and_isolation(client)
+        _assert_certification_list_validation_and_acl(client, store)
 
 
 def test_non_admin_cannot_record_and_inaccessible_model_is_not_a_certification_oracle():

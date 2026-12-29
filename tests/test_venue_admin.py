@@ -67,6 +67,16 @@ def _signed(user: str, *, admin: bool = True, flag: str | None = None) -> dict[s
     }
 
 
+def _endpoint_header_admin(headers: dict[str, str]) -> bool:
+    return endpoints_api._caller_is_admin(
+        authorization=None,
+        x_user_id=headers["X-User-ID"],
+        x_verified_is_admin=headers["X-Verified-Is-Admin"],
+        x_verified_project_id=headers["X-Verified-Project-ID"],
+        x_verified_hmac=headers["X-Verified-HMAC"],
+    )
+
+
 def _bearer(user: str, **claims) -> str:
     body = {"sub": user, "project_id": "p1", "exp": int(time.time()) + 86400, **claims}
     return "Bearer " + jwt.encode(body, SECRET, algorithm="HS256")
@@ -151,6 +161,18 @@ def test_a_visiting_admin_cannot_name_a_foreign_project(users):
 
 
 # ── signed headers ──────────────────────────────────────────────────────────
+
+
+def test_signed_admin_header_requires_local_role_for_endpoint_dependency(users, monkeypatch):
+    headers = _signed("visitor")
+    assert _endpoint_header_admin(headers) is False
+
+    users.set_role("visitor", "admin")
+    assert _endpoint_header_admin(headers) is True
+    assert _endpoint_header_admin(_signed("visitor", admin=False)) is False
+
+    _unreadable(monkeypatch)
+    assert _endpoint_header_admin(headers) is False
 
 
 def _gated_app() -> TestClient:

@@ -57,7 +57,7 @@ from .models import (
 from .read_query import JobKeysetPosition, JobReadFilters, page_sql, summary_sql
 from .read_summary import SummaryGroup
 from .schema import ensure_schema
-from .tries import tries_used
+from .tries import renew_tries, tries_used
 from .venue_names import (
     CLUSTER_VENUE_PREFIX,
     is_cluster_venue,
@@ -2265,6 +2265,55 @@ class JobStore:
             conn.commit()
         logger.info(f"Force-requeued job {job_id}")
         METRICS.retry_attempt("admin_force")
+
+    def restart_mcp_job(self, job_id: str) -> None:
+        """Atomically supersede an MCP instance's attempts and requeue its job.
+
+        The job keeps its identity and spec. The MCP executor starts the next
+        attempt, and its reaper stops containers left by the superseded ones.
+        """
+        with (
+            self._get_conn() as conn,
+            self._advisory_lock(conn, job_id, tries=_CANCEL_LOCK_TRIES),
+        ):
+            parent, job = fan_out.lock_family(conn, job_id)
+            if job is None:
+                conn.rollback()
+                raise JobNotFoundError(f"Job not found: {job_id}")
+            fan_out_block = job["fan_out"] if isinstance(job["fan_out"], dict) else {}
+            if (
+                parent
+                or job["fan_out_child_job_ids"] is not None
+                or fan_out_block.get("parent_job_id")
+            ):
+                conn.rollback()
+                raise InvalidTransitionError(
+                    f"Cannot restart fan-out job {job_id} as an MCP instance"
+                )
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT job_type FROM jobs WHERE job_id = %s", (job_id,))
+                if cur.fetchone()["job_type"] != JobType.MCP_SERVER.value:
+                    conn.rollback()
+                    raise InvalidTransitionError(
+                        f"Cannot restart non-MCP job {job_id} as an MCP instance"
+                    )
+
+                now = datetime.now(timezone.utc).replace(tzinfo=None)
+                fan_out._end_attempts(cur, [job], "mcp_restart")
+                cur.execute(
+                    """
+                        UPDATE jobs SET
+                            status = %s,
+                            active_attempt_id = NULL,
+                            next_run_at = %s,
+                            last_state_change_at = %s
+                        WHERE job_id = %s
+                    """,
+                    (JobStatus.QUEUED.value, now, now, job_id),
+                )
+                renew_tries(cur, [job_id])
+            conn.commit()
+            logger.info("Restarting MCP instance job %s", job_id)
 
     def update_heartbeat(self, job_id: str) -> None:
         """Update job heartbeat timestamp (for HA detection)."""

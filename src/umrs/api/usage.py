@@ -91,6 +91,27 @@ def _date_to_ts(d: date | None) -> datetime | None:
     return datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
 
 
+def _decorate_summary_rows(rows: list[dict]) -> list[dict]:
+    """Attach rate-based cost estimates without changing token aggregates."""
+    from umrs.billing.cost_model import compute_cost, load_pricing
+
+    pricing = load_pricing()
+    for row in rows:
+        rates = pricing.rates_for(row.get("model") or "")
+        breakdown = compute_cost(
+            prompt_tokens=int(row.get("total_prompt_tokens") or 0),
+            completion_tokens=int(row.get("total_completion_tokens") or 0),
+            cached_read_tokens=int(row.get("total_cached_read_tokens") or 0),
+            cached_write_tokens=int(row.get("total_cached_write_tokens") or 0),
+            reasoning_tokens=int(row.get("total_reasoning_tokens") or 0),
+            audio_tokens=int(row.get("total_audio_tokens") or 0),
+            rates=rates,
+        )
+        row["estimated_cost_usd"] = breakdown["total_cost"]
+        row["cost_breakdown"] = breakdown
+    return rows
+
+
 # ------------------------------------------------------------------
 # GET /umrs/usage/me — own usage summary
 # ------------------------------------------------------------------
@@ -110,6 +131,7 @@ async def my_usage(
     rows = _query_summary(
         pool, user_id=user_id, since=since, until=until, group_by=group_by
     )
+    rows = _decorate_summary_rows(rows)
     return {"user_id": user_id, "group_by": group_by, "rows": rows}
 
 
@@ -147,6 +169,7 @@ async def usage_summary(
         until=until,
         group_by=group_by,
     )
+    rows = _decorate_summary_rows(rows)
     return {"group_by": group_by, "rows": rows}
 
 

@@ -29,7 +29,10 @@ provenance row only when all of these hold:
    stored the copy (the step's claim alone is never trusted);
 3. its ``codec`` is ``h264``, the browser-playable codec the step requests;
 4. its ``original_sha256`` is the sha256 of a ``verified`` provenance row of
-   ``original_key`` in the run's own bucket pair.
+   ``original_key`` in the run's own bucket pair;
+5. when declared, ``original_bytes`` and ``derivative_bytes`` equal the
+   corresponding sizes recorded by provenance and collection. Manifests that
+   predate these optional fields retain the legacy validation behavior.
 
 Anything else leaves the copy a plain output, with the reason on its row
 (:class:`DerivativeVerdict`). ``derivative_of`` therefore means "verified"
@@ -298,17 +301,43 @@ def parse_manifest(raw: bytes) -> DerivativeManifest:
 # ── the verdict ─────────────────────────────────────────────────────────────
 
 
+def _byte_count_verdict(
+    manifest: DerivativeManifest,
+    verified_source_sha256s: Collection[str] | Mapping[str, int | None],
+    derivative_size: int | None,
+) -> DerivativeVerdict | None:
+    if manifest.original_bytes is not None:
+        if not isinstance(verified_source_sha256s, Mapping):
+            return _refused("original_bytes_unavailable")
+        original_size = verified_source_sha256s.get(manifest.original_sha256)
+        if original_size is None:
+            return _refused("original_bytes_unavailable")
+        if manifest.original_bytes != original_size:
+            return _refused("original_bytes_differs")
+    if manifest.derivative_bytes is not None:
+        if derivative_size is None:
+            return _refused("derivative_bytes_unavailable")
+        if manifest.derivative_bytes != derivative_size:
+            return _refused("derivative_bytes_differs")
+    return None
+
+
 def judge(
     manifest: DerivativeManifest,
     *,
     derivative_sha256: str,
-    verified_source_sha256s: Collection[str],
+    verified_source_sha256s: Collection[str] | Mapping[str, int | None],
+    derivative_size: int | None = None,
 ) -> DerivativeVerdict:
     """Whether *manifest* describes a verified copy of a verified source.
 
     *derivative_sha256* is what the server computed for the stored copy;
     *verified_source_sha256s* the hashes of the ``verified`` provenance rows
-    of the manifest's source in the run's own buckets."""
+    of the manifest's source in the run's own buckets. Collection callers may
+    instead pass a mapping from each verified hash to its recorded size;
+    that size evidence is required when the manifest declares original_bytes.
+    *derivative_size* is the byte count the server recorded while storing the
+    copy."""
     if (
         not _is_sha256(derivative_sha256)
         or manifest.derivative_sha256 != derivative_sha256
@@ -320,6 +349,11 @@ def judge(
         return _refused("source_unverified")
     if manifest.original_sha256 not in verified_source_sha256s:
         return _refused("original_sha256_differs")
+    byte_count_verdict = _byte_count_verdict(
+        manifest, verified_source_sha256s, derivative_size
+    )
+    if byte_count_verdict is not None:
+        return byte_count_verdict
     return DerivativeVerdict(manifest.original_sha256, VERIFIED)
 
 
@@ -327,7 +361,8 @@ def validate_derivative_manifest(
     raw: bytes,
     *,
     derivative_sha256: str,
-    verified_sources: Callable[[str], Collection[str]],
+    verified_sources: Callable[[str], Collection[str] | Mapping[str, int | None]],
+    derivative_size: int | None = None,
 ) -> DerivativeVerdict:
     """:func:`parse_manifest` then :func:`judge`. *verified_sources* maps the
     manifest's ``original_key`` to the verified source hashes."""
@@ -339,6 +374,7 @@ def validate_derivative_manifest(
         manifest,
         derivative_sha256=derivative_sha256,
         verified_source_sha256s=verified_sources(manifest.original_key),
+        derivative_size=derivative_size,
     )
 
 
@@ -375,10 +411,17 @@ def verified_sha256s(rows: Iterable[ObjectProvenance]) -> set[str]:
     return {row.sha256 for row in rows if row.sha256_state == VERIFIED and row.sha256}
 
 
-def _verified_sources(pool: Any, buckets: Collection[str]) -> Callable[[str], set[str]]:
-    def lookup(original_key: str) -> set[str]:
+def _verified_sources(
+    pool: Any, buckets: Collection[str]
+) -> Callable[[str], dict[str, int | None]]:
+    def lookup(original_key: str) -> dict[str, int | None]:
         refs = [(bucket, key, "") for bucket, key in source_refs(original_key, buckets)]
-        return verified_sha256s(lookup_many_best_effort(pool, refs).values())
+        rows = lookup_many_best_effort(pool, refs).values()
+        return {
+            row.sha256: row.size
+            for row in rows
+            if row.sha256_state == VERIFIED and row.sha256
+        }
 
     return lookup
 
@@ -390,7 +433,10 @@ def _verdict(
     if raw is None:  # stored, but too large to have been kept for reading
         return _refused("manifest_too_large")
     return validate_derivative_manifest(
-        raw, derivative_sha256=obj.sha256, verified_sources=lookup
+        raw,
+        derivative_sha256=obj.sha256,
+        verified_sources=lookup,
+        derivative_size=obj.size,
     )
 
 

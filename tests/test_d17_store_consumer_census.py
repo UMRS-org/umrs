@@ -53,7 +53,7 @@ STORE_CONSUMER_CENSUS = {
     "api/knowledge_upload.py": "server_default",
     "api/knowledge_v2.py": "server_default",
     "api/rag_spine.py": "server_default",
-    "jobs/knowledge_adapters.py": "server_default",
+    "jobs/knowledge_adapters.py": "follows_binding",
     # ADR-118 D-6: an erased document's uploads and stored export bundles.
     "knowledge/redaction.py": "server_default",
     # Other server-side readers and maintenance commands use the default store.
@@ -105,6 +105,7 @@ BINDING_FOLLOWER_RESOLVERS = {
     "api/model_workflow.py": "resolve_bucket_store",
     "jobs/data_ingestion.py": "resolve_bucket_store",
     "jobs/workflow_run.py": "project_s3_config",
+    "jobs/knowledge_adapters.py": "project_s3_config",
     "knowledge/retrieval/backfill.py": "project_s3_config",
     "server/model_registry_handler.py": "resolve_bucket_store",
 }

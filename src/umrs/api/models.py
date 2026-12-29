@@ -2512,6 +2512,27 @@ async def record_model_certification(
 
 
 @router.get(
+    "/{model_id}/certifications",
+    summary="List model certification evidence",
+)
+async def list_model_certifications(
+    model_id: str,
+    limit: int = Query(100, ge=1, le=1000, description="Max results"),
+    offset: int = Query(0, ge=0, description="Pagination offset"),
+    ctx: AccessContext = Depends(get_access_context),
+    store: ModelStore = Depends(get_model_store),
+) -> list[dict[str, Any]]:
+    """List certification history after the normal model ACL lookup."""
+    try:
+        store.get_model(model_id, ctx)
+    except (ModelNotFoundError, PermissionDeniedError) as exc:
+        _certification_model_error(model_id, exc)
+
+    results = store.list_certifications(model_id, limit=limit, offset=offset)
+    return [result.to_dict() for result in results]
+
+
+@router.get(
     "/{model_id}/certifications/{cert_id}",
     summary="Read model certification evidence",
 )

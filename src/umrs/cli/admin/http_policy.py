@@ -52,13 +52,18 @@ def _field_kind(key: str) -> str:
 
 
 def parse_value(key: str, raw: str) -> Any:
-    """One ``KEY=VALUE`` value: null, a comma list (modes, domains) or an int."""
+    """One ``KEY=VALUE`` value: null, a comma list, an integer or USD."""
     kind = _field_kind(key)
     text = raw.strip()
     if text in ("", "null"):
         return None
     if kind in ("modes", "domains"):
         return [part.strip() for part in text.split(",") if part.strip()]
+    if kind == "usd":
+        try:
+            return float(text)
+        except ValueError:
+            _fail(f"{key} takes a number, an empty value or null (got {raw!r})")
     try:
         return int(text)
     except ValueError:
