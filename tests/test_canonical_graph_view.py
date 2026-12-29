@@ -6,6 +6,8 @@ reads, BFS) and durable routing into the canonical KnowledgeStore.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from umrs.knowledge.canonical_graph_view import CanonicalGraphView
 from umrs.knowledge.graph_types import RelationType
 from umrs.knowledge.ontology import canonical_relation
@@ -132,6 +134,38 @@ def _assert_row_provenance(row) -> None:
     assert row.content["weight"] == 0.9
 
 
+def test_write_through_declares_core_node_and_relation_classes():
+    store = FakeStore()
+    v = _new_view(store=store)
+    v.add_node(node_id="paper-1", node_type="paper", title="A paper")
+    v.add_node(node_id="claim-1", node_type="hypothesis", title="A claim")
+    v.add_edge(
+        source_id="paper-1",
+        target_id="claim-1",
+        relation_type=RelationType.SUPPORTS,
+        weight=0.8,
+        confidence=0.9,
+        metadata={"evidence": "quoted"},
+    )
+
+    node = store.nodes["paper-1"]
+    assert (node.node_type, node.node_class) == ("entity", "paper")
+    edge = next(iter(store.edges.values()))
+    assert (
+        edge.relation_type,
+        edge.relation_class,
+        edge.source_id,
+        edge.target_id,
+    ) == ("supports", "supports", "paper-1", "claim-1")
+    assert (
+        edge.content["sat_relation"],
+        edge.content["sat_inverse"],
+        edge.content["weight"],
+        edge.content["confidence"],
+        edge.content["evidence"],
+    ) == ("SUPPORTS", False, 0.8, 0.9, "quoted")
+
+
 def test_inverse_relation_flips_storage_direction_only():
     store = FakeStore()
     v = _new_view(store=store)
@@ -149,6 +183,25 @@ def test_node_type_falls_back_to_allowed_bucket():
     v.add_node(node_id="n1", node_type="scientific_object")
     row = store.nodes["n1"]
     assert row.node_type == "entity"  # DB CHECK-bucket fallback
+    assert row.node_class == "scientific_object"
+
+
+def test_unknown_write_types_keep_legacy_fallbacks():
+    store = FakeStore()
+    v = _new_view(store=store)
+    v.add_node(node_id="unknown", node_type="scientific_object")
+    v.add_edge(
+        source_id="unknown",
+        target_id="other",
+        relation_type=SimpleNamespace(value="no_such_relation_xyz"),
+    )
+
+    assert store.nodes["unknown"].node_type == "entity"
+    edge = next(iter(store.edges.values()))
+    assert edge.relation_type == "related_to"
+    assert edge.relation_class == "related_to"
+    assert edge.content["sat_relation"] == "NO_SUCH_RELATION_XYZ"
+    assert edge.content["sat_inverse"] is False
 
 
 def test_refresh_rebuilds_mirror_with_provenance_edges():
