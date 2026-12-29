@@ -22,6 +22,7 @@ Example ``workflow.json`` snippet::
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -61,6 +62,7 @@ class VideoStep(Step):
                 logger.warning("VideoStep: failed to read %s: %s", key, exc)
                 continue
 
+            source_sha256 = hashlib.sha256(raw).hexdigest()
             frames = self._extract_frames(raw, key)
 
             for frame_idx, frame_data in enumerate(frames):
@@ -72,12 +74,14 @@ class VideoStep(Step):
                 frames=len(frames),
                 fps=self.fps,
                 source_key=key,
+                source_sha256=source_sha256,
                 ctx=ctx,
             )
             out_keys.append(manifest_key)
             metadata_list.append(
                 {
                     "source_key": key,
+                    "source_sha256": source_sha256,
                     "num_frames": len(frames),
                     "fps": self.fps,
                 }
@@ -177,6 +181,7 @@ class VideoStep(Step):
         frames: int,
         fps: float,
         source_key: str,
+        source_sha256: str,
         ctx: StepContext,
     ) -> str:
         """Write a manifest JSON describing the extracted frames."""
@@ -184,6 +189,7 @@ class VideoStep(Step):
         manifest_key = f"video_frames/{base}/manifest.json"
         manifest = {
             "source": source_key,
+            "source_sha256": source_sha256,
             "num_frames": frames,
             "fps": fps,
             "max_frames": self.max_frames,
