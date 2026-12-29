@@ -196,6 +196,28 @@ def test_gdrive_incremental_sync_uses_modified_time_checkpoint(monkeypatch):
     _assert_legacy_listing(connector, config, monkeypatch)
 
 
+def test_gdrive_repeated_page_token_stops_pagination(monkeypatch):
+    calls = _install_http(
+        monkeypatch,
+        [
+            {
+                "files": [_file("first", _FRESH)],
+                "nextPageToken": "repeated-page-token",
+            },
+            {"files": [], "nextPageToken": "repeated-page-token"},
+        ],
+    )
+
+    documents = list(GoogleDriveConnector().fetch(_config()))
+
+    assert [doc.source_id for doc in documents] == ["gdrive:first"]
+    assert documents[0].content == "content:first"
+    listings = _listing_params(calls)
+    assert len(listings) == 2
+    assert "pageToken" not in listings[0]
+    assert listings[1]["pageToken"] == "repeated-page-token"
+
+
 def test_gdrive_legacy_cursor_falls_back_to_last_sync(monkeypatch):
     last_sync = datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
     checkpoint = SyncCheckpoint(
