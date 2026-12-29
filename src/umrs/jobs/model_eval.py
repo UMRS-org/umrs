@@ -29,6 +29,7 @@ sentiment text.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -280,8 +281,13 @@ def _record_partial_eval_results(
     payload = "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + (
         "\n" if rows else ""
     )
-    size_bytes = len(payload.encode("utf-8"))
-    ctx.progress = {**ctx.progress, "s3_key": s3_key, "size_bytes": size_bytes}
+    payload_bytes = payload.encode("utf-8")
+    ctx.progress = {
+        **ctx.progress,
+        "s3_key": s3_key,
+        "size_bytes": len(payload_bytes),
+        "content_hash": hashlib.sha256(payload_bytes).hexdigest(),
+    }
 
 
 class ModelEvalBackend:

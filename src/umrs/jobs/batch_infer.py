@@ -37,6 +37,7 @@ Honesty rules (same as the broader platform, stated publicly):
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -329,8 +330,13 @@ def _record_partial_results(
     payload = "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + (
         "\n" if rows else ""
     )
-    size_bytes = len(payload.encode("utf-8"))
-    ctx.progress = {**ctx.progress, "s3_key": s3_key, "size_bytes": size_bytes}
+    payload_bytes = payload.encode("utf-8")
+    ctx.progress = {
+        **ctx.progress,
+        "s3_key": s3_key,
+        "size_bytes": len(payload_bytes),
+        "content_hash": hashlib.sha256(payload_bytes).hexdigest(),
+    }
 
 
 class BatchInferBackend:
@@ -437,12 +443,13 @@ class BatchInferBackend:
             payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + (
                 "\n" if rows else ""
             )
-            size_bytes = len(payload.encode("utf-8"))
+            payload_bytes = payload.encode("utf-8")
             ctx.progress = {
                 **ctx.progress,
                 "status": "completed",
                 "s3_key": s3_key,
-                "size_bytes": size_bytes,
+                "size_bytes": len(payload_bytes),
+                "content_hash": hashlib.sha256(payload_bytes).hexdigest(),
             }
         except asyncio.CancelledError:
             ctx.progress = {
