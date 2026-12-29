@@ -9,6 +9,9 @@ _IMAGE_MAGIC = {
     b"\x89PNG\r\n\x1a\n": "image",
     b"GIF87a": "image",
     b"GIF89a": "image",
+    b"BM": "image",
+    b"II*\x00": "image",
+    b"MM\x00*": "image",
     b"RIFF": "video",  # may be audio/webp; refined below
 }
 _TEXT_EXTENSIONS = {".txt", ".md", ".log", ".csv", ".tsv", ".json", ".yaml", ".yml"}
