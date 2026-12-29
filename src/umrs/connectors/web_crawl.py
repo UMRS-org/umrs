@@ -42,6 +42,33 @@ class _NotModified:
 _NOT_MODIFIED = _NotModified()
 
 
+def _is_allowed_url(url: str, allowed_domain: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    return parsed.scheme in {"http", "https"} and parsed.netloc == allowed_domain
+
+
+class _DomainRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only within the crawl's configured domain."""
+
+    def __init__(self, allowed_domain: str) -> None:
+        self.allowed_domain = allowed_domain
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if not _is_allowed_url(newurl, self.allowed_domain):
+            raise urllib.error.HTTPError(
+                req.full_url, code, "Redirect outside allowed domain", headers, fp
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _strip_html(html: str) -> str:
     """Rudimentary HTML → text."""
     text = re.sub(
@@ -88,7 +115,9 @@ def _enqueue_links(
             queue.append((link, depth + 1))
 
 
-def _download_page(url: str, last_sync: datetime | None) -> str | None | _NotModified:
+def _download_page(
+    url: str, last_sync: datetime | None, allowed_domain: str
+) -> str | None | _NotModified:
     headers = {"User-Agent": "umrs-connector/1.0"}
     if last_sync is not None:
         headers["If-Modified-Since"] = email.utils.format_datetime(
@@ -96,7 +125,10 @@ def _download_page(url: str, last_sync: datetime | None) -> str | None | _NotMod
         )
     try:
         req = urllib.request.Request(url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        opener = urllib.request.build_opener(_DomainRedirectHandler(allowed_domain))
+        with opener.open(req, timeout=15) as resp:
+            if not _is_allowed_url(resp.geturl(), allowed_domain):
+                return None
             if resp.status == 304:
                 return _NOT_MODIFIED
             if resp.status != 200:
@@ -117,17 +149,18 @@ def _download_page(url: str, last_sync: datetime | None) -> str | None | _NotMod
 def _download_for_fetch(
     url: str,
     last_sync: datetime | None,
+    allowed_domain: str,
     depth: int,
     max_depth: int,
     has_page_capacity: bool,
 ) -> tuple[str | None, bool]:
     """Return HTML and whether it may only be used to recover links."""
-    raw = _download_page(url, last_sync)
+    raw = _download_page(url, last_sync, allowed_domain)
     if raw is not _NOT_MODIFIED:
         return (raw if isinstance(raw, str) else None), False
     if last_sync is None or depth >= max_depth or not has_page_capacity:
         return None, False
-    raw = _download_page(url, None)
+    raw = _download_page(url, None, allowed_domain)
     return (raw if isinstance(raw, str) else None), True
 
 
@@ -179,6 +212,7 @@ class WebCrawlConnector(Connector):
             raw, links_only = _download_for_fetch(
                 url,
                 checkpoint.last_sync if checkpoint else None,
+                allowed_domain,
                 depth,
                 max_depth,
                 accepted_pages < max_pages,
