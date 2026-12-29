@@ -12,10 +12,12 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -47,6 +49,35 @@ ROWS = (
     "gpu|up|2-00:00:00|01:00:00|4|64|512000|gpu:a100:4|avx512,ib\n"
     "cpu|up|infinite|n/a|16|48|192000|(null)|avx2\n"
 )
+#: Runs the survey in a fresh interpreter with a short time limit per tool
+#: (the limit is a module constant: the helper's command line cannot set it).
+SHORT_TOOL_DRIVER = """
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("umrs_step_helper_driver", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.TOOL_TIMEOUT = float(sys.argv[2])
+print(json.dumps(module.survey(sys.argv[3]), sort_keys=True))
+"""
+
+#: A tool that prints without end.
+PRINTER = """
+import os, sys
+with open(sys.argv[1], "w") as handle:
+    handle.write(str(os.getpid()))
+chunk = b"y" * 65535 + b"\\n"
+while True:
+    os.write(1, chunk)
+"""
+
+#: A tool that prints nothing and waits on a child that sleeps.
+SLEEPER = """#!/bin/sh
+/bin/sleep 300 &
+echo $! > "$FAKE_SITE/child.pid"
+echo $$ > "$FAKE_SITE/parent.pid"
+wait
+"""
+
 AVAIL = "/opt/modulefiles:\ngcc/12.2.0(default)\nopenmpi/4.1.5\n"
 LMOD_VERSION = "\nModules based on Lua: Version 8.7.32  2023-08-28 12:42 -05:00\n"
 
@@ -96,20 +127,45 @@ class Site:
     def no_modules(self) -> None:
         (self.home / ".bash_profile").write_text("unset -f module 2>/dev/null\n")
 
-    def run(self, *args: str) -> subprocess.CompletedProcess:
-        env = {
+    def env(self) -> dict[str, str]:
+        return {
             "PATH": str(self.bin),
             "HOME": str(self.home),
             "FAKE_SITE": str(self.state),
             "UMRS_FAKE_API_TOKEN": SECRET,
         }
+
+    def run(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
             [sys.executable, "-I", str(HELPER), "survey", *args],
             capture_output=True,
             timeout=120,
             check=False,
-            env=env,
+            env=self.env(),
         )
+
+    def survey_with_short_tools(self, tool_timeout: float) -> tuple[dict, float, int]:
+        """The answer of a survey whose tools get *tool_timeout* seconds
+        each, the seconds it took, and the most memory its process held."""
+        argv = [sys.executable, "-I", "-c", SHORT_TOOL_DRIVER, str(HELPER), str(tool_timeout)]
+        started = time.monotonic()
+        proc = subprocess.Popen(
+            [*argv, str(self.root)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=self.env(),
+        )
+        with proc:
+            text = proc.stdout.read()
+            _pid, status, usage = os.wait4(proc.pid, 0)
+            proc.returncode = os.waitstatus_to_exitcode(status)
+        assert proc.returncode == 0
+        # ru_maxrss is in bytes on macOS and in kibibytes on Linux.
+        held = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+        return json.loads(text), time.monotonic() - started, held
+
+    def pid(self, name: str) -> int:
+        return int((self.state / f"{name}.pid").read_text())
 
     def survey(self) -> tuple[dict, str]:
         proc = self.run(str(self.root))
@@ -117,6 +173,26 @@ class Site:
         text = proc.stdout.decode()
         assert text.count("\n") == 1
         return json.loads(text), text
+
+
+def _is_gone(pid: int, wait: float = 10.0) -> bool:
+    """True once no running process has *pid* (a killed process whose parent
+    has not collected it yet still has its pid for a moment)."""
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        state = subprocess.run(
+            ["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, check=False
+        ).stdout.strip()
+        if not state or state.startswith(b"Z"):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _text_without_filesystems(answer: dict) -> str:
+    """The answer as text without the disk sizes of the test machine, which
+    may hold any run of digits."""
+    return json.dumps({key: value for key, value in answer.items() if key != "filesystems"})
 
 
 @pytest.fixture
@@ -140,6 +216,15 @@ def test_the_answer_has_the_contract_shape(site):
         "scheduler": {"kind": "slurm", "version": "23.02.6"},
         "partitions": [
             {
+                "name": "cpu",
+                "available": True,
+                "max_time": "infinite",
+                "default_time": "",
+                "node_groups": [
+                    {"nodes": 16, "cpus": 48, "memory_mb": 192000, "gres": [], "features": ["avx2"]}
+                ],
+            },
+            {
                 "name": "gpu",
                 "available": True,
                 "max_time": "2-00:00:00",
@@ -154,22 +239,13 @@ def test_the_answer_has_the_contract_shape(site):
                     }
                 ],
             },
-            {
-                "name": "cpu",
-                "available": True,
-                "max_time": "infinite",
-                "default_time": "",
-                "node_groups": [
-                    {"nodes": 16, "cpus": 48, "memory_mb": 192000, "gres": [], "features": ["avx2"]}
-                ],
-            },
         ],
         "modules": {"system": "lmod", "names": ["gcc/12.2.0", "openmpi/4.1.5"], "dropped": 0},
         "tools": [
-            {"name": "gcc", "kind": "compiler", "version": "gcc (GCC) 12.2.0"},
-            {"name": "mpirun", "kind": "mpi", "version": "mpirun (Open MPI) 4.1.5"},
             {"name": "apptainer", "kind": "runtime", "version": "apptainer version 1.2.5"},
             {"name": "cmake", "kind": "build", "version": "cmake version 3.26.5"},
+            {"name": "gcc", "kind": "compiler", "version": "gcc (GCC) 12.2.0"},
+            {"name": "mpirun", "kind": "mpi", "version": "mpirun (Open MPI) 4.1.5"},
         ],
         "dropped_rows": 0,
         "errors": [],
@@ -185,7 +261,8 @@ def test_the_answer_has_the_contract_shape(site):
 
 def test_the_commands_are_the_fixed_ones(site):
     site.survey()
-    assert (site.state / "sinfo_args").read_text() == "-h -a -o %R|%a|%l|%L|%D|%c|%m|%G|%f\n"
+    # Without "-a": the survey lists what the surveying account sees.
+    assert (site.state / "sinfo_args").read_text() == "-h -o %R|%a|%l|%L|%D|%c|%m|%G|%f\n"
     assert (site.state / "module_args").read_text() == "-t avail\n"
 
 
@@ -197,11 +274,72 @@ def test_the_rows_of_one_partition_become_its_node_groups(site):
     )
     partitions = site.survey()[0]["partitions"]
     assert [(p["name"], p["available"], len(p["node_groups"])) for p in partitions] == [
-        ("gpu", True, 2),
         ("cpu", False, 1),
+        ("gpu", True, 2),
     ]
-    assert [g["gres"] for g in partitions[0]["node_groups"]] == [["gpu:a100:4"], ["gpu:h100:8"]]
-    assert [g["nodes"] for g in partitions[0]["node_groups"]] == [4, 2]
+    assert [g["gres"] for g in partitions[1]["node_groups"]] == [["gpu:a100:4"], ["gpu:h100:8"]]
+    assert [g["nodes"] for g in partitions[1]["node_groups"]] == [4, 2]
+
+
+def test_the_answer_does_not_depend_on_the_order_of_the_rows(site):
+    rows = [
+        "gpu|up|1-00:00:00|01:00:00|2|128|1024000|gpu:h100:8,gpu:a100:4|nvme,ib",
+        "cpu|up|12:00:00|30:00|8|48|192000|(null)|ib,avx2",
+        "gpu|up|1-00:00:00|01:00:00|4|64|512000|gpu:a100:4|ib",
+        "cpu|up|12:00:00|30:00|8|96|384000|(null)|ib,avx512",
+    ]
+    for name in ("mpirun", "gcc", "g++", "cmake"):
+        site.tool(name, f"{name} 1.0\n")
+    site.sinfo("".join(f"{row}\n" for row in rows))
+    first, _text = site.survey()
+    site.sinfo("".join(f"{row}\n" for row in reversed(rows)))
+    second, _text = site.survey()
+    assert _text_without_filesystems(first) == _text_without_filesystems(second)
+    assert [p["name"] for p in first["partitions"]] == ["cpu", "gpu"]
+    gpu = first["partitions"][1]["node_groups"]
+    assert [g["gres"] for g in gpu] == [["gpu:a100:4"], ["gpu:a100:4", "gpu:h100:8"]]
+    assert gpu[1]["features"] == ["ib", "nvme"]
+    assert [g["cpus"] for g in first["partitions"][0]["node_groups"]] == [48, 96]
+    assert [tool["name"] for tool in first["tools"]] == ["cmake", "g++", "gcc", "mpirun"]
+
+
+def test_a_normal_answer_passes_the_checks_of_the_server(site):
+    for name, _kind in helper.SURVEY_TOOLS:
+        site.tool(name, f"{name} 1.0\n")
+    answer, text = site.survey()
+    assert re.fullmatch(r"[A-Za-z0-9_.-]{1,48}/[0-9]{1,6}", answer["collector"])
+    assert re.fullmatch(r"[a-z0-9_-]{1,32}", answer["scheduler"]["kind"])
+    assert [tool["name"] for tool in answer["tools"]] == sorted(n for n, _k in helper.SURVEY_TOOLS)
+    for tool in answer["tools"]:
+        assert re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", tool["name"])
+    assert 1 <= len(answer["filesystems"]) <= 16
+    for entry in answer["filesystems"]:
+        assert re.fullmatch(r"[a-z0-9_]{1,32}", entry["role"])
+    assert len(text.encode()) < 4 * 1024 * 1024
+
+
+def test_an_answer_over_the_size_the_server_takes_gives_up_its_partitions(site):
+    gres = ",".join(f"g{i}" for i in range(helper.MAX_GRES))
+    features = ",".join(f"f{i}" for i in range(helper.MAX_FEATURES))
+    site.sinfo(
+        "".join(
+            f"p{part:03d}|up|||1|{cpus}|1|{gres}|{features}\n"
+            for part in range(helper.MAX_PARTITIONS)
+            for cpus in range(1, helper.MAX_NODE_GROUPS + 1)
+        )
+    )
+    answer, text = site.survey()
+    assert len(text.encode()) < 4 * 1024 * 1024
+    assert answer["partitions"] == [] and answer["errors"] == ["partitions"]
+    assert answer["modules"]["names"] == ["gcc/12.2.0", "openmpi/4.1.5"]
+
+
+@pytest.mark.parametrize("word", ["slurm", "slurm-wlm"])
+def test_the_scheduler_version_is_read_under_both_package_names(site, word):
+    site.sinfo(version=f"{word} 21.08.5\n")
+    answer, _text = site.survey()
+    assert answer["scheduler"] == {"kind": "slurm", "version": "21.08.5"}
+    assert answer["dropped_rows"] == 0
 
 
 def test_odd_sinfo_values_are_read(site):
@@ -266,10 +404,11 @@ def test_a_hostile_sinfo_field_drops_its_row(site, row):
 )
 def test_a_scheduler_version_outside_the_charset_is_left_empty(site, version):
     site.sinfo(version=version)
-    answer, text = site.survey()
+    answer, _text = site.survey()
     assert answer["scheduler"] == {"kind": "slurm", "version": ""}
     assert answer["errors"] == [] and answer["dropped_rows"] == 1
-    assert "id" not in text.replace("width", "") and "999" not in text
+    text = _text_without_filesystems(answer)
+    assert "id" not in text and "999" not in text
 
 
 @pytest.mark.parametrize(
@@ -285,8 +424,9 @@ def test_a_scheduler_version_outside_the_charset_is_left_empty(site, version):
 )
 def test_a_tool_version_outside_the_charset_is_left_empty(site, line):
     site.tool("gcc", line + "\n")
-    answer, text = site.survey()
+    answer, _text = site.survey()
     assert answer["tools"] == [{"name": "gcc", "kind": "compiler", "version": ""}]
+    text = _text_without_filesystems(answer)
     assert "9.8.7" not in text and "1111" not in text and "opt" not in text
 
 
@@ -385,6 +525,63 @@ def test_what_the_login_profile_prints_is_not_a_module(site):
 )
 def test_the_module_system_is_read_from_its_version_text(lines, system):
     assert helper._module_system(lines) == system
+
+
+# ── a command that does not end ──────────────────────────────────────────────
+
+
+def test_a_tool_that_prints_without_end_is_stopped_at_the_output_cap(site):
+    (site.state / "printer.py").write_text(PRINTER)
+    site.script(
+        "gcc",
+        f'#!/bin/sh\nexec "{sys.executable}" -I "$FAKE_SITE/printer.py" "$FAKE_SITE/printer.pid"\n',
+    )
+    site.tool("cmake", "cmake version 3.26.5\n")
+    answer, seconds, held = site.survey_with_short_tools(3.0)
+    assert answer["tools"] == [
+        {"name": "cmake", "kind": "build", "version": "cmake version 3.26.5"},
+        {"name": "gcc", "kind": "compiler", "version": ""},
+    ]
+    assert answer["errors"] == []
+    # The cap ends the read well before the tool's time limit, and the
+    # process holds two capped streams, not what the tool printed.
+    assert seconds < 3.0
+    assert held < 256 * 1024 * 1024
+    assert _is_gone(site.pid("printer"))
+
+
+def test_a_sinfo_that_prints_without_end_fails_its_parts_only(site):
+    (site.state / "printer.py").write_text(PRINTER)
+    site.script(
+        "sinfo",
+        f'#!/bin/sh\nexec "{sys.executable}" -I "$FAKE_SITE/printer.py" "$FAKE_SITE/printer.pid"\n',
+    )
+    answer, _text = site.survey()
+    assert answer["errors"] == ["scheduler", "partitions"]
+    assert answer["partitions"] == []
+    assert answer["modules"]["names"] == ["gcc/12.2.0", "openmpi/4.1.5"]
+    assert _is_gone(site.pid("printer"))
+
+
+def test_a_timeout_ends_the_children_of_the_command_too(site):
+    site.script("gcc", SLEEPER)
+    answer, seconds, _held = site.survey_with_short_tools(1.0)
+    assert answer["tools"] == [{"name": "gcc", "kind": "compiler", "version": ""}]
+    assert 1.0 <= seconds < 30.0
+    assert _is_gone(site.pid("parent"))
+    assert _is_gone(site.pid("child"))
+
+
+def test_the_bounded_read_holds_one_byte_over_the_cap_at_most(monkeypatch):
+    monkeypatch.setattr(helper, "MAX_SURVEY_OUTPUT", 1000)
+    read = []
+    real_read = os.read
+    monkeypatch.setattr(
+        helper.os, "read", lambda fd, size: read.append(real_read(fd, size)) or read[-1]
+    )
+    code, out, err = helper._survey_run([sys.executable, "-I", "-c", PRINTER, os.devnull], 30.0)
+    assert (code, out, err) == (127, "", "")
+    assert sum(len(data) for data in read) == 1001
 
 
 # ── a part that cannot be measured ───────────────────────────────────────────

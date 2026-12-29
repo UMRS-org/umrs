@@ -33,7 +33,9 @@ import json
 import os
 import re
 import secrets
+import selectors
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -141,7 +143,18 @@ MAX_GRES = 32
 MAX_FEATURES = 64
 MAX_MODULES = 4000
 MAX_TOOLS = 64
+#: The most one stream of a survey command, or the mount table, may hold.
 MAX_SURVEY_OUTPUT = 4 * 1024 * 1024
+#: The server refuses an answer of 4 MiB or more; the margin covers the
+#: newline and what the transport adds around the line.
+MAX_SURVEY_ANSWER = 4 * 1024 * 1024 - 4096
+#: The parts whose size follows the site, largest first: what the answer
+#: gives up when it is over ``MAX_SURVEY_ANSWER``.
+SURVEY_SIZED_PARTS = ("partitions", "modules")
+#: First word of ``sinfo --version``: ``slurm`` upstream; ``slurm-wlm`` is the
+#: name of the Debian and Ubuntu packages (taken from the packaging, not
+#: confirmed on a real system).
+SCHEDULER_WORDS = ("slurm", "slurm-wlm")
 #: The server waits 180 s for the whole survey: 2 x 30 + 60 + 40 stays inside.
 SURVEY_SLURM_TIMEOUT = 30
 MODULES_TIMEOUT = 60
@@ -950,28 +963,85 @@ class _SurveyTally:
 
 def _survey_text(raw: bytes) -> str:
     """*raw* as capped text. A byte outside ASCII becomes U+FFFD, which no
-    field charset admits; a line the cap cuts is left out."""
+    field charset admits; a line the cap cuts is left out (the mount table
+    is read this way; a command over the cap fails in ``_survey_run``)."""
     if len(raw) > MAX_SURVEY_OUTPUT:
         raw = raw[:MAX_SURVEY_OUTPUT]
         raw = raw[: raw.rfind(b"\n") + 1]
     return raw.decode("ascii", "replace")
 
 
+def _drain(key: selectors.SelectorKey, selector: selectors.BaseSelector) -> bool:
+    """Read what one stream has ready into its buffer, never past one byte
+    over the cap; False when the stream then holds more than the cap."""
+    buffer = key.data
+    data = os.read(key.fd, min(CHUNK, MAX_SURVEY_OUTPUT + 1 - len(buffer)))
+    if not data:
+        selector.unregister(key.fileobj)
+    buffer += data
+    return len(buffer) <= MAX_SURVEY_OUTPUT
+
+
+def _read_capped(proc: subprocess.Popen, deadline: float) -> tuple[bytes, bytes] | None:
+    """stdout and stderr of *proc* up to their end; None when a stream holds
+    more than ``MAX_SURVEY_OUTPUT`` or the deadline passes first. The helper
+    holds at most the cap plus one byte of each stream: a command that
+    prints without end fills its pipe and waits there."""
+    out, err = bytearray(), bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ, out)
+        selector.register(proc.stderr, selectors.EVENT_READ, err)
+        while selector.get_map():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            if not all(_drain(key, selector) for key, _events in selector.select(left)):
+                return None
+    return bytes(out), bytes(err)
+
+
+def _survey_wait(proc: subprocess.Popen, deadline: float) -> int | None:
+    """Return code of *proc*; None when it does not end by the deadline."""
+    try:
+        return proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """End the command and every process it started: they share the process
+    group the command leads, so none stays behind on the login node."""
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    proc.kill()
+    proc.wait()
+
+
 def _survey_run(argv: list[str], timeout: float) -> tuple[int, str, str]:
     """Return code, stdout and stderr of a fixed read-only command (127: it
-    did not start or did not end in time)."""
+    did not start, did not end in time, or printed more than
+    ``MAX_SURVEY_OUTPUT`` on one stream). The command leads its own session
+    and process group, which is what lets ``_kill_group`` end its children."""
+    deadline = time.monotonic() + timeout
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
             cwd="/",
+            start_new_session=True,
         )
     except (OSError, subprocess.SubprocessError):
         return 127, "", ""
-    return proc.returncode, _survey_text(proc.stdout), _survey_text(proc.stderr)
+    with proc:
+        streams = _read_capped(proc, deadline)
+        code = _survey_wait(proc, deadline) if streams is not None else None
+        if streams is None or code is None:
+            _kill_group(proc)
+            return 127, "", ""
+    return code, _survey_text(streams[0]), _survey_text(streams[1])
 
 
 def _first_line(text: str) -> str:
@@ -992,7 +1062,7 @@ def _survey_scheduler(tally: _SurveyTally) -> dict:
     if code != 0:
         raise HelperError(f"sinfo --version failed (rc={code})")
     words = _first_line(out).split()
-    version = words[1] if len(words) == 2 and words[0] == "slurm" else ""
+    version = words[1] if len(words) == 2 and words[0] in SCHEDULER_WORDS else ""
     if not SCHEDULER_VERSION_RE.fullmatch(version):
         tally.dropped_rows += 1
         version = ""
@@ -1013,13 +1083,13 @@ def _survey_count(raw: str) -> int | None:
 
 
 def _survey_tokens(raw: str, cap: int) -> list[str] | None:
-    """The comma-separated tokens of a gres or feature field, at most *cap*;
-    None when one of them is outside the charset."""
+    """The comma-separated tokens of a gres or feature field, sorted, at
+    most *cap*; None when one of them is outside the charset."""
     text = _GRES_SOCKETS_RE.sub("", _survey_blank(raw))
     tokens = [token.strip() for token in text.split(",") if token.strip()]
     if not all(SITE_TOKEN_RE.fullmatch(token) for token in tokens):
         return None
-    return tokens[:cap]
+    return sorted(tokens)[:cap]
 
 
 def _partition_row(line: str) -> tuple[dict, dict] | None:
@@ -1070,19 +1140,31 @@ def _add_partition_row(partitions: dict[str, dict], row: tuple[dict, dict] | Non
     return True
 
 
+def _row_order(row: tuple[dict, dict]) -> tuple:
+    head, group = row
+    sizes = (group["cpus"], group["memory_mb"], group["nodes"])
+    return head["name"], group["gres"], group["features"], sizes
+
+
 def _partition_table(text: str, tally: _SurveyTally) -> list[dict]:
     """sinfo prints one row per node configuration: the rows of a partition
-    become its node groups. The first row of a partition gives its
-    availability and time limits."""
+    become its node groups, and its availability and time limits are those
+    of its first row. The rows are sorted before the caps apply, so the
+    table does not depend on the order sinfo prints them in: partitions by
+    name, the node groups of one partition by what they hold."""
+    rows = [_partition_row(line) for line in text.splitlines() if line.strip()]
+    parsed = sorted((row for row in rows if row is not None), key=_row_order)
     partitions: dict[str, dict] = {}
-    for line in text.splitlines():
-        if line.strip() and not _add_partition_row(partitions, _partition_row(line)):
-            tally.dropped_rows += 1
+    kept = sum(_add_partition_row(partitions, row) for row in parsed)
+    tally.dropped_rows += len(rows) - kept
     return list(partitions.values())
 
 
 def _survey_partitions(tally: _SurveyTally) -> list[dict]:
-    code, out, _err = _survey_run(["sinfo", "-h", "-a", "-o", SINFO_FORMAT], SURVEY_SLURM_TIMEOUT)
+    # No "-a": the record is served to every verified caller, so it holds
+    # the partitions the surveying account sees, not the hidden ones or
+    # those of groups the account is not in.
+    code, out, _err = _survey_run(["sinfo", "-h", "-o", SINFO_FORMAT], SURVEY_SLURM_TIMEOUT)
     if code != 0:
         raise HelperError(f"sinfo failed (rc={code})")
     return _partition_table(out, tally)
@@ -1157,11 +1239,11 @@ def _tool_version(path: str, deadline: float) -> str:
 
 
 def _survey_tools() -> list[dict]:
-    """The tools of ``SURVEY_TOOLS`` found on PATH, by name: where a tool
-    lives is used to run it and is not reported."""
+    """The tools of ``SURVEY_TOOLS`` found on PATH, sorted by name: where a
+    tool lives is used to run it and is not reported."""
     deadline = time.monotonic() + TOOLS_BUDGET
     found = []
-    for name, kind in SURVEY_TOOLS[:MAX_TOOLS]:
+    for name, kind in sorted(SURVEY_TOOLS)[:MAX_TOOLS]:
         path = shutil.which(name)
         if path:
             found.append({"name": name, "kind": kind, "version": _tool_version(path, deadline)})
@@ -1218,10 +1300,23 @@ def _survey_part(name: str, measure, empty, tally: _SurveyTally):
         return empty
 
 
+def _survey_fit(answer: dict, empty: dict, tally: _SurveyTally) -> None:
+    """Keep the answer line under ``MAX_SURVEY_ANSWER`` bytes: while it is
+    over, the next sized part is emptied and named in ``errors``. The other
+    parts have a fixed small bound, so the line always fits afterwards."""
+    for name in SURVEY_SIZED_PARTS:
+        if len(json.dumps(answer, sort_keys=True)) <= MAX_SURVEY_ANSWER:
+            return
+        answer[name] = empty[name]
+        tally.errors.add(name)
+
+
 def survey(root: str) -> dict:
     """What the site has, read with fixed commands (ADR-141 D-2): names and
     versions only, every field checked, every list capped. A part that
-    cannot be measured is named in ``errors`` and the others still answer."""
+    cannot be measured is named in ``errors`` and the others still answer.
+    Every list is sorted: two surveys of an unchanged site print the same
+    line, apart from the free bytes of the filesystem."""
     root = check_root(root)
     tally = _SurveyTally()
     no_scheduler = {"kind": "slurm", "version": ""}
@@ -1238,6 +1333,8 @@ def survey(root: str) -> dict:
         "filesystems": _survey_part("filesystems", lambda: _survey_filesystems(root), [], tally),
     }
     answer["dropped_rows"] = tally.dropped_rows
+    answer["errors"] = []
+    _survey_fit(answer, {"partitions": [], "modules": no_modules}, tally)
     answer["errors"] = [part for part in SURVEY_PARTS if part in tally.errors]
     return answer
 
