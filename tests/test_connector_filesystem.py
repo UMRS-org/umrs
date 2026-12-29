@@ -63,6 +63,24 @@ def test_configured_extensions_are_case_insensitive(
     ]
 
 
+def test_filesystem_normalizes_configured_extensions(tmp_path):
+    for filename in ("lower.txt", "UPPER.TXT", "lower.md", "UPPER.MD"):
+        (tmp_path / filename).write_text(filename, encoding="utf-8")
+    (tmp_path / "default.rst").write_text("excluded default", encoding="utf-8")
+    (tmp_path / "unrelated.log").write_text("excluded suffix", encoding="utf-8")
+    config = _config(tmp_path)
+    config.settings["extensions"] = ["TXT", ".Md"]
+
+    documents = list(FilesystemConnector().fetch(config))
+
+    assert {document.source_id: document.content for document in documents} == {
+        "lower.txt": "lower.txt",
+        "UPPER.TXT": "UPPER.TXT",
+        "lower.md": "lower.md",
+        "UPPER.MD": "UPPER.MD",
+    }
+
+
 def test_filesystem_skips_symlink_outside_root(tmp_path):
     root = tmp_path / "root"
     root.mkdir()
