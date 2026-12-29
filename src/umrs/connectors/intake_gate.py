@@ -195,10 +195,11 @@ class IntakeGate:
 def _extension(document: Document) -> str:
     """Document extension from source_id, fall back to content_type."""
     source = (document.source_id or "").lower()
+    source = source.split("#", 1)[0].split("?", 1)[0]
     dot = source.rfind(".")
     if dot > source.rfind("/") and dot != -1:
         return source[dot:]
-    content_type = (document.content_type or "").lower()
+    content_type = (document.content_type or "").lower().split(";", 1)[0].strip()
     return f".{content_type.split('/')[-1]}" if "/" in content_type else ""
 
 
