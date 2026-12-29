@@ -18,12 +18,15 @@ _OLD_EDIT = "2024-01-01T00:00:00.000Z"
 def _config(
     database_id: str | None = None,
     operator_filter: dict[str, Any] | None = None,
+    max_pages: int | None = None,
 ) -> ConnectorConfig:
     settings: dict[str, Any] = {}
     if database_id is not None:
         settings["database_id"] = database_id
     if operator_filter is not None:
         settings["filter"] = operator_filter
+    if max_pages is not None:
+        settings["max_pages"] = max_pages
     return ConnectorConfig(
         name="notion-test",
         connector_type=ConnectorType.NOTION,
@@ -287,3 +290,41 @@ def test_notion_block_content_error_propagates(
 
     with pytest.raises(RuntimeError, match="block fetch failed"):
         list(connector.fetch(_config()))
+
+
+@pytest.mark.parametrize("database_id", [None, "database-id"])
+def test_notion_max_pages_counts_pages_not_result_batches(
+    monkeypatch: pytest.MonkeyPatch,
+    database_id: str | None,
+) -> None:
+    connector = NotionConnector()
+    api_calls = _install_fake_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [
+                    _page("page-1", _NEW_EDIT),
+                    _page("page-2", _NEW_EDIT),
+                    _page("page-3", _NEW_EDIT),
+                ],
+                "next_cursor": "next-result-batch",
+                "has_more": True,
+            },
+            {
+                "results": [_page("page-4", _NEW_EDIT)],
+                "next_cursor": None,
+                "has_more": False,
+            },
+        ],
+    )
+    block_calls = _install_fake_block_api(monkeypatch, connector)
+
+    docs = list(connector.fetch(_config(database_id=database_id, max_pages=2)))
+
+    assert [doc.source_id for doc in docs] == ["notion:page-1", "notion:page-2"]
+    assert len(api_calls) == 1
+    assert [url for url, _ in block_calls] == [
+        "https://api.notion.com/v1/blocks/page-1/children",
+        "https://api.notion.com/v1/blocks/page-2/children",
+    ]
