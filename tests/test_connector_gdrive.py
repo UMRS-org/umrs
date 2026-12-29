@@ -218,6 +218,94 @@ def test_gdrive_repeated_page_token_stops_pagination(monkeypatch):
     assert listings[1]["pageToken"] == "repeated-page-token"
 
 
+def test_gdrive_max_files_stops_pagination(monkeypatch):
+    connector = GoogleDriveConnector()
+    config = _config()
+    config.settings["max_files"] = 5
+    checkpoint = SyncCheckpoint(
+        connector_name="gdrive-test",
+        last_sync=datetime.fromisoformat(_BOUNDARY.replace("Z", "+00:00")),
+    )
+    file_to_doc = connector._file_to_doc
+
+    def skip_one_file(file_info, token):
+        if file_info["id"] == "skipped":
+            return None
+        return file_to_doc(file_info, token)
+
+    monkeypatch.setattr(connector, "_file_to_doc", skip_one_file)
+    http = _install_http(
+        monkeypatch,
+        [
+            {
+                "files": [
+                    _file("stale", "2024-01-01T00:00:00.000Z"),
+                    _file("first", _FRESH),
+                ],
+                "nextPageToken": "page-2",
+            },
+            {
+                "files": [
+                    _file("also-stale", "2024-01-02T00:00:00.000Z"),
+                    _file("skipped", _FRESH),
+                    _file("second", _FRESH),
+                    _file("not-inspected", _FRESH),
+                ],
+                "nextPageToken": "page-3",
+            },
+            {"files": [_file("beyond-budget", _FRESH)]},
+        ],
+    )
+
+    documents = list(connector.fetch(config, checkpoint))
+
+    assert [document.source_id for document in documents] == [
+        "gdrive:first",
+        "gdrive:second",
+    ]
+    assert [document.content for document in documents] == [
+        "content:first",
+        "content:second",
+    ]
+    listings = _listing_params(http)
+    assert len(listings) == 2
+    assert listings[1]["pageToken"] == "page-2"
+
+
+def test_gdrive_default_max_files_is_finite(monkeypatch):
+    checkpoint = SyncCheckpoint(
+        connector_name="gdrive-test",
+        last_sync=datetime.fromisoformat(_BOUNDARY.replace("Z", "+00:00")),
+    )
+    http = _install_http(
+        monkeypatch,
+        [
+            {
+                "files": [
+                    _file(f"stale-{index}", "2024-01-01T00:00:00.000Z") for index in range(1001)
+                ],
+                "nextPageToken": "beyond-default-budget",
+            }
+        ],
+    )
+
+    documents = list(GoogleDriveConnector().fetch(_config(), checkpoint))
+
+    assert documents == []
+    assert len(_listing_params(http)) == 1
+
+
+@pytest.mark.parametrize("max_files", [0, -1, 2.0, "2", None, True])
+def test_gdrive_rejects_invalid_max_files(max_files):
+    connector = GoogleDriveConnector()
+    config = _config()
+    config.settings["max_files"] = max_files
+
+    assert connector.validate_config(config) == ["max_files must be a positive integer"]
+    with pytest.raises(ValueError, match="max_files must be a positive integer"):
+        list(connector.fetch(config))
+
+
 def test_gdrive_legacy_cursor_falls_back_to_last_sync(monkeypatch):
     last_sync = datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
     checkpoint = SyncCheckpoint(

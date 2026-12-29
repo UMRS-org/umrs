@@ -24,6 +24,7 @@ from . import (
 )
 
 _DRIVE_API = "https://www.googleapis.com/drive/v3"
+_DEFAULT_MAX_FILES = 1000
 _RFC3339_RE = re.compile(
     r"^(?P<date>\d{4}-\d{2}-\d{2})[Tt](?P<time>\d{2}:\d{2}:\d{2})"
     r"(?P<fraction>\.\d+)?(?P<zone>[Zz]|[+-]\d{2}:\d{2})$"
@@ -45,6 +46,14 @@ def _modified_time_key(value: Any) -> datetime | None:
         ).astimezone(timezone.utc)
     except (ValueError, OverflowError):
         return None
+
+
+def _max_files(config: ConnectorConfig) -> int:
+    """Return the positive per-sync source-entry budget."""
+    value = config.settings.get("max_files", _DEFAULT_MAX_FILES)
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError("max_files must be a positive integer")
+    return value
 
 
 def _checkpoint_modified_time(checkpoint: SyncCheckpoint | None) -> str | None:
@@ -94,6 +103,7 @@ class GoogleDriveConnector(Connector):
       - ``folder_id``: Restrict sync to a specific folder
       - ``mime_types``: List of MIME types to include
       - ``include_shared``: Include shared drives (default: false)
+      - ``max_files``: Maximum source entries inspected per sync (default: 1000)
     """
 
     @property
@@ -108,6 +118,10 @@ class GoogleDriveConnector(Connector):
         errors: list[str] = []
         if not config.credentials.get("access_token"):
             errors.append("access_token credential is required")
+        try:
+            _max_files(config)
+        except ValueError as exc:
+            errors.append(str(exc))
         return errors
 
     def fetch(
@@ -131,11 +145,13 @@ class GoogleDriveConnector(Connector):
         checkpoint_time: str | None,
     ) -> Iterator[dict[str, Any]]:
         include_shared = config.settings.get("include_shared", False)
+        max_files = _max_files(config)
         query = _drive_query(config, checkpoint_time)
 
         # A page token is valid only for this listing, never across sync runs.
         page_token = None
         seen_page_tokens = set()
+        inspected = 0
 
         while True:
             params: dict[str, str] = {
@@ -153,7 +169,13 @@ class GoogleDriveConnector(Connector):
 
             data = self._api_get(f"{_DRIVE_API}/files", token, params)
             files = data.get("files", [])
-            yield from files
+            remaining = max_files - inspected
+            for file in files[:remaining]:
+                inspected += 1
+                yield file
+
+            if inspected >= max_files:
+                break
 
             page_token = data.get("nextPageToken")
             if not page_token or page_token in seen_page_tokens:
