@@ -15,10 +15,15 @@ cancels its jobs and stops.
 
 Whatever ends the driver, the entries still pending are closed (``interrupted``)
 and the round is marked done. After a restart ``resume_round`` chases the
-jobs the stored progress names and submits nothing.
+jobs the stored progress names and submits nothing. A staged workdir's job
+that it finds was never recorded as submitted; the driver cancels a job whose
+``submitted`` write fails, so an ending of such a job without a reply says
+nothing about the node: its entry reads the soft ``interrupted``.
 
 A store that fails is given a second try: a transition's amend is repeated
-once, the closing amend ``CLOSE_TRIES`` times, each ``POLL_SECONDS`` apart.
+once, the closing amend ``CLOSE_TRIES`` times and the driver's first read of
+the progress ``READ_TRIES`` times, each ``POLL_SECONDS`` apart. A driver that
+could not read the progress still closes the round before it gives up.
 The driver notes a job id before the store does, so a job whose ``submitted``
 write fails is still cancelled.
 
@@ -79,6 +84,9 @@ _LOG_TAIL_BYTES = 4096
 #: How often the closing amend is tried before the round is left to the
 #: next round's takeover.
 CLOSE_TRIES = 3
+#: How often the driver reads the round's progress before it closes the
+#: round unread.
+READ_TRIES = 3
 #: What sbatch says when the Slurm controller did not answer it. Such a
 #: submit is no verdict on the job: its outcome is looked up like any other
 #: unknown one, and the entry reads the soft ``unreachable``.
@@ -195,6 +203,9 @@ class _Round:
     parts: dict[str, dict[str, Any]] = field(default_factory=dict)
     #: What the entries still pending read once the driver ends.
     end_reason: str = "interrupted"
+    #: Partitions whose job a restarted server found for a staged workdir:
+    #: nobody recorded that submission.
+    unseen: set[str] = field(default_factory=set)
 
 
 def _job_name(ctx: _Round, name: str) -> str:
@@ -251,7 +262,9 @@ def _amend(ctx: _Round, change: Callable[[dict, dict], tuple[dict, dict]]) -> bo
 
 def _close(ctx: _Round) -> None:
     """Every entry still pending reads ``end_reason`` and the round is done.
-    A displaced driver's amend is refused and writes nothing."""
+    A displaced driver's amend is refused and writes nothing. A driver that
+    could not read the progress and was told no round asks the store which
+    round is running."""
     at = _utc_text(ctx.now())
 
     def change(record: dict, progress: dict) -> tuple[dict, dict]:
@@ -265,7 +278,17 @@ def _close(ctx: _Round) -> None:
         progress["state"] = "done"
         return record, progress
 
-    ctx.store.amend(ctx.round_id, change)
+    round_id = ctx.round_id or _running_round(ctx.store)
+    if round_id:
+        ctx.store.amend(round_id, change)
+
+
+def _running_round(store: Any) -> str:
+    """The id of the stored running round, or "" when none is running."""
+    progress = store.progress()
+    if not isinstance(progress, dict) or progress.get("state") != "running":
+        return ""
+    return str(progress.get("round") or "")
 
 
 # ── launch: mkwd, survey-job, submit ─────────────────────────────────────
@@ -372,13 +395,28 @@ def _sbatch(ctx: _Round, workdir: str) -> str | None:
     raise StepExecutionError("worker", f"sbatch refused the survey job: {reason}")
 
 
-def _job_of(ctx: _Round, name: str, workdir: str) -> str:
-    """The id of this account's job that runs *workdir* under the round's job
-    name, or "" when there is none."""
+def _job_of(ctx: _Round, name: str, workdir: str) -> Any:
+    """This account's job that runs *workdir* under the round's job name, or
+    None when there is none."""
     for found in ctx.executor._find_jobs(_job_name(ctx, name)):
         if found.workdir == workdir:
-            return found.job_id
-    return ""
+            return found
+    return None
+
+
+def _ended_unseen(ctx: _Round, name: str, found: Any) -> bool:
+    """Whether the job found for a staged workdir after a restart has ended
+    without COMPLETED. It is not followed: the entry closes at once."""
+    if name not in ctx.unseen or found.state == "COMPLETED":
+        return False
+    return found.state in TERMINAL_STATES
+
+
+def _end_reason(ctx: _Round, name: str) -> str:
+    """What a job that ended without a reply reads: ``failed``, or the soft
+    ``interrupted`` for a job nobody recorded as submitted (the driver may
+    have cancelled it itself)."""
+    return "interrupted" if name in ctx.unseen else "failed"
 
 
 def _submitted(ctx: _Round, name: str, job_id: str, at: float) -> None:
@@ -394,11 +432,12 @@ def _submitted(ctx: _Round, name: str, job_id: str, at: float) -> None:
 
 def _adopt(ctx: _Round, name: str, workdir: str, *, reason: str, at: float) -> None:
     """Find the job of a submit whose outcome nobody saw. Found: it is this
-    round's. None: the workdir goes and the entry reads *reason*. A search
-    that fails keeps the workdir: a job may be running in it, and Slurm's
-    own deadline ends that job."""
+    round's. None, or one a restarted server finds already ended without
+    COMPLETED: the workdir goes and the entry reads *reason*. A search that
+    fails keeps the workdir: a job may be running in it, and Slurm's own
+    deadline ends that job."""
     try:
-        job_id = _job_of(ctx, name, workdir)
+        found = _job_of(ctx, name, workdir)
     except StepExecutionError as exc:
         logger.warning(
             "site check-up %s: find-jobs for partition %s failed; workdir %s is kept: %s",
@@ -408,8 +447,8 @@ def _adopt(ctx: _Round, name: str, workdir: str, *, reason: str, at: float) -> N
             exc.message,
         )
         return _write(ctx, name, reason=reason, phase="done")
-    if job_id:
-        return _submitted(ctx, name, job_id, at)
+    if found is not None and not _ended_unseen(ctx, name, found):
+        return _submitted(ctx, name, found.job_id, at)
     _write(ctx, name, reason=reason, phase="done")
     ctx.executor._rmwd(workdir)
     return None
@@ -518,7 +557,7 @@ def _log_tail(ctx: _Round, name: str, state: str) -> None:
 
 def _failed(ctx: _Round, name: str, state: str) -> None:
     _log_tail(ctx, name, state)
-    _write(ctx, name, reason="failed", phase="done")
+    _write(ctx, name, reason=_end_reason(ctx, name), phase="done")
     ctx.executor._rmwd(ctx.parts[name]["workdir"])
 
 
@@ -553,6 +592,8 @@ def _collect(ctx: _Round, name: str) -> None:
     except _Unreachable:
         return _unreadable(ctx, name)
     reason, answer = _reply_outcome(proc)
+    if reason == "failed":
+        reason = _end_reason(ctx, name)
     _write(ctx, name, reason=reason, answer=answer, phase="done")
     executor._rmwd(workdir)
     return None
@@ -693,13 +734,38 @@ def _start(
     sleep: Callable[[float], None],
     body: Callable[[_Round], None],
 ) -> None:
-    try:
-        ctx = _open(executor, store, round_id, now, sleep)
-    except Exception:
-        logger.exception("site check-up: the round's progress could not be read")
-        return
-    if ctx is not None:
+    """Drive the stored round. A progress that cannot be read after
+    ``READ_TRIES`` tries leaves nothing to drive: the round is closed (its
+    pending entries read ``interrupted``) so that it does not read running
+    until it expires."""
+    read, ctx = _read(executor, store, round_id, now, sleep)
+    if not read:
+        logger.error("site check-up: the round is closed without its progress")
+        _close_quietly(_Round(executor, store, round_id or "", now, sleep))
+    elif ctx is not None:
         _drive(ctx, body)
+
+
+def _read(
+    executor: Any,
+    store: Any,
+    round_id: str | None,
+    now: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> tuple[bool, _Round | None]:
+    """(whether the progress was read, ``_open``'s answer): ``_open`` is
+    tried ``READ_TRIES`` times ``POLL_SECONDS`` apart."""
+    for left in reversed(range(READ_TRIES)):
+        try:
+            return True, _open(executor, store, round_id, now, sleep)
+        except Exception:
+            logger.exception(
+                "site check-up: the round's progress could not be read (%d more tries)",
+                left,
+            )
+        if left:
+            sleep(POLL_SECONDS)
+    return False, None
 
 
 def run_round(
@@ -727,7 +793,10 @@ def run_round(
 
 def _resume_staged(ctx: _Round, name: str) -> None:
     """A workdir whose submit this server did not see the end of: the job is
-    looked up by name and workdir. Its wait counts from the round's start."""
+    looked up by name and workdir. Its wait counts from the round's start.
+    Nobody recorded the submission, so an ending without a reply reads
+    ``interrupted``."""
+    ctx.unseen.add(name)
     _adopt(
         ctx, name, ctx.parts[name]["workdir"], reason="interrupted", at=ctx.started_at
     )
@@ -782,6 +851,7 @@ __all__ = [
     "MIN_ROUND_INTERVAL_SEC",
     "PENDING_DEADLINE_SEC",
     "POLL_SECONDS",
+    "READ_TRIES",
     "ROUND_EXPIRY_SEC",
     "SLURM_DEADLINE_SEC",
     "TIME_LIMIT_SEC",
