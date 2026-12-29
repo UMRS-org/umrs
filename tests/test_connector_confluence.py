@@ -85,6 +85,27 @@ def test_confluence_sync_uses_lastmodified_and_checkpoint_cursor(
     ]
 
 
+def test_confluence_naive_checkpoint_uses_utc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = ConfluenceConnector()
+    cql_queries = _mock_pages(monkeypatch, connector)
+    checkpoint = SyncCheckpoint(
+        connector_name="confluence-test",
+        last_sync=_CUTOFF.replace(tzinfo=None),
+    )
+
+    documents = list(connector.fetch(_config(), checkpoint))
+
+    assert cql_queries == [
+        'type=page AND space=ENG AND lastmodified >= "2024-01-02T03:04:05+00:00"'
+    ]
+    assert [document.source_id for document in documents] == [
+        "confluence:at-cutoff",
+        "confluence:new",
+    ]
+
+
 @pytest.mark.parametrize(
     "checkpoint",
     [None, SyncCheckpoint(connector_name="confluence-test", last_sync=None)],

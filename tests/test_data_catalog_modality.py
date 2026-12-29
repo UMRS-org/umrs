@@ -18,6 +18,16 @@ def test_detect_modality_pdf_magic():
     assert detect_modality("doc.pdf", b"%PDF-1.4\n") == "document"
 
 
+def test_riff_wave_magic_is_audio_without_a_filename_suffix():
+    assert detect_modality("recording", b"RIFF$\x00\x00\x00WAVEfmt ") == "audio"
+
+
+def test_riff_magic_preserves_webp_avi_and_unknown_form_fallback():
+    assert detect_modality("image", b"RIFF$\x00\x00\x00WEBPVP8 ") == "image"
+    assert detect_modality("clip", b"RIFF$\x00\x00\x00AVI LIST") == "video"
+    assert detect_modality("unknown", b"RIFF$\x00\x00\x00XXXXdata") == "video"
+
+
 def test_filename_signals():
     signals = filename_signals("proj/run_01_results.csv")
     assert "run_01_results.csv" in signals
