@@ -94,6 +94,24 @@ def _certification_payload() -> dict:
     }
 
 
+def test_failed_smoke_test_is_not_valid_for_launcher():
+    failed = CertificationResult(
+        launcher_fingerprint="launcher-sha256",
+        smoke_test_passed=False,
+    )
+    assert not failed.is_valid_for("launcher-sha256")
+
+    passed = CertificationResult(
+        launcher_fingerprint="launcher-sha256",
+        smoke_test_passed=True,
+    )
+    assert passed.is_valid_for("launcher-sha256")
+    assert not passed.is_valid_for("different-launcher")
+
+    passed.invalidated_at = "2026-01-02T00:00:00+00:00"
+    assert not passed.is_valid_for("launcher-sha256")
+
+
 def test_admin_can_record_and_read_a_certification():
     store = _FakeModelStore()
     with _client(store) as client:
