@@ -21,6 +21,7 @@ CREDENTIAL_PREFIX = "credential:"
 # reads, and it can name nothing outside the server's own set (no project,
 # no path, no separator).
 _CREDENTIAL_KEY = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,62}")
+_MISSING = object()
 
 _VALID_TRANSPORTS = frozenset({"stdio", "http"})
 # "low" ships on real manifests (rikyu-docs): the registry's own vocabulary.
@@ -53,21 +54,30 @@ def validate_manifest(data: Any) -> dict[str, Any]:
     tools = _string_list(data.get("tools"), f"manifest {name!r} tools")
     if not tools:
         raise ManifestError(f"manifest {name!r} requires at least one tool")
-    caps_raw = _object(data.get("capabilities"), f"manifest {name!r} capabilities")
+    caps_raw = _object(
+        data.get("capabilities", _MISSING), f"manifest {name!r} capabilities"
+    )
     caps: dict[str, Any] = {
         "transport": _choice(
-            caps_raw.get("transport"), "stdio", _VALID_TRANSPORTS, name, "transport"
+            caps_raw.get("transport", _MISSING),
+            "stdio",
+            _VALID_TRANSPORTS,
+            name,
+            "transport",
         ),
-        "risk": _choice(caps_raw.get("risk"), "standard", _VALID_RISK, name, "risk"),
+        "risk": _choice(
+            caps_raw.get("risk", _MISSING), "standard", _VALID_RISK, name, "risk"
+        ),
     }
     network = _object(
-        caps_raw.get("network"), f"manifest {name!r} capabilities.network"
+        caps_raw.get("network", _MISSING), f"manifest {name!r} capabilities.network"
     )
     caps["egress_allowlist"] = _string_list(
         network.get("outbound"), f"manifest {name!r} capabilities.network.outbound"
     )
     fs = _object(
-        caps_raw.get("filesystem"), f"manifest {name!r} capabilities.filesystem"
+        caps_raw.get("filesystem", _MISSING),
+        f"manifest {name!r} capabilities.filesystem",
     )
     caps["readonly_mounts"] = _string_list(
         fs.get("readonly"), f"manifest {name!r} capabilities.filesystem.readonly"
@@ -104,14 +114,19 @@ def _requires(raw: Any, name: str) -> dict[str, list[str]]:
 
 def _object(value: Any, label: str) -> dict[str, Any]:
     """An optional object field ({} when absent); a non-object is refused."""
-    value = value or {}
+    if value is _MISSING:
+        return {}
     if not isinstance(value, dict):
         raise ManifestError(f"{label} must be an object")
     return value
 
 
 def _choice(value: Any, default: str, valid: Any, name: str, field: str) -> str:
-    chosen = str(value or default).strip()
+    if value is _MISSING:
+        return default
+    if not isinstance(value, str):
+        raise ManifestError(f"manifest {name!r} {field} must be a string")
+    chosen = value.strip()
     if chosen not in valid:
         raise ManifestError(
             f"manifest {name!r} {field} {chosen!r} invalid (one of {sorted(valid)})"
@@ -124,7 +139,7 @@ def _dangerous_tools(
 ) -> list[str]:
     """approval.dangerous_tools — must name only declared tools."""
     approval = _object(
-        caps_raw.get("approval"), f"manifest {name!r} capabilities.approval"
+        caps_raw.get("approval", _MISSING), f"manifest {name!r} capabilities.approval"
     )
     dangerous = _string_list(
         approval.get("dangerous_tools"),
