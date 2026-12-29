@@ -346,16 +346,17 @@ def _cost_app(monkeypatch, pricing, cost_rows):
     return _app(monkeypatch, limits_fn=_limits(usd_per_day_user=4.0), pool=pool)
 
 
-def _assert_cost_denied(res, broker, calls):
+def _assert_cost_denied(res, broker, calls, scope="user"):
+    subject = "opossum" if scope == "project" else "alice"
     assert res.status_code == 429
     assert res.headers["x-platform-error-code"] == "quota.usd_per_day_exceeded"
     assert res.headers["retry-after"] == str(15 * 3600)
     assert res.json() == {
         "error": "quota.usd_per_day_exceeded",
-        "message": "daily estimated cost limit reached for user alice at rccs: "
+        "message": f"daily estimated cost limit reached for {scope} {subject} at rccs: "
         "$4.000000 of $4.000000 USD; resets 2026-10-24T00:00:00Z",
-        "scope": "user",
-        "subject": "alice",
+        "scope": scope,
+        "subject": subject,
         "limit": 4.0,
         "used": 4.0,
         "window": "day",
@@ -370,6 +371,14 @@ def _assert_cost_query(pool):
     assert "origin = 'infer_proxy'" in sql and "venue = %s" in sql
     assert "user_id = %s" in sql and "event_time >= %s" in sql
     assert params[:2] == ("rccs", "alice")
+
+
+def _assert_project_cost_query(pool):
+    sql, params = next((s, p) for s, p in pool.sql if "GROUP BY model" in s)
+    assert "origin = 'infer_proxy'" in sql and "venue = %s" in sql
+    assert "project_id = %s" in sql and "event_time >= %s" in sql
+    assert "user_id = %s" not in sql
+    assert params[:2] == ("rccs", "opossum")
 
 
 def _assert_cost_unavailable(res, broker, calls):
@@ -433,6 +442,54 @@ class TestDailyCost:
         )
         assert limits["budget"]["usd_per_day_user"] == 4.25
         assert limits["origin"]["budget.usd_per_day_user"] == "project:admin"
+
+
+class TestDailyProjectCost:
+    def test_cap_is_validated_merged_and_enforced(self, monkeypatch):
+        admin_doc = {"budget": {"usd_per_day_project": 6.0}}
+        owner_doc = {"budget": {"usd_per_day_project": 4.0}}
+        assert validate_rule_doc(admin_doc, scope="project", layer="admin") == admin_doc
+        assert validate_rule_doc(owner_doc, scope="project", layer="owner") == owner_doc
+        limits = effective_limits(
+            [
+                PolicyRule("rccs", "project", "opossum", "admin", admin_doc),
+                PolicyRule("rccs", "project", "opossum", "owner", owner_doc),
+            ],
+            venue="rccs",
+            user_id="alice",
+            project_id="opossum",
+            defaults=site_defaults({}),
+        )
+        assert limits["budget"]["usd_per_day_project"] == 4.0
+        assert limits["origin"]["budget.usd_per_day_project"] == "project:owner"
+
+        rates = TokenRates(prompt=2.0, completion=4.0)
+        pricing = ModelPricing(defaults=rates, overrides={"qwen3-8b": rates})
+        monkeypatch.setattr("umrs.quotas.enforcer.load_pricing", lambda: pricing)
+        pool = _Pool(cost_rows=[("qwen3-8b", 1_000_000, 500_000, 0, 0, 0, 0)])
+        app, _pool, broker, calls = _app(
+            monkeypatch, limits_fn=lambda *_: limits, pool=pool
+        )
+        _assert_cost_denied(_post(app), broker, calls, scope="project")
+        _assert_project_cost_query(pool)
+
+    @pytest.mark.parametrize(
+        "value",
+        [0, -1, True, False, "4.0", float("nan"), float("inf"), float("-inf"), 10**1000],
+    )
+    def test_invalid_usd_limit_is_refused(self, value):
+        with pytest.raises(PolicyError) as err:
+            validate_rule_doc(
+                {"budget": {"usd_per_day_project": value}}, scope="project", layer="admin"
+            )
+        assert err.value.code == "invalid"
+        assert err.value.detail["field"] == "budget.usd_per_day_project"
+
+    def test_malformed_runtime_limit_fails_closed(self, monkeypatch):
+        app, _pool, broker, calls = _app(
+            monkeypatch, limits_fn=_limits(usd_per_day_project="4.0")
+        )
+        _assert_cost_unavailable(_post(app), broker, calls)
 
 
 class TestSiteSource:
