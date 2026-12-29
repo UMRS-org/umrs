@@ -3,7 +3,7 @@
 Calls ``GET /umrs/admin/usage`` on the running UMRS with the admin JWT of
 ``http_admin`` (``$UMRS_ADMIN_JWT`` or ``--admin-jwt``) and prints the
 remote-session token usage per subject and day, with each subject's daily
-token limit from the session policy (``-`` = no limit).
+token and USD limits from the session policy (``-`` = no limit).
 """
 
 from __future__ import annotations
@@ -24,7 +24,13 @@ _USAGE_COLS = (
     "TOTAL",
     "REQUESTS",
     "LIMIT",
+    "USER USD/DAY",
+    "PROJECT USD/DAY",
 )
+
+
+def _usd_limit(value: Any) -> str:
+    return "-" if value is None else f"{float(value):.2f}"
 
 
 def _usage_row(r: dict[str, Any]) -> tuple[str, ...]:
@@ -38,6 +44,8 @@ def _usage_row(r: dict[str, Any]) -> tuple[str, ...]:
         f"{int(r.get('total_tokens') or 0):,}",
         str(int(r.get("requests") or 0)),
         "-" if limit is None else f"{int(limit):,}",
+        _usd_limit(r.get("usd_per_day_user")),
+        _usd_limit(r.get("usd_per_day_project")),
     )
 
 
