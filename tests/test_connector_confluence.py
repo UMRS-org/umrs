@@ -85,6 +85,41 @@ def test_confluence_sync_uses_lastmodified_and_checkpoint_cursor(
     ]
 
 
+def test_incremental_sync_keeps_undated_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = ConfluenceConnector()
+    undated_page = _page("undated", _NEW_MODIFIED)
+    del undated_page["version"]["when"]
+
+    def api_get(url: str, email: str, api_token: str) -> dict[str, Any]:
+        return {
+            "results": [
+                _page("old", _OLD_MODIFIED),
+                undated_page,
+                _page("at-cutoff", _AT_CUTOFF_MODIFIED),
+                _page("new", _NEW_MODIFIED),
+            ],
+            "size": 4,
+            "_links": {},
+        }
+
+    monkeypatch.setattr(connector, "_api_get", api_get)
+    checkpoint = SyncCheckpoint(
+        connector_name="confluence-test",
+        last_sync=_CUTOFF,
+    )
+
+    documents = list(connector.fetch(_config(), checkpoint))
+
+    assert [document.source_id for document in documents] == [
+        "confluence:undated",
+        "confluence:at-cutoff",
+        "confluence:new",
+    ]
+    assert documents[0].last_modified is None
+
+
 def test_confluence_naive_checkpoint_uses_utc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -146,6 +181,152 @@ def test_confluence_full_sync_keeps_request_and_documents(
         "<p>at-cutoff</p>",
         "<p>new</p>",
     ]
+
+
+def test_confluence_follows_next_link_after_short_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = ConfluenceConnector()
+    second_url = "https://confluence.example.test/wiki/rest/api/content?start=1&limit=25"
+    responses = {
+        0: {
+            "results": [_page("first", _NEW_MODIFIED)],
+            "size": 1,
+            "_links": {"next": "/wiki/rest/api/content?start=1&limit=25"},
+        },
+        1: {
+            "results": [_page("second", _NEW_MODIFIED)],
+            "size": 1,
+            "_links": {},
+        },
+    }
+    requested_urls = []
+
+    def api_get(url: str, email: str, api_token: str) -> dict[str, Any]:
+        requested_urls.append(url)
+        if len(requested_urls) == 2:
+            assert url == second_url
+        return responses[len(requested_urls) - 1]
+
+    monkeypatch.setattr(connector, "_api_get", api_get)
+
+    documents = list(connector.fetch(_config(), None))
+
+    assert [document.source_id for document in documents] == [
+        "confluence:first",
+        "confluence:second",
+    ]
+    assert requested_urls == [
+        "https://confluence.example.test/wiki/rest/api/content?start=0&limit=25"
+        "&expand=body.storage,version,space&spaceKey=ENG",
+        second_url,
+    ]
+
+
+@pytest.mark.parametrize(
+    "next_link",
+    [
+        "https://other.example.test/wiki/rest/api/content?start=25&limit=25",
+        "https://confluence.example.test:0/wiki/rest/api/content?start=25&limit=25",
+        "ftp://confluence.example.test/wiki/rest/api/content?start=25&limit=25",
+    ],
+)
+def test_confluence_refuses_unsafe_next_link(
+    monkeypatch: pytest.MonkeyPatch,
+    next_link: str,
+) -> None:
+    connector = ConfluenceConnector()
+    requested_urls = []
+
+    def api_get(url: str, email: str, api_token: str) -> dict[str, Any]:
+        requested_urls.append(url)
+        if len(requested_urls) > 1:
+            raise AssertionError("unsafe next link was requested")
+        return {
+            "results": [_page(str(index), _NEW_MODIFIED) for index in range(25)],
+            "size": 25,
+            "_links": {"next": next_link},
+        }
+
+    monkeypatch.setattr(connector, "_api_get", api_get)
+
+    documents = list(connector.fetch(_config(), None))
+
+    assert len(documents) == 25
+    assert len(requested_urls) == 1
+
+
+def test_confluence_offset_fallback_uses_linked_page_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = ConfluenceConnector()
+    responses = [
+        {
+            "results": [_page("first", _NEW_MODIFIED)],
+            "size": 25,
+            "_links": {"next": "/wiki/rest/api/content?start=25&limit=25"},
+        },
+        {
+            "results": [_page("second", _NEW_MODIFIED)],
+            "size": 25,
+            "_links": {"next": "/wiki/rest/api/content?start=50&limit=25"},
+        },
+        {"results": [_page("third", _NEW_MODIFIED)], "size": 25},
+        {"results": [], "size": 0},
+    ]
+    requested_urls = []
+
+    def api_get(url: str, email: str, api_token: str) -> dict[str, Any]:
+        requested_urls.append(url)
+        return responses[len(requested_urls) - 1]
+
+    monkeypatch.setattr(connector, "_api_get", api_get)
+
+    documents = list(connector.fetch(_config(), None))
+
+    assert [document.source_id for document in documents] == [
+        "confluence:first",
+        "confluence:second",
+        "confluence:third",
+    ]
+    assert requested_urls[-1] == (
+        "https://confluence.example.test/wiki/rest/api/content?start=75&limit=25"
+        "&expand=body.storage,version,space&spaceKey=ENG"
+    )
+
+
+def test_confluence_stops_on_repeated_next_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = ConfluenceConnector()
+    second_url = "https://confluence.example.test/wiki/rest/api/content?start=1&limit=25"
+    requested_urls = []
+
+    def api_get(url: str, email: str, api_token: str) -> dict[str, Any]:
+        requested_urls.append(url)
+        if len(requested_urls) > 2:
+            raise AssertionError("repeated next link was requested")
+        if len(requested_urls) == 1:
+            return {
+                "results": [_page("first", _NEW_MODIFIED)],
+                "size": 1,
+                "_links": {"next": second_url},
+            }
+        return {
+            "results": [_page("second", _NEW_MODIFIED)],
+            "size": 1,
+            "_links": {"next": second_url},
+        }
+
+    monkeypatch.setattr(connector, "_api_get", api_get)
+
+    documents = list(connector.fetch(_config(), None))
+
+    assert [document.source_id for document in documents] == [
+        "confluence:first",
+        "confluence:second",
+    ]
+    assert len(requested_urls) == 2
 
 
 @pytest.mark.parametrize("failing_request", [0, 1])

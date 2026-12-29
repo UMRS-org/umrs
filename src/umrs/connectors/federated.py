@@ -74,6 +74,7 @@ class FederatedSearcher:
         credentials: dict[str, dict[str, str]],
         sources: list[str] | None = None,
         limit: int = 10,
+        total_max_results: int | None = None,
     ) -> list[FederatedResult]:
         """Search across registered sources.
 
@@ -82,6 +83,7 @@ class FederatedSearcher:
             credentials: Mapping of source_name → credentials dict.
             sources: Subset of sources to search. None = all.
             limit: Max results per source.
+            total_max_results: Max combined results. None = unbounded.
         """
         target_sources = sources or list(self._sources.keys())
         all_results: list[FederatedResult] = []
@@ -100,6 +102,8 @@ class FederatedSearcher:
 
         # Sort by score descending
         all_results.sort(key=lambda r: r.score, reverse=True)
+        if total_max_results is not None:
+            return all_results[:total_max_results]
         return all_results
 
 

@@ -167,6 +167,45 @@ def test_incremental_sync_uses_edit_times_not_durable_page_cursor(
     _assert_database_incremental(connector, checkpoint, monkeypatch)
 
 
+@pytest.mark.parametrize("database_id", [None, "database-id"])
+def test_incremental_sync_keeps_undated_pages(
+    monkeypatch: pytest.MonkeyPatch,
+    database_id: str | None,
+) -> None:
+    connector = NotionConnector()
+    undated_page = _page("undated-page", _NEW_EDIT)
+    del undated_page["last_edited_time"]
+    _install_fake_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [
+                    _page("old-page", _OLD_EDIT),
+                    _page("cutoff-page", "2024-01-02T03:04:05.000Z"),
+                    undated_page,
+                    _page("new-page", _NEW_EDIT),
+                ],
+                "next_cursor": None,
+                "has_more": False,
+            }
+        ],
+    )
+    _install_fake_block_api(monkeypatch, connector)
+    checkpoint = SyncCheckpoint(
+        connector_name="notion-test",
+        last_sync=_CUTOFF,
+    )
+
+    documents = list(connector.fetch(_config(database_id), checkpoint))
+
+    assert [document.source_id for document in documents] == [
+        "notion:undated-page",
+        "notion:new-page",
+    ]
+    assert documents[0].last_modified is None
+
+
 def test_notion_page_content_paginates_block_children(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
