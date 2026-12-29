@@ -43,6 +43,24 @@ def test_first_sync_without_checkpoint_yields_supported_files(tmp_path):
     )
 
 
+def test_filesystem_skips_symlink_outside_root(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    regular = root / "regular.txt"
+    regular.write_text("regular", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    (root / "internal-link.txt").symlink_to(regular)
+    (root / "outside-link.txt").symlink_to(outside)
+
+    documents = list(FilesystemConnector().fetch(_config(root)))
+
+    assert {document.source_id: document.content for document in documents} == {
+        "regular.txt": "regular",
+        "internal-link.txt": "regular",
+    }
+
+
 @pytest.mark.parametrize("aware", [True, False], ids=["aware", "naive"])
 def test_checkpoint_boundary_file_is_not_lost(tmp_path, aware):
     timestamp = 1_700_000_000

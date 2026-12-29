@@ -10,7 +10,7 @@ import logging
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from . import (
@@ -143,6 +143,8 @@ class ConfluenceConnector(Connector):
         api_token = config.credentials["api_token"]
 
         last_sync = checkpoint.last_sync if checkpoint else None
+        if last_sync is not None and last_sync.tzinfo is None:
+            last_sync = last_sync.replace(tzinfo=timezone.utc)
         start = _start_offset(checkpoint)
         limit = 25
 
