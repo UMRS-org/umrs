@@ -1530,6 +1530,11 @@ def _create_app():
 
     app.include_router(sites_router)
 
+    # ADR-141 D-3/D-4: the site's measured capability record and its check-up.
+    from umrs.api.site_capabilities import router as site_capabilities_router
+
+    app.include_router(site_capabilities_router)
+
     # ADR-112 wave B1 (2026-11-08): the caller's own HPC account at this site
     # (transport key, gate verify, project links), beside /umrs/sites/me.
     from umrs.api.hpc_accounts import router as hpc_accounts_router

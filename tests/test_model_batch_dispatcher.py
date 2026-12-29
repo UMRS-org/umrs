@@ -216,6 +216,45 @@ def test_failed_submission_sets_error_and_frees_the_slot(make):
     assert statuses == [TaskStatus.ERROR]
 
 
+def test_close_fails_queued_groups(make):
+    submit = FakeSubmit()
+    d = make(submit)
+    running_statuses = []
+    queued_statuses = []
+    d.deposit("resnet", [{"bucket": "running", "model": LOCAL_MODEL}],
+              {"running": running_statuses.append}, ["running"])
+    running_job = submit.wait_jobs(1)[0]
+    d.deposit("resnet", [{"bucket": "queued-1", "model": LOCAL_MODEL}],
+              {"queued-1": lambda s: queued_statuses.append(("queued-1", s))}, ["q1"])
+    d.deposit("resnet", [{"bucket": "queued-2", "model": LOCAL_MODEL}],
+              {"queued-2": lambda s: queued_statuses.append(("queued-2", s))}, ["q2"])
+    settle()
+    assert d.snapshot()["waiting"] == {"resnet": 2}
+
+    d.close()
+
+    assert queued_statuses == [
+        ("queued-1", TaskStatus.ERROR),
+        ("queued-2", TaskStatus.ERROR),
+    ]
+    assert running_statuses == []
+    assert d.wait_idle(TIMEOUT)
+    with pytest.raises(RuntimeError, match="ModelBatchDispatcher is closed"):
+        d.deposit("late", *group("late"))
+    assert (len(submit.jobs), d.snapshot()["waiting"]) == (1, {})
+
+    d.close()
+    assert queued_statuses == [
+        ("queued-1", TaskStatus.ERROR),
+        ("queued-2", TaskStatus.ERROR),
+    ]
+
+    running_job["callbacks"]["running"](TaskStatus.COMPLETED)
+    submit.finish(0)
+    assert running_statuses == [TaskStatus.COMPLETED]
+    assert d.wait_idle(TIMEOUT)
+
+
 def test_deposit_returns_without_waiting_for_a_slot(make):
     submit = FakeSubmit()
     d = make(submit)

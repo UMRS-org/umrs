@@ -341,6 +341,33 @@ umrs -c conf_umrs.json check
 umrs -c conf_umrs.json reload
 ```
 
+### Site check-up
+
+A site check-up measures what the cluster behind this server has: the
+scheduler and its version, the partitions with their node groups (CPUs,
+memory, GPUs, features), the module names, the compilers, MPI launchers and
+container runtimes on the login node, and the size of the step work
+directory's filesystem. The server runs one fixed, read-only survey on the
+login node through the step lane's helper; it collects names and versions
+only.
+
+| Route | Who | What |
+|---|---|---|
+| `GET /umrs/sites/me/capabilities` | any verified caller | the execution flags, the stored record and its status: `never`, `measured` or `stale` |
+| `POST /umrs/sites/me/checkup` | an admin, in person | runs the survey and stores the record in place of the earlier one |
+
+A check-up is refused when the request comes from an assistant or from
+inside a work level: an admin starts it. A survey that cannot read the
+partitions is refused and the earlier record is kept. A record older than
+`UMRS_SITE_CHECKUP_MAX_AGE_DAYS` is served with status `stale` (unset or 0:
+never stale).
+
+The flags say what the step lane runs at this site today (one node, several
+nodes, MPI, arrays and so on). They come from the site's configuration and
+the server's code, not from the survey: a measured fact never grants
+anything. The check-up needs the remote step lane and the database
+(migration `0186_site_capabilities.sql`).
+
 ## 11. Adding a Custom Processing Pipeline
 
 To add a new model or modality:
