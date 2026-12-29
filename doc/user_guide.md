@@ -417,7 +417,9 @@ after one started (`workflows.conflict`); at most 16 partitions per round;
 each job asks for 2 minutes. A round left running by a server
 restart is picked up at the next start: its jobs are followed to their end,
 none is submitted again, and a round older than 40 minutes is closed as
-`interrupted`.
+`interrupted`. When the step lane cannot be built at that start, the round is
+closed at once: its waiting entries read `unreachable` and a new check-up can
+be run once the lane works again.
 
 Like the login part, the compute part never grants anything: the flags and
 the step lane do not read it.

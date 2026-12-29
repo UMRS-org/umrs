@@ -37,6 +37,11 @@ lane), ``workflows.conflict`` (a round is running or ran a short time ago)
 and ``workflows.bad_gateway`` (the cluster's survey failed, was unreadable or
 lacks the partitions, or the round could not start).
 
+``resume_round_at_boot`` is the server's boot hook: a round that the stored
+progress says is running belongs to a server that stopped, and is chased to
+its end in a daemon thread. It lives here, beside the seams it shares with
+the route, so that it loads without the model server's own imports.
+
 Every refusal detail is a fixed sentence. The text of an exception goes to the
 server log only: through the executor it can hold the whole ssh command line
 (key path, service login, login host, helper path).
@@ -46,6 +51,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -203,10 +209,34 @@ def _run_round_thread(
     return start_round_thread(executor, store, targets, round_id)
 
 
-def _interrupted(record: dict[str, Any], partition: str, at: str) -> dict[str, Any]:
+def _not_measured(
+    record: dict[str, Any], partition: str, reason: str, at: str
+) -> dict[str, Any]:
     from umrs.server.site_checkup import with_not_measured
 
-    return with_not_measured(record, partition, "interrupted", at=at)
+    return with_not_measured(record, partition, reason, at=at)
+
+
+def _interrupted(record: dict[str, Any], partition: str, at: str) -> dict[str, Any]:
+    return _not_measured(record, partition, "interrupted", at)
+
+
+def _resume_round(executor: Any, store: Any) -> None:
+    """Chase the round the store holds to its end; nothing is submitted."""
+    from umrs.server.site_checkup_round import resume_round
+
+    resume_round(executor, store)
+
+
+def _resume_round_thread(executor: Any, store: Any) -> threading.Thread:
+    thread = threading.Thread(
+        target=_resume_round,
+        args=(executor, store),
+        name="umrs-site-checkup",
+        daemon=True,
+    )
+    thread.start()
+    return thread
 
 
 # ── helpers ──────────────────────────────────────────────────────────────
@@ -433,6 +463,92 @@ def _measured(executor: Any) -> dict[str, Any]:
             )
         )
     return survey
+
+
+# ── boot ─────────────────────────────────────────────────────────────────
+
+
+def _running_round() -> tuple[Any, str]:
+    """The store and the id of the round it says is running, else ``(None, "")``.
+
+    A store that does not build or does not answer is logged and reads as no
+    round: the boot goes on.
+    """
+    try:
+        store = _store()
+        progress = store.progress() if store is not None else None
+    except Exception:  # boot must survive the check-up round
+        logger.warning("site check-up round not resumed", exc_info=True)
+        return None, ""
+    if not isinstance(progress, dict) or progress.get("state") != "running":
+        return None, ""
+    return store, str(progress.get("round") or "")
+
+
+def _pending(record: Any) -> list[str]:
+    """The partitions whose compute entry still waits for its job."""
+    compute = record.get("compute") if isinstance(record, dict) else None
+    if not isinstance(compute, dict):
+        return []
+    return [
+        name
+        for name, entry in compute.items()
+        if isinstance(entry, dict) and entry.get("state") == "pending"
+    ]
+
+
+def _close_unchased(store: Any, round_id: str, reason: str) -> None:
+    """End a running round that nobody follows, through the store alone.
+
+    Each entry still pending is stored as not measured with *reason* (earlier
+    measured facts are kept, as for every soft reason) and the progress reads
+    done, so a read does not show a job being awaited and the next check-up
+    is not held back. No job is cancelled here: without the lane there is no
+    way to, and each job ends at its own time limit and deadline.
+    """
+    at = _utc_text(_now())
+
+    def change(record: dict, progress: dict) -> tuple[dict, dict]:
+        for partition in _pending(record):
+            record = _not_measured(record, partition, reason, at)
+        return record, {**progress, "state": "done"}
+
+    try:
+        store.amend(round_id, change)
+    except Exception:  # the round then ends when it expires
+        logger.warning("site check-up: the round was not closed", exc_info=True)
+
+
+def resume_round_at_boot() -> threading.Thread | None:
+    """Follow the round a stopped server left running; never raises.
+
+    Without a store, a progress or a running round nothing is done. With a
+    running round the step lane is built and the round is chased in a daemon
+    thread. A lane that does not build closes the round as ``unreachable``
+    and a thread that does not start closes it as ``interrupted``; the cause
+    goes to the log only.
+    """
+    store, round_id = _running_round()
+    if store is None:
+        return None
+    try:
+        executor = _executor()
+    except Exception:  # no lane: nobody can follow the jobs
+        logger.warning(
+            "site check-up round not resumed: the step lane did not build",
+            exc_info=True,
+        )
+        _close_unchased(store, round_id, "unreachable")
+        return None
+    try:
+        return _resume_round_thread(executor, store)
+    except Exception:  # no thread: the round has nobody to run it
+        logger.warning(
+            "site check-up round not resumed: its thread did not start",
+            exc_info=True,
+        )
+        _close_unchased(store, round_id, "interrupted")
+        return None
 
 
 # ── routes ───────────────────────────────────────────────────────────────

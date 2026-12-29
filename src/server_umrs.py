@@ -14,7 +14,6 @@ sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
 
 import contextlib
-import threading
 import time
 import traceback
 
@@ -771,40 +770,16 @@ def _start_step_lane_reaper(booted_at: float, durable_job_runtime) -> None:
         print(f"Warning: step lane reaper not started: {exc}")
 
 
-def _resume_site_checkup_round(executor, store) -> None:
-    """Chase the check-up round the store holds to its end (ADR-141)."""
-    from umrs.server.site_checkup_round import resume_round
-
-    resume_round(executor, store)
-
-
-def _resume_site_checkup() -> threading.Thread | None:
-    """ADR-141 site check-up: a round that the stored progress says is running
-    belongs to a server that stopped; its jobs are chased to their end in a
-    daemon thread and nothing is submitted. Without a store, a progress or a
-    running round nothing is done. A store or a step lane that does not
-    build is logged: the boot goes on and the round ends when it expires."""
+def _resume_site_checkup() -> None:
+    """ADR-141 site check-up: a round left running by a server that stopped is
+    followed to its end (``umrs.api.site_capabilities.resume_round_at_boot``).
+    A hook that does not load or that raises is logged: the boot goes on."""
     try:
-        from umrs.server.site_capability_store import get_site_capability_store
+        from umrs.api.site_capabilities import resume_round_at_boot
 
-        store = get_site_capability_store()
-        progress = store.progress() if store is not None else None
-        if not isinstance(progress, dict) or progress.get("state") != "running":
-            return None
-        from umrs.server.step_executor import build_step_executor
-
-        executor = build_step_executor(name="slurm-remote")
-        thread = threading.Thread(
-            target=_resume_site_checkup_round,
-            args=(executor, store),
-            name="umrs-site-checkup",
-            daemon=True,
-        )
-        thread.start()
-        return thread
+        resume_round_at_boot()
     except Exception:  # boot must survive the check-up round
         logger.warning("site check-up round not resumed", exc_info=True)
-        return None
 
 
 def _publish_pipeline_to_http(
