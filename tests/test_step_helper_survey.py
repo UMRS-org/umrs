@@ -2,9 +2,12 @@
 
 Each test runs the real helper as the server runs it (``python3 -I helper
 survey <root>``). PATH holds one directory only: a fake ``sinfo``, the fake
-tools a test plants, and a link to the real ``bash``. The login shell reads a
-``.bash_profile`` in a scratch HOME that defines (or removes) the ``module``
-function, so the helper's fixed command string runs unchanged.
+tools a test plants, and a ``bash`` that stands in for the login shell. It
+reads the ``.bash_profile`` of a scratch HOME, which defines (or removes) the
+``module`` function, and then runs the helper's fixed command string
+unchanged. It never reads the profile of the machine the tests run on: a
+real login shell reads ``/etc/profile``, which is not the test's to know
+(on one CI host it did not return within the helper's limit).
 """
 
 from __future__ import annotations
@@ -33,6 +36,17 @@ else
   printf '%s\\n' "$*" > "$FAKE_SITE/sinfo_args"
   /bin/cat "$FAKE_SITE/sinfo_rows"
 fi
+"""
+
+#: The login shell of the fake node. The helper must call it as ``-lc
+#: <command>``; anything else is refused.
+LOGIN_SHELL = """#!{real}
+printf '%s\\n' "$1" > "$FAKE_SITE/bash_flags"
+if [[ "$#" -ne 2 || "$1" != "-lc" ]]; then
+  echo "unexpected bash call: $*" >&2
+  exit 64
+fi
+exec "{real}" --noprofile --norc -c '. "$HOME/.bash_profile"; eval "$1"' bash "$2"
 """
 
 #: Both module systems print on stderr.
@@ -105,7 +119,7 @@ class Site:
         self.root = tmp_path / "work" / "steps"
         for path in (self.state, self.bin, self.home):
             path.mkdir(parents=True)
-        (self.bin / "bash").symlink_to(shutil.which("bash"))
+        self.script("bash", LOGIN_SHELL.format(real=shutil.which("bash")))
         self.script("sinfo", FAKE_SINFO)
         self.sinfo()
         self.modules()
@@ -174,6 +188,12 @@ class Site:
         text = proc.stdout.decode()
         assert text.count("\n") == 1
         return json.loads(text), text
+
+
+def test_the_modules_are_read_in_a_login_shell(site):
+    answer, _text = site.survey()
+    assert (site.state / "bash_flags").read_text() == "-lc\n"
+    assert (answer["modules"]["system"], answer["errors"]) == ("lmod", [])
 
 
 def _is_gone(pid: int, wait: float = 10.0) -> bool:
