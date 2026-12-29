@@ -166,12 +166,14 @@ def test_inventory_covers_umrs_agent_capabilities_without_companion_only_tools()
         "kg_search",
         "kg_node",
         "kg_neighbors",
+        "kg_path",
+        "kg_lineage",
         "knowledge_propose",
         "knowledge_ingest",
         "mcp_invoke",
         "skill_get",
     } <= names
-    assert len(names) == 48
+    assert len(names) == 50
     assert not {"workflow_commit", "job_commit"} & names
     assert "rag_upload" not in names
     assert "knowledge_proposal_decide" not in names
@@ -372,6 +374,118 @@ def test_kg_node_and_neighbors_forward_bounded_safe_reads(tmp_path, monkeypatch)
             },
         ),
     ]
+
+
+def test_kg_path_and_lineage_forward_bounded_traversals(tmp_path, monkeypatch):
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"read_only": True}), encoding="utf-8")
+    monkeypatch.setenv("UMRS_WORKFLOW_POLICY_FILE", str(policy))
+    transport = FakeTransport()
+    server = _server(transport, max_risk="safe")
+    operations = {operation.name: operation for operation in server.operations}
+
+    assert {
+        name: (
+            operations[name].method,
+            operations[name].risk,
+            operations[name].has_body,
+            operations[name].input_schema["additionalProperties"],
+        )
+        for name in ("kg_path", "kg_lineage")
+    } == {
+        "kg_path": ("GET", "safe", False, False),
+        "kg_lineage": ("GET", "safe", False, False),
+    }
+    assert operations["kg_path"].locations == {
+        "graph_id": "path",
+        "a": "query",
+        "b": "query",
+        "max_depth": "query",
+        "direction": "query",
+        "rels": "query",
+    }
+    assert operations["kg_lineage"].locations == {
+        "graph_id": "path",
+        "node_id": "path",
+        "max_depth": "query",
+        "direction": "query",
+    }
+
+    path = server.call_tool(
+        "kg_path",
+        {
+            "graph_id": "graph 1",
+            "a": "node/A",
+            "b": "node B",
+            "max_depth": 4,
+            "direction": "incoming",
+            "rels": "prov:used, cites",
+        },
+    )
+    lineage = server.call_tool(
+        "kg_lineage",
+        {
+            "graph_id": "graph 1",
+            "node_id": "node/A",
+            "max_depth": 0,
+            "direction": "ancestors",
+        },
+    )
+
+    assert path.is_error is False
+    assert lineage.is_error is False
+    assert transport.calls == [
+        (
+            "GET",
+            "/umrs/knowledge/graphs/graph%201/path",
+            {
+                "params": {
+                    "a": "node/A",
+                    "b": "node B",
+                    "max_depth": 4,
+                    "direction": "incoming",
+                    "rels": "prov:used, cites",
+                },
+                "json_body": None,
+            },
+        ),
+        (
+            "GET",
+            "/umrs/knowledge/graphs/graph%201/nodes/node%2FA/lineage",
+            {
+                "params": {"max_depth": 0, "direction": "ancestors"},
+                "json_body": None,
+            },
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("kg_path", {"graph_id": "g", "a": "a", "b": "b", "direction": "sideways"}),
+        ("kg_lineage", {"graph_id": "g", "node_id": "n", "direction": "outgoing"}),
+        ("kg_path", {"graph_id": "g", "a": "a", "b": "b", "max_depth": -1}),
+        ("kg_path", {"graph_id": "g", "a": "a", "b": "b", "max_depth": 5}),
+        ("kg_lineage", {"graph_id": "g", "node_id": "n", "max_depth": -1}),
+        ("kg_lineage", {"graph_id": "g", "node_id": "n", "max_depth": 5}),
+        ("kg_path", {"graph_id": "g", "a": "a", "b": "b", "rels": ["cites"]}),
+        ("kg_path", {"graph_id": "g", "a": "a", "b": "b", "rels": "r" * 1001}),
+        ("kg_path", {"graph_id": "g", "a": "a"}),
+        ("kg_path", {"graph_id": "g", "b": "b"}),
+        ("kg_lineage", {"graph_id": "g"}),
+        ("kg_path", {"graph_id": "g", "a": "a", "b": "b", "from_id": "a"}),
+        ("kg_lineage", {"graph_id": "g", "node_id": "n", "rels": "prov:used"}),
+    ],
+)
+def test_kg_path_and_lineage_reject_invalid_arguments_before_transport(name, arguments):
+    transport = FakeTransport()
+
+    result = _server(transport).call_tool(name, arguments)
+
+    assert result.is_error is True
+    assert "Invalid arguments" in result.text
+    assert transport.calls == []
 
 
 def test_kg_find_and_search_forward_typed_and_legacy_queries(tmp_path, monkeypatch):
@@ -1230,8 +1344,8 @@ def test_real_stdio_round_trip_has_only_json_on_stdout(tmp_path):
     assert len(lines) == 3
     messages = [json.loads(line) for line in lines]
     assert [message["id"] for message in messages] == [1, 2, 3]
-    assert len(messages[1]["result"]["tools"]) == 37
-    assert {"kg_find", "kg_search", "knowledge_query"} <= {
+    assert len(messages[1]["result"]["tools"]) == 39
+    assert {"kg_find", "kg_search", "kg_path", "kg_lineage", "knowledge_query"} <= {
         tool["name"] for tool in messages[1]["result"]["tools"]
     }
     assert "endpoint_provision" in messages[2]["result"]["contents"][0]["text"]
@@ -1259,7 +1373,7 @@ def test_safe_default_and_explicit_elevated_inventory():
         mutations.isdisjoint(safe_names),
         mutations <= elevated_names,
         {"job_events", "job_receipt", "model_get", "workflow_executions"} <= safe_names,
-    ) == (37, 48, True, True, True)
+    ) == (39, 50, True, True, True)
 
 
 def test_nested_schema_validation_sends_no_http_request():
