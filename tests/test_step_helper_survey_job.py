@@ -413,6 +413,9 @@ def test_a_collector_that_is_not_usable_fails_the_verb(root, wd, copy, case):
         " UMRS_NODE_SURVEY_END\n",
         "#" * (256 * 1024 - 1) + "\n",
     ],
+    # Short ids: pytest exports the id in the environment, and Linux refuses
+    # to start a child whose environment holds one string this long.
+    ids=["plain", "no-final-newline", "end-word-quoted", "end-word-indented", "largest"],
 )
 def test_a_usable_collector_is_written_whole(root, wd, copy, text):
     (copy.parent / COLLECTOR.name).write_text(text)
