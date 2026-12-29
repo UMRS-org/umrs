@@ -15,7 +15,9 @@ import hashlib
 from types import SimpleNamespace
 
 from tests.s3_ranged import ranged
+from umrs.data_catalog import provenance
 from umrs.jobs import knowledge_adapters as ka
+from umrs.knowledge import artifact_storage as artifact_storage_module
 from umrs.knowledge import canonical_identity
 
 _BODY = b"# Graphene note\n\nGraphene oxide membranes reject salt ions.\n"
@@ -31,15 +33,16 @@ class _S3:
 
     exceptions = SimpleNamespace(ClientError=_ClientError)
 
-    def __init__(self, objects: dict[tuple[str, str], bytes]):
+    def __init__(self, objects: dict[tuple[str, str], bytes], *, etag: str = '"e1"'):
         self.objects = dict(objects)
+        self.etag = etag
         self.puts: list[tuple[str, str]] = []
         self.copies: list[tuple] = []
 
     def get_object(self, Bucket, Key, Range=""):  # noqa: N803 — boto3 signature
         if (Bucket, Key) not in self.objects:
             raise KeyError(f"NoSuchKey {Bucket}/{Key}")
-        return {**ranged(self.objects[(Bucket, Key)], Range), "ETag": '"e1"'}
+        return {**ranged(self.objects[(Bucket, Key)], Range), "ETag": self.etag}
 
     def copy_object(self, Bucket, Key, CopySource, **kw):  # noqa: N803
         self.copies.append(((CopySource["Bucket"], CopySource["Key"]), (Bucket, Key), kw))
@@ -48,7 +51,11 @@ class _S3:
     def head_object(self, Bucket, Key):  # noqa: N803
         if (Bucket, Key) not in self.objects:
             raise _ClientError("404")
-        return {"ContentLength": len(self.objects[(Bucket, Key)])}
+        return {
+            "ContentLength": len(self.objects[(Bucket, Key)]),
+            "ContentType": "",
+            "ETag": self.etag,
+        }
 
     def put_object(self, Bucket, Key, Body, **_kw):  # noqa: N803
         self.puts.append((Bucket, Key))
@@ -140,3 +147,43 @@ def test_same_bytes_twice_dedup_to_one_object(monkeypatch):
     _ingest(s3, "s3://r4-data/knowledge-uploads/proj-1/b/n.md")
     # Copied server side (cycle-3 P1), once: the second finds the hash's key.
     assert s3.puts == [] and len(s3.copies) == 1
+
+
+def test_s3_uri_ingest_records_provenance(monkeypatch):
+    _no_bridge(monkeypatch)
+    md5 = hashlib.md5(_BODY, usedforsecurity=False).hexdigest()
+    s3 = _S3(
+        {("r4-data", "knowledge-uploads/proj-1/0b1c/graphene-note.md"): _BODY},
+        etag=f'"{md5}"',
+    )
+    rows = []
+    monkeypatch.setattr(
+        artifact_storage_module,
+        "record_best_effort",
+        lambda _pool, row: rows.append(row) or True,
+    )
+    pool = object()
+    monkeypatch.setattr(provenance, "provenance_pool", lambda: pool)
+
+    result, ids, descs = _ingest(s3)
+
+    digest = hashlib.sha256(_BODY).hexdigest()
+    assert result.failed_items == [] and len(ids) == len(descs) == 1
+    (row,) = rows
+    assert (row.bucket, row.key) == (
+        "kb-bucket",
+        f"projects/proj-1/knowledge/artifacts/{digest}",
+    )
+    assert (row.sha256, row.sha256_state, row.size, row.etag) == (
+        digest,
+        "verified",
+        len(_BODY),
+        md5,
+    )
+    assert row.source_kind == "local_upload"
+    assert row.source_ref == {
+        "staged_uri": _URI,
+        "job_id": "job-1",
+        "attempt_id": "att-1",
+    }
+    assert row.project_id == "proj-1"
