@@ -58,3 +58,30 @@ def test_defaults_and_minimal_manifest():
 def test_malformed_manifests_refuse_by_name(bad, reason):
     with pytest.raises(ManifestError, match=reason):
         validate_manifest(bad)
+
+
+@pytest.mark.parametrize("section", ["capabilities", "network", "filesystem", "approval"])
+@pytest.mark.parametrize("value", [[], ["not-an-object"]])
+def test_capability_sections_must_be_objects(section, value):
+    manifest = {"name": "x", "version": "1", "tools": ["t"]}
+    if section == "capabilities":
+        manifest["capabilities"] = value
+    else:
+        manifest["capabilities"] = {section: value}
+
+    with pytest.raises(ManifestError, match=rf"{section} must be an object"):
+        validate_manifest(manifest)
+
+
+@pytest.mark.parametrize("field", ["transport", "risk"])
+@pytest.mark.parametrize("value", [False, 0, [], {}, None])
+def test_capability_choices_must_be_strings(field, value):
+    manifest = {
+        "name": "x",
+        "version": "1",
+        "tools": ["t"],
+        "capabilities": {field: value},
+    }
+
+    with pytest.raises(ManifestError, match=rf"{field} must be a string"):
+        validate_manifest(manifest)
