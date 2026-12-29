@@ -52,6 +52,7 @@ def _app(monkeypatch, *, s3=None, runtime=None):
         get_client=lambda: s3 or _FakeS3Client(),
     )
     monkeypatch.setattr("umrs.api.knowledge_upload.get_s3_config", lambda: fake_config)
+    monkeypatch.setattr("umrs.api.knowledge_upload.project_s3_config", lambda _project_id: None)
     monkeypatch.setattr(
         "umrs.api.knowledge_upload._resolve_ingest_target", lambda *a, **k: "graph-default"
     )
@@ -156,6 +157,126 @@ def test_central_upload_records_verified_provenance(monkeypatch):
     assert staged["Bucket"] == "umrs-files"
     assert len(_RUNTIME_CALLS) == 1
     assert _RUNTIME_CALLS[0]["spec"]["sources"][0]["uri"] == (f"s3://{row.bucket}/{row.key}")
+
+
+def test_upload_uses_project_bound_storage(monkeypatch):
+    from umrs.api import files as files_api
+    from umrs.api import knowledge_upload as knowledge_upload_api
+
+    body = b"project-bound-upload"
+    default_s3 = _ProvenanceS3Client()
+    bound_s3 = _ProvenanceS3Client()
+    app = _app(monkeypatch, s3=default_s3)
+    app.state.umrs_db_pool = MagicMock()
+    bound_config = SimpleNamespace(bucket="bound-bucket", get_client=lambda: bound_s3)
+    default_config = SimpleNamespace(bucket="default-bucket", get_client=lambda: default_s3)
+    binding_projects = []
+    default_calls = []
+
+    def resolve_binding(project_id):
+        binding_projects.append(project_id)
+        return bound_config
+
+    def default_config_factory():
+        default_calls.append(True)
+        return default_config
+
+    monkeypatch.setattr(knowledge_upload_api, "project_s3_config", resolve_binding)
+    monkeypatch.setattr(knowledge_upload_api, "get_s3_config", default_config_factory)
+
+    async def no_erased_bytes(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(knowledge_upload_api, "_refuse_erased", no_erased_bytes)
+    monkeypatch.setattr("umrs.api.disk_ledger.DiskLedger.charge", lambda *_args, **_kwargs: {})
+    recorded = []
+    monkeypatch.setattr(
+        files_api,
+        "record_best_effort",
+        lambda _pool, row: recorded.append(row) or True,
+    )
+    _RUNTIME_CALLS.clear()
+
+    resp = _post(app, monkeypatch, data=body)
+
+    assert (
+        resp.status_code,
+        binding_projects,
+        default_calls,
+        default_s3.puts,
+        len(bound_s3.puts),
+    ) == (202, ["proj-9"], [], [], 1), resp.text
+    staged = bound_s3.puts[0]
+    assert len(recorded) == len(_RUNTIME_CALLS) == 1
+    row = recorded[0]
+    runtime_call = _RUNTIME_CALLS[0]
+    assert (
+        staged["Bucket"],
+        row.bucket,
+        row.key,
+        row.sha256,
+        row.sha256_state,
+    ) == (
+        "bound-bucket",
+        "bound-bucket",
+        staged["Key"],
+        hashlib.sha256(body).hexdigest(),
+        "verified",
+    )
+    assert (
+        runtime_call["project_id"],
+        runtime_call["spec"]["sources"][0]["uri"],
+    ) == (
+        "proj-9",
+        f"s3://bound-bucket/{staged['Key']}",
+    )
+
+
+def test_upload_uses_default_storage_for_unbound_project(monkeypatch):
+    from umrs.api import knowledge_upload as knowledge_upload_api
+
+    default_s3 = _FakeS3Client()
+    app = _app(monkeypatch, s3=default_s3)
+    default_config = SimpleNamespace(bucket="default-bucket", get_client=lambda: default_s3)
+    default_calls = []
+    monkeypatch.setattr(knowledge_upload_api, "project_s3_config", lambda _project_id: None)
+
+    def default_config_factory():
+        default_calls.append(True)
+        return default_config
+
+    monkeypatch.setattr(knowledge_upload_api, "get_s3_config", default_config_factory)
+    _RUNTIME_CALLS.clear()
+
+    resp = _post(app, monkeypatch)
+
+    assert resp.status_code == 202, resp.text
+    assert default_calls == [True]
+    assert len(default_s3.puts) == 1
+    assert default_s3.puts[0]["Bucket"] == "default-bucket"
+    assert resp.json()["status"] == "queued"
+    assert resp.json()["job_id"] == "job-central-1"
+
+
+def test_upload_binding_failure_is_storage_503_without_default_write(monkeypatch):
+    from umrs.api import knowledge_upload as knowledge_upload_api
+    from umrs.shared.storage.project_storage import ProjectStorageUnavailable
+
+    default_s3 = _FakeS3Client()
+    app = _app(monkeypatch, s3=default_s3)
+
+    def unavailable(_project_id):
+        raise ProjectStorageUnavailable("binding registry unavailable")
+
+    monkeypatch.setattr(knowledge_upload_api, "project_s3_config", unavailable)
+    _RUNTIME_CALLS.clear()
+
+    resp = _post(app, monkeypatch)
+
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "S3 storage unavailable"
+    assert default_s3.puts == []
+    assert _RUNTIME_CALLS == []
 
 
 def test_provenance_client_failure_still_queues_ingest(monkeypatch):

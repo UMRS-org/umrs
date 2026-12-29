@@ -37,7 +37,11 @@ from fastapi import status as http_status
 
 from umrs.data_catalog.provenance import HashedObject, hashed
 
-from ..shared.storage.s3_config import get_s3_config
+from ..shared.storage.project_storage import (
+    ProjectStorageUnavailable,
+    project_s3_config,
+)
+from ..shared.storage.s3_config import S3Config, get_s3_config
 from ._knowledge_mutation_guard import (
     enforce_graph_mutation_authorization,
 )
@@ -269,6 +273,19 @@ async def _submit_upload_ingest(
     }
 
 
+def _upload_s3_config(project_id: str) -> S3Config:
+    """Select the request project's store, refusing an unreadable binding."""
+    try:
+        bound = project_s3_config(project_id)
+    except ProjectStorageUnavailable as exc:
+        logger.warning("project storage binding unavailable for %s", project_id)
+        raise_typed(
+            PlatformError.knowledge2("unavailable", "S3 storage unavailable"),
+            cause=exc,
+        )
+    return bound if bound is not None else get_s3_config()
+
+
 @router.post("/upload", status_code=http_status.HTTP_202_ACCEPTED)
 async def knowledge_upload(
     request: Request,
@@ -307,7 +324,7 @@ async def knowledge_upload(
     )
 
     # 3. Stage bytes → charge per-user disk ledger (ADR-051 D-3) → submit.
-    config = get_s3_config()
+    config = _upload_s3_config(project_id)
     basename = _safe_basename(file.filename)
     staged_key = f"{_BUCKET_PREFIX}/{project_id}/{uuid4()}/{basename}"
     stored = await _stage_hashed_upload(
