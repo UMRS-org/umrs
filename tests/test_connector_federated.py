@@ -18,6 +18,7 @@ class _FakeSource(FederatedSource):
         self._scores = scores
         self._error = error
         self.limits: list[int] = []
+        self.received_filters: list[dict[str, Any] | None] = []
 
     @property
     def name(self) -> str:
@@ -30,8 +31,9 @@ class _FakeSource(FederatedSource):
         limit: int = 10,
         filters: dict[str, Any] | None = None,
     ) -> list[FederatedResult]:
-        del query, credentials, filters
+        del query, credentials
         self.limits.append(limit)
+        self.received_filters.append(filters)
         if self._error is not None:
             raise self._error
         return [
@@ -100,3 +102,32 @@ def test_federated_search_global_max_results_isolates_source_failure() -> None:
     assert {result.source_name for result in results} == {"first", "second"}
     assert first.limits == [3]
     assert second.limits == [3]
+
+
+def test_federated_search_forwards_filters_to_selected_sources() -> None:
+    searcher = FederatedSearcher()
+    first = _FakeSource("first", [6])
+    second = _FakeSource("second", [5])
+    searcher.register(first)
+    searcher.register(second)
+    filters = {"format": "netcdf", "variables": ["temperature"]}
+
+    searcher.search("query", {}, sources=["first", "second"], filters=filters)
+
+    assert len(first.received_filters) == 1
+    assert len(second.received_filters) == 1
+    assert first.received_filters[0] is filters
+    assert second.received_filters[0] is filters
+
+
+def test_federated_search_omitted_filters_passes_none() -> None:
+    searcher = FederatedSearcher()
+    first = _FakeSource("first", [6])
+    second = _FakeSource("second", [5])
+    searcher.register(first)
+    searcher.register(second)
+
+    searcher.search("query", {}, sources=["first", "second"])
+
+    assert first.received_filters == [None]
+    assert second.received_filters == [None]
