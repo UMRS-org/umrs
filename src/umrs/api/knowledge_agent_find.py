@@ -27,7 +27,7 @@ from typing import Any, Literal, NoReturn
 
 from asyncpg.exceptions import QueryCanceledError
 from fastapi import APIRouter, Path, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt
 
 from ..knowledge.agent_find import (
     COLS_MAX,
@@ -43,6 +43,7 @@ from ..knowledge.agent_find import (
     find_page,
     run_find,
     typing_context,
+    validate_near,
 )
 from ..knowledge.agent_node import RELS_MAX, fetch_edges, fetch_node, node_page, stated
 from ..knowledge.agent_path import DEPTH_MAX, path_page, shortest_paths
@@ -81,6 +82,27 @@ class RelatedTerm(BaseModel):
     direction: Literal["outgoing", "incoming", "both"] = "both"
 
 
+class NearBBox(BaseModel):
+    """A requested rectangle, expressed as an origin and positive dimensions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    x: StrictInt | StrictFloat
+    y: StrictInt | StrictFloat
+    width: StrictInt | StrictFloat
+    height: StrictInt | StrictFloat
+
+
+class NearTerm(BaseModel):
+    """Optional time and/or geometry overlap bounds for a typed find."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    time_start_s: StrictInt | StrictFloat | None = None
+    time_end_s: StrictInt | StrictFloat | None = None
+    bbox: NearBBox | None = None
+
+
 class FindBody(BaseModel):
     """The ``kg_find`` request. Unknown fields are refused."""
 
@@ -91,6 +113,7 @@ class FindBody(BaseModel):
     q: str | None = Field(None, min_length=1, max_length=200)
     where: list[WhereTerm] = Field(default_factory=list, max_length=WHERE_MAX)
     related: RelatedTerm | None = None
+    near: NearTerm | None = None
     cols: list[str] = Field(default_factory=list, max_length=COLS_MAX)
     sort: str | None = Field(None, min_length=1, max_length=201)
     limit: int = Field(20, ge=1, le=LIMIT_MAX)
@@ -152,6 +175,7 @@ def _find_query(body: FindBody) -> FindQuery:
         related=None
         if related is None
         else Related(related.node, related.rel, related.direction),
+        near=None if body.near is None else body.near.model_dump(exclude_none=True),
         cols=tuple(body.cols),
         sort=body.sort,
         include_invalidated=body.include_invalidated,
@@ -159,8 +183,10 @@ def _find_query(body: FindBody) -> FindQuery:
 
 
 async def _find(pool: Any, scope: GraphScope, body: FindBody) -> dict[str, Any]:
+    query = _find_query(body)
+    validate_near(query.near)
     async with bounded_read(pool) as conn:
-        plan = compile_find(await typing_context(conn, scope), scope, _find_query(body))
+        plan = compile_find(await typing_context(conn, scope), scope, query)
         offset = decode_cursor(body.cursor, plan.digest)
         found = await run_find(conn, plan, offset=offset, limit=body.limit)
     return find_page(plan, scope, found, offset=offset, limit=body.limit)

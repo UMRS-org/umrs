@@ -153,6 +153,44 @@ def test_cancelled_eval_uploads_partial_rows_before_cleanup() -> None:
     assert result.metrics["s3_key"] == key
 
 
+def test_eval_result_size_survives_completion_and_cancellation() -> None:
+    async def complete_eval():
+        job = _job(JobType.MODEL_EVAL)
+        attempt = _attempt(job)
+        store = _FakeS3()
+        _is_batch, module, registry, backend = _adapter(JobType.MODEL_EVAL)
+
+        async def run_one_row(*_args):
+            return {"ok": True, "output": "answer", "usage": {"total_tokens": 1}}
+
+        with (
+            patch(f"{module}._resolve_ready_endpoint", return_value=_endpoint()),
+            patch(f"{module}.get_s3_config", return_value=store),
+            patch(f"{module}._run_one_row", new=run_one_row),
+        ):
+            await backend.submit_job(job, attempt)
+            await asyncio.wait_for(backend._handles[attempt.attempt_id], timeout=1)
+            ctx = await registry.get(attempt.attempt_id)
+            result = await _check_status(False, registry, attempt, job)
+
+        return result, ctx, store
+
+    completed, completed_ctx, completed_store = asyncio.run(complete_eval())
+    completed_key = completed.metrics["s3_key"]
+    completed_size = len(completed_store.objects[completed_key].encode("utf-8"))
+    assert completed.status == "succeeded"
+    assert completed.metrics["size_bytes"] == completed_size
+    assert completed_ctx.progress["size_bytes"] == completed_size
+
+    cancelled, cancelled_ctx, cancelled_store, cancelled_key = asyncio.run(
+        _submit_cancel_and_check(JobType.MODEL_EVAL)
+    )
+    cancelled_size = len(cancelled_store.objects[cancelled_key].encode("utf-8"))
+    assert cancelled.status == "cancelled"
+    assert cancelled.metrics["size_bytes"] == cancelled_size
+    assert cancelled_ctx.progress["size_bytes"] == cancelled_size
+
+
 def test_cancelled_batch_and_eval_expose_result_metrics() -> None:
     for job_type in (JobType.BATCH_INFER, JobType.MODEL_EVAL):
         result, ctx, _store, key = asyncio.run(_submit_cancel_and_check(job_type))

@@ -258,6 +258,8 @@ def _failed_skipped(conn, spec: dict) -> int:
         "chunk_scheme": spec.get("chunk_scheme"),
         "project_id": spec.get("project_id"),
     }
+    if spec.get("embedding_dim") is not None:
+        kwargs["embedding_dim"] = spec["embedding_dim"]
     if spec.get("modality") is not None:
         kwargs["modality"] = spec["modality"]
     return count_failed_artifacts(conn, spec["target_model"], **kwargs)

@@ -83,11 +83,11 @@ def _discover_endpoint(
 ) -> RegisteredEndpoint:
     """Discover a ready mini-RiVault endpoint for the given project.
 
-    If *model* is provided, attempts to match by model name first.
-    Falls back to any ready endpoint for the project. Every pick passes the
-    ADR-062 class gate (DEC-063 gated resolver, 2026-11-24): a sensitive
-    project is never handed a public passthrough row; when only such rows
-    exist the refusal names ``source_class_refused``.
+    If *model* is provided, only an endpoint for that model is eligible.
+    Without a model, falls back to any ready endpoint for the project. Every
+    pick passes the ADR-062 class gate (DEC-063 gated resolver, 2026-11-24):
+    a sensitive project is never handed a public passthrough row; when only
+    such rows exist the refusal names ``source_class_refused``.
     """
     if model:
         endpoint = registry.select_endpoint(
@@ -96,13 +96,16 @@ def _discover_endpoint(
         if endpoint and endpoint_admitted(endpoint, project_id):
             return endpoint
 
-    # Fallback: any ready, admitted endpoint for this project
+    # Fallback: ready, admitted endpoints for the requested model, or any
+    # model when the request did not specify one.
     all_eps = registry.list_all(
         project_id=project_id,
         status_filter=[EndpointStatus.READY, EndpointStatus.DEGRADED],
     )
     try:
-        admitted = resolve_candidates(project_id, role="any", rows=all_eps)
+        admitted = resolve_candidates(
+            project_id, model=model, role="any", rows=all_eps
+        )
     except RegistryRouteRefused as exc:
         raise_typed(PlatformError.chatapi("unavailable", str(exc)), cause=exc)
     if admitted:

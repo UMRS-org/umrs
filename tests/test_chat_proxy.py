@@ -6,8 +6,11 @@ monkeypatched httpx clients.
 
 # NOTE: ruff may complain about unsorted imports in this block.
 # The import order is intentional for readability.
+import asyncio
+
 import httpx
 import pytest
+from fastapi import HTTPException
 from umrs.api import chat as chat_mod
 from umrs.api.chat import (
     _assistant_url,
@@ -160,9 +163,37 @@ def test_discover_endpoint_by_model(registered_endpoint):
     assert ep.job_id == "job-1"
 
 
-def test_discover_endpoint_fallback_any_ready(registered_endpoint):
+def test_explicit_model_does_not_fall_back_to_another_model(registered_endpoint):
     registry = FakeRegistry(endpoints=[registered_endpoint])
-    ep = _discover_endpoint(registry, "proj-1", model="nonexistent")
+    with pytest.raises(HTTPException) as exc_info:
+        _discover_endpoint(registry, "proj-1", model="unavailable-vlm")
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.headers["x-platform-error-code"] == "chatapi.unavailable"
+    assert "No active endpoint" in exc_info.value.detail
+
+
+@pytest.mark.parametrize("model", [None, ""])
+def test_discover_endpoint_fallback_any_ready(model, registered_endpoint):
+    registry = FakeRegistry(endpoints=[registered_endpoint])
+    ep = _discover_endpoint(registry, "proj-1", model=model)
+    assert ep.job_id == "job-1"
+
+
+def test_explicit_model_ignores_lower_load_on_another_model(registered_endpoint):
+    other_model = RegisteredEndpoint(
+        project_id="proj-1",
+        model="text-only",
+        job_id="job-text",
+        host="10.0.0.2",
+        port=4000,
+        status=EndpointStatus.READY,
+        active_requests=0,
+    )
+    registered_endpoint.active_requests = 5
+    registry = FakeRegistry(endpoints=[other_model, registered_endpoint])
+
+    ep = _discover_endpoint(registry, "proj-1", model=registered_endpoint.model)
+
     assert ep.job_id == "job-1"
 
 
@@ -222,7 +253,7 @@ def test_chat_completions_proxies_to_assistant_service(monkeypatch, registered_e
         }
 
         async def body(self):
-            return b'{"model": "test", "messages": [{"role": "user", "content": "hi"}]}'
+            return b'{"model": "rivault-gpt-oss-static", "messages": [{"role": "user", "content": "hi"}]}'
 
     # Mock httpx.AsyncClient
     fake_client = FakeAsyncClient()
@@ -247,6 +278,49 @@ def test_chat_completions_proxies_to_assistant_service(monkeypatch, registered_e
     assert registry.marked_used is True
 
 
+def test_chat_completions_vision_model_does_not_fall_back_to_text(
+    monkeypatch, registered_endpoint
+):
+    """An image request must not be sent to a ready text-only endpoint."""
+    registry = FakeRegistry(endpoints=[registered_endpoint])
+
+    class FakeRequest:
+        headers = {
+            "content-type": "application/json",
+            "x-user-id": "user-1",
+            "x-project-id": "proj-1",
+            "x-request-id": "req-1",
+            "authorization": "Bearer token",
+        }
+
+        async def body(self):
+            return (
+                b'{"model": "unavailable-vlm", "messages": [{"role": "user", '
+                b'"content": [{"type": "text", "text": "Describe this"}, '
+                b'{"type": "image_url", "image_url": {"url": '
+                b'"data:image/png;base64,AA=="}}]}]}'
+            )
+
+    async def fail_if_forwarded(*_args, **_kwargs):
+        raise AssertionError("an unavailable VLM must not be forwarded")
+
+    monkeypatch.setattr(chat_mod, "_proxy_oneshot", fail_if_forwarded)
+
+    from umrs.api.chat import chat_completions
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        with pytest.raises(HTTPException) as exc_info:
+            loop.run_until_complete(chat_completions(FakeRequest(), registry))
+    finally:
+        loop.close()
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.headers["x-platform-error-code"] == "chatapi.unavailable"
+    assert "No active endpoint" in exc_info.value.detail
+
+
 def test_chat_completions_streaming_returns_sse(monkeypatch, registered_endpoint):
     """Test that streaming requests return SSE responses."""
     registry = FakeRegistry(endpoints=[registered_endpoint])
@@ -261,7 +335,7 @@ def test_chat_completions_streaming_returns_sse(monkeypatch, registered_endpoint
         }
 
         async def body(self):
-            return b'{"model": "test", "stream": true, "messages": [{"role": "user", "content": "hi"}]}'
+            return b'{"model": "rivault-gpt-oss-static", "stream": true, "messages": [{"role": "user", "content": "hi"}]}'
 
     from umrs.api.chat import chat_completions
 
@@ -343,7 +417,7 @@ def test_chat_completions_upstream_unavailable_returns_502(monkeypatch, register
         }
 
         async def body(self):
-            return b'{"model": "test", "messages": [{"role": "user", "content": "hi"}]}'
+            return b'{"model": "rivault-gpt-oss-static", "messages": [{"role": "user", "content": "hi"}]}'
 
     from umrs.api.chat import chat_completions
 

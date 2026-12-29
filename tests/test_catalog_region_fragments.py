@@ -74,7 +74,26 @@ def test_fragment_ignores_ambient_decimal_context() -> None:
     ],
 )
 def test_incomplete_anchor_does_not_fabricate_fragment(anchor: dict[str, object]) -> None:
-    assert _region(**anchor).fragment is None
+    region = _region(**anchor)
+
+    assert region.fragment is None
+    assert CatalogRegion.from_dict(region.to_dict()) == region
+
+
+@pytest.mark.parametrize(
+    ("anchor", "field_name"),
+    [
+        ({"time_start_s": 5.0, "time_end_s": 1.0}, "time_start_s"),
+        ({"time_start_s": float("nan"), "time_end_s": 1.0}, "time_start_s"),
+        ({"bbox": [2.0, 3.0, 1.0, 4.0]}, "bbox"),
+        ({"bbox": [0.0, 0.0, float("inf"), 1.0]}, "bbox"),
+    ],
+)
+def test_invalid_anchor_never_produces_a_fragment(
+    anchor: dict[str, object], field_name: str
+) -> None:
+    with pytest.raises(ValueError, match=field_name):
+        _region(**anchor)
 
 
 def test_legacy_null_fragment_is_derived_from_complete_coordinates() -> None:

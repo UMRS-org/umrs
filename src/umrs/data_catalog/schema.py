@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from decimal import MAX_EMAX, MIN_EMIN, ROUND_HALF_EVEN, Context, Decimal, localcontext
 from enum import Enum
+from math import isfinite
 from typing import Any
 
 
@@ -174,6 +175,8 @@ class CatalogRegion:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CatalogRegion:
+        _validate_finite_anchors(data)
+        _validate_anchor_order(data)
         return cls(
             region_id=data["region_id"],
             node_id=data.get("node_id"),
@@ -194,6 +197,42 @@ class CatalogRegion:
             attrs=dict(data.get("attrs") or {}),
             fragment=data.get("fragment"),
         )
+
+
+def _validate_finite_anchors(data: dict[str, Any]) -> None:
+    for field_name in ("time_start_s", "time_end_s", "confidence"):
+        value = data.get(field_name)
+        if value is not None:
+            _require_finite(value, field_name)
+
+    bbox = data.get("bbox")
+    if bbox is not None:
+        for coordinate in bbox:
+            _require_finite(coordinate, "bbox")
+
+    polygon = data.get("polygon")
+    if polygon is not None:
+        for point in polygon:
+            for coordinate in point:
+                _require_finite(coordinate, "polygon")
+
+
+def _require_finite(value: Any, field_name: str) -> None:
+    if not isfinite(value):
+        raise ValueError(f"{field_name} must be finite")
+
+
+def _validate_anchor_order(data: dict[str, Any]) -> None:
+    start = data.get("time_start_s")
+    end = data.get("time_end_s")
+    if start is not None and end is not None and start > end:
+        raise ValueError("time_start_s must be less than or equal to time_end_s")
+
+    bbox = data.get("bbox")
+    if bbox is not None and len(bbox) == 4:
+        x1, y1, x2, y2 = bbox
+        if x1 > x2 or y1 > y2:
+            raise ValueError("bbox corners must satisfy x1 <= x2 and y1 <= y2")
 
 
 def _fragment_decimal(value: float) -> Decimal:

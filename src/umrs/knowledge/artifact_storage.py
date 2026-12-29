@@ -148,6 +148,7 @@ class ArtifactStorage:
         source_key: str,
         size: int,
         etag: str = "",
+        md5: str = "",
     ) -> tuple[str, int]:
         """Store an object already in the store under *content_hash*, server
         side: the bytes never pass through this process (a 400 MiB staged
@@ -168,7 +169,45 @@ class ArtifactStorage:
             **condition,
         )
         logger.info("Artifact copied: %s (size=%d)", content_hash, size)
+        self._record_copy_provenance(project_id, key, content_hash, size, md5)
         return content_hash, size
+
+    def _record_copy_provenance(
+        self,
+        project_id: str,
+        key: str,
+        content_hash: str,
+        size: int,
+        md5: str,
+    ) -> None:
+        """Record a streamed copy without making provenance a storage requirement."""
+        if self._provenance_pool is None:
+            return
+        try:
+            obj = HashedObject(
+                bucket=self._bucket,
+                key=key,
+                size=size,
+                sha256=content_hash,
+                content_type="",
+                md5=md5,
+            )
+            row = provenance_row(
+                self._s3,
+                obj,
+                "local_upload",
+                source_ref=self._origin,
+                project_id=project_id,
+            )
+            if row is not None:
+                record_best_effort(self._provenance_pool, row)
+        except Exception:
+            logger.warning(
+                "Failed to record provenance for copied artifact %s/%s",
+                self._bucket,
+                key,
+                exc_info=True,
+            )
 
     def get_artifact(self, project_id: str, content_hash: str) -> bytes | None:
         """Download artifact by content hash.

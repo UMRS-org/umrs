@@ -40,6 +40,22 @@ class _FakeModel:
         return [f"emb:{obj}" for obj in objects]
 
 
+class _DirectFakeModel:
+    model_name = "direct-model"
+    type = "user_script"
+    return_type = "embedding"
+
+    def compute_embeddings(self, _s3_connection, s3_keys, _path_to_bucket,
+                           _output_bucket, skip_existing=True):
+        self.skip_existing = skip_existing
+        return (
+            [[float(index), float(len(key))] for index, key in enumerate(s3_keys)],
+            [f"checksum-{key}" for key in s3_keys],
+            [{"source_key": key} for key in s3_keys],
+            [None] * len(s3_keys),
+        )
+
+
 class _Loader:
     """Stands in for ``load_data_from_s3``: one object per key, in order."""
 
@@ -83,6 +99,14 @@ class _Store:
         )
 
 
+class _MetadataStore:
+    def __init__(self):
+        self.rows = []
+
+    def __call__(self, *_args, metadata_list, **_kwargs):
+        self.rows.extend(metadata_list)
+
+
 def _item(bucket, n_keys, model):
     return {
         "path_to_bucket": bucket,
@@ -104,6 +128,39 @@ def loader(monkeypatch):
     fake = _Loader()
     monkeypatch.setattr(embeddings, "load_data_from_s3", fake)
     return fake
+
+
+def test_direct_compute_batch_preserves_lineage_metadata():
+    store = _MetadataStore()
+    item = _item("direct", 2, _DirectFakeModel())
+    item.update(
+        indexing_job_id="indexing-job-1",
+        model_version="model-version-1",
+        model_path="models/direct-model",
+    )
+
+    assert embeddings.compute_and_store_embedding_batch([item], store_fn=store) == [True]
+
+    assert store.rows == [
+        {
+            "source_key": key,
+            "indexing_job_id": "indexing-job-1",
+            "model_version": "model-version-1",
+            "model_path": "models/direct-model",
+            "embedding_dimension": 2,
+        }
+        for key in ("k0", "k1")
+    ]
+
+
+def test_direct_compute_batch_omits_unsupplied_lineage_metadata():
+    store = _MetadataStore()
+
+    assert embeddings.compute_and_store_embedding_batch(
+        [_item("direct", 1, _DirectFakeModel())], store_fn=store,
+    ) == [True]
+
+    assert store.rows == [{"source_key": "k0"}]
 
 
 def _prefetch_threads():
