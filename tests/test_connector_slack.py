@@ -26,6 +26,29 @@ def _json_response(payload):
     return io.BytesIO(json.dumps(payload).encode())
 
 
+def _history_messages(channel_id):
+    return [
+        {
+            "ts": f"170000000{offset}.00000{offset}",
+            "user": f"u{4 - offset}",
+            "text": f"{channel_id} {text}",
+        }
+        for offset, text in ((3, "first"), (2, "second"), (1, "third"))
+    ]
+
+
+def _history_api_get(url, _token, params, calls):
+    assert url.endswith("/conversations.history")
+    calls.append(dict(params))
+    if params.get("cursor"):
+        return {"messages": [], "has_more": False}
+    return {
+        "messages": _history_messages(params["channel"]),
+        "has_more": True,
+        "response_metadata": {"next_cursor": "next-history"},
+    }
+
+
 def test_list_channels_follows_response_metadata_next_cursor(monkeypatch):
     connector = SlackConnector()
     config = _config()
@@ -180,56 +203,115 @@ def test_slack_max_messages_stops_history_pagination(monkeypatch):
     calls = []
 
     def _api_get(url, _token, params):
-        assert url.endswith("/conversations.history")
-        calls.append(dict(params))
-        if params.get("cursor"):
-            return {"messages": [], "has_more": False}
-        channel_id = params["channel"]
-        return {
-            "messages": [
-                {
-                    "ts": "1700000003.000003",
-                    "user": "u1",
-                    "text": f"{channel_id} first",
-                },
-                {
-                    "ts": "1700000002.000002",
-                    "user": "u2",
-                    "text": f"{channel_id} second",
-                },
-                {
-                    "ts": "1700000001.000001",
-                    "user": "u3",
-                    "text": f"{channel_id} third",
-                },
-            ],
-            "has_more": True,
-            "response_metadata": {"next_cursor": "next-history"},
-        }
+        return _history_api_get(url, _token, params, calls)
 
     monkeypatch.setattr(connector, "_api_get", _api_get)
 
-    documents = list(connector.fetch(config))
-
-    assert [doc.content for doc in documents] == ["C1 first"]
+    assert [doc.content for doc in connector.fetch(config)] == ["C1 first"]
     assert calls == [{"channel": "C1", "limit": "100"}]
-
-    config.settings["max_messages"] = 0
-    calls.clear()
-
-    assert list(connector.fetch(config)) == []
-    assert calls == []
 
     config.settings["channels"] = ["C1", "C2"]
     config.settings["max_messages"] = 1
     calls.clear()
 
-    documents = list(connector.fetch(config))
-
-    assert [doc.content for doc in documents] == ["C1 first", "C2 first"]
+    assert [doc.content for doc in connector.fetch(config)] == ["C1 first", "C2 first"]
     assert calls == [
         {"channel": "C1", "limit": "100"},
         {"channel": "C2", "limit": "100"},
+    ]
+
+
+def test_slack_max_messages_zero_is_unlimited(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings["channels"] = ["C1"]
+    config.settings["max_messages"] = 0
+    calls = []
+
+    def _api_get(url, _token, params):
+        return _history_api_get(url, _token, params, calls)
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+
+    assert [doc.content for doc in connector.fetch(config)] == [
+        "C1 first",
+        "C1 second",
+        "C1 third",
+    ]
+    assert calls == [
+        {"channel": "C1", "limit": "100"},
+        {"channel": "C1", "limit": "100", "cursor": "next-history"},
+    ]
+
+
+def test_slack_max_messages_includes_thread_replies(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings["channels"] = ["C1"]
+    config.settings["max_messages"] = 1
+    calls = []
+
+    def _api_get(url, _token, params):
+        endpoint = url.rsplit("/", 1)[-1]
+        calls.append((endpoint, dict(params)))
+        if endpoint == "conversations.history":
+            if params.get("cursor") == "next-history":
+                return {
+                    "messages": [
+                        {"ts": "1700000000.000000", "user": "u4", "text": "later history"}
+                    ]
+                }
+            return {
+                "messages": [
+                    {
+                        "ts": _PARENT_TS,
+                        "thread_ts": _PARENT_TS,
+                        "user": "u1",
+                        "text": "root",
+                        "reply_count": 3,
+                    }
+                ],
+                "has_more": True,
+                "response_metadata": {"next_cursor": "next-history"},
+            }
+        if endpoint == "conversations.replies":
+            if params.get("cursor") == "next-replies":
+                return {
+                    "messages": [
+                        {"ts": "1700000004.000004", "user": "u4", "text": "third reply"}
+                    ]
+                }
+            return {
+                "messages": [
+                    {"ts": _PARENT_TS, "user": "u1", "text": "root"},
+                    {"ts": "1700000002.000002", "user": "u2", "text": "first reply"},
+                    {"ts": "1700000003.000003", "user": "u3", "text": "second reply"},
+                ],
+                "response_metadata": {"next_cursor": "next-replies"},
+            }
+        raise AssertionError(f"unexpected Slack endpoint: {endpoint}")
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+
+    documents = list(connector.fetch(config))
+
+    assert [doc.content for doc in documents] == ["root"]
+    assert calls == [
+        ("conversations.history", {"channel": "C1", "limit": "100"}),
+    ]
+
+    config.settings["max_messages"] = 3
+    calls.clear()
+
+    documents = list(connector.fetch(config))
+
+    assert [doc.content for doc in documents] == ["root", "first reply", "second reply"]
+    assert calls == [
+        ("conversations.history", {"channel": "C1", "limit": "100"}),
+        (
+            "conversations.replies",
+            {"channel": "C1", "ts": _PARENT_TS, "limit": "100"},
+        ),
     ]
 
 

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from email.message import Message
 
 import pytest
+import umrs.connectors.web_crawl as web_crawl
 from umrs.connectors import ConnectorConfig, ConnectorType, SyncCheckpoint
 from umrs.connectors.web_crawl import WebCrawlConnector
 
@@ -18,14 +19,15 @@ _LATER_URL = "https://example.test/later"
 
 
 class _Response:
-    def __init__(self, html: str, url: str = _START_URL) -> None:
+    def __init__(self, html: str | bytes, url: str = _START_URL) -> None:
         self.status = 200
         self.code = 200
         self.msg = "OK"
         self.url = url
         self.headers = Message()
         self.headers["Content-Type"] = "text/html; charset=utf-8"
-        self._body = html.encode()
+        self._body = html.encode() if isinstance(html, str) else html
+        self.read_limits: list[int] = []
 
     def __enter__(self) -> _Response:
         return self
@@ -36,7 +38,8 @@ class _Response:
     def close(self) -> None:
         return None
 
-    def read(self, _limit: int = -1) -> bytes:
+    def read(self, limit: int = -1) -> bytes:
+        self.read_limits.append(limit)
         return self._body
 
     def info(self) -> Message:
@@ -44,6 +47,14 @@ class _Response:
 
     def geturl(self) -> str:
         return self.url
+
+
+class _DecodeTrackingBytes(bytes):
+    decode_attempted = False
+
+    def decode(self, encoding: str = "utf-8", errors: str = "strict") -> str:
+        self.decode_attempted = True
+        return super().decode(encoding, errors)
 
 
 def _install_transport(
@@ -84,6 +95,40 @@ def _config() -> ConnectorConfig:
 def _header(request: urllib.request.Request, name: str) -> str | None:
     headers = {key.lower(): value for key, value in request.header_items()}
     return headers.get(name.lower())
+
+
+def test_download_page_rejects_oversized_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limit = 64
+    monkeypatch.setattr(web_crawl, "_MAX_PAGE_SIZE", limit)
+    body = _DecodeTrackingBytes(b"x" * (limit + 1))
+    response = _Response(body)
+
+    def urlopen(request: urllib.request.Request, timeout: int) -> _Response:
+        return response
+
+    _install_transport(monkeypatch, urlopen)
+
+    assert web_crawl._download_page(_START_URL, None, "example.test") is None
+    assert response.read_limits == [limit + 1]
+    assert not body.decode_attempted
+
+
+def test_download_page_accepts_body_at_size_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = b"<html><title>Exact</title><p>At the limit</p></html>"
+    monkeypatch.setattr(web_crawl, "_MAX_PAGE_SIZE", len(body))
+    response = _Response(body)
+
+    def urlopen(request: urllib.request.Request, timeout: int) -> _Response:
+        return response
+
+    _install_transport(monkeypatch, urlopen)
+
+    assert web_crawl._download_page(_START_URL, None, "example.test") == body.decode()
+    assert response.read_limits == [len(body) + 1]
 
 
 @pytest.mark.parametrize(

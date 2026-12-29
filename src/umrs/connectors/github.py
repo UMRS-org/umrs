@@ -10,8 +10,6 @@ No dependency on r4.
 from __future__ import annotations
 
 import json
-import logging
-import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
@@ -26,8 +24,6 @@ from . import (
     SyncCheckpoint,
     register_connector,
 )
-
-logger = logging.getLogger(__name__)
 
 _GITHUB_API = "https://api.github.com"
 _TEXT_EXTENSIONS = {
@@ -111,25 +107,21 @@ class GitHubConnector(Connector):
         )
         return data.get("tree", [])
 
-    def _fetch_file_content(self, repo: str, path: str, token: str) -> str | None:
+    def _fetch_file_content(self, repo: str, path: str, token: str) -> str:
         """Fetch raw file content."""
-        try:
-            encoded_path = urllib.parse.quote(path, safe="/")
-            url = f"{_GITHUB_API}/repos/{repo}/contents/{encoded_path}"
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/vnd.github.v3.raw",
-                    "User-Agent": "umrs-connector/1.0",
-                },
-                method="GET",
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return resp.read().decode("utf-8", errors="replace")
-        except Exception as exc:
-            logger.debug("Cannot fetch %s/%s: %s", repo, path, exc)
-            return None
+        encoded_path = urllib.parse.quote(path, safe="/")
+        url = f"{_GITHUB_API}/repos/{repo}/contents/{encoded_path}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github.v3.raw",
+                "User-Agent": "umrs-connector/1.0",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.read().decode("utf-8", errors="replace")
 
     def fetch(
         self,
@@ -157,8 +149,6 @@ class GitHubConnector(Connector):
                 continue
 
             content = self._fetch_file_content(repo, path, token)
-            if content is None:
-                continue
 
             yield Document(
                 source_type=ConnectorType.GITHUB,

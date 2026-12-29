@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from decimal import Decimal
+from itertools import islice
 from typing import Any
 
 from . import (
@@ -26,6 +27,36 @@ from . import (
 logger = logging.getLogger(__name__)
 
 _SLACK_API = "https://slack.com/api"
+
+
+def _budget_exhausted(max_messages: int, fetched: int) -> bool:
+    return bool(max_messages) and fetched >= max_messages
+
+
+def _remaining(max_messages: int, fetched: int) -> int | None:
+    return max_messages - fetched if max_messages else None
+
+
+def _thread_ts(msg: dict[str, Any], include_threads: bool) -> str | None:
+    if not include_threads or msg.get("reply_count", 0) <= 0:
+        return None
+    return msg.get("thread_ts")
+
+
+def _next_history_cursor(data: dict[str, Any]) -> str:
+    if not data.get("has_more"):
+        return ""
+    return data.get("response_metadata", {}).get("next_cursor", "")
+
+
+def _reply_messages(
+    messages: list[dict[str, Any]], thread_ts: str, oldest: str | None
+) -> Iterator[dict[str, Any]]:
+    for msg in messages:
+        ts = msg.get("ts", "")
+        if ts == thread_ts or (oldest and ts and Decimal(ts) < Decimal(oldest)):
+            continue
+        yield msg
 
 
 class SlackConnector(Connector):
@@ -111,20 +142,18 @@ class SlackConnector(Connector):
         params: dict[str, str] = {"channel": channel_id, "limit": "100"}
 
         # Incremental: use oldest from checkpoint
-        if checkpoint and checkpoint.cursor:
-            params["oldest"] = checkpoint.cursor
+        oldest = getattr(checkpoint, "cursor", None)
+        if oldest:
+            params["oldest"] = oldest
 
         fetched = 0
-        while fetched < max_messages:
+        while not _budget_exhausted(max_messages, fetched):
             data = self._api_get(f"{_SLACK_API}/conversations.history", token, params)
             messages = data.get("messages", [])
             if not messages:
                 break
 
-            for msg in messages:
-                if fetched >= max_messages:
-                    break
-
+            for msg in islice(messages, _remaining(max_messages, fetched)):
                 user = msg.get("user", "unknown")
                 text = msg.get("text", "")
                 ts = msg.get("ts", "")
@@ -148,14 +177,19 @@ class SlackConnector(Connector):
                 fetched += 1
 
                 # Fetch thread replies
-                thread_ts = msg.get("thread_ts")
-                if include_threads and thread_ts and msg.get("reply_count", 0) > 0:
-                    oldest = getattr(checkpoint, "cursor", None)
-                    yield from self._fetch_thread(token, channel_id, thread_ts, oldest)
+                thread_ts = _thread_ts(msg, include_threads)
+                if thread_ts:
+                    remaining = _remaining(max_messages, fetched)
+                    for reply in self._fetch_thread(
+                        token, channel_id, thread_ts, oldest, remaining
+                    ):
+                        yield reply
+                        fetched += 1
 
-            if not data.get("has_more"):
-                break
-            cursor = data.get("response_metadata", {}).get("next_cursor", "")
+                if _budget_exhausted(max_messages, fetched):
+                    return
+
+            cursor = _next_history_cursor(data)
             if not cursor:
                 break
             params["cursor"] = cursor
@@ -166,23 +200,22 @@ class SlackConnector(Connector):
         channel_id: str,
         thread_ts: str,
         oldest: str | None = None,
+        remaining: int | None = None,
     ) -> Iterator[Document]:
         """Fetch replies in a message thread."""
         params = {"channel": channel_id, "ts": thread_ts, "limit": "100"}
         if oldest:
             params["oldest"] = oldest
 
-        while True:
+        while remaining is None or remaining > 0:
             data = self._api_get(
                 f"{_SLACK_API}/conversations.replies",
                 token,
                 params,
             )
-            for msg in data.get("messages", []):
+            messages = _reply_messages(data.get("messages", []), thread_ts, oldest)
+            for msg in islice(messages, remaining):
                 ts = msg.get("ts", "")
-                # The parent was already yielded; later pages need not repeat it.
-                if ts == thread_ts or (oldest and ts and Decimal(ts) < Decimal(oldest)):
-                    continue
                 user = msg.get("user", "unknown")
                 text = msg.get("text", "")
                 yield Document(
@@ -199,7 +232,11 @@ class SlackConnector(Connector):
                     },
                     status=DocumentStatus.FETCHED,
                 )
+                if remaining is not None:
+                    remaining -= 1
 
+            if remaining == 0:
+                return
             cursor = data.get("response_metadata", {}).get("next_cursor", "")
             if not cursor:
                 break

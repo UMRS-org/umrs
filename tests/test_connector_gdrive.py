@@ -272,6 +272,62 @@ def test_gdrive_failed_sync_preserves_durable_checkpoint(monkeypatch, failure):
     assert state.last_sync_at == prior_last_sync
 
 
+@pytest.mark.parametrize(
+    ("mime_type", "content_helper"),
+    [
+        ("application/vnd.google-apps.document", "_export_file"),
+        ("text/plain", "_download_file"),
+    ],
+)
+def test_gdrive_content_failure_aborts_sync(monkeypatch, mime_type, content_helper):
+    prior_last_sync = "2024-01-02T03:04:05+00:00"
+    store = InMemorySyncStateStore()
+    store.put(
+        SyncStateRecord(
+            name="gdrive-test",
+            connector_type="gdrive",
+            cursor=_BOUNDARY,
+            last_sync_at=prior_last_sync,
+        )
+    )
+    file_info = _file("fresh", _FRESH)
+    file_info["mimeType"] = mime_type
+    _install_http(monkeypatch, [{"files": [file_info]} for _ in range(3)])
+    connector = GoogleDriveConnector()
+    source_error = TimeoutError("Drive content unavailable")
+
+    def fail_content(*args):
+        raise source_error
+
+    monkeypatch.setattr(connector, content_helper, fail_content)
+
+    with pytest.raises(TimeoutError, match="Drive content unavailable") as caught:
+        list(connector.fetch(_config(), SyncCheckpoint(connector_name="gdrive-test")))
+    assert caught.value is source_error
+
+    ingested = []
+    failed = ConnectorSyncRunner(store).run(connector, _config(), ingest=ingested.append)
+
+    assert (failed.status, failed.error, failed.docs_seen, ingested) == (
+        "error",
+        "TimeoutError: Drive content unavailable",
+        0,
+        [],
+    )
+    state = store.get("gdrive-test")
+    assert (state.cursor, state.last_sync_at) == (_BOUNDARY, prior_last_sync)
+
+    monkeypatch.setattr(connector, content_helper, lambda *_: "recovered")
+    succeeded = ConnectorSyncRunner(store).run(connector, _config(), ingest=ingested.append)
+
+    assert (
+        succeeded.status,
+        succeeded.docs_synced,
+        [doc.content for doc in ingested],
+        store.get("gdrive-test").cursor,
+    ) == ("ok", 1, ["recovered"], _FRESH)
+
+
 def test_gdrive_legacy_cursor_uses_last_sync_after_success(monkeypatch):
     store = InMemorySyncStateStore()
     store.put(SyncStateRecord(name="gdrive-test", connector_type="gdrive", cursor="123"))

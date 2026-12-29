@@ -6,7 +6,6 @@ No dependency on r4.
 from __future__ import annotations
 
 import json
-import logging
 import re
 import urllib.parse
 import urllib.request
@@ -23,8 +22,6 @@ from . import (
     SyncCheckpoint,
     register_connector,
 )
-
-logger = logging.getLogger(__name__)
 
 _DRIVE_API = "https://www.googleapis.com/drive/v3"
 _RFC3339_RE = re.compile(
@@ -187,15 +184,9 @@ class GoogleDriveConnector(Connector):
         content = ""
 
         if export_mime:
-            try:
-                content = self._export_file(file_id, export_mime, token)
-            except Exception as exc:
-                logger.warning("Failed to export %s: %s", name, exc)
+            content = self._export_file(file_id, export_mime, token)
         elif mime_type.startswith("text/") and size < 10_000_000:
-            try:
-                content = self._download_file(file_id, token)
-            except Exception as exc:
-                logger.warning("Failed to download %s: %s", name, exc)
+            content = self._download_file(file_id, token)
 
         return Document(
             source_type=ConnectorType.GOOGLE_DRIVE,
