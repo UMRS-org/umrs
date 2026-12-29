@@ -54,6 +54,7 @@ INDEX_NAME_KEY = "index_name"
 REINDEX_PAYLOAD_KEYS = frozenset({TARGET_MODEL_KEY, INDEX_NAME_KEY})
 
 VALID_EMBEDDING_STATUSES = frozenset({"pending", "current", "stale"})
+REINDEX_MODALITIES = frozenset({"text", "image", "video"})
 
 
 class EmbeddingMetadataError(ValueError):
@@ -67,6 +68,27 @@ def validate_embedding_dim(value: Any, *, name: str = "embedding_dim") -> int | 
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise EmbeddingMetadataError(f"{name} must be a positive int")
     return value
+
+
+def validate_reindex_modality(value: Any) -> str | None:
+    """Validate the optional modality scope of a reindex sweep.
+
+    ``None`` means the legacy, unscoped sweep.  A supplied value must be one
+    of the supported modalities; an empty string is not another spelling of
+    "omitted".
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise EmbeddingMetadataError(
+            "modality must be one of text, image, video (not blank)"
+        )
+    modality = value.strip()
+    if modality not in REINDEX_MODALITIES:
+        raise EmbeddingMetadataError(
+            f"unsupported modality {modality!r}; must be one of text, image, video"
+        )
+    return modality
 
 
 def validate_reindex_payload(spec: dict) -> dict:
@@ -127,6 +149,7 @@ def _stale_where(
     chunk_scheme: str | None,
     project_id: str | None,
     embedding_dim: int | None = None,
+    modality: str | None = None,
 ) -> tuple[str, list[Any]]:
     """The sweep's WHERE clause and its parameters (placeholders only)."""
     stale = [
@@ -149,7 +172,23 @@ def _stale_where(
     if project_id:
         where += " AND project_id = %s"
         params.append(project_id)
+    if modality is not None:
+        where += f" AND {_MODALITY_SQL}"
+        params.append(modality)
     return where, params
+
+
+# A stored metadata modality is authoritative. Without it, explicit non-text
+# kinds stay non-text and legacy text-bearing kinds fall back to text. This
+# predicate reads only stored columns and never downloads object bytes.
+_MODALITY_SQL = (
+    "(CASE WHEN NULLIF(metadata->>'modality', '') IS NOT NULL "
+    "THEN metadata->>'modality' "
+    "WHEN kind IN ('image', 'video') THEN kind "
+    "WHEN kind IN ('audio', 'binary') THEN kind "
+    "WHEN kind IN ('embedding', 'other') THEN kind "
+    "ELSE 'text' END = %s)"
+)
 
 
 # ADR-093 D-11 (wave F): an artifact that an unfinished job already holds
@@ -200,6 +239,7 @@ def select_stale_artifacts(
     chunk_scheme: str | None = None,
     project_id: str | None = None,
     embedding_dim: int | None = None,
+    modality: str | None = None,
     after: str | None = None,
     held_by: HeldBy | None = None,
     skip_failed: bool = False,
@@ -210,7 +250,11 @@ def select_stale_artifacts(
     (same-model re-chunk, ADR-093 D-11) — by its stamp or by any of its
     chunk rows; with ``project_id``, only that project's artifacts are
     swept. With ``embedding_dim``, a missing or different stored dimension
-    is stale too; an omitted dimension adds no dimension filter.
+    is stale too; an omitted dimension adds no dimension filter. With
+    ``modality`` uses non-blank ``metadata.modality`` when present. Without
+    it, explicit image/video/audio/binary/embedding/other kinds stay
+    non-text, and legacy text-bearing rows fall back to ``text``. Omitting
+    modality leaves the legacy WHERE clause and parameters unchanged.
 
     Keyset pages (wave F): ids come in ``artifact_id`` order, and ``after``
     starts the page past the previous page's last id, so one pass visits
@@ -220,10 +264,13 @@ def select_stale_artifacts(
     ``skip_failed``, artifacts this model and scheme failed permanently.
     """
     embedding_dim = validate_embedding_dim(embedding_dim)
+    modality = validate_reindex_modality(modality)
     model = str(target_model or "").strip()
     if not model:
         raise EmbeddingMetadataError("target_model must be non-empty")
-    where, params = _stale_where(model, chunk_scheme, project_id, embedding_dim)
+    where, params = _stale_where(
+        model, chunk_scheme, project_id, embedding_dim, modality
+    )
     if after is not None:
         where += " AND artifact_id > %s"
         params.append(after)
@@ -249,13 +296,17 @@ def count_failed_artifacts(
     *,
     chunk_scheme: str | None = None,
     project_id: str | None = None,
+    modality: str | None = None,
 ) -> int:
     """Stale artifacts a sweep with ``skip_failed`` passes over: those this
-    model and scheme failed permanently (reported, never silently dropped)."""
+    model and scheme failed permanently (reported, never silently dropped).
+    ``modality`` scopes the count to the same stored kind/metadata predicate
+    as the sweep; omitting it preserves the legacy aggregate count."""
+    modality = validate_reindex_modality(modality)
     model = str(target_model or "").strip()
     if not model:
         raise EmbeddingMetadataError("target_model must be non-empty")
-    where, params = _stale_where(model, chunk_scheme, project_id)
+    where, params = _stale_where(model, chunk_scheme, project_id, modality=modality)
     params += [model, chunk_scheme or _UNSTAMPED_SCHEME]
     cur = conn.cursor()
     cur.execute(
