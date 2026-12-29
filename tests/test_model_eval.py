@@ -16,6 +16,7 @@ from umrs.jobs.model_eval import (
     get_eval_registry,
 )
 from umrs.jobs.models import AttemptStatus, Job, JobAttempt, JobStatus, JobType, RestartPolicy
+from umrs.jobs.monitor import AttemptMonitor, CompositeStatusChecker
 
 
 def _job(spec: dict, job_id: str = "job-e1") -> Job:
@@ -368,7 +369,12 @@ class TestStatusChecker:
                 ),
             ):
                 await backend._execute(ctx)
-                result = await ModelEvalStatusChecker().check_status(_attempt(), _job({}))
+                checker = ModelEvalStatusChecker()
+                attempt = _attempt()
+                job = _job({})
+                result = await checker.check_status(attempt, job)
+                assert await registry.get(ctx.attempt_id) is ctx
+                await checker._post_commit_terminal_result(attempt, job, result)
             assert await registry.get(ctx.attempt_id) is None
             return result
 
@@ -405,7 +411,12 @@ class TestStatusChecker:
         async def register_and_check():
             await registry.register(ctx)
             with patch("umrs.jobs.model_eval.get_eval_registry", return_value=registry):
-                result = await ModelEvalStatusChecker().check_status(_attempt(), _job({}))
+                checker = ModelEvalStatusChecker()
+                attempt = _attempt()
+                job = _job({})
+                result = await checker.check_status(attempt, job)
+                assert await registry.get(ctx.attempt_id) is ctx
+                await checker._post_commit_terminal_result(attempt, job, result)
             assert await registry.get(ctx.attempt_id) is None
             return result
 
@@ -448,7 +459,12 @@ def test_failed_status_preserves_progress_metrics():
     async def register_and_check():
         await registry.register(ctx)
         with patch("umrs.jobs.model_eval.get_eval_registry", return_value=registry):
-            result = await ModelEvalStatusChecker().check_status(_attempt(), _job({}))
+            checker = ModelEvalStatusChecker()
+            attempt = _attempt()
+            job = _job({})
+            result = await checker.check_status(attempt, job)
+            assert await registry.get(ctx.attempt_id) is ctx
+            await checker._post_commit_terminal_result(attempt, job, result)
         assert await registry.get(ctx.attempt_id) is None
         return result
 
@@ -457,3 +473,114 @@ def test_failed_status_preserves_progress_metrics():
     assert result.status == "failed"
     assert result.exit_reason == "evaluation failed after partial results"
     assert result.metrics == ctx.progress
+
+
+def _terminal_eval_context(state):
+    ctx = _ctx()
+    ctx.progress = {
+        "status": state,
+        "rows_total": 2,
+        "rows_ok": 2,
+        "pass_count": 1,
+        "fail_count": 1,
+        "s3_key": (
+            "jobs/job-e1/attempt_1/eval_results.jsonl"
+            if state == "completed"
+            else "jobs/job-e1/attempt_1/partial-eval-results.jsonl"
+        ),
+        "size_bytes": 128,
+    }
+    if state == "failed":
+        ctx.progress["error"] = "evaluation failed after partial results"
+    elif state == "cancelled":
+        ctx.progress["cancel_reason"] = "stop requested"
+    return ctx
+
+
+def _assert_terminal_result(result, expected_status, progress):
+    assert result.status == expected_status
+    assert result.metrics == progress
+    if expected_status == "failed":
+        assert result.exit_reason == "evaluation failed after partial results"
+    elif expected_status == "cancelled":
+        assert result.exit_reason == "cancelled: stop requested"
+
+
+def _assert_succeeded_store_update(ctx, terminal_update):
+    committed_metrics = [call.kwargs["metrics"] for call in terminal_update.call_args_list]
+    assert committed_metrics == [ctx.progress, ctx.progress]
+
+
+def _assert_failed_store_update(terminal_update):
+    expected = "evaluation failed after partial results"
+    assert terminal_update.call_args_list[1].kwargs["exit_reason"] == expected
+
+
+def _assert_cancelled_store_update(attempt, ctx, store, terminal_update):
+    assert terminal_update.call_args_list[1].kwargs == {
+        "reason": "stop requested",
+        "attempt_id": attempt.attempt_id,
+    }
+    assert store.update_attempt_metrics.call_count == 2
+    expected_metrics = [(attempt.attempt_id, ctx.progress)] * 2
+    assert [call.args for call in store.update_attempt_metrics.call_args_list] == expected_metrics
+
+
+def _assert_terminal_store_update(state, attempt, ctx, store, terminal_update):
+    assert terminal_update.call_count == 2
+    if state == "completed":
+        _assert_succeeded_store_update(ctx, terminal_update)
+    elif state == "failed":
+        _assert_failed_store_update(terminal_update)
+    else:
+        _assert_cancelled_store_update(attempt, ctx, store, terminal_update)
+
+
+@pytest.mark.parametrize(
+    ("state", "expected_status", "store_method"),
+    [
+        ("completed", "succeeded", "mark_attempt_succeeded"),
+        ("failed", "failed", "mark_attempt_failed"),
+        ("cancelled", "cancelled", "cancel_job"),
+    ],
+)
+def test_terminal_context_is_consumed_only_after_monitor_commit(
+    state, expected_status, store_method
+):
+    registry = ModelEvalTaskRegistry()
+    ctx = _terminal_eval_context(state)
+    attempt = _attempt()
+    job = _job({})
+    checker = ModelEvalStatusChecker(eval_registry=registry)
+    composite = CompositeStatusChecker()
+    composite.register(JobType.MODEL_EVAL, checker)
+    store = MagicMock()
+    store.get_job.return_value = job
+    terminal_update = getattr(store, store_method)
+    terminal_update.side_effect = [RuntimeError("terminal store unavailable"), None]
+    remove = AsyncMock(wraps=registry.remove)
+    registry.remove = remove
+    monitor = AttemptMonitor(job_store=store, status_checker=composite)
+
+    async def exercise():
+        await registry.register(ctx)
+        with patch.object(monitor, "_autopin_result_artifacts"):
+            await monitor._check_attempt(attempt)
+            assert await registry.get(ctx.attempt_id) is ctx
+            remove.assert_not_awaited()
+
+            result = await checker.check_status(attempt, job)
+            _assert_terminal_result(result, expected_status, ctx.progress)
+
+            await monitor._check_attempt(attempt)
+            assert await registry.get(ctx.attempt_id) is None
+            remove.assert_awaited_once_with(attempt.attempt_id)
+
+            missing = await checker.check_status(attempt, job)
+            assert missing.status == "running"
+            remove.assert_awaited_once_with(attempt.attempt_id)
+
+    asyncio.run(exercise())
+
+    assert remove.await_count == 1
+    _assert_terminal_store_update(state, attempt, ctx, store, terminal_update)

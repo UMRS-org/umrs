@@ -171,3 +171,44 @@ def test_incremental_crawl_traverses_links_when_start_page_is_not_modified(
         "Tue, 02 Jan 2024 03:04:05 GMT",
     ]
     assert [document.url for document in documents] == [_LATER_URL]
+
+
+def test_max_pages_counts_only_allowed_domain_documents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    off_domain_url = "https://outside.test/off-domain"
+    first_url = "https://example.test/first"
+    second_url = "https://example.test/second"
+    pages = {
+        _START_URL: (
+            "<html><title>Home</title>"
+            f'<a href="{off_domain_url}">Outside</a>'
+            '<a href="/first">First</a><a href="/second">Second</a></html>'
+        ),
+        off_domain_url: "<html><title>Outside</title><p>Off domain</p></html>",
+        first_url: "<html><title>First</title><p>First page</p></html>",
+        second_url: "<html><title>Second</title><p>Second page</p></html>",
+    }
+    requests = []
+
+    def urlopen(request: urllib.request.Request, timeout: int) -> _Response:
+        assert timeout == 15
+        requests.append(request)
+        return _Response(pages[request.full_url])
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    config = _config()
+    config.settings["max_pages"] = 3
+
+    documents = list(WebCrawlConnector().fetch(config))
+
+    assert [document.url for document in documents] == [
+        _START_URL,
+        first_url,
+        second_url,
+    ]
+    assert [request.full_url for request in requests] == [
+        _START_URL,
+        first_url,
+        second_url,
+    ]

@@ -162,9 +162,10 @@ class WebCrawlConnector(Connector):
         )
 
         visited: set[str] = set()
+        accepted_pages = 0
         queue: deque[tuple[str, int]] = deque([(start_url, 0)])
 
-        while queue and len(visited) < max_pages:
+        while queue and accepted_pages < max_pages:
             url, depth = queue.popleft()
             if url in visited:
                 continue
@@ -180,7 +181,7 @@ class WebCrawlConnector(Connector):
                 checkpoint.last_sync if checkpoint else None,
                 depth,
                 max_depth,
-                len(visited) < max_pages,
+                accepted_pages < max_pages,
             )
             if raw is None:
                 continue
@@ -194,6 +195,7 @@ class WebCrawlConnector(Connector):
                 continue
 
             url_hash = hashlib.sha256(url.encode()).hexdigest()[:12]
+            accepted_pages += 1
             yield Document(
                 source_type=ConnectorType.WEB_CRAWL,
                 source_id=url_hash,

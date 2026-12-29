@@ -95,6 +95,10 @@ SIGNED_FIELDS: tuple[str, ...] = (
     "gpu_steps",
     "max_wall_seconds",
     "max_gpu_hours",
+    # ADR-139 D-3: each typed step's resolved topology by step name (None
+    # when no step is typed): nodes, GPUs per node, ranks, launcher and the
+    # totals. The three bounds above do not tell 2 x 4 GPUs from 4 x 2.
+    "step_topology",
     "expires_at",
 )
 #: A commit re-resolves these; any change refuses it as stale.
@@ -111,6 +115,8 @@ STALE_FIELDS: tuple[str, ...] = (
     "gpu_steps",
     "max_wall_seconds",
     "max_gpu_hours",
+    # ADR-139 D-3: another shape of the same totals is another allocation.
+    "step_topology",
 )
 
 _process_key: bytes | None = None
@@ -374,6 +380,18 @@ class WorkflowQuote:
     def max_gpu_hours(self) -> float:
         seconds = self.runs * sum(step.gpu_seconds for step in self.steps)
         return round(seconds / 3600.0, 4)
+
+    @property
+    def step_topology(self) -> dict[str, dict[str, Any]] | None:
+        """Each typed step's resolved topology by step name, as a plan
+        signs it (ADR-139 D-3); None when no step is typed, so the plan of
+        an untyped workflow says what it said before."""
+        typed = {
+            step.name: dict(step.topology)
+            for step in self.steps
+            if step.topology is not None
+        }
+        return typed or None
 
 
 def _env_int(name: str, default: int) -> int:
