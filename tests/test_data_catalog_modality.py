@@ -1,6 +1,8 @@
 """Tests for modality detection and text extraction."""
 
+import io
 import json
+import zipfile
 
 import pytest
 from umrs.data_catalog.extract import extract_content
@@ -76,3 +78,61 @@ def test_extract_json_summary():
     summary, text, tags = extract_content("out.json", json.dumps(payload).encode())
     assert "alpha" in summary or "experiment" in text
     assert "experiment" in tags or summary
+
+
+def _docx_bytes(document_xml: bytes) -> bytes:
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w") as package:
+        package.writestr("word/document.xml", document_xml)
+    return output.getvalue()
+
+
+def test_docx_text_is_extracted_for_catalog_search():
+    content = _docx_bytes(
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b"<w:body><w:p><w:r><w:t>Catalog searchable DOCX text.</w:t></w:r></w:p>"
+        b"</w:body></w:document>"
+    )
+
+    assert detect_modality("report.docx", content) == "document"
+    summary, text, tags = extract_content("report.docx", content)
+
+    assert text == "Catalog searchable DOCX text."
+    assert summary
+    assert tags == []
+
+
+def test_malformed_docx_is_an_extraction_failure():
+    summary, text, tags = extract_content("broken.docx", b"not a DOCX ZIP")
+
+    assert summary == ""
+    assert text == ""
+    assert tags == ["extract_failed"]
+
+
+def test_malformed_docx_after_text_cap_is_an_extraction_failure(monkeypatch):
+    monkeypatch.setenv("UMRS_DATA_CATALOG_MAX_DOCUMENT_TEXT_CHARS", "1000")
+    content = _docx_bytes(
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b"<w:body><w:p><w:r><w:t>" + b"x" * 1000 + b"</w:t></w:r></w:p>"
+    )
+
+    summary, text, tags = extract_content("broken.docx", content)
+
+    assert summary == ""
+    assert text == ""
+    assert tags == ["extract_failed"]
+
+
+def test_strict_docx_text_is_extracted():
+    content = _docx_bytes(
+        b'<w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main">'
+        b"<w:body><w:p><w:r><w:t>Strict DOCX text.</w:t></w:r></w:p>"
+        b"</w:body></w:document>"
+    )
+
+    summary, text, tags = extract_content("strict.docx", content)
+
+    assert text == "Strict DOCX text."
+    assert summary
+    assert tags == []
