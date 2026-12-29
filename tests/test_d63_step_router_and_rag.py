@@ -258,13 +258,13 @@ def test_rag_proxy_applies_project_data_class_gate(registry, monkeypatch):
     )
 
     shared = EndpointRegistry()
-    _row(shared, "system", "j-shared-pub", locality="public")
+    _row(shared, "system", "j-shared-pub", locality="public", access=["system"])
     with pytest.raises(HTTPException) as caught:
         rag_proxy._discover_rag_endpoint(shared, "p-sens")
     assert caught.value.status_code == 503
     assert "source_class_refused" in caught.value.detail
 
-    _row(shared, "system", "j-shared")
+    _row(shared, "system", "j-shared", access=["system"])
     assert rag_proxy._discover_rag_endpoint(shared, "p-sens") == (
         f"http://j-shared.host:{rag_proxy._RAG_PORT}"
     )
@@ -274,4 +274,21 @@ def test_rag_proxy_applies_project_data_class_gate(registry, monkeypatch):
     assert caught.value.status_code == 503
     assert caught.value.detail == (
         "No active endpoint available. Please provision an endpoint first."
+    )
+
+
+def test_rag_proxy_uses_only_shared_system_fallback(registry, monkeypatch):
+    monkeypatch.setattr(rag_proxy, "_RAG_DIRECT_URL", "")
+    _row(registry, "system", "j-private")
+
+    with pytest.raises(HTTPException) as caught:
+        rag_proxy._discover_rag_endpoint(registry, "p-sens")
+    assert caught.value.status_code == 503
+    assert caught.value.detail == (
+        "No active endpoint available. Please provision an endpoint first."
+    )
+
+    _row(registry, "system", "j-shared", access=["system"])
+    assert rag_proxy._discover_rag_endpoint(registry, "p-sens") == (
+        f"http://j-shared.host:{rag_proxy._RAG_PORT}"
     )
