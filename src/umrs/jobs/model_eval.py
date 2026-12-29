@@ -145,6 +145,8 @@ def _load_bench_file(bench_file: str, client: Any) -> list[dict[str, str]]:
         line = line.strip()
         if not line:
             continue
+        if len(rows) >= _MAX_INLINE_ROWS:
+            raise ValueError(f"bench_file capped at {_MAX_INLINE_ROWS} file rows")
         try:
             parsed = json.loads(line)
         except json.JSONDecodeError as exc:

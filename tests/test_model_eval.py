@@ -13,6 +13,7 @@ from umrs.jobs.model_eval import (
     ModelEvalStatusChecker,
     ModelEvalTaskRegistry,
     _build_context,
+    _load_bench_file,
     _score,
     get_eval_registry,
 )
@@ -407,6 +408,23 @@ def test_bench_file_preserves_expected_rows():
             "score": 1.0,
         }
     ]
+
+
+def test_file_backed_bench_rows_obey_inline_cap():
+    def load(text: str) -> list[dict[str, str]]:
+        body = MagicMock()
+        body.read.return_value = text.encode("utf-8")
+        client = MagicMock()
+        client.get_object.return_value = {"Body": body}
+        return _load_bench_file("s3://eval-bench/suite.jsonl", client)
+
+    rows = [{"prompt": f"prompt-{index}", "expected": f"answer-{index}"} for index in range(500)]
+    text = "\n\n" + "\n\n".join(json.dumps(row) for row in rows) + "\n"
+    assert load(text) == [{**row, "metric": ""} for row in rows]
+
+    rows.append({"prompt": "one row too many", "expected": "rejected"})
+    with pytest.raises(ValueError, match="bench_file capped at 500 file rows"):
+        load("\n".join(json.dumps(row) for row in rows))
 
 
 def test_malformed_bench_file_row_fails_explicitly():

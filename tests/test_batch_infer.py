@@ -14,6 +14,7 @@ from umrs.jobs.batch_infer import (
     BatchTaskContext,
     BatchTaskRegistry,
     _build_context,
+    _read_prompts_from_s3,
     get_batch_registry,
 )
 from umrs.jobs.models import (
@@ -202,6 +203,22 @@ def test_failed_batch_uploads_rows_completed_before_error():
         len(upload["Body"]),
         hashlib.sha256(expected_payload).hexdigest(),
     )
+
+
+def test_file_backed_prompt_rows_obey_inline_cap():
+    def load(text: str) -> list[str]:
+        body = MagicMock()
+        body.read.return_value = text.encode("utf-8")
+        client = MagicMock()
+        client.get_object.return_value = {"Body": body}
+        return _read_prompts_from_s3("s3://prompt-bucket/prompts.jsonl", client)
+
+    prompts = [f"prompt-{index}" for index in range(499)] + ["plain prompt"]
+    lines = [json.dumps({"prompt": prompt}) for prompt in prompts[:-1]] + [prompts[-1]]
+    assert load("\n\n" + "\n\n".join(lines) + "\n") == prompts
+
+    with pytest.raises(ValueError, match="prompts_ref capped at 500 file rows"):
+        load("\n".join([*lines, "one prompt too many"]))
 
 
 def test_batch_results_record_sha256():
