@@ -73,8 +73,8 @@ class CertificationResult:
     invalidated_reason: str = ""
 
     def is_valid_for(self, launcher_fingerprint: str) -> bool:
-        """Check if this certification is valid for a given LauncherStack."""
-        if self.invalidated_at:
+        """Check if this certification passed and is valid for a LauncherStack."""
+        if self.invalidated_at or not self.smoke_test_passed:
             return False
         return self.launcher_fingerprint == launcher_fingerprint
 

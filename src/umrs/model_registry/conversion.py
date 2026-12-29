@@ -72,6 +72,29 @@ def _validated_output(entry: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _validated_unique_outputs(
+    entries: Iterable[Mapping[str, Any]],
+    *,
+    non_mapping_error: Exception,
+) -> list[dict[str, Any]]:
+    """Validate a nonempty output set with unique relative paths."""
+    entries = list(entries)
+    if not entries:
+        raise ValueError("conversion result manifest requires at least one output")
+
+    validated_outputs = []
+    seen_paths = set()
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            raise non_mapping_error
+        output = _validated_output(entry)
+        if output["path"] in seen_paths:
+            raise ValueError(f"duplicate conversion output path: {output['path']}")
+        seen_paths.add(output["path"])
+        validated_outputs.append(output)
+    return validated_outputs
+
+
 def _file_sha256_and_size(path: Path) -> tuple[str, int]:
     """Hash an output while streaming it, and count the bytes that were read."""
     digest = hashlib.sha256()
@@ -375,21 +398,10 @@ class ConversionPipeline:
             entries = list(outputs)
         except TypeError as exc:
             raise ValueError("outputs must be an iterable of mappings") from exc
-        if not entries:
-            raise ValueError("conversion result manifest requires at least one output")
-
-        validated_outputs = []
-        seen_paths = set()
-        for entry in entries:
-            if not isinstance(entry, Mapping):
-                raise ValueError(  # noqa: TRY004 - one public validation error type
-                    "each conversion output must be a mapping"
-                )
-            output = _validated_output(entry)
-            if output["path"] in seen_paths:
-                raise ValueError(f"duplicate conversion output path: {output['path']}")
-            seen_paths.add(output["path"])
-            validated_outputs.append(output)
+        validated_outputs = _validated_unique_outputs(
+            entries,
+            non_mapping_error=ValueError("each conversion output must be a mapping"),
+        )
 
         validated_outputs.sort(key=lambda output: output["path"])
         return {
@@ -410,10 +422,11 @@ class ConversionPipeline:
         outputs = manifest.get("outputs")
         if isinstance(outputs, (str, bytes)) or not isinstance(outputs, Iterable):
             raise TypeError("manifest outputs must be an iterable of mappings")
-        for entry in outputs:
-            if not isinstance(entry, Mapping):
-                raise TypeError("each manifest output must be a mapping")
-            output = _validated_output(entry)
+        validated_outputs = _validated_unique_outputs(
+            outputs,
+            non_mapping_error=TypeError("each manifest output must be a mapping"),
+        )
+        for output in validated_outputs:
             relative_path = output["path"]
             path = (root / relative_path).resolve()
             if not path.is_relative_to(root):
