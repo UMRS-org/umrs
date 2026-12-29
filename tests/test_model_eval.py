@@ -69,6 +69,11 @@ class TestScore:
         assert _score("regex", "(", "anything") == 0.0  # invalid pattern never scores
 
 
+def test_regex_metric_requires_full_match():
+    assert _score("regex", "tell", "tell me more") == 0.0
+    assert _score("regex", r"tell me more", "tell me more") == 1.0
+
+
 class TestBuildContext:
     def test_requires_target_model(self):
         with pytest.raises(ValueError, match="requires spec.target_model"):

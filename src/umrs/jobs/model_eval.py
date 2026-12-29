@@ -87,7 +87,7 @@ def _score(metric: str, expected: str, output: str) -> float:
         return 1.0 if expected.strip() in output else 0.0
     if metric == "regex":
         try:
-            return 1.0 if re.match(expected.strip(), output.strip()) else 0.0
+            return 1.0 if re.fullmatch(expected.strip(), output.strip()) else 0.0
         except re.error:
             return 0.0
     return 0.0
