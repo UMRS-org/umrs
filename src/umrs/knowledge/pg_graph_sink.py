@@ -259,6 +259,7 @@ class PgGraphSink:
             project_id=project_id,
             label=label,
             node_type=node_type,
+            node_class=node_type,
             content={
                 "artifact_id": artifact_id,
                 "artifact_type": artifact_type,
@@ -375,6 +376,7 @@ class PgGraphSink:
                     source_id=node_id,
                     target_id=_node_id_for_dep(value, ""),
                     relation_type=relation,
+                    relation_class=relation,
                     content={
                         "dep_name": value,
                         "ir_id": ir.ir_id,
