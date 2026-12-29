@@ -8,6 +8,7 @@ import pytest
 from test_job_plans import _h as job_headers
 from test_job_plans import _plan as job_plan
 from test_job_plans import server as job_server  # noqa: F401
+from test_workflow_plans import SECRET as WORKFLOW_SECRET
 from test_workflow_plans import _h as workflow_headers
 from test_workflow_plans import _level, wf  # noqa: F401
 from test_workflow_plans import _plan as workflow_plan
@@ -263,6 +264,33 @@ def test_agent_cannot_use_approval_to_commit_a_human_workflow_plan(wf):  # noqa:
         approval=_approval(plan),
     )
     _refused(response, "workflows", "plan_mismatch")
+    assert store.jobs == {}
+
+
+def test_workflow_plan_expires_with_its_scope_token(wf, monkeypatch):  # noqa: F811
+    from umrs.scopes.tokens import issue
+
+    client, store, _ = wf
+    token, claims = issue(
+        user="alice",
+        project="proj-a",
+        path="s-short",
+        grants=("workflow:relax",),
+        secret=WORKFLOW_SECRET,
+        ttl=60,
+    )
+    plan = workflow_plan(client, **AGENT_HEADERS, **{"x-r4-scope": token})
+    assert plan["signed"]["expires_at"] == workflow_plans.expires_at_iso(claims.exp, ttl=0)
+
+    monkeypatch.setattr(workflow_plans.time, "time", lambda: claims.exp + 1)
+    response = _commit(
+        client,
+        "/umrs/workflows/relax/commit",
+        plan,
+        headers=workflow_headers(),
+        approval=_approval(plan),
+    )
+    _refused(response, "workflows", "plan_expired")
     assert store.jobs == {}
 
 

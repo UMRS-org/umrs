@@ -271,13 +271,15 @@ def expires_at_iso(now: float, ttl: int = PLAN_TTL_SECONDS) -> str:
 
 
 def sign_plan(
-    fields: dict[str, Any], *, now: float | None = None
+    fields: dict[str, Any], *, now: float | None = None, not_after: float | None = None
 ) -> tuple[dict[str, Any], str, str]:
     """``(signed, digest, plan_id)`` for *fields* plus a fresh ``expires_at``.
 
     Attribution is always present in the canonical payload.  Older callers
     of this pure helper that do not provide it describe a human request with
     no session; the HTTP plan route supplies its verified values explicitly.
+    ``not_after`` caps the usual lifetime, for example at a scope token's
+    expiry, without adding another field to the signed plan.
     """
     issued = time.time() if now is None else now
     signed = {name: fields.get(name) for name in SIGNED_FIELDS[:-1]}
@@ -285,7 +287,10 @@ def sign_plan(
     signed["origin_session_id"] = fields.get("origin_session_id")
     if fields.get("scope") is not None:
         signed["scope"] = fields["scope"]
-    signed["expires_at"] = expires_at_iso(issued)
+    expiry = issued + PLAN_TTL_SECONDS
+    if not_after is not None:
+        expiry = min(expiry, not_after)
+    signed["expires_at"] = expires_at_iso(expiry, ttl=0)
     digest = plan_digest(signed)
     return signed, digest, plan_id_for(digest)
 

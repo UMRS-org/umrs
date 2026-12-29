@@ -2606,7 +2606,8 @@ def _approved_plan_scope(
 
     The approver must not present the agent's work-level token: that token
     would make the request an agent request.  The plan signature binds the
-    scope, while the existing revocation store still fails closed.
+    scope and its expiry cannot outlive that token, while the existing
+    revocation store still fails closed.
     """
     scope = signed.get("scope")
     if scope is None:
@@ -3084,7 +3085,9 @@ def plan_workflow(
     plan_fields = _plan_fields(resolved, quote, manifest)
     if resolved.scope is not None:
         plan_fields["scope"] = resolved.scope
-    signed, digest, plan_id = sign_plan(plan_fields)
+    signed, digest, plan_id = sign_plan(
+        plan_fields, not_after=claims.exp if claims is not None else None
+    )
     return {
         "status": "ok",
         "plan_id": plan_id,
