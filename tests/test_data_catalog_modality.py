@@ -2,6 +2,7 @@
 
 import json
 
+import pytest
 from umrs.data_catalog.extract import extract_content
 from umrs.data_catalog.modality import detect_modality, filename_signals
 
@@ -16,6 +17,18 @@ def test_detect_modality_json():
 
 def test_detect_modality_pdf_magic():
     assert detect_modality("doc.pdf", b"%PDF-1.4\n") == "document"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"BM\x00\x00\x00\x00",
+        b"II*\x00\x00\x00\x00\x00",
+        b"MM\x00*\x00\x00\x00\x00",
+    ],
+)
+def test_bmp_and_tiff_magic_bytes_are_images(content):
+    assert detect_modality("image", content) == "image"
 
 
 def test_riff_wave_magic_is_audio_without_a_filename_suffix():

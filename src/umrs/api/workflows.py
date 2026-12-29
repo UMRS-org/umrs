@@ -2949,6 +2949,7 @@ def _plan_fields(
         "gpu_steps": quote.gpu_steps,
         "max_wall_seconds": quote.max_wall_seconds,
         "max_gpu_hours": quote.max_gpu_hours,
+        "step_topology": quote.step_topology,
     }
 
 
