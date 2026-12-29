@@ -38,6 +38,8 @@ STORE_CONSUMER_CENSUS = {
     "api/step_images.py": "follows_binding",
     # Knowledge graph, understand and verify resolve the request project's store.
     "api/knowledge.py": "follows_binding",
+    # Catalog object reads resolve the request project's store.
+    "api/catalog.py": "follows_binding",
     # ADR-110 I2d: the check worker uses the same resolver for its object read.
     "step_images/check_job.py": "follows_binding",
     # Alpha M-3: one head_object per object through the file API's
@@ -103,6 +105,7 @@ BINDING_FOLLOWER_RESOLVERS = {
     "api/files.py": "resolve_bucket_store",
     "api/step_images.py": "resolve_bucket_store",
     "api/knowledge.py": "resolve_bucket_store",
+    "api/catalog.py": "project_s3_config",
     "step_images/check_job.py": "resolve_bucket_store",
     "api/media.py": "resolve_bucket_store",
     "api/model_workflow.py": "resolve_bucket_store",
