@@ -116,6 +116,12 @@ class IntakePolicy:
     blocked_extensions: tuple[str, ...] = _DEFAULT_BLOCKED_EXTENSIONS
     custom_patterns: tuple[tuple[str, str], ...] = ()
 
+    def __post_init__(self) -> None:
+        self.blocked_extensions = tuple(
+            (extension if extension.startswith(".") else f".{extension}").lower()
+            for extension in self.blocked_extensions
+        )
+
     def scan_patterns(self) -> tuple[tuple[str, re.Pattern], ...]:
         if not self.custom_patterns:
             return _SECRET_PATTERNS
