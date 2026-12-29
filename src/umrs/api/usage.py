@@ -112,6 +112,27 @@ def _decorate_summary_rows(rows: list[dict]) -> list[dict]:
     return rows
 
 
+def _decorate_record_rows(rows: list[dict]) -> list[dict]:
+    """Attach rate-based cost estimates to raw usage records."""
+    from umrs.billing.cost_model import compute_cost, load_pricing
+
+    pricing = load_pricing()
+    for row in rows:
+        rates = pricing.rates_for(row.get("model") or "")
+        breakdown = compute_cost(
+            prompt_tokens=int(row.get("prompt_tokens") or 0),
+            completion_tokens=int(row.get("completion_tokens") or 0),
+            cached_read_tokens=int(row.get("cached_read_tokens") or 0),
+            cached_write_tokens=int(row.get("cached_write_tokens") or 0),
+            reasoning_tokens=int(row.get("reasoning_tokens") or 0),
+            audio_tokens=int(row.get("audio_tokens") or 0),
+            rates=rates,
+        )
+        row["estimated_cost_usd"] = breakdown["total_cost"]
+        row["cost_breakdown"] = breakdown
+    return rows
+
+
 # ------------------------------------------------------------------
 # GET /umrs/usage/me — own usage summary
 # ------------------------------------------------------------------
@@ -206,6 +227,7 @@ async def usage_records(
         limit=limit,
         offset=offset,
     )
+    rows = _decorate_record_rows(rows)
     return {"records": rows, "limit": limit, "offset": offset}
 
 
