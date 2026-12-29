@@ -17,6 +17,7 @@ def _make_registry_with_endpoint(
     job_id: str = "job-1",
     host: str = "compute-01",
     port: int = 11434,
+    metadata: dict[str, object] | None = None,
 ) -> EndpointRegistry:
     registry = EndpointRegistry()
     registry.register(
@@ -26,6 +27,7 @@ def _make_registry_with_endpoint(
         host=host,
         port=port,
         backend="slurm",
+        metadata=metadata,
     )
     registry.mark_ready(job_id)
     return registry
@@ -316,11 +318,13 @@ def test_get_document_endpoint(monkeypatch):
 
 
 def test_rag_falls_back_to_system_endpoints(monkeypatch):
-    """If no project endpoint, should try system tier endpoints."""
+    """If no project endpoint, should try an explicitly shared system endpoint."""
     # The endpoint corpus answers only under the endpoint facade (K1.3: the
     # central default lists the spine; tests/test_k1_spine_listing_pg.py).
     monkeypatch.setenv("UMRS_RAG_UPLOAD_FACADE", "endpoint")
-    registry = _make_registry_with_endpoint(project_id="system")
+    registry = _make_registry_with_endpoint(
+        project_id="system", metadata={"access": ["system"]}
+    )
     client = _create_client(registry)
 
     async def fake_get(self, url, **kwargs):

@@ -26,10 +26,13 @@ from umrs.knowledge.access_scope import (
 )
 from umrs.orchestrator.endpoint_registry import (
     EndpointRegistry,
-    EndpointStatus,
     get_registry,
 )
-from umrs.orchestrator.registry_route import RegistryRouteRefused, resolve_candidates
+from umrs.orchestrator.registry_route import (
+    RegistryRouteRefused,
+    registry_rows,
+    resolve_candidates,
+)
 from umrs.rag.corpus_access import get_corpus_access_store, shared_corpus_readable
 from umrs.scopes.visibility import ReadScope
 
@@ -490,17 +493,7 @@ def _discover_rag_endpoint(
     if _RAG_DIRECT_URL:
         return _RAG_DIRECT_URL.rstrip("/")
 
-    endpoints = registry.list_all(
-        project_id=project_id,
-        status_filter=[EndpointStatus.READY, EndpointStatus.DEGRADED],
-    )
-
-    if not endpoints:
-        # Try system-tier endpoints
-        endpoints = registry.list_all(
-            project_id="system",
-            status_filter=[EndpointStatus.READY, EndpointStatus.DEGRADED],
-        )
+    endpoints = registry_rows(project_id, role="any", registry=registry)
 
     if not endpoints:
         raise_typed(
