@@ -195,10 +195,11 @@ class Db:
         return "INSERT 0 1"
 
     def upsert_vector(self, args: tuple) -> str:
-        node_id, model, _dim, literal, content_hash = args
+        node_id, model, _dim, literal, content_hash, modality = args
         self.vectors[(node_id, model)] = {
             "embedding": json.loads(literal),
             "content_hash": content_hash,
+            "modality": modality,
         }
         return "INSERT 0 1"
 

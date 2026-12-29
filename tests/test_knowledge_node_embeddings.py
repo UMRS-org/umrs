@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 
 from umrs.knowledge.store import KnowledgeStore
+from umrs.migrations import get_migration_files
 
 
 class _Conn:
@@ -66,9 +67,55 @@ def test_upsert_node_embedding_emits_cast_and_conflict():
     assert "knowledge_node_embeddings" in sql
     assert "$4::vector" in sql
     assert "ON CONFLICT (node_id, model_name)" in sql
-    node_id, model, dim, vec, h = params
+    node_id, model, dim, vec, h, modality = params
     assert (node_id, model, dim, h) == ("doc-1-chunk0", "e5-large", 3, "abc123")
     assert vec == "[0.5,0.25,-1.0]"
+    assert modality == "text"
+
+
+def test_node_embedding_modality_migration():
+    migration = dict(get_migration_files())["0188"]
+    assert migration.name == "0188_knowledge_node_embedding_modality.sql"
+    sql = "\n".join(
+        line for line in migration.read_text().splitlines() if not line.lstrip().startswith("--")
+    )
+    normalized = " ".join(sql.split())
+    assert (
+        "ALTER TABLE knowledge_node_embeddings "
+        "ADD COLUMN IF NOT EXISTS modality TEXT NOT NULL DEFAULT 'text'" in normalized
+    )
+
+
+def test_upsert_node_embedding_records_modality():
+    conn = _Conn()
+    store = KnowledgeStore(_Pool(conn))
+    _run(
+        store.upsert_node_embedding(
+            "node-image-1",
+            "image-encoder",
+            [0.5, 0.25, -1.0],
+            content_hash="image-hash",
+            modality="image",
+        )
+    )
+
+    sql, params = conn.executed[0]
+    normalized = " ".join(sql.split())
+    assert "(node_id, model_name, dimension, embedding, content_hash, modality)" in normalized
+    assert "VALUES ($1, $2, $3, $4::vector, $5, $6)" in normalized
+    assert "modality = EXCLUDED.modality" in normalized
+    assert params == (
+        "node-image-1",
+        "image-encoder",
+        3,
+        "[0.5,0.25,-1.0]",
+        "image-hash",
+        "image",
+    )
+
+    _run(store.upsert_node_embedding("node-text-1", "text-encoder", [1.0, 0.0]))
+    _, default_params = conn.executed[1]
+    assert default_params[-1] == "text"
 
 
 def test_nearest_node_ids_scopes_by_project_and_model():
