@@ -178,6 +178,32 @@ def test_incremental_issues_follow_all_pages(monkeypatch):
     ]
 
 
+def test_github_issue_pages_respect_max_pages(monkeypatch):
+    connector = GitHubConnector()
+    monkeypatch.setattr(connector, "_fetch_tree", lambda *_args: [])
+    pages = {
+        1: [_issue(number) for number in range(1, 101)],
+        2: [_issue(number) for number in range(101, 201)],
+    }
+    requested_pages = []
+
+    def request(_path, _token, params):
+        page = int(params["page"])
+        requested_pages.append(page)
+        return pages[page]
+
+    monkeypatch.setattr(connector, "_request", request)
+    config = _tree_config()
+    config.settings.update(include_issues=True, max_pages=1)
+
+    documents = list(connector.fetch(config))
+
+    assert requested_pages == [1]
+    assert [document.metadata["issue_number"] for document in documents] == list(
+        range(1, 101)
+    )
+
+
 def test_incremental_issue_page_failure_propagates(monkeypatch):
     connector = GitHubConnector()
     failure = RuntimeError("GitHub issue page request failed")

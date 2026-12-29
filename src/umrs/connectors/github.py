@@ -172,13 +172,46 @@ class GitHubConnector(Connector):
 
         # Optionally fetch issues
         if include_issues:
-            yield from self._fetch_issues(repo, token, checkpoint)
+            yield from self._fetch_issues(
+                repo,
+                token,
+                checkpoint,
+                max_pages=config.settings.get("max_pages"),
+            )
+
+    @staticmethod
+    def _issue_document(repo: str, issue: dict[str, Any]) -> Document:
+        body = issue.get("body") or ""
+        title = issue.get("title", "")
+        number = issue.get("number", 0)
+        updated_at = issue.get("updated_at")
+        last_modified = (
+            datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+            if updated_at
+            else None
+        )
+        return Document(
+            source_type=ConnectorType.GITHUB,
+            source_id=f"{repo}/issues/{number}",
+            title=f"Issue #{number}: {title}",
+            content=f"# {title}\n\n{body}",
+            content_type="text/markdown",
+            metadata={
+                "repo": repo,
+                "issue_number": number,
+                "labels": [l.get("name", "") for l in issue.get("labels", [])],
+                "state": issue.get("state", "open"),
+            },
+            url=issue.get("html_url", ""),
+            last_modified=last_modified,
+        )
 
     def _fetch_issues(
         self,
         repo: str,
         token: str,
         checkpoint: SyncCheckpoint | None = None,
+        max_pages: int | None = None,
     ) -> Iterator[Document]:
         """Fetch open and closed issues as documents."""
         params: dict[str, str] = {
@@ -192,46 +225,24 @@ class GitHubConnector(Connector):
 
         page = 1
         seen_issue_pages: set[str] = set()
-        page_params = {**params, "page": str(page)}
-        issues = self._request(f"/repos/{repo}/issues", token, page_params)
-        issue_page = json.dumps(issues, sort_keys=True)
-        while issue_page not in seen_issue_pages:
+        fetched_pages = 0
+        while max_pages is None or fetched_pages < max_pages:
+            page_params = {**params, "page": str(page)}
+            issues = self._request(f"/repos/{repo}/issues", token, page_params)
+            fetched_pages += 1
+            issue_page = json.dumps(issues, sort_keys=True)
+            if issue_page in seen_issue_pages:
+                break
             seen_issue_pages.add(issue_page)
 
             for issue in issues:
                 if issue.get("pull_request"):
                     continue  # Skip PRs in issue list
-                body = issue.get("body") or ""
-                title = issue.get("title", "")
-                number = issue.get("number", 0)
-                updated_at = issue.get("updated_at")
-                last_modified = (
-                    datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
-                    if updated_at
-                    else None
-                )
-                yield Document(
-                    source_type=ConnectorType.GITHUB,
-                    source_id=f"{repo}/issues/{number}",
-                    title=f"Issue #{number}: {title}",
-                    content=f"# {title}\n\n{body}",
-                    content_type="text/markdown",
-                    metadata={
-                        "repo": repo,
-                        "issue_number": number,
-                        "labels": [l.get("name", "") for l in issue.get("labels", [])],
-                        "state": issue.get("state", "open"),
-                    },
-                    url=issue.get("html_url", ""),
-                    last_modified=last_modified,
-                )
+                yield self._issue_document(repo, issue)
 
             if len(issues) < 100:
                 break
             page += 1
-            page_params = {**params, "page": str(page)}
-            issues = self._request(f"/repos/{repo}/issues", token, page_params)
-            issue_page = json.dumps(issues, sort_keys=True)
 
     def document_checkpoint_cursor(self, document: Document) -> str | None:
         """Use GitHub issue update timestamps as incremental cursors."""
