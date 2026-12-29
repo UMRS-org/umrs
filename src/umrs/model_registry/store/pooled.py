@@ -42,6 +42,7 @@ READ_METHODS = frozenset(
         "get_model_versions",
         "get_policy",
         "get_policy_by_model_name",
+        "list_certifications",
         "list_models",
         "list_models_with_reasons",
         "list_policies",

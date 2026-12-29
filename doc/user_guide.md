@@ -680,6 +680,25 @@ step and in a step's own `resources` object as that step's request:
   object takes no key besides the fields above (a step's block) or those and
   the untyped ones (the top level, with `extra` empty).
 
+**How a step of several ranks runs** *(2026-12-29: the job script is in the
+code; no site profile offers it yet, so such a step is still refused.)*
+
+- One attempt is one Slurm job: `--nodes`, `--ntasks-per-node`,
+  `--cpus-per-task` and the GPUs of a node. One `srun` in it starts every
+  rank; there is never a job per rank.
+- Each rank is its own container with the step's posture and the same code.
+  It reads its place from its environment: `UMRS_STEP_RANK` (0 to
+  `UMRS_STEP_WORLD_SIZE` − 1), `UMRS_STEP_NODE_INDEX`, `UMRS_STEP_NODE_COUNT`,
+  `UMRS_STEP_LOCAL_RANK`, `UMRS_STEP_RANKS_PER_NODE`, `UMRS_STEP_GPUS_PER_NODE`
+  and `UMRS_STEP_RANK0_HOST` (where rank 0 runs, to meet there).
+- Rank 0 writes the step's reply. What the other ranks return is dropped;
+  they share `out/` with rank 0.
+- A rank that fails ends the others, and the step fails.
+- The partition's profile must offer the nodes, the launcher, the
+  parallelism and a network on which ranks reach each other. Today the lane
+  can start `launcher: srun` with `parallelism: tasks` only; an MPI world is
+  refused by name. A step with a routed model endpoint runs as one rank.
+
 ### 8.3 Register in UMRS
 
 Add to your model configuration (the same JSON where you define SAM3, HMAE, etc.):

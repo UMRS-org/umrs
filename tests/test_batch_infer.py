@@ -168,6 +168,35 @@ class TestExecuteLoop:
         assert "cancelled" in ctx.progress["cancel_reason"]
 
 
+def test_failed_batch_uploads_rows_completed_before_error():
+    ctx = _ctx()
+    first_row = {"ok": True, "output": "first answer", "usage": {}}
+    config = MagicMock()
+    config.bucket = "test-results"
+    client = config.get_client.return_value
+
+    with (
+        patch("umrs.jobs.batch_infer.get_s3_config", return_value=config),
+        patch("umrs.jobs.batch_infer._iter_s3_prompts", return_value=["first", "second"]),
+        patch(
+            "umrs.jobs.batch_infer._run_one_row",
+            new=AsyncMock(side_effect=[first_row, RuntimeError("second row exploded")]),
+        ),
+    ):
+        asyncio.run(BatchInferBackend()._execute(ctx))
+
+    assert ctx.progress["status"] == "failed"
+    assert ctx.progress["error"] == "second row exploded"
+    assert ctx.progress["rows_done"] == 1
+    expected_key = "jobs/job-b1/attempt_1/results.jsonl"
+    assert ctx.progress["s3_key"] == expected_key
+    client.put_object.assert_called_once()
+    upload = client.put_object.call_args.kwargs
+    assert upload["Key"] == expected_key
+    assert upload["Body"].count(b"\n") == 1
+    assert ctx.progress["size_bytes"] == len(upload["Body"])
+
+
 class TestStatusChecker:
     def test_unknown_stays_running(self):
         checker = BatchInferStatusChecker()

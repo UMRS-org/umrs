@@ -100,6 +100,7 @@ class CertificationResult:
             "smoke_test_duration_ms": self.smoke_test_duration_ms,
             "smoke_test_output_hash": self.smoke_test_output_hash,
             "smoke_test_prompt": self.smoke_test_prompt,
+            "smoke_test_messages": self.smoke_test_messages,
             "certified_at": self.certified_at,
             "tester": self.tester,
             "notes": self.notes,

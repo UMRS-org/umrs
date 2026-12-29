@@ -148,12 +148,7 @@ class ConfluenceConnector(Connector):
 
         while True:
             url = _request_url(base_url, space_key, last_sync, start, limit)
-
-            try:
-                data = self._api_get(url, email, api_token)
-            except Exception as exc:
-                logger.error("Confluence API error: %s", exc)
-                break
+            data = self._api_get(url, email, api_token)
 
             results = data.get("results", [])
             if not results:

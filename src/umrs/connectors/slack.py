@@ -220,7 +220,11 @@ class SlackConnector(Connector):
             },
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode())
+            data = json.loads(resp.read().decode())
+        if data.get("ok") is False:
+            error = data.get("error", "unknown_error")
+            raise RuntimeError(f"Slack API error: {error}")
+        return data
 
 
 register_connector(SlackConnector())

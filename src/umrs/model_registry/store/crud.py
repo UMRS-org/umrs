@@ -952,6 +952,26 @@ class ModelStore:
             row = cur.fetchone()
         return CertificationResult.from_row(row) if row is not None else None
 
+    def list_certifications(
+        self, model_id: str, limit: int = 100, offset: int = 0
+    ) -> list[CertificationResult]:
+        """Return one model's certification history, newest first."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT cert_id, model_id, model_name, launcher_fingerprint,
+                       sif_version, sif_sha256, certified_config, smoke_test_result,
+                       certified_at, tester, notes, invalidated_at, invalidated_reason
+                FROM model_certifications
+                WHERE model_id = %s
+                ORDER BY certified_at DESC, cert_id DESC
+                LIMIT %s OFFSET %s
+                """,
+                (model_id, limit, offset),
+            )
+            rows = cur.fetchall()
+        return [CertificationResult.from_row(row) for row in rows]
+
     def invalidate_certification(
         self, model_id: str, cert_id: str, reason: str
     ) -> CertificationResult | None:

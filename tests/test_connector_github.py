@@ -6,12 +6,13 @@ import io
 import json
 from datetime import datetime, timezone
 
+import pytest
 from umrs.connectors import SyncCheckpoint
 from umrs.connectors.github import GitHubConnector
 
 
 def test_incremental_issues_include_closed_and_encode_since(monkeypatch):
-    checkpoint_time = datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    checkpoint_cursor = "2024-01-02T03:04:05+00:00"
     issues = [
         {
             "number": 1,
@@ -49,7 +50,7 @@ def test_incremental_issues_include_closed_and_encode_since(monkeypatch):
         GitHubConnector()._fetch_issues(
             "owner/repo",
             "token",
-            SyncCheckpoint(connector_name="github", last_sync=checkpoint_time),
+            SyncCheckpoint(connector_name="github", cursor=checkpoint_cursor),
         )
     )
 
@@ -81,3 +82,115 @@ def test_issues_without_checkpoint_keep_pagination_and_omit_since(monkeypatch):
     assert requests[0].full_url == (
         "https://api.github.com/repos/owner/repo/issues?state=all&per_page=100&sort=updated"
     )
+
+
+def test_github_issue_sync_uses_checkpoint_cursor(monkeypatch):
+    connector = GitHubConnector()
+    checkpoint = SyncCheckpoint(
+        connector_name="github",
+        last_sync=datetime(2023, 12, 31, 23, 59, 59, tzinfo=timezone.utc),
+        cursor="2024-01-02T03:04:05Z",
+    )
+    issues = [
+        {
+            "number": 1,
+            "title": "First page issue",
+            "body": "first body",
+            "state": "open",
+            "updated_at": "2024-01-02T03:05:00Z",
+            "labels": [],
+        },
+        {
+            "number": 2,
+            "title": "Second page issue",
+            "body": "second body",
+            "state": "closed",
+            "updated_at": "2024-01-02T03:06:00Z",
+            "labels": [],
+        },
+    ]
+    requests = []
+
+    def request(path, token, params=None):
+        requests.append((path, token, params))
+        return issues
+
+    monkeypatch.setattr(connector, "_request", request)
+
+    documents = list(connector._fetch_issues("owner/repo", "token", checkpoint))
+
+    assert requests == [
+        (
+            "/repos/owner/repo/issues",
+            "token",
+            {
+                "state": "all",
+                "per_page": "100",
+                "sort": "updated",
+                "since": "2024-01-02T03:04:05Z",
+            },
+        )
+    ]
+    assert [connector.document_checkpoint_cursor(document) for document in documents] == [
+        "2024-01-02T03:05:00+00:00",
+        "2024-01-02T03:06:00+00:00",
+    ]
+
+
+def test_github_issue_checkpoint_without_cursor_keeps_full_sync(monkeypatch):
+    connector = GitHubConnector()
+    checkpoint = SyncCheckpoint(
+        connector_name="github",
+        last_sync=datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+    )
+    requests = []
+
+    def request(path, token, params=None):
+        requests.append((path, token, params))
+        return []
+
+    monkeypatch.setattr(connector, "_request", request)
+
+    assert list(connector._fetch_issues("owner/repo", "token", checkpoint)) == []
+    assert requests == [
+        (
+            "/repos/owner/repo/issues",
+            "token",
+            {"state": "all", "per_page": "100", "sort": "updated"},
+        )
+    ]
+
+
+def test_github_issue_failure_is_not_a_successful_empty_sync(monkeypatch):
+    connector = GitHubConnector()
+    failure = RuntimeError("GitHub issue request failed")
+
+    def request(path, token, params=None):
+        raise failure
+
+    monkeypatch.setattr(connector, "_request", request)
+
+    with pytest.raises(RuntimeError) as caught:
+        list(connector._fetch_issues("owner/repo", "token"))
+
+    assert caught.value is failure
+
+
+def test_github_tree_failure_is_not_a_successful_empty_sync(monkeypatch):
+    connector = GitHubConnector()
+    requests = []
+    failure = RuntimeError("GitHub tree request failed")
+
+    def request(path, token, params=None):
+        requests.append((path, token, params))
+        raise failure
+
+    monkeypatch.setattr(connector, "_request", request)
+
+    with pytest.raises(RuntimeError) as caught:
+        connector._fetch_tree("owner/repo", "token", "main")
+
+    assert caught.value is failure
+    assert requests == [
+        ("/repos/owner/repo/git/trees/main", "token", {"recursive": "1"})
+    ]

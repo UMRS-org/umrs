@@ -83,8 +83,8 @@ async def _check_status(is_batch, registry, attempt, job):
     if is_batch:
         checker = BatchInferStatusChecker(batch_registry=registry)
         return await checker.check_status(attempt, job)
-    with patch("umrs.jobs.model_eval.get_eval_registry", return_value=registry):
-        return await ModelEvalStatusChecker().check_status(attempt, job)
+    checker = ModelEvalStatusChecker(eval_registry=registry)
+    return await checker.check_status(attempt, job)
 
 
 def _assert_partial_result(ctx, store, job, is_batch):
@@ -156,6 +156,71 @@ def test_cancelled_batch_and_eval_expose_result_metrics() -> None:
         assert result.metrics["rows_total"] == 2
         assert result.metrics["rows_ok"] == 1
         assert result.metrics["s3_key"] == key
+
+
+def _assert_terminal_status_result(result, metrics, key, terminal_state) -> None:
+    expected_status = {"completed": "succeeded", "cancelled": "cancelled"}[terminal_state]
+    assert result.status == expected_status
+    assert result.metrics == metrics
+    assert result.metrics["s3_key"] == key
+    assert result.metrics["rows_total"] == 2
+    assert result.metrics["rows_ok"] == 1
+    if terminal_state == "cancelled":
+        assert result.exit_reason == "cancelled: stop requested"
+
+
+def _injected_checker_and_registry(is_batch):
+    if is_batch:
+        registry = BatchTaskRegistry()
+        backend = BatchInferBackend(batch_registry=registry)
+        checker = BatchInferStatusChecker(batch_registry=registry)
+        assert backend.batch_registry is registry
+        return registry, checker
+
+    registry = ModelEvalTaskRegistry()
+    backend = ModelEvalBackend(eval_registry=registry)
+    checker = ModelEvalStatusChecker(eval_registry=registry)
+    assert backend.eval_registry is registry
+    return registry, checker
+
+
+def test_status_checkers_read_the_backend_registry() -> None:
+    async def exercise(job_type: JobType, terminal_state: str) -> None:
+        is_batch = job_type is JobType.BATCH_INFER
+        module = "umrs.jobs.batch_infer" if is_batch else "umrs.jobs.model_eval"
+        getter = "get_batch_registry" if is_batch else "get_eval_registry"
+        job = _job(job_type)
+        attempt = _attempt(job)
+        result_name = "results.jsonl" if is_batch else "eval_results.jsonl"
+        key = f"jobs/{job.job_id}/{attempt.attempt_id}/{result_name}"
+        metrics = {
+            "status": terminal_state,
+            "rows_total": 2,
+            "rows_done": 2,
+            "rows_ok": 1,
+            "rows_failed": 1,
+            "s3_key": key,
+        }
+        if terminal_state == "cancelled":
+            metrics["cancel_reason"] = "stop requested"
+        ctx = SimpleNamespace(attempt_id=attempt.attempt_id, progress={"status": "running"})
+
+        with patch(f"{module}.{getter}", side_effect=AssertionError("global registry used")):
+            registry, checker = _injected_checker_and_registry(is_batch)
+            await registry.register(ctx)
+            running = await checker.check_status(attempt, job)
+            assert running.status == "running"
+            assert await registry.get(attempt.attempt_id) is ctx
+
+            ctx.progress = metrics
+            result = await checker.check_status(attempt, job)
+            assert await registry.get(attempt.attempt_id) is None
+
+        _assert_terminal_status_result(result, metrics, key, terminal_state)
+
+    for job_type in (JobType.BATCH_INFER, JobType.MODEL_EVAL):
+        for terminal_state in ("completed", "cancelled"):
+            asyncio.run(exercise(job_type, terminal_state))
 
 
 def test_monitor_persists_cancellation_metrics() -> None:

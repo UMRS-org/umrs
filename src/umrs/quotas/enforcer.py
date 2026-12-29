@@ -11,8 +11,10 @@ the call's lease. The lease owner's effective limits (ADR-099 D-3; cached
 - ``budget.rpm_user`` set and the user's calls in the last 60 s >= it:
   ``quota.rpm_exceeded`` (an in-process sliding window per ``(venue, user)``;
   the bound is per proxy process, as for the per-session limiter).
+- ``budget.usd_per_day_user`` set and the user's estimated ``infer_proxy``
+  cost today at this venue >= it: ``quota.usd_per_day_exceeded``.
 
-All three answer 429 with ``x-platform-error-code`` and ``Retry-After``.
+All four answer 429 with ``x-platform-error-code`` and ``Retry-After``.
 "Today" is the calendar day in ``UMRS_QUOTA_DAY_TZ`` (default UTC). With no
 limit set (the default) nothing is queried. A limit that is set but whose
 usage cannot be read refuses as ``quota.unavailable`` (503): fail closed.
@@ -35,28 +37,39 @@ from typing import Any
 
 from starlette.responses import JSONResponse
 
+from umrs.billing.cost_model import compute_cost, load_pricing
+
 logger = logging.getLogger(__name__)
 
 ERROR_CODE_HEADER = "x-platform-error-code"
 TOKENS_EXCEEDED = "quota.tokens_per_day_exceeded"
 RPM_EXCEEDED = "quota.rpm_exceeded"
+COST_EXCEEDED = "quota.usd_per_day_exceeded"
 UNAVAILABLE = "quota.unavailable"
 
 RPM_WINDOW_S = 60.0
 UNAVAILABLE_RETRY_S = 30
 _MAX_WINDOWS = 4096
+_RATE_NAMES = (
+    "prompt",
+    "completion",
+    "cached_read",
+    "cached_write",
+    "reasoning",
+    "audio",
+)
 
 LimitsFn = Callable[[str, str, str], dict[str, Any]]
 
 
 @dataclass(frozen=True)
 class QuotaDenial:
-    code: str  # "quota.tokens_per_day_exceeded" | "quota.rpm_exceeded" | "quota.unavailable"
+    code: str  # quota.tokens_per_day_exceeded | quota.rpm_exceeded | quota.usd_per_day_exceeded | quota.unavailable
     status: int  # 429 | 503
     scope: str
     subject: str
-    limit: int
-    used: int
+    limit: int | float
+    used: int | float
     window: str  # "day" | "minute"
     resets_at: str
     retry_after_s: int
@@ -112,6 +125,17 @@ def _limit(value: Any) -> int | None:
     return limit_value(value)
 
 
+def _usd_limit(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError("USD quota must be a positive finite number")
+    value = float(value)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("USD quota must be a positive finite number")
+    return value
+
+
 def _iso(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -164,6 +188,76 @@ def sum_tokens(
     return int(row[0]) if row and row[0] is not None else 0
 
 
+def _valid_rates(rates: Any) -> bool:
+    for name in _RATE_NAMES:
+        value = getattr(rates, name, None)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        if not math.isfinite(value) or value < 0:
+            return False
+    return True
+
+
+def _row_tokens(row: Any) -> tuple[int, ...]:
+    return tuple(int(value or 0) for value in row[1:7])
+
+
+def _row_cost(row: Any, pricing: Any) -> float:
+    model = str(row[0] or "")
+    rates = pricing.overrides.get(model)
+    if rates is None:
+        raise ValueError(f"no explicit pricing for model {model!r}")
+    tokens = _row_tokens(row)
+    if not _valid_rates(rates) or any(value < 0 for value in tokens):
+        raise ValueError(f"invalid pricing or token usage for model {model!r}")
+    cost = compute_cost(
+        prompt_tokens=tokens[0],
+        completion_tokens=tokens[1],
+        cached_read_tokens=tokens[2],
+        cached_write_tokens=tokens[3],
+        reasoning_tokens=tokens[4],
+        audio_tokens=tokens[5],
+        rates=rates,
+    )["total_cost"]
+    if not math.isfinite(cost) or cost < 0:
+        raise ValueError(f"invalid estimated cost for model {model!r}")
+    return cost
+
+
+def sum_cost(
+    pool: Any, pricing: Any, *, venue: str, user_id: str, since: datetime
+) -> float:
+    """Estimate one user's venue/day cost from the existing usage rows.
+
+    Only an explicit model price is enforceable: the informational pricing
+    fallback must not turn an unknown model into a zero-cost request. Invalid
+    rates and token totals likewise fail closed.
+    """
+    conn = pool.getconn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT model, COALESCE(SUM(prompt_tokens), 0),"
+                " COALESCE(SUM(completion_tokens), 0),"
+                " COALESCE(SUM(cached_read_tokens), 0),"
+                " COALESCE(SUM(cached_write_tokens), 0),"
+                " COALESCE(SUM(reasoning_tokens), 0),"
+                " COALESCE(SUM(audio_tokens), 0) FROM llm_usage_log"
+                " WHERE origin = 'infer_proxy' AND venue = %s AND user_id = %s"
+                " AND event_time >= %s GROUP BY model",
+                (venue, user_id, since),
+            )
+            rows = list(cur.fetchall())
+        conn.commit()
+    finally:
+        pool.putconn(conn)
+
+    total = sum(_row_cost(row, pricing) for row in rows)
+    if not math.isfinite(total) or total < 0:
+        raise ValueError("invalid total estimated cost")
+    return total
+
+
 def policy_limits(
     pool: Any, *, venue: str, user_id: str, project_id: str = ""
 ) -> dict[str, Any]:
@@ -205,6 +299,8 @@ class QuotaEnforcer:
         budget = (limits or {}).get("budget") or {}
         denial = self._token_denial(caller, budget)
         if denial is None:
+            denial = self._cost_denial(caller, budget.get("usd_per_day_user"))
+        if denial is None:
             denial = self._rpm_denial(caller, _limit(budget.get("rpm_user")))
         return denial
 
@@ -232,6 +328,41 @@ class QuotaEnforcer:
         start, _end = day_window(self._clock(), self._zone)
         return sum_tokens(
             self._pool, venue=venue, scope=scope, subject=subject, since=start
+        )
+
+    def _cost_denial(self, caller: _Caller, raw_limit: Any) -> QuotaDenial | None:
+        if raw_limit is None:
+            return None
+        start, end = day_window(self._clock(), self._zone)
+        try:
+            limit = _usd_limit(raw_limit)
+            used = sum_cost(
+                self._pool,
+                load_pricing(),
+                venue=caller.venue,
+                user_id=caller.user,
+                since=start,
+            )
+        except Exception as exc:  # noqa: BLE001 — usage or pricing: fail closed
+            logger.warning("quota cost check failed for %s: %s", caller.user, exc)
+            return self._unavailable(caller, "daily usage or model pricing unavailable")
+        if used < limit:
+            return None
+        resets_at = _iso(end)
+        return QuotaDenial(
+            code=COST_EXCEEDED,
+            status=429,
+            scope="user",
+            subject=caller.user,
+            limit=limit,
+            used=used,
+            window="day",
+            resets_at=resets_at,
+            retry_after_s=max(1, math.ceil(end.timestamp() - self._clock())),
+            message=(
+                f"daily estimated cost limit reached for user {caller.user} at "
+                f"{caller.where}: ${used:.6f} of ${limit:.6f} USD; resets {resets_at}"
+            ),
         )
 
     def _rpm_denial(self, caller: _Caller, limit: int | None) -> QuotaDenial | None:
@@ -324,6 +455,7 @@ class QuotaEnforcer:
 
 
 __all__ = [
+    "COST_EXCEEDED",
     "ERROR_CODE_HEADER",
     "RPM_EXCEEDED",
     "TOKENS_EXCEEDED",
@@ -334,5 +466,6 @@ __all__ = [
     "day_window",
     "day_zone",
     "policy_limits",
+    "sum_cost",
     "sum_tokens",
 ]

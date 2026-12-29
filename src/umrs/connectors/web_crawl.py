@@ -8,6 +8,7 @@ No dependency on r4.
 
 from __future__ import annotations
 
+import email.utils
 import hashlib
 import logging
 import re
@@ -16,6 +17,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from collections.abc import Iterator
+from datetime import datetime
 
 from . import (
     Connector,
@@ -55,6 +57,52 @@ def _extract_links(html: str, base_url: str) -> list[str]:
             absolute = absolute.split("#")[0]
             links.append(absolute)
     return links
+
+
+def _page_title(html: str, url: str) -> str:
+    title_match = re.search(
+        r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL
+    )
+    return _strip_html(title_match.group(1)) if title_match else url
+
+
+def _enqueue_links(
+    queue: deque[tuple[str, int]],
+    html: str,
+    url: str,
+    depth: int,
+    max_depth: int,
+    visited: set[str],
+) -> None:
+    if depth >= max_depth:
+        return
+    for link in _extract_links(html, url):
+        if link not in visited:
+            queue.append((link, depth + 1))
+
+
+def _download_page(url: str, last_sync: datetime | None) -> str | None:
+    headers = {"User-Agent": "umrs-connector/1.0"}
+    if last_sync is not None:
+        headers["If-Modified-Since"] = email.utils.format_datetime(
+            last_sync, usegmt=True
+        )
+    try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status != 200:
+                return None
+            ctype = resp.headers.get("Content-Type", "")
+            if "text/html" not in ctype:
+                return None
+            return resp.read(_MAX_PAGE_SIZE).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304:
+            return None
+        logger.debug("Crawl skip %s: %s", url, exc)
+    except Exception as exc:
+        logger.debug("Crawl skip %s: %s", url, exc)
+    return None
 
 
 class WebCrawlConnector(Connector):
@@ -101,38 +149,19 @@ class WebCrawlConnector(Connector):
             if parsed.netloc != allowed_domain:
                 continue
 
-            try:
-                req = urllib.request.Request(
-                    url,
-                    headers={"User-Agent": "umrs-connector/1.0"},
-                    method="GET",
-                )
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    if resp.status != 200:
-                        continue
-                    ctype = resp.headers.get("Content-Type", "")
-                    if "text/html" not in ctype:
-                        continue
-                    raw = resp.read(_MAX_PAGE_SIZE).decode("utf-8", errors="replace")
-            except Exception as exc:
-                logger.debug("Crawl skip %s: %s", url, exc)
+            raw = _download_page(url, checkpoint.last_sync if checkpoint else None)
+            if raw is None:
                 continue
 
             text = _strip_html(raw)
             if not text.strip():
                 continue
 
-            # Extract title
-            title_match = re.search(
-                r"<title[^>]*>(.*?)</title>", raw, re.IGNORECASE | re.DOTALL
-            )
-            title = _strip_html(title_match.group(1)) if title_match else url
-
             url_hash = hashlib.sha256(url.encode()).hexdigest()[:12]
             yield Document(
                 source_type=ConnectorType.WEB_CRAWL,
                 source_id=url_hash,
-                title=title,
+                title=_page_title(raw, url),
                 content=text,
                 content_type="text/plain",
                 metadata={"url": url, "depth": depth},
@@ -140,11 +169,7 @@ class WebCrawlConnector(Connector):
                 size_bytes=len(text),
             )
 
-            # Enqueue child links
-            if depth < max_depth:
-                for link in _extract_links(raw, url):
-                    if link not in visited:
-                        queue.append((link, depth + 1))
+            _enqueue_links(queue, raw, url, depth, max_depth, visited)
 
     def health_check(self, config: ConnectorConfig) -> bool:
         url = config.settings.get("start_url", "")

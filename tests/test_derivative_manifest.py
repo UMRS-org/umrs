@@ -210,11 +210,18 @@ def test_a_field_of_the_wrong_type_or_size_is_refused(field: str, value: Any) ->
 # ── the verdict ─────────────────────────────────────────────────────────────
 
 
-def _validate(raw: bytes, derivative: str = DER, sources: set[str] | None = None):
+def _validate(
+    raw: bytes,
+    derivative: str = DER,
+    sources: set[str] | dict[str, int | None] | None = None,
+    *,
+    derivative_size: int | None = None,
+):
     return dm.validate_derivative_manifest(
         raw,
         derivative_sha256=derivative,
         verified_sources=lambda _key: {SRC} if sources is None else sources,
+        derivative_size=derivative_size,
     )
 
 
@@ -222,6 +229,33 @@ def test_a_verified_copy_names_its_source_sha() -> None:
     verdict = _validate(_raw())
     assert verdict.verified and verdict.derivative_of == SRC
     assert verdict.reason == dm.VERIFIED
+
+
+def test_matching_declared_byte_counts_are_verified() -> None:
+    verdict = _validate(
+        _raw(original_bytes=6, derivative_bytes=10),
+        sources={SRC: 6},
+        derivative_size=10,
+    )
+    assert verdict.verified and verdict.derivative_of == SRC
+
+
+@pytest.mark.parametrize(
+    ("raw", "sources", "derivative_size", "reason"),
+    [
+        (_raw(original_bytes=6), {SRC: None}, 10, "original_bytes_unavailable"),
+        (_raw(original_bytes=6), {SRC}, 10, "original_bytes_unavailable"),
+        (_raw(derivative_bytes=10), {SRC: 6}, None, "derivative_bytes_unavailable"),
+    ],
+)
+def test_declared_byte_counts_require_server_recorded_sizes(
+    raw: bytes,
+    sources: set[str] | dict[str, int | None],
+    derivative_size: int | None,
+    reason: str,
+) -> None:
+    verdict = _validate(raw, sources=sources, derivative_size=derivative_size)
+    assert (verdict.derivative_of, verdict.reason) == (None, reason)
 
 
 def test_non_h264_codec_is_not_a_browser_playable_derivative() -> None:
