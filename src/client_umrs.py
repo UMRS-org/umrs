@@ -5066,18 +5066,29 @@ def _print_model_certification(
 
 
 def _print_model_certification_list(parsed: dict) -> None:
-    """Identify every evidence row, including expiry and invalidation."""
+    """Print fixed-size evidence summaries, never prompts or messages."""
     certifications = parsed.get("certifications", [])
     print(_section(f"Model certifications ({len(certifications)})"))
     if not certifications:
         print("  No model certification evidence found.")
         return
     for record in certifications:
-        print(_kv("cert_id", record.get("cert_id", "?")))
-        print(_kv("certified_at", record.get("certified_at", "?")))
-        print(_kv("expires_at", record.get("expires_at")))
-        print(_kv("invalidated_at", record.get("invalidated_at")))
-        print(_kv("invalidated_reason", record.get("invalidated_reason")))
+        values = (
+            record.get("cert_id", "?"),
+            record.get("smoke_test_passed", False),
+            record.get("expires_at"),
+            record.get("invalidated_at"),
+        )
+        print(
+            "  " + "  ".join(_certification_summary_cell(value) for value in values)
+        )
+
+
+def _certification_summary_cell(value) -> str:
+    """Keep one server-supplied value on one bounded text-summary line."""
+    text = "None" if value is None else str(value)
+    text = " ".join(text.split())
+    return text if len(text) <= 80 else text[:77] + "..."
 
 
 def _print_model_info(parsed: dict) -> None:
