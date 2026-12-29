@@ -355,6 +355,7 @@ only.
 |---|---|---|
 | `GET /umrs/sites/me/capabilities` | any verified caller | the execution flags, the stored record and its status: `never`, `measured` or `stale` |
 | `POST /umrs/sites/me/checkup` | an admin, in person | runs the survey, stores the record in place of the earlier one and starts the compute-node round |
+| `GET /umrs/sites/me/capabilities/drift` | an admin, in person | the drift report: the site's declared profile beside the stored record, as typed values; each kind per declared partition is a finding, agreed or not compared with its reason. Read only: nothing is stored and a measured value is never the allowed limit |
 
 A check-up is refused when the request comes from an assistant or from
 inside a work level: an admin starts it. A survey that cannot read the

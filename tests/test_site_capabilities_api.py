@@ -1,5 +1,5 @@
-"""``GET /umrs/sites/me/capabilities`` and ``POST /umrs/sites/me/checkup``
-(ADR-141 D-3, D-4).
+"""``GET /umrs/sites/me/capabilities``, ``POST /umrs/sites/me/checkup``
+(ADR-141 D-3, D-4) and ``GET /umrs/sites/me/capabilities/drift`` (slice 6).
 
 The routes are driven through their module seams: the store, the flags, the
 lane, the survey, the record builder, the round rule, the targets and the
@@ -47,6 +47,7 @@ _NOW = 1_800_000_000.0
 _RUNNING = "a site check-up is already running; read its progress on the capabilities route"
 _TOO_SOON = "a site check-up ran a short time ago; try again in a few minutes"
 _GET = "/umrs/sites/me/capabilities"
+_DRIFT = "/umrs/sites/me/capabilities/drift"
 _POST = "/umrs/sites/me/checkup"
 
 
@@ -583,6 +584,154 @@ def test_a_round_that_cannot_be_closed_is_still_refused(world) -> None:
     assert world.store.checkup["state"] == "running"
 
 
+# ── GET drift (ADR-141 slice 6) ──────────────────────────────────────────
+
+
+def _declaring_site() -> SimpleNamespace:
+    """A site that declares one profile, beside values no body may hold."""
+    site = _secret_site()
+    site.partition_profiles = {"gpu": SimpleNamespace(arch="x86_64")}
+    return site
+
+
+def _no_drift(world, monkeypatch) -> list:
+    """Replace the drift seam and answer the list of its calls."""
+    calls: list = []
+    monkeypatch.setattr(api, "_drift", _recorder(calls, {"format": 1}))
+    return calls
+
+
+def test_drift_refuses_an_anonymous_caller(world, monkeypatch) -> None:
+    calls = _no_drift(world, monkeypatch)
+    response = world.client.get(_DRIFT)
+    assert (response.status_code, _code(response)) == (401, "scopeidentity.unauthorized")
+    assert calls == []
+
+
+def test_drift_refuses_a_caller_who_is_not_an_admin(world, monkeypatch) -> None:
+    calls = _no_drift(world, monkeypatch)
+    response = world.client.get(_DRIFT, headers=_USER)
+    assert (response.status_code, _code(response)) == (403, "auth.admin_required")
+    assert "drift report requires an admin" in response.text
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "mark",
+    [{"x-r4-actor": "agent"}, {"x-umrs-actor": "agent"}, {"x-r4-scope": "tok"}],
+)
+def test_drift_refuses_an_agent_request_of_an_admin(world, monkeypatch, mark) -> None:
+    calls = _no_drift(world, monkeypatch)
+    response = world.client.get(_DRIFT, headers={**_ADMIN, **mark})
+    assert (response.status_code, _code(response)) == (403, "hpcaccess.person_required")
+    assert "check-up" not in response.text
+    assert calls == []
+
+
+def test_drift_asks_the_venue_rule_under_its_own_surface(world, monkeypatch) -> None:
+    from umrs.api import admin_auth
+
+    surfaces: list = []
+    monkeypatch.setattr(
+        admin_auth, "require_venue_admin", lambda _user, surface: surfaces.append(surface)
+    )
+    assert world.client.get(_DRIFT, headers=_ADMIN).status_code == 200
+    assert world.client.post(_POST, headers=_ADMIN).status_code == 200
+    assert surfaces == ["http_site_drift", "http_site_checkup"]
+
+
+def test_a_venue_rule_refuses_the_drift_of_an_admin_without_the_role(world, monkeypatch) -> None:
+    from umrs.admin import venue_admin
+
+    calls = _no_drift(world, monkeypatch)
+    monkeypatch.setenv(venue_admin.VENUE_ADMIN_ENV, "enforce")
+    monkeypatch.setattr(venue_admin, "venue_role", lambda _identity: "user")
+    assert world.client.get(_DRIFT, headers=_ADMIN).status_code == 403
+    assert calls == []
+
+
+@pytest.mark.parametrize("broken", ["get", "build", "absent"])
+def test_drift_refuses_when_the_store_does_not_answer(world, monkeypatch, broken) -> None:
+    calls = _no_drift(world, monkeypatch)
+    world.store.fail = {"get"}
+    if broken == "build":
+        monkeypatch.setattr(api, "_store", _broken_store)
+    if broken == "absent":
+        monkeypatch.setattr(api, "_store", lambda: None)
+    response = world.client.get(_DRIFT, headers=_ADMIN)
+    _assert_no_store_refusal(response)
+    assert '"never"' not in response.text
+    assert calls == []
+
+
+def test_drift_does_not_read_the_rounds_progress(world) -> None:
+    world.store.fail = {"progress"}
+    assert world.client.get(_DRIFT, headers=_ADMIN).status_code == 200
+
+
+def test_drift_without_a_record_says_never_and_compares_nothing(world, monkeypatch) -> None:
+    monkeypatch.setattr(api, "_load_site", _declaring_site)
+    response = world.client.get(_DRIFT, headers=_ADMIN)
+    body = response.json()
+    part = body["partitions"][0]
+    assert (response.status_code, body["status"], body["declaration"]) == (200, "never", "read")
+    assert (part["name"], part["lanes"], part["findings"], part["agreed"]) == (
+        "gpu",
+        ["profile"],
+        [],
+        [],
+    )
+    assert {item["why"] for item in part["unknown"]} == {"no_record"}
+    assert "id_ed25519" not in response.text and "svc-secret" not in response.text
+
+
+_DRIFT_DIGEST = "sha256:" + "0f" * 32
+
+
+def _drift_record(site: str, survey: dict) -> dict:
+    """A stored record whose digest has the shape a real one has: the drift
+    report serves no digest of another shape."""
+    return {**_build_record(site, survey, dict(_FLAGS), {}), "digest": _DRIFT_DIGEST}
+
+
+@pytest.mark.parametrize(("stale", "status"), [(False, "measured"), (True, "stale")])
+def test_drift_answers_an_admin_with_the_records_status(world, monkeypatch, stale, status) -> None:
+    monkeypatch.setattr(api, "_load_site", _declaring_site)
+    monkeypatch.setenv(api.MAX_AGE_ENV, "30")
+    world.stale = stale
+    survey = {**_SURVEY, "dropped_rows": 0}
+    world.store.record = _drift_record("front-a", survey)
+    body = world.client.get(_DRIFT, headers=_ADMIN).json()
+    part = body["partitions"][0]
+    assert (body["format"], body["site"], body["status"]) == (1, "front-a", status)
+    assert (body["measured_at"], body["digest"]) == ("2026-12-29T00:00:00Z", _DRIFT_DIGEST)
+    assert (body["complete_listing"], body["flags_changed"]) == (True, True)
+    assert [finding["kind"] for finding in part["findings"]] == ["partition_not_listed"]
+    assert world.store.record["digest"] == _DRIFT_DIGEST and world.store.started == []
+
+
+def test_drift_with_an_unreadable_declaration_says_so(world, monkeypatch) -> None:
+    monkeypatch.setattr(api, "_load_site", lambda: None)
+    world.store.record = _drift_record("front-a", _SURVEY)
+    body = world.client.get(_DRIFT, headers=_ADMIN).json()
+    assert (body["declaration"], body["partitions"], body["site"]) == ("unreadable", [], None)
+    assert (body["status"], body["digest"]) == ("measured", _DRIFT_DIGEST)
+
+
+def test_the_drift_seam_calls_the_drift_module(monkeypatch) -> None:
+    from umrs.server import site_drift
+
+    calls: list = []
+    monkeypatch.setattr(site_drift, "drift_report", _recorder(calls, "report"))
+    assert api._drift("site", {"r": 1}, "stale") == "report"
+    assert calls == [(("site", {"r": 1}), {"status": "stale"})]
+
+
+def test_the_capabilities_body_holds_no_drift(world) -> None:
+    world.store.record = _old_record()
+    assert set(world.client.get(_GET, headers=_ADMIN).json()) == _KEYS
+
+
 # ── the seams call the server modules as the contract states ─────────────
 
 
@@ -654,9 +803,9 @@ def test_a_venue_rule_refuses_an_admin_without_the_role(world, monkeypatch) -> N
 # ── the real application ─────────────────────────────────────────────────
 
 
-def test_the_sidecar_app_mounts_both_routes(monkeypatch) -> None:
+def test_the_sidecar_app_mounts_the_routes(monkeypatch) -> None:
     from umrs.server import http_sidecar
 
     monkeypatch.setattr(http_sidecar, "_build_db_pool", lambda _app: None)
     paths = {route.path for route in _iter_api_routes(http_sidecar._create_app())}
-    assert {_GET, _POST} <= paths
+    assert {_GET, _POST, _DRIFT} <= paths

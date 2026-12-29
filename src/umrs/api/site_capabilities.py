@@ -1,6 +1,6 @@
 """This site's capability record and its check-up (ADR-141 D-3, D-4).
 
-Two routes beside ``GET /umrs/sites/me``:
+Three routes beside ``GET /umrs/sites/me``:
 
 - ``GET /umrs/sites/me/capabilities`` serves, to any verified caller, the
   site's execution flags (ADR-139 D-7) and its one measured capability
@@ -17,6 +17,14 @@ Two routes beside ``GET /umrs/sites/me``:
   database does not answer refuses at once instead of after a survey of up to
   three minutes. A survey that could not read the scheduler's partitions is
   refused and the earlier record is kept.
+- ``GET /umrs/sites/me/capabilities/drift`` answers, to an admin in person
+  only, the drift report: the site's declared profile beside the stored
+  record (ADR-141 slice 6). It quotes declared values, which are not public
+  at every site, so it is refused as the check-up is: to a caller who is not
+  an admin and to a request marked as an agent or made inside a work level.
+  Nothing is stored and nothing is measured. A store that is missing or does
+  not answer is the typed refusal, never status ``never``; a site declaration
+  that cannot be read answers no partition and says ``unreadable``.
 
 One round runs at a time. A check-up is refused while a round runs and for a
 short time after one started; the rule is read before the survey and applied
@@ -24,8 +32,8 @@ again by the store when the round is written. The request never waits for a
 job: the answer holds each partition's compute entry as ``pending`` (or as
 not measured, with its reason) and a later read shows what the round stored.
 
-The body holds only what the capability record and the flags hold. Nothing of
-``site.yaml`` is copied into it: measured facts and flags never carry a key
+The body of the first two routes holds only what the capability record and
+the flags hold. Nothing of ``site.yaml`` is copied into it: measured facts and flags never carry a key
 path, a login or a host name. The round's private progress (its id, work
 directories and job ids) is never served.
 
@@ -158,6 +166,13 @@ def _record(
     )
 
 
+def _drift(site: Any, record: dict[str, Any] | None, status: str) -> dict[str, Any]:
+    """The drift report: the declared profile beside the stored record."""
+    from umrs.server.site_drift import drift_report
+
+    return drift_report(site, record, status=status)
+
+
 def _is_stale(record: dict[str, Any], max_age_days: float) -> bool:
     from umrs.server.site_checkup import is_stale
 
@@ -277,8 +292,33 @@ def _body(
     )
 
 
-def _require_admin_person(request: Request, caller: Any) -> None:
-    """A check-up is an admin's own act (ADR-141 D-4).
+#: The acts of an admin in person: the venue rule's surface label of each,
+#: with its two fixed refusal sentences (not an admin, not a person).
+_CHECKUP_SURFACE = "http_site_checkup"
+_DRIFT_SURFACE = "http_site_drift"
+_PERSON_ACTS = {
+    _CHECKUP_SURFACE: (
+        "a site check-up requires an admin",
+        (
+            "a site check-up is a person's own act: run the check-up "
+            "command yourself, not through the assistant"
+        ),
+    ),
+    _DRIFT_SURFACE: (
+        "the site drift report requires an admin",
+        (
+            "the site drift report is for a person: run the drift "
+            "command yourself, not through the assistant"
+        ),
+    ),
+}
+
+
+def _require_admin_person(
+    request: Request, caller: Any, surface: str = _CHECKUP_SURFACE
+) -> None:
+    """A check-up, or a read of the drift report, is an admin's own act
+    (ADR-141 D-4, D-5).
 
     The venue rule applies after the credential says admin, as on the ops
     routes. An agent-marked or scoped request is refused whatever its role.
@@ -287,19 +327,12 @@ def _require_admin_person(request: Request, caller: Any) -> None:
 
     from .admin_auth import require_venue_admin
 
+    not_admin, not_person = _PERSON_ACTS[surface]
     if not caller.is_admin:
-        raise_typed(
-            PlatformError.auth("admin_required", "a site check-up requires an admin")
-        )
-    require_venue_admin(caller.user_id, "http_site_checkup")
+        raise_typed(PlatformError.auth("admin_required", not_admin))
+    require_venue_admin(caller.user_id, surface)
     if is_agent_request(request.headers) or is_scoped_request(request.headers):
-        raise_typed(
-            PlatformError.hpcaccess(
-                "person_required",
-                "a site check-up is a person's own act: run the check-up "
-                "command yourself, not through the assistant",
-            )
-        )
+        raise_typed(PlatformError.hpcaccess("person_required", not_person))
 
 
 def _refuse_no_store(detail: str, cause: Exception | None = None) -> None:
@@ -344,6 +377,30 @@ def _ready_store() -> tuple[Any, dict[str, Any] | None, dict[str, Any] | None]:
             "site capability store unavailable: this server has no database"
         )
     return store, earlier, progress
+
+
+def _drift_record() -> dict[str, Any] | None:
+    """The stored record for the drift report, or None when none is stored.
+
+    A store that is missing or does not answer is refused as ``_ready_store``
+    refuses it: reading it as "no record" would say that no check-up was ever
+    run. The round's progress is not read.
+    """
+    try:
+        store = _store()
+        record = store.get() if store is not None else None
+    except Exception as exc:  # unreachable database, missing table
+        logger.warning("site drift: the store did not answer", exc_info=True)
+        _refuse_no_store(
+            "site capability store unavailable: the database did not answer; "
+            "no drift report was made",
+            exc,
+        )
+    if store is None:
+        _refuse_no_store(
+            "site capability store unavailable: this server has no database"
+        )
+    return record
 
 
 def _refuse_blocked(block: str) -> None:
@@ -617,3 +674,24 @@ def site_checkup(request: Request) -> SiteCapabilitiesResponse:
     if jobs:
         _chase(executor, store, targets, str(progress.get("round") or ""), now)
     return _body(site, flags, record)
+
+
+@router.get("/me/capabilities/drift")
+def site_drift(request: Request) -> dict[str, Any]:
+    """The drift report: this site's declared profile beside its record.
+
+    Read only: nothing is stored, measured or granted.
+
+    # auth: verified
+    # Admin only, and the admin's own act (see _require_admin_person).
+    """
+    caller = get_caller_scope(request)
+    if not caller.user_id:
+        raise_typed(
+            PlatformError.scopeidentity(
+                "unauthorized", "verified identity required for the site drift report"
+            )
+        )
+    _require_admin_person(request, caller, _DRIFT_SURFACE)
+    record = _drift_record()
+    return _drift(_load_site(), record, _status(record))
