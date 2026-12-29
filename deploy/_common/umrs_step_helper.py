@@ -10,8 +10,17 @@ verb set below is also the future forced-command allow-list.
 ``survey <root>`` (ADR-141 D-2) is the one verb that is not about a step: it
 reads what the site has with a fixed set of read-only commands (``sinfo``,
 ``module`` in a login shell, ``<tool> --version`` for a fixed tuple of tool
-names) and prints names and versions only. With it the allow-list holds
-fourteen verbs; no verb takes command text from its caller.
+names) and prints names and versions only.
+
+``survey-job <root> <workdir> ...`` (ADR-141 D-2) writes the job script of
+the compute-node survey into a workdir ``mkwd`` made. The script is composed
+here, from a fixed template and the collector file shipped beside this
+helper (``umrs_node_survey.py``); the caller sends checked scalars only
+(partition, round, index, limits, CPUs, account, GPU request), each of which
+lands in one ``#SBATCH`` line. ``submit`` then runs it as any other job.
+
+With these two the allow-list holds fifteen verbs; neither survey verb takes
+command text from its caller.
 
 A step's workdir holds files the step wrote (``out/``, ``reply/``), and the
 account running this helper can read far more than the step may (SSH keys,
@@ -84,7 +93,8 @@ _TEMP_LEN = 8
 PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 WORKDIR_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}[a-z0-9_]{8}")
 JOB_ID_RE = re.compile(r"[0-9]{1,20}")
-JOB_NAME_RE = re.compile(r"umrs-step-[A-Za-z0-9_-]{1,100}")
+#: A step's job, or a compute-node survey's (``survey-job`` names it).
+JOB_NAME_RE = re.compile(r"umrs-(?:step-[A-Za-z0-9_-]{1,100}|checkup-[0-9a-f]{12}-[0-9]{1,3})")
 STATE_RE = re.compile(r"[A-Z_]{1,32}")
 COMMENT_RE = re.compile(r"[A-Za-z0-9:._-]{1,200}")
 NO_COMMENT = "-"
@@ -172,6 +182,37 @@ TOOL_VERSION_RE = re.compile(r"[\x20-\x2e\x30-\x3b\x3d\x3f-\x5f\x61-\x7e]{1,120}
 FS_TYPE_RE = re.compile(r"[a-z0-9_.-]{1,32}")
 SCHEDULER_VERSION_RE = re.compile(r"[A-Za-z0-9_.-]{1,32}")
 _NO_VALUE = ("(null)", "n/a", "none")
+
+# Survey job (ADR-141 D-2): what ``survey-job`` takes and what it writes.
+#: The collector, in the directory this helper is in.
+SURVEY_JOB_COLLECTOR = "umrs_node_survey.py"
+MAX_COLLECTOR_BYTES = 256 * 1024
+#: The line that ends the collector's text in the job script.
+SURVEY_JOB_TERMINATOR = "UMRS_NODE_SURVEY_END"
+SURVEY_PARTITION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}")
+SURVEY_ROUND_RE = re.compile(r"[0-9a-f]{12}")
+SURVEY_ACCOUNT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,127}")
+SURVEY_GRES_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+#: The workdir path is written into two ``#SBATCH`` lines.
+SURVEY_WORKDIR_RE = re.compile(r"[A-Za-z0-9_./+@-]{1,512}")
+WHOLE_NUMBER_RE = re.compile(r"[0-9]{1,6}")
+SURVEY_INDEX_RANGE = (0, 255)
+SURVEY_TIME_LIMIT_RANGE = (60, 900)
+SURVEY_MAX_DEADLINE = 86400
+SURVEY_CPUS_RANGE = (1, 1024)
+SURVEY_GPUS_RANGE = (1, 64)
+#: The job's commands: fixed text, no value of the caller in it. The guard
+#: line lets the job write only in a workdir this account owns: Slurm goes on
+#: in /tmp when it cannot enter the workdir, where ``reply`` could be another
+#: account's link. A node without a usable python3 answers the fixed line.
+SURVEY_JOB_BODY = """umask 077
+[ -O . ] && [ -d reply ] && [ ! -L reply ] || exit 1
+if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 6))'; then
+  printf '%s\\n' '{"collector":"slurm-node/1","errors":["python"],"format":1}' > reply/output.json
+  exit 0
+fi
+exec python3 -I - <<'UMRS_NODE_SURVEY_END'
+"""
 #: ``gpu:a100:4(S:0-1)``: the socket binding sinfo appends to a resource.
 _GRES_SOCKETS_RE = re.compile(r"\(S:[0-9,-]*\)")
 #: ``gcc/12.2.0(default)``, ``gcc/12.2.0 (D)``, ``gcc/12.2.0 <L>``.
@@ -1339,7 +1380,149 @@ def survey(root: str) -> dict:
     return answer
 
 
+# ── survey-job ───────────────────────────────────────────────────────────────
+
+
+def _checked_word(value: str, pattern: re.Pattern, what: str) -> str:
+    if not pattern.fullmatch(value):
+        raise Refused(f"{what} is outside its character set")
+    return value
+
+
+def _checked_number(value: str, low: int, high: int, what: str) -> int:
+    if not WHOLE_NUMBER_RE.fullmatch(value) or not low <= int(value) <= high:
+        raise Refused(f"{what} is not a whole number in {low}..{high}")
+    return int(value)
+
+
+def _clock_text(seconds: int) -> str:
+    minutes, secs = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def _survey_job_gpu(ns: argparse.Namespace) -> str:
+    """The GPU request line; empty when the job asks for none."""
+    if ns.gres is not None and ns.gpus is not None:
+        raise Refused("--gres and --gpus exclude each other")
+    if ns.gres is not None:
+        return f"#SBATCH --gres={_checked_word(ns.gres, SURVEY_GRES_RE, '--gres')}"
+    if ns.gpus is not None:
+        return f"#SBATCH --gpus={_checked_number(ns.gpus, *SURVEY_GPUS_RANGE, '--gpus')}"
+    return ""
+
+
+def _survey_job_account(ns: argparse.Namespace) -> str:
+    if ns.account is None:
+        return ""
+    return f"#SBATCH --account={_checked_word(ns.account, SURVEY_ACCOUNT_RE, '--account')}"
+
+
+def _survey_job_head(ns: argparse.Namespace, path: str) -> str:
+    """The ``#SBATCH`` lines, each value checked before it is written. The
+    set is the step lane's: no node count, task count, memory or export
+    line (some partitions refuse them)."""
+    partition = _checked_word(ns.partition, SURVEY_PARTITION_RE, "--partition")
+    round_id = _checked_word(ns.round, SURVEY_ROUND_RE, "--round")
+    index = _checked_number(ns.index, *SURVEY_INDEX_RANGE, "--index")
+    limit = _checked_number(ns.time_limit, *SURVEY_TIME_LIMIT_RANGE, "--time-limit")
+    deadline = _checked_number(ns.deadline, limit, SURVEY_MAX_DEADLINE, "--deadline")
+    cpus = _checked_number(ns.cpus, *SURVEY_CPUS_RANGE, "--cpus")
+    lines = [
+        "#!/bin/sh",
+        f"#SBATCH --job-name=umrs-checkup-{round_id}-{index}",
+        f"#SBATCH --comment=umrs-checkup:{round_id}",
+        "#SBATCH --no-requeue",
+        f"#SBATCH --time={_clock_text(limit)}",
+        f"#SBATCH --partition={partition}",
+        _survey_job_account(ns),
+        f"#SBATCH --cpus-per-task={cpus}",
+        _survey_job_gpu(ns),
+        "#SBATCH --exclusive" if ns.exclusive else "",
+        f"#SBATCH --deadline=now+{deadline}",
+        f"#SBATCH --output={path}/log/slurm.out",
+        f"#SBATCH --error={path}/log/slurm.err",
+    ]
+    return "".join(f"{line}\n" for line in lines if line)
+
+
+def _collector_bytes() -> bytes:
+    """The collector file beside this helper: a regular, singly-linked file
+    (no link is followed) of at most ``MAX_COLLECTOR_BYTES``."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    dir_fd = _open_dir(None, here)
+    try:
+        fd, _info = open_plain(dir_fd, SURVEY_JOB_COLLECTOR)
+    finally:
+        os.close(dir_fd)
+    try:
+        return read_capped(fd, MAX_COLLECTOR_BYTES)
+    finally:
+        os.close(fd)
+
+
+def _collector_text() -> str:
+    """The collector's text as it goes into the job script: ASCII, without a
+    NUL, and without a line that would end the script's here-document early.
+    A collector that is missing or is anything else is a failure of this
+    installation, not a refusal of what the caller sent."""
+    try:
+        text = _collector_bytes().decode("ascii")
+    except (Refused, Absent, UnicodeDecodeError) as exc:
+        raise HelperError(f"the collector {SURVEY_JOB_COLLECTOR} is not usable: {exc}") from exc
+    if not text.strip() or "\x00" in text or SURVEY_JOB_TERMINATOR in text.split("\n"):
+        raise HelperError(f"the collector {SURVEY_JOB_COLLECTOR} is not usable as a job body")
+    return text if text.endswith("\n") else text + "\n"
+
+
+def survey_job(ns: argparse.Namespace) -> None:
+    """Write ``<workdir>/job.sbatch`` of the compute-node survey: a new
+    private file; an existing one is refused."""
+    root = check_root(ns.root)
+    path = os.path.join(root, workdir_name(root, ns.workdir))
+    if not SURVEY_WORKDIR_RE.fullmatch(path):
+        raise Refused("the workdir path is outside the character set of a job script line")
+    head = _survey_job_head(ns, path)
+    wd_fd = open_workdir(root, ns.workdir)
+    try:
+        script = f"{head}{SURVEY_JOB_BODY}{_collector_text()}{SURVEY_JOB_TERMINATOR}\n"
+        try:
+            fd = os.open("job.sbatch", _CREATE_FLAGS, 0o600, dir_fd=wd_fd)
+        except FileExistsError as exc:
+            raise Refused("job.sbatch exists already") from exc
+        try:
+            _write_all(fd, script.encode("ascii"))
+        finally:
+            os.close(fd)
+    finally:
+        os.close(wd_fd)
+
+
 # ── command line ─────────────────────────────────────────────────────────────
+
+
+def _verb_options(sub: argparse.ArgumentParser, verb: str) -> None:
+    if verb in ("stage-in", "collect-out"):
+        sub.add_argument("--max-files", type=int, required=True)
+        sub.add_argument("--max-bytes", type=int, required=True)
+    if verb == "collect-out":
+        sub.add_argument("--max-file-bytes", type=int, required=True)
+    if verb == "find-jobs":
+        sub.add_argument("--root", default=None)
+    if verb == "sweep":
+        sub.add_argument("--older-than", type=int, required=True)
+    if verb == "survey-job":
+        _survey_job_options(sub)
+
+
+def _survey_job_options(sub: argparse.ArgumentParser) -> None:
+    """Every value is taken as text and checked by the verb, so a value
+    outside its rule is a refusal and not a usage error."""
+    for name in ("partition", "round", "index", "time-limit", "deadline", "cpus"):
+        sub.add_argument(f"--{name}", required=True)
+    for name in ("account", "gres", "gpus"):
+        sub.add_argument(f"--{name}", default=None)
+    sub.add_argument("--exclusive", action="store_true")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1360,19 +1543,12 @@ def _parser() -> argparse.ArgumentParser:
         ("find-jobs", ("name",)),
         ("sweep", ("root",)),
         ("survey", ("root",)),
+        ("survey-job", ("root", "workdir")),
     ):
-        sub = verbs.add_parser(verb)
+        sub = verbs.add_parser(verb, allow_abbrev=verb != "survey-job")
         for arg in args:
             sub.add_argument(arg, type=int if arg in ("cap", "nbytes") else str)
-        if verb in ("stage-in", "collect-out"):
-            sub.add_argument("--max-files", type=int, required=True)
-            sub.add_argument("--max-bytes", type=int, required=True)
-        if verb == "collect-out":
-            sub.add_argument("--max-file-bytes", type=int, required=True)
-        if verb == "find-jobs":
-            sub.add_argument("--root", default=None)
-        if verb == "sweep":
-            sub.add_argument("--older-than", type=int, required=True)
+        _verb_options(sub, verb)
     return parser
 
 
@@ -1426,6 +1602,7 @@ def _run_verb(ns: argparse.Namespace) -> int:
         "cancel": lambda: cancel(ns.job_id),
         "sweep": lambda: _emit_line(json.dumps(sweep(ns.root, ns.older_than), sort_keys=True)),
         "survey": lambda: _emit_line(json.dumps(survey(ns.root), sort_keys=True)),
+        "survey-job": lambda: survey_job(ns),
     }
     verbs[ns.verb]()
     return 0
