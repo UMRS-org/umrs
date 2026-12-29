@@ -22,6 +22,12 @@ import shutil
 import sys
 from pathlib import Path
 
+from umrs.model_registry.conversion import (
+    ConversionConfig,
+    ConversionPipeline,
+    ConversionType,
+)
+
 PREFIX = "base_model.model."
 ADAPTER_FILES = (
     "tokenizer.json",
@@ -65,6 +71,12 @@ def _existing(out_dir: Path, adapter_sha: str) -> dict | None:
     saved = json.loads(ready.read_text())
     if saved.get("adapter_sha256") != adapter_sha:
         raise SystemExit(f"{out_dir} holds a different merge; use a fresh directory")
+    try:
+        ConversionPipeline.verify_result_manifest(
+            saved["conversion_manifest"], out_dir, adapter_sha
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise SystemExit(f"existing merge receipt failed verification: {exc}") from exc
     print(f"verified existing merge: {out_dir}")
     return saved
 
@@ -105,6 +117,27 @@ def _merge_shards(base_dir: Path, partial: Path, shards: list[str], pairs: dict,
     return merged
 
 
+def _conversion_manifest(
+    partial: Path, adapter_sha256: str, scale: float
+) -> dict[str, object]:
+    config = ConversionConfig(
+        conversion_type=ConversionType.MERGE_LORA,
+        lora_scale=scale,
+    )
+    outputs = []
+    for path in sorted(partial.rglob("*")):
+        if not path.is_file() or path == partial / "READY.json":
+            continue
+        outputs.append(
+            {
+                "path": path.relative_to(partial).as_posix(),
+                "sha256": sha256(path),
+                "size_bytes": path.stat().st_size,
+            }
+        )
+    return ConversionPipeline.build_result_manifest(config, adapter_sha256, outputs)
+
+
 def merge(base_dir: Path, adapter_dir: Path, out_dir: Path, *, adapter_sha256: str) -> dict:
     import torch
     from safetensors.torch import load_file
@@ -140,6 +173,7 @@ def merge(base_dir: Path, adapter_dir: Path, out_dir: Path, *, adapter_sha256: s
         "merge": "W + (B@A*alpha/r in fp32 -> bf16), PEFT safe_merge CPU arithmetic",
         "torch": torch.__version__,
         "shards": {shard: sha256(partial / shard) for shard in shards},
+        "conversion_manifest": _conversion_manifest(partial, adapter_sha256, scale),
     }
     (partial / "READY.json").write_text(json.dumps(record, indent=2) + "\n")
     partial.rename(out_dir)
