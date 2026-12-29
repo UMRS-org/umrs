@@ -132,6 +132,8 @@ def _read_prompts_from_s3(uri: str, client: Any) -> list[str]:
         line = line.strip()
         if not line:
             continue
+        if len(prompts) >= _MAX_INLINE_PROMPTS:
+            raise ValueError(f"prompts_ref capped at {_MAX_INLINE_PROMPTS} file rows")
         try:
             row = json.loads(line)
             if isinstance(row, dict) and isinstance(row.get("prompt"), str):
