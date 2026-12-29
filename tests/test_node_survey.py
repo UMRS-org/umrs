@@ -196,8 +196,12 @@ class Node:
             self.file(f"{base}/ports/{number}/link_layer", f"{layer}\n")
             self.file(f"{base}/ports/{number}/rate", f"{rate}\n")
 
-    def net(self, name: str, speed: str, device: bool = True) -> None:
+    def net(self, name: str, speed: str, device: bool = True, kind: str = "1") -> None:
+        """An interface of link type *kind* (1 is Ethernet, 32 is IP over
+        InfiniBand; none: no ``type`` file)."""
         self.file(f"sys/class/net/{name}/speed", f"{speed}\n")
+        if kind:
+            self.file(f"sys/class/net/{name}/type", f"{kind}\n")
         self.file(f"sys/class/net/{name}/address", "0c:42:a1:00:00:01\n")
         if device:
             self.link(f"sys/class/net/{name}/device", "../../../0000:5e:00.0")
@@ -534,6 +538,22 @@ def test_the_largest_ethernet_speed_among_device_backed_interfaces(node):
     answer = node.answer()
     assert answer["interconnect"] == [_port_row("ethernet", "", 25, 2)]
     assert _found(["ens5", "eno1", "bond", "0c:42"], json.dumps(answer)) == []
+
+
+@pytest.mark.parametrize("kind", ["32", "", "planted"])
+def test_only_an_interface_of_the_ethernet_link_type_is_ethernet(node, kind):
+    node.rdma("mlx5_0", "mlx5_core", [ACTIVE_IB])
+    node.net("ib0", "100000", kind=kind)
+    node.net("enp94s0f0", "25000")
+    assert node.answer()["interconnect"] == [
+        _port_row("ethernet", "", 25, 1),
+        _port_row("infiniband", "mlx5", 100, 1),
+    ]
+
+
+def test_a_node_whose_only_fast_interface_is_ip_over_infiniband_has_no_ethernet_row(node):
+    node.net("ib0", "100000", kind="32")
+    assert node.answer()["interconnect"] == []
 
 
 def test_interconnect_groups_over_the_cap_are_cut_and_counted(node):

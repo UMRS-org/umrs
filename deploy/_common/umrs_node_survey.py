@@ -105,6 +105,9 @@ RDMA_DRIVERS = {
     "siw": "siw",
 }
 LINK_LAYERS = {"InfiniBand": "infiniband", "Ethernet": "rdma_ethernet"}
+#: The link type (ARPHRD_ETHER) of an Ethernet interface in ``/sys/class/net``;
+#: IP over InfiniBand reads 32.
+ETHERNET_LINK_TYPE = "1"
 AMD_VENDOR = "0x1002"
 NVIDIA_QUERY = (
     "--query-gpu=name,memory.total,driver_version",
@@ -515,16 +518,23 @@ def _rdma_rows(tally):
     return [row for row in rows if row is not None]
 
 
+def _ethernet_speed(entry):
+    """The speed in Mb/s of an Ethernet interface that a device backs; 0 for
+    any other entry. The link type tells Ethernet from IP over InfiniBand,
+    which also has a device and a speed and is counted with the RDMA ports."""
+    if _read_word(os.path.join(entry, "type")) != ETHERNET_LINK_TYPE:
+        return 0
+    if not os.path.lexists(os.path.join(entry, "device")):
+        return 0
+    speed = _read_word(os.path.join(entry, "speed"))
+    return int(speed) if COUNT_RE.fullmatch(speed) else 0
+
+
 def _ethernet_rows():
-    """One row for the fastest speed among the interfaces a device backs,
-    counted once per interface at that speed. The interface names are not
-    reported and the hardware address is not read."""
-    speeds = []
-    for name in _names(SYS_NET):
-        entry = os.path.join(SYS_NET, name)
-        speed = _read_word(os.path.join(entry, "speed"))
-        if os.path.lexists(os.path.join(entry, "device")) and COUNT_RE.fullmatch(speed):
-            speeds.append(int(speed))
+    """One row for the fastest speed among the Ethernet interfaces a device
+    backs, counted once per interface at that speed. The interface names are
+    not reported and the hardware address is not read."""
+    speeds = [_ethernet_speed(os.path.join(SYS_NET, name)) for name in _names(SYS_NET)]
     best = max(speeds, default=0)
     row = {"kind": "ethernet", "driver": "", "rate_gbps": best // 1000}
     return [row] * speeds.count(best) if best > 0 else []
