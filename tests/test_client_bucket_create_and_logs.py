@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 import client_umrs
 import pytest
-from umrs.core.TaskCmdStatus import TaskCmd
+from umrs.client import transport as transport_module
+from umrs.client.transport import HTTPResult
 
 
 def _connection() -> SimpleNamespace:
@@ -87,13 +88,13 @@ def test_bucket_create_uses_name_from_main_parser(monkeypatch, capsys) -> None:
     assert "Bucket 'research-data' created" in capsys.readouterr().out
 
 
-def _assert_logs_result(queue, capsys, follow: bool) -> None:
-    assert queue.closed
-    client_id, command, raw_payload = queue.requests[0]
-    assert client_id
-    assert command == TaskCmd.WORKFLOW_LOGS
-    assert json.loads(raw_payload) == {"execution_id": "execution-123", "tail": 25}
-    assert len(queue.requests) == 1
+def _assert_logs_result(requests, capsys, follow: bool) -> None:
+    assert len(requests) == 1
+    request = requests[0]
+    assert request.method == "GET"
+    assert request.full_url == (
+        "https://gateway.example/site/gw/workflows/executions/execution-123/logs?tail=25"
+    )
     output = capsys.readouterr().out
     if follow:
         assert "Workflow reached terminal state: succeeded" in output
@@ -105,15 +106,41 @@ def _assert_logs_result(queue, capsys, follow: bool) -> None:
 def test_workflow_logs_reaches_handler_through_main_parser(
     monkeypatch, capsys, follow: bool
 ) -> None:
-    queue = _WorkflowQueue()
     argv = ["umrs", "workflow", "logs", "execution-123", "--tail", "25"]
     if follow:
         argv.append("--follow")
-    _run_main(monkeypatch, argv, queue)
+    _run_main(monkeypatch, argv, None)
+    connection = _connection()
+    connection.gateway_url = "https://gateway.example/site"
+    monkeypatch.setattr(client_umrs, "resolve_connection", lambda **_kwargs: connection)
+    monkeypatch.setattr(
+        client_umrs,
+        "_open_control_queue",
+        lambda _conn: pytest.fail("workflow logs opened a ZeroMQ queue"),
+    )
+    monkeypatch.setattr(
+        client_umrs,
+        "_bootstrap_curve_session_or_exit",
+        lambda _conn: pytest.fail("workflow logs bootstrapped ZeroMQ"),
+    )
+    monkeypatch.setattr(client_umrs, "_resolve_session_jwt", lambda _conn: "test-token")
+    requests = []
+
+    def open_gateway(_transport, request):
+        requests.append(request)
+        return HTTPResult(
+            200,
+            {
+                "execution": {"execution_id": "execution-123", "status": "succeeded"},
+                "logs": [],
+            },
+        )
+
+    monkeypatch.setattr(transport_module.GatewayTransport, "_open", open_gateway)
     monkeypatch.setattr(client_umrs.time, "sleep", lambda _seconds: None)
 
     with pytest.raises(SystemExit) as stopped:
         client_umrs.main()
 
     assert stopped.value.code == 0
-    _assert_logs_result(queue, capsys, follow)
+    _assert_logs_result(requests, capsys, follow)

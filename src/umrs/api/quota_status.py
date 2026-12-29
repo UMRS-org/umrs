@@ -9,10 +9,11 @@ edges read, so the number shown is exactly the number enforced.
 ADR-099 (RS-1) adds two remote-session poles from the caller's effective
 session policy at this site: ``sessions`` (live remote sessions against
 ``sessions.concurrent_user``) and ``tokens_today`` (the inference proxy's
-tokens today against ``budget.tokens_per_day_user``). On these two poles
-``limit`` is ``null`` for no limit, as in the policy (the two older poles
-keep their ``0`` = uncapped). A pole whose numbers cannot be read is
-``null``, never invented.
+tokens today against ``budget.tokens_per_day_user``). The estimated USD pole
+uses the same day window and cost model as the inference proxy's USD budget.
+On these poles ``limit`` is ``null`` for no limit, as in the policy (the two
+older poles keep their ``0`` = uncapped). A pole whose numbers cannot be read
+is ``null``, never invented.
 """
 
 from __future__ import annotations
@@ -45,6 +46,15 @@ class LimitPoleRow(BaseModel):
     )
 
 
+class EstimatedUsdPoleRow(BaseModel):
+    """Estimated daily USD usage and its effective fractional budget."""
+
+    current: float = Field(..., description="Estimated USD used today")
+    limit: float | None = Field(
+        None, description="Effective daily USD budget (null = no limit)"
+    )
+
+
 class QuotaUnitsResponse(BaseModel):
     user_id: str
     cpu_process: PoleRow
@@ -59,6 +69,9 @@ class QuotaUnitsResponse(BaseModel):
     )
     tokens_today: LimitPoleRow | None = Field(
         None, description="Inference-proxy tokens today at this site (ADR-099 D-5)"
+    )
+    estimated_usd_today: EstimatedUsdPoleRow | None = Field(
+        None, description="Estimated inference-proxy USD today at this site"
     )
 
 
@@ -103,6 +116,7 @@ def quota_units(request: Request) -> QuotaUnitsResponse:
     finally:
         pool.putconn(conn)
     sessions, tokens_today = _remote_session_poles(pool, caller.user_id)
+    estimated_usd_today = _estimated_usd_pole(pool, caller.user_id)
     return QuotaUnitsResponse(
         user_id=caller.user_id,
         cpu_process=PoleRow(current=cpu_current, limit=agent_max_processes()),
@@ -110,6 +124,7 @@ def quota_units(request: Request) -> QuotaUnitsResponse:
         disk_reserved_bytes=disk_reserved,
         sessions=sessions,
         tokens_today=tokens_today,
+        estimated_usd_today=estimated_usd_today,
     )
 
 
@@ -164,6 +179,32 @@ def _tokens_pole(
         return None
     limit = ((limits or {}).get("budget") or {}).get("tokens_per_day_user")
     return LimitPoleRow(current=current, limit=limit_value(limit))
+
+
+def _estimated_usd_pole(pool: Any, user_id: str) -> EstimatedUsdPoleRow | None:
+    """Read the user's estimated daily USD without affecting other poles."""
+    from umrs.billing.cost_model import load_pricing
+    from umrs.jobs.store import configured_site_name
+    from umrs.quotas.enforcer import day_window, day_zone, policy_limits, sum_cost
+
+    venue = configured_site_name()
+    try:
+        limits = policy_limits(pool, venue=venue, user_id=user_id)
+        zone = day_zone(os.environ.get("UMRS_QUOTA_DAY_TZ", "UTC"))
+        start, _end = day_window(time.time(), zone)
+        current = sum_cost(
+            pool,
+            load_pricing(),
+            venue=venue,
+            scope="user",
+            subject=user_id,
+            since=start,
+        )
+    except Exception:  # usage or pricing is unavailable: only this pole is null
+        logger.warning("estimated USD usage unreadable for quota units", exc_info=True)
+        return None
+    limit = ((limits or {}).get("budget") or {}).get("usd_per_day_user")
+    return EstimatedUsdPoleRow(current=current, limit=limit)
 
 
 __all__ = ["router"]

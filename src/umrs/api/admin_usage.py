@@ -4,9 +4,9 @@
 
 One row per subject and day from ``llm_usage_log`` rows the inference proxy
 wrote (``origin='infer_proxy'``) at one site: prompt, completion and total
-tokens, the number of calls, and the subject's daily token limit from the
-effective session policy (``null`` = no limit, or unreadable when
-``limits`` says so). ``user`` narrows to one user (scope ``user``);
+tokens, the number of calls, and the subject's daily token and estimated-USD
+limits from the effective session policy (``null`` = no limit, or unreadable
+when ``limits`` says so). ``user`` narrows to one user (scope ``user``);
 ``project`` alone groups by project (scope ``project``); neither lists
 every user. Days are calendar days in ``UMRS_QUOTA_DAY_TZ`` (default UTC).
 
@@ -94,30 +94,40 @@ def _row(scope: str, r: Any) -> dict[str, Any]:
         "total_tokens": int(r[4] or 0),
         "requests": int(r[5] or 0),
         "limit": None,
+        "usd_per_day_user": None,
+        "usd_per_day_project": None,
     }
 
 
-def _limit_for(pool: Any, venue: str, scope: str, subject: str) -> int | None:
+def _limits_for(pool: Any, venue: str, scope: str, subject: str) -> dict[str, Any]:
     from umrs.quotas.enforcer import policy_limits
 
     if scope == "project":
         limits = policy_limits(pool, venue=venue, user_id="", project_id=subject)
     else:
         limits = policy_limits(pool, venue=venue, user_id=subject)
-    value = ((limits or {}).get("budget") or {}).get(f"tokens_per_day_{scope}")
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
+    budget = (limits or {}).get("budget") or {}
+    value = budget.get(f"tokens_per_day_{scope}")
+    return {
+        "limit": value if isinstance(value, int) and not isinstance(value, bool) else None,
+        "usd_per_day_user": budget.get("usd_per_day_user"),
+        "usd_per_day_project": budget.get("usd_per_day_project"),
+    }
 
 
 def attach_limits(pool: Any, venue: str, rows: list[dict[str, Any]]) -> str:
-    """Fill each row's ``limit``; "ok", or "unavailable" when unreadable."""
-    cache: dict[tuple[str, str], int | None] = {}
+    """Fill each row's limits; "ok", or "unavailable" when unreadable."""
+    cache: dict[tuple[str, str], dict[str, Any]] = {}
     try:
         for row in rows:
             key = (row["scope"], row["subject"])
             if key not in cache:
-                cache[key] = _limit_for(pool, venue, *key)
-            row["limit"] = cache[key]
+                cache[key] = _limits_for(pool, venue, *key)
+            row.update(cache[key])
     except Exception:  # noqa: BLE001 — usage still shows; the limits say why not
+        for row in rows:
+            row["usd_per_day_user"] = None
+            row["usd_per_day_project"] = None
         return "unavailable"
     return "ok"
 

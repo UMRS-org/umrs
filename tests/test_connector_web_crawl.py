@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from email.message import Message
 
 import pytest
 from umrs.connectors import ConnectorConfig, ConnectorType, SyncCheckpoint
@@ -16,9 +18,13 @@ _LATER_URL = "https://example.test/later"
 
 
 class _Response:
-    def __init__(self, html: str) -> None:
+    def __init__(self, html: str, url: str = _START_URL) -> None:
         self.status = 200
-        self.headers = {"Content-Type": "text/html; charset=utf-8"}
+        self.code = 200
+        self.msg = "OK"
+        self.url = url
+        self.headers = Message()
+        self.headers["Content-Type"] = "text/html; charset=utf-8"
         self._body = html.encode()
 
     def __enter__(self) -> _Response:
@@ -27,8 +33,44 @@ class _Response:
     def __exit__(self, *args: object) -> None:
         return None
 
-    def read(self, _limit: int) -> bytes:
+    def close(self) -> None:
+        return None
+
+    def read(self, _limit: int = -1) -> bytes:
         return self._body
+
+    def info(self) -> Message:
+        return self.headers
+
+    def geturl(self) -> str:
+        return self.url
+
+
+def _install_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    open_url: object,
+) -> None:
+    """Fake both urllib entry points while retaining their redirect machinery."""
+
+    class _Transport(urllib.request.BaseHandler):
+        handler_order = 100
+
+        def http_open(self, request: urllib.request.Request) -> object:
+            return open_url(request, timeout=request.timeout)
+
+        https_open = http_open
+
+    real_build_opener = urllib.request.build_opener
+
+    def build_opener(*handlers: object) -> urllib.request.OpenerDirector:
+        return real_build_opener(urllib.request.ProxyHandler({}), _Transport(), *handlers)
+
+    def urlopen(request: urllib.request.Request, timeout: int) -> object:
+        opener = real_build_opener(urllib.request.ProxyHandler({}), _Transport())
+        return opener.open(request, timeout=timeout)
+
+    monkeypatch.setattr(urllib.request, "build_opener", build_opener)
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
 
 
 def _config() -> ConnectorConfig:
@@ -59,7 +101,7 @@ def test_full_sync_sends_no_conditional_header(
         requests.append(request)
         return _Response("<html><title>Home</title><p>Full crawl</p></html>")
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    _install_transport(monkeypatch, urlopen)
 
     documents = list(WebCrawlConnector().fetch(_config(), checkpoint))
 
@@ -74,7 +116,7 @@ def test_non_304_fetch_errors_do_not_emit_documents(
     def urlopen(request: urllib.request.Request, timeout: int) -> _Response:
         raise urllib.error.HTTPError(request.full_url, 500, "Server Error", hdrs=None, fp=None)
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    _install_transport(monkeypatch, urlopen)
 
     assert list(WebCrawlConnector().fetch(_config())) == []
 
@@ -108,7 +150,7 @@ def test_incremental_sync_sends_if_modified_since_and_skips_not_modified(
             raise urllib.error.HTTPError(request.full_url, 304, "Not Modified", hdrs=None, fp=None)
         return _Response(pages[request.full_url])
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    _install_transport(monkeypatch, urlopen)
     checkpoint = SyncCheckpoint(
         connector_name="web-crawl-test",
         last_sync=datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
@@ -148,7 +190,7 @@ def test_incremental_crawl_traverses_links_when_start_page_is_not_modified(
             raise urllib.error.HTTPError(request.full_url, 304, "Not Modified", hdrs=None, fp=None)
         return _Response(pages[request.full_url])
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    _install_transport(monkeypatch, urlopen)
     checkpoint = SyncCheckpoint(
         connector_name="web-crawl-test",
         last_sync=datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
@@ -196,7 +238,7 @@ def test_max_pages_counts_only_allowed_domain_documents(
         requests.append(request)
         return _Response(pages[request.full_url])
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    _install_transport(monkeypatch, urlopen)
     config = _config()
     config.settings["max_pages"] = 3
 
@@ -212,3 +254,94 @@ def test_max_pages_counts_only_allowed_domain_documents(
         first_url,
         second_url,
     ]
+
+
+def test_disallowed_redirect_is_not_followed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    disallowed_url = "https://outside.test/landing"
+    requested_urls = []
+
+    def urlopen(request: urllib.request.Request, timeout: int) -> _Response:
+        assert timeout == 15
+        requested_urls.append(request.full_url)
+        if request.full_url == disallowed_url:
+            pytest.fail("the disallowed redirect target was requested")
+        response = _Response("", request.full_url)
+        response.status = response.code = 302
+        response.msg = "Found"
+        response.headers["Location"] = disallowed_url
+        return response
+
+    _install_transport(monkeypatch, urlopen)
+
+    documents = list(WebCrawlConnector().fetch(_config()))
+
+    assert documents == []
+    assert requested_urls == [_START_URL]
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_same_domain_redirect_is_followed(
+    monkeypatch: pytest.MonkeyPatch,
+    scheme: str,
+) -> None:
+    redirected_url = f"{scheme}://example.test/landing"
+    requested_urls = []
+
+    def urlopen(request: urllib.request.Request, timeout: int) -> _Response:
+        assert timeout == 15
+        requested_urls.append(request.full_url)
+        if request.full_url == redirected_url:
+            return _Response("<html><title>Landing</title><p>Allowed</p></html>", request.full_url)
+        response = _Response("", request.full_url)
+        response.status = response.code = 302
+        response.msg = "Found"
+        response.headers["Location"] = redirected_url
+        return response
+
+    _install_transport(monkeypatch, urlopen)
+
+    documents = list(WebCrawlConnector().fetch(_config()))
+
+    assert [document.url for document in documents] == [_START_URL]
+    assert requested_urls == [_START_URL, redirected_url]
+
+
+def test_disallowed_final_response_url_yields_no_document(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested_urls = []
+
+    def urlopen(request: urllib.request.Request, timeout: int) -> _Response:
+        assert timeout == 15
+        requested_urls.append(request.full_url)
+        return _Response(
+            "<html><title>Outside</title><p>Outside</p></html>",
+            "https://outside.test/landing",
+        )
+
+    _install_transport(monkeypatch, urlopen)
+
+    assert list(WebCrawlConnector().fetch(_config())) == []
+    assert requested_urls == [_START_URL]
+
+
+def test_redirect_cannot_bypass_scheme_restrictions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested_urls = []
+
+    def urlopen(request: urllib.request.Request, timeout: int) -> _Response:
+        assert timeout == 15
+        requested_urls.append(request.full_url)
+        response = _Response("", request.full_url)
+        response.status = response.code = 302
+        response.msg = "Found"
+        response.headers["Location"] = "ftp://example.test/landing"
+        return response
+
+    _install_transport(monkeypatch, urlopen)
+
+    assert list(WebCrawlConnector().fetch(_config())) == []
+    assert requested_urls == [_START_URL]

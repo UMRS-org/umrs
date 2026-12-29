@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -136,3 +138,77 @@ def test_http_canonical_graph_still_serves(knowledge_client):
         headers={"X-Project-ID": "proj-http"},
     )
     assert canonical.status_code != 404
+
+
+def test_understand_and_verify_use_project_bound_storage(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    knowledge = _load_api_module("umrs.api.knowledge", "knowledge.py")
+    from umrs.shared.storage import project_storage
+    from umrs.shared.storage.project_storage import ProjectStorageUnavailable
+
+    default_client = object()
+    bound_client = object()
+    default_config = SimpleNamespace(
+        bucket="default-bucket", get_client=lambda: default_client
+    )
+    bound_config = SimpleNamespace(
+        bucket="bound-bucket", get_client=lambda: bound_client
+    )
+    builds: list[tuple[str, object, str]] = []
+
+    def _build(project_id: str, config: Any):
+        builds.append((project_id, config.get_client(), config.bucket))
+        result = SimpleNamespace(to_dict=lambda: {"answer": "ok"})
+        return SimpleNamespace(
+            phase=knowledge.ProjectPhase.READY,
+            knowledge_store=SimpleNamespace(list_artifacts=lambda: []),
+            coverage_dashboard=None,
+            extracted_knowledge=[],
+            knowledge_graph=SimpleNamespace(nodes=[], edges=[]),
+            understand=lambda: result,
+            verify=lambda _question: result,
+        )
+
+    def _resolve(project_id: str, **_kwargs: object):
+        if project_id == "broken-project":
+            raise ProjectStorageUnavailable("registry unreadable")
+        return bound_config if project_id == "bound-project" else None
+
+    monkeypatch.setattr(knowledge, "build_research_project", _build)
+    monkeypatch.setattr(project_storage, "project_s3_config", _resolve)
+    app = FastAPI()
+    app.include_router(knowledge.router)
+    app.dependency_overrides[knowledge.get_s3_config] = lambda: default_config
+    client = TestClient(app)
+    requests = (
+        ("/umrs/knowledge/understand", {}),
+        ("/umrs/knowledge/verify", {"question": "Explain my project"}),
+    )
+
+    for project_id, expected_client, expected_bucket in (
+        ("bound-project", bound_client, "bound-bucket"),
+        ("unbound-project", default_client, "default-bucket"),
+    ):
+        builds.clear()
+        for path, body in requests:
+            response = client.post(
+                path, headers={"X-Project-ID": project_id}, json=body
+            )
+            assert response.status_code == 200, response.text
+        assert builds == [
+            (project_id, expected_client, expected_bucket),
+            (project_id, expected_client, expected_bucket),
+        ]
+
+    builds.clear()
+    for path, body in requests:
+        response = client.post(
+            path, headers={"X-Project-ID": "broken-project"}, json=body
+        )
+        assert response.status_code == 503, response.text
+        assert response.headers["x-platform-error-code"] == "projects.unavailable"
+    assert builds == []

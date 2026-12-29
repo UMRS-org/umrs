@@ -818,6 +818,52 @@ _NAMED_SERVERS = [
     ([], {"UMRS_SERVER_HOST": "127.0.0.2"}),
     ([], {"UMRS_CONTROL_PORT": "6666"}),
 ]
+_WORKFLOW_READS = [
+    ["workflow", "list"],
+    ["workflow", "show", "wf"],
+    ["workflow", "versions", "wf"],
+    ["workflow", "executions"],
+    ["workflow", "errors", "wf-1"],
+    ["workflow", "logs", "wf-1"],
+    ["workflow", "manifest", "wf-1"],
+    ["workflow", "outputs", "wf-1"],
+    ["workflow", "triggers", "wf"],
+]
+_MISSING_GATEWAY_REMEDY = (
+    "needs an https gateway address in the connection profile. "
+    "Run `umrs login <token>` to set one."
+)
+_NAMED_SERVER_REMEDY = (
+    "not a ZeroMQ server. Leave out --server-ip, --control-port, "
+    "UMRS_SERVER_HOST and UMRS_CONTROL_PORT"
+)
+_WORKFLOW_READ_REFUSALS = [
+    (None, [], {}, _MISSING_GATEWAY_REMEDY),
+    ("http://gateway.example", [], {}, _MISSING_GATEWAY_REMEDY),
+    *[
+        (_GATEWAY, flags, environment, _NAMED_SERVER_REMEDY)
+        for flags, environment in _NAMED_SERVERS
+    ],
+]
+
+
+@pytest.mark.parametrize("argv", _WORKFLOW_READS)
+@pytest.mark.parametrize(
+    ("gateway_url", "flags", "environment", "remedy"), _WORKFLOW_READ_REFUSALS
+)
+def test_workflow_reads_require_https(
+    umrs, gateway, monkeypatch, argv, gateway_url, flags, environment, remedy
+):
+    umrs.connection.gateway_url = gateway_url
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    code, out = umrs.command(*flags, *argv)
+
+    assert code == 1
+    assert f"workflow {argv[1]}" in out
+    assert remedy in out
+    assert gateway.sent == []
 
 
 @pytest.mark.parametrize(("flags", "environment"), _NAMED_SERVERS)
@@ -844,9 +890,13 @@ def test_a_named_zeromq_server_is_never_replaced_by_the_gateway(
 
     monkeypatch.setattr(client_umrs, "_bootstrap_curve_session_or_exit", zeromq)
 
-    code, _out = umrs.command(*flags, *argv)
+    code, out = umrs.command(*flags, *argv)
 
-    assert code == "ZeroMQ"
+    if argv[0] == "workflow" and argv[1] in {"list", "show", "versions"}:
+        assert code == 1
+        assert "not a ZeroMQ server" in out
+    else:
+        assert code == "ZeroMQ"
     assert gateway.sent == []
 
 

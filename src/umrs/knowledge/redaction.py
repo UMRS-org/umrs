@@ -153,8 +153,8 @@ NOT_REACHED: dict[str, tuple[str, ...]] = {
         "hosts", "hub_registry_copy_markers", "intake_upload_manifests",
         "mcp_servers", "mcp_tools", "model_artifacts", "model_catalog_entries",
         "model_certifications", "model_policies", "model_releases",
-        "namespace_visibility_policies", "sat_tenants", "step_images",
-        "umrs_instances",
+        "namespace_visibility_policies", "sat_tenants", "site_capabilities",
+        "step_images", "umrs_instances",
     ),
 }  # fmt: skip
 

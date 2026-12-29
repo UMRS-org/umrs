@@ -393,9 +393,14 @@ def _runtime(store, backend, monkeypatch):
         partition_profiles={},
     )
     monkeypatch.setattr("umrs.orchestrator.site_config.load_site_config", lambda: site)
-    monkeypatch.setattr("umrs.jobs.adapters._check_active_certification", lambda *_args, **_kwargs: {
-        "cert_id": "fake-cert", "smoke_test_passed": True,
-    })
+    monkeypatch.setattr(
+        "umrs.jobs.adapters._check_active_certification",
+        lambda *_args, **_kwargs: {
+            "cert_id": "fake-cert",
+            "launcher_fingerprint": "launcher-test",
+            "smoke_test_passed": True,
+        },
+    )
     monkeypatch.setattr("umrs.orchestrator.preflight.PreflightValidator", lambda **_kwargs: SimpleNamespace(
         run_all=_passed_preflight,
     ))
