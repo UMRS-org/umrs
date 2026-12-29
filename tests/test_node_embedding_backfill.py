@@ -9,6 +9,7 @@ from umrs.knowledge import node_embedding_backfill as backfill
 from umrs.knowledge.embedding_space_site import site_embedding_spaces
 from umrs.knowledge.embedding_spaces import (
     CODE_MODALITY,
+    EmbeddingSpace,
     EmbeddingSpaceError,
     UnregisteredEmbeddingModel,
 )
@@ -98,11 +99,14 @@ def test_apply_backfill_registered_model_keeps_planned_upserts(monkeypatch) -> N
     pool = _Pool()
     guard_calls: list[str] = []
 
-    def require_space(conn: Any, model_name: str, *, site_spaces: Any, modality: str) -> None:
+    def require_space(
+        conn: Any, model_name: str, *, site_spaces: Any, modality: str
+    ) -> EmbeddingSpace:
         assert conn is pool.conn
         assert site_spaces is site_embedding_spaces
         assert modality == "text"
         guard_calls.append(model_name)
+        return EmbeddingSpace(space_id="test_text", model_name=model_name, dimension=3)
 
     monkeypatch.setattr(backfill, "require_writer_space_sync", require_space, raising=False)
     plan = [_row("node-1"), _row("node-2")]
@@ -111,7 +115,9 @@ def test_apply_backfill_registered_model_keeps_planned_upserts(monkeypatch) -> N
 
     assert written == 2
     assert guard_calls == ["registered/model"]
-    assert [params for _, params in pool.conn.cur.executions] == plan
+    assert [params for _, params in pool.conn.cur.executions] == [
+        {**row, "modality": "text"} for row in plan
+    ]
     assert all(
         "ON CONFLICT (node_id, model_name) DO UPDATE" in sql for sql, _ in pool.conn.cur.executions
     )
@@ -132,3 +138,31 @@ def test_apply_backfill_refuses_modality_mismatch_before_writing(monkeypatch) ->
     assert err.value.code == CODE_MODALITY
     assert pool.conn.cur.executions == []
     assert pool.returned == [pool.conn]
+
+
+@pytest.mark.parametrize(
+    ("declared_modalities", "requested_modality"),
+    [(("image",), "image"), (("image", "text"), "text")],
+)
+def test_apply_backfill_stamps_resolved_modality(
+    monkeypatch, declared_modalities, requested_modality
+) -> None:
+    pool = _Pool()
+    image_space = EmbeddingSpace(
+        space_id="test_image",
+        model_name="registered/model",
+        dimension=3,
+        modalities=declared_modalities,
+    )
+
+    def admit_space(conn: Any, model_name: str, *, site_spaces: Any, modality: str):
+        assert modality == requested_modality
+        return image_space
+
+    monkeypatch.setattr(backfill, "require_writer_space_sync", admit_space, raising=False)
+
+    assert backfill.apply_backfill(pool, [_row("node-1")], modality=requested_modality) == 1
+
+    sql, params = pool.conn.cur.executions[0]
+    assert "modality" in sql
+    assert params["modality"] == requested_modality

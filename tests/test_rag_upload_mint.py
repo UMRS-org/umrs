@@ -136,9 +136,10 @@ def test_mint_embedding_rows_cast_sql():
 def test_mint_embedding_row_params():
     cur, _, pool = _mk_pool()
     _mint_two(pool)
-    _, (node_id, model, dim, vec, md5) = _embedding_calls(cur)[0]
+    _, (node_id, model, dim, vec, md5, modality) = _embedding_calls(cur)[0]
     assert node_id == "ragdoc-doc-9-chunk0" and model == "e5-large"
     assert dim == 2 and vec == "[0.1,0.2]" and md5 == "aaa"
+    assert modality == "text"
 
 
 def test_mint_admits_a_registered_embedding_model():
@@ -268,3 +269,38 @@ def test_mint_rolls_back_and_raises_on_sql_error():
     assert failed
     assert conn.rolled_back and not conn.committed
     assert pool.returned == 1
+
+
+@pytest.mark.parametrize(
+    ("declared_modalities", "requested_modality"),
+    [(("image",), "image"), (("image", "text"), "text")],
+)
+def test_mint_stamps_resolved_modality(declared_modalities, requested_modality):
+    admitted_space = EmbeddingSpace(
+        space_id="test_image", model_name="m", dimension=1, modalities=declared_modalities
+    )
+    cur = _Cur(registry=[admitted_space])
+    pool = _Pool(_Conn(cur))
+
+    assert (
+        rag_upload_mint.mint_rag_upload(
+            pool,
+            project_id="p",
+            document_id="d",
+            filename="f",
+            mime_type="",
+            chunks=_CHUNKS,
+            embeddings=[[0.1]],
+            model_name="m",
+            modality=requested_modality,
+        )
+        == 1
+    )
+
+    sql, params = next(
+        (sql, params)
+        for sql, params in cur.calls
+        if "INSERT INTO knowledge_node_embeddings" in sql
+    )
+    assert "modality" in sql
+    assert params[-1] == requested_modality

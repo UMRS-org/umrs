@@ -44,12 +44,16 @@ SELECT node_id, project_id, content->>'chunk_md5' AS chunk_md5
 
 _UPSERT_SQL = """
 INSERT INTO knowledge_node_embeddings
-    (node_id, model_name, dimension, embedding, content_hash)
-VALUES (%(node_id)s, %(model_name)s, %(dimension)s, %(embedding)s::vector, %(md5)s)
+    (node_id, model_name, dimension, embedding, content_hash, modality)
+VALUES (
+    %(node_id)s, %(model_name)s, %(dimension)s, %(embedding)s::vector,
+    %(md5)s, %(modality)s
+)
 ON CONFLICT (node_id, model_name) DO UPDATE SET
     dimension    = EXCLUDED.dimension,
     embedding    = EXCLUDED.embedding,
     content_hash = EXCLUDED.content_hash,
+    modality     = EXCLUDED.modality,
     updated_at   = now()
 """
 
@@ -128,7 +132,7 @@ def plan_backfill(
 
 
 def apply_backfill(
-    pool: Any, plan: list[dict[str, Any]], *, batch_size: int = 500
+    pool: Any, plan: list[dict[str, Any]], *, batch_size: int = 500, modality: str = "text"
 ) -> int:
     """Admit every planned model, then write the upserts; returns row count."""
     if not plan:
@@ -136,12 +140,15 @@ def apply_backfill(
     written = 0
     conn = pool.getconn()
     try:
+        spaces = {}
         for model_name in sorted({row["model_name"] for row in plan}):
-            require_writer_space_sync(
-                conn, model_name, site_spaces=site_embedding_spaces, modality="text"
+            spaces[model_name] = require_writer_space_sync(
+                conn, model_name, site_spaces=site_embedding_spaces, modality=modality
             )
         with conn.cursor() as cur:
             for row in plan:
+                declared = spaces[row["model_name"]].modalities
+                row["modality"] = declared[declared.index(modality)]
                 cur.execute(_UPSERT_SQL, row)
                 written += 1
                 if written % batch_size == 0:

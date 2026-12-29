@@ -182,20 +182,22 @@ def _upsert_embedding(
     model_name: str,
     embedding: Any,
     content_hash: str,
+    modality: str = "text",
 ) -> None:
     vector_literal = "[" + ",".join(repr(float(v)) for v in embedding) + "]"
     cur.execute(
         """
         INSERT INTO knowledge_node_embeddings
-            (node_id, model_name, dimension, embedding, content_hash)
-        VALUES (%s, %s, %s, %s::vector, %s)
+            (node_id, model_name, dimension, embedding, content_hash, modality)
+        VALUES (%s, %s, %s, %s::vector, %s, %s)
         ON CONFLICT (node_id, model_name) DO UPDATE SET
             dimension    = EXCLUDED.dimension,
             embedding    = EXCLUDED.embedding,
             content_hash = EXCLUDED.content_hash,
+            modality     = EXCLUDED.modality,
             updated_at   = now()
         """,
-        (chunk_id, model_name, len(embedding), vector_literal, content_hash),
+        (chunk_id, model_name, len(embedding), vector_literal, content_hash, modality),
     )
 
 
@@ -209,6 +211,7 @@ def mint_rag_upload(
     chunks: list[dict[str, Any]],
     embeddings: list[Any],
     model_name: str | None,
+    modality: str = "text",
 ) -> int:
     """Mint artifact + doc node + chunk nodes/part_of edges + node vectors.
 
@@ -236,9 +239,10 @@ def mint_rag_upload(
             if chunks and embeddings:
                 # Refuse an unregistered vector before any mint write. The
                 # caller preserves the upload's best-effort boundary.
-                require_writer_space_sync(
-                    conn, model_name, site_spaces=site_embedding_spaces
+                space = require_writer_space_sync(
+                    conn, model_name, site_spaces=site_embedding_spaces, modality=modality
                 )
+                resolved_modality = space.modalities[space.modalities.index(modality)]
             _upsert_artifact(
                 cur,
                 artifact_id=artifact_id,
@@ -314,6 +318,7 @@ def mint_rag_upload(
                     model_name=model_name,
                     embedding=emb,
                     content_hash=chunk_md5,
+                    modality=resolved_modality,
                 )
                 minted += 1
         conn.commit()
