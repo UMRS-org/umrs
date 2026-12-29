@@ -247,6 +247,7 @@ def _check_active_certification(
                         WHERE model_id = %s
                           AND launcher_fingerprint = %s
                           AND invalidated_at IS NULL
+                          AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
                         ORDER BY certified_at DESC
                         LIMIT 1
                         """,
@@ -263,6 +264,7 @@ def _check_active_certification(
                         FROM model_certifications
                         WHERE model_id = %s
                           AND invalidated_at IS NULL
+                          AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
                         ORDER BY certified_at DESC
                         LIMIT 1
                         """,
