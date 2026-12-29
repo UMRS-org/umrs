@@ -15,9 +15,20 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from umrs.knowledge.edge_typing import prepare_edge
 from umrs.knowledge.ir import EXTRACTOR_VERSION, build_knowledge_ir
+from umrs.knowledge.node_typing import prepare_row
+from umrs.knowledge.ontology import Ontology
 from umrs.knowledge.pg_graph_sink import PgGraphSink
 from umrs.knowledge.store import KnowledgeIRRow, KnowledgeStore
+from umrs.knowledge.term_registry import bundled_snapshot
+from umrs.knowledge.term_types import (
+    EdgeDraft,
+    NodeDraft,
+    RegistrySnapshot,
+    TermSpec,
+    TypingContext,
+)
 
 # -- Mock pool helpers (mirrors test_store.py) --
 
@@ -152,6 +163,166 @@ def test_base_edges_declare_core_relation_classes():
             "r4:implements",
         ),
     ]
+
+
+async def _capture_generate_writes(sink, store, irs, project_id):
+    """Run the normal sink path and return the DTOs handed to the store."""
+    nodes = []
+    edges = []
+    store.list_ir_by_ids = AsyncMock(return_value=irs)
+    store.truncate_nodes = AsyncMock()
+    store.truncate_edges = AsyncMock()
+    store.upsert_node = AsyncMock(side_effect=lambda node: nodes.append(node))
+    store.upsert_edge = AsyncMock(side_effect=lambda edge: edges.append(edge))
+    await sink.generate(store, project_id, [ir.ir_id for ir in irs])
+    return nodes, edges
+
+
+def _assert_resolved_nodes(nodes, context, expected_classes):
+    assert nodes
+    for node in nodes:
+        assert node.node_class == node.node_type
+        prepared = prepare_row(
+            context,
+            NodeDraft(node.node_id, node.node_type, node.node_class),
+        )
+        assert prepared.node_class == expected_classes[node.node_type]
+        assert prepared.violations == ()
+
+
+def _assert_resolved_edges(edges, context, relation_alias, relation_curie):
+    assert edges
+    assert {edge.relation_type for edge in edges} == {relation_alias}
+    for edge in edges:
+        assert edge.relation_class == relation_alias
+        prepared = prepare_edge(
+            context,
+            EdgeDraft(edge.edge_id, edge.relation_type, edge.relation_class),
+        )
+        assert prepared.relation_class == relation_curie
+        assert prepared.violations == ()
+
+
+def test_artifact_nodes_and_extension_edges_declare_core_classes(monkeypatch):
+    """Artifact and extension DTOs use aliases admitted by the active registry."""
+    core_ontology = Ontology(
+        ontology_id="r4-default",
+        version="1",
+        entity_types={"class", "concept"},
+        relation_types={"uses"},
+        extraction_fields=(("concepts", "uses"),),
+    )
+    custom_ontology = Ontology(
+        ontology_id="ex-custom",
+        version="1",
+        entity_types={"concept"},
+        relation_types={"validated_by"},
+        extraction_fields=(("reviewers", "validated_by"),),
+    )
+    core_irs = [
+        _make_ir_row(
+            ir_id="ir-core-class",
+            artifact_id="art-core-class",
+            artifact_type="code",
+            content={
+                "artifact_id": "art-core-class",
+                "artifact_type": "code",
+                "extracted": {"filename": "core.py", "concepts": ["typing"]},
+            },
+        ),
+        _make_ir_row(
+            ir_id="ir-core-concept",
+            artifact_id="art-core-concept",
+            artifact_type="paper",
+            content={
+                "artifact_id": "art-core-concept",
+                "artifact_type": "paper",
+                "extracted": {"title": "Core paper", "concepts": ["typing"]},
+            },
+        ),
+    ]
+    custom_irs = [
+        _make_ir_row(
+            ir_id="ir-custom",
+            artifact_id="art-custom",
+            artifact_type="paper",
+            content={
+                "artifact_id": "art-custom",
+                "artifact_type": "paper",
+                "extracted": {"title": "Custom paper", "reviewers": ["reviewer-a"]},
+            },
+        )
+    ]
+
+    async def _generate():
+        sink = PgGraphSink(MagicMock())
+        monkeypatch.setattr(
+            sink,
+            "_resolve_ontology",
+            MagicMock(side_effect=[core_ontology, custom_ontology]),
+        )
+        core = await _capture_generate_writes(sink, MagicMock(), core_irs, "proj-core")
+        custom = await _capture_generate_writes(
+            sink, MagicMock(), custom_irs, "proj-custom"
+        )
+        return core, custom
+
+    (core_nodes, core_edges), (custom_nodes, custom_edges) = (
+        asyncio.get_event_loop().run_until_complete(_generate())
+    )
+    core_context = TypingContext.from_snapshot(bundled_snapshot())
+    custom_context = TypingContext.from_snapshot(
+        RegistrySnapshot(
+            ontology_ref="ex-custom@1",
+            mode="enforce",
+            terms=(
+                TermSpec(
+                    "ex:Concept",
+                    "urn:ex:Concept",
+                    "class",
+                    "Concept",
+                    bucket="concept",
+                    aliases=("concept",),
+                ),
+                TermSpec(
+                    "ex:validatedBy",
+                    "urn:ex:validatedBy",
+                    "relation",
+                    "validated by",
+                    aliases=("validated_by",),
+                ),
+            ),
+            closure=(),
+        )
+    )
+
+    cases = (
+        (
+            core_nodes,
+            core_edges,
+            core_context,
+            {"class": "r4:CodeClass", "concept": "r4:Concept"},
+            "uses",
+            "r4:used",
+        ),
+        (
+            custom_nodes,
+            custom_edges,
+            custom_context,
+            {"concept": "ex:Concept"},
+            "validated_by",
+            "ex:validatedBy",
+        ),
+    )
+    for nodes, edges, context, expected_classes, relation_alias, relation_curie in cases:
+        _assert_resolved_nodes(nodes, context, expected_classes)
+        _assert_resolved_edges(edges, context, relation_alias, relation_curie)
+
+    # ``file`` is also a canonical core alias, independently of the legacy
+    # artifact-type classifier's current facets.
+    file_node = prepare_row(core_context, NodeDraft("file-node", "file", "file"))
+    assert file_node.node_class == "r4:SourceFile"
+    assert file_node.violations == ()
 
 
 # -- Fixtures --
