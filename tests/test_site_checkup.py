@@ -649,16 +649,33 @@ def test_the_record_has_the_contract_shape_and_keeps_measured_at() -> None:
     record = build_record("site-a", _survey(), _FLAGS, measured_at=_AT)
     login = {k: v for k, v in _survey().items() if k not in ("format", "collector")}
     assert record == {
-        "format": 1,
+        "format": 2,
         "site": "site-a",
         "measured_at": _AT,
         "collector": "slurm-login/1",
         "digest": record["digest"],
         "login": login,
         "flags": _FLAGS,
+        "compute": {},
     }
     assert record["digest"].startswith("sha256:") and len(record["digest"]) == 71
     json.dumps(record)
+
+
+def test_the_record_holds_the_compute_part_it_is_given() -> None:
+    entry = {
+        "state": "pending",
+        "reason": "",
+        "measured_at": None,
+        "collector": None,
+        "facts": None,
+        "node_groups": 0,
+        "last_attempt": None,
+    }
+    record = build_record("site-a", _survey(), _FLAGS, measured_at=_AT, compute={"gpu": entry})
+    bare = build_record("site-a", _survey(), _FLAGS, measured_at=_AT)
+    assert (record["format"], record["compute"]) == (2, {"gpu": entry})
+    assert record["digest"] != bare["digest"]
 
 
 def test_the_digest_does_not_depend_on_key_order_site_or_time() -> None:
