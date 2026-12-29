@@ -405,6 +405,17 @@ class PartitionProfile:
     # jobs there say --exclusive, so the request matches what Slurm grants.
     exclusive: bool = False
     needs_netavark_switch: bool = True  # force netavark backend file on startup
+    # ADR-139 D-8: what a workflow step with typed resources may ask of this
+    # partition. The defaults give nothing: one node, one rank. A step that
+    # asks for more is refused by name, never cut down.
+    step_max_nodes: int = 1  # nodes one step attempt may span
+    step_launchers: list[str] = field(default_factory=list)  # e.g. ["srun"]
+    step_parallelism: list[str] = field(default_factory=list)  # e.g. ["tasks"]
+    # How the ranks of one allocation reach each other: "none" or "host".
+    # "host" puts each rank's container on its node's network: the site says
+    # the reach of its compute nodes is the reach it gives a step (UMRS adds
+    # no filter). Never implied by another key.
+    step_rank_network: str = "none"
     # Ceiling on a model server's --gpu-memory-utilization on this partition
     # (0 = no cap). For nodes whose GPU is shared with co-located services
     # (e.g. GB10: harness + vision sidecar take CUDA memory first).

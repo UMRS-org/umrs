@@ -84,6 +84,12 @@ EXECUTOR_GPU_METADATA_KEY = "__executor_gpu__"
 # two or more only to partitions whose profile gives that many per job.
 EXECUTOR_GPU_COUNT_METADATA_KEY = "__executor_gpu_count__"
 
+# The step's resolved typed topology (ADR-139 D-3): the six fields of
+# ``StepTopology.to_dict()``, the workflow default already applied. Only an
+# executor that says ``runs_topology`` gets it; the runner refuses the step
+# on any other lane, so no executor runs it on one node instead.
+EXECUTOR_TOPOLOGY_METADATA_KEY = "__executor_topology__"
+
 # Metadata key used by the runner to tell container/remote executors
 # where the uploaded workflow source tree lives (the directory holding
 # ``workflow.json`` and the step modules). Executors that spawn a
@@ -121,6 +127,7 @@ _WORKER_INTERNAL_KEYS = frozenset(
         EXECUTOR_PAYLOAD_S3_METADATA_KEY,
         EXECUTOR_GPU_METADATA_KEY,
         EXECUTOR_GPU_COUNT_METADATA_KEY,
+        EXECUTOR_TOPOLOGY_METADATA_KEY,
         EXECUTOR_ROUTED_KEYS_METADATA_KEY,
         EXECUTOR_UPSTREAM_METADATA_KEY,
         EXECUTOR_ENDPOINT_METADATA_KEY,

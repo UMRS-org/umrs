@@ -64,6 +64,7 @@ from umrs.orchestrator.ssh_control import SSHControlConfig, SSHControlManager
 from umrs.pipeline_sdk.step import StepContext, StepResult
 from umrs.shared.slurm_accounting import TERMINAL_FAILURES, TERMINAL_STATES
 
+from . import step_topology_lane as topology_lane
 from .slurm_step_executor import (
     ENDPOINT_CREDENTIAL_FILE,
     STAGED_GPU_DEVICES,
@@ -100,6 +101,7 @@ from .step_executor import (
     EXECUTOR_PAYLOAD_S3_METADATA_KEY,
     EXECUTOR_ROUTED_KEYS_METADATA_KEY,
     EXECUTOR_SOURCE_DIR_METADATA_KEY,
+    EXECUTOR_TOPOLOGY_METADATA_KEY,
     EXECUTOR_UPSTREAM_METADATA_KEY,
     StepExecutionError,
     _serialise_ctx_payload,
@@ -203,6 +205,7 @@ _INTERNAL_METADATA_KEYS = frozenset(
         EXECUTOR_ROUTED_KEYS_METADATA_KEY,
         EXECUTOR_GPU_METADATA_KEY,
         EXECUTOR_GPU_COUNT_METADATA_KEY,
+        EXECUTOR_TOPOLOGY_METADATA_KEY,
         EXECUTOR_SOURCE_DIR_METADATA_KEY,
         EXECUTOR_UPSTREAM_METADATA_KEY,
         STAGE_REQUEST_METADATA_KEY,
@@ -395,6 +398,10 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
     #: The step's ``timeout_seconds`` is enforced on the job's run clock here,
     #: so the runner adds no soft deadline that would count queue wait.
     owns_step_deadline: ClassVar[bool] = True
+    #: ADR-139 D-5: a step's typed topology is rendered as one allocation
+    #: here (:mod:`~umrs.server.staged_rank_script`); the runner refuses
+    #: such a step on an executor that does not say so.
+    runs_topology: ClassVar[bool] = True
     #: ADR-109 D-5: a step whose routing decision names an endpoint reaches
     #: it through a forwarder and a socket (the runner hands the endpoint
     #: over in ``EXECUTOR_ENDPOINT_METADATA_KEY``).
@@ -532,7 +539,8 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
         source_dir = self._resolve_source_dir(ctx)
         self._endpoint(ctx)  # a routed endpoint the job cannot reach fails here
         payload = self._payload(entrypoint, config, ctx)
-        tag = inputs_tag(plan, payload, source_dir or None, self.caps, image=image)
+        tagged = payload + topology_lane.tag_bytes(_topology(ctx))
+        tag = inputs_tag(plan, tagged, source_dir or None, self.caps, image=image)
         job = self._begin(ctx, plan.step, tag)
         earlier = self._reconcile(job, ctx, plan)
         if isinstance(earlier, StepResult):
@@ -559,6 +567,7 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
         job from the signed intent and its own site profile)."""
         from .gated_step_lane import GatedStepLane, transport_for
 
+        topology_lane.refuse_gated(_topology(ctx))
         if not self.enabled:
             raise StepExecutionError(
                 "setup",
@@ -657,8 +666,15 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
         """The partitions this step may run on, in configured order:
         ``step_executor.partition`` (a name or a comma list of candidates),
         and for a step that asks for N >= 2 GPUs per job
-        (``routing_hints.gpu_count``) only those whose profile gives N."""
+        (``routing_hints.gpu_count``) only those whose profile gives N. A
+        step with typed resources (ADR-139 D-8): only those whose profile
+        gives its GPUs per node, its nodes, its launcher and a rank network."""
         candidates = pc.split_partitions(self.partition) or [self.partition]
+        topology = _topology(ctx)
+        if topology is not None:
+            return topology_lane.eligible_partitions(
+                topology, candidates, self._profile
+            )
         wanted = _gpu_count(ctx)
         if wanted < 2:
             return candidates
@@ -809,11 +825,11 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
         job id; an ``sbatch`` refusal is ``not_submitted``."""
         from .step_ledger import service_after, service_pending
 
-        gpus = _gpu_count(ctx) if self._needs_gpu(ctx) else 0
+        cpus, gpus = self._ledger_request(ctx)
         service_pending(
             job,
             ctx,
-            int(self.cpus or 1),
+            cpus,
             gpus,
             self._job_seconds(ctx),
             partition=partition,
@@ -825,6 +841,15 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
                 service_after("not_submitted", job, ctx, "sacct")
             raise
         service_after("submitted", job, ctx, job.job_id, None)
+
+    def _ledger_request(self, ctx: StepContext) -> tuple[int, int]:
+        """``(cpus, gpus)`` one attempt of the step is charged for: the whole
+        allocation of a typed topology, else the lane's one job."""
+        topology = _topology(ctx)
+        if topology is not None:
+            return topology_lane.ledger_request(topology)
+        gpus = _gpu_count(ctx) if self._needs_gpu(ctx) else 0
+        return int(self.cpus or 1), gpus
 
     def _collect_finished(
         self, job: _StepJob, ctx: StepContext, plan: StagePlan
@@ -950,6 +975,7 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
             "gpu_request": style,
             "gres": str(getattr(profile, "gres", "") or ""),
             "exclusive": bool(getattr(profile, "exclusive", False)),
+            "rank_policy": topology_lane.rank_policy(profile),
         }
 
     def _job_script(
@@ -967,6 +993,7 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
                 attempt=job.attempt,
                 run_tag=run_tag(job.run_id),
                 **self._partition_request(ctx, partition),
+                topology=_topology(ctx),
                 account=self._account_for(ctx),
                 cpus=self.cpus,
                 memory=self.memory,
@@ -1367,7 +1394,7 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
         stamp_slurm_accounting(result, measured)
         from .step_ledger import service_settle
 
-        service_settle(job, ctx, measured, int(self.cpus or 1))
+        service_settle(job, ctx, measured, self._ledger_request(ctx)[0])
         result.extra["slurm_job"] = {"job_id": job.job_id, "workdir": job.workdir}
         return result
 
@@ -1860,6 +1887,11 @@ def check_model_gpu(entrypoint: str, ctx: StepContext) -> None:
     )
     if refusal:
         raise StepExecutionError("setup", refusal)
+
+
+def _topology(ctx: StepContext) -> Any:
+    """The step's typed topology (ADR-139 D-3), or None."""
+    return topology_lane.step_topology(ctx.metadata)
 
 
 def _gpu_count(ctx: StepContext) -> int:
