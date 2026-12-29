@@ -100,6 +100,7 @@ class FilesystemConnector(Connector):
         checkpoint: SyncCheckpoint | None = None,
     ) -> Iterator[Document]:
         root = Path(config.settings["root_path"])
+        resolved_root = root.resolve()
         extensions = set(config.settings.get("extensions", _DEFAULT_EXTENSIONS))
         max_size = config.settings.get("max_file_size", _MAX_FILE_SIZE)
 
@@ -107,6 +108,10 @@ class FilesystemConnector(Connector):
             for fname in filenames:
                 fpath = Path(dirpath) / fname
                 if fpath.suffix.lower() not in extensions:
+                    continue
+                try:
+                    fpath.resolve().relative_to(resolved_root)
+                except (OSError, RuntimeError, ValueError):
                     continue
                 try:
                     stat = fpath.stat()
