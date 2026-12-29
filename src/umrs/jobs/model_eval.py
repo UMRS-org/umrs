@@ -383,17 +383,18 @@ class ModelEvalBackend:
                     error_text = out.get("error", "")
                     if out["ok"]:
                         score = _score(metric, row["expected"], out["output"])
-                    rows.append(
-                        {
-                            "ok": out["ok"],
-                            "error": error_text,
-                            "prompt": row["prompt"],
-                            "expected": row["expected"],
-                            "output": out.get("output", ""),
-                            "metric": metric,
-                            "score": score,
-                        }
-                    )
+                    result_row = {
+                        "ok": out["ok"],
+                        "error": error_text,
+                        "prompt": row["prompt"],
+                        "expected": row["expected"],
+                        "output": out.get("output", ""),
+                        "metric": metric,
+                        "score": score,
+                    }
+                    if out.get("usage"):
+                        result_row["usage"] = out["usage"]
+                    rows.append(result_row)
                     self._refresh_progress(ctx, rows, total)
             s3_key = await _upload_eval_results(ctx, rows)
         except (DownloadCancelledError, asyncio.CancelledError):
