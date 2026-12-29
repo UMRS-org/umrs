@@ -121,8 +121,11 @@ class NotionConnector(Connector):
             data = self._api_post(f"{_NOTION_API}/search", token, body)
             results = data.get("results", [])
             for page in results:
+                last_edited = _parse_last_edited(page.get("last_edited_time"))
+                if _is_stale(last_edited, last_sync):
+                    continue
                 doc = self._page_to_doc(page, token)
-                if doc and not _is_stale(doc.last_modified, last_sync):
+                if doc:
                     yield doc
 
             if not data.get("has_more"):
@@ -151,8 +154,11 @@ class NotionConnector(Connector):
             data = self._api_post(url, token, body)
             results = data.get("results", [])
             for page in results:
+                last_edited = _parse_last_edited(page.get("last_edited_time"))
+                if _is_stale(last_edited, last_sync):
+                    continue
                 doc = self._page_to_doc(page, token)
-                if doc and not _is_stale(doc.last_modified, last_sync):
+                if doc:
                     yield doc
 
             if not data.get("has_more"):
