@@ -701,6 +701,13 @@ carries no topology yet.
   allocations.
 - Cancelling the run cancels the one job, and with it every rank.
 
+**In a plan** *(2026-12-29)*: the plan signs each typed step's resolved
+topology (`signed.step_topology`, by step name, with the calculated totals;
+`null` when no step is typed), and each step row shows it. A commit resolves
+it again: any other shape, the same total GPUs on other nodes included, is
+refused as stale (`workflows.plan_stale`, `step_topology changed`), and you
+plan again.
+
 **How a step of several ranks runs** *(the site's profile must offer it; see
 above)*
 
