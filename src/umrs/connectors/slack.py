@@ -140,6 +140,10 @@ class SlackConnector(Connector):
     ) -> Iterator[Document]:
         """Fetch messages from a single channel."""
         params: dict[str, str] = {"channel": channel_id, "limit": "100"}
+        # Keep a resumed page cursor separate from the timestamp checkpoint.
+        history_cursor = getattr(checkpoint, "metadata", {}).get("history_cursor")
+        if history_cursor:
+            params["cursor"] = history_cursor
 
         # Incremental: use oldest from checkpoint
         oldest = getattr(checkpoint, "cursor", None)
@@ -147,6 +151,7 @@ class SlackConnector(Connector):
             params["oldest"] = oldest
 
         fetched = 0
+        seen_cursors = {history_cursor} if history_cursor else set()
         while not _budget_exhausted(max_messages, fetched):
             data = self._api_get(f"{_SLACK_API}/conversations.history", token, params)
             messages = data.get("messages", [])
@@ -190,8 +195,9 @@ class SlackConnector(Connector):
                     return
 
             cursor = _next_history_cursor(data)
-            if not cursor:
+            if not cursor or cursor in seen_cursors:
                 break
+            seen_cursors.add(cursor)
             params["cursor"] = cursor
 
     def _fetch_thread(

@@ -1560,6 +1560,7 @@ def _submit_durable_workflow_run(
     intent: dict[str, str] | None = None,
     scope: dict[str, str] | None = None,
     origin_actor: Any = None,
+    approved_by: Any = None,
     existing_job: dict[str, Any] | None = None,
     graph_id: str | None = None,
 ) -> str:
@@ -1588,6 +1589,7 @@ def _submit_durable_workflow_run(
 
     stamp_origin_session(spec, origin_session_id)
     _stamp_scope(spec, scope)
+    _stamp_approval(spec, approved_by)
     _stamp_graph(spec, graph_id)
     # ADR-118 D-7: the ingest of the run's outputs inherits who asked for it.
     stamp_origin_actor("workflow_run", spec, origin_actor)
@@ -1687,11 +1689,22 @@ def _stamp_scope(spec: dict[str, Any], scope: Any) -> None:
         spec["scope"] = record
 
 
+def _stamp_approval(spec: dict[str, Any], approved_by: Any) -> None:
+    """Record the verified approver, when this was an approved agent plan."""
+    if approved_by:
+        spec["approved_by"] = str(approved_by)
+
+
 def _verified_scope(payload: dict[str, Any], identity_verified: bool) -> Any:
     """The payload's ``_scope`` only on the server's own verified path (the
     HTTP trigger puts it there from checked scope claims); a ZMQ client's
     claim is ignored, as its ``_identity_verified`` is."""
     return payload.get("_scope") if identity_verified else None
+
+
+def _verified_approval(payload: dict[str, Any], identity_verified: bool) -> Any:
+    """The server-stamped approver, never an untrusted payload assertion."""
+    return payload.get("_approved_by") if identity_verified else None
 
 
 def _existing_run(data: dict[str, Any], run_id: str, execution_id: str) -> bool:
@@ -2241,6 +2254,7 @@ def _durable_admission_answer(
         scope=_verified_scope(payload, identity_verified),
         # No trust needed: the stamp only ever lowers the tier.
         origin_actor=payload.get("_origin_actor"),
+        approved_by=_verified_approval(payload, identity_verified),
         existing_job=existing_job,
         graph_id=payload.get("graph_id"),
     )

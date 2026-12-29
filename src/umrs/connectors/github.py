@@ -107,10 +107,14 @@ class GitHubConnector(Connector):
         )
         return data.get("tree", [])
 
-    def _fetch_file_content(self, repo: str, path: str, token: str) -> str:
+    def _fetch_file_content(
+        self, repo: str, path: str, token: str, branch: str | None = None
+    ) -> str:
         """Fetch raw file content."""
         encoded_path = urllib.parse.quote(path, safe="/")
         url = f"{_GITHUB_API}/repos/{repo}/contents/{encoded_path}"
+        if branch is not None:
+            url += "?" + urllib.parse.urlencode({"ref": branch})
         req = urllib.request.Request(
             url,
             headers={
@@ -148,7 +152,7 @@ class GitHubConnector(Connector):
             if size > _MAX_FILE_SIZE:
                 continue
 
-            content = self._fetch_file_content(repo, path, token)
+            content = self._fetch_file_content(repo, path, token, branch)
 
             yield Document(
                 source_type=ConnectorType.GITHUB,

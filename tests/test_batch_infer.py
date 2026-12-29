@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -194,7 +196,39 @@ def test_failed_batch_uploads_rows_completed_before_error():
     upload = client.put_object.call_args.kwargs
     assert upload["Key"] == expected_key
     assert upload["Body"].count(b"\n") == 1
-    assert ctx.progress["size_bytes"] == len(upload["Body"])
+    expected_payload = (json.dumps(first_row, ensure_ascii=False) + "\n").encode("utf-8")
+    assert upload["Body"] == expected_payload
+    assert (ctx.progress["size_bytes"], ctx.progress["content_hash"]) == (
+        len(upload["Body"]),
+        hashlib.sha256(expected_payload).hexdigest(),
+    )
+
+
+def test_batch_results_record_sha256():
+    ctx = _ctx()
+    ctx.prompts = ["p1", "p2"]
+    rows = [
+        {"ok": True, "prompt": "p1", "output": "héllo 世界", "usage": {}},
+        {"ok": False, "error": "upstream_status_500", "prompt": "p2"},
+    ]
+    client = MagicMock()
+    config = MagicMock(bucket="batch-results")
+    config.get_client.return_value = client
+
+    with (
+        patch("umrs.jobs.batch_infer.get_s3_config", return_value=config),
+        patch("umrs.jobs.batch_infer._run_one_row", new=AsyncMock(side_effect=rows)),
+    ):
+        asyncio.run(BatchInferBackend(batch_registry=BatchTaskRegistry())._execute(ctx))
+
+    expected_payload = (
+        "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n"
+    ).encode("utf-8")
+    upload = client.put_object.call_args.kwargs
+    assert ctx.progress["status"] == "completed"
+    assert upload["Body"] == expected_payload
+    assert ctx.progress["size_bytes"] == len(expected_payload)
+    assert ctx.progress["content_hash"] == hashlib.sha256(expected_payload).hexdigest()
 
 
 class TestStatusChecker:
