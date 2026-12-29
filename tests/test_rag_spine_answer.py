@@ -16,6 +16,7 @@ import asyncio
 import hashlib
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -389,6 +390,57 @@ def test_the_exclusions_reach_the_retrieval_spec(monkeypatch):
         object(), "q", "p1", encode=lambda _t: ("m", None, "x"), exclude_graph_ids=["g-u2"]
     )
     assert seen["spec"].exclude_graph_ids == ("g-u2",) and seen["spec"].graph_ids is None
+
+
+def test_artifact_fetcher_uses_project_bound_storage(monkeypatch):
+    from umrs.jobs import knowledge_adapters
+
+    client = object()
+    calls = []
+
+    def build_client(job_spec):
+        calls.append(("build", job_spec))
+        return client, "project-bucket"
+
+    def read_chunked(actual_client, bucket, source_ref):
+        calls.append(("read", actual_client, bucket, source_ref))
+        return SimpleNamespace(content=b"project evidence")
+
+    monkeypatch.setattr(knowledge_adapters, "_build_s3_client", build_client)
+    monkeypatch.setattr(knowledge_adapters, "read_chunked_bytes", read_chunked)
+
+    fetch = rag_spine._artifact_fetcher("project-1")
+    assert fetch("s3://project-bucket/evidence.txt") == b"project evidence"
+    assert calls == [
+        ("build", {"project_id": "project-1"}),
+        ("read", client, "project-bucket", "s3://project-bucket/evidence.txt"),
+    ]
+
+
+def test_spine_callers_pass_project_to_default_fetcher(monkeypatch):
+    from umrs.knowledge.retrieval import pipeline
+
+    projects = []
+
+    def fetcher(project_id=""):
+        projects.append(project_id)
+        return lambda _ref: None
+
+    def retrieve(_pool, _spec, **_kwargs):
+        return RetrieveResult(
+            query="q", sufficiency=RetrievalSufficiency(status="insufficient")
+        )
+
+    monkeypatch.setattr(rag_spine, "_artifact_fetcher", fetcher)
+    monkeypatch.setattr(pipeline, "retrieve", retrieve)
+    monkeypatch.setattr(rag_retrieve, "site_reranker", lambda: None)
+
+    rag_spine.answer_from_spine(object(), "q", "project-1", encode=lambda _t: ("m", None, "x"))
+    store = rag_spine.SpineKnowledgeStore(
+        pool=lambda: object(), encode=lambda _t: ("m", None, "x"), reader_model="kimi-k3"
+    )
+    assert store.for_project("project-1").search_artifacts("q") == []
+    assert projects == ["project-1", "project-1"]
 
 
 @pytest.mark.parametrize("value", ["", "bogus"])
