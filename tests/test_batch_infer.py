@@ -235,8 +235,13 @@ def test_failed_status_preserves_progress_metrics():
 
     async def register_and_check():
         await registry.register(ctx)
+        attempt = _attempt()
+        job = _job({})
+        checker = BatchInferStatusChecker()
         with patch("umrs.jobs.batch_infer.get_batch_registry", return_value=registry):
-            result = await BatchInferStatusChecker().check_status(_attempt(), _job({}))
+            result = await checker.check_status(attempt, job)
+            assert await registry.get(ctx.attempt_id) is ctx
+            await checker._post_commit_terminal_result(attempt, job, result)
         assert await registry.get(ctx.attempt_id) is None
         return result
 
