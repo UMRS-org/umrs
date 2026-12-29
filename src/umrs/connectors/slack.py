@@ -80,12 +80,24 @@ class SlackConnector(Connector):
 
     def _list_channels(self, token: str) -> list[str]:
         """List channels the bot is a member of."""
-        data = self._api_get(
-            f"{_SLACK_API}/conversations.list",
-            token,
-            {"types": "public_channel,private_channel", "limit": "200"},
-        )
-        return [ch["id"] for ch in data.get("channels", []) if ch.get("is_member")]
+        params = {"types": "public_channel,private_channel", "limit": "200"}
+        channels = []
+        seen_cursors = set()
+        while True:
+            data = self._api_get(
+                f"{_SLACK_API}/conversations.list",
+                token,
+                params,
+            )
+            channels.extend(
+                ch["id"] for ch in data.get("channels", []) if ch.get("is_member")
+            )
+            cursor = data.get("response_metadata", {}).get("next_cursor", "")
+            if not cursor or cursor in seen_cursors:
+                break
+            seen_cursors.add(cursor)
+            params["cursor"] = cursor
+        return channels
 
     def _fetch_channel(
         self,
