@@ -241,8 +241,11 @@ jobs:
           elevated = UMRSAgentMCPServer(
               MCPConfig("http://127.0.0.1", None, max_risk="elevated"), object()
           )
-          assert len(safe.operations) == 35
-          assert len(elevated.operations) == 46
+          assert len(safe.operations) == 37
+          assert len(elevated.operations) == 48
+          assert {"kg_find", "kg_search", "knowledge_query"} <= {
+              item.name for item in safe.operations
+          }
           assert not {"workflow_commit", "job_commit"} & {item.name for item in elevated.operations}
           expected_skills = ["compute", "knowledge", "platform", "workflows"]
           assert skill_names() == expected_skills
@@ -255,7 +258,7 @@ jobs:
           assert Path(
               "exported-skills/workflows/references/workflow-bundle.md"
           ).is_file()
-          print("native wheel smoke OK: 35 safe / 46 elevated tools, four skills")
+          print("native wheel smoke OK: 37 safe / 48 elevated tools, four skills")
           PY
 
   test-core:
