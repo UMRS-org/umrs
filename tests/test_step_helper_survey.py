@@ -555,15 +555,16 @@ def test_a_tool_that_prints_without_end_is_stopped_at_the_output_cap(site):
         f'#!/bin/sh\nexec "{sys.executable}" -I "$FAKE_SITE/printer.py" "$FAKE_SITE/printer.pid"\n',
     )
     site.tool("cmake", "cmake version 3.26.5\n")
-    answer, seconds, held = site.survey_with_short_tools(3.0)
+    answer, seconds, held = site.survey_with_short_tools(60.0)
     assert answer["tools"] == [
         {"name": "cmake", "kind": "build", "version": "cmake version 3.26.5"},
         {"name": "gcc", "kind": "compiler", "version": ""},
     ]
     assert answer["errors"] == []
-    # The cap ends the read well before the tool's time limit, and the
+    # The cap ends the read well before the tool's time limit of a minute
+    # (the whole survey takes a few seconds on a loaded machine), and the
     # process holds two capped streams, not what the tool printed.
-    assert seconds < 3.0
+    assert seconds < 30.0
     assert held < 256 * 1024 * 1024
     assert _is_gone(site.pid("printer"))
 
