@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from typing import Any
 
 from . import (
@@ -25,6 +27,64 @@ from . import (
 logger = logging.getLogger(__name__)
 
 _DRIVE_API = "https://www.googleapis.com/drive/v3"
+_RFC3339_RE = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})[Tt](?P<time>\d{2}:\d{2}:\d{2})"
+    r"(?P<fraction>\.\d+)?(?P<zone>[Zz]|[+-]\d{2}:\d{2})$"
+)
+
+
+def _modified_time_key(value: Any) -> datetime | None:
+    """Return a comparable UTC datetime for a valid RFC3339 timestamp."""
+    if not isinstance(value, str):
+        return None
+    match = _RFC3339_RE.fullmatch(value)
+    if match is None:
+        return None
+    zone = "+00:00" if match.group("zone") in {"Z", "z"} else match.group("zone")
+    try:
+        return datetime.fromisoformat(
+            f"{match.group('date')}T{match.group('time')}"
+            f"{match.group('fraction') or ''}{zone}"
+        ).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _checkpoint_modified_time(checkpoint: SyncCheckpoint | None) -> str | None:
+    """Use a valid RFC3339 cursor, falling back to the durable last-sync time."""
+    if checkpoint is None:
+        return None
+    cursor = checkpoint.cursor
+    if _modified_time_key(cursor) is not None:
+        return cursor
+    last_sync = checkpoint.last_sync
+    if last_sync is None:
+        return None
+    if last_sync.tzinfo is None:
+        last_sync = last_sync.replace(tzinfo=timezone.utc)
+    return last_sync.astimezone(timezone.utc).isoformat()
+
+
+def _is_stale(modified_time: Any, checkpoint_time: str | None) -> bool:
+    modified_key = _modified_time_key(modified_time)
+    checkpoint_key = _modified_time_key(checkpoint_time)
+    if modified_key is None or checkpoint_key is None:
+        return False
+    return modified_key < checkpoint_key
+
+
+def _drive_query(config: ConnectorConfig, checkpoint_time: str | None) -> str:
+    query_parts: list[str] = ["trashed=false"]
+    folder_id = config.settings.get("folder_id", "")
+    mime_types = config.settings.get("mime_types", [])
+    if folder_id:
+        query_parts.append(f"'{folder_id}' in parents")
+    if mime_types:
+        mime_clauses = " or ".join(f"mimeType='{m}'" for m in mime_types)
+        query_parts.append(f"({mime_clauses})")
+    if checkpoint_time:
+        query_parts.append(f"modifiedTime >= '{checkpoint_time}'")
+    return " and ".join(query_parts)
 
 
 class GoogleDriveConnector(Connector):
@@ -59,21 +119,25 @@ class GoogleDriveConnector(Connector):
         checkpoint: SyncCheckpoint | None = None,
     ) -> Iterator[Document]:
         token = config.credentials["access_token"]
-        folder_id = config.settings.get("folder_id", "")
-        mime_types = config.settings.get("mime_types", [])
+        checkpoint_time = _checkpoint_modified_time(checkpoint)
+        for file in self._list_files(config, token, checkpoint_time):
+            if _is_stale(file.get("modifiedTime"), checkpoint_time):
+                continue
+            doc = self._file_to_doc(file, token)
+            if doc:
+                yield doc
+
+    def _list_files(
+        self,
+        config: ConnectorConfig,
+        token: str,
+        checkpoint_time: str | None,
+    ) -> Iterator[dict[str, Any]]:
         include_shared = config.settings.get("include_shared", False)
+        query = _drive_query(config, checkpoint_time)
 
-        # Build query
-        query_parts: list[str] = ["trashed=false"]
-        if folder_id:
-            query_parts.append(f"'{folder_id}' in parents")
-        if mime_types:
-            mime_clauses = " or ".join(f"mimeType='{m}'" for m in mime_types)
-            query_parts.append(f"({mime_clauses})")
-
-        query = " and ".join(query_parts)
-
-        page_token = checkpoint.cursor if checkpoint else None
+        # A page token is valid only for this listing, never across sync runs.
+        page_token = None
 
         while True:
             params: dict[str, str] = {
@@ -81,6 +145,8 @@ class GoogleDriveConnector(Connector):
                 "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,size,webViewLink)",
                 "pageSize": "100",
             }
+            if checkpoint_time:
+                params["orderBy"] = "modifiedTime asc"
             if page_token:
                 params["pageToken"] = page_token
             if include_shared:
@@ -89,15 +155,20 @@ class GoogleDriveConnector(Connector):
 
             data = self._api_get(f"{_DRIVE_API}/files", token, params)
             files = data.get("files", [])
-
-            for f in files:
-                doc = self._file_to_doc(f, token)
-                if doc:
-                    yield doc
+            yield from files
 
             page_token = data.get("nextPageToken")
             if not page_token:
                 break
+
+    def document_checkpoint_cursor(self, document: Document) -> str | None:
+        modified_time = document.metadata.get("modified_time")
+        if (
+            not isinstance(modified_time, str)
+            or _modified_time_key(modified_time) is None
+        ):
+            return None
+        return modified_time
 
     def _file_to_doc(
         self,

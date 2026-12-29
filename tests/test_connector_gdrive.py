@@ -1,0 +1,295 @@
+"""Tests for incremental Google Drive connector synchronization."""
+
+from __future__ import annotations
+
+import io
+import json
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from typing import Any
+
+import pytest
+from umrs.connectors import ConnectorConfig, ConnectorType, SyncCheckpoint
+from umrs.connectors.gdrive import GoogleDriveConnector
+from umrs.connectors.sync_runner import ConnectorSyncRunner
+from umrs.connectors.sync_state import InMemorySyncStateStore, SyncStateRecord
+
+_BOUNDARY = "2024-01-03T04:05:06.123Z"
+_FRESH = "2024-01-04T05:06:07.000Z"
+_BASE_QUERY = (
+    "trashed=false and 'folder-1' in parents and "
+    "(mimeType='text/plain' or mimeType='application/vnd.google-apps.document')"
+)
+
+
+def _config() -> ConnectorConfig:
+    return ConnectorConfig(
+        name="gdrive-test",
+        connector_type=ConnectorType.GOOGLE_DRIVE,
+        credentials={"access_token": "test-token"},
+        settings={
+            "folder_id": "folder-1",
+            "mime_types": ["text/plain", "application/vnd.google-apps.document"],
+            "include_shared": True,
+        },
+    )
+
+
+def _file(file_id: str, modified_time: str | None) -> dict[str, Any]:
+    file = {
+        "id": file_id,
+        "name": f"{file_id}.txt",
+        "mimeType": "text/plain",
+        "size": "20",
+        "webViewLink": f"https://drive.example.test/{file_id}",
+    }
+    if modified_time is not None:
+        file["modifiedTime"] = modified_time
+    return file
+
+
+def _document(file_id: str, modified_time: str) -> dict[str, Any]:
+    return {
+        "id": file_id,
+        "name": f"{file_id}.gdoc",
+        "mimeType": "application/vnd.google-apps.document",
+        "modifiedTime": modified_time,
+        "webViewLink": f"https://drive.example.test/{file_id}",
+    }
+
+
+def _params(url: str) -> dict[str, str]:
+    return {
+        key: values[0]
+        for key, values in urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).items()
+    }
+
+
+def _json_response(payload: dict[str, Any]) -> io.BytesIO:
+    return io.BytesIO(json.dumps(payload).encode())
+
+
+def _install_http(
+    monkeypatch: pytest.MonkeyPatch, pages: list[dict[str, Any]]
+) -> list[tuple[str, dict[str, str]]]:
+    responses = iter(pages)
+    calls: list[tuple[str, dict[str, str]]] = []
+
+    def urlopen(request: urllib.request.Request, timeout: int) -> io.BytesIO:
+        params = _params(request.full_url)
+        calls.append((request.full_url, params))
+        path = urllib.parse.urlsplit(request.full_url).path
+        if path.endswith("/files"):
+            return _json_response(next(responses))
+        file_id = path.split("/")[-2 if path.endswith("/export") else -1]
+        if path.endswith("/export"):
+            assert params == {"mimeType": "text/plain"}
+            return io.BytesIO(f"exported:{file_id}".encode())
+        assert params == {"alt": "media"}
+        return io.BytesIO(f"content:{file_id}".encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    return calls
+
+
+def _listing_params(calls: list[tuple[str, dict[str, str]]]) -> list[dict[str, str]]:
+    return [params for url, params in calls if urllib.parse.urlsplit(url).path.endswith("/files")]
+
+
+def _assert_first_sync(connector, config, store, report, ingested):
+    assert report.status == "ok"
+    assert report.docs_synced == 3
+    assert [doc.source_id for doc in ingested] == [
+        "gdrive:first",
+        "gdrive:middle",
+        "gdrive:boundary",
+    ]
+    assert ingested[-1].content == "exported:boundary"
+    cursor = connector.document_checkpoint_cursor(ingested[-1])
+    assert cursor == _BOUNDARY
+    assert type(cursor) is str
+    assert store.get(config.name).cursor == _BOUNDARY
+
+
+def _assert_second_sync(config, store, report, ingested):
+    assert report.status == "ok"
+    assert report.docs_synced == 1
+    assert report.docs_skipped_dup == 1
+    assert [doc.source_id for doc in ingested] == ["gdrive:fresh"]
+    assert store.get(config.name).cursor == _FRESH
+
+
+def _assert_listing_filters(listings):
+    assert len(listings) == 3
+    for params in listings:
+        assert params["includeItemsFromAllDrives"] == "true"
+        assert params["supportsAllDrives"] == "true"
+        assert "corpora" not in params
+        assert params["pageSize"] == "100"
+
+
+def _assert_listing_queries(listings):
+    assert listings[0]["q"] == _BASE_QUERY
+    assert "modifiedTime" not in listings[0]["q"]
+    assert "orderBy" not in listings[0]
+    assert "pageToken" not in listings[0]
+    assert listings[1]["pageToken"] == "local-page-2"
+    assert listings[2]["q"] == f"{_BASE_QUERY} and modifiedTime >= '{_BOUNDARY}'"
+    assert listings[2]["orderBy"] == "modifiedTime asc"
+    assert "pageToken" not in listings[2]
+
+
+def _assert_legacy_listing(connector, config, monkeypatch):
+    calls = _install_http(monkeypatch, [{"files": []}])
+    legacy = SyncCheckpoint(
+        connector_name=config.name,
+        cursor="legacy-page-token",
+        last_sync=None,
+    )
+    assert list(connector.fetch(config, legacy)) == []
+    params = _listing_params(calls)[0]
+    assert params["q"] == _BASE_QUERY
+    assert "pageToken" not in params
+    assert "orderBy" not in params
+
+
+def test_gdrive_incremental_sync_uses_modified_time_checkpoint(monkeypatch):
+    connector = GoogleDriveConnector()
+    config = _config()
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    calls = _install_http(
+        monkeypatch,
+        [
+            {
+                "files": [
+                    _file("first", "2024-01-01T00:00:00.000Z"),
+                    _file("middle", "2024-01-02T00:00:00.000Z"),
+                ],
+                "nextPageToken": "local-page-2",
+            },
+            {"files": [_document("boundary", _BOUNDARY)]},
+            {
+                "files": [
+                    _file("stale", "2024-01-01T00:00:00.000Z"),
+                    _document("boundary", _BOUNDARY),
+                    _file("fresh", _FRESH),
+                ]
+            },
+        ],
+    )
+
+    first_ingested = []
+    first = runner.run(connector, config, ingest=first_ingested.append)
+
+    _assert_first_sync(connector, config, store, first, first_ingested)
+
+    second_ingested = []
+    second = runner.run(connector, config, ingest=second_ingested.append)
+
+    _assert_second_sync(config, store, second, second_ingested)
+
+    listings = _listing_params(calls)
+    _assert_listing_filters(listings)
+    _assert_listing_queries(listings)
+    _assert_legacy_listing(connector, config, monkeypatch)
+
+
+def test_gdrive_legacy_cursor_falls_back_to_last_sync(monkeypatch):
+    last_sync = datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    checkpoint = SyncCheckpoint(
+        connector_name="gdrive-test",
+        cursor="123",
+        last_sync=last_sync,
+    )
+    calls = _install_http(monkeypatch, [{"files": []}])
+
+    assert list(GoogleDriveConnector().fetch(_config(), checkpoint)) == []
+    assert checkpoint.cursor == "123"
+    assert checkpoint.last_sync == last_sync
+
+    params = _listing_params(calls)[0]
+    assert params["q"] == (f"{_BASE_QUERY} and modifiedTime >= '{last_sync.isoformat()}'")
+    assert params["orderBy"] == "modifiedTime asc"
+    assert "pageToken" not in params
+    assert "123" not in params["q"]
+
+
+def test_gdrive_missing_and_malformed_modified_times_are_safe(monkeypatch):
+    checkpoint = SyncCheckpoint(connector_name="gdrive-test", cursor=_BOUNDARY)
+    calls = _install_http(
+        monkeypatch,
+        [
+            {
+                "files": [
+                    _file("missing", None),
+                    _file("malformed", "not-a-timestamp"),
+                    _file("stale", "2024-01-01T00:00:00.000Z"),
+                ]
+            }
+        ],
+    )
+
+    documents = list(GoogleDriveConnector().fetch(_config(), checkpoint))
+
+    assert [doc.source_id for doc in documents] == ["gdrive:missing", "gdrive:malformed"]
+    assert all(doc.last_modified is None for doc in documents)
+    connector = GoogleDriveConnector()
+    assert all(connector.document_checkpoint_cursor(doc) is None for doc in documents)
+    assert len(_listing_params(calls)) == 1
+
+
+@pytest.mark.parametrize("failure", ["stream", "ingest"])
+def test_gdrive_failed_sync_preserves_durable_checkpoint(monkeypatch, failure):
+    prior_last_sync = "2024-01-02T00:00:00+00:00"
+    store = InMemorySyncStateStore()
+    store.put(
+        SyncStateRecord(
+            name="gdrive-test",
+            connector_type="gdrive",
+            cursor=_BOUNDARY,
+            last_sync_at=prior_last_sync,
+        )
+    )
+    if failure == "stream":
+
+        def fail_http(request, timeout):
+            raise RuntimeError("Drive listing failed")
+
+        monkeypatch.setattr(urllib.request, "urlopen", fail_http)
+    else:
+        _install_http(monkeypatch, [{"files": [_file("fresh", _FRESH)]}])
+
+    def fail_ingest(document):
+        raise RuntimeError("ingest failed")
+
+    report = ConnectorSyncRunner(store).run(GoogleDriveConnector(), _config(), ingest=fail_ingest)
+
+    assert report.status == ("error" if failure == "stream" else "ok")
+    state = store.get("gdrive-test")
+    assert state.cursor == _BOUNDARY
+    assert state.last_sync_at == prior_last_sync
+
+
+def test_gdrive_legacy_cursor_uses_last_sync_after_success(monkeypatch):
+    store = InMemorySyncStateStore()
+    store.put(SyncStateRecord(name="gdrive-test", connector_type="gdrive", cursor="123"))
+    _install_http(monkeypatch, [{"files": [_file("fresh", _FRESH)]}])
+
+    first = ConnectorSyncRunner(store).run(GoogleDriveConnector(), _config())
+
+    assert first.status == "ok"
+    state = store.get("gdrive-test")
+    assert state.cursor == "123"
+    durable_last_sync = state.last_sync_at
+    assert durable_last_sync
+
+    # The unchanged runner keeps a legacy cursor it cannot compare.
+    http = _install_http(monkeypatch, [{"files": []}])
+    second = ConnectorSyncRunner(store).run(GoogleDriveConnector(), _config())
+
+    assert second.status == "ok"
+    assert store.get("gdrive-test").cursor == "123"
+    listing = _listing_params(http)[0]
+    assert listing["q"] == f"{_BASE_QUERY} and modifiedTime >= '{durable_last_sync}'"
