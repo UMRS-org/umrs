@@ -11,6 +11,7 @@ import shutil
 import tempfile
 import zipfile
 from typing import Any, BinaryIO
+from xml.etree import ElementTree
 
 from .modality import detect_modality
 
@@ -117,6 +118,8 @@ def _extract_document_detailed(filename: str, content: bytes) -> tuple[str, list
     lower = filename.lower()
     if lower.endswith(".pdf"):
         return _extract_pdf_detailed(content)
+    if lower.endswith(".docx"):
+        return _extract_docx_detailed(content)
     if lower.endswith((".pptx", ".ppt")):
         return _extract_pptx_detailed(content)
     return "", ["extract_unsupported"]
@@ -161,6 +164,103 @@ def _drop_resolved_objects(reader: Any) -> None:
 
 def _extract_pptx_detailed(content: bytes) -> tuple[str, list[str]]:
     return _pptx_text(io.BytesIO(content))
+
+
+def _extract_docx_detailed(content: bytes) -> tuple[str, list[str]]:
+    """Extract WordprocessingML paragraphs without loading the whole XML tree."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as package:
+            with package.open("word/document.xml") as document:
+                text = _docx_text(document)
+    except Exception:  # noqa: BLE001 — malformed DOCX is an extraction failure
+        return "", ["extract_failed"]
+    if not text.strip():
+        return "", ["extract_empty"]
+    return text, []
+
+
+_DOCX_XML_LIMIT = 8 * 1024 * 1024
+_DOCX_READ_CHUNK = 64 * 1024
+
+
+class _DocxLimitError(ValueError):
+    """The DOCX XML part exceeds the bounded extraction budget."""
+
+
+class _BoundedDocxReader:
+    """Limit decompressed XML bytes while retaining streaming ZIP reads."""
+
+    def __init__(self, source: BinaryIO) -> None:
+        self._source = source
+        self._count = 0
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0 or size > _DOCX_READ_CHUNK:
+            size = _DOCX_READ_CHUNK
+        data = self._source.read(size)
+        self._count += len(data)
+        if self._count > _DOCX_XML_LIMIT:
+            raise _DocxLimitError("DOCX document XML is too large")
+        return data
+
+
+def _docx_append_text(parts: list[str], value: str, available: int) -> int:
+    """Append a non-empty run fragment and return its retained length."""
+    if not value or available <= 0:
+        return 0
+    piece = value[:available]
+    parts.append(piece)
+    return len(piece)
+
+
+def _docx_wordprocessing_tags() -> tuple[set[str], set[str], set[str]]:
+    namespaces = (
+        "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+        "http://purl.oclc.org/ooxml/wordprocessingml/main",
+    )
+    paragraph_tags = {f"{{{namespace}}}p" for namespace in namespaces}
+    text_tags = {f"{{{namespace}}}t" for namespace in namespaces}
+    break_tags = {
+        f"{{{namespace}}}{name}"
+        for namespace in namespaces
+        for name in ("tab", "br", "cr")
+    }
+    return paragraph_tags, text_tags, break_tags
+
+
+def _docx_prune(stack: list[Any], element: Any) -> None:
+    if stack:
+        stack[-1].remove(element)
+    element.clear()
+
+
+def _docx_text(document: BinaryIO) -> str:
+    """Stream bounded XML to EOF, retaining at most the document text cap."""
+    paragraph_tags, text_tags, break_tags = _docx_wordprocessing_tags()
+    limit = _max_document_text_chars()
+    paragraphs: list[str] = []
+    parts: list[str] = []
+    length = 0
+    stack: list[Any] = []
+    context = ElementTree.iterparse(
+        _BoundedDocxReader(document), events=("start", "end")
+    )
+    for event, element in context:
+        if event == "start":
+            stack.append(element)
+            continue
+        stack.pop()
+        if element.tag in paragraph_tags:
+            paragraph = "".join(parts)
+            parts = []
+            if paragraph:
+                paragraphs.append(paragraph)
+        elif element.tag in text_tags:
+            length += _docx_append_text(parts, element.text or "", limit - length)
+        elif element.tag in break_tags:
+            length += _docx_append_text(parts, "\n", limit - length)
+        _docx_prune(stack, element)
+    return "\n".join(paragraphs)[:limit]
 
 
 def _pptx_text(stream: BinaryIO) -> tuple[str, list[str]]:
