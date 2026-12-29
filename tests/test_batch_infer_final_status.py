@@ -21,7 +21,7 @@ from umrs.jobs.models import (
     JobType,
     RestartPolicy,
 )
-from umrs.jobs.monitor import AttemptMonitor
+from umrs.jobs.monitor import AttemptMonitor, CompositeStatusChecker
 
 
 class _FakeObjectStore:
@@ -85,6 +85,15 @@ def _backend_and_checker(registry):
         return BatchInferBackend(), BatchInferStatusChecker()
 
 
+async def _check_then_commit(checker, attempt=None, job=None):
+    """Model the monitor's successful terminal-update handoff."""
+    attempt = attempt or _attempt()
+    job = job or _job()
+    result = await checker.check_status(attempt, job)
+    await checker._post_commit_terminal_result(attempt, job, result)
+    return result
+
+
 def test_finished_job_reports_success_with_result_key_and_size_then_is_removed():
     registry = BatchTaskRegistry()
     backend, checker = _backend_and_checker(registry)
@@ -108,7 +117,7 @@ def test_finished_job_reports_success_with_result_key_and_size_then_is_removed()
         async def execute_and_check():
             await backend.submit_job(job, attempt)
             await asyncio.gather(*backend._handles.values())
-            return await checker.check_status(attempt, job)
+            return await _check_then_commit(checker, attempt, job)
 
         result = _run(execute_and_check(), registry)
 
@@ -131,7 +140,7 @@ def test_failed_job_reports_error_then_is_removed():
             side_effect=RuntimeError("inference exploded"),
         ):
             await backend._execute(ctx)
-        return await checker.check_status(_attempt(), _job())
+        return await _check_then_commit(checker)
 
     result = _run(execute_and_check(), registry)
 
@@ -150,13 +159,68 @@ def test_cancelled_job_reports_cancelled_then_is_removed():
         await registry.register(ctx)
         with patch("umrs.jobs.batch_infer._iter_s3_prompts", return_value=["one prompt"]):
             await backend._execute(ctx)
-        return await checker.check_status(_attempt(), _job())
+        return await _check_then_commit(checker)
 
     result = _run(execute_and_check(), registry)
 
     assert result.status == "cancelled"
     assert "cancelled" in (result.exit_reason or "")
     assert _run(registry.get(ctx.attempt_id), registry) is None
+
+
+@pytest.mark.parametrize(
+    ("state", "store_method", "expected_status"),
+    [
+        ("completed", "mark_attempt_succeeded", "succeeded"),
+        ("failed", "mark_attempt_failed", "failed"),
+        ("cancelled", "cancel_job", "cancelled"),
+    ],
+)
+def test_terminal_context_is_consumed_only_after_monitor_commit(
+    state, store_method, expected_status
+):
+    registry = BatchTaskRegistry()
+    checker = BatchInferStatusChecker(batch_registry=registry)
+    composite = CompositeStatusChecker()
+    composite.register(JobType.BATCH_INFER, checker)
+    ctx = _context()
+    ctx.progress = {"status": state, "s3_key": "jobs/job-final/results.jsonl"}
+    if state == "failed":
+        ctx.progress["error"] = "inference failed"
+    elif state == "cancelled":
+        ctx.progress["cancel_reason"] = "stop requested"
+
+    store = MagicMock()
+    job = _job()
+    attempt = _attempt()
+    store.get_job.return_value = job
+    terminal_update = getattr(store, store_method)
+    terminal_update.side_effect = [RuntimeError("durable update failed"), None]
+    remove = AsyncMock(wraps=registry.remove)
+    registry.remove = remove
+    monitor = AttemptMonitor(job_store=store, status_checker=composite)
+
+    async def exercise():
+        await registry.register(ctx)
+        with patch.object(monitor, "_autopin_result_artifacts"):
+            await monitor._check_attempt(attempt)
+            assert await registry.get(attempt.attempt_id) is ctx
+
+            # The next poll sees the same terminal result after the failed update.
+            retry = await checker.check_status(attempt, job)
+            assert retry.status == expected_status
+            assert retry.metrics["status"] == state
+
+            await monitor._check_attempt(attempt)
+            assert await registry.get(attempt.attempt_id) is None
+
+            # A later poll has the old missing-context behavior and cannot commit twice.
+            await monitor._check_attempt(attempt)
+
+    _run(exercise(), registry)
+
+    assert terminal_update.call_count == 2
+    assert remove.await_count == 1
 
 
 def test_task_cancellation_reports_cancelled_then_is_removed():
@@ -185,7 +249,7 @@ def test_task_cancellation_reports_cancelled_then_is_removed():
             await started.wait()
             backend._on_durable_cancel(ctx.job_id)
             await task
-        return await checker.check_status(_attempt(), _job())
+        return await _check_then_commit(checker)
 
     result = _run(execute_and_cancel(), registry)
 
@@ -227,7 +291,7 @@ def test_submitted_job_cancellation_reaches_terminal_status():
                 await second_row_started.wait()
                 assert backend.cancel_attempt(attempt_id) is True
                 await task
-            return await checker.check_status(attempt, job)
+            return await _check_then_commit(checker, attempt, job)
 
         result = _run(execute_cancel_and_check(), registry)
 
