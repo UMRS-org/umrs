@@ -223,6 +223,32 @@ def test_confluence_follows_next_link_after_short_page(
     ]
 
 
+def test_confluence_honors_max_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = ConfluenceConnector()
+    config = _config()
+    config.settings["max_pages"] = 1
+    requested_urls = []
+
+    def api_get(url: str, email: str, api_token: str) -> dict[str, Any]:
+        requested_urls.append(url)
+        if len(requested_urls) > 1:
+            raise AssertionError("max_pages did not stop pagination")
+        return {
+            "results": [_page("first", _NEW_MODIFIED)],
+            "size": 1,
+            "_links": {"next": "/wiki/rest/api/content?start=1&limit=25"},
+        }
+
+    monkeypatch.setattr(connector, "_api_get", api_get)
+
+    documents = list(connector.fetch(config, None))
+
+    assert [document.source_id for document in documents] == ["confluence:first"]
+    assert len(requested_urls) == 1
+
+
 @pytest.mark.parametrize(
     "next_link",
     [

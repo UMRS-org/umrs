@@ -203,7 +203,7 @@ def run_worker(
     runner: Runner | None = None,
 ) -> dict[str, Any]:
     """One JSON request through a sandboxed worker, its JSON reply back.
-    A timeout, an unreadable reply or an ``error`` reply raises
+    A launch failure, timeout, unreadable reply or ``error`` reply raises
     :class:`EmbeddingSandboxError` by name."""
     try:
         done = (runner or _default_runner)(
@@ -214,6 +214,10 @@ def run_worker(
     except subprocess.TimeoutExpired as exc:
         raise EmbeddingSandboxError(
             f"{module} sandbox timed out after {config.timeout:.0f}s"
+        ) from exc
+    except OSError as exc:
+        raise EmbeddingSandboxError(
+            f"{module} sandbox could not start {config.podman_bin!r}: {exc}"
         ) from exc
     return _reply_object(done, module)
 
@@ -286,6 +290,10 @@ class SandboxChunkEmbedder:
         except subprocess.TimeoutExpired as exc:
             raise EmbeddingSandboxError(
                 f"embedding sandbox timed out after {self._config.timeout:.0f}s"
+            ) from exc
+        except OSError as exc:
+            raise EmbeddingSandboxError(
+                f"embedding sandbox could not start {self._config.podman_bin!r}: {exc}"
             ) from exc
         return _parse_reply(done, expected=len(texts))
 

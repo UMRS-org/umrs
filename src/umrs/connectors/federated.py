@@ -75,6 +75,7 @@ class FederatedSearcher:
         sources: list[str] | None = None,
         limit: int = 10,
         total_max_results: int | None = None,
+        filters: dict[str, Any] | None = None,
     ) -> list[FederatedResult]:
         """Search across registered sources.
 
@@ -84,6 +85,7 @@ class FederatedSearcher:
             sources: Subset of sources to search. None = all; [] = none.
             limit: Max results per source.
             total_max_results: Max combined results. None = unbounded.
+            filters: Source-specific filters forwarded to each selected source.
         """
         target_sources = sources if sources is not None else list(self._sources.keys())
         all_results: list[FederatedResult] = []
@@ -95,7 +97,7 @@ class FederatedSearcher:
                 continue
             creds = credentials.get(src_name, {})
             try:
-                results = source.search(query, creds, limit=limit)
+                results = source.search(query, creds, limit=limit, filters=filters)
                 all_results.extend(results)
             except Exception as exc:
                 logger.warning("Federated search failed for %s: %s", src_name, exc)

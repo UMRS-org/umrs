@@ -341,6 +341,9 @@ def _process_direct_batch(items, store_fn, on_bucket_start=None, on_bucket_done=
                 item["modality_name"], item["s3_connection"], item["output_bucket"],
                 task=item.get("task"), skip_existing=item.get("skip_existing", True),
                 store_fn=store_fn,
+                indexing_job_id=item.get("indexing_job_id"),
+                model_version=item.get("model_version"),
+                model_path=item.get("model_path"),
             )
             results.append(True)
         except Exception:
