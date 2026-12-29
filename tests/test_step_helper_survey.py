@@ -53,12 +53,14 @@ ROWS = (
 #: Runs the survey in a fresh interpreter with a short time limit per tool
 #: (the limit is a module constant: the helper's command line cannot set it).
 SHORT_TOOL_DRIVER = """
-import importlib.util, json, sys
+import importlib.util, json, sys, tracemalloc
 spec = importlib.util.spec_from_file_location("umrs_step_helper_driver", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 module.TOOL_TIMEOUT = float(sys.argv[2])
-print(json.dumps(module.survey(sys.argv[3]), sort_keys=True))
+tracemalloc.start()
+answer = module.survey(sys.argv[3])
+print(json.dumps({"answer": answer, "peak": tracemalloc.get_traced_memory()[1]}, sort_keys=True))
 """
 
 #: A tool that prints without end.
@@ -147,23 +149,21 @@ class Site:
 
     def survey_with_short_tools(self, tool_timeout: float) -> tuple[dict, float, int]:
         """The answer of a survey whose tools get *tool_timeout* seconds
-        each, the seconds it took, and the most memory its process held."""
+        each, the seconds it took, and the most bytes its interpreter held
+        at once while it ran (the process's own peak size is no measure: on
+        Linux it starts at the size of the process that forked it)."""
         argv = [sys.executable, "-I", "-c", SHORT_TOOL_DRIVER, str(HELPER), str(tool_timeout)]
         started = time.monotonic()
-        proc = subprocess.Popen(
+        proc = subprocess.run(
             [*argv, str(self.root)],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=self.env(),
+            timeout=280,
+            check=True,
         )
-        with proc:
-            text = proc.stdout.read()
-            _pid, status, usage = os.wait4(proc.pid, 0)
-            proc.returncode = os.waitstatus_to_exitcode(status)
-        assert proc.returncode == 0
-        # ru_maxrss is in bytes on macOS and in kibibytes on Linux.
-        held = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-        return json.loads(text), time.monotonic() - started, held
+        result = json.loads(proc.stdout)
+        return result["answer"], time.monotonic() - started, result["peak"]
 
     def pid(self, name: str) -> int:
         return int((self.state / f"{name}.pid").read_text())
@@ -566,7 +566,7 @@ def test_a_tool_that_prints_without_end_is_stopped_at_the_output_cap(site):
     # (the whole survey takes a few seconds on a loaded machine), and the
     # process holds two capped streams, not what the tool printed.
     assert seconds < 30.0
-    assert held < 256 * 1024 * 1024
+    assert held < 64 * 1024 * 1024
     assert _is_gone(site.pid("printer"))
 
 
