@@ -39,8 +39,10 @@ def _parse_last_edited(value: Any) -> datetime | None:
 
 
 def _is_stale(last_modified: datetime | None, last_sync: datetime | None) -> bool:
-    return last_sync is not None and (
-        last_modified is None or last_modified <= last_sync
+    return (
+        last_modified is not None
+        and last_sync is not None
+        and last_modified <= last_sync
     )
 
 

@@ -85,6 +85,41 @@ def test_confluence_sync_uses_lastmodified_and_checkpoint_cursor(
     ]
 
 
+def test_incremental_sync_keeps_undated_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = ConfluenceConnector()
+    undated_page = _page("undated", _NEW_MODIFIED)
+    del undated_page["version"]["when"]
+
+    def api_get(url: str, email: str, api_token: str) -> dict[str, Any]:
+        return {
+            "results": [
+                _page("old", _OLD_MODIFIED),
+                undated_page,
+                _page("at-cutoff", _AT_CUTOFF_MODIFIED),
+                _page("new", _NEW_MODIFIED),
+            ],
+            "size": 4,
+            "_links": {},
+        }
+
+    monkeypatch.setattr(connector, "_api_get", api_get)
+    checkpoint = SyncCheckpoint(
+        connector_name="confluence-test",
+        last_sync=_CUTOFF,
+    )
+
+    documents = list(connector.fetch(_config(), checkpoint))
+
+    assert [document.source_id for document in documents] == [
+        "confluence:undated",
+        "confluence:at-cutoff",
+        "confluence:new",
+    ]
+    assert documents[0].last_modified is None
+
+
 def test_confluence_naive_checkpoint_uses_utc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
