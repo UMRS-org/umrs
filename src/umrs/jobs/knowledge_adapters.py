@@ -6129,26 +6129,36 @@ def _dedup_artifacts(
     """Filter artifact refs through content-hash dedup (artifact_storage).
 
     Returns (deduped_refs, bucket_name). Falls back to all refs when
-    S3 is unavailable (degraded mode).
+    the unbound project's default S3 is unavailable (degraded mode). A
+    project-binding failure must not turn into a default-store read.
     """
+    from umrs.shared.storage.project_storage import project_s3_config
+
     deduped: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
-    bucket = _resolve_bucket()
+    bound = project_s3_config(project_id)
+    if bound is not None:
+        bucket = bound.bucket
+        s3_client = bound.get_client()
+    else:
+        bucket = _resolve_bucket()
+        s3_client = None
 
     try:
         from umrs.knowledge.artifact_storage import ArtifactStorage
 
-        endpoint = os.getenv("S3_ENDPOINT_URL", "http://localhost:9000")
-        key = os.getenv("S3_ACCESS_KEY", "")
-        secret = os.getenv("S3_SECRET_KEY", "")
+        if bound is None:
+            endpoint = os.getenv("S3_ENDPOINT_URL", "http://localhost:9000")
+            key = os.getenv("S3_ACCESS_KEY", "")
+            secret = os.getenv("S3_SECRET_KEY", "")
 
-        s3_client = boto3.client(
-            "s3",
-            endpoint_url=endpoint,
-            aws_access_key_id=key,
-            aws_secret_access_key=secret,
-            use_ssl=False,
-        )
+            s3_client = boto3.client(
+                "s3",
+                endpoint_url=endpoint,
+                aws_access_key_id=key,
+                aws_secret_access_key=secret,
+                use_ssl=False,
+            )
         storage = ArtifactStorage(s3_client, bucket)
 
         for art_ref in artifact_refs:
