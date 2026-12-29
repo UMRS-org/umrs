@@ -237,7 +237,10 @@ def _rank_prologue() -> list[str]:
         "    trap '' TERM INT",
         '    podman kill "${_step_ctr}" >/dev/null 2>&1 || true',
         '    podman rm -f "${_step_ctr}" >/dev/null 2>&1 || true',
-        '    if [[ -n "${_step_lock}" ]]; then',
+        # Only the rank's own shell gives the lock back: a child forked for
+        # a substitution that is signalled before it resets its traps would
+        # run this too, and free a lock the rank still holds.
+        '    if [[ -n "${_step_lock}" && "${BASHPID}" == "$$" ]]; then',
         '        rmdir "${_step_lock}" 2>/dev/null || true',
         "    fi",
         "}",

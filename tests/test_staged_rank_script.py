@@ -197,6 +197,8 @@ def test_a_rank_names_its_own_container_profile_and_node_lock():
     assert f'_step_seccomp={WD}/log/seccomp."${{SLURM_PROCID}}.json"' in body
     assert f'_step_lock_dir={WD}/log/node."${{SLURM_NODEID}}.lock"' in body
     assert "/tmp/umrs" not in body  # no lock where another user can plant a name
+    # A forked child that runs the trap never frees the rank's lock.
+    assert 'if [[ -n "${_step_lock}" && "${BASHPID}" == "$$" ]]; then' in body
 
 
 # ── one rank only: the single-pod script ──────────────────────────────────
@@ -471,7 +473,8 @@ def test_every_rank_prepares_its_node_under_its_own_profile(cluster):
 
 
 def test_one_rank_of_a_node_loads_the_image_and_the_lock_is_given_back(cluster):
-    assert cluster["run"]().returncode == 0
+    proc = cluster["run"]()
+    assert proc.returncode == 0, proc.stderr
     log = cluster["log"]()
     # Two nodes, two ranks each: one load a node; the next rank finds it there.
     assert len([line for line in log if line.startswith("load ")]) == 2
