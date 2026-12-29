@@ -244,6 +244,27 @@ def _rank_prologue() -> list[str]:
         '        rmdir "${_step_lock}" 2>/dev/null || true',
         "    fi",
         "}",
+        # Defer TERM/INT while releasing: cleanup must not remove a lock
+        # acquired by the next rank after this rank's rmdir. The signal is
+        # still honoured after ownership is cleared; a failed rmdir keeps
+        # ownership so the existing EXIT cleanup can retry it.
+        "_step_release_lock() {",
+        '    local lock="${_step_lock}"',
+        "    local rc=0",
+        "    local signal=0",
+        "    trap 'signal=143' TERM",
+        "    trap 'signal=130' INT",
+        '    rmdir "${lock}" || rc=$?',
+        "    if (( rc == 0 )); then",
+        '        _step_lock=""',
+        "    fi",
+        "    trap 'exit 143' TERM",
+        "    trap 'exit 130' INT",
+        "    if (( signal )); then",
+        '        exit "${signal}"',
+        "    fi",
+        '    return "${rc}"',
+        "}",
         *_TRAP_LINES,
     ]
 
@@ -342,7 +363,7 @@ def render_rank_script(job: staged.StagedJob, topology: StepTopology) -> str:
     lines += staged._staged_trusted_image_lines(job)
     lines += staged._staged_seccomp_lines(job, seccomp)
     lines += staged._staged_pids_lines(job) + staged._staged_stale_lines()
-    lines += ['rmdir "${_step_lock}"', '_step_lock=""', ""]
+    lines += ["_step_release_lock", ""]
     lines += staged._staged_gpu_lines(job) + _rank_run_lines(job, topology)
     return "\n".join(lines)
 
