@@ -200,10 +200,23 @@ class ModelBatchDispatcher:
             self._cond.notify_all()
 
     def close(self) -> None:
-        """Stop dispatching (server shutdown); queued groups are not submitted."""
+        """Stop dispatching and fail queued groups; running groups finish."""
         with self._cond:
             self._closed = True
+            queued = [
+                group
+                for queue in self._queues.values()
+                for group in queue.groups
+            ]
+            for queue in self._queues.values():
+                queue.groups.clear()
             self._cond.notify_all()
+        for group in queued:
+            for cb in group.callbacks.values():
+                try:
+                    cb(TaskStatus.ERROR)
+                except Exception:
+                    logger.exception("[DISPATCH] Error callback failed")
 
     def has_waiting(self) -> bool:
         """True while a group waits for a slot."""
