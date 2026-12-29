@@ -320,15 +320,17 @@ def test_upsert_region_rechecks_fragment_after_mutation() -> None:
     assert pool.rows == {}
 
 
-def test_legacy_non_finite_time_anchor_remains_readable() -> None:
+def test_non_finite_time_anchor_is_rejected_before_write() -> None:
     pool = _RegionPool()
     store = CatalogMetaStore(pool)
-    original = _region(time_start_s=float("nan"), time_end_s=float("inf"))
-    store.upsert_region(original, _PROJECT)
-    row = pool.rows[original.region_id]
-    assert row["fragment"] is None
+    original = _region()
+    original.time_start_s = float("nan")
+    original.time_end_s = float("inf")
 
-    assert store.list_regions(_PROJECT, _OBJECT_KEY) == [original]
+    with pytest.raises(ValueError, match="time_start_s"):
+        store.upsert_region(original, _PROJECT)
+
+    assert pool.rows == {}
 
 
 def test_list_regions_applies_time_and_bbox_overlap_filters() -> None:

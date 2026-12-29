@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import email.utils
 import hashlib
+import http.client
 import logging
 import re
 import urllib.error
@@ -136,7 +137,7 @@ def _download_page(
             ctype = resp.headers.get("Content-Type", "")
             if "text/html" not in ctype:
                 return None
-            return resp.read(_MAX_PAGE_SIZE).decode("utf-8", errors="replace")
+            return _read_html_body(resp)
     except urllib.error.HTTPError as exc:
         if exc.code == 304:
             return _NOT_MODIFIED
@@ -144,6 +145,13 @@ def _download_page(
     except Exception as exc:
         logger.debug("Crawl skip %s: %s", url, exc)
     return None
+
+
+def _read_html_body(resp: http.client.HTTPResponse) -> str | None:
+    body = resp.read(_MAX_PAGE_SIZE + 1)
+    if len(body) > _MAX_PAGE_SIZE:
+        return None
+    return body.decode("utf-8", errors="replace")
 
 
 def _download_for_fetch(

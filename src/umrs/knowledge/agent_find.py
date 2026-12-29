@@ -24,6 +24,7 @@ owns its SQL and does not touch ``knowledge/store.py``.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -189,6 +190,7 @@ class FindQuery:
     cols: tuple[str, ...] = ()
     sort: str | None = None
     include_invalidated: bool = False
+    near: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -395,6 +397,122 @@ def _columns(
     return tuple(_attribute(ctx, name, class_id).term_id for name in cols)
 
 
+def _near_number(value: Any, field_name: str) -> float:
+    """One finite JSON number, converted to the database's double precision."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise FindError(f"near.{field_name} must be a finite number")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise FindError(f"near.{field_name} must be a finite number") from exc
+    if not math.isfinite(number):
+        raise FindError(f"near.{field_name} must be a finite number")
+    return number
+
+
+def _near_time_values(near: Mapping[str, Any]) -> dict[str, float]:
+    fields = ("time_start_s", "time_end_s")
+    present = [name for name in fields if name in near]
+    if not present:
+        return {}
+    values = {name: _near_number(near[name], name) for name in present}
+    if min(values.values()) < 0:
+        raise FindError("near time endpoints must not be negative")
+    if (
+        "time_start_s" in values
+        and "time_end_s" in values
+        and values["time_start_s"] > values["time_end_s"]
+    ):
+        raise FindError("near.time_start_s must not exceed near.time_end_s")
+    return values
+
+
+def _near_time_sql(near: Mapping[str, Any], params: _Params) -> list[str]:
+    values = _near_time_values(near)
+    if not values:
+        return []
+    clauses = ["(cr.time_start_s IS NOT NULL OR cr.time_end_s IS NOT NULL)"]
+    if "time_start_s" in values:
+        start = params.add(values["time_start_s"])
+        clauses.append(f"(cr.time_end_s IS NULL OR cr.time_end_s >= {start})")
+    if "time_end_s" in values:
+        end = params.add(values["time_end_s"])
+        clauses.append(f"(cr.time_start_s IS NULL OR cr.time_start_s <= {end})")
+    return clauses
+
+
+def _near_bbox_sql(raw: Any, params: _Params) -> list[str]:
+    bbox = _near_bbox_values(raw)
+    x = params.add(bbox["x"])
+    y = params.add(bbox["y"])
+    width = params.add(bbox["width"])
+    height = params.add(bbox["height"])
+    return [
+        "jsonb_typeof(cr.bbox) = 'array'",
+        "jsonb_array_length(cr.bbox) = 4",
+        "jsonb_typeof(cr.bbox -> 0) = 'number'",
+        "jsonb_typeof(cr.bbox -> 1) = 'number'",
+        "jsonb_typeof(cr.bbox -> 2) = 'number'",
+        "jsonb_typeof(cr.bbox -> 3) = 'number'",
+        "(cr.bbox ->> 2)::double precision > (cr.bbox ->> 0)::double precision",
+        "(cr.bbox ->> 3)::double precision > (cr.bbox ->> 1)::double precision",
+        (
+            f"(cr.bbox ->> 0)::double precision < "
+            f"({x}::double precision + {width}::double precision)"
+        ),
+        f"(cr.bbox ->> 2)::double precision > {x}::double precision",
+        (
+            f"(cr.bbox ->> 1)::double precision < "
+            f"({y}::double precision + {height}::double precision)"
+        ),
+        f"(cr.bbox ->> 3)::double precision > {y}::double precision",
+    ]
+
+
+def _near_bbox_values(raw: Any) -> dict[str, float]:
+    if not isinstance(raw, Mapping) or set(raw) != {"x", "y", "width", "height"}:
+        raise FindError("near.bbox must contain numeric x, y, width and height")
+    bbox = {
+        name: _near_number(raw[name], f"bbox.{name}")
+        for name in ("x", "y", "width", "height")
+    }
+    if bbox["width"] <= 0 or bbox["height"] <= 0:
+        raise FindError("near.bbox width and height must be positive")
+    return bbox
+
+
+def validate_near(near: Any) -> None:
+    """Validate near values before a route opens its database transaction."""
+    if near is None:
+        return
+    if not isinstance(near, Mapping):
+        raise FindError("near must be an object")
+    allowed = {"time_start_s", "time_end_s", "bbox"}
+    if not set(near) <= allowed or not set(near) & allowed:
+        raise FindError("near requires a time endpoint and/or bbox")
+    _near_time_values(near)
+    if "bbox" in near:
+        _near_bbox_values(near["bbox"])
+
+
+def _near_sql(near: Any, params: _Params) -> str:
+    if near is None:
+        return ""
+    validate_near(near)
+    clauses = _near_time_sql(near, params)
+    if "bbox" in near:
+        clauses.extend(_near_bbox_sql(near["bbox"], params))
+    predicate = " AND ".join(clauses)
+    return (
+        "EXISTS (SELECT 1 FROM catalog_regions cr "
+        "LEFT JOIN catalog_objects co ON co.project_id = cr.project_id "
+        "AND co.s3_key = cr.derived_from_key "
+        "WHERE cr.project_id = $1 "
+        "AND (cr.node_id = n.node_id OR co.node_id = n.node_id) "
+        f"AND {predicate})"
+    )
+
+
 def compile_find(
     ctx: TypingContext | None, scope: GraphScope, query: FindQuery
 ) -> FindPlan:
@@ -415,6 +533,9 @@ def compile_find(
     clauses += _where_sql(ctx, query.where, class_id, params)
     if query.related is not None:
         clauses.append(_related_sql(ctx, query.related, params))
+    near_sql = _near_sql(query.near, params)
+    if near_sql:
+        clauses.append(near_sql)
     cols = _columns(ctx, query.cols, class_id)
     where_count = len(params.values)
     order_sql, sort = _order_sql(ctx, query.sort, class_id, params)

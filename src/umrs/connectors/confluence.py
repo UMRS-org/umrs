@@ -175,6 +175,9 @@ class ConfluenceConnector(Connector):
       - ``base_url``: Confluence base URL (e.g. ``https://mysite.atlassian.net/wiki``)
       - ``space_key``: Space to sync (optional, syncs all if empty)
 
+    Optional settings:
+      - ``max_pages``: Maximum number of API pages to fetch per sync
+
     Required credentials:
       - ``email``: Atlassian account email
       - ``api_token``: Atlassian API token
@@ -213,12 +216,17 @@ class ConfluenceConnector(Connector):
             last_sync = last_sync.replace(tzinfo=timezone.utc)
         start = _start_offset(checkpoint)
         limit = 25
+        max_pages = config.settings.get("max_pages")
 
         url = _request_url(base_url, space_key, last_sync, start, limit)
         requested_urls: set[str] = set()
-        while url not in requested_urls:
+        fetched_pages = 0
+        while url not in requested_urls and (
+            max_pages is None or fetched_pages < max_pages
+        ):
             requested_urls.add(url)
             data = self._api_get(url, email, api_token)
+            fetched_pages += 1
 
             results = data.get("results", [])
             for page in results:

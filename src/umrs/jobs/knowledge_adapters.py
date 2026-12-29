@@ -739,6 +739,7 @@ class _StreamedObject:
     key: str
     etag: str
     content_hash: str
+    md5: str
     size: int
     head: bytes
     identity: canonical_identity.CanonicalIdentity
@@ -762,10 +763,12 @@ def _stream_artifact(
 def _digest_body(obj: dict[str, Any], bucket: str, key: str) -> _StreamedObject:
     body = obj["Body"]
     digest = hashlib.sha256()
+    md5 = hashlib.md5(usedforsecurity=False)
     identity = canonical_identity.IdentityStream()
     head, size = b"", 0
     for part in iter(lambda: body.read(_STREAM_PART_BYTES), b""):
         digest.update(part)
+        md5.update(part)
         identity.feed(part)
         size += len(part)
         head += part[: max(_HEAD_BYTES - len(head), 0)]
@@ -774,6 +777,7 @@ def _digest_body(obj: dict[str, Any], bucket: str, key: str) -> _StreamedObject:
         key=key,
         etag=str(obj.get("ETag") or ""),
         content_hash=digest.hexdigest(),
+        md5=md5.hexdigest(),
         size=size,
         head=head,
         identity=identity.identity(),
@@ -1281,6 +1285,7 @@ def _ingest_one_source(
     success_descs: list[dict[str, Any]],
 ) -> None:
     """Resolve + store one non-inline ingest source (per-source extract)."""
+    from umrs.data_catalog.provenance import provenance_pool
     from umrs.knowledge.artifact_storage import ArtifactStorage
     from umrs.knowledge.sources import SourceResolver
 
@@ -1294,7 +1299,19 @@ def _ingest_one_source(
         )
         return
 
-    storage = ArtifactStorage(s3_client, bucket)
+    if resolved.kind == "s3_uri":
+        storage = ArtifactStorage(
+            s3_client,
+            bucket,
+            provenance_pool=provenance_pool(),
+            origin={
+                "staged_uri": uri,
+                "job_id": job.job_id,
+                "attempt_id": attempt.attempt_id,
+            },
+        )
+    else:
+        storage = ArtifactStorage(s3_client, bucket)
     artifact_id = f"art-{uuid.uuid4().hex[:12]}"
 
     if resolved.kind == "local_file":
@@ -1571,6 +1588,7 @@ def _copy_streamed(
             source_key=streamed.key,
             size=streamed.size,
             etag=streamed.etag,
+            md5=streamed.md5,
         )
     except Exception as exc:
         if _error_code(exc) not in ("PreconditionFailed", "412"):
