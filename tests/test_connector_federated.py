@@ -45,6 +45,20 @@ class _FakeSource(FederatedSource):
         ]
 
 
+def test_federated_search_honors_empty_source_selection() -> None:
+    searcher = FederatedSearcher()
+    first = _FakeSource("first", [6, 4, 2])
+    second = _FakeSource("second", [5, 3, 1])
+    searcher.register(first)
+    searcher.register(second)
+
+    results = searcher.search("query", {}, sources=[])
+
+    assert results == []
+    assert first.limits == []
+    assert second.limits == []
+
+
 def test_federated_search_enforces_global_max_results() -> None:
     searcher = FederatedSearcher()
     first = _FakeSource("first", [6, 4, 2])
