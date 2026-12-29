@@ -150,7 +150,9 @@ class _Store:
         return self.jobs[job_id]
 
     def get_job_by_idempotency_key(self, project_id, key):
-        found = (j for j in self.jobs.values() if (j.project_id, j.idempotency_key) == (project_id, key))
+        found = (
+            j for j in self.jobs.values() if (j.project_id, j.idempotency_key) == (project_id, key)
+        )
         return next(found, None)
 
     def get_attempts_for_job(self, _job_id):
@@ -1228,3 +1230,118 @@ def test_a_gate_is_quoted_without_the_workflow_default(monkeypatch, tmp_path):
     gate, fit = quote_workflow(workflow, str(tmp_path)).steps
     assert (gate.gate, gate.gpus, gate.topology) == (True, 0, None)
     assert fit.gpus == 8
+
+
+# ── typed step topology in the signed plan (ADR-139 D-3) ──────────────────
+
+
+def _retype(tmp_path: Path, resources: dict | None) -> None:
+    """Rewrite the registered version's workflow.json with step s1's
+    ``resources`` (None: untyped). The catalog's recorded digest stays."""
+    steps = [dict(step) for step in _WORKFLOW["steps"]]
+    if resources is not None:
+        steps[0]["resources"] = resources
+    document = {**_WORKFLOW, "steps": steps}
+    (tmp_path / "relax" / "workflow.json").write_text(json.dumps(document))
+
+
+@pytest.fixture
+def typed(wf, monkeypatch):
+    """The plan routes with step s1 on two nodes of four GPUs."""
+    client, store, tmp_path = wf
+    _topology_lanes(monkeypatch, "inproc")
+    _retype(tmp_path, _TWO_NODES)
+    return client, store, tmp_path
+
+
+def test_the_plan_signs_each_typed_steps_resolved_topology(typed):
+    client, _store, _ = typed
+
+    plan = _plan(client)
+
+    resolved = {
+        "node_count": 2,
+        "gpus_per_node": 4,
+        "ranks_per_node": 4,
+        "cpus_per_task": 1,
+        "launcher": "srun",
+        "parallelism": "mpi",
+        "total_gpus": 8,
+        "world_size": 8,
+    }
+    assert plan["signed"]["step_topology"] == {"s1": resolved}
+    assert plan["steps"][0]["topology"] == resolved  # the row shows what is signed
+    assert "topology" not in plan["steps"][1]
+
+
+def test_an_untyped_plan_signs_no_topology(wf):
+    client, _store, _ = wf
+
+    assert _plan(client)["signed"]["step_topology"] is None
+
+
+def test_a_typed_plan_commits_while_nothing_changed(typed):
+    client, store, _ = typed
+
+    r = _commit(client, _plan(client))
+
+    assert r.status_code == 200, r.text
+    assert len(store.jobs) == 1
+
+
+@pytest.mark.parametrize(
+    "reshaped",
+    [
+        {"node_count": 4, "gpus_per_node": 2, "ranks_per_node": 2},  # same 8 GPUs
+        {**_TWO_NODES, "ranks_per_node": 1},
+        {**_TWO_NODES, "cpus_per_task": 8},
+        {**_TWO_NODES, "parallelism": "tasks"},
+    ],
+)
+def test_another_shape_of_the_same_totals_makes_the_plan_stale(typed, reshaped):
+    client, store, tmp_path = typed
+    plan = _plan(client)
+    _retype(tmp_path, reshaped)
+
+    r = _commit(client, plan)
+
+    assert (r.status_code, r.headers[CODE]) == (409, "workflows.plan_stale")
+    assert r.json()["detail"].startswith("the plan no longer matches (step_topology")
+    assert store.jobs == {}
+
+
+def test_a_plan_of_an_untyped_step_is_stale_once_the_step_is_typed(wf, monkeypatch):
+    client, store, tmp_path = wf
+    _topology_lanes(monkeypatch, "inproc")
+    plan = _plan(client)
+    _retype(tmp_path, {"node_count": 1, "gpus_per_node": 1})  # the same one GPU
+
+    r = _commit(client, plan)
+
+    assert (r.status_code, r.headers[CODE]) == (409, "workflows.plan_stale")
+    assert "step_topology" in r.json()["detail"]
+    assert store.jobs == {}
+
+
+def test_a_plan_whose_signed_topology_was_edited_does_not_verify(typed):
+    client, store, _ = typed
+    plan = _plan(client)
+    plan["signed"]["step_topology"]["s1"]["node_count"] = 1
+
+    r = _commit(client, plan)
+
+    assert (r.status_code, r.headers[CODE]) == (403, "workflows.plan_invalid")
+    assert store.jobs == {}
+
+
+def test_an_untyped_plan_signed_before_the_field_still_commits(wf):
+    """A plan issued by the server before it signed ``step_topology``."""
+    client, store, _ = wf
+    plan = _plan(client)
+    signed = {k: v for k, v in plan["signed"].items() if k != "step_topology"}
+    earlier = {"signed": signed, "digest": workflow_plans.plan_digest(signed)}
+
+    r = _commit(client, earlier)
+
+    assert r.status_code == 200, r.text
+    assert len(store.jobs) == 1

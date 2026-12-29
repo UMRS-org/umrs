@@ -468,7 +468,7 @@ class BatchInferBackend:
 
 
 class BatchInferStatusChecker(BackendStatusChecker):
-    """Read the batch registry's progress into terminal-or-running verdicts."""
+    """Read progress now; release terminal state after the monitor commits it."""
 
     def __init__(self, batch_registry: BatchTaskRegistry | None = None) -> None:
         self.batch_registry = batch_registry
@@ -491,18 +491,15 @@ class BatchInferStatusChecker(BackendStatusChecker):
         progress = (ctx.progress or {}) if ctx else {}
         state = progress.get("status")
         if state == "completed":
-            await registry.remove(attempt.attempt_id)
             return AttemptCheckResult.succeeded(metrics=dict(progress))
         if state == "cancelled":
             metrics = dict(progress)
-            await registry.remove(attempt.attempt_id)
             reason = progress.get("cancel_reason", "")
             return AttemptCheckResult(
                 status="cancelled", exit_reason=f"cancelled: {reason}", metrics=metrics
             )
         if state == "failed":
             metrics = dict(progress)
-            await registry.remove(attempt.attempt_id)
             return AttemptCheckResult(
                 status="failed", exit_reason=progress.get("error") or "", metrics=metrics
             )
@@ -510,6 +507,20 @@ class BatchInferStatusChecker(BackendStatusChecker):
             # In-flight or not yet told its first progress row.
             return AttemptCheckResult.running()
         return AttemptCheckResult.failed(str(state))
+
+    async def _post_commit_terminal_result(
+        self,
+        attempt: JobAttempt,
+        _job: Job,
+        _result: AttemptCheckResult,
+    ) -> None:
+        """Consume the context only after its terminal store update succeeds."""
+        registry = (
+            self.batch_registry
+            if self.batch_registry is not None
+            else get_batch_registry()
+        )
+        await registry.remove(attempt.attempt_id)
 
 
 def create_batch_infer_backend() -> BatchInferBackend:

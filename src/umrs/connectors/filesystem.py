@@ -101,7 +101,10 @@ class FilesystemConnector(Connector):
     ) -> Iterator[Document]:
         root = Path(config.settings["root_path"])
         resolved_root = root.resolve()
-        extensions = set(config.settings.get("extensions", _DEFAULT_EXTENSIONS))
+        extensions = {
+            extension.lower()
+            for extension in config.settings.get("extensions", _DEFAULT_EXTENSIONS)
+        }
         max_size = config.settings.get("max_file_size", _MAX_FILE_SIZE)
 
         for dirpath, _dirs, filenames in os.walk(root):

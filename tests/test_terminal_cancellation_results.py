@@ -82,9 +82,15 @@ def _adapter(job_type: JobType):
 async def _check_status(is_batch, registry, attempt, job):
     if is_batch:
         checker = BatchInferStatusChecker(batch_registry=registry)
-        return await checker.check_status(attempt, job)
+        result = await checker.check_status(attempt, job)
+        assert await registry.get(attempt.attempt_id) is not None
+        await checker._post_commit_terminal_result(attempt, job, result)
+        return result
     checker = ModelEvalStatusChecker(eval_registry=registry)
-    return await checker.check_status(attempt, job)
+    result = await checker.check_status(attempt, job)
+    assert await registry.get(attempt.attempt_id) is not None
+    await checker._post_commit_terminal_result(attempt, job, result)
+    return result
 
 
 def _assert_partial_result(ctx, store, job, is_batch):
@@ -213,7 +219,7 @@ def test_status_checkers_read_the_backend_registry() -> None:
             assert await registry.get(attempt.attempt_id) is ctx
 
             ctx.progress = metrics
-            result = await checker.check_status(attempt, job)
+            result = await _check_status(is_batch, registry, attempt, job)
             assert await registry.get(attempt.attempt_id) is None
 
         _assert_terminal_status_result(result, metrics, key, terminal_state)

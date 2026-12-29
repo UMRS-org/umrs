@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import pytest
 from umrs.connectors import ConnectorType
@@ -113,6 +114,40 @@ def test_tick_marks_runs():
     executor.tick(now=_NOW)
     assert store.get(sched.schedule_id).run_count == 1
     assert store.get(sched.schedule_id).last_run is not None
+
+
+def test_tick_does_not_repeat_connector_within_same_cron_minute():
+    sched = _spec(cron="* * * * *")
+    store = _store_with(sched)
+    runner = _RecordingRunner()
+    executor = ConnectorSyncExecutor(store, runner)
+    first_tick = _NOW.replace(second=10)
+    second_tick = _NOW.replace(second=40)
+    next_minute = second_tick + timedelta(minutes=1)
+
+    with patch("umrs.scheduler.datetime") as scheduler_datetime:
+        scheduler_datetime.now.return_value = first_tick
+        first_summary = executor.tick(now=first_tick)
+        scheduler_datetime.now.return_value = second_tick
+        second_summary = executor.tick(now=second_tick)
+
+        assert (first_summary.due, first_summary.syncs_ok) == (1, 1)
+        assert (
+            second_summary.due,
+            second_summary.syncs_ok,
+            len(runner.calls),
+            sched.run_count,
+        ) == (0, 0, 1, 1)
+
+        scheduler_datetime.now.return_value = next_minute
+        next_summary = executor.tick(now=next_minute)
+
+    assert (
+        next_summary.due,
+        next_summary.syncs_ok,
+        len(runner.calls),
+        sched.run_count,
+    ) == (1, 1, 2, 2)
 
 
 def test_tick_skips_non_connector_jobs():

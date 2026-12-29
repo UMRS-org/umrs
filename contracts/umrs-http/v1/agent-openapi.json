@@ -4143,6 +4143,19 @@
             "description": "Step name",
             "title": "Name",
             "type": "string"
+          },
+          "topology": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The step's typed resources as resolved (ADR-139 D-3): node_count, gpus_per_node, ranks_per_node, cpus_per_task, launcher, parallelism and the calculated total_gpus and world_size; absent for a single-node request. Signed in `signed.step_topology`",
+            "title": "Topology"
           }
         },
         "required": [
