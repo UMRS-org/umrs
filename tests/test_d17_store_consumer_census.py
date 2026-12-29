@@ -16,7 +16,9 @@ import pytest
 
 UMRS_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = UMRS_ROOT / "src" / "umrs"
-STORE_MARKERS = frozenset({"get_s3_config", "_build_s3_client", "S3_ENDPOINT_URL"})
+STORE_MARKERS = frozenset(
+    {"get_s3_config", "get_project_s3_config", "_build_s3_client", "S3_ENDPOINT_URL"}
+)
 DECLARED_STORE_CONSUMER_CLASSES = frozenset(
     {
         "config_definition",
@@ -34,6 +36,8 @@ STORE_CONSUMER_CENSUS = {
     "api/files.py": "follows_binding",
     # ADR-110 I2c: registration reads through the file API's bucket resolver.
     "api/step_images.py": "follows_binding",
+    # Knowledge graph, understand and verify resolve the request project's store.
+    "api/knowledge.py": "follows_binding",
     # ADR-110 I2d: the check worker uses the same resolver for its object read.
     "step_images/check_job.py": "follows_binding",
     # Alpha M-3: one head_object per object through the file API's
@@ -48,7 +52,6 @@ STORE_CONSUMER_CENSUS = {
     "api/bundle_restore.py": "server_default",
     # Receipt manifests name the configured result bucket; they never read it.
     "api/job_receipt.py": "server_default",
-    "api/knowledge.py": "server_default",
     "api/knowledge_artifact_delete.py": "server_default",
     "api/knowledge_upload.py": "server_default",
     "api/knowledge_v2.py": "server_default",
@@ -100,6 +103,7 @@ BINDING_FOLLOWER_RESOLVERS = {
     "api/buckets.py": "resolve_bucket_store",
     "api/files.py": "resolve_bucket_store",
     "api/step_images.py": "resolve_bucket_store",
+    "api/knowledge.py": "resolve_bucket_store",
     "step_images/check_job.py": "resolve_bucket_store",
     "api/media.py": "resolve_bucket_store",
     "api/model_workflow.py": "resolve_bucket_store",
