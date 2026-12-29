@@ -296,17 +296,22 @@ def count_failed_artifacts(
     *,
     chunk_scheme: str | None = None,
     project_id: str | None = None,
+    embedding_dim: int | None = None,
     modality: str | None = None,
 ) -> int:
     """Stale artifacts a sweep with ``skip_failed`` passes over: those this
     model and scheme failed permanently (reported, never silently dropped).
-    ``modality`` scopes the count to the same stored kind/metadata predicate
-    as the sweep; omitting it preserves the legacy aggregate count."""
+    ``embedding_dim`` and ``modality`` scope the count to the same stored
+    dimension and kind/metadata predicates as the sweep; omitting them
+    preserves the legacy aggregate count."""
     modality = validate_reindex_modality(modality)
+    embedding_dim = validate_embedding_dim(embedding_dim)
     model = str(target_model or "").strip()
     if not model:
         raise EmbeddingMetadataError("target_model must be non-empty")
-    where, params = _stale_where(model, chunk_scheme, project_id, modality=modality)
+    where, params = _stale_where(
+        model, chunk_scheme, project_id, embedding_dim, modality=modality
+    )
     params += [model, chunk_scheme or _UNSTAMPED_SCHEME]
     cur = conn.cursor()
     cur.execute(

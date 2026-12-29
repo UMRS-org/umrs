@@ -101,6 +101,66 @@ def test_reindex_sweep_without_dimension_keeps_model_sweep():
     )
 
 
+def test_failed_skipped_forwards_embedding_dimension(monkeypatch):
+    spec = validate_knowledge_reindex_spec(
+        {**SPEC, "project_id": "p1", "chunk_scheme": "fixed-v0", "modality": "image"}
+    )
+    calls = []
+    real_count = reindex.count_failed_artifacts
+
+    def count_with_call(conn, target_model, **kwargs):
+        calls.append(kwargs)
+        return real_count(conn, target_model, **kwargs)
+
+    monkeypatch.setattr(reindex, "count_failed_artifacts", count_with_call)
+    count_cur = _Cur()
+    assert reindex._failed_skipped(_Conn(count_cur), spec) == 1
+    assert calls[-1] == {
+        "chunk_scheme": "fixed-v0",
+        "project_id": "p1",
+        "embedding_dim": 1024,
+        "modality": "image",
+    }
+
+    sweep_cur = _Cur()
+    assert reindex._sweep(_Conn(sweep_cur), spec, None) == []
+    count_sql, count_params = count_cur.statements[0]
+    sweep_sql, sweep_params = sweep_cur.statements[0]
+    dimension_predicate = "(embedding_dim IS NULL OR embedding_dim <> %s)"
+    assert dimension_predicate in count_sql
+    assert dimension_predicate in sweep_sql
+    scope_params = (
+        "bge-m3",
+        1024,
+        "fixed-v0",
+        "fixed-v0",
+        "fixed-v0",
+        "fixed-v0",
+        "p1",
+        "p1",
+        "image",
+    )
+    assert count_params == scope_params + ("bge-m3", "fixed-v0")
+    assert sweep_params == scope_params + (
+        ["knowledge_embed", "knowledge_understand"],
+        ["queued", "running"],
+        "bge-m3",
+        "fixed-v0",
+        250,
+    )
+
+    unscoped = dict(spec)
+    unscoped.pop("embedding_dim")
+    assert (reindex._failed_skipped(_Conn(_Cur()), unscoped), calls[-1]) == (
+        1,
+        {
+            "chunk_scheme": "fixed-v0",
+            "project_id": "p1",
+            "modality": "image",
+        },
+    )
+
+
 # ── backend execution ─────────────────────────────────────────────────────
 
 
