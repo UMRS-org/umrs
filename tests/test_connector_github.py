@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import io
 import json
+import urllib.error
 from datetime import datetime, timezone
 
 import pytest
-from umrs.connectors import SyncCheckpoint
+from umrs.connectors import ConnectorConfig, ConnectorType, SyncCheckpoint
 from umrs.connectors.github import GitHubConnector
+from umrs.connectors.sync_runner import ConnectorSyncRunner
+from umrs.connectors.sync_state import InMemorySyncStateStore, SyncStateRecord
 
 
 def _issue(number, *, pull_request=False):
@@ -23,6 +26,15 @@ def _issue(number, *, pull_request=False):
     if pull_request:
         issue["pull_request"] = {"url": "pull-request"}
     return issue
+
+
+def _tree_config():
+    return ConnectorConfig(
+        name="github-test",
+        connector_type=ConnectorType.GITHUB,
+        settings={"repo": "owner/repo", "include_issues": False},
+        credentials={"token": "token"},
+    )
 
 
 def test_incremental_issues_include_closed_and_encode_since(monkeypatch):
@@ -289,3 +301,83 @@ def test_file_content_request_percent_encodes_path(monkeypatch):
         f"https://api.github.com/repos/owner/repo/contents/{encoded_path}"
         for _, encoded_path in paths
     ]
+
+
+def test_github_file_content_failure_aborts_sync(monkeypatch):
+    previous = "2024-01-02T03:04:05+00:00"
+    store = InMemorySyncStateStore()
+    store.put(
+        SyncStateRecord(
+            name="github-test",
+            connector_type="github",
+            cursor="tree:old",
+            last_sync_at=previous,
+        )
+    )
+    connector = GitHubConnector()
+    monkeypatch.setattr(
+        connector,
+        "_request",
+        lambda _path, _token, _params=None: {
+            "tree": [{"type": "blob", "path": "README.md", "size": 7}]
+        },
+    )
+    failure = urllib.error.HTTPError(
+        "https://api.github.com/repos/owner/repo/contents/README.md",
+        500,
+        "content unavailable",
+        hdrs=None,
+        fp=None,
+    )
+
+    def urlopen(request, timeout):
+        raise failure
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    ingested = []
+
+    report = ConnectorSyncRunner(store).run(connector, _tree_config(), ingest=ingested.append)
+
+    assert report.status == "error"
+    assert report.error == f"{type(failure).__name__}: {failure}"
+    assert report.docs_seen == 0
+    assert report.docs_synced == 0
+    assert ingested == []
+    state = store.get("github-test")
+    assert state.cursor == "tree:old"
+    assert state.last_sync_at == previous
+    assert state.last_status == "error"
+
+
+def test_github_tree_file_content_preserves_document(monkeypatch):
+    connector = GitHubConnector()
+    monkeypatch.setattr(
+        connector,
+        "_request",
+        lambda _path, _token, _params=None: {
+            "tree": [{"type": "blob", "path": "README.md", "size": 7, "sha": "abc123"}]
+        },
+    )
+
+    def urlopen(_request, timeout):
+        assert timeout == 30
+        return io.BytesIO(b"content")
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+
+    documents = list(connector.fetch(_tree_config()))
+
+    assert len(documents) == 1
+    document = documents[0]
+    assert document.source_type == ConnectorType.GITHUB
+    assert document.source_id == "owner/repo/README.md"
+    assert document.title == "README.md"
+    assert document.content == "content"
+    assert document.content_type == "text/plain"
+    assert document.size_bytes == 7
+    assert document.metadata == {
+        "repo": "owner/repo",
+        "path": "README.md",
+        "branch": "main",
+        "sha": "abc123",
+    }
