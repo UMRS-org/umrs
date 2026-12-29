@@ -196,7 +196,7 @@ def test_a_rank_names_its_own_container_profile_and_node_lock():
     body = render_rank_script(_ranked(), TWO_BY_FOUR)
     assert '_step_ctr="umrs-step-${SLURM_JOB_ID}-r${SLURM_PROCID}"' in body
     assert f'_step_seccomp={WD}/log/seccomp."${{SLURM_PROCID}}.json"' in body
-    assert f'_step_lock_dir={WD}/log/node."${{SLURM_NODEID}}.lock"' in body
+    assert f'_step_lock_file={WD}/log/node."${{SLURM_NODEID}}.lock"' in body
     assert "/tmp/umrs" not in body  # no lock where another user can plant a name
     # A forked child that runs the trap never frees the rank's lock.
     assert 'if [[ -n "${_step_lock}" && "${BASHPID}" == "$$" ]]; then' in body
@@ -483,25 +483,52 @@ def test_one_rank_of_a_node_loads_the_image_and_the_lock_is_given_back(cluster):
     assert not list((cluster["wd"] / "log").glob("node.*.lock"))
 
 
+#: A ``mkdir`` that reports success whenever the directory is there afterwards,
+#: as the one of uutils coreutils does to both of two simultaneous calls.
+LAX_MKDIR = """#!/bin/bash
+"{real}" "$@" 2>/dev/null || [[ -d "${{@: -1}}" ]]
+"""
+
+
+def test_the_node_lock_does_not_trust_the_exit_code_of_mkdir(cluster):
+    bin_dir = cluster["wd"].parent / "bin"
+    (bin_dir / "mkdir").write_text(LAX_MKDIR.format(real=shutil.which("mkdir")))
+    (bin_dir / "mkdir").chmod(0o755)
+    proc = cluster["run"]()
+    assert proc.returncode == 0, proc.stderr
+    log = cluster["log"]()
+    assert len([line for line in log if line.startswith("load ")]) == 2
+    assert "CONCURRENT LOAD" not in log
+    assert not list((cluster["wd"] / "log").glob("node.*.lock"))
+
+
+def test_the_shell_takes_the_node_lock_exclusively():
+    body = render_rank_script(_ranked(), TWO_BY_FOUR)
+    taking = body.split("_step_lock_file=")[1].split('_step_lock="${_step_lock_file}"')[0]
+    assert 'until ( set -o noclobber; : > "${_step_lock_file}" ) 2>/dev/null; do' in taking
+    assert "mkdir" not in taking
+
+
 def test_a_term_during_lock_release_does_not_remove_the_next_ranks_lock(cluster):
     # Model the next rank acquiring the lock immediately after this rank's
-    # rmdir, then deliver TERM before the old shell can finish releasing it.
+    # rm, then deliver TERM before the old shell can finish releasing it.
     bin_dir = cluster["wd"].parent / "bin"
-    real_rmdir = shutil.which("rmdir")
-    assert real_rmdir is not None
-    (bin_dir / "rmdir").write_text(
+    real_rm = shutil.which("rm")
+    assert real_rm is not None
+    (bin_dir / "rm").write_text(
         f"""#!/bin/bash
-"{real_rmdir}" "$@"
+"{real_rm}" "$@"
 rc=$?
-if [[ "$1" == *node.0.lock && ! -e "$FAKE_STATE/rmdir-injected" ]]; then
-  : > "$FAKE_STATE/rmdir-injected"
-  mkdir "$1"
+lock="${{@: -1}}"
+if [[ "$lock" == *node.0.lock && ! -e "$FAKE_STATE/rm-injected" ]]; then
+  : > "$FAKE_STATE/rm-injected"
+  : > "$lock"
   kill -TERM "$PPID"
 fi
 exit "$rc"
 """
     )
-    (bin_dir / "rmdir").chmod(0o755)
+    (bin_dir / "rm").chmod(0o755)
     topology = StepTopology(2, 0, ranks_per_node=2, parallelism="tasks")
     job = _ranked(
         topology,
@@ -527,7 +554,7 @@ exit "$rc"
         ["bash", str(script)], env=env, capture_output=True, text=True, timeout=30
     )
     assert proc.returncode == 143, proc.stderr
-    assert (cluster["wd"] / "log" / "node.0.lock").is_dir()
+    assert (cluster["wd"] / "log" / "node.0.lock").is_file()
 
 
 def test_rank_zero_alone_gets_the_reply_directory(cluster):

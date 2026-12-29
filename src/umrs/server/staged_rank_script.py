@@ -241,12 +241,12 @@ def _rank_prologue() -> list[str]:
         # a substitution that is signalled before it resets its traps would
         # run this too, and free a lock the rank still holds.
         '    if [[ -n "${_step_lock}" && "${BASHPID}" == "$$" ]]; then',
-        '        rmdir "${_step_lock}" 2>/dev/null || true',
+        '        rm -f -- "${_step_lock}" 2>/dev/null || true',
         "    fi",
         "}",
         # Defer TERM/INT while releasing: cleanup must not remove a lock
-        # acquired by the next rank after this rank's rmdir. The signal is
-        # still honoured after ownership is cleared; a failed rmdir keeps
+        # acquired by the next rank after this rank's rm. The signal is
+        # still honoured after ownership is cleared; a failed rm keeps
         # ownership so the existing EXIT cleanup can retry it.
         "_step_release_lock() {",
         '    local lock="${_step_lock}"',
@@ -254,7 +254,7 @@ def _rank_prologue() -> list[str]:
         "    local signal=0",
         "    trap 'signal=143' TERM",
         "    trap 'signal=130' INT",
-        '    rmdir "${lock}" || rc=$?',
+        '    rm -- "${lock}" || rc=$?',
         "    if (( rc == 0 )); then",
         '        _step_lock=""',
         "    fi",
@@ -272,21 +272,27 @@ def _rank_prologue() -> list[str]:
 def _rank_lock_lines(job: staged.StagedJob) -> list[str]:
     """One rank of a node at a time prepares the node: the image store and
     the venue are the node's, and the ranks of a node start together. The
-    lock is a directory in ``log/`` (the job's own, 0700 tree: not ``/tmp``,
-    where another user could plant a name), one per node."""
+    lock is a file in ``log/`` (the job's own, 0700 tree: not ``/tmp``,
+    where another user could plant a name), one per node.
+
+    The shell itself takes the lock: under ``noclobber`` a redirection
+    creates the file with ``O_EXCL``, so of two ranks that start together
+    exactly one succeeds. No tool's exit code decides who holds it: the
+    ``mkdir`` of uutils coreutils (Ubuntu 25.10 and later) reports success
+    to both of two simultaneous calls for one name."""
     lock = shlex.quote(job.workdir + "/log/node.") + '"${SLURM_NODEID}.lock"'
     late = "the node was not prepared in time on $(hostname)"
     return [
-        f"_step_lock_dir={lock}",
+        f"_step_lock_file={lock}",
         "_step_waited=0",
-        'until mkdir "${_step_lock_dir}" 2>/dev/null; do',
+        'until ( set -o noclobber; : > "${_step_lock_file}" ) 2>/dev/null; do',
         "    _step_waited=$((_step_waited + 1))",
         f"    if (( _step_waited > {_LOCK_TICKS} )); then",
         f'        _step_fatal {staged._EX_TEMPFAIL} "{late}"',
         "    fi",
         "    sleep 0.5",
         "done",
-        '_step_lock="${_step_lock_dir}"',
+        '_step_lock="${_step_lock_file}"',
         "",
     ]
 
