@@ -306,6 +306,15 @@ class WorkflowPlanStep(_OpenModel):
     )
     attempts: int = Field(..., description="1 + the step's max_retries")
     max_wall_seconds: int = Field(..., description="attempt_seconds x attempts")
+    topology: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "The step's typed resources as resolved (ADR-139 D-3): node_count, "
+            "gpus_per_node, ranks_per_node, cpus_per_task, launcher, parallelism "
+            "and the calculated total_gpus and world_size; absent for a "
+            "single-node request. Signed in `signed.step_topology`"
+        ),
+    )
 
 
 class WorkflowPlanQuota(_OpenModel):
