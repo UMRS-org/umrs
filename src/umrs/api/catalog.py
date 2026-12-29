@@ -16,12 +16,12 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
 from umrs.api.catalog_store import CatalogStoreUnavailable, get_catalog_meta_store
-from umrs.api.files import get_project_id
+from umrs.api.files import get_project_id, get_project_s3_config
 from umrs.data_catalog.links import hydrate_links
 from umrs.data_catalog.plane_counts import compute_plane_counts
 from umrs.data_catalog.query import read_catalog_object, search_catalog
 from umrs.knowledge.access_scope import CallerScope, project_readable
-from umrs.shared.storage.s3_config import S3Config, get_s3_config
+from umrs.shared.storage.s3_config import S3Config
 
 from ._scope_identity import get_caller_scope
 from .scope_tokens import read_scope
@@ -191,7 +191,7 @@ async def catalog_read(
         description="auto | raw | extracted — auto uses extracted text for documents",
     ),
     project_id: str = Depends(get_project_id),
-    config: S3Config = Depends(get_s3_config),
+    config: S3Config = Depends(get_project_s3_config),
     caller: CallerScope = Depends(get_caller_scope),
 ) -> CatalogReadResponse:
     """Read catalog object bytes or extracted document text with project ACL."""
