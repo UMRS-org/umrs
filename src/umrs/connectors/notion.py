@@ -62,6 +62,15 @@ def _database_filter(
     return edit_filter
 
 
+def _next_cursor(data: dict[str, Any], seen_cursors: set[str]) -> str | None:
+    """Return an unconsumed cursor, or None when pagination must stop."""
+    next_cursor = data.get("next_cursor", "")
+    if not next_cursor or next_cursor in seen_cursors:
+        return None
+    seen_cursors.add(next_cursor)
+    return next_cursor
+
+
 class NotionConnector(Connector):
     """Fetches pages from a Notion workspace.
 
@@ -116,6 +125,7 @@ class NotionConnector(Connector):
                 "direction": "descending",
                 "timestamp": "last_edited_time",
             }
+        seen_cursors = set()
 
         while True:
             data = self._api_post(f"{_NOTION_API}/search", token, body)
@@ -130,9 +140,10 @@ class NotionConnector(Connector):
 
             if not data.get("has_more"):
                 break
-            body["start_cursor"] = data.get("next_cursor", "")
-            if not body["start_cursor"]:
+            next_cursor = _next_cursor(data, seen_cursors)
+            if next_cursor is None:
                 break
+            body["start_cursor"] = next_cursor
 
     def _fetch_database(
         self,
@@ -148,6 +159,7 @@ class NotionConnector(Connector):
         filter_obj = _database_filter(config.settings.get("filter"), last_sync)
         if filter_obj:
             body["filter"] = filter_obj
+        seen_cursors = set()
 
         while True:
             url = f"{_NOTION_API}/databases/{database_id}/query"
@@ -163,9 +175,10 @@ class NotionConnector(Connector):
 
             if not data.get("has_more"):
                 break
-            body["start_cursor"] = data.get("next_cursor", "")
-            if not body["start_cursor"]:
+            next_cursor = _next_cursor(data, seen_cursors)
+            if next_cursor is None:
                 break
+            body["start_cursor"] = next_cursor
 
     def _page_to_doc(self, page: dict[str, Any], token: str) -> Document | None:
         """Convert a Notion page object to a Document."""
@@ -204,6 +217,7 @@ class NotionConnector(Connector):
         """Fetch and concatenate a page's textual block children."""
         text_parts: list[str] = []
         params: dict[str, Any] = {}
+        seen_cursors = set()
 
         while True:
             data = self._api_get(
@@ -220,9 +234,10 @@ class NotionConnector(Connector):
 
             if not data.get("has_more"):
                 break
-            params["start_cursor"] = data.get("next_cursor", "")
-            if not params["start_cursor"]:
+            next_cursor = _next_cursor(data, seen_cursors)
+            if next_cursor is None:
                 break
+            params["start_cursor"] = next_cursor
 
         return "\n".join(text_parts)
 

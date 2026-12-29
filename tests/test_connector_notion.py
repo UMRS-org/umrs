@@ -300,6 +300,145 @@ def test_notion_page_content_paginates_block_children(
     assert all(url.endswith("/blocks/new-page/children") for url, _ in block_calls)
 
 
+def test_repeated_search_cursor_stops_pagination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    search_calls = _install_fake_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [_page("new-page", _NEW_EDIT)],
+                "next_cursor": "repeated-search-cursor",
+                "has_more": True,
+            },
+            {
+                "results": [_page("second-page", _NEW_EDIT)],
+                "next_cursor": "distinct-search-cursor",
+                "has_more": True,
+            },
+            {
+                "results": [],
+                "next_cursor": "repeated-search-cursor",
+                "has_more": True,
+            },
+        ],
+    )
+    _install_fake_block_api(monkeypatch, connector)
+
+    documents = list(connector.fetch(_config()))
+
+    assert [document.source_id for document in documents] == [
+        "notion:new-page",
+        "notion:second-page",
+    ]
+    assert len(search_calls) == 3
+    assert "start_cursor" not in search_calls[0][1]
+    assert search_calls[1][1]["start_cursor"] == "repeated-search-cursor"
+    assert search_calls[2][1]["start_cursor"] == "distinct-search-cursor"
+
+
+def test_repeated_database_cursor_stops_pagination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    database_calls = _install_fake_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [_page("new-page", _NEW_EDIT)],
+                "next_cursor": "repeated-database-cursor",
+                "has_more": True,
+            },
+            {
+                "results": [_page("second-page", _NEW_EDIT)],
+                "next_cursor": "distinct-database-cursor",
+                "has_more": True,
+            },
+            {
+                "results": [],
+                "next_cursor": "repeated-database-cursor",
+                "has_more": True,
+            },
+        ],
+    )
+    _install_fake_block_api(monkeypatch, connector)
+
+    documents = list(connector.fetch(_config("database-id")))
+
+    assert [document.source_id for document in documents] == [
+        "notion:new-page",
+        "notion:second-page",
+    ]
+    assert len(database_calls) == 3
+    assert "start_cursor" not in database_calls[0][1]
+    assert database_calls[1][1]["start_cursor"] == "repeated-database-cursor"
+    assert database_calls[2][1]["start_cursor"] == "distinct-database-cursor"
+
+
+def test_repeated_block_child_cursor_stops_pagination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    _install_fake_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [_page("new-page", _NEW_EDIT)],
+                "next_cursor": None,
+                "has_more": False,
+            }
+        ],
+    )
+    block_calls = _install_fake_block_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [
+                    {
+                        "type": "paragraph",
+                        "paragraph": {
+                            "rich_text": [{"plain_text": "First block"}],
+                        },
+                    }
+                ],
+                "next_cursor": "repeated-block-cursor",
+                "has_more": True,
+            },
+            {
+                "results": [
+                    {
+                        "type": "paragraph",
+                        "paragraph": {
+                            "rich_text": [{"plain_text": "Second block"}],
+                        },
+                    }
+                ],
+                "next_cursor": "distinct-block-cursor",
+                "has_more": True,
+            },
+            {
+                "results": [],
+                "next_cursor": "repeated-block-cursor",
+                "has_more": True,
+            },
+        ],
+    )
+
+    documents = list(connector.fetch(_config()))
+
+    assert len(documents) == 1
+    assert documents[0].content == "First block\nSecond block"
+    assert len(block_calls) == 3
+    assert "start_cursor" not in block_calls[0][1]
+    assert block_calls[1][1]["start_cursor"] == "repeated-block-cursor"
+    assert block_calls[2][1]["start_cursor"] == "distinct-block-cursor"
+
+
 def test_notion_block_content_error_propagates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
