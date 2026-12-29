@@ -171,16 +171,28 @@ class TestQuotaUnits:
         response = _client(pool).get("/umrs/quota/units", headers=_VERIFIED)
         body = response.json()
 
-        assert body["estimated_usd_today"] == {"current": 1.234567, "limit": 4.25}
         assert calls == [
             {
                 "venue": "rccs",
                 "scope": "user",
                 "subject": "alice",
                 "since": datetime(1970, 1, 1, tzinfo=timezone.utc),
-            }
+            },
+            {
+                "venue": "rccs",
+                "scope": "project",
+                "subject": "proj-a",
+                "since": datetime(1970, 1, 1, tzinfo=timezone.utc),
+            },
         ]
-        assert (body["cpu_process"]["current"], body["disk_bytes"]["current"]) == (
+        assert (
+            body["estimated_usd_today"],
+            body["project_estimated_usd_today"],
+            body["cpu_process"]["current"],
+            body["disk_bytes"]["current"],
+        ) == (
+            {"current": 1.234567, "limit": 4.25},
+            {"current": 1.234567, "limit": None},
             2,
             1234,
         )
@@ -194,11 +206,11 @@ class TestQuotaUnits:
 
         monkeypatch.setattr(enforcer, "sum_cost", usage_unavailable)
         body = _client(pool).get("/umrs/quota/units", headers=_VERIFIED).json()
-        assert body["estimated_usd_today"] is None
-        assert (body["cpu_process"]["current"], body["disk_bytes"]["current"]) == (
-            2,
-            1234,
-        )
+        assert (
+            body["estimated_usd_today"],
+            body["cpu_process"]["current"],
+            body["disk_bytes"]["current"],
+        ) == (None, 2, 1234)
 
         monkeypatch.setattr(enforcer, "sum_cost", measured_cost)
 
@@ -207,5 +219,165 @@ class TestQuotaUnits:
 
         monkeypatch.setattr(cost_model, "load_pricing", pricing_unavailable)
         body = _client(pool).get("/umrs/quota/units", headers=_VERIFIED).json()
-        assert body["estimated_usd_today"] is None
-        assert body["tokens_today"] == {"current": 0, "limit": 2000}
+        assert (body["estimated_usd_today"], body["tokens_today"]) == (
+            None,
+            {"current": 0, "limit": 2000},
+        )
+
+    def test_project_daily_budget_poles(self, monkeypatch):
+        from umrs.api import quota_status
+        from umrs.billing import cost_model
+        from umrs.knowledge.access_scope import CallerScope
+        from umrs.quotas import enforcer
+
+        monkeypatch.setattr("umrs.jobs.store.configured_site_name", lambda: "rccs")
+        monkeypatch.setattr("umrs.api.quota_status.time.time", lambda: 0.0)
+        limits = {
+            "budget": {
+                "tokens_per_day_user": 2000,
+                "usd_per_day_user": 4.25,
+                "tokens_per_day_project": 9000,
+                "usd_per_day_project": 12.5,
+            },
+            "sessions": {"concurrent_user": 2},
+        }
+        policy_calls = []
+
+        def measured_policy(_pool, **kwargs):
+            policy_calls.append(kwargs)
+            return limits
+
+        monkeypatch.setattr(enforcer, "policy_limits", measured_policy)
+        pricing = object()
+        monkeypatch.setattr(cost_model, "load_pricing", lambda: pricing)
+        token_calls = []
+        cost_calls = []
+
+        def measured_tokens(_pool, **kwargs):
+            token_calls.append(kwargs)
+            return 321 if kwargs["scope"] == "project" else 123
+
+        def measured_cost(_pool, actual_pricing, **kwargs):
+            assert actual_pricing is pricing
+            cost_calls.append(kwargs)
+            return 2.75 if kwargs["scope"] == "project" else 1.25
+
+        monkeypatch.setattr(enforcer, "sum_tokens", measured_tokens)
+        monkeypatch.setattr(enforcer, "sum_cost", measured_cost)
+        pool = _Pool(disk_bytes=1234)
+        body = _client(pool).get("/umrs/quota/units", headers=_VERIFIED).json()
+
+        assert (
+            body["project_tokens_today"],
+            body["project_estimated_usd_today"],
+            body["tokens_today"],
+            body["estimated_usd_today"],
+            body["cpu_process"]["current"],
+            body["disk_bytes"]["current"],
+            body["sessions"],
+        ) == (
+            {"current": 321, "limit": 9000},
+            {"current": 2.75, "limit": 12.5},
+            {"current": 123, "limit": 2000},
+            {"current": 1.25, "limit": 4.25},
+            2,
+            1234,
+            {"current": 2, "limit": 2},
+        )
+        assert (policy_calls[-1], token_calls[-1], cost_calls[-1]) == (
+            {"venue": "rccs", "user_id": "alice", "project_id": "proj-a"},
+            {
+                "venue": "rccs",
+                "scope": "project",
+                "subject": "proj-a",
+                "since": datetime(1970, 1, 1, tzinfo=timezone.utc),
+            },
+            {
+                "venue": "rccs",
+                "scope": "project",
+                "subject": "proj-a",
+                "since": datetime(1970, 1, 1, tzinfo=timezone.utc),
+            },
+        )
+
+        limits["budget"]["tokens_per_day_project"] = None
+        limits["budget"]["usd_per_day_project"] = None
+        body = _client(pool).get("/umrs/quota/units", headers=_VERIFIED).json()
+        assert (
+            body["project_tokens_today"],
+            body["project_estimated_usd_today"],
+        ) == (
+            {"current": 321, "limit": None},
+            {"current": 2.75, "limit": None},
+        )
+
+        with monkeypatch.context() as missing_project:
+            missing_project.setattr(
+                quota_status,
+                "get_caller_scope",
+                lambda _request: CallerScope(user_id="alice", project_id=""),
+            )
+            body = _client(pool).get("/umrs/quota/units", headers=_VERIFIED).json()
+            assert (
+                body["project_tokens_today"],
+                body["project_estimated_usd_today"],
+                body["tokens_today"],
+                body["estimated_usd_today"],
+            ) == (
+                None,
+                None,
+                {"current": 123, "limit": 2000},
+                {"current": 1.25, "limit": 4.25},
+            )
+
+        def project_usage_unavailable(_pool, **kwargs):
+            if kwargs["scope"] == "project":
+                raise RuntimeError("project usage unavailable")
+            return 123
+
+        monkeypatch.setattr(enforcer, "sum_tokens", project_usage_unavailable)
+        body = _client(pool).get("/umrs/quota/units", headers=_VERIFIED).json()
+        assert (
+            body["project_tokens_today"],
+            body["project_estimated_usd_today"],
+            body["tokens_today"],
+            body["estimated_usd_today"],
+            body["cpu_process"]["current"],
+            body["disk_bytes"]["current"],
+            body["sessions"],
+        ) == (
+            None,
+            {"current": 2.75, "limit": None},
+            {"current": 123, "limit": 2000},
+            {"current": 1.25, "limit": 4.25},
+            2,
+            1234,
+            {"current": 2, "limit": 2},
+        )
+
+        monkeypatch.setattr(enforcer, "sum_tokens", measured_tokens)
+
+        def project_cost_unavailable(_pool, _pricing, **kwargs):
+            if kwargs["scope"] == "project":
+                raise RuntimeError("project pricing unavailable")
+            return 1.25
+
+        monkeypatch.setattr(enforcer, "sum_cost", project_cost_unavailable)
+        body = _client(pool).get("/umrs/quota/units", headers=_VERIFIED).json()
+        assert (
+            body["project_estimated_usd_today"],
+            body["project_tokens_today"],
+            body["estimated_usd_today"],
+            body["tokens_today"],
+            body["cpu_process"]["current"],
+            body["disk_bytes"]["current"],
+            body["sessions"],
+        ) == (
+            None,
+            {"current": 321, "limit": None},
+            {"current": 1.25, "limit": 4.25},
+            {"current": 123, "limit": 2000},
+            2,
+            1234,
+            {"current": 2, "limit": 2},
+        )

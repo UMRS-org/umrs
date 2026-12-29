@@ -11,6 +11,8 @@ session policy at this site: ``sessions`` (live remote sessions against
 ``sessions.concurrent_user``) and ``tokens_today`` (the inference proxy's
 tokens today against ``budget.tokens_per_day_user``). The estimated USD pole
 uses the same day window and cost model as the inference proxy's USD budget.
+The project daily token and estimated USD poles use the same effective policy
+and enforcement windows, scoped to the caller's verified project.
 On these poles ``limit`` is ``null`` for no limit, as in the policy (the two
 older poles keep their ``0`` = uncapped). A pole whose numbers cannot be read
 is ``null``, never invented.
@@ -73,6 +75,14 @@ class QuotaUnitsResponse(BaseModel):
     estimated_usd_today: EstimatedUsdPoleRow | None = Field(
         None, description="Estimated inference-proxy USD today at this site"
     )
+    project_tokens_today: LimitPoleRow | None = Field(
+        None,
+        description="Verified-project inference-proxy tokens today at this site",
+    )
+    project_estimated_usd_today: EstimatedUsdPoleRow | None = Field(
+        None,
+        description="Verified-project estimated inference-proxy USD today at this site",
+    )
 
 
 logger = logging.getLogger(__name__)
@@ -117,6 +127,9 @@ def quota_units(request: Request) -> QuotaUnitsResponse:
         pool.putconn(conn)
     sessions, tokens_today = _remote_session_poles(pool, caller.user_id)
     estimated_usd_today = _estimated_usd_pole(pool, caller.user_id)
+    project_tokens_today, project_estimated_usd_today = _project_daily_poles(
+        pool, caller.user_id, caller.project_id
+    )
     return QuotaUnitsResponse(
         user_id=caller.user_id,
         cpu_process=PoleRow(current=cpu_current, limit=agent_max_processes()),
@@ -125,6 +138,8 @@ def quota_units(request: Request) -> QuotaUnitsResponse:
         sessions=sessions,
         tokens_today=tokens_today,
         estimated_usd_today=estimated_usd_today,
+        project_tokens_today=project_tokens_today,
+        project_estimated_usd_today=project_estimated_usd_today,
     )
 
 
@@ -204,6 +219,76 @@ def _estimated_usd_pole(pool: Any, user_id: str) -> EstimatedUsdPoleRow | None:
         logger.warning("estimated USD usage unreadable for quota units", exc_info=True)
         return None
     limit = ((limits or {}).get("budget") or {}).get("usd_per_day_user")
+    return EstimatedUsdPoleRow(current=current, limit=limit)
+
+
+def _project_daily_poles(
+    pool: Any, user_id: str, project_id: str
+) -> tuple[LimitPoleRow | None, EstimatedUsdPoleRow | None]:
+    """Read the verified project's daily token and estimated-USD poles."""
+    if not project_id:
+        return None, None
+    from umrs.jobs.store import configured_site_name
+    from umrs.quotas.enforcer import policy_limits
+
+    try:
+        venue = configured_site_name()
+        limits = policy_limits(
+            pool, venue=venue, user_id=user_id, project_id=project_id
+        )
+    except Exception:  # the project poles stay null, never invented
+        logger.warning("project session policy unreadable for quota units", exc_info=True)
+        return None, None
+    return (
+        _project_tokens_pole(pool, venue, project_id, limits),
+        _project_estimated_usd_pole(pool, venue, project_id, limits),
+    )
+
+
+def _project_tokens_pole(
+    pool: Any, venue: str, project_id: str, limits: dict[str, Any]
+) -> LimitPoleRow | None:
+    from umrs.quotas.enforcer import day_window, day_zone, sum_tokens
+    from umrs.session_policy import limit_value
+
+    try:
+        zone = day_zone(os.environ.get("UMRS_QUOTA_DAY_TZ", "UTC"))
+        start, _end = day_window(time.time(), zone)
+        current = sum_tokens(
+            pool, venue=venue, scope="project", subject=project_id, since=start
+        )
+    except Exception:  # usage is unavailable: only this pole is null
+        logger.warning("project token usage unreadable for quota units", exc_info=True)
+        return None
+    limit = limit_value(
+        ((limits or {}).get("budget") or {}).get("tokens_per_day_project")
+    )
+    return LimitPoleRow(current=current, limit=limit)
+
+
+def _project_estimated_usd_pole(
+    pool: Any, venue: str, project_id: str, limits: dict[str, Any]
+) -> EstimatedUsdPoleRow | None:
+    from umrs.billing.cost_model import load_pricing
+    from umrs.quotas.enforcer import day_window, day_zone, sum_cost
+
+    try:
+        zone = day_zone(os.environ.get("UMRS_QUOTA_DAY_TZ", "UTC"))
+        start, _end = day_window(time.time(), zone)
+        current = sum_cost(
+            pool,
+            load_pricing(),
+            venue=venue,
+            scope="project",
+            subject=project_id,
+            since=start,
+        )
+    except Exception:  # usage or pricing is unavailable: only this pole is null
+        logger.warning(
+            "project estimated USD usage unreadable for quota units", exc_info=True
+        )
+        return None
+    limit = ((limits or {}).get("budget") or {}).get("usd_per_day_project")
     return EstimatedUsdPoleRow(current=current, limit=limit)
 
 
