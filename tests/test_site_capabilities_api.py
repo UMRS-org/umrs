@@ -2,12 +2,15 @@
 (ADR-141 D-3, D-4).
 
 The routes are driven through their module seams: the store, the flags, the
-lane, the survey and the record builder are fakes, so no cluster, database or
-site file is read.
+lane, the survey, the record builder, the round rule, the targets and the
+round thread are fakes, so no cluster, database, site file, thread or sleep is
+used.
 """
 
 from __future__ import annotations
 
+import json
+import sys
 from types import SimpleNamespace
 from typing import Any
 
@@ -38,6 +41,11 @@ _SURVEY = {
 _DB_SECRET = "postgresql://umrs:hunter2@db.internal/umrs"
 _SSH_LINE = "ssh -i /home/umrs/.ssh/secret_key svc-login@login1.cluster.example"
 _KEYS = {"site", "status", "flags", "record"}
+_ROUND = "0123456789ab"
+_WORKDIR = "/lustre/private-root/checkup-0123456789ab-0-x"
+_NOW = 1_800_000_000.0
+_RUNNING = "a site check-up is already running; read its progress on the capabilities route"
+_TOO_SOON = "a site check-up ran a short time ago; try again in a few minutes"
 _GET = "/umrs/sites/me/capabilities"
 _POST = "/umrs/sites/me/checkup"
 
@@ -47,11 +55,18 @@ class CheckupError(ValueError):
 
 
 class _Store:
-    """A one-record store; ``fail`` names the methods that raise."""
+    """A one-record store with its private round column.
+
+    ``fail`` names the methods that raise; ``outcome`` is what ``start_round``
+    answers; ``started`` holds the time of each ``start_round`` call.
+    """
 
     def __init__(self, record: dict[str, Any] | None = None) -> None:
         self.record = record
+        self.checkup: dict[str, Any] | None = None
         self.fail: set[str] = set()
+        self.outcome = "started"
+        self.started: list[float] = []
 
     def _check(self, method: str) -> None:
         if method in self.fail:
@@ -64,6 +79,24 @@ class _Store:
     def put(self, record: dict[str, Any]) -> None:
         self._check("put")
         self.record = record
+
+    def progress(self) -> dict[str, Any] | None:
+        self._check("progress")
+        return self.checkup
+
+    def start_round(self, record: dict, progress: dict, *, now: float) -> str:
+        self._check("start_round")
+        self.started.append(now)
+        if self.outcome == "started":
+            self.record, self.checkup = record, json.loads(json.dumps(progress))
+        return self.outcome
+
+    def amend(self, round_id: str, change: Any) -> bool:
+        self._check("amend")
+        if (self.checkup or {}).get("round") != round_id:
+            return False
+        self.record, self.checkup = change(self.record, self.checkup)
+        return True
 
 
 def _old_record() -> dict[str, Any]:
@@ -78,16 +111,52 @@ def _old_record() -> dict[str, Any]:
     }
 
 
-def _build_record(site_name: str, survey: dict, flags: dict) -> dict[str, Any]:
+def _build_record(site_name: str, survey: dict, flags: dict, compute: dict) -> dict[str, Any]:
     login = {k: v for k, v in survey.items() if k not in ("format", "collector")}
     return {
-        "format": 1,
+        "format": 2,
         "site": site_name,
         "measured_at": "2026-12-29T00:00:00Z",
         "collector": survey["collector"],
         "digest": "sha256:new",
         "login": login,
         "flags": flags,
+        "compute": compute,
+    }
+
+
+def _target(partition: str, refusal: str = "") -> SimpleNamespace:
+    """Stands in for ``umrs.server.site_checkup.ComputeTarget``."""
+    return SimpleNamespace(partition=partition, refusal=refusal)
+
+
+def _entry(state: str, reason: str = "") -> dict[str, Any]:
+    return {
+        "state": state,
+        "reason": reason,
+        "measured_at": None,
+        "collector": None,
+        "facts": None,
+        "node_groups": 0,
+        "last_attempt": None,
+    }
+
+
+def _target_entry(target: Any) -> dict[str, Any]:
+    if target.refusal:
+        return _entry("not_measured", target.refusal)
+    return _entry("pending")
+
+
+def _progress(targets: list[Any], *, started_by: str, now: float) -> dict[str, Any]:
+    """A running round's private progress: a round id and a work directory."""
+    parts = {t.partition: {"phase": "planned", "workdir": _WORKDIR} for t in targets}
+    return {
+        "round": _ROUND,
+        "state": "running",
+        "started_by": started_by,
+        "started_at": now,
+        "partitions": parts,
     }
 
 
@@ -103,12 +172,31 @@ def world(monkeypatch) -> SimpleNamespace:
     state = SimpleNamespace(
         store=_Store(), lane=True, surveyed=[], survey_error=None, stale=False, errors=[]
     )
+    state.block, state.blocked, state.targets = "", [], []
+    state.earlier, state.threads, state.thread_error = [], [], None
 
     def survey(executor: Any) -> dict[str, Any]:
         state.surveyed.append(executor)
         if state.survey_error is not None:
             raise state.survey_error
         return {**_SURVEY, "errors": list(state.errors)}
+
+    def round_block(progress: Any, now: float) -> str:
+        state.blocked.append((progress, now))
+        return state.block
+
+    def initial_compute(targets: list[Any], earlier: Any) -> dict[str, Any]:
+        state.earlier.append(earlier)
+        return {t.partition: _target_entry(t) for t in targets}
+
+    def run_round_thread(*args: Any) -> None:
+        state.threads.append(args)
+        if state.thread_error is not None:
+            raise state.thread_error
+
+    def interrupted(record: dict, partition: str, at: str) -> dict[str, Any]:
+        entry = {**_entry("not_measured", "interrupted"), "last_attempt": at}
+        return {**record, "compute": {**record["compute"], partition: entry}}
 
     monkeypatch.setenv("UMRS_AUTH_MODE", "mvp")
     monkeypatch.delenv(api.MAX_AGE_ENV, raising=False)
@@ -123,6 +211,13 @@ def world(monkeypatch) -> SimpleNamespace:
     monkeypatch.setattr(api, "_usable", lambda survey: "partitions" not in survey["errors"])
     monkeypatch.setattr(api, "_record", _build_record)
     monkeypatch.setattr(api, "_is_stale", lambda _record, _days: state.stale)
+    monkeypatch.setattr(api, "_now", lambda: _NOW)
+    monkeypatch.setattr(api, "_round_block", round_block)
+    monkeypatch.setattr(api, "_targets", lambda _site, _survey: state.targets)
+    monkeypatch.setattr(api, "_initial_compute", initial_compute)
+    monkeypatch.setattr(api, "_initial_progress", _progress)
+    monkeypatch.setattr(api, "_run_round_thread", run_round_thread)
+    monkeypatch.setattr(api, "_interrupted", interrupted)
     app = FastAPI()
     app.include_router(api.router)
     state.client = TestClient(app)
@@ -135,6 +230,12 @@ def _code(response: Any) -> str:
 
 def _broken_store() -> Any:
     raise RuntimeError(f"{_DB_SECRET}: connection refused")
+
+
+def _leaks(text: str) -> list[str]:
+    """The private words of a round's progress that *text* holds."""
+    words = (_ROUND, "private-root", "workdir", "started_by", "phase", "planned")
+    return [word for word in words if word in text]
 
 
 def _assert_no_store_refusal(response: Any) -> None:
@@ -224,6 +325,19 @@ def test_the_body_holds_only_what_the_seams_returned(world) -> None:
     assert "secret" not in response.text
 
 
+def test_get_never_returns_the_rounds_progress(world) -> None:
+    world.store.record = _old_record()
+    world.store.checkup = _progress([_target("gpu")], started_by="root", now=_NOW)
+    response = world.client.get(_GET, headers=_USER)
+    assert response.json() == {
+        "site": "front-a",
+        "status": "measured",
+        "flags": _FLAGS,
+        "record": _old_record(),
+    }
+    assert _leaks(response.text) == []
+
+
 # ── POST ─────────────────────────────────────────────────────────────────
 
 
@@ -238,6 +352,7 @@ def test_post_refuses_a_caller_who_is_not_admin(world) -> None:
     assert response.status_code == 403
     assert _code(response) == "auth.admin_required"
     assert world.surveyed == [] and world.store.record is None
+    assert (world.blocked, world.store.started, world.threads) == ([], [], [])
 
 
 @pytest.mark.parametrize(
@@ -249,6 +364,7 @@ def test_post_refuses_an_agent_request_of_an_admin(world, mark) -> None:
     assert response.status_code == 403
     assert _code(response) == "hpcaccess.person_required"
     assert world.surveyed == [] and world.store.record is None
+    assert (world.blocked, world.store.started, world.threads) == ([], [], [])
 
 
 def test_post_without_a_lane_is_refused_and_stores_nothing(world) -> None:
@@ -292,13 +408,22 @@ def test_post_with_a_store_that_does_not_build_runs_no_survey(world, monkeypatch
     assert world.surveyed == []
 
 
-def test_post_with_a_store_that_raises_on_write_is_refused(world) -> None:
-    world.store.record = _old_record()
-    world.store.fail = {"put"}
+def test_post_with_a_store_that_raises_on_the_progress_runs_no_survey(world) -> None:
+    world.store.fail = {"progress"}
     response = world.client.post(_POST, headers=_ADMIN)
     _assert_no_store_refusal(response)
-    assert world.surveyed == ["executor"]
-    assert world.store.record == _old_record()
+    assert (world.surveyed, world.blocked) == ([], [])
+
+
+def test_post_with_a_store_that_raises_on_write_is_refused(world) -> None:
+    world.store.record = _old_record()
+    world.targets = [_target("gpu")]
+    world.store.fail = {"start_round"}
+    response = world.client.post(_POST, headers=_ADMIN)
+    _assert_no_store_refusal(response)
+    assert "the measured record was not stored" in response.text
+    assert (world.surveyed, world.threads) == (["executor"], [])
+    assert (world.store.record, world.store.checkup) == (_old_record(), None)
 
 
 def test_a_failed_survey_is_refused_and_keeps_the_earlier_record(world) -> None:
@@ -355,6 +480,165 @@ def test_post_stores_the_record_and_get_returns_it(world) -> None:
     assert (world.surveyed, world.store.record) == (["executor"], record)
     assert world.client.get(_GET, headers=_USER).json() == body
     assert "secret" not in response.text
+
+
+# ── POST: the round ──────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("block", "sentence"), [("running", _RUNNING), ("too_soon", _TOO_SOON)])
+def test_a_round_that_blocks_refuses_before_the_survey(world, block, sentence) -> None:
+    world.store.record = _old_record()
+    world.store.checkup = {"round": "other", "state": "running"}
+    world.block, world.targets = block, [_target("gpu")]
+    response = world.client.post(_POST, headers=_ADMIN)
+    assert (response.status_code, _code(response)) == (409, "workflows.conflict")
+    assert sentence in response.text
+    assert world.blocked == [({"round": "other", "state": "running"}, _NOW)]
+    assert (world.surveyed, world.store.started, world.threads) == ([], [], [])
+    assert world.store.record == _old_record()
+
+
+@pytest.mark.parametrize(("outcome", "sentence"), [("running", _RUNNING), ("too_soon", _TOO_SOON)])
+def test_a_round_started_during_the_survey_refuses_this_one(world, outcome, sentence) -> None:
+    world.store.record = _old_record()
+    world.store.outcome, world.targets = outcome, [_target("gpu")]
+    response = world.client.post(_POST, headers=_ADMIN)
+    assert (response.status_code, _code(response)) == (409, "workflows.conflict")
+    assert sentence in response.text
+    assert (world.surveyed, world.store.started) == (["executor"], [_NOW])
+    assert (world.threads, world.store.record) == ([], _old_record())
+    assert _leaks(response.text) == []
+
+
+def test_post_starts_the_round_and_answers_pending_entries(world) -> None:
+    world.targets = [_target("gpu"), _target("old", "unavailable")]
+    response = world.client.post(_POST, headers=_ADMIN)
+    body = response.json()
+    compute = {"gpu": _entry("pending"), "old": _entry("not_measured", "unavailable")}
+    assert (response.status_code, set(body), body["status"]) == (200, _KEYS, "measured")
+    assert (body["record"]["compute"], world.store.record) == (compute, body["record"])
+    assert world.threads == [("executor", world.store, world.targets, _ROUND)]
+    assert (world.store.checkup["state"], world.store.checkup["started_by"]) == ("running", "root")
+    assert world.client.get(_GET, headers=_USER).json() == body
+    assert _leaks(response.text) == []
+
+
+def test_the_round_is_written_once_at_the_time_after_the_survey(world, monkeypatch) -> None:
+    clock = iter([_NOW, _NOW + 170.0])
+    monkeypatch.setattr(api, "_now", lambda: next(clock))
+    world.targets = [_target("gpu")]
+    assert world.client.post(_POST, headers=_ADMIN).status_code == 200
+    assert world.blocked == [(None, _NOW)]
+    assert (world.store.started, world.store.checkup["started_at"]) == (
+        [_NOW + 170.0],
+        _NOW + 170.0,
+    )
+
+
+@pytest.mark.parametrize(
+    "targets",
+    [[], [_target("old", "unavailable")], [_target("a", "identity"), _target("b", "identity")]],
+)
+def test_a_round_without_a_job_starts_no_thread_and_is_stored_done(world, targets) -> None:
+    world.targets = targets
+    response = world.client.post(_POST, headers=_ADMIN)
+    stored = {t.partition: _target_entry(t) for t in targets}
+    assert (response.status_code, world.threads) == (200, [])
+    assert (world.store.checkup["state"], world.store.started) == ("done", [_NOW])
+    assert response.json()["record"]["compute"] == stored
+    assert _leaks(response.text) == []
+
+
+def test_the_earlier_record_is_given_to_the_initial_compute(world) -> None:
+    world.store.record = _old_record()
+    world.targets = [_target("gpu")]
+    assert world.client.post(_POST, headers=_ADMIN).status_code == 200
+    assert world.earlier == [_old_record()]
+
+
+def test_the_first_check_up_has_no_earlier_record(world) -> None:
+    assert world.client.post(_POST, headers=_ADMIN).status_code == 200
+    assert world.earlier == [None]
+
+
+def test_a_round_thread_that_does_not_start_closes_the_round(world) -> None:
+    world.targets = [_target("gpu"), _target("old", "unavailable")]
+    world.thread_error = RuntimeError(f"can't start new thread for {_SSH_LINE}")
+    response = world.client.post(_POST, headers=_ADMIN)
+    compute = world.store.record["compute"]
+    assert (response.status_code, _code(response)) == (502, "workflows.bad_gateway")
+    assert "could not start its compute jobs" in response.text
+    assert "svc-login" not in response.text and _leaks(response.text) == []
+    assert (len(world.threads), world.store.checkup["state"]) == (1, "done")
+    assert (compute["gpu"]["reason"], compute["old"]["reason"]) == ("interrupted", "unavailable")
+
+
+def test_a_round_that_cannot_be_closed_is_still_refused(world) -> None:
+    world.targets = [_target("gpu")]
+    world.thread_error = RuntimeError("can't start new thread")
+    world.store.fail = {"amend"}
+    response = world.client.post(_POST, headers=_ADMIN)
+    assert (response.status_code, _code(response)) == (502, "workflows.bad_gateway")
+    assert "hunter2" not in response.text
+    assert world.store.checkup["state"] == "running"
+
+
+# ── the seams call the server modules as the contract states ─────────────
+
+
+def _recorder(calls: list, answer: Any) -> Any:
+    def call(*args: Any, **kwargs: Any) -> Any:
+        calls.append((args, kwargs))
+        return answer
+
+    return call
+
+
+def test_the_round_seams_call_the_round_module(monkeypatch) -> None:
+    calls: list = []
+    module = SimpleNamespace(
+        round_block=_recorder(calls, "too_soon"),
+        new_round_id=lambda: _ROUND,
+        initial_progress=_recorder(calls, {"round": _ROUND}),
+        start_round_thread=_recorder(calls, "thread"),
+    )
+    monkeypatch.setitem(sys.modules, "umrs.server.site_checkup_round", module)
+    answers = (
+        api._round_block({"state": "done"}, 5.0),
+        api._initial_progress(["t"], started_by="root", now=7.0),
+        api._run_round_thread("executor", "store", ["t"], _ROUND),
+    )
+    assert answers == ("too_soon", {"round": _ROUND}, "thread")
+    assert calls == [
+        (({"state": "done"},), {"now": 5.0}),
+        ((_ROUND, ["t"]), {"started_by": "root", "started_at": 7.0}),
+        (("executor", "store", ["t"], _ROUND), {}),
+    ]
+
+
+def test_the_record_seams_call_the_check_up_module(monkeypatch) -> None:
+    from umrs.server import site_checkup
+
+    calls: list = []
+    monkeypatch.setattr(api, "_now", lambda: 0.0)
+    for name in ("compute_targets", "initial_compute", "build_record", "with_not_measured"):
+        monkeypatch.setattr(site_checkup, name, _recorder(calls, name), raising=False)
+    answers = (
+        api._targets("site", {"partitions": []}),
+        api._initial_compute(["t"], None),
+        api._record("front-a", {"s": 1}, {"mpi": False}, {"gpu": {}}),
+        api._interrupted({"r": 1}, "gpu", "2026-12-29T00:00:00Z"),
+    )
+    assert answers == ("compute_targets", "initial_compute", "build_record", "with_not_measured")
+    assert calls == [
+        (("site", {"partitions": []}), {}),
+        ((["t"], None), {}),
+        (
+            ("front-a", {"s": 1}, {"mpi": False}),
+            {"measured_at": "1970-01-01T00:00:00Z", "compute": {"gpu": {}}},
+        ),
+        (({"r": 1}, "gpu", "interrupted"), {"at": "2026-12-29T00:00:00Z"}),
+    ]
 
 
 def test_a_venue_rule_refuses_an_admin_without_the_role(world, monkeypatch) -> None:

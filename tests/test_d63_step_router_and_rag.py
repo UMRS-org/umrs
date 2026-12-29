@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from test_d63_model_seam_closeout import (  # noqa: F401 - fixtures
     _LISTED,
     _PUBLIC_URL,
@@ -21,6 +22,7 @@ from test_d63_model_seam_closeout import (  # noqa: F401 - fixtures
     classes,
     providers,
 )
+from umrs.api import rag as rag_proxy
 from umrs.api import rag_service
 from umrs.orchestrator.endpoint_registry import EndpointRegistry
 from umrs.orchestrator.registry_route import RegistryRouteRefused
@@ -240,3 +242,36 @@ def test_the_refusal_is_raised_only_when_nothing_is_left(rag, registry):
         rag_service._build_llm_candidates("p-sens")
     _row(registry, "p-other", "j-self")
     assert [c.job_id for c in rag_service._build_llm_candidates("p-sens")] == ["j-self"]
+
+
+def test_rag_proxy_applies_project_data_class_gate(registry, monkeypatch):
+    monkeypatch.setattr(rag_proxy, "_RAG_DIRECT_URL", "")
+    _row(registry, "p-sens", "j-pub", locality="public")
+    with pytest.raises(HTTPException) as caught:
+        rag_proxy._discover_rag_endpoint(registry, "p-sens")
+    assert caught.value.status_code == 503
+    assert "source_class_refused" in caught.value.detail
+
+    _row(registry, "p-sens", "j-self")
+    assert rag_proxy._discover_rag_endpoint(registry, "p-sens") == (
+        f"http://j-self.host:{rag_proxy._RAG_PORT}"
+    )
+
+    shared = EndpointRegistry()
+    _row(shared, "system", "j-shared-pub", locality="public")
+    with pytest.raises(HTTPException) as caught:
+        rag_proxy._discover_rag_endpoint(shared, "p-sens")
+    assert caught.value.status_code == 503
+    assert "source_class_refused" in caught.value.detail
+
+    _row(shared, "system", "j-shared")
+    assert rag_proxy._discover_rag_endpoint(shared, "p-sens") == (
+        f"http://j-shared.host:{rag_proxy._RAG_PORT}"
+    )
+
+    with pytest.raises(HTTPException) as caught:
+        rag_proxy._discover_rag_endpoint(EndpointRegistry(), "p-sens")
+    assert caught.value.status_code == 503
+    assert caught.value.detail == (
+        "No active endpoint available. Please provision an endpoint first."
+    )

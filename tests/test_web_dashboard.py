@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import importlib
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from umrs.api.web_dashboard import _CONNECTOR_TYPES, router
+from umrs.connectors import introspect
 from umrs.server.workflow_execution_registry import (
     get_execution_registry,
     reset_execution_registry_for_tests,
@@ -52,6 +55,20 @@ def test_overview_includes_connector_inventory(client):
     assert set(details) == set(_CONNECTOR_TYPES)
     for info in details.values():
         assert {"name", "class", "available"} <= set(info)
+
+
+def test_connector_inventory_excludes_search_only_federated_source(client):
+    connectors = client.get("/umrs/web/dashboard/overview").json()["connectors"]
+
+    assert "federated" not in connectors["available_types"]
+    assert "federated" not in connectors["unavailable"]
+    assert "federated" not in connectors["details"]
+
+    for name, info in connectors["details"].items():
+        module_name, class_name = introspect._REGISTRY[name]
+        module = importlib.import_module(module_name)
+        assert hasattr(module, class_name)
+        assert info["class"] == class_name
 
 
 def test_overview_workflow_counts_empty_registry(client):

@@ -699,6 +699,22 @@ def test_quota_shows_the_callers_poles(monkeypatch):
     )
 
 
+def test_quota_shows_estimated_daily_usd(monkeypatch):
+    from umrs.api import quota_status as qs
+
+    units = qs.QuotaUnitsResponse(
+        user_id="alice",
+        cpu_process=qs.PoleRow(current=1, limit=4),
+        disk_bytes=qs.PoleRow(current=10, limit=0),
+        disk_reserved_bytes=0,
+        tokens_today=qs.LimitPoleRow(current=5, limit=None),
+        estimated_usd_today=qs.EstimatedUsdPoleRow(current=12.5, limit=20),
+    )
+    monkeypatch.setattr(qs, "quota_units", lambda _request: units)
+
+    assert "estimated daily USD: 12.5/20 USD" in ab.quota_rows(_ctx())
+
+
 def test_health_names_failing_readiness_checks(monkeypatch):
     from umrs.server import http_sidecar
 

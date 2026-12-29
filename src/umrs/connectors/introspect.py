@@ -42,7 +42,6 @@ class ConnectorInfo:
 # name → (module, expected class)
 _REGISTRY: dict[str, tuple[str, str]] = {
     "confluence": ("umrs.connectors.confluence", "ConfluenceConnector"),
-    "federated": ("umrs.connectors.federated", "FederatedConnector"),
     "filesystem": ("umrs.connectors.filesystem", "FilesystemConnector"),
     "gdrive": ("umrs.connectors.gdrive", "GoogleDriveConnector"),
     "github": ("umrs.connectors.github", "GitHubConnector"),
