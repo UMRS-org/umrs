@@ -10,14 +10,15 @@ Rule document (every key optional; ``null`` = no limit at this layer)::
     {"web": {"allow": [...], "domains": [...], "suggested_domains": [...]},
      "lifetime": {"idle_s": int, "wall_clock_s": int},
      "budget": {"tokens_per_day_user": int, "tokens_per_day_project": int,
-                "rpm_user": int},
+                "rpm_user": int, "usd_per_day_user": float},
      "sessions": {"concurrent_user": int, "concurrent_project": int},
      "placement": {"labels": ["key", "key=value", ...]},
      "mcp": {"max_instances": int}}
 
 Counts and token budgets are integers >= 1 or ``null`` (no limit): ``0`` is
 refused (``sessionpolicy.invalid``) rather than read as either "no limit" or
-"block", and every enforcer reads a value through :func:`limit_value`.
+"block", and every enforcer reads a value through :func:`limit_value`. The
+USD budget is a positive finite number or ``null``.
 
 ``web.domains`` is a domain CAP (squid ``dstdomain`` entries); an empty
 list is the same as no cap. ``web.suggested_domains`` is a hint for the
@@ -32,6 +33,7 @@ D-10; the MCP executor enforces it, SH-M2).
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -51,7 +53,7 @@ MAX_LABELS = 16
 _LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,62}(=[A-Za-z0-9._-]{1,63})?$")
 _DOMAIN_RE = re.compile(r"^\.?[a-z0-9-]+(\.[a-z0-9-]+)+$")
 
-# section -> field -> kind ("modes" | "domains" | "count" | "seconds")
+# section -> field -> kind ("modes" | "domains" | "count" | "seconds" | "usd")
 RULE_FIELDS: dict[str, dict[str, str]] = {
     "web": {"allow": "modes", "domains": "domains", "suggested_domains": "domains"},
     "lifetime": {"idle_s": "seconds", "wall_clock_s": "seconds"},
@@ -59,6 +61,7 @@ RULE_FIELDS: dict[str, dict[str, str]] = {
         "tokens_per_day_user": "count",
         "tokens_per_day_project": "count",
         "rpm_user": "count",
+        "usd_per_day_user": "usd",
     },
     "sessions": {"concurrent_user": "count", "concurrent_project": "count"},
     "placement": {"labels": "labels"},
@@ -171,7 +174,9 @@ def normalize_labels(raw: Any, field_name: str) -> list[str]:
     for item in raw:
         label = item.strip() if isinstance(item, str) else ""
         if not _LABEL_RE.match(label):
-            raise _invalid(field_name, f"{field_name}: {item!r} is not key or key=value")
+            raise _invalid(
+                field_name, f"{field_name}: {item!r} is not key or key=value"
+            )
         if label not in out:
             out.append(label)
     return out
@@ -199,6 +204,21 @@ def _integer(raw: Any, field_name: str, minimum: int) -> int:
     return raw
 
 
+def _usd(raw: Any, field_name: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise _invalid(field_name, f"{field_name} must be a number or null")
+    try:
+        value = float(raw)
+    except (OverflowError, ValueError) as exc:
+        raise _invalid(field_name, f"{field_name} must be a finite USD amount") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise _invalid(
+            field_name,
+            f"{field_name} must be a positive finite USD amount (null = no limit at this layer)",
+        )
+    return value
+
+
 def _field_value(kind: str, raw: Any, field_name: str) -> Any:
     if raw is None:
         return None
@@ -208,6 +228,8 @@ def _field_value(kind: str, raw: Any, field_name: str) -> Any:
         return normalize_domains(raw, field_name)
     if kind == "labels":
         return normalize_labels(raw, field_name)
+    if kind == "usd":
+        return _usd(raw, field_name)
     minimum = MIN_LIFETIME_S if kind == "seconds" else MIN_COUNT
     return _integer(raw, field_name, minimum)
 

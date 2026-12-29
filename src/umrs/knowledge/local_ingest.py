@@ -11,11 +11,19 @@ With S3 configured (Phase B):
 
 from __future__ import annotations
 
+import io
 import logging
 import mimetypes
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from umrs.data_catalog.provenance import (
+    Sha256Reader,
+    hashed,
+    provenance_row,
+    record_best_effort,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -126,8 +134,13 @@ def upload_local_files(
     bucket: str,
     project_id: str,
     *directories: str | Path,
+    provenance_pool: Any | None = None,
 ) -> list[UploadedObject]:
-    """Upload ingestible local files to S3. Returns metadata for each upload."""
+    """Upload ingestible local files to S3. Returns metadata for each upload.
+
+    With *provenance_pool*, record each object's server-computed hash on a
+    best-effort basis; provenance availability never changes upload success.
+    """
     uploaded: list[UploadedObject] = []
     for base_dir, file_path in iter_ingestible_files(*directories):
         artifact_type = classify_local_file(file_path)
@@ -146,6 +159,32 @@ def upload_local_files(
                 "filename": file_path.name,
             },
         )
+        if provenance_pool is not None:
+            try:
+                reader = Sha256Reader(io.BytesIO(content))
+                reader.read()
+                stored = hashed(
+                    bucket,
+                    s3_key,
+                    reader,
+                    content_type or "application/octet-stream",
+                )
+                row = provenance_row(
+                    s3_client,
+                    stored,
+                    "local_upload",
+                    source_ref={"local_path": str(file_path)},
+                    project_id=project_id,
+                )
+                if row is not None:
+                    record_best_effort(provenance_pool, row)
+            except Exception:  # provenance is best-effort; the upload already succeeded
+                logger.warning(
+                    "Failed to record provenance for uploaded object %s/%s",
+                    bucket,
+                    s3_key,
+                    exc_info=True,
+                )
         object_etag = (response.get("ETag") or "").strip('"')
         uploaded.append(
             UploadedObject(
