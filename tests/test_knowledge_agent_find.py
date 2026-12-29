@@ -32,6 +32,7 @@ from umrs.knowledge.agent_find import (
     Related,
     bounded_read,
     compile_find,
+    run_find,
 )
 from umrs.knowledge.agent_node import NODE_CAP_BYTES
 from umrs.knowledge.agent_text import (
@@ -161,6 +162,100 @@ def test_a_graph_without_a_seeded_registry_filters_on_facets_only() -> None:
         compile_find(None, _SCOPE, FindQuery(class_name="r4:Video"))
 
 
+def _assert_near_plan(plan: Any) -> None:
+    fragments = (
+        "cr.node_id = n.node_id OR co.node_id = n.node_id",
+        "cr.project_id = $1",
+        "co.project_id = cr.project_id AND co.s3_key = cr.derived_from_key",
+        "cr.time_end_s IS NULL OR cr.time_end_s >=",
+        "cr.time_start_s IS NULL OR cr.time_start_s <=",
+        "(cr.bbox ->> 0)::double precision <",
+        "(cr.bbox ->> 2)::double precision >",
+        "(cr.bbox ->> 1)::double precision <",
+        "(cr.bbox ->> 3)::double precision >",
+    )
+    assert all(fragment in plan.where_sql for fragment in fragments)
+
+
+def _assert_near_page_and_count(conn: Any, plan: Any) -> None:
+    rows, live, hidden = asyncio.run(agent_find.run_find(conn, plan, offset=0, limit=50))
+    page, count = conn.calls
+    assert rows == [{"node_id": "direct"}, {"node_id": "mirror"}]
+    assert (live, hidden) == (2, 0)
+    assert plan.where_sql in page[1] and plan.where_sql in count[1]
+    assert page[2] == plan.params + (51, 0)
+    assert count[2] == plan.params[: plan.where_count]
+    assert "LIMIT 10001" in count[1]
+
+
+def _assert_near_open_endpoints() -> None:
+    cases = (
+        ({"time_start_s": 10}, "cr.time_end_s IS NULL OR cr.time_end_s >="),
+        ({"time_end_s": 20}, "cr.time_start_s IS NULL OR cr.time_start_s <="),
+    )
+    for near, fragment in cases:
+        plan = _plan(near=near)
+        assert "cr.time_start_s IS NOT NULL OR cr.time_end_s IS NOT NULL" in plan.where_sql
+        assert fragment in plan.where_sql
+
+
+def test_find_near_overlaps_time_and_bbox_regions() -> None:
+    near = {
+        "time_start_s": 10,
+        "time_end_s": 20,
+        "bbox": {"x": -5, "y": -2, "width": 4, "height": 6},
+    }
+    plan = _plan(class_name="r4:Video", near=near)
+    _assert_near_plan(plan)
+
+    class RecordingConn:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, tuple[Any, ...]]] = []
+
+        async def fetch(self, sql: str, *params: Any) -> list[dict[str, str]]:
+            self.calls.append(("page", sql, params))
+            # The direct and mirror-linked rows are the two visible matches;
+            # the other-project region is excluded by the SQL scope above.
+            return [{"node_id": "direct"}, {"node_id": "mirror"}]
+
+        async def fetchrow(self, sql: str, *params: Any) -> dict[str, int]:
+            self.calls.append(("count", sql, params))
+            return {"live": 2, "hidden": 0}
+
+    conn = RecordingConn()
+    _assert_near_page_and_count(conn, plan)
+    _assert_near_open_endpoints()
+
+    other = _plan(near={**near, "time_start_s": 11})
+    cursor = encode_cursor(0, plan.digest)
+    with pytest.raises(CursorError, match="another graph or query"):
+        decode_cursor(cursor, other.digest)
+
+
+@pytest.mark.parametrize(
+    "near",
+    [
+        {},
+        {"time_start_s": -1},
+        {"time_end_s": -1},
+        {"time_start_s": 2, "time_end_s": 1},
+        {"time_start_s": float("nan")},
+        {"time_end_s": float("inf")},
+        {"time_start_s": True},
+        {"bbox": {"x": 0, "y": 0, "width": 0, "height": 1}},
+        {"bbox": {"x": 0, "y": 0, "width": 1, "height": -1}},
+        {"bbox": {"x": 0, "y": 0, "width": float("nan"), "height": 1}},
+        {"bbox": {"x": 0, "y": 0, "width": 1}},
+        {"bbox": [0, 0, 1, 1]},
+        {"unknown": 1},
+        [],
+    ],
+)
+def test_find_near_rejects_malformed_values(near: Any) -> None:
+    with pytest.raises(FindError):
+        _plan(near=near)
+
+
 # ── text, caps, cursor (no database) ───────────────────────────────────────
 
 
@@ -240,6 +335,30 @@ class _NoPool:
 
     def acquire(self) -> Any:
         raise AssertionError("the database was reached")
+
+
+class _NoSqlConnection:
+    def __init__(self) -> None:
+        self.statements: list[str] = []
+
+    @asynccontextmanager
+    async def transaction(self, *, readonly: bool = False) -> Any:
+        del readonly
+        yield self
+
+    async def execute(self, sql: str, *params: Any) -> str:
+        del params
+        self.statements.append(sql)
+        raise AssertionError("near refusal must happen before SQL")
+
+
+class _NoSqlPool:
+    def __init__(self) -> None:
+        self.connection = _NoSqlConnection()
+
+    @asynccontextmanager
+    async def acquire(self) -> Any:
+        yield self.connection
 
 
 def make_client(script: list[Any], monkeypatch: Any, pool: Any = None) -> TestClient:
@@ -326,6 +445,70 @@ def test_find_include_invalidated_requires_reviewer_scope(monkeypatch: Any) -> N
     assert response.status_code == 200, response.text
     assert response.json() == {"include_invalidated": False}
     assert calls == [("find", readable)]
+
+
+def _route_compiler(monkeypatch: Any) -> tuple[TestClient, list[Any]]:
+    monkeypatch.setenv("UMRS_AUTH_MODE", "mvp")
+    client = make_client([graph_row("g-x", "p-mine")] * 2, monkeypatch)
+    plans: list[Any] = []
+
+    async def fake_typing_context(_conn: Any, _scope: GraphScope) -> TypingContext:
+        return _CTX
+
+    @asynccontextmanager
+    async def fake_read(_pool: Any) -> Any:
+        yield object()
+
+    async def fake_run(_conn: Any, plan: Any, *, offset: int, limit: int) -> tuple[list[Any], int, int]:
+        plans.append(plan)
+        return [], 0, 0
+
+    monkeypatch.setattr("umrs.api.knowledge_agent_find.typing_context", fake_typing_context)
+    monkeypatch.setattr("umrs.api.knowledge_agent_find.bounded_read", fake_read)
+    monkeypatch.setattr("umrs.api.knowledge_agent_find.run_find", fake_run)
+    return client, plans
+
+
+def test_find_near_request_reaches_compiler_and_omission_is_unchanged(monkeypatch: Any) -> None:
+    client, plans = _route_compiler(monkeypatch)
+    headers = {"X-Project-ID": "p-mine"}
+    url = "/umrs/knowledge/graphs/g-x/find"
+    near = {"time_start_s": 1, "bbox": {"x": -2, "y": 0, "width": 3, "height": 4}}
+    with_near = client.post(url, json={"class": "r4:Video", "near": near}, headers=headers)
+    without_near = client.post(url, json={"class": "r4:Video"}, headers=headers)
+    assert (with_near.status_code, without_near.status_code) == (200, 200)
+    assert ("catalog_regions" in plans[0].where_sql, "catalog_regions" in plans[1].where_sql) == (
+        True,
+        False,
+    )
+
+
+def test_find_near_bad_values_are_typed_before_find_sql(monkeypatch: Any) -> None:
+    monkeypatch.setenv("UMRS_AUTH_MODE", "mvp")
+    pool = _NoSqlPool()
+    client = make_client([graph_row("g-x", "p-mine")], monkeypatch, pool=pool)
+    response = client.post(
+        "/umrs/knowledge/graphs/g-x/find",
+        json={"near": {"time_start_s": -1}},
+        headers={"X-Project-ID": "p-mine"},
+    )
+    assert response.status_code == 400
+    assert response.headers["x-platform-error-code"] == "knowledgegraphs.bad_request"
+    assert pool.connection.statements == []
+
+
+def test_find_near_wrong_shape_is_a_request_422_before_sql(monkeypatch: Any) -> None:
+    monkeypatch.setenv("UMRS_AUTH_MODE", "mvp")
+    pool = _NoSqlPool()
+    client = make_client([], monkeypatch, pool=pool)
+    for near in (["not", "an", "object"], {"unknown": 1}):
+        response = client.post(
+            "/umrs/knowledge/graphs/g-x/find",
+            json={"near": near},
+            headers={"X-Project-ID": "p-mine"},
+        )
+        assert response.status_code == 422
+    assert pool.connection.statements == []
 
 
 def test_request_bounds_are_refused_before_the_database(monkeypatch: Any) -> None:
@@ -463,6 +646,11 @@ class Seeded:
 
     def remove(self) -> None:
         async def work(conn: Any) -> None:
+            await conn.execute(
+                "DELETE FROM catalog_regions WHERE project_id = ANY($1::text[])",
+                [self.project, f"{self.project}-other"],
+            )
+            await conn.execute("DELETE FROM catalog_objects WHERE project_id = $1", self.project)
             for table in ("knowledge_edges", "knowledge_nodes"):
                 await conn.execute(f"DELETE FROM {table} WHERE project_id = $1", self.project)
 
@@ -620,6 +808,96 @@ def test_find_filters_sorts_and_relates_pg(seeded: Seeded, monkeypatch: Any) -> 
     client = seeded.client(monkeypatch)
     got = [seeded.ids(seeded.find(client, **_named(seeded, body))) for body, _ in _FIND_CASES]
     assert got == [expected for _, expected in _FIND_CASES]
+
+
+async def _seed_near_regions(conn: Any, seed: Seeded) -> None:
+    mirror_key = f"projects/{seed.project}/near-mirror"
+    await conn.execute(
+        "INSERT INTO catalog_objects (project_id, s3_key, node_id) VALUES ($1, $2, $3)",
+        seed.project,
+        mirror_key,
+        seed.nid("v2"),
+    )
+    statement = (
+        "INSERT INTO catalog_regions (region_id, project_id, node_id, content_sha256, "
+        "region_kind, region_index, time_start_s, time_end_s, bbox, derived_from_key) "
+        "VALUES ($1, $2, $3, $4, 'media', $5, $6, $7, $8::jsonb, $9)"
+    )
+
+    async def region(
+        name: str,
+        node: str | None,
+        start: float | None,
+        end: float | None,
+        bbox: list[float] | None,
+        *,
+        project: str | None = None,
+        source: str | None = None,
+    ) -> None:
+        await conn.execute(
+            statement,
+            f"{seed.project}-{name}",
+            project or seed.project,
+            seed.nid(node) if node else None,
+            f"sha-{name}",
+            len(name),
+            start,
+            end,
+            json.dumps(bbox) if bbox is not None else None,
+            source,
+        )
+
+    await region("direct", "v1", 0, 10, [0, 0, 10, 10])
+    await region("mirror", None, 20, 30, [20, 20, 30, 30], source=mirror_key)
+    await region("open-start", "v1", None, 10, [40, 40, 50, 50])
+    await region("open-end", "v1", 20, None, [60, 60, 70, 70])
+    await region("no-time", "v1", None, None, [80, 80, 90, 90])
+    await region("no-geometry", "v1", 0, 100, None)
+    await region(
+        "other-project",
+        "v1",
+        0,
+        100,
+        [90, 90, 100, 100],
+        project=f"{seed.project}-other",
+    )
+
+
+def _near_read(seed: Seeded, near: dict[str, Any]) -> tuple[list[str], int, int]:
+    async def go(conn: Any) -> tuple[list[str], int, int]:
+        scope = GraphScope(seed.project, seed.graph, False)
+        plan = compile_find(_CTX, scope, FindQuery(class_name="r4:Video", near=near))
+        rows, live, hidden = await run_find(conn, plan, offset=0, limit=50)
+        return [row["node_id"] for row in rows], live, hidden
+
+    return seed.run(go)
+
+
+@needs_pg
+def test_find_near_overlaps_regions_pg(seeded: Seeded) -> None:
+    seeded.run(lambda conn: _seed_near_regions(conn, seeded))
+    direct = {"time_start_s": 5, "time_end_s": 5, "bbox": {"x": 5, "y": 5, "width": 1, "height": 1}}
+    inclusive = {"time_start_s": 10, "time_end_s": 10, "bbox": {"x": 5, "y": 5, "width": 1, "height": 1}}
+    mirror = {"time_start_s": 25, "time_end_s": 25, "bbox": {"x": 25, "y": 25, "width": 1, "height": 1}}
+    open_start = {"time_start_s": 5, "time_end_s": 5, "bbox": {"x": 45, "y": 45, "width": 1, "height": 1}}
+    open_end = {"time_start_s": 25, "time_end_s": 25, "bbox": {"x": 65, "y": 65, "width": 1, "height": 1}}
+    touching = {"bbox": {"x": 10, "y": 0, "width": 1, "height": 1}}
+    other_project = {"bbox": {"x": 95, "y": 95, "width": 1, "height": 1}}
+    no_time = {"time_start_s": 5, "time_end_s": 5, "bbox": {"x": 85, "y": 85, "width": 1, "height": 1}}
+    cases = (
+        (direct, ["v1"]),
+        (inclusive, ["v1"]),
+        (mirror, ["v2"]),
+        (open_start, ["v1"]),
+        (open_end, ["v1"]),
+        (touching, []),
+        (other_project, []),
+        (no_time, []),
+    )
+    for near, expected in cases:
+        rows, live, hidden = _near_read(seeded, near)
+        assert rows == [seeded.nid(name) for name in expected]
+        assert (live, hidden) == (len(expected), 0)
 
 
 @needs_pg
