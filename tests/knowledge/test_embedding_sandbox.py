@@ -63,6 +63,10 @@ def _runner(stdout, code=0, capture=None):
     return run
 
 
+def _missing_podman(argv, *, input_text, timeout):
+    raise FileNotFoundError(2, "No such file or directory", argv[0])
+
+
 def test_round_trip_and_request_shape():
     seen = {}
     reply = json.dumps({"results": [{"chunks": [{"text": "a"}], "vectors": [[0.1]]}]})
@@ -169,6 +173,32 @@ def test_timeout_is_named():
     emb = es.SandboxChunkEmbedder(CONFIG, prefix_model_name="", max_tokens=8, runner=slow)
     with pytest.raises(es.EmbeddingSandboxError, match="timed out"):
         emb.chunk_and_embed(["x"])
+
+
+def test_missing_podman_is_named_sandbox_failure():
+    with pytest.raises(es.EmbeddingSandboxError, match="could not start.*podman") as caught:
+        es.run_worker(
+            CONFIG, {}, module=es.EMBED_WORKER_MODULE, runner=_missing_podman
+        )
+    assert isinstance(caught.value.__cause__, FileNotFoundError)
+    assert "No such file or directory" in str(caught.value)
+
+
+def test_missing_podman_never_falls_back_to_in_process(monkeypatch):
+    def in_process(*_args, **_kwargs):
+        pytest.fail("missing podman fell back to in-process compute")
+
+    monkeypatch.setattr(ew, "chunk_and_embed", in_process)
+    emb = es.SandboxChunkEmbedder(
+        CONFIG, prefix_model_name="", max_tokens=8, runner=_missing_podman
+    )
+    with pytest.raises(es.EmbeddingSandboxError, match="could not start.*podman") as caught:
+        emb.chunk_and_embed(["x"])
+
+    from umrs.knowledge import doc_parse, pretag
+
+    assert doc_parse._reason(caught.value) == "sandbox_failed"
+    assert pretag._reason(caught.value) == "sandbox_failed"
 
 
 def test_worker_contract_over_stdin_stdout(monkeypatch):
