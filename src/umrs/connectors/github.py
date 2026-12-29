@@ -114,7 +114,8 @@ class GitHubConnector(Connector):
     def _fetch_file_content(self, repo: str, path: str, token: str) -> str | None:
         """Fetch raw file content."""
         try:
-            url = f"{_GITHUB_API}/repos/{repo}/contents/{path}"
+            encoded_path = urllib.parse.quote(path, safe="/")
+            url = f"{_GITHUB_API}/repos/{repo}/contents/{encoded_path}"
             req = urllib.request.Request(
                 url,
                 headers={
