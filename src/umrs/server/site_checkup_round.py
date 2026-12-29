@@ -17,6 +17,18 @@ Whatever ends the driver, the entries still pending are closed (``interrupted``)
 and the round is marked done. After a restart ``resume_round`` chases the
 jobs the stored progress names and submits nothing.
 
+A store that fails is given a second try: a transition's amend is repeated
+once, the closing amend ``CLOSE_TRIES`` times, each ``POLL_SECONDS`` apart.
+The driver notes a job id before the store does, so a job whose ``submitted``
+write fails is still cancelled.
+
+A driver that ends early (its round expired, was taken over, or broke) sends
+each live job one cancel, reads its state once and removes the workdir of a
+job that is terminal by then. The workdir of a job still ending, of a cancel
+that did not settle and of a submit whose job search failed stays on the
+cluster: the step lane's sweep removes an idle ``checkup-`` workdir that no
+live job runs.
+
 Nothing private reaches the record: no job id, workdir, host name or round
 id, and no text of an exception (through the executor it can hold the whole
 ssh command line). Those go to the server log only.
@@ -37,6 +49,7 @@ from umrs.shared.slurm_accounting import TERMINAL_STATES
 from .remote_slurm_step_executor import (
     _HELPER_ABSENT,
     _JOB_ID,
+    _SCHEDULER_RC,
     _TRANSFER_TIMEOUT,
     _reason,
     _StepJob,
@@ -63,6 +76,18 @@ UNREADABLE_BUDGET_SEC = 600
 #: The cap ``read-reply`` is called with.
 REPLY_CAP_BYTES = 65536
 _LOG_TAIL_BYTES = 4096
+#: How often the closing amend is tried before the round is left to the
+#: next round's takeover.
+CLOSE_TRIES = 3
+#: What sbatch says when the Slurm controller did not answer it. Such a
+#: submit is no verdict on the job: its outcome is looked up like any other
+#: unknown one, and the entry reads the soft ``unreachable``.
+_CONTROLLER_DOWN = (
+    "unable to contact slurm controller",
+    "controller not responding",
+    "connect failure",
+    "connection refused",
+)
 
 _LIVE = ("submitted", "cancelling")
 _UNREADABLE = (UNREACHABLE, UNKNOWN)
@@ -204,9 +229,24 @@ def _write(
         progress["partitions"][name].update(fields)
         return record, progress
 
-    if not ctx.store.amend(ctx.round_id, change):
+    if not _amend(ctx, change):
         raise _TakenOver()
     ctx.parts[name].update(fields)
+
+
+def _amend(ctx: _Round, change: Callable[[dict, dict], tuple[dict, dict]]) -> bool:
+    """The store's amend, tried once more after ``POLL_SECONDS`` when it
+    raises: a short database outage does not end the round. Every change the
+    driver writes gives the same pair when applied twice."""
+    try:
+        return ctx.store.amend(ctx.round_id, change)
+    except Exception:
+        logger.exception(
+            "site check-up %s: a store write failed; it is tried once more",
+            ctx.round_id,
+        )
+    ctx.sleep(POLL_SECONDS)
+    return ctx.store.amend(ctx.round_id, change)
 
 
 def _close(ctx: _Round) -> None:
@@ -261,7 +301,12 @@ def _stage(ctx: _Round, name: str) -> str:
     except StepExecutionError as exc:
         _refuse(ctx, name, exc, "mkwd")
         return ""
-    _write(ctx, name, phase="staged", workdir=workdir)
+    try:
+        _write(ctx, name, phase="staged", workdir=workdir)
+    except Exception:
+        # Nobody else knows this workdir, and no job runs in it yet.
+        ctx.executor._rmwd(workdir)
+        raise
     return workdir
 
 
@@ -298,9 +343,19 @@ def _script(ctx: _Round, target: Any, workdir: str) -> bool:
     return True
 
 
+def _no_verdict(returncode: int, reason: str) -> bool:
+    """Whether a ``submit`` that gave no job id says nothing about the job:
+    an odd answer, Slurm's own timeout (the executor's rule), or a Slurm
+    controller that did not answer."""
+    text = reason.lower()
+    if returncode in (0, _SCHEDULER_RC) or "timed out" in text:
+        return True
+    return any(marker in text for marker in _CONTROLLER_DOWN)
+
+
 def _sbatch(ctx: _Round, workdir: str) -> str | None:
     """The job id ``submit`` answered, or None when the outcome is unknown
-    (no answer, an odd answer, Slurm's own timeout): the executor's rule."""
+    (no answer from the login node or from Slurm, an odd answer)."""
     executor = ctx.executor
     try:
         proc = executor._helper(
@@ -312,7 +367,7 @@ def _sbatch(ctx: _Round, workdir: str) -> str | None:
     if proc.returncode == 0 and _JOB_ID.fullmatch(job_id):
         return job_id
     reason = _reason(proc.stderr)
-    if proc.returncode == 0 or "timed out" in reason.lower():
+    if _no_verdict(proc.returncode, reason):
         return None
     raise StepExecutionError("worker", f"sbatch refused the survey job: {reason}")
 
@@ -327,7 +382,11 @@ def _job_of(ctx: _Round, name: str, workdir: str) -> str:
 
 
 def _submitted(ctx: _Round, name: str, job_id: str, at: float) -> None:
-    _write(ctx, name, phase="submitted", job_id=job_id, submitted_at=at)
+    """The job is this round's. The driver notes it before the store does:
+    when the write is refused or fails, the driver's end still cancels it."""
+    fields = {"phase": "submitted", "job_id": job_id, "submitted_at": at}
+    ctx.parts[name].update(fields)
+    _write(ctx, name, **fields)
     logger.info(
         "site check-up %s: partition %s runs as job %s", ctx.round_id, name, job_id
     )
@@ -526,11 +585,21 @@ def _expired(ctx: _Round) -> bool:
     return ctx.now() - ctx.started_at >= ROUND_EXPIRY_SEC
 
 
+def _cancel_once(ctx: _Round, part: dict[str, Any]) -> None:
+    """One cancel and one state read; the workdir goes only when the job is
+    terminal by then."""
+    ctx.executor._cancel(part["job_id"])
+    if ctx.executor._job_state(part["job_id"]) in TERMINAL_STATES:
+        ctx.executor._rmwd(part["workdir"])
+
+
 def _cancel_live(ctx: _Round) -> None:
-    """One cancel for each job this driver still follows; nothing is stored."""
+    """Give up each job this driver still follows; nothing is stored. The
+    workdir of a job not terminal after its cancel is left to the lane's
+    sweep."""
     for name in _live(ctx):
         try:
-            ctx.executor._cancel(ctx.parts[name]["job_id"])
+            _cancel_once(ctx, ctx.parts[name])
         except Exception:  # the driver is ending: the next job is still cancelled
             logger.exception("site check-up %s: a cancel failed", ctx.round_id)
 
@@ -599,12 +668,21 @@ def _drive(ctx: _Round, body: Callable[[_Round], None]) -> None:
 
 
 def _close_quietly(ctx: _Round) -> None:
-    try:
-        _close(ctx)
-    except Exception:
-        logger.exception(
-            "site check-up %s: the round could not be closed", ctx.round_id
-        )
+    """Close the round, trying ``CLOSE_TRIES`` times ``POLL_SECONDS`` apart:
+    the store failure that stopped a round is often over a moment later. A
+    round nobody could close reads ``running`` until it expires."""
+    for left in reversed(range(CLOSE_TRIES)):
+        try:
+            return _close(ctx)
+        except Exception:
+            logger.exception(
+                "site check-up %s: the round could not be closed (%d more tries)",
+                ctx.round_id,
+                left,
+            )
+        if left:
+            ctx.sleep(POLL_SECONDS)
+    return None
 
 
 def _start(
@@ -700,6 +778,7 @@ def start_round_thread(
 
 __all__ = [
     "CANCEL_SETTLE_SEC",
+    "CLOSE_TRIES",
     "MIN_ROUND_INTERVAL_SEC",
     "PENDING_DEADLINE_SEC",
     "POLL_SECONDS",

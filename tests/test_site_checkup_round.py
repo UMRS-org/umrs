@@ -205,11 +205,19 @@ class _Clock:
 
 
 class _CountingStore(InMemorySiteCapabilityStore):
+    """Counts the amends. ``fault``, when set, is asked with each amend's
+    number (from 1): None lets the amend through, False refuses it (another
+    round took over), an exception is raised (the database is gone)."""
+
     amends = 0
+    fault: Any = None
 
     def amend(self, round_id: str, change: Any) -> bool:
         self.amends += 1
-        return super().amend(round_id, change)
+        answer = self.fault(self.amends) if self.fault else None
+        if answer is None:
+            return super().amend(round_id, change)
+        return _raise_or(answer)
 
 
 def _entry(state: str = "pending", reason: str = "", **over: Any) -> dict[str, Any]:
@@ -261,11 +269,15 @@ def _stored(targets: list[_Target], **parts: dict[str, Any]) -> _CountingStore:
 
 
 def _run(
-    executor: Any, targets: list[_Target] | None = None, clock: _Clock | None = None
+    executor: Any,
+    targets: list[_Target] | None = None,
+    clock: _Clock | None = None,
+    fault: Any = None,
 ) -> tuple[_CountingStore, _Clock]:
     targets = [GPU] if targets is None else targets
     clock = clock or _Clock()
     store = _stored(targets)
+    store.fault = fault
     scr.run_round(executor, store, targets, ROUND, now=clock.now, sleep=clock.sleep)
     return store, clock
 
@@ -487,6 +499,28 @@ def test_a_refused_sbatch_closes_the_entry_and_removes_the_workdir() -> None:
     assert executor.verbs() == ["mkwd", "survey-job", "submit", "rmwd"]
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _proc(
+            returncode=1,
+            stderr=b'{"detail": "sbatch failed (rc=1): sbatch: error: Batch job submission'
+            b' failed: Unable to contact slurm controller (connect failure)"}',
+        ),
+        _proc(returncode=1, stderr=b'{"detail": "sbatch failed (rc=1): Connection refused"}'),
+        _proc(returncode=5, stderr=b'{"detail": "Slurm did not answer"}'),
+    ],
+)
+def test_a_submit_slurm_did_not_answer_is_unreachable_not_refused(answer: Any) -> None:
+    """A controller that is down is no verdict: the soft reason keeps the
+    partition's earlier facts. The job is looked up; none runs, so the
+    workdir goes."""
+    executor = _Executor(submit=answer)
+    store, _ = _run(executor)
+    assert _outcome(store) == ("not_measured", "unreachable")
+    assert executor.verbs() == ["mkwd", "survey-job", "submit", "find-jobs", "rmwd"]
+
+
 def test_a_target_with_a_refusal_is_never_submitted() -> None:
     executor = _Executor()
     executor.states["4201"] = ["COMPLETED"]
@@ -616,7 +650,8 @@ def test_a_round_past_its_expiry_cancels_its_jobs_and_ends() -> None:
     clock = _Clock()
     clock.on_sleep = lambda: setattr(clock, "t", START + scr.ROUND_EXPIRY_SEC)
     store, _ = _run(executor, clock=clock)
-    assert executor.verbs()[-2:] == ["status", "cancel"]
+    # One cancel, one state read; the job is not terminal, its workdir stays.
+    assert executor.verbs()[-3:] == ["status", "cancel", "status"]
     assert (_outcome(store), _phases(store)) == (
         ("not_measured", "interrupted"),
         ("done", ["done"]),
@@ -635,7 +670,13 @@ def test_a_displaced_round_cancels_its_jobs_and_writes_nothing_more() -> None:
     clock.on_sleep = lambda: store.rounds.update(v=copy.deepcopy(other))
     scr.run_round(executor, store, [GPU, CPU], ROUND, now=clock.now, sleep=clock.sleep)
     # The second tick's first write is refused: both jobs are cancelled.
-    assert executor.calls[-3:] == [("status", "4201"), ("cancel", "4201"), ("cancel", "4202")]
+    assert executor.calls[-5:] == [
+        ("status", "4201"),
+        ("cancel", "4201"),
+        ("status", "4201"),
+        ("cancel", "4202"),
+        ("status", "4202"),
+    ]
     assert (store.progress(), clock.sleeps) == (other, [15.0])
     assert (_outcome(store, "gpu"), _outcome(store, "cpu")) == (("pending", ""), ("pending", ""))
 
@@ -660,7 +701,8 @@ def test_an_exception_in_a_transition_interrupts_what_is_left() -> None:
         ("not_measured", "interrupted"),
         ("not_measured", "interrupted"),
     )
-    assert (_phases(store), executor.calls[-1]) == (("done", ["done", "done"]), ("cancel", "4201"))
+    assert _phases(store) == ("done", ["done", "done"])
+    assert executor.calls[-2:] == [("cancel", "4201"), ("status", "4201")]
     stored = json.dumps([store.get(), store.progress()])
     assert ("planted" in stored, "login.example" in stored) == (False, False)
 
@@ -675,6 +717,75 @@ def test_a_store_that_fails_while_closing_does_not_raise() -> None:
     )
     scr.run_round(executor, store, [GPU], ROUND, now=_Clock().now, sleep=_Clock().sleep)
     assert _outcome(store) == ("measured", "")
+
+
+_GONE = ConnectionError("the database is gone")
+
+
+@pytest.mark.parametrize("answer", [False, _GONE])
+def test_a_job_whose_submitted_write_fails_is_cancelled(answer: Any) -> None:
+    """sbatch answered a job id; the store then refuses (a takeover) or
+    fails for good. The driver knows the job and gives it up."""
+    executor = _Executor()
+    executor.states["4201"] = ["PENDING"]
+    executor.after_cancel["4201"] = ["CANCELLED"]
+    _run(executor, fault=lambda n: None if n == 1 else answer)
+    assert executor.verbs()[:3] == ["mkwd", "survey-job", "submit"]
+    assert executor.calls[3:] == [("cancel", "4201"), ("status", "4201"), ("rmwd", WD_GPU)]
+
+
+def test_an_adopted_job_whose_submitted_write_fails_is_cancelled() -> None:
+    executor = _Executor(submit=_Unreachable("setup", "helper submit did not answer"))
+    executor.found = [_FoundJob("4300", "PENDING", WD_GPU)]
+    executor.states["4300"] = ["PENDING"]
+    _run(executor, fault=lambda n: None if n == 1 else False)
+    assert executor.calls[3:] == [
+        ("find-jobs", f"umrs-checkup-{ROUND}-0"),
+        ("cancel", "4300"),
+        ("status", "4300"),
+    ]
+
+
+@pytest.mark.parametrize("answer", [False, _GONE])
+def test_a_workdir_whose_staged_write_fails_is_removed(answer: Any) -> None:
+    executor = _Executor()
+    _run(executor, fault=lambda _n: answer)
+    assert executor.calls == [("mkwd", f"checkup-{ROUND}-0-"), ("rmwd", WD_GPU)]
+
+
+def test_a_store_that_fails_once_in_a_transition_is_asked_again() -> None:
+    executor = _Executor()
+    executor.states["4201"] = ["COMPLETED"]
+    store, clock = _run(executor, fault=lambda n: _GONE if n == 2 else None)
+    assert (_outcome(store), _phases(store)) == (("measured", ""), ("done", ["done"]))
+    # The wait before the second try of the ``submitted`` write.
+    assert (clock.sleeps, "cancel" in executor.verbs()) == ([15.0], False)
+
+
+def test_a_close_that_fails_is_tried_again() -> None:
+    store, clock = _run(None, fault=lambda n: _GONE if n < 3 else None)
+    assert (_outcome(store), _phases(store)) == (
+        ("not_measured", "unreachable"),
+        ("done", ["done"]),
+    )
+    assert (store.amends, clock.sleeps) == (3, [15.0, 15.0])
+
+
+def test_a_close_that_keeps_failing_is_given_up_without_raising() -> None:
+    store, clock = _run(None, fault=lambda _n: _GONE)
+    assert (store.amends, clock.sleeps) == (scr.CLOSE_TRIES, [15.0, 15.0])
+    assert (_outcome(store), _phases(store)) == (("pending", ""), ("running", ["planned"]))
+
+
+def test_a_round_past_its_expiry_removes_the_workdir_of_a_job_that_ended() -> None:
+    executor = _Executor()
+    executor.states["4201"] = ["PENDING"]
+    executor.after_cancel["4201"] = ["CANCELLED"]
+    clock = _Clock()
+    clock.on_sleep = lambda: setattr(clock, "t", START + scr.ROUND_EXPIRY_SEC)
+    store, _ = _run(executor, clock=clock)
+    assert executor.calls[-3:] == [("cancel", "4201"), ("status", "4201"), ("rmwd", WD_GPU)]
+    assert _outcome(store) == ("not_measured", "interrupted")
 
 
 def test_a_progress_that_cannot_be_read_ends_the_driver_without_a_call() -> None:
