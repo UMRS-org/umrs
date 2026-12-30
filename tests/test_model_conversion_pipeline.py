@@ -622,3 +622,93 @@ def test_offline_manifest_nested_type_mismatches_name_the_field(section, field, 
 
     with pytest.raises(ValueError, match=field):
         ConversionPipeline.validate_result_manifest(decoded_manifest, _config(), SOURCE_SHA256)
+
+
+def test_offline_conversion_command_uses_explicit_executable_and_paths(
+    tmp_path, monkeypatch
+):
+    config = _config()
+    executable = tmp_path / "converter bin;$(id)"
+    source = tmp_path / "source model;echo & 'quoted'"
+    output_dir = tmp_path / "converted model;echo & 'quoted'"
+
+    def fail_io(*args, **kwargs):
+        raise AssertionError("offline command generation must not perform file I/O")
+
+    monkeypatch.setattr(Path, "open", fail_io)
+    monkeypatch.setattr(Path, "read_bytes", fail_io)
+    monkeypatch.setattr(Path, "write_bytes", fail_io)
+
+    command = ConversionPipeline.generate_offline_command(
+        config,
+        source_path=source,
+        output_dir=output_dir,
+        source_sha256=SOURCE_SHA256,
+        converter_executable=executable,
+    )
+
+    assert isinstance(command, list)
+    assert command == [
+        str(executable),
+        *ConversionPipeline.generate_container_command(config)[3:],
+        "--input",
+        str(source),
+        "--output",
+        str(output_dir),
+        "--source-sha256",
+        SOURCE_SHA256,
+        "--result-manifest",
+        str(output_dir / "result_manifest.json"),
+    ]
+
+
+@pytest.mark.parametrize("executable", [None, "", " \t\n"])
+def test_offline_conversion_command_requires_an_explicit_executable(executable):
+    with pytest.raises(ValueError, match="converter_executable"):
+        ConversionPipeline.generate_offline_command(
+            _config(),
+            source_path="source",
+            output_dir="output",
+            source_sha256=SOURCE_SHA256,
+            converter_executable=executable,
+        )
+
+
+def test_offline_conversion_command_has_no_default_executable():
+    with pytest.raises(ValueError, match="converter_executable"):
+        ConversionPipeline.generate_offline_command(
+            _config(),
+            source_path="source",
+            output_dir="output",
+            source_sha256=SOURCE_SHA256,
+        )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        replace(_config(), conversion_type="awq"),
+        replace(_config(), bits=3),
+        replace(_config(), conversion_type=ConversionType.MERGE_LORA),
+    ],
+)
+def test_offline_conversion_command_reuses_conversion_validation(config):
+    with pytest.raises(ValueError):
+        ConversionPipeline.generate_offline_command(
+            config,
+            source_path="source",
+            output_dir="output",
+            source_sha256=SOURCE_SHA256,
+            converter_executable="model-converter",
+        )
+
+
+def test_offline_conversion_command_reuses_source_digest_validation():
+    with pytest.raises(ValueError, match="source_sha256"):
+        ConversionPipeline.generate_offline_command(
+            _config(),
+            source_path="source",
+            output_dir="output",
+            source_sha256="not-a-digest",
+            converter_executable="model-converter",
+        )

@@ -50,6 +50,7 @@ MB-S2a). Media and object access is audited on the same stream, not in a
 security ones (:data:`DATA_FAMILIES`, written through :func:`emit_data`):
 
     data.upload               an object was stored through the files route
+    data.tree                 an authorized folder-shaped listing was read
     data.step_output          a step's outputs were collected (one row per step)
     data.source_bound         an external data source was connected
     data.source_revoked       an external data source was disconnected
@@ -57,7 +58,7 @@ security ones (:data:`DATA_FAMILIES`, written through :func:`emit_data`):
     data.import_refused       an import from a source was refused
     data.import_queued        an import from a source was queued
 
-Later ADR-115 slices add ``data.*`` names here (tree, stream, import,
+Later ADR-115 slices add ``data.*`` names here (stream, import,
 batch launch); none is emitted before its slice lands.
 
 The watch writes ``security.incident`` and shadow ``security.action`` through
@@ -243,6 +244,14 @@ DATA_FAMILIES: dict[str, dict[str, str]] = {
         "content_type": "id",
         "source_kind": "code",
         "provenance": "bool",
+    },
+    "data.tree": {
+        "bucket": "id",
+        "prefix": "key",
+        "delimiter": "key",
+        "object_count": "int",
+        "prefix_count": "int",
+        "has_next": "bool",
     },
     "data.step_output": {
         "bucket": "id",
