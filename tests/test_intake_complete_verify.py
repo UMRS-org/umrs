@@ -133,7 +133,8 @@ class Db(_FakeDb):
 
     def _select_rows(self, params):
         if isinstance(params[0], list):
-            wanted = lambda b, k, _e: b in params[0] and k in params[1]  # noqa: E731
+            requested = set(zip(params[0], params[1], params[2], strict=True))
+            wanted = lambda b, k, e: (b, k, e) in requested or (b, k, "") in requested  # noqa: E731
         else:
             wanted = lambda b, k, e: (b, k) == params[:2] and params[2] in ("", e)  # noqa: E731
         return [tuple(row) for ref, row in self.rows.items() if wanted(*ref)]

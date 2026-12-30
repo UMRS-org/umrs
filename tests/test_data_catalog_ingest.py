@@ -80,7 +80,7 @@ def test_ingest_copies_verified_provenance_checksum(monkeypatch):
     assert pool.released == [pool.conn]
     assert len(pool.conn.queries) == 1
     _sql, params = pool.conn.queries[0]
-    assert params == (["bucket"], [s3_key])
+    assert params == (["bucket"], [s3_key], ["abc"])
 
 
 @pytest.mark.parametrize(
