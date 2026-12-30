@@ -243,12 +243,20 @@ def _list_job_filters(
     }
 
 
-def _matching_job_total(
-    store: JobStore, filters: dict[str, Any], records: list[dict[str, Any]]
-) -> int:
-    """Count all visible matches, retaining the old total for legacy doubles."""
+def _matching_job_total(store: JobStore, filters: dict[str, Any]) -> int:
+    """Count all visible matches, paging legacy stores without count_jobs."""
     count_jobs = getattr(store, "count_jobs", None)
-    return count_jobs(**filters) if callable(count_jobs) else len(records)
+    if callable(count_jobs):
+        return count_jobs(**filters)
+
+    total = 0
+    offset = 0
+    while True:
+        jobs = store.list_jobs(**filters, limit=100, offset=offset)
+        total += len(jobs)
+        if len(jobs) < 100:
+            return total
+        offset += 100
 
 
 @router.get(
@@ -279,7 +287,7 @@ def list_provenance(
 
     return {
         "records": records,
-        "total": _matching_job_total(store, filters, records),
+        "total": _matching_job_total(store, filters),
         "limit": limit,
         "offset": offset,
     }

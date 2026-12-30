@@ -160,3 +160,38 @@ def test_list_provenance_total_falls_back_without_count_jobs() -> None:
 
     assert response.status_code == 200, response.text
     assert response.json()["total"] == 1
+
+
+def test_list_provenance_total_fallback_counts_beyond_returned_page() -> None:
+    jobs = [_job(f"alice-job-{index}", minutes=index) for index in range(205)]
+    jobs.extend(_job(f"bob-job-{index}", user_id="bob", minutes=index) for index in range(5))
+    store = _Store(jobs)
+    store.count_jobs = None
+
+    response = _client(store).get("/umrs/provenance", params={"limit": 7, "offset": 2})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert len(body["records"]) == 7
+    assert body["total"] == 205
+    assert store.list_calls == [
+        {
+            "project_id": "project-a",
+            "status": None,
+            "job_type": None,
+            "user_id": "alice",
+            "limit": 7,
+            "offset": 2,
+        },
+        *[
+            {
+                "project_id": "project-a",
+                "status": None,
+                "job_type": None,
+                "user_id": "alice",
+                "limit": 100,
+                "offset": offset,
+            }
+            for offset in (0, 100, 200)
+        ],
+    ]
