@@ -27,6 +27,14 @@ from . import (
 logger = logging.getLogger(__name__)
 
 _SLACK_API = "https://slack.com/api"
+# Five default-sized conversations.list pages keep discovery bounded.
+_DEFAULT_MAX_CHANNELS = 1000
+
+
+def _validate_max_channels(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError("max_channels must be a positive integer")
+    return value
 
 
 def _budget_exhausted(max_messages: int, fetched: int) -> bool:
@@ -69,6 +77,7 @@ class SlackConnector(Connector):
       - ``channels``: List of channel IDs or names to sync
       - ``include_threads``: Whether to fetch thread replies (default: true)
       - ``max_messages``: Max messages per channel per sync (default: 1000)
+      - ``max_channels``: Max discovered channels per sync (default: 1000)
     """
 
     @property
@@ -83,6 +92,12 @@ class SlackConnector(Connector):
         errors: list[str] = []
         if not config.credentials.get("bot_token"):
             errors.append("bot_token credential is required")
+        try:
+            _validate_max_channels(
+                config.settings.get("max_channels", _DEFAULT_MAX_CHANNELS)
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
         return errors
 
     def fetch(
@@ -94,10 +109,13 @@ class SlackConnector(Connector):
         channels = config.settings.get("channels", [])
         include_threads = config.settings.get("include_threads", True)
         max_messages = config.settings.get("max_messages", 1000)
+        max_channels = _validate_max_channels(
+            config.settings.get("max_channels", _DEFAULT_MAX_CHANNELS)
+        )
 
         # If no channels specified, list all joined channels
         if not channels:
-            channels = self._list_channels(token)
+            channels = self._list_channels(token, max_channels)
 
         for channel_id in channels:
             yield from self._fetch_channel(
@@ -109,10 +127,14 @@ class SlackConnector(Connector):
         timestamp = document.metadata.get("ts")
         return str(timestamp) if timestamp else None
 
-    def _list_channels(self, token: str) -> list[str]:
-        """List channels the bot is a member of."""
+    def _list_channels(
+        self, token: str, max_channels: int = _DEFAULT_MAX_CHANNELS
+    ) -> list[str]:
+        """List member channels from at most max_channels channel entries."""
+        max_channels = _validate_max_channels(max_channels)
         params = {"types": "public_channel,private_channel", "limit": "200"}
         channels = []
+        entries_seen = 0
         seen_cursors = set()
         while True:
             data = self._api_get(
@@ -120,9 +142,13 @@ class SlackConnector(Connector):
                 token,
                 params,
             )
-            channels.extend(
-                ch["id"] for ch in data.get("channels", []) if ch.get("is_member")
+            page_entries = list(
+                islice(data.get("channels", []), max_channels - entries_seen)
             )
+            entries_seen += len(page_entries)
+            channels.extend(ch["id"] for ch in page_entries if ch.get("is_member"))
+            if entries_seen >= max_channels:
+                break
             cursor = data.get("response_metadata", {}).get("next_cursor", "")
             if not cursor or cursor in seen_cursors:
                 break
