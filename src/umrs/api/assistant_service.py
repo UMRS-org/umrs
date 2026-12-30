@@ -87,7 +87,7 @@ class AssistantConfig:
     upstream_base_url: str
     upstream_api_key: str
     rag_url: str
-    default_model: str
+    default_model: str | None
     request_timeout: float
     # The gate's two inputs. The defaults fail closed: a config built without
     # them is a public upstream with no opt-in.
@@ -117,7 +117,7 @@ def _resolve_config() -> AssistantConfig:
             break
 
     rag_url = os.getenv("ASSISTANT_RAG_URL", "http://localhost:8081").rstrip("/")
-    default_model = os.getenv("ASSISTANT_DEFAULT_MODEL", "rivault-gpt-oss-static")
+    default_model = os.getenv("ASSISTANT_DEFAULT_MODEL")
     request_timeout = float(os.getenv("ASSISTANT_REQUEST_TIMEOUT", "120"))
 
     return AssistantConfig(
@@ -505,6 +505,12 @@ def _chat_refusal(
             PROJECT_NEEDS_SITE_MODEL,
             "this assistant forwards to a model outside the site, so it serves no "
             "request that names a project (ADR-062). Use the project's site model",
+        )
+    if "model" not in body and not config.default_model:
+        return _error(
+            400,
+            INVALID_REQUEST,
+            "model is required when ASSISTANT_DEFAULT_MODEL is not configured",
         )
     return None
 
