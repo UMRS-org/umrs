@@ -75,6 +75,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from umrs.jobs.models import Job, JobAttempt, JobStatus, JobType
+from umrs.knowledge import embedding_space_store
 from umrs.knowledge.embedding_metadata import (
     EmbeddingMetadataError,
     HeldBy,
@@ -84,6 +85,7 @@ from umrs.knowledge.embedding_metadata import (
     validate_reindex_modality,
     validate_reindex_payload,
 )
+from umrs.knowledge.embedding_spaces import require_space
 
 from .backend_refs import parse_backend_ref
 from .monitor import AttemptCheckResult, BackendStatusChecker
@@ -234,6 +236,7 @@ def _pass(job: Job, conn, spec: dict) -> _PassTotals:
     """One keyset-paged pass over the project's stale, unheld artifacts:
     one KNOWLEDGE_EMBED job per (graph, page); stops at the first short or
     empty page."""
+    _require_registered_modality(conn, spec)
     limit = int(spec.get("batch_limit", 500))
     totals, after = _PassTotals(), None
     while True:
@@ -247,6 +250,20 @@ def _pass(job: Job, conn, spec: dict) -> _PassTotals:
         if len(page) < limit:
             totals.failed_skipped = _failed_skipped(conn, spec)
             return totals
+
+
+def _require_registered_modality(conn, spec: dict) -> None:
+    """Bind an explicit sweep modality to its model's active registry space."""
+    modality = spec.get("modality")
+    if modality is None:
+        return
+    target_model = spec["target_model"]
+    space = require_space(target_model, embedding_space_store.list_spaces(conn))
+    if modality not in space.modalities:
+        raise EmbeddingMetadataError(
+            f"KNOWLEDGE_REINDEX modality {modality!r} is not declared by active "
+            f"embedding space {space.space_id!r} for model {target_model!r}"
+        )
 
 
 def _failed_skipped(conn, spec: dict) -> int:
