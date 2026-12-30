@@ -1163,12 +1163,12 @@ class StoredBundles:
     _LOCAL = "local:"
 
     def _stores(self, project_id: str) -> list[tuple[Any, str]]:
-        """The project's own store, when it has one, and the server's: a
-        bundle from before the binding is still there."""
+        """The project's bound store, or the server's for an unbound project."""
         from umrs.shared.storage.project_storage import project_s3_config
         from umrs.shared.storage.s3_config import get_s3_config
 
-        configs = (project_s3_config(project_id), get_s3_config())
+        bound = project_s3_config(project_id)
+        configs = (bound,) if bound is not None else (get_s3_config(),)
         return [(c.get_client(), c.bucket) for c in configs if c is not None]
 
     def _archives(self, project_id: str) -> list[tuple[Any, str, str]]:
