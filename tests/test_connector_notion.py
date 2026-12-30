@@ -170,6 +170,57 @@ def test_incremental_sync_uses_edit_times_not_durable_page_cursor(
     _assert_database_incremental(connector, checkpoint, monkeypatch)
 
 
+def test_incremental_search_stops_at_checkpoint_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    undated_page = _page("boundary-undated-page", _NEW_EDIT)
+    del undated_page["last_edited_time"]
+    search_calls = _install_fake_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [_page("first-new-page", _NEW_EDIT)],
+                "next_cursor": "checkpoint-boundary",
+                "has_more": True,
+            },
+            {
+                "results": [
+                    _page("boundary-new-before-stale", _NEW_EDIT),
+                    _page("boundary-stale-page", _OLD_EDIT),
+                    _page("boundary-new-after-stale", _NEW_EDIT),
+                    undated_page,
+                ],
+                "next_cursor": "later-search-page",
+                "has_more": True,
+            },
+            {
+                "results": [_page("later-new-page", _NEW_EDIT)],
+                "next_cursor": None,
+                "has_more": False,
+            },
+        ],
+    )
+    _install_fake_block_api(monkeypatch, connector)
+    checkpoint = SyncCheckpoint(
+        connector_name="notion-test",
+        last_sync=_CUTOFF,
+    )
+
+    documents = list(connector.fetch(_config(), checkpoint))
+
+    assert [document.source_id for document in documents] == [
+        "notion:first-new-page",
+        "notion:boundary-new-before-stale",
+        "notion:boundary-new-after-stale",
+        "notion:boundary-undated-page",
+    ]
+    assert len(search_calls) == 2
+    assert "start_cursor" not in search_calls[0][1]
+    assert search_calls[1][1]["start_cursor"] == "checkpoint-boundary"
+
+
 @pytest.mark.parametrize("database_id", [None, "database-id"])
 def test_incremental_search_skips_block_downloads_for_stale_pages(
     monkeypatch: pytest.MonkeyPatch,
