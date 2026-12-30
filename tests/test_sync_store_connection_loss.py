@@ -349,15 +349,16 @@ def test_audit_query_binds_every_filter_in_order():
     (stmt,) = conn.executed
     assert (
         "WHERE request_id = %s AND event LIKE %s AND actor = %s AND project_id = %s "
-        "AND ts >= %s AND ts <= %s AND outcome = %s ORDER BY ts DESC LIMIT %s"
+        "AND ts >= %s AND ts <= %s AND outcome = %s "
+        "ORDER BY ts DESC, event_id DESC LIMIT %s OFFSET %s"
     ) in stmt
-    assert conn.bound == [["r", "%job%", "a", "p", 1.0, 2.0, "ok", 500]]
+    assert conn.bound == [["r", "%job%", "a", "p", 1.0, 2.0, "ok", 500, 0]]
 
 
 def test_audit_query_without_filters_matches_everything():
     conn = _Conn()
     AuditStore(conn).query()
-    assert "WHERE TRUE ORDER BY" in conn.executed[0] and conn.bound == [[50]]
+    assert "WHERE TRUE ORDER BY" in conn.executed[0] and conn.bound == [[50, 0]]
 
 
 def test_audit_write_recovers_from_a_killed_connection():
