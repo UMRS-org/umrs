@@ -483,7 +483,7 @@ def test_a_pids_limit_the_runtime_drops_fails_the_job_by_name(node, probe_out):
     (node["state"] / "probe_out").write_text(probe_out)
     proc = node["run"]()
     assert proc.returncode == 78
-    assert "--pids-limit=512 is not applied on" in proc.stderr and "(pids.max max)" in proc.stderr
+    assert "--pids-limit=512 is not applied (pids.max max)" in proc.stderr
     assert _step_runs(node["log"]()) == []
 
 
@@ -496,7 +496,7 @@ def test_a_runtime_that_refuses_the_posture_fails_the_job_by_name(node):
     (node["state"] / "probe_rc").write_text("126")
     proc = node["run"]()
     assert proc.returncode == 78
-    assert "the step posture was refused on" in proc.stderr
+    assert "the step posture was refused: " in proc.stderr
     assert "rootless needs no limits" in proc.stderr
     assert _step_runs(node["log"]()) == []
 
@@ -770,7 +770,7 @@ def test_a_node_without_a_default_seccomp_profile_runs_no_step(node):
     (node["state"] / "seccomp_base.json").unlink()
     proc = node["run"]()
     assert proc.returncode == 78
-    assert "no default seccomp profile on" in proc.stderr
+    assert "no default seccomp profile (" in proc.stderr
     assert not any(x.startswith("run ") for x in node["log"]())
 
 
