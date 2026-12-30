@@ -16,6 +16,7 @@ Tests:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -408,6 +409,104 @@ class TestDownloadTaskRegistry:
 
         task = await download_registry.get(sample_attempt.attempt_id)
         assert task.model_name == "Llama-3.2-8B"  # Last part of source_id
+
+
+def _s3_download_context(target_path: Path) -> DownloadTaskContext:
+    return DownloadTaskContext(
+        job_id="job-s3",
+        attempt_id="att-s3",
+        source=DownloadSource.S3,
+        source_id="model-bucket/models/demo/",
+        target_path=str(target_path),
+        model_name="demo",
+        scope="user",
+        owner_id="user-1",
+        metadata={"s3_bucket": "model-bucket"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_s3_download_rejects_key_escaping_target(tmp_path):
+    target = tmp_path / "target"
+    outside = tmp_path / "outside.bin"
+    ctx = _s3_download_context(target)
+    s3 = MagicMock()
+    s3.get_paginator.return_value.paginate.return_value = [
+        {
+            "Contents": [
+                {"Key": "models/demo/safe/config.json", "Size": 10},
+                {"Key": "models/demo/../outside.bin", "Size": 20},
+            ]
+        }
+    ]
+    s3.download_file.side_effect = lambda _bucket, _key, destination: Path(destination).write_bytes(
+        b"downloaded"
+    )
+
+    with patch("boto3.client", return_value=s3):
+        progress = await ModelDownloadBackend(
+            model_store=MagicMock(), path_validator=MagicMock()
+        )._download_from_s3(ctx)
+
+    assert progress.status == "failed"
+    assert "S3 download failed" in progress.error_message
+    s3.download_file.assert_not_called()
+    assert not outside.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key",
+    [
+        "models/demo/",
+        "models/demo//absolute.bin",
+        "models/demo/nested/../../outside.bin",
+        "/absolute.bin",
+    ],
+)
+async def test_s3_download_rejects_invalid_relative_keys(tmp_path, key):
+    ctx = _s3_download_context(tmp_path / "target")
+    s3 = MagicMock()
+    s3.get_paginator.return_value.paginate.return_value = [{"Contents": [{"Key": key, "Size": 1}]}]
+
+    with patch("boto3.client", return_value=s3):
+        progress = await ModelDownloadBackend(
+            model_store=MagicMock(), path_validator=MagicMock()
+        )._download_from_s3(ctx)
+
+    assert progress.status == "failed"
+    s3.download_file.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_s3_download_preserves_safe_nested_keys(tmp_path):
+    target = tmp_path / "target"
+    ctx = _s3_download_context(target)
+    s3 = MagicMock()
+    s3.get_paginator.return_value.paginate.return_value = [
+        {
+            "Contents": [
+                {"Key": "models/demo/config.json", "Size": 10},
+                {"Key": "models/demo/nested/weights.bin", "Size": 20},
+            ]
+        }
+    ]
+
+    def download_file(_bucket, _key, destination):
+        Path(destination).write_bytes(b"downloaded")
+
+    s3.download_file.side_effect = download_file
+
+    with patch("boto3.client", return_value=s3):
+        progress = await ModelDownloadBackend(
+            model_store=MagicMock(), path_validator=MagicMock()
+        )._download_from_s3(ctx)
+
+    assert progress.status == "completed", progress.error_message
+    assert progress.downloaded_files == 2
+    assert progress.downloaded_bytes == 30
+    assert (target / "config.json").is_file()
+    assert (target / "nested" / "weights.bin").is_file()
 
 
 # =============================================================================
