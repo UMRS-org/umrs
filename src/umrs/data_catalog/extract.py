@@ -172,8 +172,21 @@ def _extract_docx_detailed(content: bytes) -> tuple[str, list[str]]:
     """Extract WordprocessingML paragraphs without loading the whole XML tree."""
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as package:
-            with package.open("word/document.xml") as document:
-                text = _docx_text(document)
+            names = set(package.namelist())
+            limit = _max_document_text_chars()
+            parts: list[str] = []
+            length = 0
+            for name in _docx_part_names(names):
+                with package.open(name) as document:
+                    available = max(0, limit - length - (1 if parts else 0))
+                    part_text = _docx_text(document, available)
+                if part_text:
+                    if parts:
+                        parts.append("\n")
+                        length += 1
+                    parts.append(part_text)
+                    length += len(part_text)
+            text = "".join(parts)[:limit]
     except Exception:  # noqa: BLE001 — malformed DOCX is an extraction failure
         return "", ["extract_failed"]
     if not text.strip():
@@ -183,6 +196,25 @@ def _extract_docx_detailed(content: bytes) -> tuple[str, list[str]]:
 
 _DOCX_XML_LIMIT = 8 * 1024 * 1024
 _DOCX_READ_CHUNK = 64 * 1024
+
+
+def _docx_part_names(names: set[str]) -> list[str]:
+    """Select document, notes, headers and footers in a stable order."""
+    selected = ["word/document.xml"]
+    selected.extend(
+        name for name in ("word/footnotes.xml", "word/endnotes.xml") if name in names
+    )
+    for prefix in ("word/header", "word/footer"):
+        selected.extend(
+            sorted(
+                name
+                for name in names
+                if name.startswith(prefix)
+                and name.endswith(".xml")
+                and (name[len(prefix) : -4].isdigit() or name[len(prefix) : -4] == "")
+            )
+        )
+    return selected
 
 
 class _DocxLimitError(ValueError):
@@ -236,10 +268,11 @@ def _docx_prune(stack: list[Any], element: Any) -> None:
     element.clear()
 
 
-def _docx_text(document: BinaryIO) -> str:
+def _docx_text(document: BinaryIO, limit: int | None = None) -> str:
     """Stream bounded XML to EOF, retaining at most the document text cap."""
     paragraph_tags, text_tags, break_tags = _docx_wordprocessing_tags()
-    limit = _max_document_text_chars()
+    if limit is None:
+        limit = _max_document_text_chars()
     paragraphs: list[str] = []
     parts: list[str] = []
     length = 0
