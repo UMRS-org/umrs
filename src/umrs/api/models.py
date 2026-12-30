@@ -21,6 +21,7 @@ Policy endpoints:
 See DEVELOPMENT_OBJECTIVES.md Section 1.9.2 for design details.
 """
 
+import json
 import logging
 import os
 import shlex
@@ -2448,8 +2449,14 @@ class VersionActivationRequest(BaseModel):
     active: bool
 
 
+CERTIFICATION_SMOKE_PROMPT_MAX_BYTES = 16 * 1024
+CERTIFICATION_SMOKE_MESSAGE_LIMIT = 100
+CERTIFICATION_NOTES_MAX_BYTES = 16 * 1024
+CERTIFICATION_SMOKE_EVIDENCE_MAX_BYTES = 64 * 1024
+
+
 class CertificationRecordRequest(BaseModel):
-    """Evidence recorded by an administrator after an external smoke test."""
+    """Bounded evidence recorded by an administrator after an external smoke test."""
 
     launcher_fingerprint: str = Field(..., min_length=1)
     sif_version: str = ""
@@ -2458,11 +2465,60 @@ class CertificationRecordRequest(BaseModel):
     smoke_test_passed: bool = Field(default=False, strict=True)
     smoke_test_duration_ms: float = 0.0
     smoke_test_output_hash: str = ""
-    smoke_test_prompt: str = ""
-    smoke_test_messages: list[dict[str, Any]] = Field(default_factory=list)
+    smoke_test_prompt: str = Field(
+        default="",
+        description=(
+            "Smoke-test prompt; at most "
+            f"{CERTIFICATION_SMOKE_PROMPT_MAX_BYTES} UTF-8 bytes"
+        ),
+    )
+    smoke_test_messages: list[dict[str, Any]] = Field(
+        default_factory=list,
+        max_length=CERTIFICATION_SMOKE_MESSAGE_LIMIT,
+        description=(
+            f"Smoke-test history; at most {CERTIFICATION_SMOKE_MESSAGE_LIMIT} "
+            "messages. Prompt, messages, and notes together are limited to "
+            f"{CERTIFICATION_SMOKE_EVIDENCE_MAX_BYTES} bytes when serialized "
+            "as compact UTF-8 JSON"
+        ),
+    )
     expires_at: datetime | None = None
     tester: str = ""
-    notes: str = ""
+    notes: str = Field(
+        default="",
+        description=(
+            f"Certification notes; at most {CERTIFICATION_NOTES_MAX_BYTES} UTF-8 bytes"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _smoke_evidence_is_bounded(self) -> "CertificationRecordRequest":
+        text_limits = (
+            (
+                "smoke_test_prompt",
+                self.smoke_test_prompt,
+                CERTIFICATION_SMOKE_PROMPT_MAX_BYTES,
+            ),
+            ("notes", self.notes, CERTIFICATION_NOTES_MAX_BYTES),
+        )
+        for field_name, value, limit in text_limits:
+            if len(value.encode("utf-8")) > limit:
+                raise ValueError(f"{field_name} exceeds the {limit}-byte UTF-8 limit")
+
+        evidence = {
+            "smoke_test_prompt": self.smoke_test_prompt,
+            "smoke_test_messages": self.smoke_test_messages,
+            "notes": self.notes,
+        }
+        serialized = json.dumps(
+            evidence, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        if len(serialized) > CERTIFICATION_SMOKE_EVIDENCE_MAX_BYTES:
+            raise ValueError(
+                "serialized smoke evidence exceeds the "
+                f"{CERTIFICATION_SMOKE_EVIDENCE_MAX_BYTES}-byte limit"
+            )
+        return self
 
 
 class CertificationInvalidationRequest(BaseModel):
