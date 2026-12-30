@@ -200,6 +200,69 @@ def test_embedding_batch_unreadable_input_is_an_explicit_failure(tmp_path):
         asyncio.run(EmbeddingBatchBackend(FakeInference()).submit_job(job, _attempt()))
 
 
+def test_embedding_batch_rejects_input_file_over_cap(tmp_path):
+    input_path = tmp_path / "input.jsonl"
+    output_path = tmp_path / "output.jsonl"
+    input_path.write_bytes(b'{"text":"' + b"x" * (1024 * 1024) + b'"}\n')
+    inference = FakeInference()
+
+    with pytest.raises(
+        ValueError,
+        match="embedding_batch_invalid_spec: input JSONL exceeds 1048576-byte limit",
+    ):
+        asyncio.run(EmbeddingBatchBackend(inference).submit_job(_job(input_path, output_path), _attempt()))
+
+    assert inference.calls == []
+    assert not output_path.exists()
+
+
+def test_embedding_batch_rejects_input_file_over_row_cap(tmp_path):
+    input_path = tmp_path / "input.jsonl"
+    output_path = tmp_path / "output.jsonl"
+    input_path.write_text('{"text":"row"}\n' * 501, encoding="utf-8")
+    inference = FakeInference()
+
+    with pytest.raises(
+        ValueError, match="embedding_batch_invalid_spec: input JSONL capped at 500 rows"
+    ):
+        asyncio.run(EmbeddingBatchBackend(inference).submit_job(_job(input_path, output_path), _attempt()))
+
+    assert inference.calls == []
+    assert not output_path.exists()
+
+
+def test_embedding_batch_row_cap_stops_before_oversized_tail(tmp_path):
+    input_path = tmp_path / "input.jsonl"
+    output_path = tmp_path / "output.jsonl"
+    input_path.write_bytes(b'{"text":"row"}\n' * 501 + b"x" * (1024 * 1024))
+
+    with pytest.raises(ValueError, match="input JSONL capped at 500 rows"):
+        asyncio.run(
+            EmbeddingBatchBackend(FakeInference()).submit_job(
+                _job(input_path, output_path), _attempt()
+            )
+        )
+
+    assert not output_path.exists()
+
+
+def test_embedding_batch_preserves_unicode_line_separator_in_input_text(tmp_path):
+    input_path = tmp_path / "input.jsonl"
+    output_path = tmp_path / "output.jsonl"
+    text = "before\u2028after"
+    input_path.write_text(json.dumps({"text": text}, ensure_ascii=False) + "\n", encoding="utf-8")
+    inference = FakeInference()
+    job = _job(input_path, output_path)
+    attempt = _attempt()
+
+    attempt.backend_ref = asyncio.run(
+        EmbeddingBatchBackend(inference).submit_job(job, attempt)
+    )
+
+    assert inference.calls == [[text]]
+    assert json.loads(output_path.read_text(encoding="utf-8"))["text"] == text
+
+
 def test_embedding_batch_inference_failure_is_explicit(tmp_path):
     input_path = tmp_path / "input.jsonl"
     input_path.write_text('{"text":"hello"}\n', encoding="utf-8")
@@ -259,6 +322,109 @@ def test_embedding_batch_status_rejects_missing_and_inconsistent_results(tmp_pat
     inconsistent = asyncio.run(checker.check_status(attempt, job))
     assert inconsistent.status == "failed"
     assert "embedding_batch_result_inconsistent" in inconsistent.exit_reason
+
+
+def _result_attempt(output_path, payload, count):
+    digest = hashlib.sha256(payload).hexdigest()
+    return _attempt(
+        f"embedding_batch|output_path={quote(str(output_path), safe='')}"
+        f"|model=test-embedder|count={count}|sha256={digest}"
+    )
+
+
+def test_embedding_batch_rejects_result_file_over_cap(tmp_path):
+    input_path = tmp_path / "input.jsonl"
+    output_path = tmp_path / "output.jsonl"
+    input_path.write_text('{"text":"hello"}\n', encoding="utf-8")
+    row = {"id": 0, "model": "test-embedder", "text": "x" * (1024 * 1024), "vector": [1.0]}
+    payload = (json.dumps(row) + "\n").encode("utf-8")
+    output_path.write_bytes(payload)
+
+    result = asyncio.run(
+        EmbeddingBatchStatusChecker().check_status(
+            _result_attempt(output_path, payload, 1), _job(input_path, output_path)
+        )
+    )
+
+    assert result.status == "failed"
+    assert "embedding_batch_result_inconsistent: result JSONL exceeds 1048576-byte limit" in result.exit_reason
+
+
+def test_embedding_batch_rejects_invalid_result_utf8_as_inconsistent(tmp_path):
+    input_path = tmp_path / "input.jsonl"
+    output_path = tmp_path / "output.jsonl"
+    input_path.write_text('{"text":"hello"}\n', encoding="utf-8")
+    payload = b"\xff\n"
+    output_path.write_bytes(payload)
+
+    result = asyncio.run(
+        EmbeddingBatchStatusChecker().check_status(
+            _result_attempt(output_path, payload, 1), _job(input_path, output_path)
+        )
+    )
+
+    assert result.status == "failed"
+    assert "embedding_batch_result_inconsistent" in result.exit_reason
+    assert "embedding_batch_result_missing" not in result.exit_reason
+
+
+def test_embedding_batch_rejects_result_file_over_row_cap(tmp_path):
+    input_path = tmp_path / "input.jsonl"
+    output_path = tmp_path / "output.jsonl"
+    input_path.write_text('{"text":"hello"}\n', encoding="utf-8")
+    payload = "".join(
+        json.dumps({"id": index, "model": "test-embedder", "text": "row", "vector": [1.0]})
+        + "\n"
+        for index in range(501)
+    ).encode("utf-8")
+    output_path.write_bytes(payload)
+
+    result = asyncio.run(
+        EmbeddingBatchStatusChecker().check_status(
+            _result_attempt(output_path, payload, 501), _job(input_path, output_path)
+        )
+    )
+
+    assert result.status == "failed"
+    assert "embedding_batch_result_inconsistent: result JSONL capped at 500 rows" in result.exit_reason
+
+
+def test_embedding_batch_rejects_result_splitlines_row_cap(tmp_path):
+    input_path = tmp_path / "input.jsonl"
+    output_path = tmp_path / "output.jsonl"
+    input_path.write_text('{"text":"hello"}\n', encoding="utf-8")
+    rows = [
+        json.dumps(
+            {"id": index, "model": "test-embedder", "text": "hello", "vector": [1.0]},
+            separators=(",", ":"),
+        )
+        for index in range(501)
+    ]
+    payload = "\v".join(rows).encode("utf-8")
+    output_path.write_bytes(payload)
+
+    result = asyncio.run(
+        EmbeddingBatchStatusChecker().check_status(
+            _result_attempt(output_path, payload, 501), _job(input_path, output_path)
+        )
+    )
+
+    assert result.status == "failed"
+    assert "embedding_batch_result_inconsistent: result JSONL capped at 500 rows" in result.exit_reason
+
+
+def test_embedding_batch_accepts_row_budget_boundary(tmp_path):
+    input_path = tmp_path / "input.jsonl"
+    output_path = tmp_path / "output.jsonl"
+    input_path.write_text("".join(f'{{"text":"row-{index}"}}\n' for index in range(500)), encoding="utf-8")
+    job = _job(input_path, output_path)
+    attempt = _attempt()
+    attempt.backend_ref = asyncio.run(EmbeddingBatchBackend(FakeInference()).submit_job(job, attempt))
+
+    result = asyncio.run(EmbeddingBatchStatusChecker().check_status(attempt, job))
+
+    assert result.status == "succeeded"
+    assert result.metrics["count"] == 500
 
 
 def test_embedding_batch_status_rejects_model_from_another_job(tmp_path):
