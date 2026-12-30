@@ -2889,10 +2889,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     security_p = sub.add_parser(
         "security",
-        help="Read Security Watch incidents and shadow-only actions (requires running UMRS)",
+        help="Read Security Watch incidents, actions and human labels (requires running UMRS)",
         description=(
             "Admin-only incident inspection: list/show ids, counts, evidence and "
-            "shadow-action proposals. There is deliberately no containment or "
+            "shadow-action proposals, plus read-only human label history. "
+            "There is deliberately no containment or "
             "execute verb (ADR-088 W3 is a separate owner-gated wave). Calls the "
             f"running UMRS with the admin JWT from ${ADMIN_JWT_ENV} or --admin-jwt."
         ),
