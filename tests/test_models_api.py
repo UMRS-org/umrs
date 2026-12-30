@@ -2,10 +2,17 @@
 
 from unittest.mock import MagicMock
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from umrs.api.jobs import get_job_store
-from umrs.api.models import get_model_store, router
+from umrs.api.models import (
+    PolicyCreateRequest,
+    PolicyUpdateRequest,
+    get_model_store,
+    router,
+)
 from umrs.jobs.models import JobType
 from umrs.model_registry.models import (
     ExecutionAuthority,
@@ -23,6 +30,38 @@ def _create_test_client(store, job_store) -> TestClient:
     app.dependency_overrides[get_model_store] = lambda: store
     app.dependency_overrides[get_job_store] = lambda: job_store
     return TestClient(app)
+
+
+@pytest.mark.parametrize(
+    "field", ["warm_pool_min", "warm_pool_max", "warm_pool_ttl_seconds"]
+)
+def test_policy_create_rejects_negative_warm_pool_values(field):
+    with pytest.raises(ValidationError):
+        PolicyCreateRequest(model_name="qwen", **{field: -1})
+
+
+def test_policy_create_rejects_inverted_warm_pool_bounds():
+    with pytest.raises(ValidationError):
+        PolicyCreateRequest(model_name="qwen", warm_pool_min=2, warm_pool_max=1)
+
+
+@pytest.mark.parametrize("field", ["warm_pool_min", "warm_pool_max"])
+def test_policy_update_rejects_negative_warm_pool_values(field):
+    with pytest.raises(ValidationError):
+        PolicyUpdateRequest(**{field: -1})
+
+
+def test_policy_update_rejects_inverted_warm_pool_bounds():
+    with pytest.raises(ValidationError):
+        PolicyUpdateRequest(warm_pool_min=2, warm_pool_max=1)
+
+
+def test_policy_warm_pool_validation_accepts_zero_and_partial_updates():
+    request = PolicyCreateRequest(model_name="qwen")
+    assert (request.warm_pool_min, request.warm_pool_max) == (0, 0)
+
+    assert PolicyUpdateRequest(warm_pool_min=1).warm_pool_min == 1
+    assert PolicyUpdateRequest(warm_pool_max=1).warm_pool_max == 1
 
 
 def test_stage_model_enqueues_durable_job_with_caller_project_id():
