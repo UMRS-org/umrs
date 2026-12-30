@@ -701,6 +701,7 @@ class DurableJobCommandBackend:
         except JobNotFoundError as exc:
             return json.dumps({"status": "error", "message": str(exc)})
 
+        from umrs.jobs.cancel_record import cancel_requester
         from umrs.jobs.hpc_script_cancel import stop_scripts
         from umrs.jobs.workflow_run import cancel_job_and_run
 
@@ -720,7 +721,12 @@ class DurableJobCommandBackend:
 
         logger.info("Durable job cancelled: %s by %s", job_id, client_id)
         # This runs in the server's one command loop: do not wait for a cluster.
-        on_slurm = stop_scripts(self._job_store, cancelled, wait=False)
+        on_slurm = stop_scripts(
+            self._job_store,
+            cancelled,
+            wait=False,
+            requester=cancel_requester(client_id),
+        )
         message = ". ".join(filter(None, [f"Job {job_id} cancelled", on_slurm]))
         return json.dumps({"status": "ok", "message": message})
 

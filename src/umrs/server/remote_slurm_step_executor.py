@@ -59,6 +59,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO, ClassVar
 
+from umrs.jobs.cancel_record import (
+    CANCEL_KEY,
+    CAUSE_KEY,
+    CAUSE_LANE,
+    CAUSE_RUN_CANCELLED,
+    advance,
+    opened,
+)
 from umrs.orchestrator import partition_choice as pc
 from umrs.orchestrator.ssh_control import SSHControlConfig, SSHControlManager
 from umrs.pipeline_sdk.step import StepContext, StepResult
@@ -324,6 +332,11 @@ class _StepJob:
     #: fresh dispatches of the same run/step across executors and server workers.
     #: It is deliberately absent from workdirs, job comments and public records.
     dispatch_id: str = field(default_factory=lambda: uuid.uuid4().hex, repr=False)
+    #: The cancel record (``jobs.cancel_record``, ADR-139 D-5) once a scancel
+    #: was sent for the job; None for a job nobody had to cancel.
+    cancel: dict[str, Any] | None = None
+    #: Why that scancel was sent: for the run's cancel, or by the lane itself.
+    cancel_cause: str = ""
 
     @property
     def stem(self) -> str:
@@ -331,6 +344,12 @@ class _StepJob:
         return f"{safe_segment(self.run_id, 'run')}-{safe_segment(self.step, 'step')}-"
 
     def record(self) -> dict[str, Any]:
+        facts = self._facts()
+        if not self.cancel:
+            return facts
+        return {**facts, CANCEL_KEY: dict(self.cancel), CAUSE_KEY: self.cancel_cause}
+
+    def _facts(self) -> dict[str, Any]:
         return {
             "job_id": self.job_id,
             "workdir": self.workdir,
@@ -1633,14 +1652,27 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
 
     def _cancel_now(self, job: _StepJob) -> bool | None:
         """``scancel``; None when the job is terminal now, else whether the
-        scancel went through (the job is then recorded CANCEL_PENDING)."""
+        scancel went through (the job is then recorded CANCEL_PENDING). The
+        job's cancel record keeps when the scancel was sent, whether Slurm
+        took it and, only for a job Slurm reports ended, that state: an
+        unreadable or a running state is no witness."""
+        sent = opened(scheduler_job_id=job.job_id)
+        for_run = self._run_cancelled(job.run_id)
+        job.cancel_cause = CAUSE_RUN_CANCELLED if for_run else CAUSE_LANE
         cancelled = self._cancel(job.job_id)
         job.state = self._job_state(job.job_id)
         job.terminal = job.state in TERMINAL_STATES
+        job.cancel = advance(sent, acknowledged=cancelled, witness=job.state)
         if job.terminal:
             return None
         job.state = CANCEL_PENDING
         return cancelled
+
+    def _run_cancelled(self, run_id: str) -> bool:
+        """The run's cancel flag is set: a scancel sent now is sent for it."""
+        binding = self._runs.get(run_id)
+        flag = None if binding is None else binding.cancelled
+        return bool(flag is not None and flag())
 
     def _cancel_patience(self) -> float:
         if self.cancel_patience is not None:
@@ -1699,7 +1731,7 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
             "delivered" if cancelled else "never delivered",
             workdir,
         )
-        self._settled(job, CANCEL_PENDING, False)
+        self._settled(job, CANCEL_PENDING, False, cancelled)
         return False
 
     def _settle_terminal(
@@ -1708,16 +1740,23 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
         if state == "COMPLETED" and not cancelled:
             # It finished before any scancel of ours reached it: its outputs
             # are intact and a retry may adopt them.
-            self._settled(job, state, False)
+            self._settled(job, state, False, cancelled)
             return False
         cleaned = self._rmwd(workdir)
-        self._settled(job, state, cleaned)
+        self._settled(job, state, cleaned, cancelled)
         return cleaned
 
-    def _settled(self, job: _StepJob | None, state: str, cleaned: bool) -> None:
+    def _settled(
+        self, job: _StepJob | None, state: str, cleaned: bool, cancelled: bool
+    ) -> None:
+        """Record how the chase ended. *cancelled*: a scancel went through.
+        The reaper chases a job it only knows by id (*job* is None): nothing
+        is recorded for it here, and so no cancel record either."""
         if job is None:
             return
         job.state, job.terminal, job.cleaned = state, state in TERMINAL_STATES, cleaned
+        if job.cancel is not None:
+            job.cancel = advance(job.cancel, acknowledged=cancelled, witness=state)
         self._notify(job)
 
     # ── the reaper: runs that ended without reconciling their jobs ──────────

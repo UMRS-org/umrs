@@ -656,6 +656,17 @@ class JobActionResponse(BaseModel):
     action: str
     success: bool
     message: str
+    cancel_state: str | None = Field(
+        default=None,
+        description=(
+            "For a cancel (ADR-139 D-5), what is known at answer time: "
+            "cancel_requested (the work may still run), cancel_acknowledged "
+            "(the scheduler accepted the cancel; the end is not confirmed) or "
+            "cancelled (the scheduler's accounting reports the job cancelled, "
+            "or the work never reached a scheduler). Of several jobs "
+            "cancelled together, the one furthest from the end."
+        ),
+    )
 
 
 # =============================================================================
@@ -1667,11 +1678,13 @@ async def list_job_manifests(
         "Cancel a job and stop scheduling further attempts. A script job that "
         "runs on Slurm is cancelled there too; the message says when it may still "
         "run. Work on other backends is asked to stop; an endpoint is stopped "
-        "with its own stop call."
+        "with its own stop call. The answer means the cancel was requested: "
+        "`cancel_state` says whether the scheduler confirmed the end."
     ),
 )
 async def cancel_job(
     job_id: str,
+    request: Request = None,  # type: ignore[assignment]  # absent in direct calls
     reason: str = Query("user_cancelled", description="Cancellation reason"),
     caller: CallerIdentity = Depends(get_caller_identity),
     store: JobStore = Depends(get_job_store),
@@ -1693,7 +1706,8 @@ async def cancel_job(
         job = store.get_job(job_id)
         _enforce_job_access(caller, job, action="cancel")
 
-        from ..jobs.hpc_script_cancel import stop_scripts
+        from ..jobs.cancel_record import cancel_requester, least_advanced
+        from ..jobs.hpc_script_cancel import stop_and_record
         from ..jobs.workflow_run import cancel_job_and_run
 
         # A workflow_run's run is cancelled too, also when the durable job had
@@ -1702,12 +1716,22 @@ async def cancel_job(
         cancelled = await asyncio.to_thread(
             cancel_job_and_run, store, job, reason=reason
         )
-        on_slurm = await asyncio.to_thread(stop_scripts, store, cancelled)
+        stopped = await asyncio.to_thread(
+            stop_and_record,
+            store,
+            cancelled,
+            requester=cancel_requester(
+                caller.user_id, getattr(request, "headers", None), reason
+            ),
+        )
         return JobActionResponse(
             job_id=job_id,
             action="cancel",
             success=True,
-            message=". ".join(filter(None, [f"Job cancelled: {reason}", on_slurm])),
+            message=". ".join(
+                filter(None, [f"Job cancelled: {reason}", stopped.note])
+            ),
+            cancel_state=least_advanced(r["state"] for r in stopped.records),
         )
 
     except JobNotFoundError:

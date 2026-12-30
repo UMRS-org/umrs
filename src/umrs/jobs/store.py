@@ -38,6 +38,7 @@ from .batch_slots import (
     claim_slot_params,
     take_slot,
 )
+from .cancel_record import at_cancel
 from .models import (
     ACTIVE_ATTEMPT_STATUSES,
     INFLIGHT_DEDUPE_JOB_TYPES,
@@ -553,14 +554,64 @@ class JobStore:
                     exc,
                 )
 
-    def announce_cancelled(self, jobs: list[Job], reason: str = "") -> None:
+    def announce_cancelled(
+        self,
+        jobs: list[Job],
+        reason: str = "",
+        *,
+        attempts: dict[str, JobAttempt] | None = None,
+    ) -> None:
         """Count and report jobs a committed transaction cancelled. A member
-        of a fan-out is reported with its own reason."""
+        of a fan-out is reported with its own reason. *attempts*: by job id,
+        the attempt whose work may still run (:meth:`_attempts_at_cancel`); a
+        listener gets it, so it can tell such a job from one that never
+        started (ADR-139 D-5)."""
         for job in jobs:
             why = fan_out.cancel_reason(job.spec) or reason
             logger.info(f"Cancelled job {job.job_id}: {why}")
             METRICS.job_cancelled("durable")
-            self._tell_listeners(job, "cancelled", None, why)
+            self._tell_listeners(
+                job, "cancelled", (attempts or {}).get(job.job_id), why
+            )
+
+    def get_attempts_for_jobs(self, job_ids: list[str]) -> dict[str, list[JobAttempt]]:
+        """The attempts of each of *job_ids* that has any, with one query."""
+        found: dict[str, list[JobAttempt]] = {}
+        if not job_ids:
+            return found
+        with (
+            self._get_conn() as conn,
+            conn.cursor(cursor_factory=RealDictCursor) as cur,
+        ):
+            cur.execute(
+                """
+                    SELECT * FROM job_attempts
+                    WHERE job_id = ANY(%s)
+                    ORDER BY job_id ASC, attempt_no ASC
+                """,
+                (list(job_ids),),
+            )
+            for row in cur.fetchall():
+                attempt = self._row_to_attempt(row)
+                found.setdefault(attempt.job_id, []).append(attempt)
+        return found
+
+    def _attempts_at_cancel(self, jobs: list[Job]) -> dict[str, JobAttempt]:
+        """By job id, the attempt of each just cancelled job whose work may
+        still run (``cancel_record.at_cancel``), for the listeners. Read
+        after the cancel committed and best-effort: it only serves the event,
+        so a failure names no attempt and never fails the cancel."""
+        try:
+            attempts = self.get_attempts_for_jobs([job.job_id for job in jobs])
+        except Exception:  # the cancel is committed already
+            logger.warning("attempts of cancelled jobs not read", exc_info=True)
+            return {}
+        may_run: dict[str, JobAttempt] = {}
+        for job in jobs:
+            attempt = at_cancel(job, attempts.get(job.job_id, ())).attempt
+            if attempt is not None:
+                may_run[job.job_id] = attempt
+        return may_run
 
     def _attempt_or_none(self, attempt_id: str | None) -> Any:
         if not attempt_id:
@@ -2176,7 +2227,9 @@ class JobStore:
                 )
             conn.commit()
         cancelled = [self._row_to_job(row) for row in rows]
-        self.announce_cancelled(cancelled, reason)
+        self.announce_cancelled(
+            cancelled, reason, attempts=self._attempts_at_cancel(cancelled)
+        )
         return cancelled
 
     def reopen_client_job(self, job_id: str) -> list[str]:

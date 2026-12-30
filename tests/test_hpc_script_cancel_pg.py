@@ -37,6 +37,10 @@ class _Slurm:
         self.on_sbatch = lambda: None
         self.named_cluster = ""
         self.commands: list[str] = []
+        #: What accounting reports, by id; None: sacct fails.
+        self.accounting: dict[str, str] | None = {}
+        #: sacct does not answer (slurmdbd is down).
+        self.accounting_hangs = False
 
     async def factory(self) -> _Slurm:
         if self.down:
@@ -45,7 +49,14 @@ class _Slurm:
 
     async def run_remote(self, command: str, **_kw) -> SimpleNamespace:
         self.commands.append(command)
-        answer = {"sbatch": self._sbatch, "scancel": self._scancel, "squeue": self._squeue}
+        if self.accounting_hangs and command.startswith("sacct"):
+            await asyncio.sleep(30)
+        answer = {
+            "sbatch": self._sbatch,
+            "scancel": self._scancel,
+            "squeue": self._squeue,
+            "sacct": self._sacct,
+        }
         code, stdout, stderr = answer[command.split()[0]](command)
         return SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr, ok=code == 0)
 
@@ -77,6 +88,14 @@ class _Slurm:
         rows = [f"{j} {self.queue[j + cluster]}" for j in asked if j + cluster in self.queue]
         if not rows:
             return 1, "slurm_load_jobs error: Invalid job id specified\n", ""
+        return 0, "\n".join(rows) + "\n", ""
+
+    def _sacct(self, command: str) -> tuple[int, str, str]:
+        if self.accounting is None:
+            return 1, "", "sacct: error: slurmdbd unreachable"
+        words, cluster = self._split(command)
+        ids = [job + cluster for job in words[4].split(",")]
+        rows = [f"{job}|{self.accounting[job]}" for job in ids if job in self.accounting]
         return 0, "\n".join(rows) + "\n", ""
 
 
@@ -119,12 +138,16 @@ def _submit(store, slurm, monkeypatch, job: str) -> None:
     asyncio.run(Scheduler(store, lambda _type: backend)._schedule_job(job))
 
 
-def _cancel(store, job: str, caller=None):
+def _answer(store, job: str, caller=None):
     from umrs.api.jobs import cancel_job
 
     return asyncio.run(
         cancel_job(job, reason="stop", caller=caller or _alice(), store=store)
-    ).message
+    )
+
+
+def _cancel(store, job: str, caller=None):
+    return _answer(store, job, caller).message
 
 
 def test_a_running_script_is_cancelled_on_slurm(store, slurm):
@@ -136,6 +159,78 @@ def test_a_running_script_is_cancelled_on_slurm(store, slurm):
     assert slurm.cancelled == ["41"]
     assert store.get_attempt(attempt).status_detail == told
     assert store.get_job(job).status.value == "cancelled"
+
+
+def _recorded(store, attempt: str) -> tuple:
+    """The cancel record the store keeps for *attempt*, as far as it went."""
+    cancel = store.get_attempt(attempt).metrics["cancel"]
+    times = (bool(cancel["acknowledged_at"]), bool(cancel["confirmed_at"]))
+    return (cancel["state"], *times, cancel["witness"], cancel["scheduler_job_id"])
+
+
+def _running(store, slurm, first_id: int, count: int) -> tuple[list[str], list[str]]:
+    """*count* running scripts with Slurm ids from *first_id*; jobs, attempts."""
+    jobs = [_script(store) for _ in range(count)]
+    ids = [str(first_id + n) for n in range(count)]
+    return jobs, [_runs_as(store, slurm, job, sid) for job, sid in zip(jobs, ids, strict=True)]
+
+
+def _who_asked(store, attempts: list[str]) -> set[tuple]:
+    """The requester and reason of the cancel records of *attempts*."""
+    kept = [store.get_attempt(attempt).metrics["cancel"] for attempt in attempts]
+    return {(cancel["requested_by"], cancel["reason"]) for cancel in kept}
+
+
+def _cancel_states(store, jobs: list[str]) -> list[str]:
+    return [_answer(store, job).cancel_state for job in jobs]
+
+
+def test_the_cancel_record_follows_what_slurm_said(store, slurm):
+    """ADR-139 D-5, on the real store: an accepted scancel is acknowledged,
+    accounting reporting CANCELLED confirms it, a refusal leaves it requested
+    and a job that completed on its own is not recorded as cancelled."""
+    jobs, attempts = _running(store, slurm, 41, 4)
+    slurm.accounting = {"42": "CANCELLED by 1000", "44": "COMPLETED"}
+    answers = _cancel_states(store, jobs[:2])
+    slurm.refuses = "Access denied"
+    answers += _cancel_states(store, jobs[2:])
+    assert [_recorded(store, attempt) for attempt in attempts] == [
+        ("cancel_acknowledged", True, False, None, "41"),
+        ("cancelled", True, True, "CANCELLED", "42"),
+        ("cancel_requested", False, False, None, "43"),
+        ("cancel_requested", False, True, "COMPLETED", "44"),
+    ]
+    assert answers == ["cancel_acknowledged", "cancelled"] + ["cancel_requested"] * 2
+
+
+def test_the_cancel_record_names_who_asked_and_when(store, slurm):
+    (job,), (attempt,) = _running(store, slurm, 41, 1)
+    _answer(store, job)
+    kept = store.get_attempt(attempt).metrics["cancel"]
+    assert (kept["requested_by"], kept["actor"], kept["reason"]) == ("alice", None, "stop")
+    assert kept["requested_at"].endswith("+00:00")
+
+
+def test_a_queued_script_is_cancelled_at_once(store, slurm):
+    job = _script(store)
+    answer = _answer(store, job)
+    assert (answer.cancel_state, answer.message) == ("cancelled", "Job cancelled: stop")
+    assert (slurm.commands, store.get_attempts_for_job(job)) == ([], [])
+
+
+def test_the_event_of_a_cancel_tells_running_work_from_a_queued_job(store, slurm):
+    """The store hands its listeners the attempt the cancel ended."""
+    heard = []
+    store.add_job_terminal_listener(
+        lambda job, state, attempt, _why: heard.append(
+            (job.job_id, state, getattr(attempt, "attempt_id", None))
+        )
+    )
+    running, queued = _script(store), _script(store)
+    attempt = _runs_as(store, slurm, running, "41")
+    store.cancel_job(running)
+    store.cancel_job(queued)
+    assert heard == [(running, "cancelled", attempt), (queued, "cancelled", None)]
 
 
 def test_a_script_that_ended_in_the_same_moment(store, slurm):
@@ -184,7 +279,9 @@ def test_the_slurm_job_of_an_earlier_attempt_is_never_cancelled(store, slurm):
     _cancel(store, job)
     store.retry_job(job)
     slurm.cancelled.clear()
-    assert _cancel(store, job) == "Job cancelled: stop"
+    waiting = _answer(store, job)
+    # The retry waited: nothing to cancel, but the earlier Slurm job may run.
+    assert (waiting.message, waiting.cancel_state) == ("Job cancelled: stop", "cancel_requested")
     assert slurm.cancelled == []
     store.retry_job(job)
     _runs_as(store, slurm, job, "57")
@@ -290,7 +387,9 @@ def test_the_zeromq_cancel_does_not_wait_for_the_cluster(store, slurm, monkeypat
     _slurm_answered()
     assert slurm.cancelled == ["41"]
     told = "Slurm job 41 is being cancelled (COMPLETING)"
-    assert store.get_attempt(attempt).status_detail == told
+    kept = store.get_attempt(attempt)
+    assert (kept.status_detail, kept.metrics["cancel"]["requested_by"]) == (told, "alice")
+    assert kept.metrics["cancel"]["state"] == "cancel_acknowledged"
 
 
 @pytest.mark.parametrize("in_process", [False, True], ids=["command line", "server"])
@@ -298,8 +397,7 @@ def test_a_lost_account_ends_its_scripts_with_one_request(store, slurm, in_proce
     """After its credentials are gone: the cluster may take long to answer."""
     from umrs.admin import account_cascade
 
-    for slurm_id in ("41", "42", "43"):
-        _runs_as(store, slurm, _script(store), slurm_id)
+    _jobs, attempts = _running(store, slurm, 41, 3)
     revoked = []
 
     def revoke_user(_user):
@@ -320,8 +418,10 @@ def test_a_lost_account_ends_its_scripts_with_one_request(store, slurm, in_proce
     _slurm_answered()
     assert (result.jobs_cancelled, result.jobs_left, revoked) == (3, False, [True])
     assert sorted(slurm.cancelled) == ["41", "42", "43"]
-    assert [command.split()[0] for command in slurm.commands] == ["scancel", "squeue"]
+    asked = [command.split()[0] for command in slurm.commands]
+    assert asked == ["scancel", "squeue", "sacct"]
     assert result.scripts_on_slurm.count("Slurm job") == 3
+    assert _who_asked(store, attempts) == {("ops", "gone")}
 
 
 def test_the_command_line_says_what_may_still_run(capsys):
