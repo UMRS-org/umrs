@@ -956,18 +956,31 @@ class ModelStore:
         return CertificationResult.from_row(row) if row is not None else None
 
     def list_certifications(
-        self, model_id: str, limit: int = 100, offset: int = 0
+        self,
+        model_id: str,
+        limit: int = 100,
+        offset: int = 0,
+        active_only: bool = False,
     ) -> list[CertificationResult]:
         """Return one model's certification history, newest first."""
+        active_predicate = ""
+        if active_only:
+            active_predicate = """
+                AND invalidated_at IS NULL
+                AND certified_at IS NOT NULL
+                AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
+                AND smoke_test_result -> 'passed' = 'true'::jsonb
+            """
         with self.conn.cursor() as cur:
             cur.execute(
-                """
+                f"""
                 SELECT cert_id, model_id, model_name, launcher_fingerprint,
                        sif_version, sif_sha256, certified_config, smoke_test_result,
                        certified_at, expires_at, tester, notes,
                        invalidated_at, invalidated_reason
                 FROM model_certifications
                 WHERE model_id = %s
+                {active_predicate}
                 ORDER BY certified_at DESC, cert_id DESC
                 LIMIT %s OFFSET %s
                 """,

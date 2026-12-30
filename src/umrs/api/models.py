@@ -2537,6 +2537,7 @@ async def list_model_certifications(
     model_id: str,
     limit: int = Query(100, ge=1, le=1000, description="Max results"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
+    active_only: bool = Query(False),
     ctx: AccessContext = Depends(get_access_context),
     store: ModelStore = Depends(get_model_store),
 ) -> list[dict[str, Any]]:
@@ -2546,7 +2547,9 @@ async def list_model_certifications(
     except (ModelNotFoundError, PermissionDeniedError) as exc:
         _certification_model_error(model_id, exc)
 
-    results = store.list_certifications(model_id, limit=limit, offset=offset)
+    results = store.list_certifications(
+        model_id, limit=limit, offset=offset, active_only=active_only
+    )
     return [result.to_dict() for result in results]
 
 
