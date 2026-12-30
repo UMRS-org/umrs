@@ -406,7 +406,8 @@ async def get_inference_status(
     response = await _request_endpoint(
         endpoint, "GET", "/infer/status", params={"task_id": task_id}
     )
-    _record_status_transition(http_request, job_id, response, project_id)
+    if 200 <= response.status_code < 300:
+        _record_status_transition(http_request, job_id, response, project_id)
     return _response_from_downstream(response)
 
 
@@ -480,10 +481,11 @@ async def cancel_inference(
     response = await _request_endpoint(
         endpoint, "POST", "/infer/cancel", params={"task_id": task_id}
     )
-    store = vision_durable.store_for(http_request)
-    vision_durable.cancel(
-        store,
-        vision_durable.owned_job_id(store, job_id, project_id),
-        reason="user_cancelled",
-    )
+    if 200 <= response.status_code < 300:
+        store = vision_durable.store_for(http_request)
+        vision_durable.cancel(
+            store,
+            vision_durable.owned_job_id(store, job_id, project_id),
+            reason="user_cancelled",
+        )
     return _response_from_downstream(response)
