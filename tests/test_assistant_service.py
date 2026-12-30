@@ -114,7 +114,7 @@ def test_config_defaults(monkeypatch):
     config = svc._resolve_config()
     assert config.upstream_base_url == "http://litellm:4000/v1"
     assert config.rag_url == "http://localhost:8081"
-    assert config.default_model == "rivault-gpt-oss-static"
+    assert config.default_model is None
     assert config.upstream_api_key == ""
 
 
@@ -188,7 +188,8 @@ def test_health(client):
     assert resp.json()["status"] == "ok"
 
 
-def test_manifest_shape(client):
+def test_manifest_shape(monkeypatch, client):
+    monkeypatch.delenv("ASSISTANT_DEFAULT_MODEL", raising=False)
     resp = client.get("/manifest")
     assert resp.status_code == 200
     data = resp.json()
@@ -196,10 +197,12 @@ def test_manifest_shape(client):
     assert data["surfaces"]["chat"] == "/v1/chat/completions"
     assert data["capabilities"]["rag"] is True
     assert data["capabilities"]["project_aware"] is True
+    assert data["default_model"] is None
 
 
 def test_chat_completions_strips_extensions_and_forwards(monkeypatch, client):
     captured = {}
+    monkeypatch.setenv("ASSISTANT_DEFAULT_MODEL", "configured-model")
 
     class FakeResp:
         status_code = 200
@@ -243,8 +246,55 @@ def test_chat_completions_strips_extensions_and_forwards(monkeypatch, client):
     # Assistant-only extensions must not leak to the upstream OpenAI endpoint.
     for key in ("project_id", "rag", "rag_top_k", "rag_threshold"):
         assert key not in captured["json"]
-    assert captured["json"]["model"] == "rivault-gpt-oss-static"
+    assert captured["json"]["model"] == "configured-model"
     assert captured["url"].endswith("/chat/completions")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_without_model_or_explicit_default_is_refused(monkeypatch, client, stream):
+    monkeypatch.delenv("ASSISTANT_DEFAULT_MODEL", raising=False)
+
+    class _NoUpstream:
+        def __init__(self, *_args, **_kwargs):
+            raise AssertionError("the upstream must not be contacted")
+
+    monkeypatch.setattr(svc.httpx, "AsyncClient", _NoUpstream)
+    resp = client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "hello"}], "stream": stream},
+    )
+    assert resp.status_code == 400
+    assert resp.json() == {
+        "error": {
+            "code": svc.INVALID_REQUEST,
+            "message": "model is required when ASSISTANT_DEFAULT_MODEL is not configured",
+        }
+    }
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("request_model", [None, "caller-model"])
+def test_chat_model_selection(monkeypatch, client, stream, request_model):
+    monkeypatch.setenv("ASSISTANT_DEFAULT_MODEL", "configured-model")
+    captured = {}
+
+    async def _fake_forward(_config, _url, payload, _headers):
+        captured["payload"] = payload
+        return {"id": "cmpl-1", "choices": []}
+
+    async def _fake_stream(_config, _url, payload, _headers):
+        captured["payload"] = payload
+        yield b"data: {}\n\n"
+
+    monkeypatch.setattr(svc, "_forward", _fake_forward)
+    monkeypatch.setattr(svc, "_stream_upstream", _fake_stream)
+    body = {"messages": [], "stream": stream}
+    if request_model is not None:
+        body["model"] = request_model
+    resp = client.post("/v1/chat/completions", json=body)
+    assert resp.status_code == 200
+    expected_model = request_model or "configured-model"
+    assert captured["payload"]["model"] == expected_model
 
 
 def test_chat_completions_upstream_failure_returns_502(monkeypatch, client):
@@ -270,7 +320,7 @@ def test_chat_completions_upstream_failure_returns_502(monkeypatch, client):
 
     resp = client.post(
         "/v1/chat/completions",
-        json={"messages": [{"role": "user", "content": "hi"}]},
+        json={"model": "caller-model", "messages": [{"role": "user", "content": "hi"}]},
     )
     assert resp.status_code == 502
 
@@ -330,12 +380,13 @@ class FakeResp:
 
 
 def test_list_models_503_when_upstream_unreachable(monkeypatch, client):
+    monkeypatch.delenv("ASSISTANT_DEFAULT_MODEL", raising=False)
     monkeypatch.setattr(svc.httpx, "AsyncClient", _BoomHttpClient)
     resp = client.get("/v1/models")
     assert resp.status_code == 503
     error = resp.json()["error"]
     assert error["degraded"] is True
-    assert "configured_default_model" in error
+    assert error["configured_default_model"] is None
     assert "upstream refused" in error["detail"]
 
 
