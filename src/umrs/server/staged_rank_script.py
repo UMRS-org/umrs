@@ -231,6 +231,10 @@ def _rank_prologue() -> list[str]:
             staged._EX_CONFIG,
             "the job named no host for rank 0",
         ),
+        # After the check above, so the index is a number. Failure messages
+        # tell the nodes of the allocation apart by it, never by host name:
+        # they end in the step error a client reads (ADR-139 D-6).
+        '_step_where=" on node ${SLURM_NODEID}"',
         '_step_ctr="umrs-step-${SLURM_JOB_ID}-r${SLURM_PROCID}"',
         '_step_lock=""',
         "_step_cleanup() {",
@@ -281,7 +285,7 @@ def _rank_lock_lines(job: staged.StagedJob) -> list[str]:
     ``mkdir`` of uutils coreutils (Ubuntu 25.10 and later) reports success
     to both of two simultaneous calls for one name."""
     lock = shlex.quote(job.workdir + "/log/node.") + '"${SLURM_NODEID}.lock"'
-    late = "the node was not prepared in time on $(hostname)"
+    late = f"the node was not prepared in time{staged._WHERE}"
     return [
         f"_step_lock_file={lock}",
         "_step_waited=0",

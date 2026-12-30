@@ -202,6 +202,95 @@ def test_a_rank_names_its_own_container_profile_and_node_lock():
     assert 'if [[ -n "${_step_lock}" && "${BASHPID}" == "$$" ]]; then' in body
 
 
+# ── failure messages: a node index, never a host name (ADR-139 D-6) ───────
+
+# The job log's tail is the step error a client reads, so what a job script
+# prints on failure is public text.
+NODE_FAILURES = (
+    "no NVIDIA device nodes${_step_where:-}",
+    "podman venue could not be prepared${_step_where:-}",
+    "no default seccomp profile${_step_where:-} (",
+    "the step seccomp profile could not be written${_step_where:-}",
+    "the step posture was refused${_step_where:-}: ",
+    "--pids-limit=512 is not applied${_step_where:-} (",
+)
+
+
+def _missing(text: str, needles: tuple[str, ...]) -> list[str]:
+    return [needle for needle in needles if needle not in text]
+
+
+def test_a_rank_names_its_node_by_index_in_every_failure_message():
+    job = _ranked(gpu_form="nvidia-devices", venue_script="/opt/venue.sh")
+    body = render_rank_script(job, TWO_BY_FOUR)
+    late = "the node was not prepared in time${_step_where:-}"
+    where = '_step_where=" on node ${SLURM_NODEID}"'
+    task_check = body.index("not started as a task of a Slurm job")
+    assert (
+        _missing(body, (*NODE_FAILURES, late, where)),
+        "hostname" in body,
+        task_check < body.index(where) < body.index(late),
+    ) == ([], False, True)
+
+
+def test_the_batch_shell_asks_the_host_name_for_rank_zero_only():
+    job = _ranked(gpu_form="nvidia-devices", venue_script="/opt/venue.sh")
+    script = render_staged_job_script(job)
+    asked = [line for line in script.splitlines() if "hostname" in line]
+    assert asked == ['UMRS_STEP_RANK0_HOST="$(hostname)"']
+
+
+def test_the_single_pod_script_names_no_node_in_a_failure_message():
+    forward = EndpointForward("10.0.0.5", 8000, "vllm", 1 << 20, 1 << 20, 1 << 24)
+    script = render_staged_job_script(
+        _job(
+            needs_gpu=True,
+            gpu_form="nvidia-devices",
+            venue_script="/opt/venue.sh",
+            endpoint=forward,
+        )
+    )
+    assert (
+        _missing(script, (*NODE_FAILURES, 'did not start"')),
+        "hostname" in script,
+        "_step_where=" in script,
+    ) == ([], False, False)
+
+
+def _venue_failure(script: str) -> str:
+    """What the script's own venue line prints when the venue fails, run by
+    bash with the script's own ``_step_where`` line (if it has one) on the
+    allocation's second node."""
+    needle = "podman venue could not be prepared"
+    kept = [
+        line for line in script.splitlines() if line.startswith("_step_where=") or needle in line
+    ]
+    program = [
+        "set -euo pipefail",
+        '_step_fatal() { printf \'%s\\n\' "$2" >&2; exit "$1"; }',
+        "rivault_venue_prepare() { return 1; }",
+        *kept,
+    ]
+    proc = subprocess.run(
+        ["bash", "-c", "\n".join(program)],
+        env={"PATH": os.environ["PATH"], "SLURM_JOB_ID": "4242", "SLURM_NODEID": "1"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return f"{proc.returncode}: {proc.stderr}"
+
+
+def test_a_failed_node_is_reported_by_its_index_and_a_single_node_not_at_all():
+    venue = "/opt/venue.sh"
+    rank = render_rank_script(_ranked(venue_script=venue), TWO_BY_FOUR)
+    single = render_staged_job_script(_job(venue_script=venue))
+    assert (_venue_failure(rank), _venue_failure(single)) == (
+        "75: podman venue could not be prepared on node 1\n",
+        "75: podman venue could not be prepared\n",
+    )
+
+
 # ── one rank only: the single-pod script ──────────────────────────────────
 
 
