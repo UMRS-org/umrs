@@ -3,6 +3,7 @@
 import io
 import json
 import zipfile
+from xml.etree import ElementTree
 
 import pytest
 import umrs.data_catalog.extract as extraction
@@ -79,6 +80,102 @@ def test_extract_json_summary():
     summary, text, tags = extract_content("out.json", json.dumps(payload).encode())
     assert "alpha" in summary or "experiment" in text
     assert "experiment" in tags or summary
+
+
+def _pptx_bytes(slide_text: str = "", notes_text: str = "") -> bytes:
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    if slide_text:
+        slide.shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(2)).text = slide_text
+    if notes_text:
+        slide.notes_slide.notes_text_frame.text = notes_text
+    output = io.BytesIO()
+    deck.save(output)
+    return output.getvalue()
+
+
+def _pptx_without_notes_body(content: bytes) -> bytes:
+    """Remove the notes body placeholder while keeping a valid notes slide."""
+    namespace = "http://schemas.openxmlformats.org/presentationml/2006/main"
+    names = {"p": namespace}
+    output = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(content)) as source, zipfile.ZipFile(output, "w") as target:
+        for info in source.infolist():
+            data = source.read(info.filename)
+            if info.filename.startswith("ppt/notesSlides/notesSlide") and info.filename.endswith(
+                ".xml"
+            ):
+                root = ElementTree.fromstring(data)
+                for parent in root.iter():
+                    for child in list(parent):
+                        placeholder = child.find("./p:nvSpPr/p:nvPr/p:ph", names)
+                        if (
+                            child.tag == f"{{{namespace}}}sp"
+                            and placeholder is not None
+                            and placeholder.get("type") == "body"
+                        ):
+                            parent.remove(child)
+                data = ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
+            target.writestr(info, data)
+    return output.getvalue()
+
+
+def test_pptx_speaker_notes_are_searchable():
+    content = _pptx_bytes(
+        slide_text="Visible slide text.",
+        notes_text="The speaker notes contain the unique catalog term.",
+    )
+
+    summary, text, tags = extract_content("talk.pptx", content)
+
+    assert text == "Visible slide text.\nThe speaker notes contain the unique catalog term."
+    assert "unique catalog term" in summary
+    assert tags == []
+
+
+def test_pptx_notes_only_deck_has_extractable_text():
+    content = _pptx_bytes(notes_text="Notes-only deck content.")
+
+    summary, text, tags = extract_content("notes-only.pptx", content)
+
+    assert text == "Notes-only deck content."
+    assert summary == "Notes-only deck content."
+    assert tags == []
+
+
+def test_pptx_speaker_notes_use_the_document_text_cap(monkeypatch):
+    monkeypatch.setenv("UMRS_DATA_CATALOG_MAX_DOCUMENT_TEXT_CHARS", "1000")
+    slide_text = "v" * 600
+    notes_text = "n" * 600
+    content = _pptx_bytes(slide_text=slide_text, notes_text=notes_text)
+
+    _summary, text, tags = extract_content("capped.pptx", content)
+
+    assert text == (slide_text + "\n" + notes_text)[:1000]
+    assert tags == []
+
+
+def test_malformed_pptx_is_an_extraction_failure():
+    summary, text, tags = extract_content("broken.pptx", b"not a PPTX ZIP")
+
+    assert summary == ""
+    assert text == ""
+    assert tags == ["extract_failed"]
+
+
+def test_pptx_visible_text_survives_notes_without_body_placeholder():
+    content = _pptx_without_notes_body(
+        _pptx_bytes(slide_text="Visible slide text.", notes_text="Notes to remove.")
+    )
+
+    summary, text, tags = extract_content("no-notes-body.pptx", content)
+
+    assert summary == "Visible slide text."
+    assert text == "Visible slide text."
+    assert tags == []
 
 
 def _docx_bytes(document_xml: bytes, extra_parts: dict[str, bytes] | None = None) -> bytes:
