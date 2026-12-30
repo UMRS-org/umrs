@@ -31,7 +31,7 @@ def _job(commit_attempt_id: str | None = "att-committed") -> SimpleNamespace:
         commit_attempt_id=commit_attempt_id,
         restart_policy="on_failure",
         desired_max_attempts=3,
-        idempotency_key="idempotency-1",
+        idempotency_key="idempotency-" + "1",
     )
 
 
