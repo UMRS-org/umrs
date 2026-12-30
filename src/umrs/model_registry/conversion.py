@@ -696,6 +696,58 @@ class ConversionPipeline:
             },
         }
 
+    @classmethod
+    def validate_result_manifest(
+        cls,
+        manifest: Any,
+        config: ConversionConfig,
+        source_sha256: str,
+    ) -> None:
+        """Validate a decoded offline manifest without reading its output files.
+
+        The typed builder supplies the expected fields and values. Comparing
+        JSON types as well as values prevents ``True == 1`` and ``1 == 1.0``
+        from accepting a manifest that does not match that contract.
+        """
+        if not isinstance(manifest, Mapping):
+            raise ValueError("result manifest must be a JSON object")  # noqa: TRY004
+        try:
+            expected = cls.build_result_manifest(
+                config, source_sha256, manifest.get("outputs", ())
+            )
+        except TypeError as exc:
+            raise ValueError(f"manifest.outputs is invalid: {exc}") from exc
+        cls._validate_manifest_json_value(manifest, expected, "manifest")
+
+    @classmethod
+    def _validate_manifest_json_value(
+        cls, actual: Any, expected: Any, field_name: str
+    ) -> None:
+        """Compare one manifest value without Python's numeric type coercion."""
+        if type(actual) is not type(expected):
+            raise ValueError(
+                f"{field_name} must be {type(expected).__name__}, "
+                f"not {type(actual).__name__}"
+            )
+        if isinstance(expected, dict):
+            if actual.keys() != expected.keys():
+                raise ValueError(f"{field_name} fields do not match the manifest")
+            for key, expected_value in expected.items():
+                cls._validate_manifest_json_value(
+                    actual[key], expected_value, f"{field_name}.{key}"
+                )
+            return
+        if isinstance(expected, list):
+            if len(actual) != len(expected):
+                raise ValueError(f"{field_name} must contain {len(expected)} items")
+            for index, expected_value in enumerate(expected):
+                cls._validate_manifest_json_value(
+                    actual[index], expected_value, f"{field_name}[{index}]"
+                )
+            return
+        if actual != expected:
+            raise ValueError(f"{field_name} does not match the expected value")
+
     @staticmethod
     def build_result_manifest(
         config: ConversionConfig,
