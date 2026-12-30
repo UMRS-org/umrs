@@ -1,13 +1,15 @@
 """SessionGcBackend (session GC ops job type, 2026-09-12).
 
-Runs ``session_gc`` durable jobs: archives every non-archived companion
-research-session row older than spec.max_days through the ADR-035 item-8
-cascade (one transaction per session; never a straight DELETE — everything
-with a lifecycle goes through its cascade, the tombstones are the legacy).
+Runs ``session_gc`` durable jobs: archives up to spec.max_sessions non-archived
+companion research-session rows older than spec.max_days per attempt through
+the ADR-035 item-8 cascade (one transaction per session; never a straight
+DELETE — everything with a lifecycle goes through its cascade, the tombstones
+are the legacy).
 
 Spec contract (strict):
 
     max_days: int > 0       (required; refuse all others)
+    max_sessions: int > 0   (optional; default 1000)
 
 Side effects: only what archive_with_cascade already does — status =
 archived, archived_at+updated_at stamps, session-scope trust revoke in the
@@ -27,7 +29,7 @@ import asyncio
 import logging
 from typing import Any
 
-from ..research_sessions.store import SessionStore
+from ..research_sessions.store import DEFAULT_MAX_SESSIONS, SessionStore
 from .models import Job, JobAttempt
 from .monitor import AttemptCheckResult, BackendStatusChecker
 
@@ -74,6 +76,10 @@ class SessionGcBackend:
         if max_days <= 0:
             raise ValueError(f"spec.max_days must be > 0, got: {max_days}")
 
+        max_sessions = spec.get("max_sessions", DEFAULT_MAX_SESSIONS)
+        if type(max_sessions) is not int or max_sessions <= 0:
+            raise ValueError("spec.max_sessions must be a positive integer")
+
         if self.session_store is None:
             raise RuntimeError("session_gc lacks a shared umrs_db session store")
 
@@ -81,22 +87,25 @@ class SessionGcBackend:
         archived_ids = await asyncio.to_thread(
             self.session_store.archive_aged_sessions,
             max_days=max_days,
+            max_sessions=max_sessions,
         )
         duration_s = asyncio.get_running_loop().time() - started
         self._reports[attempt.attempt_id] = {
             "attempt_id": attempt.attempt_id,
             "max_days": max_days,
+            "max_sessions": max_sessions,
             "archived": len(archived_ids),
             "archived_ids_sample": archived_ids[:1000],
             "duration_s": round(duration_s, 3),
             "lane": "archive-only-by-design (no DELETE)",
         }
         logger.info(
-            "session_gc job=%s attempt=%s archived=%d (max_days=%d)",
+            "session_gc job=%s attempt=%s archived=%d (max_days=%d, max_sessions=%d)",
             job.job_id,
             attempt.attempt_id,
             len(archived_ids),
             max_days,
+            max_sessions,
         )
         return attempt.attempt_id
 
