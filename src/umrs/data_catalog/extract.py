@@ -6,6 +6,7 @@ import csv
 import io
 import itertools
 import json
+import numbers
 import os
 import shutil
 import tempfile
@@ -14,6 +15,12 @@ from typing import Any, BinaryIO
 from xml.etree import ElementTree
 
 from .modality import detect_modality
+
+_IMAGE_EXIF_ITEMS = 20
+_IMAGE_EXIF_SEQUENCE_ITEMS = 8
+_IMAGE_EXIF_SEQUENCE_DEPTH = 2
+_IMAGE_EXIF_VALUE_CHARS = 200
+_IMAGE_METADATA_CHARS = 4_000
 
 
 def extract_content(
@@ -567,11 +574,49 @@ def _extract_image_metadata(content: bytes) -> str:
         parts = [f"format={image.format}", f"size={image.size}"]
         exif = image.getexif()
         if exif:
-            for tag_id, value in list(exif.items())[:20]:
-                parts.append(f"exif:{tag_id}={value}")
-        return "; ".join(str(p) for p in parts)
+            for tag_id, value in itertools.islice(exif.items(), _IMAGE_EXIF_ITEMS):
+                parts.append(f"exif:{tag_id}={_render_image_exif_value(value)}")
+        return "; ".join(str(p) for p in parts)[:_IMAGE_METADATA_CHARS]
     except Exception:
         return ""
+
+
+def _render_image_exif_value(value: Any, depth: int = 0) -> str:
+    """Render one EXIF value without allowing it to grow the document."""
+    try:
+        if isinstance(value, str):
+            rendered = value[:_IMAGE_EXIF_VALUE_CHARS]
+        elif isinstance(value, (bytes, bytearray)):
+            rendered = repr(bytes(value[:_IMAGE_EXIF_VALUE_CHARS]))
+        elif isinstance(value, (list, tuple)):
+            rendered = _render_image_exif_sequence(value, depth)
+        elif isinstance(value, numbers.Number) or value is None:
+            rendered = str(value)
+        else:
+            return "<unreadable>"
+        escaped = rendered.encode("unicode_escape", errors="backslashreplace").decode(
+            "ascii"
+        )
+        return escaped[:_IMAGE_EXIF_VALUE_CHARS]
+    except Exception:  # noqa: BLE001 — hostile EXIF values must not abort extraction
+        return "<unreadable>"
+
+
+def _render_image_exif_sequence(value: list[Any] | tuple[Any, ...], depth: int) -> str:
+    if depth >= _IMAGE_EXIF_SEQUENCE_DEPTH:
+        return "..."
+    items = list(itertools.islice(value, _IMAGE_EXIF_SEQUENCE_ITEMS + 1))
+    truncated = len(items) > _IMAGE_EXIF_SEQUENCE_ITEMS
+    rendered = [
+        _render_image_exif_value(item, depth + 1)
+        for item in items[:_IMAGE_EXIF_SEQUENCE_ITEMS]
+    ]
+    if truncated:
+        rendered.append("...")
+    opening, closing = ("(", ")") if isinstance(value, tuple) else ("[", "]")
+    if isinstance(value, tuple) and len(rendered) == 1 and not truncated:
+        rendered[0] += ","
+    return opening + ", ".join(rendered) + closing
 
 
 def _summarize(text: str, limit: int = 500) -> str:

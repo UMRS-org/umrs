@@ -39,6 +39,43 @@ def test_riff_wave_magic_is_audio_without_a_filename_suffix():
     assert detect_modality("recording", b"RIFF$\x00\x00\x00WAVEfmt ") == "audio"
 
 
+def test_image_exif_extraction_is_bounded():
+    from PIL import Image
+
+    image = Image.new("RGB", (8, 6), "white")
+    exif = Image.Exif()
+    exif[270] = "ordinary description"
+    for tag_id in range(40000, 40030):
+        exif[tag_id] = "x" * 10_000 if tag_id == 40000 else f"value-{tag_id}"
+    output = io.BytesIO()
+    image.save(output, format="JPEG", exif=exif)
+
+    _summary, text, tags = extract_content("bounded.jpg", output.getvalue())
+
+    assert (len(text) <= 4_000, text.count("exif:"), tags) == (True, 20, [])
+    assert all(
+        (
+            "format=JPEG" in text,
+            "size=(8, 6)" in text,
+            "exif:270=ordinary description" in text,
+            "exif:40000=" in text,
+            "x" * 201 not in text,
+            "exif:40029=" not in text,
+        )
+    )
+
+    sequence_image = Image.new("RGB", (8, 6), "white")
+    sequence_exif = Image.Exif()
+    sequence_exif[40000] = tuple(range(1_000_000))
+    sequence_output = io.BytesIO()
+    sequence_image.save(sequence_output, format="TIFF", exif=sequence_exif)
+
+    _, sequence_text, _ = extract_content("bounded.tif", sequence_output.getvalue())
+
+    assert len(sequence_text) <= 4_000
+    assert "exif:40000=(0, 1, 2, 3, 4, 5, 6, 7, ...)" in sequence_text
+
+
 def test_riff_magic_preserves_webp_avi_and_unknown_form_fallback():
     assert detect_modality("image", b"RIFF$\x00\x00\x00WEBPVP8 ") == "image"
     assert detect_modality("clip", b"RIFF$\x00\x00\x00AVI LIST") == "video"
