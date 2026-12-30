@@ -721,6 +721,21 @@ def test_every_statement_reads_the_dense_lanes_kg05_scope():
     _assert_hop_scope(pool, scope, scope_params)
 
 
+def test_graph_hop_passes_requested_modality():
+    spec = _spec(modality="image")
+    pool = FakePool()
+    _lane(pool, spec=spec)
+
+    scope, scope_params = dense.chunk_scope_clause(spec)
+    literal = dense.vector_literal([1.0, 0.0])
+    hops = pool.statements("graph:hop")
+    assert len(hops) == len(ZEOLITES)
+    for (sql, params), document in zip(hops, ZEOLITES, strict=True):
+        assert "e.modality = %s" in sql
+        assert scope in sql and "n.content->>'artifact_id' = %s" in sql
+        assert params == [literal, "image", *scope_params, document, literal, 100, 1]
+
+
 def _assert_hop_scope(pool, scope, scope_params):
     for sql, params in pool.statements("graph:hop"):
         assert scope in sql and params[1] == "text" and params[2:-4] == scope_params
