@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 from umrs.connectors import ConnectorType
@@ -114,6 +114,55 @@ def test_tick_marks_runs():
     executor.tick(now=_NOW)
     assert store.get(sched.schedule_id).run_count == 1
     assert store.get(sched.schedule_id).last_run is not None
+
+
+def test_tick_defers_due_schedules_beyond_the_configured_bound():
+    schedules = [_spec(name=f"due-{index}") for index in range(3)]
+    store = _store_with(*schedules)
+    runner = _RecordingRunner()
+    executor = ConnectorSyncExecutor(store, runner, max_schedules=2)
+    deferred = schedules[2]
+
+    with patch("umrs.scheduler.datetime") as scheduler_datetime:
+        scheduler_datetime.now.return_value = _NOW
+        with patch.object(store, "mark_run", wraps=store.mark_run) as mark_run:
+            summary = executor.tick(now=_NOW)
+
+        assert (summary.due, summary.syncs_ok, summary.skipped, runner.calls) == (
+            3,
+            2,
+            1,
+            [("due-0", "filesystem"), ("due-1", "filesystem")],
+        )
+        deferred_result = summary.results[2]
+        assert (deferred_result.schedule_id, deferred_result.status) == (
+            deferred.schedule_id,
+            "skipped",
+        )
+        assert "deferred" in deferred_result.reason
+        assert mark_run.call_args_list == [
+            call(schedules[0].schedule_id),
+            call(schedules[1].schedule_id),
+        ]
+        assert store.get(deferred.schedule_id).run_count == 0
+
+        next_summary = executor.tick(now=_NOW)
+
+    assert (next_summary.due, next_summary.syncs_ok) == (1, 1)
+    assert (runner.calls[-1], store.get(deferred.schedule_id).run_count) == (
+        ("due-2", "filesystem"),
+        1,
+    )
+
+
+@pytest.mark.parametrize("max_schedules", [0, -1])
+def test_rejects_non_positive_schedule_bound(max_schedules):
+    with pytest.raises(ValueError, match="max_schedules"):
+        ConnectorSyncExecutor(
+            _store_with(),
+            _RecordingRunner(),
+            max_schedules=max_schedules,
+        )
 
 
 def test_tick_does_not_repeat_connector_within_same_cron_minute():
