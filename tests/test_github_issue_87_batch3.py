@@ -7,6 +7,18 @@ TASK-015-005: Flexible Job Orchestration (fan-out/fan-in)
 import pytest
 
 
+def test_version_comparator_orders_numeric_prerelease_identifiers():
+    from umrs.model_registry.versions import VersionComparator
+
+    assert VersionComparator.compare("1.0.0-alpha.10", "1.0.0-alpha.2") == 1
+    assert VersionComparator.compare("1.0.0-alpha.2", "1.0.0-alpha.10") == -1
+    assert VersionComparator.compare("1.0.0-1", "1.0.0-alpha") == -1
+    assert VersionComparator.compare("1.0.0-alpha", "1.0.0-alpha.1") == -1
+    assert VersionComparator.compare("1.0.0+build.2", "1.0.0+build.1") == 0
+    assert VersionComparator.compare("1.0.0-alpha+build.2", "1.0.0-alpha+build.1") == 0
+    assert VersionComparator.compare("1.0.0-alpha-beta", "1.0.0-alpha-gamma") == -1
+
+
 class TestModelVersionManagement:
     """Test model version management (TASK-015-004)."""
 
