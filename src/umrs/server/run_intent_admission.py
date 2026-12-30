@@ -155,6 +155,10 @@ def _service_budget_refusal(
         check_service_run_budget(target, identity, run, params)
     except (BudgetExceeded, LedgerUnavailable) as exc:
         return error_json(exc.code, str(exc))
+    except IntentInvalid as exc:
+        # Pricing a capped project's run found resources no partition of the
+        # site gives: the typed refusal the plan route answers, not a crash.
+        return error_json("hpcaccess.intent_invalid", str(exc), reason=exc.reason)
     return None
 
 

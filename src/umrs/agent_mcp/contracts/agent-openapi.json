@@ -826,6 +826,18 @@
             "title": "Action",
             "type": "string"
           },
+          "cancel_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a cancel (ADR-139 D-5), what is known at answer time: cancel_requested (the work may still run), cancel_acknowledged (the scheduler accepted the cancel; the end is not confirmed) or cancelled (the scheduler's accounting reports the job cancelled, or the work never reached a scheduler). Of several jobs cancelled together, the one furthest from the end.",
+            "title": "Cancel State"
+          },
           "job_id": {
             "title": "Job Id",
             "type": "string"
@@ -3513,6 +3525,18 @@
             ],
             "title": "Cancel Requested"
           },
+          "cancel_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "In the answer to a cancel (ADR-139 D-5), what is known at answer time: cancel_requested (work of the run may still run), cancel_acknowledged (the scheduler accepted the cancel; the end is not confirmed) or cancelled (the scheduler reports the jobs cancelled, or none reached a scheduler)",
+            "title": "Cancel State"
+          },
           "chunks": {
             "anyOf": [
               {
@@ -5337,7 +5361,7 @@
     },
     "/umrs/jobs/{job_id}/cancel": {
       "post": {
-        "description": "Cancel a job and stop scheduling further attempts. A script job that runs on Slurm is cancelled there too; the message says when it may still run. Work on other backends is asked to stop; an endpoint is stopped with its own stop call.",
+        "description": "Cancel a job and stop scheduling further attempts. A script job that runs on Slurm is cancelled there too; the message says when it may still run. Work on other backends is asked to stop; an endpoint is stopped with its own stop call. The answer means the cancel was requested: `cancel_state` says whether the scheduler confirmed the end.",
         "operationId": "job_cancel",
         "parameters": [
           {
@@ -6108,7 +6132,7 @@
     },
     "/umrs/workflows/executions/{execution_id}/cancel": {
       "post": {
-        "description": "Request cancellation of a workflow execution.",
+        "description": "Request cancellation of a workflow execution. The answer means the\ncancel was requested; ``execution.cancel_state`` says how far it is.",
         "operationId": "workflow_cancel",
         "parameters": [
           {

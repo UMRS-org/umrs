@@ -812,11 +812,14 @@ def _gated_llm_backends(
     ``VLLM_BASE_URL`` counts as unset; the refusal is kept, so a question
     left with no backend can name it."""
     refusal = None
+    configured_base_url = os.getenv("VLLM_BASE_URL", "")
+    if not configured_base_url.strip():
+        configured_base_url = ""
     try:
         base_url = gated_setting_url(
             project_id,
             "VLLM_BASE_URL",
-            os.getenv("VLLM_BASE_URL", ""),
+            configured_base_url,
             deprecated=False,
         )
     except RegistryRouteRefused as exc:
@@ -839,7 +842,6 @@ def _build_llm_candidates(project_id: str) -> list[ResolvedLLMEndpoint]:
     2. Ready registry endpoints that exactly match `UMRS_RAG_LLM_MODEL`.
     3. Other ready registry endpoints that do not look like ingestion models.
     4. Stale transitional registry endpoints when readiness status lags.
-    5. Default localhost fallback (`http://localhost:8000/v1`).
 
     Raises :class:`RegistryRouteRefused` when the project's class refused a
     backend and no other candidate is left.
@@ -862,7 +864,7 @@ def _build_llm_candidates(project_id: str) -> list[ResolvedLLMEndpoint]:
         candidates.append(candidate)
 
     explicit_base_url, registry_endpoints, refusal = _gated_llm_backends(project_id)
-    if explicit_base_url:
+    if explicit_base_url.strip():
         add_candidate(
             ResolvedLLMEndpoint(
                 model_name=desired_model,
@@ -920,19 +922,6 @@ def _build_llm_candidates(project_id: str) -> list[ResolvedLLMEndpoint]:
         source="registry-stale-fallback",
         add_candidate=add_candidate,
     )
-
-    if not explicit_base_url:
-        default_base_url = "http://localhost:8000/v1"
-        default_models = _list_remote_models(default_base_url, api_key)
-        if desired_model in default_models:
-            add_candidate(
-                ResolvedLLMEndpoint(
-                    model_name=desired_model,
-                    base_url=default_base_url,
-                    api_key=api_key,
-                    source="default",
-                )
-            )
 
     if refusal is not None and not candidates:
         raise refusal

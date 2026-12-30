@@ -326,8 +326,13 @@ def check_covers(grant_row: dict[str, Any], run: GrantRun) -> None:
 
 
 def run_estimate_seconds(body: dict[str, Any], profile: dict[str, Any]) -> int:
-    """Σ canonical K4 GPU-seconds; an unpriceable partition refuses the run."""
+    """Σ canonical K4 GPU-seconds; an unpriceable partition refuses the run.
+
+    A service step with typed resources names its ``nodes``: on an exclusive
+    partition it is charged for every node it holds, as the step lane's
+    ledger write is. A signed intent or grant step has no such key."""
     from umrs.hpc_accounts.usage_ledger import LedgerUnavailable, estimate
+    from umrs.server.step_ledger import whole_allocation
 
     total = 0
     for step in body["steps"]:
@@ -335,6 +340,7 @@ def run_estimate_seconds(body: dict[str, Any], profile: dict[str, Any]) -> int:
             partition = profile["partitions"][step["partition"]]
             if not isinstance(partition, dict) or not partition:
                 raise TypeError("invalid partition")
+            partition = whole_allocation(partition, int(step.get("nodes") or 1))
             res = estimate(step["cpus"], step["gpus"], step["time"], partition)
         except (KeyError, TypeError, ValueError) as exc:
             raise LedgerUnavailable(

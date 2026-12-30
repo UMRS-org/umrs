@@ -209,6 +209,33 @@ def test_build_llm_candidates_uses_starting_chat_endpoint_when_ready_state_lags(
     assert all(candidate.model_name != "intfloat/e5-base-v2" for candidate in candidates[:-1])
 
 
+def test_build_llm_candidates_without_registry_or_explicit_backend_fails_closed(monkeypatch):
+    monkeypatch.setattr(rag_service, "get_registry", lambda: FakeRegistry([]))
+    monkeypatch.setattr(rag_service, "_inject_site_env_defaults", lambda: None)
+    monkeypatch.setattr(rag_service, "_resolve_llm_api_key", lambda: "")
+
+    def fail_if_remote_models_are_listed(*_args):
+        raise AssertionError("an unconfigured question must not probe a backend")
+
+    def fail_if_client_is_built(_candidate):
+        raise AssertionError("the HTTP client must not be constructed without a candidate")
+
+    monkeypatch.setattr(rag_service, "_list_remote_models", fail_if_remote_models_are_listed)
+    monkeypatch.setattr(rag_service, "_build_chat_client", fail_if_client_is_built)
+
+    for value in (None, "", "   "):
+        if value is None:
+            monkeypatch.delenv("VLLM_BASE_URL", raising=False)
+        else:
+            monkeypatch.setenv("VLLM_BASE_URL", value)
+
+        candidates = rag_service._build_llm_candidates("")
+
+        assert candidates == []
+        with pytest.raises(RuntimeError, match="No chat-capable LLM endpoint available"):
+            rag_service._invoke_llm_with_candidates([], candidates)
+
+
 def test_invoke_llm_with_candidates_retries_and_marks_registry_usage(monkeypatch):
     registry = FakeRegistry([])
     candidates = [

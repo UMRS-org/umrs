@@ -1321,7 +1321,32 @@ def _record_step_job(
     replaced it with, never its stale snapshot over the live row."""
     from umrs.server.step_reaper import live_record, record_step_job
 
-    record_step_job(live_record(record), step_name, job)
+    live = live_record(record)
+    record_step_job(live, step_name, _with_cancel_requester(live, job))
+
+
+def _with_cancel_requester(
+    record: ExecutionRecord, job: dict[str, Any]
+) -> dict[str, Any]:
+    """*job* with its cancel record naming who asked for the run's cancel
+    (ADR-139 D-5). The step lane sends the scancel and knows only the job;
+    the cancel route kept the request on the run's record. Only a scancel
+    the lane sent for the run's cancel is named: one it sent on its own (a
+    step deadline, a newer attempt) names nobody, also when somebody cancels
+    the run afterwards."""
+    from umrs.jobs.cancel_record import (
+        CANCEL_KEY,
+        CAUSE_KEY,
+        CAUSE_RUN_CANCELLED,
+        with_requester,
+    )
+
+    request = record.cancel_request
+    cancel = job.get(CANCEL_KEY)
+    for_run = job.get(CAUSE_KEY) == CAUSE_RUN_CANCELLED
+    if not (for_run and request and isinstance(cancel, dict)):
+        return job
+    return {**job, CANCEL_KEY: with_requester(cancel, request)}
 
 
 def _is_manual_gate(spec: dict[str, Any]) -> bool:

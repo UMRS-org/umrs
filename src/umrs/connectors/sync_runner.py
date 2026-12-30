@@ -163,14 +163,11 @@ class ConnectorSyncRunner:
         cursor = None
         cursor_hook = getattr(connector, "document_checkpoint_cursor", None)
         for doc in source:
-            if cursor_hook is not None:
-                candidate = cursor_hook(doc)
-                if candidate and _cursor_is_newer(candidate, cursor):
-                    cursor = candidate
-                    report.new_cursor = candidate
             report.docs_seen += 1
             decision = self._gate.inspect(doc, doc_index=report.docs_seen - 1)
             if decision.action != "allow":
+                # Only the contiguous admitted prefix may advance the cursor.
+                cursor_hook = None
                 report.docs_blocked += 1
                 pat = decision.pattern or "gate:block"
                 report.scan_patterns[pat] = report.scan_patterns.get(pat, 0) + 1
@@ -183,6 +180,11 @@ class ConnectorSyncRunner:
                     }
                 )
                 continue
+            if cursor_hook is not None:
+                candidate = cursor_hook(doc)
+                if candidate and _cursor_is_newer(candidate, cursor):
+                    cursor = candidate
+                    report.new_cursor = candidate
             try:
                 digest = _doc_hash(doc)
                 if self._store.seen(name, digest):

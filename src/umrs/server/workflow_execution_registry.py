@@ -162,6 +162,13 @@ class ExecutionRecord:
     superseded_by: ExecutionRecord | None = field(
         default=None, repr=False, compare=False
     )
+    #: The first cancel request of the run, as a cancel route kept it
+    #: (``jobs.cancel_record.opened``, ADR-139 D-5): the step lane's cancel
+    #: records take the requester from it. Never serialized: the status shows
+    #: ``cancel_requested`` only.
+    cancel_request: dict[str, Any] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def to_dict(self) -> dict[str, Any]:
         with self._lock:

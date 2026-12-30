@@ -240,6 +240,27 @@ def test_reindex_rejects_modality_not_declared_by_target_space(monkeypatch):
     assert "image" in str(err.value)
 
 
+def test_unscoped_multimodal_reindex_is_refused(monkeypatch):
+    space = EmbeddingSpace(
+        space_id="bge_m3_multi",
+        model_name="/models/bge-m3",
+        dimension=1024,
+        modalities=("text", "image"),
+        legacy_names=("bge-m3",),
+    )
+    monkeypatch.setattr(embedding_space_store, "list_spaces", lambda _conn: [space])
+    monkeypatch.setattr(reindex, "select_stale_artifacts", _no_sweep)
+    monkeypatch.setattr(reindex, "_enqueue_reembed", _no_sweep)
+    spec = validate_knowledge_reindex_spec(SPEC)
+
+    with pytest.raises(EmbeddingMetadataError) as err:
+        reindex._pass(_job(), object(), spec)
+
+    message = str(err.value)
+    assert "modality is required" in message
+    assert "text" in message and "image" in message
+
+
 def test_reindex_rejects_unregistered_non_text_space_before_sweep(monkeypatch):
     monkeypatch.setattr(embedding_space_store, "list_spaces", lambda _conn: [])
     monkeypatch.setattr(reindex, "select_stale_artifacts", _no_sweep)

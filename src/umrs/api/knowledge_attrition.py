@@ -29,7 +29,7 @@ answers a typed ``knowledge.unavailable`` (503), never a 500.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -48,8 +48,11 @@ logger = logging.getLogger(__name__)
 # artifact they cut; another node's vector counts as its own document).
 # Entity-resolution label vectors (model ``<embedder>#label``, ADR-116 D-7)
 # are not corpus vectors and are left out.
+# Migration 0075 keys vectors by (node_id, model_name): the model tiebreaker
+# keeps the keyset total when one node has more than one canonical vector.
 _CORPUS_VECTORS_SQL = f"""
     SELECT kne.node_id AS id,
+           kne.model_name,
            COALESCE(kn.content->>'artifact_id', kn.node_id) AS document_id,
            kn.content->>'corpus_venue' AS corpus_venue,
            kne.created_at
@@ -58,8 +61,15 @@ _CORPUS_VECTORS_SQL = f"""
     WHERE kn.project_id = $1
       AND kne.model_name NOT LIKE '%#label'
       AND {visible_sql("kn", "$2", "$3")}
+      AND (
+          $4::text IS NULL
+          OR (kne.node_id, kne.model_name) > ($4::text, $5::text)
+      )
+    ORDER BY kne.node_id, kne.model_name
+    LIMIT $6
 """
 _CORPUS_SOURCE = "knowledge_node_embeddings"
+_CORPUS_VECTOR_PAGE_SIZE = 500
 
 _BUCKETS = (
     ("lt_30d", 30),
@@ -165,8 +175,7 @@ async def _report_for_project(
             "newest": None,
         }
 
-    rows = await _corpus_vector_rows(pool, project_id, reads)
-    for row in rows:
+    async for row in _corpus_vector_rows(pool, project_id, reads):
         _accumulate_row(out, row, now)
     out["source"] = _CORPUS_SOURCE
     return _finalize(out)
@@ -174,16 +183,29 @@ async def _report_for_project(
 
 async def _corpus_vector_rows(
     pool: Any, project_id: str, reads: ReadScope
-) -> list[Any]:
-    """The project's stored vectors; a typed 503 when this deployment has no
-    per-project vector table (never a 500)."""
+) -> AsyncIterator[Any]:
+    """Yield bounded keyset pages; a missing vector table is a typed 503."""
     from asyncpg.exceptions import UndefinedColumnError, UndefinedTableError
 
+    after_node_id: str | None = None
+    after_model_name: str | None = None
     try:
         async with pool.acquire() as conn:
-            return list(
-                await conn.fetch(_CORPUS_VECTORS_SQL, project_id, *reads.params)
-            )
+            while True:
+                rows = await conn.fetch(
+                    _CORPUS_VECTORS_SQL,
+                    project_id,
+                    *reads.params,
+                    after_node_id,
+                    after_model_name,
+                    _CORPUS_VECTOR_PAGE_SIZE,
+                )
+                for row in rows:
+                    yield row
+                if len(rows) < _CORPUS_VECTOR_PAGE_SIZE:
+                    break
+                after_node_id = rows[-1]["id"]
+                after_model_name = rows[-1]["model_name"]
     except (UndefinedTableError, UndefinedColumnError) as exc:
         raise_typed(
             PlatformError.knowledge(

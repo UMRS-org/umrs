@@ -34,6 +34,7 @@ from umrs.jobs.models import (
 from umrs.jobs.reindex import KnowledgeReindexBackend, ReindexBusy
 from umrs.jobs.store import JobStore
 from umrs.knowledge.embedding_metadata import HeldBy, select_stale_artifacts
+from umrs.knowledge.embedding_spaces import EmbeddingSpace
 
 SPEC = {
     "target_model": "e5-base-v2",
@@ -41,6 +42,22 @@ SPEC = {
     "database": "umrs_db",
     "table": "knowledge_node_embeddings",
 }
+
+
+@pytest.fixture(autouse=True)
+def _single_modality_space(monkeypatch):
+    monkeypatch.setattr(
+        reindex.embedding_space_store,
+        "list_spaces",
+        lambda _conn: [
+            EmbeddingSpace(
+                space_id="e5_base_v2",
+                model_name="/srv/models/e5-base-v2",
+                dimension=1024,
+                legacy_names=("e5-base-v2",),
+            )
+        ],
+    )
 
 
 class _Cur:

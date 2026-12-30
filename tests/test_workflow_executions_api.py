@@ -64,6 +64,14 @@ class FakeJobStore:
         self.cancelled = True
         self.job.status = JobStatus.CANCELLED
 
+    #: Set by a test whose job has attempts: the cancel record is kept there.
+    attempts: list | None = None
+
+    def get_attempts_for_jobs(self, job_ids):
+        if self.attempts is None:
+            raise NotImplementedError("this store has no attempts")
+        return dict.fromkeys(job_ids, self.attempts)
+
 
 def _workflow_job(status=JobStatus.QUEUED):
     return Job(
@@ -261,6 +269,106 @@ def test_cancel_falls_back_to_durable_workflow_job(client, monkeypatch):
     assert response.status_code == 200
     assert store.cancelled is True
     assert response.json()["execution"]["status"] == "cancelled"
+
+
+# ── the cancel answer says how far the cancel is (ADR-139 D-5) ─────────────
+
+
+def _cancel(client, execution_id: str, **headers: str) -> dict:
+    response = client.post(
+        f"/umrs/workflows/executions/{execution_id}/cancel",
+        headers={**_auth_headers(), **headers},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["execution"]
+
+
+def _run_record(status: str = "running"):
+    record = get_execution_registry().create(
+        workflow_name="wf",
+        user_id="alice",
+        params={"project_id": "project-a"},
+        identity_provenance="gateway_verified",
+    )
+    if status != "submitted":
+        record.update(status=status, started_at=1.0)
+    return record
+
+
+def test_a_run_that_never_started_is_cancelled_at_once(client):
+    record = _run_record("submitted")
+    execution = _cancel(client, record.execution_id)
+    assert (execution["status"], execution["cancel_state"]) == ("cancelled", "cancelled")
+
+
+def test_the_cancel_of_a_running_run_is_only_requested(client):
+    record = _run_record()
+    execution = _cancel(client, record.execution_id, **{"x-umrs-actor": "agent"})
+    asked = record.cancel_request
+    assert (execution["cancel_requested"], execution["cancel_state"]) == (
+        True,
+        "cancel_requested",
+    )
+    assert (asked["requested_by"], asked["actor"], asked["state"]) == (
+        "alice",
+        "agent",
+        "cancel_requested",
+    )
+
+
+def test_a_run_that_had_ended_has_no_cancel_state(client):
+    record = _run_record("succeeded")
+    execution = _cancel(client, record.execution_id)
+    assert (execution["status"], "cancel_state" in execution) == ("succeeded", False)
+    assert getattr(record, "cancel_request", None) is None
+
+
+@pytest.mark.parametrize(
+    ("job", "cancel_state"),
+    [
+        ({"job_id": "41", "state": "CANCEL_PENDING"}, "cancel_requested"),
+        (
+            {"job_id": "41", "cancel": {"state": "cancel_acknowledged"}},
+            "cancel_acknowledged",
+        ),
+        ({"job_id": "41", "cancel": {"state": "cancelled"}}, "cancelled"),
+        ({"job_id": "41", "state": "COMPLETED"}, "cancelled"),
+        ({"job_id": "", "state": "", "cleaned": True}, "cancelled"),
+        ({"job_id": "", "state": ""}, "cancel_requested"),
+    ],
+    ids=[
+        "left running",
+        "acknowledged",
+        "confirmed",
+        "ended before",
+        "not submitted",
+        "sbatch outcome unknown",
+    ],
+)
+def test_a_stopped_run_is_as_far_as_its_least_advanced_step_job(
+    client, job, cancel_state
+):
+    """The runner marks the run cancelled without waiting for Slurm: the
+    answer follows what is recorded of the step jobs."""
+    record = _run_record()
+    _cancel(client, record.execution_id)
+    record.update_step_entry("s1", "slurm_jobs", "/w/a", job)
+    record.update_step_entry("s1", "slurm_jobs", "/w/b", {"job_id": "40", "state": "FAILED"})
+    record.update(status="cancelled")
+    assert _cancel(client, record.execution_id)["cancel_state"] == cancel_state
+
+
+@pytest.mark.parametrize(
+    ("attempts", "cancel_state"),
+    [([], "cancelled"), (None, "cancel_requested")],
+    ids=["no attempt", "unreadable"],
+)
+def test_a_run_known_only_by_its_durable_job(client, monkeypatch, attempts, cancel_state):
+    store = FakeJobStore(_workflow_job())
+    store.attempts = attempts
+    monkeypatch.setattr(jobs_api, "_job_store", store)
+    assert _cancel(client, "wf-durable")["cancel_state"] == cancel_state
+    assert "cancel_state" not in _cancel(client, "wf-durable")
 
 
 # ── slice 5a: the run's serving status ────────────────────────────────────

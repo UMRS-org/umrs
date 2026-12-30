@@ -227,6 +227,16 @@ class WorkflowExecution(_OpenModel):
     durable_job_id: str | None = None
     durable_job: dict[str, Any] | None = None
     cancel_requested: bool | None = None
+    cancel_state: str | None = Field(
+        default=None,
+        description=(
+            "In the answer to a cancel (ADR-139 D-5), what is known at answer "
+            "time: cancel_requested (work of the run may still run), "
+            "cancel_acknowledged (the scheduler accepted the cancel; the end "
+            "is not confirmed) or cancelled (the scheduler reports the jobs "
+            "cancelled, or none reached a scheduler)"
+        ),
+    )
     identity_provenance: str | None = None
     gates: dict[str, Any] | None = None
     chunks: list[WorkflowChunk] | None = Field(

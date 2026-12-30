@@ -721,24 +721,63 @@ def _assert_offline_execution_error(execute, stage, **overrides):
     with pytest.raises(ConversionExecutionError, match=stage) as caught:
         execute(**overrides)
     assert caught.value.stage == stage
+    return caught.value
 
 
-def test_offline_conversion_runner_enforces_timeout_and_exit_status(monkeypatch):
+def _write_valid_offline_result(config, source_sha256, argv, files):
+    output_dir = Path(argv[argv.index("--output") + 1])
+    outputs = []
+    for relative_path, contents in files.items():
+        output = output_dir / relative_path
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(contents)
+        outputs.append(
+            {
+                "path": relative_path,
+                "sha256": hashlib.sha256(contents).hexdigest(),
+                "size_bytes": len(contents),
+            }
+        )
+    manifest = ConversionPipeline.build_result_manifest(config, source_sha256, outputs)
+    manifest_path = Path(argv[argv.index("--result-manifest") + 1])
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return manifest
+
+
+def _offline_executor(config, source_path, output_dir):
+    def execute(**overrides):
+        options = {
+            "source_path": source_path,
+            "output_dir": output_dir,
+            "source_sha256": SOURCE_SHA256,
+            "converter_executable": "model converter;not-a-shell",
+            "timeout_seconds": 12.5,
+        }
+        options.update(overrides)
+        return ConversionPipeline.execute_offline(config, **options)
+
+    return execute
+
+
+def test_offline_conversion_backend_writes_verified_manifest(tmp_path, monkeypatch):
     config = _config()
+    source = tmp_path / "source model;not-a-shell"
+    output_dir = tmp_path / "converted model;not-a-shell"
     expected_argv = ConversionPipeline.generate_offline_command(
         config,
-        source_path="source model;not-a-shell",
-        output_dir="converted model;not-a-shell",
+        source_path=source,
+        output_dir=output_dir,
         source_sha256=SOURCE_SHA256,
         converter_executable="model converter;not-a-shell",
     )
     calls = []
+    manifests = []
     completed = SimpleNamespace(returncode=0, stdout="converted", stderr="")
 
     def execute(**overrides):
         options = {
-            "source_path": "source model;not-a-shell",
-            "output_dir": "converted model;not-a-shell",
+            "source_path": source,
+            "output_dir": output_dir,
             "source_sha256": SOURCE_SHA256,
             "converter_executable": "model converter;not-a-shell",
             "timeout_seconds": 12.5,
@@ -749,17 +788,27 @@ def test_offline_conversion_runner_enforces_timeout_and_exit_status(monkeypatch)
 
     def fake_runner(argv, *, timeout):
         calls.append((argv, timeout))
+        manifests.append(
+            _write_valid_offline_result(
+                config, SOURCE_SHA256, argv, {"model.bin": b"converted weights"}
+            )
+        )
         return completed
 
-    assert execute(runner=fake_runner) is completed
+    assert execute(runner=fake_runner) == manifests[-1]
     assert calls == [(expected_argv, 12.5)]
 
     def fake_subprocess_run(argv, **kwargs):
         calls.append((argv, kwargs))
+        manifests.append(
+            _write_valid_offline_result(
+                config, SOURCE_SHA256, argv, {"model.bin": b"converted weights"}
+            )
+        )
         return completed
 
     monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
-    assert execute(timeout_seconds=7.5) is completed
+    assert execute(timeout_seconds=7.5) == manifests[-1]
     assert calls[-1] == (
         expected_argv,
         {
@@ -809,3 +858,126 @@ def test_offline_conversion_runner_enforces_timeout_and_exit_status(monkeypatch)
 
     _assert_offline_execution_error(execute, "configuration", runner=object())
     assert forbidden_calls == []
+
+
+def test_offline_conversion_requires_an_injected_converter(tmp_path):
+    calls = []
+
+    def forbidden_runner(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    execute = _offline_executor(_config(), tmp_path / "source", tmp_path / "output")
+    _assert_offline_execution_error(
+        execute, "configuration", converter_executable=None, runner=forbidden_runner
+    )
+    assert calls == []
+
+
+def test_offline_conversion_rejects_unsupported_conversion_before_execution(tmp_path):
+    calls = []
+
+    def forbidden_runner(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    config = replace(_config(), conversion_type="unsupported")
+    execute = _offline_executor(config, tmp_path / "source", tmp_path / "output")
+    error = _assert_offline_execution_error(
+        execute, "validation", runner=forbidden_runner
+    )
+    assert "conversion_type" in str(error)
+    assert calls == []
+
+
+def test_offline_conversion_rejects_conversion_missing_from_support_matrix(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delitem(ConversionPipeline.SUPPORTED_CONVERSIONS, ConversionType.AWQ)
+    calls = []
+
+    def forbidden_runner(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    execute = _offline_executor(_config(), tmp_path / "source", tmp_path / "output")
+    error = _assert_offline_execution_error(
+        execute, "validation", runner=forbidden_runner
+    )
+    assert "unsupported conversion type" in str(error)
+    assert calls == []
+
+
+@pytest.mark.parametrize("manifest_kind", ["missing", "unreadable", "array", "string", "null"])
+def test_offline_conversion_rejects_missing_or_invalid_manifests(tmp_path, manifest_kind):
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    manifest_path = output_dir / "result_manifest.json"
+    if manifest_kind == "unreadable":
+        manifest_path.mkdir()
+
+    def fake_runner(argv, *, timeout):
+        if manifest_kind in {"array", "string", "null"}:
+            value = {"array": [], "string": "not an object", "null": None}[manifest_kind]
+            manifest_path.write_text(json.dumps(value), encoding="utf-8")
+        return SimpleNamespace(returncode=0)
+
+    execute = _offline_executor(_config(), tmp_path / "source", output_dir)
+    _assert_offline_execution_error(execute, "manifest", runner=fake_runner)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("schema_version", True), ("keep_original", 1)],
+)
+def test_offline_conversion_rejects_manifest_json_type_confusion(tmp_path, field, value):
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+
+    def fake_runner(argv, *, timeout):
+        manifest = _write_valid_offline_result(
+            _config(), SOURCE_SHA256, argv, {"model.bin": b"converted weights"}
+        )
+        target = manifest if field == "schema_version" else manifest["config"]
+        target[field] = value
+        Path(argv[argv.index("--result-manifest") + 1]).write_text(
+            json.dumps(manifest), encoding="utf-8"
+        )
+        return SimpleNamespace(returncode=0)
+
+    execute = _offline_executor(_config(), tmp_path / "source", output_dir)
+    error = _assert_offline_execution_error(execute, "manifest", runner=fake_runner)
+    assert field in str(error)
+
+
+@pytest.mark.parametrize("failure", ["missing", "digest", "size"])
+def test_offline_conversion_rejects_unverified_outputs(tmp_path, failure):
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+
+    def fake_runner(argv, *, timeout):
+        if failure == "missing":
+            manifest = ConversionPipeline.build_result_manifest(
+                _config(),
+                SOURCE_SHA256,
+                [{"path": "model.bin", "sha256": OTHER_SHA256, "size_bytes": 1}],
+            )
+            Path(argv[argv.index("--result-manifest") + 1]).write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+        else:
+            manifest = _write_valid_offline_result(
+                _config(), SOURCE_SHA256, argv, {"model.bin": b"converted weights"}
+            )
+            output = manifest["outputs"][0]
+            if failure == "digest":
+                output["sha256"] = OTHER_SHA256
+            else:
+                output["size_bytes"] += 1
+            Path(argv[argv.index("--result-manifest") + 1]).write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+        return SimpleNamespace(returncode=0)
+
+    execute = _offline_executor(_config(), tmp_path / "source", output_dir)
+    error = _assert_offline_execution_error(
+        execute, "output_verification", runner=fake_runner
+    )
+    assert failure in str(error)
