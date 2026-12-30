@@ -191,6 +191,63 @@ class TestSTSRoutes:
         assert response.status_code == 503
         assert "ambient" not in response.text.lower()
 
+    def test_sts_route_uses_project_bound_store(self):
+        store = self._store()
+        bound = MagicMock(
+            bucket="project-bucket",
+            endpoint_url="https://project-s3.example",
+            access_key="project-access",
+            secret_key="project-secret",
+            sts_role_arn="arn:aws:iam::123456789012:role/project",
+        )
+        with (
+            patch(
+                "umrs.shared.storage.project_storage.project_s3_config",
+                return_value=bound,
+            ) as resolve,
+            patch(
+                "umrs.jobs.sts_federation.assume_role_for_attempt",
+                return_value={
+                    "access_key": "AK",
+                    "secret_key": "SK",
+                    "session_token": "T",
+                    "expiration": "2026-09-11T00:00:00+00:00",
+                },
+            ) as assume,
+        ):
+            response = self._app(store).post(
+                "/umrs/jobs/job-1/attempts/attempt-1/credentials/sts"
+            )
+
+        assert response.status_code == 200
+        resolve.assert_called_once_with("proj-1")
+        kwargs = assume.call_args.kwargs
+        assert kwargs["bucket"] == "project-bucket"
+        assert kwargs["endpoint_url"] == "https://project-s3.example"
+        assert kwargs["access_key"] == "project-access"
+        assert kwargs["secret_key"] == "project-secret"
+        assert kwargs["role_arn"] == "arn:aws:iam::123456789012:role/project"
+
+    def test_sts_route_unreadable_project_binding_fails_closed(self):
+        from umrs.shared.storage.project_storage import ProjectStorageUnavailable
+
+        store = self._store()
+        with (
+            patch(
+                "umrs.shared.storage.project_storage.project_s3_config",
+                side_effect=ProjectStorageUnavailable("registry unreadable"),
+            ),
+            patch(
+                "umrs.jobs.sts_federation.assume_role_for_attempt"
+            ) as assume,
+        ):
+            response = self._app(store).post(
+                "/umrs/jobs/job-1/attempts/attempt-1/credentials/sts"
+            )
+
+        assert response.status_code == 503
+        assume.assert_not_called()
+
     def test_sts_route_409_without_mint_record(self):
         store = self._store(with_credentials=False)
         response = self._app(store).post("/umrs/jobs/job-1/attempts/attempt-1/credentials/sts")
