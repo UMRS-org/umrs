@@ -1422,15 +1422,19 @@ class EmbeddingBatchBackend(OrchestratorBackend):
 
     def _compute(self, model: str, texts: list[str]) -> Any:
         backend = self.inference_backend or self.model_loader(model)
-        if hasattr(backend, "compute_embeddings"):
-            return backend.compute_embeddings(texts)
-        if hasattr(backend, "encode"):
-            return backend.encode(texts)
-        if hasattr(backend, "embed"):
-            return [backend.embed(text) for text in texts]
-        if callable(backend):
-            return backend(texts)
-        raise TypeError("inference backend has no compute_embeddings or encode method")
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), 64):
+            chunk = texts[start : start + 64]
+            if hasattr(backend, "compute_embeddings"):
+                result = backend.compute_embeddings(chunk)
+            elif hasattr(backend, "encode"):
+                result = backend.encode(chunk)
+            elif callable(backend):
+                result = backend(chunk)
+            else:
+                raise TypeError("inference backend has no compute_embeddings or encode method")
+            vectors.extend(_normalise_embedding_vectors(result, len(chunk)))
+        return vectors
 
     async def submit_job(self, job: Job, attempt: JobAttempt) -> str:
         model, input_path, output_path = _embedding_spec(job)
