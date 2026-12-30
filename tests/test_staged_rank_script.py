@@ -376,8 +376,10 @@ def test_the_gpu_count_is_what_the_lane_and_the_partition_give(overrides, messag
 # ── the scripts run by bash ───────────────────────────────────────────────
 
 #: ``srun``: every rank as its own shell with the task numbers Slurm gives,
-#: all at once; its exit code is the worst rank's, and with
-#: ``--kill-on-bad-exit`` a failed rank ends the others.
+#: all at once; with ``--kill-on-bad-exit`` a failed rank ends the others,
+#: and the exit code is that first failure's: a rank this fake ended itself
+#: (143) is not the cause, and counting it made the result depend on which
+#: ranks were still running.
 FAKE_SRUN = r"""#!/usr/bin/env bash
 state="${FAKE_STATE:?}"
 printf '%s\n' "$*" >> "$state/srun.log"
@@ -401,9 +403,9 @@ printf '%s\n' "${pids[@]}" > "$state/srun_pids"
 worst=0
 for pid in "${pids[@]}"; do
   wait "$pid"; rc=$?
-  if (( rc != 0 )); then
+  if (( rc != 0 && worst == 0 )); then
+    worst=$rc
     kill "${pids[@]}" 2>/dev/null
-    (( rc > worst )) && worst=$rc
   fi
 done
 exit "$worst"
