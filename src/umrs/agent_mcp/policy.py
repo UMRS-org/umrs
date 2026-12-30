@@ -42,7 +42,31 @@ def _read_raw_policy() -> dict[str, Any] | None:
         return None
     raw = dict(DEFAULT_POLICY)
     raw.update(loaded)
-    return raw
+    return raw if _valid_policy_flags(raw) else None
+
+
+def _valid_operation_flags(override: Any) -> bool:
+    if not isinstance(override, dict):
+        return False
+    return all(
+        isinstance(value, bool)
+        for name, value in override.items()
+        if name in WORKFLOW_OPERATIONS
+    )
+
+
+def _valid_policy_flags(raw: dict[str, Any]) -> bool:
+    if "read_only" in raw and not isinstance(raw["read_only"], bool):
+        return False
+    if not _valid_operation_flags(raw.get("defaults")):
+        return False
+    for section in ("projects", "agents"):
+        overrides = raw.get(section)
+        if not isinstance(overrides, dict):
+            return False
+        if not all(_valid_operation_flags(override) for override in overrides.values()):
+            return False
+    return True
 
 
 def _merge_operations(target: dict[str, Any], override: object) -> None:
@@ -50,11 +74,11 @@ def _merge_operations(target: dict[str, Any], override: object) -> None:
         return
     for name, value in override.items():
         if name in WORKFLOW_OPERATIONS:
-            target[name] = bool(value)
+            target[name] = value
 
 
 def read_only_enabled() -> bool:
-    """Return the global mutation veto, failing closed on an unreadable policy."""
+    """Return the global mutation veto, failing closed on an invalid policy."""
     raw = _read_raw_policy()
     return raw is None or raw.get("read_only", False) is True
 
@@ -71,6 +95,6 @@ def load_policy(
     _merge_operations(operations, projects.get(project_id or ""))
     _merge_operations(operations, agents.get(agent_id or ""))
     return {
-        operation: bool(operations.get(operation, False))
+        operation: operations.get(operation, False)
         for operation in WORKFLOW_OPERATIONS
     }
