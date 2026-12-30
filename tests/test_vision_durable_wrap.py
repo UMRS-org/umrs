@@ -265,3 +265,36 @@ def test_status_without_job_id_never_transitions(app_client, monkeypatch):
         )
         assert resp.status_code == 200
     assert term == []
+
+
+def test_downstream_errors_do_not_complete_or_cancel_jobs(app_client, monkeypatch):
+    terminals: list = []
+    cancels: list = []
+    monkeypatch.setattr(vd, "terminal", lambda *a, **_k: terminals.append(a))
+    monkeypatch.setattr(vd, "cancel", lambda *a, **_k: cancels.append(a))
+    monkeypatch.setattr(vd, "store_for", lambda _req: _VisionJobStore("project-a"))
+
+    async def fake_request(_endpoint, _method, path, **_kwargs):
+        if path == "/infer/status":
+            return httpx.Response(500, json={"status": "completed"})
+        return httpx.Response(503, json={"error": "cancel failed"})
+
+    monkeypatch.setattr(vision_api, "_request_endpoint", fake_request)
+    with TestClient(app_client) as client:
+        status_resp = client.get(
+            "/umrs/vision/infer/status",
+            params={"task_id": "t-1", "job_id": "job-1"},
+            headers={"X-Project-ID": "project-a"},
+        )
+        cancel_resp = client.post(
+            "/umrs/vision/infer/cancel",
+            params={"task_id": "t-1", "job_id": "job-1"},
+            headers={"X-Project-ID": "project-a"},
+        )
+
+    assert status_resp.status_code == 500
+    assert status_resp.json() == {"status": "completed"}
+    assert cancel_resp.status_code == 503
+    assert cancel_resp.json() == {"error": "cancel failed"}
+    assert terminals == []
+    assert cancels == []
