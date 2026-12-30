@@ -568,3 +568,57 @@ def test_conversion_resource_estimate_rejects_invalid_inputs(field, value):
     inputs[field] = value
     with pytest.raises(ValueError, match=field):
         ConversionPipeline.estimate_resources(ConversionType.AWQ, **inputs)
+
+
+def test_offline_manifest_rejects_boolean_schema_version():
+    typed_manifest = _build()
+    typed_manifest["schema_version"] = True
+    decoded_manifest = json.loads(json.dumps(typed_manifest))
+
+    with pytest.raises(ValueError, match="schema_version"):
+        ConversionPipeline.validate_result_manifest(decoded_manifest, _config(), SOURCE_SHA256)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("keep_original", 1),
+        ("use_exllama", 1),
+        ("desc_act", 0),
+        ("gptq_sym", 1),
+        ("gpu_required", 1),
+    ],
+)
+def test_offline_manifest_rejects_numeric_boolean_config_fields(field, value):
+    typed_manifest = _build()
+    typed_manifest["config"][field] = value
+    decoded_manifest = json.loads(json.dumps(typed_manifest))
+
+    with pytest.raises(ValueError, match=field):
+        ConversionPipeline.validate_result_manifest(decoded_manifest, _config(), SOURCE_SHA256)
+
+
+def test_offline_manifest_accepts_exact_json_types():
+    decoded_manifest = json.loads(json.dumps(_build()))
+
+    ConversionPipeline.validate_result_manifest(decoded_manifest, _config(), SOURCE_SHA256)
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value"),
+    [
+        ("config", "bits", 4.0),
+        ("config", "min_gpu_memory_gb", 24),
+        ("outputs", "size_bytes", 128.0),
+    ],
+)
+def test_offline_manifest_nested_type_mismatches_name_the_field(section, field, value):
+    typed_manifest = _build()
+    if section == "outputs":
+        typed_manifest[section][0][field] = value
+    else:
+        typed_manifest[section][field] = value
+    decoded_manifest = json.loads(json.dumps(typed_manifest))
+
+    with pytest.raises(ValueError, match=field):
+        ConversionPipeline.validate_result_manifest(decoded_manifest, _config(), SOURCE_SHA256)
