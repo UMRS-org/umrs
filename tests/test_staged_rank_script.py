@@ -250,11 +250,14 @@ def test_the_single_pod_script_names_no_node_in_a_failure_message():
             endpoint=forward,
         )
     )
+    # The phrase is set empty in the script itself, never taken from the
+    # environment sbatch exports to the job.
+    where = [line for line in script.splitlines() if "_step_where=" in line]
     assert (
         _missing(script, (*NODE_FAILURES, 'did not start"')),
         "hostname" in script,
-        "_step_where=" in script,
-    ) == ([], False, False)
+        where,
+    ) == ([], False, ['_step_where=""'])
 
 
 def _venue_failure(script: str) -> str:
