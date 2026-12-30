@@ -336,3 +336,57 @@ def test_billing_rows_include_rate_based_cost_estimates(monkeypatch):
     for row, original, rates in zip(result["rows"], originals, (override, defaults), strict=True):
         _assert_billing_costed_row(row, original, rates)
     assert result["rows"][0]["cost_breakdown"]["prompt_cost"] == 0.8
+
+
+class _SummaryPageCursor:
+    description = [("model",), ("total_tokens",)]
+
+    def __init__(self, source_rows):
+        self.source_rows = source_rows
+        self.calls = []
+        self.page = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+    def execute(self, sql, params):
+        limit, offset = params[-2:]
+        self.calls.append((sql, list(params)))
+        self.page = self.source_rows[offset : offset + limit]
+
+    def fetchall(self):
+        return self.page
+
+
+def test_usage_rollups_paginate_without_hard_cap():
+    """Reuse the old 200-row cap as an internal page size, not API pagination.
+
+    The routes still return one complete ``rows`` list, preserving their response
+    schema while every individual database read remains bounded.
+    """
+    row_count = 10_001
+    page_size = 200
+    source_rows = [
+        (f"model-{index:05d}", row_count - index) for index in range(row_count)
+    ]
+    cursor = _SummaryPageCursor(source_rows)
+    connection = SimpleNamespace(cursor=lambda: cursor)
+    returned = []
+    pool = SimpleNamespace(getconn=lambda: connection, putconn=returned.append)
+
+    rows = usage._query_summary(pool, group_by="model")
+
+    assert rows == [
+        {"model": model, "total_tokens": total_tokens}
+        for model, total_tokens in source_rows
+    ]
+    assert (returned, [params for _sql, params in cursor.calls]) == (
+        [connection],
+        [[page_size, offset] for offset in range(0, row_count, page_size)],
+    )
+    for sql, _params in cursor.calls:
+        normalized_sql = " ".join(sql.split())
+        assert "ORDER BY total_tokens DESC, model LIMIT %s OFFSET %s" in normalized_sql
