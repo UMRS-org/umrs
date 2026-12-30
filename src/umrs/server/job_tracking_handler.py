@@ -29,6 +29,7 @@ import psycopg2  # noqa: F401 — module attribute is a public patch target for 
 from psycopg2 import pool as pg_pool  # noqa: F401
 from psycopg2 import sql as pg_sql  # noqa: F401
 
+from umrs.jobs.manifest import without_host_name
 from umrs.jobs.models import JobStatus, JobType, RestartPolicy
 from umrs.jobs.store import (
     DuplicateJobError,
@@ -380,6 +381,9 @@ def _check_submit_surface(job_type: JobType, internal: bool) -> None:
 def _serialize_attempt(attempt) -> dict[str, Any]:
     data = attempt.to_dict()
     data.setdefault("exit_reason", None)
+    # An older stored manifest holds the server's host name: not served
+    # (ADR-139 D-6).
+    data["metrics"] = without_host_name(data.get("metrics"))
     return data
 
 

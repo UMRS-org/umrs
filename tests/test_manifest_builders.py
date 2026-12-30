@@ -5,7 +5,12 @@ from __future__ import annotations
 import os
 import subprocess
 
-from umrs.jobs.manifest import code_version_ref, environment_snapshot, execution_manifest
+from umrs.jobs.manifest import (
+    code_version_ref,
+    environment_snapshot,
+    execution_manifest,
+    without_host_name,
+)
 
 
 class TestEnvironmentSnapshot:
@@ -13,8 +18,12 @@ class TestEnvironmentSnapshot:
         snap = environment_snapshot()
         assert snap["python_version"].count(".") >= 2
         assert isinstance(snap["umrs_version"], str) and snap["umrs_version"]
-        assert snap["hostname"]
-        assert isinstance(snap["gpu_devices"], list)
+
+    def test_the_servers_host_name_is_not_recorded(self, monkeypatch):
+        # The snapshot is taken in the UMRS server process (ADR-139 D-6).
+        monkeypatch.setattr("platform.node", lambda: "gpu-front-01")
+        snap = environment_snapshot()
+        assert ("hostname" in snap, "gpu-front-01" in repr(snap)) == (False, False)
 
     def test_container_fields_from_env(self, monkeypatch):
         monkeypatch.setenv("UMRS_CONTAINER_RUNTIME", "singularity")
@@ -23,13 +32,40 @@ class TestEnvironmentSnapshot:
         assert snap["container_runtime"] == "singularity"
         assert snap["container_image"] == "ghcr.io/x/mini:v1"
 
-    def test_gpu_devices_from_nvidia_visible(self, monkeypatch):
+    def test_the_servers_gpus_are_not_recorded_as_the_attempts(self, monkeypatch):
+        # NVIDIA_VISIBLE_DEVICES here is the server's, not the attempt's.
         monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "0,1")
-        assert environment_snapshot()["gpu_devices"] == ["0", "1"]
+        assert "gpu_devices" not in environment_snapshot()
 
     def test_offline_marker_is_truth_not_invented(self, monkeypatch):
         monkeypatch.delenv("TRANSFORMERS_OFFLINE", raising=False)
         assert environment_snapshot()["env_vars"]["vllm_offline"] == ""
+
+
+class TestWithoutHostName:
+    """Manifests stored before the host name was dropped still hold one."""
+
+    STORED = {
+        "pipeline_name": "wf",
+        "environment": {"python_version": "3.11", "hostname": "gpu-front-01"},
+    }
+    SERVED = {"pipeline_name": "wf", "environment": {"python_version": "3.11"}}
+
+    def test_a_manifest_and_metrics_holding_one_lose_the_host_name(self):
+        metrics = {"manifest": self.STORED, "slurm_job_id": "7"}
+        assert (without_host_name(self.STORED), without_host_name(metrics)) == (
+            self.SERVED,
+            {"manifest": self.SERVED, "slurm_job_id": "7"},
+        )
+
+    def test_the_stored_record_is_not_changed(self):
+        without_host_name({"manifest": self.STORED})
+        assert self.STORED["environment"]["hostname"] == "gpu-front-01"
+
+    def test_other_values_pass_through(self):
+        plain = {"slurm_job_id": "7", "manifest": None}
+        got = [without_host_name(v) for v in (None, {}, plain, self.SERVED)]
+        assert got == [None, {}, plain, self.SERVED]
 
 
 class TestCodeVersionRef:
