@@ -2897,12 +2897,43 @@ def _quote_resolved(workflow_name: str, resolved: _ResolvedTrigger) -> _Quoted:
 
     if not is_user_account(identity):
         return _Quoted(quote, False)
+    _refuse_typed_step_on_own_account(quote, resolved)
     run = {
         "workflow": resolved.name,
         "version": resolved.version or "",
         "project": resolved.verified_project or "",
     }
     return _Quoted(quote, True, covering_grant_id(identity, run))
+
+
+def _refuse_typed_step_on_own_account(quote: Any, resolved: _ResolvedTrigger) -> None:
+    """A step with typed resources cannot run under the caller's own HPC
+    account yet: the signed intent carries no topology, so the person's gate
+    would start one node (ADR-139 D-3, D-4). Refused here, when planned and
+    again at commit, before the person is asked to sign an intent for a run
+    the step lane refuses when it starts
+    (``step_topology_lane.refuse_gated``, which stays the last check)."""
+    typed = quote.step_topology
+    if not typed:
+        return
+    from ..audit.step_events import LANE_UNAVAILABLE, emit_step_refusal
+
+    emit_step_refusal(
+        reason=LANE_UNAVAILABLE,
+        stage="plan",
+        actor=resolved.user_id,
+        project_id=resolved.verified_project,
+        workflow_name=resolved.name,
+    )
+    steps = ", ".join(sorted(typed))
+    _plan_refusal(
+        "lane_unavailable",
+        409,
+        f"step {steps} asks for typed resources (node_count, gpus_per_node, "
+        "ranks, launcher), and this site runs the workflow under your own "
+        "account there, where they are not carried through your gate yet; "
+        "nothing was planned",
+    )
 
 
 @dataclass(frozen=True)
