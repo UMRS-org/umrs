@@ -8,7 +8,9 @@ helper composed, on this machine, and reports it through the states a test
 asks for.
 
 PATH holds two directories and nothing of this machine: the fake login
-node's tools and the fake Slurm. Its ``bash`` stands in for the login shell
+node's tools and the fake Slurm. The node's ``bwrap``, ``unshare`` and
+``mount`` are fakes there too, found before any real one: the collector's
+isolation probe never makes a namespace on this machine. Its ``bash`` stands in for the login shell
 (it reads the scratch HOME's profile) and passes every other call to the
 real one unchanged; no real login shell is started. The round runs in the
 request, with an injected clock and a sleep that does not wait, so no thread
@@ -32,7 +34,7 @@ from test_site_checkup import _lane, _site
 from test_step_helper_survey import SECRET, Site
 from umrs.api import site_capabilities as api
 from umrs.server import site_capability_store as stores
-from umrs.server.site_checkup import build_record, checked_survey
+from umrs.server.site_checkup import build_record, checked_survey, execution_flags
 from umrs.server.site_checkup_round import run_round
 
 _ADMIN = {
@@ -59,6 +61,14 @@ fi
 exec "{real}" --noprofile --norc -c '. "$HOME/.bash_profile"; eval "$1"' bash "$2"
 """
 PYTHON3 = '#!/bin/sh\nexec "{real}" "$@"\n'
+#: A namespace tool of the fake node: it writes down what it was asked for,
+#: prints text the record must never hold, and makes nothing.
+PROBE_TOOL = """#!/bin/sh
+printf '%s\\n' "$*" > "$FAKE_SITE/{name}.args"
+echo 'planted-probe-text /home/planted'
+echo 'planted-probe-text $(id)' >&2
+exit {code}
+"""
 
 
 class _Clock:
@@ -108,6 +118,9 @@ def _login_node(tmp_path, monkeypatch, cluster: Cluster) -> Site:
     site.script("bash", SHELL.format(real=shutil.which("bash")))
     site.script("python3", PYTHON3.format(real=sys.executable))
     site.tool("gcc", "gcc (GCC) 12.2.0\n")
+    site.script("bwrap", PROBE_TOOL.format(name="bwrap", code=0))
+    site.script("unshare", PROBE_TOOL.format(name="unshare", code=1))
+    site.script("mount", PROBE_TOOL.format(name="mount", code=0))
     for name, value in site.env().items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("PATH", f"{site.bin}:{cluster.tmp / 'fakebin'}")
@@ -162,7 +175,7 @@ def test_a_declared_partition_is_measured_by_a_real_job(world) -> None:
     facts = entry["facts"]
     counts = (facts["cpu"]["threads"], facts["memory"]["total_bytes"], facts["gpu_devices"])
     assert posted.status_code == 200, posted.text
-    assert (entry["state"], entry["reason"], entry["collector"]) == ("measured", "", "slurm-node/1")
+    assert (entry["state"], entry["reason"], entry["collector"]) == ("measured", "", "slurm-node/2")
     assert (entry["measured_at"], entry["last_attempt"]) == ("2027-01-15T08:00:00Z", None)
     assert set(facts) >= {"cpu", "memory", "scratch", "gpus", "interconnect", "errors"}
     assert [type(count) for count in counts] == [int, int, int]
@@ -193,6 +206,46 @@ def test_the_served_body_holds_nothing_private(world) -> None:
     assert [private for private in paths if private in text] == []
     assert exact.intersection(_leaves(json.loads(text))) == set()
     assert str(world.site.home) not in text
+
+
+def test_the_node_answers_the_isolation_probe_and_the_record_shows_it(world) -> None:
+    world.post()
+    facts = world.entry()["facts"]
+    asked = {
+        name: (world.site.state / f"{name}.args").read_text().split()
+        for name in ("bwrap", "unshare")
+    }
+    served = world.client.get(_GET, headers=_USER).text
+    assert facts["isolation"] == {"bwrap": True, "unshare": False}
+    assert "isolation" not in facts["errors"]
+    assert (asked["bwrap"][:5], asked["bwrap"][-1]) == (
+        ["--unshare-user", "--ro-bind", "/", "/", "--tmpfs"],
+        "/bin/true",
+    )
+    assert asked["unshare"][:3] == ["--user", "--map-root-user", "--mount"]
+    assert asked["unshare"][3:9] == [
+        str(world.site.bin / "mount"),
+        "-n",
+        "-i",
+        "-t",
+        "tmpfs",
+        "tmpfs",
+    ]
+    # The home directory is the tools' argument and no part of the record.
+    assert (asked["bwrap"][5], asked["bwrap"][5] in served) == (asked["unshare"][9], False)
+    assert ("planted-probe-text" in served, (world.site.state / "mount.args").exists()) == (
+        False,
+        False,
+    )
+
+
+def test_the_measured_isolation_changes_no_execution_flag(world) -> None:
+    flags = world.post().json()["flags"]
+    assert world.entry()["facts"]["isolation"]["bwrap"] is True
+    assert (flags, world.served()["record"]["flags"]) == (
+        execution_flags(_site(_lane(partition="cpu"))),
+        flags,
+    )
 
 
 # ── the request does not wait; one round at a time ───────────────────────

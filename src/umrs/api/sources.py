@@ -393,6 +393,7 @@ class ImportRequest(BaseModel):
     bucket: str = Field(..., min_length=3, max_length=63)
     prefix: str = Field(default="", max_length=512)
     batch_id: str | None = Field(default=None, min_length=1, max_length=128)
+    recursive: bool = False
 
     @field_validator("paths")
     @classmethod
@@ -587,15 +588,50 @@ def _recursive_files(
     return files
 
 
+def _expanded_import_paths(
+    caller: CallerScope,
+    record: SourceRecord,
+    body: ImportRequest,
+    user: str,
+    worker: TransferWorkerClient | None,
+) -> list[tuple[str, str]] | None:
+    """Expand an opt-in recursive import, translating listing failures."""
+    if not body.recursive:
+        return None
+    if worker is None:  # the lane refusal above normally makes this unreachable
+        _refuse_import(caller, record, body, _no_worker(record))
+    try:
+        with _TREE_SLOTS.hold(user):
+            expanded = _recursive_files(worker, record, body, user, caller.project_id)
+        if not expanded:
+            raise ValueError("recursive import found no files")
+        return expanded
+    except SlotsFull:
+        _refuse_import(caller, record, body, _too_many_listings())
+    except WorkerUnavailable:
+        _refuse_import(caller, record, body, _no_worker(record))
+    except WorkerRefused as exc:
+        _refuse_import(caller, record, body, _remote_failed(record, exc))
+    except (TypeError, ValueError) as exc:
+        _refuse_import(
+            caller, record, body, PlatformError.sources("bad_request", str(exc))
+        )
+
+
 def _children(
-    record: SourceRecord, body: ImportRequest, user: str, project_id: str
+    record: SourceRecord,
+    body: ImportRequest,
+    user: str,
+    project_id: str,
+    expanded: list[tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """One ``SOURCE_IMPORT`` child per file, each with a key the caller may
     write; one key that is refused refuses the request."""
     default = files_api.get_s3_config()
     children = []
-    for path in body.paths:
-        key = destination_key(record, body.prefix, path)
+    paths = [(path, path) for path in body.paths] if expanded is None else expanded
+    for path, key_path in paths:
+        key = destination_key(record, body.prefix, key_path)
         spec = {
             "source_id": record.id,
             "path": path,
@@ -643,14 +679,18 @@ source_import.set_destination_check(_destination_refusal)
 
 
 def _queue(
-    record: SourceRecord, body: ImportRequest, user: str, project_id: str
+    record: SourceRecord,
+    body: ImportRequest,
+    user: str,
+    project_id: str,
+    expanded: list[tuple[str, str]] | None = None,
 ) -> str:
     """The parent job's id, once every child is stored."""
     from umrs.jobs.models import JobType
 
     from .jobs import get_job_store
 
-    children = _children(record, body, user, project_id)
+    children = _children(record, body, user, project_id, expanded)
     parent = {
         "source_id": record.id,
         "bucket": body.bucket,
@@ -693,20 +733,23 @@ def import_from_source(
             )
         )
     refusal = _server_lane_error(record)
-    if refusal is None and _worker() is None:
+    worker = _worker() if refusal is None else None
+    if refusal is None and worker is None:
         refusal = _no_worker(record)
     if refusal is not None:
         _refuse_import(caller, record, body, refusal)
-    job_id = _queue(record, body, user, caller.project_id)
+    expanded = _expanded_import_paths(caller, record, body, user, worker)
+    job_id = _queue(record, body, user, caller.project_id, expanded)
+    files = len(body.paths) if expanded is None else len(expanded)
     _audit(
         "data.import_queued",
         caller,
         record,
         bucket=body.bucket,
-        files=len(body.paths),
+        files=files,
         job_id=job_id,
     )
-    return {"status": "queued", "job_id": job_id, "files": len(body.paths)}
+    return {"status": "queued", "job_id": job_id, "files": files}
 
 
 # -- browse ----------------------------------------------------------------------

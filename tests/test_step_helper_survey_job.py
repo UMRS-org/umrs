@@ -36,6 +36,7 @@ ANSWER_KEYS = [
     "gpu_devices",
     "gpus",
     "interconnect",
+    "isolation",
     "memory",
     "scratch",
 ]
@@ -452,6 +453,11 @@ class Job:
         self.wd = wd
         self.bin = tmp_path / "node-bin"
         self.bin.mkdir()
+        # The collector's isolation probe finds these before any real tool:
+        # no namespace is made on this machine.
+        for name in ("bwrap", "unshare", "mount"):
+            (self.bin / name).write_text("#!/bin/sh\nexit 1\n")
+            (self.bin / name).chmod(0o755)
         self.mark = tmp_path / "python-ran"
 
     def python(self, text: str) -> None:
@@ -487,7 +493,7 @@ def test_the_job_writes_a_reply_with_the_contract_keys(job):
     assert (sorted(answer), answer["format"], answer["collector"]) == (
         ANSWER_KEYS,
         1,
-        "slurm-node/1",
+        "slurm-node/2",
     )
     assert text == json.dumps(answer, sort_keys=True) + "\n"
     shapes = (sorted(answer["cpu"]), [sorted(row) for row in answer["scratch"]])
