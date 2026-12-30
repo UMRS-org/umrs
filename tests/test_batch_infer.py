@@ -277,6 +277,119 @@ def test_malformed_success_response_is_a_row_error(body):
     assert row["error"].startswith("shape_mismatch:")
 
 
+@pytest.mark.parametrize(
+    ("body", "diagnostic"),
+    [
+        ([], "response must be an object"),
+        ({"choices": {}}, "choices must be a non-empty list"),
+        ({"choices": [[]]}, "selected choice must be an object"),
+        ({"choices": [{"message": []}]}, "message must be an object"),
+        (
+            {"choices": [{"message": {"content": 7}}]},
+            "message content must be a string",
+        ),
+    ],
+)
+def test_invalid_success_response_shape_is_a_row_error(body, diagnostic):
+    malformed_response = MagicMock(status_code=200)
+    malformed_response.json.return_value = body
+    valid_response = MagicMock(status_code=200)
+    valid_response.json.return_value = {
+        "choices": [{"message": {"content": "later answer"}}],
+        "usage": {"total_tokens": 2},
+    }
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=[malformed_response, valid_response])
+    client_context = MagicMock()
+    client_context.__aenter__ = AsyncMock(return_value=client)
+    client_context.__aexit__ = AsyncMock(return_value=None)
+    upload_results = AsyncMock(return_value="jobs/job-b1/attempt_1/results.jsonl")
+    ctx = _ctx(prompts=["bad", "good"], continue_on_error=True)
+
+    with (
+        patch("umrs.jobs.batch_infer.httpx.AsyncClient", return_value=client_context),
+        patch("umrs.jobs.batch_infer.get_s3_config", return_value=MagicMock()),
+        patch("umrs.jobs.batch_infer._iter_s3_prompts", return_value=["bad", "good"]),
+        patch("umrs.jobs.batch_infer._upload_results", new=upload_results),
+    ):
+        asyncio.run(BatchInferBackend(batch_registry=BatchTaskRegistry())._execute(ctx))
+
+    assert client.post.await_count == 2
+    assert upload_results.await_args.args[1] == [
+        {
+            "ok": False,
+            "prompt": "bad",
+            "error": f"shape_mismatch: {diagnostic}",
+        },
+        {
+            "ok": True,
+            "prompt": "good",
+            "output": "later answer",
+            "usage": {"total_tokens": 2},
+        },
+    ]
+    assert ctx.progress["status"] == "completed"
+    assert ctx.progress["rows_done"] == 2
+    assert ctx.progress["rows_failed"] == 1
+    assert ctx.progress["rows_ok"] == 1
+    assert ctx.progress["s3_key"] == "jobs/job-b1/attempt_1/results.jsonl"
+
+
+def test_invalid_success_response_shape_fail_fast_uploads_partial_results():
+    first_response = MagicMock(status_code=200)
+    first_response.json.return_value = {
+        "choices": [{"message": {"content": "first answer"}}],
+        "usage": {},
+    }
+    malformed_response = MagicMock(status_code=200)
+    malformed_response.json.return_value = {"choices": [{"message": None}]}
+    later_response = MagicMock(status_code=200)
+    later_response.json.return_value = {
+        "choices": [{"message": {"content": "must not run"}}],
+        "usage": {},
+    }
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=[first_response, malformed_response, later_response])
+    client_context = MagicMock()
+    client_context.__aenter__ = AsyncMock(return_value=client)
+    client_context.__aexit__ = AsyncMock(return_value=None)
+    upload_results = AsyncMock(return_value="jobs/job-b1/attempt_1/results.jsonl")
+    ctx = _ctx(prompts=["first", "bad", "later"], continue_on_error=False)
+
+    with (
+        patch("umrs.jobs.batch_infer.httpx.AsyncClient", return_value=client_context),
+        patch("umrs.jobs.batch_infer.get_s3_config", return_value=MagicMock()),
+        patch(
+            "umrs.jobs.batch_infer._iter_s3_prompts",
+            return_value=["first", "bad", "later"],
+        ),
+        patch("umrs.jobs.batch_infer._upload_results", new=upload_results),
+    ):
+        asyncio.run(BatchInferBackend(batch_registry=BatchTaskRegistry())._execute(ctx))
+
+    assert client.post.await_count == 2
+    assert upload_results.await_args.args[1] == [
+        {
+            "ok": True,
+            "prompt": "first",
+            "output": "first answer",
+            "usage": {},
+        },
+        {
+            "ok": False,
+            "prompt": "bad",
+            "error": "shape_mismatch: message must be an object",
+        },
+    ]
+    assert ctx.progress["status"] == "failed"
+    assert (
+        ctx.progress["error"]
+        == "batch_infer stopped at row 2/3: shape_mismatch: message must be an object"
+    )
+    assert ctx.progress["rows_ok"] == 1
+    assert ctx.progress["s3_key"] == "jobs/job-b1/attempt_1/results.jsonl"
+
+
 def test_well_formed_success_response_preserves_content_and_usage():
     usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
     response = MagicMock(status_code=200)
