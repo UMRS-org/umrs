@@ -3,11 +3,53 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from math import isfinite
+from typing import Any
 
 from umrs.data_catalog.pg_store import derive_project_id
 from umrs.data_catalog.query import CatalogHit
-from umrs.data_catalog.schema import CatalogObjectMeta, CatalogState
+from umrs.data_catalog.schema import CatalogObjectMeta, CatalogRegion, CatalogState
 from umrs.data_catalog.scoring import allowed, score_meta, tokenize
+
+
+def _validate_time_filters(time_start_s: float | None, time_end_s: float | None) -> None:
+    if (time_start_s is None) != (time_end_s is None):
+        raise ValueError("time_start_s and time_end_s must be supplied together")
+    if time_start_s is None or time_end_s is None:
+        return
+    if not isfinite(time_start_s) or not isfinite(time_end_s):
+        raise ValueError("time bounds must be finite")
+    if time_start_s > time_end_s:
+        raise ValueError("time_start_s must be less than or equal to time_end_s")
+
+
+def _validate_bbox_filter(bbox: list[float] | None) -> None:
+    if bbox is None:
+        return
+    if len(bbox) != 4:
+        raise ValueError("bbox must contain exactly four numbers: x1, y1, x2, y2")
+    if not all(isfinite(coordinate) for coordinate in bbox):
+        raise ValueError("bbox coordinates must be finite")
+    x1, y1, x2, y2 = bbox
+    if x1 > x2 or y1 > y2:
+        raise ValueError("bbox corners must satisfy x1 <= x2 and y1 <= y2")
+
+
+def _time_overlaps(region: CatalogRegion, start: float, end: float) -> bool:
+    return (
+        region.time_start_s is not None
+        and region.time_end_s is not None
+        and region.time_start_s <= end
+        and region.time_end_s >= start
+    )
+
+
+def _bbox_overlaps(region: CatalogRegion, query_bbox: list[float]) -> bool:
+    if region.bbox is None or len(region.bbox) != 4:
+        return False
+    x1, y1, x2, y2 = region.bbox
+    query_x1, query_y1, query_x2, query_y2 = query_bbox
+    return x1 <= query_x2 and y1 <= query_y2 and x2 >= query_x1 and y2 >= query_y1
 
 
 class FakeCatalogMetaStore:
@@ -15,6 +57,8 @@ class FakeCatalogMetaStore:
 
     def __init__(self) -> None:
         self.rows: dict[tuple[str, str], CatalogObjectMeta] = {}
+        self.regions: dict[tuple[str, str], list[CatalogRegion]] = {}
+        self.region_calls: list[dict[str, Any]] = []
 
     def upsert(self, meta: CatalogObjectMeta, project_id: str) -> None:
         canonical = (project_id or derive_project_id(meta)).strip()
@@ -33,6 +77,42 @@ class FakeCatalogMetaStore:
             if key == s3_key:
                 return deepcopy(meta)
         return None
+
+    def upsert_region(self, region: CatalogRegion, project_id: str) -> None:
+        key = (project_id.strip(), region.derived_from_key or "")
+        self.regions.setdefault(key, []).append(deepcopy(region))
+
+    def list_regions(
+        self,
+        project_id: str,
+        s3_key: str,
+        limit: int = 100,
+        *,
+        time_start_s: float | None = None,
+        time_end_s: float | None = None,
+        bbox: list[float] | None = None,
+    ) -> list[CatalogRegion]:
+        self.region_calls.append(
+            {
+                "project_id": project_id,
+                "s3_key": s3_key,
+                "limit": limit,
+                "time_start_s": time_start_s,
+                "time_end_s": time_end_s,
+                "bbox": bbox,
+            }
+        )
+        _validate_time_filters(time_start_s, time_end_s)
+        _validate_bbox_filter(bbox)
+        bounded_limit = max(0, min(int(limit), 100))
+        regions = self.regions.get((project_id, s3_key), [])
+        if time_start_s is not None and time_end_s is not None:
+            regions = [
+                region for region in regions if _time_overlaps(region, time_start_s, time_end_s)
+            ]
+        if bbox is not None:
+            regions = [region for region in regions if _bbox_overlaps(region, bbox)]
+        return deepcopy(regions[:bounded_limit])
 
     def list_by_project(
         self,

@@ -5,7 +5,7 @@ import io
 import pytest
 from catalog_store_fake import FakeCatalogMetaStore
 from umrs.data_catalog.query import read_catalog_object, search_catalog
-from umrs.data_catalog.schema import CatalogObjectMeta, CatalogState
+from umrs.data_catalog.schema import CatalogObjectMeta, CatalogRegion, CatalogState
 
 # NOTE (ADR-053): this file no longer registers module shadows — plain
 # imports only. The historical _restore_sys_modules teardown was removed
@@ -38,6 +38,24 @@ def _store_with(*metas: CatalogObjectMeta) -> FakeCatalogMetaStore:
     return store
 
 
+def _region(**overrides: object) -> CatalogRegion:
+    payload = {
+        "region_id": "region-1",
+        "node_id": None,
+        "content_sha256": "a" * 64,
+        "region_kind": "media",
+        "region_index": 0,
+        "time_start_s": 1.25,
+        "time_end_s": 4.5,
+        "bbox": [10.0, 20.0, 30.0, 40.0],
+        "page": 2,
+        "polygon": [[10.0, 20.0], [30.0, 20.0], [30.0, 40.0]],
+        "derived_from_key": "proj-1/media.mp4",
+    }
+    payload.update(overrides)
+    return CatalogRegion.from_dict(payload)
+
+
 class _AclS3Client:
     """Minimal S3 stub for catalog read ACL tests."""
 
@@ -47,8 +65,10 @@ class _AclS3Client:
         object_bodies: dict[str, bytes] | None = None,
     ):
         self._object_bodies = object_bodies or {}
+        self.calls = []
 
     def get_object(self, *, Bucket: str, Key: str, Range: str | None = None):
+        self.calls.append(("get_object", Key))
         body = self._object_bodies.get(Key, b"")
         if Range is None:
             return {"Body": io.BytesIO(body)}
@@ -58,6 +78,7 @@ class _AclS3Client:
         return {"Body": io.BytesIO(body[start : end + 1])}
 
     def head_object(self, *, Bucket: str, Key: str):
+        self.calls.append(("head_object", Key))
         body = self._object_bodies.get(Key, b"")
         return {"ContentLength": len(body), "ETag": '"etag"'}
 
@@ -231,6 +252,102 @@ def test_api_catalog_search_scoped_by_x_project_id_header():
     assert body["project_id"] == "proj-1"
     assert len(body["results"]) == 1
     assert body["results"][0]["s3_key"] == "proj-1/uploads/a.csv"
+
+
+def test_api_catalog_regions_scoped_by_project():
+    _, TestClient, _catalog_test_app = _catalog_api_deps()
+    own = _meta("proj-1/media.mp4", acl_scope="proj-1")
+    other = _meta("proj-2/private.mp4", acl_scope="proj-2")
+    store = _store_with(own, other)
+    store.upsert_region(_region(), "proj-1")
+    store.upsert_region(
+        _region(region_id="other-region", derived_from_key=other.s3_key),
+        "proj-2",
+    )
+    s3_client = _AclS3Client()
+    app = _catalog_test_app(s3_client, store)
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/umrs/catalog/regions",
+            params={
+                "s3_key": own.s3_key,
+                "time_start_s": 2.0,
+                "time_end_s": 3.0,
+                "bbox": "0,0,20,30",
+                "limit": 1,
+            },
+            headers={"X-Project-ID": "proj-1"},
+        )
+        denied = client.get(
+            "/umrs/catalog/regions",
+            params={"s3_key": other.s3_key},
+            headers={"X-Project-ID": "proj-1"},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body == {
+        "project_id": "proj-1",
+        "s3_key": own.s3_key,
+        "regions": [_region().to_dict()],
+    }
+    assert store.region_calls == [
+        {
+            "project_id": "proj-1",
+            "s3_key": own.s3_key,
+            "limit": 1,
+            "time_start_s": 2.0,
+            "time_end_s": 3.0,
+            "bbox": [0.0, 0.0, 20.0, 30.0],
+        }
+    ]
+    assert (denied.status_code, denied.headers["x-platform-error-code"]) == (
+        403,
+        "catalog.forbidden",
+    )
+    assert s3_client.calls == []
+
+
+def test_api_catalog_regions_rejects_invalid_filters_without_raw_reads():
+    _, TestClient, _catalog_test_app = _catalog_api_deps()
+    own = _meta("proj-1/media.mp4", acl_scope="proj-1")
+    store = _store_with(own)
+    store.upsert_region(_region(), "proj-1")
+    s3_client = _AclS3Client()
+    app = _catalog_test_app(s3_client, store)
+
+    with TestClient(app) as client:
+        responses = [
+            client.get(
+                "/umrs/catalog/regions",
+                params={"s3_key": own.s3_key, **params},
+                headers={"X-Project-ID": "proj-1"},
+            )
+            for params in (
+                {"time_start_s": 2.0},
+                {"time_start_s": 5.0, "time_end_s": 1.0},
+                {"time_start_s": "nan", "time_end_s": 2.0},
+                {"bbox": "1,2,3"},
+                {"bbox": "1,2,not-a-number,4"},
+                {"bbox": "4,2,3,5"},
+                {"bbox": "0,0,inf,4"},
+            )
+        ]
+        missing = client.get(
+            "/umrs/catalog/regions",
+            params={"s3_key": "proj-1/missing.mp4"},
+            headers={"X-Project-ID": "proj-1"},
+        )
+
+    assert [(r.status_code, r.headers["x-platform-error-code"]) for r in responses] == [
+        (422, "catalog.unprocessable")
+    ] * 7
+    assert (missing.status_code, missing.headers["x-platform-error-code"]) == (
+        403,
+        "catalog.forbidden",
+    )
+    assert s3_client.calls == []
 
 
 def test_api_catalog_read_returns_403_for_cross_project_key():

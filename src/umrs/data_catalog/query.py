@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from math import isfinite
 from typing import Any, Literal
 
 from .pg_store import CatalogMetaStore
+from .schema import CatalogRegion
 from .scoring import CatalogHit, allowed, score_meta, tokenize
 from .store import get_object_range
 
@@ -14,6 +16,39 @@ ReadSource = Literal["auto", "raw", "extracted"]
 _allowed = allowed
 _score_meta = score_meta
 _tokenize = tokenize
+
+
+def _validate_region_time_filters(
+    time_start_s: float | None, time_end_s: float | None
+) -> None:
+    if (time_start_s is None) != (time_end_s is None):
+        raise ValueError("time_start_s and time_end_s must be supplied together")
+    if time_start_s is None or time_end_s is None:
+        return
+    if not isfinite(time_start_s) or not isfinite(time_end_s):
+        raise ValueError("time bounds must be finite")
+    if time_start_s > time_end_s:
+        raise ValueError("time_start_s must be less than or equal to time_end_s")
+
+
+def _validate_region_bbox_filter(bbox: list[float] | None) -> None:
+    if bbox is None:
+        return
+    if len(bbox) != 4:
+        raise ValueError("bbox must contain exactly four coordinates")
+    if not all(isfinite(value) for value in bbox):
+        raise ValueError("bbox coordinates must be finite")
+    if bbox[0] > bbox[2] or bbox[1] > bbox[3]:
+        raise ValueError("bbox minimum coordinates must not exceed maximum coordinates")
+
+
+def _validate_region_filters(
+    time_start_s: float | None,
+    time_end_s: float | None,
+    bbox: list[float] | None,
+) -> None:
+    _validate_region_time_filters(time_start_s, time_end_s)
+    _validate_region_bbox_filter(bbox)
 
 
 def search_catalog(
@@ -50,6 +85,33 @@ def resolve_read_source(meta, source: ReadSource) -> Literal["raw", "extracted"]
     if meta.detected_modality == "document" and meta.extracted_text_ref:
         return "extracted"
     return "raw"
+
+
+def list_catalog_regions(
+    meta_store: CatalogMetaStore,
+    *,
+    project_id: str,
+    s3_key: str,
+    limit: int = 100,
+    time_start_s: float | None = None,
+    time_end_s: float | None = None,
+    bbox: list[float] | None = None,
+) -> list[CatalogRegion]:
+    """List one object's region anchors after the catalog object ACL check."""
+    if not s3_key.startswith(f"{project_id}/"):
+        raise PermissionError("access denied: object key is outside the project")
+    _validate_region_filters(time_start_s, time_end_s, bbox)
+    meta = meta_store.get(project_id, s3_key)
+    if meta is None or not allowed(meta, project_id):
+        raise PermissionError("access denied for object")
+    return meta_store.list_regions(
+        project_id,
+        s3_key,
+        limit=limit,
+        time_start_s=time_start_s,
+        time_end_s=time_end_s,
+        bbox=bbox,
+    )
 
 
 def read_catalog_object(
