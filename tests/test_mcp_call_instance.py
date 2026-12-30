@@ -241,6 +241,26 @@ async def test_an_attempt_that_is_not_live_is_refused(front, job_status, attempt
         _refused(front, await front.call(), hits)
 
 
+@pytest.mark.asyncio
+async def test_a_job_store_read_failure_is_unavailable_not_an_ended_attempt(
+    front, monkeypatch
+) -> None:
+    front.row.auth_type = "api_key"
+    front.row.auth_config = {"token": "test-credential"}
+    async with _listener() as (port, hits):
+        front.start(port)
+
+        def fail_read(_job_id):
+            raise RuntimeError("job store read failed")
+
+        monkeypatch.setattr(front.store, "get_job", fail_read)
+        answer = await front.call()
+
+    assert code(answer) == (503, "mcp.unavailable")
+    assert hits == [] and front.row_url_calls == []
+    assert front.podman.calls == []
+
+
 async def test_the_attempt_is_compared_again_before_every_connection(front, monkeypatch) -> None:
     """The instance answers 500 once; before the retry the job is cancelled
     and requeued on another attempt: the old address gets no second call."""

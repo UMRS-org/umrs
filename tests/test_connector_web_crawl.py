@@ -5,6 +5,7 @@ from __future__ import annotations
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from datetime import datetime, timezone
 from email.message import Message
 
@@ -328,6 +329,57 @@ def test_max_pages_counts_only_allowed_domain_documents(
         _START_URL,
         first_url,
         second_url,
+    ]
+
+
+def test_crawl_bounds_discovered_queue_before_fetching_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    discovery_cap = 3
+    linked_urls = [f"https://example.test/page-{index}" for index in range(6)]
+    pages = {
+        _START_URL: (
+            "<html><title>Home</title>"
+            + "".join(f'<a href="{url}">Page {index}</a>' for index, url in enumerate(linked_urls))
+            + "</html>"
+        ),
+        **dict.fromkeys(linked_urls, "<html><title>Page</title><p>Page content</p></html>"),
+    }
+    requested_urls = []
+    observed_states = []
+    original_enqueue_links = web_crawl._enqueue_links
+
+    def enqueue_links(
+        queue: deque[tuple[str, int]],
+        html: str,
+        url: str,
+        depth: int,
+        max_depth: int,
+        visited: set[str],
+    ) -> None:
+        original_enqueue_links(queue, html, url, depth, max_depth, visited)
+        observed_states.append((len(visited), len(queue)))
+
+    def urlopen(request: urllib.request.Request, timeout: int) -> _Response:
+        assert timeout == 15
+        requested_urls.append(request.full_url)
+        return _Response(pages[request.full_url], request.full_url)
+
+    assert web_crawl._MAX_DISCOVERED_URLS == 10_000
+    monkeypatch.setattr(web_crawl, "_MAX_DISCOVERED_URLS", discovery_cap, raising=False)
+    monkeypatch.setattr(web_crawl, "_enqueue_links", enqueue_links)
+    _install_transport(monkeypatch, urlopen)
+    config = _config()
+    config.settings["max_pages"] = 10
+
+    documents = list(WebCrawlConnector().fetch(config))
+
+    expected_urls = [_START_URL, *linked_urls[: discovery_cap - 1]]
+    assert requested_urls == expected_urls == [document.url for document in documents]
+    assert observed_states == [
+        (discovery_cap, discovery_cap - 1),
+        (discovery_cap, discovery_cap - 2),
+        (discovery_cap, 0),
     ]
 
 

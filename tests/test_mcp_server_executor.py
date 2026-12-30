@@ -31,6 +31,7 @@ from umrs.hosts.mcp_launch import (
     McpInstanceState,
     McpLaunchError,
     instance_config,
+    instance_run_args,
 )
 from umrs.jobs import adapters, mcp_executor
 from umrs.jobs import mcp_server as lane
@@ -267,6 +268,51 @@ def test_an_instance_gets_exactly_the_declared_mounts(declared_runs) -> None:
     assert _args_after(instance, "--publish") == ["127.0.0.1::8000"]
     assert {"--read-only", "--memory", "--cpus", "--pids-limit"} <= set(instance)
     assert instance[-1] == IMAGE
+
+
+def test_mcp_instance_container_has_a_read_only_root_and_pid_limit() -> None:
+    cfg = McpInstanceConfig(
+        instance_id="job-1",
+        attempt_id="att-1",
+        server_name="docs",
+        image=IMAGE,
+        egress=(),
+        readonly_mounts=("/data/manuals",),
+        proxy_image=PROXY,
+        credentials=("token",),
+    )
+
+    instance = instance_run_args(cfg)
+
+    assert "--read-only" in instance
+    assert _args_after(instance, "--security-opt") == ["no-new-privileges"]
+    assert _args_after(instance, "--cap-drop") == ["ALL"]
+    assert _args_after(instance, "--tmpfs") == ["/tmp:size=1g", "/run:size=64m"]
+    assert _args_after(instance, "--pids-limit") == ["512"]
+    assert _args_after(instance, "-v") == ["/data/manuals:/data/manuals:ro"]
+    assert _args_after(instance, "--secret") == [
+        "mcp-job-1-credentials,type=mount,target=/run/secrets/mcp-credentials,"
+        "mode=0444"
+    ]
+    assert instance[-1] == IMAGE
+
+
+def test_mcp_instance_container_bounds_file_descriptors() -> None:
+    cfg = McpInstanceConfig(
+        instance_id="job-1",
+        attempt_id="att-1",
+        server_name="docs",
+        image=IMAGE,
+        egress=("api.example.org",),
+        credentials=("token",),
+    )
+
+    instance = instance_run_args(cfg)
+
+    assert _args_after(instance, "--ulimit") == ["nofile=1024:1024"]
+    assert _args_after(instance, "--pids-limit") == ["512"]
+    assert _args_after(instance, "--memory") == ["2g"]
+    assert _args_after(instance, "--cpus") == ["1"]
 
 
 def test_the_proxy_allows_exactly_the_declared_domains(declared_runs, tmp_path) -> None:

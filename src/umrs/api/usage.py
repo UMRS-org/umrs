@@ -408,13 +408,20 @@ def _fetch_summary_pages(cur, sql: str, params: list) -> list[dict]:
     page_size = 200
     offset = 0
     rows = []
+    previous_full_page = None
     while True:
         cur.execute(sql, [*params, page_size, offset])
         cols = [desc[0] for desc in cur.description]
         page = cur.fetchall()
+        if len(page) == page_size and page == previous_full_page:
+            raise RuntimeError(
+                "Usage summary pagination made no progress: "
+                "the same full page was returned twice"
+            )
         rows.extend(dict(zip(cols, row)) for row in page)
         if len(page) < page_size:
             return rows
+        previous_full_page = page
         offset += page_size
 
 

@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 _MAX_PAGE_SIZE = 5_000_000  # 5 MB
 _DEFAULT_MAX_PAGES = 100
 _DEFAULT_MAX_DEPTH = 2
+_MAX_DISCOVERED_URLS = 10_000
 
 
 class _NotModified:
@@ -109,11 +110,16 @@ def _enqueue_links(
     max_depth: int,
     visited: set[str],
 ) -> None:
+    """Enqueue each discovered URL once, up to the per-crawl ceiling."""
     if depth >= max_depth:
         return
     for link in _extract_links(html, url):
-        if link not in visited:
-            queue.append((link, depth + 1))
+        if len(visited) >= _MAX_DISCOVERED_URLS:
+            break
+        if link in visited:
+            continue
+        visited.add(link)
+        queue.append((link, depth + 1))
 
 
 def _download_page(
@@ -202,15 +208,13 @@ class WebCrawlConnector(Connector):
             urllib.parse.urlparse(start_url).netloc,
         )
 
-        visited: set[str] = set()
+        # Mark URLs when discovered so both the set and queue stay bounded.
+        visited: set[str] = {start_url}
         accepted_pages = 0
         queue: deque[tuple[str, int]] = deque([(start_url, 0)])
 
         while queue and accepted_pages < max_pages:
             url, depth = queue.popleft()
-            if url in visited:
-                continue
-            visited.add(url)
 
             # Domain filter
             parsed = urllib.parse.urlparse(url)

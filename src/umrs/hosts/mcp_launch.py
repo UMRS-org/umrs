@@ -78,6 +78,8 @@ LAUNCH_FAILED = "mcp.launch_failed"
 CREDENTIAL_UNAVAILABLE = "mcp.credential_unavailable"
 
 INSTANCE_PORT = 8000
+#: Soft and hard file-descriptor limit of every MCP instance.
+INSTANCE_NOFILE_LIMIT = 1024
 #: The only host address an instance is published on.
 PUBLISH_HOST = "127.0.0.1"
 ATTEMPT_LABEL = "umrs.mcp.attempt"
@@ -275,8 +277,9 @@ def instance_run_args(cfg: McpInstanceConfig) -> tuple[str, ...]:
         *("--label", f"{ATTEMPT_LABEL}={cfg.attempt_id}"),
         *("--publish", f"{PUBLISH_HOST}::{INSTANCE_PORT}"),
         *("--cap-drop", "ALL", "--security-opt", "no-new-privileges"),
-        *("--read-only", "--tmpfs", "/tmp:size=1g", "--tmpfs", "/run"),
+        *("--read-only", "--tmpfs", "/tmp:size=1g", "--tmpfs", "/run:size=64m"),
         *("--pids-limit", str(cfg.pids), "--memory", cfg.memory, "--cpus", cfg.cpus),
+        *("--ulimit", f"nofile={INSTANCE_NOFILE_LIMIT}:{INSTANCE_NOFILE_LIMIT}"),
         *mounts,
         *secret,
         *(arg for key, value in env.items() for arg in ("--env", f"{key}={value}")),

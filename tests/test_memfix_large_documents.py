@@ -26,6 +26,7 @@ from tests.test_c3_knowledge_bounded_reads import _S3
 from umrs.data_catalog import extract
 from umrs.jobs import knowledge_adapters as ka
 from umrs.knowledge import canonical_identity
+from umrs.knowledge import office_extract as oe
 
 _TEXT = "Thesis chapter one: quantum materials"
 _KEY = ("kb", "projects/p/knowledge/artifacts/h")
@@ -177,11 +178,13 @@ def test_a_deck_past_read_cap_gives_the_text_of_the_whole_deck(small_cap):
     assert content.decode() == whole and _TEXT in whole
 
 
-def _large_office(parts: dict[str, bytes]) -> bytes:
+def _large_office(
+    parts: dict[str, bytes], *, xml_compression: int = zipfile.ZIP_STORED
+) -> bytes:
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as package:
         for name, content in parts.items():
-            package.writestr(name, content)
+            package.writestr(name, content, compress_type=xml_compression)
         package.writestr("padding.bin", b"0" * 4096)
     return output.getvalue()
 
@@ -247,6 +250,85 @@ def test_large_docx_and_xlsx_are_extracted_from_spooled_files(small_cap, monkeyp
         assert embedded_content == expected[name].encode()
         assert embedded.failed_items == []
         assert max(s3.reads) <= ka._STREAM_PART_BYTES
+
+
+def _expanding_office(kind: str) -> tuple[bytes, str]:
+    if kind == "docx":
+        document = (
+            b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            b"<w:body><w:p><w:r><w:t>"
+            + b"D" * 512
+            + b"</w:t></w:r></w:p></w:body></w:document>"
+        )
+        header = (
+            b'<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            b"<w:p><w:r><w:t>"
+            + b"H" * 512
+            + b"</w:t></w:r></w:p></w:hdr>"
+        )
+        content = _large_office(
+            {"word/document.xml": document, "word/header1.xml": header},
+            xml_compression=zipfile.ZIP_DEFLATED,
+        )
+        return content, "D" * 512 + "\n" + "H" * 512
+    shared = (
+        b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b"<si><t>" + b"S" * 512 + b"</t></si></sst>"
+    )
+    worksheet = (
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<sheetData><row><c t="inlineStr"><is><t>'
+        + b"W" * 512
+        + b"</t></is></c></row></sheetData></worksheet>"
+    )
+    content = _large_office(
+        {"xl/sharedStrings.xml": shared, "xl/worksheets/sheet1.xml": worksheet},
+        xml_compression=zipfile.ZIP_DEFLATED,
+    )
+    return content, "W" * 512
+
+
+def _assert_permanent_office_refusal(result: ka.KnowledgeEmbedResult) -> None:
+    (failed,) = result.failed_items
+    assert failed["artifact_id"] == "art-1"
+    assert failed["permanent"] is True
+    assert "no extractable text" in failed["error"]
+
+
+def _assert_bounded_office_reads(reads: list[tuple[int, int]], cap: int) -> None:
+    assert reads
+    assert all(0 <= size <= cap + 1 for size, _length in reads)
+    assert sum(length for _size, length in reads) <= cap + 1
+
+
+@pytest.mark.parametrize("kind", ["docx", "xlsx"])
+@pytest.mark.parametrize("budget", ["member", "aggregate"])
+def test_office_zip_member_over_uncompressed_cap_is_refused(
+    kind, budget, small_cap, monkeypatch
+):
+    content, expected = _expanding_office(kind)
+    assert oe.extract_office_file(kind, io.BytesIO(content)) == (expected, [])
+
+    member_cap, total_cap = {"member": (256, 4096), "aggregate": (2048, 768)}[budget]
+    monkeypatch.setenv(oe._OFFICE_XML_MEMBER_MAX_ENV, str(member_cap))
+    monkeypatch.setenv(oe._OFFICE_XML_TOTAL_MAX_ENV, str(total_cap))
+    reads = []
+    real_read = zipfile.ZipExtFile.read
+
+    def record_read(self, size=-1):
+        data = real_read(self, size)
+        reads.append((size, len(data)))
+        return data
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", record_read)
+    monkeypatch.setattr(ka, "_embed_read_bytes", lambda: 1024)
+    name = f"expanding.{kind}"
+    result = ka.KnowledgeEmbedResult()
+    assert ka._embed_bytes(_source(name), _S3({_KEY: content}), "kb", result) is None
+
+    _assert_permanent_office_refusal(result)
+    cap = min(member_cap, total_cap)
+    _assert_bounded_office_reads(reads, cap)
 
 
 def test_a_pdf_with_no_text_past_read_cap_fails_by_name(small_cap):

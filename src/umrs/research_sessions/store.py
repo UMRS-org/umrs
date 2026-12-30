@@ -141,6 +141,7 @@ def _row_to_session(row: Any) -> ResearchSession:
 # U3 S3d: fn(cursor, session_id, archived_by), run inside the archive transaction.
 ArchiveParticipant = Callable[[Any, str, str], None]
 ARCHIVED_BY_PATCH = "research-sessions.patch"
+DEFAULT_MAX_SESSIONS = 1000
 
 
 def _registered_participants() -> list[ArchiveParticipant]:
@@ -175,6 +176,13 @@ class SessionStore:
 
         if self._sqlite and self._conn is not None:
             self._conn.row_factory = sqlite3.Row
+            # Use the same parser as the caller so non-standard JSON constants
+            # such as NaN cannot bypass the pin exemption before LIMIT.
+            self._conn.create_function(
+                "umrs_session_row_is_pinned",
+                1,
+                lambda metadata: int(self._row_is_pinned(metadata or "")),
+            )
             self._conn.executescript(_sqliteify(CREATE_SESSIONS_TABLE))
             self._conn.executescript(_sqliteify(CREATE_LOOPS_TABLE))
         self._calls = PgCalls(
@@ -308,17 +316,29 @@ class SessionStore:
         self._run(_update, write=True)
         return self.get(session_id)
 
-    def _aged_session_rows(self, max_days: int) -> list[tuple[str, str]]:
-        """Donor rows for the sweep (pin-exempt check is the caller's)."""
+    def _aged_session_rows(
+        self, max_days: int, max_sessions: int = DEFAULT_MAX_SESSIONS
+    ) -> list[tuple[str, str]]:
+        """Return at most max_sessions aged, non-pinned donor rows."""
         cutoff_sql = (
             "datetime('now', ?)" if self._sqlite else "now() - (%s * interval '1 day')"
         )
         cutoff_param = f"-{max_days} days" if self._sqlite else max_days
+        limit_sql = "?" if self._sqlite else "%s"
+        # SQLite uses the caller's parser so malformed metadata remains eligible
+        # while every Python-truthy pin is excluded before the limit.
+        pin_sql = (
+            "NOT umrs_session_row_is_pinned(metadata)"
+            if self._sqlite
+            else "COALESCE(metadata->'pinned', 'null'::jsonb) "
+            "IN ('false', 'null', '0', '\"\"', '[]', '{}')"
+        )
         return self._fetchall(
             "SELECT session_id, metadata FROM research_sessions "
             "WHERE status != 'archived' "
-            f"AND updated_at < {cutoff_sql}",
-            (cutoff_param,),
+            f"AND updated_at < {cutoff_sql} AND {pin_sql} "
+            f"ORDER BY updated_at ASC LIMIT {limit_sql}",
+            (cutoff_param, max_sessions),
         )
 
     @staticmethod
@@ -337,6 +357,7 @@ class SessionStore:
         self,
         *,
         max_days: int,
+        max_sessions: int = DEFAULT_MAX_SESSIONS,
         participants: list[ArchiveParticipant] | None = None,
     ) -> list[str]:
         """Archive non-archived sessions older than max_days via the ADR-035
@@ -345,13 +366,16 @@ class SessionStore:
 
         Rules:
         - max_days <= 0 → no-op (nothing archives without an explicit policy).
+        - max_sessions bounds the aged rows fetched for this attempt.
         - Pinned rows (metadata.pinned = true) are exempt.
         - Already-archived rows are good, never re-cascaded (idempotent side).
         """
+        if type(max_sessions) is not int or max_sessions <= 0:
+            raise ValueError("max_sessions must be a positive integer")
         if max_days <= 0:
             return []
         ids: list[str] = []
-        for session_id, metadata_raw in self._aged_session_rows(max_days):
+        for session_id, metadata_raw in self._aged_session_rows(max_days, max_sessions):
             if self._row_is_pinned(metadata_raw or ""):
                 continue
             session = self.archive_with_cascade(session_id, participants=participants)

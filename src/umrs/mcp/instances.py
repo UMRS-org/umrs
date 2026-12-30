@@ -61,6 +61,10 @@ class InstanceNotRunning(RuntimeError):
         self.reason = reason
 
 
+class InstanceLivenessUnavailable(RuntimeError):
+    """The job store could not report whether the recorded attempt is live."""
+
+
 class InstanceRestartPending(RuntimeError):
     """The instance is active or otherwise not terminal-retryable."""
 
@@ -292,10 +296,17 @@ def live_instance(store: Any, project_id: Any, server_id: str) -> Instance:
     project = project_key(project_id)
     if not project or not server_id:
         raise InstanceNotRunning("no_instance")
-    jobs = _jobs(store, project, (JobStatus.RUNNING,))
+    try:
+        jobs = _jobs(store, project, (JobStatus.RUNNING,))
+    except Exception as exc:
+        raise InstanceLivenessUnavailable("job store read failed") from exc
     jobs.sort(key=lambda job: (job.created_at, job.job_id))
     for job in jobs:
-        found = _instance(job, _active_attempt(store, job))
+        try:
+            attempt = _active_attempt(store, job)
+        except Exception as exc:
+            raise InstanceLivenessUnavailable("job store read failed") from exc
+        found = _instance(job, attempt)
         if found.server_id == server_id and found.address:
             return found
     raise InstanceNotRunning("no_instance")
@@ -303,14 +314,20 @@ def live_instance(store: Any, project_id: Any, server_id: str) -> Instance:
 
 def still_live(store: Any, instance: Instance) -> bool:
     """True while the job store still names this attempt, at this address, as
-    the running job's active one."""
+    the running job's active one. An unreadable store is not an ended attempt."""
     try:
         job = store.get_job(instance.instance_id)
-    except Exception:  # noqa: BLE001 — a job that cannot be read is not live
+    except JobNotFoundError:
         return False
+    except Exception as exc:
+        raise InstanceLivenessUnavailable("job store read failed") from exc
     if job.status != JobStatus.RUNNING or job.active_attempt_id != instance.attempt_id:
         return False
-    now = _instance(job, _active_attempt(store, job))
+    try:
+        attempt = _active_attempt(store, job)
+    except Exception as exc:
+        raise InstanceLivenessUnavailable("job store read failed") from exc
+    now = _instance(job, attempt)
     return bool(now.address) and now.address == instance.address
 
 
@@ -335,6 +352,7 @@ def instance_runtime() -> Any:
 
 __all__ = [
     "Instance",
+    "InstanceLivenessUnavailable",
     "InstanceNotFound",
     "InstanceNotRunning",
     "InstanceRestartPending",

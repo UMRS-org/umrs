@@ -250,6 +250,11 @@ def _pass(job: Job, conn, spec: dict) -> _PassTotals:
     while True:
         page = _sweep(conn, spec, after)
         if page:
+            if after is not None and page[-1] <= after:
+                raise EmbeddingMetadataError(
+                    "KNOWLEDGE_REINDEX sweep stalled: page did not advance "
+                    f"past previous cursor {after!r}"
+                )
             totals.pages += 1
             totals.swept += len(page)
             batches = _stale_sources(conn, page, spec["project_id"])

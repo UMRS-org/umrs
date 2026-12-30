@@ -1087,6 +1087,11 @@ async def _call_instance(
         instance = await asyncio.to_thread(
             mcp_instances.live_instance, store, project, server.server_id
         )
+    except mcp_instances.InstanceLivenessUnavailable as exc:
+        _audit_invoke_refused(http_request, server, request.tool, "unavailable")
+        raise_typed(
+            PlatformError.mcp("unavailable", "Job store not available"), cause=exc
+        )
     except mcp_instances.InstanceNotRunning as exc:
         _refuse_not_running(http_request, server, request.tool, exc.reason)
     try:
@@ -1098,6 +1103,11 @@ async def _call_instance(
             metadata=request.metadata,
             auth_headers=_upstream_auth_headers(server),
             post=functools.partial(_post_instance_call_once, store, instance),
+        )
+    except mcp_instances.InstanceLivenessUnavailable as exc:
+        _audit_invoke_refused(http_request, server, request.tool, "unavailable")
+        raise_typed(
+            PlatformError.mcp("unavailable", "Job store not available"), cause=exc
         )
     except mcp_instances.InstanceNotRunning as exc:
         _refuse_not_running(http_request, server, request.tool, exc.reason)

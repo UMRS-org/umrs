@@ -19,6 +19,7 @@ import os
 import shutil
 from collections.abc import Callable
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .download_safety import DownloadCancelledError
@@ -49,6 +50,30 @@ def _notify_download_progress(
 ) -> None:
     if progress_callback:
         progress_callback(progress)
+
+
+def _resolve_s3_destination(
+    target_path: Path, key: str, prefix: str
+) -> tuple[str, Path]:
+    """Return a safe relative name and resolved destination for an S3 key."""
+    if not key.startswith(prefix):
+        raise ValueError(f"S3 object key has an invalid relative path: {key}")
+
+    rel_path = key[len(prefix) :]
+    if prefix and not prefix.endswith("/") and rel_path.startswith("/"):
+        # One slash separates a prefix without a trailing slash from its child.
+        rel_path = rel_path[1:]
+
+    if not rel_path or Path(rel_path).is_absolute():
+        raise ValueError(f"S3 object key has an invalid relative path: {key}")
+
+    local_path = (target_path / rel_path).resolve()
+    try:
+        local_path.relative_to(target_path)
+    except ValueError as exc:
+        raise ValueError(f"S3 object key escapes target directory: {key}") from exc
+
+    return rel_path, local_path
 
 
 __all__ = [
@@ -472,16 +497,17 @@ class ModelDownloadBackend(OrchestratorBackend):
 
             files_to_download = []
             total_bytes = 0
+            target_path = Path(ctx.target_path).resolve()
 
             for page in pages:
                 for obj in page.get("Contents", []):
                     key = obj["Key"]
                     size = obj["Size"]
-                    # Remove prefix to get relative path
-                    rel_path = key[len(prefix) :].lstrip("/")
-                    if rel_path:  # Skip the prefix itself
-                        files_to_download.append((key, rel_path, size))
-                        total_bytes += size
+                    rel_path, local_path = _resolve_s3_destination(
+                        target_path, key, prefix
+                    )
+                    files_to_download.append((key, rel_path, size, local_path))
+                    total_bytes += size
 
             progress.total_files = len(files_to_download)
             progress.total_bytes = total_bytes
@@ -489,12 +515,11 @@ class ModelDownloadBackend(OrchestratorBackend):
             # Download files
             os.makedirs(ctx.target_path, exist_ok=True)
 
-            for key, rel_path, size in files_to_download:
-                local_path = os.path.join(ctx.target_path, rel_path)
-                os.makedirs(os.path.dirname(local_path), exist_ok=True)
+            for key, rel_path, size, local_path in files_to_download:
+                os.makedirs(local_path.parent, exist_ok=True)
 
                 progress.current_file = rel_path
-                s3.download_file(bucket, key, local_path)
+                s3.download_file(bucket, key, str(local_path))
 
                 progress.downloaded_files += 1
                 progress.downloaded_bytes += size
