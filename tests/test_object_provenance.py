@@ -95,6 +95,41 @@ class _Pool:
         ]
 
 
+class _DerivativeCursor(_Cursor):
+    def __init__(self, conn: _Conn, rows: list[tuple[Any, ...]]) -> None:
+        super().__init__(conn)
+        self._rows = rows
+
+    def execute(self, sql: str, params: tuple[Any, ...]) -> None:
+        super().execute(sql, params)
+        _before, separator, limit = sql.rpartition(" LIMIT ")
+        if separator:
+            self._rows = self._rows[: int(limit)]
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return self._rows
+
+
+class _DerivativeConn(_Conn):
+    def __init__(self, rows: list[tuple[Any, ...]]) -> None:
+        super().__init__()
+        self._rows = rows
+
+    def cursor(self) -> _DerivativeCursor:
+        return _DerivativeCursor(self, self._rows)
+
+
+class _DerivativePool:
+    def __init__(self, rows: list[tuple[Any, ...]]) -> None:
+        self.conn = _DerivativeConn(rows)
+
+    def getconn(self) -> _DerivativeConn:
+        return self.conn
+
+    def putconn(self, _conn: _DerivativeConn) -> None:
+        return None
+
+
 class _BrokenPool:
     def getconn(self) -> None:
         raise ConnectionError("pool exhausted")
@@ -285,6 +320,34 @@ def test_step_collection_without_a_pool_reads_no_etag_and_still_audits() -> None
 def test_an_object_without_a_row_reads_as_legacy() -> None:
     found = provenance.lookup(_Conn(), BUCKET, "old/file.bin", "abc")
     assert found.legacy and found.sha256 is None and found.sha256_state == "pending"
+
+
+def test_lookup_derivatives_applies_a_candidate_limit() -> None:
+    limit = provenance._DERIVATIVE_CANDIDATE_LIMIT
+    rows = [
+        tuple(_row(key=f"copy-{number}.mp4", derivative_of=SHA).as_dict().values())
+        for number in range(limit + 1)
+    ]
+    pool = _DerivativePool(rows)
+
+    found = provenance.lookup_derivatives_best_effort(pool, SHA)
+
+    assert (len(found), [row.key for row in found]) == (
+        limit,
+        [f"copy-{number}.mp4" for number in range(limit)],
+    )
+    ((sql, params),) = pool.conn.executed
+    assert params == (SHA,)
+    normalized = " ".join(sql.split())
+    assert all(
+        clause in normalized
+        for clause in (
+            "DISTINCT ON (bucket, key)",
+            "ORDER BY bucket, key, created_at DESC",
+            ") newest WHERE derivative_of = %s ORDER BY created_at DESC",
+            f") newest WHERE derivative_of = %s ORDER BY created_at DESC LIMIT {limit}",
+        )
+    )
 
 
 def test_unknown_source_kind_is_refused() -> None:

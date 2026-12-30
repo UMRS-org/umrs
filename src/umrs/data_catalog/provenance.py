@@ -479,13 +479,19 @@ def lookup_many_best_effort(
     )
 
 
+#: Bound the newest derivative candidates read before the media route applies
+#: verification and caller-readability checks. This is server-fixed, not a
+#: caller-controlled pagination limit.
+_DERIVATIVE_CANDIDATE_LIMIT = 100
+
 _SELECT_DERIVATIVES = (
     f"SELECT {', '.join(_COLUMNS)} FROM ("
     f"SELECT DISTINCT ON (bucket, key) {', '.join(_COLUMNS)}, created_at "
     "FROM object_provenance "
     f"WHERE etag <> '{RESERVED_ETAG}' "
     "ORDER BY bucket, key, created_at DESC"
-    ") newest WHERE derivative_of = %s ORDER BY created_at DESC"
+    ") newest WHERE derivative_of = %s ORDER BY created_at DESC "
+    f"LIMIT {_DERIVATIVE_CANDIDATE_LIMIT}"
 )
 
 
