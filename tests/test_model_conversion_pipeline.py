@@ -718,6 +718,70 @@ def test_offline_conversion_command_reuses_source_digest_validation():
         )
 
 
+def test_merge_qlora_command_includes_adapter_and_scale(tmp_path):
+    config = ConversionConfig(
+        conversion_type=ConversionType.MERGE_QLORA,
+        output_name="merged-qlora",
+        lora_adapter_path="adapters/qlora",
+        lora_scale=0.75,
+    )
+    source = tmp_path / "source"
+    output_dir = tmp_path / "output"
+
+    command = ConversionPipeline.generate_offline_command(
+        config,
+        source_path=source,
+        output_dir=output_dir,
+        source_sha256=SOURCE_SHA256,
+        converter_executable="model-converter",
+    )
+
+    assert ConversionPipeline.generate_container_command(config) == [
+        "python",
+        "-m",
+        "model_converter",
+        "merge_qlora",
+        "--adapter_path",
+        "adapters/qlora",
+        "--lora_scale",
+        "0.75",
+    ]
+
+    assert command == [
+        "model-converter",
+        "merge_qlora",
+        "--adapter_path",
+        "adapters/qlora",
+        "--lora_scale",
+        "0.75",
+        "--input",
+        str(source),
+        "--output_path",
+        str(output_dir),
+        "--source-sha256",
+        SOURCE_SHA256,
+        "--result-manifest",
+        str(output_dir / "result_manifest.json"),
+    ]
+
+    invalid_configs = [
+        replace(config, lora_adapter_path=adapter_path) for adapter_path in (None, "")
+    ]
+    invalid_configs.extend(
+        replace(config, lora_scale=scale)
+        for scale in (0, -1, float("nan"), float("inf"), float("-inf"))
+    )
+    for invalid_config in invalid_configs:
+        with pytest.raises(ValueError):
+            ConversionPipeline.generate_offline_command(
+                invalid_config,
+                source_path=source,
+                output_dir=output_dir,
+                source_sha256=SOURCE_SHA256,
+                converter_executable="model-converter",
+            )
+
+
 def _assert_offline_execution_error(execute, stage, **overrides):
     with pytest.raises(ConversionExecutionError, match=stage) as caught:
         execute(**overrides)
