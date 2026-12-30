@@ -388,6 +388,35 @@ def test_checker_fails_on_missing_or_malformed_ref():
     assert _sync(KnowledgeReindexStatusChecker().check_status(attempt, job)).status == "failed"
 
 
+def test_checker_reports_permanently_skipped_artifacts():
+    ref = (
+        "knowledge_reindex|database=db|table=items|index=idx|model=model|"
+        "scheme=fixed-v0|swept=12|reembed_jobs=2|pages=3|failed_skipped=9"
+    )
+    attempt, job = _make_attempt(ref)
+    result = _sync(KnowledgeReindexStatusChecker().check_status(attempt, job))
+
+    assert result.status == "succeeded"
+    assert result.metrics == {
+        "swept": "12",
+        "reembed_jobs": "2",
+        "pages": "3",
+        "failed_skipped": "9",
+    }
+
+    legacy_attempt, legacy_job = _make_attempt(ref.replace("|failed_skipped=9", ""))
+    legacy_result = _sync(
+        KnowledgeReindexStatusChecker().check_status(legacy_attempt, legacy_job)
+    )
+    assert legacy_result.status == "succeeded"
+    assert legacy_result.metrics == {
+        "swept": "12",
+        "reembed_jobs": "2",
+        "pages": "3",
+        "failed_skipped": "0",
+    }
+
+
 # ── wiring ────────────────────────────────────────────────────────────────
 
 

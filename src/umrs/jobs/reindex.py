@@ -599,5 +599,6 @@ class KnowledgeReindexStatusChecker(BackendStatusChecker):
                 "swept": parsed.get("swept"),
                 "reembed_jobs": parsed.get("reembed_jobs"),
                 "pages": parsed.get("pages"),
+                "failed_skipped": parsed.get("failed_skipped", "0"),
             }
         )
