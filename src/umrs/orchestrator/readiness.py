@@ -25,16 +25,20 @@ from .role_probes import FIXTURE_DIR_ENV, ROLE_PROBES, run_role_probe
 logger = logging.getLogger(__name__)
 
 
-# Job ids whose endpoint was torn down while a readiness poll was running
+# Job ids whose endpoint was torn down while a readiness poll was running.
+# Entries are created only for registered polls and consumed by that poll.
 # (live rccs 2026-09-24: `r4 endpoint down` deprovisioned job 387426, yet the
 # poller kept probing it for 33+ minutes until its own timeout).
 _CANCELLED_JOBS: set[str] = set()
+_ACTIVE_READINESS_POLLS: dict[str, int] = {}
 
 
 def cancel_readiness(job_id: str) -> None:
     """Stop any in-flight readiness poll for ``job_id`` at its next attempt."""
     if job_id:
-        _CANCELLED_JOBS.add(str(job_id))
+        normalized_job_id = str(job_id)
+        if _ACTIVE_READINESS_POLLS.get(normalized_job_id, 0) > 0:
+            _CANCELLED_JOBS.add(normalized_job_id)
 
 
 # The delay is capped at max_delay_sec anyway; capping the exponent keeps
@@ -542,11 +546,20 @@ class ReadinessPoller:
                 liveness,
             )
         )
-
-        while True:
-            ready_result = await self._poll_ready_once(poll)
-            if ready_result is not None:
-                return ready_result
+        job_id = str(job_id)
+        _ACTIVE_READINESS_POLLS[job_id] = _ACTIVE_READINESS_POLLS.get(job_id, 0) + 1
+        try:
+            while True:
+                ready_result = await self._poll_ready_once(poll)
+                if ready_result is not None:
+                    return ready_result
+        finally:
+            active_count = _ACTIVE_READINESS_POLLS[job_id] - 1
+            if active_count:
+                _ACTIVE_READINESS_POLLS[job_id] = active_count
+            else:
+                del _ACTIVE_READINESS_POLLS[job_id]
+                _CANCELLED_JOBS.discard(job_id)
 
     def _start_poll(self, target: _ReadinessTarget) -> _ReadinessPoll:
         return _ReadinessPoll(
