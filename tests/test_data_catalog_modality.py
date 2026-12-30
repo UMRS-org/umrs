@@ -317,6 +317,23 @@ def test_xlsx_extracts_shared_inline_and_numeric_cells():
     assert tags == []
 
 
+def test_xlsx_formula_without_cached_value_remains_searchable():
+    content = _xlsx_bytes(
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<sheetData><row r="1">'
+        b'<c r="A1"><f>SUM(A2:A3)</f></c>'
+        b'<c r="B1"><f/></c>'
+        b'<c r="C1"><f>SUM(A2:A3)</f><v>6</v></c>'
+        b"</row></sheetData></worksheet>"
+    )
+
+    summary, text, tags = extract_content("formulas.xlsx", content)
+
+    assert text == "=SUM(A2:A3)\t\t6"
+    assert summary == "=SUM(A2:A3) 6"
+    assert tags == []
+
+
 def test_xlsx_text_uses_the_document_cap(monkeypatch):
     monkeypatch.setenv("UMRS_DATA_CATALOG_MAX_DOCUMENT_TEXT_CHARS", "1000")
     content = _xlsx_bytes(
