@@ -59,11 +59,15 @@ class VideoStep(Step):
             try:
                 raw = ctx.download_bytes(key)
             except Exception as exc:
-                logger.warning("VideoStep: failed to read %s: %s", key, exc)
-                continue
+                raise RuntimeError(f"VideoStep: failed to read {key}: {exc}") from exc
 
             source_sha256 = hashlib.sha256(raw).hexdigest()
-            frames = self._extract_frames(raw, key)
+            try:
+                frames = self._extract_frames(raw, key)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"VideoStep: failed to extract frames for {key}: {exc}"
+                ) from exc
 
             for frame_idx, frame_data in enumerate(frames):
                 frame_key = self._frame_key(key, frame_idx)
@@ -114,12 +118,7 @@ class VideoStep(Step):
 
             output_pattern = os.path.join(tmpdir, "frame_%05d.jpg")
 
-            cmd = [self.ffmpeg_path, "-i", input_path]
-            cmd.extend(["-vf", f"fps={self.fps}"])
-            if self.width:
-                cmd.extend(["-vf", f"scale={self.width}:-1,fps={self.fps}"])
-            cmd.extend(["-frames:v", str(self.max_frames)])
-            cmd.extend([output_pattern])
+            cmd = self._ffmpeg_command(input_path, output_pattern)
 
             try:
                 subprocess.run(
@@ -131,16 +130,11 @@ class VideoStep(Step):
             except FileNotFoundError:
                 logger.warning("VideoStep: ffmpeg not found, returning mock frames")
                 return [self._mock_frame(source_key, idx) for idx in range(3)]
-            except subprocess.TimeoutExpired:
-                logger.warning("VideoStep: ffmpeg timed out for %s", source_key)
-                return []
-            except subprocess.CalledProcessError as exc:
-                logger.warning(
-                    "VideoStep: ffmpeg failed for %s: %s",
-                    source_key,
-                    exc.stderr.decode("utf-8", errors="replace")[:500],
-                )
-                return []
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                details = getattr(exc, "stderr", str(exc))
+                raise RuntimeError(
+                    f"VideoStep: ffmpeg failed for {source_key}: {details}"
+                ) from exc
 
             frames: list[bytes] = []
             for fname in sorted(os.listdir(tmpdir)):
@@ -149,6 +143,15 @@ class VideoStep(Step):
                         frames.append(f.read())
 
             return frames
+
+    def _ffmpeg_command(self, input_path: str, output_pattern: str) -> list[str]:
+        cmd = [self.ffmpeg_path, "-i", input_path]
+        cmd.extend(["-vf", f"fps={self.fps}"])
+        if self.width:
+            cmd.extend(["-vf", f"scale={self.width}:-1,fps={self.fps}"])
+        cmd.extend(["-frames:v", str(self.max_frames)])
+        cmd.extend([output_pattern])
+        return cmd
 
     def _mock_frame(self, source_key: str, idx: int) -> bytes:
         """Return a mock JPEG frame for testing."""
