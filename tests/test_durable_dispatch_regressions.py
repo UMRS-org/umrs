@@ -149,7 +149,7 @@ class TestKnowledgeExportDispatch:
         from umrs.jobs.models import JobType
 
         assert JobType.KNOWLEDGE_EXPORT not in _UNDISPATCHABLE_JOB_TYPES
-        assert JobType.EMBEDDING_BATCH in _UNDISPATCHABLE_JOB_TYPES
+        assert JobType.EMBEDDING_BATCH not in _UNDISPATCHABLE_JOB_TYPES
 
     def test_export_accepted_by_dispatch_guard(self):
         from umrs.api.jobs import _enforce_dispatchable_job_type
