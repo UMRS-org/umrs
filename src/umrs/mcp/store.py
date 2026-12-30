@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any, TypeVar
 
 import psycopg2
@@ -608,36 +608,40 @@ class MCPServerStore:
     def list_tools(
         self,
         server_name: str | None = None,
+        visible_server_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """
-        List all tools, optionally filtered by server name.
+        List tools, optionally filtered by server name and visible server ids.
 
         Returns list of tool dicts with server name attached.
         """
+        visible_ids = (
+            None if visible_server_ids is None else list(visible_server_ids)
+        )
+        if visible_ids is not None and not visible_ids:
+            return []
 
         def _select(cur) -> list[dict[str, Any]]:
+            clauses = []
+            params: list[Any] = []
             if server_name:
-                cur.execute(
-                    """
-                    SELECT t.name, t.description, t.input_schema, s.name as server_name,
-                           s.server_id
-                    FROM mcp_tools t
-                    JOIN mcp_servers s ON t.server_id = s.server_id
-                    WHERE s.name = %s
-                    ORDER BY t.name
-                    """,
-                    (server_name,),
-                )
-            else:
-                cur.execute(
-                    """
-                    SELECT t.name, t.description, t.input_schema, s.name as server_name,
-                           s.server_id
-                    FROM mcp_tools t
-                    JOIN mcp_servers s ON t.server_id = s.server_id
-                    ORDER BY t.name
-                    """
-                )
+                clauses.append("s.name = %s")
+                params.append(server_name)
+            if visible_ids is not None:
+                clauses.append("s.server_id = ANY(%s)")
+                params.append(visible_ids)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            cur.execute(
+                f"""
+                SELECT t.name, t.description, t.input_schema, s.name as server_name,
+                       s.server_id
+                FROM mcp_tools t
+                JOIN mcp_servers s ON t.server_id = s.server_id
+                {where}
+                ORDER BY t.name
+                """,
+                params,
+            )
             return [
                 {
                     "name": row[0],

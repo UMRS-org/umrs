@@ -55,9 +55,13 @@ class MockMCPStore:
                     return s
         return None
 
-    def list_tools(self, server_name=None):
+    def list_tools(self, server_name=None, visible_server_ids=None):
         tools = []
         for s in self._servers:
+            if server_name is not None and s.name != server_name:
+                continue
+            if visible_server_ids is not None and s.server_id not in visible_server_ids:
+                continue
             for t in s.tools:
                 tools.append(
                     {

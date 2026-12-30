@@ -84,6 +84,7 @@ class _Store:
 
     def __init__(self, servers: list[MCPServer]):
         self.rows = {(s.project_id or "", s.name): s for s in servers}
+        self.tool_queries = []
 
     def register_server(self, *, name, url, project_id=None, **_kw):
         row = _server(name, project_id, "t", seq=len(self.rows) + 1)
@@ -111,11 +112,13 @@ class _Store:
     def list_servers(self, **_filters):
         return list(self.rows.values())
 
-    def list_tools(self, server_name=None):
+    def list_tools(self, server_name=None, visible_server_ids=None):
+        self.tool_queries.append((server_name, visible_server_ids))
         return [
             {"name": t.name, "description": "", "inputSchema": {}, "server": s.name}
             | {"server_id": s.server_id}
             for s in self.rows.values()
+            if visible_server_ids is None or s.server_id in visible_server_ids
             if server_name in (None, s.name)
             for t in s.tools
         ]
@@ -222,6 +225,27 @@ def test_tool_listing_hides_a_foreign_row_sharing_a_visible_name(api):
     _register(api, "default-rag", _headers("bob", "proj-b"))
     resp = api.client.get(f"{PREFIX}/tools", headers=_headers("alice", "proj-a"))
     assert sorted(t["name"] for t in resp.json() if t["server"] == "default-rag") == ["search"]
+
+
+def test_tool_listing_queries_only_visible_server_ids(api):
+    foreign = _server("default-rag", "proj-b", "foreign-search", 4)
+    api.store.rows[("proj-b", "default-rag")] = foreign
+
+    resp = api.client.get(
+        f"{PREFIX}/tools?server=default-rag", headers=_headers("alice", "proj-a")
+    )
+
+    assert resp.status_code == 200
+    assert api.store.tool_queries == [
+        (
+            "default-rag",
+            {"mcp-global-default-rag", "mcp-proj-a-a-tools"},
+        )
+    ]
+    assert foreign.server_id not in api.store.tool_queries[0][1]
+    assert [(t["name"], t["server"]) for t in resp.json()] == [
+        ("search", "default-rag")
+    ]
 
 
 # ── #27 tool calls pinned to a server, picked among visible servers ─────────
