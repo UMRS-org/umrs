@@ -29,7 +29,7 @@ from .typed_errors import PlatformError, raise_typed
 router = APIRouter(prefix="/umrs/admin/usage", tags=["admin-usage"])
 
 MAX_DAYS = 90
-MAX_ROWS = 2000
+PAGE_SIZE = 2000  # a database read bound, not a result ceiling
 
 _SQL = """
 SELECT {column},
@@ -42,7 +42,7 @@ SELECT {column},
  WHERE origin = 'infer_proxy' AND venue = %s AND event_time >= %s{filters}
  GROUP BY 1, 2
  ORDER BY 2 DESC, 1
- LIMIT {limit}
+ LIMIT %s OFFSET %s
 """
 
 
@@ -60,7 +60,7 @@ def _query(user: str, project: str) -> tuple[str, str, list[str]]:
             filters += f" AND {column} = %s"
             values.append(value)
     column = "project_id" if scope == "project" else "user_id"
-    sql = _SQL.format(column=column, filters=filters, limit=MAX_ROWS)
+    sql = _SQL.format(column=column, filters=filters)
     return scope, sql, values
 
 
@@ -73,12 +73,19 @@ def usage_rows(
     zone = day_zone(_zone_name())
     start, _end = day_window(time.time() - 86400 * (days - 1), zone)
     scope, sql, values = _query(user, project)
+    fetched = []
+    offset = 0
     conn = pool.getconn()
     try:
         with conn:
             with conn.cursor() as cur:
-                cur.execute(sql, (str(zone), venue, start, *values))
-                fetched = cur.fetchall()
+                while True:
+                    cur.execute(sql, (str(zone), venue, start, *values, PAGE_SIZE, offset))
+                    page = cur.fetchall()
+                    fetched.extend(page)
+                    if len(page) < PAGE_SIZE:
+                        break
+                    offset += PAGE_SIZE
     finally:
         pool.putconn(conn)
     return scope, [_row(scope, r) for r in fetched or []]
