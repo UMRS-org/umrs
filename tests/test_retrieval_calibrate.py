@@ -209,8 +209,62 @@ def test_null_reads_use_registered_space_predicate():
     assert "e.model_name = %s" not in count[0] + probe[0]
     assert "(e.embedding)::vector(3)" in probe[0]
     assert "(t.v::vector)::vector(3)" in probe[0]
-    assert count[1] == ("text", *probe[1][:-2])
+    assert count[1] == probe[1][:-2]
     assert (probe[1][-2], len(probe[1][-1])) == (list(range(30)), 30)
+
+
+def _assert_modality_count_reads(pools):
+    calls = [
+        (sql, params)
+        for pool in pools
+        for sql, params in pool.calls
+        if sql.startswith("SELECT count(*)")
+    ]
+    scope_params = ("p1", "", [])
+    assert [params for _sql, params in calls] == [
+        ("text", *scope_params),
+        ("text", *scope_params),
+        ("image", *scope_params),
+    ]
+    assert all("e.modality = %s" in sql for sql, _params in calls)
+
+
+def _assert_modality_probe_reads(pools):
+    calls = [
+        (sql, params)
+        for pool in pools
+        for sql, params in pool.calls
+        if "unnest(" in sql
+    ]
+    assert len(calls) == 2
+    literals = ["[1.0," + repr(float(i)) + "]" for i in range(30)]
+    scope_params = ("p1", "", [])
+    for (sql, params), modality in zip(calls, ("text", "image"), strict=True):
+        assert "e.modality = %s" in sql
+        assert params == (modality, *scope_params, list(range(30)), literals)
+
+
+def test_modality_scopes_null_calibration():
+    model = "/models/e5-base-v2"
+    text_spec, image_spec = _spec(modality="text"), _spec(modality="image")
+    text_pool = _Pool()
+    image_pool = _Pool(cosines=_other_cosines())
+    encode = _Encoder(model=model)
+
+    text_null = null_for(text_pool, text_spec, encode, model)
+    assert null_for(text_pool, text_spec, encode, model) is text_null
+    image_null = null_for(image_pool, image_spec, encode, model)
+
+    assert (text_null is not None, image_null is not None) == (True, True)
+    assert image_null is not text_null
+    assert image_null.mu > text_null.mu
+    assert encode.computed == 2  # the cached text null was not reused for image
+    text_key = calibrate.scope_key(text_spec, model, 500)
+    image_key = calibrate.scope_key(image_spec, model, 500)
+    assert image_key != text_key
+    assert image_key == (*text_key, "image")
+    _assert_modality_count_reads((text_pool, image_pool))
+    _assert_modality_probe_reads((text_pool, image_pool))
 
 
 def test_the_cache_separates_resolved_spaces_with_the_same_model_basename():
