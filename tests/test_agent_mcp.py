@@ -992,6 +992,62 @@ def test_invalid_workflow_policy_fails_mutation_closed(tmp_path, monkeypatch):
     assert len(transport.calls) == 1
 
 
+@pytest.mark.parametrize(
+    "location",
+    [
+        "read_only",
+        "defaults",
+        "defaults_container",
+        "project",
+        "agent",
+        "projects_container",
+        "agents_container",
+    ],
+)
+@pytest.mark.parametrize(
+    "value", ["false", "true", 0, 1, None, [], ["false"], {}, {"enabled": True}]
+)
+def test_non_boolean_read_only_policy_fails_closed(
+    tmp_path, monkeypatch, location, value
+):
+    allowed, archive = _workflow_archive(tmp_path)
+    monkeypatch.setenv("UMRS_MCP_UPLOAD_ROOTS", str(allowed))
+    monkeypatch.setenv("UMRS_MCP_AGENT_ID", "agent-1")
+    arguments = _read_only_mutation_arguments(archive)
+    arguments["workflow_run"]["project_id"] = "project-1"
+    policy_data = {
+        "read_only": False,
+        "defaults": {"run": True},
+        "projects": {"project-1": {"run": True}},
+        "agents": {"agent-1": {"run": True}},
+    }
+    if location == "read_only":
+        policy_data["read_only"] = value
+    elif location == "defaults_container":
+        policy_data["defaults"] = [["run", value]]
+    elif location == "defaults":
+        policy_data["defaults"]["run"] = value
+    elif location == "projects_container":
+        policy_data["projects"] = [["project-1", {"run": value}]]
+    elif location == "agents_container":
+        policy_data["agents"] = [["agent-1", {"run": value}]]
+    elif location == "project":
+        policy_data["projects"]["project-1"]["run"] = value
+    else:
+        policy_data["agents"]["agent-1"]["run"] = value
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps(policy_data), encoding="utf-8")
+    monkeypatch.setenv("UMRS_WORKFLOW_POLICY_FILE", str(policy))
+    transport = FakeTransport()
+    server = _server(transport)
+
+    _assert_mutations_denied(server, transport, arguments)
+
+    allowed_result = server.call_tool("workflow_list", {})
+    assert allowed_result.is_error is False
+    assert len(transport.calls) == 1
+
+
 def _read_only_mutation_arguments(archive):
     return {
         "job_cancel": {"job_id": "job-1"},
