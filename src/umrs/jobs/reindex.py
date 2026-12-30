@@ -236,6 +236,7 @@ def _pass(job: Job, conn, spec: dict) -> _PassTotals:
     """One keyset-paged pass over the project's stale, unheld artifacts:
     one KNOWLEDGE_EMBED job per (graph, page); stops at the first short or
     empty page."""
+    _require_unambiguous_modality(conn, spec)
     _require_registered_modality(conn, spec)
     limit = int(spec.get("batch_limit", 500))
     totals, after = _PassTotals(), None
@@ -263,6 +264,21 @@ def _require_registered_modality(conn, spec: dict) -> None:
         raise EmbeddingMetadataError(
             f"KNOWLEDGE_REINDEX modality {modality!r} is not declared by active "
             f"embedding space {space.space_id!r} for model {target_model!r}"
+        )
+
+
+def _require_unambiguous_modality(conn, spec: dict) -> None:
+    """Refuse an unscoped sweep of a space declaring multiple modalities."""
+    if spec.get("modality") is not None:
+        return
+    target_model = spec["target_model"]
+    space = require_space(target_model, embedding_space_store.list_spaces(conn))
+    if len(space.modalities) > 1:
+        raise EmbeddingMetadataError(
+            "KNOWLEDGE_REINDEX modality is required when active embedding "
+            f"space {space.space_id!r} for model {target_model!r} declares "
+            f"multiple modalities {space.modalities!r}; specify modality to "
+            "scope the sweep"
         )
 
 
