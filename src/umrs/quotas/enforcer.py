@@ -346,9 +346,9 @@ class QuotaEnforcer:
     def _cost_denial(
         self, caller: _Caller, raw_limit: Any, *, scope: str = "user"
     ) -> QuotaDenial | None:
-        if raw_limit is None:
-            return None
         subject = caller.project if scope == "project" else caller.user
+        if raw_limit is None or (scope == "project" and not subject):
+            return None
         start, end = day_window(self._clock(), self._zone)
         try:
             limit = _usd_limit(raw_limit)
