@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .step_executor import StepExecutionError
+from .step_executor import EXECUTOR_TOPOLOGY_METADATA_KEY, StepExecutionError
 
 #: ``{"person", "project_id"}`` of the run, set by the workflow runner.
 LEDGER_METADATA_KEY = "hpc_ledger"
@@ -63,10 +63,37 @@ def service_unit(job: Any, ctx: Any) -> Any:
     )
 
 
+def whole_allocation(partition: dict[str, Any], nodes: int) -> dict[str, Any]:
+    """*partition*'s K4 price for an allocation of *nodes* nodes. An
+    exclusive partition is charged by the whole node, and its ``max_cpus``
+    and ``max_gpus`` are one node's: a step of several nodes holds that many
+    of them, so pricing it as one node would reserve too little."""
+    if nodes <= 1 or not partition.get("exclusive"):
+        return partition
+    return {
+        **partition,
+        "max_cpus": int(partition["max_cpus"]) * nodes,
+        "max_gpus": int(partition["max_gpus"]) * nodes,
+    }
+
+
+def _node_count(ctx: Any) -> int:
+    """The nodes of the step's typed topology (ADR-139 D-3); 1 without one.
+    The executor has already refused a value that is not a topology."""
+    from umrs.pipeline_sdk.topology import StepTopology
+
+    raw = (ctx.metadata or {}).get(EXECUTOR_TOPOLOGY_METADATA_KEY)
+    return 1 if raw is None else StepTopology.from_step(raw).node_count
+
+
 def service_pending(
     job: Any, ctx: Any, cpus: int, gpus: int, seconds: int, *, partition: Any = None
 ) -> None:
-    """The binding write before ``submit``; a refusal sends nothing."""
+    """The binding write before ``submit``; a refusal sends nothing.
+
+    *cpus* and *gpus* are the whole allocation's. The partition's capacity is
+    asked per node and multiplied back, so a step of several nodes on an
+    exclusive partition reserves every node it holds."""
     from umrs.hpc_accounts.usage_ledger import (
         LedgerRefused,
         estimate,
@@ -74,7 +101,10 @@ def service_pending(
         write_pending,
     )
 
-    priced = requested_partition(partition, cpus=cpus, gpus=gpus)
+    nodes = _node_count(ctx)
+    priced = whole_allocation(
+        requested_partition(partition, cpus=cpus // nodes, gpus=gpus // nodes), nodes
+    )
     try:
         write_pending(
             service_unit(job, ctx),
@@ -122,4 +152,5 @@ __all__ = [
     "service_settle",
     "service_unit",
     "staged_attempt_id",
+    "whole_allocation",
 ]

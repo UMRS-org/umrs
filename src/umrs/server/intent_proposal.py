@@ -312,16 +312,96 @@ def _resources(req: ProposalRequest, step: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _topology_partition(req: ProposalRequest, topology: Any) -> str:
+    """The partition a typed step is priced on: the first of the lane's
+    candidates whose profile can run *topology*, which is the one the step
+    lane takes unless Slurm promises an earlier start elsewhere. When none
+    can, the lane will refuse the step before it reserves anything; that
+    refusal stays the lane's, so nothing is raised here and the first
+    candidate prices the whole allocation. A run whose price then exceeds
+    the budget is still refused for the budget."""
+    from umrs.server.step_topology_lane import partition_refusal
+
+    names = list(req.profile["partitions"])
+    if not names:
+        raise IntentInvalid("resource_not_allowed", "the profile has no partition")
+    profile_of = req.site.get_partition_profile
+    fits = (n for n in names if not partition_refusal(n, profile_of(n), topology))
+    return next(fits, names[0])
+
+
+def _typed_resources(
+    req: ProposalRequest, step: dict[str, Any], resolved: dict[str, Any]
+) -> dict[str, Any]:
+    """A step with typed resources (ADR-139 D-3) is one allocation of
+    ``node_count`` nodes: priced whole, as the step lane's ledger write
+    charges it, not as one GPU on the first partition that fits."""
+    from umrs.pipeline_sdk.topology import TOPOLOGY_KEYS, StepTopology
+    from umrs.server.step_topology_lane import ledger_request
+
+    _check_model_gpu(step, req.profile)
+    topology = StepTopology(**{key: resolved[key] for key in TOPOLOGY_KEYS})
+    name = _topology_partition(req, topology)
+    part = req.profile["partitions"][name]
+    cpus, gpus = ledger_request(topology)
+    return {
+        "partition": name,
+        "cpus": cpus,
+        "mem": str(req.site.step_executor.memory or "") if part["mem"] else "",
+        "gpus": gpus,
+        "time": _time(step, part),
+        "nodes": topology.node_count,
+    }
+
+
+def _ledgered_steps(
+    req: ProposalRequest,
+) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+    """The steps a connected-HPC lane runs, each with its resolved topology
+    (None: untyped). Only those lanes write the usage ledger: a platform
+    step that runs in the server's own process reserves nothing, so it is
+    not GPU work of the budget. The lanes are read from the quote, the same
+    answer a plan signs. A workflow the quote refuses or cannot read is not
+    split by lane: every step is counted, as before, and the refusal stays
+    with the code that names it."""
+    from umrs.workflow_plans import quote_workflow
+
+    specs = [s for s in req.workflow_json.get("steps") or [] if isinstance(s, dict)]
+    try:
+        quote = quote_workflow(req.workflow_json, str(req.source_path or ""))
+        refused = bool(quote.refusal)
+    except ValueError:  # e.g. an endpoint policy the run handler refuses by name
+        refused = True
+    return _on_hpc_lane(specs, None if refused else quote.steps)
+
+
+def _on_hpc_lane(
+    specs: list[dict[str, Any]], quoted: Any
+) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+    """The steps whose quoted lane is an HPC lane (the quote keeps the
+    document's order, one row per step); every step, untyped, without a
+    quote (None)."""
+    from umrs.server.step_trust import HPC_LANES
+
+    if quoted is None:
+        return [(spec, None) for spec in specs]
+    rows = zip(specs, quoted, strict=True)
+    return [(spec, row.topology) for spec, row in rows if row.lane in HPC_LANES]
+
+
 def resource_estimates(req: ProposalRequest) -> list[dict[str, Any]]:
-    """The routed resources of each step, without signing or input I/O.
+    """The routed resources of each step the HPC lane runs, without signing
+    or input I/O.
 
     The service-account admission budget uses the same K4 choices as an
     intent/grant estimate, but must not inherit the gated lane's restrictions.
+    A typed step carries ``nodes`` beside them: its whole allocation.
     """
     return [
         _resources(req, step)
-        for step in req.workflow_json.get("steps") or []
-        if isinstance(step, dict)
+        if topology is None
+        else _typed_resources(req, step, topology)
+        for step, topology in _ledgered_steps(req)
     ]
 
 

@@ -2867,8 +2867,74 @@ def _refuse_unplanned_trigger(workflow_name: str, resolved: _ResolvedTrigger) ->
         )
 
 
-def _quote_resolved(workflow_name: str, resolved: _ResolvedTrigger) -> _Quoted:
-    """The run's quote; a workflow this site cannot run is a typed 409."""
+@dataclass(frozen=True)
+class _BudgetTarget:
+    """What the budget check reads of the run handler's target."""
+
+    entry: dict[str, Any]
+    workflow_json: dict[str, Any]
+    source_path: str
+
+
+def _refuse_over_budget_plan(
+    identity: Any,
+    resolved: _ResolvedTrigger,
+    target: Any,
+    params: dict[str, Any],
+) -> None:
+    """Refuse a plan whose run the dispatch would refuse for the project's
+    GPU-hour budget, with the dispatch's own check and its typed answers
+    (ADR-139 D-4): a person is not asked to approve a plan that cannot start.
+    It admits nothing and reserves nothing; the dispatch checks again, and
+    each step's ledger write is the binding one. A run that does not use the
+    HPC lane, or runs under the caller's own account (checked from its
+    signed intent or grant), is not checked here, as at the dispatch."""
+    from ..hpc_accounts.intents import IntentInvalid
+    from ..hpc_accounts.usage_ledger import BudgetExceeded, LedgerUnavailable
+    from ..server.grant_admission import check_service_run_budget
+    from ..server.hpc_user_work import is_user_account
+
+    if identity is None or is_user_account(identity):
+        return
+    run = {
+        "workflow": resolved.name,
+        "version": resolved.version or "",
+        "project": resolved.verified_project or "",
+        "principal": resolved.user_id,
+    }
+    try:
+        check_service_run_budget(target, identity, run, params)
+    except (BudgetExceeded, LedgerUnavailable) as exc:
+        name = exc.code.split(".", 1)[1]
+        raise_typed(PlatformError.hpcaccess(name, str(exc)), cause=exc)
+    except IntentInvalid as exc:
+        # Resources no partition of the site gives: a refusal, not a crash,
+        # audited as the dispatch audits the same code. A budget refusal is
+        # not a lane, image or HPC-identity refusal and is not in that stream.
+        from ..audit.step_events import emit_step_refusal
+
+        emit_step_refusal(
+            reason="intent_invalid",
+            stage="plan",
+            actor=resolved.user_id,
+            project_id=resolved.verified_project,
+            workflow_name=resolved.name,
+        )
+        raise_typed(
+            PlatformError.hpcaccess("intent_invalid", str(exc), reason=exc.reason),
+            cause=exc,
+        )
+
+
+def _quote_resolved(
+    workflow_name: str,
+    resolved: _ResolvedTrigger,
+    *,
+    budget_params: dict[str, Any] | None = None,
+) -> _Quoted:
+    """The run's quote; a workflow this site cannot run is a typed 409.
+    With *budget_params* (a plan: the run's parameters with its frozen
+    selection) the project's budget is checked as the dispatch checks it."""
     from ..workflow_plans import quote_workflow
 
     try:
@@ -2892,6 +2958,9 @@ def _quote_resolved(workflow_name: str, resolved: _ResolvedTrigger) -> _Quoted:
         )
         _plan_refusal("lane_unavailable", 409, quote.refusal)
     identity = _refuse_hpc_user_work(workflow_json, source_path, resolved)
+    if budget_params is not None:
+        target = _BudgetTarget(resolved.entry, workflow_json, source_path)
+        _refuse_over_budget_plan(identity, resolved, target, budget_params)
     from ..server.grant_admission import covering_grant_id
     from ..server.hpc_user_work import is_user_account
 
@@ -3140,7 +3209,12 @@ def plan_workflow(
     )
     resolved = _with_plan_graph(resolved)
     manifest = selection_api.frozen_manifest(_selection_workflow(resolved), resolved)
-    quoted = _quote_resolved(workflow_name, resolved)
+    # The dispatch counts a chunked selection's runs from the frozen manifest.
+    budget_params = {
+        **resolved.params,
+        selection_api.selection.RESERVED_PARAM: manifest,
+    }
+    quoted = _quote_resolved(workflow_name, resolved, budget_params=budget_params)
     quote = selection_api.batch_quote(quoted, manifest)
     policy = _project_plan_policy(resolved.project_id)
     plan_fields = _plan_fields(resolved, quote, manifest)
