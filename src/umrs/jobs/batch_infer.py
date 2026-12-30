@@ -450,8 +450,15 @@ class BatchInferBackend:
                     self._refresh_progress(ctx, rows, total, idx + 1)
             s3_key = await _upload_results(ctx, rows)
         except (DownloadCancelledError, asyncio.CancelledError):
-            s3_key = await _upload_partial_results(ctx, rows)
-            _record_partial_results(ctx, rows, s3_key)
+            try:
+                s3_key = await _upload_partial_results(ctx, rows)
+            except Exception:
+                logger.exception(
+                    "Could not upload partial results for cancelled attempt %s",
+                    ctx.attempt_id,
+                )
+            else:
+                _record_partial_results(ctx, rows, s3_key)
             raise
         except Exception:
             s3_key = await _upload_partial_results(ctx, rows)
