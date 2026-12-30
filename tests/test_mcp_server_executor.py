@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientSession, web
 from umrs.hosts import janitor
 from umrs.hosts.mcp_launch import (
     InlineMcpRuntime,
@@ -313,7 +313,7 @@ def test_an_address_other_than_loopback_is_not_recorded(site, tmp_path) -> None:
 
 
 @asynccontextmanager
-async def _loopback(redirect: bool = False):
+async def _loopback(redirect: bool = False, status: int = 200):
     """A loopback server; yields (port, the paths it was asked for)."""
     hits: list[str] = []
 
@@ -321,7 +321,7 @@ async def _loopback(redirect: bool = False):
         hits.append(request.path)
         if redirect and request.path == "/health":
             raise web.HTTPFound(location="/secret")
-        return web.json_response({"status": "ok"})
+        return web.json_response({"status": "ok"}, status=status)
 
     app = web.Application()
     app.router.add_route("*", "/{tail:.*}", handler)
@@ -388,6 +388,21 @@ async def test_a_redirect_from_an_instance_is_not_followed(site, tmp_path) -> No
         _podman, checker = _launched(site, tmp_path, port)
         ref = f"mcp_server|id=mcp-1|instance=127.0.0.1:{port}"
         await checker().check_status(_attempt(ref), _job())
+    assert hits == ["/health"]
+
+
+@pytest.mark.parametrize(
+    ("status", "healthy"),
+    [(200, True), (299, True), (302, False), (404, False), (500, False)],
+)
+@pytest.mark.asyncio
+async def test_health_endpoint_requires_a_success_status(status: int, healthy: bool) -> None:
+    async with (
+        _loopback(redirect=status == 302, status=status) as (port, hits),
+        ClientSession() as session,
+    ):
+        result = await mcp_executor.get_health(session, f"http://127.0.0.1:{port}")
+    assert result == (healthy, f"http {status}")
     assert hits == ["/health"]
 
 
