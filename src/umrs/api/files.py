@@ -1511,6 +1511,28 @@ def _provenance_of(
     return found.get((bucket, obj.key)) or legacy_record(bucket, obj.key, "")
 
 
+def _emit_tree_audit(
+    result: ListObjectsResponse, actor: str | None, project_id: str
+) -> None:
+    """Audit a completed folder-shaped listing without changing its response."""
+    if result.delimiter != "/":
+        return
+    from umrs.audit.security_events import emit_data
+
+    emit_data(
+        "data.tree",
+        actor=actor or "",
+        project_id=project_id,
+        outcome="success",
+        bucket=result.bucket,
+        prefix=result.prefix,
+        delimiter=result.delimiter,
+        object_count=len(result.objects),
+        prefix_count=len(result.prefixes),
+        has_next=result.next_token is not None,
+    )
+
+
 @router.get(
     "/list",
     response_model=ListObjectsResponse,
@@ -1547,7 +1569,7 @@ async def list_owned_objects(
     objects = [_listed(item) for item in page.get("Contents") or []]
     if "provenance" in wanted:
         objects = await asyncio.to_thread(_with_provenance, request, bucket, objects)
-    return ListObjectsResponse(
+    result = ListObjectsResponse(
         bucket=bucket,
         prefix=kwargs["Prefix"],
         objects=objects,
@@ -1557,6 +1579,8 @@ async def list_owned_objects(
         if page.get("IsTruncated")
         else None,
     )
+    _emit_tree_audit(result, x_user_id, project_id)
+    return result
 
 
 @router.post(
