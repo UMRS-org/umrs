@@ -57,6 +57,13 @@ def test_sandbox_limits_container_processes():
     assert seen["argv"].count("--pids-limit=512") == 1
 
 
+def test_podman_profile_uses_bounded_noexec_scratch():
+    argv = es.build_argv(CONFIG)
+    scratch = [arg for arg in argv if arg.startswith("--tmpfs=/tmp")]
+
+    assert scratch == ["--tmpfs=/tmp:size=1g,noexec,nosuid,nodev"]
+
+
 def test_config_is_a_site_opt_in(monkeypatch):
     monkeypatch.delenv(es.SANDBOX_ENV, raising=False)
     assert es.sandbox_config_from_env("/m") is None

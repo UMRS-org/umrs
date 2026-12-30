@@ -172,7 +172,7 @@ def build_argv(
         "--network=none",
         "--read-only",
         "--pids-limit=512",
-        "--tmpfs=/tmp",
+        "--tmpfs=/tmp:size=1g,noexec,nosuid,nodev",
         "--security-opt=no-new-privileges",
         "--cap-drop=all",
         f"--memory={config.memory}",
