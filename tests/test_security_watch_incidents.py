@@ -168,6 +168,38 @@ def test_incident_list_filters_and_redacted_group(incident_pg: Any) -> None:
     assert store.list(severity="critical") == []
 
 
+def _record_page_incidents(store: IncidentStore) -> list[Any]:
+    incidents = []
+    for index in range(4):
+        incident, created = store.record_hit(
+            venue="rccs",
+            rules_version="v1",
+            hit=_hit(group=f"page-{index}", last_ts=4_100_000_000.0 + index),
+        )
+        assert created is True
+        incidents.append(incident)
+    return incidents
+
+
+def test_incident_list_pages_older_rows_with_offset(incident_pg: Any) -> None:
+    conn, _schema = incident_pg
+    store = IncidentStore(conn)
+    incidents = _record_page_incidents(store)
+
+    expected = [
+        incident.incident_id
+        for incident in sorted(incidents, key=lambda item: (-item.last_seen, item.incident_id))
+    ]
+    first = store.list(limit=2)
+    second = store.list(limit=2, offset=2)
+
+    assert [incident.incident_id for incident in first] == expected[:2]
+    assert [incident.incident_id for incident in second] == expected[2:]
+    assert {incident.incident_id for incident in first}.isdisjoint(
+        incident.incident_id for incident in second
+    )
+
+
 def _verdict(*, severity: str = "low", needs_human: bool = True) -> Any:
     return SimpleNamespace(
         misuse="unknown",
