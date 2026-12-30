@@ -404,3 +404,167 @@ def test_valid_conversion_parameters_keep_existing_commands():
         "--scale",
         "0.5",
     ]
+
+
+def test_lora_manifest_serialization_does_not_require_a_command_adapter_path():
+    config = ConversionConfig(conversion_type=ConversionType.MERGE_LORA)
+    manifest = ConversionPipeline.build_result_manifest(
+        config,
+        SOURCE_SHA256,
+        [{"path": "model.bin", "sha256": OUTPUT_SHA256, "size_bytes": 1}],
+    )
+    assert manifest["config"]["conversion_type"] == "merge_lora"
+    with pytest.raises(ValueError, match="adapter path"):
+        ConversionPipeline.generate_container_command(config)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "conversion_type", "message"),
+    [
+        ("bits", 3, ConversionType.AWQ, "bits"),
+        ("bits", True, ConversionType.AWQ, "bits"),
+        ("bits", 4.0, ConversionType.AWQ, "bits"),
+        ("group_size", 0, ConversionType.AWQ, "group_size"),
+        ("group_size", -1, ConversionType.GPTQ, "group_size"),
+        ("group_size", True, ConversionType.AWQ, "group_size"),
+        ("group_size", 128.0, ConversionType.AWQ, "group_size"),
+        ("awq_version", "invalid", ConversionType.AWQ, "awq_version"),
+        ("awq_version", None, ConversionType.AWQ, "awq_version"),
+        ("gptq_damp_percent", 0, ConversionType.GPTQ, "gptq_damp_percent"),
+        ("gptq_damp_percent", float("nan"), ConversionType.GPTQ, "gptq_damp_percent"),
+        ("gptq_damp_percent", float("inf"), ConversionType.GPTQ, "gptq_damp_percent"),
+        ("gptq_damp_percent", True, ConversionType.GPTQ, "gptq_damp_percent"),
+        ("gguf_type", "not-a-type", ConversionType.GGUF, "gguf_type"),
+        ("gguf_vocab_type", "not-a-vocab", ConversionType.GGUF, "gguf_vocab_type"),
+        ("min_gpu_memory_gb", 0, ConversionType.AWQ, "min_gpu_memory_gb"),
+        ("min_gpu_memory_gb", -1, ConversionType.AWQ, "min_gpu_memory_gb"),
+        ("min_gpu_memory_gb", float("nan"), ConversionType.AWQ, "min_gpu_memory_gb"),
+        ("min_gpu_memory_gb", float("inf"), ConversionType.AWQ, "min_gpu_memory_gb"),
+        ("min_gpu_memory_gb", True, ConversionType.AWQ, "min_gpu_memory_gb"),
+        ("min_gpu_memory_gb", "24", ConversionType.AWQ, "min_gpu_memory_gb"),
+        ("estimated_time_minutes", 0, ConversionType.AWQ, "estimated_time_minutes"),
+        ("estimated_time_minutes", -1, ConversionType.AWQ, "estimated_time_minutes"),
+        ("estimated_time_minutes", True, ConversionType.AWQ, "estimated_time_minutes"),
+        ("estimated_time_minutes", 1.5, ConversionType.AWQ, "estimated_time_minutes"),
+        ("estimated_time_minutes", "60", ConversionType.AWQ, "estimated_time_minutes"),
+    ],
+)
+def test_conversion_config_rejects_invalid_quantization_parameters(
+    field, value, conversion_type, message
+):
+    config = replace(_config(), conversion_type=conversion_type, **{field: value})
+
+    with pytest.raises(ValueError, match=message):
+        config.validate()
+    with pytest.raises(ValueError, match=message):
+        ConversionPipeline.generate_container_command(config)
+
+
+def test_conversion_config_rejects_invalid_serialized_values():
+    data = _config().to_dict()
+    data["min_gpu_memory_gb"] = False
+    with pytest.raises(ValueError, match="min_gpu_memory_gb"):
+        ConversionConfig.from_dict(data)
+
+    config = replace(_config(), estimated_time_minutes=0)
+    with pytest.raises(ValueError, match="estimated_time_minutes"):
+        config.to_dict()
+
+
+def test_conversion_resource_estimate_is_deterministic_and_documents_assumptions(
+    monkeypatch,
+):
+    def fail_io(*args, **kwargs):
+        raise AssertionError("resource estimation must not perform I/O or subprocesses")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", fail_io)
+        patch.setattr(Path, "stat", fail_io)
+        first = ConversionPipeline.estimate_resources(
+            ConversionType.AWQ,
+            source_size_bytes=10 * 1024**3,
+            parameter_count=7_000_000_000,
+        )
+        second = ConversionPipeline.estimate_resources(
+            ConversionType.AWQ,
+            source_size_bytes=10 * 1024**3,
+            parameter_count=7_000_000_000,
+        )
+
+    assert first == second
+    assert first["requires_gpu"] is True
+    assert first["gpu_required"] is True
+    assert first["estimated_memory_gb"] > 0
+    assert first["min_gpu_memory_gb"] >= first["estimated_memory_gb"]
+    assert first["estimated_time_minutes"] > 0
+    assert first["estimated_output_size_bytes"] == 10 * 1024**3 // 4
+
+
+def test_conversion_resource_estimate_documents_assumptions():
+    estimate = ConversionPipeline.estimate_resources(
+        ConversionType.AWQ,
+        source_size_bytes=10 * 1024**3,
+        parameter_count=7_000_000_000,
+    )
+
+    assert estimate["assumptions"] == {
+        "source_size_bytes": 10 * 1024**3,
+        "parameter_count": 7_000_000_000,
+        "working_copy_bytes_per_parameter": 4,
+        "memory_safety_factor": 1.2,
+        "fixed_overhead_gib": 2,
+        "time_base_minutes_per_10_gib": 60,
+        "hardware_performance_measured": False,
+    }
+
+
+def test_conversion_resource_estimate_honors_configured_lower_bounds():
+    configured = replace(
+        _config(),
+        min_gpu_memory_gb=100,
+        estimated_time_minutes=300,
+    ).estimate_resources(
+        source_size_bytes=10 * 1024**3,
+        parameter_count=7_000_000_000,
+    )
+
+    assert configured["min_gpu_memory_gb"] == 100
+    assert configured["estimated_time_minutes"] == 300
+
+
+@pytest.mark.parametrize("conversion_type", [ConversionType.AWQ, ConversionType.GPTQ])
+def test_conversion_resource_estimate_uses_configured_quantization_bits(conversion_type):
+    source_size_bytes = 10 * 1024**3
+    inputs = {
+        "source_size_bytes": source_size_bytes,
+        "parameter_count": 7_000_000_000,
+    }
+    four_bit = replace(_config(), conversion_type=conversion_type, bits=4)
+    eight_bit = replace(_config(), conversion_type=conversion_type, bits=8)
+
+    four_estimate = four_bit.estimate_resources(**inputs)
+    eight_estimate = eight_bit.estimate_resources(**inputs)
+
+    assert four_estimate["estimated_output_size_bytes"] == source_size_bytes // 4
+    assert eight_estimate["estimated_output_size_bytes"] == source_size_bytes // 2
+    assert eight_estimate["estimated_memory_gb"] > four_estimate["estimated_memory_gb"]
+    assert eight_estimate["estimated_time_minutes"] > four_estimate["estimated_time_minutes"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("source_size_bytes", 0),
+        ("source_size_bytes", True),
+        ("source_size_bytes", float("nan")),
+        ("parameter_count", 0),
+        ("parameter_count", -1),
+        ("parameter_count", True),
+        ("parameter_count", 1.5),
+    ],
+)
+def test_conversion_resource_estimate_rejects_invalid_inputs(field, value):
+    inputs = {"source_size_bytes": 1024, "parameter_count": 100}
+    inputs[field] = value
+    with pytest.raises(ValueError, match=field):
+        ConversionPipeline.estimate_resources(ConversionType.AWQ, **inputs)

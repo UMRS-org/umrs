@@ -27,12 +27,62 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from fractions import Fraction
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+_GIB = 1024**3
+_GGUF_TYPES = frozenset(
+    {
+        "f16",
+        "f32",
+        "q2_k",
+        "q3_k_l",
+        "q3_k_m",
+        "q3_k_s",
+        "q4_0",
+        "q4_1",
+        "q4_k_m",
+        "q4_k_s",
+        "q5_0",
+        "q5_1",
+        "q5_k_m",
+        "q5_k_s",
+        "q6_k",
+        "q8_0",
+        "q8_k",
+        "iq1_s",
+        "iq1_m",
+        "iq2_xxs",
+        "iq2_xs",
+        "iq2_s",
+        "iq3_xxs",
+        "iq3_s",
+        "iq4_nl",
+        "iq4_xs",
+        "bf16",
+        "tq1_0",
+        "tq2_0",
+    }
+)
+_GGUF_VOCAB_TYPES = frozenset(
+    {"none", "spm", "bpe", "hfft", "wpm", "ugm", "rwkv", "plamo2"}
+)
+
+
+def _is_finite_number(value: Any) -> bool:
+    """Return whether ``value`` is a supported, non-boolean finite number."""
+    if type(value) is int:
+        return True
+    return type(value) is float and math.isfinite(value)
+
+
+def _validate_positive_integer(value: Any, field_name: str) -> None:
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{field_name} must be a positive integer")
 
 
 def _validated_sha256(value: Any, field_name: str) -> str:
@@ -181,8 +231,18 @@ class ConversionConfig:
     min_gpu_memory_gb: float = 24.0
     estimated_time_minutes: int = 60
 
+    def validate(self) -> None:
+        """Validate this specification without performing any conversion work.
+
+        Validation is deliberately explicit rather than a dataclass
+        ``__post_init__`` hook: callers can still build a specification before
+        choosing the boundary at which it is consumed.
+        """
+        ConversionPipeline._validate_conversion_parameters(self)
+
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for job spec."""
+        self.validate()
         return {
             "conversion_type": self.conversion_type.value,
             "output_name": self.output_name,
@@ -206,8 +266,12 @@ class ConversionConfig:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ConversionConfig:
         """Create from dictionary."""
-        return cls(
-            conversion_type=ConversionType(data["conversion_type"]),
+        try:
+            conversion_type = ConversionType(data["conversion_type"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("conversion_type must be a supported conversion type") from exc
+        config = cls(
+            conversion_type=conversion_type,
             output_name=data.get("output_name"),
             keep_original=data.get("keep_original", True),
             bits=data.get("bits", 4),
@@ -224,6 +288,20 @@ class ConversionConfig:
             gpu_required=data.get("gpu_required", True),
             min_gpu_memory_gb=data.get("min_gpu_memory_gb", 24.0),
             estimated_time_minutes=data.get("estimated_time_minutes", 60),
+        )
+        config.validate()
+        return config
+
+    def estimate_resources(
+        self,
+        source_size_bytes: int,
+        parameter_count: int,
+    ) -> dict[str, Any]:
+        """Estimate resources using the pipeline's deterministic planning model."""
+        return ConversionPipeline.estimate_resources(
+            self,
+            source_size_bytes=source_size_bytes,
+            parameter_count=parameter_count,
         )
 
 
@@ -349,6 +427,8 @@ class ConversionPipeline:
             config = conversion_type
             conversion_type = config.conversion_type
             cls._validate_conversion_parameters(config)
+            if conversion_type == ConversionType.MERGE_LORA:
+                cls._validate_lora_adapter_path(config)
 
         if conversion_type not in cls.SUPPORTED_CONVERSIONS:
             return False
@@ -363,46 +443,96 @@ class ConversionPipeline:
     @classmethod
     def _validate_conversion_parameters(cls, config: ConversionConfig) -> None:
         """Reject parameters that cannot produce a meaningful command."""
+        if not isinstance(config.conversion_type, ConversionType):
+            raise ValueError("conversion_type must be a ConversionType")  # noqa: TRY004
+        cls._validate_resource_parameters(config)
         if config.conversion_type in [ConversionType.AWQ, ConversionType.GPTQ]:
             cls._validate_quantization_parameters(config)
+        elif config.conversion_type in {
+            ConversionType.GGUF,
+            ConversionType.GGUF_Q4_K_M,
+            ConversionType.GGUF_Q5_K_M,
+            ConversionType.GGUF_Q8_0,
+        }:
+            cls._validate_gguf_parameters(config)
         elif config.conversion_type == ConversionType.MERGE_LORA:
             cls._validate_lora_parameters(config)
 
     @staticmethod
+    def _validate_resource_parameters(config: ConversionConfig) -> None:
+        """Validate resource limits independently of conversion-specific fields."""
+        if not isinstance(config.keep_original, bool):
+            raise ValueError("keep_original must be a boolean")  # noqa: TRY004
+        if not isinstance(config.gpu_required, bool):
+            raise ValueError("gpu_required must be a boolean")  # noqa: TRY004
+        if not _is_finite_number(config.min_gpu_memory_gb) or config.min_gpu_memory_gb <= 0:
+            raise ValueError("min_gpu_memory_gb must be positive and finite")
+        if (
+            type(config.estimated_time_minutes) is not int
+            or config.estimated_time_minutes <= 0
+        ):
+            raise ValueError("estimated_time_minutes must be a positive integer")
+
+    @staticmethod
     def _validate_quantization_parameters(config: ConversionConfig) -> None:
-        if config.bits not in {4, 8}:
+        if type(config.bits) is not int or config.bits not in {4, 8}:
             raise ValueError("AWQ/GPTQ bits must be 4 or 8")
         if (
-            isinstance(config.group_size, bool)
-            or not isinstance(config.group_size, int)
+            type(config.group_size) is not int
             or config.group_size <= 0
         ):
             raise ValueError("AWQ/GPTQ group_size must be positive")
+        if not isinstance(config.use_exllama, bool):
+            raise ValueError("use_exllama must be a boolean")  # noqa: TRY004
+        if not isinstance(config.desc_act, bool):
+            raise ValueError("desc_act must be a boolean")  # noqa: TRY004
 
         if config.conversion_type == ConversionType.GPTQ:
             ConversionPipeline._validate_gptq_parameters(config)
+        elif config.conversion_type == ConversionType.AWQ:
+            ConversionPipeline._validate_awq_parameters(config)
+
+    @staticmethod
+    def _validate_awq_parameters(config: ConversionConfig) -> None:
+        if not isinstance(config.awq_version, str) or config.awq_version not in {
+            "gemm",
+            "gemv",
+        }:
+            raise ValueError("awq_version must be 'gemm' or 'gemv'")
 
     @staticmethod
     def _validate_gptq_parameters(config: ConversionConfig) -> None:
         if (
-            type(config.gptq_damp_percent) not in (int, float)
-            or not math.isfinite(config.gptq_damp_percent)
+            not _is_finite_number(config.gptq_damp_percent)
             or not 0 < config.gptq_damp_percent <= 1
         ):
-            raise ValueError("GPTQ damp percent must be finite and in the range (0, 1]")
+            raise ValueError("gptq_damp_percent must be finite and in the range (0, 1]")
         if not isinstance(config.gptq_sym, bool):
-            raise ValueError("GPTQ symmetry must be a boolean")  # noqa: TRY004
+            raise ValueError("gptq_sym must be a boolean")  # noqa: TRY004
+
+    @staticmethod
+    def _validate_gguf_parameters(config: ConversionConfig) -> None:
+        if not isinstance(config.gguf_type, str) or config.gguf_type not in _GGUF_TYPES:
+            raise ValueError("gguf_type is not a supported GGUF quantization type")
+        if (
+            config.gguf_vocab_type is not None
+            and (
+                not isinstance(config.gguf_vocab_type, str)
+                or config.gguf_vocab_type not in _GGUF_VOCAB_TYPES
+            )
+        ):
+            raise ValueError("gguf_vocab_type is not a supported GGUF vocabulary type")
 
     @staticmethod
     def _validate_lora_parameters(config: ConversionConfig) -> None:
+        if not _is_finite_number(config.lora_scale) or config.lora_scale <= 0:
+            raise ValueError("lora_scale must be positive and finite")
+
+    @staticmethod
+    def _validate_lora_adapter_path(config: ConversionConfig) -> None:
+        """Require an adapter only when generating a merge command."""
         if not config.lora_adapter_path:
             raise ValueError("MERGE_LORA requires an adapter path")
-        if (
-            type(config.lora_scale) not in (int, float)
-            or not math.isfinite(config.lora_scale)
-            or config.lora_scale <= 0
-        ):
-            raise ValueError("MERGE_LORA scale must be positive and finite")
 
     @classmethod
     def estimate_output_size(
@@ -432,6 +562,140 @@ class ConversionPipeline:
         # Scale roughly with model size
         return int(base * (source_size_gb / 10.0))
 
+    @classmethod
+    def _estimate_output_size_for_config(
+        cls,
+        conversion_type: ConversionType,
+        source_size_bytes: int,
+        config: ConversionConfig | None,
+    ) -> int:
+        """Apply the configured quantization width to the legacy size model."""
+        if config and conversion_type in {ConversionType.AWQ, ConversionType.GPTQ}:
+            if config.bits == 8:
+                return source_size_bytes // 2
+        try:
+            return cls.estimate_output_size(conversion_type, source_size_bytes)
+        except OverflowError:
+            # Avoid float conversion overflow for otherwise valid large integers.
+            multiplier = cls.SIZE_MULTIPLIERS.get(conversion_type, 1.0)
+            return int(source_size_bytes * Fraction(str(multiplier)))
+
+    @classmethod
+    def _estimate_gpu_requirements(
+        cls,
+        conversion_type: ConversionType,
+        config: ConversionConfig | None,
+        estimated_memory_gb: int,
+    ) -> tuple[bool, float | int]:
+        """Combine backend requirements with configured resource lower bounds."""
+        backend_requires_gpu = bool(
+            cls.SUPPORTED_CONVERSIONS[conversion_type]["requires_gpu"]
+        )
+        requires_gpu = backend_requires_gpu or bool(config and config.gpu_required)
+        configured_memory = config.min_gpu_memory_gb if config else 0
+        min_gpu_memory_gb = (
+            max(configured_memory, estimated_memory_gb) if requires_gpu else 0.0
+        )
+        return requires_gpu, min_gpu_memory_gb
+
+    @staticmethod
+    def _estimate_conversion_minutes(
+        conversion_type: ConversionType,
+        source_size_bytes: int,
+        output_size: int,
+        working_copy_bytes: int,
+        config: ConversionConfig | None,
+    ) -> tuple[int, int]:
+        """Return the scaled estimate and its base rate."""
+        base_times = {
+            ConversionType.FP32_TO_FP16: 5,
+            ConversionType.AWQ: 60,
+            ConversionType.GPTQ: 120,
+            ConversionType.GGUF: 30,
+            ConversionType.MERGE_LORA: 10,
+        }
+        base_minutes = base_times.get(conversion_type, 30)
+        working_set_bytes = source_size_bytes + output_size + working_copy_bytes
+        estimated_minutes = max(
+            1,
+            (base_minutes * working_set_bytes + 10 * _GIB - 1) // (10 * _GIB),
+        )
+        if config:
+            estimated_minutes = max(estimated_minutes, config.estimated_time_minutes)
+        return estimated_minutes, base_minutes
+
+    @classmethod
+    def estimate_resources(
+        cls,
+        conversion_type: ConversionType | ConversionConfig,
+        source_size_bytes: int,
+        parameter_count: int,
+    ) -> dict[str, Any]:
+        """Return a deterministic planning estimate, without executing a conversion.
+
+        ``source_size_bytes`` is the input artifact size and ``parameter_count``
+        is the number of model parameters; both are required so this method never
+        inspects a model or its storage.  The memory model retains an FP32 working
+        copy (four bytes per parameter), the input and estimated output, a 20%
+        safety margin, and 2 GiB of fixed overhead.  Time scales with the sum
+        of the input, estimated output and working-copy bytes using the existing
+        per-conversion base rates (10 GiB per base-rate unit).  Config-based
+        AWQ/GPTQ estimates use one-half of the source size for 8-bit output and
+        the legacy one-quarter model for 4-bit output.  These are conservative
+        planning assumptions, not measured hardware performance.
+
+        When a config is supplied, its resource values are lower bounds and its
+        ``gpu_required`` flag is honored in addition to the backend requirement.
+        A type-only estimate uses the backend's GPU requirement and defaults.
+        """
+        config = conversion_type if isinstance(conversion_type, ConversionConfig) else None
+        if config is not None:
+            config.validate()
+            conversion_type = config.conversion_type
+        if not isinstance(conversion_type, ConversionType):
+            raise ValueError("conversion_type must be a ConversionType")  # noqa: TRY004
+        if conversion_type not in cls.SUPPORTED_CONVERSIONS:
+            raise ValueError(f"unsupported conversion_type: {conversion_type.value}")
+        _validate_positive_integer(source_size_bytes, "source_size_bytes")
+        _validate_positive_integer(parameter_count, "parameter_count")
+
+        output_size = cls._estimate_output_size_for_config(
+            conversion_type, source_size_bytes, config
+        )
+        working_copy_bytes = parameter_count * 4
+        memory_bytes = (
+            (source_size_bytes + output_size + working_copy_bytes) * 6 + 4
+        ) // 5 + 2 * _GIB
+        estimated_memory_gb = max(1, (memory_bytes + _GIB - 1) // _GIB)
+        requires_gpu, min_gpu_memory_gb = cls._estimate_gpu_requirements(
+            conversion_type, config, estimated_memory_gb
+        )
+        estimated_minutes, base_minutes = cls._estimate_conversion_minutes(
+            conversion_type,
+            source_size_bytes,
+            output_size,
+            working_copy_bytes,
+            config,
+        )
+
+        return {
+            "requires_gpu": requires_gpu,
+            "gpu_required": requires_gpu,
+            "estimated_memory_gb": estimated_memory_gb,
+            "min_gpu_memory_gb": min_gpu_memory_gb,
+            "estimated_time_minutes": estimated_minutes,
+            "estimated_output_size_bytes": output_size,
+            "assumptions": {
+                "source_size_bytes": source_size_bytes,
+                "parameter_count": parameter_count,
+                "working_copy_bytes_per_parameter": 4,
+                "memory_safety_factor": 1.2,
+                "fixed_overhead_gib": 2,
+                "time_base_minutes_per_10_gib": base_minutes,
+                "hardware_performance_measured": False,
+            },
+        }
+
     @staticmethod
     def build_result_manifest(
         config: ConversionConfig,
@@ -444,6 +708,7 @@ class ConversionPipeline:
         builder only validates those values; it does not execute a conversion or
         read either the source model or any output file.
         """
+        config.validate()
         try:
             entries = list(outputs)
         except TypeError as exc:
