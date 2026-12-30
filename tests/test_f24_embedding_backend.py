@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 from urllib.parse import quote
 
 import pytest
+import umrs.jobs.adapters as adapters
 from umrs.jobs.adapters import (
     EmbeddingBatchBackend,
     EmbeddingBatchStatusChecker,
@@ -302,6 +303,48 @@ def test_embedding_batch_output_failure_is_explicit(tmp_path):
 
     with pytest.raises(RuntimeError, match="embedding_batch_output_write_failed"):
         asyncio.run(EmbeddingBatchBackend(FakeInference()).submit_job(job, _attempt()))
+
+
+def test_embedding_batch_rejects_generated_output_over_byte_cap(tmp_path, monkeypatch):
+    input_path = tmp_path / "input.jsonl"
+    output_path = tmp_path / "output.jsonl"
+    input_payload = b'{"text":"hello"}\n'
+    input_path.write_bytes(input_payload)
+    original = b"pre-existing output\n"
+    output_path.write_bytes(original)
+    replace = MagicMock(wraps=adapters.os.replace)
+    monkeypatch.setattr(adapters.os, "replace", replace)
+    cap = len(input_payload)
+    monkeypatch.setattr(adapters, "_EMBEDDING_BATCH_MAX_FILE_BYTES", cap)
+
+    with pytest.raises(ValueError, match=f"embedding_batch_output_too_large:.*{cap}-byte limit"):
+        asyncio.run(
+            EmbeddingBatchBackend(FakeInference()).submit_job(
+                _job(input_path, output_path), _attempt()
+            )
+        )
+
+    replace.assert_not_called()
+    assert output_path.read_bytes() == original
+
+
+def test_embedding_batch_publishes_generated_output_at_byte_cap(tmp_path, monkeypatch):
+    input_path = tmp_path / "input.jsonl"
+    output_path = tmp_path / "output.jsonl"
+    input_path.write_text('{"text":"hello"}\n', encoding="utf-8")
+    row = {"id": 0, "model": "test-embedder", "text": "hello", "vector": [5.0, 0.25]}
+    payload = (
+        json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+    monkeypatch.setattr(adapters, "_EMBEDDING_BATCH_MAX_FILE_BYTES", len(payload))
+
+    asyncio.run(
+        EmbeddingBatchBackend(FakeInference()).submit_job(
+            _job(input_path, output_path), _attempt()
+        )
+    )
+
+    assert output_path.read_bytes() == payload
 
 
 def test_embedding_batch_status_rejects_missing_and_inconsistent_results(tmp_path):

@@ -1451,6 +1451,11 @@ def _embedding_payload(rows: list[dict[str, Any]]) -> bytes:
 def _write_embedding_result(path: str, rows: list[dict[str, Any]]) -> str:
     """Write one complete result, never exposing a partially written JSONL file."""
     payload = _embedding_payload(rows)
+    if len(payload) > _EMBEDDING_BATCH_MAX_FILE_BYTES:
+        raise ValueError(
+            "embedding_batch_output_too_large: generated result JSONL exceeds "
+            f"{_EMBEDDING_BATCH_MAX_FILE_BYTES}-byte limit"
+        )
     temporary: str | None = None
     try:
         parent = os.path.dirname(os.path.abspath(path))
