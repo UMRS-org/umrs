@@ -6,7 +6,7 @@ import io
 import json
 import urllib.error
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from umrs.connectors import ConnectorConfig, ConnectorType, SyncCheckpoint
@@ -84,7 +84,8 @@ def test_incremental_issues_include_closed_and_encode_since(monkeypatch):
     assert len(requests) == 1
     assert requests[0].full_url == (
         "https://api.github.com/repos/owner/repo/issues?state=all&per_page=100"
-        "&sort=updated&since=2024-01-02T03%3A04%3A05%2B00%3A00&page=1"
+        "&sort=updated&since=2024-01-02T03%3A04%3A05%2B00%3A00"
+        "&direction=asc&page=1"
     )
     assert [document.metadata["state"] for document in documents] == ["open", "closed"]
     assert [document.last_modified for document in documents] == [
@@ -171,6 +172,7 @@ def test_incremental_issues_follow_all_pages(monkeypatch):
         "per_page": "100",
         "sort": "updated",
         "since": "2024-01-02T03:04:05+00:00",
+        "direction": "asc",
     }
     assert requests == [
         ("/repos/owner/repo/issues", "token", {**common_params, "page": "1"}),
@@ -202,6 +204,105 @@ def test_github_issue_pages_respect_max_pages(monkeypatch):
     assert [document.metadata["issue_number"] for document in documents] == list(
         range(1, 101)
     )
+
+
+def _issue_numbers(documents):
+    return {int(document.source_id.rsplit("/", 1)[1]) for document in documents}
+
+
+def _assert_first_capped_run(report, requests, cursor, base):
+    assert report.status == "ok"
+    assert len(requests) == 1  # A full page does not bypass max_pages=1.
+    assert cursor == (base + timedelta(minutes=99)).isoformat()
+    assert cursor != (base + timedelta(minutes=349)).isoformat()
+
+
+def _assert_second_capped_run(
+    report, requests, second_numbers, first_cursor, second_cursor, base
+):
+    assert report.status == "ok"
+    assert len(requests) == 2  # The second capped run also makes one request.
+    assert requests[1] == (first_cursor, 1, "asc")
+    assert report.docs_seen == 100
+    assert report.docs_skipped_dup == 1  # Issue 99 is the inclusive duplicate.
+    assert 100 in second_numbers  # Descending order skips this older issue.
+    assert second_cursor == (base + timedelta(minutes=198)).isoformat()
+    assert 349 not in second_numbers
+
+
+def test_capped_issue_sync_resumes_from_oldest_unsynced_issue(monkeypatch):
+    base = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    issues = []
+    for number in range(350):
+        issue = _issue(number)
+        issue["updated_at"] = (
+            base + timedelta(minutes=number)
+        ).isoformat().replace("+00:00", "Z")
+        issues.append(issue)
+
+    requests = []
+    repeat_next_page = False
+
+    def request(_path, _token, params=None):
+        assert params["state"] == "all"
+        assert params["sort"] == "updated"
+        since = datetime.fromisoformat(params["since"].replace("Z", "+00:00"))
+        eligible = [
+            issue
+            for issue in issues
+            if datetime.fromisoformat(issue["updated_at"].replace("Z", "+00:00")) >= since
+        ]
+        eligible.sort(
+            key=lambda issue: issue["updated_at"],
+            reverse=params.get("direction", "desc") == "desc",
+        )
+        page = int(params["page"])
+        requests.append((since.isoformat(), page, params.get("direction")))
+        if repeat_next_page and page == 2:
+            return eligible[:100]
+        start = (page - 1) * 100
+        return eligible[start : start + 100]
+
+    connector = GitHubConnector()
+    monkeypatch.setattr(connector, "_request", request)
+    config = _tree_config()
+    config.settings.update(include_issues=True, include_tree=False, max_pages=1)
+    monkeypatch.setattr(connector, "_fetch_tree", lambda *_args: [])
+    store = InMemorySyncStateStore()
+    store.put(
+        SyncStateRecord(
+            name=config.name,
+            connector_type=ConnectorType.GITHUB,
+            cursor=base.isoformat(),
+        )
+    )
+    runner = ConnectorSyncRunner(store)
+
+    first_documents = []
+    first_report = runner.run(connector, config, ingest=first_documents.append)
+    first_cursor = store.get(config.name).cursor
+
+    _assert_first_capped_run(first_report, requests, first_cursor, base)
+
+    second_documents = []
+    second_report = runner.run(connector, config, ingest=second_documents.append)
+    second_cursor = store.get(config.name).cursor
+    _assert_second_capped_run(
+        second_report,
+        requests,
+        _issue_numbers(second_documents),
+        first_cursor,
+        second_cursor,
+        base,
+    )
+
+    config.settings["max_pages"] = 3
+    repeat_next_page = True
+    third_report = runner.run(connector, config, ingest=lambda _document: None)
+
+    assert third_report.status == "ok"
+    assert [page for _since, page, _direction in requests[2:]] == [1, 2]
+    assert len(requests) == 4  # A repeated next page stops before max_pages=3.
 
 
 def test_incremental_issue_page_failure_propagates(monkeypatch):
@@ -268,6 +369,7 @@ def test_github_issue_sync_uses_checkpoint_cursor(monkeypatch):
                 "per_page": "100",
                 "sort": "updated",
                 "since": "2024-01-02T03:04:05Z",
+                "direction": "asc",
                 "page": "1",
             },
         )

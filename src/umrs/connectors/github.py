@@ -222,6 +222,7 @@ class GitHubConnector(Connector):
         cursor = getattr(checkpoint, "cursor", None)
         if cursor:
             params["since"] = cursor
+            params["direction"] = "asc"
 
         page = 1
         seen_issue_pages: set[str] = set()
