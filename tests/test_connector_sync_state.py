@@ -198,6 +198,34 @@ def test_runner_persists_document_checkpoint_cursor(store):
     assert store.get("demo").cursor == "1700000004.000004"
 
 
+def test_blocked_document_does_not_advance_cursor(store):
+    ingested = []
+    report = _runner(store).run(
+        _CursorConnector(),
+        _config(),
+        ingest=lambda doc: ingested.append(doc.source_id),
+        docs_iter=iter(
+            [
+                _cursor_doc("a.txt", "alpha", "1"),
+                _cursor_doc("blocked.exe", "blocked", "2"),
+                _cursor_doc("c.txt", "gamma", "3"),
+            ]
+        ),
+    )
+
+    assert ingested == ["a.txt", "c.txt"]
+    assert report.docs_blocked == 1
+    assert report.dead_letters == [
+        {
+            "source_id": "blocked.exe",
+            "reason": "unsupported document format .exe",
+            "blocked_by": "unsupported_format",
+        }
+    ]
+    assert report.new_cursor == "1"
+    assert store.get("demo").cursor == "1"
+
+
 def test_runner_compares_iso_cursors_by_instant():
     previous = "2024-01-02T04:04:05+01:00"
     candidate = "2024-01-02T03:30:00+00:00"
