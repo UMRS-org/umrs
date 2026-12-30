@@ -361,6 +361,41 @@ def test_a_reproduce_of_a_run_on_the_hpc_lane_is_admitted_again(job_routes, monk
     assert store.retried == []
 
 
+@pytest.mark.parametrize("mark", [{}, {"x-r4-actor": "agent"}], ids=["person", "agent"])
+def test_require_plan_refuses_the_reproduce_of_a_run(job_routes, mark):
+    """A second start is new work: it needs a new plan, whoever asks."""
+    client, store = job_routes
+    assert _commit(client, _plan(client)).status_code == 200
+    (job_id,) = store.jobs
+    store.db_pool.policies["proj-a"] = (None, True)
+    refused = _reproduce(client, job_id, **mark)
+    assert (refused.status_code, refused.headers.get(CODE)) == (403, "jobs.plan_required")
+    text = refused.json()["detail"]
+    named = ("/umrs/workflows/relax/plan" in text, "reproduce" in text, "/umrs/jobs/" in text)
+    assert (named, store.retried) == ((True, True, False), [])
+
+
+@pytest.mark.parametrize("mark", [{}, {"x-r4-actor": "agent"}], ids=["person", "agent"])
+@pytest.mark.parametrize("policy", [None, (None, False), (1.0, False)])
+def test_a_project_without_require_plan_reproduces_a_run(job_routes, mark, policy):
+    client, store = job_routes
+    assert _commit(client, _plan(client)).status_code == 200
+    (job_id,) = store.jobs
+    store.db_pool.policies["proj-a"] = policy
+    assert _reproduce(client, job_id, **mark).status_code == 200
+    assert store.retried == [job_id]
+
+
+def test_an_unreadable_policy_refuses_the_reproduce_of_a_run(job_routes):
+    client, store = job_routes
+    assert _commit(client, _plan(client)).status_code == 200
+    (job_id,) = store.jobs
+    store.db_pool.broken = True
+    refused = _reproduce(client, job_id)
+    assert (refused.status_code, refused.headers.get(CODE)) == (503, "jobs.policy_unavailable")
+    assert store.retried == []
+
+
 def test_a_commit_records_the_level_it_was_made_in(wf):
     client, store, _ = wf
     level = _level("workflow:relax")

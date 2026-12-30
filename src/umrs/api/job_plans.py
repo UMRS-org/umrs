@@ -9,6 +9,8 @@ its own: neither kind commits as the other.
 
 A project with ``require_plan`` starts script jobs only by a commit
 (:func:`refuse_unplanned`). Other projects keep ``POST /umrs/jobs`` as it is.
+The same refusal covers a reproduce that would start a workflow run again:
+a second start is new work, and new work needs a new plan (ADR-139 D-4).
 """
 
 from __future__ import annotations
@@ -216,17 +218,35 @@ def _plan_policy(store: Any, project_id: str) -> Any:
 def refuse_unplanned(
     store: Any, project_id: str, targets: list[tuple[Any, Any]]
 ) -> None:
-    """403 ``jobs.plan_required`` for a script job (*targets* are the job and
-    its fan-out children) started without a plan where the project requires
-    one. Other kinds have no plan, so the policy does not reach them."""
-    if all(kind != JobType.HPC_SCRIPT for kind, _spec in targets):
-        return
-    if _plan_policy(store, project_id).require_plan:
-        _refuse(
-            "plan_required",
+    """403 ``jobs.plan_required`` for a script job or a workflow run
+    (*targets* are the job and its fan-out children) started without a plan
+    where the project requires one. A workflow run reaches this only through
+    a reproduce (clients cannot create one), and is refused for a person and
+    an agent alike: a second start is new work (ADR-139 D-4). Other kinds
+    have no plan, so the policy does not reach them."""
+    message = _unplanned_message(project_id, targets)
+    if message and _plan_policy(store, project_id).require_plan:
+        _refuse("plan_required", message)
+
+
+def _unplanned_message(project_id: str, targets: list[tuple[Any, Any]]) -> str:
+    """What to do instead of the unplanned start; empty when no target is of
+    a kind that has plans. The text names the plan route of the kind found,
+    so a refused reproduce of a run does not point at the script routes."""
+    if any(kind == JobType.HPC_SCRIPT for kind, _spec in targets):
+        return (
             f"project '{project_id}' requires a plan for script jobs: use POST "
-            "/umrs/jobs/plan then POST /umrs/jobs/commit",
+            "/umrs/jobs/plan then POST /umrs/jobs/commit"
         )
+    runs = [spec for kind, spec in targets if kind == JobType.WORKFLOW_RUN]
+    if not runs:
+        return ""
+    name = str((runs[0] or {}).get("workflow_name") or "{workflow_name}")
+    return (
+        f"project '{project_id}' requires a plan for workflow runs, and a "
+        f"reproduce starts the run again without one: use POST "
+        f"/umrs/workflows/{name}/plan then POST /umrs/workflows/{name}/commit"
+    )
 
 
 def _siblings(store: Any, job: Job) -> list[str]:
@@ -440,13 +460,33 @@ def verify_plan_approval(
     approver: str,
     family: str,
 ) -> str | None:
-    """Verify the one human decision an agent plan needs, without storing it."""
+    """Verify the one human decision an agent plan needs, without storing it.
+
+    The approver's name, or None when no person's approval is part of this
+    commit: a person's own plan, or an ``auto`` commit of an agent's plan.
+    The latter is not decided here (ADR-139 D-4, ADR-105 D-4): the caller
+    has already compared the asker and session with the signed ones, because
+    no approval is sent, and refuses it afterwards unless the project's
+    auto-commit threshold admits the plan. ``auto`` says that no person
+    approved, so an approval beside it is refused instead of being ignored.
+    """
     if signed.get("origin_actor") != AGENT_ACTOR:
         return None
     if auto:
-        _approval_refuse(family, "auto_commit_refused", "an agent plan needs human approval")
+        if approval is not None:
+            _approval_refuse(
+                family,
+                "auto_commit_refused",
+                "an auto commit carries no approval: send one or the other",
+            )
+        return None
     if approval is None:
-        _approval_refuse(family, "plan_required", "an agent plan needs human approval")
+        _approval_refuse(
+            family,
+            "plan_required",
+            "an agent plan needs a person's approval, or an auto commit within "
+            "the project's auto-commit threshold",
+        )
     # Neither an explicit agent actor nor a work-level scope is a person.
     error_family = PlatformError.jobs if family == "jobs" else PlatformError.workflows
     require_person(http_request, error_family, "approving an agent plan")

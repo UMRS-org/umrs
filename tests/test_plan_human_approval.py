@@ -89,7 +89,8 @@ def _mutate_approval(plan: dict, route_kind: str, change: str) -> tuple[dict | N
         approval = None
     elif change == "agent":
         pass
-    elif change == "auto":
+    elif change == "auto_with_approval":
+        # ``auto`` says no person approved: it is not combined with an approval.
         auto = True
     elif change == "expired":
         plan["signed"]["expires_at"] = "2000-01-01T00:00:00Z"
@@ -136,7 +137,7 @@ def _assert_approval_rejected(request, route_kind: str, change: str, code: str) 
     [
         ("missing", "plan_required"),
         ("agent", "forbidden"),
-        ("auto", "auto_commit_refused"),
+        ("auto_with_approval", "auto_commit_refused"),
         ("expired", "plan_expired"),
         ("digest", "plan_mismatch"),
         ("scope", "plan_mismatch"),
@@ -292,6 +293,155 @@ def test_workflow_plan_expires_with_its_scope_token(wf, monkeypatch):  # noqa: F
     )
     _refused(response, "workflows", "plan_expired")
     assert store.jobs == {}
+
+
+# ── an agent's own auto commit: the project's threshold decides (ADR-139 D-4) ──
+
+ROUTES = {"workflow": "/umrs/workflows/relax/commit", "job": "/umrs/jobs/commit"}
+#: The signed max_gpu_hours of the plan each route's fixture makes.
+PLAN_HOURS = {"workflow": 0.5, "job": 4.0}
+
+
+def _agent_plan(request, route_kind: str, policy: tuple | None):
+    """An agent's plan in a project whose policy row is *policy*; the client,
+    the store and the caller's headers without the agent mark."""
+    if route_kind == "workflow":
+        client, store, _ = request.getfixturevalue("wf")
+        store.db_pool.policies["proj-a"] = policy
+        return client, store, workflow_plan(client, **AGENT_HEADERS), workflow_headers()
+    server = request.getfixturevalue("job_server")
+    server.store.db_pool.policies["proj-a"] = policy
+    plan = job_plan(server, headers={**job_headers(), **AGENT_HEADERS})
+    return server.client, server.store, plan, job_headers()
+
+
+def _within(route_kind: str) -> tuple:
+    return (PLAN_HOURS[route_kind], False)
+
+
+def _code(response) -> tuple:
+    return response.status_code, response.headers.get("x-platform-error-code")
+
+
+@pytest.mark.parametrize("route_kind", ["workflow", "job"])
+def test_an_agent_auto_commit_within_the_threshold_starts_its_plan(request, route_kind: str):
+    client, store, plan, person = _agent_plan(request, route_kind, _within(route_kind))
+    headers = {**person, **AGENT_HEADERS}
+    response = _commit(client, ROUTES[route_kind], plan, headers=headers, auto=True)
+    assert (plan["auto_commit_allowed"], response.status_code) == (True, 200), response.text
+    (job,) = _jobs(store).values()
+    recorded = (job.spec["origin_actor"], job.spec["origin"], job.spec.get("approved_by"))
+    assert recorded == ("agent", {"session_id": "sess-approval"}, None)
+
+
+@pytest.mark.parametrize("route_kind", ["workflow", "job"])
+@pytest.mark.parametrize("policy", ["no row", "no threshold", "over"])
+def test_an_agent_auto_commit_is_refused_without_a_threshold_or_above_it(
+    request, route_kind: str, policy: str
+):
+    """The plan answer and the commit agree: neither offers what the other refuses."""
+    below = (PLAN_HOURS[route_kind] - 0.1, False)
+    row = {"no row": None, "no threshold": (None, False), "over": below}[policy]
+    client, store, plan, person = _agent_plan(request, route_kind, row)
+    headers = {**person, **AGENT_HEADERS}
+    response = _commit(client, ROUTES[route_kind], plan, headers=headers, auto=True)
+    assert plan["auto_commit_allowed"] is False
+    _refused(response, f"{route_kind}s", "auto_commit_refused")
+    assert _jobs(store) == {}
+
+
+def test_an_agent_auto_commit_of_an_unbounded_script_is_refused(job_server):  # noqa: F811
+    """A threshold cannot admit hours the sbatch arguments do not bound."""
+    client, store, plan, person = _unbounded_agent_plan(job_server)
+    headers = {**person, **AGENT_HEADERS}
+    response = _commit(client, ROUTES["job"], plan, headers=headers, auto=True)
+    assert (plan["estimate_complete"], plan["auto_commit_allowed"]) == (False, False)
+    _refused(response, "jobs", "auto_commit_refused")
+    assert _jobs(store) == {}
+
+
+def _unbounded_agent_plan(server):
+    server.store.db_pool.policies["proj-a"] = (1000.0, False)
+    headers = {**job_headers(), **AGENT_HEADERS}
+    plan = job_plan(server, {"script_path": "/work/run.sh"}, headers=headers)
+    return server.client, server.store, plan, job_headers()
+
+
+@pytest.mark.parametrize("route_kind", ["workflow", "job"])
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"x-r4-actor": "agent", "x-r4-session-id": "sess-another"},
+        {"x-r4-actor": "agent"},
+        {"x-r4-session-id": "sess-approval"},
+        {},
+    ],
+    ids=["another session", "no session", "a person in the session", "a person"],
+)
+def test_only_the_asking_agent_and_session_auto_commit_its_plan(
+    request, route_kind: str, other: dict
+):
+    client, store, plan, person = _agent_plan(request, route_kind, _within(route_kind))
+    headers = {**person, **other}
+    response = _commit(client, ROUTES[route_kind], plan, headers=headers, auto=True)
+    _refused(response, f"{route_kind}s", "plan_mismatch")
+    assert _jobs(store) == {}
+
+
+@pytest.mark.parametrize("route_kind", ["workflow", "job"])
+def test_a_threshold_does_not_replace_the_approval_of_a_commit_that_is_not_auto(
+    request, route_kind: str
+):
+    client, store, plan, person = _agent_plan(request, route_kind, _within(route_kind))
+    headers = {**person, **AGENT_HEADERS}
+    response = _commit(client, ROUTES[route_kind], plan, headers=headers)
+    _refused(response, f"{route_kind}s", "plan_required")
+    assert _jobs(store) == {}
+
+
+@pytest.mark.parametrize("route_kind", ["workflow", "job"])
+@pytest.mark.parametrize("sender", ["person", "agent"])
+def test_an_auto_commit_does_not_carry_an_approval(request, route_kind: str, sender: str):
+    """Otherwise an approval object would switch off the asker and session
+    comparison of an auto commit that no person decided."""
+    client, store, plan, person = _agent_plan(request, route_kind, _within(route_kind))
+    headers = person if sender == "person" else {**person, "x-r4-actor": "agent"}
+    response = _commit(
+        client, ROUTES[route_kind], plan, headers=headers, approval=_approval(plan), auto=True
+    )
+    _refused(response, f"{route_kind}s", "auto_commit_refused")
+    assert _jobs(store) == {}
+
+
+@pytest.mark.parametrize("route_kind", ["workflow", "job"])
+def test_a_person_still_approves_an_agent_plan_in_a_project_with_a_threshold(
+    request, route_kind: str
+):
+    client, store, plan, person = _agent_plan(request, route_kind, _within(route_kind))
+    response = _commit(
+        client, ROUTES[route_kind], plan, headers=person, approval=_approval(plan)
+    )
+    assert response.status_code == 200, response.text
+    (job,) = _jobs(store).values()
+    assert (job.spec["approved_by"], job.spec["origin_actor"]) == ("alice", "agent")
+
+
+def test_a_scoped_agent_auto_commits_its_plan_in_its_own_level_only(wf):  # noqa: F811
+    """A work level's token marks the request as an agent's; it is no approval,
+    and the plan's signed scope still has to be the committing level's."""
+    client, store, _ = wf
+    store.db_pool.policies["proj-a"] = _within("workflow")
+    level = _level("workflow:relax")
+    plan = workflow_plan(client, **AGENT_HEADERS, **level)
+    route = ROUTES["workflow"]
+    other = {**AGENT_HEADERS, **_level("workflow:relax", root="s-2")}
+    refused = _commit(client, route, plan, headers=workflow_headers(**other), auto=True)
+    _refused(refused, "workflows", "plan_mismatch")
+    assert store.jobs == {}
+    own = workflow_headers(**AGENT_HEADERS, **level)
+    assert _commit(client, route, plan, headers=own, auto=True).status_code == 200
+    (job,) = store.jobs.values()
+    assert (job.spec["scope"], job.spec.get("approved_by")) == (plan["signed"]["scope"], None)
 
 
 def test_untrusted_workflow_payload_cannot_forge_approved_by(wf):  # noqa: F811
