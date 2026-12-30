@@ -424,6 +424,20 @@ class SimpleBackendAdapter:
         """
         self._orchestrator = orchestrator
         self._backend_name = backend_name
+        self._embedding_backend = None
+
+    def register_backend(self, job_type: JobType, backend: Any) -> None:
+        """Register a durable executor on this legacy adapter as well."""
+        if job_type != JobType.EMBEDDING_BATCH:
+            raise ValueError(f"Unsupported adapter backend registration: {job_type}")
+        self._embedding_backend = backend
+
+    async def _submit_embedding_batch(self, job: Job, attempt: JobAttempt) -> str:
+        if self._embedding_backend is None:
+            from .adapters import EmbeddingBatchBackend
+
+            self._embedding_backend = EmbeddingBatchBackend()
+        return await self._embedding_backend.submit_job(job, attempt)
 
     @property
     def backend_name(self) -> str:
@@ -479,8 +493,7 @@ class SimpleBackendAdapter:
             raise NotImplementedError("index_build not yet implemented")
 
         elif job.job_type == JobType.EMBEDDING_BATCH:
-            # Embedding batch - placeholder
-            raise NotImplementedError("embedding_batch not yet implemented")
+            return await self._submit_embedding_batch(job, attempt)
 
         else:
             raise ValueError(f"Unknown job type: {job.job_type}")

@@ -12,10 +12,15 @@ Architecture:
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import logging
+import math
 import os
+import tempfile
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, unquote
 
 from .models import Job, JobAttempt, JobType
 from .monitor import AttemptCheckResult, BackendStatusChecker
@@ -1240,6 +1245,295 @@ class EndpointProvisionStatusChecker(BackendStatusChecker):
         self._last_readiness_target.pop(backend_ref, None)
 
 
+def _embedding_path(value: Any, label: str) -> str:
+    """Read a path from either the flat or the nested input/output spec."""
+    if isinstance(value, dict):
+        value = value.get("path", value.get("file"))
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"embedding_batch_invalid_spec: {label} path is required")
+    return value.strip()
+
+
+def _validate_embedding_formats(spec: dict[str, Any]) -> None:
+    for direction in ("input", "output"):
+        value = spec.get(f"{direction}_format", "jsonl")
+        if not isinstance(value, str) or value.lower() not in {"jsonl", "jsonlines"}:
+            raise ValueError(
+                f"embedding_batch_invalid_spec: {direction}_format must be jsonl"
+            )
+    if spec.get("input_key", "text") != "text":
+        raise ValueError("embedding_batch_invalid_spec: input_key must be text")
+
+
+def _embedding_spec(job: Job) -> tuple[str, str, str]:
+    """Validate the small, file-based EMBEDDING_BATCH contract."""
+    spec = job.spec
+    if not isinstance(spec, dict):
+        raise TypeError("embedding_batch_invalid_spec: spec must be an object")
+    model = spec.get("model", spec.get("model_name"))
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("embedding_batch_invalid_spec: model is required")
+    input_value = spec.get("input_path", spec.get("input"))
+    output_value = spec.get("output_path", spec.get("output"))
+    input_path = _embedding_path(input_value, "input")
+    output_path = _embedding_path(output_value, "output")
+    if os.path.abspath(input_path) == os.path.abspath(output_path):
+        raise ValueError("embedding_batch_invalid_spec: input and output must differ")
+    _validate_embedding_formats(spec)
+    return model.strip(), input_path, output_path
+
+
+def _read_embedding_inputs(path: str) -> list[dict[str, Any]]:
+    """Read JSONL rows containing an optional id and a required text string."""
+    rows: list[dict[str, Any]] = []
+    try:
+        with open(path, encoding="utf-8") as stream:
+            for line_no, line in enumerate(stream, 1):
+                if not line.strip():
+                    continue
+                try:
+                    value = json.loads(line)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"embedding_batch_invalid_input: line {line_no} is not JSON"
+                    ) from exc
+                if not isinstance(value, dict) or not isinstance(value.get("text"), str):
+                    raise TypeError(
+                        f"embedding_batch_invalid_input: line {line_no} needs text"
+                    )
+                row_id = value.get("id", len(rows))
+                if isinstance(row_id, bool) or not isinstance(row_id, (str, int)):
+                    raise TypeError(
+                        f"embedding_batch_invalid_input: line {line_no} has invalid id"
+                    )
+                rows.append({"id": row_id, "text": value["text"]})
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(f"embedding_batch_input_read_failed: {exc}") from exc
+    return rows
+
+
+def _load_embedding_inference(model_name: str) -> Any:
+    """Load the existing in-process embedding model only when a job runs."""
+    from umrs.inference.embeddings import load_embedding_model
+
+    return load_embedding_model(model_name)
+
+
+def _embedding_vectors(result: Any) -> Any:
+    """Accept the model's list result and the common result-wrapper shapes."""
+    if isinstance(result, dict):
+        return result.get("vectors", result.get("embeddings"))
+    for name in ("vectors", "embeddings"):
+        if hasattr(result, name):
+            return getattr(result, name)
+    return result
+
+
+def _normalise_embedding_vectors(result: Any, expected: int) -> list[list[float]]:
+    """Convert model output to finite JSON numbers and enforce row cardinality."""
+    vectors = _embedding_vectors(result)
+    if hasattr(vectors, "tolist"):
+        vectors = vectors.tolist()
+    if vectors is None:
+        raise ValueError("inference returned no vectors")
+    vectors = list(vectors)
+    if expected == 1 and vectors and isinstance(vectors[0], (int, float)):
+        vectors = [vectors]
+    if len(vectors) != expected:
+        raise ValueError(f"inference returned {len(vectors)} vectors for {expected} inputs")
+    return [_normalise_embedding_vector(vector, i) for i, vector in enumerate(vectors)]
+
+
+def _normalise_embedding_vector(vector: Any, row_no: int) -> list[float]:
+    if hasattr(vector, "tolist"):
+        vector = vector.tolist()
+    if isinstance(vector, (str, bytes)):
+        raise TypeError(f"inference returned an invalid vector at row {row_no}")
+    try:
+        values = [float(value) for value in vector]
+    except (TypeError, ValueError) as exc:
+        raise TypeError(f"inference returned an invalid vector at row {row_no}") from exc
+    if not values or not all(math.isfinite(value) for value in values):
+        raise ValueError(f"inference returned an invalid vector at row {row_no}")
+    return values
+
+
+def _embedding_payload(rows: list[dict[str, Any]]) -> bytes:
+    """Canonical JSONL makes retries and result verification byte-stable."""
+    return "".join(
+        json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        + "\n"
+        for row in rows
+    ).encode("utf-8")
+
+
+def _write_embedding_result(path: str, rows: list[dict[str, Any]]) -> str:
+    """Write one complete result, never exposing a partially written JSONL file."""
+    payload = _embedding_payload(rows)
+    temporary: str | None = None
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".embedding_batch-", dir=parent)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    except (OSError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"embedding_batch_output_write_failed: {exc}") from exc
+    finally:
+        if temporary is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _embedding_backend_ref(
+    output_path: str, model: str, count: int, digest: str
+) -> str:
+    return "|".join(
+        (
+            "embedding_batch",
+            f"output_path={quote(output_path, safe='')}",
+            f"model={quote(model, safe='')}",
+            f"count={count}",
+            f"sha256={digest}",
+        )
+    )
+
+
+class EmbeddingBatchBackend(OrchestratorBackend):
+    """Synchronous durable executor for file-based text embedding batches.
+
+    ``inference_backend`` is deliberately an injection point: production uses
+    the existing ``EmbeddingModel.compute_embeddings`` implementation, while
+    tests can provide a tiny object with that same method (or ``encode``).
+    """
+
+    def __init__(self, inference_backend: Any = None, model_loader: Any = None) -> None:
+        self.inference_backend = inference_backend
+        self.model_loader = model_loader or _load_embedding_inference
+
+    @property
+    def backend_name(self) -> str:
+        return "embedding_batch"
+
+    def _compute(self, model: str, texts: list[str]) -> Any:
+        backend = self.inference_backend or self.model_loader(model)
+        if hasattr(backend, "compute_embeddings"):
+            return backend.compute_embeddings(texts)
+        if hasattr(backend, "encode"):
+            return backend.encode(texts)
+        if hasattr(backend, "embed"):
+            return [backend.embed(text) for text in texts]
+        if callable(backend):
+            return backend(texts)
+        raise TypeError("inference backend has no compute_embeddings or encode method")
+
+    async def submit_job(self, job: Job, attempt: JobAttempt) -> str:
+        model, input_path, output_path = _embedding_spec(job)
+        inputs = _read_embedding_inputs(input_path)
+        try:
+            result = self._compute(model, [row["text"] for row in inputs])
+            vectors = _normalise_embedding_vectors(result, len(inputs))
+        except Exception as exc:
+            raise RuntimeError(f"embedding_batch_inference_failed: {exc}") from exc
+        rows = [
+            {"id": row["id"], "text": row["text"], "model": model, "vector": vector}
+            for row, vector in zip(inputs, vectors, strict=True)
+        ]
+        digest = _write_embedding_result(output_path, rows)
+        metadata = {
+            "output_path": output_path,
+            "result_path": output_path,
+            "model": model,
+            "count": len(rows),
+            "sha256": digest,
+        }
+        attempt.metrics = {**getattr(attempt, "metrics", {}), **metadata}
+        return _embedding_backend_ref(output_path, model, len(rows), digest)
+
+
+def _embedding_ref_metadata(backend_ref: str) -> dict[str, Any]:
+    parsed = _parse_backend_ref(backend_ref)
+    if parsed.get("kind") != "embedding_batch":
+        raise ValueError("embedding_batch_result_inconsistent: unexpected backend reference")
+    required = ("output_path", "model", "count", "sha256")
+    if any(not parsed.get(key) for key in required):
+        raise ValueError("embedding_batch_result_inconsistent: incomplete backend reference")
+    try:
+        count = int(parsed["count"])
+    except ValueError as exc:
+        raise ValueError("embedding_batch_result_inconsistent: invalid count") from exc
+    if count < 0:
+        raise ValueError("embedding_batch_result_inconsistent: invalid count")
+    return {
+        "output_path": unquote(parsed["output_path"]),
+        "model": unquote(parsed["model"]),
+        "count": count,
+        "sha256": parsed["sha256"],
+    }
+
+
+def _decode_embedding_rows(
+    payload: bytes, expected_count: int, expected_model: str
+) -> list[dict[str, Any]]:
+    try:
+        rows = [json.loads(line) for line in payload.decode("utf-8").splitlines() if line]
+        if len(rows) != expected_count:
+            raise ValueError("embedding_batch_result_inconsistent: count mismatch")
+        for row in rows:
+            if not isinstance(row, dict) or row.get("model") != expected_model:
+                raise ValueError("embedding_batch_result_inconsistent: model mismatch")
+            _normalise_embedding_vector(row.get("vector"), len(rows))
+    except (UnicodeError, TypeError, ValueError) as exc:
+        if str(exc).startswith("embedding_batch_result_inconsistent"):
+            raise
+        raise ValueError(f"embedding_batch_result_inconsistent: {exc}") from exc
+    return rows
+
+
+def _verify_embedding_result(metadata: dict[str, Any], job: Job) -> dict[str, Any]:
+    path = metadata["output_path"]
+    try:
+        expected_model, _, expected_path = _embedding_spec(job)
+        if metadata["model"] != expected_model:
+            raise ValueError("embedding_batch_result_inconsistent: model differs from job spec")
+        if os.path.abspath(path) != os.path.abspath(expected_path):
+            raise ValueError("embedding_batch_result_inconsistent: output path differs")
+        with open(path, "rb") as stream:
+            payload = stream.read()
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(f"embedding_batch_result_missing: {exc}") from exc
+    if hashlib.sha256(payload).hexdigest() != metadata["sha256"]:
+        raise ValueError("embedding_batch_result_inconsistent: sha256 mismatch")
+    _decode_embedding_rows(payload, metadata["count"], metadata["model"])
+    return {**metadata, "result_path": path, "verified_after_submit": True}
+
+
+class EmbeddingBatchStatusChecker(BackendStatusChecker):
+    """Reconstruct terminal success solely from durable ref and result bytes."""
+
+    @property
+    def job_type(self) -> JobType:
+        return JobType.EMBEDDING_BATCH
+
+    async def check_status(self, attempt: JobAttempt, job: Job) -> AttemptCheckResult:
+        if not attempt.backend_ref:
+            return AttemptCheckResult.failed("embedding_batch_result_missing: no backend reference")
+        try:
+            metadata = _embedding_ref_metadata(attempt.backend_ref)
+            metrics = _verify_embedding_result(metadata, job)
+        except Exception as exc:  # noqa: BLE001 - terminal verification errors are explicit
+            return AttemptCheckResult.failed(str(exc))
+        return AttemptCheckResult.succeeded(metrics=metrics)
+
+    async def check_attempt(self, attempt: JobAttempt, job: Job) -> AttemptCheckResult:
+        return await self.check_status(attempt, job)
+
+
 class IndexBuildBackend(OrchestratorBackend):
     """
     Backend adapter for index build jobs.
@@ -1529,6 +1823,7 @@ def create_backend_factory(
     session_gc_backend=None,
     extension_context=None,
     db_pool=None,
+    embedding_backend=None,
 ):
     """
     Create a backend factory function for JobService.
@@ -1556,6 +1851,7 @@ def create_backend_factory(
         user_store=user_store,
     )
     index_backend = IndexBuildBackend()
+    embedding_batch_backend = EmbeddingBatchBackend(inference_backend=embedding_backend)
     from .data_ingestion import DataIngestionBackend
 
     data_ingestion_backend = DataIngestionBackend()
@@ -1620,6 +1916,7 @@ def create_backend_factory(
         JobType.ENDPOINT_PROVISION: endpoint_backend,
         JobType.ENDPOINT_UPGRADE: endpoint_upgrade_backend,
         JobType.INDEX_BUILD: index_backend,
+        JobType.EMBEDDING_BATCH: embedding_batch_backend,
         JobType.DATA_INGESTION: data_ingestion_backend,
         JobType.CLEANUP: cleanup_backend,
         JobType.WORKFLOW_RUN: workflow_run_backend,
@@ -1813,6 +2110,7 @@ def create_status_checker(
         JobType.SESSION_GC, SessionGcStatusChecker(backend=session_gc_backend)
     )
     checker.register(JobType.INDEX_BUILD, IndexBuildStatusChecker())
+    checker.register(JobType.EMBEDDING_BATCH, EmbeddingBatchStatusChecker())
     from .data_ingestion import DataIngestionStatusChecker
 
     checker.register(JobType.DATA_INGESTION, DataIngestionStatusChecker())

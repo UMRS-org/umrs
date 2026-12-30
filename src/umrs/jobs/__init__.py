@@ -28,6 +28,8 @@ _EXPORT_MAP: dict[str, str] = {
     "CleanupStatusChecker": ".adapters",
     "EndpointProvisionBackend": ".adapters",
     "EndpointProvisionStatusChecker": ".adapters",
+    "EmbeddingBatchBackend": ".adapters",
+    "EmbeddingBatchStatusChecker": ".adapters",
     "IndexBuildBackend": ".adapters",
     "IndexBuildStatusChecker": ".adapters",
     "create_backend_factory": ".adapters",
