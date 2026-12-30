@@ -355,18 +355,27 @@ def _xlsx_shared_strings(stream: BinaryIO) -> list[str]:
     return values
 
 
+_XLSX_CELL_VALUE_FIELDS = {"v": "value", "f": "formula"}
+
+
+def _xlsx_formula_text(formula: str | None) -> str:
+    """Prefix non-empty formulas with '='; keep empty formulas as empty cells."""
+    return f"={formula}" if formula else ""
+
+
 def _xlsx_cell_value(
     cell_type: str | None,
     raw_value: str | None,
     inline_parts: list[str] | None,
     shared_strings: list[str] | None,
+    formula: str | None,
 ) -> str:
     if cell_type == "s" and shared_strings is None:
         raise ValueError("XLSX shared-string table is missing")
     if cell_type == "inlineStr":
         return "".join(inline_parts or [])
     if raw_value is None:
-        return ""
+        return _xlsx_formula_text(formula)
     if cell_type != "s":
         return raw_value
     try:
@@ -387,8 +396,8 @@ def _xlsx_worksheet_end(
     row_has_cells: list[bool],
 ) -> int:
     name = _xlsx_local_name(element.tag)
-    if name == "v":
-        cell["value"] = element.text or ""
+    if name in _XLSX_CELL_VALUE_FIELDS:
+        cell[_XLSX_CELL_VALUE_FIELDS[name]] = element.text or ""
     elif name == "t" and cell["inline"] is not None:
         cell["inline"].append(element.text or "")
     elif name == "c":
@@ -396,7 +405,11 @@ def _xlsx_worksheet_end(
         if row_has_cells[0]:
             written = _docx_append_text(parts, "\t", available)
         value = _xlsx_cell_value(
-            cell["type"], cell["value"], cell["inline"], shared_strings
+            cell["type"],
+            cell["value"],
+            cell["inline"],
+            shared_strings,
+            cell["formula"],
         )
         row_has_cells[0] = True
         if value:
@@ -428,7 +441,12 @@ def _xlsx_worksheet_text(
         if event == "start":
             stack.append(element)
             if name == "c":
-                cell = {"type": element.get("t"), "value": None, "inline": None}
+                cell = {
+                    "type": element.get("t"),
+                    "value": None,
+                    "inline": None,
+                    "formula": None,
+                }
             elif name == "is" and cell is not None:
                 cell["inline"] = []
             continue
