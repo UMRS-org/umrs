@@ -723,7 +723,7 @@ def test_every_statement_reads_the_dense_lanes_kg05_scope():
 
 def _assert_hop_scope(pool, scope, scope_params):
     for sql, params in pool.statements("graph:hop"):
-        assert scope in sql and params[1:-4] == scope_params
+        assert scope in sql and params[1] == "text" and params[2:-4] == scope_params
 
 
 # ── in the pipeline: appended, never displacing ─────────────────────────────

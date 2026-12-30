@@ -209,7 +209,7 @@ def test_null_reads_use_registered_space_predicate():
     assert "e.model_name = %s" not in count[0] + probe[0]
     assert "(e.embedding)::vector(3)" in probe[0]
     assert "(t.v::vector)::vector(3)" in probe[0]
-    assert count[1] == probe[1][:-2]
+    assert count[1] == ("text", *probe[1][:-2])
     assert (probe[1][-2], len(probe[1][-1])) == (list(range(30)), 30)
 
 
