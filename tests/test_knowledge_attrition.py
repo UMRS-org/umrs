@@ -23,8 +23,12 @@ def _app(monkeypatch, pool, project_id: str = "proj-9"):
 
 
 class _Conn:
-    def __init__(self, rows: list[tuple]):
-        self._rows = rows
+    def __init__(self, rows: list[dict]):
+        self._rows = [dict(row) for row in rows]
+        for row in self._rows:
+            row.setdefault("model_name", "e5")
+        self._rows.sort(key=lambda row: (row["id"], row["model_name"]))
+        self.queries = []
 
     async def __aenter__(self):
         return self
@@ -33,7 +37,18 @@ class _Conn:
         return False
 
     async def fetch(self, sql, *args):
-        return self._rows
+        self.queries.append((sql, args))
+        after_node_id, after_model_name, limit = args[-3:]
+        assert isinstance(limit, int)
+        rows = self._rows
+        if after_node_id is not None:
+            rows = [
+                row
+                for row in rows
+                if (row["id"], row["model_name"])
+                > (after_node_id, after_model_name)
+            ]
+        return rows[:limit]
 
 
 class TestBucketMapping:
@@ -47,6 +62,59 @@ class TestBucketMapping:
 
 
 class TestReportShape:
+    def test_vector_rows_are_keyset_paged(self, monkeypatch):
+        from datetime import datetime, timedelta, timezone
+
+        monkeypatch.setattr(
+            "umrs.api.knowledge_attrition._CORPUS_VECTOR_PAGE_SIZE", 2
+        )
+        now = datetime.now(timezone.utc)
+        rows = [
+            {
+                "id": node_id,
+                "model_name": model_name,
+                "corpus_venue": "endpoint",
+                "document_id": document_id,
+                "created_at": now - timedelta(days=age),
+            }
+            for node_id, model_name, document_id, age in [
+                ("node-c", "e5", "doc-c", 100),
+                ("node-a", "e5", "doc-a", 10),
+                ("node-a", "other", "doc-a", 40),
+                ("node-b", "e5", "doc-b", 20),
+                ("node-d", "e5", "doc-d", 60),
+            ]
+        ]
+        conn = _Conn(rows)
+        pool = MagicMock()
+        pool.acquire = lambda: conn
+
+        report = asyncio.run(_report_for_project(pool, "proj-9"))
+
+        assert (
+            report["rows_total"],
+            report["documents"],
+            [report["buckets"][key]["rows"] for key in ("lt_30d", "d30_to_90", "gt_90d")],
+            report["venues"],
+        ) == (5, 4, [2, 2, 1], {"endpoint": 5})
+
+        sql = " ".join(conn.queries[0][0].split())
+        assert (
+            "kn.project_id = $1" in sql,
+            "kn.project_id = $2" in sql,
+            "kn.scope_path = ANY($3::text[])" in sql,
+            "ORDER BY kne.node_id, kne.model_name LIMIT $6" in sql,
+        ) == (True, True, True, True)
+        assert [args[-3:-1] for _, args in conn.queries] == [
+            (None, None),
+            ("node-a", "other"),
+            ("node-c", "e5"),
+        ]
+        assert [
+            (" ".join(query.split()), args[:3], args[-1])
+            for query, args in conn.queries
+        ] == [(sql, ("proj-9", "", []), 2)] * 3
+
     def test_sweep_counts_buckets_and_venues(self):
         from datetime import datetime, timedelta, timezone
 
