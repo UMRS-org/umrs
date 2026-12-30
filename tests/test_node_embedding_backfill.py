@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from umrs.knowledge import node_embedding_backfill as backfill
@@ -166,3 +167,46 @@ def test_apply_backfill_stamps_resolved_modality(
     sql, params = pool.conn.cur.executions[0]
     assert "modality" in sql
     assert params["modality"] == requested_modality
+
+
+def test_cli_forwards_requested_modality(monkeypatch) -> None:
+    pool = Mock()
+    planned_rows = [_row("node-1")]
+    plan = Mock(return_value=planned_rows)
+    apply = Mock(return_value=1)
+    monkeypatch.setattr(backfill, "_build_pool", lambda _dsn: pool)
+    monkeypatch.setattr(backfill, "plan_backfill", plan)
+    monkeypatch.setattr(backfill, "apply_backfill", apply)
+
+    assert (
+        backfill.main(
+            [
+                "--dsn",
+                "test-dsn",
+                "--tables",
+                "vector_xp_text_1",
+                "--apply",
+                "--modality",
+                "image",
+            ]
+        )
+        == 0
+    )
+
+    plan.assert_called_once_with(pool, ["vector_xp_text_1"], project_id=None, modality="image")
+    apply.assert_called_once_with(pool, planned_rows, batch_size=500, modality="image")
+
+
+def test_cli_defaults_to_text_modality(monkeypatch) -> None:
+    pool = Mock()
+    planned_rows = [_row("node-1")]
+    plan = Mock(return_value=planned_rows)
+    apply = Mock(return_value=1)
+    monkeypatch.setattr(backfill, "_build_pool", lambda _dsn: pool)
+    monkeypatch.setattr(backfill, "plan_backfill", plan)
+    monkeypatch.setattr(backfill, "apply_backfill", apply)
+
+    assert backfill.main(["--dsn", "test-dsn", "--tables", "vector_xp_text_1", "--apply"]) == 0
+
+    plan.assert_called_once_with(pool, ["vector_xp_text_1"], project_id=None, modality="text")
+    apply.assert_called_once_with(pool, planned_rows, batch_size=500, modality="text")

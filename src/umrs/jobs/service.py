@@ -23,6 +23,7 @@ Usage:
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -40,6 +41,46 @@ from .scheduler import Scheduler
 from .store import JobStore
 
 logger = logging.getLogger(__name__)
+
+
+def _embedding_batch_path(spec: dict[str, Any], direction: str) -> str:
+    value = spec.get(f"{direction}_path", spec.get(direction))
+    if isinstance(value, dict):
+        value = value.get("path", value.get("file"))
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError(f"embedding_batch_invalid_spec: {direction} path is required")
+    return value.strip()
+
+
+def _validate_embedding_batch_formats(spec: dict[str, Any]) -> None:
+    for direction in ("input", "output"):
+        value = spec.get(f"{direction}_format", "jsonl")
+        if not isinstance(value, str) or value.lower() not in {"jsonl", "jsonlines"}:
+            raise ValueError(
+                f"embedding_batch_invalid_spec: {direction}_format must be jsonl"
+            )
+
+
+def validate_embedding_batch_spec(spec: dict[str, Any]) -> tuple[str, str, str]:
+    """Validate the durable embedding-batch contract before creating a job."""
+    if not isinstance(spec, dict):
+        raise TypeError("embedding_batch_invalid_spec: spec must be an object")
+    model = spec.get("model", spec.get("model_name"))
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("embedding_batch_invalid_spec: model is required")
+    input_path = _embedding_batch_path(spec, "input")
+    output_path = _embedding_batch_path(spec, "output")
+    try:
+        paths_differ = os.path.abspath(input_path) != os.path.abspath(output_path)
+    except (OSError, TypeError, ValueError) as exc:
+        raise ValueError("embedding_batch_invalid_spec: invalid path") from exc
+    if not paths_differ:
+        raise ValueError("embedding_batch_invalid_spec: input and output must differ")
+    _validate_embedding_batch_formats(spec)
+    if spec.get("input_key", "text") != "text":
+        raise ValueError("embedding_batch_invalid_spec: input_key must be text")
+    return model.strip(), input_path, output_path
+
 
 # Module-level singleton for health/probe access
 _job_service_instance: JobService | None = None
@@ -410,18 +451,24 @@ class JobService:
         output_path: str,
         embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2",
     ) -> str:
-        """
-        Submit a batch embedding job.
-
-        Raises:
-            NotImplementedError: the EMBEDDING_BATCH dispatch backend is not
-                wired on this deployment (#216). The REST job-create route
-                already rejects this type with 400; this guard keeps service
-                callers from creating a durable job that can never run.
-        """
-        raise NotImplementedError(
-            "Embedding-batch dispatch is not implemented (no durable backend). "
-            "Use index_build to build embeddings into the RAG index instead."
+        """Submit a validated batch embedding job to the durable backend."""
+        model, input_path, output_path = validate_embedding_batch_spec(
+            {
+                "model": embedding_model,
+                "input_path": input_path,
+                "output_path": output_path,
+            }
+        )
+        return self.submit_job(
+            project_id=project_id,
+            user_id=user_id,
+            job_type=JobType.EMBEDDING_BATCH,
+            spec={
+                "input_path": input_path,
+                "output_path": output_path,
+                "model": model,
+            },
+            enqueue=True,
         )
 
     # =========================================================================

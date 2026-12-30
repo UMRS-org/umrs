@@ -92,6 +92,48 @@ def test_persist_and_read_back_manifest(monkeypatch):
     assert "provenance" in manifest
 
 
+class _NoProvenance:
+    def to_dict(self):
+        return {}
+
+
+def _no_provenance(*_args):
+    return _NoProvenance()
+
+
+def test_a_new_manifest_holds_no_host_name(monkeypatch):
+    monkeypatch.setattr("platform.node", lambda: "gpu-front-01")
+    pool = _FakePool()
+    store = _TestStore(pool)
+    job = type("Job", (), {"spec": {}, "commit_attempt_id": "att-1"})()
+    monkeypatch.setattr(store, "get_job", lambda _id: job)
+    monkeypatch.setattr(store, "get_attempts_for_job", lambda _id: [])
+    import umrs.jobs.provenance
+
+    monkeypatch.setattr(umrs.jobs.provenance, "build_provenance", _no_provenance)
+
+    store._persist_attempt_manifest("att-1", "job-1")
+    stored = pool.rows["att-1"]
+    assert ("python_version" in stored["environment"], "gpu-front-01" in repr(stored)) == (
+        True,
+        False,
+    )
+
+
+def test_a_stored_host_name_is_not_read_back():
+    """A row written before 2026-12-30 holds the server's host name."""
+    pool = _FakePool()
+    pool.rows["att-old"] = json.dumps(
+        {"environment": {"python_version": "3.11", "hostname": "gpu-front-01"}}
+    )
+    pool.rows["att-dict"] = {"environment": {"hostname": "gpu-front-01"}}
+    store = _TestStore(pool)
+    assert (
+        store.get_attempt_manifest("att-old"),
+        store.get_attempt_manifest("att-dict"),
+    ) == ({"environment": {"python_version": "3.11"}}, {"environment": {}})
+
+
 def test_manifest_absent_returns_none():
     pool = _FakePool()
     store = _TestStore(pool)

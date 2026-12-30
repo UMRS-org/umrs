@@ -42,6 +42,7 @@ from pydantic import BaseModel, Field
 
 from ..api.jobs import get_job_store, get_optional_job_store
 from ..api.models import get_optional_model_store
+from ..jobs.manifest import without_host_name
 from ..knowledge.access_scope import CallerScope, project_readable
 from ._scope_identity import get_caller_scope
 from .typed_errors import PlatformError, raise_typed
@@ -674,7 +675,8 @@ def _attempt_dicts(store: Any, job: Any) -> list[dict[str, Any]]:
             "ended_at": a.ended_at.isoformat() if a.ended_at else None,
             "exit_reason": a.exit_reason,
             "status_detail": a.status_detail,
-            "metrics": a.metrics or {},
+            # An older stored manifest holds the server's host name: not served.
+            "metrics": without_host_name(a.metrics or {}),
         }
         for a in all_attempts
     ]

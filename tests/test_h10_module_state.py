@@ -27,6 +27,7 @@ Each block pins the defect it removes:
 from __future__ import annotations
 
 import json
+import sqlite3
 from types import SimpleNamespace
 from typing import Any
 
@@ -240,6 +241,136 @@ def test_audit_trace_store_query_is_scoped_before_the_limit(strict, monkeypatch)
     resp = _client(ops.router).get("/umrs/ops/audit/trace", headers=BOB, params={"limit": 50})
     assert resp.status_code == 200, resp.text
     assert [e["event"] for e in resp.json()["events"]] == ["h10.own"]
+
+
+class _AuditSqliteCursor:
+    def __init__(self, cursor: sqlite3.Cursor) -> None:
+        self._cursor = cursor
+
+    def execute(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> None:
+        self._cursor.execute(sql.replace("%s", "?"), params)
+
+    def fetchall(self) -> list[tuple]:
+        return self._cursor.fetchall()
+
+    def close(self) -> None:
+        self._cursor.close()
+
+
+class _AuditSqliteConnection:
+    """Small DB-API adapter for exercising the real audit SQL in this test."""
+
+    def __init__(self) -> None:
+        self._db = sqlite3.connect(":memory:", check_same_thread=False)
+        self.closed = 0
+        self._db.execute(
+            "CREATE TABLE audit_events ("
+            "event_id TEXT PRIMARY KEY, schema_version TEXT, ts REAL, event TEXT, "
+            "actor TEXT, project_id TEXT, request_id TEXT, venue TEXT, "
+            "outcome TEXT, scope TEXT, details TEXT)"
+        )
+
+    def cursor(self) -> _AuditSqliteCursor:
+        return _AuditSqliteCursor(self._db.cursor())
+
+    def commit(self) -> None:
+        self._db.commit()
+
+    def rollback(self) -> None:
+        self._db.rollback()
+
+    @property
+    def in_transaction(self) -> bool:
+        return self._db.in_transaction
+
+
+def _seed_audit_trace_rows(audit_events: Any, store: Any, rows: list[tuple]) -> None:
+    for event_id, ts, project_id in rows:
+        record = {
+            "event_id": event_id,
+            "schema_version": "1",
+            "ts": ts,
+            "event": "test.audit",
+            "actor": "alice" if project_id == "proj-a" else "bob",
+            "project_id": project_id,
+            "request_id": "request-1",
+            "venue": "",
+            "outcome": "success",
+            "scope": "project",
+            "details": {},
+        }
+        if store is None:
+            audit_events._audit_buffer.append(record)
+        else:
+            store.write(record)
+
+
+def _read_audit_trace_pages(client: Any, persistent: bool) -> list[dict[str, Any]]:
+    events = []
+    for offset in (0, 2, 4, 6):
+        resp = client.get(
+            "/umrs/ops/audit/trace",
+            headers=ALICE,
+            params={"limit": 2, "offset": offset},
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert set(body) == {"events", "count", "persistent"}
+        assert body["persistent"] is persistent
+        assert body["count"] == len(body["events"])
+        events.extend(body["events"])
+    return events
+
+
+def _assert_audit_trace_events(events: list[dict[str, Any]], expected: list[str]) -> None:
+    assert [row["event_id"] for row in events] == expected
+    assert len({row["event_id"] for row in events}) == len(events)
+    assert {row["project_id"] for row in events} == {"proj-a"}
+
+
+def _assert_audit_trace_first_page(client: Any, events: list[dict[str, Any]]) -> None:
+    first_page = client.get(
+        "/umrs/ops/audit/trace", headers=ALICE, params={"limit": 2}
+    )
+    assert first_page.status_code == 200, first_page.text
+    assert first_page.json()["events"] == events[:2]
+
+
+def test_audit_trace_pages_buffer_and_store_without_filtering_after_the_page(
+    strict, monkeypatch
+):
+    from umrs.api import audit_events, ops
+    from umrs.api.audit_store import AuditStore
+
+    rows = [
+        ("a-1", 100.0, "proj-a"),
+        ("b-1", 100.0, "proj-b"),
+        ("a-3", 100.0, "proj-a"),
+        ("a-2", 100.0, "proj-a"),
+        ("b-2", 101.0, "proj-b"),
+        ("a-5", 99.0, "proj-a"),
+        ("a-4", 100.0, "proj-a"),
+        ("b-3", 99.0, "proj-b"),
+        ("a-6", 99.0, "proj-a"),
+        ("a-7", 98.0, "proj-a"),
+    ]
+    expected = ["a-4", "a-3", "a-2", "a-1", "a-6", "a-5", "a-7"]
+    client = _client(ops.router)
+
+    for mode in ("buffer", "store"):
+        connection = _AuditSqliteConnection() if mode == "store" else None
+        store = AuditStore(conn=connection) if connection is not None else None
+        monkeypatch.setattr(audit_events, "_audit_store", store)
+        monkeypatch.setattr(audit_events, "_audit_buffer", [])
+        _seed_audit_trace_rows(audit_events, store, rows)
+        events = _read_audit_trace_pages(client, persistent=mode == "store")
+        _assert_audit_trace_events(events, expected)
+        _assert_audit_trace_first_page(client, events)
+
+    negative = client.get(
+        "/umrs/ops/audit/trace", headers=ALICE, params={"offset": -1}
+    )
+    assert negative.status_code == 422
 
 
 # ── 4. skill registry ─────────────────────────────────────────────────────

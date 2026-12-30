@@ -477,6 +477,116 @@ def destination_key(record: SourceRecord, prefix: str, path: str) -> str:
     return key
 
 
+def _listing_path(path: Any, *, root: bool = False) -> str:
+    """Normalize a worker path for containment and cycle checks only."""
+    if not isinstance(path, str):
+        raise TypeError("the worker returned a non-string recursive listing path")
+    if not path or len(path) > 1024 or remote_path_problem(path):
+        raise ValueError("the worker returned an invalid recursive listing path")
+    normalized = "/".join(part for part in path.split("/") if part)
+    if not normalized and not root:
+        raise ValueError("the worker returned an empty recursive listing path")
+    return normalized
+
+
+def _listing_entry(entry: Any) -> tuple[Any, bool]:
+    """Read the required fields, ignoring the worker's file metadata."""
+    if not isinstance(entry, dict) or not {"path", "is_dir"} <= set(entry):
+        raise TypeError("the worker returned an invalid recursive listing entry")
+    if not isinstance(entry["is_dir"], bool):
+        raise TypeError("the worker returned a non-boolean recursive entry kind")
+    return entry["path"], entry["is_dir"]
+
+
+def _child_path(directory: str, candidate: str) -> None:
+    """Refuse an entry which is not an immediate child of *directory*."""
+    prefix = f"{directory}/" if directory else ""
+    if prefix and not candidate.startswith(prefix):
+        raise ValueError("the worker returned an entry outside its listed directory")
+    relative = candidate[len(prefix) :] if prefix else candidate
+    if not relative or "/" in relative:
+        raise ValueError("the worker returned a non-immediate recursive entry")
+
+
+def _recursive_key_path(root: str, path: str) -> str:
+    """Keep the root's basename and the file's path below that root."""
+    relative = path[len(root) :].strip("/") if root else path
+    root_name = root.rsplit("/", 1)[-1] if root else ""
+    return "/".join(part for part in (root_name, relative) if part)
+
+
+def _recursive_roots(paths: list[str]) -> list[tuple[str, str, str, int]]:
+    """Build the initial stack, retaining each requested remote spelling."""
+    pending = []
+    for index, root in enumerate(paths):
+        normalized = _listing_path(root, root=True)
+        pending.append((root, normalized, normalized, index))
+    return pending
+
+
+def _recursive_entry(
+    entry: Any,
+    directory: str,
+    root: str,
+    root_index: int,
+    pending: list[tuple[str, str, str, int]],
+    visited: set[tuple[int, str]],
+    files: list[tuple[str, str]],
+) -> int:
+    """Validate one entry; return how many new directories it discovered."""
+    remote, is_dir = _listing_entry(entry)
+    normalized = _listing_path(remote)
+    _child_path(directory, normalized)
+    if not is_dir:
+        files.append((remote, _recursive_key_path(root, normalized)))
+        if len(files) > MAX_IMPORT_PATHS:
+            raise ValueError(f"recursive import exceeds {MAX_IMPORT_PATHS} files")
+        return 0
+    marker = (root_index, normalized)
+    if marker in visited:
+        raise ValueError("the worker returned a cyclic recursive listing")
+    visited.add(marker)
+    pending.append((remote, normalized, root, root_index))
+    return 1
+
+
+def _recursive_files(
+    worker: TransferWorkerClient,
+    record: SourceRecord,
+    body: ImportRequest,
+    user: str,
+    project_id: str,
+) -> list[tuple[str, str]]:
+    """Expand directory roots into ``(remote path, destination path)`` pairs.
+
+    Only the worker lists directories. Every entry is validated before the
+    completed list is returned, so malformed, cyclic, failed, or over-cap
+    listings cannot produce a partial expansion. The first path in each pair
+    retains the worker's spelling for the eventual child job.
+    """
+    pending = _recursive_roots(body.paths)
+    visited = {(index, directory) for _, directory, _, index in pending}
+    if len(pending) > MAX_IMPORT_PATHS:
+        raise ValueError(f"recursive import exceeds {MAX_IMPORT_PATHS} directories")
+
+    files: list[tuple[str, str]] = []
+    directories = len(pending)
+    while pending:
+        requested, directory, root, root_index = pending.pop()
+        entries = worker.tree(record.id, user, project_id, requested)
+        if not isinstance(entries, list):
+            raise TypeError("the worker returned an invalid recursive listing")
+        for entry in entries:
+            directories += _recursive_entry(
+                entry, directory, root, root_index, pending, visited, files
+            )
+            if directories > MAX_IMPORT_PATHS:
+                raise ValueError(
+                    f"recursive import exceeds {MAX_IMPORT_PATHS} directories"
+                )
+    return files
+
+
 def _children(
     record: SourceRecord, body: ImportRequest, user: str, project_id: str
 ) -> list[dict[str, Any]]:

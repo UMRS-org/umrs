@@ -310,6 +310,21 @@ def test_the_cli_prints_the_null_of_a_project(capsys):
     out = json.loads(capsys.readouterr().out)
     assert code == 0 and out["project"] == "p1" and out["vectors"] == 500
     assert out["null"]["n"] == 30 and out["space"] == "e5-base-v2"
+    assert out["modality"] == "text"
+
+
+def test_cli_forwards_requested_modality(capsys):
+    pool = _Pool()
+    code = calibrate.main(
+        ["--project", "p1", "--modality", "image"], pool=pool, encode=_Encoder()
+    )
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 0 and out["modality"] == "image"
+    count = next(call for call in pool.calls if call[0].startswith("SELECT count(*)"))
+    probe = next(call for call in pool.calls if "unnest(" in call[0])
+    assert count[1][0] == "image"
+    assert probe[1][0] == "image"
 
 
 def test_the_cli_says_why_there_is_no_null(capsys):
