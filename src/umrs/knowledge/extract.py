@@ -153,15 +153,16 @@ def _is_binary_document_bytes(filename: str, content: bytes) -> bool:
     if content.startswith(b"%PDF"):
         return True
     lower = filename.lower()
-    return lower.endswith((".pptx", ".ppt")) and content.startswith(b"PK\x03\x04")
+    office_suffixes = (".pptx", ".ppt", ".docx", ".xlsx")
+    return lower.endswith(office_suffixes) and content.startswith(b"PK\x03\x04")
 
 
 def resolve_extraction_content(filename: str, content: bytes) -> bytes:
     """Normalize binary document bytes to UTF-8 text for regex extraction.
 
-    Reuses ``data_catalog.extract.extract_content`` (pypdf / python-pptx) so
-    Phase 4 does not duplicate document parsers. Plain UTF-8 payloads — including
-    catalog ``extracted_text_ref`` text — pass through unchanged.
+    Reuses ``data_catalog.extract.extract_content`` so Phase 4 does not
+    duplicate document parsers. Plain UTF-8 payloads — including catalog
+    ``extracted_text_ref`` text — pass through unchanged.
     """
     if not content or not _is_binary_document_bytes(filename, content):
         return content

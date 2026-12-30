@@ -319,6 +319,25 @@ def test_result_manifest_carries_durable_execution_manifest(registry, monkeypatc
     assert "not part of the receipt" not in response.text
 
 
+def test_a_stored_host_name_is_not_served(registry, monkeypatch) -> None:
+    """A manifest stored before 2026-12-30 holds the server's host name."""
+    _finished(registry)
+    recorded = {
+        "pipeline_name": "wf",
+        "environment": {"python_version": "3.11", "hostname": "gpu-front-01"},
+    }
+    attempt = _attempt(1, AttemptStatus.SUCCEEDED, metrics={"manifest": recorded})
+    store = _Store(_job(JobStatus.COMPLETED), attempt)
+    monkeypatch.setattr(wf_api, "get_optional_job_store", lambda: store)
+
+    response = _get(_Pool())
+    assert (
+        response.status_code,
+        response.json()["execution_manifest"]["environment"],
+        "gpu-front-01" in response.text,
+    ) == (200, {"python_version": "3.11"}, False)
+
+
 # ── failed and running runs ─────────────────────────────────────────────────
 
 

@@ -20,6 +20,7 @@ See DEVELOPMENT_OBJECTIVES.md Section 8.1 for design details.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import re
@@ -934,16 +935,21 @@ class ConversionPipeline:
         converter_executable: str | Path | None = None,
         timeout_seconds: float = 300.0,
         runner: Callable[..., Any] | None = None,
-    ) -> Any:
-        """Run one bounded offline converter process without changing job state."""
-        cls._validate_offline_execution(timeout_seconds, runner)
-        command = cls.generate_offline_command(
-            config,
-            source_path=source_path,
-            output_dir=output_dir,
-            source_sha256=source_sha256,
-            converter_executable=converter_executable,
-        )
+    ) -> dict[str, Any]:
+        """Run a converter and return only its strictly verified result manifest."""
+        cls._validate_offline_execution(converter_executable, timeout_seconds, runner)
+        try:
+            if not cls.validate_conversion(config):
+                raise ValueError("unsupported conversion type")
+            command = cls.generate_offline_command(
+                config,
+                source_path=source_path,
+                output_dir=output_dir,
+                source_sha256=source_sha256,
+                converter_executable=converter_executable,
+            )
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ConversionExecutionError("validation", str(exc)) from exc
         run = runner if runner is not None else cls._run_offline_converter
         try:
             completed = run(command, timeout=timeout_seconds)
@@ -963,12 +969,49 @@ class ConversionPipeline:
             raise ConversionExecutionError(
                 "execution", f"converter exited with status {returncode}"
             )
-        return completed
+        manifest_path = Path(output_dir) / "result_manifest.json"
+        return cls._read_verified_offline_manifest(
+            manifest_path, output_dir, config, source_sha256
+        )
+
+    @classmethod
+    def _read_verified_offline_manifest(
+        cls,
+        manifest_path: Path,
+        output_dir: str | Path,
+        config: ConversionConfig,
+        source_sha256: str,
+    ) -> dict[str, Any]:
+        """Accept a converter result only after its manifest and files verify."""
+        try:
+            with manifest_path.open(encoding="utf-8") as stream:
+                manifest = json.load(stream)
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise ConversionExecutionError(
+                "manifest", f"result manifest is missing or unreadable: {exc}"
+            ) from exc
+        try:
+            cls.validate_result_manifest(manifest, config, source_sha256)
+        except (TypeError, ValueError) as exc:
+            raise ConversionExecutionError("manifest", str(exc)) from exc
+        try:
+            cls.verify_result_manifest(manifest, output_dir, source_sha256)
+        except (OSError, TypeError, ValueError) as exc:
+            raise ConversionExecutionError("output_verification", str(exc)) from exc
+        return manifest
 
     @staticmethod
     def _validate_offline_execution(
-        timeout_seconds: float, runner: Callable[..., Any] | None
+        converter_executable: str | Path | None,
+        timeout_seconds: float,
+        runner: Callable[..., Any] | None,
     ) -> None:
+        if not isinstance(converter_executable, (str, Path)) or not str(
+            converter_executable
+        ).strip():
+            raise ConversionExecutionError(
+                "configuration", "an explicit converter_executable is required"
+            )
         if not _is_finite_number(timeout_seconds) or timeout_seconds <= 0:
             raise ConversionExecutionError(
                 "configuration", "timeout_seconds must be positive and finite"

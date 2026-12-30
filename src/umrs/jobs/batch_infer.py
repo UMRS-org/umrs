@@ -143,11 +143,16 @@ def _read_prompts_from_s3(uri: str, client: Any) -> list[str]:
             raise ValueError(f"prompts_ref capped at {_MAX_INLINE_PROMPTS} file rows")
         try:
             row = json.loads(line)
-            if isinstance(row, dict) and isinstance(row.get("prompt"), str):
-                prompts.append(row["prompt"])
-                continue
         except json.JSONDecodeError:
             pass
+        else:
+            if isinstance(row, dict):
+                if not isinstance(row.get("prompt"), str):
+                    raise ValueError(  # noqa: TRY004 — input validation contract
+                        "prompts_ref object rows must contain a string prompt"
+                    )
+                prompts.append(row["prompt"])
+                continue
         prompts.append(line)  # plain-text fallback, recorded as such
     return prompts
 

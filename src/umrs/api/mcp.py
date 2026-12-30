@@ -662,7 +662,7 @@ async def list_tools(
         for s in store.list_servers()
         if _server_visible(s, scope.project_id, unrestricted)
     }
-    tools = store.list_tools(server_name=server)
+    tools = store.list_tools(server_name=server, visible_server_ids=visible_ids)
     return [
         ToolResponse(
             name=t["name"],

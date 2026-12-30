@@ -151,3 +151,56 @@ def test_call_time_lookup_prefers_a_healthy_recent_server():
 
     MCPServerStore(_Conn2()).get_server_for_tool("focus")
     assert "ORDER BY (s.status = 'healthy') DESC, s.updated_at DESC" in captured["sql"]
+
+
+def test_tool_listing_filters_visible_server_ids_and_decodes_input_schema():
+    class _ToolCursor(_Cursor):
+        def __init__(self):
+            super().__init__()
+            self.sql = []
+            self.params = []
+
+        def execute(self, sql, params=None):
+            text = " ".join(sql.split())
+            self.sql.append(text)
+            self.params.append(params)
+            if "FROM mcp_tools t" in text:
+                self._rows = [
+                    ("focus", "Focus a job", '{"type": "object"}', "lab-scope", "srv-1")
+                ]
+                return
+            super().execute(sql, params)
+
+    class _ToolConn(_Conn):
+        def __init__(self):
+            self._cursor = _ToolCursor()
+
+        def cursor(self):
+            return self._cursor
+
+    conn = _ToolConn()
+
+    tools = MCPServerStore(conn).list_tools(
+        server_name="lab-scope", visible_server_ids=["srv-1", "srv-2"]
+    )
+
+    cursor = conn.cursor()
+    assert "WHERE s.name = %s AND s.server_id = ANY(%s)" in cursor.sql[0]
+    assert cursor.params[0] == ["lab-scope", ["srv-1", "srv-2"]]
+    assert tools == [
+        {
+            "name": "focus",
+            "description": "Focus a job",
+            "inputSchema": {"type": "object"},
+            "server": "lab-scope",
+            "server_id": "srv-1",
+        }
+    ]
+
+
+def test_tool_listing_with_no_visible_server_ids_does_not_query():
+    class _NoQueryConn(_Conn):
+        def cursor(self):
+            raise AssertionError("an empty visible-server set must not query the registry")
+
+    assert MCPServerStore(_NoQueryConn()).list_tools(visible_server_ids=[]) == []

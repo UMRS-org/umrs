@@ -154,10 +154,12 @@ class _FakeMCPStore:
     def list_servers(self, project_id=None, status_filter=None):
         return list(self._servers)
 
-    def list_tools(self, server_name=None):
+    def list_tools(self, server_name=None, visible_server_ids=None):
         out = []
         for s in self._servers:
             if server_name and s.name != server_name:
+                continue
+            if visible_server_ids is not None and s.server_id not in visible_server_ids:
                 continue
             out.append(
                 {
