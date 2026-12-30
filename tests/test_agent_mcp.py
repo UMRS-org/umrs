@@ -10,6 +10,7 @@ import sys
 import threading
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -964,6 +965,30 @@ def test_workflow_upload_reads_only_an_allowed_archive(tmp_path, monkeypatch):
     assert method == "POST" and path == "/umrs/workflows/upload"
     assert b"zip bytes" in kwargs["content"]
     assert kwargs["content_type"].startswith("multipart/form-data; boundary=")
+
+
+def test_workflow_upload_rejects_archive_that_grows_after_stat(tmp_path, monkeypatch):
+    allowed, archive = _workflow_archive(tmp_path)
+    monkeypatch.setenv("UMRS_MCP_UPLOAD_ROOTS", str(allowed))
+    monkeypatch.setenv("UMRS_MCP_MAX_UPLOAD_BYTES", str(archive.stat().st_size))
+    transport = FakeTransport()
+    original_open = Path.open
+
+    def grow_before_read(path, mode="r", *args, **kwargs):
+        if path == archive and mode == "rb":
+            with original_open(path, "ab") as destination:
+                destination.write(b" oversized")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", grow_before_read)
+
+    refused = _server(transport).call_tool(
+        "workflow_upload", {"workflow_name": "wf", "archive_path": str(archive)}
+    )
+
+    assert refused.is_error is True
+    assert "MCP upload limit" in refused.text
+    assert transport.calls == []
 
 
 def test_workflow_wait_returns_connection_failure_without_polling():
