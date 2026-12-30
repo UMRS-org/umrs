@@ -47,6 +47,7 @@ STORE_CONSUMER_CENSUS = {
     "api/media.py": "follows_binding",
     "api/model_workflow.py": "follows_binding",
     "jobs/data_ingestion.py": "follows_binding",
+    "jobs/model_eval.py": "follows_binding",
     "jobs/workflow_run.py": "follows_binding",
     "knowledge/retrieval/backfill.py": "follows_binding",
     "server/model_registry_handler.py": "follows_binding",
@@ -82,7 +83,6 @@ STORE_CONSUMER_CENSUS = {
     "data_catalog/backfill.py": "server_default",
     "data_catalog/reconcile.py": "server_default",
     "jobs/batch_infer.py": "server_default",
-    "jobs/model_eval.py": "server_default",
     "plugins/runner.py": "server_default",
     # The object pipeline reads the server's store only: the buckets API refuses
     # pipeline settings in a project bound to another store.
@@ -110,6 +110,7 @@ BINDING_FOLLOWER_RESOLVERS = {
     "api/media.py": "resolve_bucket_store",
     "api/model_workflow.py": "resolve_bucket_store",
     "jobs/data_ingestion.py": "resolve_bucket_store",
+    "jobs/model_eval.py": "resolve_bucket_store",
     "jobs/workflow_run.py": "project_s3_config",
     "jobs/knowledge_adapters.py": "project_s3_config",
     "knowledge/retrieval/backfill.py": "project_s3_config",
