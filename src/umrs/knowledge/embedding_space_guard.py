@@ -84,7 +84,7 @@ def _as_site_row(space: EmbeddingSpace) -> EmbeddingSpace:
     return replace(space, status=STATUS_ACTIVE, source=SOURCE_SITE)
 
 
-def _require_modality(space: EmbeddingSpace, modality: str) -> EmbeddingSpace:
+def require_modality(space: EmbeddingSpace, modality: str) -> EmbeddingSpace:
     """Return ``space`` only when it declares the requested modality."""
     if modality not in space.modalities:
         raise EmbeddingSpaceError(
@@ -106,7 +106,7 @@ async def require_writer_space(
     registry = await read_spaces(conn)
     space = resolve_space(model_name, registry or [BUNDLED_SPACE])
     if space is not None:
-        return _require_modality(space, modality)
+        return require_modality(space, modality)
     candidates = [_as_site_row(s) for s in _seedable(site_spaces(), registry)]
     space = resolve_space(model_name, candidates)
     if space is None:
@@ -115,7 +115,7 @@ async def require_writer_space(
     # refused, not seeded: the seed would make that name ambiguous for every
     # writer, or revive a retired space's model under a new id.
     require_names_free(space, registry or [BUNDLED_SPACE])
-    _require_modality(space, modality)
+    require_modality(space, modality)
     await conn.execute(INSERT_IF_ABSENT_SQL, *space_to_row(space))
     return space
 
@@ -132,7 +132,7 @@ def require_writer_space_sync(
     registry = embedding_space_store.list_spaces(conn, include_retired=True)
     space = resolve_space(model_name, registry or [BUNDLED_SPACE])
     if space is not None:
-        return _require_modality(space, modality)
+        return require_modality(space, modality)
     candidates = [_as_site_row(s) for s in _seedable(site_spaces(), registry)]
     space = resolve_space(model_name, candidates)
     if space is None:
@@ -140,6 +140,6 @@ def require_writer_space_sync(
     # Keep the empty-registry bundled-space fallback when seeding through
     # the store, whose own conflict check sees only actual registry rows.
     require_names_free(space, registry or [BUNDLED_SPACE])
-    _require_modality(space, modality)
+    require_modality(space, modality)
     embedding_space_store.seed_spaces(conn, [space])
     return space

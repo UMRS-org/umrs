@@ -633,13 +633,17 @@ def test_the_dense_read_is_an_hnsw_pool_re_sorted_exactly():
     assert sql.startswith("SET LOCAL hnsw.iterative_scan = relaxed_order; ")
     assert sql.endswith("ORDER BY distance ASC, c.node_id LIMIT %s")
     literal = dense.vector_literal([1.0, 0.0])
-    assert params == (literal, "text", selected, selected, "", [], ["g-y"], literal, 100, 50)
-    assert count[1] == ("text", selected, selected, "", [], ["g-y"])
+    assert params == (literal, selected, selected, "", [], ["g-y"], literal, 100, 50)
+    assert count[1] == (selected, selected, "", [], ["g-y"])
 
 
 def test_dense_lane_passes_spec_modality_to_candidate_and_scope_reads():
     pool = _space_pool(
         [("SELECT count(*)", [(0, None)]), ("<=>", [])], model="m", dim=1
+    )
+    pool.answers[0] = (
+        REGISTRY_MARKER,
+        [registry_row("t_space", "m", 1, modalities=("text", "image"))],
     )
     lane = dense.dense_lane(pool, [[1.0]], "m", _spec(modality="image"), limit=5)
     assert lane.status == "ok"
@@ -671,7 +675,7 @@ def test_a_shared_graph_never_reads_legacy_rows_of_another_project():
     # '' rows only of a project whose DEFAULT graph id is selected: g-shared is
     # no project's default graph, so none.
     assert f"(n.graph_id = '' AND {dense.DEFAULT_GRAPH_SQL} = ANY(%s))" in sql
-    assert params[2:4] == (["g-shared"], ["g-shared"])
+    assert params[1:3] == (["g-shared"], ["g-shared"])
 
 
 def test_an_unregistered_query_model_is_an_unavailable_lane_by_name():

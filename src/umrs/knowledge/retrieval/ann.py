@@ -29,7 +29,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
 
-from umrs.knowledge.embedding_space_guard import SELECT_SPACES_SQL
+from umrs.knowledge.embedding_space_guard import SELECT_SPACES_SQL, require_modality
 from umrs.knowledge.embedding_spaces import (
     BUNDLED_SPACE,
     COLUMNS,
@@ -56,6 +56,14 @@ _FROM = (
 def overfetch(k: int) -> int:
     """The ANN pool size for a caller who keeps ``k``."""
     return max(int(k), OVERFETCH_FLOOR)
+
+
+def _modality_filter(space: EmbeddingSpace, modality: str) -> tuple[str, list[Any]]:
+    """A parameter only when the space's index cannot imply the modality."""
+    require_modality(space, modality)
+    if len(space.modalities) == 1:
+        return "", []
+    return " AND e.modality = %s", [modality]
 
 
 def settings_sql(pool_size: int) -> str:
@@ -95,6 +103,8 @@ def ann_query(
             f"{CODE_DIMENSION}: query vector has {len(vector)} dimensions, "
             f"space {space.space_id!r} has {space.dimension}"
         )
+    space_sql = space_filter_sql(space, "e")
+    modality_sql, modality_params = _modality_filter(space, modality)
     inner_cols = ", ".join(f"{expr} AS {alias}" for expr, alias in columns)
     outer_cols = ", ".join(f"c.{alias}" for _expr, alias in columns)
     pool_size = overfetch(k)
@@ -106,12 +116,12 @@ def ann_query(
         settings_sql(pool_size)
         + f"SELECT {outer_cols}, (c.ann_vec <=> %s::vector) AS distance FROM ("
         f"SELECT {inner_cols}, e.embedding AS ann_vec {_FROM}"
-        f"WHERE {space_filter_sql(space, 'e')} AND e.modality = %s AND {where} "
+        f"WHERE {space_sql}{modality_sql} AND {where} "
         f"ORDER BY {order} LIMIT %s"
         ") c ORDER BY distance ASC, c.node_id LIMIT %s"
     )
     literal = vector_literal(vector)
-    return sql, [literal, modality, *where_params, literal, pool_size, int(k)]
+    return sql, [literal, *modality_params, *where_params, literal, pool_size, int(k)]
 
 
 def count_query(
@@ -124,11 +134,13 @@ def count_query(
     """``(sql, params)`` of the scope's vector count and latest
     ``updated_at`` in ``space`` and ``modality`` (the dense lane's
     ``in_scope`` and the null's cache stamp)."""
+    space_sql = space_filter_sql(space, "e")
+    modality_sql, modality_params = _modality_filter(space, modality)
     sql = (
         f"SELECT count(*), max(e.updated_at) {_FROM}"
-        f"WHERE {space_filter_sql(space, 'e')} AND e.modality = %s AND {where}"
+        f"WHERE {space_sql}{modality_sql} AND {where}"
     )
-    return sql, [modality, *where_params]
+    return sql, [*modality_params, *where_params]
 
 
 def fetch(pool: Any, sql: str, params: Sequence[Any]) -> list[tuple]:

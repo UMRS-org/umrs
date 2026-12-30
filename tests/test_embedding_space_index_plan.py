@@ -24,7 +24,7 @@ SPACE = EmbeddingSpace(
     dimension=768,
     legacy_names=("intfloat/multilingual-e5-base", "me5b"),
 )
-SIGNATURE = "umrs-space:v1 space=me5b dim=768 names=/models/me5b,intfloat/multilingual-e5-base,me5b"
+SIGNATURE = "umrs-space:v1 space=me5b dim=768 modalities=text names=/models/me5b,intfloat/multilingual-e5-base,me5b"
 
 
 # ── index_signature / comment_index_sql ─────────────────────────────────────
@@ -36,14 +36,16 @@ def test_the_signature_names_space_dimension_and_every_name_in_order():
 
 def test_the_bundled_signature():
     assert es.index_signature(BUNDLED_SPACE) == (
-        "umrs-space:v1 space=e5_base_v2 dim=768 names=/opt/umrs/models/e5-base-v2,"
+        "umrs-space:v1 space=e5_base_v2 dim=768 modalities=text names=/opt/umrs/models/e5-base-v2,"
         "intfloat/e5-base-v2,/models/e5-base-v2,e5-base-v2"
     )
 
 
 def test_the_signature_uses_normalized_names_without_duplicates():
     space = replace(SPACE, legacy_names=("/models/me5b/", "me5b", "me5b"))
-    assert es.index_signature(space) == "umrs-space:v1 space=me5b dim=768 names=/models/me5b,me5b"
+    assert es.index_signature(space) == (
+        "umrs-space:v1 space=me5b dim=768 modalities=text names=/models/me5b,me5b"
+    )
 
 
 def test_the_signature_moves_when_a_legacy_name_is_added():
@@ -54,6 +56,12 @@ def test_the_signature_moves_when_a_legacy_name_is_added():
 
 def test_the_signature_moves_with_the_dimension():
     assert "dim=1024" in es.index_signature(replace(SPACE, dimension=1024))
+
+
+def test_the_signature_changes_with_the_modality_declaration():
+    changed = replace(SPACE, modalities=("text", "image"))
+    assert "modalities=text,image" in es.index_signature(changed)
+    assert es.index_signature(changed) != SIGNATURE
 
 
 def test_the_signature_validates_the_space():
