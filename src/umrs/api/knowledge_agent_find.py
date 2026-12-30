@@ -1,12 +1,14 @@
 """Agent graph reads ``find``, ``node`` and ``path`` (ADR-085 D-1).
 
-Three read-only routes under the graphs router, one bounded database read
+Four read-only routes under the graphs router, one bounded database read
 each:
 
 - ``POST /umrs/knowledge/graphs/{g}/find``: typed rows by class, attribute
   comparisons, a related node, columns and a sort (3 KB);
 - ``GET  /umrs/knowledge/graphs/{g}/nodes/{id}``: one node with grouped
   edges and at most three evidence fragments (2.5 KB);
+- ``GET  /umrs/knowledge/graphs/{g}/nodes/{id}/evidence``: bounded current
+  and superseded claim history for one readable claim node (24 KB);
 - ``GET  /umrs/knowledge/graphs/{g}/path``: up to three shortest paths
   between two nodes, at most four hops (1.5 KB).
 
@@ -29,6 +31,11 @@ from asyncpg.exceptions import QueryCanceledError
 from fastapi import APIRouter, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt
 
+from ..knowledge.agent_evidence import (
+    HISTORY_LIMIT_MAX,
+    claim_history_page,
+    read_claim_history,
+)
 from ..knowledge.agent_find import (
     COLS_MAX,
     LIMIT_MAX,
@@ -47,7 +54,7 @@ from ..knowledge.agent_find import (
 )
 from ..knowledge.agent_node import RELS_MAX, fetch_edges, fetch_node, node_page, stated
 from ..knowledge.agent_path import DEPTH_MAX, path_page, shortest_paths
-from ..knowledge.agent_text import CURSOR_MAX, CursorError, decode_cursor
+from ..knowledge.agent_text import CURSOR_MAX, OFFSET_MAX, CursorError, decode_cursor
 from ..knowledge.graph_registry import graph_id_is_default
 from ._access import graph_read_allowed
 from ._scope_identity import get_caller_scope
@@ -255,6 +262,32 @@ async def get_graph_node(
         _timed_out(exc)
     if page is None:
         raise_typed(PlatformError.knowledgegraphs("not_found", _NODE_MISSING))
+    return page
+
+
+@router.get("/{graph_id}/nodes/{node_id}/evidence")
+async def get_graph_node_evidence(
+    graph_id: str,
+    request: Request,
+    node_id: str = Path(..., min_length=1, max_length=_ID_MAX),
+    offset: int = Query(0, ge=0, le=OFFSET_MAX),
+    limit: int = Query(20, ge=1, le=HISTORY_LIMIT_MAX),
+) -> dict[str, Any]:
+    """Current and superseded claims for one readable claim node."""
+    scope = _readable_scope(request, graph_id)
+    pool = await _knowledge_pool(request)
+    try:
+        async with bounded_read(pool) as conn:
+            rows = await read_claim_history(
+                conn, scope, node_id, offset=offset, limit=limit
+            )
+    except QueryCanceledError as exc:
+        _timed_out(exc)
+    if rows is None:
+        raise_typed(PlatformError.knowledgegraphs("not_found", _NODE_MISSING))
+    page = claim_history_page(scope, node_id, rows, offset=offset, limit=limit)
+    next_offset = page.pop("next_offset")
+    page["next_cursor"] = str(next_offset) if next_offset is not None else None
     return page
 
 

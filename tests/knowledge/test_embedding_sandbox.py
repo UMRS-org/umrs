@@ -40,6 +40,23 @@ def test_argv_carries_the_profile_isolation():
     assert not [a for a in argv if "AWS_" in a or "DATABASE" in a]  # no credentials cross
 
 
+def test_sandbox_limits_container_processes():
+    argv = es.build_argv(CONFIG)
+    assert argv.count("--pids-limit=512") == 1
+
+    seen = {}
+    reply = json.dumps({"ok": True, "chunks": [], "vectors": []})
+    result = es.run_worker(
+        CONFIG,
+        {"texts": []},
+        module=es.EMBED_WORKER_MODULE,
+        runner=_runner(reply, capture=seen),
+    )
+
+    assert result == {"ok": True, "chunks": [], "vectors": []}
+    assert seen["argv"].count("--pids-limit=512") == 1
+
+
 def test_config_is_a_site_opt_in(monkeypatch):
     monkeypatch.delenv(es.SANDBOX_ENV, raising=False)
     assert es.sandbox_config_from_env("/m") is None
