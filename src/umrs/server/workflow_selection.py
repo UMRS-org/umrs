@@ -671,6 +671,13 @@ def resolve_batch(request: Request, reader: Reader) -> Request:
             "too_many_items",
             f"an input batch holds at most {MAX_BATCH_ITEMS} upload records",
         )
+    seen: set[tuple[str, str]] = set()
+    for bucket, key, _sha256 in records:
+        if (bucket, key) in seen:
+            raise SelectionRefused(
+                "duplicate_ref", f"{_ref_text(bucket, key)} is selected twice"
+            )
+        seen.add((bucket, key))
     return replace(request, refs=refs, input_batch=None, uploaded=uploaded)
 
 
