@@ -120,9 +120,16 @@ class _Store:
 
 
 class _Models:
-    def __init__(self, verdict: Any, *, triage_error: ModelError | None = None) -> None:
+    def __init__(
+        self,
+        verdict: Any,
+        *,
+        triage_error: ModelError | None = None,
+        investigation_error: ModelError | None = None,
+    ) -> None:
         self.verdict = verdict
         self.triage_error = triage_error
+        self.investigation_error = investigation_error
         self.triaged = 0
         self.investigated = 0
 
@@ -134,6 +141,8 @@ class _Models:
 
     def investigate(self, *_args: Any, **_kwargs: Any) -> InvestigationReport:
         self.investigated += 1
+        if self.investigation_error is not None:
+            raise self.investigation_error
         return _report()
 
 
@@ -175,6 +184,32 @@ def test_needs_human_triggers_once_without_lowering_deterministic_severity() -> 
         (),
     )
     assert store.state.investigation_summary == _report().summary
+
+
+def test_investigation_failure_is_reported_as_degraded() -> None:
+    incident = _incident("high")
+    store = _Store(incident)
+    models = _Models(
+        _verdict(needs_human=False),
+        investigation_error=ModelError("investigator_invalid_response"),
+    )
+    outcome = _enricher(store, models).enrich(
+        incident, created=True, evidence_source="audit_events", readers={}
+    )
+
+    assert outcome.degraded == ("investigation_failed",)
+    assert outcome.incident == incident
+    assert (
+        outcome.incident.severity,
+        outcome.incident.tier,
+        outcome.incident.evidence_ids,
+    ) == ("high", "T0", ("event-1",))
+    assert (
+        store.state.investigation_state,
+        store.state.investigation_error,
+        store.state.investigation_summary,
+        store.state.investigation_recommended_tier,
+    ) == ("failed", "investigation_failed", None, None)
 
 
 def test_low_severity_without_needs_human_skips_investigation() -> None:
