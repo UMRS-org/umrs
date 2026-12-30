@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import statistics
 import zlib
+from dataclasses import replace
 
 import pytest
 from umrs.knowledge.embedding_spaces import BUNDLED_SPACE, EmbeddingSpace, space_to_row
@@ -209,7 +210,7 @@ def test_null_reads_use_registered_space_predicate():
     assert "e.model_name = %s" not in count[0] + probe[0]
     assert "(e.embedding)::vector(3)" in probe[0]
     assert "(t.v::vector)::vector(3)" in probe[0]
-    assert count[1] == probe[1][:-2]
+    assert count[1] == probe[1][1:-2]
     assert (probe[1][-2], len(probe[1][-1])) == (list(range(30)), 30)
 
 
@@ -222,11 +223,11 @@ def _assert_modality_count_reads(pools):
     ]
     scope_params = ("p1", "", [])
     assert [params for _sql, params in calls] == [
-        ("text", *scope_params),
-        ("text", *scope_params),
+        scope_params,
+        scope_params,
         ("image", *scope_params),
     ]
-    assert all("e.modality = %s" in sql for sql, _params in calls)
+    assert ["e.modality = %s" in sql for sql, _params in calls] == [False, False, True]
 
 
 def _assert_modality_probe_reads(pools):
@@ -248,7 +249,10 @@ def test_modality_scopes_null_calibration():
     model = "/models/e5-base-v2"
     text_spec, image_spec = _spec(modality="text"), _spec(modality="image")
     text_pool = _Pool()
-    image_pool = _Pool(cosines=_other_cosines())
+    image_pool = _Pool(
+        spaces=[replace(BUNDLED_SPACE, modalities=("text", "image"))],
+        cosines=_other_cosines(),
+    )
     encode = _Encoder(model=model)
 
     text_null = null_for(text_pool, text_spec, encode, model)

@@ -420,7 +420,7 @@ def space_to_row(space: EmbeddingSpace) -> tuple[Any, ...]:
 #   CREATE INDEX CONCURRENTLY IF NOT EXISTS hnsw_<space_id>
 #     ON knowledge_node_embeddings
 #     USING hnsw (((embedding)::vector(<D>)) vector_cosine_ops)
-#     WHERE model_name IN ('<name>', ...)
+#     WHERE model_name IN ('<name>', ...) AND modality = '<modality>'
 #
 # The predicate lists the space's names (``space_names``: model_name, then
 # the legacy names). A read carries the same predicate, built by the same
@@ -431,7 +431,11 @@ def space_to_row(space: EmbeddingSpace) -> tuple[Any, ...]:
 #
 # Names are inlined as SQL literals: every name passed the MODEL_NAME_PATTERN
 # check (no quote, no backslash, no whitespace), and :func:`sql_literal`
-# re-checks it, so no value reaches DDL or a read unvalidated.
+# re-checks it, so no value reaches DDL or a read unvalidated. A space with
+# exactly one modality also gets that validated modality as a literal, so the
+# ANN read can carry the index predicate without a parameter PostgreSQL cannot
+# prove. A multi-modality space keeps the model-only index and filters its
+# requested modality on every read.
 
 HNSW_OPCLASS = "vector_cosine_ops"
 INDEX_COMMENT_PREFIX = "umrs-space:v1"
@@ -453,19 +457,34 @@ def _names_sql(space: EmbeddingSpace) -> str:
 
 
 def index_predicate_sql(space: EmbeddingSpace) -> str:
-    """The partial-index predicate: ``model_name IN ('a', 'b')``."""
+    """The partial-index predicate for ``space``.
+
+    ``model_name IN ('a', 'b')``, plus a validated literal modality when the
+    space declares exactly one. A multi-modality index cannot claim one
+    modality and stays model-only.
+    """
+    return _predicate_sql(space)
+
+
+def _predicate_sql(space: EmbeddingSpace, alias: str = "") -> str:
     validate_space(space)
-    return f"model_name IN ({_names_sql(space)})"
+    prefix = f"{alias}." if alias else ""
+    predicate = f"{prefix}model_name IN ({_names_sql(space)})"
+    if len(space.modalities) == 1:
+        predicate += f" AND {prefix}modality = {sql_literal(space.modalities[0])}"
+    return predicate
 
 
 def space_filter_sql(space: EmbeddingSpace, alias: str = "e") -> str:
     """The read-side twin of :func:`index_predicate_sql` over ``alias``:
-    ``e.model_name IN ('a', 'b')``. Every vector read of the knowledge read
-    lanes carries a model filter, and the ANN reads carry exactly this one
-    (the KN-S6 fence test)."""
+    ``e.model_name IN ('a', 'b') AND e.modality = 'text'`` for a text-only
+    space. A multi-modality space keeps the model-only predicate here; its
+    requested modality remains a separate read filter. Every vector read of
+    the knowledge read lanes carries a model filter, and the ANN reads carry
+    exactly this one (the KN-S6 fence test)."""
     if not _ALIAS_RE.fullmatch(alias):
         raise _invalid(f"alias {alias!r} is not a plain SQL identifier")
-    return f"{alias}.{index_predicate_sql(space)}"
+    return _predicate_sql(space, alias)
 
 
 def vector_cast_sql(space: EmbeddingSpace, expr: str) -> str:
@@ -511,15 +530,17 @@ def index_signature(space: EmbeddingSpace) -> str:
     """The comment a current index of ``space`` carries (task kn-s6-01).
 
     Exactly ``f"{INDEX_COMMENT_PREFIX} space={space.space_id} "
-    f"dim={space.dimension} names={','.join(space_names(space))}"``,
+    f"dim={space.dimension} modalities={','.join(space.modalities)} "
+    f"names={','.join(space_names(space))}"``,
     after ``validate_space(space)`` (an invalid space raises
     ``EmbeddingSpaceError``). Example for the bundled space:
-    ``umrs-space:v1 space=e5_base_v2 dim=768 names=/opt/umrs/models/e5-base-v2,``
+    ``umrs-space:v1 space=e5_base_v2 dim=768 modalities=text names=/opt/umrs/models/e5-base-v2,``
     ``intfloat/e5-base-v2,/models/e5-base-v2,e5-base-v2`` (one line)."""
     validate_space(space)
     return (
         f"{INDEX_COMMENT_PREFIX} space={space.space_id} "
-        f"dim={space.dimension} names={','.join(space_names(space))}"
+        f"dim={space.dimension} modalities={','.join(space.modalities)} "
+        f"names={','.join(space_names(space))}"
     )
 
 

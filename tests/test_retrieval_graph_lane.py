@@ -723,7 +723,17 @@ def test_every_statement_reads_the_dense_lanes_kg05_scope():
 
 def test_graph_hop_passes_requested_modality():
     spec = _spec(modality="image")
-    pool = FakePool()
+    pool = FakePool(
+        registry=[
+            registry_row(
+                "e5_base_v2",
+                "/models/e5-base-v2",
+                2,
+                legacy_names=("e5-base-v2",),
+                modalities=("text", "image"),
+            )
+        ]
+    )
     _lane(pool, spec=spec)
 
     scope, scope_params = dense.chunk_scope_clause(spec)
@@ -738,7 +748,7 @@ def test_graph_hop_passes_requested_modality():
 
 def _assert_hop_scope(pool, scope, scope_params):
     for sql, params in pool.statements("graph:hop"):
-        assert scope in sql and params[1] == "text" and params[2:-4] == scope_params
+        assert scope in sql and params[1:-4] == scope_params
 
 
 # ── in the pipeline: appended, never displacing ─────────────────────────────

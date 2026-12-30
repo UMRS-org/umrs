@@ -21,6 +21,7 @@ import os
 import random
 import re
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -52,14 +53,19 @@ def test_the_index_ddl_is_a_partial_expression_hnsw_on_the_space_names():
         "CREATE INDEX CONCURRENTLY IF NOT EXISTS hnsw_kns6_test "
         "ON knowledge_node_embeddings USING hnsw "
         "(((embedding)::vector(2)) vector_cosine_ops) "
-        "WHERE model_name IN ('kns6/test-model', 'kns6/legacy-model')"
+        "WHERE model_name IN ('kns6/test-model', 'kns6/legacy-model') "
+        "AND modality = 'text'"
     )
 
 
 def test_the_read_filter_is_the_index_predicate_over_an_alias():
-    assert es.space_filter_sql(SPACE) == "e." + es.index_predicate_sql(SPACE)
+    assert es.space_filter_sql(SPACE) == (
+        "e.model_name IN ('kns6/test-model', 'kns6/legacy-model') "
+        "AND e.modality = 'text'"
+    )
     assert es.space_filter_sql(SPACE, "x") == (
-        "x.model_name IN ('kns6/test-model', 'kns6/legacy-model')"
+        "x.model_name IN ('kns6/test-model', 'kns6/legacy-model') "
+        "AND x.modality = 'text'"
     )
 
 
@@ -112,8 +118,9 @@ def test_an_ann_query_of_another_dimension_is_refused_before_sql():
 
 
 def test_ann_query_filters_embedding_modality():
+    space = replace(SPACE, modalities=("text", "image"))
     sql, params = ann.ann_query(
-        SPACE,
+        space,
         columns=(("e.node_id", "node_id"),),
         where="n.project_id = %s",
         where_params=("p1",),
@@ -121,16 +128,48 @@ def test_ann_query_filters_embedding_modality():
         k=5,
         modality="image",
     )
-    assert es.space_filter_sql(SPACE) in sql
+    assert es.space_filter_sql(space) in sql
     assert "e.modality = %s" in sql
     assert params == ["[1.0,0.0]", "image", "p1", "[1.0,0.0]", 100, 5]
 
     count_sql, count_params = ann.count_query(
-        SPACE, where="n.project_id = %s", where_params=("p1",), modality="image"
+        space, where="n.project_id = %s", where_params=("p1",), modality="image"
     )
-    assert es.space_filter_sql(SPACE) in count_sql
+    assert es.space_filter_sql(space) in count_sql
     assert "e.modality = %s" in count_sql
     assert count_params == ["image", "p1"]
+
+
+def test_single_modality_hnsw_predicate_matches_ann_read():
+    predicate = "model_name IN ('kns6/test-model', 'kns6/legacy-model') AND modality = 'text'"
+    assert es.index_predicate_sql(SPACE) == predicate
+    assert es.hnsw_index_ddl(SPACE).endswith(f"WHERE {predicate}")
+
+    sql, params = ann.ann_query(
+        SPACE,
+        columns=(("e.node_id", "node_id"),),
+        where="n.project_id = %s",
+        where_params=("p1",),
+        vector=[1.0, 0.0],
+        k=5,
+    )
+    read_predicate = f"WHERE {es.space_filter_sql(SPACE)} AND n.project_id = %s"
+    assert read_predicate in sql
+    assert "e.modality = %s" not in sql
+    assert params == ["[1.0,0.0]", "p1", "[1.0,0.0]", 100, 5]
+
+    count_sql, count_params = ann.count_query(
+        SPACE, where="n.project_id = %s", where_params=("p1",)
+    )
+    assert read_predicate in count_sql
+    assert "e.modality = %s" not in count_sql
+    assert count_params == ["p1"]
+
+
+def test_ann_query_refuses_a_modality_outside_the_space():
+    with pytest.raises(es.EmbeddingSpaceError) as caught:
+        ann.count_query(SPACE, where="TRUE", where_params=(), modality="image")
+    assert caught.value.code == es.CODE_MODALITY
 
 
 # ── the fence (recording pool) ──────────────────────────────────────────────
