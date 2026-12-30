@@ -392,18 +392,30 @@ def _query_summary(
         FROM llm_usage_log
         {where_clause}
         GROUP BY {group_col}
-        ORDER BY total_tokens DESC
-        LIMIT 200
+        ORDER BY total_tokens DESC, {group_col}
+        LIMIT %s OFFSET %s
     """
 
     conn = pool.getconn()
     try:
         with conn.cursor() as cur:
-            cur.execute(sql, params)
-            cols = [desc[0] for desc in cur.description]
-            return [dict(zip(cols, row)) for row in cur.fetchall()]
+            return _fetch_summary_pages(cur, sql, params)
     finally:
         pool.putconn(conn)
+
+
+def _fetch_summary_pages(cur, sql: str, params: list) -> list[dict]:
+    page_size = 200
+    offset = 0
+    rows = []
+    while True:
+        cur.execute(sql, [*params, page_size, offset])
+        cols = [desc[0] for desc in cur.description]
+        page = cur.fetchall()
+        rows.extend(dict(zip(cols, row)) for row in page)
+        if len(page) < page_size:
+            return rows
+        offset += page_size
 
 
 def _query_records(
