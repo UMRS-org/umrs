@@ -100,9 +100,14 @@ def _validate_bench_row(row: Any) -> dict[str, str]:
     """Single bench-row shape validation (errors detail their row when broken)."""
     if not isinstance(row, dict):
         raise ValueError("bench row must be a dict")
-    prompt = str(row.get("prompt") or "")
-    expected = str(row.get("expected") or "")
-    if not prompt or not expected:
+    prompt = row.get("prompt")
+    expected = row.get("expected")
+    if (
+        not isinstance(prompt, str)
+        or not isinstance(expected, str)
+        or not prompt
+        or not expected
+    ):
         raise ValueError("bench row requires non-empty `prompt` and `expected` strings")
     return {
         "prompt": prompt,
