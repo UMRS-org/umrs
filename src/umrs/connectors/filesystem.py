@@ -6,6 +6,7 @@ yield documents. Useful for HPC shared filesystems.
 
 from __future__ import annotations
 
+import io
 import logging
 import mimetypes
 import os
@@ -102,10 +103,16 @@ def _read_file(
         return None
 
     try:
-        content = fpath.read_text(encoding="utf-8", errors="replace")
+        with fpath.open("rb") as file:
+            raw_content = file.read(max_size + 1)
     except OSError as exc:
         logger.warning("Cannot read %s: %s", fpath, exc)
         return None
+    if len(raw_content) > max_size:
+        return None
+    content = io.TextIOWrapper(
+        io.BytesIO(raw_content), encoding="utf-8", errors="replace"
+    ).read()
     return stat, mtime, content
 
 
