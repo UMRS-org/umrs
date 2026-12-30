@@ -59,6 +59,7 @@ _LEGACY_TAIL = (
     "JOIN knowledge_nodes n ON n.node_id = e.node_id "
     "WHERE {gate} "
     "AND (e.model_name = %s OR e.model_name LIKE %s) "
+    "AND e.modality = %s "
     "ORDER BY distance ASC LIMIT %s"
 )
 
@@ -212,6 +213,7 @@ def _legacy_rows(
         *gate_params,
         model,
         same_space_pattern(model),
+        spec.modality,
         limit,
     ]
     return query_rows(pool, _legacy_sql(gate), params)
@@ -238,6 +240,7 @@ def _ann_rows(
         where_params=params,
         vector=vector,
         k=limit,
+        modality=spec.modality,
     )
     return query_rows(pool, sql, args)
 
@@ -248,7 +251,9 @@ def _scope_count(
     """The scope's vector count in ``space`` and its latest ``updated_at``
     (any re-embed moves it: the calibrated null's cache key)."""
     where, params = chunk_scope_clause(spec)
-    sql, args = ann.count_query(space, where=where, where_params=params)
+    sql, args = ann.count_query(
+        space, where=where, where_params=params, modality=spec.modality
+    )
     rows = query_rows(pool, sql, args)
     if not rows:
         return 0, None
