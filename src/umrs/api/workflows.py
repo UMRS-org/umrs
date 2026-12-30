@@ -3945,6 +3945,85 @@ async def get_execution_outputs(
     )
 
 
+def _note_cancel_request(record: Any, requester: Any) -> None:
+    """Keep the first cancel request of a run that has not ended on its
+    *record*; the runner copies it into the cancel records of the step jobs
+    the lane cancels because of it."""
+    from ..jobs.cancel_record import opened
+
+    if record is None or record.is_terminal():
+        return
+    if record.cancel_request is None:
+        record.cancel_request = opened(requester)
+
+
+def _job_to_cancel(job: Any) -> str | None:
+    """The id of the run's durable *job* when a cancel can still end it."""
+    if job is None or job.status == JobStatus.CANCELLED:
+        return None
+    return str(job.job_id)
+
+
+def _record_job_cancel(store: Any, job_id: str | None, requester: Any) -> str | None:
+    """Keep the cancel record of the run's durable job *job_id* (one that was
+    not cancelled before this request) when it is cancelled now; its state,
+    None when there is no such job or it cannot be read."""
+    from ..jobs.cancel_record import least_advanced
+    from ..jobs.hpc_script_cancel import stop_and_record
+
+    if job_id is None:
+        return None
+    try:
+        job = store.get_job(job_id)
+    except Exception:  # the answer then names no state rather than a guess
+        logger.warning("cancel record of job %s not kept", job_id, exc_info=True)
+        return None
+    if job.status != JobStatus.CANCELLED:
+        return None
+    stopped = stop_and_record(store, [job], requester=requester)
+    return least_advanced(r["state"] for r in stopped.records)
+
+
+def _step_job_cancel_state(job: dict[str, Any]) -> str | None:
+    """Where the cancel of one recorded step job stands; None for a job that
+    had ended before any cancel, or whose workdir the lane removed without a
+    job id (nothing was submitted). A job without an id whose workdir is
+    kept may have been queued by an sbatch of unknown outcome: it counts as
+    only requested."""
+    from ..jobs.cancel_record import CANCEL_KEY, REQUESTED
+    from ..shared.slurm_accounting import TERMINAL_STATES
+
+    cancel = job.get(CANCEL_KEY)
+    if isinstance(cancel, dict):
+        return cancel.get("state")
+    if not job.get("job_id"):
+        return None if job.get("cleaned") else REQUESTED
+    return None if job.get("state") in TERMINAL_STATES else REQUESTED
+
+
+def _run_cancel_state(record: Any) -> str | None:
+    """Where the cancel of a run stands at answer time (ADR-139 D-5); None
+    when the run had ended before the request. A run whose runner has not
+    stopped yet is only requested; one that stopped is as far as the least
+    advanced of its step jobs, and cancelled when none of them is left on a
+    scheduler."""
+    from ..jobs.cancel_record import CANCELLED, REQUESTED, least_advanced
+    from ..server.step_reaper import JOBS_KEY
+
+    if not record.cancel_requested:
+        return None
+    if not record.is_terminal():
+        return REQUESTED
+    steps = record.to_dict()["steps"]
+    jobs = [j for step in steps for j in (step["extra"].get(JOBS_KEY) or {}).values()]
+    state = least_advanced(_step_job_cancel_state(job) for job in jobs)
+    return state or (CANCELLED if record.status == "cancelled" else None)
+
+
+def _with_cancel_state(execution: dict[str, Any], state: str | None) -> dict[str, Any]:
+    return execution if state is None else {**execution, "cancel_state": state}
+
+
 @router.post(
     "/executions/{execution_id}/cancel",
     operation_id="workflow_cancel",
@@ -3953,9 +4032,12 @@ async def get_execution_outputs(
 )
 async def cancel_execution(
     execution_id: str,
+    request: Request = None,  # type: ignore[assignment]  # absent in direct calls
     identity: CallerIdentity = Depends(get_caller_identity),
 ):
-    """Request cancellation of a workflow execution."""
+    """Request cancellation of a workflow execution. The answer means the
+    cancel was requested; ``execution.cancel_state`` says how far it is."""
+    from ..jobs.cancel_record import cancel_requester
     from ..jobs.workflow_run import cancel_workflow_execution
     from ..server.step_reaper import durable_job_store
 
@@ -3972,17 +4054,30 @@ async def cancel_execution(
     linked_job = job
     if record is not None and linked_job is None:
         linked_job = _get_job_for_record(store, record)
+    requester = cancel_requester(
+        getattr(identity, "user_id", None), getattr(request, "headers", None)
+    )
+    _note_cancel_request(record, requester)
+    to_cancel = _job_to_cancel(linked_job)
     # The durable job, then the registry record whatever the lookup above
     # found: a dispatch may have registered it since (peer review F2).
     cancelled_record = await asyncio.to_thread(
         cancel_workflow_execution, execution_id, store=store, job=linked_job
     )
+    job_state = await asyncio.to_thread(
+        _record_job_cancel, store, to_cancel, requester
+    )
     if cancelled_record is not None:
         record = cancelled_record
 
     if record is not None:
-        return {"status": "ok", "execution": _execution_payload(record, linked_job)}
-    return {"status": "ok", "execution": _execution_payload_from_job(linked_job)}
+        execution = _execution_payload(record, linked_job)
+        return {
+            "status": "ok",
+            "execution": _with_cancel_state(execution, _run_cancel_state(record)),
+        }
+    execution = _execution_payload_from_job(linked_job)
+    return {"status": "ok", "execution": _with_cancel_state(execution, job_state)}
 
 
 # ---------------------------------------------------------------------------

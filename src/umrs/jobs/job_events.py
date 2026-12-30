@@ -18,6 +18,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from .cancel_record import CANCELLED, at_cancel, for_job
+
 logger = logging.getLogger(__name__)
 
 JOB_EVENT_KIND_PREFIX = "job."
@@ -84,23 +86,43 @@ def _finished_at(job: Any) -> str:
     return when.isoformat()
 
 
-def job_event_title(job: Any, state: str) -> str:
-    """One short line: ``workflow relax finished: succeeded``."""
+def _cancel_state(job: Any, state: str, attempt: Any) -> str | None:
+    """Where the cancel of *job* stands when its event is written (ADR-139
+    D-5); None for an event that is no cancel. *attempt*: the one whose work
+    may still run (the one the cancel ended, or an earlier one that reached a
+    backend). The event is written before any scheduler is asked, so such a
+    job is only ``cancel_requested`` here."""
+    if state != "cancelled":
+        return None
+    seen = at_cancel(job, [attempt] if attempt is not None else [])
+    return str(for_job(job, None, seen)["state"])
+
+
+def job_event_title(job: Any, state: str, attempt: Any = None) -> str:
+    """One short line: ``workflow relax finished: succeeded``. A cancel whose
+    work may still run says ``cancel requested``, never ``finished``."""
     job_type = _job_type_value(job)
     spec = _spec(job)
     name = spec.get("workflow_name") if job_type == "workflow_run" else None
-    if name:
-        title = f"workflow {name} finished: {state}"
-    else:
-        title = f"{job_type or 'job'} {getattr(job, 'job_id', '')} finished: {state}"
-    return title[:_TITLE_MAX]
+    what = (
+        f"workflow {name}"
+        if name
+        else f"{job_type or 'job'} {getattr(job, 'job_id', '')}"
+    )
+    if _cancel_state(job, state, attempt) in (None, CANCELLED):
+        return f"{what} finished: {state}"[:_TITLE_MAX]
+    return f"{what} cancel requested"[:_TITLE_MAX]
 
 
-def job_event_detail(job: Any, state: str, exit_reason: str | None) -> dict[str, Any]:
-    """The event payload a cursor consumer reads (the row's ``detail``)."""
+def job_event_detail(
+    job: Any, state: str, exit_reason: str | None, attempt: Any = None
+) -> dict[str, Any]:
+    """The event payload a cursor consumer reads (the row's ``detail``). A
+    cancel adds ``cancel_state``; ``finished_at`` is then the time of the
+    request, which is the end only when that state is ``cancelled``."""
     job_type = _job_type_value(job)
     spec = _spec(job)
-    return {
+    detail = {
         "job_id": str(getattr(job, "job_id", "")),
         "job_type": job_type,
         "status": state,
@@ -109,6 +131,8 @@ def job_event_detail(job: Any, state: str, exit_reason: str | None) -> dict[str,
         "exit_reason": exit_reason or None,
         "finished_at": _finished_at(job),
     }
+    cancel_state = _cancel_state(job, state, attempt)
+    return detail if cancel_state is None else {**detail, "cancel_state": cancel_state}
 
 
 def _emitter_ready() -> bool:
@@ -134,15 +158,14 @@ def emit_job_terminal_event(
 
     Returns True when a row landed.
     """
-    del attempt  # the job carries everything the event names
     if not _emitter_ready():
         return False
     from umrs.platform_notifications import notify
 
     return notify(
         kind=f"{JOB_EVENT_KIND_PREFIX}{state}",
-        title=job_event_title(job, state),
-        detail=job_event_detail(job, state, exit_reason),
+        title=job_event_title(job, state, attempt),
+        detail=job_event_detail(job, state, exit_reason, attempt),
         user_id=str(getattr(job, "user_id", "") or ""),
         project_id=str(getattr(job, "project_id", "") or ""),
     )

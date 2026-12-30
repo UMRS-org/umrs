@@ -196,6 +196,43 @@ def test_cancel_fires_listener_only(monkeypatch):
     assert calls["ingest_ok"] == [] and calls["ingest_fail"] == []
 
 
+def _ended_by_cancel() -> JobAttempt:
+    """The attempt the cancel of ``_job()`` ended."""
+    return JobAttempt(
+        attempt_id="att-9",
+        job_id="job-1",
+        attempt_no=2,
+        backend="b",
+        exit_reason="cancelled: user_cancelled",
+        ended_at=datetime(2026, 11, 2, 12, 0, 1),
+    )
+
+
+def test_cancel_hands_the_listener_the_attempt_it_ended(monkeypatch):
+    """ADR-139 D-5: the event can then tell work that may still run from a
+    job that never started. The attempts are read after the commit."""
+    store, calls = _store(monkeypatch, _job(), [("job-1", None)])
+    read = {"job-1": [_ended_by_cancel()]}
+    monkeypatch.setattr(store, "get_attempts_for_jobs", lambda _ids: read)
+    store.cancel_job("job-1", reason="user_cancelled")
+    assert calls["listener"] == [("job-1", "cancelled", "att-9", "user_cancelled")]
+    assert calls["held_at_listener"] == [0]
+
+
+def test_a_failed_read_of_the_attempts_never_fails_the_cancel(monkeypatch):
+    """The read only serves the event: the cancel is committed already, and
+    the listeners are still told, without an attempt."""
+    store, calls = _store(monkeypatch, _job(), [("job-1", None)])
+
+    def down(_ids):
+        raise ConnectionError("no database")
+
+    monkeypatch.setattr(store, "get_attempts_for_jobs", down)
+    cancelled = store.cancel_job("job-1", reason="user_cancelled")
+    assert [job.job_id for job in cancelled] == ["job-1"]
+    assert calls["listener"] == [("job-1", "cancelled", None, "user_cancelled")]
+
+
 def test_listener_error_never_blocks_the_transition(monkeypatch):
     store, calls = _store(monkeypatch, _job(), [("job-1", None)])
 
@@ -393,6 +430,25 @@ def test_emitter_non_workflow_job_has_no_execution_id(notified):
     assert row["detail"]["execution_id"] is None
     assert row["detail"]["session_id"] is None
     assert row["title"] == "cleanup job-1 finished: cancelled"
+
+
+def test_emitter_cancel_of_a_running_job_is_requested_not_finished(notified):
+    """ADR-139 D-5: the kind stays ``job.cancelled`` (clients end their watch
+    on it); the title and ``cancel_state`` say that the work may still run."""
+    job = _job(JobType.HPC_SCRIPT, spec={})
+    ended = _ended_by_cancel()
+    job_events.emit_job_terminal_event(job, "cancelled", ended, "user_cancelled")
+    job_events.emit_job_terminal_event(job, "cancelled", None, "user_cancelled")
+    running, queued = notified
+    assert [row["kind"] for row in notified] == ["job.cancelled"] * 2
+    assert (running["title"], running["detail"]["cancel_state"]) == (
+        "hpc_script job-1 cancel requested",
+        "cancel_requested",
+    )
+    assert (queued["title"], queued["detail"]["cancel_state"]) == (
+        "hpc_script job-1 finished: cancelled",
+        "cancelled",
+    )
 
 
 def test_emitter_unwired_writes_nothing(monkeypatch):

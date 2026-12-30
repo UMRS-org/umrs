@@ -337,6 +337,7 @@ def run_cascade(
     database error (it is the cascade's core); the other legs are
     best-effort and their counts say what happened; ``jobs_left`` makes the
     row's outcome ``error``."""
+    from umrs.jobs.cancel_record import cancel_requester
     from umrs.jobs.hpc_script_cancel import stop_scripts
 
     result = CascadeResult(
@@ -362,7 +363,12 @@ def run_cascade(
         site_accounts or site_account_store(audit_pool, result.venue), result
     )
     # Last: it may wait for the cluster, and the credentials are gone by now.
-    result.scripts_on_slurm = stop_scripts(job_store, cancelled, wait=not in_process)
+    result.scripts_on_slurm = stop_scripts(
+        job_store,
+        cancelled,
+        wait=not in_process,
+        requester=cancel_requester(actor, reason=reason),
+    )
     result.audited = write_cascade_audit(audit_pool, result, actor)
     logger.info("account cascade: %s", result.details())
     return result
