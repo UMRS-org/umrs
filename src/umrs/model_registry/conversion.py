@@ -23,7 +23,8 @@ import hashlib
 import logging
 import math
 import re
-from collections.abc import Iterable, Mapping
+import subprocess
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -71,6 +72,14 @@ _GGUF_TYPES = frozenset(
 _GGUF_VOCAB_TYPES = frozenset(
     {"none", "spm", "bpe", "hfft", "wpm", "ugm", "rwkv", "plamo2"}
 )
+
+
+class ConversionExecutionError(RuntimeError):
+    """An offline converter failure, labelled with its execution stage."""
+
+    def __init__(self, stage: str, message: str) -> None:
+        self.stage = stage
+        super().__init__(f"offline conversion {stage} failed: {message}")
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -877,3 +886,103 @@ class ConversionPipeline:
             return base_cmd + ["bf16"]
         else:
             return base_cmd + [config.conversion_type.value]
+
+    @classmethod
+    def generate_offline_command(
+        cls,
+        config: ConversionConfig,
+        *,
+        source_path: str | Path,
+        output_dir: str | Path,
+        source_sha256: str,
+        converter_executable: str | Path | None = None,
+    ) -> list[str]:
+        """Build an offline converter argv without executing it or touching files."""
+        if not isinstance(converter_executable, (str, Path)) or not str(
+            converter_executable
+        ).strip():
+            raise ValueError("an explicit converter_executable is required")
+
+        conversion_args = cls.generate_container_command(config)[3:]
+        digest = _validated_sha256(source_sha256, "source_sha256")
+        if not isinstance(source_path, (str, Path)) or not str(source_path).strip():
+            raise ValueError("source_path must be a non-empty local path")
+        if not isinstance(output_dir, (str, Path)) or not str(output_dir).strip():
+            raise ValueError("output_dir must be a non-empty local path")
+
+        return [
+            str(converter_executable),
+            *conversion_args,
+            "--input",
+            str(source_path),
+            "--output",
+            str(output_dir),
+            "--source-sha256",
+            digest,
+            "--result-manifest",
+            str(Path(output_dir) / "result_manifest.json"),
+        ]
+
+    @classmethod
+    def execute_offline(
+        cls,
+        config: ConversionConfig,
+        *,
+        source_path: str | Path,
+        output_dir: str | Path,
+        source_sha256: str,
+        converter_executable: str | Path | None = None,
+        timeout_seconds: float = 300.0,
+        runner: Callable[..., Any] | None = None,
+    ) -> Any:
+        """Run one bounded offline converter process without changing job state."""
+        cls._validate_offline_execution(timeout_seconds, runner)
+        command = cls.generate_offline_command(
+            config,
+            source_path=source_path,
+            output_dir=output_dir,
+            source_sha256=source_sha256,
+            converter_executable=converter_executable,
+        )
+        run = runner if runner is not None else cls._run_offline_converter
+        try:
+            completed = run(command, timeout=timeout_seconds)
+        except (subprocess.TimeoutExpired, TimeoutError) as exc:
+            raise ConversionExecutionError(
+                "timeout", f"converter exceeded {timeout_seconds} seconds"
+            ) from exc
+        except Exception as exc:
+            raise ConversionExecutionError("execution", str(exc)) from exc
+
+        returncode = getattr(completed, "returncode", None)
+        if type(returncode) is not int:
+            raise ConversionExecutionError(
+                "execution", "converter runner returned no integer exit status"
+            )
+        if returncode != 0:
+            raise ConversionExecutionError(
+                "execution", f"converter exited with status {returncode}"
+            )
+        return completed
+
+    @staticmethod
+    def _validate_offline_execution(
+        timeout_seconds: float, runner: Callable[..., Any] | None
+    ) -> None:
+        if not _is_finite_number(timeout_seconds) or timeout_seconds <= 0:
+            raise ConversionExecutionError(
+                "configuration", "timeout_seconds must be positive and finite"
+            )
+        if runner is not None and not callable(runner):
+            raise ConversionExecutionError("configuration", "runner must be callable")
+
+    @staticmethod
+    def _run_offline_converter(command: list[str], *, timeout: float) -> Any:
+        return subprocess.run(
+            command,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )

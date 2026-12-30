@@ -142,6 +142,34 @@ def _limits(user_cap=None, project_cap=None, sessions=12, usd_user=None, usd_pro
 ROWS = [("alice", "2026-10-23", 100, 50, 150, 3), ("bob", "2026-10-23", 10, 5, 15, 1)]
 
 
+@pytest.mark.usefixtures("audit")
+def test_policy_failure_clears_token_limits_on_every_row(monkeypatch):
+    calls = []
+    successful = _limits(user_cap=2_000_000, usd_user=4.25, usd_project=12.5)
+
+    def fail_for_bob(*args, **kwargs):
+        subject = kwargs["user_id"]
+        calls.append(subject)
+        if subject == "bob":
+            raise RuntimeError("no rules")
+        return successful(*args, **kwargs)
+
+    monkeypatch.setattr("umrs.quotas.enforcer.policy_limits", fail_for_bob)
+    rows = [ROWS[0], ("alice", "2026-10-22", 20, 10, 30, 1), ROWS[1]]
+    response = _client(_Pool(rows=rows), monkeypatch).get(
+        "/umrs/admin/usage", headers=_bearer(["admin"])
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["limits"] == "unavailable"
+    assert calls == ["alice", "bob"]
+    assert [
+        (row["limit"], row["usd_per_day_user"], row["usd_per_day_project"])
+        for row in body["rows"]
+    ] == [(None, None, None)] * 3
+
+
 def test_admin_usage_rollups_paginate_without_hard_cap():
     from umrs.api.admin_usage import usage_rows
 

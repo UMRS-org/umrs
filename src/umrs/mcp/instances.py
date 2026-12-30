@@ -44,6 +44,7 @@ from umrs.mcp.project_scope import project_key
 
 #: Jobs read per state for one project; ``mcp.max_instances`` is far below.
 LIST_LIMIT = 200
+_TERMINAL_PAGE_LIMIT = 100
 _REF_PREFIX = "mcp_server|"
 _ADDRESS = re.compile(rf"{re.escape(PUBLISH_HOST)}:[1-9][0-9]{{0,4}}")
 _ANY_ADDRESS = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?")
@@ -199,6 +200,26 @@ def _jobs(store: Any, project: str, statuses: tuple[JobStatus, ...]) -> list[Any
     return [job for job in found if _own(store, job, project)]
 
 
+def _terminal_jobs(store: Any, project: str) -> list[Any]:
+    """Every restartable job, reading each status in bounded store pages."""
+    found: list[Any] = []
+    for status in _RESTARTABLE:
+        offset = 0
+        while True:
+            page = store.list_jobs(
+                project_id=project,
+                status=status,
+                job_type=JobType.MCP_SERVER,
+                limit=_TERMINAL_PAGE_LIMIT,
+                offset=offset,
+            )
+            found.extend(page)
+            if len(page) < _TERMINAL_PAGE_LIMIT:
+                break
+            offset += len(page)
+    return [job for job in found if _own(store, job, project)]
+
+
 def project_instances(
     store: Any, project_id: Any, *, include_terminal: bool = False
 ) -> list[Instance]:
@@ -210,10 +231,9 @@ def project_instances(
     project = project_key(project_id)
     if not project:
         return []
-    statuses = (*_WAITING, JobStatus.RUNNING)
+    jobs = _jobs(store, project, (*_WAITING, JobStatus.RUNNING))
     if include_terminal:
-        statuses += _RESTARTABLE
-    jobs = _jobs(store, project, statuses)
+        jobs += _terminal_jobs(store, project)
     jobs.sort(key=lambda job: (job.created_at, job.job_id))
     return [_instance(job, _active_attempt(store, job)) for job in jobs]
 

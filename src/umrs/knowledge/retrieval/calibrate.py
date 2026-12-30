@@ -10,13 +10,13 @@ top-1 cosines in the caller's scope give ``mu`` and ``sigma``, and
 
 An interim until ADR-083 D-1's space registry holds a durable null: the
 values live in an LRU of 256 keyed by (project, graph-set hash, space,
-vector count, last re-embed), so every worker computes identical values and
-a re-embed invalidates them — also one that keeps the count (a re-staged
-revision, an edited chunk), since every embedding upsert sets
-``updated_at``. The probes are re-encoded on each miss rather than cached
-per space: a cached probe vector would outlive an encoder re-stage that the
-null cannot see. With fewer than 30 vectors in scope there is no null (only
-the lexical rule applies). No table is written.
+vector count, last re-embed), with modality appended for non-text scopes, so
+every worker computes identical values and a re-embed invalidates them — also
+one that keeps the count (a re-staged revision, an edited chunk), since every
+embedding upsert sets ``updated_at``. The probes are re-encoded on each miss
+rather than cached per space: a cached probe vector would outlive an encoder
+re-stage that the null cannot see. With fewer than 30 vectors in scope there
+is no null (only the lexical rule applies). No table is written.
 
 The key cannot see the encoder's QUERY encoding, which the rag service may
 change while UMRS runs (``UMRS_RAG_QUERY_PREFIX=fixed|b0`` recreates only
@@ -145,14 +145,18 @@ def scope_key(
     stamp: str | None = None,
     space: EmbeddingSpace | None = None,
 ) -> tuple:
-    """(project, graph-set hash, space, vector count, last re-embed) — the
-    cache key. A resolved registry id distinguishes spaces with one basename."""
+    """(project, graph-set hash, space, vector count, last re-embed[, modality])
+    — the cache key. A resolved registry id distinguishes spaces with one
+    basename; the legacy text key keeps its original shape."""
     graphs = "*" if spec.graph_ids is None else ",".join(sorted(spec.graph_ids))
     excluded = ",".join(sorted(spec.exclude_graph_ids))
     raw = f"{graphs}|-{excluded}|ambient={int(spec.include_ambient)}|{spec.reads}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
     space_key = space.space_id if space is not None else embedding_space(model)
-    return (spec.project_id, digest, space_key, int(vectors), stamp)
+    key = (spec.project_id, digest, space_key, int(vectors), stamp)
+    if spec.modality != "text":
+        key += (spec.modality,)
+    return key
 
 
 def scope_signature(
@@ -165,7 +169,9 @@ def scope_signature(
     if space is None:
         space = ann.query_space(pool, model)
     where, params = chunk_scope_clause(spec)
-    sql, args = ann.count_query(space, where=where, where_params=params)
+    sql, args = ann.count_query(
+        space, where=where, where_params=params, modality=spec.modality
+    )
     rows = query_rows(pool, sql, args)
     if not rows:
         return 0, None
@@ -266,11 +272,13 @@ def probe_cosines(
     where, params = chunk_scope_clause(spec)
     sql = _PROBE_SQL.format(
         embedding=vector_cast_sql(space, "e.embedding"),
-        where=f"{space_filter_sql(space)} AND {where}",
+        where=f"e.modality = %s AND {space_filter_sql(space)} AND {where}",
         probe=vector_cast_sql(space, "t.v::vector"),
     )
     literals = [vector_literal(v) for v in vectors]
-    rows = query_rows(pool, sql, [*params, list(range(len(literals))), literals])
+    rows = query_rows(
+        pool, sql, [spec.modality, *params, list(range(len(literals))), literals]
+    )
     return [1.0 - float(distance) for _i, distance in rows if distance is not None]
 
 
