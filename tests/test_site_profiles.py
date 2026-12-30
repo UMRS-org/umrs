@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
 from umrs.orchestrator.base import OrchestratorConfig
 from umrs.orchestrator.site_config import reset_site_config
 from umrs.orchestrator.site_profiles import (
@@ -59,3 +60,26 @@ def test_orchestrator_config_uses_selected_site_profile(tmp_path, monkeypatch):
     assert cfg.slurm_log_dir == "./tmp/rivault/logs"
     assert cfg.slurm_job_info_dir == "./tmp/rivault/jobs"
     assert cfg.slurm_modules == ["cuda/12.1", "singularity"]
+
+
+def test_orchestrator_config_rejects_unknown_selected_site_profile(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    reset_site_config()
+    isolated_env = {"XDG_CONFIG_HOME": str(tmp_path / "xdg")}
+
+    with (
+        patch.dict(
+            "os.environ",
+            {**isolated_env, "UMRS_SITE_PROFILE": "not-a-shipped-profile"},
+            clear=True,
+        ),
+        pytest.raises(ValueError, match="Unknown UMRS site profile: not-a-shipped-profile"),
+    ):
+        OrchestratorConfig.from_env()
+
+    with patch.dict("os.environ", isolated_env, clear=True):
+        cfg = OrchestratorConfig.from_env()
+
+    assert cfg.model_path == ""
+    assert cfg.litellm_port == 11434
+    assert cfg.vllm_port == 8000
