@@ -360,6 +360,9 @@ def _parse(argv: Sequence[str] | None) -> argparse.Namespace:
         "--graph", action="append", default=[], help="graph id or name (repeatable)"
     )
     parser.add_argument(
+        "--modality", default="text", help="embedding modality to calibrate (default: text)"
+    )
+    parser.add_argument(
         "--encoder-url", default="", help="rag service base (default: env)"
     )
     return parser.parse_args(argv)
@@ -402,23 +405,29 @@ def _default_pool() -> Any:
 
 
 def report(
-    pool: Any, encode: BatchEncoder, project_id: str, graphs: list[str]
+    pool: Any,
+    encode: BatchEncoder,
+    project_id: str,
+    graphs: list[str],
+    modality: str = "text",
 ) -> dict[str, Any]:
     """The null of a scope, or why there is none, as one JSON-ready dict."""
     spec = RetrieveSpec(
         queries=("",),
         project_id=project_id,
         graph_ids=_graph_ids(pool, graphs, project_id),
+        modality=modality,
     )
     model, vectors, reason = encode([NULL_PROBES_V1[0]])
     if not vectors:
-        return {"project": project_id, "null": None, "reason": reason}
+        return {"project": project_id, "modality": modality, "null": None, "reason": reason}
     count, stamp = scope_signature(pool, spec, model)
     stats = null_for(pool, spec, encode, model, vectors=count, stamp=stamp)
     out = {
         "project": project_id,
         "graphs": list(spec.graph_ids or ()),
         "space": embedding_space(model),
+        "modality": modality,
     }
     out.update({"vectors": count, "null": stats.to_dict() if stats else None})
     if stats is None:
@@ -442,6 +451,7 @@ def main(
         encode or _env_encoder(args.encoder_url),
         args.project,
         args.graph,
+        args.modality,
     )
     sys.stdout.write(json.dumps(out, indent=2) + "\n")
     return 0 if out.get("null") else 1
