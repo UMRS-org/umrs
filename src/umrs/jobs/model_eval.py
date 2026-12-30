@@ -453,6 +453,7 @@ class ModelEvalBackend:
             logger.exception("model_eval failed for %s", ctx.attempt_id)
             ctx.progress = {**ctx.progress, "status": "failed", "error": str(exc)}
         finally:
+            self._cancelled.discard(ctx.attempt_id)
             self._handles.pop(ctx.attempt_id, None)
 
     @staticmethod
