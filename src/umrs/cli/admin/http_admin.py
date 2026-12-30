@@ -130,6 +130,20 @@ def _incident_row(row: dict[str, Any]) -> tuple[str, ...]:
     )
 
 
+_SECURITY_LABEL_COLS = ("LABEL", "ACTION", "VERDICT", "LABELLED BY", "LABELLED", "NOTE")
+
+
+def _security_label_row(label: dict[str, Any]) -> tuple[str, ...]:
+    return (
+        str(label.get("label_id", ""))[:24],
+        str(label.get("action_id", ""))[:24],
+        str(label.get("verdict", ""))[:12],
+        str(label.get("labelled_by", ""))[:24],
+        str(label.get("labelled_ts", ""))[:19],
+        str(label.get("note", "") or "")[:40],
+    )
+
+
 def _cmd_security_list(args: argparse.Namespace, _store: Any) -> int:
     """List incidents; ids and counts only, never an execution verb."""
     query = {
@@ -163,6 +177,23 @@ def _cmd_security_show(args: argparse.Namespace, _store: Any) -> int:
     return 0
 
 
+def _cmd_security_labels(args: argparse.Namespace, _store: Any) -> int:
+    """Read-only human label history; never an incident action or label write."""
+    incident_id = quote(args.incident_id, safe="")
+    url = f"{umrs_base_url(args)}/umrs/admin/security/incidents/{incident_id}/labels"
+    data = umrs_api("GET", url, args) or {}
+    labels = data.get("labels", [])
+    if args.json:
+        print(json.dumps(labels, indent=2, default=str))
+        return 0
+    if not labels:
+        print("(no labels)")
+        return 0
+    _print_table(_SECURITY_LABEL_COLS, [_security_label_row(label) for label in labels])
+    print(f"\nTotal: {len(labels)} label(s)")
+    return 0
+
+
 def add_security_parsers(security_sub: argparse._SubParsersAction) -> None:
     list_p = security_sub.add_parser("list", help="List Security Watch incidents")
     list_p.add_argument("--venue", default="", help="Only this site")
@@ -181,6 +212,15 @@ def add_security_parsers(security_sub: argparse._SubParsersAction) -> None:
     )
     show_p.add_argument("incident_id")
     show_p.set_defaults(func=_cmd_security_show)
+
+    labels_p = security_sub.add_parser(
+        "labels", help="List an incident's human label history"
+    )
+    labels_p.add_argument("incident_id")
+    labels_p.add_argument(
+        "--json", action="store_true", help="Print the label rows as JSON"
+    )
+    labels_p.set_defaults(func=_cmd_security_labels)
 
 
 # ── admin session (C-1, remote-session plan RS-0) ──────────────────────────

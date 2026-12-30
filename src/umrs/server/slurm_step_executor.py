@@ -643,7 +643,7 @@ def _staged_gpu_lines(job: StagedJob) -> list[str]:
         _or_fatal(
             "[[ ${#_step_gpu[@]} -gt 0 ]]",
             _EX_CONFIG,
-            "no NVIDIA device nodes on $(hostname)",
+            f"no NVIDIA device nodes{_WHERE}",
         ),
         f"for _l in {libs}; do",
         f"    for _p in {dirs}; do",
@@ -745,7 +745,7 @@ def _staged_endpoint_lines(job: StagedJob) -> list[str]:
         _or_fatal(
             '[[ -S "${_step_sock}" ]]',
             _EX_CONFIG,
-            "the endpoint forwarder did not start on $(hostname)",
+            "the endpoint forwarder did not start",
         ),
         "",
     ]
@@ -826,6 +826,8 @@ def _staged_prologue(job: StagedJob) -> list[str]:
         "umask 077",
         '_step_ctr="umrs-step-${SLURM_JOB_ID}"',
         '_step_watch_pid=""',
+        # Set here, not left to the environment sbatch exports to the job.
+        '_step_where=""',
         "_step_fatal() {",
         "    printf '[umrs-step] FATAL: %s\\n' \"$2\" >&2",
         '    exit "$1"',
@@ -846,6 +848,16 @@ def _staged_prologue(job: StagedJob) -> list[str]:
         "trap 'exit 130' INT",
         "",
     ]
+
+
+#: Where a failure happened, for a message of :func:`_or_fatal`. The message
+#: is the tail of the job log, and that tail is the step error a client reads
+#: (ADR-139 D-6: identifiers, not cluster host names), so it never names the
+#: node. The rank script sets ``_step_where`` to the node's index in the
+#: allocation; the single-pod script sets it empty, because its one node
+#: is always index 0 and the phrase would say nothing. The site finds the
+#: node's name from the scheduler job id.
+_WHERE = "${_step_where:-}"
 
 
 def _or_fatal(command: str, code: int, message: str) -> str:
@@ -872,7 +884,7 @@ def _staged_venue_lines(venue_script: str) -> list[str]:
         _or_fatal(
             'rivault_venue_prepare "umrs-step-${SLURM_JOB_ID}"',
             _EX_TEMPFAIL,
-            "podman venue could not be prepared on $(hostname)",
+            f"podman venue could not be prepared{_WHERE}",
         ),
         "",
     ]
@@ -993,13 +1005,13 @@ def _staged_seccomp_lines(job: StagedJob, target: str = "") -> list[str]:
         _or_fatal(
             '[[ -f "${_step_seccomp_base}" ]]',
             _EX_CONFIG,
-            "no default seccomp profile on $(hostname) (${_step_seccomp_base:0:200})",
+            f"no default seccomp profile{_WHERE} (${{_step_seccomp_base:0:200}})",
         ),
         f"_step_seccomp={target or shlex.quote(job.workdir + '/seccomp.json')}",
         _or_fatal(
             f'{transform} > "${{_step_seccomp}}"',
             _EX_CONFIG,
-            "the step seccomp profile could not be written on $(hostname)",
+            f"the step seccomp profile could not be written{_WHERE}",
         ),
         "",
     ]
@@ -1025,13 +1037,13 @@ def _staged_pids_lines(job: StagedJob) -> list[str]:
         _or_fatal(
             f'_step_pids="$({probe} 2>&1)"',
             _EX_CONFIG,
-            f"the step posture was refused on $(hostname): {tail}",
+            f"the step posture was refused{_WHERE}: {tail}",
         ),
         '_step_pids_max="$(printf \'%s\\n\' "${_step_pids}" | tail -n 1)"',
         _or_fatal(
             f'[[ "${{_step_pids_max}}" == "{limit}" ]]',
             _EX_CONFIG,
-            f"--pids-limit={limit} is not applied on $(hostname) "
+            f"--pids-limit={limit} is not applied{_WHERE} "
             "(pids.max ${_step_pids_max:0:40})",
         ),
         "",
