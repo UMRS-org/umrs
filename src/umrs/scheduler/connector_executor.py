@@ -88,9 +88,12 @@ class TickSummary:
 class ConnectorSyncExecutor:
     """Runs due connector_sync schedule entries against the registry."""
 
-    def __init__(self, schedule_store, sync_runner) -> None:
+    def __init__(self, schedule_store, sync_runner, max_schedules: int = 100) -> None:
+        if max_schedules <= 0:
+            raise ValueError("max_schedules must be positive")
         self._store = schedule_store
         self._runner = sync_runner
+        self._max_schedules = max_schedules
 
     def tick(
         self,
@@ -99,26 +102,37 @@ class ConnectorSyncExecutor:
         ingest: Callable | None = None,
         now: Any = None,
     ) -> TickSummary:
-        """Execute all due connector_sync schedules once."""
+        """Execute due connector_sync schedules up to the per-tick bound."""
         from ..connectors import get_connector_registry
 
         reg = registry or get_connector_registry()
         due = self._store.get_due(now)
         summary = TickSummary(due=len(due))
-        for sched in due:
-            try:
-                result = self._execute_one(sched, reg, ingest)
-            except Exception as exc:
-                logger.exception(
-                    "Unexpected error executing connector schedule %s",
-                    sched.schedule_id,
-                )
+        for index, sched in enumerate(due):
+            if index >= self._max_schedules:
                 result = ExecutorResult(
                     schedule_id=sched.schedule_id,
                     schedule_name=sched.name,
-                    status="error",
-                    reason=f"unexpected executor error: {exc}",
+                    status="skipped",
+                    reason=(
+                        f"max_schedules={self._max_schedules} reached; "
+                        "deferred to a later tick"
+                    ),
                 )
+            else:
+                try:
+                    result = self._execute_one(sched, reg, ingest)
+                except Exception as exc:
+                    logger.exception(
+                        "Unexpected error executing connector schedule %s",
+                        sched.schedule_id,
+                    )
+                    result = ExecutorResult(
+                        schedule_id=sched.schedule_id,
+                        schedule_name=sched.name,
+                        status="error",
+                        reason=f"unexpected executor error: {exc}",
+                    )
             summary.results.append(result)
             if result.status == "ok":
                 summary.syncs_ok += 1

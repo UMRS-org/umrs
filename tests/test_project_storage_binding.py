@@ -257,6 +257,31 @@ class TestPostgresUri:
             parse_postgres_uri(text)
         assert exc.value.reason == reason
 
+    @pytest.mark.parametrize(
+        ("key", "value", "duplicate"),
+        [
+            ("sslmode", "require", "disable"),
+            ("connect_timeout", "5", "10"),
+            ("target_session_attrs", "read-write", "read-only"),
+            ("application_name", "first", "second"),
+            ("sslrootcert", "first", "second"),
+        ],
+    )
+    def test_rejects_duplicate_pg_query_keys(
+        self, key: str, value: str, duplicate: str
+    ) -> None:
+        base = "postgresql://u:p@10.0.0.1/db"
+        with pytest.raises(StorageBindingError) as exc:
+            parse_postgres_uri(f"{base}?{key}={value}&{key}={duplicate}")
+        assert exc.value.reason == "query_key_ambiguous"
+        assert exc.value.detail == key
+
+        if key in {"sslmode", "connect_timeout", "target_session_attrs"}:
+            uri = f"{base}?{key}={value}"
+            parsed = parse_postgres_uri(uri)
+            assert parsed.uri == uri
+            assert parsed.sslmode == (value if key == "sslmode" else "")
+
 
 # -- target policy ---------------------------------------------------------------
 

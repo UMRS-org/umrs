@@ -7,6 +7,7 @@ import hashlib
 import json
 from datetime import datetime
 from unittest.mock import MagicMock
+from urllib.parse import quote
 
 import pytest
 from umrs.jobs.adapters import (
@@ -134,6 +135,48 @@ def test_embedding_batch_status_reconstructs_success(tmp_path):
     assert result.metrics["result_path"] == str(output_path)
 
 
+def test_embedding_compute_uses_bounded_inference_batches(tmp_path):
+    input_path = tmp_path / "input.jsonl"
+    output_path = tmp_path / "output.jsonl"
+    texts = [f"text-{index}" for index in range(130)]
+    input_path.write_text(
+        "".join(json.dumps({"text": text}) + "\n" for text in texts),
+        encoding="utf-8",
+    )
+    inference = FakeInference()
+    job = _job(input_path, output_path)
+    attempt = _attempt()
+
+    attempt.backend_ref = asyncio.run(
+        EmbeddingBatchBackend(inference_backend=inference).submit_job(job, attempt)
+    )
+
+    assert inference.calls == [texts[:64], texts[64:128], texts[128:]]
+    rows = [json.loads(line) for line in output_path.read_text(encoding="utf-8").splitlines()]
+    expected_rows = [
+        {
+            "id": index,
+            "text": text,
+            "model": "test-embedder",
+            "vector": [float(len(text)), 0.25],
+        }
+        for index, text in enumerate(texts)
+    ]
+    assert rows == expected_rows
+    digest = hashlib.sha256(output_path.read_bytes()).hexdigest()
+    assert attempt.metrics == {
+        "output_path": str(output_path),
+        "result_path": str(output_path),
+        "model": "test-embedder",
+        "count": 130,
+        "sha256": digest,
+    }
+    assert attempt.backend_ref == (
+        f"embedding_batch|output_path={quote(str(output_path), safe='')}"
+        f"|model=test-embedder|count=130|sha256={digest}"
+    )
+
+
 @pytest.mark.parametrize(
     ("spec", "reason"),
     [
@@ -168,6 +211,23 @@ def test_embedding_batch_inference_failure_is_explicit(tmp_path):
 
     with pytest.raises(RuntimeError, match="embedding_batch_inference_failed.*inference exploded"):
         asyncio.run(EmbeddingBatchBackend(BrokenInference()).submit_job(job, _attempt()))
+
+
+def test_embedding_batch_rejects_per_row_embed_fallback(tmp_path):
+    input_path = tmp_path / "input.jsonl"
+    output_path = tmp_path / "output.jsonl"
+    input_path.write_text('{"text":"one"}\n{"text":"two"}\n', encoding="utf-8")
+
+    class EmbedOnlyInference:
+        def __init__(self):
+            self.embed = MagicMock(return_value=[1.0])
+
+    inference = EmbedOnlyInference()
+    with pytest.raises(RuntimeError, match="embedding_batch_inference_failed.*no compute_embeddings"):
+        asyncio.run(EmbeddingBatchBackend(inference).submit_job(_job(input_path, output_path), _attempt()))
+
+    inference.embed.assert_not_called()
+    assert not output_path.exists()
 
 
 def test_embedding_batch_output_failure_is_explicit(tmp_path):

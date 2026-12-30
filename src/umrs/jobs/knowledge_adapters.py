@@ -613,7 +613,7 @@ def _read_bounded(
         whole = _fetch_artifact_bytes(s3_client, bucket, source_ref)
         return None if whole is None else _Bounded(whole, len(whole))
     if binary:
-        return _extract_spooled(s3_client, bucket, source_ref, head, size)
+        return _extract_spooled(s3_client, bucket, source_ref, head, size, name)
     return _Bounded(_whole_utf8(head), size, cut=True)
 
 
@@ -627,27 +627,48 @@ _DOCUMENT_SPOOL_MAX = 1 << 30
 _SPOOL_DIR_ENV = "UMRS_KNOWLEDGE_SPOOL_DIR"  # unset: the system temp dir
 
 
+def _spooled_document_kind(head: bytes, name: str) -> str:
+    if head.startswith(b"%PDF"):
+        return "pdf"
+    if name.lower().endswith(".docx"):
+        return "docx"
+    if name.lower().endswith(".xlsx"):
+        return "xlsx"
+    return "pptx"
+
+
 def _extract_spooled(
-    s3_client: Any, bucket: str, source_ref: str, head: bytes, size: int
+    s3_client: Any,
+    bucket: str,
+    source_ref: str,
+    head: bytes,
+    size: int,
+    name: str = "",
 ) -> _Bounded | None:
-    """A PDF or PPTX past READ_CAP, streamed to a temporary file in parts
-    and its text extracted from there, so its bytes stay on disk: an 80 MiB
-    thesis that understand and embed used to read whole was refused by name
-    after cycle-3 P1, though the upload takes 512 MiB (cycle-3 memfix #2).
+    """A PDF or Office document past READ_CAP, streamed to a temporary file
+    in parts and its text extracted from there, so its bytes stay on disk: an
+    80 MiB thesis that understand and embed used to read whole was refused by
+    name after cycle-3 P1, though the upload takes 512 MiB (cycle-3 memfix #2).
     The content is the extracted text (bounded by the extractor's page and
     character caps); none is a named refusal; None when unreadable."""
     if size > _DOCUMENT_SPOOL_MAX:
         return _Bounded(None, size, refused=_too_large_to_extract(size))
-    from umrs.data_catalog.extract import extract_document_file
+    from umrs.knowledge.office_extract import extract_office_file
 
     spool_dir = os.environ.get(_SPOOL_DIR_ENV) or None
-    kind = "pdf" if head.startswith(b"%PDF") else "pptx"
+    name = name or source_ref
+    kind = _spooled_document_kind(head, name)
     try:
         with tempfile.TemporaryFile(dir=spool_dir) as spool:
             if not _spool_object(s3_client, bucket, source_ref, spool):
                 return None
             spool.seek(0)
-            text, _tags = extract_document_file(kind, spool, spool_dir=spool_dir)
+            if kind in {"docx", "xlsx"}:
+                text, _tags = extract_office_file(kind, spool)
+            else:
+                from umrs.data_catalog.extract import extract_document_file
+
+                text, _tags = extract_document_file(kind, spool, spool_dir=spool_dir)
     except OSError as exc:  # the spool disk, not the store: retried, not refused
         _log_spool_failure(spool_dir, source_ref, exc)
         return None

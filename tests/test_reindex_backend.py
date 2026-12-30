@@ -80,6 +80,15 @@ def test_spec_defaults_applied():
     assert out["embedding_dim"] is None
 
 
+def test_reindex_spec_rejects_batch_limit_above_page_cap():
+    assert reindex.KNOWLEDGE_REINDEX_MAX_BATCH_LIMIT == 10_000
+    out = validate_knowledge_reindex_spec({**SPEC, "batch_limit": 10_000})
+    assert out["batch_limit"] == 10_000
+
+    with pytest.raises(EmbeddingMetadataError, match=r"batch_limit.*10000"):
+        validate_knowledge_reindex_spec({**SPEC, "batch_limit": 10_001})
+
+
 def test_reindex_sweep_selects_same_model_dimension_mismatch():
     cur = _Cur(rows=[("art-other-dim",)])
     spec = validate_knowledge_reindex_spec({**SPEC, "embedding_dim": 768})
