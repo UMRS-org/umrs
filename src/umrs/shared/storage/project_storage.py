@@ -205,10 +205,15 @@ def _split(text: str, *, schemes: frozenset[str]) -> Any:
 
 
 def _s3_query(parts: Any) -> dict[str, str]:
-    query = dict(parse_qsl(parts.query, keep_blank_values=True))
-    unknown = sorted(set(query) - _S3_QUERY_KEYS)
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    unknown = sorted({key for key, _ in pairs} - _S3_QUERY_KEYS)
     if unknown:
         raise StorageBindingError("query_key_unsupported", ",".join(unknown))
+    query: dict[str, str] = {}
+    for key, value in pairs:
+        if key in query:
+            raise StorageBindingError("query_key_ambiguous", key)
+        query[key] = value
     backend = (query.get("backend") or "seaweedfs").strip().lower()
     if backend not in _S3_BACKENDS:
         raise StorageBindingError("backend_unsupported", backend)
