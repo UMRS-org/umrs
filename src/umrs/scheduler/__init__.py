@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +155,16 @@ def cron_matches(expr: str, dt: datetime) -> bool:
     )
 
 
+def _cron_matches_in_timezone(expr: str, timezone_name: str, now: datetime) -> bool:
+    aware_now = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    try:
+        local_now = aware_now.astimezone(ZoneInfo(timezone_name))
+    except (OSError, ZoneInfoNotFoundError, TypeError, ValueError):
+        return False
+    # cron_matches reads the datetime's wall-clock fields directly.
+    return cron_matches(expr, local_now)
+
+
 # ── Schedule store ──────────────────────────────────────────────────────────
 
 
@@ -223,7 +234,7 @@ class ScheduleStore:
                 and s.last_run.replace(second=0, microsecond=0) == current_minute
             ):
                 continue
-            if cron_matches(s.cron_expr, now):
+            if _cron_matches_in_timezone(s.cron_expr, s.timezone_name, now):
                 due.append(s)
         return due
 
