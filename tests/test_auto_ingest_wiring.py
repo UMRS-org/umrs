@@ -399,3 +399,45 @@ def test_dedup_artifacts_does_not_degrade_binding_resolution_failure(monkeypatch
     with pytest.raises(ProjectStorageUnavailable, match="registry unreadable"):
         ka._dedup_artifacts([{"content_hash": "new-content"}], "project-17")
     default_client.assert_not_called()
+
+
+def test_named_graph_ingest_uses_project_bound_bucket(monkeypatch) -> None:
+    resolve = MagicMock(return_value=SimpleNamespace(bucket="project-bound"))
+    default_bucket = MagicMock(return_value="server-default")
+    enqueue = MagicMock(return_value="ingest-job")
+    monkeypatch.setattr(
+        "umrs.shared.storage.project_storage.project_s3_config", resolve
+    )
+    monkeypatch.setattr(ka, "_resolve_bucket", default_bucket)
+    monkeypatch.setattr(ka, "_enqueue_ingest_job", enqueue)
+    job = SimpleNamespace(
+        job_id="run-1",
+        project_id="project-17",
+        user_id="alice",
+        priority=0,
+        spec={"graph_id": "graph-7"},
+    )
+    refs = [
+        {
+            "artifact_id": "artifact-1",
+            "content_hash": "a" * 64,
+            "kind": "s3_uri",
+            "source_ref": "s3://project-bound/output.txt",
+        }
+    ]
+
+    result = ka._enqueue_named_graph_ingest(
+        refs,
+        "project-17",
+        "alice",
+        job,
+        SimpleNamespace(attempt_id="attempt-1"),
+        "wf",
+        "*",
+        "ingest_results",
+    )
+
+    assert result == ["ingest-job"]
+    resolve.assert_called_once_with("project-17")
+    default_bucket.assert_not_called()
+    assert enqueue.call_args.args[1] == "project-bound"

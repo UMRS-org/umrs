@@ -81,10 +81,12 @@ def test_extract_json_summary():
     assert "experiment" in tags or summary
 
 
-def _docx_bytes(document_xml: bytes) -> bytes:
+def _docx_bytes(document_xml: bytes, extra_parts: dict[str, bytes] | None = None) -> bytes:
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w") as package:
         package.writestr("word/document.xml", document_xml)
+        for name, xml in (extra_parts or {}).items():
+            package.writestr(name, xml)
     return output.getvalue()
 
 
@@ -137,6 +139,56 @@ def test_strict_docx_text_is_extracted():
     assert text == "Strict DOCX text."
     assert summary
     assert tags == []
+
+
+def test_docx_notes_and_headers_are_extracted_for_catalog_search():
+    namespace = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+    def part(root: str, text: str) -> bytes:
+        return (
+            f'<w:{root} xmlns:w="{namespace}"><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:{root}>'
+        ).encode()
+
+    content = _docx_bytes(
+        part("document", "Body catalog text."),
+        {
+            "word/footnotes.xml": part("footnotes", "Footnote catalog text."),
+            "word/endnotes.xml": part("endnotes", "Endnote catalog text."),
+            "word/header2.xml": part("hdr", "Second header text."),
+            "word/header1.xml": part("hdr", "First header text."),
+            "word/footer1.xml": part("ftr", "Footer catalog text."),
+            "word/comments.xml": part("comments", "Not document text."),
+            "word/header-not-text.xml": part("hdr", "Not a header part."),
+            "word/headers/header3.xml": part("hdr", "Not a top-level header part."),
+        },
+    )
+
+    summary, text, tags = extract_content("notes.docx", content)
+
+    assert text == (
+        "Body catalog text.\n"
+        "Footnote catalog text.\n"
+        "Endnote catalog text.\n"
+        "First header text.\n"
+        "Second header text.\n"
+        "Footer catalog text."
+    )
+    assert "Body catalog text." in summary
+    assert tags == []
+
+
+def test_malformed_docx_optional_part_is_an_extraction_failure():
+    content = _docx_bytes(
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b"<w:body><w:p><w:r><w:t>Body text.</w:t></w:r></w:p></w:body></w:document>",
+        {"word/header1.xml": b"<not-closed>"},
+    )
+
+    summary, text, tags = extract_content("broken-header.docx", content)
+
+    assert summary == ""
+    assert text == ""
+    assert tags == ["extract_failed"]
 
 
 def _xlsx_bytes(worksheet_xml: bytes, shared_strings_xml: bytes | None = None) -> bytes:

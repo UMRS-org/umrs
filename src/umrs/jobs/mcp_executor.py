@@ -110,7 +110,7 @@ async def get_health(session: aiohttp.ClientSession, url: str) -> tuple[bool, st
         async with session.get(
             f"{url.rstrip('/')}/health", allow_redirects=False
         ) as response:
-            return response.status < 500, f"http {response.status}"
+            return 200 <= response.status < 300, f"http {response.status}"
     except Exception as exc:  # noqa: BLE001 — the probe names its class
         return False, type(exc).__name__
 

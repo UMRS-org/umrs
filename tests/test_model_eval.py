@@ -427,6 +427,35 @@ def test_file_backed_bench_rows_obey_inline_cap():
         load("\n".join(json.dumps(row) for row in rows))
 
 
+def test_bench_file_read_is_bounded():
+    max_bytes = 1024 * 1024
+
+    class UndecodableBytes(bytes):
+        def decode(self, *_args, **_kwargs):
+            raise AssertionError("oversized bench file must not be decoded")
+
+    class FakeS3Body:
+        def __init__(self):
+            self.read_size = None
+
+        def read(self, size=-1):
+            self.read_size = size
+            return UndecodableBytes(b"x" * (max_bytes + 1))
+
+    body = FakeS3Body()
+    client = MagicMock()
+    client.get_object.return_value = {"Body": body}
+
+    with (
+        patch("umrs.jobs.model_eval.json.loads") as parse_json,
+        pytest.raises(ValueError, match="bench_file exceeds 1048576-byte limit"),
+    ):
+        _load_bench_file("s3://eval-bench/suite.jsonl", client)
+
+    assert body.read_size == max_bytes + 1
+    parse_json.assert_not_called()
+
+
 def test_malformed_bench_file_row_fails_explicitly():
     ctx = _ctx(bench_file="s3://eval-bench/suite.jsonl")
     config = MagicMock(bucket="test-results")

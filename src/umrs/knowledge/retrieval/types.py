@@ -93,6 +93,8 @@ class RetrieveSpec:
     graph_gate: str = ""
     #: The caller's work-level scope (ADR-108 D-4): which tagged rows it sees.
     reads: ReadScope = NO_SCOPE
+    #: Which embedding modality the dense lane reads; existing callers read text.
+    modality: str = "text"
 
     @property
     def query(self) -> str:

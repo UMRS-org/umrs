@@ -494,6 +494,7 @@ _B0_SQL = (
     "JOIN knowledge_nodes n ON n.node_id = e.node_id "
     "WHERE ((n.project_id = %s OR n.visibility = 'system') AND n.visibility != 'ambient') "
     "AND (e.model_name = %s OR e.model_name LIKE %s) "
+    "AND e.modality = %s "
     "ORDER BY distance ASC LIMIT %s"
 )
 
@@ -540,6 +541,7 @@ def _b0_retrieve(pool, vector, *, top_k=5, threshold=0.7):
         "p1",
         "/models/e5-base-v2",
         dense.same_space_pattern("/models/e5-base-v2"),
+        "text",
         top_k,
     )
     rows = pool.answer(_B0_SQL, params)
@@ -566,6 +568,7 @@ def test_legacy_mode_issues_the_b0_statement():
         [],
         "/models/e5-base-v2",
         dense.same_space_pattern("/models/e5-base-v2"),
+        "text",
         5,
     )
 
@@ -630,8 +633,28 @@ def test_the_dense_read_is_an_hnsw_pool_re_sorted_exactly():
     assert sql.startswith("SET LOCAL hnsw.iterative_scan = relaxed_order; ")
     assert sql.endswith("ORDER BY distance ASC, c.node_id LIMIT %s")
     literal = dense.vector_literal([1.0, 0.0])
-    assert params == (literal, selected, selected, "", [], ["g-y"], literal, 100, 50)
-    assert count[1] == (selected, selected, "", [], ["g-y"])
+    assert params == (literal, "text", selected, selected, "", [], ["g-y"], literal, 100, 50)
+    assert count[1] == ("text", selected, selected, "", [], ["g-y"])
+
+
+def test_dense_lane_passes_spec_modality_to_candidate_and_scope_reads():
+    pool = _space_pool(
+        [("SELECT count(*)", [(0, None)]), ("<=>", [])], model="m", dim=1
+    )
+    lane = dense.dense_lane(pool, [[1.0]], "m", _spec(modality="image"), limit=5)
+    assert lane.status == "ok"
+    _registry, (count_sql, count_params), (sql, params) = pool.calls
+    assert "e.modality = %s" in count_sql and "e.modality = %s" in sql
+    assert count_params == ("image", "p1", "", [])
+    assert params == ("[1.0]", "image", "p1", "", [], "[1.0]", 100, 5)
+
+
+def test_legacy_dense_read_passes_spec_modality():
+    pool = FakePool([("<=>", [])])
+    dense.dense_lane(pool, [[1.0]], "m", _spec(threshold=0.5, modality="image"), limit=5)
+    [(sql, params)] = pool.calls
+    assert "AND e.modality = %s" in sql
+    assert params[-2:] == ("image", 5)
 
 
 def test_the_dense_lane_reports_its_space_and_scope():
@@ -648,7 +671,7 @@ def test_a_shared_graph_never_reads_legacy_rows_of_another_project():
     # '' rows only of a project whose DEFAULT graph id is selected: g-shared is
     # no project's default graph, so none.
     assert f"(n.graph_id = '' AND {dense.DEFAULT_GRAPH_SQL} = ANY(%s))" in sql
-    assert params[1:3] == (["g-shared"], ["g-shared"])
+    assert params[2:4] == (["g-shared"], ["g-shared"])
 
 
 def test_an_unregistered_query_model_is_an_unavailable_lane_by_name():
