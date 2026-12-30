@@ -14,6 +14,13 @@ not read. Every text field is checked against its own character set, every
 list is capped, every command is a fixed argv with a time and an output
 limit.
 
+The ``isolation`` part says whether a new user and mount namespace can be
+made on the node in which the account's home directory is covered: each of
+two tools is run once with a fixed argv and only its exit code is read, so
+the part holds two booleans and nothing a tool printed. What is mounted
+lives in the namespace of the probe's own process and ends with it: nothing
+is written on the node.
+
 A part that cannot be measured is named in ``errors`` and the others still
 answer; the exit code is non-zero only when the reply cannot be written.
 Standard library only; Python >= 3.6.
@@ -21,6 +28,7 @@ Standard library only; Python >= 3.6.
 
 import json
 import os
+import pwd
 import re
 import selectors
 import shutil
@@ -30,8 +38,8 @@ import sys
 import time
 
 FORMAT = 1
-COLLECTOR = "slurm-node/1"
-PARTS = ("cpu", "memory", "gpus", "interconnect", "scratch")
+COLLECTOR = "slurm-node/2"
+PARTS = ("cpu", "memory", "gpus", "interconnect", "scratch", "isolation")
 
 # Every location read, so that a test points each at a temporary tree.
 PROC_CPUINFO = "/proc/cpuinfo"
@@ -113,6 +121,23 @@ NVIDIA_QUERY = (
     "--query-gpu=name,memory.total,driver_version",
     "--format=csv,noheader,nounits",
 )
+
+#: What bubblewrap is asked for, the home directory following ``--tmpfs``
+#: and ``PROBE_COMMAND`` ending the argv: a new user namespace (bubblewrap
+#: always makes a new mount namespace) that sees the node read-only, with an
+#: empty tmpfs over the home directory. No ``--proc`` and no ``--dev``: the
+#: command needs neither, and a new ``/proc`` asks for a PID namespace too.
+BWRAP_BEFORE_HOME = ("--unshare-user", "--ro-bind", "/", "/", "--tmpfs")
+#: The command run inside: it reads nothing, writes nothing and exits 0.
+PROBE_COMMAND = "/bin/true"
+#: What util-linux ``unshare`` is asked for: a new user namespace in which
+#: the account is root, and a new mount namespace.
+UNSHARE_ARGS = ("--user", "--map-root-user", "--mount")
+#: What ``mount`` is asked for inside it, the home directory ending the
+#: argv: an empty tmpfs, without writing ``/etc/mtab`` (``-n``) and without
+#: a mount helper (``-i``).
+MOUNT_TMPFS_ARGS = ("-n", "-i", "-t", "tmpfs", "tmpfs")
+NO_ISOLATION = {"bwrap": False, "unshare": False}
 
 ARCH_RE = re.compile(r"[a-z0-9_]{1,16}")
 CPU_MODEL_RE = re.compile(r"[A-Za-z0-9 ()@.,_+-]{0,96}")
@@ -584,6 +609,53 @@ def _scratch(_tally):
     ]
 
 
+# -- isolation -----------------------------------------------------------------
+
+
+def _home():
+    """The home directory of the account the job runs as, by the account
+    table (``$HOME`` is whatever the job's environment says), its links
+    resolved. ValueError when there is no directory to cover: no absolute
+    path, the root, or a path that is no directory; KeyError when the
+    account has no entry."""
+    listed = pwd.getpwuid(os.getuid()).pw_dir
+    home = os.path.realpath(listed) if listed.startswith("/") else ""
+    if home in ("", "/") or not os.path.isdir(home):
+        raise ValueError("no home directory to cover")
+    return home
+
+
+def _namespace_made(argv, tally):
+    """True when the fixed command *argv* ran and exited 0. Nothing it
+    printed is kept. A tool that is absent (a None in *argv*), fails or does
+    not end in time is a measured False; when the time for all commands is
+    used up the command is not tried, the part is named in ``errors`` and
+    the False means unknown."""
+    if None in argv:
+        return False
+    if tally.deadline <= time.monotonic():
+        tally.errors.add("isolation")
+        return False
+    return _run(argv, tally)[0] == 0
+
+
+def _isolation(tally):
+    """Whether each tool makes a new user and mount namespace in which a
+    tmpfs covers the home directory. bubblewrap mounts it itself and runs
+    ``PROBE_COMMAND``; ``unshare`` runs ``mount``, which is the command:
+    its exit code says the home directory was covered, and the mount ends
+    with the namespace when it exits. The home directory is an argument and
+    never part of the answer."""
+    home = _home()
+    bwrap = [_tool("bwrap")] + list(BWRAP_BEFORE_HOME) + [home, PROBE_COMMAND]
+    unshare = [_tool("unshare")] + list(UNSHARE_ARGS)
+    unshare += [_tool("mount")] + list(MOUNT_TMPFS_ARGS) + [home]
+    return {
+        "bwrap": _namespace_made(bwrap, tally),
+        "unshare": _namespace_made(unshare, tally),
+    }
+
+
 # -- the answer ----------------------------------------------------------------
 
 
@@ -609,7 +681,9 @@ def _fit(answer, tally):
 
 def collect():
     """What this node has. Every list is sorted: two runs on an unchanged
-    node give the same line, apart from the free bytes of the scratch."""
+    node give the same line, apart from the free bytes of the scratch. The
+    isolation probes run last: a tool that hangs there takes no time from
+    the parts before it."""
     tally = _Tally()
     no_cpu = {"arch": "", "model": "", "sockets": 0, "cores": 0, "threads": 0, "isa": []}
     answer = {
@@ -621,6 +695,7 @@ def collect():
         "gpu_devices": _part("gpus", _gpu_devices, 0, tally),
         "interconnect": _part("interconnect", _interconnect, [], tally),
         "scratch": _part("scratch", _scratch, [], tally),
+        "isolation": _part("isolation", _isolation, dict(NO_ISOLATION), tally),
     }
     answer["dropped_rows"] = tally.dropped_rows
     answer["errors"] = list(PARTS)

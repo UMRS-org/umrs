@@ -380,6 +380,11 @@ fixed, read-only collector: CPU model, sockets, cores, threads and
 instruction sets; memory; GPU models, their memory and driver version;
 interconnect kind, driver and rate; the size and type of `/tmp`. It reports
 names, versions and sizes only: no host name, path, address or serial.
+From collector `slurm-node/2` on it also tries, with bubblewrap and with
+`unshare`, to make a new user and mount namespace in which the account's home
+directory is covered, and reports under `isolation` one yes or no per tool
+(`bwrap`, `unshare`); facts without `isolation` say nothing either way, and a
+yes grants nothing by itself.
 
 The request does not wait for the jobs. It answers at once with the record,
 whose `compute` part holds one entry per partition; read
