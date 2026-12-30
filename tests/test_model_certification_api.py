@@ -29,6 +29,7 @@ class _FakeModelStore:
         self.certifications: dict[tuple[str, str], CertificationResult] = {}
         self.certification_reads = 0
         self.certification_list_reads = 0
+        self.certification_list_calls = []
 
     def get_model(self, model_id, ctx):
         model = self.models.get(model_id)
@@ -48,8 +49,9 @@ class _FakeModelStore:
         self.certification_reads += 1
         return self.certifications.get((model_id, cert_id))
 
-    def list_certifications(self, model_id, limit=100, offset=0):
+    def list_certifications(self, model_id, limit=100, offset=0, active_only=False):
         self.certification_list_reads += 1
+        self.certification_list_calls.append((model_id, limit, offset, active_only))
         records = sorted(
             (
                 result
@@ -363,6 +365,30 @@ def test_list_model_certifications():
         _assert_certification_page(response)
         _assert_certification_pagination_and_isolation(client)
         _assert_certification_list_validation_and_acl(client, store)
+
+
+def test_certification_list_can_request_only_active_evidence():
+    store = _FakeModelStore()
+    _seed_certification_history(store)
+    with _client(store) as client:
+        response = client.get(
+            "/umrs/models/mdl-alice/certifications",
+            params={
+                "user_id": "alice",
+                "active_only": "true",
+                "limit": 2,
+                "offset": 1,
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert store.certification_list_calls == [("mdl-alice", 2, 1, True)]
+
+        denied = client.get(
+            "/umrs/models/mdl-alice/certifications",
+            params={"user_id": "bob", "active_only": "true"},
+        )
+        assert denied.status_code == 404
+        assert store.certification_list_calls == [("mdl-alice", 2, 1, True)]
 
 
 def test_non_admin_cannot_record_and_inaccessible_model_is_not_a_certification_oracle():
