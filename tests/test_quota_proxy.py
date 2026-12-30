@@ -473,6 +473,23 @@ class TestDailyProjectCost:
         _assert_cost_denied(_post(app), broker, calls, scope="project")
         _assert_project_cost_query(pool)
 
+    def test_empty_project_cost_is_not_denied(self, monkeypatch):
+        rates = TokenRates(prompt=2.0, completion=4.0)
+        pricing = ModelPricing(defaults=rates, overrides={"qwen3-8b": rates})
+        monkeypatch.setattr("umrs.quotas.enforcer.load_pricing", lambda: pricing)
+        pool = _Pool(cost_rows=[("qwen3-8b", 1_000_000, 500_000, 0, 0, 0, 0)])
+        lease = _lease(owner_id="alice", project="", venue="rccs")
+        app, _pool, _broker, calls = _app(
+            monkeypatch,
+            limits_fn=_limits(usd_per_day_project=4.0),
+            pool=pool,
+            lease=lease,
+        )
+
+        assert _post(app).status_code == 200
+        assert len(calls) == 1
+        assert not any("GROUP BY model" in sql for sql, _params in pool.sql)
+
     @pytest.mark.parametrize(
         "value",
         [0, -1, True, False, "4.0", float("nan"), float("inf"), float("-inf"), 10**1000],
