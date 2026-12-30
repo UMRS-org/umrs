@@ -124,20 +124,74 @@ def _run_triggered(
 
 # ── batch quiet-window collection (single run per batch) ────────────────────
 
-_BATCH_LOCK = threading.Lock()
+_BATCH_LOCK = threading.RLock()
 _BATCHES: dict[tuple, dict[str, Any]] = {}
 _BATCH_CAP = int(os.environ.get("UMRS_INGEST_BATCH_CAP", "200"))
+
+
+def _batch_key(workflow_name: str, client_id: str, trigger: dict[str, Any]) -> tuple:
+    params = trigger.get("_params") or {}
+    return (
+        workflow_name,
+        str(params.get("bucket", trigger.get("bucket")) or ""),
+        client_id,
+        params.get("project_id"),
+        trigger.get("_version"),
+        trigger.get("prefix"),
+        bool(trigger.get("stem_key_only")),
+    )
+
+
+def _pop_batch(key: tuple, stems: list[str]) -> bool:
+    """Remove a still-current batch and cancel its timer before dispatch."""
+    with _BATCH_LOCK:
+        batch = _BATCHES.get(key)
+        if batch is None or set(batch["stems"]) != set(stems):
+            return False
+        _BATCHES.pop(key, None)
+        timer = batch.get("timer")
+        if timer is not None and timer is not threading.current_thread():
+            timer.cancel()
+    return True
+
+
+def _batch_params(
+    workflow_name: str, trigger: dict[str, Any], stems: list[str]
+) -> dict[str, Any] | None:
+    """Validate source-key stems and build the unchanged public batch payload."""
+    from umrs.server.workflow_selection import SelectionRefused, stem_of, stems_of
+
+    params = dict(trigger.get("_params") or {})
+    bucket = str(params.get("bucket", trigger.get("bucket")) or "")
+    try:
+        stems_of((bucket, source_key) for source_key in stems)
+    except SelectionRefused as exc:
+        logger.warning(
+            "Ingest batch refused: workflow=%s code=%s error=%s",
+            workflow_name,
+            exc.code,
+            exc,
+        )
+        return None
+
+    # Validate with the selection rule, but retain the historical payload's
+    # original stem spelling for noncolliding batches.
+    params["only_videos"] = ",".join(sorted(stem_of(key) for key in stems))
+    params["_trigger"] = {
+        k: v for k, v in trigger.items() if k not in ("_params", "_version")
+    }
+    return params
 
 
 def _collect_batch_fire(
     workflow_name: str, client_id: str, trigger: dict[str, Any], stems: list[str],
 ) -> None:
-    """Timer expiry: launch ONE run with only_videos=<comma-joined stems>."""
-    params = dict(trigger.get("_params") or {})
-    params["only_videos"] = ",".join(sorted(stems))
-    params["_trigger"] = {
-        k: v for k, v in trigger.items() if k not in ("_params", "_version")
-    }
+    """Timer expiry: launch ONE run, refusing ambiguous source-key stems."""
+    if not _pop_batch(_batch_key(workflow_name, client_id, trigger), stems):
+        return
+    params = _batch_params(workflow_name, trigger, stems)
+    if params is None:
+        return
     try:
         raw = _run_triggered(workflow_name, client_id, params, trigger.get("_version"))
         execution_id = _execution_id_from_response(raw)
@@ -150,31 +204,22 @@ def _collect_batch_fire(
 
 
 def _queue_batch(
-    workflow_name: str, client_id: str, trigger: dict[str, Any], stem: str,
+    workflow_name: str, client_id: str, trigger: dict[str, Any], s3_key: str,
 ) -> bool:
-    """Collect the stem into the rolling batch and (re)arm the quiet timer.
+    """Collect source keys into the rolling batch and (re)arm the quiet timer.
     Returns True when the call was absorbed into a batch (no immediate fire).
     """
     quiet = float(trigger.get("batch_quiet_seconds") or 0)
     if quiet <= 0:
         return False
-    params = trigger.get("_params") or {}
     # Every field that changes the flushed run must be part of the batch key.
-    key = (
-        workflow_name,
-        str(params.get("bucket", trigger.get("bucket")) or ""),
-        client_id,
-        params.get("project_id"),
-        trigger.get("_version"),
-        trigger.get("prefix"),
-        bool(trigger.get("stem_key_only")),
-    )
+    key = _batch_key(workflow_name, client_id, trigger)
     with _BATCH_LOCK:
         b = _BATCHES.setdefault(
             key, {"stems": set(), "timer": None, "client_id": client_id,
                   "trigger": trigger}
         )
-        b["stems"].add(stem)
+        b["stems"].add(s3_key)
         b["client_id"] = client_id
         old = b["timer"]
         if old is not None:
@@ -182,8 +227,7 @@ def _queue_batch(
         if len(b["stems"]) >= _BATCH_CAP:
             _collect_batch_fire(workflow_name, client_id, trigger,
                                 sorted(b["stems"]))
-            _BATCHES[key] = {"stems": set(), "timer": None, "client_id": client_id,
-                             "trigger": trigger}
+            _BATCHES.pop(key, None)
             return True
         t = threading.Timer(
             quiet, _collect_batch_fire,
@@ -230,7 +274,7 @@ def _dispatch_entry(
         }
         if _queue_batch(
             workflow_name, client_id,
-            {**trigger, "_params": dict(base), "_version": version}, stem,
+            {**trigger, "_params": dict(base), "_version": version}, s3_key,
         ):
             execution_ids.append("batch-queued")
             continue
