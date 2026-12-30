@@ -579,3 +579,49 @@ def test_github_tree_file_content_preserves_document(monkeypatch):
         "branch": "main",
         "sha": "abc123",
     }
+
+
+def test_github_enforces_response_byte_cap(monkeypatch):
+    monkeypatch.setattr("umrs.connectors.github._MAX_FILE_SIZE", 4)
+    connector = GitHubConnector()
+    monkeypatch.setattr(
+        connector,
+        "_request",
+        lambda _path, _token, _params=None: {
+            "tree": [
+                {"type": "blob", "path": "oversized.txt", "size": 1},
+                {"type": "blob", "path": "exact.txt", "size": 4},
+                {"type": "blob", "path": "later.txt", "size": 2},
+            ]
+        },
+    )
+    reads = []
+
+    class _UndecodableBytes(bytes):
+        def decode(self, *_args, **_kwargs):
+            raise AssertionError("oversized response was decoded")
+
+    class _OversizedResponse(io.BytesIO):
+        def read(self, *args):
+            reads.append(args)
+            return _UndecodableBytes(super().read(*args))
+
+    bodies = {"exact.txt": b"1234", "later.txt": b"ok"}
+
+    def urlopen(request, timeout):
+        path = urllib.parse.unquote(urllib.parse.urlsplit(request.full_url).path)
+        filename = path.rsplit("/", 1)[-1]
+        if filename == "oversized.txt":
+            return _OversizedResponse(b"12345")
+        return io.BytesIO(bodies[filename])
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+
+    documents = list(connector.fetch(_tree_config()))
+
+    assert [document.source_id for document in documents] == [
+        "owner/repo/exact.txt",
+        "owner/repo/later.txt",
+    ]
+    assert [document.content for document in documents] == ["1234", "ok"]
+    assert reads == [(5,)]
