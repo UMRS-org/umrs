@@ -111,6 +111,28 @@ def test_an_ann_query_of_another_dimension_is_refused_before_sql():
         )
 
 
+def test_ann_query_filters_embedding_modality():
+    sql, params = ann.ann_query(
+        SPACE,
+        columns=(("e.node_id", "node_id"),),
+        where="n.project_id = %s",
+        where_params=("p1",),
+        vector=[1.0, 0.0],
+        k=5,
+        modality="image",
+    )
+    assert es.space_filter_sql(SPACE) in sql
+    assert "e.modality = %s" in sql
+    assert params == ["[1.0,0.0]", "image", "p1", "[1.0,0.0]", 100, 5]
+
+    count_sql, count_params = ann.count_query(
+        SPACE, where="n.project_id = %s", where_params=("p1",), modality="image"
+    )
+    assert es.space_filter_sql(SPACE) in count_sql
+    assert "e.modality = %s" in count_sql
+    assert count_params == ["image", "p1"]
+
+
 # ── the fence (recording pool) ──────────────────────────────────────────────
 
 _MODEL_FILTER = re.compile(r"\be\.model_name\s*(=|IN\s*\()")

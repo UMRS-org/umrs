@@ -79,6 +79,7 @@ def ann_query(
     where_params: Sequence[Any],
     vector: Sequence[float],
     k: int,
+    modality: str = "text",
 ) -> tuple[str, list[Any]]:
     """``(sql, params)`` of one ANN read in ``space``.
 
@@ -86,8 +87,8 @@ def ann_query(
     alias must be ``node_id``); the result rows are those columns in order,
     then ``distance`` (exact cosine distance), best first, ties by node id.
     ``where`` is the caller's scope over ``e``/``n`` (it binds
-    ``where_params``); the space filter is added here. A vector whose length
-    is not the space's dimension raises ``ValueError`` (named code).
+    ``where_params``); the space and modality filters are added here. A vector
+    whose length is not the space's dimension raises ``ValueError`` (named code).
     """
     if len(vector) != space.dimension:
         raise ValueError(
@@ -105,25 +106,29 @@ def ann_query(
         settings_sql(pool_size)
         + f"SELECT {outer_cols}, (c.ann_vec <=> %s::vector) AS distance FROM ("
         f"SELECT {inner_cols}, e.embedding AS ann_vec {_FROM}"
-        f"WHERE {space_filter_sql(space, 'e')} AND {where} "
+        f"WHERE {space_filter_sql(space, 'e')} AND e.modality = %s AND {where} "
         f"ORDER BY {order} LIMIT %s"
         ") c ORDER BY distance ASC, c.node_id LIMIT %s"
     )
     literal = vector_literal(vector)
-    return sql, [literal, *where_params, literal, pool_size, int(k)]
+    return sql, [literal, modality, *where_params, literal, pool_size, int(k)]
 
 
 def count_query(
-    space: EmbeddingSpace, *, where: str, where_params: Sequence[Any]
+    space: EmbeddingSpace,
+    *,
+    where: str,
+    where_params: Sequence[Any],
+    modality: str = "text",
 ) -> tuple[str, list[Any]]:
     """``(sql, params)`` of the scope's vector count and latest
-    ``updated_at`` in ``space`` (the dense lane's ``in_scope`` and the
-    null's cache stamp)."""
+    ``updated_at`` in ``space`` and ``modality`` (the dense lane's
+    ``in_scope`` and the null's cache stamp)."""
     sql = (
         f"SELECT count(*), max(e.updated_at) {_FROM}"
-        f"WHERE {space_filter_sql(space, 'e')} AND {where}"
+        f"WHERE {space_filter_sql(space, 'e')} AND e.modality = %s AND {where}"
     )
-    return sql, list(where_params)
+    return sql, [modality, *where_params]
 
 
 def fetch(pool: Any, sql: str, params: Sequence[Any]) -> list[tuple]:

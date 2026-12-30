@@ -208,7 +208,7 @@ def test_similarity_lane_sql_uses_cosine_operator_and_literal():
     assert "(c.ann_vec <=> %s::vector) AS distance" in sql
     assert "ORDER BY distance ASC, c.node_id LIMIT %s" in sql
     assert params[0] == "[1.0,2.0]"
-    assert params[1] == "spring8"
+    assert params[1:3] == ("text", "spring8")
     assert "e.model_name IN ('m')" in sql and params[-3:] == ("[1.0,2.0]", 100, 20)
 
 
@@ -240,7 +240,7 @@ def test_a_graph_scope_owns_the_similarity_rows_by_graph():
     sql, params = _vector_read(pool)
     assert _SCOPED in sql
     assert "n.project_id = %s" not in sql.replace(NO_SCOPE.rows("n")[0], "")
-    assert params == ("[1.0,2.0]", ["g-exp", "g-def"], ["spring8"], "", [], "[1.0,2.0]", 100, 5)
+    assert params == ("[1.0,2.0]", "text", ["g-exp", "g-def"], ["spring8"], "", [], "[1.0,2.0]", 100, 5)
 
 
 def test_a_graph_scope_binds_the_table_reader_too():
@@ -258,7 +258,7 @@ def test_an_empty_selection_reads_no_rows_rather_than_the_project():
     backend = _EmbeddingsSearchBackend(pool, graph_scope=_scope((), ()))
     backend.search_embeddings("", project_id="spring8", query_embedding=[1.0], model_name="m")
     sql, params = _vector_read(pool)
-    assert _SCOPED in sql and params[1:3] == ([], [])
+    assert _SCOPED in sql and params[1:4] == ("text", [], [])
 
 
 def test_the_factory_passes_the_scope_through():
