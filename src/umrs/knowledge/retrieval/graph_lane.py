@@ -476,6 +476,7 @@ def _hop(
             where_params=[*params, document],
             vector=vector,
             k=1,
+            modality=spec.modality,
         )
         cur.execute("/* graph:hop */ " + sql, tuple(query_params))
         rows.extend(cur.fetchall())
