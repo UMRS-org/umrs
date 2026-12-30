@@ -2455,7 +2455,7 @@ class CertificationRecordRequest(BaseModel):
     sif_version: str = ""
     sif_sha256: str = ""
     certified_config: dict[str, Any] = Field(default_factory=dict)
-    smoke_test_passed: bool = False
+    smoke_test_passed: bool = Field(default=False, strict=True)
     smoke_test_duration_ms: float = 0.0
     smoke_test_output_hash: str = ""
     smoke_test_prompt: str = ""

@@ -97,9 +97,15 @@ class CertificationResult:
     invalidated_at: str | None = None  # Set when superseded or SIF changes
     invalidated_reason: str = ""
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Keep malformed smoke-test evidence from becoming a pass."""
+        if name == "smoke_test_passed":
+            value = value is True
+        super().__setattr__(name, value)
+
     def is_valid_for(self, launcher_fingerprint: str) -> bool:
         """Check if this certification passed and is valid for a LauncherStack."""
-        if self.invalidated_at or not self.smoke_test_passed:
+        if self.invalidated_at or self.smoke_test_passed is not True:
             return False
         if not self._has_valid_timestamps():
             return False
@@ -122,7 +128,7 @@ class CertificationResult:
     def is_active(self) -> bool:
         return (
             self.invalidated_at is None
-            and self.smoke_test_passed
+            and self.smoke_test_passed is True
             and self._has_valid_timestamps()
         )
 
