@@ -24,7 +24,6 @@ from . import (
 )
 
 _DRIVE_API = "https://www.googleapis.com/drive/v3"
-_DEFAULT_MAX_FILES = 1000
 _RFC3339_RE = re.compile(
     r"^(?P<date>\d{4}-\d{2}-\d{2})[Tt](?P<time>\d{2}:\d{2}:\d{2})"
     r"(?P<fraction>\.\d+)?(?P<zone>[Zz]|[+-]\d{2}:\d{2})$"
@@ -48,11 +47,13 @@ def _modified_time_key(value: Any) -> datetime | None:
         return None
 
 
-def _max_files(config: ConnectorConfig) -> int:
-    """Return the positive per-sync source-entry budget."""
-    value = config.settings.get("max_files", _DEFAULT_MAX_FILES)
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError("max_files must be a positive integer")
+def _max_files(config: ConnectorConfig) -> int | None:
+    """Return the optional per-sync source-entry budget."""
+    if "max_files" not in config.settings:
+        return None
+    value = config.settings["max_files"]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("max_files must be a non-negative integer")
     return value
 
 
@@ -93,6 +94,27 @@ def _drive_query(config: ConnectorConfig, checkpoint_time: str | None) -> str:
     return " and ".join(query_parts)
 
 
+def _list_request_params(
+    query: str,
+    checkpoint_time: str | None,
+    page_token: str | None,
+    include_shared: bool,
+) -> dict[str, str]:
+    params = {
+        "q": query,
+        "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,size,webViewLink)",
+        "pageSize": "100",
+    }
+    if checkpoint_time:
+        params["orderBy"] = "modifiedTime asc"
+    if page_token:
+        params["pageToken"] = page_token
+    if include_shared:
+        params["includeItemsFromAllDrives"] = "true"
+        params["supportsAllDrives"] = "true"
+    return params
+
+
 class GoogleDriveConnector(Connector):
     """Fetches documents from Google Drive.
 
@@ -103,7 +125,7 @@ class GoogleDriveConnector(Connector):
       - ``folder_id``: Restrict sync to a specific folder
       - ``mime_types``: List of MIME types to include
       - ``include_shared``: Include shared drives (default: false)
-      - ``max_files``: Maximum source entries inspected per sync (default: 1000)
+      - ``max_files``: Maximum source entries inspected per sync (default: unbounded)
     """
 
     @property
@@ -146,6 +168,8 @@ class GoogleDriveConnector(Connector):
     ) -> Iterator[dict[str, Any]]:
         include_shared = config.settings.get("include_shared", False)
         max_files = _max_files(config)
+        if max_files == 0:
+            return
         query = _drive_query(config, checkpoint_time)
 
         # A page token is valid only for this listing, never across sync runs.
@@ -154,27 +178,18 @@ class GoogleDriveConnector(Connector):
         inspected = 0
 
         while True:
-            params: dict[str, str] = {
-                "q": query,
-                "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,size,webViewLink)",
-                "pageSize": "100",
-            }
-            if checkpoint_time:
-                params["orderBy"] = "modifiedTime asc"
-            if page_token:
-                params["pageToken"] = page_token
-            if include_shared:
-                params["includeItemsFromAllDrives"] = "true"
-                params["supportsAllDrives"] = "true"
+            params = _list_request_params(
+                query, checkpoint_time, page_token, include_shared
+            )
 
             data = self._api_get(f"{_DRIVE_API}/files", token, params)
             files = data.get("files", [])
-            remaining = max_files - inspected
+            remaining = len(files) if max_files is None else max_files - inspected
             for file in files[:remaining]:
                 inspected += 1
                 yield file
 
-            if inspected >= max_files:
+            if max_files is not None and inspected >= max_files:
                 break
 
             page_token = data.get("nextPageToken")

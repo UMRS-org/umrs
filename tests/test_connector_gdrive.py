@@ -272,7 +272,7 @@ def test_gdrive_max_files_stops_pagination(monkeypatch):
     assert listings[1]["pageToken"] == "page-2"
 
 
-def test_gdrive_default_max_files_is_finite(monkeypatch):
+def test_gdrive_max_files_optional_and_zero_safe(monkeypatch):
     checkpoint = SyncCheckpoint(
         connector_name="gdrive-test",
         last_sync=datetime.fromisoformat(_BOUNDARY.replace("Z", "+00:00")),
@@ -285,24 +285,35 @@ def test_gdrive_default_max_files_is_finite(monkeypatch):
                     _file(f"stale-{index}", "2024-01-01T00:00:00.000Z") for index in range(1001)
                 ],
                 "nextPageToken": "beyond-default-budget",
-            }
+            },
+            {"files": [_file("fresh", _FRESH)]},
         ],
     )
 
     documents = list(GoogleDriveConnector().fetch(_config(), checkpoint))
 
-    assert documents == []
-    assert len(_listing_params(http)) == 1
+    assert [document.source_id for document in documents] == ["gdrive:fresh"]
+    listings = _listing_params(http)
+    assert len(listings) == 2
+    assert listings[1]["pageToken"] == "beyond-default-budget"
+
+    connector = GoogleDriveConnector()
+    config = _config()
+    config.settings["max_files"] = 0
+    assert connector.validate_config(config) == []
+    http = _install_http(monkeypatch, [])
+    assert list(connector.fetch(config)) == []
+    assert http == []
 
 
-@pytest.mark.parametrize("max_files", [0, -1, 2.0, "2", None, True])
+@pytest.mark.parametrize("max_files", [-1, 2.0, "2", None, True])
 def test_gdrive_rejects_invalid_max_files(max_files):
     connector = GoogleDriveConnector()
     config = _config()
     config.settings["max_files"] = max_files
 
-    assert connector.validate_config(config) == ["max_files must be a positive integer"]
-    with pytest.raises(ValueError, match="max_files must be a positive integer"):
+    assert connector.validate_config(config) == ["max_files must be a non-negative integer"]
+    with pytest.raises(ValueError, match="max_files must be a non-negative integer"):
         list(connector.fetch(config))
 
 
