@@ -222,6 +222,45 @@ def test_file_backed_prompt_rows_obey_inline_cap():
         load("\n".join([*lines, "one prompt too many"]))
 
 
+class TestSpecValidation:
+    def test_file_backed_prompt_bytes_are_bounded(self):
+        max_bytes = 1024 * 1024
+
+        class FakeS3Body:
+            def __init__(self, payload):
+                self.payload = payload
+                self.read_size = None
+
+            def read(self, size=-1):
+                self.read_size = size
+                return self.payload
+
+        boundary_body = FakeS3Body(b"x" * max_bytes)
+        client = MagicMock()
+        client.get_object.return_value = {"Body": boundary_body}
+
+        assert _read_prompts_from_s3("s3://prompt-bucket/prompts.jsonl", client) == [
+            "x" * max_bytes
+        ]
+        assert boundary_body.read_size == max_bytes + 1
+
+        class UndecodableBytes(bytes):
+            def decode(self, *_args, **_kwargs):
+                raise AssertionError("oversized prompts_ref must not be decoded")
+
+        oversized_body = FakeS3Body(UndecodableBytes(b"x" * (max_bytes + 1)))
+        client.get_object.return_value = {"Body": oversized_body}
+
+        with (
+            patch("umrs.jobs.batch_infer.json.loads") as parse_json,
+            pytest.raises(ValueError, match="prompts_ref exceeds 1048576-byte limit"),
+        ):
+            _read_prompts_from_s3("s3://prompt-bucket/prompts.jsonl", client)
+
+        assert oversized_body.read_size == max_bytes + 1
+        parse_json.assert_not_called()
+
+
 def test_batch_results_record_sha256():
     ctx = _ctx()
     ctx.prompts = ["p1", "p2"]
