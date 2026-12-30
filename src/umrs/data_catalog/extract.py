@@ -120,6 +120,8 @@ def _extract_document_detailed(filename: str, content: bytes) -> tuple[str, list
         return _extract_pdf_detailed(content)
     if lower.endswith(".docx"):
         return _extract_docx_detailed(content)
+    if lower.endswith(".xlsx"):
+        return _extract_xlsx_detailed(content)
     if lower.endswith((".pptx", ".ppt")):
         return _extract_pptx_detailed(content)
     return "", ["extract_unsupported"]
@@ -261,6 +263,153 @@ def _docx_text(document: BinaryIO) -> str:
             length += _docx_append_text(parts, "\n", limit - length)
         _docx_prune(stack, element)
     return "\n".join(paragraphs)[:limit]
+
+
+def _extract_xlsx_detailed(content: bytes) -> tuple[str, list[str]]:
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            names = archive.namelist()
+            shared_strings: list[str] | None = None
+            if "xl/sharedStrings.xml" in names:
+                with archive.open("xl/sharedStrings.xml") as shared:
+                    shared_strings = _xlsx_shared_strings(shared)
+            worksheets = sorted(
+                name
+                for name in names
+                if name.startswith("xl/worksheets/") and name.endswith(".xml")
+            )
+            if not worksheets:
+                raise ValueError("XLSX contains no worksheets")
+            parts: list[str] = []
+            limit = _max_document_text_chars()
+            length = 0
+            for name in worksheets:
+                with archive.open(name) as worksheet:
+                    length += _xlsx_worksheet_text(
+                        worksheet, shared_strings, parts, limit - length
+                    )
+    except Exception:  # noqa: BLE001 — malformed XLSX is an extraction failure
+        return "", ["extract_failed"]
+    text = "".join(parts)[:limit].removesuffix("\n")
+    if not text.strip():
+        return "", ["extract_empty"]
+    return text, []
+
+
+def _xlsx_local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _xlsx_shared_strings(stream: BinaryIO) -> list[str]:
+    values: list[str] = []
+    parts: list[str] | None = None
+    stack: list[Any] = []
+    events = ElementTree.iterparse(_BoundedDocxReader(stream), events=("start", "end"))
+    for event, element in events:
+        name = _xlsx_local_name(element.tag)
+        if event == "start":
+            stack.append(element)
+            if name == "si":
+                parts = []
+            continue
+        stack.pop()
+        if name == "t" and parts is not None:
+            parts.append(element.text or "")
+        elif name == "si" and parts is not None:
+            values.append("".join(parts))
+            parts = None
+        _docx_prune(stack, element)
+    return values
+
+
+def _xlsx_cell_value(
+    cell_type: str | None,
+    raw_value: str | None,
+    inline_parts: list[str] | None,
+    shared_strings: list[str] | None,
+) -> str:
+    if cell_type == "s" and shared_strings is None:
+        raise ValueError("XLSX shared-string table is missing")
+    if cell_type == "inlineStr":
+        return "".join(inline_parts or [])
+    if raw_value is None:
+        return ""
+    if cell_type != "s":
+        return raw_value
+    try:
+        index = int(raw_value)
+    except ValueError as exc:
+        raise ValueError("Invalid XLSX shared-string index") from exc
+    if not 0 <= index < len(shared_strings):
+        raise ValueError("XLSX shared-string index is out of range")
+    return shared_strings[index]
+
+
+def _xlsx_worksheet_end(
+    element: Any,
+    cell: dict[str, Any],
+    shared_strings: list[str] | None,
+    parts: list[str],
+    available: int,
+    row_has_cells: list[bool],
+) -> int:
+    name = _xlsx_local_name(element.tag)
+    if name == "v":
+        cell["value"] = element.text or ""
+    elif name == "t" and cell["inline"] is not None:
+        cell["inline"].append(element.text or "")
+    elif name == "c":
+        written = 0
+        if row_has_cells[0]:
+            written = _docx_append_text(parts, "\t", available)
+        value = _xlsx_cell_value(
+            cell["type"], cell["value"], cell["inline"], shared_strings
+        )
+        row_has_cells[0] = True
+        if value:
+            return written + _docx_append_text(parts, value, available - written)
+        return written
+    return 0
+
+
+def _xlsx_row_end(row_has_cells: list[bool], parts: list[str], available: int) -> int:
+    if not row_has_cells[0]:
+        return 0
+    row_has_cells[0] = False
+    return _docx_append_text(parts, "\n", available)
+
+
+def _xlsx_worksheet_text(
+    stream: BinaryIO,
+    shared_strings: list[str] | None,
+    parts: list[str],
+    available: int,
+) -> int:
+    stack: list[Any] = []
+    cell: dict[str, Any] | None = None
+    row_has_cells = [False]
+    length = 0
+    events = ElementTree.iterparse(_BoundedDocxReader(stream), events=("start", "end"))
+    for event, element in events:
+        name = _xlsx_local_name(element.tag)
+        if event == "start":
+            stack.append(element)
+            if name == "c":
+                cell = {"type": element.get("t"), "value": None, "inline": None}
+            elif name == "is" and cell is not None:
+                cell["inline"] = []
+            continue
+        stack.pop()
+        if cell is not None:
+            length += _xlsx_worksheet_end(
+                element, cell, shared_strings, parts, available - length, row_has_cells
+            )
+            if name == "c":
+                cell = None
+        if name == "row":
+            length += _xlsx_row_end(row_has_cells, parts, available - length)
+        _docx_prune(stack, element)
+    return length
 
 
 def _pptx_text(stream: BinaryIO) -> tuple[str, list[str]]:
