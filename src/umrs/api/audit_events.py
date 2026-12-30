@@ -164,6 +164,7 @@ def query_audit_events(
     since: float = 0.0,
     until: float = 0.0,
     limit: int = 50,
+    offset: int = 0,
 ) -> list[dict[str, Any]]:
     """Query audit events, preferring persistent store if available.
 
@@ -184,14 +185,14 @@ def query_audit_events(
     }
     if _audit_store is not None:
         try:
-            return _audit_store.query(limit=limit, **filters)
+            return _audit_store.query(limit=limit, offset=offset, **filters)
         except Exception:  # noqa: BLE001 — a store failure falls back to the buffer
             logger.debug("Persistent audit query failed, falling back to buffer")
 
     with _audit_buffer_lock:
         results = [r for r in _audit_buffer if _buffer_match(r, **filters)]
-    results.reverse()
-    return results[:limit]
+    results.sort(key=lambda r: (r.get("ts", 0), r.get("event_id", "")), reverse=True)
+    return results[offset : offset + limit]
 
 
 def _buffer_match(
