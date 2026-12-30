@@ -206,6 +206,7 @@ class _EgressAuditStore:
         action: str | None = None,
         since: datetime | None = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> list[EgressAuditRecord]:
         if self.db_enabled:
             try:
@@ -215,6 +216,7 @@ class _EgressAuditStore:
                     action=action,
                     since=since,
                     limit=limit,
+                    offset=offset,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("DB query failed, falling back to memory: %s", exc)
@@ -224,6 +226,7 @@ class _EgressAuditStore:
             action=action,
             since=since,
             limit=limit,
+            offset=offset,
         )
 
     # -------- internal helpers --------
@@ -236,13 +239,18 @@ class _EgressAuditStore:
         action: str | None,
         since: datetime | None,
         limit: int,
+        offset: int = 0,
     ) -> list[EgressAuditRecord]:
         with self._lock:
             items = list(self._buffer)
         items.reverse()  # newest first
         out: list[EgressAuditRecord] = []
+        skipped = 0
         for r in items:
             if not _record_matches(r, user_id, project_id, action, since):
+                continue
+            if skipped < offset:
+                skipped += 1
                 continue
             out.append(r)
             if len(out) >= limit:
@@ -257,6 +265,7 @@ class _EgressAuditStore:
         action: str | None,
         since: datetime | None,
         limit: int,
+        offset: int = 0,
     ) -> list[EgressAuditRecord]:
         assert self._psycopg2 is not None and self._db_url is not None
         clauses: list[str] = []
@@ -280,9 +289,9 @@ class _EgressAuditStore:
             "payload_hash, payload_size_bytes, sensitivity_flags, user_tags, "
             "action, deny_reason, response_status, response_size_bytes, "
             f"created_at FROM egress_requests {where} "
-            "ORDER BY created_at DESC LIMIT %s"
+            "ORDER BY created_at DESC LIMIT %s OFFSET %s"
         )
-        params.append(limit)
+        params.extend((limit, offset))
         with (
             self._psycopg2.connect(self._db_url, **_pg_kwargs()) as conn,
             conn.cursor() as cur,
@@ -392,6 +401,7 @@ def list_audit(
     action: str | None = Query(None, pattern="^(allowed|denied)$"),
     since: datetime | None = Query(None),
     limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
     caller: CallerIdentity | None = Depends(get_caller),
 ) -> EgressAuditListResponse:
     user_id, project_id = _scoped_filters(caller, user_id, project_id)
@@ -401,6 +411,7 @@ def list_audit(
         action=action,
         since=since,
         limit=limit,
+        offset=offset,
     )
     return EgressAuditListResponse(items=items, count=len(items))
 
