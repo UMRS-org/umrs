@@ -45,9 +45,14 @@ class _Gateway:
     def __init__(self):
         self.sent = []
         self.answer = HTTPResult(201, _CERTIFICATION)
+        self.model_rows = [{"model_id": _MODEL_ID, "name": "model-a"}]
 
     def open(self, _transport, request):
         self.sent.append(request)
+        if request.full_url.startswith(f"{_GATEWAY}/gw/models?"):
+            return HTTPResult(
+                200, {"models": self.model_rows, "total": len(self.model_rows)}
+            )
         return self.answer
 
 
@@ -465,7 +470,12 @@ def _assert_certification_list_json(umrs, gateway, records, path):
         "1",
     )
     assert (code, err) == (0, "")
-    assert len(gateway.sent) == 1
+    assert len(gateway.sent) == 2
+    lookup = gateway.sent[0]
+    assert lookup.method == "GET"
+    assert lookup.full_url == (
+        f"{_GATEWAY}/gw/models?model_type=science&limit=1000&offset=0"
+    )
     request = gateway.sent[-1]
     assert request.method == "GET"
     assert request.full_url == f"{path}?limit=2&offset=1"
@@ -475,21 +485,34 @@ def _assert_certification_list_json(umrs, gateway, records, path):
 
 def _assert_certification_list_text(umrs, gateway, path):
     code, out, err = umrs.command("model", "certification", "list", _MODEL_ID)
-    assert (code, err) == (0, "")
-    assert gateway.sent[-1].full_url == f"{path}?limit=100&offset=0"
+    assert (code, err, len(gateway.sent), gateway.sent[-1].full_url) == (
+        0,
+        "",
+        4,
+        f"{path}?limit=100&offset=0",
+    )
     for value in (
         "cert-1",
         "cert-old",
+        "True",
         "2026-12-31T12:00:00+00:00",
-        "Superseded by newer evidence",
     ):
         assert value in out
+    for value in (
+        "Say hello",
+        "Externally tested",
+        "deadbeef",
+        "Superseded by newer evidence",
+    ):
+        assert value not in out
+    assert all(len(line) <= 350 for line in out.splitlines())
 
 
 def _assert_empty_certification_list(umrs, gateway):
     gateway.answer = HTTPResult(200, [])
     code, out, err = umrs.command("model", "certification", "list", _MODEL_ID)
     assert (code, err) == (0, "")
+    assert len(gateway.sent) == 6
     assert "No model certification evidence found." in out
     code, out, err = umrs.command(
         "--output", "json", "model", "certification", "list", _MODEL_ID
@@ -499,6 +522,31 @@ def _assert_empty_certification_list(umrs, gateway):
         "status": "ok",
         "certifications": [],
     }
+    assert len(gateway.sent) == 8
+
+
+def _assert_bounded_certification_list_text(umrs, gateway):
+    oversized = "x" * 500
+    gateway.answer = HTTPResult(
+        200,
+        [
+            {
+                "cert_id": oversized,
+                "certified_at": oversized,
+                "smoke_test_passed": False,
+                "expires_at": oversized,
+                "invalidated_at": oversized,
+            }
+        ],
+    )
+
+    code, out, err = umrs.command("model", "certification", "list", _MODEL_ID)
+
+    assert (code, err) == (0, "")
+    assert "False" in out
+    assert oversized not in out
+    assert all(len(line) <= 350 for line in out.splitlines())
+    assert len(gateway.sent) == 10
 
 
 def test_model_certification_list_over_https(umrs, gateway):
@@ -509,3 +557,62 @@ def test_model_certification_list_over_https(umrs, gateway):
     _assert_certification_list_json(umrs, gateway, records, path)
     _assert_certification_list_text(umrs, gateway, path)
     _assert_empty_certification_list(umrs, gateway)
+    _assert_bounded_certification_list_text(umrs, gateway)
+
+
+def test_model_certification_list_refuses_an_ambiguous_name(umrs, gateway):
+    gateway.model_rows = [
+        {"model_id": "mdl-one", "name": "shared", "scope": "user"},
+        {"model_id": "mdl-two", "name": "shared", "scope": "shared"},
+    ]
+
+    code, out, err = umrs.command(
+        "--output", "json", "model", "certification", "list", "shared"
+    )
+
+    assert (code, err) == (1, "")
+    reply = json.loads(out)
+    assert reply["status"] == "error"
+    assert reply["code"] == "model_ambiguous"
+    assert "mdl-one" in reply["message"]
+    assert "mdl-two" in reply["message"]
+    assert len(gateway.sent) == 1
+
+
+def test_model_certification_list_keeps_http_errors_typed(umrs, gateway):
+    gateway.answer = HTTPResult(
+        403,
+        {"detail": {"error": "forbidden", "message": "Administrator required"}},
+        "forbidden",
+        "req-certification-list",
+    )
+
+    code, out, err = umrs.command(
+        "--output", "json", "model", "certification", "list", _MODEL_ID
+    )
+
+    assert (code, err) == (1, "")
+    assert json.loads(out) == {
+        "status": "error",
+        "message": "Administrator required",
+        "code": "forbidden",
+        "http_status": 403,
+        "request_id": "req-certification-list",
+    }
+    assert len(gateway.sent) == 2
+
+
+def test_model_certification_list_without_https_returns_the_typed_refusal(
+    umrs, gateway, monkeypatch
+):
+    monkeypatch.setattr(client_umrs, "_get_gateway_url_from_ctx", lambda _ctx: None)
+
+    code, out, err = umrs.command(
+        "--output", "json", "model", "certification", "list", _MODEL_ID
+    )
+
+    assert (code, err) == (1, "")
+    reply = json.loads(out)
+    assert reply["status"] == "error"
+    assert "https gateway address" in reply["message"]
+    assert gateway.sent == []

@@ -127,6 +127,107 @@ def test_list_channels_stops_on_empty_or_repeated_cursor(monkeypatch, next_curso
     assert len(calls) == 2
 
 
+def test_slack_max_channels_stops_discovery(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=[], max_channels=2)
+    calls = []
+
+    def _api_get(url, _token, params):
+        endpoint = url.rsplit("/", 1)[-1]
+        calls.append((endpoint, dict(params)))
+        if endpoint == "conversations.list":
+            assert "cursor" not in params, "channel page requested after cutoff"
+            return {
+                "channels": [
+                    {"id": "C1", "is_member": True},
+                    {"id": "C2", "is_member": True},
+                    {"id": "C3", "is_member": True},
+                ],
+                "response_metadata": {"next_cursor": "next-channels"},
+            }
+        return {"messages": []}
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+
+    assert list(connector.fetch(config)) == []
+    assert calls == [
+        (
+            "conversations.list",
+            {"types": "public_channel,private_channel", "limit": "200"},
+        ),
+        ("conversations.history", {"channel": "C1", "limit": "100"}),
+        ("conversations.history", {"channel": "C2", "limit": "100"}),
+    ]
+
+
+def test_slack_max_channels_does_not_limit_explicit_channels(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings["max_channels"] = 1
+    calls = []
+
+    def _api_get(url, _token, params):
+        endpoint = url.rsplit("/", 1)[-1]
+        assert endpoint == "conversations.history"
+        calls.append(params["channel"])
+        return {"messages": []}
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+
+    assert list(connector.fetch(config)) == []
+    assert calls == ["C1", "C2"]
+
+
+def test_slack_channel_discovery_has_finite_default(monkeypatch):
+    connector = SlackConnector()
+    calls = []
+
+    def _api_get(_url, _token, params):
+        calls.append(dict(params))
+        page = len(calls)
+        if page > 5:
+            pytest.fail("channel page requested after default cutoff")
+        return {
+            "channels": [
+                {"id": f"C{index}", "is_member": True}
+                for index in range((page - 1) * 200, page * 200)
+            ],
+            "response_metadata": {"next_cursor": f"next-{page}"},
+        }
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+
+    channels = connector._list_channels("")
+
+    assert len(channels) == 1000
+    assert [params.get("cursor") for params in calls] == [
+        None,
+        "next-1",
+        "next-2",
+        "next-3",
+        "next-4",
+    ]
+
+
+@pytest.mark.parametrize("max_channels", [0, -1, 1.5, "2", True])
+def test_slack_max_channels_rejects_invalid_overrides(monkeypatch, max_channels):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=[], max_channels=max_channels)
+
+    def _api_get(*_args):
+        pytest.fail("invalid max_channels reached the Slack API")
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+
+    with pytest.raises(ValueError, match="max_channels must be a positive integer"):
+        list(connector.fetch(config))
+    assert "max_channels must be a positive integer" in connector.validate_config(
+        config
+    )
+
+
 def test_slack_channel_page_api_error_is_not_an_empty_sync(monkeypatch):
     def urlopen(request, timeout):
         assert request.full_url.startswith("https://slack.com/api/conversations.list?")

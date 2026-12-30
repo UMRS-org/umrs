@@ -82,7 +82,17 @@ def list_certifications(
     offset: int = 0,
 ) -> dict[str, Any]:
     """Read one page of certification history without filtering its evidence."""
-    path = f"{_MODELS}/{quote(model_id, safe='')}/certifications"
+    try:
+        resolved_id = find(transport, model_id)
+    except UMRSError as exc:
+        return {
+            "status": "error",
+            "message": exc.message,
+            "code": exc.code,
+            "http_status": exc.http_status,
+            "request_id": exc.request_id,
+        }
+    path = f"{_MODELS}/{quote(resolved_id, safe='')}/certifications"
     result = transport.request(
         "GET", path, params={"limit": limit, "offset": offset}
     )
