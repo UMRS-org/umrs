@@ -2896,14 +2896,43 @@ def _quote_resolved(workflow_name: str, resolved: _ResolvedTrigger) -> _Quoted:
     from ..server.hpc_user_work import is_user_account
 
     if not is_user_account(identity):
-        return _Quoted(quote, False)
+        return _Quoted(_with_delegation(quote, identity, None, own=False), False)
     _refuse_typed_step_on_own_account(quote, resolved)
     run = {
         "workflow": resolved.name,
         "version": resolved.version or "",
         "project": resolved.verified_project or "",
     }
-    return _Quoted(quote, True, covering_grant_id(identity, run))
+    grant_id = covering_grant_id(identity, run)
+    return _Quoted(_with_delegation(quote, identity, grant_id, own=True), True, grant_id)
+
+
+def _with_delegation(
+    quote: Any, identity: Any, grant_id: str | None, *, own: bool
+) -> Any:
+    """*quote* with the delegation a plan signs (ADR-139 D-3, D-4): the HPC
+    identity the run would use and the one standing grant that covers it
+    now (None: no grant, several, or a run that takes none). None for a run
+    that does not use the site's HPC lane.
+
+    ``account`` is the Slurm account the run is charged to (under the
+    person's own account the project link's), which the plan's top-level
+    ``account``, the site's default, does not say. Each value is read by
+    name, so an identity that lacks one signs None for it.
+
+    ``login`` is signed only for a run under the caller's *own* account: the
+    plan is returned to whoever asked for it, an agent included, and the
+    site's service login is the site's to know, not a caller's."""
+    if identity is None:
+        return quote
+    delegation = {
+        "site": getattr(identity, "site", None),
+        "mode": getattr(identity, "mode", None),
+        "login": getattr(identity, "login", None) if own else None,
+        "account": getattr(identity, "slurm_account", None),
+        "grant_id": grant_id,
+    }
+    return replace(quote, delegation=delegation)
 
 
 def _refuse_typed_step_on_own_account(quote: Any, resolved: _ResolvedTrigger) -> None:
@@ -3033,6 +3062,7 @@ def _plan_fields(
         "max_wall_seconds": quote.max_wall_seconds,
         "max_gpu_hours": quote.max_gpu_hours,
         "step_topology": quote.step_topology,
+        "delegation": quote.delegation,
     }
 
 
@@ -3218,16 +3248,56 @@ def _refuse_foreign_plan(signed: dict[str, Any], resolved: _ResolvedTrigger) -> 
         _plan_refusal("plan_mismatch", 403, "the plan was made for another project")
 
 
-def _refuse_stale_plan(signed: dict[str, Any], fresh: dict[str, Any]) -> None:
+def _plan_has_run(project_id: str, plan_id: str) -> bool:
+    """Whether a durable job already carries *plan_id* as its idempotency
+    key in the project: the plan was committed before."""
+    finder = getattr(get_optional_job_store(), "get_job_by_idempotency_key", None)
+    return finder is not None and finder(project_id, plan_id) is not None
+
+
+def _refuse_stale_plan(
+    signed: dict[str, Any], fresh: dict[str, Any], project_id: str, plan_id: str
+) -> None:
+    """``plan_stale`` naming the signed values that resolve differently now.
+
+    The delegation alone does not refuse a plan that already has its run
+    (ADR-139 D-4: a repeated commit of a consumed plan id answers the
+    original job): a grant ends or is replaced after the run started, and
+    the commit below starts nothing for that plan id. The run handler then
+    answers as it always did: the run when its grant still admits it, else
+    that admission's refusal; another grant is never that run."""
     from ..workflow_plans import stale_fields
 
     changed = stale_fields(signed, fresh)
+    if changed == ["delegation"] and _plan_has_run(project_id, plan_id):
+        return
     if changed:
         _plan_refusal(
             "plan_stale",
             409,
             f"the plan no longer matches ({', '.join(changed)} changed); plan again",
         )
+
+
+def _bind_signed_grant(
+    resolved: _ResolvedTrigger, signed: dict[str, Any], plan_id: str
+) -> _ResolvedTrigger:
+    """*resolved* naming the grant the plan signed, for a plan's first commit.
+
+    The stale check and the run handler's grant admission read the grant
+    store separately. Without the name the handler takes whichever single
+    grant covers the run at its own read, so a grant swapped in between
+    would start the run under a grant the plan never named (ADR-139 D-4).
+    With it the handler admits that grant or refuses.
+
+    A plan that already has its run names none: the handler then answers
+    the replay as it did before the delegation was signed. So does a plan
+    that signed no grant (none covered it, or it was signed before the
+    field); the handler's own choice is all there is for it."""
+    grant_id = (signed.get("delegation") or {}).get("grant_id")
+    if not grant_id or _plan_has_run(resolved.project_id, plan_id):
+        return resolved
+    return replace(resolved, grant_id=str(grant_id))
 
 
 def _refuse_auto_commit(project_id: str, max_gpu_hours: float) -> None:
@@ -3318,10 +3388,14 @@ def commit_workflow(
     )
     quoted = _quote_resolved(workflow_name, resolved)
     quote = selection_api.batch_quote(quoted, manifest)
-    _refuse_stale_plan(signed, _plan_fields(resolved, quote, manifest))
+    from ..workflow_plans import plan_id_for
+
+    plan_id = plan_id_for(request.digest)
+    fresh = _plan_fields(resolved, quote, manifest)
+    _refuse_stale_plan(signed, fresh, resolved.project_id, plan_id)
     # The run handler freezes the selection once more: bind it to the plan.
     resolved = replace(
-        resolved,
+        _bind_signed_grant(resolved, signed, plan_id),
         params=selection_api.pinned_params(workflow_json, resolved, signed),
         scope=scope,
         actor=origin_actor,
@@ -3334,9 +3408,6 @@ def commit_workflow(
         _plan_refusal(
             "commit_unavailable", 503, "a plan commit needs the durable job store"
         )
-    from ..workflow_plans import plan_id_for
-
-    plan_id = plan_id_for(request.digest)
     payload = _dispatch_trigger(resolved, origin_session_id, idempotency_key=plan_id)
     payload["plan_id"] = plan_id
     return payload

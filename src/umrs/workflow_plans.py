@@ -99,6 +99,11 @@ SIGNED_FIELDS: tuple[str, ...] = (
     # when no step is typed): nodes, GPUs per node, ranks, launcher and the
     # totals. The three bounds above do not tell 2 x 4 GPUs from 4 x 2.
     "step_topology",
+    # ADR-139 D-3, D-4: the delegation the run would use (None when it does
+    # not use the site's HPC lane): the site, the access mode, the login, the
+    # Slurm account it is charged to and the one standing grant that covers
+    # it. A person who approves the digest approves this identity too.
+    "delegation",
     "expires_at",
 )
 #: A commit re-resolves these; any change refuses it as stale.
@@ -117,7 +122,13 @@ STALE_FIELDS: tuple[str, ...] = (
     "max_gpu_hours",
     # ADR-139 D-3: another shape of the same totals is another allocation.
     "step_topology",
+    # ADR-139 D-4: a plan made under one grant, without one, or for another
+    # login or account does not start a run under what covers it later.
+    "delegation",
 )
+#: Signed since 2026-12-30. A plan signed before carries no such key and is
+#: not compared on it (see :func:`stale_fields`).
+_DELEGATION = "delegation"
 
 _process_key: bytes | None = None
 _process_key_lock = threading.Lock()
@@ -320,8 +331,14 @@ def plan_expired(signed: dict[str, Any], *, now: float | None = None) -> bool:
 
 
 def stale_fields(signed: dict[str, Any], fresh: dict[str, Any]) -> list[str]:
-    """The :data:`STALE_FIELDS` whose re-resolved value differs."""
-    return [name for name in STALE_FIELDS if signed.get(name) != fresh.get(name)]
+    """The :data:`STALE_FIELDS` whose re-resolved value differs.
+
+    A plan signed before the delegation was (no such key at all; a plan
+    lives 15 minutes) is not compared on it, so it commits as it did. A plan
+    that has the key cannot lose it without breaking its digest.
+    """
+    compared = (name for name in STALE_FIELDS if name != _DELEGATION or name in signed)
+    return [name for name in compared if signed.get(name) != fresh.get(name)]
 
 
 # ── quote: what a run would use, resolved without running it ─────────────
@@ -374,6 +391,10 @@ class WorkflowQuote:
     #: How many times the workflow runs: one per chunk of a chunked
     #: selection (ADR-115 S8). The two bounds below cover all of them.
     runs: int = 1
+    #: The delegation the run would use, as a plan signs it (ADR-139 D-3):
+    #: None for a run that does not use the site's HPC lane. The quote itself
+    #: does not resolve it; the plan route sets it from the lane's identity.
+    delegation: dict[str, Any] | None = None
 
     @property
     def gpu_steps(self) -> int:
