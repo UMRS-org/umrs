@@ -32,7 +32,7 @@ from botocore.exceptions import ClientError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from umrs import migrations
-from umrs.api import files
+from umrs.api import audit_events, files
 from umrs.api.workflows import router as workflows_router
 from umrs.data_catalog import provenance
 from umrs.server import step_staging
@@ -239,6 +239,40 @@ def test_delimiter_lists_one_level_with_prefixes(s3) -> None:
     assert body["prefixes"] == ["a/"]
     assert [o["key"] for o in body["objects"]] == ["c"]
     assert body["delimiter"] == "/" and body["next_token"] is None
+
+
+def test_tree_listing_emits_one_bounded_data_audit_event(s3, monkeypatch) -> None:
+    monkeypatch.setattr(audit_events, "_audit_store", None)
+    monkeypatch.setattr(audit_events, "_audit_buffer", [])
+    for key in ("a/1", "a/b/2"):
+        s3.put(OWNED, key)
+
+    body = _list(_files_client(s3), delimiter="/", prefix="a/")
+
+    assert body["next_token"] is None
+    events = audit_events.query_audit_events(event="data.tree", limit=10)
+    assert len(events) == 1
+    event = events[0]
+    assert (event["actor"], event["project_id"], event["outcome"]) == (
+        "alice",
+        "pa",
+        "success",
+    )
+    assert event["details"] == {
+        "bucket": OWNED,
+        "prefix": "a/",
+        "delimiter": "/",
+        "object_count": 1,
+        "prefix_count": 1,
+        "has_next": False,
+        "data_schema": "1",
+    }
+
+    denied = _files_client(s3, user="mallory").get(
+        "/umrs/files/list", params={"bucket": OWNED, "delimiter": "/"}
+    )
+    assert denied.status_code == 403
+    assert len(audit_events.query_audit_events(event="data.tree", limit=10)) == 1
 
 
 def test_delimiter_under_a_prefix_lists_its_children(s3) -> None:
