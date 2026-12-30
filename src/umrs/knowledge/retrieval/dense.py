@@ -373,7 +373,11 @@ def dense_lane(
 
 
 def cosines_for(
-    pool: Any, node_ids: Sequence[str], vectors: list[list[float]], model: str
+    pool: Any,
+    node_ids: Sequence[str],
+    vectors: list[list[float]],
+    model: str,
+    modality: str = "text",
 ) -> dict[str, float]:
     """Cosines of named nodes (lexical-only finds) in ONE statement: the best
     over the query variants, in the same space as the dense lane."""
@@ -383,12 +387,14 @@ def cosines_for(
     sql = (
         f"SELECT e.node_id, LEAST({nearest}) FROM knowledge_node_embeddings e "
         "WHERE e.node_id = ANY(%s) AND (e.model_name = %s OR e.model_name LIKE %s)"
+        " AND e.modality = %s"
     )
     params = [
         *(vector_literal(v) for v in vectors),
         list(node_ids),
         model,
         same_space_pattern(model),
+        modality,
     ]
     return {
         str(node): 1.0 - float(dist) for node, dist in query_rows(pool, sql, params)

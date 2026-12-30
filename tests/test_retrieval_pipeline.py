@@ -259,11 +259,44 @@ def test_lexical_only_finds_get_their_cosines_in_one_statement():
     }
     result = pipeline.retrieve(pool, _spec(lexical="on"), encode=_encode, lanes=stages)
     statements = [params for sql, params in pool.calls if "LEAST(" in sql]
-    assert [params[1] for params in statements] == [["n9"]]  # ONE statement, lexical-only ids
+    # ONE statement, lexical-only ids, default text modality.
+    assert [(params[1], params[-1]) for params in statements] == [(["n9"], "text")]
     assert (twin.cosine, twin.artifact_id) == (0.86, "b")  # adopted from the dense lane
     found_n9 = next(p for p in result.passages if p.source_id == "n9")
     fused = result.lanes["fusion"]["status"]
     assert (round(found_n9.scores["dense"], 6), found_n9.lanes, fused) == (0.88, ("lex",), "ok")
+
+
+def test_modality_scopes_cosine_backfill():
+    model = "/models/e5-base-v2"
+    pool = FakePool([("LEAST(", [])])
+    run = pipeline._Run(
+        pool,
+        _spec(modality="image"),
+        encode=_encode,
+        reranker=None,
+        fetch_bytes=None,
+        lanes={"cosines": dense.cosines_for},
+    )
+    run.model, run.vectors = model, [[1.0, 0.0], [0.0, 1.0]]
+    candidate = Candidate(node_id="image-only", lane_scores={"lex": 1.0})
+
+    run.fill_cosines([LaneResult(name="lex", candidates=[candidate])], {})
+
+    [(sql, params)] = [call for call in pool.calls if "LEAST(" in call[0]]
+    assert "LEAST(e.embedding <=> %s::vector, e.embedding <=> %s::vector)" in sql
+    assert "e.node_id = ANY(%s)" in sql
+    assert "(e.model_name = %s OR e.model_name LIKE %s)" in sql
+    assert "e.modality = %s" in sql
+    assert params == (
+        "[1.0,0.0]",
+        "[0.0,1.0]",
+        ["image-only"],
+        model,
+        "%/e5-base-v2",
+        "image",
+    )
+    assert candidate.cosine is None
 
 
 def test_at_most_per_artifact_chunks_of_one_artifact_reach_the_cut():

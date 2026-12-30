@@ -227,7 +227,9 @@ class _Run:
         missing = sorted(_adopt_dense(lanes, known))
         if not missing or not self.vectors:
             return
-        cosines = self.lanes["cosines"](self.pool, missing, self.vectors, self.model)
+        cosines = self.lanes["cosines"](
+            self.pool, missing, self.vectors, self.model, self.spec.modality
+        )
         for lane in lanes:
             for candidate in lane.candidates:
                 candidate.cosine = cosines.get(candidate.node_id, candidate.cosine)
