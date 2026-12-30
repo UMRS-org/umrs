@@ -3,8 +3,7 @@
 A restart is recovered by ``Reconciler`` alone. Before this module is wired
 (checked 2026-12-25): ``JobStore`` has no ``db_enabled``, the query names a
 table ``attempts`` (it is ``job_attempts``) and a status ``LOST`` (stored as
-``lost``) with no venue, age or job status, ``Job.can_retry`` needs the tries
-used, and ``latest_checkpoint`` needs the job id.
+``lost``) with no venue, age or job status.
 
 As designed: on UMRS restart, recovers in-flight session state from persisted
 ``ExecutionTraceStore`` rows and re-links them to the durable
@@ -30,6 +29,7 @@ from typing import Any
 from .execution_trace_store import ExecutionTraceStore, TraceRecord
 from .models import JobStatus
 from .store import JobStore
+from .tries import tries_of
 
 logger = logging.getLogger(__name__)
 
@@ -284,7 +284,7 @@ class SessionRecoverer:
             return False
         try:
             ckpt = self._checkpoint_store.latest_checkpoint(
-                trace.attempt_id or "", trace.step_name
+                trace.job_id, trace.attempt_id or "", trace.step_name
             )
             return ckpt is not None
         except Exception:
@@ -300,7 +300,8 @@ class SessionRecoverer:
         job_status = (
             job.status.value if hasattr(job.status, "value") else str(job.status)
         )
-        return job.can_retry(), job_status
+        attempts = self._job_store.get_attempts_for_job(job_id)
+        return job.can_retry(tries_of(attempts)), job_status
 
 
 def _execution_id_from_traces(traces: list[TraceRecord]) -> str | None:
