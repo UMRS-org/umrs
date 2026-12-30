@@ -166,6 +166,16 @@ def test_failures_are_named_never_masked(stdout, code, match):
         emb.chunk_and_embed(["x"])
 
 
+@pytest.mark.parametrize("stdout", ["[]", "null", "1", '"text"', "true"])
+def test_non_object_sandbox_reply_is_named(stdout):
+    emb = es.SandboxChunkEmbedder(
+        CONFIG, prefix_model_name="", max_tokens=8, runner=_runner(stdout)
+    )
+    with pytest.raises(es.EmbeddingSandboxError, match="not an object") as caught:
+        emb.chunk_and_embed(["x"])
+    assert str(caught.value) == "embedding sandbox exit=0: not an object"
+
+
 def test_timeout_is_named():
     def slow(argv, *, input_text, timeout):
         raise subprocess.TimeoutExpired(argv, timeout)
