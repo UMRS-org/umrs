@@ -271,22 +271,37 @@ def set_pipeline_context(ctx: Any) -> None:
     _pipeline_ctx = ctx
 
 
-def _ensure_bucket(s3: Any, name: str) -> None:
+def _ensure_bucket(s3: Any, name: str) -> bool:
     """Create *name* unless it exists; an existing bucket is fine only when
-    the ownership checks below already allowed the caller to claim it."""
+    the ownership checks below already allowed the caller to claim it.
+
+    Return whether this call created the bucket, so a failed pair request can
+    compensate without deleting a bucket that predated it.
+    """
     try:
         s3.head_bucket(Bucket=name)
-        return
+        return False
     except ClientError as exc:
         code = str(exc.response.get("Error", {}).get("Code", ""))
         if code not in ("404", "NoSuchBucket", "NotFound"):
             raise
     try:
         s3.create_bucket(Bucket=name)
+        return True
     except ClientError as exc:
         code = str(exc.response.get("Error", {}).get("Code", ""))
         if code != "BucketAlreadyOwnedByYou":
             raise
+        return False
+
+
+async def _rollback_created_buckets(s3: Any, names: list[str]) -> None:
+    """Best-effort cleanup that never masks the provisioning failure."""
+    for name in reversed(names):
+        try:
+            await asyncio.to_thread(s3.delete_bucket, Bucket=name)
+        except Exception:  # noqa: BLE001 — preserve the original typed error
+            logger.warning("personal bucket rollback failed for %s", name)
 
 
 def _provisioned_owner(name: str) -> str | None:
@@ -317,10 +332,14 @@ async def _create_pair(entry: UserBucket, caller: CallerIdentity) -> None:
     # ADR-115 D-3 / ADR-079 amendment: in a bound project the pair is made
     # on the bound store, where the runner and the files routes look for it.
     s3 = bucket_store(name, caller.project_id, get_s3_config()).get_client()
+    created: list[str] = []
     try:
-        await asyncio.to_thread(_ensure_bucket, s3, name)
-        await asyncio.to_thread(_ensure_bucket, s3, entry.output_bucket)
+        if await asyncio.to_thread(_ensure_bucket, s3, name):
+            created.append(name)
+        if await asyncio.to_thread(_ensure_bucket, s3, entry.output_bucket):
+            created.append(entry.output_bucket)
     except ClientError as exc:
+        await _rollback_created_buckets(s3, created)
         logger.error("creating personal bucket %s failed: %s", name, exc)
         raise_typed(
             PlatformError.files("bucket_create_failed", f"Could not create {name!r}"),
@@ -330,6 +349,7 @@ async def _create_pair(entry: UserBucket, caller: CallerIdentity) -> None:
         try:
             await asyncio.to_thread(store.add, entry)
         except UserBucketError as exc:
+            await _rollback_created_buckets(s3, created)
             raise_typed(
                 PlatformError.files("bucket_registry_unavailable", str(exc)), cause=exc
             )

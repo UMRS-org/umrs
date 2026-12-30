@@ -78,6 +78,7 @@ class _FakeS3:
     def __init__(self) -> None:
         self.buckets: set[str] = set()
         self.objects: dict[tuple[str, str], bytes] = {}
+        self.deleted_buckets: list[str] = []
 
     def head_bucket(self, Bucket):
         if Bucket not in self.buckets:
@@ -85,6 +86,10 @@ class _FakeS3:
 
     def create_bucket(self, Bucket):
         self.buckets.add(Bucket)
+
+    def delete_bucket(self, Bucket):
+        self.deleted_buckets.append(Bucket)
+        self.buckets.discard(Bucket)
 
     def upload_fileobj(self, fileobj, bucket, key, ExtraArgs=None):  # noqa: ARG002 — boto3 shape
         data = b""
@@ -274,6 +279,110 @@ def test_two_identities_mapping_to_one_name_cannot_share_it(store, s3):
 def test_create_refuses_an_invalid_name(store, s3):
     resp = _client("alice").post("/umrs/buckets", json={"project": "op/x", "alias": "v"})
     assert resp.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "failure,existing,expected_created,status,code,detail",
+    [
+        (
+            "output",
+            (),
+            ("alice.p.videos",),
+            500,
+            "files.bucket_create_failed",
+            "Could not create 'alice.p.videos'",
+        ),
+        (
+            "output",
+            ("alice.p.videos",),
+            (),
+            500,
+            "files.bucket_create_failed",
+            "Could not create 'alice.p.videos'",
+        ),
+        (
+            "registry",
+            (),
+            ("alice.p.videos", "alice.p.videos-output"),
+            503,
+            "files.bucket_registry_unavailable",
+            "registry unavailable",
+        ),
+        (
+            "registry",
+            ("alice.p.videos",),
+            ("alice.p.videos-output",),
+            503,
+            "files.bucket_registry_unavailable",
+            "registry unavailable",
+        ),
+        (
+            "registry",
+            ("alice.p.videos-output",),
+            ("alice.p.videos",),
+            503,
+            "files.bucket_registry_unavailable",
+            "registry unavailable",
+        ),
+        (
+            "registry",
+            ("alice.p.videos", "alice.p.videos-output"),
+            (),
+            503,
+            "files.bucket_registry_unavailable",
+            "registry unavailable",
+        ),
+    ],
+)
+def test_create_rolls_back_buckets_when_provisioning_fails(
+    store, s3, monkeypatch, failure, existing, expected_created, status, code, detail
+):
+    client = _client("alice")
+    name = "alice.p.videos"
+    output = name + "-output"
+    before = set(existing)
+    s3.buckets.update(before)
+    original_create = s3.create_bucket
+    original_add = store.add
+
+    if failure == "output":
+
+        def fail_output_create(Bucket):
+            if Bucket == output:
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "denied"}},
+                    "CreateBucket",
+                )
+            return original_create(Bucket)
+
+        monkeypatch.setattr(s3, "create_bucket", fail_output_create)
+    else:
+
+        def fail_registry_add(entry):
+            raise ub.UserBucketError("registry unavailable")
+
+        monkeypatch.setattr(store, "add", fail_registry_add)
+
+    response = client.post("/umrs/buckets", json={"project": "p", "alias": "videos"})
+
+    assert (response.status_code, response.headers["x-platform-error-code"], response.json()) == (
+        status,
+        code,
+        {"detail": detail},
+    )
+    assert s3.buckets == before
+    assert sorted(s3.deleted_buckets) == sorted(expected_created)
+    assert before.isdisjoint(s3.deleted_buckets)
+    assert store.rows == {}
+
+    monkeypatch.setattr(s3, "create_bucket", original_create)
+    monkeypatch.setattr(store, "add", original_add)
+    retry = client.post("/umrs/buckets", json={"project": "p", "alias": "videos"})
+    assert (retry.status_code, s3.buckets, store.get(name) is not None) == (
+        201,
+        {name, output},
+        True,
+    )
 
 
 # -- files API on owned buckets -------------------------------------------------
