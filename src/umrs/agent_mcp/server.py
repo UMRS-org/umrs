@@ -362,7 +362,7 @@ class UMRSAgentMCPServer:
             Path(item).expanduser().resolve() for item in raw.split(os.pathsep) if item
         ]
 
-    def _allowed_archive(self, raw_path: str) -> Path:
+    def _allowed_archive(self, raw_path: str) -> tuple[Path, int]:
         path = Path(raw_path).expanduser().resolve()
         roots = self._upload_roots()
         if not roots:
@@ -382,7 +382,7 @@ class UMRSAgentMCPServer:
             raise ValueError(
                 f"Workflow archive exceeds the {maximum}-byte MCP upload limit"
             )
-        return path
+        return path, maximum
 
     def _workflow_upload(self, arguments: dict[str, Any]) -> ToolResult:
         operation = self._operations["workflow_upload"]
@@ -393,8 +393,12 @@ class UMRSAgentMCPServer:
         if denied:
             return denied
         try:
-            path = self._allowed_archive(arguments["archive_path"])
+            path, maximum = self._allowed_archive(arguments["archive_path"])
             archive = path.read_bytes()
+            if len(archive) > maximum:
+                raise ValueError(
+                    f"Workflow archive exceeds the {maximum}-byte MCP upload limit"
+                )
         except (OSError, ValueError) as exc:
             return ToolResult(str(exc), True)
         content, content_type = multipart_archive(
