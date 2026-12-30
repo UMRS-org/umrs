@@ -221,7 +221,7 @@ def test_gdrive_repeated_page_token_stops_pagination(monkeypatch):
 def test_gdrive_max_files_stops_pagination(monkeypatch):
     connector = GoogleDriveConnector()
     config = _config()
-    config.settings["max_files"] = 5
+    config.settings["max_files"] = 2
     checkpoint = SyncCheckpoint(
         connector_name="gdrive-test",
         last_sync=datetime.fromisoformat(_BOUNDARY.replace("Z", "+00:00")),
@@ -270,6 +270,60 @@ def test_gdrive_max_files_stops_pagination(monkeypatch):
     listings = _listing_params(http)
     assert len(listings) == 2
     assert listings[1]["pageToken"] == "page-2"
+
+
+def _assert_capped_listing(listings, query):
+    assert len(listings) == 1
+    assert listings[0]["q"] == query
+    assert listings[0]["orderBy"] == "modifiedTime asc"
+    assert "pageToken" not in listings[0]
+
+
+def test_gdrive_max_files_stops_pagination_without_skipping_older_files(monkeypatch):
+    """Zero-limit no-request behavior remains covered by the optional-limit test."""
+    config = _config()
+    config.settings["max_files"] = 2
+    files = [
+        _file("one", "2024-01-01T00:00:00.000Z"),
+        _file("two", "2024-01-02T00:00:00.000Z"),
+        _file("three", "2024-01-03T00:00:00.000Z"),
+        _file("four", "2024-01-04T00:00:00.000Z"),
+        _file("five", "2024-01-05T00:00:00.000Z"),
+    ]
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    ingested = []
+    connector = GoogleDriveConnector()
+
+    calls = _install_http(
+        monkeypatch,
+        [{"files": files, "nextPageToken": "must-not-be-requested"}],
+    )
+    first = runner.run(connector, config, ingest=ingested.append)
+
+    assert first.status == "ok"
+    assert [doc.source_id for doc in ingested] == ["gdrive:one", "gdrive:two"]
+    assert store.get("gdrive-test").cursor == files[1]["modifiedTime"]
+    _assert_capped_listing(_listing_params(calls), _BASE_QUERY)
+
+    calls = _install_http(
+        monkeypatch,
+        [{"files": files, "nextPageToken": "must-not-be-requested"}],
+    )
+    second = runner.run(connector, config, ingest=ingested.append)
+
+    assert second.status == "ok"
+    assert [doc.source_id for doc in ingested] == [
+        "gdrive:one",
+        "gdrive:two",
+        "gdrive:three",
+        "gdrive:four",
+    ]
+    assert store.get("gdrive-test").cursor == files[3]["modifiedTime"]
+    _assert_capped_listing(
+        _listing_params(calls),
+        f"{_BASE_QUERY} and modifiedTime >= '{files[1]['modifiedTime']}'",
+    )
 
 
 def test_gdrive_max_files_optional_and_zero_safe(monkeypatch):

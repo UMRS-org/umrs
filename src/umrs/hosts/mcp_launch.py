@@ -386,7 +386,8 @@ class InlineMcpRuntime(InlineHostRuntime):
         Containers of two attempts of one job never exist together (a launch
         first removes everything), so the label decides for all of them."""
         with _job_lock(instance_id):
-            if attempt_id not in self.mcp_attempts():
+            attempts = self.mcp_attempts()
+            if attempts and attempt_id not in attempts:
                 return
             try:
                 self.teardown_mcp(instance_id)

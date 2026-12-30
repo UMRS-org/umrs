@@ -359,6 +359,16 @@ def test_removing_an_attempt_removes_a_secret_left_in_the_store(started) -> None
     assert not podman.secrets and not podman.containers and not podman.mounted
 
 
+def test_teardown_attempt_cleans_resources_when_container_is_gone(started) -> None:
+    executor, podman = started(_rows())
+    podman.secrets[SECRET_NAME] = "left over"
+    podman.networks.add("mcp-job-1")
+
+    executor._runtime.teardown_attempt("job-1", "att-1")
+
+    assert not podman.secrets and not podman.networks and not podman.containers
+
+
 def test_a_restart_gets_a_fresh_secret(started) -> None:
     rows = _rows()
     executor, podman = started(rows)

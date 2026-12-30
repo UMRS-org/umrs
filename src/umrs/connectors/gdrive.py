@@ -48,7 +48,7 @@ def _modified_time_key(value: Any) -> datetime | None:
 
 
 def _max_files(config: ConnectorConfig) -> int | None:
-    """Return the optional per-sync source-entry budget."""
+    """Return the optional per-sync emitted-document budget."""
     if "max_files" not in config.settings:
         return None
     value = config.settings["max_files"]
@@ -72,11 +72,18 @@ def _checkpoint_modified_time(checkpoint: SyncCheckpoint | None) -> str | None:
     return last_sync.astimezone(timezone.utc).isoformat()
 
 
-def _is_stale(modified_time: Any, checkpoint_time: str | None) -> bool:
+def _is_stale(
+    modified_time: Any,
+    checkpoint_time: str | None,
+    *,
+    exclude_checkpoint: bool = False,
+) -> bool:
     modified_key = _modified_time_key(modified_time)
     checkpoint_key = _modified_time_key(checkpoint_time)
     if modified_key is None or checkpoint_key is None:
         return False
+    if exclude_checkpoint:
+        return modified_key <= checkpoint_key
     return modified_key < checkpoint_key
 
 
@@ -125,7 +132,7 @@ class GoogleDriveConnector(Connector):
       - ``folder_id``: Restrict sync to a specific folder
       - ``mime_types``: List of MIME types to include
       - ``include_shared``: Include shared drives (default: false)
-      - ``max_files``: Maximum source entries inspected per sync (default: unbounded)
+      - ``max_files``: Maximum documents emitted per sync (default: unbounded)
     """
 
     @property
@@ -152,13 +159,24 @@ class GoogleDriveConnector(Connector):
         checkpoint: SyncCheckpoint | None = None,
     ) -> Iterator[Document]:
         token = config.credentials["access_token"]
+        max_files = _max_files(config)
+        if max_files == 0:
+            return
         checkpoint_time = _checkpoint_modified_time(checkpoint)
+        emitted = 0
         for file in self._list_files(config, token, checkpoint_time):
-            if _is_stale(file.get("modifiedTime"), checkpoint_time):
+            if _is_stale(
+                file.get("modifiedTime"),
+                checkpoint_time,
+                exclude_checkpoint=max_files is not None,
+            ):
                 continue
             doc = self._file_to_doc(file, token)
             if doc:
                 yield doc
+                emitted += 1
+                if max_files is not None and emitted >= max_files:
+                    return
 
     def _list_files(
         self,
@@ -175,22 +193,17 @@ class GoogleDriveConnector(Connector):
         # A page token is valid only for this listing, never across sync runs.
         page_token = None
         seen_page_tokens = set()
-        inspected = 0
 
         while True:
             params = _list_request_params(
                 query, checkpoint_time, page_token, include_shared
             )
+            if max_files is not None:
+                params["orderBy"] = "modifiedTime asc"
 
             data = self._api_get(f"{_DRIVE_API}/files", token, params)
             files = data.get("files", [])
-            remaining = len(files) if max_files is None else max_files - inspected
-            for file in files[:remaining]:
-                inspected += 1
-                yield file
-
-            if max_files is not None and inspected >= max_files:
-                break
+            yield from files
 
             page_token = data.get("nextPageToken")
             if not page_token or page_token in seen_page_tokens:
