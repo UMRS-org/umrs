@@ -24,12 +24,12 @@ def _inject_orchestrator_env_defaults() -> None:
         get_site_config().inject_env(overwrite=False)
     except Exception:
         pass  # graceful fallback when no site.yaml
-    try:
-        from .site_profiles import inject_site_profile_env
+    from .site_profiles import inject_site_profile_env
 
+    try:
         inject_site_profile_env(overwrite=False)
-    except Exception:
-        pass  # graceful fallback when no named profile is selected
+    except FileNotFoundError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _env_list(name: str, default: str) -> list[str]:
