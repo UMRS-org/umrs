@@ -4,6 +4,7 @@ Data catalog API — agent-facing search and raw read.
 Endpoints:
 - GET /umrs/catalog/search
 - GET /umrs/catalog/read
+- GET /umrs/catalog/regions
 - GET /umrs/catalog/stats
 """
 
@@ -19,7 +20,11 @@ from umrs.api.catalog_store import CatalogStoreUnavailable, get_catalog_meta_sto
 from umrs.api.files import get_project_id, get_project_s3_config
 from umrs.data_catalog.links import hydrate_links
 from umrs.data_catalog.plane_counts import compute_plane_counts
-from umrs.data_catalog.query import read_catalog_object, search_catalog
+from umrs.data_catalog.query import (
+    list_catalog_regions,
+    read_catalog_object,
+    search_catalog,
+)
 from umrs.knowledge.access_scope import CallerScope, project_readable
 from umrs.shared.storage.s3_config import S3Config
 
@@ -111,6 +116,69 @@ class CatalogStatsResponse(BaseModel):
     canonical_documents: int | None = None
     chunk_nodes: int | None = None
     vector_rows: int | None = None
+
+
+class CatalogRegionsResponse(BaseModel):
+    project_id: str
+    s3_key: str
+    regions: list[dict[str, Any]]
+
+
+def _parse_region_bbox(raw: str | None) -> list[float] | None:
+    if raw is None:
+        return None
+    try:
+        values = [float(value.strip()) for value in raw.split(",")]
+        if len(values) != 4:
+            raise ValueError("bbox must contain exactly four coordinates")
+        return values
+    except ValueError as exc:
+        raise_typed(PlatformError.catalog("unprocessable", str(exc)), cause=exc)
+
+
+@router.get(
+    "/regions",
+    response_model=CatalogRegionsResponse,
+    summary="List a catalog object's region anchors",
+)
+async def catalog_regions(
+    s3_key: str = Query(..., description="S3 object key"),
+    limit: int = Query(100, ge=1, le=100),
+    time_start_s: float | None = Query(None),
+    time_end_s: float | None = Query(None),
+    bbox: str | None = Query(None, description="Bounding box as x1,y1,x2,y2"),
+    project_id: str = Depends(get_project_id),
+    caller: CallerScope = Depends(get_caller_scope),
+) -> CatalogRegionsResponse:
+    """Read bounded region anchors without fetching the object's raw bytes."""
+    _enforce_catalog_scope(caller, project_id)
+    meta_store = _require_catalog_meta_store()
+    parsed_bbox = _parse_region_bbox(bbox)
+    try:
+        regions = list_catalog_regions(
+            meta_store,
+            project_id=project_id,
+            s3_key=s3_key,
+            limit=limit,
+            time_start_s=time_start_s,
+            time_end_s=time_end_s,
+            bbox=parsed_bbox,
+        )
+    except PermissionError as exc:
+        raise_typed(PlatformError.catalog("forbidden", str(exc)), cause=exc)
+    except ValueError as exc:
+        raise_typed(PlatformError.catalog("unprocessable", str(exc)), cause=exc)
+    except Exception as exc:
+        logger.exception("catalog region read failed for %s", s3_key)
+        raise_typed(
+            PlatformError.catalog("unavailable", "Failed to read catalog regions"),
+            cause=exc,
+        )
+    return CatalogRegionsResponse(
+        project_id=project_id,
+        s3_key=s3_key,
+        regions=[region.to_dict() for region in regions],
+    )
 
 
 @router.get(
