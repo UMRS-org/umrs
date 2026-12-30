@@ -83,7 +83,7 @@ class SessionGcBackend:
             max_days=max_days,
         )
         duration_s = asyncio.get_running_loop().time() - started
-        self._reports[job.job_id] = {
+        self._reports[attempt.attempt_id] = {
             "attempt_id": attempt.attempt_id,
             "max_days": max_days,
             "archived": len(archived_ids),
@@ -119,7 +119,9 @@ class SessionGcStatusChecker(BackendStatusChecker):
         job: Job,
     ) -> AttemptCheckResult:
         metrics = (
-            self._backend.report_for(job.job_id) if self._backend is not None else {}
+            self._backend.report_for(attempt.attempt_id)
+            if self._backend is not None
+            else {}
         )
         return AttemptCheckResult.succeeded(metrics=metrics)
 
