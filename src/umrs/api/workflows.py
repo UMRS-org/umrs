@@ -2698,6 +2698,9 @@ class _ResolvedTrigger:
     origin_session_id: str | None = None
     #: Verified person who approved an agent-originated plan, if one did.
     approved_by: str | None = None
+    #: Gate v6: the digest of the plan a commit starts this run from; ``""``
+    #: on every other route. A grant run's spec names it for the gate's log.
+    plan_digest: str = ""
 
     @property
     def name(self) -> str:
@@ -2777,6 +2780,13 @@ def _resolve_trigger(
     )
 
 
+def _plan_digest_field(resolved: _ResolvedTrigger) -> dict[str, str]:
+    """``_plan_digest`` for the run handler when a plan commit set one (gate
+    v6); nothing otherwise, so every other payload is unchanged. The handler
+    honours it only beside the plan id it was derived from."""
+    return {"_plan_digest": resolved.plan_digest} if resolved.plan_digest else {}
+
+
 def _dispatch_trigger(
     resolved: _ResolvedTrigger,
     session_header: Any,
@@ -2789,19 +2799,22 @@ def _dispatch_trigger(
     store = get_optional_job_store()
     job_backend = DurableJobCommandBackend(store) if store is not None else None
     payload = json.dumps(
-        _run_workflow_payload(
-            resolved.name,
-            resolved.params,
-            resolved.identity_verified,
-            session_header,
-            resolved.version,
-            resolved.signed,
-            resolved.grant_id,
-            resolved.scope,
-            resolved.actor,
-            resolved.graph_id,
-            resolved.approved_by,
-        )
+        {
+            **_run_workflow_payload(
+                resolved.name,
+                resolved.params,
+                resolved.identity_verified,
+                session_header,
+                resolved.version,
+                resolved.signed,
+                resolved.grant_id,
+                resolved.scope,
+                resolved.actor,
+                resolved.graph_id,
+                resolved.approved_by,
+            ),
+            **_plan_digest_field(resolved),
+        }
     )
     # Wave-6 F1: the durable trust bridge reflects the verified flag, never
     # hardcoded True.
@@ -3475,6 +3488,7 @@ def commit_workflow(
         actor=origin_actor,
         origin_session_id=origin_session_id,
         approved_by=approved_by,
+        plan_digest=request.digest,
     )
     if request.auto:
         _refuse_auto_commit(resolved.project_id, quote.max_gpu_hours)
