@@ -22,6 +22,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from umrs.api.knowledge_agent_find import router as agent_find_router
 from umrs.knowledge import agent_find
+from umrs.knowledge.agent_evidence import CLAIM_HISTORY_CAP_BYTES, HISTORY_LIMIT_MAX
 from umrs.knowledge.agent_find import (
     FIND_CAP_BYTES,
     WHERE_MAX,
@@ -34,7 +35,7 @@ from umrs.knowledge.agent_find import (
     compile_find,
     run_find,
 )
-from umrs.knowledge.agent_node import NODE_CAP_BYTES
+from umrs.knowledge.agent_node import NODE_CAP_BYTES, node_page
 from umrs.knowledge.agent_text import (
     OFFSET_MAX,
     TEXT_MAX,
@@ -411,6 +412,212 @@ def test_anonymous_and_forged_callers_are_refused_before_any_lookup(
             assert response.status_code == 401
         # The registry was never asked: existence cannot leak to them.
         assert client.app.state.umrs_db_pool.record == []
+
+
+def test_node_evidence_history_is_bounded_and_scoped(monkeypatch: Any) -> None:
+    monkeypatch.setenv("UMRS_AUTH_MODE", "mvp")
+    client = make_client([graph_row("g-x", "p-mine")] * 8, monkeypatch)
+    headers = {"X-Project-ID": "p-mine"}
+    url = "/umrs/knowledge/graphs/g-x/nodes/node-current/evidence"
+    reads: list[tuple[GraphScope, str, int, int]] = []
+    bounded_reads = 0
+
+    def row(number: int, lifecycle: str) -> dict[str, Any]:
+        return {
+            "claim_id": f"claim-{number}",
+            "node_id": f"node-{number}",
+            "project_id": "p-mine",
+            "graph_id": "g-x",
+            "lifecycle": lifecycle,
+            "statement": f"statement {number}",
+            "superseded_by": "claim-current" if lifecycle == "superseded" else None,
+            "revision_of": f"claim-{number + 1}" if lifecycle == "superseded" else None,
+            "valid_from": f"2024-0{number}-01",
+            "valid_to": "2024-03-01" if lifecycle == "superseded" else None,
+            "evidence_refs": [f"evidence-{number}"],
+            "content": {"evidence": [f"fragment {number}"]},
+            "created_at": f"2024-0{number}-02",
+        }
+
+    history = [row(3, "current"), row(2, "superseded"), row(1, "superseded")]
+    oversized_history = [
+        {**row(number, "current"), "statement": "x" * 20_000}
+        for number in range(12)
+    ]
+
+    @asynccontextmanager
+    async def fake_bounded_read(_pool: Any) -> Any:
+        nonlocal bounded_reads
+        bounded_reads += 1
+        yield object()
+
+    async def fake_history(
+        _conn: Any,
+        scope: GraphScope,
+        node_id: str,
+        *,
+        offset: int,
+        limit: int,
+    ) -> list[dict[str, Any]] | None:
+        reads.append((scope, node_id, offset, limit))
+        if node_id in {"node-unknown", "node-foreign"}:
+            return None
+        rows = oversized_history if node_id == "node-large" else history
+        return rows[offset : offset + limit + 1]
+
+    monkeypatch.setattr("umrs.api.knowledge_agent_find.bounded_read", fake_bounded_read)
+    monkeypatch.setattr("umrs.api.knowledge_agent_find.read_claim_history", fake_history)
+
+    def assert_page(response: Any) -> dict[str, Any]:
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert len(response.content) <= CLAIM_HISTORY_CAP_BYTES
+        assert (payload["offset"], payload["limit"], payload["shown"]) == (0, 2, 2)
+        assert (payload["more"], payload["next_cursor"]) == (True, "2")
+        assert "next_offset" not in payload
+        assert [claim["claim_id"] for claim in payload["claims"]] == ["claim-3", "claim-2"]
+        return payload
+
+    def assert_current(claim: dict[str, Any]) -> None:
+        assert (claim["lifecycle"], claim["status"]) == ("current", "current")
+        assert "valid_from" not in claim and "valid_to" not in claim
+        assert (claim["superseded_by"], claim["revision_of"]) == (None, None)
+        assert claim["evidence_refs"] == ["evidence-3"]
+        assert claim["evidence"] == ["fragment 3"]
+
+    def assert_superseded(claim: dict[str, Any]) -> None:
+        assert claim["lifecycle"] == claim["status"] == "superseded"
+        assert claim["superseded_by"] == "claim-current"
+        assert claim["revision_of"] == "claim-3"
+        assert "valid_from" not in claim and "valid_to" not in claim
+        assert claim["evidence_refs"] == ["evidence-2"]
+        assert claim["evidence"] == ["fragment 2"]
+
+    def assert_following(next_cursor: str) -> None:
+        following = client.get(url, params={"offset": next_cursor, "limit": 2}, headers=headers)
+        assert following.status_code == 200, following.text
+        assert [claim["claim_id"] for claim in following.json()["claims"]] == ["claim-1"]
+        assert following.json()["next_cursor"] is None
+        assert reads == [
+            (GraphScope("p-mine", "g-x", False), "node-current", 0, 2),
+            (GraphScope("p-mine", "g-x", False), "node-current", 2, 2),
+        ]
+        assert bounded_reads == 2
+
+    def assert_invalid_pagination() -> None:
+        for params in (
+            {"limit": 0},
+            {"limit": HISTORY_LIMIT_MAX + 1},
+            {"offset": -1},
+            {"offset": OFFSET_MAX + 1},
+            {"offset": "bad"},
+        ):
+            assert client.get(url, params=params, headers=headers).status_code == 422
+        assert bounded_reads == 2
+
+    def assert_missing_nodes() -> None:
+        missing = client.get(url.replace("node-current", "node-unknown"), headers=headers)
+        foreign = client.get(url.replace("node-current", "node-foreign"), headers=headers)
+        assert missing.status_code == foreign.status_code == 404
+        assert missing.json() == foreign.json() == {"detail": "Node not found in this graph"}
+        assert missing.headers["x-platform-error-code"] == "knowledgegraphs.not_found"
+        assert foreign.headers["x-platform-error-code"] == "knowledgegraphs.not_found"
+
+    def assert_cap_first(response: Any) -> dict[str, Any]:
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert len(response.content) <= CLAIM_HISTORY_CAP_BYTES
+        assert page["limit"] == HISTORY_LIMIT_MAX
+        assert 0 < page["shown"] < len(oversized_history)
+        assert page["more"] is True
+        assert page["next_cursor"] == str(page["shown"])
+        return page
+
+    def assert_cap_following(response: Any, page: dict[str, Any]) -> None:
+        assert response.status_code == 200, response.text
+        assert len(response.content) <= CLAIM_HISTORY_CAP_BYTES
+        expected = [row["claim_id"] for row in oversized_history[page["shown"] :]]
+        assert [claim["claim_id"] for claim in response.json()["claims"]] == expected
+        assert response.json()["next_cursor"] is None
+        assert bounded_reads == 6
+
+    def assert_cap_page() -> None:
+        large_url = url.replace("node-current", "node-large")
+        first = client.get(
+            large_url, params={"limit": HISTORY_LIMIT_MAX}, headers=headers
+        )
+        page = assert_cap_first(first)
+        following = client.get(
+            large_url,
+            params={"offset": page["next_cursor"], "limit": HISTORY_LIMIT_MAX},
+            headers=headers,
+        )
+        assert_cap_following(following, page)
+
+    def assert_node_unchanged() -> None:
+        node_row = {
+            "node_id": "node-1",
+            "label": "Node one",
+            "node_type": "concept",
+            "node_class": None,
+            "status": "current",
+            "attrs": {},
+            "content": {},
+            "invalidated_at": None,
+            "invalid_reason": None,
+            "created_at": None,
+            "updated_at": None,
+            "scope_path": None,
+        }
+
+        class NodeConnection:
+            @asynccontextmanager
+            async def transaction(self, *, readonly: bool = False) -> Any:
+                assert readonly
+                yield self
+
+            async def execute(self, sql: str, *_params: Any) -> str:
+                assert sql.lstrip().upper().startswith("SELECT")
+                return "OK"
+
+            async def fetchrow(self, sql: str, *_params: Any) -> Any:
+                assert sql.lstrip().upper().startswith("SELECT")
+                return node_row if "knowledge_nodes" in sql else None
+
+            async def fetch(self, sql: str, *_params: Any) -> list[Any]:
+                assert sql.lstrip().upper().startswith(("SELECT", "WITH"))
+                return []
+
+            async def fetchval(self, sql: str, *_params: Any) -> Any:
+                assert sql.lstrip().upper().startswith("SELECT")
+                return False
+
+        class NodePool:
+            @asynccontextmanager
+            async def acquire(self) -> Any:
+                yield NodeConnection()
+
+        monkeypatch.setattr("umrs.api.knowledge_agent_find.bounded_read", bounded_read)
+        node_client = make_client(
+            [graph_row("g-x", "p-mine")], monkeypatch, pool=NodePool()
+        )
+        original = node_client.get(
+            "/umrs/knowledge/graphs/g-x/nodes/node-1", headers=headers
+        )
+        assert original.status_code == 200, original.text
+        assert original.json() == node_page(
+            GraphScope("p-mine", "g-x", False), node_row, [], None
+        )
+
+    first = client.get(url, params={"limit": 2}, headers=headers)
+    page = assert_page(first)
+    assert_current(page["claims"][0])
+    assert_superseded(page["claims"][1])
+    assert_following(page["next_cursor"])
+    assert_invalid_pagination()
+    assert_missing_nodes()
+    assert_cap_page()
+    assert_node_unchanged()
 
 
 def test_find_include_invalidated_requires_reviewer_scope(monkeypatch: Any) -> None:

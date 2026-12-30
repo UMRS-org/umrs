@@ -275,7 +275,7 @@ def instance_run_args(cfg: McpInstanceConfig) -> tuple[str, ...]:
         *("--label", f"{ATTEMPT_LABEL}={cfg.attempt_id}"),
         *("--publish", f"{PUBLISH_HOST}::{INSTANCE_PORT}"),
         *("--cap-drop", "ALL", "--security-opt", "no-new-privileges"),
-        *("--read-only", "--tmpfs", "/tmp:size=1g", "--tmpfs", "/run"),
+        *("--read-only", "--tmpfs", "/tmp:size=1g", "--tmpfs", "/run:size=64m"),
         *("--pids-limit", str(cfg.pids), "--memory", cfg.memory, "--cpus", cfg.cpus),
         *mounts,
         *secret,

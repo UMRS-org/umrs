@@ -37,7 +37,7 @@ from ._knowledge_mutation_guard import AGENT_ACTOR, request_actor
 from ._scope_identity import request_caller_scope
 from .admin_auth import _refuse_disabled
 from .audit_events import emit_audit
-from .knowledge_artifact_delete import S3ObjectStore, object_store
+from .knowledge_artifact_delete import object_store
 from .scope_tokens import verified_scope
 from .typed_errors import PlatformError, raise_typed
 
@@ -46,17 +46,13 @@ logger = logging.getLogger(__name__)
 
 
 def file_stores(project_id: str) -> list[FileStore]:
-    """Every store that may hold a file of the project: the server's, where
-    uploads and ingest write, and the project's own (ADR-077), where a bundle
-    import writes. Empty when the server's store does not answer."""
-    from umrs.shared.storage.project_storage import project_s3_config
+    """The project's bound store, or the server default for an unbound project.
 
-    default = object_store()
-    if default is None:
-        return []
-    bound = project_s3_config(project_id)
-    own = [S3ObjectStore(bound.get_client(), bound.bucket, "")] if bound else []
-    return [default, *own]
+    Empty when the selected store does not answer. Binding-read errors propagate
+    rather than falling back to the default store.
+    """
+    store = object_store(project_id)
+    return [store] if store is not None else []
 
 
 class RedactionTarget(BaseModel):
