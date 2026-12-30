@@ -462,6 +462,11 @@ def _pptx_text(stream: BinaryIO) -> tuple[str, list[str]]:
                 text = getattr(shape, "text", None)
                 if text:
                     parts.append(text)
+            notes_frame = slide.notes_slide.notes_text_frame
+            if notes_frame is not None:
+                notes_text = notes_frame.text
+                if notes_text:
+                    parts.append(notes_text)
         text = "\n".join(parts)[: _max_document_text_chars()]
     except Exception:
         return "", ["extract_failed"]
