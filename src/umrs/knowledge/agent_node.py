@@ -25,6 +25,7 @@ __all__ = [
     "EVIDENCE_MAX",
     "NODE_CAP_BYTES",
     "RELS_MAX",
+    "evidence_fragments",
     "fetch_edges",
     "fetch_node",
     "node_page",
@@ -130,6 +131,12 @@ def _evidence_fragment(item: Any) -> Any:
     }
 
 
+def evidence_fragments(content: Mapping[str, Any]) -> list[Any]:
+    """The bounded, normalized evidence view shared by agent read models."""
+    found = _evidence_items(content)
+    return [_evidence_fragment(item) for item in found[:EVIDENCE_MAX]]
+
+
 def _edge_groups(rows: Sequence[Mapping[str, Any]], per_group: int) -> dict[str, Any]:
     """``relation -> {outgoing: [...], incoming: [...], *_total}``."""
     groups: dict[str, Any] = {}
@@ -230,8 +237,9 @@ def node_page(
     ctx: TypingContext | None,
 ) -> dict[str, Any]:
     """The JSON answer for one node, within :data:`NODE_CAP_BYTES`."""
-    found = _evidence_items(json_object(row["content"]))
-    evidence = [_evidence_fragment(item) for item in found[:EVIDENCE_MAX]]
+    content = json_object(row["content"])
+    found = _evidence_items(content)
+    evidence = evidence_fragments(content)
     page: dict[str, Any] = {
         "graph_id": scope.graph_id,
         "node": _node_block(row, ctx),
