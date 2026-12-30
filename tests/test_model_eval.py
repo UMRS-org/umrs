@@ -477,6 +477,37 @@ def test_malformed_bench_file_row_fails_explicitly():
     client.put_object.assert_not_called()
 
 
+@pytest.mark.parametrize("lane", ["inline", "file"])
+@pytest.mark.parametrize("field", ["prompt", "expected"])
+@pytest.mark.parametrize("value", [42, True, ["text"], {"text": "value"}, None])
+def test_bench_row_rejects_non_string_prompt_and_expected(lane, field, value):
+    row = {"prompt": "question", "expected": "answer", field: value}
+    run_one_row = AsyncMock()
+    error = "requires non-empty `prompt` and `expected` strings"
+
+    with patch("umrs.jobs.model_eval._run_one_row", new=run_one_row):
+        if lane == "inline":
+            with pytest.raises(ValueError, match=error):
+                _build_context(
+                    _job({"target_model": "m", "bench": [row]}),
+                    _attempt(),
+                )
+        else:
+            ctx = _ctx(bench_file="s3://eval-bench/suite.jsonl")
+            config = MagicMock(bucket="test-results")
+            client = config.get_client.return_value
+            body = MagicMock()
+            body.read.return_value = (json.dumps(row) + "\n").encode("utf-8")
+            client.get_object.return_value = {"Body": body}
+            with patch("umrs.jobs.model_eval.get_s3_config", return_value=config):
+                asyncio.run(ModelEvalBackend()._execute(ctx))
+            assert ctx.progress["status"] == "failed"
+            assert error in ctx.progress["error"]
+            client.put_object.assert_not_called()
+
+    run_one_row.assert_not_awaited()
+
+
 class TestStatusChecker:
     def test_unknown_stays_running(self):
         asyncio.run(get_eval_registry().remove("att-e1"))
