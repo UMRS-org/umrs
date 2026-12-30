@@ -207,6 +207,40 @@ def test_tick_defers_due_schedules_beyond_the_configured_bound():
     )
 
 
+def test_non_connector_jobs_do_not_consume_connector_tick_allowance():
+    recipes = (
+        _spec(name="recipe-0", job_type="recipe_run", job_config={}),
+        _spec(name="recipe-1", job_type="recipe_run", job_config={}),
+    )
+    connector = _spec(name="connector")
+    store = _store_with(*recipes, connector)
+    runner = _RecordingRunner()
+    executor = ConnectorSyncExecutor(store, runner, max_schedules=1)
+
+    with patch.object(store, "mark_run", wraps=store.mark_run) as mark_run:
+        summary = executor.tick(now=_NOW)
+
+    assert (summary.due, summary.syncs_ok, summary.syncs_error, summary.skipped) == (
+        3,
+        1,
+        0,
+        2,
+    )
+    assert [result.schedule_id for result in summary.results] == [
+        recipes[0].schedule_id,
+        recipes[1].schedule_id,
+        connector.schedule_id,
+    ]
+    assert [result.status for result in summary.results] == ["skipped", "skipped", "ok"]
+    assert (
+        summary.results[0].reason
+        == summary.results[1].reason
+        == "job_type=recipe_run not connector_sync"
+    )
+    assert runner.calls == [("connector", "filesystem")]
+    assert mark_run.call_args_list == [call(connector.schedule_id)]
+
+
 @pytest.mark.parametrize("max_schedules", [0, -1])
 def test_rejects_non_positive_schedule_bound(max_schedules):
     with pytest.raises(ValueError, match="max_schedules"):
