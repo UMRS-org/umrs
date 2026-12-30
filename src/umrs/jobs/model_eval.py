@@ -165,6 +165,8 @@ def _load_bench_file(bench_file: str, client: Any) -> list[dict[str, str]]:
         except json.JSONDecodeError as exc:
             raise ValueError(f"bench file row not json: {exc}") from exc
         rows.append(_validate_bench_row(parsed))
+    if not rows:
+        raise ValueError("bench_file contains no usable rows")
     return rows
 
 

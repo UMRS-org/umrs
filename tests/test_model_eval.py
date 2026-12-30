@@ -477,6 +477,32 @@ def test_malformed_bench_file_row_fails_explicitly():
     client.put_object.assert_not_called()
 
 
+def test_empty_bench_file_is_rejected():
+    for raw in (b"", b" \n\t\n"):
+        ctx = _ctx(bench_file="s3://eval-bench/suite.jsonl")
+        config = MagicMock(bucket="test-results")
+        client = config.get_client.return_value
+        body = MagicMock()
+        body.read.return_value = raw
+        client.get_object.return_value = {"Body": body}
+        run_one_row = AsyncMock()
+
+        with (
+            patch("umrs.jobs.model_eval.get_s3_config", return_value=config),
+            patch("umrs.jobs.model_eval._run_one_row", new=run_one_row),
+            pytest.raises(ValueError, match="bench_file contains no usable rows"),
+        ):
+            asyncio.run(ModelEvalBackend()._drive_rows(ctx))
+
+        run_one_row.assert_not_awaited()
+        client.put_object.assert_not_called()
+
+    body.read.return_value = b'{"prompt":"question","expected":"answer"}\n'
+    assert _load_bench_file("s3://eval-bench/suite.jsonl", client) == [
+        {"prompt": "question", "expected": "answer", "metric": ""}
+    ]
+
+
 @pytest.mark.parametrize("lane", ["inline", "file"])
 @pytest.mark.parametrize("field", ["prompt", "expected"])
 @pytest.mark.parametrize("value", [42, True, ["text"], {"text": "value"}, None])
