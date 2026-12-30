@@ -159,12 +159,31 @@ class ConnectorSyncRunner:
         ingest_fn,
         report: SyncRunReport,
     ) -> None:
-        """Stream documents; gate first (I2), then dedup, ingest, collect DLQ."""
+        """Stream documents; dedup first, then gate, ingest, collect DLQ."""
         cursor = None
         cursor_hook = getattr(connector, "document_checkpoint_cursor", None)
+        unseen_doc_index = 0
         for doc in source:
             report.docs_seen += 1
-            decision = self._gate.inspect(doc, doc_index=report.docs_seen - 1)
+            try:
+                digest = _doc_hash(doc)
+                duplicate = self._store.seen(name, digest)
+            except Exception as exc:  # noqa: BLE001 — dead-letter and continue
+                report.docs_failed += 1
+                _append_dead_letter(
+                    report,
+                    {
+                        "source_id": doc.source_id,
+                        "error": f"{exc.__class__.__name__}: {exc}",
+                    }
+                )
+                continue
+            if duplicate:
+                report.docs_skipped_dup += 1
+                cursor = _advance_cursor(cursor_hook, doc, cursor, report)
+                continue
+            decision = self._gate.inspect(doc, doc_index=unseen_doc_index)
+            unseen_doc_index += 1
             if decision.action != "allow":
                 # Only the contiguous admitted prefix may advance the cursor.
                 cursor_hook = None
@@ -180,16 +199,8 @@ class ConnectorSyncRunner:
                     }
                 )
                 continue
-            if cursor_hook is not None:
-                candidate = cursor_hook(doc)
-                if candidate and _cursor_is_newer(candidate, cursor):
-                    cursor = candidate
-                    report.new_cursor = candidate
+            cursor = _advance_cursor(cursor_hook, doc, cursor, report)
             try:
-                digest = _doc_hash(doc)
-                if self._store.seen(name, digest):
-                    report.docs_skipped_dup += 1
-                    continue
                 ingest_fn(doc)
                 self._store.mark_seen(name, digest)
                 report.docs_synced += 1
@@ -260,6 +271,17 @@ def _checkpoint_from(prior: SyncStateRecord | None, name: str) -> SyncCheckpoint
         errors=prior.errors_count,
         metadata=dict(prior.checkpoint_json or {}),
     )
+
+
+def _advance_cursor(cursor_hook, doc: Document, cursor: str | None, report: SyncRunReport):
+    """Advance only through the contiguous admitted prefix."""
+    if cursor_hook is None:
+        return cursor
+    candidate = cursor_hook(doc)
+    if candidate and _cursor_is_newer(candidate, cursor):
+        report.new_cursor = candidate
+        return candidate
+    return cursor
 
 
 def _cursor_for_persistence(

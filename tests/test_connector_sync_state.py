@@ -16,6 +16,7 @@ from umrs.connectors import (
     Document,
     DocumentStatus,
 )
+from umrs.connectors.intake_gate import IntakePolicy
 from umrs.connectors.sync_runner import ConnectorSyncRunner
 from umrs.connectors.sync_state import (
     InMemorySyncStateStore,
@@ -409,6 +410,61 @@ def test_runner_dedup_skips_seen_documents(store):
     assert report.docs_skipped_dup == 1
     assert report.docs_synced == 1
     assert store.get("demo").docs_synced == 2
+
+
+def test_runner_dedup_read_failure_is_dead_lettered_and_continues():
+    class _ReadFailureStore(InMemorySyncStateStore):
+        def __init__(self):
+            super().__init__()
+            self.reads = 0
+
+        def seen(self, name, digest):
+            self.reads += 1
+            if self.reads == 1:
+                raise RuntimeError("dedup read failed")
+            return super().seen(name, digest)
+
+    ingested = []
+    report = ConnectorSyncRunner(_ReadFailureStore()).run(
+        _DummyConnector(),
+        _config(),
+        ingest=ingested.append,
+        docs_iter=iter([_doc("a", "alpha"), _doc("b", "beta"), _doc("c", "gamma")]),
+    )
+
+    assert report.status == "ok"
+    assert report.docs_seen == 3
+    assert report.docs_synced == 2
+    assert report.docs_failed == 1
+    assert [doc.source_id for doc in ingested] == ["b", "c"]
+    assert report.dead_letters == [
+        {"source_id": "a", "error": "RuntimeError: dedup read failed"}
+    ]
+
+
+def test_duplicates_do_not_consume_unseen_document_allowance(store):
+    ingested = []
+    policy = IntakePolicy(max_docs_per_run=1)
+    runner = ConnectorSyncRunner(store=store, policy=policy)
+    cfg = _config()
+
+    first = runner.run(
+        _DummyConnector(), cfg, ingest=ingested.append, docs_iter=iter([_doc("a", "alpha")])
+    )
+    second = runner.run(
+        _DummyConnector(),
+        cfg,
+        ingest=ingested.append,
+        docs_iter=iter([_doc("a", "alpha"), _doc("b", "beta")]),
+    )
+
+    assert first.docs_synced == 1
+    assert [doc.source_id for doc in ingested] == ["a", "b"]
+    assert second.docs_seen == 2
+    assert second.docs_synced == 1
+    assert second.docs_skipped_dup == 1
+    assert second.docs_blocked == 0
+    assert second.dead_letters == []
 
 
 def test_runner_dead_letters_replayable(store):
