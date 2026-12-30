@@ -161,7 +161,7 @@ def _artifact_diff_for_uri(
         return FieldDiff(field=uri, old="absent", new="present")
     a_hash = arts_a[uri].get("sha256")
     b_hash = arts_b[uri].get("sha256")
-    if a_hash and b_hash and a_hash != b_hash:
+    if a_hash != b_hash:
         return FieldDiff(field=f"{uri}:sha256", old=a_hash, new=b_hash)
     return None
 
