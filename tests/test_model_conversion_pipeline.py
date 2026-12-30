@@ -2,12 +2,15 @@
 
 import hashlib
 import json
+import subprocess
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from umrs.model_registry.conversion import (
     ConversionConfig,
+    ConversionExecutionError,
     ConversionPipeline,
     ConversionType,
 )
@@ -712,3 +715,97 @@ def test_offline_conversion_command_reuses_source_digest_validation():
             source_sha256="not-a-digest",
             converter_executable="model-converter",
         )
+
+
+def _assert_offline_execution_error(execute, stage, **overrides):
+    with pytest.raises(ConversionExecutionError, match=stage) as caught:
+        execute(**overrides)
+    assert caught.value.stage == stage
+
+
+def test_offline_conversion_runner_enforces_timeout_and_exit_status(monkeypatch):
+    config = _config()
+    expected_argv = ConversionPipeline.generate_offline_command(
+        config,
+        source_path="source model;not-a-shell",
+        output_dir="converted model;not-a-shell",
+        source_sha256=SOURCE_SHA256,
+        converter_executable="model converter;not-a-shell",
+    )
+    calls = []
+    completed = SimpleNamespace(returncode=0, stdout="converted", stderr="")
+
+    def execute(**overrides):
+        options = {
+            "source_path": "source model;not-a-shell",
+            "output_dir": "converted model;not-a-shell",
+            "source_sha256": SOURCE_SHA256,
+            "converter_executable": "model converter;not-a-shell",
+            "timeout_seconds": 12.5,
+            "runner": None,
+        }
+        options.update(overrides)
+        return ConversionPipeline.execute_offline(config, **options)
+
+    def fake_runner(argv, *, timeout):
+        calls.append((argv, timeout))
+        return completed
+
+    assert execute(runner=fake_runner) is completed
+    assert calls == [(expected_argv, 12.5)]
+
+    def fake_subprocess_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return completed
+
+    monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
+    assert execute(timeout_seconds=7.5) is completed
+    assert calls[-1] == (
+        expected_argv,
+        {
+            "shell": False,
+            "capture_output": True,
+            "text": True,
+            "timeout": 7.5,
+            "check": False,
+        },
+    )
+    for error in (subprocess.TimeoutExpired(expected_argv, 12.5), TimeoutError("late")):
+        def timeout_runner(_argv, *, timeout, error=error):
+            raise error
+
+        _assert_offline_execution_error(execute, "timeout", runner=timeout_runner)
+
+    invalid_results = [
+        SimpleNamespace(returncode=1),
+        SimpleNamespace(),
+        SimpleNamespace(returncode="0"),
+        SimpleNamespace(returncode=0.0),
+        SimpleNamespace(returncode=True),
+    ]
+    for result in invalid_results:
+        _assert_offline_execution_error(
+            execute,
+            "execution",
+            runner=lambda *_args, _result=result, **_kwargs: _result,
+        )
+
+    def failing_runner(_argv, *, timeout):
+        raise RuntimeError("runner broke")
+
+    _assert_offline_execution_error(execute, "execution", runner=failing_runner)
+
+    forbidden_calls = []
+
+    def forbidden_runner(*args, **kwargs):
+        forbidden_calls.append((args, kwargs))
+        raise AssertionError("invalid configuration invoked the converter")
+
+    monkeypatch.setattr(subprocess, "run", forbidden_runner)
+    for timeout in (0, -1, float("nan"), float("inf"), True, "1", None):
+        _assert_offline_execution_error(
+            execute, "configuration", timeout_seconds=timeout, runner=forbidden_runner
+        )
+
+    _assert_offline_execution_error(execute, "configuration", runner=object())
+    assert forbidden_calls == []
