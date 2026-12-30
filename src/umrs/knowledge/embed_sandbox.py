@@ -299,17 +299,7 @@ class SandboxChunkEmbedder:
 
 
 def _parse_reply(done: Any, *, expected: int) -> list[dict[str, Any]]:
-    try:
-        reply = json.loads(done.stdout or "")
-    except ValueError as exc:
-        raise EmbeddingSandboxError(
-            f"embedding sandbox exit={done.returncode}: unreadable reply; "
-            f"stderr={str(done.stderr or '')[-300:]}"
-        ) from exc
-    if done.returncode != 0 or "error" in reply:
-        raise EmbeddingSandboxError(
-            f"embedding sandbox exit={done.returncode}: {reply.get('error', 'no error text')}"
-        )
+    reply = _reply_object(done, "embedding")
     results = reply.get("results")
     if not isinstance(results, list) or len(results) != expected:
         raise EmbeddingSandboxError(
