@@ -17,6 +17,7 @@ from __future__ import annotations
 import io
 import os
 import tracemalloc
+import zipfile
 import zlib
 from typing import Any
 
@@ -174,6 +175,78 @@ def test_a_deck_past_read_cap_gives_the_text_of_the_whole_deck(small_cap):
     assert result.failed_items == [] and content is not None
     whole, _tags = extract._extract_pptx_detailed(deck)
     assert content.decode() == whole and _TEXT in whole
+
+
+def _large_office(parts: dict[str, bytes]) -> bytes:
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as package:
+        for name, content in parts.items():
+            package.writestr(name, content)
+        package.writestr("padding.bin", b"0" * 4096)
+    return output.getvalue()
+
+
+def test_large_docx_and_xlsx_are_extracted_from_spooled_files(small_cap, monkeypatch):
+    monkeypatch.setattr(ka, "_embed_read_bytes", lambda: 1024)
+    word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    sheet = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    documents = {
+        "report.docx": _large_office(
+            {
+                "word/header1.xml": (
+                    f'<w:hdr xmlns:w="{word}"><w:p><w:r><w:t>Header text.</w:t>'
+                    "</w:r></w:p></w:hdr>"
+                ).encode(),
+                "word/document.xml": (
+                    f'<w:document xmlns:w="{word}"><w:body><w:p><w:r><w:t>'
+                    "Body text.</w:t></w:r></w:p></w:body></w:document>"
+                ).encode(),
+            }
+        ),
+        "book.xlsx": _large_office(
+            {
+                "xl/worksheets/sheet2.xml": (
+                    f'<worksheet xmlns="{sheet}"><sheetData><row><c t="inlineStr">'
+                    "<is><t>Second sheet.</t></is></c></row></sheetData></worksheet>"
+                ).encode(),
+                "xl/sharedStrings.xml": (
+                    f'<sst xmlns="{sheet}"><si><t>Shared text.</t></si></sst>'
+                ).encode(),
+                "xl/worksheets/sheet1.xml": (
+                    f'<worksheet xmlns="{sheet}"><sheetData><row><c t="s"><v>0</v>'
+                    '</c><c t="inlineStr"><is><t>First sheet inline.</t></is></c>'
+                    "</row></sheetData></worksheet>"
+                ).encode(),
+            }
+        ),
+    }
+    expected = {
+        "report.docx": "Body text.\nHeader text.",
+        "book.xlsx": "Shared text.\tFirst sheet inline.\nSecond sheet.",
+    }
+
+    def no_pptx(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("DOCX/XLSX must not use the PPTX extractor")
+
+    def no_whole_fetch(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("DOCX/XLSX must not be fetched whole a second time")
+
+    monkeypatch.setattr(extract, "_pptx_text", no_pptx)
+    monkeypatch.setattr(extract, "extract_document_file", no_pptx)
+    monkeypatch.setattr(ka, "_fetch_artifact_bytes", no_whole_fetch)
+    for name, content in documents.items():
+        assert len(content) > 1024
+        s3 = _S3({_KEY: content})
+        understood = ka.KnowledgeUnderstandResult()
+        extracted = ka._understand_bytes(s3, "kb", _source(name), understood)
+        assert understood.failed_items == []
+        assert extracted is not None and extracted.decode() == expected[name]
+
+        embedded = ka.KnowledgeEmbedResult()
+        embedded_content = ka._embed_bytes(_source(name), s3, "kb", embedded)
+        assert embedded_content == expected[name].encode()
+        assert embedded.failed_items == []
+        assert max(s3.reads) <= ka._STREAM_PART_BYTES
 
 
 def test_a_pdf_with_no_text_past_read_cap_fails_by_name(small_cap):
