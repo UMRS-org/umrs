@@ -56,7 +56,9 @@ class FakeJobStore:
         self.retried: list[str] = []
         self.restarted: list[str] = []
 
-    def list_jobs(self, project_id=None, status=None, job_type=None, limit=100, **_kw):
+    def list_jobs(
+        self, project_id=None, status=None, job_type=None, limit=100, offset=0, **_kw
+    ):
         found = [
             job
             for job in self.jobs.values()
@@ -64,7 +66,7 @@ class FakeJobStore:
             and (status is None or job.status == status)
             and (job_type is None or job.job_type == job_type)
         ]
-        return found[:limit]
+        return found[offset : offset + limit]
 
     def get_job(self, job_id: str) -> Job:
         if job_id not in self.jobs:

@@ -156,6 +156,48 @@ def test_list_instances_can_include_terminal_jobs(client, store) -> None:
     assert "127.0.0.1" not in answer.text
 
 
+def _assert_failed_pages(reads) -> None:
+    assert [(call["limit"], call.get("offset", 0)) for call in reads] == [
+        (100, 0),
+        (100, 100),
+        (100, 200),
+    ]
+
+
+def test_terminal_instance_listing_reads_all_result_pages(
+    client, store, monkeypatch
+) -> None:
+    terminal = [
+        store.add("proj-a", port=None, job_status=JobStatus.FAILED)
+        for _ in range(205)
+    ]
+    foreign = store.add("proj-b", port=None, job_status=JobStatus.FAILED)
+    non_mcp = store.add(
+        "proj-a",
+        port=None,
+        job_type=JobType.SOURCE_IMPORT,
+        job_status=JobStatus.FAILED,
+    )
+    failed_reads = []
+    list_jobs = store.list_jobs
+
+    def record_list_jobs(**kwargs):
+        if kwargs["status"] == JobStatus.FAILED:
+            failed_reads.append(kwargs)
+        return list_jobs(**kwargs)
+
+    monkeypatch.setattr(store, "list_jobs", record_list_jobs)
+
+    answer = client.get("/umrs/mcp/instances?include_terminal=true", headers=ALICE)
+
+    assert answer.status_code == 200
+    instance_ids = [row["instance_id"] for row in answer.json()]
+    assert len(instance_ids) == len(set(instance_ids)) == len(terminal)
+    assert set(instance_ids) == {job.job_id for job in terminal}
+    assert {foreign.job_id, non_mcp.job_id}.isdisjoint(instance_ids)
+    _assert_failed_pages(failed_reads)
+
+
 def test_a_check_detail_that_names_an_address_is_scrubbed(client, store) -> None:
     job = store.add("proj-a")
     store.attempts[job.active_attempt_id].status_detail = "refused by 127.0.0.1:41231"
