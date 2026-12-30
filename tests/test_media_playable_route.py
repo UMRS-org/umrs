@@ -52,12 +52,15 @@ class _Cursor:
             return _latest_derivative_rows(self.db.rows, params[0])
         if "WHERE derivative_of = %s" in normalized:
             return [row for row in self.db.rows if row.derivative_of == params[0]]
-        buckets, keys = params
+        buckets, keys, etags = params
+        requested = set(zip(buckets, keys, etags, strict=True))
         return [
             row
             for row in self.db.rows
-            if row.bucket in buckets
-            and row.key in keys
+            if (
+                (row.bucket, row.key, row.etag) in requested
+                or (row.bucket, row.key, "") in requested
+            )
             and row.etag != provenance.RESERVED_ETAG
         ]
 
