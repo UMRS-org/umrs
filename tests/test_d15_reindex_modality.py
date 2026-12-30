@@ -13,11 +13,17 @@ from types import SimpleNamespace
 import pytest
 from umrs.jobs import reindex
 from umrs.jobs.reindex import validate_knowledge_reindex_spec
+from umrs.knowledge import embedding_space_store
 from umrs.knowledge.embedding_metadata import (
     EmbeddingMetadataError,
     HeldBy,
     count_failed_artifacts,
     select_stale_artifacts,
+)
+from umrs.knowledge.embedding_spaces import (
+    EmbeddingRegistryUnavailable,
+    EmbeddingSpace,
+    UnregisteredEmbeddingModel,
 )
 
 SPEC = {
@@ -183,6 +189,18 @@ def test_backend_passes_modality_to_every_page(monkeypatch):
         calls.append(kwargs)
         return next(pages)
 
+    monkeypatch.setattr(
+        embedding_space_store,
+        "list_spaces",
+        lambda _conn: [
+            EmbeddingSpace(
+                space_id="multimodal",
+                model_name="bge-m3",
+                dimension=1024,
+                modalities=("image", "text"),
+            )
+        ],
+    )
     monkeypatch.setattr(reindex, "select_stale_artifacts", fake_select)
     monkeypatch.setattr(reindex, "_stale_sources", lambda _conn, _ids, _project: [])
     monkeypatch.setattr(reindex, "_enqueue_reembed", lambda _job, _batches: [])
@@ -196,3 +214,48 @@ def test_backend_passes_modality_to_every_page(monkeypatch):
         (call["modality"], call["after"], call["project_id"], call["limit"])
         for call in calls
     ] == [("image", None, "p1", 2), ("image", "art-2", "p1", 2)]
+
+
+def _job():
+    return SimpleNamespace(job_id="job-1", project_id="p1", user_id="u", priority=0)
+
+
+def _no_sweep(*_args, **_kwargs):
+    raise AssertionError("stale-artifact selection must not run")
+
+
+def test_reindex_rejects_modality_not_declared_by_target_space(monkeypatch):
+    space = EmbeddingSpace(
+        space_id="text-only", model_name="bge-m3", dimension=1024, modalities=("text",)
+    )
+    monkeypatch.setattr(embedding_space_store, "list_spaces", lambda _conn: [space])
+    monkeypatch.setattr(reindex, "select_stale_artifacts", _no_sweep)
+    monkeypatch.setattr(reindex, "_enqueue_reembed", _no_sweep)
+    spec = validate_knowledge_reindex_spec({**SPEC, "modality": "image"})
+
+    with pytest.raises(EmbeddingMetadataError) as err:
+        reindex._pass(_job(), object(), spec)
+
+    assert "bge-m3" in str(err.value)
+    assert "image" in str(err.value)
+
+
+def test_reindex_rejects_unregistered_non_text_space_before_sweep(monkeypatch):
+    monkeypatch.setattr(embedding_space_store, "list_spaces", lambda _conn: [])
+    monkeypatch.setattr(reindex, "select_stale_artifacts", _no_sweep)
+    spec = validate_knowledge_reindex_spec({**SPEC, "modality": "video"})
+
+    with pytest.raises(UnregisteredEmbeddingModel, match="bge-m3"):
+        reindex._pass(_job(), object(), spec)
+
+
+def test_reindex_fails_closed_when_space_registry_is_unreadable(monkeypatch):
+    def unreadable(_conn):
+        raise EmbeddingRegistryUnavailable("registry unavailable")
+
+    monkeypatch.setattr(embedding_space_store, "list_spaces", unreadable)
+    monkeypatch.setattr(reindex, "select_stale_artifacts", _no_sweep)
+    spec = validate_knowledge_reindex_spec({**SPEC, "modality": "image"})
+
+    with pytest.raises(EmbeddingRegistryUnavailable, match="registry unavailable"):
+        reindex._pass(_job(), object(), spec)

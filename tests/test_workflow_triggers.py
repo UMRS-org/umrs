@@ -114,6 +114,45 @@ def test_batch_quiet_window_collects_stems_into_one_run(catalog_env, tmp_path):
     assert len(calls) == 1
     params = json.loads(calls[0]["payload"])["params"]
     assert params["only_videos"] == "20260325_030811,20260325_032828"
+    assert workflow_triggers._BATCHES == {}
+
+
+def test_quiet_batch_rejects_colliding_stems_without_launching(
+    catalog_env, tmp_path, monkeypatch, caplog
+):
+    """Distinct source keys that normalize to one stem refuse the whole batch."""
+    import logging
+    import time
+
+    monkeypatch.setattr(workflow_triggers, "_BATCHES", {})
+    caplog.set_level(logging.WARNING, logger=workflow_triggers.__name__)
+    catalog_file, calls = catalog_env
+    wf_dir = _write_workflow_dir(
+        tmp_path,
+        "wf-batch-collision",
+        [{"on": "ingest", "bucket": "demo", "prefix": "opossum_",
+          "stem_key_only": True, "batch_quiet_seconds": 0.2}],
+    )
+    _write_catalog(
+        catalog_file,
+        [{"name": "wf-batch-collision", "user_id": "alice", "source_path": str(wf_dir)}],
+    )
+
+    first_key = "opossum_215_A/Caf\u00e9.MP4"
+    second_key = "opossum_215_B/CAFE\u0301.mp4"
+    for key in (first_key, second_key):
+        assert workflow_triggers.dispatch_catalog_event(
+            project_id="p", bucket="demo", s3_key=key, owner="alice"
+        ) == ["batch-queued"]
+
+    time.sleep(0.5)
+
+    assert calls == []
+    assert workflow_triggers._BATCHES == {}
+    diagnostic = caplog.text
+    assert "selection.stem_collision" in diagnostic
+    assert first_key in diagnostic and second_key in diagnostic
+    assert "both map to stem" in diagnostic
 
 
 @pytest.fixture

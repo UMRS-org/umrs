@@ -467,22 +467,23 @@ class _Cursor:
                 counts[key] = counts.get(key, 0) + 1
         return [(g, a, n) for (g, a), n in counts.items() if a in params[1]]
 
-    def _in_space(self, project: str) -> list[tuple[str, Any]]:
+    def _in_space(self, project: str, modality: str = "text") -> list[tuple[str, Any]]:
         """Chunk vectors of ``project`` under the read's filtered names."""
         names = set(filter_names(self.sql))
         return [
             (nid, v)
             for (nid, m), v in self.db.vectors.items()
             if m in names
+            and v["modality"] == modality
             and self.db.nodes[nid]["project_id"] == project
             and self.db.nodes[nid]["content"].get("kind") == "chunk"
         ]
 
     def _dense(self, params: list[Any]) -> list[tuple]:
-        query, project = np.asarray(json.loads(params[0])), params[1]
+        query, modality, project = np.asarray(json.loads(params[0])), params[1], params[2]
         scored = sorted(
             (1.0 - float(np.dot(query, v["embedding"])), nid)
-            for nid, v in self._in_space(project)
+            for nid, v in self._in_space(project, modality)
         )
         return [
             (nid, json.dumps(self.db.nodes[nid]["content"]), d)
@@ -490,7 +491,7 @@ class _Cursor:
         ]
 
     def _count(self, params: list[Any]) -> list[tuple]:
-        return [(len(self._in_space(params[0])), None)]
+        return [(len(self._in_space(params[1], params[0])), None)]
 
     def _pending(self, project: str) -> list[tuple[str, dict[str, Any]]]:
         return [

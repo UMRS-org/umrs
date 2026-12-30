@@ -47,6 +47,9 @@ from .monitor import AttemptCheckResult, BackendStatusChecker
 logger = logging.getLogger(__name__)
 
 _MAX_INLINE_ROWS = 500
+# S3 bench files have a finite default limit of 1 MiB. Read one extra byte so
+# oversized objects are rejected before UTF-8 decoding or JSONL parsing.
+_MAX_BENCH_FILE_BYTES = 1024 * 1024
 _VALID_METRICS = ("exact_trim", "contains", "regex")
 
 
@@ -139,7 +142,12 @@ def _load_bench_file(bench_file: str, client: Any) -> list[dict[str, str]]:
     if not bench_file.startswith("s3://"):
         raise ValueError("bench_file must be an s3:// URI")
     bucket, _, key = bench_file[len("s3://") :].partition("/")
-    body = client.get_object(Bucket=bucket, Key=key)["Body"].read().decode("utf-8")
+    raw = client.get_object(Bucket=bucket, Key=key)["Body"].read(
+        _MAX_BENCH_FILE_BYTES + 1
+    )
+    if len(raw) > _MAX_BENCH_FILE_BYTES:
+        raise ValueError(f"bench_file exceeds {_MAX_BENCH_FILE_BYTES}-byte limit")
+    body = raw.decode("utf-8")
     rows: list[dict[str, str]] = []
     for line in body.splitlines():
         line = line.strip()

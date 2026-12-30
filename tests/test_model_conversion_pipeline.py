@@ -321,3 +321,86 @@ def test_result_manifest_verifier_rejects_a_source_digest_mismatch(tmp_path):
 
     with pytest.raises(ValueError, match="source_sha256"):
         ConversionPipeline.verify_result_manifest(manifest, output_root, OTHER_SHA256)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        replace(_config(), bits=3),
+        replace(_config(), group_size=0),
+        replace(_config(), conversion_type=ConversionType.GPTQ, bits=16),
+        replace(_config(), conversion_type=ConversionType.GPTQ, group_size=-1),
+        replace(
+            _config(),
+            conversion_type=ConversionType.GPTQ,
+            gptq_damp_percent=0,
+        ),
+        replace(
+            _config(),
+            conversion_type=ConversionType.GPTQ,
+            gptq_damp_percent=float("nan"),
+        ),
+        replace(
+            _config(),
+            conversion_type=ConversionType.GPTQ,
+            gptq_damp_percent=1.1,
+        ),
+        replace(_config(), conversion_type=ConversionType.GPTQ, gptq_sym="symmetric"),
+        replace(_config(), conversion_type=ConversionType.MERGE_LORA),
+        replace(
+            _config(),
+            conversion_type=ConversionType.MERGE_LORA,
+            lora_adapter_path="adapter",
+            lora_scale=0,
+        ),
+        replace(
+            _config(),
+            conversion_type=ConversionType.MERGE_LORA,
+            lora_adapter_path="adapter",
+            lora_scale=float("inf"),
+        ),
+        replace(
+            _config(),
+            conversion_type=ConversionType.MERGE_LORA,
+            lora_adapter_path="adapter",
+            lora_scale=float("nan"),
+        ),
+    ],
+)
+def test_invalid_quantization_parameters_are_refused_before_command_generation(config):
+    command = None
+    with pytest.raises(ValueError):
+        command = ConversionPipeline.generate_container_command(config)
+    assert command is None
+
+
+def test_valid_conversion_parameters_keep_existing_commands():
+    assert ConversionPipeline.validate_conversion(ConversionType.AWQ, "fp16")
+    assert ConversionPipeline.generate_container_command(_config()) == [
+        "python",
+        "-m",
+        "model_converter",
+        "awq",
+        "--bits",
+        "4",
+        "--group-size",
+        "128",
+        "--version",
+        "gemm",
+    ]
+    merge_config = replace(
+        _config(),
+        conversion_type=ConversionType.MERGE_LORA,
+        lora_adapter_path="adapter",
+        lora_scale=0.5,
+    )
+    assert ConversionPipeline.generate_container_command(merge_config) == [
+        "python",
+        "-m",
+        "model_converter",
+        "merge-lora",
+        "--adapter",
+        "adapter",
+        "--scale",
+        "0.5",
+    ]

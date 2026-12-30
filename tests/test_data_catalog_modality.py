@@ -5,6 +5,7 @@ import json
 import zipfile
 
 import pytest
+import umrs.data_catalog.extract as extraction
 from umrs.data_catalog.extract import extract_content
 from umrs.data_catalog.modality import detect_modality, filename_signals
 
@@ -80,10 +81,12 @@ def test_extract_json_summary():
     assert "experiment" in tags or summary
 
 
-def _docx_bytes(document_xml: bytes) -> bytes:
+def _docx_bytes(document_xml: bytes, extra_parts: dict[str, bytes] | None = None) -> bytes:
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w") as package:
         package.writestr("word/document.xml", document_xml)
+        for name, xml in (extra_parts or {}).items():
+            package.writestr(name, xml)
     return output.getvalue()
 
 
@@ -136,3 +139,202 @@ def test_strict_docx_text_is_extracted():
     assert text == "Strict DOCX text."
     assert summary
     assert tags == []
+
+
+def test_docx_notes_and_headers_are_extracted_for_catalog_search():
+    namespace = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+    def part(root: str, text: str) -> bytes:
+        return (
+            f'<w:{root} xmlns:w="{namespace}"><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:{root}>'
+        ).encode()
+
+    content = _docx_bytes(
+        part("document", "Body catalog text."),
+        {
+            "word/footnotes.xml": part("footnotes", "Footnote catalog text."),
+            "word/endnotes.xml": part("endnotes", "Endnote catalog text."),
+            "word/header2.xml": part("hdr", "Second header text."),
+            "word/header1.xml": part("hdr", "First header text."),
+            "word/footer1.xml": part("ftr", "Footer catalog text."),
+            "word/comments.xml": part("comments", "Not document text."),
+            "word/header-not-text.xml": part("hdr", "Not a header part."),
+            "word/headers/header3.xml": part("hdr", "Not a top-level header part."),
+        },
+    )
+
+    summary, text, tags = extract_content("notes.docx", content)
+
+    assert text == (
+        "Body catalog text.\n"
+        "Footnote catalog text.\n"
+        "Endnote catalog text.\n"
+        "First header text.\n"
+        "Second header text.\n"
+        "Footer catalog text."
+    )
+    assert "Body catalog text." in summary
+    assert tags == []
+
+
+def test_malformed_docx_optional_part_is_an_extraction_failure():
+    content = _docx_bytes(
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b"<w:body><w:p><w:r><w:t>Body text.</w:t></w:r></w:p></w:body></w:document>",
+        {"word/header1.xml": b"<not-closed>"},
+    )
+
+    summary, text, tags = extract_content("broken-header.docx", content)
+
+    assert summary == ""
+    assert text == ""
+    assert tags == ["extract_failed"]
+
+
+def _xlsx_bytes(worksheet_xml: bytes, shared_strings_xml: bytes | None = None) -> bytes:
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w") as package:
+        package.writestr("xl/worksheets/sheet1.xml", worksheet_xml)
+        if shared_strings_xml is not None:
+            package.writestr("xl/sharedStrings.xml", shared_strings_xml)
+    return output.getvalue()
+
+
+def test_xlsx_extracts_shared_inline_and_numeric_cells():
+    namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    content = _xlsx_bytes(
+        f'<worksheet xmlns="{namespace}"><sheetData><row r="1">'
+        '<c r="A1" t="s"><v>0</v></c>'
+        '<c r="B1" t="inlineStr"><is><t>Inline catalog cell</t></is></c>'
+        '<c r="C1"><v>42</v></c>'
+        "</row></sheetData></worksheet>".encode(),
+        f'<sst xmlns="{namespace}" count="1" uniqueCount="1">'
+        "<si><t>Shared catalog cell</t></si></sst>".encode(),
+    )
+
+    assert detect_modality("catalog.xlsx", content) == "document"
+    summary, text, tags = extract_content("catalog.xlsx", content)
+
+    assert text == "Shared catalog cell\tInline catalog cell\t42"
+    assert summary == "Shared catalog cell Inline catalog cell 42"
+    assert tags == []
+
+
+def test_xlsx_text_uses_the_document_cap(monkeypatch):
+    monkeypatch.setenv("UMRS_DATA_CATALOG_MAX_DOCUMENT_TEXT_CHARS", "1000")
+    content = _xlsx_bytes(
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<sheetData><row><c t="inlineStr"><is><t>' + b"x" * 1001 + b"</t></is></c>"
+        b"</row></sheetData></worksheet>"
+    )
+
+    _summary, text, tags = extract_content("capped.xlsx", content)
+
+    assert text == "x" * 1000
+    assert tags == []
+
+
+@pytest.mark.parametrize("part", ["sharedStrings", "worksheet"])
+def test_xlsx_xml_parts_are_bounded(monkeypatch, part):
+    monkeypatch.setattr(extraction, "_DOCX_XML_LIMIT", 128)
+    worksheet = (
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<sheetData><row><c t="inlineStr"><is><t>cell</t></is></c></row>'
+        b"</sheetData></worksheet>"
+    )
+    shared_strings = (
+        b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b"<si><t>shared</t></si></sst>"
+    )
+    if part == "worksheet":
+        worksheet = worksheet.replace(b"cell", b"x" * 1000)
+    else:
+        shared_strings = shared_strings.replace(b"shared", b"x" * 1000)
+
+    _, text, tags = extract_content(
+        "bounded.xlsx", _xlsx_bytes(worksheet, shared_strings_xml=shared_strings)
+    )
+
+    assert text == ""
+    assert tags == ["extract_failed"]
+
+
+def test_malformed_xlsx_after_text_cap_is_an_extraction_failure(monkeypatch):
+    monkeypatch.setenv("UMRS_DATA_CATALOG_MAX_DOCUMENT_TEXT_CHARS", "1000")
+    content = _xlsx_bytes(
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<sheetData><row><c t="inlineStr"><is><t>' + b"x" * 1000 + b"</t></is></c>"
+    )
+
+    summary, text, tags = extract_content("broken.xlsx", content)
+
+    assert summary == ""
+    assert text == ""
+    assert tags == ["extract_failed"]
+
+
+def test_empty_xlsx_is_an_empty_extraction():
+    content = _xlsx_bytes(
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b"<sheetData/></worksheet>"
+    )
+
+    summary, text, tags = extract_content("empty.xlsx", content)
+
+    assert summary == ""
+    assert text == ""
+    assert tags == ["extract_empty"]
+
+
+def test_xlsx_without_worksheet_is_an_extraction_failure():
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w") as package:
+        package.writestr("xl/sharedStrings.xml", b"<sst/>")
+
+    summary, text, tags = extract_content("incomplete.xlsx", output.getvalue())
+
+    assert summary == ""
+    assert text == ""
+    assert tags == ["extract_failed"]
+
+
+def test_xlsx_shared_cell_without_shared_strings_is_an_extraction_failure():
+    content = _xlsx_bytes(
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<sheetData><row><c t="s"><v>0</v></c></row></sheetData></worksheet>'
+    )
+
+    summary, text, tags = extract_content("incomplete.xlsx", content)
+
+    assert summary == ""
+    assert text == ""
+    assert tags == ["extract_failed"]
+
+
+@pytest.mark.parametrize("reference", ["not-an-index", "-1", "1"])
+def test_xlsx_invalid_shared_string_reference_is_an_extraction_failure(reference):
+    content = _xlsx_bytes(
+        (
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetData><row><c t="s"><v>'
+            + reference
+            + '</v></c><c t="inlineStr"><is><t>valid inline</t></is></c>'
+            "</row></sheetData></worksheet>"
+        ).encode(),
+        b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b"<si><t>shared</t></si></sst>",
+    )
+
+    summary, text, tags = extract_content("invalid-reference.xlsx", content)
+
+    assert summary == ""
+    assert text == ""
+    assert tags == ["extract_failed"]
+
+
+def test_malformed_xlsx_is_an_extraction_failure():
+    summary, text, tags = extract_content("broken.xlsx", b"not an XLSX ZIP")
+
+    assert summary == ""
+    assert text == ""
+    assert tags == ["extract_failed"]

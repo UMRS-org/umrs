@@ -70,6 +70,11 @@ def _next_cursor(data: dict[str, Any], seen_cursors: set[str]) -> str | None:
     return next_cursor
 
 
+def _search_has_more(data: dict[str, Any], checkpoint_reached: bool) -> bool:
+    """Return whether search can continue past the current result page."""
+    return bool(data.get("has_more")) and not checkpoint_reached
+
+
 def _within_page_limit(max_pages: int | None, fetched_pages: int) -> bool:
     return max_pages is None or fetched_pages < max_pages
 
@@ -139,15 +144,19 @@ class NotionConnector(Connector):
             data = self._api_post(f"{_NOTION_API}/search", token, body)
             fetched_pages += 1
             results = data.get("results", [])
+            checkpoint_reached = False
             for page in results:
                 last_edited = _parse_last_edited(page.get("last_edited_time"))
                 if _is_stale(last_edited, last_sync):
+                    checkpoint_reached = True
                     continue
                 doc = self._page_to_doc(page, token, max_pages)
                 if doc:
                     yield doc
 
-            if not data.get("has_more"):
+            # Descending edit times make every later result stale too. The
+            # whole boundary page has still been processed before stopping.
+            if not _search_has_more(data, checkpoint_reached):
                 break
             next_cursor = _next_cursor(data, seen_cursors)
             if next_cursor is None:

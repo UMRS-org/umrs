@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -340,10 +341,15 @@ class ConversionPipeline:
     @classmethod
     def validate_conversion(
         cls,
-        conversion_type: ConversionType,
+        conversion_type: ConversionType | ConversionConfig,
         source_format: str | None = None,
     ) -> bool:
-        """Validate if conversion is supported."""
+        """Validate conversion compatibility and any supplied parameters."""
+        if isinstance(conversion_type, ConversionConfig):
+            config = conversion_type
+            conversion_type = config.conversion_type
+            cls._validate_conversion_parameters(config)
+
         if conversion_type not in cls.SUPPORTED_CONVERSIONS:
             return False
 
@@ -353,6 +359,50 @@ class ConversionPipeline:
                 return False
 
         return True
+
+    @classmethod
+    def _validate_conversion_parameters(cls, config: ConversionConfig) -> None:
+        """Reject parameters that cannot produce a meaningful command."""
+        if config.conversion_type in [ConversionType.AWQ, ConversionType.GPTQ]:
+            cls._validate_quantization_parameters(config)
+        elif config.conversion_type == ConversionType.MERGE_LORA:
+            cls._validate_lora_parameters(config)
+
+    @staticmethod
+    def _validate_quantization_parameters(config: ConversionConfig) -> None:
+        if config.bits not in {4, 8}:
+            raise ValueError("AWQ/GPTQ bits must be 4 or 8")
+        if (
+            isinstance(config.group_size, bool)
+            or not isinstance(config.group_size, int)
+            or config.group_size <= 0
+        ):
+            raise ValueError("AWQ/GPTQ group_size must be positive")
+
+        if config.conversion_type == ConversionType.GPTQ:
+            ConversionPipeline._validate_gptq_parameters(config)
+
+    @staticmethod
+    def _validate_gptq_parameters(config: ConversionConfig) -> None:
+        if (
+            type(config.gptq_damp_percent) not in (int, float)
+            or not math.isfinite(config.gptq_damp_percent)
+            or not 0 < config.gptq_damp_percent <= 1
+        ):
+            raise ValueError("GPTQ damp percent must be finite and in the range (0, 1]")
+        if not isinstance(config.gptq_sym, bool):
+            raise ValueError("GPTQ symmetry must be a boolean")  # noqa: TRY004
+
+    @staticmethod
+    def _validate_lora_parameters(config: ConversionConfig) -> None:
+        if not config.lora_adapter_path:
+            raise ValueError("MERGE_LORA requires an adapter path")
+        if (
+            type(config.lora_scale) not in (int, float)
+            or not math.isfinite(config.lora_scale)
+            or config.lora_scale <= 0
+        ):
+            raise ValueError("MERGE_LORA scale must be positive and finite")
 
     @classmethod
     def estimate_output_size(
@@ -461,6 +511,7 @@ class ConversionPipeline:
     @classmethod
     def generate_container_command(cls, config: ConversionConfig) -> list[str]:
         """Generate container command for conversion."""
+        cls.validate_conversion(config)
         base_cmd = ["python", "-m", "model_converter"]
 
         if config.conversion_type == ConversionType.AWQ:
