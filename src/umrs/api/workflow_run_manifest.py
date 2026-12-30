@@ -38,6 +38,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from umrs_protocol import result_manifest as rm
 
 from ..data_catalog.provenance import ObjectProvenance, rows_of_execution_or_none
+from ..jobs.manifest import without_host_name
 from ..pipeline_sdk.staged_s3 import parse_stage_inputs, split_s3_ref
 from ..security_watch.redaction import REDACTED, redact_model_summary
 from ..server.step_reaper import step_jobs
@@ -538,8 +539,11 @@ def build_manifest(
         started_at=_iso(execution.get("started_at")),
         finished_at=_iso(execution.get("finished_at")),
         error=_error(run),
+        # An older stored manifest holds the server's host name: not served.
         execution_manifest=_execution_value(
-            (getattr(run.attempt, "metrics", None) or {}).get("manifest")
+            without_host_name(
+                (getattr(run.attempt, "metrics", None) or {}).get("manifest")
+            )
         ),
         source=rm.SourceIdentity(
             name=execution.get("workflow_name"),

@@ -1673,8 +1673,13 @@ class JobStore:
             row = cur.fetchone()
         if not row or row["manifest"] is None:
             return None
+        from .manifest import without_host_name
+
         manifest = row["manifest"]
-        return manifest if isinstance(manifest, dict) else json.loads(manifest)
+        # Rows stored before the host name was dropped still hold one.
+        return without_host_name(
+            manifest if isinstance(manifest, dict) else json.loads(manifest)
+        )
 
     def get_latest_attempt_manifest(self, job_id: str) -> dict[str, Any] | None:
         """Persisted manifest for one job (commit attempt preferred, else newest)."""

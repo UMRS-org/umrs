@@ -3,7 +3,8 @@
 Populates the r4-contracts provenance DTOs with real per-attempt data:
 - ``EnvironmentSnapshot`` — runtime facts collected locally at attempt end
   (python/UMRS versions, container runtime/image when the venue records
-  them, hostname, GPU devices).
+  them). No host name and no GPU list: this process is the UMRS server, not
+  the place the attempt ran (ADR-139 D-6).
 - ``CodeVersionRef`` — the UMRS source tree's git revision + dirty flag
   (empty when the tree isn't a checkout — recorded, never fabricated).
 - ``ExecutionManifest`` — provenance + environment + code + trigger.
@@ -129,8 +130,13 @@ def build_model_pins(spec: dict[str, Any] | None) -> list[dict[str, Any]]:
 
 
 def environment_snapshot() -> dict[str, Any]:
-    """Runtime facts for one completed attempt (EnvironmentSnapshot shape)."""
-    gpus = [g for g in os.environ.get("NVIDIA_VISIBLE_DEVICES", "").split(",") if g]
+    """Runtime facts for one completed attempt (EnvironmentSnapshot shape).
+
+    The snapshot is taken by the job store, inside the UMRS server process.
+    Its host name is a cluster front-end name that says nothing about where
+    the attempt ran, and its visible GPUs are the server's, not the
+    attempt's, so neither is recorded (ADR-139 D-6).
+    """
     return {
         "python_version": platform.python_version(),
         "umrs_version": _umrs_version(),
@@ -142,9 +148,28 @@ def environment_snapshot() -> dict[str, Any]:
         },
         "container_image": os.environ.get("UMRS_CONTAINER_IMAGE", ""),
         "container_runtime": os.environ.get("UMRS_CONTAINER_RUNTIME", ""),
-        "hostname": platform.node(),
-        "gpu_devices": gpus,
     }
+
+
+def without_host_name(record: Any) -> Any:
+    """A stored manifest, or attempt metrics holding one, without a host name.
+
+    Manifests written before 2026-12-30 hold the UMRS server's host name
+    under ``environment.hostname``. Those rows are not rewritten, so every
+    place that hands a manifest or an attempt's metrics to a client passes
+    it through here (ADR-139 D-6). The input is never changed: a record
+    with a host name comes back as a copy, any other value as it is.
+    """
+    if not isinstance(record, dict):
+        return record
+    nested = record.get("manifest")
+    if isinstance(nested, dict):
+        return {**record, "manifest": without_host_name(nested)}
+    environment = record.get("environment")
+    if not isinstance(environment, dict) or "hostname" not in environment:
+        return record
+    kept = {key: value for key, value in environment.items() if key != "hostname"}
+    return {**record, "environment": kept}
 
 
 def execution_manifest(

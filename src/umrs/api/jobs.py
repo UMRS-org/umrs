@@ -37,6 +37,7 @@ from ..jobs.job_events import (
     stamp_origin_session,
     valid_session_id,
 )
+from ..jobs.manifest import without_host_name
 from ..jobs.models import (
     Job,
     JobAttempt,
@@ -721,7 +722,8 @@ def _attempt_to_response(attempt: JobAttempt) -> AttemptResponse:
         exit_reason=attempt.exit_reason,
         log_uri=attempt.log_uri,
         status_detail=attempt.status_detail,
-        metrics=attempt.metrics,
+        # An older stored manifest holds the server's host name: not served.
+        metrics=without_host_name(attempt.metrics),
         created_at=attempt.created_at.isoformat(),
     )
 
