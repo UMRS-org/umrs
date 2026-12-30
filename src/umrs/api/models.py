@@ -454,9 +454,9 @@ class PolicyCreateRequest(BaseModel):
     )
     max_tokens_per_day: int | None = Field(None, description="Daily token quota")
     priority: int = Field(0, description="Scheduling priority")
-    warm_pool_min: int = Field(0, description="Minimum warm endpoints")
-    warm_pool_max: int = Field(0, description="Maximum warm endpoints")
-    warm_pool_ttl_seconds: int = Field(3600, description="Warm endpoint TTL")
+    warm_pool_min: int = Field(0, ge=0, description="Minimum warm endpoints")
+    warm_pool_max: int = Field(0, ge=0, description="Maximum warm endpoints")
+    warm_pool_ttl_seconds: int = Field(3600, ge=0, description="Warm endpoint TTL")
     enable_warm_pool: bool = Field(False, description="Enable warm pooling")
     is_system_model: bool = Field(False, description="Mark as system model")
     default_serving_profile: ServingProfileRequest | None = Field(None)
@@ -474,6 +474,12 @@ class PolicyCreateRequest(BaseModel):
         }
     )
 
+    @model_validator(mode="after")
+    def _warm_pool_bounds_are_coherent(self) -> "PolicyCreateRequest":
+        if self.warm_pool_min > self.warm_pool_max:
+            raise ValueError("warm_pool_min must not exceed warm_pool_max")
+        return self
+
 
 class PolicyUpdateRequest(BaseModel):
     """Request to update a model policy."""
@@ -482,8 +488,18 @@ class PolicyUpdateRequest(BaseModel):
     denied_projects: list[str] | None = Field(None)
     max_concurrent_endpoints: int | None = Field(None)
     enable_warm_pool: bool | None = Field(None)
-    warm_pool_min: int | None = Field(None)
-    warm_pool_max: int | None = Field(None)
+    warm_pool_min: int | None = Field(None, ge=0)
+    warm_pool_max: int | None = Field(None, ge=0)
+
+    @model_validator(mode="after")
+    def _warm_pool_bounds_are_coherent(self) -> "PolicyUpdateRequest":
+        if (
+            self.warm_pool_min is not None
+            and self.warm_pool_max is not None
+            and self.warm_pool_min > self.warm_pool_max
+        ):
+            raise ValueError("warm_pool_min must not exceed warm_pool_max")
+        return self
 
 
 class PolicyResponse(BaseModel):
