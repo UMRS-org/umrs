@@ -90,6 +90,7 @@ def plan_backfill(
     tables: list[str],
     *,
     project_id: str | None = None,
+    modality: str = "text",
 ) -> list[dict[str, Any]]:
     """Compute the upsert set without writing.
 
@@ -186,6 +187,9 @@ def main(argv: list[str] | None = None) -> int:
         help="RAG chunk tables to read vectors from (e.g. vector_xp_<name>)",
     )
     ap.add_argument("--project-id", default=None, help="Limit backfill to one project")
+    ap.add_argument(
+        "--modality", default="text", help="Declared embedding modality (default: text)"
+    )
     ap.add_argument("--apply", action="store_true", help="Write (default: dry-run)")
     ap.add_argument("--batch-size", type=int, default=500)
     ap.add_argument("--verbose", action="store_true")
@@ -194,13 +198,17 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING)
     pool = _build_pool(args.dsn)
     try:
-        plan = plan_backfill(pool, args.tables, project_id=args.project_id)
+        plan = plan_backfill(
+            pool, args.tables, project_id=args.project_id, modality=args.modality
+        )
         models = {(r["model_name"], r["dimension"]) for r in plan}
         print(f"plan: {len(plan)} rows | models/dims: {sorted(models) or '-'}")
         if not args.apply:
             print("dry-run: pass --apply to write")
             return 0
-        written = apply_backfill(pool, plan, batch_size=args.batch_size)
+        written = apply_backfill(
+            pool, plan, batch_size=args.batch_size, modality=args.modality
+        )
         print(f"applied: {written} rows")
         return 0
     finally:
