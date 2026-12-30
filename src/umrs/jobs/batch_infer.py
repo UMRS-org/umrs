@@ -242,6 +242,28 @@ def _upstream_error(response: httpx.Response) -> str:
     return f"{error}: {response.text[:200]}"
 
 
+def _parse_success_body(body: Any) -> tuple[str, dict[str, Any]]:
+    """Validate the OpenAI-compatible success fields before reading them."""
+    if not isinstance(body, dict):
+        raise TypeError("response must be an object")
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise TypeError("choices must be a non-empty list")
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        raise TypeError("selected choice must be an object")
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise TypeError("message must be an object")
+    content = message.get("content")
+    if not isinstance(content, str):
+        raise TypeError("message content must be a string")
+    usage = body.get("usage", {})
+    if not isinstance(usage, dict):
+        raise TypeError("usage must be an object")
+    return content, usage
+
+
 async def _run_one_row(
     client: httpx.AsyncClient,
     ctx: BatchTaskContext,
@@ -276,12 +298,8 @@ async def _run_one_row(
         }
     try:
         body = response.json()
-        choices = body.get("choices") or []
-        text = (
-            (choices[0].get("message", {}) or {}).get("content", "") if choices else ""
-        )
-        usage = body.get("usage", {}) or {}
-    except (ValueError, KeyError) as exc:
+        text, usage = _parse_success_body(body)
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
         return {"ok": False, "error": f"shape_mismatch: {exc}", "prompt": prompt_text}
     return {
         "ok": True,

@@ -15,6 +15,7 @@ from umrs.jobs.batch_infer import (
     BatchTaskRegistry,
     _build_context,
     _read_prompts_from_s3,
+    _run_one_row,
     get_batch_registry,
 )
 from umrs.jobs.models import (
@@ -246,6 +247,54 @@ def test_batch_results_record_sha256():
     assert upload["Body"] == expected_payload
     assert ctx.progress["size_bytes"] == len(expected_payload)
     assert ctx.progress["content_hash"] == hashlib.sha256(expected_payload).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        [],
+        {},
+        {"choices": None},
+        {"choices": []},
+        {"choices": [None]},
+        {"choices": [{"message": None}]},
+        {"choices": [{"message": {}}]},
+        {"choices": [{"message": {"content": None}}]},
+        {"choices": [{"message": {"content": "answer"}}], "usage": []},
+    ],
+)
+def test_malformed_success_response_is_a_row_error(body):
+    response = MagicMock(status_code=200)
+    response.json.return_value = body
+    client = MagicMock()
+    client.post = AsyncMock(return_value=response)
+
+    row = asyncio.run(_run_one_row(client, _ctx(), "original prompt"))
+
+    assert row["prompt"] == "original prompt"
+    assert row["ok"] is False
+    assert row["error"].startswith("shape_mismatch:")
+
+
+def test_well_formed_success_response_preserves_content_and_usage():
+    usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    response = MagicMock(status_code=200)
+    response.json.return_value = {
+        "choices": [{"message": {"content": "answer"}}],
+        "usage": usage,
+    }
+    client = MagicMock()
+    client.post = AsyncMock(return_value=response)
+
+    row = asyncio.run(_run_one_row(client, _ctx(), "original prompt"))
+
+    assert row == {
+        "prompt": "original prompt",
+        "ok": True,
+        "output": "answer",
+        "usage": usage,
+    }
 
 
 class TestStatusChecker:
