@@ -198,6 +198,25 @@ class TestS3Url:
             parse_s3_url(text)
         assert exc.value.reason == reason
 
+    @pytest.mark.parametrize(
+        ("key", "value", "duplicate", "expected"),
+        [
+            ("region", "us-east-1", "eu-west-1", "us-east-1"),
+            ("verify", "false", "true", False),
+            ("backend", "minio", "seaweedfs", "minio"),
+        ],
+    )
+    def test_rejects_duplicate_s3_query_keys(
+        self, key: str, value: str, duplicate: str, expected: object
+    ) -> None:
+        with pytest.raises(StorageBindingError) as exc:
+            parse_s3_url(f"http://a:b@10.0.0.1?{key}={value}&{key}={duplicate}")
+        assert exc.value.reason == "query_key_ambiguous"
+        assert exc.value.detail == key
+
+        parsed = parse_s3_url(f"http://a:b@10.0.0.1?{key}={value}")
+        assert getattr(parsed, key) == expected
+
     def test_redacted_never_carries_the_secret(self) -> None:
         shown = json.dumps(parse_s3_url(S3_URL).redacted())
         assert "s3cr3t-key" not in shown
