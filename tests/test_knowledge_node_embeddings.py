@@ -24,6 +24,8 @@ class _Conn:
 
     async def fetch(self, sql: str, *params: object) -> list[dict]:
         self.fetched.append((sql, params))
+        if "query_id" in sql:
+            return []
         return [
             {"node_id": "doc-1-chunk0", "distance": 0.01},
             {"node_id": "doc-1-chunk1", "distance": 0.20},
@@ -129,6 +131,70 @@ def test_nearest_node_ids_scopes_by_project_and_model():
     assert "e.model_name = $1" in sql and "n.project_id = $2" in sql
     assert params[0] == "e5-large" and params[1] == "spring8" and params[2] == 7
     assert rows == [("doc-1-chunk0", 0.01), ("doc-1-chunk1", 0.2)]
+
+
+def test_node_vector_reads_never_mix_modalities():
+    conn = _Conn()
+    store = KnowledgeStore(_Pool(conn))
+
+    _run(store.nearest_node_ids([0.1, 0.2], project_id="spring8", model_name="e5-large"))
+    _assert_node_read(conn.fetched[-1], "e5-large", None, "text")
+
+    _run(
+        store.nearest_node_ids(
+            [0.1, 0.2],
+            project_id="spring8",
+            model_name="image-encoder",
+            limit=7,
+            graph_id="images",
+            modality="image",
+        )
+    )
+    _assert_node_read(conn.fetched[-1], "image-encoder", ["images"], "image")
+
+    queries = [("node-query", "artifact-query", [0.1, 0.2])]
+    _run(
+        store.nearest_label_neighbours(
+            queries, project_id="spring8", model_name="e5-large#label", limit=5
+        )
+    )
+    _assert_label_read(conn.fetched[-1], "e5-large#label", None, "text")
+
+    _run(
+        store.nearest_label_neighbours(
+            queries,
+            project_id="spring8",
+            model_name="video-encoder",
+            limit=5,
+            graph_id="videos",
+            modality="video",
+        )
+    )
+    _assert_label_read(conn.fetched[-1], "video-encoder", ["videos"], "video")
+
+
+def _assert_node_read(call, model_name, graphs, modality):
+    sql, params = call
+    normalized = " ".join(sql.split())
+    assert normalized.count("e.modality = $6") == 1
+    assert "e.model_name = $1" in normalized
+    assert "n.project_id = $2" in normalized
+    assert "($5::text[] IS NULL OR n.graph_id = ANY($5::text[]))" in normalized
+    limit = 20 if graphs is None else 7
+    assert params == (model_name, "spring8", limit, "[0.1,0.2]", graphs, modality)
+
+
+def _assert_label_read(call, model_name, graphs, modality):
+    sql, params = call
+    normalized = " ".join(sql.split())
+    assert normalized.count("e.modality = $8") == 1
+    assert "e.model_name = $4" in normalized
+    assert "n.project_id = $5" in normalized
+    assert "($6::text[] IS NULL OR n.graph_id = ANY($6::text[]))" in normalized
+    assert "n.node_id <> q.node_id" in normalized
+    assert "(n.content->>'artifact_id') IS DISTINCT FROM q.artifact_id" in normalized
+    assert params[:3] == (["node-query"], ["artifact-query"], ["[0.1,0.2]"])
+    assert params[3:] == (model_name, "spring8", graphs, 5, modality)
 
 
 def test_vector_literal_is_parsable_pgvector_form():

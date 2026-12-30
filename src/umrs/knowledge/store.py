@@ -1942,8 +1942,9 @@ class KnowledgeStore:
         model_name: str,
         limit: int = 20,
         graph_id: str | None = None,
+        modality: str = "text",
     ) -> list[tuple[str, float]]:
-        """Cosine-nearest canonical nodes (project + model scoped).
+        """Cosine-nearest canonical nodes (project + model + modality scoped).
 
         ``graph_id`` (optional) keeps the nodes of that graph only; the
         project's default graph also holds its legacy ``graph_id = ''`` rows.
@@ -1960,6 +1961,7 @@ class KnowledgeStore:
              WHERE e.model_name = $1
                AND n.project_id = $2
                AND ($5::text[] IS NULL OR n.graph_id = ANY($5::text[]))
+               AND e.modality = $6
              ORDER BY distance ASC
              LIMIT $3
             """
@@ -1972,6 +1974,7 @@ class KnowledgeStore:
                 limit,
                 self._vector_literal(embedding),
                 graphs,
+                modality,
             )
             return [(str(r["node_id"]), float(r["distance"])) for r in rows]
 
@@ -1983,6 +1986,7 @@ class KnowledgeStore:
         model_name: str,
         limit: int,
         graph_id: str | None = None,
+        modality: str = "text",
     ) -> dict[str, list[tuple[str, float]]]:
         """Entity resolution's neighbour search (ADR-116 D-7): for each
         ``(node_id, artifact_id, vector)`` query, the ``limit`` nearest
@@ -2002,6 +2006,7 @@ class KnowledgeStore:
                  WHERE e.model_name = $4
                    AND n.project_id = $5
                    AND ($6::text[] IS NULL OR n.graph_id = ANY($6::text[]))
+                   AND e.modality = $8
                    AND n.node_id <> q.node_id
                    AND (n.content->>'artifact_id') IS DISTINCT FROM q.artifact_id
                  ORDER BY distance ASC
@@ -2019,6 +2024,7 @@ class KnowledgeStore:
                 project_id,
                 graphs,
                 limit,
+                modality,
             )
         found: dict[str, list[tuple[str, float]]] = {q[0]: [] for q in queries}
         for r in rows:
