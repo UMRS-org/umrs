@@ -297,6 +297,24 @@ def test_mcp_instance_container_has_a_read_only_root_and_pid_limit() -> None:
     assert instance[-1] == IMAGE
 
 
+def test_mcp_instance_container_bounds_file_descriptors() -> None:
+    cfg = McpInstanceConfig(
+        instance_id="job-1",
+        attempt_id="att-1",
+        server_name="docs",
+        image=IMAGE,
+        egress=("api.example.org",),
+        credentials=("token",),
+    )
+
+    instance = instance_run_args(cfg)
+
+    assert _args_after(instance, "--ulimit") == ["nofile=1024:1024"]
+    assert _args_after(instance, "--pids-limit") == ["512"]
+    assert _args_after(instance, "--memory") == ["2g"]
+    assert _args_after(instance, "--cpus") == ["1"]
+
+
 def test_the_proxy_allows_exactly_the_declared_domains(declared_runs, tmp_path) -> None:
     allowed = tmp_path / "run" / "mcp-job-1" / "squid-allow.txt"
     assert allowed.read_text() == "api.example.org\n"
