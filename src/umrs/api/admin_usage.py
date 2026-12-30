@@ -133,6 +133,7 @@ def attach_limits(pool: Any, venue: str, rows: list[dict[str, Any]]) -> str:
             row.update(cache[key])
     except Exception:  # noqa: BLE001 — usage still shows; the limits say why not
         for row in rows:
+            row["limit"] = None
             row["usd_per_day_user"] = None
             row["usd_per_day_project"] = None
         return "unavailable"
