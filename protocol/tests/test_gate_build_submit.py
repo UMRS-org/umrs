@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
+import tarfile
 import time
 from pathlib import Path
 from typing import Any
@@ -75,6 +77,28 @@ def test_later_verbs_read_a_build_like_a_run(world: kit.World) -> None:
     assert g.parse_strict(base64.b64decode(stored["payload"])) == body
     assert (looked.code, looked.out["job_id"], looked.out["wd"]) == (0, "4242", wd)
     assert _refused(world.run(f"mkwd {bid} build")) == "replayed"
+
+
+def test_a_finished_build_is_read_collected_and_removed_like_a_step(world: kit.World) -> None:
+    body, wd = _staged(world)
+    assert world.submit_build(body, wd).code == 0
+    base = Path(os.path.realpath(world.root / "work")) / wd
+    report = b'{"outcome":"built","type":"build-report","v":1}'
+    pub = base / "out" / kit.OUT_BUCKET
+    for made in (pub / "artefact", base / "build" / "b", base / "ns"):
+        made.mkdir(parents=True)
+    (base / "reply" / "output.json").write_bytes(report)
+    (pub / "build.log").write_bytes(b"log")
+    (pub / "artefact" / "artefact.tar").write_bytes(b"tar")
+    (world.tmp / "slurm" / "sacct.out").write_text("COMPLETED\n")
+    reply = world.run(f"read-reply {wd}")
+    collected = world.run(f"collect-out {wd}")
+    removed = world.run(f"rmwd {wd}")
+    with tarfile.open(fileobj=io.BytesIO(collected.raw)) as tar:
+        names = tar.getnames()
+    assert (reply.code, reply.out) == (0, report)
+    assert names == [f"{kit.OUT_BUCKET}/artefact/artefact.tar", f"{kit.OUT_BUCKET}/build.log"]
+    assert (removed.out, base.exists()) == ({"removed": True}, False)
 
 
 def test_a_build_and_any_other_key_is_a_bad_envelope(world: kit.World) -> None:

@@ -47,6 +47,9 @@ tool = os.path.basename(sys.argv[0])
 state = __STATE__
 with open(os.path.join(state, tool + ".calls"), "a") as fh:
     fh.write(repr(sys.argv[1:]) + "\\n")
+answer = os.path.join(state, tool + ".out")
+if os.path.exists(answer):
+    sys.stdout.write(open(answer).read())
 if tool == "sacctmgr":
     sys.stdout.write("c1|acct1|cpu|normal\\n")
 if tool == "sbatch":
@@ -323,6 +326,7 @@ class Result:
     code: int
     out: Any
     err: Any
+    raw: bytes = b""
 
 
 @dataclass
@@ -350,11 +354,12 @@ class World:
         self.write_profile()
 
     def run(self, command: str, stdin: bytes = b"") -> Result:
+        sink = io.BytesIO()
         try:
-            out = g.dispatch(["--site", SITE], command, io.BytesIO(stdin), io.BytesIO())
+            out = g.dispatch(["--site", SITE], command, io.BytesIO(stdin), sink)
         except g.GateError as err:
             return Result(err.code, None, err.as_json())
-        return Result(0, out, None)
+        return Result(0, out, None, sink.getvalue())
 
     def body(self, **over: Any) -> dict[str, Any]:
         return build_body(**{"site_profile_sha256": self.profile_sha, **over})
