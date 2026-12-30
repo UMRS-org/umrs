@@ -304,6 +304,43 @@ def test_submitted_job_cancellation_reaches_terminal_status():
     assert _run(registry.get(attempt.attempt_id), registry) is None
 
 
+def test_cancelled_batch_survives_partial_result_upload_failure():
+    registry = BatchTaskRegistry()
+    backend, checker = _backend_and_checker(registry)
+    ctx = _context()
+    ctx.prompts = ["first prompt", "second prompt"]
+
+    async def execute_cancel_and_check():
+        await registry.register(ctx)
+
+        async def complete_row(*_args, **_kwargs):
+            backend.cancel_attempt(ctx.attempt_id)
+            return {"ok": True, "output": "completed"}
+
+        with (
+            patch("umrs.jobs.batch_infer._run_one_row", new=complete_row),
+            patch(
+                "umrs.jobs.batch_infer._upload_partial_results",
+                new=AsyncMock(side_effect=RuntimeError("partial upload failed")),
+            ) as upload_partial,
+        ):
+            await backend._execute(ctx)
+
+        upload_partial.assert_awaited_once()
+        assert await registry.get(ctx.attempt_id) is ctx
+        return await _check_then_commit(checker)
+
+    result = _run(execute_cancel_and_check(), registry)
+
+    assert result.status == "cancelled"
+    assert result.exit_reason == "cancelled: attempt attempt-final cancelled"
+    assert result.metrics["rows_total"] == 2
+    assert result.metrics["rows_done"] == 1
+    assert result.metrics["rows_ok"] == 1
+    assert result.metrics["rows_failed"] == 0
+    assert _run(registry.get(ctx.attempt_id), registry) is None
+
+
 def test_monitor_applies_backend_cancellation_to_the_durable_job():
     registry = BatchTaskRegistry()
     _backend, checker = _backend_and_checker(registry)
