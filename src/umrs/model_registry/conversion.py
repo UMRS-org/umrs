@@ -35,6 +35,9 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+#: Converter-supplied JSON must stay small enough to parse in memory safely.
+MAX_RESULT_MANIFEST_BYTES = 1024 * 1024
+
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 _GIB = 1024**3
 _GGUF_TYPES = frozenset(
@@ -984,8 +987,22 @@ class ConversionPipeline:
     ) -> dict[str, Any]:
         """Accept a converter result only after its manifest and files verify."""
         try:
-            with manifest_path.open(encoding="utf-8") as stream:
-                manifest = json.load(stream)
+            if manifest_path.stat().st_size > MAX_RESULT_MANIFEST_BYTES:
+                raise ConversionExecutionError(
+                    "manifest",
+                    f"result manifest exceeds {MAX_RESULT_MANIFEST_BYTES} bytes",
+                )
+            # The extra byte also detects growth or replacement after stat.
+            with manifest_path.open("rb") as stream:
+                raw_manifest = stream.read(MAX_RESULT_MANIFEST_BYTES + 1)
+            if len(raw_manifest) > MAX_RESULT_MANIFEST_BYTES:
+                raise ConversionExecutionError(
+                    "manifest",
+                    f"result manifest exceeds {MAX_RESULT_MANIFEST_BYTES} bytes",
+                )
+            manifest = json.loads(raw_manifest.decode("utf-8"))
+        except ConversionExecutionError:
+            raise
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise ConversionExecutionError(
                 "manifest", f"result manifest is missing or unreadable: {exc}"
