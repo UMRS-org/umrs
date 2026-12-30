@@ -157,6 +157,44 @@ def test_malformed_certification_timestamps_fail_closed():
         assert result.is_active is False
 
 
+def test_record_certification_rejects_non_boolean_smoke_passed():
+    store = _FakeModelStore()
+    now = datetime.now(timezone.utc).isoformat()
+
+    def unexpected_store_call(*args, **kwargs):
+        raise AssertionError("malformed smoke evidence reached the model store")
+
+    store.get_model = unexpected_store_call
+    store.record_certification = unexpected_store_call
+    with _client(store) as client:
+        for value in ("false", "true", 0, 1, [], {}, None):
+            payload = _certification_payload()
+            payload["smoke_test_passed"] = value
+            response = client.post(
+                "/umrs/models/mdl-alice/certifications",
+                params={"user_id": "admin", "is_admin": "true"},
+                json=payload,
+            )
+            assert response.status_code == 422, (value, response.text)
+
+    for value in ("false", "true", 0, 1, [], {}, None):
+        result = CertificationResult(
+            launcher_fingerprint="launcher-sha256",
+            smoke_test_passed=value,
+            certified_at=now,
+        )
+        assert result.smoke_test_passed is False
+        assert result.is_valid_for("launcher-sha256") is False
+
+    passed = CertificationResult(
+        launcher_fingerprint="launcher-sha256",
+        smoke_test_passed=True,
+        certified_at=now,
+    )
+    assert passed.smoke_test_passed is True
+    assert passed.is_valid_for("launcher-sha256") is True
+
+
 def test_admin_can_record_and_read_a_certification():
     store = _FakeModelStore()
     with _client(store) as client:
