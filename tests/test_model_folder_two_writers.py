@@ -85,8 +85,16 @@ class Provenance:
             row = tuple(params[: len(provenance._COLUMNS)])
             self.rows.setdefault(row[:3], row)  # ON CONFLICT DO NOTHING
         elif sql == provenance._SELECT_MANY:
-            buckets, keys = params
-            found = [row for row in self.rows.values() if row[0] in buckets and row[1] in keys]
+            buckets, keys, etags = params
+            requested = list(zip(buckets, keys, etags, strict=True))
+            found = [
+                row
+                for row in self.rows.values()
+                if any(
+                    (row[0], row[1]) == (bucket, key) and (not etag or row[2] == etag)
+                    for bucket, key, etag in requested
+                )
+            ]
             self._found = found[::-1]  # the newest first
 
     def fetchall(self) -> list[tuple]:
