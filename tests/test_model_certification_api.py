@@ -98,12 +98,14 @@ def test_failed_smoke_test_is_not_valid_for_launcher():
     failed = CertificationResult(
         launcher_fingerprint="launcher-sha256",
         smoke_test_passed=False,
+        certified_at=datetime.now(timezone.utc).isoformat(),
     )
     assert not failed.is_valid_for("launcher-sha256")
 
     passed = CertificationResult(
         launcher_fingerprint="launcher-sha256",
         smoke_test_passed=True,
+        certified_at=datetime.now(timezone.utc).isoformat(),
     )
     assert passed.is_valid_for("launcher-sha256")
     assert not passed.is_valid_for("different-launcher")
@@ -117,6 +119,7 @@ def test_expired_certification_is_not_valid_for_launcher():
     expired = CertificationResult(
         launcher_fingerprint="launcher-sha256",
         smoke_test_passed=True,
+        certified_at=now.isoformat(),
         expires_at=(now - timedelta(seconds=1)).isoformat(),
     )
     assert not expired.is_valid_for("launcher-sha256")
@@ -124,17 +127,34 @@ def test_expired_certification_is_not_valid_for_launcher():
     non_expiring = CertificationResult(
         launcher_fingerprint="launcher-sha256",
         smoke_test_passed=True,
+        certified_at=now.isoformat(),
     )
     assert non_expiring.is_valid_for("launcher-sha256")
 
     future = CertificationResult(
         launcher_fingerprint="launcher-sha256",
         smoke_test_passed=True,
+        certified_at=now.isoformat(),
         expires_at=(now + timedelta(hours=1)).isoformat(),
     )
     assert future.is_valid_for("launcher-sha256")
     future.invalidated_at = now.isoformat()
     assert not future.is_valid_for("launcher-sha256")
+
+
+def test_malformed_certification_timestamps_fail_closed():
+    now = datetime.now(timezone.utc)
+    for field_name in ("certified_at", "expires_at"):
+        result = CertificationResult(
+            launcher_fingerprint="launcher-sha256",
+            smoke_test_passed=True,
+            certified_at=now.isoformat(),
+            expires_at=(now + timedelta(hours=1)).isoformat(),
+        )
+        setattr(result, field_name, "not-a-timestamp")
+
+        assert result.is_valid_for("launcher-sha256") is False
+        assert result.is_active is False
 
 
 def test_admin_can_record_and_read_a_certification():

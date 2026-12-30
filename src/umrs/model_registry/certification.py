@@ -28,6 +28,17 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+def _parse_certification_timestamp(value: str) -> datetime | None:
+    """Parse a persisted timestamp, interpreting naive values as UTC."""
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 def _row_value(row: tuple, index: int, default: Any = "") -> Any:
     return row[index] if len(row) > index else default
 
@@ -90,13 +101,17 @@ class CertificationResult:
         """Check if this certification passed and is valid for a LauncherStack."""
         if self.invalidated_at or not self.smoke_test_passed:
             return False
-        if self.expires_at:
-            expires_at = datetime.fromisoformat(self.expires_at)
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
-            if expires_at <= datetime.now(timezone.utc):
-                return False
+        if not self._has_valid_timestamps():
+            return False
         return self.launcher_fingerprint == launcher_fingerprint
+
+    def _has_valid_timestamps(self) -> bool:
+        if _parse_certification_timestamp(self.certified_at) is None:
+            return False
+        if self.expires_at is None:
+            return True
+        expires_at = _parse_certification_timestamp(self.expires_at)
+        return expires_at is not None and expires_at > datetime.now(timezone.utc)
 
     def invalidate(self, reason: str) -> None:
         """Mark this certification as invalid (e.g., SIF upgraded)."""
@@ -105,7 +120,11 @@ class CertificationResult:
 
     @property
     def is_active(self) -> bool:
-        return self.invalidated_at is None and self.smoke_test_passed
+        return (
+            self.invalidated_at is None
+            and self.smoke_test_passed
+            and self._has_valid_timestamps()
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
