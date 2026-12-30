@@ -1301,6 +1301,63 @@ def test_the_plan_signs_each_typed_steps_resolved_topology(typed):
     assert "topology" not in plan["steps"][1]
 
 
+def _own_account(monkeypatch) -> None:
+    """The site runs this workflow under the caller's own HPC account."""
+    from umrs.server import hpc_user_work
+
+    monkeypatch.setattr(
+        hpc_user_work, "workflow_user_work_identity", lambda *_a, **_kw: object()
+    )
+    monkeypatch.setattr(hpc_user_work, "is_user_account", lambda _identity: True)
+    monkeypatch.setattr(
+        "umrs.server.grant_admission.covering_grant_id", lambda *_a, **_kw: None
+    )
+
+
+def test_a_typed_step_under_the_persons_own_account_is_refused_when_planned(
+    typed, monkeypatch
+):
+    """ADR-139 D-4: the gate would start one node, so no plan is signed and
+    the person is not asked for an intent (it was refused only when the step
+    started)."""
+    client, store, _ = typed
+    _own_account(monkeypatch)
+
+    r = client.post(
+        "/umrs/workflows/relax/plan", json={"parameters": {"steps": 3}}, headers=_h()
+    )
+
+    assert (r.status_code, r.headers[CODE]) == (409, "workflows.lane_unavailable")
+    assert "step s1 asks for typed resources" in r.json()["detail"]
+    assert "signed" not in r.json()
+    assert store.jobs == {}
+
+
+def test_a_typed_plan_is_not_committed_after_the_site_moved_to_own_accounts(
+    typed, monkeypatch
+):
+    client, store, _ = typed
+    plan = _plan(client)
+    _own_account(monkeypatch)
+
+    r = _commit(client, plan)
+
+    assert (r.status_code, r.headers[CODE]) == (409, "workflows.lane_unavailable")
+    assert store.jobs == {}
+
+
+def test_an_untyped_run_under_the_persons_own_account_is_still_planned(
+    wf, monkeypatch
+):
+    client, _store, _ = wf
+    _own_account(monkeypatch)
+
+    plan = _plan(client)
+
+    assert plan["requires_intent"] is True
+    assert plan["signed"]["step_topology"] is None
+
+
 def test_an_untyped_plan_signs_no_topology(wf):
     client, _store, _ = wf
 
