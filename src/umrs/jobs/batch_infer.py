@@ -60,6 +60,8 @@ from .monitor import AttemptCheckResult, BackendStatusChecker
 logger = logging.getLogger(__name__)
 
 _MAX_INLINE_PROMPTS = 500
+# Read one extra byte so oversized prompt files are rejected before decoding.
+_MAX_PROMPTS_FILE_BYTES = 1024 * 1024
 _PER_ROW_TIMEOUT_SEC = float(os.environ.get("UMRS_BATCH_ROW_TIMEOUT_SEC", "300"))
 
 
@@ -126,7 +128,12 @@ def _read_prompts_from_s3(uri: str, client: Any) -> list[str]:
         raise ValueError("prompts_ref must be an s3:// URI")
     bucket_key = uri[len("s3://") :]
     bucket, _, key = bucket_key.partition("/")
-    body = client.get_object(Bucket=bucket, Key=key)["Body"].read().decode("utf-8")
+    raw = client.get_object(Bucket=bucket, Key=key)["Body"].read(
+        _MAX_PROMPTS_FILE_BYTES + 1
+    )
+    if len(raw) > _MAX_PROMPTS_FILE_BYTES:
+        raise ValueError(f"prompts_ref exceeds {_MAX_PROMPTS_FILE_BYTES}-byte limit")
+    body = raw.decode("utf-8")
     prompts: list[str] = []
     for line in body.splitlines():
         line = line.strip()
