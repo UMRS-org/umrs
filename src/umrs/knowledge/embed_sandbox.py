@@ -4,7 +4,8 @@ KNOWLEDGE_EMBED's model compute (tokenize, chunk, embed) runs in a
 throwaway rootless-Podman container instead of the UMRS server process:
 
 - ``--network=none``, read-only root filesystem, ``no-new-privileges``, all
-  capabilities dropped — the profile's "model-fetch denied, no egress";
+  capabilities dropped and a 512-process limit — the profile's "model-fetch
+  denied, no egress";
 - the pre-staged model directory mounted read-only, Hugging Face offline;
 - JSON over stdin/stdout (``umrs.knowledge.embed_worker``) — texts in,
   chunks + vectors out. No credentials, database or object-store access
@@ -170,6 +171,7 @@ def build_argv(
         "-i",
         "--network=none",
         "--read-only",
+        "--pids-limit=512",
         "--tmpfs=/tmp",
         "--security-opt=no-new-privileges",
         "--cap-drop=all",
