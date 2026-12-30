@@ -11,8 +11,10 @@ Architecture:
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import hashlib
+import io
 import json
 import logging
 import math
@@ -1265,6 +1267,88 @@ def _validate_embedding_formats(spec: dict[str, Any]) -> None:
         raise ValueError("embedding_batch_invalid_spec: input_key must be text")
 
 
+# File-backed batches use the same 500-row budget as the other batch lanes.
+# Read at most one byte beyond the byte budget so oversized files are rejected
+# before they can be materialized or parsed as a whole.
+_EMBEDDING_BATCH_MAX_FILE_BYTES = 1024 * 1024
+_EMBEDDING_BATCH_MAX_ROWS = 500
+_JSONL_READ_CHUNK_BYTES = 64 * 1024
+_JSONL_RESULT_ENDINGS = (
+    "\r\n",
+    "\n",
+    "\r",
+    "\v",
+    "\f",
+    "\x1c",
+    "\x1d",
+    "\x1e",
+    "\x85",
+    "\u2028",
+    "\u2029",
+)
+_JSONL_RESULT_SEPARATOR_CHARS = "".join(_JSONL_RESULT_ENDINGS)
+
+
+def _jsonl_records(text: str, label: str, *, final: bool) -> tuple[list[str], str]:
+    """Split a decoded chunk without splitting a record across chunk reads."""
+    if label == "result":
+        lines = text.splitlines(keepends=True)
+        endings = _JSONL_RESULT_ENDINGS
+    else:
+        lines = list(io.StringIO(text, newline=None))
+        endings = ("\n",)
+    if not final and text.endswith("\r"):
+        pending = lines[-1][:-1] + "\r" if label == "input" else lines[-1]
+        return lines[:-1], pending
+    if not final and lines and not lines[-1].endswith(endings):
+        return lines[:-1], lines[-1]
+    return lines, ""
+
+
+def _jsonl_row_count(lines: list[str], label: str) -> int:
+    """Count records using the same blank-line rules as their JSON parser."""
+    if label == "result":
+        return sum(bool(line.rstrip(_JSONL_RESULT_SEPARATOR_CHARS)) for line in lines)
+    return sum(bool(line.strip()) for line in lines)
+
+
+def _read_jsonl(path: str, label: str) -> tuple[bytes, str]:
+    """Stream bounded JSONL bytes, rejecting byte/row overflow before parsing."""
+    prefix = "invalid_spec" if label == "input" else "result_inconsistent"
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    payload = bytearray()
+    pending = ""
+    total_bytes = 0
+    row_count = 0
+    with open(path, "rb") as stream:
+        while True:
+            read_size = min(
+                _JSONL_READ_CHUNK_BYTES,
+                _EMBEDDING_BATCH_MAX_FILE_BYTES + 1 - total_bytes,
+            )
+            chunk = stream.read(read_size)
+            if chunk:
+                total_bytes += len(chunk)
+                if total_bytes > _EMBEDDING_BATCH_MAX_FILE_BYTES:
+                    raise ValueError(
+                        f"embedding_batch_{prefix}: {label} JSONL exceeds "
+                        f"{_EMBEDDING_BATCH_MAX_FILE_BYTES}-byte limit"
+                    )
+            final = not chunk
+            text = pending + decoder.decode(chunk, final=final)
+            lines, pending = _jsonl_records(text, label, final=final)
+            row_count += _jsonl_row_count(lines, label)
+            if row_count > _EMBEDDING_BATCH_MAX_ROWS:
+                raise ValueError(
+                    f"embedding_batch_{prefix}: {label} JSONL capped at "
+                    f"{_EMBEDDING_BATCH_MAX_ROWS} rows"
+                )
+            payload.extend(chunk)
+            if final:
+                break
+    return bytes(payload), hashlib.sha256(payload).hexdigest()
+
+
 def _embedding_spec(job: Job) -> tuple[str, str, str]:
     """Validate the small, file-based EMBEDDING_BATCH contract."""
     spec = job.spec
@@ -1287,26 +1371,23 @@ def _read_embedding_inputs(path: str) -> list[dict[str, Any]]:
     """Read JSONL rows containing an optional id and a required text string."""
     rows: list[dict[str, Any]] = []
     try:
-        with open(path, encoding="utf-8") as stream:
-            for line_no, line in enumerate(stream, 1):
-                if not line.strip():
-                    continue
-                try:
-                    value = json.loads(line)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(
-                        f"embedding_batch_invalid_input: line {line_no} is not JSON"
-                    ) from exc
-                if not isinstance(value, dict) or not isinstance(value.get("text"), str):
-                    raise TypeError(
-                        f"embedding_batch_invalid_input: line {line_no} needs text"
-                    )
-                row_id = value.get("id", len(rows))
-                if isinstance(row_id, bool) or not isinstance(row_id, (str, int)):
-                    raise TypeError(
-                        f"embedding_batch_invalid_input: line {line_no} has invalid id"
-                    )
-                rows.append({"id": row_id, "text": value["text"]})
+        payload, _ = _read_jsonl(path, "input")
+        lines = io.StringIO(payload.decode("utf-8"), newline=None)
+        for line_no, line in enumerate(lines, 1):
+            if not line.strip():
+                continue
+            try:
+                value = json.loads(line)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"embedding_batch_invalid_input: line {line_no} is not JSON"
+                ) from exc
+            if not isinstance(value, dict) or not isinstance(value.get("text"), str):
+                raise TypeError(f"embedding_batch_invalid_input: line {line_no} needs text")
+            row_id = value.get("id", len(rows))
+            if isinstance(row_id, bool) or not isinstance(row_id, (str, int)):
+                raise TypeError(f"embedding_batch_invalid_input: line {line_no} has invalid id")
+            rows.append({"id": row_id, "text": value["text"]})
     except (OSError, UnicodeError) as exc:
         raise RuntimeError(f"embedding_batch_input_read_failed: {exc}") from exc
     return rows
@@ -1507,11 +1588,12 @@ def _verify_embedding_result(metadata: dict[str, Any], job: Job) -> dict[str, An
             raise ValueError("embedding_batch_result_inconsistent: model differs from job spec")
         if os.path.abspath(path) != os.path.abspath(expected_path):
             raise ValueError("embedding_batch_result_inconsistent: output path differs")
-        with open(path, "rb") as stream:
-            payload = stream.read()
-    except (OSError, UnicodeError) as exc:
+        payload, digest = _read_jsonl(path, "result")
+    except UnicodeError as exc:
+        raise ValueError(f"embedding_batch_result_inconsistent: {exc}") from exc
+    except OSError as exc:
         raise RuntimeError(f"embedding_batch_result_missing: {exc}") from exc
-    if hashlib.sha256(payload).hexdigest() != metadata["sha256"]:
+    if digest != metadata["sha256"]:
         raise ValueError("embedding_batch_result_inconsistent: sha256 mismatch")
     _decode_embedding_rows(payload, metadata["count"], metadata["model"])
     return {**metadata, "result_path": path, "verified_after_submit": True}
