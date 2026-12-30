@@ -149,9 +149,8 @@ class VersionComparator:
     @staticmethod
     def parse_version(version: str) -> tuple:
         """Parse version string into comparable tuple."""
-        # Handle pre-release suffixes
-        base = version.split("-")[0]
-        prerelease = version.split("-")[1] if "-" in version else None
+        # Build metadata does not affect semantic-version precedence.
+        base, separator, prerelease = version.split("+", 1)[0].partition("-")
 
         parts = base.split(".")
         major = int(parts[0]) if len(parts) > 0 else 0
@@ -159,9 +158,19 @@ class VersionComparator:
         patch = int(parts[2]) if len(parts) > 2 else 0
 
         # Pre-release versions come before release versions
-        prerelease_order = 0 if prerelease is None else -1
+        prerelease_order = -1 if separator else 0
+        prerelease_key = (
+            tuple(
+                (0, int(identifier), "")
+                if identifier.isascii() and identifier.isdigit()
+                else (1, 0, identifier)
+                for identifier in prerelease.split(".")
+            )
+            if separator
+            else ()
+        )
 
-        return (major, minor, patch, prerelease_order, prerelease or "")
+        return (major, minor, patch, prerelease_order, prerelease_key)
 
     @classmethod
     def compare(cls, v1: str, v2: str) -> int:
