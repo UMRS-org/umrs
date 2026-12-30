@@ -41,7 +41,7 @@ class _Cursor:
 
     def execute(self, sql, params=None):
         self.pool.sql.append((sql, params))
-        self._result = self.pool.answer(sql)
+        self._result = self.pool.answer(sql, params)
 
     def fetchall(self):
         return self._result or []
@@ -80,10 +80,15 @@ class _Pool:
         self.sessions = sessions
         self.disk = disk
         self.sql: list = []
+        self.returned = 0
 
-    def answer(self, sql):
+    def answer(self, sql, params=None):
         if "GROUP BY" in sql:
-            return self.rows
+            if "LIMIT %s OFFSET %s" in sql:
+                limit, offset = params[-2:]
+                return self.rows[offset : offset + limit]
+            limit = int(sql.rsplit("LIMIT ", 1)[1].strip())
+            return self.rows[:limit]
         if "SUM(total_tokens)" in sql:
             return [(self.tokens,)]
         if "job_type = %s" in sql:
@@ -98,7 +103,7 @@ class _Pool:
         return _Conn(self)
 
     def putconn(self, _conn):
-        pass
+        self.returned += 1
 
 
 @pytest.fixture
@@ -135,6 +140,30 @@ def _limits(user_cap=None, project_cap=None, sessions=12, usd_user=None, usd_pro
 
 
 ROWS = [("alice", "2026-10-23", 100, 50, 150, 3), ("bob", "2026-10-23", 10, 5, 15, 1)]
+
+
+def test_admin_usage_rollups_paginate_without_hard_cap():
+    from umrs.api.admin_usage import usage_rows
+
+    expected = [
+        (f"user-{index % 1000:04d}", f"2026-10-{23 - index // 1000:02d}", 1, 1, 2, 1)
+        for index in range(2001)
+    ]
+    pool = _Pool(rows=expected)
+
+    scope, rows = usage_rows(pool, venue="rccs", days=3)
+
+    assert scope == "user"
+    assert [(row["subject"], row["day"]) for row in rows] == [
+        (row[0], row[1]) for row in expected
+    ]
+    assert (
+        len(pool.sql),
+        pool.sql[0][0] == pool.sql[1][0],
+        "ORDER BY 2 DESC, 1" in pool.sql[0][0],
+        [pool.sql[0][1][-2:], pool.sql[1][1][-2:]],
+    ) == (2, True, True, [(2000, 0), (2000, 2000)])
+    assert pool.returned == 1
 
 
 @pytest.mark.usefixtures("audit")
@@ -210,7 +239,7 @@ class TestAdminUsageRoute:
         body = res.json()
         assert body["scope"] == "project" and body["rows"][0]["limit"] is None
         sql, params = next((s, p) for s, p in pool.sql if "GROUP BY" in s)
-        assert sql.lstrip().startswith("SELECT project_id") and params[-1] == "opossum"
+        assert sql.lstrip().startswith("SELECT project_id") and params[-3] == "opossum"
 
     def test_unreadable_policy_still_shows_usage(self, monkeypatch):
         def broken(*_a, **_k):
