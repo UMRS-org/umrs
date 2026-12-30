@@ -968,6 +968,87 @@ def test_rag_minted_chunks_go_through_their_file_nodes_part_of(client, db, store
     assert "endpoint corpus" in body["notes"][0]
 
 
+def test_redaction_uses_only_the_bound_project_store(monkeypatch, tmp_path):
+    from botocore.exceptions import ClientError
+    from umrs.api import knowledge_redaction as redaction_api
+    from umrs.jobs import knowledge_adapters
+    from umrs.knowledge.artifact_delete import ObjectTarget
+    from umrs.knowledge.redaction import StoredBundles, _delete_file
+    from umrs.shared.storage import project_storage, s3_config
+
+    class Client:
+        def __init__(self, objects):
+            self.objects = objects
+            self.listed = []
+
+        def head_object(self, *, Key, **_where):
+            if Key not in self.objects:
+                raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+            return {}
+
+        def delete_object(self, *, Key, **_where):
+            self.objects.pop(Key, None)
+
+        def get_paginator(self, name):
+            assert name == "list_objects_v2"
+            client = self
+
+            class Paginator:
+                def paginate(self, *, Bucket, Prefix):
+                    client.listed.append((Bucket, Prefix))
+                    keys = [key for key in client.objects if key.startswith(Prefix)]
+                    return [{"Contents": [{"Key": key} for key in keys]}]
+
+            return Paginator()
+
+    file_key = f"projects/{P}/knowledge/artifacts/h-a"
+    bound_archive = f"{P}/knowledge-exports/bound.kb.tar.gz"
+    default_archive = f"{P}/knowledge-exports/default.kb.tar.gz"
+    unbound_file = "projects/unbound/knowledge/artifacts/legacy"
+    unbound_archive = "unbound/knowledge-exports/legacy.kb.tar.gz"
+    bound = Client({file_key: b"bound", bound_archive: b"bound"})
+    default = Client({
+        file_key: b"default",
+        default_archive: b"default",
+        unbound_file: b"legacy",
+        unbound_archive: b"legacy",
+    })
+    bound_config = SimpleNamespace(bucket="bound-bucket", get_client=lambda: bound)
+    default_config = SimpleNamespace(bucket="default-bucket", get_client=lambda: default)
+    monkeypatch.setattr(
+        project_storage, "project_s3_config",
+        lambda project_id: bound_config if project_id == P else None,
+    )
+    monkeypatch.setattr(
+        knowledge_adapters, "_build_s3_client", lambda _config: (default, BUCKET)
+    )
+    monkeypatch.setattr(s3_config, "get_s3_config", lambda: default_config)
+    monkeypatch.setenv("UMRS_KB_EXPORT_DIR", str(tmp_path))
+    (tmp_path / P).mkdir()
+
+    stores = redaction_api.file_stores(P)
+    assert [store.content_bucket for store in stores] == ["bound-bucket"]
+    _delete_file(stores, ObjectTarget(ref=file_key, key=file_key))
+
+    shelf = StoredBundles()
+    assert shelf.stored(P) == [bound_archive, f"local:{P}"]
+    shelf.delete(P, [bound_archive, f"local:{P}"])
+    assert (
+        file_key in bound.objects,
+        file_key in default.objects,
+        default.listed,
+        bound_archive in bound.objects,
+        default_archive in default.objects,
+        (tmp_path / P).exists(),
+    ) == (False, True, [], False, True, False)
+
+    unbound_stores = redaction_api.file_stores("unbound")
+    assert [store.content_bucket for store in unbound_stores] == [BUCKET]
+    _delete_file(unbound_stores, ObjectTarget(ref=unbound_file, key=unbound_file))
+    assert unbound_file not in default.objects
+    assert shelf.stored("unbound") == [unbound_archive]
+
+
 # ── the rag facade ───────────────────────────────────────────────────────────
 
 

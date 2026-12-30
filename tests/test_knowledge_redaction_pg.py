@@ -1310,14 +1310,18 @@ def test_a_file_that_is_still_there_is_not_counted_as_deleted(world) -> None:
 
 def test_the_stores_of_a_bound_project(monkeypatch) -> None:
     from umrs.api import knowledge_redaction as api
-    from umrs.shared.storage import project_storage
+    from umrs.jobs import knowledge_adapters
+    from umrs.shared.storage import project_storage, s3_config
 
     own = SimpleNamespace(bucket="site-b", get_client=_Files)
-    monkeypatch.setattr(api, "object_store", _Files)
+    monkeypatch.setattr(
+        knowledge_adapters, "_build_s3_client", lambda _spec: (_Files(), _BUCKET)
+    )
+    monkeypatch.setattr(s3_config, "get_s3_config", lambda: SimpleNamespace(bucket=_BUCKET))
     monkeypatch.setattr(project_storage, "project_s3_config", lambda p: own if p == "p-1" else None)
-    assert [s.content_bucket for s in api.file_stores("p-1")] == [_BUCKET, "site-b"]
+    assert [s.content_bucket for s in api.file_stores("p-1")] == ["site-b"]
     assert [s.content_bucket for s in api.file_stores("p-2")] == [_BUCKET]
-    monkeypatch.setattr(api, "object_store", lambda: None)
+    monkeypatch.setattr(api, "object_store", lambda _project_id: None)
     assert api.file_stores("p-1") == []
 
 
