@@ -877,3 +877,39 @@ class ConversionPipeline:
             return base_cmd + ["bf16"]
         else:
             return base_cmd + [config.conversion_type.value]
+
+    @classmethod
+    def generate_offline_command(
+        cls,
+        config: ConversionConfig,
+        *,
+        source_path: str | Path,
+        output_dir: str | Path,
+        source_sha256: str,
+        converter_executable: str | Path | None = None,
+    ) -> list[str]:
+        """Build an offline converter argv without executing it or touching files."""
+        if not isinstance(converter_executable, (str, Path)) or not str(
+            converter_executable
+        ).strip():
+            raise ValueError("an explicit converter_executable is required")
+
+        conversion_args = cls.generate_container_command(config)[3:]
+        digest = _validated_sha256(source_sha256, "source_sha256")
+        if not isinstance(source_path, (str, Path)) or not str(source_path).strip():
+            raise ValueError("source_path must be a non-empty local path")
+        if not isinstance(output_dir, (str, Path)) or not str(output_dir).strip():
+            raise ValueError("output_dir must be a non-empty local path")
+
+        return [
+            str(converter_executable),
+            *conversion_args,
+            "--input",
+            str(source_path),
+            "--output",
+            str(output_dir),
+            "--source-sha256",
+            digest,
+            "--result-manifest",
+            str(Path(output_dir) / "result_manifest.json"),
+        ]
