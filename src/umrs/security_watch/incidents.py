@@ -498,17 +498,22 @@ class IncidentStore:
         rule_id: str = "",
         severity: str = "",
         limit: int = 100,
+        offset: int = 0,
     ) -> list[Incident]:
         filters = (("venue", venue), ("rule_id", rule_id), ("severity", severity))
         active = [(name, value) for name, value in filters if value]
         clause = " AND ".join(f"{name} = %s" for name, _ in active) or "TRUE"
         values = [value for _, value in active]
         values.append(max(1, min(int(limit), MAX_PAGE)))
+        offset = int(offset)
+        if offset < 0:
+            raise ValueError("offset must be nonnegative")
+        values.append(offset)
 
         def _work(cur: Any) -> list[Any]:
             cur.execute(
                 f"SELECT {_INCIDENT_COLUMNS} FROM security_incidents WHERE {clause} "
-                "ORDER BY last_seen DESC, incident_id LIMIT %s",
+                "ORDER BY last_seen DESC, incident_id LIMIT %s OFFSET %s",
                 values,
             )
             return cur.fetchall()

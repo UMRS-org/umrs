@@ -55,6 +55,7 @@ def list_security_incidents(
     rule_id: Annotated[str, Query(max_length=64)] = "",
     severity: Annotated[str, Query(max_length=16)] = "",
     limit: Annotated[int, Query(ge=1)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict[str, Any]:
     """Newest incidents; no content fields. # auth: admin(jwt|verified-admin)"""
     del admin
@@ -62,7 +63,11 @@ def list_security_incidents(
         raise HTTPException(status_code=400, detail="unknown incident severity")
     try:
         rows = _store(request).list(
-            venue=venue.strip(), rule_id=rule_id.strip(), severity=severity, limit=limit
+            venue=venue.strip(),
+            rule_id=rule_id.strip(),
+            severity=severity,
+            limit=limit,
+            offset=offset,
         )
     except Exception as exc:  # noqa: BLE001 — database failures become one typed 503
         _unavailable(exc)
