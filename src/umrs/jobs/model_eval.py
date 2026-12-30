@@ -38,6 +38,7 @@ from typing import Any
 
 from ..orchestrator.endpoint_registry import EndpointStatus, get_registry
 from ..orchestrator.registry_route import uses_site_key
+from ..shared.storage.project_storage import resolve_bucket_store
 from ..shared.storage.s3_config import get_s3_config
 from .batch_infer import _run_one_row
 from .download_safety import DownloadCancelledError, register_cancel_listener
@@ -174,7 +175,10 @@ def _load_bench_inline(ctx: EvalTaskContext) -> list[dict[str, str]]:
     """Context bench rows — inline rows OR rows from the s3 bench file."""
     if ctx.bench:
         return list(ctx.bench)
-    return _load_bench_file(ctx.bench_file, get_s3_config().get_client())
+    bucket, _sep, _key = ctx.bench_file.removeprefix("s3://").partition("/")
+    default = get_s3_config()
+    store = resolve_bucket_store(bucket, ctx.project_id or None, default=default)
+    return _load_bench_file(ctx.bench_file, store.get_client())
 
 
 def _resolve_ready_endpoint(project_id: str, target_model: str) -> Any:
@@ -261,7 +265,8 @@ async def _upload_eval_results(ctx: EvalTaskContext, rows: list[dict[str, Any]])
     """Write eval_results.jsonl under the attempt scope. Returns the key."""
     from .attempt_credentials import scope_prefix_for
 
-    config = get_s3_config()
+    default = get_s3_config()
+    config = resolve_bucket_store(default.bucket, ctx.project_id or None, default=default)
     client = config.get_client()
     key = f"{scope_prefix_for(ctx.job_id, ctx.attempt_no)}eval_results.jsonl"
     payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + (

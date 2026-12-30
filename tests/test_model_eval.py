@@ -287,6 +287,98 @@ def test_failed_eval_uploads_rows_completed_before_error():
     )
 
 
+def test_project_binding_controls_bench_and_result_stores():
+    from umrs.jobs.model_eval import _load_bench_inline, _upload_eval_results
+
+    ctx = _ctx(bench_file="s3://eval-bench/suite.jsonl")
+    default_config = MagicMock(bucket="default-results")
+    default_client = default_config.get_client.return_value
+    bound_config = MagicMock(bucket="bound-results")
+    bound_client = bound_config.get_client.return_value
+    body = MagicMock()
+    body.read.return_value = b'{"prompt":"capital","expected":"Paris"}\n'
+    bound_client.get_object.return_value = {"Body": body}
+
+    with (
+        patch("umrs.jobs.model_eval.get_s3_config", return_value=default_config),
+        patch(
+            "umrs.jobs.model_eval.resolve_bucket_store", return_value=bound_config
+        ) as resolve,
+    ):
+        rows = _load_bench_inline(ctx)
+        key = asyncio.run(_upload_eval_results(ctx, rows))
+
+    assert rows == [{"prompt": "capital", "expected": "Paris", "metric": ""}]
+    assert resolve.call_args_list == [
+        (("eval-bench", "proj-9"), {"default": default_config}),
+        (("default-results", "proj-9"), {"default": default_config}),
+    ]
+    bound_client.get_object.assert_called_once_with(
+        Bucket="eval-bench", Key="suite.jsonl"
+    )
+    bound_client.put_object.assert_called_once()
+    upload = bound_client.put_object.call_args.kwargs
+    assert upload["Bucket"] == "bound-results"
+    assert upload["Key"] == "jobs/job-e1/attempt_1/eval_results.jsonl"
+    assert key == upload["Key"]
+    default_client.get_object.assert_not_called()
+    default_client.put_object.assert_not_called()
+
+
+def test_unbound_project_uses_default_eval_stores():
+    from umrs.jobs.model_eval import _load_bench_inline, _upload_eval_results
+
+    ctx = _ctx(bench_file="s3://eval-bench/suite.jsonl")
+    default_config = MagicMock(bucket="default-results")
+    default_client = default_config.get_client.return_value
+    body = MagicMock()
+    body.read.return_value = b'{"prompt":"capital","expected":"Paris"}\n'
+    default_client.get_object.return_value = {"Body": body}
+
+    with (
+        patch("umrs.jobs.model_eval.get_s3_config", return_value=default_config),
+        patch(
+            "umrs.jobs.model_eval.resolve_bucket_store", return_value=default_config
+        ) as resolve,
+    ):
+        rows = _load_bench_inline(ctx)
+        key = asyncio.run(_upload_eval_results(ctx, rows))
+
+    assert resolve.call_args_list == [
+        (("eval-bench", "proj-9"), {"default": default_config}),
+        (("default-results", "proj-9"), {"default": default_config}),
+    ]
+    default_client.get_object.assert_called_once_with(
+        Bucket="eval-bench", Key="suite.jsonl"
+    )
+    default_client.put_object.assert_called_once()
+    upload = default_client.put_object.call_args.kwargs
+    assert upload["Bucket"] == "default-results"
+    assert upload["Key"] == key == "jobs/job-e1/attempt_1/eval_results.jsonl"
+
+
+def test_eval_storage_resolver_error_does_not_write_default_store():
+    from umrs.jobs.model_eval import _upload_eval_results
+    from umrs.shared.storage.project_storage import ProjectStorageUnavailable
+
+    ctx = _ctx()
+    default_config = MagicMock(bucket="default-results")
+    default_client = default_config.get_client.return_value
+
+    with (
+        patch("umrs.jobs.model_eval.get_s3_config", return_value=default_config),
+        patch(
+            "umrs.jobs.model_eval.resolve_bucket_store",
+            side_effect=ProjectStorageUnavailable("registry unreadable"),
+        ),
+        pytest.raises(ProjectStorageUnavailable, match="registry unreadable"),
+    ):
+        asyncio.run(_upload_eval_results(ctx, [{"ok": True}]))
+
+    default_client.get_object.assert_not_called()
+    default_client.put_object.assert_not_called()
+
+
 def test_eval_results_record_sha256():
     ctx = _ctx()
     ctx.bench = [
