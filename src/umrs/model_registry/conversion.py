@@ -440,7 +440,10 @@ class ConversionPipeline:
             config = conversion_type
             conversion_type = config.conversion_type
             cls._validate_conversion_parameters(config)
-            if conversion_type == ConversionType.MERGE_LORA:
+            if conversion_type in {
+                ConversionType.MERGE_LORA,
+                ConversionType.MERGE_QLORA,
+            }:
                 cls._validate_lora_adapter_path(config)
 
         if conversion_type not in cls.SUPPORTED_CONVERSIONS:
@@ -468,7 +471,10 @@ class ConversionPipeline:
             ConversionType.GGUF_Q8_0,
         }:
             cls._validate_gguf_parameters(config)
-        elif config.conversion_type == ConversionType.MERGE_LORA:
+        elif config.conversion_type in {
+            ConversionType.MERGE_LORA,
+            ConversionType.MERGE_QLORA,
+        }:
             cls._validate_lora_parameters(config)
 
     @staticmethod
@@ -876,20 +882,35 @@ class ConversionPipeline:
                 "--type",
                 config.gguf_type,
             ]
-        elif config.conversion_type == ConversionType.MERGE_LORA:
-            return base_cmd + [
-                "merge-lora",
-                "--adapter",
-                config.lora_adapter_path or "",
-                "--scale",
-                str(config.lora_scale),
-            ]
+        elif config.conversion_type in {
+            ConversionType.MERGE_LORA,
+            ConversionType.MERGE_QLORA,
+        }:
+            return base_cmd + cls._merge_command_arguments(config)
         elif config.conversion_type == ConversionType.FP32_TO_FP16:
             return base_cmd + ["fp16"]
         elif config.conversion_type == ConversionType.FP32_TO_BF16:
             return base_cmd + ["bf16"]
         else:
             return base_cmd + [config.conversion_type.value]
+
+    @staticmethod
+    def _merge_command_arguments(config: ConversionConfig) -> list[str]:
+        if config.conversion_type == ConversionType.MERGE_LORA:
+            return [
+                "merge-lora",
+                "--adapter",
+                config.lora_adapter_path or "",
+                "--scale",
+                str(config.lora_scale),
+            ]
+        return [
+            "merge_qlora",
+            "--adapter_path",
+            config.lora_adapter_path or "",
+            "--lora_scale",
+            str(config.lora_scale),
+        ]
 
     @classmethod
     def generate_offline_command(
@@ -908,6 +929,9 @@ class ConversionPipeline:
             raise ValueError("an explicit converter_executable is required")
 
         conversion_args = cls.generate_container_command(config)[3:]
+        output_flag = "--output"
+        if config.conversion_type == ConversionType.MERGE_QLORA:
+            output_flag = "--output_path"
         digest = _validated_sha256(source_sha256, "source_sha256")
         if not isinstance(source_path, (str, Path)) or not str(source_path).strip():
             raise ValueError("source_path must be a non-empty local path")
@@ -919,7 +943,7 @@ class ConversionPipeline:
             *conversion_args,
             "--input",
             str(source_path),
-            "--output",
+            output_flag,
             str(output_dir),
             "--source-sha256",
             digest,
