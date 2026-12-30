@@ -6917,10 +6917,14 @@ def _enqueue_named_graph_ingest(
     artifact ids; a refusal is on record there (a failed job on the run's
     receipt), and a retry of it writes everything.
     """
+    from umrs.shared.storage.project_storage import project_s3_config
+
+    bound = project_s3_config(project_id)
+    bucket = bound.bucket if bound is not None else _resolve_bucket()
     unique = {ref.get("content_hash") or ref.get("sha256") or "": ref for ref in refs}
     ingest_job_id = _enqueue_ingest_job(
         list(unique.values()),
-        _resolve_bucket(),
+        bucket,
         project_id,
         user_id,
         job,
