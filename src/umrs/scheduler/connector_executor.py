@@ -162,6 +162,8 @@ class ConnectorSyncExecutor:
                 reason="max_runs exhausted",
             )
 
+        # Record the attempt before configuration or runner failures can return.
+        self._store.mark_run(sched.schedule_id)
         config = _build_config(sched, registry)
         if isinstance(config, str):  # build failed → error reason
             return ExecutorResult(
@@ -183,7 +185,6 @@ class ConnectorSyncExecutor:
         report = self._runner.run(connector, config, ingest=ingest)
         reason_of_status = report.status
         status = "ok" if reason_of_status in ("ok", "skipped_disabled") else "error"
-        self._store.mark_run(sched.schedule_id)
         return ExecutorResult(
             schedule_id=sched.schedule_id,
             schedule_name=sched.name,

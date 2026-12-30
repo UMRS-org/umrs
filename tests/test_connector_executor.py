@@ -116,6 +116,58 @@ def test_tick_marks_runs():
     assert store.get(sched.schedule_id).last_run is not None
 
 
+def _assert_attempt_state(store, schedules, last_run, run_count):
+    for sched in schedules:
+        persisted = store.get(sched.schedule_id)
+        assert persisted.last_run == last_run
+        assert persisted.run_count == run_count
+
+
+def test_tick_marks_failed_connector_attempts():
+    runner_failure = _spec(name="runner-failure", cron="* * * * *")
+    config_failure = _spec(
+        name="config-failure",
+        cron="* * * * *",
+        job_config={"type": "not-a-connector"},
+    )
+    store = _store_with(runner_failure, config_failure)
+
+    class RaisingRunner(_RecordingRunner):
+        def run(self, connector, config, ingest=None):
+            super().run(connector, config, ingest=ingest)
+            raise RuntimeError("runner defect")
+
+    runner = RaisingRunner()
+    executor = ConnectorSyncExecutor(store, runner)
+    first_tick = _NOW.replace(second=10)
+    second_tick = _NOW.replace(second=40)
+    next_minute = second_tick + timedelta(minutes=1)
+
+    with patch("umrs.scheduler.datetime") as scheduler_datetime:
+        scheduler_datetime.now.return_value = first_tick
+        first_summary = executor.tick(now=first_tick)
+
+        assert (first_summary.due, first_summary.syncs_error) == (2, 2)
+        assert runner.calls == [("runner-failure", "filesystem")]
+        _assert_attempt_state(store, (runner_failure, config_failure), first_tick, 1)
+
+        scheduler_datetime.now.return_value = second_tick
+        second_summary = executor.tick(now=second_tick)
+
+        assert (second_summary.due, second_summary.syncs_error) == (0, 0)
+        assert len(runner.calls) == 1
+
+        scheduler_datetime.now.return_value = next_minute
+        retry_summary = executor.tick(now=next_minute)
+
+    assert (retry_summary.due, retry_summary.syncs_error) == (2, 2)
+    assert runner.calls == [
+        ("runner-failure", "filesystem"),
+        ("runner-failure", "filesystem"),
+    ]
+    _assert_attempt_state(store, (runner_failure, config_failure), next_minute, 2)
+
+
 def test_tick_defers_due_schedules_beyond_the_configured_bound():
     schedules = [_spec(name=f"due-{index}") for index in range(3)]
     store = _store_with(*schedules)
