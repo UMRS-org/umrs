@@ -222,6 +222,21 @@ def test_file_backed_prompt_rows_obey_inline_cap():
         load("\n".join([*lines, "one prompt too many"]))
 
 
+@pytest.mark.parametrize(
+    "row",
+    [{}, {"prompt": 42}],
+    ids=["missing-prompt", "non-string-prompt"],
+)
+def test_prompt_file_rejects_object_without_prompt(row):
+    body = MagicMock()
+    body.read.return_value = json.dumps(row).encode("utf-8")
+    client = MagicMock()
+    client.get_object.return_value = {"Body": body}
+
+    with pytest.raises(ValueError, match="object rows must contain a string prompt"):
+        _read_prompts_from_s3("s3://prompt-bucket/prompts.jsonl", client)
+
+
 class TestSpecValidation:
     def test_file_backed_prompt_bytes_are_bounded(self):
         max_bytes = 1024 * 1024
