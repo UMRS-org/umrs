@@ -52,6 +52,7 @@ ANSWER_KEYS = [
     "gpu_devices",
     "gpus",
     "interconnect",
+    "isolation",
     "memory",
     "scratch",
 ]
@@ -110,6 +111,27 @@ chunk = b"y" * 65535 + b"\\n"
 while True:
     os.write(1, chunk)
 """
+#: A namespace tool: it writes down what it was asked for, prints text the
+#: answer must never hold on both streams, and makes nothing.
+PROBE_TOOL = """#!/bin/sh
+printf '%s\\n' "$*" > "{state}/{name}.args"
+echo '{hostile}'
+echo '{hostile}' >&2
+exit {code}
+"""
+HOSTILE = "planted-yes /home/planted-user $(id) <script> planted-probe-text"
+
+
+class Accounts:
+    """The account table of the fake node: every uid has *home*."""
+
+    def __init__(self, home) -> None:
+        self.home = home
+
+    def getpwuid(self, _uid):
+        if self.home is None:
+            raise KeyError("no such account")
+        return type("Entry", (), {"pw_dir": self.home})()
 
 
 def _load():
@@ -132,8 +154,11 @@ class Node:
         self.state = tmp_path / "state"
         self.work = tmp_path / "work"
         self.scratch = tmp_path / "scratch"
-        for path in (self.tree, self.bin, self.state, self.scratch, self.work / "reply"):
+        self.home = tmp_path / "account-home"
+        places = (self.tree, self.bin, self.state, self.scratch, self.home, self.work / "reply")
+        for path in places:
             path.mkdir(parents=True, mode=0o700)
+        monkeypatch.setattr(survey, "pwd", Accounts(str(self.home)))
         for name, place in LOCATIONS.items():
             monkeypatch.setattr(survey, name, str(self.tree / place))
         monkeypatch.setattr(survey, "SCRATCH_PATH", str(self.scratch))
@@ -172,6 +197,20 @@ class Node:
             f'printf \'%s\\n\' "$*" "$LC_ALL" > "{{state}}/{name}.args"\n'
             f'/bin/cat "{{state}}/{name}.out"\nexit {rc}\n',
         )
+
+    def probe_tools(self, bwrap=0, unshare=0, mount=0) -> None:
+        """The namespace tools, each exiting with its code (None: absent)."""
+        for name, code in (("bwrap", bwrap), ("unshare", unshare), ("mount", mount)):
+            if code is not None:
+                text = PROBE_TOOL.format(state=self.state, name=name, code=code, hostile=HOSTILE)
+                (self.bin / name).write_text(text)
+                (self.bin / name).chmod(0o755)
+
+    def asked(self, name: str):
+        """The arguments the fake tool *name* was run with; None when it
+        was not run."""
+        path = self.state / f"{name}.args"
+        return path.read_text().split() if path.exists() else None
 
     def nvidia_proc(self, cards: int = 2, information: str = GPU_INFORMATION) -> None:
         self.file("proc/driver/nvidia/version", NVRM)
@@ -298,6 +337,7 @@ def test_only_the_standard_library_is_imported():
     assert names == [
         "json",
         "os",
+        "pwd",
         "re",
         "selectors",
         "shutil",
@@ -374,7 +414,7 @@ def test_a_cpu_model_outside_the_charset_is_left_empty_and_counted(node, model):
 def test_a_node_without_kernel_tables_still_answers(node):
     answer = node.answer()
     assert sorted(answer) == ANSWER_KEYS
-    assert (answer["format"], answer["collector"]) == (1, "slurm-node/1")
+    assert (answer["format"], answer["collector"]) == (1, "slurm-node/2")
     assert answer["cpu"] == {
         "arch": os.uname().machine,
         "model": "",
@@ -601,6 +641,134 @@ def test_a_scratch_that_does_not_exist_is_an_error_of_the_part(node, monkeypatch
     assert (answer["scratch"], "scratch" in answer["errors"]) == ([], True)
 
 
+# ── isolation ────────────────────────────────────────────────────────────────
+
+NO_NAMESPACE = {"bwrap": False, "unshare": False}
+
+
+def _bwrap_argv(home) -> list:
+    return ["--unshare-user", "--ro-bind", "/", "/", "--tmpfs", os.path.realpath(str(home))] + [
+        "/bin/true"
+    ]
+
+
+def _unshare_argv(node: Node, home) -> list:
+    mount = [str(node.bin / "mount"), "-n", "-i", "-t", "tmpfs", "tmpfs"]
+    return ["--user", "--map-root-user", "--mount", *mount, os.path.realpath(str(home))]
+
+
+def test_both_tools_make_a_namespace_that_covers_the_accounts_home(node, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home-of-the-environment"))
+    node.probe_tools()
+    answer = node.answer()
+    assert (answer["isolation"], answer["errors"]) == (
+        {"bwrap": True, "unshare": True},
+        ["cpu", "memory"],
+    )
+    assert node.asked("bwrap") == _bwrap_argv(node.home)
+    assert node.asked("unshare") == _unshare_argv(node, node.home)
+    # ``mount`` is the command ``unshare`` runs: the collector never runs it.
+    assert node.asked("mount") is None
+
+
+@pytest.mark.parametrize(
+    ("tools", "made"),
+    [
+        ({"unshare": None}, (True, False)),
+        ({"bwrap": None}, (False, True)),
+        ({"bwrap": 1}, (False, True)),
+        ({"unshare": 125}, (True, False)),
+        ({"mount": None}, (True, False)),
+        ({"bwrap": 2, "unshare": 1}, (False, False)),
+        ({"bwrap": None, "unshare": None, "mount": None}, (False, False)),
+    ],
+    ids=["no-unshare", "no-bwrap", "bwrap-fails", "unshare-fails", "no-mount", "both-fail", "none"],
+)
+def test_a_tool_that_is_absent_or_fails_is_a_measured_no(node, tools, made):
+    node.probe_tools(**tools)
+    answer = node.answer()
+    assert answer["isolation"] == {"bwrap": made[0], "unshare": made[1]}
+    assert "isolation" not in answer["errors"]
+
+
+def test_a_tool_that_hangs_is_a_measured_no_and_leaves_nothing_behind(node, monkeypatch):
+    node.probe_tools(bwrap=None)
+    node.script("bwrap", SLEEPER)
+    monkeypatch.setattr(survey, "COMMAND_TIMEOUT", 4.0)
+    answer = node.answer()
+    assert (answer["isolation"], "isolation" in answer["errors"]) == (
+        {"bwrap": False, "unshare": True},
+        False,
+    )
+    assert _is_gone(node.pid("parent"))
+    assert _is_gone(node.pid("child"))
+
+
+@pytest.mark.parametrize("codes", [(0, 0), (1, 0), (3, 4)], ids=["made", "one", "neither"])
+def test_what_a_tool_prints_never_reaches_the_answer(node, codes):
+    node.probe_tools(bwrap=codes[0], unshare=codes[1])
+    code, text = node.reply()
+    answer = json.loads(text)
+    private = [*HOSTILE.split(), str(node.home), os.path.realpath(str(node.home)), "account-home"]
+    assert (code, answer["isolation"]) == (0, {"bwrap": codes[0] == 0, "unshare": codes[1] == 0})
+    assert [type(value) for value in answer["isolation"].values()] == [bool, bool]
+    assert _found(private, text) == []
+
+
+def test_a_tool_that_floods_its_output_is_a_measured_no(node, monkeypatch):
+    node.probe_tools()
+    monkeypatch.setattr(survey, "MAX_OUTPUT", 16)
+    answer = node.answer()
+    assert (answer["isolation"], "isolation" in answer["errors"]) == (NO_NAMESPACE, False)
+
+
+def test_a_probe_that_is_not_tried_for_lack_of_time_is_an_error_of_the_part(node, monkeypatch):
+    node.probe_tools()
+    monkeypatch.setattr(survey, "COMMANDS_BUDGET", 0.0)
+    answer = node.answer()
+    assert (answer["isolation"], "isolation" in answer["errors"]) == (NO_NAMESPACE, True)
+    assert (node.asked("bwrap"), node.asked("unshare")) == (None, None)
+
+
+def test_absent_tools_are_a_measured_no_even_when_no_time_is_left(node, monkeypatch):
+    monkeypatch.setattr(survey, "COMMANDS_BUDGET", 0.0)
+    answer = node.answer()
+    assert (answer["isolation"], "isolation" in answer["errors"]) == (NO_NAMESPACE, False)
+
+
+@pytest.mark.parametrize(
+    "home", [None, "", "relative/home", "/", "{tmp}/absent", "{tmp}/a-file"], ids=range(6)
+)
+def test_without_a_home_directory_to_cover_nothing_is_tried(node, tmp_path, monkeypatch, home):
+    (tmp_path / "a-file").write_text("")
+    node.probe_tools()
+    listed = home if home is None else home.format(tmp=tmp_path)
+    monkeypatch.setattr(survey, "pwd", Accounts(listed))
+    answer = node.answer()
+    assert (answer["isolation"], "isolation" in answer["errors"]) == (NO_NAMESPACE, True)
+    assert (node.asked("bwrap"), node.asked("unshare")) == (None, None)
+
+
+def test_a_home_that_is_a_link_is_covered_where_it_leads(node, tmp_path, monkeypatch):
+    (tmp_path / "linked-home").symlink_to(node.home)
+    node.probe_tools()
+    monkeypatch.setattr(survey, "pwd", Accounts(str(tmp_path / "linked-home")))
+    assert node.answer()["isolation"] == {"bwrap": True, "unshare": True}
+    assert node.asked("bwrap") == _bwrap_argv(node.home)
+
+
+def test_the_probe_arguments_are_fixed_and_no_shell_is_named():
+    fixed = (survey.BWRAP_BEFORE_HOME, survey.PROBE_COMMAND, survey.UNSHARE_ARGS)
+    assert fixed == (
+        ("--unshare-user", "--ro-bind", "/", "/", "--tmpfs"),
+        "/bin/true",
+        ("--user", "--map-root-user", "--mount"),
+    )
+    assert survey.MOUNT_TMPFS_ARGS == ("-n", "-i", "-t", "tmpfs", "tmpfs")
+    source = SURVEY.read_text()
+    assert _found(["shell=", "os.system", "/bin/sh", "bash", "popen("], source) == []
+
+
 # ── the size of the reply ────────────────────────────────────────────────────
 
 
@@ -776,4 +944,4 @@ def test_the_reply_carries_no_path_no_hostname_and_no_environment_value(
     paths = [str(home), str(tmp_path), os.path.realpath(str(tmp_path)), "svc-account"]
     private = [PLANTED, "planted", "job-tmp", "ibp94s0f0", "ens5f0", "0c:42", *paths]
     assert (code, _found(private + _hostnames(), shown + scratch[0]["type"])) == (0, [])
-    assert "/" not in shown.replace("slurm-node/1", "")
+    assert "/" not in shown.replace("slurm-node/2", "")

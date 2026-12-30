@@ -18,6 +18,15 @@ answers a second survey (:func:`compute_targets` names the jobs,
 entry per partition holds what one node of it answered, or why it was not
 measured.
 
+A ``slurm-node/2`` answer adds the part ``isolation``: two booleans that say
+whether bubblewrap and ``unshare`` each made a new user and mount namespace
+with the home directory covered (ADR-141, amendment of 2026-12-30). The
+facts hold the part only when the node sent exactly that; a
+``slurm-node/1`` answer has none, and no ``isolation`` key means unknown,
+never "no". It is an added optional key of the facts: the record format
+stays 2, and the part is kept, cleared and digested with the other facts.
+Like every measured fact it grants nothing.
+
 :func:`build_record` joins all of it into the one dated record a site keeps.
 :func:`with_measured` and :func:`with_not_measured` give the record with one
 partition's entry set.
@@ -68,7 +77,11 @@ MAX_INTERCONNECT_ROWS = 16
 MAX_SCRATCH_ROWS = 1
 
 SURVEY_PARTS = ("scheduler", "partitions", "modules", "tools", "filesystems")
-COMPUTE_PARTS = ("cpu", "memory", "gpus", "interconnect", "scratch")
+COMPUTE_PARTS = ("cpu", "memory", "gpus", "interconnect", "scratch", "isolation")
+#: The tools the ``isolation`` part of a compute answer names, each with a
+#: boolean.
+ISOLATION_TOOLS = ("bwrap", "unshare")
+_ISOLATION = "isolation"
 #: Why a partition has no fresh measurement. After a soft reason the facts
 #: measured earlier are kept; a hard reason clears the entry.
 SOFT_REASONS = ("queue", "timeout", "unreachable", "interrupted", "unavailable")
@@ -580,6 +593,32 @@ def _scratch(raw: Any, _tally: _Tally) -> dict[str, Any] | None:
     return row
 
 
+def _isolation(value: Any) -> dict[str, bool] | None:
+    """The isolation part when *value* is exactly one boolean under each
+    name of ``ISOLATION_TOOLS``; None for anything else."""
+    if not isinstance(value, dict) or set(value) != set(ISOLATION_TOOLS):
+        return None
+    if not all(isinstance(value[name], bool) for name in ISOLATION_TOOLS):
+        return None
+    return {name: value[name] for name in ISOLATION_TOOLS}
+
+
+def _add_isolation(answer: dict[str, Any], data: dict[str, Any], tally: _Tally) -> None:
+    """Put the isolation part of *data* into *answer*. Without the key (a
+    ``slurm-node/1`` answer) nothing is added: the facts then say nothing
+    about isolation. A value that is not the part is left out, counted, and
+    named in the answer's errors."""
+    if _ISOLATION not in data:
+        return
+    part = _isolation(data[_ISOLATION])
+    if part is not None:
+        answer[_ISOLATION] = part
+        return
+    tally.drop()
+    named = {*answer["errors"], _ISOLATION}
+    answer["errors"] = [name for name in COMPUTE_PARTS if name in named]
+
+
 def _names_no_python(errors: Any) -> bool:
     return isinstance(errors, list) and any(
         isinstance(item, str) and item == _NO_PYTHON for item in errors
@@ -593,7 +632,10 @@ def checked_compute_survey(raw: bytes | str | dict) -> dict:
 
     A value of the wrong type, outside its charset or list, or beyond its
     cap is dropped or blanked and added to ``dropped_rows``. GPU rows and
-    interconnect rows are ordered by their own values. Raises
+    interconnect rows are ordered by their own values. The answer has an
+    ``isolation`` key only when the node sent exactly two booleans under
+    ``bwrap`` and ``unshare``; anything else under that key is dropped,
+    counted and named in ``errors``. Raises
     :class:`CheckupError` when *raw* is not a JSON object of format 1 or is
     larger than ``MAX_COMPUTE_BYTES`` (bytes, or a text's UTF-8 bytes; a
     dict is taken as bounded by its caller), and :class:`NoUsablePython`, before
@@ -621,6 +663,7 @@ def checked_compute_survey(raw: bytes | str | dict) -> dict:
         "dropped_rows": _reported(data, "dropped_rows", tally),
         "errors": _errors(data.get("errors"), tally, COMPUTE_PARTS),
     }
+    _add_isolation(answer, data, tally)
     answer["dropped_rows"] = min(_MAX_COUNT, answer["dropped_rows"] + tally.dropped)
     return answer
 
@@ -1173,6 +1216,7 @@ __all__ = [
     "COMPUTE_PARTS",
     "FLAG_KEYS",
     "HARD_REASONS",
+    "ISOLATION_TOOLS",
     "MAX_COMPUTE_BYTES",
     "MAX_COMPUTE_TARGETS",
     "NOT_MEASURED_REASONS",
