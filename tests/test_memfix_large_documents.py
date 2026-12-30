@@ -142,6 +142,24 @@ def _pptx(image_side: int) -> bytes:
     return out.getvalue()
 
 
+def _pptx_with_expanded_slide() -> bytes:
+    """Keep a valid deck, but make one slide XML part expand past the caps."""
+    output = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(_pptx(256))) as source, zipfile.ZipFile(
+        output, "w"
+    ) as target:
+        for info in source.infolist():
+            data = source.read(info)
+            if info.filename == "ppt/slides/slide1.xml":
+                marker = b"<a:t>Graphene membranes</a:t>"
+                assert marker in data
+                data = data.replace(
+                    marker, b"<a:t>" + b"x" * (32 * 1024) + b"</a:t>", 1
+                )
+            target.writestr(info, data)
+    return output.getvalue()
+
+
 def _source(name: str) -> dict[str, Any]:
     return {"artifact_id": "art-1", "source_ref": _KEY[1], "metadata": {"source_name": name}}
 
@@ -301,6 +319,19 @@ def _assert_bounded_office_reads(reads: list[tuple[int, int]], cap: int) -> None
     assert sum(length for _size, length in reads) <= cap + 1
 
 
+def _assert_bounded_pptx_reads(
+    reads: list[tuple[str, int, int]], member_cap: int, total_cap: int
+) -> None:
+    assert reads
+    read_cap = min(member_cap, total_cap)
+    assert all(0 <= size <= read_cap + 1 for _name, size, _length in reads)
+    slide_reads = [
+        length for name, _size, length in reads if name == "ppt/slides/slide1.xml"
+    ]
+    assert sum(slide_reads) <= member_cap + 1
+    assert sum(length for _name, _size, length in reads) <= total_cap + 1
+
+
 @pytest.mark.parametrize("kind", ["docx", "xlsx"])
 @pytest.mark.parametrize("budget", ["member", "aggregate"])
 def test_office_zip_member_over_uncompressed_cap_is_refused(
@@ -329,6 +360,39 @@ def test_office_zip_member_over_uncompressed_cap_is_refused(
     _assert_permanent_office_refusal(result)
     cap = min(member_cap, total_cap)
     _assert_bounded_office_reads(reads, cap)
+
+
+@pytest.mark.parametrize(
+    ("member_cap", "total_cap"),
+    [(16 * 1024, 1024 * 1024), (64 * 1024, 96 * 1024)],
+    ids=["member", "aggregate"],
+)
+def test_pptx_xml_member_over_uncompressed_cap_is_refused(
+    small_cap, monkeypatch, member_cap, total_cap
+):
+    content = _pptx_with_expanded_slide()
+    monkeypatch.setenv(oe._OFFICE_XML_MEMBER_MAX_ENV, str(member_cap))
+    monkeypatch.setenv(oe._OFFICE_XML_TOTAL_MAX_ENV, str(total_cap))
+    reads = []
+    real_read = zipfile.ZipExtFile.read
+
+    def record_read(self, size=-1):
+        data = real_read(self, size)
+        reads.append((self.name, size, len(data)))
+        return data
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", record_read)
+    monkeypatch.setattr(ka, "_embed_read_bytes", lambda: 1024)
+    result = ka.KnowledgeEmbedResult()
+    assert (
+        ka._embed_bytes(
+            _source("expanding.pptx"), _S3({_KEY: content}), "kb", result
+        )
+        is None
+    )
+
+    _assert_permanent_office_refusal(result)
+    _assert_bounded_pptx_reads(reads, member_cap, total_cap)
 
 
 def test_a_pdf_with_no_text_past_read_cap_fails_by_name(small_cap):
