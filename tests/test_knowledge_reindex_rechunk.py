@@ -30,6 +30,7 @@ from umrs.knowledge.embedding_metadata import (
     EmbeddingMetadataError,
     select_stale_artifacts,
 )
+from umrs.knowledge.embedding_spaces import EmbeddingSpace
 from umrs.knowledge.graph_registry import default_graph_id
 from umrs.knowledge.retrieval.expand import neighbour_id
 from umrs.knowledge.retrieval.hydrate import stored_text
@@ -38,6 +39,22 @@ from umrs.knowledge.retrieval.types import Candidate
 MODEL = "/srv/models/e5-base-v2"
 CAP_ENV = "UMRS_KNOWLEDGE_EMBED_MAX_CHUNKS"
 SCHEME_ENV = "UMRS_KNOWLEDGE_CHUNK_SCHEME"
+
+
+@pytest.fixture(autouse=True)
+def _single_modality_space(monkeypatch):
+    monkeypatch.setattr(
+        reindex.embedding_space_store,
+        "list_spaces",
+        lambda _conn: [
+            EmbeddingSpace(
+                space_id="e5_base_v2",
+                model_name=MODEL,
+                dimension=1024,
+                legacy_names=("e5-base-v2",),
+            )
+        ],
+    )
 
 
 @pytest.fixture(autouse=True)

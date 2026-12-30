@@ -15,6 +15,7 @@ from umrs.jobs.reindex import (
     validate_knowledge_reindex_spec,
 )
 from umrs.knowledge.embedding_metadata import EmbeddingMetadataError
+from umrs.knowledge.embedding_spaces import EmbeddingSpace
 
 SPEC = {
     "target_model": "bge-m3",
@@ -24,6 +25,22 @@ SPEC = {
     "embedding_dim": 1024,
     "batch_limit": 250,
 }
+
+
+@pytest.fixture(autouse=True)
+def _single_modality_space(monkeypatch):
+    monkeypatch.setattr(
+        reindex.embedding_space_store,
+        "list_spaces",
+        lambda _conn: [
+            EmbeddingSpace(
+                space_id="bge_m3",
+                model_name="/srv/models/bge-m3",
+                dimension=1024,
+                legacy_names=("bge-m3",),
+            )
+        ],
+    )
 
 
 # ── payload contract ──────────────────────────────────────────────────────

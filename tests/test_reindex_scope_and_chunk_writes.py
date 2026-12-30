@@ -37,6 +37,7 @@ from umrs.knowledge.embedding_metadata import (
     EmbeddingMetadataError,
     select_stale_artifacts,
 )
+from umrs.knowledge.embedding_spaces import EmbeddingSpace
 from umrs.knowledge.graph_registry import default_graph_id
 
 MODEL = "/srv/models/e5-base-v2"
@@ -47,6 +48,22 @@ SPEC = {
     "table": "knowledge_node_embeddings",
     "batch_limit": 50,
 }
+
+
+@pytest.fixture(autouse=True)
+def _single_modality_space(monkeypatch):
+    monkeypatch.setattr(
+        reindex.embedding_space_store,
+        "list_spaces",
+        lambda _conn: [
+            EmbeddingSpace(
+                space_id="e5_base_v2",
+                model_name=MODEL,
+                dimension=1024,
+                legacy_names=("e5-base-v2",),
+            )
+        ],
+    )
 
 
 @pytest.fixture(autouse=True)
