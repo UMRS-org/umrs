@@ -240,6 +240,7 @@ class AuditStore:
         until: float = 0.0,
         outcome: str = "",
         limit: int = 50,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         """Query persisted audit events with indexed filters.
 
@@ -250,7 +251,8 @@ class AuditStore:
         until : float
             Unix timestamp upper bound (inclusive).
 
-        Returns most-recent-first, limited to ``limit`` rows.
+        Returns most-recent-first, skipping ``offset`` rows and limited to
+        ``limit`` rows.
         """
         # (clause, active, bound value) — one row per indexed filter.
         filters = (
@@ -266,12 +268,13 @@ class AuditStore:
         where = " AND ".join(clause for clause, _ in active) or "TRUE"
         params: list[Any] = [value for _, value in active]
         params.append(min(limit, 500))
+        params.append(offset)
 
         sql = (
             f"SELECT event_id, schema_version, ts, event, actor, project_id, "
             f"request_id, venue, outcome, scope, details "
             f"FROM audit_events WHERE {where} "
-            f"ORDER BY ts DESC LIMIT %s"
+            f"ORDER BY ts DESC, event_id DESC LIMIT %s OFFSET %s"
         )
 
         def _select(cur) -> list[Any]:

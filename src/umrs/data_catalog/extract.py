@@ -77,7 +77,7 @@ def _extract_structured(filename: str, content: bytes) -> tuple[str, list[str]]:
         delimiter = "\t" if lower.endswith(".tsv") else ","
         try:
             reader = csv.reader(io.StringIO(text), delimiter=delimiter)
-            rows = list(reader)
+            rows = list(itertools.islice(reader, 201))
             if rows:
                 header = rows[0][:12]
                 tags.extend(header)

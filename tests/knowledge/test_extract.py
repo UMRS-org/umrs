@@ -526,6 +526,31 @@ def test_resolve_extraction_content_passthrough_plain_text():
     assert resolve_extraction_content("notes.txt", content) == content
 
 
+def test_resolve_extraction_content_bridges_docx_and_xlsx(monkeypatch):
+    """ZIP-based Word and spreadsheet bytes should use catalog extraction."""
+    payloads = {
+        "report.docx": b"PK\x03\x04docx binary payload",
+        "results.xlsx": b"PK\x03\x04xlsx binary payload",
+    }
+    scientific_text = "The goal of this paper is to demonstrate Office bridging: β."
+    calls = []
+
+    def fake_extract_content(filename, content):
+        calls.append((filename, content))
+        return "summary", scientific_text, []
+
+    monkeypatch.setattr(
+        "umrs.data_catalog.extract.extract_content",
+        fake_extract_content,
+    )
+
+    for filename, content in payloads.items():
+        resolved = resolve_extraction_content(filename, content)
+        assert resolved == scientific_text.encode("utf-8")
+
+    assert calls == list(payloads.items())
+
+
 def test_resolve_extraction_content_bridges_binary_pdf(monkeypatch):
     """Binary PDF bytes should be replaced with catalog-extracted text."""
     pdf_bytes = b"%PDF-1.4\n% binary junk that is not valid pdf structure"

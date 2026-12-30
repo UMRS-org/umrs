@@ -82,6 +82,42 @@ def test_extract_json_summary():
     assert "experiment" in tags or summary
 
 
+def test_csv_extraction_stops_after_retained_rows(monkeypatch):
+    content = (
+        "name,value\n"
+        + "".join(f"row-{index},{index}\n" for index in range(250))
+    ).encode()
+    real_reader = extraction.csv.reader
+
+    def guarded_reader(*args, **kwargs):
+        for index, row in enumerate(real_reader(*args, **kwargs)):
+            if index >= 201:
+                raise AssertionError("consumed a row beyond the retention prefix")
+            yield row
+
+    monkeypatch.setattr(extraction.csv, "reader", guarded_reader)
+
+    _, text, tags = extract_content("catalog.csv", content)
+
+    assert text == "name,value\n" + "\n".join(
+        f"row-{index},{index}" for index in range(199)
+    )
+    assert tags == [
+        "name",
+        "value",
+        "row-0",
+        "row-1",
+        "row-2",
+        "row-3",
+        "row-4",
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+    ]
+
+
 def _pptx_bytes(slide_text: str = "", notes_text: str = "") -> bytes:
     from pptx import Presentation
     from pptx.util import Inches

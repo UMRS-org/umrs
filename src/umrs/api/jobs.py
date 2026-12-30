@@ -37,6 +37,7 @@ from ..jobs.job_events import (
     stamp_origin_session,
     valid_session_id,
 )
+from ..jobs.manifest import without_host_name
 from ..jobs.models import (
     Job,
     JobAttempt,
@@ -51,6 +52,7 @@ from ..jobs.read_query import (
     position_to_fields,
 )
 from ..jobs.read_summary import fold_summary
+from ..jobs.service import validate_embedding_batch_spec
 from ..jobs.store import (
     DuplicateJobError,
     InvalidTransitionError,
@@ -286,12 +288,16 @@ def _enforce_spec_shape(
     spec: dict[str, Any],
     fan_out_jobs: list[dict[str, Any]] | None,
 ) -> None:
-    """400 for an ``object_verify`` spec (parent or fan-out child) its lane
-    would refuse anyway: refused at submit, not after a stored job's
-    retries (review of MB-S2c, 2026-11-27)."""
+    """400 for a spec (parent or fan-out child) its lane would refuse anyway."""
     from ..jobs.object_verify import validate_spec
 
     for target_type, target_spec in _spec_targets(job_type, spec, fan_out_jobs):
+        if target_type == JobType.EMBEDDING_BATCH:
+            try:
+                validate_embedding_batch_spec(target_spec)
+            except (TypeError, ValueError) as exc:
+                raise_typed(PlatformError.jobs("bad_request", str(exc)), cause=exc)
+            continue
         if target_type != JobType.OBJECT_VERIFY:
             continue
         try:
@@ -421,12 +427,15 @@ class JobSpec(BaseModel):
     """Job specification - parameters for the job."""
 
     # Common fields
-    model: str | None = Field(None, description="Model name for inference jobs")
+    # EMBEDDING_BATCH also accepts model_name; its shared validator owns the
+    # type check so malformed specs receive the API's typed 400 response.
+    model: Any = Field(None, description="Model name for inference jobs")
     model_path: str | None = Field(None, description="Path to model files")
 
     # Data job fields
     dataset: str | None = Field(None, description="Dataset name/path for data jobs")
-    output_path: str | None = Field(None, description="Output path for results")
+    # The embedding backend accepts {path: ...} and {file: ...} path forms.
+    output_path: Any = Field(None, description="Output path for results")
 
     # Additional params (extensible)
     extra: dict[str, Any] | None = Field(
@@ -713,7 +722,8 @@ def _attempt_to_response(attempt: JobAttempt) -> AttemptResponse:
         exit_reason=attempt.exit_reason,
         log_uri=attempt.log_uri,
         status_detail=attempt.status_detail,
-        metrics=attempt.metrics,
+        # An older stored manifest holds the server's host name: not served.
+        metrics=without_host_name(attempt.metrics),
         created_at=attempt.created_at.isoformat(),
     )
 
@@ -798,8 +808,13 @@ async def create_job(
                 )
             )
 
-        # Build spec dict
-        spec = request.spec.model_dump(exclude_none=True)
+        # Build spec dict. For embedding jobs, retain explicitly supplied nulls
+        # so the shared validator sees the same contract as the backend; unset
+        # declared fields must not mask model_name or input/output aliases.
+        spec = request.spec.model_dump(
+            exclude_none=job_type != JobType.EMBEDDING_BATCH,
+            exclude_unset=job_type == JobType.EMBEDDING_BATCH,
+        )
         _enforce_dispatchable_targets(
             job_type,
             spec,
@@ -952,7 +967,6 @@ def _parse_status_filter(status_filter: str | None) -> JobStatus | None:
 # #216: job types accepted by JobType enum but with no dispatch backend on the
 # REST/scheduler path. Remove entries as backends land.
 _UNDISPATCHABLE_JOB_TYPES = {
-    JobType.EMBEDDING_BATCH,
     JobType.PIPELINE_RUN,
     # ADR-047 wave: executor classes that have no shipped backend YET.
     # BATCH_INFER graduated 2026-09-12 (c5061d43).

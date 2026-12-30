@@ -1085,6 +1085,7 @@ async def audit_trace(
     since: float = Query(0.0, description="Unix timestamp lower bound"),
     until: float = Query(0.0, description="Unix timestamp upper bound"),
     limit: int = Query(50, ge=1, le=500, description="Maximum results"),
+    offset: int = Query(0, ge=0, description="Number of matching events to skip"),
     _auth: None = Depends(require_authenticated),
     caller: CallerIdentity | None = Depends(get_caller),
 ):
@@ -1116,6 +1117,7 @@ async def audit_trace(
         since=since,
         until=until,
         limit=limit,
+        offset=offset,
     )
     return {
         "events": events,

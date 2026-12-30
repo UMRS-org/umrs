@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
@@ -138,3 +138,164 @@ def test_egress_audit_store_uses_configured_database(monkeypatch) -> None:
     assert len(items) == 1
     assert items[0].request_id == "22222222-2222-4222-8222-222222222222"
     assert items[0].agent_session_id == "not-a-uuid-session-id"
+
+
+def _paging_records() -> list[EgressAuditRecord]:
+    records = []
+    for index in range(8):
+        user_id, project_id = (
+            ("alice", "project-alpha")
+            if index % 2 == 0
+            else ("bob", "project-alpha")
+            if index % 4 == 1
+            else ("alice", "project-beta")
+        )
+        records.append(
+            EgressAuditRecord(
+                **_audit_payload(
+                    request_id=f"row-{index}",
+                    user_id=user_id,
+                    project_id=project_id,
+                    created_at=datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=index),
+                )
+            )
+        )
+    return records
+
+
+def _page_ids(store, offset: int) -> list[str]:
+    return [
+        item.request_id
+        for item in store.query(
+            user_id="alice",
+            project_id="project-alpha",
+            limit=2,
+            offset=offset,
+        )
+    ]
+
+
+def _assert_paging_pages(store, expected: list[str]) -> None:
+    first_page = _page_ids(store, 0)
+    second_page = _page_ids(store, 2)
+    assert first_page == expected[:2]
+    assert second_page == expected[2:]
+    assert first_page + second_page == expected
+    assert len(set(first_page + second_page)) == len(expected)
+
+
+def _assert_paging_route(memory_store, expected: list[str], monkeypatch) -> None:
+    monkeypatch.setattr(egress_audit, "_store", memory_store)
+    client = TestClient(_make_app())
+    response = client.get(
+        "/umrs/egress/audit",
+        params={
+            "user_id": "alice",
+            "project_id": "project-alpha",
+            "limit": 2,
+            "offset": 2,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["count"] == 2
+    assert [item["request_id"] for item in response.json()["items"]] == expected[2:]
+
+    first_page = client.get(
+        "/umrs/egress/audit",
+        params={"user_id": "alice", "project_id": "project-alpha", "limit": 2},
+    )
+    assert first_page.status_code == 200
+    assert [item["request_id"] for item in first_page.json()["items"]] == expected[:2]
+
+    negative = client.get("/umrs/egress/audit", params={"offset": -1})
+    assert negative.status_code == 422
+
+
+def test_egress_audit_pages_memory_and_database_results(monkeypatch) -> None:
+    for var in _DSN_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+    records = _paging_records()
+    expected = ["row-6", "row-4", "row-2", "row-0"]
+
+    monkeypatch.setattr(egress_audit, "_store", None)
+    memory_store = egress_audit.get_store()
+    memory_store._buffer.extend(records)
+
+    def db_row(record: EgressAuditRecord) -> tuple[Any, ...]:
+        return (
+            record.request_id,
+            record.user_id,
+            record.project_id,
+            record.agent_session_id,
+            record.tool_name,
+            record.destination_url,
+            record.destination_domain,
+            record.method,
+            record.payload_hash,
+            record.payload_size_bytes,
+            record.sensitivity_flags,
+            record.user_tags,
+            record.action,
+            record.deny_reason,
+            record.response_status,
+            record.response_size_bytes,
+            record.created_at,
+        )
+
+    class FakeCursor:
+        def __init__(self) -> None:
+            self.rows: list[tuple[Any, ...]] = []
+
+        def __enter__(self) -> FakeCursor:
+            return self
+
+        def __exit__(self, *exc_info: object) -> None:
+            return None
+
+        def execute(self, sql: str, params: list[Any]) -> None:
+            assert "user_id = %s" in sql
+            assert "project_id = %s" in sql
+            assert "ORDER BY created_at DESC LIMIT %s OFFSET %s" in sql
+            user_id, project_id, limit, offset = params
+            matches = [
+                record
+                for record in reversed(records)
+                if record.user_id == user_id and record.project_id == project_id
+            ]
+            self.rows = [db_row(record) for record in matches[offset : offset + limit]]
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return self.rows
+
+    class FakeConnection:
+        def __enter__(self) -> FakeConnection:
+            return self
+
+        def __exit__(self, *exc_info: object) -> None:
+            return None
+
+        def cursor(self) -> FakeCursor:
+            return FakeCursor()
+
+    database = SimpleNamespace(fail=False)
+
+    def connect(_url: str, **_kwargs: Any) -> FakeConnection:
+        if database.fail:
+            raise RuntimeError("database unavailable")
+        return FakeConnection()
+
+    monkeypatch.setenv("UMRS_DB_URL", "postgresql://audit-db.example/umrs")
+    monkeypatch.setitem(sys.modules, "psycopg2", SimpleNamespace(connect=connect))
+    database_store = egress_audit._EgressAuditStore()
+    assert database_store.db_enabled
+    # An empty fallback buffer makes these assertions exercise the database path.
+    assert not database_store._buffer
+
+    _assert_paging_pages(memory_store, expected)
+    _assert_paging_pages(database_store, expected)
+
+    database_store._buffer.extend(records)
+    database.fail = True
+    assert _page_ids(database_store, 2) == expected[2:]
+    _assert_paging_route(memory_store, expected, monkeypatch)
