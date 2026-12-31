@@ -1064,9 +1064,14 @@ class ConversionPipeline:
     @staticmethod
     def _verify_source_digest(source_path: str | Path, expected_sha256: str) -> None:
         """Verify the source bytes before allowing a converter to consume them."""
+        source = Path(source_path)
+        if source.is_symlink():
+            raise ConversionExecutionError(
+                "source_verification", "source file must not be a symbolic link"
+            )
         digest = hashlib.sha256()
         try:
-            with Path(source_path).open("rb") as source_file:
+            with source.open("rb") as source_file:
                 for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
                     digest.update(chunk)
         except (OSError, ValueError) as exc:
@@ -1089,6 +1094,10 @@ class ConversionPipeline:
     ) -> dict[str, Any]:
         """Accept a converter result only after its manifest and files verify."""
         try:
+            if manifest_path.is_symlink():
+                raise ConversionExecutionError(
+                    "manifest", "result manifest must not be a symbolic link"
+                )
             if manifest_path.stat().st_size > MAX_RESULT_MANIFEST_BYTES:
                 raise ConversionExecutionError(
                     "manifest",

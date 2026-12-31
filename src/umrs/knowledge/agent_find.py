@@ -265,7 +265,11 @@ def _attribute(ctx: TypingContext | None, name: Any, class_id: str | None) -> Te
 
 def _scalar_ok(datatype: str | None, value: Any) -> bool:
     if datatype in ("number", "integer"):
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and (not isinstance(value, float) or math.isfinite(value))
+        )
     if datatype == "boolean":
         return isinstance(value, bool)
     return isinstance(value, str) and len(value) <= VALUE_MAX

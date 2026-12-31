@@ -161,6 +161,15 @@ def test_where_terms_and_values_are_bounded_and_typed(
     assert word in _refused(where=tuple(predicates))
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_find_where_rejects_non_finite_numeric_values(value: float) -> None:
+    with pytest.raises(FindError, match="attribute's datatype"):
+        _plan(
+            class_name="r4:Video",
+            where=[Predicate("r4:frameRate", "eq", value)],
+        )
+
+
 def test_class_filter_is_closure_expanded_and_unknown_classes_refused() -> None:
     plan = _plan(class_name="r4:Asset")
     classes = plan.params[5]
