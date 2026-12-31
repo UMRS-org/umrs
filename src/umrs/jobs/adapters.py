@@ -2080,6 +2080,12 @@ def _source_import_backend() -> OrchestratorBackend:
     return SourceImportBackend()
 
 
+def _native_build_backend() -> OrchestratorBackend:
+    from .native_build import build_native_build_services
+
+    return build_native_build_services()["backend"]
+
+
 def _mcp_server_backend() -> OrchestratorBackend:
     from .mcp_server import build_mcp_server_services
 
@@ -2098,6 +2104,8 @@ _LAZY_BACKENDS: dict[JobType, Callable[[], OrchestratorBackend]] = {
     JobType.STEP_IMAGE_CHECK: _step_image_check_backend,
     # ADR-131 S-5: SOURCE_IMPORT hands one file to the transfer worker.
     JobType.SOURCE_IMPORT: _source_import_backend,
+    # ADR-141 slice 4: NATIVE_BUILD hands one signed build to the person's gate.
+    JobType.NATIVE_BUILD: _native_build_backend,
 }
 
 
@@ -2214,6 +2222,9 @@ def create_status_checker(
     from .source_import import SourceImportStatusChecker
 
     checker.register(JobType.SOURCE_IMPORT, SourceImportStatusChecker())
+    from .native_build import build_native_build_services
+
+    checker.register(JobType.NATIVE_BUILD, build_native_build_services()["checker"])
     checker.register(JobType.CLEANUP, CleanupStatusChecker(registry=registry))
 
     if include_model_download:

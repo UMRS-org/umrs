@@ -12,11 +12,24 @@ answers and exit codes, records every verb line and every stdin it got in
 - ``reply``: the reply object ``read-reply`` returns;
 - ``out``: ``{member: text}`` that ``collect-out`` streams;
 - ``nonce``: ``{"job_id", "state"}`` a ``lookup`` finds before any submit;
-- ``refuse_once``: ``{verb: [name, detail]}`` refuses that verb once (wave C).
+- ``refuse_once``: ``{verb: [name, detail]}`` refuses that verb once (wave C);
+- ``tail``: the text ``tail-log`` answers;
+- ``build``: how a signed build (gate v6) ends, one of ``built``, ``failed``
+  (with ``stage`` and ``exit_status``), ``TIMEOUT`` and ``no_namespace`` (the
+  job could make no isolated namespace and ended FAILED). It fills
+  ``states``, ``reply`` (the build report), ``out`` (the log, and the
+  artefact of a built one) and ``tail`` unless the plan names them.
+
+An intent or run spec is taken as sent, with or without ``plan_digest``: the
+double checks no schema. A build is submitted as step ``build`` with exactly
+``{"build": {"payload", "signature"}}`` and answers its ``build_id``; like
+the gate, ``read-reply`` and ``collect-out`` of a build that did not end
+COMPLETED refuse ``not_finished``.
 """
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -73,11 +86,102 @@ def _stage_in(state: dict, wd: str, data: bytes) -> int:
 
 def _submit(state: dict, wd: str, step: str, data: bytes) -> int:
     envelope = json.loads(data)
+    if "build" in envelope:
+        return _submit_build(state, wd, step, envelope)
+    if step == BUILD_STEP:
+        return _refuse("wrong_step", "step build takes a build message")
     record = state["wds"][wd]
     job_id = str(4000 + state["seq"])
     state["nonces"][f"{record['intent']}/{step}"] = {"wd": wd, "job_id": job_id, "state": "PENDING"}
     state["envelopes"].append(envelope)
     return _answer({"job_id": job_id, "wd": wd, "intent_id": record["intent"], "step": step, "log_head": {"n": 7, "h": "ab" * 32}})
+
+
+BUILD_STEP = "build"
+FATAL_NS = "[umrs-step] FATAL: no isolated build namespace could be made on node 0; nothing of the build ran"
+
+
+def build_report(outcome: str = "built", stage: str = "done", exit_status: int = 0) -> dict:
+    """A build report as the gate's job script writes it (contract 1.4)."""
+    return {
+        "v": 1,
+        "type": "build-report",
+        "isolation": "bwrap",
+        "node": 0,
+        "outcome": outcome,
+        "stage": stage,
+        "exit_status": exit_status,
+        "seconds": {"configure": 2, "build": 40, "install": 1, "package": 1},
+        "modules_loaded": ["gcc/13.2.0"],
+        "compilers": {
+            "c": {"name": "gcc", "version": "13.2.0"},
+            "cxx": {"name": "", "version": ""},
+            "fortran": {"name": "", "version": ""},
+        },
+        "tools": {"cmake": "3.27.4", "make": "4.3"},
+        "cpu": {"arch": "x86_64", "model": "Example CPU @ 2.0GHz", "cores": 8},
+        "module_init_sha256": "ab" * 32,
+        "dropped": 0,
+    }
+
+
+def _build_endings(plan: dict, bucket: str) -> dict:
+    """The four scripted endings of a build, by ``plan["build"]``."""
+    log = {f"{bucket}/build.log": "the build's log\n"}
+    stage, status = plan.get("stage", "build"), int(plan.get("exit_status", 2))
+    return {
+        "built": {
+            "states": ["RUNNING", "COMPLETED"],
+            "reply": build_report(),
+            "out": {**log, f"{bucket}/artefact/artefact.tar": "the artefact's bytes"},
+        },
+        "failed": {
+            "states": ["RUNNING", "COMPLETED"],
+            "reply": build_report("failed", stage, status),
+            "out": log,
+        },
+        "TIMEOUT": {"states": ["RUNNING", "TIMEOUT"], "tail": "make: still compiling"},
+        "no_namespace": {"states": ["FAILED"], "tail": FATAL_NS},
+    }
+
+
+def _scripted(plan: dict, state: dict) -> dict:
+    """*plan* with the defaults of its build ending (the plan's own keys win)."""
+    ending = plan.get("build")
+    if not ending:
+        return plan
+    return {**_build_endings(plan, state.get("build_bucket", "out"))[ending], **plan}
+
+
+def _final_state(plan: dict) -> str:
+    return (plan.get("states") or ["COMPLETED"])[-1]
+
+
+def _build_wd(state: dict, wd: str) -> bool:
+    return state["wds"].get(wd, {}).get("step") == BUILD_STEP
+
+
+def _submit_build(state: dict, wd: str, step: str, envelope: dict) -> int:
+    inner = envelope["build"]
+    if set(envelope) != {"build"} or set(inner) != {"payload", "signature"}:
+        return _refuse("bad_envelope", 'expected {"build": {"payload", "signature"}}')
+    if step != BUILD_STEP:
+        return _refuse("wrong_step", "a build message is submitted as step build")
+    record = state["wds"][wd]
+    body = json.loads(base64.b64decode(inner["payload"]))
+    job_id = str(4000 + state["seq"])
+    state["nonces"][f"{record['intent']}/{step}"] = {"wd": wd, "job_id": job_id, "state": "PENDING"}
+    state["envelopes"].append(envelope)
+    state["build_bucket"] = body["output_bucket"]
+    head = {"n": 7, "h": "ab" * 32}
+    return _answer({"job_id": job_id, "wd": wd, "step": step, "log_head": head, "build_id": record["intent"]})
+
+
+def _finished_only(state: dict, plan: dict, wd: str, answer) -> int:
+    """``read-reply`` / ``collect-out``: a build must have ended COMPLETED."""
+    if _build_wd(state, wd) and _final_state(plan) != "COMPLETED":
+        return _refuse("not_finished", f"job is {_final_state(plan)}")
+    return answer()
 
 
 def _status(state: dict, plan: dict, job_id: str) -> int:
@@ -101,18 +205,25 @@ def _collect_out(plan: dict) -> int:
     return 0
 
 
-def _usage(job_id: str) -> int:
-    return _answer({"jobs": [{"job_id": job_id, "state": "COMPLETED", "elapsed": "00:02:00", "alloc_tres": "cpu=1,gres/gpu=2"}]})
+def _usage(plan: dict, job_id: str) -> int:
+    row = {"job_id": job_id, "state": "COMPLETED", "elapsed": "00:02:00", "alloc_tres": "cpu=1,gres/gpu=2"}
+    if plan.get("build"):
+        row = {**row, "state": _final_state(plan), "alloc_tres": "cpu=4", "alloc_cpus": "4"}
+    return _answer({"jobs": [row]})
 
 
 def _dispatch(state: dict, plan: dict, verb: str, args: list[str], data: bytes) -> int:
+    plan = _scripted(plan, state)
+    wd = [*args, ""][0]
     simple = {
         "rmwd": lambda: _answer({"removed": True}),
         "cancel": lambda: _answer({"job_id": args[0], "cancelled": True}),
-        "tail-log": lambda: _answer({"tail": "the step's last words"}),
-        "read-reply": lambda: _answer(plan.get("reply") or {"status": "ok", "result": {"output_keys": []}}),
-        "collect-out": lambda: _collect_out(plan),
-        "usage": lambda: _usage(args[0]),
+        "tail-log": lambda: _answer({"tail": plan.get("tail", "the step's last words")}),
+        "read-reply": lambda: _finished_only(
+            state, plan, wd, lambda: _answer(plan.get("reply") or {"status": "ok", "result": {"output_keys": []}})
+        ),
+        "collect-out": lambda: _finished_only(state, plan, wd, lambda: _collect_out(plan)),
+        "usage": lambda: _usage(plan, args[0]),
         "sweep": lambda: _answer({"removed": [], "kept": 0, "pruned": 0}),
         "hello": lambda: _answer(plan.get("hello") or {}),
     }

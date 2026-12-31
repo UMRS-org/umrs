@@ -74,6 +74,10 @@ class ProposalRequest:
     profile: dict[str, Any]
     profile_sha256: str
     listed: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    #: The digest of the plan this run was committed from (gate v6); ``""``
+    #: for a run that has no plan: a signed trigger, a loop, any grant run
+    #: started without a commit.
+    plan_digest: str = ""
 
 
 @dataclass
@@ -598,6 +602,7 @@ def build_intent(
         "output_bucket": output_bucket,
         "params": dict(req.params),
         "site_profile_sha256": req.profile_sha256,
+        "plan_digest": req.plan_digest,
         "trusted_image": _image(digests, ref, first_arch),
         "src_manifest": src_manifest(
             req.source_path, {g[0]: r for r, g in zip(raw_steps, graph)}

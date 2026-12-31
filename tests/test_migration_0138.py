@@ -39,7 +39,8 @@ def test_0138_follows_0137() -> None:
 def test_0138_vocabularies_match_the_ledger() -> None:
     assert _check_values("hpc_usage_ledger_access_mode_check") == set(ACCESS_MODES)
     assert _check_values("hpc_usage_ledger_method_check") == set(METHODS)
-    assert _check_values("hpc_usage_ledger_lane_check") == set(LANES)
+    # Migration 0189 (ADR-141 slice 4) added the lane of a native build.
+    assert _check_values("hpc_usage_ledger_lane_check") == set(LANES) - {"native_build"}
     assert _check_values("hpc_usage_ledger_source_check") == set(SOURCES)
 
 

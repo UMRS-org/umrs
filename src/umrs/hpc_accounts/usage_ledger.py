@@ -43,7 +43,7 @@ from typing import Any, NamedTuple
 
 logger = logging.getLogger(__name__)
 
-LANES = ("staged_step", "hpc_script", "cluster_loop")
+LANES = ("staged_step", "hpc_script", "cluster_loop", "native_build")
 SOURCES = ("estimate", "gate_usage", "sacct")
 ACCESS_MODES = ("service_account", "user_account")
 METHODS = ("platform", "gated_key")

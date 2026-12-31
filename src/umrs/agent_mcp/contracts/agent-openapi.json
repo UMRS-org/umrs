@@ -217,6 +217,60 @@
         "title": "BriefSection",
         "type": "object"
       },
+      "BuildReceipt": {
+        "description": "A native build's receipt (ADR-141 slice 4). Three classes of statement\nunder three keys: ``signed`` is what the person signed, ``recorded_by_umrs``\nis what this server did or received (its ``gate_reported`` is what the\nperson's gate answered), and ``reported_by_job`` is the job's own report,\nwhich UMRS did not observe. A job that left no report has none.",
+        "properties": {
+          "artefact_note": {
+            "title": "Artefact Note",
+            "type": "string"
+          },
+          "note": {
+            "default": "",
+            "title": "Note",
+            "type": "string"
+          },
+          "outcome": {
+            "description": "built, failed or no_report",
+            "title": "Outcome",
+            "type": "string"
+          },
+          "recorded_by_umrs": {
+            "additionalProperties": true,
+            "title": "Recorded By Umrs",
+            "type": "object"
+          },
+          "reported_by_job": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reported By Job"
+          },
+          "signed": {
+            "additionalProperties": true,
+            "title": "Signed",
+            "type": "object"
+          },
+          "v": {
+            "default": 1,
+            "title": "V",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "outcome",
+          "artefact_note",
+          "signed",
+          "recorded_by_umrs"
+        ],
+        "title": "BuildReceipt",
+        "type": "object"
+      },
       "Checksum": {
         "description": "A recorded hash and whether the stored object was checked against it.",
         "properties": {
@@ -1330,6 +1384,17 @@
           },
           "attribution": {
             "$ref": "#/components/schemas/ReceiptAttribution"
+          },
+          "build": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BuildReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only for a native_build job that has ended"
           },
           "cancellation": {
             "anyOf": [
@@ -5610,7 +5675,7 @@
     },
     "/umrs/jobs/{job_id}/receipt": {
       "get": {
-        "description": "ADR-105 D-10: the job, its commit attempt's stored outputs (and whether each is ingested), its artifact-registry and a2l rows, and the knowledge ingest and understand jobs it chained, joined at read time. References only (ids, URIs, hashes), never content; a section that cannot be read is named in warnings. ADR-139 D-6: who started the job (an approver and plan id only for a job a plan commit provably started and no retry or reproduce started again; a warning says why one is not shown) and the stored cancel record. Another user's job answers 404 like an unknown id.",
+        "description": "ADR-105 D-10: the job, its commit attempt's stored outputs (and whether each is ingested), its artifact-registry and a2l rows, and the knowledge ingest and understand jobs it chained, joined at read time. References only (ids, URIs, hashes), never content; a section that cannot be read is named in warnings. A native build adds `build`: what was signed, what UMRS recorded and what the job itself reported, kept apart; the last is the job's own word. ADR-139 D-6: who started the job (an approver and plan id only for a job a plan commit provably started and no retry or reproduce started again; a warning says why one is not shown) and the stored cancel record. Another user's job answers 404 like an unknown id.",
         "operationId": "job_receipt",
         "parameters": [
           {

@@ -2140,6 +2140,22 @@ def _replay_admission(
     return admission, refused
 
 
+def _committed_plan_digest(payload: dict[str, Any], idempotency_key: str | None) -> str:
+    """The digest of the plan this run is committed from, else ``""``.
+
+    Only :func:`commit_workflow_run` sets an idempotency key, and it is the
+    plan id of the digest the commit route verified. A payload's
+    ``_plan_digest`` counts only when it is the digest of that plan id, so
+    no ZMQ client and no plain trigger can name a plan for its run: the
+    gate records the digest in the person's log and cannot check it."""
+    from umrs.workflow_plans import plan_id_for
+
+    digest = payload.get("_plan_digest")
+    if not idempotency_key or not isinstance(digest, str):
+        return ""
+    return digest if plan_id_for(digest) == idempotency_key else ""
+
+
 def _hpc_admission(
     target: _RunTarget,
     client_id: str,
@@ -2147,6 +2163,7 @@ def _hpc_admission(
     payload: dict[str, Any],
     *,
     replay_aware: bool = False,
+    plan_digest: str = "",
 ) -> tuple[Any, str | None]:
     """``(admission, None)`` or ``(None, error JSON)``: the typed
     ``hpcaccess.*`` refusal when the run would use this site's HPC lane and
@@ -2155,7 +2172,8 @@ def _hpc_admission(
     the person's own account (B2 §10.3). *projects* is ``(verified caller
     project, ingest event project)``; the HPC lane rule may use the second,
     an intent binds only the first. The admin bit is the caller's user
-    record, the same source the runner reads."""
+    record, the same source the runner reads. *plan_digest* is the plan a
+    commit starts the run from (gate v6): a grant run's spec names it."""
     from umrs.orchestrator.hpc_identity import HpcAccessRefused, refusal_message
     from umrs.server.hpc_user_work import workflow_user_work_identity
     from umrs.server.run_intent_admission import admit_run, error_json, execution_exists
@@ -2175,6 +2193,7 @@ def _hpc_admission(
         "version": target.version or "",
         "project": caller_project or "",
         "principal": client_id,
+        "plan_digest": plan_digest,
     }
     params = payload.get("params", {})
     refused = workflow_batch.refuse_for_identity(identity, params)
@@ -2420,6 +2439,7 @@ def _handle_run_workflow(
         (caller_project, user_work_project),
         payload,
         replay_aware=existing_job is not None,
+        plan_digest=_committed_plan_digest(payload, idempotency_key),
     )
     echo, refused = _endpoint_echo(
         target, payload, (admission, refused), client_id, caller_project

@@ -17,6 +17,57 @@ removals happen only at a major version (see `errors.py`).
 
 ### Added
 
+- HPC gate version 6 (`hpc_gate.py`, `GATE_VERSION = "6"`; ADR-141, ADR-112).
+  A new gate file is a gate release: every person runs `r4 hpc add` again, and
+  `r4 hpc profile` after the site's profile gains a `build` block.
+  - A third signed message type, the **build** (`validate_build`), under its
+    own SSHSIG namespace `umrs-build-v1@<domain>` (`namespace("build", …)`).
+    `allowed_signers_line` now lists four namespaces, so only an account
+    enrolled with this gate can verify a build. It is sent through the
+    existing verb: `submit <wd> build` with stdin
+    `{"build": {"payload", "signature"}}` and exactly that key; the answer is
+    `{"job_id", "wd", "step": "build", "log_head", "build_id"}`. `VERBS` and
+    `hello` are unchanged in shape. A build envelope submitted as another
+    step refuses `wrong_step`. The name is not reserved: an intent may still
+    have a step called `build`, and the two never meet (the `type` constant,
+    the signature namespace and the ids differ).
+  - The build's fields are closed and typed (`BUILD_SYSTEMS`,
+    `BUILD_COMPILERS`, module names with a version, a fixed set of flag
+    forms, defines without reserved names, targets); none reaches an `#SBATCH`
+    line. `render_build_script` runs every command of the build, the site's
+    module code included, inside an unprivileged user, mount, pid, net and ipc
+    namespace (bubblewrap, else util-linux `unshare`) whose root is an
+    allow-list: the person's home and the gate's work directory are absent,
+    the source is read-only, one build directory is writable and there is no
+    network. Each launch tests the namespace before its command; when no
+    namespace can be made the job ends with exit 78 and the fixed line
+    "no isolated build namespace could be made…; nothing of the build ran".
+    The job closes every descriptor above 2 before each launch and the
+    namespace's self-test refuses one that is still open; the fallback binds
+    no terminal device and starts each stage in its own session.
+  - `src.sha256` lists each file as `<sha256>  ./<path>`, and no segment of a
+    manifest path or of `source_dir` may start with `-`. The reserved define
+    names now include the remaining ways to choose a program (`PATH`, `LD_*`,
+    `*_CC`, `CMAKE_LINKER`, `CMAKE_*_COMPILE_OBJECT`, `CMAKE_MODULE_PATH`, …),
+    and no flag may start with `-fplugin`.
+    A stage that fails is a result (`reply/output.json`, `outcome: failed`),
+    not a failed job.
+  - Site profile: one optional key `build`
+    (`enabled`, `isolation`, `module_init`, `ro_trees`, `partitions`). A
+    profile without it validates as before and offers no build.
+    `module_init` names the resolved regular file (a link refuses
+    `profile_unsafe`: declare its target) and must lie under `/usr`, `/etc`
+    or a declared `ro_trees` entry, the only places the namespace shows. `/`
+    is never a tree.
+  - One new gate refusal, appended to `REFUSALS`: `build_not_offered`.
+  - The intent body (and a grant's run spec) has a new **required** key
+    `plan_digest`: 64 lower-case hex digits, or `""` for a run started without
+    a plan. The gate records it: every `submit ok` log detail ends with
+    ` plan=<digest>` or ` plan=-`. An intent signed before the redeploy has no
+    such key and cannot start a further step on a version 6 gate.
+  - Failure messages of the job scripts name a node by its index in the
+    allocation (`on node <SLURM_NODEID>`), never by its host name;
+    `SLURM_NODEID` is carried through the job's clean environment.
 - `resources` is a known step key (`KNOWN_STEP_KEYS`): a step's typed
   resource topology (ADR-139 D-3: `node_count`, `gpus_per_node`,
   `ranks_per_node`, `cpus_per_task`, `launcher`, `parallelism`). The server

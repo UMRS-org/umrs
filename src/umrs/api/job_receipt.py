@@ -152,6 +152,22 @@ class ReceiptWarning(BaseModel):
     reason: str
 
 
+class BuildReceipt(BaseModel):
+    """A native build's receipt (ADR-141 slice 4). Three classes of statement
+    under three keys: ``signed`` is what the person signed, ``recorded_by_umrs``
+    is what this server did or received (its ``gate_reported`` is what the
+    person's gate answered), and ``reported_by_job`` is the job's own report,
+    which UMRS did not observe. A job that left no report has none."""
+
+    v: int = 1
+    outcome: str = Field(..., description="built, failed or no_report")
+    note: str = ""
+    artefact_note: str
+    signed: dict[str, Any]
+    recorded_by_umrs: dict[str, Any]
+    reported_by_job: dict[str, Any] | None = None
+
+
 class ReceiptAttribution(BaseModel):
     """Who started the job, as the server recorded it (ADR-139 D-6)."""
 
@@ -220,6 +236,9 @@ class JobReceiptResponse(BaseModel):
         None, description="null when the job is not cancelled or kept no record"
     )
     warnings: list[ReceiptWarning] = Field(default_factory=list)
+    build: BuildReceipt | None = Field(
+        None, description="Only for a native_build job that has ended"
+    )
 
 
 # ── sections ────────────────────────────────────────────────────────────────
@@ -496,7 +515,11 @@ def _pipeline_object_ref(artifact: dict[str, Any]) -> tuple[str, str] | None:
 
 def _pipeline_checksum(artifact: dict[str, Any]) -> rm.Checksum | None:
     """Describe a recorded digest without claiming a fresh verification."""
-    value = artifact.get("content_hash") or artifact.get("sha256") or artifact.get("checksum")
+    value = (
+        artifact.get("content_hash")
+        or artifact.get("sha256")
+        or artifact.get("checksum")
+    )
     if not isinstance(value, str) or not value:
         return None
     algorithm = artifact.get("checksum_algorithm") or "sha256"
@@ -527,9 +550,7 @@ def _pipeline_outputs(
     return outputs, warnings
 
 
-def _pipeline_output(
-    artifact: dict[str, Any], ref: tuple[str, str]
-) -> rm.OutputEntry:
+def _pipeline_output(artifact: dict[str, Any], ref: tuple[str, str]) -> rm.OutputEntry:
     """Build one output using only fields recorded with the artifact."""
     size = artifact.get("size_bytes")
     if not isinstance(size, int) or isinstance(size, bool) or size < 0:
@@ -614,6 +635,34 @@ def _result_manifest(job: Job, attempt: JobAttempt | None) -> rm.ResultManifest 
     return _batch_result_manifest(job, attempt)
 
 
+def _stored_build(attempt: JobAttempt) -> Any:
+    return (attempt.metrics or {}).get("build_receipt")
+
+
+def _build_attempt(store: JobStore, job: Job) -> JobAttempt | None:
+    """The attempt that recorded a native build's end. A build that failed
+    has no commit attempt, and its receipt says why: the last attempt that
+    holds one."""
+    if _status(job.job_type) != "native_build":
+        return None
+    attempts = store.get_attempts_for_job(job.job_id)
+    held = [a for a in attempts if isinstance(_stored_build(a), dict)]
+    return max(held, key=lambda a: a.attempt_no) if held else None
+
+
+def _build(attempt: JobAttempt | None) -> BuildReceipt | None:
+    """The stored receipt, None when it does not have the receipt's shape."""
+    if attempt is None:
+        return None
+    try:
+        return BuildReceipt(**_stored_build(attempt))
+    except (TypeError, ValueError):
+        logger.warning(
+            "job receipt: the build receipt of %s is malformed", attempt.job_id
+        )
+        return None
+
+
 # ── attribution and cancellation (ADR-139 D-6) ──────────────────────────────
 
 _NOT_A_COMMIT = (
@@ -660,9 +709,7 @@ def _seal_refusal(job: Job) -> str | None:
     carried = _spec_text(job, COMMIT_SEAL_KEY)
     if carried is None:
         return _NO_SEAL
-    expected = commit_seal(
-        job.project_id, job.user_id, job.idempotency_key, _spec(job)
-    )
+    expected = commit_seal(job.project_id, job.user_id, job.idempotency_key, _spec(job))
     same = hmac.compare_digest(carried.encode("utf-8"), expected.encode("utf-8"))
     return None if same else _BAD_SEAL
 
@@ -783,6 +830,7 @@ def _section(name: str, read: Callable[[], tuple], empty: Any) -> tuple:
 
 def build_receipt(store: JobStore, job: Job) -> JobReceiptResponse:
     """The receipt of a job the caller may read."""
+    built = _build_attempt(store, job)
     attempt = _commit_attempt(store, job)
     attribution, unshown = _section(
         "attribution", lambda: _attribution(job), ReceiptAttribution()
@@ -793,6 +841,7 @@ def build_receipt(store: JobStore, job: Job) -> JobReceiptResponse:
     joined = _joined(store, job)
     joined["warnings"] = [*joined["warnings"], *unshown, *unkept]
     return JobReceiptResponse(
+        build=_build(built),
         job_id=job.job_id,
         job_type=_status(job.job_type),
         status=_status(job.status),
@@ -802,7 +851,7 @@ def build_receipt(store: JobStore, job: Job) -> JobReceiptResponse:
         workflow_version=_spec_text(job, "workflow_version"),
         commit_attempt=_attempt_view(attempt) if attempt else None,
         result_manifest=_result_manifest(job, attempt),
-        outputs=_outputs(attempt),
+        outputs=_outputs(attempt or built),
         attribution=attribution,
         cancellation=cancellation,
         **joined,
@@ -833,7 +882,9 @@ def register(router: APIRouter) -> None:
             "whether each is ingested), its artifact-registry and a2l rows, and "
             "the knowledge ingest and understand jobs it chained, joined at read "
             "time. References only (ids, URIs, hashes), never content; a section "
-            "that cannot be read is named in warnings. ADR-139 D-6: who "
+            "that cannot be read is named in warnings. A native build adds "
+            "`build`: what was signed, what UMRS recorded and what the job itself "
+            "reported, kept apart; the last is the job's own word. ADR-139 D-6: who "
             "started the job (an approver and plan id only for a job a plan "
             "commit provably started and no retry or reproduce started "
             "again; a warning says why one is not shown) and the stored "
