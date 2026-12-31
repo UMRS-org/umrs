@@ -21,6 +21,33 @@ def test_defaults_and_minimal_manifest():
 
 
 @pytest.mark.parametrize(
+    "field,entries",
+    [
+        ("tools", [" t ", "t"]),
+        ("capabilities.requires", [" site-cert ", "site-cert"]),
+        (
+            "capabilities.network.outbound",
+            [" api.example.org ", "api.example.org"],
+        ),
+        ("capabilities.filesystem.readonly", [" /data ", "/data"]),
+        ("capabilities.approval.dangerous_tools", [" t ", "t"]),
+    ],
+)
+def test_duplicate_capability_entries_are_refused(field, entries):
+    manifest = {"name": "x", "version": "1", "tools": ["t"]}
+    target = manifest
+    parts = field.split(".")
+    for part in parts[:-1]:
+        target = target.setdefault(part, {})
+    target[parts[-1]] = entries
+
+    with pytest.raises(ManifestError) as error:
+        validate_manifest(manifest)
+
+    assert field in str(error.value)
+
+
+@pytest.mark.parametrize(
     "bad,reason",
     [
         ("not-a-dict", "JSON object"),

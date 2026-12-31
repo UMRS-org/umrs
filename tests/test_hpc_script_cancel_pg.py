@@ -95,7 +95,9 @@ class _Slurm:
             return 1, "", "sacct: error: slurmdbd unreachable"
         words, cluster = self._split(command)
         ids = [job + cluster for job in words[4].split(",")]
-        rows = [f"{job}|{self.accounting[job]}" for job in ids if job in self.accounting]
+        found = [job for job in ids if job in self.accounting]
+        # As sacct -M prints them: the id alone, without the cluster.
+        rows = [f"{job.partition('@')[0]}|{self.accounting[job]}" for job in found]
         return 0, "\n".join(rows) + "\n", ""
 
 
@@ -201,6 +203,45 @@ def test_the_cancel_record_follows_what_slurm_said(store, slurm):
         ("cancel_requested", False, True, "COMPLETED", "44"),
     ]
     assert answers == ["cancel_acknowledged", "cancelled"] + ["cancel_requested"] * 2
+
+
+def _followed_up(store) -> int:
+    from umrs.jobs.hpc_script_cancel import follow_up
+
+    return asyncio.run(follow_up(store))
+
+
+def test_accounting_asked_again_confirms_only_the_open_records(store, slurm):
+    """ADR-139 D-5, the follow-up on the real store: it selects the records
+    still acknowledged without a witness, asks accounting about them with
+    one request, and moves on only what accounting says ended."""
+    jobs, attempts = _running(store, slurm, 41, 4)
+    slurm.accounting = {"42": "CANCELLED by 1000", "44": "COMPLETED"}
+    _cancel_states(store, jobs)
+    slurm.accounting, slurm.commands = {"41": "CANCELLED", "43": "RUNNING"}, []
+    moved = _followed_up(store)
+    assert (moved, slurm.commands) == (1, ["sacct -n -X -P -j 41,43 -o JobID,State"])
+    assert [_recorded(store, attempt) for attempt in attempts] == [
+        ("cancelled", True, True, "CANCELLED", "41"),
+        ("cancelled", True, True, "CANCELLED", "42"),
+        ("cancel_acknowledged", True, False, None, "43"),
+        ("cancel_acknowledged", True, True, "COMPLETED", "44"),
+    ]
+    assert store.get_attempt(attempts[0]).status_detail == (
+        "Slurm job 41 ended: accounting reports CANCELLED"
+    )
+
+
+def test_the_open_records_are_selected_within_the_time_and_the_cap(store, slurm):
+    from datetime import datetime, timedelta, timezone
+
+    jobs, attempts = _running(store, slurm, 41, 3)
+    _cancel_states(store, jobs)
+    now = datetime.now(timezone.utc)
+    found = store.get_cancel_acknowledged_attempts(now - timedelta(hours=1), 10)
+    capped = store.get_cancel_acknowledged_attempts(now - timedelta(hours=1), 2)
+    later = store.get_cancel_acknowledged_attempts(now + timedelta(hours=1), 10)
+    assert ({a.attempt_id for a in found}, len(capped), later) == (set(attempts), 2, [])
 
 
 def test_the_cancel_record_names_who_asked_and_when(store, slurm):

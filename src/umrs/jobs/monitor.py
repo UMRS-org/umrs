@@ -14,6 +14,7 @@ import contextlib
 import inspect
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
@@ -120,6 +121,10 @@ class AttemptMonitor:
     # it as a timeout.  Prevents one hanging backend from blocking all
     # monitoring.  May be overridden via UMRS_STATUS_CHECK_TIMEOUT env var.
     STATUS_CHECK_TIMEOUT: float = 60.0
+    # Seconds between two follow-ups of cancelled scripts (ADR-139 D-5): a
+    # cancel is confirmed by Slurm's accounting, which is slower than the
+    # poll and must not be asked every cycle.
+    CANCEL_FOLLOW_UP_INTERVAL: float = 60.0
 
     def __init__(
         self,
@@ -155,6 +160,8 @@ class AttemptMonitor:
         # Track consecutive timeout streaks per attempt.
         # Cleared on any successful check or terminal state.
         self._timeout_streaks: dict[str, int] = {}
+        # The first follow-up comes one interval after the start.
+        self._cancels_followed_at = time.monotonic()
 
     async def start(self) -> None:
         """Start the monitor loop."""
@@ -205,6 +212,7 @@ class AttemptMonitor:
         1. Get all active attempts (SUBMITTED/RUNNING)
         2. Check status of each
         3. Update state based on results
+        4. Follow up the cancels accounting had not confirmed
         """
         self._stats["cycles"] += 1
         self._stats["last_cycle_at"] = datetime.now(timezone.utc).isoformat()
@@ -212,14 +220,27 @@ class AttemptMonitor:
         # Get active attempts
         active_attempts = self.job_store.get_active_attempts()
 
-        if not active_attempts:
-            return
-
-        logger.debug(f"Checking {len(active_attempts)} active attempts")
+        if active_attempts:
+            logger.debug(f"Checking {len(active_attempts)} active attempts")
 
         # Check each attempt (can be parallelized if needed)
-        for attempt in active_attempts:
+        for attempt in active_attempts or ():
             await self._check_attempt(attempt)
+
+        await self._follow_up_cancels()
+
+    async def _follow_up_cancels(self) -> None:
+        """Ask Slurm's accounting again about the cancelled scripts whose end
+        it had not confirmed (``hpc_script_cancel.follow_up``), at most once
+        per ``CANCEL_FOLLOW_UP_INTERVAL``. It runs after the attempts were
+        checked and never fails the cycle."""
+        now = time.monotonic()
+        if now - self._cancels_followed_at < self.CANCEL_FOLLOW_UP_INTERVAL:
+            return
+        self._cancels_followed_at = now
+        from .hpc_script_cancel import follow_up
+
+        await follow_up(self.job_store)
 
     async def _check_attempt(self, attempt: JobAttempt) -> None:
         """
