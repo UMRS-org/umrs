@@ -381,6 +381,25 @@ def test_checker_succeeds_on_valid_ref():
     assert (result.metrics["swept"], result.metrics["reembed_jobs"]) == ("4", "2")
 
 
+def test_checker_reports_modality_scope():
+    spec = validate_knowledge_reindex_spec({**SPEC, "modality": "image"})
+    ref = reindex._backend_ref(
+        spec, reindex._PassTotals(swept=4, enqueued=2, pages=1)
+    )
+    assert reindex._parse_ref(ref)["modality"] == "image"
+
+    attempt, job = _make_attempt(ref)
+    result = _sync(KnowledgeReindexStatusChecker().check_status(attempt, job))
+    assert result.status == "succeeded"
+    assert result.metrics == {
+        "swept": "4",
+        "reembed_jobs": "2",
+        "pages": "1",
+        "failed_skipped": "0",
+        "modality": "image",
+    }
+
+
 def test_checker_fails_on_missing_or_malformed_ref():
     attempt, job = _make_attempt(None)
     assert _sync(KnowledgeReindexStatusChecker().check_status(attempt, job)).status == "failed"
