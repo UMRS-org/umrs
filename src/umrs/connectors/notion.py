@@ -14,12 +14,14 @@ from datetime import datetime
 from typing import Any
 
 from . import (
+    _MAX_JSON_RESPONSE_SIZE,
     Connector,
     ConnectorConfig,
     ConnectorType,
     Document,
     DocumentStatus,
     SyncCheckpoint,
+    _read_json_response,
     register_connector,
 )
 
@@ -308,7 +310,7 @@ class NotionConnector(Connector):
             method="GET",
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode())
+            return _read_json_response(resp, _MAX_JSON_RESPONSE_SIZE)
 
     @staticmethod
     def _api_post(
@@ -329,7 +331,7 @@ class NotionConnector(Connector):
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode())
+            return _read_json_response(resp, _MAX_JSON_RESPONSE_SIZE)
 
 
 register_connector(NotionConnector())
