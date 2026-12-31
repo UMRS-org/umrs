@@ -177,6 +177,7 @@ ADMIN_ONLY_JOB_TYPES = frozenset({JobType.SESSION_GC})
 
 #: Job types only one route makes, after checks the generic submit lacks.
 ROUTE_ONLY_JOB_TYPES = {
+    JobType.NATIVE_BUILD: "POST /umrs/workflows/{name}/build/commit",
     JobType.SOURCE_IMPORT: "POST /umrs/sources/{id}/import",
     JobType.STEP_IMAGE_CHECK: "POST /umrs/step-images",
 }
@@ -890,4 +891,8 @@ def _handle_job_command_scoped(
 
 # ADR-053: pool builder's home is umrs.shared.pg; re-export so callers here
 # stay byte-identical.
+# ADR-141 slice 4: the gate's side of NATIVE_BUILD jobs registers itself with
+# umrs.jobs.native_build (which may not import umrs.server) when this module,
+# which every process that makes or runs durable jobs loads, is imported.
+from umrs.server import native_build_lane as _native_build_lane  # noqa: F401
 from umrs.shared.pg import build_durable_job_db_pool_from_env
