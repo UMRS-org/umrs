@@ -146,6 +146,91 @@ def test_upload_local_files_skips_git(project_dir: Path):
     assert not any(".git" in key for key in keys)
 
 
+def test_upload_local_files_does_not_follow_symlinked_files_outside_root(tmp_path: Path):
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside.pdf"
+    outside.write_bytes(b"outside-root content")
+    (root / "leak.pdf").symlink_to(outside)
+    client = _FakeProjectS3()
+
+    uploaded = upload_local_files(client, "bucket", "proj-1", root)
+
+    assert uploaded == []
+    assert client.objects == {}
+
+
+def test_upload_local_files_supports_symlinks_within_root(tmp_path: Path):
+    """In-root symlinks remain supported and keep their alias-based S3 keys."""
+    root = tmp_path / "root"
+    root.mkdir()
+    target = root / "target.pdf"
+    target.write_bytes(b"in-root content")
+    (root / "alias.pdf").symlink_to(target)
+    client = _FakeProjectS3()
+
+    uploaded = upload_local_files(client, "bucket", "proj-1", root)
+
+    assert {item.s3_key for item in uploaded} == {
+        "proj-1/uploads/alias.pdf",
+        "proj-1/uploads/target.pdf",
+    }
+    assert client.objects == {
+        "proj-1/uploads/alias.pdf": b"in-root content",
+        "proj-1/uploads/target.pdf": b"in-root content",
+    }
+
+
+def test_upload_local_files_reads_contained_resolved_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """An alias swapped before reading cannot change the validated upload bytes."""
+    root = tmp_path / "root"
+    root.mkdir()
+    target = root / "target.pdf"
+    target.write_bytes(b"in-root content")
+    outside = tmp_path / "outside.pdf"
+    outside.write_bytes(b"outside-root content")
+    alias = root / "alias.pdf"
+    alias.symlink_to(target)
+    client = _FakeProjectS3()
+    read_bytes = Path.read_bytes
+
+    def swap_alias_before_alias_read(path: Path) -> bytes:
+        if path == alias:
+            alias.unlink()
+            alias.symlink_to(outside)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", swap_alias_before_alias_read)
+
+    uploaded = upload_local_files(client, "bucket", "proj-1", root)
+
+    assert [item.s3_key for item in uploaded] == [
+        "proj-1/uploads/alias.pdf",
+        "proj-1/uploads/target.pdf",
+    ]
+    assert client.objects["proj-1/uploads/alias.pdf"] == b"in-root content"
+
+
+def test_upload_local_files_does_not_traverse_symlinked_directories_outside_root(
+    tmp_path: Path,
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "leak.pdf").write_bytes(b"outside-root content")
+    (root / "linked").symlink_to(outside, target_is_directory=True)
+    client = _FakeProjectS3()
+
+    uploaded = upload_local_files(client, "bucket", "proj-1", root)
+
+    assert uploaded == []
+    assert client.objects == {}
+
+
 def test_ingest_directory_via_catalog(project_dir: Path, catalog_meta_store):
     client = _FakeProjectS3()
     project = ResearchProject(

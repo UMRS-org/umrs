@@ -104,18 +104,30 @@ def build_s3_key(project_id: str, base_dir: Path, file_path: Path) -> str:
     return f"{uploads_prefix(project_id)}/{relative}"
 
 
-def iter_ingestible_files(
+def _resolve_within_root(file_path: Path, resolved_root: Path) -> Path | None:
+    """Return the resolved file path only when it remains inside the root."""
+    try:
+        resolved = file_path.resolve(strict=True)
+        resolved.relative_to(resolved_root)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved
+
+
+def _iter_ingestible_file_candidates(
     *directories: str | Path,
-) -> list[tuple[Path, Path]]:
-    """Return ``(base_dir, file_path)`` pairs for recognized, non-skipped files."""
-    pairs: list[tuple[Path, Path]] = []
+) -> list[tuple[Path, Path, Path]]:
+    """Return each base directory, alias path, and contained resolved path."""
+    candidates: list[tuple[Path, Path, Path]] = []
     for directory in directories:
         dir_path = Path(directory)
         if not dir_path.exists():
             logger.warning("Directory does not exist: %s", dir_path)
             continue
+        resolved_root = dir_path.resolve()
         for file_path in sorted(dir_path.rglob("*")):
-            if not file_path.is_file():
+            resolved_file = _resolve_within_root(file_path, resolved_root)
+            if resolved_file is None or not resolved_file.is_file():
                 continue
             try:
                 relative = file_path.relative_to(dir_path)
@@ -125,8 +137,20 @@ def iter_ingestible_files(
                 continue
             if classify_local_file(file_path) is None:
                 continue
-            pairs.append((dir_path, file_path))
-    return pairs
+            candidates.append((dir_path, file_path, resolved_file))
+    return candidates
+
+
+def iter_ingestible_files(
+    *directories: str | Path,
+) -> list[tuple[Path, Path]]:
+    """Return ``(base_dir, file_path)`` pairs for recognized, non-skipped files."""
+    return [
+        (base_dir, file_path)
+        for base_dir, file_path, _resolved_file in _iter_ingestible_file_candidates(
+            *directories
+        )
+    ]
 
 
 def upload_local_files(
@@ -142,12 +166,15 @@ def upload_local_files(
     best-effort basis; provenance availability never changes upload success.
     """
     uploaded: list[UploadedObject] = []
-    for base_dir, file_path in iter_ingestible_files(*directories):
+    for base_dir, file_path, resolved_file in _iter_ingestible_file_candidates(
+        *directories
+    ):
         artifact_type = classify_local_file(file_path)
         if artifact_type is None:
             continue
         s3_key = build_s3_key(project_id, base_dir, file_path)
-        content = file_path.read_bytes()
+        # Open the contained target, never the alias that was checked above.
+        content = resolved_file.read_bytes()
         content_type, _ = mimetypes.guess_type(file_path.name)
         response = s3_client.put_object(
             Bucket=bucket,
