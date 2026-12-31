@@ -47,6 +47,7 @@ from umrs.pipeline_sdk.step import StepContext, StepResult
 from umrs.pipeline_sdk.topology import StepTopology
 from umrs.shared.slurm_accounting import TERMINAL_FAILURES
 
+from .step_allocation import ALLOC_NODES_KEY, alloc_nodes
 from .step_executor import (
     _PAYLOAD_MAX_BYTES,
     EXECUTOR_GPU_METADATA_KEY,
@@ -59,6 +60,7 @@ from .step_executor import (
     _serialise_s3_client_config,
     _worker_metadata,
 )
+from .step_host_names import text_without_host_names
 from .step_reply import (
     check_reply_size,
     json_reply_path,
@@ -117,14 +119,26 @@ def _with_slurm_account(accounting: dict[str, Any], parts: list[str]) -> dict[st
     return accounting
 
 
+def _with_alloc_nodes(accounting: dict[str, Any], parts: list[str]) -> dict[str, Any]:
+    """Add the node count Slurm allocated (``AllocNodes``, ADR-139 D-6) when
+    the installed sacct returns one. A count only: the node list is not asked
+    for. :func:`stamp_slurm_accounting` leaves it out of a step result; it is
+    evidence for the job's allocation record alone."""
+    nodes = alloc_nodes(parts[3]) if len(parts) > 3 else None
+    if nodes is None:
+        return accounting
+    return {**accounting, ALLOC_NODES_KEY: nodes}
+
+
 def measure_slurm_accounting(
     job_id: str,
     run: Any = None,
 ) -> dict[str, Any]:
     """D-36 leg B: sacct-measured cost for a FINISHED slurm job.
 
-    One ``sacct -o Elapsed,AllocTRES%gres,Account`` read → seconds × GPUs,
-    plus the account Slurm itself reports when available.
+    One ``sacct -o Elapsed,AllocTRES%gres,Account,AllocNodes`` read → seconds
+    × GPUs, plus the account and the allocated node count Slurm itself reports
+    when available.
     Empty dict when sacct is unavailable or answers garbage — unmeasured,
     never approximated (ADR-067's never-approximate rule).
     """
@@ -138,7 +152,7 @@ def measure_slurm_accounting(
         "sacct",
         "--job",
         str(job_id),
-        "--format=Elapsed,AllocTRES%gres,Account",
+        "--format=Elapsed,AllocTRES%gres,Account,AllocNodes",
         "--noheader",
         "--parsable2",
     ]
@@ -160,7 +174,7 @@ def measure_slurm_accounting(
         "gpus": gpus,
         "gpu_seconds": measured_gpu_seconds(elapsed, gpus),
     }
-    return _with_slurm_account(accounting, parts)
+    return _with_alloc_nodes(_with_slurm_account(accounting, parts), parts)
 
 
 def _run_local(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess:
@@ -174,10 +188,13 @@ def stamp_slurm_accounting(result: Any, accounting: dict[str, Any]) -> Any:
     """Stamp measured accounting onto a StepResult's ``extra`` bag.
 
     Only stamps when the measurement is real (non-empty) — unmeasured
-    steps carry nothing, never an invented zero."""
+    steps carry nothing, never an invented zero. The allocated node count
+    is not stamped: it belongs to the job's allocation record (ADR-139 D-6),
+    and the result's ``slurm`` entry keeps the keys it always had."""
     if not accounting or not isinstance(result.extra, dict):
         return result
-    result.extra["slurm"] = dict(accounting)
+    kept = {key: value for key, value in accounting.items() if key != ALLOC_NODES_KEY}
+    result.extra["slurm"] = kept
     return result
 
 
@@ -1755,7 +1772,10 @@ class SlurmStepExecutor(StepExecutor):
                 # Read the Slurm error log for diagnostics
                 error_log = os.path.join(workdir, f"slurm-{job_id}.err")
                 raw_log = self._read_bytes(error_log) or b""
-                error_msg = raw_log.decode("utf-8", "replace")[-1000:]
+                # Slurm's own lines in the log name nodes (ADR-139 D-6).
+                error_msg = text_without_host_names(
+                    raw_log.decode("utf-8", "replace")[-1000:]
+                )
 
                 raise StepExecutionError(
                     "worker",
