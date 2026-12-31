@@ -32,6 +32,16 @@ def _graph_row(**overrides):
     return row
 
 
+def _assert_requested_graph_rows(content, nodes, edges):
+    """Only the requested rows, not look-ahead rows, reach the response."""
+    assert [node["id"] for node in content["nodes"]] == [
+        node["node_id"] for node in nodes[:2]
+    ]
+    assert [(edge["from"], edge["to"]) for edge in content["edges"]] == [
+        (edge["source_id"], edge["target_id"]) for edge in edges[:2]
+    ]
+
+
 def _proposal_row(**overrides):
     row = {
         "proposal_id": "gp-1",
@@ -296,7 +306,11 @@ class TestRegistryStore:
             "status": "proposed",
             "confidence": 0.4,
         }
-        pool = FakePool(script=[_graph_row(), [node], [edge]])
+        lookahead_node = {**node, "node_id": "n-2"}
+        lookahead_edge = {**edge, "source_id": "n-2", "target_id": "n-3"}
+        pool = FakePool(
+            script=[_graph_row(), [node, lookahead_node], [edge, lookahead_edge]]
+        )
         released = []
         pool.putconn = released.append
 
@@ -321,7 +335,7 @@ class TestRegistryStore:
             node_params[-1],
             "LIMIT %s" in edge_sql,
             edge_params[-1],
-        ) == (True, 1, True, 1)
+        ) == (True, 2, True, 2)
         assert content == {
             "graph_id": "g-abc",
             "name": "experiment-history",
@@ -364,6 +378,46 @@ class TestRegistryStore:
         with pytest.raises(KeyError):
             GraphRegistryStore(error_pool).graph_content("g-abc")
         assert error_released == [error_pool.conn]
+
+    @pytest.mark.parametrize(
+        ("node_count", "edge_count", "expected_truncated"),
+        [(2, 2, False), (3, 1, True), (1, 3, True)],
+        ids=["exact-limit", "extra-node", "extra-edge"],
+    )
+    def test_graph_content_exact_limit_truncation(
+        self, node_count, edge_count, expected_truncated
+    ):
+        nodes = [
+            {
+                "node_id": f"n-{index}",
+                "label": f"Node {index}",
+                "node_type": "concept",
+                "project_id": "proj-a",
+                "graph_id": "g-abc",
+                "created_at": None,
+            }
+            for index in range(1, node_count + 1)
+        ]
+        edges = [
+            {
+                "source_id": f"n-{index}",
+                "target_id": f"n-{index + 1}",
+                "relation_type": "supports",
+                "graph_id": "g-abc",
+                "created_at": None,
+            }
+            for index in range(1, edge_count + 1)
+        ]
+        pool = FakePool(script=[_graph_row(), nodes, edges])
+
+        content = GraphRegistryStore(pool).graph_content(
+            "g-abc", node_limit=2, edge_limit=2
+        )
+
+        _assert_requested_graph_rows(content, nodes, edges)
+        assert content["truncated"] is expected_truncated
+        assert pool.record[1][1][-1] == 3
+        assert pool.record[2][1][-1] == 3
 
     def test_search_graphs_matches_name_description_id(self):
         pool = FakePool(script=[[_graph_row()]])
