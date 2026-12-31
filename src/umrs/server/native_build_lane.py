@@ -693,6 +693,31 @@ def _stop(job: Any, ref: BuildRef) -> None:
         )
 
 
+def _stored(job_id: str) -> tuple[Any, BuildRef] | None:
+    """The build and its gate job as the job store holds them: what a
+    process that neither placed nor polled the build knows of it."""
+    store = _job_store()
+    job = store.get_job(job_id)
+    if str(getattr(job.job_type, "value", job.job_type)) != "native_build":
+        return None
+    attempts = sorted(store.get_attempts_for_job(job_id), key=lambda a: a.attempt_no)
+    refs = [ref for ref in (parse_ref(a.backend_ref) for a in attempts) if ref]
+    return (job, refs[-1]) if refs else None
+
+
+def _stop_stored(job_id: str) -> None:
+    """Stop a build this process does not watch (a cancel soon after a
+    restart, or in another worker). Never raises: the job is cancelled in
+    UMRS already, and the build's own time limit ends it at the latest."""
+    try:
+        found = _stored(job_id)
+    except Exception:
+        logger.warning("cancelled job %s: not read for its gate", job_id, exc_info=True)
+        return
+    if found is not None:
+        _stop(*found)
+
+
 def _on_cancel(job_id: str) -> None:
     """The durable cancel bus: a cancelled build is cancelled at its gate
     (off the caller's thread; a cancel never waits for a cluster)."""
@@ -700,6 +725,8 @@ def _on_cancel(job_id: str) -> None:
         watched = _WATCHED.get(str(job_id))
     if watched is not None:
         _STOPS.submit(_stop, *watched)
+    else:
+        _STOPS.submit(_stop_stored, str(job_id))
 
 
 class BuildLane:
